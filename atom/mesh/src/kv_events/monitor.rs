@@ -1527,6 +1527,89 @@ mod tests {
         assert_eq!(hits, [hit(4), hit(12)]);
     }
 
+    /// A rank with no rank to copy from copies nothing in: its group is not walked for it, so
+    /// no block of its own lane past what it is matched by is counted as copied in. Of two
+    /// ranks of a group, rank 1's stream is not connected. Rank 0 holds the prompt's first
+    /// and third block and was routed its first two: it is matched by two blocks, and its
+    /// third is no copy. Rank 1 copies in rank 0's first.
+    #[tokio::test]
+    async fn a_rank_with_no_rank_to_copy_from_copies_nothing_in() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let urls: Vec<String> = (0..2)
+            .map(|rank| format!("http://127.0.0.1:8000@{rank}"))
+            .collect();
+        for (rank, url) in urls.iter().enumerate() {
+            // Its engine never binds, so only the test writes the rank's lane.
+            let source = KvEventSource {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool: Some(KvPoolReport {
+                    backend: "umbp_pool".into(),
+                    address: "unix:///a".into(),
+                    group: "atom-5f0e3c9a2b7d41e6".into(),
+                    transport: "ipc".into(),
+                    share_ratio: 1.0,
+                    fetch: true,
+                }),
+                ..Default::default()
+            };
+            monitor.attach(url, "model", "regular", rank as u32, source);
+        }
+        // Rank 1's stream is not connected, so rank 0 has no rank to copy from.
+        connect(&monitor, &urls[..1], true);
+        let prompt: Vec<u32> = (1..=13).collect();
+        // Rank 0 holds the prompt's first and third block: the second is removed.
+        let blocks = (0..3).map(|b| StoredBlock {
+            hash: EngineHash(b as u64 + 1),
+            tokens: prompt[b * 4..(b + 1) * 4].into(),
+        });
+        let stored = KvEvent::Stored {
+            parent: None,
+            blocks: blocks.collect(),
+        };
+        let removed = KvEvent::Removed {
+            hashes: vec![EngineHash(2)],
+        };
+        let subscription = monitor.subscriptions.get(&urls[0]).unwrap();
+        let holder = subscription.holder.clone().unwrap();
+        drop(subscription);
+        holder.write(false, vec![stored, removed]).await;
+        // The writer counts a rank's blocks once it has applied the rank's batch.
+        let indexed = || -> Vec<Option<u64>> {
+            let sources = monitor.sources();
+            sources.iter().map(|source| source.indexed_blocks).collect()
+        };
+        for _ in 0..500 {
+            if indexed() == [Some(2), Some(0)] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(indexed(), [Some(2), Some(0)]);
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        // Rank 0's events are partial, so the two blocks routed to it raise its match.
+        monitor.on_routed(&prompt[..9], workers[0].as_ref());
+        matched(&monitor, &prompt, &workers, &[Some(8), Some(0)]).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let hit = |device, shared| {
+            Some(TieredHit {
+                device,
+                shared,
+                stored: Some(0),
+            })
+        };
+        // Rank 0's third block, right after the two it is matched by, is its own and no
+        // copy. Rank 1 copies rank 0's first block, where its probe ends.
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(8, 0), hit(0, 4)]);
+    }
+
     /// A rank that keeps some of its blocks private adds none to what its group holds, as
     /// its events do not say which it shares, and copies in what the others hold. A rank
     /// that does not copy in is copied from all the same.
