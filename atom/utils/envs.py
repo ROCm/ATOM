@@ -1884,6 +1884,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_INCREMENTAL_REMOVALS": lambda: _flag_env(
         "ATOM_STORE_INCREMENTAL_REMOVALS", "1"
     ),
+    # ATOM_STORE_MODE=incremental, for bisection: each part on its own switch
+    # (all on by default), overridable while running through the file
+    # ATOM_STORE_INCR_CONTROL names (`mooncake_store/switches.py`, which reads
+    # them). ATOM_STORE_INCR_DIAG logs one [STORE-DIAG] line per admission.
+    "ATOM_STORE_INCR_PREWRITE": lambda: _flag_env("ATOM_STORE_INCR_PREWRITE", "1"),
+    "ATOM_STORE_INCR_COLD_RELEASE": lambda: _flag_env(
+        "ATOM_STORE_INCR_COLD_RELEASE", "1"
+    ),
+    "ATOM_STORE_COORD_PINS": lambda: _flag_env("ATOM_STORE_COORD_PINS", "1"),
+    "ATOM_STORE_INCR_FLOOR_LOOKUP": lambda: _flag_env(
+        "ATOM_STORE_INCR_FLOOR_LOOKUP", "1"
+    ),
+    "ATOM_STORE_INCR_HOLD_SAVES": lambda: _flag_env("ATOM_STORE_INCR_HOLD_SAVES", "1"),
+    "ATOM_STORE_COORD_DELETES": lambda: _flag_env("ATOM_STORE_COORD_DELETES", "1"),
+    "ATOM_STORE_INCR_DIAG": lambda: _flag_env("ATOM_STORE_INCR_DIAG", "0"),
+    "ATOM_STORE_INCR_CONTROL": lambda: os.getenv("ATOM_STORE_INCR_CONTROL", "").strip(),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.

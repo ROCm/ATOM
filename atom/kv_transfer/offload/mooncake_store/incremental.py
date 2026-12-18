@@ -87,6 +87,7 @@ from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperation
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.mooncake_store.coordinated import CoordinatedStoreMixin
+from atom.kv_transfer.offload.mooncake_store.switches import Switches
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -188,6 +189,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         # ATOM_STORE_INCREMENTAL_REMOVALS=0: nothing is removed from the Store;
         # everything else stays incremental.
         self._incr_removals = bool(envs.ATOM_STORE_INCREMENTAL_REMOVALS)
+        # Each part switchable for bisection, from its env or a control file
+        # read while the server runs (`switches.Switches`).
+        self._incr_sw = Switches()
+        self._incr_removals = self._incr_sw.removals
         backend = self._store_lookup
         if backend._coevict:
             # A hole a removal made on purpose must not cascade into removing
@@ -265,6 +270,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
     def _save_held(self, seq) -> bool:
         return (
             self._incremental
+            and self._incr_sw.hold_saves
             and not getattr(seq, "_incr_finished", False)
             and self._reacquires_late_source()
         )
@@ -324,7 +330,9 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             self._coord_hit(seq, hbm // chunk)
         vector = self._incr_vector(seq, sid)
         spec = self._load_specs.get(sid)
-        if vector is not None and spec is not None:
+        if self._incr_sw.diag:
+            self._incr_diag(seq, sid, spec)
+        if vector is not None and spec is not None and self._incr_sw.floor_lookup:
             # Admission's HBM hit is final (gates and chunk lowering applied):
             # count the run again from it, and never load past a hole.
             first = min(hbm // chunk, len(vector))
@@ -370,7 +378,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if not self._incremental:
             return super()._answer_from_tier_hit(seq, sid, hit)
         vector = self._incr_vector(seq, sid)
-        if vector is not None:
+        if vector is not None and self._incr_sw.floor_lookup:
             hit = self._incr_run_hit(seq, sid, vector, hit)
         answer = super()._answer_from_tier_hit(seq, sid, hit)
         if vector is not None:
@@ -412,6 +420,47 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         while index < len(vector) and vector[index] == PRESENT:
             index += 1
         return index
+
+    def _incr_diag(self, seq, sid: str, spec) -> None:
+        """One [STORE-DIAG] line per admission (ATOM_STORE_INCR_DIAG): the HBM
+        hit, the walk of indexed blocks it came from (a hit shorter than the
+        walk stopped at a state image or a gate, not at a missing block), the
+        Store hit, and where the walk broke: that block's hash, and when and
+        how the pool evicted it (its last release a cold one, or an ordinary
+        LRU eviction), if it did."""
+        manager = self._block_manager
+        if manager is None:
+            return
+        hbs = int(manager.hash_block_size)
+        walk = manager._walk_prefix(seq)
+        walked = len(walk.hashes)
+        kv = manager.kv
+        reason, age = "-", -1.0
+        if walked * hbs < int(seq.num_prompt_tokens) - hbs:
+            parent = walk.hashes[-1] if walked else seq.cache_seed
+            missing = manager.compute_hash(
+                manager._hash_block_tokens(seq, walked), parent
+            )
+            journal = getattr(kv, "evict_journal", None)
+            seen = journal.get(missing) if journal is not None else None
+            if seen is not None:
+                reason, age = seen[1], time.monotonic() - seen[0]
+            else:
+                reason = "never_indexed"
+        logger.info(
+            "[STORE-DIAG] seq=%s prompt=%d hbm_hit=%d walk=%d store_hit=%d "
+            "load_from=%d break_block=%d break_by=%s break_age_s=%.1f %s",
+            sid,
+            int(seq.num_prompt_tokens),
+            int(getattr(seq, "num_cached_tokens", 0) or 0),
+            walked * hbs,
+            int(spec.lmcache_cached_tokens) if spec is not None else 0,
+            int(spec.hbm_cached_tokens) if spec is not None else -1,
+            walked,
+            reason,
+            age,
+            self._incr_sw.describe(),
+        )
 
     def _incr_hbm_floor(self, seq) -> int:
         """`seq`'s HBM prefix, chunk-floored, before admission: the admission
@@ -1068,7 +1117,20 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         else:
             self.incremental_stats["preload_renew_skipped"] += 1
 
+    def _incr_apply_switches(self, now: float) -> None:
+        sw = self._incr_sw
+        if not sw.poll(now) and getattr(self, "_incr_sw_applied", False):
+            return
+        self._incr_sw_applied = True
+        self._incr_removals = sw.removals and not self._coord
+        kv = getattr(self._block_manager, "kv", None)
+        if kv is not None and hasattr(kv, "leases_release_cold"):
+            kv.leases_release_cold = sw.cold_release
+            if hasattr(kv, "set_evict_journal"):
+                kv.set_evict_journal(sw.diag)
+
     def _incr_tick(self, now: float) -> None:
+        self._incr_apply_switches(now)
         while self._incr_preload_done:
             rpcs, keys, ms = self._incr_preload_done.popleft()
             self.incremental_stats["preload_renew_rpcs"] += rpcs
@@ -1090,10 +1152,12 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 if now - at > timeout:
                     self._incr_write_done(operation, False)
                     self._incr_reclaim_claim(operation)
+        prewrite = self._incr_sw.prewrite
         if self._coord:
             coldest = getattr(self._block_manager.kv, "coldest_cached_ids", None)
-            self._coord_tick(now, coldest(self._incr_tail) if coldest else None)
-        if self._incr_records:
+            tail = coldest(self._incr_tail) if coldest and prewrite else None
+            self._coord_tick(now, tail)
+        if self._incr_records and prewrite:
             kv = self._block_manager.kv
             coldest = getattr(kv, "coldest_cached_ids", None)
             tail = coldest(self._incr_tail) if coldest is not None else None

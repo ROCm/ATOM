@@ -719,7 +719,7 @@ def test_the_cli_takes_the_prefill_pools_json(monkeypatch):
     servers = []
 
     class Server:
-        def __init__(self, bind, core, store=None, store_factory=None):
+        def __init__(self, bind, core, store=None, store_factory=None, switches=None):
             servers.append((bind, core, store, store_factory))
 
         def run(self):
@@ -1345,3 +1345,184 @@ def test_without_early_release_the_coordinator_confirms_the_write(landed):
     else:
         assert set(p0._coord_pins) == set(_digests(seq, 0, 2))
         assert hub.core.stats["writes_failed"] == 2
+
+
+# --- bisection switches -------------------------------------------------------------
+
+
+def test_switches_start_from_env_and_follow_a_control_file(tmp_path, monkeypatch):
+    from atom.kv_transfer.offload.mooncake_store.switches import PARTS, Switches
+
+    for variable, _default in PARTS.values():
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("ATOM_STORE_COORD_PINS", "0")
+    control = tmp_path / "switches"
+    sw = Switches(str(control))
+    assert sw.prewrite and sw.cold_release and sw.hold_saves and not sw.diag
+    assert sw.coord_pins is False  # its env
+    control.write_text("prewrite=0\ndiag=1  # comment\nbogus=1\n")
+    assert sw.poll(1e9)
+    assert not sw.prewrite and sw.diag and sw.coord_pins is False
+    control.write_text("coord_pins=1\n")
+    sw._next_poll = 0
+    assert sw.poll(2e9)
+    assert sw.prewrite and not sw.diag and sw.coord_pins  # back to the env
+    control.unlink()
+    sw._next_poll = 0
+    assert sw.poll(3e9) and sw.coord_pins is False
+
+
+def test_each_part_switches_off_alone(tmp_path):
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", tail=1.0)
+    control = tmp_path / "switches"
+    p0._incr_sw.control = str(control)
+
+    def switch(text):
+        control.write_text(text)
+        p0._incr_sw._next_poll = 0
+        p0._incr_sw._stamp = None
+        p0.build_connector_meta()
+
+    switch("prewrite=0\n")
+    _finish(p0, m0, list(range(16)))
+    p0.build_connector_meta()
+    assert p0._coord_cold == set() and p0._coord_pins == {}  # no tail scan
+    switch("coord_pins=0\n")
+    assert p0._coord_cold and p0._coord_pins == {}  # cold, unpinned
+    switch("cold_release=0\nhold_saves=0\nfloor_lookup=0\n")
+    assert m0.kv.leases_release_cold is False
+    seq = _computed(m0, list(range(40, 56)))
+    assert p0._save_held(seq) is False
+    called = []
+    p0._incr_run_hit = lambda *a: called.append(a) or 0
+    p0._incr_presence[str(seq.id)] = [seq, bytes(2), False]
+    p0._answer_from_tier_hit(seq, str(seq.id), 0)
+    assert called == []  # the run from the HBM floor is not asked
+    switch("")
+    assert m0.kv.leases_release_cold is True and p0._save_held(seq) is True
+
+
+def test_coordinator_deletes_switch_off_and_on():
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0")
+    hub.core.set_deletes(False)
+    seq = _finish(p0, m0, list(range(16)))
+    store.present.update(_digests(seq, 0, 2))
+    _cycle(hub, (p0, m0))
+    assert store.removed == []
+    hub.core.set_deletes(True)
+    _cycle(hub, (p0, m0))
+    assert len(store.removed) == 2
+
+
+def test_diag_names_where_the_hbm_walk_broke(caplog):
+    import logging
+
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0")
+    p0._incr_sw._values["diag"] = True
+    m0.kv.set_evict_journal(True)
+    first = _computed(m0, list(range(32)))
+    table = list(first.block_table)
+    p0.update_state_after_alloc(first)
+    first.num_cached_tokens = 32
+    p0.request_finished(first)
+    m0.deallocate(first)
+    m0.kv.allocate(table[4])  # chunk 2's first block: evicted
+    seq = Sequence_(list(range(32)) + [99] * 8)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        assert m0.allocate(seq, m0.can_allocate(seq))
+        p0.update_state_after_alloc(seq)
+    line = [r.message for r in caplog.records if "[STORE-DIAG]" in r.message][-1]
+    assert "hbm_hit=16 walk=16" in line and "break_block=4" in line
+    assert "break_by=lru" in line
+
+
+def Sequence_(tokens):
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    return Sequence(tokens, BLOCK, sampling_params=SamplingParams())
+
+
+def _hybrid_hits(blocks, write_backs, sessions=10, turns=8, seed=1):
+    """HBM-resumed tokens of multi-turn sessions on a hybrid block manager
+    (paged state images, a prompt-end anchor per turn), with or without
+    incremental's write-back handling of the pool after each turn: 5% of the
+    pool pinned (cold) until the next turn, every other tail block leased
+    and released, all released to the cold end."""
+    import random
+
+    from test_state_checkpoint import (
+        PAGED_COPY_RUNTIME,
+        ckpt_config,
+        make_block_manager,
+    )
+
+    from atom.model_engine.sequence import Sequence
+
+    hbs = 16
+    manager = make_block_manager(
+        ckpt_config(
+            kv_cache_block_size=hbs,
+            num_kvcache_blocks=blocks,
+            max_num_batched_tokens=8192,
+            max_model_len=8192,
+            pool_entries={"state": 8},
+            state_checkpoint_interval_tokens=-1,
+            state_checkpoint_demand=False,
+        ),
+        state_runtime=PAGED_COPY_RUNTIME,
+    )
+    kv = manager.kv
+    kv.leases_release_cold = write_backs
+    rng = random.Random(seed)
+    prompts = {s: [10_000 * (s + 1) + i for i in range(120)] for s in range(sessions)}
+    hits, pins = 0, []
+    for _turn in range(turns):
+        order = list(range(sessions))
+        rng.shuffle(order)
+        for s in order:
+            seq = Sequence(list(prompts[s]), hbs, has_per_req_cache=True)
+            assert manager.allocate(seq, manager.can_allocate(seq))
+            hits += seq.num_cached_tokens
+            while seq.num_cached_tokens < seq.num_prompt_tokens:
+                start = seq.num_cached_tokens
+                cut = manager.checkpoint_cut(seq, start, seq.num_prompt_tokens)
+                chunk = (cut or seq.num_prompt_tokens) - start
+                manager.take_state_maintenance_ops()
+                seq.num_forwards += 1
+                manager.hash_blocks(seq, chunk, start_tokens=start)
+                seq.num_cached_tokens = start + chunk
+                manager.take_state_maintenance_ops()
+                manager.complete_previous_state_batch()
+            manager.deallocate(seq)
+            size = len(prompts[s])
+            prompts[s] += [10_000 * (s + 1) + size + i for i in range(40)]
+            if not write_backs:
+                continue
+            for block_id in pins:
+                kv.free_cold(block_id)
+            pins = []
+            for block_id in list(kv.coldest_cached_ids(0.15)):
+                if len(pins) < blocks // 20:
+                    kv.claim_lease(block_id, cold=True)
+                    pins.append(block_id)
+                else:
+                    kv.claim_lease(block_id)
+                    kv.free(block_id)
+    return hits
+
+
+@pytest.mark.parametrize("blocks", [180, 260])
+def test_write_back_pool_handling_alone_cannot_collapse_hybrid_hbm_hits(blocks):
+    """Bisection, CPU half: on a hybrid pool under pressure, the pool side of
+    incremental's write-back (tail leases, cold release, 5% pins) keeps most
+    of the HBM hits (87-93% here). The GPU collapse (0.004 against 0.154) is
+    not this; it is in what the scheduler and the state tier decide."""
+    plain = _hybrid_hits(blocks, write_backs=False)
+    handled = _hybrid_hits(blocks, write_backs=True)
+    assert plain > 0
+    assert handled >= 0.8 * plain, (plain, handled)

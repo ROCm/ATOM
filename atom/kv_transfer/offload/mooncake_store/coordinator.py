@@ -176,6 +176,9 @@ class CoordinatorCore:
         # Store's own eviction, cost a rewrite or a failed load.
         self._deleted: OrderedDict[bytes, None] = OrderedDict()
         self._was_stored: OrderedDict[bytes, None] = OrderedDict()
+        # The `coord_deletes` switch (`switches.Switches`): off, nothing is
+        # deleted; every other rule runs as before.
+        self.deletes_enabled = True
         self.stats: Counter = Counter()
 
     # -- messages -------------------------------------------------------------
@@ -445,7 +448,8 @@ class CoordinatorCore:
         """ "yes", "later" (only the start fence or a remove backoff holds it)
         or "no"."""
         if not (
-            chunk.holders == set(self.members)
+            self.deletes_enabled
+            and chunk.holders == set(self.members)
             and all(state.synced for state in self.members.values())
             and not chunk.cold
             and not chunk.readers
@@ -456,6 +460,11 @@ class CoordinatorCore:
         if now < self.fence_until or now < chunk.remove_after:
             return "later"
         return "yes"
+
+    def set_deletes(self, enabled: bool) -> None:
+        if enabled and not self.deletes_enabled:
+            self._dirty.update(self.chunks)  # weigh every chunk again
+        self.deletes_enabled = bool(enabled)
 
     def _request(self, purpose: str, digests: list) -> int:
         self._requests += 1
@@ -618,7 +627,12 @@ class CoordinatorServer:
     builds it from the first layout the core adopts."""
 
     def __init__(
-        self, bind: str, core: CoordinatorCore, store=None, store_factory=None
+        self,
+        bind: str,
+        core: CoordinatorCore,
+        store=None,
+        store_factory=None,
+        switches=None,
     ) -> None:
         import zmq
 
@@ -628,6 +642,7 @@ class CoordinatorServer:
         self.core = core
         self.store = store
         self._store_factory = store_factory
+        self._switches = switches
         self._socket = zmq.Context.instance().socket(zmq.ROUTER)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.bind(bind)
@@ -685,6 +700,9 @@ class CoordinatorServer:
                         continue
                     self._apply(actions)
             now = time.monotonic()
+            if self._switches is not None:
+                self._switches.poll(now)
+                self.core.set_deletes(self._switches.coord_deletes)
             while True:
                 try:
                     kind, request, result = self._results.get_nowait()
@@ -804,12 +822,22 @@ def main(argv=None) -> None:
         help="this host's address, as the Store clients register it",
     )
     parser.add_argument("--fence-s", type=float, default=_FENCE_S)
+    parser.add_argument(
+        "--control-file",
+        default=None,
+        help="switch file read while running (coord_deletes=0|1); default "
+        "ATOM_STORE_INCR_CONTROL",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
+    from atom.kv_transfer.offload.mooncake_store.switches import Switches
+
+    switches = Switches(args.control_file)
     factory = lookup_store_ops(json.loads(args.pools_json), args.local_hostname)
     members = [m for m in args.members.split(",") if m]
     core = CoordinatorCore(members, now=time.monotonic(), fence_s=args.fence_s)
-    CoordinatorServer(args.bind, core, store_factory=factory).run()
+    core.set_deletes(switches.coord_deletes)
+    CoordinatorServer(args.bind, core, store_factory=factory, switches=switches).run()
 
 
 if __name__ == "__main__":

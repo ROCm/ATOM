@@ -417,7 +417,7 @@ class CoordinatedStoreMixin:
             for digest in list(self._coord_by_block.get(kv.block(block_id).hash, ())):
                 if digest in self._coord_cold or digest not in self._coord_held:
                     continue
-                if digest not in self._coord_stored:
+                if digest not in self._coord_stored and self._incr_sw.coord_pins:
                     if pinned >= cap:
                         self.coordinator_stats["cold_unpinned"] += 1
                         continue  # asked again next scan; stored ones go on
@@ -461,7 +461,7 @@ class CoordinatedStoreMixin:
             return
         kv = self._block_manager.kv
         free_cold = getattr(kv, "free_cold", None)
-        if free_cold is None:
+        if free_cold is None or not self._incr_sw.cold_release:
             self._block_manager.free_leased_blocks(blocks)
             return
         # The last block ends coldest: a chunk is evicted from its end.

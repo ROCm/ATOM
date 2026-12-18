@@ -112,6 +112,10 @@ class BlockPool(KVBlockPool):
         self._cold_release: set[int] = set()
         self._tail: set[int] = set()
         self.leases_released_cold = 0
+        # Diagnostics (`set_evict_journal`): content hash -> (time, how its
+        # block was last released) of each eviction, bounded; None when off.
+        self.evict_journal: OrderedDict[int, tuple[float, str]] | None = None
+        self._released_cold: set[int] = set()
         # Every lease-only block goes back to the cold end, as if `free_cold`:
         # for an owner whose leases read the tail.
         self.leases_release_cold = False
@@ -242,6 +246,13 @@ class BlockPool(KVBlockPool):
                         return tail
         self._tail = set(tail)
         return tail
+
+    def set_evict_journal(self, on: bool) -> None:
+        if on and self.evict_journal is None:
+            self.evict_journal = OrderedDict()
+        elif not on:
+            self.evict_journal = None
+            self._released_cold.clear()
 
     def free_cold(self, block_id: int) -> None:
         """`free` a lease (`claim_lease`) of a block taken from the cold end
@@ -424,8 +435,17 @@ class BlockPool(KVBlockPool):
         """Take `block_id` for fresh content, evicting whatever it held."""
         block = self.blocks[block_id]
         assert block.ref_count == 0
+        content = block.hash
         if self._unindex(block_id):
             self.blocks_evicted += 1
+            journal = self.evict_journal
+            if journal is not None:
+                how = "cold_release" if block_id in self._released_cold else "lru"
+                journal[content] = (monotonic(), how)
+                while len(journal) > (1 << 18):
+                    journal.popitem(last=False)
+        if self._released_cold:
+            self._released_cold.discard(block_id)
         block.reset()
         self._take_named(block_id)
         self._used.add(block_id)
@@ -504,7 +524,11 @@ class BlockPool(KVBlockPool):
                 self._cached[block_id] = min(cold, front)
                 self._cached.move_to_end(block_id, last=False)
                 self.leases_released_cold += 1
+                if self.evict_journal is not None:
+                    self._released_cold.add(block_id)
                 return
+            if self.evict_journal is not None:
+                self._released_cold.discard(block_id)
             released = monotonic() if self.stamp_release else 0.0
             if block_id in self._reused:
                 self._protected[block_id] = released
