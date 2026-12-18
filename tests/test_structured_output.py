@@ -1047,8 +1047,10 @@ def test_a_pointer_crosses_arrays_by_their_indices_only():
 
     root = {"a": [{"b": 1}, {"b": 2}]}
     assert node_at(["a", "1", "b"], root) == 2
-    assert node_at(["a", "01", "b"], root) is None  # RFC 6901: no leading zero
-    assert node_at(["a", "\u00b2"], root) is None  # a superscript is no index
+    # As llguidance reads an index: `+` and leading zeros are fine.
+    assert node_at(["a", "01", "b"], root) == node_at(["a", "+1", "b"], root) == 2
+    for part in ("-1", "1_0", " 1", "\u00b2"):  # only Python's int() reads these
+        assert node_at(["a", part], root) is None
 
 
 def test_a_ref_into_a_definition_carries_what_its_other_branches_name(controller):

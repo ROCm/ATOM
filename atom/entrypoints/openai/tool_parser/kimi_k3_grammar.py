@@ -141,10 +141,18 @@ def _resolve(schema, root: dict, budget: list[int]):
     while isinstance(schema, dict) and isinstance(schema.get("$ref"), str):
         ref = schema["$ref"]
         _spend(budget, len(ref), kind=1)
-        if ref in seen or not isinstance(_pointer(ref, root), dict):
+        target = _pointer(ref, root)
+        if target is None and ref.startswith("#/"):
+            # The admission check resolved it (`-1`, `1_0`): the grammar's
+            # readers do not, and a free rule would not hold it.
+            raise UnsupportedSchema(
+                "Unsupported tool parameters schema: a `$ref` index the grammar "
+                "cannot read"
+            )
+        if ref in seen or not isinstance(target, dict):
             return {}
         seen.add(ref)
-        schema = _pointer(ref, root)
+        schema = target
     return schema
 
 

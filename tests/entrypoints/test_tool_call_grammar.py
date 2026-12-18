@@ -401,6 +401,45 @@ def test_a_ref_into_a_definitions_array_carries_what_it_refers_to():
     assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
 
 
+def test_an_index_spelled_01_reads_as_both_libraries_read_it():
+    """`01` is index 1 to `referencing` and llguidance alike: an argument
+    that is the ref is held to that branch, and a nested one resolves to the
+    root's node even beside a decoy of the same path in the argument."""
+    params = {
+        "type": "object",
+        "properties": {
+            "b": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "c": {"$ref": "#/properties/b/anyOf/01"},
+            "a": {
+                "type": "object",
+                "properties": {
+                    "b": {"anyOf": [{"type": "string"}, {"type": "string"}]},
+                    "v": {"$ref": "#/properties/b/anyOf/01"},
+                },
+                "required": ["v"],
+            },
+        },
+    }
+    assert feed(matcher([tool(params)]), HEAD + arg("c", "3", "number") + END_CALL)
+    assert not feed(matcher([tool(params)]), HEAD + arg("c", "x"))
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+
+
+def test_an_index_only_python_reads_is_refused():
+    """`-1` resolves in the admission check (`int()`), not in the grammar."""
+    params = {
+        "type": "object",
+        "properties": {
+            "b": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "c": {"$ref": "#/properties/b/anyOf/-1"},
+        },
+    }
+    with pytest.raises(ValueError, match="index the grammar cannot read"):
+        validation.tool_call_grammar_format(KimiK3Parser, [tool(params)], "auto", True)
+
+
 def test_refs_into_the_parameters_cross_arrays():
     """`#/properties/b/anyOf/0` names a node inside an array of the
     parameters: an argument that is that ref, and one that holds it, are both
