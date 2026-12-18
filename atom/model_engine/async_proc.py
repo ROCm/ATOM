@@ -16,15 +16,17 @@ This module provides:
 
 import logging
 import multiprocessing
+import os
 import pickle
 import queue
+import sys
 import threading
 import time
 import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import Thread
-from typing import ClassVar
+from typing import ClassVar, NoReturn
 
 import zmq
 import zmq.asyncio
@@ -221,13 +223,39 @@ class AsyncIOProc:
         )
         runner_class = resolve_obj_by_qualname(runner_qualname)
         self.runners: list[object] = []
-        self.runners = [runner_class(rank, *args, **kwargs)]
-        if side_kv_addr is not None:
-            self._kv_meta_lock = threading.Lock()
-            threading.Thread(
-                target=self.recv_side_kv, args=(side_kv_addr,), daemon=True
-            ).start()
-        self.busy_loop()
+        try:
+            self.runners = [runner_class(rank, *args, **kwargs)]
+            if side_kv_addr is not None:
+                self._kv_meta_lock = threading.Lock()
+                threading.Thread(
+                    target=self.recv_side_kv, args=(side_kv_addr,), daemon=True
+                ).start()
+            self.busy_loop()
+        except Exception:
+            if not self.still_running:
+                raise  # told to exit while it ran: the teardown is done
+            self._exit_after_failure()
+
+    def _exit_after_failure(self) -> NoReturn:
+        """End this process now, from the `except` that caught the failure:
+        this rank's runner failed to build, or one of its calls raised, and
+        the other ranks know nothing of it.
+
+        The manager stops the launch once a rank's process has ended
+        (`AsyncIOProcManager.monitor_procs`); nothing else tells it of a
+        failure here. Left to the interpreter's exit, the process does not
+        end: the exit first runs the runner's teardown (`init_exit_handler`),
+        and `destroy_dist_env()` there waits for every other rank before it
+        frees what they share -- ranks that are not tearing down, since
+        nothing failed on them. They wait in turn for this rank in their next
+        collective, and the server neither comes up nor stops. So there is no
+        teardown: the process ends, the manager stops the other ranks, and the
+        kernel releases what this one held."""
+        logger.exception(f"{self.label}: failed on this rank alone, exiting.")
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
 
     def exit(self):
         if not getattr(self, "still_running", True):
