@@ -913,6 +913,15 @@ fn regular_worker(url: &str) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
+/// A local address that takes no connection while the returned socket lives: bound,
+/// not listening. (An address freed for the purpose could be taken by another test.)
+fn refusing() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("grpc://{}", socket.local_addr().unwrap());
+    (socket, url)
+}
+
 /// The gRPC router over `workers`, which `dp_sticky` places for model "m".
 async fn sticky_router(workers: &[Arc<dyn Worker>]) -> GrpcRouter {
     let context = test_mocks::app_context::app_context_with_router_config(Default::default());
@@ -976,11 +985,8 @@ async fn a_session_leaves_a_worker_that_cannot_be_reached() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    // Nothing listens at the first worker's address.
-    let closed = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("grpc://{}", listener.local_addr().unwrap())
-    };
+    // The first worker's address takes no connection.
+    let (_bound, closed) = refusing();
     let serving = FakeAtom::new(vec![vec![complete(&[4], "eos")]]);
     let workers = [
         regular_worker(&closed),
@@ -2065,6 +2071,214 @@ mod pairs {
         let moved = r#"mesh_session_worker_change_total{pool="decode",reason="rebind"} 1"#;
         assert!(rendered.contains(moved), "{rendered}");
         assert!(!rendered.contains(&rebound("prefill")), "{rendered}");
+    }
+
+    /// A chunked pair sends both legs at once. Its prefill failing is told as a relay's
+    /// is: the retry's prefill is the other one, and the decode, which did not fail, is
+    /// the session's still.
+    #[tokio::test]
+    async fn a_session_leaves_the_chunked_prefill_that_fails_its_request() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let chunked = || prefill_info(2, Some(template()));
+        // The first prefill's call is held, and ends before its Complete, a 502; the
+        // second completes.
+        let (failing, failing_url) = instance(vec![vec![]], true, chunked()).await;
+        let serving_script = vec![vec![prefill_done(json!({}))]];
+        let (serving, serving_url) = instance(serving_script, false, chunked()).await;
+        // The session's decode answers both attempts.
+        let d_script = vec![vec![complete(&[21], "eos")]; 2];
+        let (d, d_url) = instance(d_script, false, None).await;
+        let other_script = vec![vec![complete(&[21], "eos")]];
+        let (other_d, other_d_url) = instance(other_script, false, None).await;
+        let workers = [
+            worker(&failing_url, PREFILL),
+            worker(&serving_url, PREFILL),
+            worker(&d_url, WorkerType::Decode),
+            worker(&other_d_url, WorkerType::Decode),
+        ];
+        workers[1].increment_load();
+        workers[3].increment_load();
+        let router = sticky_pd_router(&workers, AtomPdRankMappingPolicy::None).await;
+        let request = tokio::spawn(async move { generate_in_session(&router, "s").await });
+
+        // The first attempt: both legs are sent, then the prefill ends unanswered.
+        let prefill_call = calls(&failing, 1).await.unwrap();
+        calls(&d, 1).await;
+        drop(prefill_call);
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = calls_received([&failing, &serving, &d, &other_d]);
+        assert_eq!(received, [1, 1, 2, 0]);
+        let rendered = handle.render();
+        let moved = r#"mesh_session_worker_change_total{pool="prefill",reason="rebind"} 1"#;
+        assert!(rendered.contains(moved), "{rendered}");
+        assert!(!rendered.contains(&rebound("decode")), "{rendered}");
+    }
+
+    /// A chunked pair's decode ending unanswered is told as a relay's is: the retry's
+    /// decode is the other one, and the prefill, which did not fail, is the session's
+    /// still.
+    #[tokio::test]
+    async fn a_session_leaves_the_chunked_decode_that_fails_its_request() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let chunked = || prefill_info(2, Some(template()));
+        // Two prefills, either of which completes each attempt.
+        let attempts = || vec![vec![prefill_done(json!({}))]; 2];
+        let (p, p_url) = instance(attempts(), false, chunked()).await;
+        let (other_p, other_p_url) = instance(attempts(), false, chunked()).await;
+        // The first decode's call is held, and ends unanswered, a 502; the second answers.
+        let (failing, failing_url) = instance(vec![vec![]], true, None).await;
+        let d_script = vec![vec![complete(&[21], "eos")]];
+        let (serving, serving_url) = instance(d_script, false, None).await;
+        let workers = [
+            worker(&p_url, PREFILL),
+            worker(&other_p_url, PREFILL),
+            worker(&failing_url, WorkerType::Decode),
+            worker(&serving_url, WorkerType::Decode),
+        ];
+        workers[1].increment_load();
+        workers[3].increment_load();
+        let router = sticky_pd_router(&workers, AtomPdRankMappingPolicy::None).await;
+        let request = tokio::spawn(async move { generate_in_session(&router, "s").await });
+
+        // The first attempt: both legs are sent, then the decode ends unanswered.
+        calls(&p, 1).await;
+        let decode_call = calls(&failing, 1).await.unwrap();
+        drop(decode_call);
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = calls_received([&p, &other_p, &failing, &serving]);
+        assert_eq!(received, [2, 0, 1, 1]);
+        let rendered = handle.render();
+        let moved = r#"mesh_session_worker_change_total{pool="decode",reason="rebind"} 1"#;
+        assert!(rendered.contains(moved), "{rendered}");
+        assert!(!rendered.contains(&rebound("prefill")), "{rendered}");
+    }
+
+    /// A prefill whose instance takes no connection fails the request before anything
+    /// is sent: the retry's prefill is the other one, and the decode is the session's
+    /// still.
+    #[tokio::test]
+    async fn a_session_leaves_a_prefill_that_cannot_be_reached() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (_bound, closed_url) = refusing();
+        let (serving, serving_url) =
+            instance(vec![relay_prefill_done()], false, prefill_info(2, None)).await;
+        let d_script = || vec![vec![complete(&[21], "eos")]];
+        let (d, d_url) = instance(d_script(), false, None).await;
+        let (other_d, other_d_url) = instance(d_script(), false, None).await;
+        let workers = [
+            worker(&closed_url, PREFILL),
+            worker(&serving_url, PREFILL),
+            worker(&d_url, WorkerType::Decode),
+            worker(&other_d_url, WorkerType::Decode),
+        ];
+        workers[1].increment_load();
+        workers[3].increment_load();
+        let router = sticky_pd_router(&workers, AtomPdRankMappingPolicy::None).await;
+
+        let response = generate_in_session(&router, "s").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(calls_received([&serving, &d, &other_d]), [1, 1, 0]);
+        // The prefill pool placed the session again, the decode pool did not.
+        let rendered = handle.render();
+        let again = format!("{} 1", rebound("prefill"));
+        assert!(rendered.contains(&again), "{rendered}");
+        assert!(!rendered.contains(&rebound("decode")), "{rendered}");
+    }
+
+    /// A decode whose instance takes no connection fails the request before anything is
+    /// sent: the retry's decode is the other one, and the prefill is the session's still.
+    #[tokio::test]
+    async fn a_session_leaves_a_decode_that_cannot_be_reached() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let p_script = || vec![relay_prefill_done()];
+        let (p, p_url) = instance(p_script(), false, prefill_info(2, None)).await;
+        let (other_p, other_p_url) = instance(p_script(), false, prefill_info(2, None)).await;
+        let (_bound, closed_url) = refusing();
+        let d_script = vec![vec![complete(&[21], "eos")]];
+        let (serving, serving_url) = instance(d_script, false, None).await;
+        let workers = [
+            worker(&p_url, PREFILL),
+            worker(&other_p_url, PREFILL),
+            worker(&closed_url, WorkerType::Decode),
+            worker(&serving_url, WorkerType::Decode),
+        ];
+        workers[1].increment_load();
+        workers[3].increment_load();
+        let router = sticky_pd_router(&workers, AtomPdRankMappingPolicy::None).await;
+
+        let response = generate_in_session(&router, "s").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // The first attempt sent nothing: the prefill's one call is the retry's.
+        assert_eq!(calls_received([&p, &other_p, &serving]), [1, 0, 1]);
+        let rendered = handle.render();
+        let again = format!("{} 1", rebound("decode"));
+        assert!(rendered.contains(&again), "{rendered}");
+        assert!(!rendered.contains(&rebound("prefill")), "{rendered}");
+    }
+
+    /// The prefills' info is read once an instance, and each rank connects on its first
+    /// use. A rank of a known instance whose connection cannot be made fails the request
+    /// as its prefill: the retry runs on the instance's other rank.
+    #[tokio::test]
+    async fn a_session_leaves_a_prefill_rank_whose_connection_cannot_be_made() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        // One prefill instance of two ranks. Rank 0 holds a connection made while the
+        // instance took connections; its address takes none now, and rank 1 has none.
+        let p_script = vec![relay_prefill_done(); 2];
+        let (p, p_url) = instance(p_script, false, prefill_info(2, None)).await;
+        let (_bound, closed_url) = refusing();
+        let connected = GrpcClient::connect(&p_url, "atom").await.unwrap();
+        let rank = |rank| {
+            DPAwareWorkerBuilder::new(&closed_url, rank, 2)
+                .worker_type(PREFILL)
+                .connection_mode(ConnectionMode::Grpc { port: None })
+                .runtime_type(RuntimeType::Atom)
+                .model_id("m")
+        };
+        let prefill: [Arc<dyn Worker>; 2] = [
+            Arc::new(rank(0).grpc_client(connected).build()),
+            Arc::new(rank(1).build()),
+        ];
+        let d_script = vec![vec![complete(&[21], "eos")]; 2];
+        let (_, d_url) = instance(d_script, false, None).await;
+        let workers = [
+            prefill[0].clone(),
+            prefill[1].clone(),
+            worker(&d_url, WorkerType::Decode),
+        ];
+        // Session "a" goes to the rank with the least load, rank 0, which reads the
+        // instance's info.
+        prefill[1].increment_load();
+        let router = sticky_pd_router(&workers, AtomPdRankMappingPolicy::None).await;
+        let response = generate_in_session(&router, "a").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Session "s" goes to rank 1, now the rank with the least load, and its retry
+        // to rank 0.
+        prefill[0].increment_load();
+        prefill[0].increment_load();
+        let response = generate_in_session(&router, "s").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let prefill_ranks: Vec<_> = {
+            let requests = p.requests.lock().unwrap();
+            requests.iter().map(|r| r.data_parallel_rank).collect()
+        };
+        assert_eq!(prefill_ranks, [Some(0), Some(0)]);
+        let rendered = handle.render();
+        let again = format!("{} 1", rebound("prefill"));
+        assert!(rendered.contains(&again), "{rendered}");
+        assert!(!rendered.contains(&rebound("decode")), "{rendered}");
     }
 
     /// Under idx2idx the prefill runs on the decode's rank: a session whose decode stayed
