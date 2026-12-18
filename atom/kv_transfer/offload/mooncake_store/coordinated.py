@@ -343,6 +343,23 @@ class CoordinatedStoreMixin:
                 self._coord_event("add" if counted else "track", digest)
             parent = digest
 
+    def _coord_hit(self, seq, chunks: int) -> None:
+        """An admission hit `seq`'s first `chunks` chunks in HBM: a cold one
+        among them is in use again, and is reported COLD again when it next
+        reaches the tail -- by then the Store may have evicted it, and only a
+        new COLD gets it a rewrite grant. One with a pin, a grant or a write
+        pending keeps its state."""
+        cold = self._coord_cold
+        if not cold or chunks <= 0:
+            return
+        hashes = prompt_chunk_hashes(seq, int(self.chunk_size))
+        busy = (self._coord_pins, self._coord_to_write, self._coord_writing)
+        for index in range(chunks):
+            digest = chunk_digest(hashes, index)
+            if digest in cold and not any(digest in pending for pending in busy):
+                cold.discard(digest)
+                self.coordinator_stats["cold_rearmed"] += 1
+
     def _coord_block_gone(self, block_hash: int) -> None:
         for digest in list(self._coord_by_block.get(block_hash, ())):
             self._coord_evict(digest)
@@ -424,7 +441,12 @@ class CoordinatedStoreMixin:
                     self._block_manager.free_leased_blocks(claimed)
                 self._coord_evict(digest)
                 return None
-            getattr(kv, "claim_lease", kv.claim)(block_id)  # a pin, not a use
+            # A pin, not a use, of a chunk the tail scan found cold.
+            claim_lease = getattr(kv, "claim_lease", None)
+            if claim_lease is not None:
+                claim_lease(block_id, cold=True)
+            else:
+                kv.claim(block_id)
             claimed.append(block_id)
         self._coord_pins[digest] = tuple(claimed)
         return len(claimed)

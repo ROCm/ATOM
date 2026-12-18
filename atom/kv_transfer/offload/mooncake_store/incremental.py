@@ -320,6 +320,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         sid = str(seq.id)
         chunk = int(self.chunk_size)
         hbm = self._chunk_floor(int(getattr(seq, "num_cached_tokens", 0)))
+        if self._coord:
+            self._coord_hit(seq, hbm // chunk)
         vector = self._incr_vector(seq, sid)
         spec = self._load_specs.get(sid)
         if vector is not None and spec is not None:

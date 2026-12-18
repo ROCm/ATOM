@@ -853,6 +853,192 @@ def test_write_backs_keep_the_hbm_hit_of_full(monkeypatch, blocks):
     assert coordinated >= 0.9 * full, (full, coordinated)
 
 
+class SharedStore:
+    """One Store several prefill servers share, at key level: what their
+    lookups find, what their loads get, what their saves put; and, for the
+    coordinator, chunk-level probes and removes over the same keys."""
+
+    def __init__(self):
+        self.objects: set[str] = set()
+        self.namespace = None
+
+    def client(self):
+        store = self
+
+        class Client:
+            can_probe = True
+
+            def exists(self, keys_):
+                return [int(key in store.objects) for key in keys_]
+
+            probe = exists
+
+            def remove_many(self, keys_, *, force=False):
+                codes = [0 if key in store.objects else -704 for key in keys_]
+                store.objects.difference_update(keys_)
+                return codes
+
+        return Client()
+
+    def chunk_keys(self, hashes, first, last):
+        from atom.kv_transfer.offload.mooncake_store import keys as keys_mod
+
+        return keys_mod.chunk_keys(self.namespace, 0, 1, hashes, first, last)
+
+    # The coordinator's Store calls, by digest (world 1).
+    def _key(self, digest):
+        return self.chunk_keys(bytes(digest), 0, 1)[0]
+
+    def probe(self, digests):
+        return [self._key(d) in self.objects for d in digests]
+
+    def remove(self, digests):
+        outcomes = {}
+        for digest in digests:
+            key = self._key(digest)
+            outcomes[digest] = "removed" if key in self.objects else "gone"
+            self.objects.discard(key)
+        return outcomes
+
+
+def _shared_sessions(sessions=16, turns=8, head=32, first=24, grow=16, seed=3):
+    """(session, prompt): every session starts with the same `head` tokens (a
+    shared system prompt), then its own turns, each extending the last."""
+    import random
+
+    rng = random.Random(seed)
+    shared = list(range(head))
+    prompts = {
+        s: shared + [10_000 * (s + 1) + i for i in range(first)]
+        for s in range(sessions)
+    }
+    for _turn in range(turns):
+        order = list(range(sessions))
+        rng.shuffle(order)
+        for s in order:
+            yield s, list(prompts[s])
+            size = len(prompts[s])
+            prompts[s] += [10_000 * (s + 1) + size + i for i in range(grow)]
+
+
+def _replay_shared(mode, monkeypatch, blocks=128, head=32):
+    """Two prefill servers (sessions routed sticky, by parity) on one Store,
+    with Store lookups, loads and puts: HBM-hit tokens, Store-hit tokens,
+    and the requests that found neither in HBM nor in the Store the shared
+    head their server had already computed."""
+    from test_mooncake_store_incremental import _quiet
+    from test_mooncake_store_offload import _completed_match
+
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    monkeypatch.setenv("ATOM_STORE_MODE", "full" if mode == "full" else "incremental")
+    store = SharedStore()
+    hub = Hub(["p0", "p1"], store) if mode == "coordinated" else None
+    servers = []
+    for name in ("p0", "p1"):
+        if hub is not None:
+            scheduler, manager = _member(hub, name, blocks=blocks, tail=0.15)
+        else:
+            scheduler, manager, _ = _scheduler(blocks=blocks)
+        scheduler._min_load_tokens = 0
+        for pool in scheduler._store_lookup._pools:
+            pool.client = store.client()
+        store.namespace = scheduler._namespace
+        servers.append([scheduler, manager, [], False])
+    hbm = tier = head_lost = 0
+
+    def settle(server):
+        scheduler, manager, deferred, _seen = server
+        meta = scheduler.build_connector_meta()
+        for request in meta.requests:
+            if request.load_spec is not None and request.load_operation is not None:
+                spec = request.load_spec
+                wanted = store.chunk_keys(
+                    request.chunk_hashes,
+                    spec.hbm_cached_tokens // CHUNK,
+                    spec.lmcache_cached_tokens // CHUNK,
+                )
+                if all(key in store.objects for key in wanted):
+                    scheduler.load_finished(request.load_operation)
+                else:
+                    scheduler.load_failed(request.load_operation)
+        for request in _saves(meta):
+            first = request.save_spec.skip_leading_tokens // CHUNK
+            last = len(request.chunk_hashes) // 16
+            store.objects.update(store.chunk_keys(request.chunk_hashes, first, last))
+        _complete(scheduler, manager, meta)
+        for finished in list(deferred):
+            if not scheduler.should_defer_free(finished):
+                manager.deallocate(finished)
+                deferred.remove(finished)
+        _quiet(scheduler)
+
+    for session, tokens in _shared_sessions(head=head):
+        server = servers[session % 2]
+        scheduler, manager, deferred, seen = server
+        seq = Sequence(tokens, BLOCK, sampling_params=SamplingParams())
+        _completed_match(scheduler, seq)  # the Store lookup, answered
+        assert manager.allocate(seq, manager.can_allocate(seq))
+        scheduler.update_state_after_alloc(seq)
+        hit = seq.num_cached_tokens
+        spec = scheduler._load_specs.get(str(seq.id))
+        loaded = int(spec.lmcache_cached_tokens) if spec is not None else 0
+        hbm += hit
+        tier += max(0, loaded - hit)
+        if seen and max(hit, loaded) < head:
+            head_lost += 1
+        server[3] = True
+        settle(server)  # the load runs, its terminal comes
+        manager.hash_blocks(seq, len(tokens), start_tokens=0)
+        seq.num_cached_tokens = len(tokens)
+        scheduler.request_finished(seq)
+        deferred.append(seq)
+        for _ in range(2):
+            for other in servers:
+                settle(other)
+            if hub is not None:
+                hub.step()
+    return hbm, tier, head_lost
+
+
+def test_two_servers_with_a_shared_head_keep_the_hbm_hit_of_full(monkeypatch):
+    """Two prefill servers, sessions sharing a system prompt, Store hits and
+    loads: incremental and coordinated keep FULL's HBM hits, and no request
+    loses the shared head (neither in HBM nor in the Store). Loads re-publish
+    what they read, which dilutes the second-lifetime loss: before the fix
+    the coordinated servers kept 93% here (98% after)."""
+    full = _replay_shared("full", monkeypatch)
+    incremental = _replay_shared("incremental", monkeypatch)
+    coordinated = _replay_shared("coordinated", monkeypatch)
+    assert full[0] > 0 and full[1] > 0  # HBM and Store hits both happen
+    for name, result in (("incremental", incremental), ("coordinated", coordinated)):
+        assert result[0] >= 0.95 * full[0], (name, full, result)
+        assert result[2] == 0, (name, result)  # the head is never lost
+
+
+def test_a_cold_chunk_hit_again_is_reported_cold_again():
+    """COLD is sticky until eviction, but a hit makes the chunk hot: it is
+    reported again when it next reaches the tail, so the coordinator can find
+    the Store evicted it meanwhile and grant a rewrite."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0", tail=1.0)
+    seq = _finish(p0, m0, list(range(16)))
+    digests = _digests(seq, 0, 2)
+    store.present.update(digests)
+    p0.build_connector_meta()  # cold
+    hub.step()  # SKIP: stored
+    p0.build_connector_meta()
+    assert p0._coord_pins == {} and p0._coord_cold == set(digests)
+    store.present.clear()  # the Store evicts them
+    _finish(p0, m0, list(range(24)))  # a hit on both chunks
+    assert p0.coordinator_stats["cold_rearmed"] == 2
+    p0.build_connector_meta()  # in the tail again: COLD again
+    hub.step()
+    assert hub.core.stats["rewrites_after_store_eviction"] == 2
+
+
 def test_a_lease_only_block_goes_back_cold_however_releases_interleave():
     import array
 
@@ -869,6 +1055,7 @@ def test_a_lease_only_block_goes_back_cold_however_releases_interleave():
 
     # The pin goes first, the write's source lease last: still cold.
     pool = pool_with([0, 1, 2])
+    pool.coldest_cached_ids(0.4)  # 0 is in the tail
     pool.claim_lease(0)  # pin
     pool.claim_lease(0)  # the late save's source
     pool.free_cold(0)
@@ -877,20 +1064,87 @@ def test_a_lease_only_block_goes_back_cold_however_releases_interleave():
     assert list(pool._cached) == [0, 1, 2]
     # A hit in between is a use: hot end.
     pool = pool_with([0, 1, 2])
+    pool.coldest_cached_ids(0.4)
     pool.claim_lease(0)
     pool.claim(0)
     pool.free_cold(0)
     pool.free(0)
     assert list(pool._cached) == [1, 2, 0]
-    # An owner whose every lease reads cold content.
+    # An owner whose leases read the tail.
     pool = pool_with([0, 1, 2])
     pool.leases_release_cold = True
+    pool.coldest_cached_ids(0.4)
     pool.claim_lease(0)
     pool.free(0)
     assert list(pool._cached) == [0, 1, 2]
     pool.claim(1)  # an ordinary hit
     pool.free(1)
     assert list(pool._cached) == [0, 2, 1]
+
+
+def test_a_lease_of_a_hot_block_releases_it_hot():
+    """A deferred record's piece leases from its save floor: a shared head
+    another request used and freed since is hot, and goes back hot."""
+    import array
+
+    from atom.model_engine.block_pool import BlockPool
+
+    pool = BlockPool(8)
+    for block_id in range(8):
+        pool.allocate(block_id)
+        pool.publish(block_id, 100 + block_id, array.array("i", [block_id]))
+    for block_id in (0, 1, 2, 3):
+        pool.free(block_id)
+    pool.leases_release_cold = True
+    pool.coldest_cached_ids(0.5)  # 0, 1
+    pool.claim(1)  # a hit: 1 leaves the tail
+    pool.free(1)  # hot
+    for block_id in (0, 1, 3):
+        pool.claim_lease(block_id)  # a piece from the save floor
+    for block_id in (0, 1, 3):
+        pool.free(block_id)
+    assert list(pool._cached) == [0, 2, 1, 3]  # only 0 was cold
+
+
+def test_lease_marks_follow_the_block():
+    import array
+
+    from atom.model_engine.block_pool import BlockPool
+
+    pool = BlockPool(8, cache_policy="slru")
+    for block_id in range(8):
+        pool.allocate(block_id)
+        pool.publish(block_id, 100 + block_id, array.array("i", [block_id]))
+    for block_id in range(8):
+        pool.free(block_id)
+    pool.coldest_cached_ids(1.0)
+    pool.claim_lease(0)
+    assert 0 in pool._lease_only and 0 not in pool._reused  # a lease, no reuse
+    pool.free(0)
+    # Taken for fresh content, a block carries no mark.
+    pool.coldest_cached_ids(1.0)
+    pool.claim_lease(1, cold=True)
+    pool.free(1)  # 1 is the coldest now
+    pool.claim_lease(1, cold=True)
+    pool._used.discard(1)  # as a leaked share would leave it
+    pool.blocks[1].ref_count = 0
+    pool._free.add(1)
+    pool.allocate(1)
+    assert 1 not in pool._lease_only
+    # A relocation moves the mark with the identity.
+    pool = BlockPool(8)
+    for block_id in range(8):
+        pool.allocate(block_id)
+        pool.publish(block_id, 100 + block_id, array.array("i", [block_id]))
+    pool.free(0)  # the destination
+    for block_id in range(1, 7):
+        pool.free(block_id)
+    pool.free(7)
+    pool.coldest_cached_ids(1.0)
+    pool.claim_lease(7)
+    retired = pool.retire_top()
+    assert retired is not None and retired.moved_to >= 0
+    assert 7 not in pool._lease_only and retired.moved_to in pool._lease_only
 
 
 def test_a_write_grant_for_an_unpinned_chunk_pins_nothing():
