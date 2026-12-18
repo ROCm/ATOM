@@ -1064,10 +1064,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         self.supports_eagle3 = True
         self.has_own_lm_head = False
         self.has_own_embed_tokens = False
+        self.set_aux_hidden_state_layers = model.set_aux_hidden_state_layers
         self.get_eagle3_default_aux_hidden_state_layers = (
             self._resolve_eagle3_aux_hidden_state_layers
         )
-        self.set_aux_hidden_state_layers = self._set_aux_hidden_state_layers
         if self.is_dspark:
             # A DSpark draft has no output projection of its own and expects
             # the target's under the name vLLM uses. Nothing fails without it:
@@ -1075,9 +1075,6 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             from atom.plugin.vllm.v41_speculative import attach_v41_target_lm_head
 
             attach_v41_target_lm_head(self, model)
-
-    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        self.model.set_aux_hidden_state_layers(layers)
 
     def _resolve_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         # Following ATOM server mode, perfer the draft's configured IDs that
@@ -1310,6 +1307,8 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         )
         if installed_model is not orig_model:
             self.model = installed_model
+            if getattr(self, "supports_eagle3", False):
+                self._enable_eagle3_target_interface()
         return loaded
 
     def load_weights(
