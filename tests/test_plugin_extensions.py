@@ -329,6 +329,7 @@ def test_sglang_register_plugin_sets_framework_before_loading_extensions(
         observed_sglang.append(plugin_prepare.is_sglang())
         extensions.set_compile_cache_factor("probe_ext", "r1")
 
+    _stub_sglang_modules(monkeypatch)
     _install_fake_sglang_inductor(monkeypatch)
     base = str(tmp_path / "inductor")
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", base)
