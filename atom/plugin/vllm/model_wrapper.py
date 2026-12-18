@@ -1309,6 +1309,8 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             self.model = installed_model
             if getattr(self, "supports_eagle3", False):
                 self._enable_eagle3_target_interface()
+            if getattr(self, "is_mtp", False) or getattr(self, "is_eagle3", False):
+                self._expose_spec_decode_attrs()
         return loaded
 
     def load_weights(

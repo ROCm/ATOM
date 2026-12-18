@@ -35,8 +35,20 @@ def clean_extension_state(monkeypatch):
     monkeypatch.setattr(
         plugin_prepare, "_CURRENT_FRAMEWORK", plugin_prepare._CURRENT_FRAMEWORK
     )
-    for name in ("ATOM_EXTENSIONS", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"):
-        monkeypatch.delenv(name, raising=False)
+    saved_env = {
+        name: os.environ.get(name)
+        for name in ("ATOM_EXTENSIONS", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR")
+    }
+    for name in saved_env:
+        os.environ.pop(name, None)
+    try:
+        yield
+    finally:
+        for name, val in saved_env.items():
+            if val is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = val
 
 
 def _point(name, fn, version="1.0"):
@@ -305,7 +317,9 @@ def test_sglang_compile_hash_patch_fails_loudly_if_inductor_adaptor_missing(
         sgl_reg._scope_sglang_compile_cache()
 
 
-def test_sglang_register_plugin_sets_framework_before_loading_extensions(monkeypatch):
+def test_sglang_register_plugin_sets_framework_before_loading_extensions(
+    monkeypatch, tmp_path
+):
     from atom.plugin import prepare as plugin_prepare
     from atom.plugin.sglang import register as sgl_reg
 
@@ -313,17 +327,24 @@ def test_sglang_register_plugin_sets_framework_before_loading_extensions(monkeyp
 
     def ext_load():
         observed_sglang.append(plugin_prepare.is_sglang())
-        raise _StopAfterExtensions("stop after load_extensions")
+        extensions.set_compile_cache_factor("probe_ext", "r1")
 
+    _install_fake_sglang_inductor(monkeypatch)
+    base = str(tmp_path / "inductor")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", base)
     _installed(monkeypatch, _point("probe_ext", ext_load))
     monkeypatch.setenv("ATOM_EXTENSIONS", "probe_ext")
     monkeypatch.setattr(sgl_reg, "setup_sglang_plugin_process", lambda *_a, **_kw: None)
     monkeypatch.setattr(sgl_reg, "_aiter_gpu_archs", lambda: None)
+    monkeypatch.setattr(
+        sgl_reg, "_register_tc_piecewise_attention_split_ops", lambda: None
+    )
 
-    with pytest.raises(extensions.ExtensionLoadError) as exc_info:
-        sgl_reg.register_plugin()
-    assert isinstance(exc_info.value.__cause__, _StopAfterExtensions)
+    sgl_reg.register_plugin()
     assert observed_sglang == [True]
+    scoped = os.environ["TORCHINDUCTOR_CACHE_DIR"]
+    assert os.path.dirname(scoped) == base
+    assert os.path.basename(scoped).startswith("ext_")
 
 
 # -- RTP-LLM & shared prepare_model --------------------------------------------------
@@ -650,7 +671,6 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self._metadata_builder = None
 
     vlm_owner = OuterVLM()
-    orig_vlm = vlm_owner.model
     vlm_owner._load_and_install_model = types.MethodType(
         mw.ATOMModelBase._load_and_install_model, vlm_owner
     )
@@ -714,9 +734,10 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     }
 
     # 4. V4.1 proxy reads through single handle `proxy.atom_v41_owner.model`:
-    # run the real AtomDeepseekV41ProxyMetadataBuilder._build_and_attach after
-    # _load_and_install_model replaces vlm_owner.model, and assert it stages the
-    # installed replacement model rather than the pre-install model.
+    # run the real ATOMModelBase.__init__ (so production sets proxy.atom_v41_owner),
+    # replace wrapper.model via _load_and_install_model, then run the real
+    # AtomDeepseekV41ProxyMetadataBuilder._build_and_attach and assert it stages
+    # the installed replacement model rather than the pre-install model.
     class _VllmStubMeta(type):
         def __getattr__(cls, name):
             if name.startswith("__") and name.endswith("__"):
@@ -748,21 +769,90 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             return None
 
     monkeypatch.setattr(sys, "meta_path", [_VllmStubFinder(), *sys.meta_path])
+    offload_mod = types.ModuleType("atom.plugin.vllm.kv_transfer.offload_config")
+    offload_mod.remember_page_geometry = lambda cfg: None
+    monkeypatch.setitem(
+        sys.modules, "atom.plugin.vllm.kv_transfer.offload_config", offload_mod
+    )
     v41_bridge = load_mod("atom.plugin.vllm.deepseek_v41_bridge")
     staged_models = []
     bound_models = []
-    proxy = types.SimpleNamespace(
-        atom_v41_owner=vlm_owner,
-        _atom_v41_builder=object(),
-        _atom_v4_profiling_kv_cache=False,
+    v41_proxy = types.SimpleNamespace(_atom_v4_profiling_kv_cache=False)
+    v41_hf_cfg = types.SimpleNamespace(architectures=["DeepseekV41ForCausalLM"])
+    v41_atom_cfg = types.SimpleNamespace(
+        hf_config=v41_hf_cfg,
+        quant_config=types.SimpleNamespace(
+            remap_layer_name=lambda *a, **kw: None,
+            apply_exclude_name_mapping=lambda *a, **kw: None,
+            apply_default_exclude_layers=lambda *a, **kw: None,
+        ),
+    )
+    v41_orig_model = nn.Linear(2, 2, bias=False)
+    v41_orig_model.atom_config = v41_atom_cfg
+    v41_installed_model = nn.Linear(2, 2, bias=False)
+    _register_fake_installer(
+        monkeypatch,
+        "DeepseekV41ForCausalLM",
+        lambda m, c, d, *, metadata_builder=None: v41_installed_model,
+    )
+    v41_overrides_mod = types.ModuleType("atom.plugin.vllm.v41_core_overrides")
+    v41_overrides_mod.apply_v41_eager_break = lambda *a, **kw: None
+    v41_overrides_mod.install_vllm_engram_staging = lambda *a, **kw: None
+    monkeypatch.setitem(
+        sys.modules, "atom.plugin.vllm.v41_core_overrides", v41_overrides_mod
+    )
+    v41_plat_mod = types.ModuleType("atom.plugin.vllm.platform")
+    v41_plat_mod.enforce_deepseek_v41_constraints = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "atom.plugin.vllm.platform", v41_plat_mod)
+    v41_rt_mod = types.ModuleType("atom.plugin.vllm.vllm_runtime")
+    v41_rt_mod.graphs_enabled = lambda *a, **kw: False
+    monkeypatch.setitem(sys.modules, "atom.plugin.vllm.vllm_runtime", v41_rt_mod)
+    monkeypatch.setattr(
+        v41_bridge, "register_deepseek_v41_proxy_layer", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        v41_bridge, "make_deepseek_v41_metadata_builder", lambda *a, **kw: object()
+    )
+    monkeypatch.setattr(
+        mw, "_maybe_register_v41_state_checkpoints", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        mw, "generate_atom_config_for_plugin_mode", lambda cfg: v41_atom_cfg
+    )
+    monkeypatch.setattr(mw, "_prepare_env", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        mw, "_get_atom_model_cls", lambda arch: (lambda cfg: v41_orig_model)
+    )
+    monkeypatch.setattr(
+        mw, "_patch_required_act_dtype_post_load_hooks", lambda *a, **kw: 0
+    )
+    monkeypatch.setattr(mw, "get_pp_group", lambda: None)
+    monkeypatch.setattr(mw, "get_tp_group", lambda: None)
+    monkeypatch.setattr(
+        mw.ATOMModelBase, "_register_indexer_caches_with_vllm", lambda self: None
     )
     v41_cfg = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            architectures=["DeepseekV41ForCausalLM"],
+            hf_config=v41_hf_cfg,
+            dtype=torch.float32,
+            multimodal_config=None,
+        ),
+        speculative_config=None,
+        cache_config=types.SimpleNamespace(),
+        device_config=types.SimpleNamespace(device=torch.device("cpu")),
+        parallel_config=types.SimpleNamespace(),
+        quant_config=None,
         compilation_config=types.SimpleNamespace(
             static_forward_context={
-                v41_bridge.ATOM_DEEPSEEK_V41_PROXY_LAYER_NAME: proxy
+                v41_bridge.ATOM_DEEPSEEK_V41_PROXY_LAYER_NAME: v41_proxy
             }
-        )
+        ),
     )
+    v41_wrapper = mw.ATOMModelBase(vllm_config=v41_cfg)
+    assert v41_proxy.atom_v41_owner is v41_wrapper
+    v41_wrapper._load_and_install_model(lambda: {"model.weight"})
+    assert v41_wrapper.model is v41_installed_model
     monkeypatch.setattr(
         v41_bridge, "snapshot_v41_batch", lambda _, page_group=None: object()
     )
@@ -787,9 +877,9 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         types.SimpleNamespace(),
         capturing=False,
     )
-    assert bound_models == [vlm_owner.model]
-    assert staged_models == [vlm_owner.model]
-    assert staged_models[0] is not orig_vlm
+    assert bound_models == [v41_installed_model]
+    assert staged_models == [v41_installed_model]
+    assert staged_models[0] is not v41_orig_model
 
     # 5. EAGLE3 target re-runs _enable_eagle3_target_interface when an installer
     # replaces self.model so set_aux_hidden_state_layers binds to the installed model.
@@ -821,8 +911,14 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         _metadata_builder=None,
         model_arch="FakeVllmEagleArch",
         supports_eagle3=True,
+        is_eagle3=True,
+        is_mtp=False,
         is_dspark=False,
         set_aux_hidden_state_layers=orig_eagle.set_aux_hidden_state_layers,
+    )
+    spec_exposed = []
+    eagle_owner._expose_spec_decode_attrs = lambda: spec_exposed.append(
+        eagle_owner.model
     )
     eagle_owner._enable_eagle3_target_interface = types.MethodType(
         mw.ATOMModelBase._enable_eagle3_target_interface, eagle_owner
@@ -831,6 +927,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     mw.ATOMModelBase._load_and_install_model(eagle_owner, lambda: {"model.w"})
     assert eagle_owner.model is installed_eagle
     assert eagle_owner.set_aux_hidden_state_layers.__self__ is installed_eagle
+    assert spec_exposed == [installed_eagle]
 
     # 6. DeepSeek-V4 proxy._atom_v4_bind reads self.model dynamically so
     # post-load model replacement binds the installed model, not the pre-install one.
