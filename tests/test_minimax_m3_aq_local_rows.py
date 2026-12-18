@@ -10,12 +10,14 @@ index scores and, locally, the top-k run as one launch of the extension's AQ mod
 The extension is a stand-in here (CI has no plugin package): its support checks are
 the ones the extension states (``aq1_supported``: one request;
 ``aq_local_rows_supported``: up to LOCAL_MAX_REQS requests of ``max_query_len`` rows,
-at most 16 rows), its ``flydsl_aq1`` records what it was given.
+8 rows each when more than one, at most 16 rows), its ``flydsl_aq1`` records what it
+was given.
 
 - A 1-request local step and a 1-request CP step pass exactly the arguments they
   passed before the 2-request hook (pinned below).
 - A 2-request local step is taken where the extension has ``aq_local_rows_supported``:
   ``max_query_len`` is a request's rows (8), the outputs are sized by the step's rows.
+- Two requests of 1 or 4 rows each decline (the extension takes several only at 8).
 - An extension without it keeps the one-request check: the 2-request step declines.
 - A CP step keeps the one-request check even where the extension has it: a 2-request
   CP step declines.
@@ -62,6 +64,8 @@ class _Ext:
     def _rows(self, m, niq, batch, max_query_len):
         if not 1 <= batch <= self.LOCAL_MAX_REQS or m != batch * max_query_len:
             return "requests"
+        if batch > 1 and max_query_len != QL:  # several requests: 8 rows each only
+            return "rows a request"
         if m > 16 or niq * max_query_len > 32:
             return "rows"
         return None
@@ -288,6 +292,14 @@ def test_extension_without_rows_check_keeps_one_request(hook):
     impl, _ = _impl(batch=1, local=True)
     _step(impl, QL)
     assert len(ext.launched) == 1 and ext.launched[0][1]["local"] is True
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_two_requests_off_eight_rows_decline(hook, width):
+    ext, chain = hook()
+    impl, _ = _impl(batch=2, local=True, width=width)
+    _step(impl, 2 * width)
+    assert ext.launched == [] and chain.launched == [(2 * width, NQ * HD)]
 
 
 def test_two_request_cp_step_keeps_one_request_check(hook):
