@@ -66,6 +66,25 @@ def test_off_keeps_the_window_and_records_nothing():
     assert torch.equal(m.dump_global_physical_load(), before)
 
 
+def test_off_neither_clears_nor_adds_to_the_pass():
+    """Recording off: `on_forward_start` leaves the pass buffer as it is (no
+    per-pass clear) and `record()` adds nothing to it."""
+    m = _monitor()
+    m._cur_pass_count.fill_(3)
+    m.set_recording(False)
+    before = m._cur_pass_count.clone()
+    m.on_forward_start()
+    assert torch.equal(m._cur_pass_count, before)
+    m.record(
+        layer_id=0,
+        topk_physical=torch.tensor([[0], [1], [1]], dtype=torch.int32),
+        num_physical=2,
+    )
+    assert torch.equal(m._cur_pass_count, before)
+    # The buffer itself is still handed out: the kernels read the flag.
+    assert m.pass_count_buffer(0, 2) is not None
+
+
 def test_on_again_starts_from_a_zero_pass():
     m = _monitor()
     m.set_recording(False)
@@ -140,8 +159,8 @@ class _RouteKernel:
 @pytest.mark.parametrize("num_shared", [0, 1], ids=["routed", "shared_appended"])
 def test_route_launch_gates_its_record_on_the_placements_flag(monkeypatch, num_shared):
     """`_eplb_route` (every EPLB layer `place_experts` routes) hands the
-    kernel the placement's own fixed-address flag and compiles the gated
-    record, so a captured launch stops counting when the placement freezes."""
+    kernel the placement's own fixed-address flag, which gates its record, so
+    a captured launch stops counting when the placement freezes."""
     m = _monitor()
     layer = _Layer(layer_id=0)
     monkeypatch.setattr(eplb, "_PLACED_LAYERS", {layer: _placement(m)})
@@ -164,12 +183,12 @@ def test_route_launch_gates_its_record_on_the_placements_flag(monkeypatch, num_s
 
     flag, kwargs = route()
     assert flag is m.record_flag()
-    assert kwargs["RECORD"] and kwargs["RECORD_GATED"]
+    assert kwargs["RECORD"]
     m.set_recording(False)
     flag, kwargs = route()
     # Same tensor, now off: the device reads it, nothing on the host changes.
     assert flag is m.record_flag() and flag.tolist() == [0]
-    assert kwargs["RECORD"] and kwargs["RECORD_GATED"]
+    assert kwargs["RECORD"]
 
 
 def _manager(monitor):

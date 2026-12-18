@@ -32,12 +32,8 @@ that online quantization makes per-channel FP8 (FusedMoE's fused shared slot).
 import torch
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-from atom.model_ops.deepseek_v41.fused_route import (
-    FusedRoute,
-    PlacedTopk,
-    eplb_may_place,
-    first_route,
-)
+from atom.config import get_current_atom_config
+from atom.model_ops.deepseek_v41.fused_route import FusedRoute, PlacedTopk, first_route
 from atom.model_ops.deepseek_v41.router import (
     router_logits as fixed_order_router_logits,
 )
@@ -75,7 +71,6 @@ class MoE(V4MoE):
         quant_config,
         alt_stream: torch.cuda.Stream | None = None,
         enable_eplb: bool = True,
-        eplb_draft: bool = False,
     ):
         args = DeepseekV4Args.from_hf_config(config)
         args.quant_config = quant_config
@@ -103,13 +98,13 @@ class MoE(V4MoE):
             self.gate.e_score_correction_bias,
             self.routed_scaling_factor,
         )
-        # Where its routing is the one taken, and EPLB may place the layer
-        # (`eplb_draft`: a drafter's layer, `DraftBlock`).
+        # Where its routing is the one taken, with EPLB on and EP. Which layers
+        # EPLB places is EPLB's own map (`eplb_route_tables`), asked per step.
         placed = PlacedTopk.for_layer(*route, applies=_text_only_step)
-        if placed is not None and not eplb_may_place(
-            self.experts, enable_eplb, eplb_draft
-        ):
-            placed = None
+        if placed is not None:
+            config = get_current_atom_config()
+            if not (config.eplb_enable and self.experts.use_ep):
+                placed = None
         self.experts.fused_route = first_route(
             FusedRoute.for_layer(*route, applies=_text_only_step), placed
         )

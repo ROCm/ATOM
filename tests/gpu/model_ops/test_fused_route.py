@@ -19,7 +19,6 @@ from atom.model_ops.deepseek_v41 import fused_route
 from atom.model_ops.fused_moe.shared_expert_dispatch import (
     remap_topk_to_dispatch,
 )
-from atom.utils import forward_context
 
 # `unsupported_reason` takes the fused route on gfx9 alone: its ties are
 # aiter's wave64 `topk_gating`'s.
@@ -68,6 +67,8 @@ def _tables(spread, record):
         id_delta=0,
         num_physical=EXPERTS,
         num_replicas=int(l2p.shape[1]),
+        # The record flag is part of the record (`ExpertLoadMonitor`).
+        record_on=(torch.ones(1, dtype=torch.int32, device="cuda") if record else None),
     )
 
 
@@ -108,14 +109,13 @@ def _reference(layer, bias, logits, num_valid, tables, dp):
             0,
             0.0,
             *dp,
-            None,
+            tables.record_on,
             BLOCK=256,
             TOP_K=TOP_K,
             NUM_SHARED=0,
             MAP=True,
             RECORD=record,
             NUM_BINS=1 << tables.num_physical.bit_length() if record else 1,
-            RECORD_GATED=False,
         )
     if not layer.num_fused_shared_experts:
         # No shared expert in the routed call: `to_dispatch_space` is the
@@ -135,6 +135,16 @@ def _reference(layer, bias, logits, num_valid, tables, dp):
 
 def triton_cdiv(a, b):
     return (a + b - 1) // b
+
+
+def _spread(dp):
+    """`eplb._replica_spread` for a route's own rows: never gathered ones."""
+
+    def spread(gathered=False):
+        assert gathered is False
+        return dp
+
+    return spread
 
 
 CASES = [
@@ -188,10 +198,10 @@ def test_routes_match_the_separate_launches(
     )
     tables = _tables(spread, record) if mapped else None
     dp = (EP, rank)
-    monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
-    monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: dp)
+    monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
+    monkeypatch.setattr(fused_route, "_replica_spread", _spread(dp))
     monkeypatch.setattr(
-        forward_context, "pass_scheduled_tokens_gpu", lambda _rows: num_valid
+        fused_route, "pass_scheduled_tokens_gpu", lambda _rows: num_valid
     )
 
     w_ref, id_ref, load_ref = _reference(layer, bias, logits, num_valid, tables, dp)
@@ -212,27 +222,21 @@ def test_wider_steps_keep_the_separate_launches():
     assert route(torch.zeros(fused_route.MAX_ROWS + 1, EXPERTS, device="cuda")) is None
 
 
-@pytest.mark.parametrize("flag", [1, 0, None])
+@pytest.mark.parametrize("flag", [1, 0])
 def test_record_flag(monkeypatch, flag):
-    """`RECORD_GATED`: with the monitor's record flag on (or no flag) the load is
-    the separate launches'; off, nothing is counted and the routes are the same."""
+    """With the monitor's record flag on the load is the separate launches';
+    off, nothing is counted and the routes are the same."""
     torch.manual_seed(7)
     rows, rank = 64, 3
     logits = (torch.randn(rows, EXPERTS, device="cuda") * 1.5).to(torch.bfloat16)
     bias = (torch.randn(EXPERTS, device="cuda") * 0.05).float()
     layer = _layer(rank, 0)
     tables = _tables(True, True)
-    if flag is not None:
-        tables = eplb.EplbRouteTables(
-            **{
-                **tables.__dict__,
-                "record_on": torch.tensor([flag], dtype=torch.int32, device="cuda"),
-            }
-        )
+    tables.record_on.fill_(flag)
     dp = (EP, rank)
-    monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
-    monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: dp)
-    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda _r: None)
+    monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
+    monkeypatch.setattr(fused_route, "_replica_spread", _spread(dp))
+    monkeypatch.setattr(fused_route, "pass_scheduled_tokens_gpu", lambda _r: None)
 
     w_ref, id_ref, load_ref = _reference(layer, bias, logits, None, tables, dp)
     w, ids = fused_route.FusedRoute(layer, bias, SCALE)(logits)
@@ -250,12 +254,11 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
     logits = (torch.randn(rows, EXPERTS, device="cuda") * 1.5).to(torch.bfloat16)
     bias = torch.zeros(EXPERTS, device="cuda")
     layer = _layer(rank, 0)
-    base = _tables(True, True)
-    on = torch.ones(1, dtype=torch.int32, device="cuda")
-    tables = eplb.EplbRouteTables(**{**base.__dict__, "record_on": on})
-    monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
-    monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: (EP, rank))
-    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda _r: None)
+    tables = _tables(True, True)
+    on = tables.record_on
+    monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
+    monkeypatch.setattr(fused_route, "_replica_spread", _spread((EP, rank)))
+    monkeypatch.setattr(fused_route, "pass_scheduled_tokens_gpu", lambda _r: None)
     route = fused_route.FusedRoute(layer, bias, SCALE)
     w_ref, ids_ref = (t.clone() for t in route(logits))  # compile outside
     torch.cuda.synchronize()

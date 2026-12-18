@@ -1559,9 +1559,11 @@ class ExpertLoadMonitor:
         self, layer_id: int, num_physical: int
     ) -> torch.Tensor | None:
         """Return the [num_physical] cur-pass load row for layer_id, or None
-        if recording is disabled / uninitialized / out of capacity. Lets the
-        fused EPLB map+record kernel atomic_add straight into the live buffer
-        (same target as record())."""
+        if EPLB is disabled (`enabled`) / uninitialized / out of capacity.
+        Returned whatever `set_recording` says: the route kernels read the
+        device flag (`record_flag`) before they add to it. Lets the fused EPLB
+        map+record kernel atomic_add straight into the live buffer (same target
+        as record())."""
         if not self.enabled or self._cur_pass_count is None:
             return None
         if layer_id < 0 or layer_id >= self._num_layers:
@@ -3498,14 +3500,13 @@ if _EPLB_HAS_TRITON:
         shared_weight,
         dp_size,  # a row's replica-spread index is row * dp_size + dp_rank
         dp_rank,
-        record_on_ptr,  # [1] int32: record only while != 0 (RECORD_GATED only)
+        record_on_ptr,  # [1] int32: record only while != 0 (RECORD only)
         BLOCK: tl.constexpr,
         TOP_K: tl.constexpr,
         NUM_SHARED: tl.constexpr,  # shared columns appended after the routed
         MAP: tl.constexpr,  # logical -> physical (EPLB owns the layer)
         RECORD: tl.constexpr,
         NUM_BINS: tl.constexpr,  # next_pow2(num_physical + 1); last bins hold oob
-        RECORD_GATED: tl.constexpr,  # read record_on_ptr at run time
     ):
         width = TOP_K + NUM_SHARED
         pid = tl.program_id(0)
@@ -3542,10 +3543,8 @@ if _EPLB_HAS_TRITON:
             )
         tl.store(out_ids_ptr + offs, phys, mask=mask)
         if RECORD:
-            record_on = 1
-            if RECORD_GATED:
-                # Off once EPLB is frozen (`set_recording`): map only.
-                record_on = tl.load(record_on_ptr)
+            # Off once EPLB is frozen (`set_recording`): map only.
+            record_on = tl.load(record_on_ptr)
             if record_on != 0:
                 # Histogram-aggregated: one atomic per distinct slot a block
                 # saw. Out-of-range / masked-off lanes go to the sentinel bin
@@ -3617,8 +3616,9 @@ class EplbRouteTables:
     num_physical: int
     num_replicas: int
     # [1] int32 the kernels read before they record (`ExpertLoadMonitor.
-    # set_recording`); None: record whenever `load` is set.
-    record_on: torch.Tensor | None = None
+    # set_recording`): part of the record, set whenever `load` is (the
+    # monitor allocates both at once), None only with it.
+    record_on: torch.Tensor | None
     # The monitor's `recording` when the tables were read (host side, for a
     # caller's choice of kernel; the kernels themselves read `record_on`).
     recording: bool = True
@@ -3754,6 +3754,5 @@ def _eplb_route(
         RECORD=record,
         # next_pow2(num_physical + 1): the last bins hold out-of-range lanes.
         NUM_BINS=1 << num_physical.bit_length() if record else 1,
-        RECORD_GATED=record and record_on is not None,
     )
     return out_w, out_ids

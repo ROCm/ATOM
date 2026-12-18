@@ -229,8 +229,6 @@ class DraftBlock(Block):
             # No redundant slots unless the shared expert is fused
             # (`draft_eplb_slots`).
             enable_eplb=draft_eplb_slots(moe_quant_config, prefix),
-            # include_draft_layers places it as a drafter's layer.
-            eplb_draft=True,
         )
         if stage == 0:
             self.main_proj = ReplicatedLinear(

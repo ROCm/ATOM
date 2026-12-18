@@ -55,7 +55,6 @@ class Block(nn.Module):
         compress_stream: torch.cuda.Stream | None = None,
         index_stream: torch.cuda.Stream | None = None,
         enable_eplb: bool = True,
-        eplb_draft: bool = False,
     ):
         super().__init__()
         self.layer_name = f"v41.layers.{spec.layer_id}"
@@ -71,7 +70,6 @@ class Block(nn.Module):
             quant_config=moe_quant_config,
             alt_stream=alt_stream,
             enable_eplb=enable_eplb,
-            eplb_draft=eplb_draft,
         )
         # Weights only: each norm runs inside its seam (`pre_delayed`).
         self.attn_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)

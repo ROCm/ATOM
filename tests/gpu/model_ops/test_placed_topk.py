@@ -16,7 +16,6 @@ from aiter.ops.topk import topk_gating_placed_supported
 
 from atom.model_ops import eplb
 from atom.model_ops.deepseek_v41 import fused_route
-from atom.utils import forward_context
 
 pytestmark = pytest.mark.arch("gfx950")
 
@@ -117,9 +116,18 @@ def _reference(logits, bias, num_valid, tables, top_k, dp):
         MAP=True,
         RECORD=record,
         NUM_BINS=1 << tables.num_physical.bit_length() if record else 1,
-        RECORD_GATED=record,
     )
     return weights, phys, load
+
+
+def _spread(dp):
+    """`eplb._replica_spread` for a route's own rows: never gathered ones."""
+
+    def spread(gathered=False):
+        assert gathered is False
+        return dp
+
+    return spread
 
 
 @pytest.fixture(autouse=True)
@@ -127,7 +135,6 @@ def placed_topk_on_this_gpu():
     """After the arch marker: this gfx950's stack must take V4.1's placed
     top-k (aiter's `topk_gating_placed`, ROCm/aiter#9826) for both its shapes,
     the record on; a stack without it fails here, nothing skips."""
-    assert fused_route._is_gfx950()
     for experts, top_k in ((384, 6), (128, 3)):
         tables = _tables(experts, 8, 2, 0, True, True)
         logits = torch.zeros(1, experts, dtype=torch.bfloat16, device="cuda")
@@ -195,10 +202,10 @@ def test_routes_match_the_separate_launches(
     )
     tables = _tables(experts, redundant, 2, rank, record, flag)
     dp = (EP, rank)
-    monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
-    monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: dp)
+    monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
+    monkeypatch.setattr(fused_route, "_replica_spread", _spread(dp))
     monkeypatch.setattr(
-        forward_context, "pass_scheduled_tokens_gpu", lambda _rows: num_valid
+        fused_route, "pass_scheduled_tokens_gpu", lambda _rows: num_valid
     )
 
     w_ref, id_ref, load_ref = _reference(logits, bias, num_valid, tables, top_k, dp)
@@ -223,9 +230,9 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
     stay the same."""
     rows, experts, top_k = fused_route.PLACED_RECORD_MAX_ROWS, 384, 6
     tables = _tables(experts, 8, 2, 1, True, True)
-    monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
-    monkeypatch.setattr(eplb, "_replica_spread", lambda gathered=False: (EP, 1))
-    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda _r: None)
+    monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
+    monkeypatch.setattr(fused_route, "_replica_spread", _spread((EP, 1)))
+    monkeypatch.setattr(fused_route, "pass_scheduled_tokens_gpu", lambda _r: None)
     logits = (torch.randn(rows, experts, device="cuda") * 2).to(torch.bfloat16)
     bias = torch.zeros(experts, device="cuda")
     route = fused_route.PlacedTopk(_layer(experts, top_k), bias, SCALE)
@@ -251,7 +258,7 @@ def test_a_captured_graph_follows_the_record_flag(monkeypatch):
 
 def test_wider_steps_keep_the_separate_launches(monkeypatch):
     tables = _tables(384, 8, 2, 0, True, True)
-    monkeypatch.setattr(eplb, "eplb_route_tables", lambda *_: tables)
+    monkeypatch.setattr(fused_route, "eplb_route_tables", lambda *_: tables)
     route = fused_route.PlacedTopk(
         _layer(384, 6), torch.zeros(384, device="cuda"), SCALE
     )

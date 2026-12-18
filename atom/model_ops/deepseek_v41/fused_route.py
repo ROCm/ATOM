@@ -37,6 +37,9 @@ from collections.abc import Callable
 import torch
 from aiter.ops.topk import topk_gating_placed, topk_gating_placed_supported
 
+from atom.model_ops.eplb import _replica_spread, eplb_route_tables
+from atom.utils.forward_context import pass_scheduled_tokens_gpu
+
 try:
     import triton
     import triton.language as tl
@@ -91,7 +94,7 @@ if _HAS_TRITON:
         R,
         dp_size,
         dp_rank,
-        record_on_ptr,  # [1] int32: record only while != 0 (RECORD_GATED only)
+        record_on_ptr,  # [1] int32: record only while != 0 (RECORD only)
         N: tl.constexpr,
         NP: tl.constexpr,  # next_pow2(N) (512 for the 384 experts)
         TOP_K: tl.constexpr,
@@ -100,7 +103,6 @@ if _HAS_TRITON:
         HAS_NUM_VALID: tl.constexpr,
         MAP: tl.constexpr,
         RECORD: tl.constexpr,
-        RECORD_GATED: tl.constexpr,
     ):
         row = tl.program_id(0)
         e = tl.arange(0, NP)
@@ -140,10 +142,8 @@ if _HAS_TRITON:
                 dp_rank,
             )
         if RECORD:
-            record_on = 1
-            if RECORD_GATED:
-                # Off once EPLB is frozen (`ExpertLoadMonitor.set_recording`).
-                record_on = tl.load(record_on_ptr)
+            # Off once EPLB is frozen (`ExpertLoadMonitor.set_recording`).
+            record_on = tl.load(record_on_ptr)
             # A plain count: nothing in this launch reads it back, so no
             # ordering (the default acq_rel would fence the stores below).
             rec = is_routed & (phys >= 0) & (phys < num_physical) & (record_on != 0)
@@ -177,12 +177,6 @@ def _is_gfx9() -> bool:
     from aiter.jit.utils.chip_info import get_gfx
 
     return get_gfx().startswith("gfx9")
-
-
-def _is_gfx950() -> bool:
-    from aiter.jit.utils.chip_info import get_gfx
-
-    return get_gfx() == "gfx950"
 
 
 def unsupported_reason(layer) -> str | None:
@@ -290,9 +284,6 @@ class FusedRoute:
         """`(weights, ids)` in dispatch space, or None where `runs` refuses."""
         if not self.runs(router_logits):
             return None
-        from atom.model_ops.eplb import _replica_spread, eplb_route_tables
-        from atom.utils.forward_context import pass_scheduled_tokens_gpu
-
         logits = router_logits.contiguous()
         rows = logits.shape[0]
         device = logits.device
@@ -300,6 +291,7 @@ class FusedRoute:
         out_ids = torch.empty((rows, self.width), dtype=torch.int32, device=device)
         num_valid = pass_scheduled_tokens_gpu(rows)
         tables = eplb_route_tables(self.layer, device)
+        record = tables is not None and tables.load is not None
         dp_size, dp_rank = _replica_spread(False)
         _fused_route_kernel[(rows,)](
             logits,
@@ -316,14 +308,14 @@ class FusedRoute:
             tables.dispatch if tables else None,
             tables.l2p if tables else None,
             tables.cnt if tables else None,
-            tables.load if tables else None,
+            tables.load if record else None,
             tables.num_logical if tables else 0,
             tables.id_delta if tables else 0,
             tables.num_physical if tables else 0,
             tables.num_replicas if tables else 1,
             int(dp_size),
             int(dp_rank),
-            tables.record_on if tables else None,
+            tables.record_on if record else None,
             N=self.num_experts,
             NP=self.experts_p2,
             TOP_K=self.top_k,
@@ -331,10 +323,7 @@ class FusedRoute:
             OUT_P=self.width_p2,
             HAS_NUM_VALID=num_valid is not None,
             MAP=tables is not None,
-            RECORD=tables is not None and tables.load is not None,
-            RECORD_GATED=tables is not None
-            and tables.load is not None
-            and tables.record_on is not None,
+            RECORD=record,
             num_warps=1,
         )
         return out_w, out_ids
@@ -385,11 +374,17 @@ class PlacedTopk:
     For the steps `FusedRoute` does not take (more than its `MAX_ROWS` rows,
     redundant experts) where the layer's routing is plain: sqrtsoftplus with a
     selection bias, renormalized top-k, no shared expert in the routed call and
-    nothing to widen (`to_dispatch_space` the identity), on gfx950. `__call__`
-    returns None for a step it does not take: EPLB does not place the layer
-    (yet), the rows are not taken (none, past the caps above, or a call aiter's
-    `topk_gating_placed_supported` refuses), or the owner's routing is not plain
-    this step."""
+    nothing to widen (`to_dispatch_space` the identity). `__call__` returns
+    None for a step it does not take: EPLB does not place the layer
+    (`eplb_route_tables`, asked first), the rows are not taken (none, past the
+    caps above), aiter's `topk_gating_placed_supported` refuses the call (on
+    another GPU, say), or the owner's routing is not plain this step.
+
+    aiter's query is metadata only and the same for every step of a layout, so
+    it is asked once, at the first call with tables, and its verdict kept, keyed
+    by what varies between steps: the logits' dtype and whether the pass has a
+    real-row count (`num_valid_rows`). The rows up to `PLACED_MAX_ROWS` do not
+    change it, and the tables and the record flag are fixed-address."""
 
     def __init__(
         self,
@@ -404,13 +399,16 @@ class PlacedTopk:
         self.applies = applies
         self.top_k = int(layer.top_k)
         self.num_experts = int(layer.expert_layout.num_routed)
-        self._always_on: torch.Tensor | None = None
+        # aiter's verdict on this layer's call, per (logits dtype, whether
+        # num_valid_rows is set).
+        self._supported: dict[tuple[torch.dtype, bool], bool] = {}
 
     @staticmethod
     def unsupported_reason(layer) -> str | None:
         """Why `layer`'s routing is not the one `PlacedTopk` takes, or None.
-        Static: the layer's configuration and the GPU, so a layer it can never
-        take is not asked every step."""
+        Static: the layer's configuration, so a layer it can never take is not
+        asked every step. The GPU and the call's own shapes and operands are
+        aiter's (`topk_gating_placed_supported`, asked at the first call)."""
         from atom.model_ops.moe import Mxfp4MoEMethod
 
         layout = layer.expert_layout
@@ -432,9 +430,6 @@ class PlacedTopk:
                 "no router weight on input",
                 lambda: not layer.apply_router_weight_on_input,
             ),
-            # aiter's FlyDSL top-k is gfx950's; the call's own shapes and
-            # operands are `topk_gating_placed_supported`'s.
-            ("gfx950", _is_gfx950),
         )
         for name, ok in checks:
             if not ok():
@@ -455,37 +450,24 @@ class PlacedTopk:
             return None
         return cls(layer, bias, routed_scaling_factor, applies)
 
-    def _record_flag(self, tables, device) -> torch.Tensor | None:
-        """The flag aiter reads before it records, or None with no buffer.
-        Tables without a record flag record whenever they have a buffer."""
-        if tables.load is None:
-            return None
-        if tables.record_on is not None:
-            return tables.record_on
-        if self._always_on is None or self._always_on.device != device:
-            self._always_on = torch.ones(1, dtype=torch.int32, device=device)
-        return self._always_on
-
     def __call__(
         self, router_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """`(weights, ids)` on the physical experts, or None for a step it does
         not take."""
+        device = router_logits.device
+        # EPLB's own map of the layers it places decides: one lookup on a
+        # layer it does not place.
+        tables = eplb_route_tables(self.layer, device)
+        if tables is None:
+            return None
+        rows = router_logits.shape[0] if router_logits.dim() == 2 else 0
         if (
-            router_logits.dim() != 2
-            or not 1 <= router_logits.shape[0] <= PLACED_MAX_ROWS
+            not 1 <= rows <= PLACED_MAX_ROWS
             or router_logits.shape[1] != self.num_experts
             or not router_logits.is_cuda
             or (self.applies is not None and not self.applies())
         ):
-            return None
-        from atom.model_ops.eplb import _replica_spread, eplb_route_tables
-        from atom.utils.forward_context import pass_scheduled_tokens_gpu
-
-        rows = router_logits.shape[0]
-        device = router_logits.device
-        tables = eplb_route_tables(self.layer, device)
-        if tables is None or tables.num_logical != self.num_experts:
             return None
         if (
             tables.load is not None
@@ -494,13 +476,19 @@ class PlacedTopk:
             and not _capturing()
         ):
             return None
+        num_valid = pass_scheduled_tokens_gpu(rows)
+        key = (router_logits.dtype, num_valid is not None)
+        supported = self._supported.get(key)
+        if supported is False:
+            return None
+        logits = router_logits.contiguous()
         ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)
         weights = torch.empty((rows, self.top_k), dtype=torch.float32, device=device)
         dp_size, dp_rank = _replica_spread(False)
         args = (
             weights,
             ids,
-            router_logits,
+            logits,
             self.bias,
             tables.dispatch,
             tables.cnt,
@@ -508,48 +496,21 @@ class PlacedTopk:
         )
         kwargs = {
             "load": tables.load,
-            "record_on": self._record_flag(tables, device),
+            "record_on": tables.record_on,
             "dp_size": int(dp_size),
             "dp_rank": int(dp_rank),
             "need_renorm": True,
             "routed_scaling_factor": self.routed_scale,
             "score_func": "sqrtsoftplus",
-            "num_valid_rows": pass_scheduled_tokens_gpu(rows),
+            "num_valid_rows": num_valid,
         }
-        if not topk_gating_placed_supported(*args, **kwargs):
-            return None
+        if supported is None:
+            supported = bool(topk_gating_placed_supported(*args, **kwargs))
+            self._supported[key] = supported
+            if not supported:
+                return None
         topk_gating_placed(*args, **kwargs)
         return weights, ids
-
-
-def eplb_may_place(layer, enable_eplb: bool, draft: bool = False) -> bool:
-    """Whether EPLB can place `layer`, decided when the model is built: EPLB on
-    with EP, and
-    - a target layer built with EPLB (`enable_eplb`), or any target layer
-      under a policy that places every layer (`places_all_layers`, the "swap"
-      policy: `EPLBManager` places V4.1's decoder layers too, which V4.1
-      builds without EPLB under bounded replay because `eplb_layer_end` stops
-      before them; swap allows no redundant slots, so their build is the
-      layout EPLB places);
-    - a drafter's layer where include_draft_layers places the drafter
-      (`EPLBManager._draft_placement`; built without redundant slots,
-      `draft_eplb_slots`, so `enable_eplb` does not say it).
-    Elsewhere `eplb_route_tables` is always None, so a route that only runs on
-    placed layers (`PlacedTopk`) is not installed."""
-    from atom.config import get_current_atom_config
-
-    config = get_current_atom_config()
-    if not (getattr(config, "eplb_enable", False) and layer.use_ep):
-        return False
-    eplb_config = getattr(config, "eplb_config", None)
-    if draft:
-        return bool(getattr(eplb_config, "include_draft_layers", False))
-    if enable_eplb:
-        return True
-    from atom.model_ops.eplb import make_placement_policy
-
-    policy = make_placement_policy(getattr(eplb_config, "placement_policy", None))
-    return bool(policy.places_all_layers)
 
 
 def first_route(*routes):
