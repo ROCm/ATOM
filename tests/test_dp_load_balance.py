@@ -15,7 +15,7 @@ import pickle
 from threading import Event, Lock, Thread
 
 import pytest
-from conftest import with_min_load
+from conftest import atom_config_double, with_min_load
 from wait_helpers import WAIT_S
 
 from atom.model_engine.dp_routing.backlog import BacklogLedger
@@ -1528,6 +1528,72 @@ def test_partial_store_hit_does_not_hide_recomputed_prefill(monkeypatch):
     assert _est(mgr, moved) == 8192
     assert mgr._seq_load[moved.id][2] == 4096
     assert _count(mgr, "prefix_moved_tokens") == 8192
+
+
+def _store_tier(interval, model_type):
+    """The profile a 256-token-chunk Mooncake Store gives `model_type`."""
+    from types import SimpleNamespace
+
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    config = atom_config_double(
+        hf_config=SimpleNamespace(model_type=model_type, num_hidden_layers=4),
+        kv_transfer_config={
+            "kv_connector": "mooncake_store",
+            "kv_role": "offload",
+            "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 256},
+        },
+        state_checkpoint_interval_tokens=interval,
+        offload_min_load_tokens=512,
+    )
+    return KVConnectorFactory.offload_tier(config)
+
+
+# Kimi-K3 keeps KDA state that a Store hit restores only with a checkpoint at
+# the joint boundary; with checkpointing off (0, or an interval that snaps to 0
+# under the 16-token hash block) none is ever written and the hit is recomputed.
+_K3_CREDIT_CASES = [
+    (0, "kimi_linear", 0),
+    (8, "kimi_linear", 0),
+    (8192, "kimi_linear", 8192),
+    (-1, "kimi_linear", 8192),
+    # No per-request state: checkpointing has nothing to say about the load.
+    (0, "llama", 8192),
+]
+
+
+@pytest.mark.parametrize("interval,model_type,credit", _K3_CREDIT_CASES)
+def test_a_store_hit_is_credited_only_where_its_state_can_be_restored(
+    interval, model_type, credit
+):
+    """An unchanged 8192-token history extended to 8448 on a cold rank: it is
+    queued what the destination will prefill, all 8448 tokens when the
+    connector refuses the KV-only load."""
+    tier = _store_tier(interval, model_type)
+    assert tier.loads
+    mgr = _make_spread_mgr(n_ranks=2, tier=tier)
+    owner = _chain_seq(1, 8192)
+    placed = mgr._prefix_router.place(owner, 0, 2)
+    mgr._charge_seq_load_locked(owner, 0, credit=placed.credit)
+    mgr._mark_seq_prefill_complete(1)
+    mgr._rank_tokens = [100_000, 0]
+    extended = _chain_seq(2, 8448)
+    assert _route(mgr, [extended]) == [1]
+    assert mgr._seq_load[extended.id][2] == 8448 - credit
+
+
+@pytest.mark.parametrize("interval,model_type,credit", _K3_CREDIT_CASES)
+def test_share_cache_credits_a_store_hit_only_where_its_state_can_be_restored(
+    interval, model_type, credit
+):
+    from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+
+    router = ShareCacheRouter(_store_tier(interval, model_type), backlog_req_equiv=0)
+    owner = _chain_seq(1, 8192)
+    router.charge(owner.id, router.place(owner, 0, 2).credit)
+    router.prefill_complete(owner.id)
+    route = router.place(_chain_seq(2, 8448), 1, 2)
+    assert (route.credit, route.moved_tokens) == (credit, credit)
 
 
 def test_reset_keeps_the_prefix_index_across_batches():

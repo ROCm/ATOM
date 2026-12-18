@@ -23,6 +23,11 @@ class OffloadTierProfile:
 
     `min_load_tokens`: the shortest tier hit, beyond the HBM prefix, that the
     connector loads rather than recomputes.
+
+    `restores_state`: a tier hit can bring back the per-request state a resume
+    needs with its KV. False when that state rides the tier but no checkpoint
+    of it is ever written (`state_offload.tier_hit_restores_state`): the
+    connector then recomputes every hit, so none is credited.
     """
 
     loads: bool = False
@@ -34,6 +39,7 @@ class OffloadTierProfile:
     # Canonical names of the offload backends the ranks load from (kv_role
     # offload or kv_both, ``multi`` expanded).
     loading_tiers: frozenset[str] = frozenset()
+    restores_state: bool = True
 
     def loadable_tokens(
         self, local: int, hit: int, num_prompt: int | None = None
@@ -41,8 +47,8 @@ class OffloadTierProfile:
         """Tokens a rank with `local` cached tokens loads from a tier hit of
         `hit` tokens: what the offload scheduler will load (`load_math`), so the
         router charges the rest as prefill. 0 when the load is under the
-        minimum."""
-        if not self.loads:
+        minimum, or when the hit cannot restore the request's state."""
+        if not (self.loads and self.restores_state):
             return 0
         chunk = self.load_chunk_tokens
         if self.lowers_hbm_hit_to_chunk:

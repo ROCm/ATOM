@@ -489,12 +489,23 @@ class KVConnectorFactory:
                     )
         if not tier:
             return OffloadTierProfile()
+        from atom.model_engine.state_offload import tier_hit_restores_state
+
+        restores_state = tier_hit_restores_state(config)
+        if shared and not restores_state:
+            logger.warning(
+                "Shared-prefix DP routing credits no offload tier loads: the "
+                "model's per-request state rides the tier and state "
+                "checkpointing is off (--state-checkpoint-interval-tokens "
+                "resolves to 0), so every tier hit is recomputed"
+            )
         return OffloadTierProfile(
             loads=shared,
             min_load_tokens=config.offload_min_load_tokens,
             load_chunk_tokens=chunk_tokens,
             lowers_hbm_hit_to_chunk=lowers_hbm_hit_to_chunk,
             loading_tiers=frozenset(loading),
+            restores_state=restores_state,
         )
 
     @classmethod
