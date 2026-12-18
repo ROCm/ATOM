@@ -531,7 +531,7 @@ def eplb_may_place(layer, enable_eplb: bool, draft: bool = False) -> bool:
     from atom.config import get_current_atom_config
 
     config = get_current_atom_config()
-    if not (layer.use_ep and getattr(config, "eplb_enable", False)):
+    if not (getattr(config, "eplb_enable", False) and layer.use_ep):
         return False
     if draft:
         eplb_config = getattr(config, "eplb_config", None)

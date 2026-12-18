@@ -103,12 +103,13 @@ class MoE(V4MoE):
             self.gate.e_score_correction_bias,
             self.routed_scaling_factor,
         )
-        # `eplb_draft`: a drafter's layer (`DraftBlock`).
-        placed = (
-            PlacedTopk.for_layer(*route, applies=_text_only_step)
-            if eplb_may_place(self.experts, enable_eplb, eplb_draft)
-            else None
-        )
+        # Where its routing is the one taken, and EPLB may place the layer
+        # (`eplb_draft`: a drafter's layer, `DraftBlock`).
+        placed = PlacedTopk.for_layer(*route, applies=_text_only_step)
+        if placed is not None and not eplb_may_place(
+            self.experts, enable_eplb, eplb_draft
+        ):
+            placed = None
         self.experts.fused_route = first_route(
             FusedRoute.for_layer(*route, applies=_text_only_step), placed
         )
