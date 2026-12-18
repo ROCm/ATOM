@@ -916,7 +916,8 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
     assert len(seen) == 2
 
     monkeypatch.delattr(ua, "unified_attention_gluon_supported")
-    assert not build(64, fp8).casts_q
+    with pytest.raises(AttributeError):
+        build(64, fp8)
 
 
 def test_the_block_read_refuses_a_pool_it_was_not_built_for():
