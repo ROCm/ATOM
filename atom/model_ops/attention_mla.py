@@ -4145,8 +4145,7 @@ class MLAAttention(nn.Module):
         kv_cache_data = forward_context.kv_cache_data
         kv_cache = kv_cache_data[f"layer_{self.layer_num}"].k_cache
 
-        # A plugin's attention metadata (vLLM, SGLang) carries no such field.
-        row_parallel = getattr(attn_metadata, "dsa_row_parallel", None)
+        row_parallel = attn_metadata.dsa_row_parallel
         if row_parallel is not None and context.is_prefill and use_prefill_mla:
             if not self.dsa_row_parallel:
                 raise RuntimeError(

@@ -115,6 +115,7 @@ def test_forward_selects_prestored_only_for_supported_decode(
         slot_mapping=torch.arange(tokens + (case == "slots")),
         dtype_q=torch.bfloat16,
         run_sparse=True,
+        dsa_row_parallel=None,
     )
     context = SimpleNamespace(is_prefill=case == "prefill", is_dummy_run=False)
     layer.is_sparse_mla = case == "prefill"
@@ -215,7 +216,10 @@ def test_a_writer_that_wrote_rope_and_cache_goes_to_the_decode_tail(projection):
     ):
         namespace[name] = lambda *a, **k: pytest.fail("rope/cache ran")
     metadata = SimpleNamespace(
-        slot_mapping=torch.arange(tokens), dtype_q=torch.bfloat16, run_sparse=True
+        slot_mapping=torch.arange(tokens),
+        dtype_q=torch.bfloat16,
+        run_sparse=True,
+        dsa_row_parallel=None,
     )
     cache = torch.empty(tokens, 1, 10)
     namespace["get_forward_context"] = lambda: SimpleNamespace(
