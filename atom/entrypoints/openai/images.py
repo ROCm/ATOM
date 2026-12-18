@@ -120,6 +120,9 @@ def tool_images_in_render_order(
     # the builders refuse; a text-only one it does not show binds nothing.
     if any(p < 0 and imaged(messages[i]) for p, i in zip(places, at)):
         return messages
+    sent = [k for k, i in enumerate(at) if imaged(messages[i])]
+    if sent == sorted(sent, key=places.__getitem__):
+        return messages  # bound as sent, each image already meets its message
     shown = [k for k, p in enumerate(places) if p >= 0]
     tools = [k for k in shown if messages[at[k]].role == "tool"]
     who = list(range(len(at)))

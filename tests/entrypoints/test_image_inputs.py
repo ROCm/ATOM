@@ -194,6 +194,10 @@ def test_imaged_tool_results_take_the_order_the_template_renders():
     assert order(
         turn, result("b", _image(PNG)), shown, result("a"), render=merging
     ) == ["assistant", "a", "user", "b"]
+    # Its mirror binds right as sent: nothing moves, and nothing is refused.
+    assert order(
+        turn, result("b"), shown, result("a", _image(PNG)), render=merging
+    ) == ["assistant", "b", "user", "a"]
 
     # A render that fails is the request's error; one showing no imaged message
     # leaves it as sent, the placeholder count refusing it where it is bound.
