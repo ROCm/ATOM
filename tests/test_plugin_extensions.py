@@ -836,11 +836,17 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     # post-load model replacement binds the installed model, not the pre-install one.
     bound_v4_models = []
     v4_proxy = types.SimpleNamespace()
-    v4_orig_model = nn.Linear(2, 2, bias=False)
-    v4_orig_model.atom_config = types.SimpleNamespace(
-        hf_config=types.SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
-        quant_config=None,
+    v4_hf_cfg = types.SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+    v4_atom_cfg = types.SimpleNamespace(
+        hf_config=v4_hf_cfg,
+        quant_config=types.SimpleNamespace(
+            remap_layer_name=lambda *a, **kw: None,
+            apply_exclude_name_mapping=lambda *a, **kw: None,
+            apply_default_exclude_layers=lambda *a, **kw: None,
+        ),
     )
+    v4_orig_model = nn.Linear(2, 2, bias=False)
+    v4_orig_model.atom_config = v4_atom_cfg
     v4_installed_model = nn.Linear(2, 2, bias=False)
     _register_fake_installer(
         monkeypatch,
@@ -865,7 +871,17 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "atom.plugin.vllm.deepseek_v4_state_checkpoint", v4_ckpt_mod
     )
-    monkeypatch.setattr(mw, "prepare_model", lambda config, engine: v4_orig_model)
+    monkeypatch.setattr(
+        mw, "generate_atom_config_for_plugin_mode", lambda cfg: v4_atom_cfg
+    )
+    monkeypatch.setattr(mw, "_maybe_set_v4_expert_dtype", lambda *a, **kw: None)
+    monkeypatch.setattr(mw, "_prepare_env", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        mw, "_get_atom_model_cls", lambda arch: (lambda cfg: v4_orig_model)
+    )
+    monkeypatch.setattr(
+        mw, "_patch_required_act_dtype_post_load_hooks", lambda *a, **kw: 0
+    )
     monkeypatch.setattr(mw, "get_pp_group", lambda: None)
     monkeypatch.setattr(mw, "get_tp_group", lambda: None)
     monkeypatch.setattr(
@@ -873,7 +889,9 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     )
     v4_vllm_cfg = types.SimpleNamespace(
         model_config=types.SimpleNamespace(
-            hf_config=types.SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+            architectures=["DeepseekV4ForCausalLM"],
+            hf_config=v4_hf_cfg,
+            dtype=torch.float32,
             multimodal_config=None,
         ),
         speculative_config=None,
@@ -1271,6 +1289,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
         atom_config=rtp_cfg,
         installed=False,
         to=lambda dev: fake_atom_model,
+        parameters=lambda: iter([fake_emb]),
         named_parameters=lambda **_kw: [
             ("model.embed_tokens.weight", fake_emb),
             ("lm_head.weight", fake_lm_head),
