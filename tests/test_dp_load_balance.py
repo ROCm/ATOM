@@ -1641,6 +1641,17 @@ def test_ranks_reporting_different_prefix_resumes_refuse_to_start():
         mgr._record_ready_payload({"prefix_resume": _resume(-1)})
 
 
+def test_a_manager_without_a_prefix_router_records_the_prefix_resume():
+    """`least_tokens` builds no router, yet every engine's READY carries a
+    `PrefixResume`: it is kept for the placements that credit a session."""
+    mgr = _make_mgr(2, strategy="least_tokens")
+    assert mgr._prefix_router is None
+    for _rank in range(2):
+        mgr._record_ready_payload({"prefix_resume": _resume(0)})
+    assert mgr._prefix_resume == _resume(0)
+    assert mgr._resume_profile.resumable_local(8192) == 0
+
+
 def test_share_cache_keeps_the_owner_edge_its_local_credit_was_resumed_at():
     """The engine reports the anchor it resumed at as the reuse: a local
     credit above it would read as a stale edge and drop the owner's holder."""

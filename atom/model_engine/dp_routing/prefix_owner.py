@@ -124,7 +124,9 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
                     counters["follows"] += 1
                     counters["gained_tokens"] += gained
                     self.owners[seq.dp_session_id] = rank
-                    route = Route(rank, route.decision, hits[rank])
+                    route = Route(
+                        rank, route.decision, self.resumable_local(hits[rank])
+                    )
         return route
 
     def _log(self) -> None:

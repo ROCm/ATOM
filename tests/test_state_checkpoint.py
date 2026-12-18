@@ -5690,6 +5690,25 @@ class TestPrefixResume:
         # No state tier hosted: anchors stay on the hash-block grid.
         assert paged.prefix_resume.anchor_grid_tokens == BLOCK
 
+    def test_reports_a_rebuild_and_the_state_tier_chunk(self):
+        """A state tier hosted through the config (Kimi-K3's layout on a
+        Mooncake Store with 2-block chunks) and a state a prefill rebuilds, as
+        a draft window declares one."""
+        config = paged_copy_config(
+            state_checkpoint_interval_tokens=8,
+            state_rebuild=StateRebuild(tokens=12, resume_read_tokens=4),
+            hf_config=SimpleNamespace(model_type="kimi_linear", num_hidden_layers=4),
+            kv_transfer_config={
+                "kv_connector": "mooncake_store",
+                "kv_role": "offload",
+                "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 2 * BLOCK},
+            },
+        )
+        bm = make_block_manager(config, state_runtime=PAGED_COPY_RUNTIME)
+        assert bm.state_offload is not None
+        assert bm.prefix_resume.rebuild_tail_tokens == 12
+        assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
+
     def test_anchor_backoff_covers_a_midstep_snap(self):
         """A readable forward on a 4-block grid files the anchor up to three
         blocks lower (`snap_midstep_position`)."""

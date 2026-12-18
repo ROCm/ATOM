@@ -28,7 +28,7 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
-from atom.kv_transfer.offload.tier import PrefixResume
+from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.capabilities import (
     WEIGHT_RELOAD_FEATURE,
     pcp_group_size_of,
@@ -339,8 +339,11 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
-    # The engines' `PrefixResume` (READY), once one has reported.
+    # The engines' `PrefixResume` (READY), once one has reported, and a
+    # tier-less profile narrowed by it: what bounds a cached prefix's credit
+    # outside the prefix router (`OffloadTierProfile.resumable_local`).
     _prefix_resume = None
+    _resume_profile = OffloadTierProfile()
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
@@ -854,13 +857,13 @@ class CoreManager:
     def _record_ready_payload(self, data) -> None:
         """Fold one rank's READY facts into the manager's view of capacity,
         of the weight syncs some engine cannot take, and of the prefix credit
-        its router may give."""
+        its placements may give."""
         if not data:
             return
         for feature, reason in data.get("weight_syncs_unavailable", {}).items():
             self._weight_syncs_unavailable.setdefault(feature, reason)
         resume = data.get("prefix_resume")
-        if resume is not None and self._prefix_router is not None:
+        if resume is not None:
             self._narrow_prefix_credit(resume)
         reported = data.get("max_pool_tokens")
         if reported is None:
@@ -872,18 +875,33 @@ class CoreManager:
 
     def _narrow_prefix_credit(self, resume: PrefixResume) -> None:
         """Credit only the prefix a resume can restore the state at
-        (`OffloadTierProfile.with_prefix_resume`). Every rank must report the
-        same: one profile serves them all."""
+        (`OffloadTierProfile.with_prefix_resume`), whichever policy places:
+        the prefix router's tier, and `_resume_profile`, which session
+        affinity credits a session's history through. Every rank must report
+        the same: one profile serves them all."""
         if self._prefix_resume is not None:
             if resume != self._prefix_resume:
                 raise ValueError(
                     "DP ranks disagree on what resuming a cached prefix needs "
-                    f"({self._prefix_resume} vs {resume}); shared-prefix DP "
-                    "routing needs one configuration on every rank"
+                    f"({self._prefix_resume} vs {resume}); DP routing needs "
+                    "one configuration on every rank"
                 )
             return
         self._prefix_resume = resume
+        self._resume_profile = self._resume_profile.with_prefix_resume(resume)
         router = self._prefix_router
+        if router is None:
+            if (
+                self._dp_session_affinity_enabled
+                and not self._resume_profile.credits_local
+            ):
+                logger.warning(
+                    "Session affinity credits no session history: the model's "
+                    "per-request state is resumed only from a checkpoint, and "
+                    "state checkpointing is off "
+                    "(--state-checkpoint-interval-tokens resolves to 0)"
+                )
+            return
         before = router.tier
         router.tier = before.with_prefix_resume(resume)
         if before.credits_local and not router.tier.credits_local:
@@ -901,6 +919,11 @@ class CoreManager:
                 "tier keeps state images on its chunk grid only, and no "
                 "checkpoint interval places one there"
             )
+
+    def _resumable_local(self, tokens: int) -> int:
+        """The part of a session's `tokens` of history its rank can resume at.
+        Read per placement, so a policy built before READY sees its narrowing."""
+        return self._resume_profile.resumable_local(tokens)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
@@ -1359,8 +1382,6 @@ class CoreManager:
             # of recomputing it.
             sharing = KVConnectorFactory.pool_sharing(config)
             if sharing and sharing.get("loads"):
-                from atom.kv_transfer.offload.tier import OffloadTierProfile
-
                 tier = OffloadTierProfile(
                     loads=True, min_load_tokens=0, load_chunk_tokens=1
                 )
@@ -1892,6 +1913,7 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
+                    resumable_local=self._resumable_local,
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)

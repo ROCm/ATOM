@@ -48,6 +48,11 @@ class SessionPolicy(LoadPolicy):
     more requests than the mean while that one runs at least as many fewer.
     Under DP-attention every rank waits for the busiest one's step, and the
     move costs only the copy of its history from the old rank's pool.
+
+    `resumable_local` turns the history a session's rank holds into the part
+    a resume can restore its per-request state at (`OffloadTierProfile.
+    resumable_local`, narrowed by the engines' READY), which is what the
+    session is credited.
     """
 
     stateful = True
@@ -62,6 +67,7 @@ class SessionPolicy(LoadPolicy):
         parent_ignored: Callable[[], None],
         rank_reqs: Callable[[], list[int]] | None = None,
         margin: float = 0.1,
+        resumable_local: Callable[[int], int] = int,
     ) -> None:
         super().__init__(lightest)
         self.select_session = select_session
@@ -71,6 +77,7 @@ class SessionPolicy(LoadPolicy):
         self.parent_ignored = parent_ignored
         self.rank_reqs = rank_reqs
         self.margin = margin
+        self.resumable_local = resumable_local
 
     def _relieve(self, owner: int) -> int | None:
         """The rank a session on crowded `owner` moves to, or None."""
@@ -106,7 +113,9 @@ class SessionPolicy(LoadPolicy):
                 owner = target
                 decision = "affinity_spill_total"
         self.owners[session] = owner
-        return Route(owner, decision, self.prompts.get(session, 0))
+        return Route(
+            owner, decision, self.resumable_local(self.prompts.get(session, 0))
+        )
 
     def charge(self, seq: Any, credit: int) -> int:
         session = getattr(seq, "dp_session_id", None)
