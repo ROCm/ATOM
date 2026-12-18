@@ -407,7 +407,8 @@ def tier_verified_for_s(pool_gib: float) -> float:
 STATE_TIER_LAYOUTS = {
     "lmcache_offload": frozenset({"kimi_k3", "qwen"}),
     # `m3`'s state is a draft window kept as state (`spec_decode.draft_window`).
-    "mooncake_store": frozenset({"kimi_k3", "m3"}),
+    # `muse`'s is the DFlash2 draft's ring, likewise.
+    "mooncake_store": frozenset({"kimi_k3", "m3", "muse"}),
 }
 
 #: The connector backends whose worker half can build a `StateOffloadTier`.

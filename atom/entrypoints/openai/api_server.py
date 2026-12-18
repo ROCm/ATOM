@@ -63,6 +63,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 )
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
+from atom.model_engine.muse_admission_policy import STREAM_INTERVAL, is_muse_spark
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.segment_tokenizer import PrefixEncoding
@@ -1920,6 +1921,16 @@ def _with_kv_transfer_params(response: dict, final_output: dict) -> dict:
     return response
 
 
+def _stream_interval() -> int:
+    """Token ids a stream's collector buffers before it publishes a delta.
+
+    Muse Spark coalesces (``STREAM_INTERVAL``); every other model, and a server
+    whose engine is not up, publishes each delta as it arrives (0).
+    """
+    hf_config = getattr(getattr(engine, "config", None), "hf_config", None)
+    return STREAM_INTERVAL if is_muse_spark(hf_config) else 0
+
+
 async def setup_streaming_request(
     prompt_or_tokens: str | list[int] | PrefixEncoding,
     sampling_params: SamplingParams,
@@ -1939,7 +1950,9 @@ async def setup_streaming_request(
     response generator does not have to re-tokenize the prompt on the event
     loop. ``decode=False`` leaves the chunks without text: token ids only.
     """
-    stream_collector = StreamOutputCollector(request_id)
+    stream_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -2150,7 +2163,9 @@ async def setup_streaming_request_fanout(
     n = int(sampling_params.n)
     assert n >= 1
 
-    shared_collector = StreamOutputCollector(request_id)
+    shared_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()

@@ -670,6 +670,7 @@ class LLMEngine:
             "preemptions": summed("preemptions"),
             "requests_deferred_free": summed("requests_deferred_free"),
             "kv_blocks_deferred_free": summed("kv_blocks_deferred_free"),
+            "state_slots_deferred_free": summed("state_slots_deferred_free"),
             "kv_blocks_used": kv_used,
             "kv_blocks_free": summed("kv_blocks_free"),
             "kv_blocks_total": kv_total,

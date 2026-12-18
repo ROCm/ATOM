@@ -70,6 +70,7 @@ class _ThreadTransferState:
         self.device = device
         self._pack_stream = None
         self._copy_stream = None
+        self._dma_stream = None
         # A connector that stages on the forward's stream (`compute_stream_provider`:
         # the Mooncake Store) runs both legs on it, so offload kernels never run
         # concurrently with forward kernels; `run_staged_pipeline` then skips the
@@ -92,6 +93,26 @@ class _ThreadTransferState:
         completed transfers."""
         if self._pinned_stream is not None:
             self._pinned_stream = self._provider() or self._pinned_stream
+
+    @property
+    def dma_stream(self):
+        """The stream for a leg that is only a DMA copy (device -> pinned host).
+
+        A state that follows the forward's stream keeps its kernels there, but a
+        copy does not need the forward's queue: queued behind the forward it
+        holds every later forward kernel for the copy's PCIe time (a 64 MiB
+        save window is ~1.3 ms), and on a side stream the copy engine moves it
+        while the forward computes. The copy takes no CU, so it cannot hold
+        CUs a persistent forward kernel waits for (the deadlock
+        ``STAGES_ON_FORWARD_STREAM`` guards against is of offload *kernels*).
+        A state with side streams of its own keeps ``copy_stream``.
+        """
+        if self._pinned_stream is None:
+            return self._copy_stream
+        if self._dma_stream is None:
+            with torch.cuda.device(self.device):
+                self._dma_stream = torch.cuda.Stream()
+        return self._dma_stream
 
     @property
     def pack_stream(self):
@@ -139,8 +160,12 @@ def run_staged_pipeline(
         Callable[[_StagingBuffer, _PipelineStage, _PipelineStage], bool] | None
     ) = None,
     stage_b_enqueued: Callable[[Any, Any], None] | None = None,
+    host_wait_free: bool = False,
 ) -> None:
     """Drive a two-stream staging pipeline with explicit recovery ownership.
+
+    ``host_wait_free`` gates the reuse of the staging buffer by a host wait on
+    the free event instead of a device wait on stage A's stream.
 
     ``recover_buffer`` runs after any stage error and returns whether both
     streams were fenced successfully. An unfenced buffer is never released;
@@ -161,7 +186,13 @@ def run_staged_pipeline(
     try:
         for group in groups:
             if fenced and staging_buffer.free_event_valid:
-                stage_a.stream.wait_event(staging_buffer.free_event)
+                if host_wait_free:
+                    # The save thread waits for the previous group's copy; a
+                    # device wait would hold stage A's stream (the forward's)
+                    # for the copy's duration.
+                    staging_buffer.free_event.synchronize()
+                else:
+                    stage_a.stream.wait_event(staging_buffer.free_event)
             with state.stream_ctx(stage_a.stream):
                 # ``ensure_buffer`` may allocate device storage. Allocate it on
                 # the first consumer stream so a caching allocator cannot

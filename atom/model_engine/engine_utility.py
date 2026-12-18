@@ -1435,6 +1435,10 @@ class EngineUtilityHandler:
                         (seq.block_table for seq in deferred_free),
                         kv_pool.num_blocks,
                     ),
+                    "state_slots_deferred_free": sum(
+                        len(getattr(seq, "state_slots", None) or ())
+                        for seq in deferred_free
+                    ),
                 }
 
             metrics = getattr(self.scheduler, "metrics", None)
