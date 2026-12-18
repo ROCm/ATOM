@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MI308X BF16 sparse attention for single-request continuation prefill chunks."""
 
 from functools import wraps
@@ -12,6 +13,14 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from atom.model_ops.v4_kernels import paged_2src
 from atom.model_ops.v4_kernels.pool_index import row_offset
 from atom.plugin.sglang.runtime.context import get_current_forward_batch
+
+# Match the paged two-source kernel's 32-key reduction order and MI308X launch
+# settings. The continuation-prefill replay used 4K/6K/8K query rows, 16 heads
+# of width 512, with up to 512 prefix and 128 window slots per row.
+_KEY_TILE = 32
+_NUM_WARPS = 4
+_NUM_STAGES = 1
+_WAVES_PER_EU = 2
 
 
 @triton.jit
@@ -194,10 +203,10 @@ def _launch(args, out):
         *ring.stride(),
         *out.stride(),
         float(scale),
-        32,
-        num_warps=4,
-        num_stages=1,
-        waves_per_eu=2,
+        _KEY_TILE,
+        num_warps=_NUM_WARPS,
+        num_stages=_NUM_STAGES,
+        waves_per_eu=_WAVES_PER_EU,
     )
 
 
@@ -221,7 +230,7 @@ def install_long_prefix_attention():
     from aiter.jit.utils import chip_info
 
     get_num_xcds = getattr(chip_info, "get_num_xcds", None)
-    if get_num_xcds is None or get_num_xcds(default=None) != 4:
+    if get_num_xcds is None or get_num_xcds(default=0) != 4:
         return
 
     @wraps(original)
