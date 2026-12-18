@@ -574,12 +574,7 @@ class _StoreLookup(StoreLookupBase):
         if any(pool.tainted for pool in self._pools):
             answers.append([0] * len(keys))
         pools = self._pools_to_ask()
-        if not pools:
-            per_pool = []
-        elif method == "exists":
-            per_pool = self._exists_on(pools, keys)
-        else:
-            per_pool = self._exists_on(pools, keys, method=method)
+        per_pool = self._exists_on(pools, keys, method=method) if pools else []
         answers += [answer for answer in per_pool if answer is not None]
         return self._merge(answers), pools, per_pool
 
