@@ -337,6 +337,37 @@ def test_one_test_decides_a_regions_live_rows(
     assert live_prefill_rows(context, rows) == live
 
 
+def test_an_eager_indexer_call_runs_in_the_ops_own_frame(monkeypatch, step):
+    """An eager call pays no frame the op did not have on main: the body runs
+    in `sparse_attn_indexer`'s own frame, the recording's break only past one
+    `tr_graph` test."""
+    import sys
+
+    with atom_without_aiter() as load:
+        ix = load("atom.model_ops.indexer.indexer_forward")
+    metadata = _replay(step, 5, token_graph=False)
+    metadata.run_sparse = False
+    owner = SimpleNamespace(_indexer_fp4=False, use_nope_cache_fusion=True)
+    config = SimpleNamespace(
+        kv_cache_block_size=4,
+        dcp_config=SimpleNamespace(interleave_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={"l": owner}),
+    )
+    monkeypatch.setattr(ix, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
+    monkeypatch.setattr(ix, "pcp_is_enabled", lambda: False)
+    callers = []
+
+    def write(q, k, weights, cache, slots, *norm):
+        callers.append(sys._getframe(1).f_code.co_name)
+        return q, weights
+
+    monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
+    step.tr_graph = None
+    ix.sparse_attn_indexer(**_indexer_args())
+    assert callers == ["sparse_attn_indexer"]
+
+
 @pytest.mark.parametrize(
     "prefill, recorder, broken",
     [
@@ -366,8 +397,8 @@ def test_the_indexer_breaks_a_prefill_recording_alone(
     )
     step.attn_metadata = SimpleNamespace(slot_mapping=None)
     assert ix.sparse_attn_indexer(**_indexer_args()) is None
-    # The region runs the body, not the op: no way back into the break.
-    assert breaks == (["_sparse_attn_indexer_body"] if broken else [])
+    # The region runs the op with `breaks=False`: no way back into the break.
+    assert breaks == (["sparse_attn_indexer"] if broken else [])
 
 
 def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
