@@ -21,21 +21,43 @@ requests, which a token bucket does not fix. Everything else -- the bands, the
 FP8 launch, the top-k -- follows the rows alone and is recorded.
 """
 
+import functools
+import logging
+
 import torch
 from aiter import cp_gather_indexer_k_quant_cache, dtypes
 from aiter.dist.parallel_state import get_tp_group
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl import flydsl_fp8_paged_mqa_logits, flydsl_pa_mqa_logits_fp4
 from aiter.ops.topk import top_k_per_row_decode, top_k_per_row_prefill
+
+try:  # aiter's HIP gfx950 prefill logits (#7183)
+    from aiter.ops.fp8_mqa_logits import fp8_mqa_logits as _hip_fp8_mqa_logits
+    from aiter.ops.fp8_mqa_logits import is_supported as _hip_fp8_mqa_supported
+except ImportError:
+    _hip_fp8_mqa_logits = _hip_fp8_mqa_supported = None
+try:  # its sampled top-k, and top_k_per_row_prefill's own door to it
+    from aiter.ops.topk import (
+        _SAMPLED_PREFILL_MAX_ROWS,
+        _should_use_sampled_prefill,
+        top_k_per_row_prefill_sampled,
+        topk_sampled_supports,
+        topk_sampled_workspace_size,
+    )
+except ImportError:
+    _should_use_sampled_prefill = None
 from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
 from atom.distributed.dcp_utils import get_dcp_group
-from atom.utils import forward_context
+from atom.utils import envs, forward_context
 from atom.utils.region_graph import eager_region
 
 from .layout import MFMA, NATURAL
 from .rows import IndexCache, IndexRows
+from .workspace import dense_band_rows
+
+logger = logging.getLogger("atom")
 
 # gfx1250 scores the FP8 plane with FlyDSL's paged MQA logits (8-row pages
 # included); it reads the same packed preshuffled pages as the Triton kernel
@@ -98,7 +120,12 @@ def score_topk(
     if out is None:
         out = torch.empty(rows.out_rows, topk, dtype=torch.int32, device=weights.device)
     if rows.passes is not None:
-        _score_concat_passes(query, weights, cache, rows, topk, stable, out)
+        if stable or not _score_concat_passes_dense(
+            query, weights, cache, rows, topk, out
+        ):
+            _score_concat_passes(query, weights, cache, rows, topk, stable, out)
+        elif envs.ATOM_DSA_PREFILL_DENSE_HIP_CHECK:
+            _check_dense_selection(query, weights, cache, rows, topk, out)
         if not request_local:  # places in the step's gathered run
             n = rows.row_ends.shape[0]
             picked, starts = out[:n], rows.concat.row_starts[:n].unsqueeze(1)
@@ -318,6 +345,213 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
             _all_gather_slot(
                 out[p.row_base :], p.stride, p.rank, p.world, get_dcp_group()
             )
+
+
+def dense_hip_supported(heads, head_dim) -> bool:
+    """Whether aiter has the HIP prefill logits for this indexer on this GPU."""
+    if _hip_fp8_mqa_supported is None:
+        return False
+    try:
+        return bool(_hip_fp8_mqa_supported(heads, head_dim))
+    except Exception:  # noqa: BLE001 -- no device, an unbuilt module
+        return False
+
+
+def _sampled_takes(rows, keys, k, device) -> bool:
+    """Whether a dense band's top-k is aiter's sampled one: the door
+    `top_k_per_row_prefill` opens to it (k range, the per-arch width floor,
+    AITER_DISABLE_TOPK_SAMPLED, the shape's support) asked without its row
+    cap, and the support at the band's rows. The cap keeps rows that end far
+    short of their pitch off `sampled`; a dense band's rows end at most the
+    request's rows in the step short of the pitch (an 8192-row chunk: under
+    8192 keys, at most 6% of the narrowest pitch `sampled` takes), where it
+    led on the first and the last band of a chunk alike (402 to 3072 rows,
+    131072 to 1M keys)."""
+    if _should_use_sampled_prefill is None:
+        return False
+    capped = min(rows, _SAMPLED_PREFILL_MAX_ROWS)
+    return _should_use_sampled_prefill(
+        capped, keys, 1, k, False, device
+    ) and _sampled_supports(rows, keys, k, device)
+
+
+@functools.lru_cache(maxsize=256)
+def _sampled_supports(rows, keys, k, device) -> bool:
+    return bool(topk_sampled_supports(rows, keys, k, device))
+
+
+@functools.lru_cache(maxsize=256)
+def _sampled_scratch(rows, keys, k) -> int:
+    return int(topk_sampled_workspace_size(rows, keys, k))
+
+
+def _scratch_at(flat, rows, keys, k):
+    """The plane bytes past a band's logits, 256-byte aligned, for the sampled
+    top-k's scratch; None when they do not fit."""
+    at = rows * keys * 4
+    at += -(flat.data_ptr() + at) % 256
+    size = _sampled_scratch(rows, keys, k)
+    if at + size > flat.numel() * 4:
+        return None
+    return flat.view(torch.uint8)[at : at + size]
+
+
+def _dense_band(rows, keys, flat, topk, gpu) -> int:
+    """A request's dense band rows, room left in the plane for the sampled
+    top-k's scratch where a band takes it. 0 when a band (a full one or the
+    last) takes it and its scratch cannot fit: `top_k_per_row_prefill` would
+    then route the band to `sampled` all the same and allocate the scratch
+    outside the plane, so the step is scored packed instead."""
+    band = dense_band_rows(rows, keys, flat.numel())
+    if _sampled_takes(band, keys, topk, gpu):
+        scratch_of = functools.partial(_sampled_scratch, keys=keys, k=topk)
+        band = dense_band_rows(rows, keys, flat.numel(), scratch_of)
+        if not band:
+            return 0
+    for m in (band, rows % band):
+        taken = m and _sampled_takes(m, keys, topk, gpu)
+        if taken and _scratch_at(flat, m, keys, topk) is None:
+            return 0
+    return band
+
+
+_zero_starts: dict = {}
+
+
+def _row_starts(rows, device):
+    """`rows` zeros, the dense view's row starts: one buffer per device, only
+    read, grown when a step needs more."""
+    zeros = _zero_starts.get(device)
+    if zeros is None or zeros.numel() < rows:
+        zeros = torch.zeros(max(rows, 8192), dtype=torch.int32, device=device)
+        _zero_starts[device] = zeros
+    return zeros[:rows]
+
+
+def _dense_eligible(query, weights, rows):
+    """Planned dense (`ConcatPass.requests`) and in the HIP kernel's form."""
+    passes = rows.passes
+    return (
+        passes
+        and all(p.requests or p.lo == p.hi for p in passes)
+        and any(p.requests for p in passes)
+        and not isinstance(query, tuple)
+        and query.dtype == dtypes.fp8
+        and weights.dtype == torch.float32
+        and query.is_contiguous()
+        and weights.is_contiguous()
+        and rows.workspace is not None
+    )
+
+
+def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
+    """`ATOM_DSA_PREFILL_DENSE_HIP`: each request's rows scored into a dense
+    `[rows, keys]` view of the plane -- the HIP kernel on long requests, the
+    Triton/Gluon one on short ones -- then a per-row top-k over it: aiter's
+    sampled selector where its door takes the band (`_sampled_takes`), its
+    scratch in the plane past the band's logits, else `top_k_per_row_prefill`.
+    Ids are request-local, as the packed path leaves them. False (nothing
+    done) when the step was not planned dense, or a band would take the
+    sampled selector without room for its scratch (`_dense_band`)."""
+    if not _dense_eligible(query, weights, rows):
+        return False
+    min_keys = envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS
+    flat = rows.workspace.packed_logits()
+    device = query.device
+    gpu = device.index or 0
+    bands = {}  # every request's band before any scoring: or the step is packed
+    for p in rows.passes:
+        for r0, r1, c0, c1 in p.requests:
+            if c1 > c0:
+                bands[r0] = _dense_band(r1 - r0, c1 - c0, flat, topk, gpu)
+                if not bands[r0]:
+                    return False
+    zeros = _row_starts(
+        max(r1 - r0 for p in rows.passes for r0, r1, _, _ in p.requests), device
+    )
+    for p in rows.passes:
+        if not p.requests:
+            continue
+        k_fp8, k_scale = _gather_pass_keys(cache, rows.concat, p)
+        k_scale = k_scale.view(-1)
+        for r0, r1, c0, c1 in p.requests:
+            n = c1 - c0
+            if n <= 0:
+                out[r0:r1].fill_(-1)
+                continue
+            kv, kv_scale = k_fp8[c0:c1], k_scale[c0:c1]
+            band = bands[r0]
+            for a in range(r0, r1, band):
+                b = min(a + band, r1)
+                m = b - a
+                plane = flat[: m * n].view(m, n)
+                starts, ends = zeros[:m], rows.row_ends[a:b]
+                if n >= min_keys:
+                    _hip_fp8_mqa_logits(
+                        query[a:b],
+                        kv,
+                        kv_scale,
+                        weights[a:b],
+                        starts,
+                        ends,
+                        clean_logits=False,
+                        out=plane,
+                    )
+                else:
+                    fp8_mqa_logits(
+                        Q=query[a:b],
+                        KV=kv,
+                        kv_scales=kv_scale,
+                        weights=weights[a:b],
+                        cu_starts=starts,
+                        cu_ends=ends,
+                        clean_logits=False,
+                        out=plane,
+                    )
+                scratch = None  # fits wherever it is taken (`_dense_band`)
+                if _sampled_takes(m, n, topk, gpu):
+                    scratch = _scratch_at(flat, m, n, topk)
+                if scratch is not None:
+                    top_k_per_row_prefill_sampled(
+                        plane, starts, ends, out[a:b], None, m, n, 1, k=topk,
+                        workspace=scratch,
+                    )  # fmt: skip
+                else:
+                    top_k_per_row_prefill(
+                        plane, starts, ends, out[a:b], None, m, n, 1, k=topk
+                    )
+    return True
+
+
+_dense_checks = 0
+
+
+def _check_dense_selection(query, weights, cache, rows, topk, out):
+    """Debug (`ATOM_DSA_PREFILL_DENSE_HIP_CHECK`): rescore the step on the
+    packed path and log how much of its selection the dense one kept."""
+    global _dense_checks
+    n = rows.row_ends.shape[0]
+    ref = torch.full_like(out[:n], -1)
+    _score_concat_passes(query, weights, cache, rows, topk, False, ref)
+    got = out[:n].sort(1).values
+    want = ref.sort(1).values
+    at = torch.searchsorted(want, got).clamp_max_(topk - 1)
+    hit = ((want.gather(1, at) == got) & (got >= 0)).sum(1)
+    valid = (want >= 0).sum(1)
+    recall = hit.float() / valid.clamp_min(1).float()
+    same = (valid == (got >= 0).sum(1)).all()
+    _dense_checks += 1
+    logger.info(
+        "DSA dense check %d: rows=%d keys<=%d recall mean=%.6f min=%.6f "
+        "rows<1=%d counts_equal=%s",
+        _dense_checks,
+        n,
+        rows.width,
+        float(recall.mean()),
+        float(recall.min()),
+        int((recall < 1).sum()),
+        bool(same),
+    )
 
 
 def _gather_pass_keys(cache, keys, p):
