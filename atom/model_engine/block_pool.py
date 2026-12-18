@@ -98,6 +98,15 @@ class BlockPool(KVBlockPool):
         self.stamp_release = False
         self._protected: OrderedDict[int, float] = OrderedDict()
         self._reused: set[int] = set()
+        # Blocks every share of which, since they left the free list, is a
+        # lease (`claim_lease`: an offload read or pin, not a use); and those
+        # of them `free_cold` asked to go back to the cold end once the last
+        # share goes. Both empty unless `claim_lease` / `free_cold` are used.
+        self._lease_only: set[int] = set()
+        self._cold_release: set[int] = set()
+        # Every lease-only block goes back to the cold end, as if `free_cold`:
+        # for an owner whose leases are all reads of cold content.
+        self.leases_release_cold = False
         # `max_blocks` is how far `extend` may go, and so how many Block
         # objects exist. It is the pool's share of a fixed plane rather than
         # its current size; a pool with a pinned boundary passes neither and
@@ -224,16 +233,14 @@ class BlockPool(KVBlockPool):
         return tail
 
     def free_cold(self, block_id: int) -> None:
-        """`free`, to the cold end of its LRU rather than the hot one: for a
-        block taken from the tail only to be read (and now stored elsewhere),
-        whose release is not a use."""
+        """`free` a lease (`claim_lease`) of a block taken from the cold end
+        only to be read and now stored elsewhere: if no one used it since it
+        left the free list, it goes back to the cold end once its last share
+        -- this one or another lease, in any order -- is freed, not to the
+        hot end, which would give it a second residency."""
+        if block_id in self._lease_only:
+            self._cold_release.add(block_id)
         self.free(block_id)
-        if block_id not in self._free:
-            return
-        for container in (self._cached, self._protected):
-            if block_id in container:
-                container.move_to_end(block_id, last=False)
-                return
 
     def eviction_stats(self) -> dict[str, int]:
         """Content this pool destroyed, and the headroom it has left.
@@ -273,8 +280,11 @@ class BlockPool(KVBlockPool):
         """`claim` each of `block_ids`, in order, with the lookups hoisted."""
         blocks, used, take = self.blocks, self._used, self._take_named
         slru = self.cache_policy == "slru"
+        leases = self._lease_only
         for block_id in block_ids:
             block = blocks[block_id]
+            if leases:
+                leases.discard(block_id)  # a use
             if slru and block.hash != -1:
                 self._reused.add(block_id)
             if block_id in used:
@@ -415,6 +425,11 @@ class BlockPool(KVBlockPool):
         every other request that could still hit it.
         """
         block = self.blocks[block_id]
+        if self._lease_only:
+            self._lease_only.discard(block_id)  # a use
+        return self._share(block_id, block)
+
+    def _share(self, block_id: int, block: Block) -> Block:
         if self.cache_policy == "slru" and block.hash != -1:
             self._reused.add(block_id)
         if block_id in self._used:
@@ -425,6 +440,16 @@ class BlockPool(KVBlockPool):
             self._take_named(block_id)
             self._used.add(block_id)
         return block
+
+    def claim_lease(self, block_id: int) -> Block:
+        """`claim` for a read of the content that is not a use of it (an
+        offload save's source, a write-back pin). It changes nothing by
+        itself; it lets `free_cold` tell whether anyone used the block since
+        it left the free list."""
+        block = self.blocks[block_id]
+        if block_id not in self._used:
+            self._lease_only.add(block_id)
+        return self._share(block_id, block)
 
     def free(self, block_id: int) -> None:
         if block_id in self._raw_unit_owner:
@@ -437,8 +462,22 @@ class BlockPool(KVBlockPool):
             return
         self._used.remove(block_id)
         self._free.add(block_id)
+        cold = False
+        if self._lease_only:
+            # Asked to go cold, and never used since it was taken.
+            cold = block_id in self._lease_only and (
+                self.leases_release_cold or block_id in self._cold_release
+            )
+            self._lease_only.discard(block_id)
+        if self._cold_release:
+            self._cold_release.discard(block_id)
         if block.hash != -1:
             released = monotonic() if self.stamp_release else 0.0
+            if cold:
+                # Only read since it left the cold end: back where it was.
+                self._cached[block_id] = released
+                self._cached.move_to_end(block_id, last=False)
+                return
             if block_id in self._reused:
                 self._protected[block_id] = released
                 self._trim_protected()

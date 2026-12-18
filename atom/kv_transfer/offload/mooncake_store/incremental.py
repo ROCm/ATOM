@@ -255,6 +255,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             tail_pct,
             "removed" if self._incr_removals else "kept (removals off)",
         )
+        if self._block_manager is not None:
+            self._incr_bind_pool(self._block_manager)
         # ATOM_STORE_COORDINATOR: the coordinator decides every write and
         # removal instead (`coordinated.CoordinatedStoreMixin`).
         self._coord_init_from_env()
@@ -278,8 +280,20 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def bind_block_manager(self, block_manager) -> None:
         super().bind_block_manager(block_manager)
+        if self._incremental:
+            self._incr_bind_pool(block_manager)
         if self._coord:
             self._coord_bind(block_manager)
+
+    @staticmethod
+    def _incr_bind_pool(block_manager) -> None:
+        """Every offload lease here reads cold content: a write-back from the
+        LRU tail (its source, its pin). Released, such a block goes back to
+        the cold end unless something used it meanwhile; to the hot end it
+        would live a second LRU lifetime, ahead of the prefixes in use."""
+        pool = getattr(block_manager, "kv", None)
+        if pool is not None and hasattr(pool, "leases_release_cold"):
+            pool.leases_release_cold = True
 
     def request_finished(self, seq) -> None:
         if self._incremental:
@@ -512,6 +526,9 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 not isinstance(req_id, LoadOperationId) or load[1] == req_id
             ):
                 del self._incr_loads[sid]
+                if self._coord:
+                    chunk = int(self.chunk_size)
+                    self._coord_load_failed(load[0], load[2] // chunk, load[3] // chunk)
         return super().load_failed(req_id)
 
     def _build_save_request(
@@ -1104,6 +1121,20 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 self._incr_pin_cap(),
             )
             self._incr_pinned_peak = 0  # the peak of each stats interval
+            if self._coord:
+                logger.info(
+                    "[STORE-COORD-MEMBER] held=%d cold=%d pins=%d to_write=%d "
+                    "writing=%d known_stored=%d %s",
+                    len(self._coord_held),
+                    len(self._coord_cold),
+                    len(self._coord_pins),
+                    len(self._coord_to_write),
+                    len(self._coord_writing),
+                    len(self._coord_stored),
+                    " ".join(
+                        f"{k}={v}" for k, v in sorted(self.coordinator_stats.items())
+                    ),
+                )
             window = self._incr_window
             timings = " ".join(
                 f"{kind}=n:{window[kind + '_n']}"

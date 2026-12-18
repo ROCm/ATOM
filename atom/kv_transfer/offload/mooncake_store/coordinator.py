@@ -58,7 +58,7 @@ import logging
 import queue
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -81,6 +81,8 @@ _REGRANT_BACKOFF_S = 5.0
 _REMOVE_RETRY_S = 11.0
 _REMOVE_RETRY_MAX_S = 60.0
 _STATS_INTERVAL_S = 60.0
+# Most digests remembered as deleted, or as once found or put in the Store.
+_HISTORY_CAP = 1 << 18
 
 
 @dataclass
@@ -109,6 +111,13 @@ class _Member:
     next_seq: int = 0
     synced: bool = False
     held: set = field(default_factory=set)
+
+
+def _remember(history: OrderedDict, digest: bytes) -> None:
+    history[digest] = None
+    history.move_to_end(digest)
+    while len(history) > _HISTORY_CAP:
+        history.popitem(last=False)
 
 
 def store_layout(value: Any) -> dict | None:
@@ -162,6 +171,11 @@ class CoordinatorCore:
         # chunks just deleted -- so a member does not pin a stored chunk going
         # cold, and pins again one deleted since.
         self._notices: dict[str, dict] = {}
+        # Digests this coordinator deleted, and ones it knew stored (found or
+        # put) since: a WRITE grant or a READ of one tells a delete, or the
+        # Store's own eviction, cost a rewrite or a failed load.
+        self._deleted: OrderedDict[bytes, None] = OrderedDict()
+        self._was_stored: OrderedDict[bytes, None] = OrderedDict()
         self.stats: Counter = Counter()
 
     # -- messages -------------------------------------------------------------
@@ -282,6 +296,8 @@ class CoordinatorCore:
             self._cold(member, digest, now)
         elif kind == "read":
             self._chunk(digest).readers[member] += 1
+            if digest in self._deleted:
+                self.stats["reads_after_delete"] += 1
         elif kind == "unread":
             chunk = self.chunks.get(digest)
             if chunk is not None and chunk.readers[member] > 0:
@@ -336,6 +352,8 @@ class CoordinatorCore:
         """Found or put in the Store: its other trackers learn it before it
         goes cold with them (a cold one is answered by its grant)."""
         chunk.store = STORED
+        self._deleted.pop(digest, None)
+        _remember(self._was_stored, digest)
         for member in (chunk.holders | chunk.tracked) - chunk.cold:
             self._notice(member, "stored", digest)
 
@@ -486,6 +504,11 @@ class CoordinatorCore:
                     chunk.write_deadline = now + _WRITE_DEADLINE_S
                     writes.setdefault(writer, []).append(digest)
                     self.stats["grants_write"] += 1
+                    if digest in self._deleted:
+                        self.stats["rewrites_after_delete"] += 1
+                    elif digest in self._was_stored:
+                        # Found or put before, absent now: the Store evicted it.
+                        self.stats["rewrites_after_store_eviction"] += 1
             else:  # delete
                 if self._deletable(chunk, now) != "yes":
                     self._dirty.add(digest)
@@ -513,6 +536,8 @@ class CoordinatorCore:
                 chunk.store = ABSENT
                 chunk.remove_attempts = 0
                 self.stats["deletes"] += outcome == "removed"
+                _remember(self._deleted, digest)
+                self._was_stored.pop(digest, None)
                 for member in self.members:
                     self._notice(member, "absent", digest)
             else:

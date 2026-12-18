@@ -4122,6 +4122,7 @@ class BlockManager:
         claimed: list[int] = []
         parent_hash = seq.cache_seed
         available_end = start_tokens
+        claim_lease = getattr(self.kv, "claim_lease", self.kv.claim)
         for index in range(end_block):
             token_ids = self._hash_block_tokens(seq, index)
             block_hash = self.compute_hash(token_ids, parent_hash)
@@ -4134,7 +4135,7 @@ class BlockManager:
             block = self.kv.block(block_id)
             if block.hash != block_hash or block.token_ids != token_ids:
                 break
-            self.kv.claim(block_id)
+            claim_lease(block_id)  # a read of the content, not a use
             claimed.append(block_id)
             block_ids[index] = block_id
             available_end = (index + 1) * hbs

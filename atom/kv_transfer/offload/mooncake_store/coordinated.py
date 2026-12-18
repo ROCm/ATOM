@@ -134,6 +134,9 @@ class CoordinatedStoreMixin:
         # Chunks known to be in the Store (SKIP, WROTE ok, the coordinator's
         # STORED notice), most recent last: cold, they are not pinned.
         self._coord_stored: OrderedDict[bytes, None] = OrderedDict()
+        # Chunks the coordinator reported deleted (and not stored since): a
+        # load of one that fails is counted apart.
+        self._coord_deleted: OrderedDict[bytes, None] = OrderedDict()
         # Pins of evicted chunks, freed at the next step (not from inside the
         # pool's eviction callback).
         self._coord_release: list = []
@@ -255,6 +258,7 @@ class CoordinatedStoreMixin:
                     self._coord_known_stored(bytes(digest))
                 for digest in message.get("absent", ()):
                     self._coord_stored.pop(bytes(digest), None)
+                    self._coord_remember(self._coord_deleted, bytes(digest))
                 for digest in message.get("skip", ()):
                     digest = bytes(digest)
                     self._coord_to_write.pop(digest, None)
@@ -264,13 +268,15 @@ class CoordinatedStoreMixin:
                 for digest in message.get("write", ()):
                     digest = bytes(digest)
                     self._coord_stored.pop(digest, None)
-                    if digest not in self._coord_pins and digest in self._coord_held:
-                        # Cold unpinned as stored, gone from the Store since.
-                        self._coord_pin(digest)
-                    if digest in self._coord_pins:
+                    if digest in self._coord_held:
+                        # One cold unpinned as stored (gone from the Store
+                        # since) is written unpinned, from what is resident:
+                        # a pin here would be outside the cap.
                         self._coord_asked.pop(digest, None)
                         self._coord_to_write[digest] = True
                         self.coordinator_stats["grants_write"] += 1
+                        if digest not in self._coord_pins:
+                            self.coordinator_stats["grants_write_unpinned"] += 1
             elif kind == "reject":
                 logger.error(
                     "Mooncake Store offload: the coordinator refused member %s",
@@ -418,7 +424,7 @@ class CoordinatedStoreMixin:
                     self._block_manager.free_leased_blocks(claimed)
                 self._coord_evict(digest)
                 return None
-            kv.claim(block_id)
+            getattr(kv, "claim_lease", kv.claim)(block_id)  # a pin, not a use
             claimed.append(block_id)
         self._coord_pins[digest] = tuple(claimed)
         return len(claimed)
@@ -441,11 +447,28 @@ class CoordinatedStoreMixin:
             free_cold(block_id)
 
     def _coord_known_stored(self, digest: bytes) -> None:
-        stored = self._coord_stored
-        stored[digest] = None
-        stored.move_to_end(digest)
-        while len(stored) > _STORED_CAP:
-            stored.popitem(last=False)
+        self._coord_deleted.pop(digest, None)
+        self._coord_remember(self._coord_stored, digest)
+
+    @staticmethod
+    def _coord_remember(history: OrderedDict, digest: bytes) -> None:
+        history[digest] = None
+        history.move_to_end(digest)
+        while len(history) > _STORED_CAP:
+            history.popitem(last=False)
+
+    def _coord_load_failed(self, seq, first: int, end: int) -> None:
+        """A Store load of chunks `[first, end)` failed: whether the
+        coordinator had deleted one of them (the scheduler does not see the
+        per-key codes; the workers log those)."""
+        hashes = prompt_chunk_hashes(seq, int(self.chunk_size))
+        deleted = any(
+            chunk_digest(hashes, index) in self._coord_deleted
+            for index in range(first, end)
+        )
+        self.coordinator_stats[
+            "load_not_found_after_delete" if deleted else "load_failed_other"
+        ] += 1
 
     def _coord_pinned_blocks(self) -> int:
         return len(self._coord_release) + sum(

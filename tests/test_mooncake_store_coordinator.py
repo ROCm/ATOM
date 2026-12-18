@@ -781,6 +781,178 @@ def test_the_server_builds_its_store_calls_on_the_first_store_call():
         server._work.put(("probe", 0, []))
 
 
+# --- HBM hits: a CPU replay of multi-turn sessions --------------------------------
+
+
+def _sessions(sessions=12, turns=8, first=48, grow=16, seed=1):
+    """Multi-turn prompts: each turn of a session extends its last prompt;
+    the sessions take turns in a shuffled order."""
+    import random
+
+    rng = random.Random(seed)
+    prompts = {s: [10_000 * (s + 1) + i for i in range(first)] for s in range(sessions)}
+    for _turn in range(turns):
+        order = list(range(sessions))
+        rng.shuffle(order)
+        for s in order:
+            yield list(prompts[s])
+            size = len(prompts[s])
+            prompts[s] += [10_000 * (s + 1) + size + i for i in range(grow)]
+
+
+def _replay(mode, monkeypatch, blocks=96):
+    """HBM-hit tokens of the session stream on one prefill: `full` (write
+    through), `incremental`, or `coordinated` (incremental under the
+    coordinator, every cold chunk written back). The Store never answers a
+    lookup, so every hit is HBM's."""
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    hub = None
+    monkeypatch.setenv("ATOM_STORE_MODE", "full" if mode == "full" else "incremental")
+    if mode == "coordinated":
+        hub = Hub(["p0"], FakeStore())
+        scheduler, manager = _member(hub, "p0", blocks=blocks, tail=0.15)
+    else:
+        scheduler, manager, _ = _scheduler(blocks=blocks)
+    hits, deferred = 0, []
+    for tokens in _sessions():
+        seq = Sequence(tokens, BLOCK, sampling_params=SamplingParams())
+        assert manager.allocate(seq, manager.can_allocate(seq))
+        hits += seq.num_cached_tokens
+        manager.hash_blocks(seq, len(tokens), start_tokens=0)
+        scheduler.update_state_after_alloc(seq)
+        seq.num_cached_tokens = len(tokens)
+        scheduler.request_finished(seq)
+        deferred.append(seq)
+        for _ in range(2):
+            _complete(scheduler, manager, scheduler.build_connector_meta())
+            for finished in list(deferred):
+                if not scheduler.should_defer_free(finished):
+                    manager.deallocate(finished)
+                    deferred.remove(finished)
+            if hub is not None:
+                hub.step()
+    if hub is not None:
+        assert hub.core.stats["writes_confirmed"] > 0  # write-backs did run
+    return hits
+
+
+@pytest.mark.parametrize("blocks", [96, 160])
+def test_write_backs_keep_the_hbm_hit_of_full(monkeypatch, blocks):
+    """A write-back reads cold blocks: releasing them must not make them hot
+    again, or every written chunk lives a second LRU lifetime and the hot
+    prefixes go first (the crusoe 2-P smoke: HBM hits -86%). Before the fix,
+    at 96 blocks: full 752, incremental 608, coordinated 360 tokens."""
+    full = _replay("full", monkeypatch, blocks)
+    incremental = _replay("incremental", monkeypatch, blocks)
+    coordinated = _replay("coordinated", monkeypatch, blocks)
+    assert full > 0
+    # The pins (the 5% cap of the coldest blocks) are all it may cost.
+    assert incremental >= 0.9 * full, (full, incremental)
+    assert coordinated >= 0.9 * full, (full, coordinated)
+
+
+def test_a_lease_only_block_goes_back_cold_however_releases_interleave():
+    import array
+
+    from atom.model_engine.block_pool import BlockPool
+
+    def pool_with(ids):
+        pool = BlockPool(8)
+        for block_id in range(8):
+            pool.allocate(block_id)
+            pool.publish(block_id, 100 + block_id, array.array("i", [block_id]))
+        for block_id in ids:
+            pool.free(block_id)
+        return pool
+
+    # The pin goes first, the write's source lease last: still cold.
+    pool = pool_with([0, 1, 2])
+    pool.claim_lease(0)  # pin
+    pool.claim_lease(0)  # the late save's source
+    pool.free_cold(0)
+    assert list(pool._cached) == [1, 2]
+    pool.free(0)
+    assert list(pool._cached) == [0, 1, 2]
+    # A hit in between is a use: hot end.
+    pool = pool_with([0, 1, 2])
+    pool.claim_lease(0)
+    pool.claim(0)
+    pool.free_cold(0)
+    pool.free(0)
+    assert list(pool._cached) == [1, 2, 0]
+    # An owner whose every lease reads cold content.
+    pool = pool_with([0, 1, 2])
+    pool.leases_release_cold = True
+    pool.claim_lease(0)
+    pool.free(0)
+    assert list(pool._cached) == [0, 1, 2]
+    pool.claim(1)  # an ordinary hit
+    pool.free(1)
+    assert list(pool._cached) == [0, 2, 1]
+
+
+def test_a_write_grant_for_an_unpinned_chunk_pins_nothing():
+    """A chunk gone cold unpinned (known stored) and then found absent is
+    written from what is resident; a pin there would be outside the cap."""
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0")
+    seq = _finish(p0, m0, list(range(16)))
+    [digest] = _digests(seq, 0, 1)
+    hub.outbox["p0"].append(
+        {"t": "grant", "gen": hub.core.generation, "write": [digest], "skip": []}
+    )
+    p0._coord_receive(0.0)
+    assert p0._coord_to_write == {digest: True} and p0._coord_pins == {}
+    assert p0.coordinator_stats["grants_write_unpinned"] == 1
+
+
+# --- deletes that cost a rewrite or a load -----------------------------------------
+
+
+def test_rewrites_and_reads_after_a_delete_are_counted():
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0")
+    seq = _finish(p0, m0, list(range(16)))
+    digests = _digests(seq, 0, 2)
+    store.present.update(digests)
+    _cycle(hub, (p0, m0))
+    assert sorted(store.removed) == sorted(digests)  # deleted
+    p0.build_connector_meta()  # the ABSENT notice
+    assert set(p0._coord_deleted) == set(digests)
+    p0._coord_read(str(seq.id), seq, 0, 16)
+    p0._incr_tail = 1.0
+    p0.build_connector_meta()  # cold: the Store lacks them
+    hub.step()
+    assert hub.core.stats["reads_after_delete"] == 2
+    assert hub.core.stats["rewrites_after_delete"] == 2
+    p0._coord_load_failed(seq, 0, 2)
+    assert p0.coordinator_stats["load_not_found_after_delete"] == 1
+    p0._coord_load_failed(_computed(m0, list(range(50, 66))), 0, 2)
+    assert p0.coordinator_stats["load_failed_other"] == 1
+
+
+def test_a_chunk_the_store_evicted_is_counted_when_rewritten():
+    store = FakeStore()
+    hub = Hub(["p0", "p1"], store)
+    p0, m0 = _member(hub, "p0", tail=1.0)
+    p1, m1 = _member(hub, "p1")
+    tokens = list(range(16))
+    seq = _finish(p0, m0, tokens)
+    _finish(p1, m1, tokens)
+    store.present.update(_digests(seq, 0, 2))
+    p0.build_connector_meta()
+    hub.step()  # found: SKIP
+    store.present.clear()  # the Store evicts them
+    p1._incr_tail = 1.0
+    p1.build_connector_meta()
+    hub.step()
+    assert hub.core.stats["rewrites_after_store_eviction"] == 2
+    assert hub.core.stats["rewrites_after_delete"] == 0
+
+
 def test_incremental_without_a_coordinator_is_unchanged(monkeypatch):
     monkeypatch.delenv("ATOM_STORE_COORDINATOR", raising=False)
     scheduler, _manager, _ = _scheduler()
