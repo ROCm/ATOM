@@ -112,8 +112,10 @@ def _layer(modules, **overrides):
     fused_moe = modules.moe.FusedMoE.__mro__[1]
     layer = object.__new__(fused_moe)
     torch.nn.Module.__init__(layer)
+    method = object.__new__(modules.moe.MegaMxfp4MoEMethod)
+    method.mega_impl = modules.mega.MEGA_V2
     values = {
-        "quant_method": object.__new__(modules.moe.MegaMxfp4MoEMethod),
+        "quant_method": method,
         "_comm_fused_moe": None,
         "reduce_results": False,
         "moe_parallel_config": SimpleNamespace(pcp_merge=False, dp_logical_ratio=1),

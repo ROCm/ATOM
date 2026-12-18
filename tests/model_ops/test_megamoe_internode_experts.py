@@ -216,6 +216,8 @@ def test_budgeted_capacities_are_ready_for_padded_and_idle_graph_steps(
 
     run(1, 1)  # Small startup forward must prebuild the wider reachable bucket.
     assert [op.mtpr for op in internode.built] == [4, 2]
+    # Built, and still no M-tile answer: MegaMoEInternode has no such query.
+    assert backend.decode_m_tile(1, dp_size=16) is None
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     run(4, 3)  # Speculative/graph padding at the configured token limit.
     run(2, 0)  # An idle rank still participates at its graph's padded width.
@@ -832,6 +834,7 @@ def test_raw_weights_and_scales_are_released(internode, layouts, monkeypatch):
         assert getattr(layer, name).numel() == 0, name
 
     single = object.__new__(internode.moe.MegaMxfp4MoEMethod)
+    single.mega_impl = flydsl.MEGA_V2
     single_layer = _raw_weights()
     single._process_weight_layout_after_loading(single_layer)
     single_node_build.assert_called_once_with(single_layer)
@@ -856,8 +859,9 @@ def test_create_weights_registers_single_node_layers_and_refuses_unrun_activatio
     base_create = Mock()
     monkeypatch.setattr(internode.moe.Mxfp4MoEMethod, "create_weights", base_create)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    if is_internode:
-        method.mega_impl = internode.module.MEGA_INTERNODE
+    method.mega_impl = (
+        internode.module.MEGA_INTERNODE if is_internode else flydsl.MEGA_V2
+    )
     layer = _weights(
         layer_id=7, activation=getattr(internode.moe.ActivationType, activation)
     )
