@@ -99,7 +99,7 @@ fraction. At length `3.78` over 7 positions:
 
 Every step accepts either 2 or 3 draft tokens, 22% / 78%, and never anything
 else. This is what vLLM resolves `synthetic_acceptance_length` to and what
-SGLang's `match-expected` draws, so the accepted-length *distribution* matches
+SGLang's `match-expected` samples, so the accepted-length *distribution* matches
 across engines and not merely its mean.
 
 Accepted positions emit the draft's own token IDs, so the drafter still runs and
@@ -187,7 +187,7 @@ resolved `synthetic_acceptance_rates`, so neither spelling survives past config.
 
 A request's sampling parameters do not apply under it: `LLMEngine` admits every
 request with temperature 0, top-k off and top-p 1. The drafts are accepted by
-the configured rates whatever the target would have drawn, so a sampled request
+the configured rates whatever the target would have sampled, so a sampled request
 would only change which correction token is emitted, and it would keep the step
 off a model's verify head (`VerifyHead.samples_step`).
 
@@ -199,14 +199,14 @@ cached per device. On rejection it emits the target's argmax as the correction
 token, keeping the output layout and `num_bonus_tokens` semantics identical to
 the real path.
 
-The accept/reject draw has to be bit-identical on every TP rank. `sampled_tokens`
+The accept/reject sample has to be bit-identical on every TP rank. `sampled_tokens`
 is broadcast from rank 0 while `num_bonus_tokens` stays local, so a per-rank
 `torch.rand` would desync the two and leave the anchor gather reading a rejected
 column — the draft then embeds an invalid token ID and the run dies on an HSA
 out-of-bounds fault. A dedicated device generator, re-seeded each step from a
-counter that advances in SPMD lockstep, draws the same Philox stream everywhere.
+counter that advances in SPMD lockstep, samples the same Philox stream everywhere.
 
-Those uniforms are drawn on-device deliberately. Drawing on the host costs a
+Those uniforms are sampled on-device deliberately. Sampling on the host costs a
 pageable H2D copy, which PyTorch issues as a memcpy plus a stream sync, landing
 exactly between verify and propose: the caller would block until the whole
 target forward drained, and the draft model's kernels could not be dispatched

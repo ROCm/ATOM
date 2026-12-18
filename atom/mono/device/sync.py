@@ -16,14 +16,15 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from atom.mono.device.ops import (
-    CM_DEV,
-    CM_SYS,
     LaneAddr,
+    ballot,
     bf16_pair,
     memrealtime,
     rsrc,
     traced,
+    vector_memory_landed,
 )
+from atom.mono.device.target import CachePolicy, cache_policy
 from atom.mono.plan.layout import (
     DIAG_WORDS,
     EPOCH_MASK,
@@ -98,7 +99,7 @@ def _spin_bounded(load_all, pending, diag, region_id, index, tag):
             bid * DIAG_WORDS,
             vec_width=1,
             dtype=T.i32,
-            cache_modifier=CM_SYS,
+            cache_modifier=cache_policy(CachePolicy.SYSTEM),
         )
         if fx.Int32(seen) == 0:
             at = fx.Int32(memrealtime() & 0x7FFFFFFF)
@@ -110,7 +111,7 @@ def _spin_bounded(load_all, pending, diag, region_id, index, tag):
                     ),
                     rsrc(diag),
                     bid * DIAG_WORDS + 4 * h,
-                    cache_modifier=CM_SYS,
+                    cache_modifier=cache_policy(CachePolicy.SYSTEM),
                 )
     return v
 
@@ -137,8 +138,10 @@ class Addr:
     @property
     def cache_modifier(self):
         """The hand-off's store / load cache policy: system scope for a peer
-        region more than one rank puts into, device scope for any other."""
-        return CM_SYS if self.space is Space.PEER and self.ranks > 1 else CM_DEV
+        region more than one rank puts into, device scope for any other
+        (`target.cache_policy`)."""
+        across_ranks = self.space is Space.PEER and self.ranks > 1
+        return cache_policy(CachePolicy.SYSTEM if across_ranks else CachePolicy.DEVICE)
 
     @property
     def value(self):
@@ -505,6 +508,30 @@ class Mailbox:
         v = self.spin(specs[0][0], specs[0][1], load_all, pending)
         return [(v[2 * k], v[2 * k + 1]) for k in range(len(specs))]
 
+    def each_lane_poll(self, a, index, live):
+        """Up to a wave's lanes' worth of mailboxes awaited as one, for the
+        caller's own wait: each lane's pair ``index`` (traced, the lane's own)
+        of region ``a``, one load a lane, pending while a lane where ``live``
+        holds lacks this launch's tag (a ballot, so the wait is the wave's
+        whatever the count); a lane not ``live`` loads its pair, never waited
+        on. Nothing a mailbox stays in scalar registers, as ``poll``'s specs
+        do. -> ``(load_all, pending)``, the caller's to spin on: ``load_all()``
+        loads the lane's pair, ``pending(pair)`` says whether to load again."""
+        base = self._noted(a, "poll")
+        at, cm, tag = _pair_word(a, index), a.cache_modifier, self.tag
+
+        def load_all():
+            return fx.Vector(
+                bo.buffer_load(
+                    rsrc(base), at, vec_width=2, dtype=T.i32, cache_modifier=cm
+                )
+            )
+
+        def pending(v):
+            return ballot((v[1] != tag) & live) != 0
+
+        return load_all, pending
+
 
 @traced
 def publish(put, a, i, v, who):
@@ -513,7 +540,7 @@ def publish(put, a, i, v, who):
     not overtake the data it announces, and a workgroup-scope release fence does
     not wait for them (LLVM's AMDGPU memory model omits vmcnt outside tgsplit
     mode: the workgroup's waves share one CU, the readers here do not)."""
-    rocdl.s_waitcnt(vmcnt=0)
+    vector_memory_landed()
     gpu.barrier()
     if who:
         put(a, i, v)

@@ -575,6 +575,9 @@ class FusedMoEMethodBase(QuantizeMethodBase):
 
     # Set by a method that fixes OCP E4M3 bytes up to E4M3FNUZ after loading.
     need_normalize_e4m3fn_to_e4m3fnuz: bool = False
+    # Whether `place_experts` maps routes to EPLB's placement and records
+    # their load; EPLB refuses to place the layers of a method that does not.
+    places_experts: bool = False
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()
@@ -1597,6 +1600,7 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     apply_takes_out = True
+    places_experts = True
 
     @property
     def takes_views(self) -> bool:

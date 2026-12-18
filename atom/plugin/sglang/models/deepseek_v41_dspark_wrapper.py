@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM-backed ``DeepseekV4ForCausalLMDSpark`` for SGLang's DSpark worker.
 
 SGLang renames a DSpark-bundling V4.1 draft runner to
@@ -8,7 +10,8 @@ stages, ``DraftAttention`` over the target's window rings 40-42 plus the
 block). SGLang keeps the worker lifecycle and the TP token sync, and the
 Markov sampling and the rejection except where a greedy draft block runs
 ATOM's sharded fused argmax (``atom_v41_greedy_draft_block``) and a greedy
-draft's top-p verify takes native's draw rule (``dspark_draw_verify_patch``);
+draft's top-p verify takes native's sample-and-match rule
+(``dspark_sample_and_match_verify_patch``);
 ATOM owns the weights, the block math and the KV.
 
 The draft is a separate enablement from the target: its own config (ATOM's
@@ -362,11 +365,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
 
         install_dspark_topp_verify_probs_patch()
-        from atom.plugin.sglang.patches.dspark_draw_verify_patch import (
-            install_dspark_draw_verify_patch,
+        from atom.plugin.sglang.patches.dspark_sample_and_match_verify_patch import (
+            install_dspark_sample_and_match_verify_patch,
         )
 
-        install_dspark_draw_verify_patch()
+        install_dspark_sample_and_match_verify_patch()
         # SGLang's folded draft sampler sizes its step logits off the draft's
         # ``lm_head.org_vocab_size``. The target's head view, not a module:
         # nothing registers twice.
@@ -450,7 +453,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         """Native's own gate (`DeepseekV41DSpark._sharded_markov_sample`: a
         TP-sharded head without a bias, the fused sampler on, Markov weights
         the kernel takes), plus a head whose TP shards cover the Markov vocab
-        exactly (SGLang's chain draws from the whole vocab). Logged once a
+        exactly (SGLang's chain samples from the whole vocab). Logged once a
         rank; host checks only."""
         head = self.model.head
         fused = self.model._sharded_markov_sample() and int(
@@ -528,7 +531,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             framework="sglang", atom_config=self.target_atom_config
         ):
             logits = self.model.head.get_logits(x)
-        return logits, x
+        return logits.reshape(logits.shape[0], -1), x
 
     def write_target_hidden_kv(
         self,
