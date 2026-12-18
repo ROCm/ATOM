@@ -6612,6 +6612,12 @@ class Scheduler:
             )
         if self._producer_watch is not None:
             self._producer_watch.observe(self._inflight_token_block)
+        # Whether another batch is sure to come: a request still running is
+        # scheduled again, and that batch's drain stores (and then hands back)
+        # what the frees below hold for a pending state checkpoint.
+        self.block_manager.state_drain_follows = any(
+            other.status == SequenceStatus.RUNNING for other in self.running
+        )
         for seq in finished_seqs:
             logger.debug("Freeing blocks for finished seq %s", seq.id)
             if seq.is_partial_prefill:
@@ -6678,6 +6684,7 @@ class Scheduler:
                 # never reaches `scheduled`, which would otherwise return this.
                 self.pd_admission.release(seq)
             self.running.remove(seq)
+        self.block_manager.state_drain_follows = False
 
         self.engine_stats.update_throughput(
             num_generation_tokens=num_new_generation_tokens

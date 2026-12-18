@@ -335,3 +335,77 @@ def test_held_anchor_slots_never_stall_admission():
     assert idle_steps == 0 and finished == 6 and not waiting
     checkpoints = bm.paged_state_checkpoints
     assert checkpoints.anchors_retained > 0 and checkpoints.anchors_no_room > 0
+
+
+def _staggered_replay(follow_hint, steps=60):
+    """Requests of mixed lengths prefilling 72 tokens a step on a pool with as
+    many state slots as requests may run (3); each finishes after its last
+    forward and is freed by that step. The scheduler marks a free during which
+    other requests stay running (`state_drain_follows`); `follow_hint=False`
+    replays the rule before it. Returns (finished, idle steps with waiting
+    requests, anchors kept, anchors given up for room)."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    rebuild = StateRebuild(tokens=64, resume_read_tokens=48, late_anchor_tokens=16)
+    bm = make_block_manager(
+        ckpt_config(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=800,
+            max_num_batched_tokens=4096,
+            max_model_len=4096,
+            pool_entries={"state": 3},
+            state_checkpoint_interval_tokens=-1,
+            state_checkpoint_demand=False,
+            state_rebuild=rebuild,
+        ),
+        state_runtime=PAGED_COPY_RUNTIME,
+    )
+    lengths = [200, 136, 264, 200, 328, 136, 200, 264, 136, 328, 200, 264]
+    waiting = [list(range(1000 * i, 1000 * i + n)) for i, n in enumerate(lengths)]
+    running, finished, idle = [], 0, 0
+    for _step in range(steps):
+        bm.complete_previous_state_batch()  # every `_schedule` starts so
+        while waiting and len(running) < 3:
+            seq = Sequence(waiting[0], BLOCK, has_per_req_cache=True)
+            hit = bm.can_allocate(seq)
+            if hit < 0:
+                break
+            assert bm.allocate(seq, hit)
+            waiting.pop(0)
+            running.append(seq)
+        if not running:
+            idle += 1 if waiting else 0
+            continue
+        bm.take_state_maintenance_ops()  # this batch's drain
+        done = []
+        for seq in running:  # one chunk each, at most 72 tokens, on the cuts
+            start = seq.num_cached_tokens
+            cut = bm.checkpoint_cut(seq, start, seq.num_prompt_tokens)
+            chunk = min(72, (cut or seq.num_prompt_tokens) - start)
+            seq.num_forwards += 1
+            bm.hash_blocks(seq, chunk, start_tokens=start)
+            seq.num_cached_tokens = start + chunk
+            if seq.num_cached_tokens >= seq.num_prompt_tokens:
+                seq.status = SequenceStatus.FINISHED
+                done.append(seq)
+        bm.state_drain_follows = follow_hint and len(done) < len(running)
+        for seq in done:
+            bm.deallocate(seq)
+            running.remove(seq)
+            finished += 1
+        bm.state_drain_follows = False
+    checkpoints = bm.paged_state_checkpoints
+    return finished, idle, checkpoints.checkpoints_kept, checkpoints.anchors_no_room
+
+
+def test_anchors_are_kept_while_a_batch_is_sure_to_follow():
+    """TW STK2P: 944 / 1108 anchors given up for room against 14096 / 16413
+    kept -- the last free slot went to admission even while other requests
+    were running, whose next batch drains and hands the held slot back. With
+    the scheduler's hint the anchors stay, and nothing stalls."""
+    before = _staggered_replay(follow_hint=False)
+    after = _staggered_replay(follow_hint=True)
+    assert before[0] == after[0] == 12 and before[1] == after[1] == 0
+    assert before[3] == 8 and before[2] == 3  # the room rule alone
+    # Only the very last request, with nothing left running, gives its up.
+    assert after[3] == 1 and after[2] == 11

@@ -351,6 +351,10 @@ class BlockManager:
         # Slots live requests can take (transfer slots are carved off below), kept
         # so callers can tell "all slots busy" from "no slots were ever created".
         self.num_state_slots = int(pool_entries.get(STATE_SLOT_CLASS, 0))
+        # Set by the scheduler while it frees a step's finished requests and
+        # others stay running: a batch follows, which drains (and hands back)
+        # a finished request's slot held for its pending checkpoint.
+        self.state_drain_follows = False
         self.state_slots_per_req = int(pool_per_req.get(STATE_SLOT_CLASS, 1)) or 1
         # A P/D producer's transfer slots, sized by the runner past the live ones:
         # the top of the pool, where a finished request's state waits for its push.
@@ -4195,7 +4199,10 @@ class BlockManager:
             # only while one request's slots stay free besides: the slot goes
             # back after a batch drains it, and if what it holds left no room
             # to admit anyone, no batch would come -- a stall (STK2P).
-            room = (
+            # Room: a request's slots stay free besides, or a batch is sure to
+            # come anyway (`state_drain_follows`, set by the scheduler around
+            # the frees of a step that leaves requests running).
+            room = self.state_drain_follows or (
                 self.state.num_free() + len(seq.state_slots) - 1
                 >= self.state_slots_per_req
             )
