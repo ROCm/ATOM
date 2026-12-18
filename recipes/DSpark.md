@@ -16,6 +16,7 @@ ATOM supports these DSpark drafts:
 | **Kimi-K3** | [Inferact/Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark) (MLA) | `--draft-model` | extra rows in the target's MLA pool | sharded with the target |
 | **Kimi-K3** | [RadixArk/Kimi-K3-DSpark](https://huggingface.co/RadixArk/Kimi-K3-DSpark) (SpecForge DFlash, GQA) | `--draft-model` | its own pool, `--kv_cache_dtype` | not sharded: every rank holds the whole context |
 | **Kimi-K3.1** | [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (speculators, GQA with a 2048-token sliding window) | `--draft-model` | a per-request ring of the last ~2K positions in the KDA state slot, `--kv_cache_dtype`; checkpointed and offloaded with the KDA state | not sharded: every rank holds the window |
+| **Muse Spark Open** | [RadixArk/Muse-Spark-Open-DFlash2](https://huggingface.co/RadixArk/Muse-Spark-Open-DFlash2) | `--draft-model` | its own BF16 pool | validated at DCP1 with attention TP4 and MoE EP4 |
 
 Everything downstream of loading — the parallel block draft, the verify paths,
 and `--dspark-config` knobs — is shared between them. The confidence-scheduled
@@ -27,6 +28,9 @@ The Kimi-K3.1 draft attends in BF16 over its ring and needs a deployment the
 ring can follow: ReplaySSM (the default under speculative decoding), PAGE
 state checkpoints, PP=1, PCP=1 and no P/D disaggregation. Anything else is
 refused at startup.
+
+Muse Spark Open uses seven proposals per block with the fixed-length verify path.
+See the [four-GPU launch recipe](#muse-spark-open-with-dflash2-on-gfx1250).
 
 ## Preparing environment
 
@@ -281,3 +285,26 @@ DSpark matches the plain target's accuracy:
 
 The numbers above are a snapshot. For the latest data tracked across commits, see
 [rocm.github.io/ATOM/benchmark-dashboard](https://rocm.github.io/ATOM/benchmark-dashboard/).
+
+## Muse Spark Open with DFlash2 on gfx1250
+
+The RadixArk checkpoint uses the target embedding and vocabulary head and
+reads the outputs of Muse layers 1, 16, 30, 44 and 59 (zero-based). Each draft
+block contains the known anchor and seven mask positions. The top-16
+candidate selector proposes seven tokens, which ATOM verifies against the
+target's scaled and softcapped logits. The draft keeps its own BF16 KV pages.
+
+With a local Muse Spark Open Quark MXFP4 checkpoint in `MODEL` and
+`RadixArk/Muse-Spark-Open-DFlash2` downloaded to `DRAFT`, start a four-GPU
+server with attention TP4 and MoE EP4.
+
+```bash
+ATOM_ENABLE_GLUON_FUSED_AR=0 AITER_GLUON_FUSED_AR=0 \
+ATOM_USE_TRITON_MOE=0 ATOM_USE_TRITON_MOE_DECODE=0 ATOM_USE_TRITON_MOE_A4W4=0 \
+python -m atom.entrypoints.openai_server \
+  --model "$MODEL" -tp 4 --enable-expert-parallel --kv-cache-dtype bf16 \
+  --method dspark --draft-model "$DRAFT" --num-speculative-tokens 7 \
+  --spec-decode-kv-cache-dtype bf16 --max-model-len 32768 --max-num-seqs 64 \
+  --cudagraph-capture-sizes '[1,2,4,8,16,32,48,64]' \
+  --max-num-batched-tokens 2048 --gpu-memory-utilization 0.60
+```
