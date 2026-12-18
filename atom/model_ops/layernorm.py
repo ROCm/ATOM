@@ -878,6 +878,8 @@ def _gemma_rmsnorm_triton_kernel(
     HAS_RESIDUAL: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_N)
     mask = cols < N
@@ -1551,6 +1553,10 @@ def _fused_qk_norm_single_kernel(
     XBLOCK: tl.constexpr,
 ):
     """Fused Q/K RMSNorm in a single kernel launch (out-of-place)."""
+    # FP32 math, as eager Triton types this Python float. Inductor types it FP64
+    # when the kernel runs inside a compiled model, which would promote the
+    # normalization to FP64 there and round it to BF16 differently.
+    eps = tl.cast(eps, tl.float32)
     num_q_rows = num_tokens * num_q_heads
     total_rows = num_tokens * (num_q_heads + num_k_heads)
 
@@ -1932,6 +1938,8 @@ def _fused_dual_rmsnorm_cat_kernel(
     eps,
     BLOCK_H: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H

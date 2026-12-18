@@ -27,6 +27,8 @@ def _engram_post_wkv_kernel(
     BLOCK: tl.constexpr,
     HAS_MASK: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0).to(tl.int64)
     token, branch = row // HC, row % HC
     col = tl.arange(0, BLOCK)

@@ -16,6 +16,10 @@ def _rmsnorm_nw_kernel(
     eps,
     RBLOCK: tl.constexpr,
 ):
+    # FP32 math, as eager Triton types this Python float. Inductor types it FP64
+    # when the kernel runs inside a compiled model, which would promote the
+    # normalization to FP64 there and round it to BF16 differently.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0)
     cols = tl.arange(0, RBLOCK)
     mask = cols < D
