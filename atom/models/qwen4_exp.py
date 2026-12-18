@@ -808,11 +808,13 @@ class Qwen4ExpLinearAttention(nn.Module):
             x, x_scale = self.norm.forward_quant(
                 core_attn_out, z, self.out_proj.params_dtype
             )
-        else:
-            x, x_scale = self.norm(core_attn_out, z), None
+            if rows is not None:
+                return rows.project_scatter(self.out_proj, x, x_scale)
+            return self.out_proj(x, x_scale=x_scale)
+        x = self.norm(core_attn_out, z)
         if rows is not None:
-            return rows.project_scatter(self.out_proj, x, x_scale)
-        return self.out_proj(x, x_scale=x_scale)
+            return rows.project_scatter(self.out_proj, x)
+        return self.out_proj(x)
 
 
 class _SequenceParallel(TpRowShard):
@@ -854,9 +856,11 @@ class _SequenceParallel(TpRowShard):
             self.sdma_chunks = chunk_count(self.chunk)
         # Each SDMA overlap is taken from the row count where it pays.
         self.overlap_projections = self.sdma is not None and projection_overlap(
-            self.chunk
+            self.chunk, self.sdma.world
         )
-        self.route_locally = self.sdma is not None and local_routing(self.chunk)
+        self.route_locally = self.sdma is not None and local_routing(
+            self.chunk, self.sdma.world
+        )
         # The all-gather `mix_gather(defer_wait=True)` left for `project_input`.
         self._ag_writer = None
 
@@ -999,15 +1003,18 @@ class _SequenceParallel(TpRowShard):
         Over SDMA the projection runs in row chunks, each pushed as soon as it
         is computed (the peers' rows first), so the transfers run under the
         projection of the rest."""
-        if not self.overlap_projections:
-            return self.scatter(proj(x, x_scale=x_scale))
 
-        def rows(r0: int, r1: int) -> torch.Tensor:
-            scale = None if x_scale is None else x_scale[r0:r1]
-            return proj(x[r0:r1], x_scale=scale)
+        # As the layer would call it: `x_scale` only for a quantized input.
+        def call(r0: int, r1: int) -> torch.Tensor:
+            if x_scale is None:
+                return proj(x[r0:r1])
+            return proj(x[r0:r1], x_scale=x_scale[r0:r1])
+
+        if not self.overlap_projections:
+            return self.scatter(call(0, x.shape[0]))
 
         return self.sdma.reduce_scatter(
-            rows, self.chunk, self.sdma_chunks, num_tokens=self.num_tokens
+            call, self.chunk, self.sdma_chunks, num_tokens=self.num_tokens
         )
 
     @classmethod

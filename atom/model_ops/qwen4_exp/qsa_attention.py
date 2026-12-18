@@ -721,12 +721,13 @@ class Qwen4ExpAttention(nn.Module):
             gated, gated_scale = sigmoid_mul_quant(
                 attn_out.reshape(num_tokens, -1), gate, self.o_proj.params_dtype
             )
-        else:
-            gated = sigmoid_mul(attn_out.reshape(num_tokens, -1), gate)
-            gated_scale = None
+            if rows is not None:
+                return rows.project_scatter(self.o_proj, gated, gated_scale)
+            return self.o_proj(gated, x_scale=gated_scale)
+        gated = sigmoid_mul(attn_out.reshape(num_tokens, -1), gate)
         if rows is not None:
-            return rows.project_scatter(self.o_proj, gated, gated_scale)
-        return self.o_proj(gated, x_scale=gated_scale)
+            return rows.project_scatter(self.o_proj, gated)
+        return self.o_proj(gated)
 
     def _flydsl_attention(self, query, key, value, plan, qsa):
         """aiter FlyDSL sparse attention for an eager prefill, or None for the

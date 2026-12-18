@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""SDMA setup over a 2-rank gloo group with a stand-in aiter `SdmaComm`: a
-failure on one rank makes every rank fall back to RCCL, in step (no rank left
-in a collective the others skipped), with mori's queues freed where they were
-set up."""
+"""SDMA setup over a 2-rank gloo group with a stand-in aiter `SdmaComm`: every
+rank that set up zeroes its signal counters; a failure on one rank makes every
+rank fall back to RCCL, in step (no rank left in a collective the others
+skipped), with mori's queues freed where they were set up."""
 
 import sys
 import types
@@ -84,7 +84,9 @@ def _rank(rank, init_file, fail, results):
     from atom.model_ops.qwen4_exp import sp_sdma
 
     sp_sdma._local_unavailable_reason = lambda: None
-    sp_sdma._build_kernels = lambda rank, world: (None,) * 5
+    sp_sdma._build_kernels = lambda rank, world: (None,) * 6
+    # A rank with a queue zeroes its signal counters before the agreement.
+    sp_sdma._MoriSdma.reset = lambda self: events.append("reset")
     torch.cuda.current_device = lambda: 0
     collectives = sp_sdma.get_sdma_collectives(64, 8, torch.bfloat16, dist.group.WORLD)
     # Every rank is still in step: the next collective completes.
@@ -97,12 +99,15 @@ def _rank(rank, init_file, fail, results):
 @pytest.mark.parametrize(
     "fail,events",
     [
+        # Every rank sets up, zeroes its counters and keeps SDMA.
+        ("", [["commit", "reset"], ["commit", "reset"]]),
         # Rank 1 cannot construct it: nobody enters the collective commit.
-        ("init", []),
-        # Rank 1 got no SDMA queue: every rank frees its committed setup.
-        ("queues", ["commit", "close"]),
+        ("init", [[], []]),
+        # Rank 1 got no SDMA queue: rank 0 sets up and zeroes its counters,
+        # then every rank frees its committed setup.
+        ("queues", [["commit", "reset", "close"], ["commit", "close"]]),
         # Rank 0 cannot get mori's uid: nobody enters the uid broadcast.
-        ("uid", []),
+        ("uid", [[], []]),
     ],
 )
 def test_one_rank_failing_falls_back_on_all(monkeypatch, tmp_path, fail, events):
@@ -117,4 +122,5 @@ def test_one_rank_failing_falls_back_on_all(monkeypatch, tmp_path, fail, events)
         for p in ctx.processes:
             p.kill()
         pytest.fail("a rank is stuck in a setup collective")
-    assert dict(results) == {r: ([True] * WORLD, events) for r in range(WORLD)}
+    fell_back = [fail != ""] * WORLD
+    assert dict(results) == {r: (fell_back, events[r]) for r in range(WORLD)}

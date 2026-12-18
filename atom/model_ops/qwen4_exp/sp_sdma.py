@@ -643,19 +643,22 @@ def chunk_count(local_rows: int) -> int:
 # GPU is the bottleneck and the overlaps win (4k: -17 ms, 12k: -15 ms, 16k:
 # -21 ms). Measured: projections alone -9 ms at 1792 rows, routing alone
 # +12 ms at 1536 rows and -7 ms at 2048 rows a rank.
+# Measured at TP2 only: other TP sizes keep the plain collectives until their
+# own crossover is measured.
 PROJECTION_OVERLAP_MIN_ROWS = 1792
 LOCAL_ROUTING_MIN_ROWS = 2048
+OVERLAP_TP_SIZES = (2,)
 
 
-def projection_overlap(local_rows: int) -> bool:
-    """Whether, at `local_rows` rows a rank, the attention / GDN input
-    projection starts on this rank's rows under the all-gather and the output
-    projection is produced chunk by chunk into the reduce-scatter. Depends on
-    the row count only, so every rank agrees."""
-    return local_rows >= PROJECTION_OVERLAP_MIN_ROWS
+def projection_overlap(local_rows: int, world: int) -> bool:
+    """Whether, at `local_rows` rows a rank of `world`, the attention / GDN
+    input projection starts on this rank's rows under the all-gather and the
+    output projection is produced chunk by chunk into the reduce-scatter.
+    Depends on the shape only, so every rank agrees."""
+    return world in OVERLAP_TP_SIZES and local_rows >= PROJECTION_OVERLAP_MIN_ROWS
 
 
-def local_routing(local_rows: int) -> bool:
-    """Whether, at `local_rows` rows a rank, each rank routes its own MoE rows
-    under their all-gather. Depends on the row count only."""
-    return local_rows >= LOCAL_ROUTING_MIN_ROWS
+def local_routing(local_rows: int, world: int) -> bool:
+    """Whether, at `local_rows` rows a rank of `world`, each rank routes its
+    own MoE rows under their all-gather. Depends on the shape only."""
+    return world in OVERLAP_TP_SIZES and local_rows >= LOCAL_ROUTING_MIN_ROWS

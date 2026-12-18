@@ -16,7 +16,6 @@ from aiter import (
     gemm_a8w8_blockscale,
     gemm_a8w8_blockscale_bpreshuffle,
     gemm_a8w8_bpreshuffle,
-    gemm_a8w8_bpreshuffle_out,
     get_hip_quant,
 )
 
@@ -1878,6 +1877,10 @@ class LinearBase(nn.Module):
                     )
                 else:
                     if out is not None:
+                        # Only this path needs aiter#6437; any other model
+                        # keeps importing on an aiter without it.
+                        from aiter import gemm_a8w8_bpreshuffle_out
+
                         assert otype == dtypes.bf16, "the FP8 out= GEMM writes bf16"
                         gemm_a8w8_bpreshuffle_out(
                             out, x, self.weight, x_scale, self.weight_scale

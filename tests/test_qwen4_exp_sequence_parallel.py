@@ -427,21 +427,20 @@ class _FakeProj:
         return out
 
 
-@pytest.mark.parametrize("overlap", [True, False])
+# Per-rank rows: 514, 257, 2 and 1791 below the projection overlap; 1792 and
+# 3001 at TP2 from it; 7500 at TP4, where it is not measured.
 @pytest.mark.parametrize("rows_out", [False, True])
 @pytest.mark.parametrize(
-    "world,tokens", [(2, 1027), (4, 1027), (4, 5), (2, 6001), (4, 4099)]
+    "world,tokens",
+    [(2, 1027), (4, 1027), (4, 5), (2, 3582), (2, 3584), (2, 6001), (4, 30000)],
 )
-def test_sdma_sub_layer_projections_match_rccl(
-    ranks, monkeypatch, world, tokens, rows_out, overlap
-):
+def test_sdma_sub_layer_projections_match_rccl(ranks, world, tokens, rows_out):
     """Over SDMA the sub-layer's input projection runs on this rank's rows
     before waiting for the peers' (`project_input`), and its output projection
     is produced chunk by chunk, the peers' rows first (`project_scatter`),
-    where `projection_overlap` takes it at this row count; otherwise the
-    output projection runs whole before its reduce-scatter. Both must equal
-    the RCCL path, padding-only ranks included."""
-    monkeypatch.setattr(qwen4_exp, "projection_overlap", lambda rows: overlap)
+    from 1792 rows a rank at TP2; otherwise the output projection runs whole
+    before its reduce-scatter. Both must equal the RCCL path, padding-only
+    ranks included."""
     # A multiple of 8 wide: `project_input` writes in place only where each
     # row range of the output starts 16-byte aligned.
     hidden, width = 6, 8
@@ -479,6 +478,7 @@ def test_sdma_sub_layer_projections_match_rccl(
         # into the gathered output where the layer can.
         assert [e[1] for e in events[:wait] if e[0] == "proj"] == ([own] if own else [])
         produced = [i for i, e in enumerate(events) if e[0] == "produce"]
+        overlap = world == 2 and chunk >= 1792
         assert bool(produced) == overlap
         if overlap:
             inputs = [e for e in events[: produced[0]] if e[0] == "proj"]
@@ -511,6 +511,81 @@ def _route_rows(rows):
         dim=1,
     )
     return weights, ids
+
+
+class _FakeMlp:
+    """A routed MoE block whose experts scale each row by its first route
+    weight; `routed` records the rows `forward_routed` received."""
+
+    def __init__(self):
+        self.routed = []
+
+    def sp_router(self):
+        return _route_rows
+
+    def forward_routed(self, hidden_states, weights, ids):
+        self.routed.append(hidden_states.shape[0])
+        return hidden_states * weights[:, :1].double()
+
+    def __call__(self, hidden_states, reduce_results=True):
+        weights, _ = _route_rows(hidden_states)
+        return hidden_states * weights[:, :1].double()
+
+
+# Per-rank rows at TP2: 514 (neither overlap), 1792 (projections only), 2048
+# and 3001 (both); 7500 at TP4, where neither is measured.
+@pytest.mark.parametrize(
+    "world,tokens", [(2, 1027), (2, 3584), (2, 4096), (2, 6001), (4, 30000)]
+)
+def test_decoder_layer_takes_each_sdma_overlap_from_its_gate(ranks, world, tokens):
+    """A fused decoder layer over SDMA defers the attention input's
+    all-gather wait to its first projection with the projection overlap, and
+    routes each rank's MoE rows under their all-gather with local routing,
+    each from its row count at TP2; the result equals the RCCL layer's."""
+    hidden = 6
+    torch.manual_seed(0)
+    streams = torch.randn(tokens, 2 * hidden, dtype=torch.float64)
+    w_in = torch.randn(hidden, hidden, dtype=torch.float64)
+    w_out = torch.randn(world, hidden, hidden, dtype=torch.float64)
+
+    def on_rank(rank):
+        results = []
+        for sdma in (False, True):
+            events, mlp = [], _FakeMlp()
+            sp = qwen4_exp._SequenceParallel(
+                tokens, world, rank, _FakeSdma(world, hidden, events) if sdma else None
+            )
+
+            def attn(mixed, quantized, rows, events=events):
+                y = rows.project_input(_FakeProj(w_in, events), mixed)
+                return rows.project_scatter(_FakeProj(w_out[rank], events), y)
+
+            layer = SimpleNamespace(
+                fused_hc=True,
+                ple=None,
+                layer_type="linear_attention",
+                linear_attn=attn,
+                mlp=mlp,
+                tp_size=world,
+                attn_hyper_connection=_FakeHyperConnection(),
+                mlp_hyper_connection=_FakeHyperConnection(),
+            )
+            h, (moe, raw) = qwen4_exp.Qwen4ExpDecoderLayer.forward(
+                layer, None, sp.shard(streams), None, None, sp
+            )
+            if isinstance(moe, qwen4_exp.PendingReduceScatter):
+                moe = moe.result()
+            results.append((h, moe, raw, events, mlp.routed))
+        return results
+
+    chunk = -(-tokens // world)
+    for (*rccl, _, _), (*sdma, events, routed) in ranks(world, on_rank):
+        for a, b in zip(rccl, sdma):
+            assert torch.equal(a, b)
+        first_proj = next(i for i, e in enumerate(events) if e[0] == "proj")
+        deferred = events.index(("wait",)) > first_proj
+        assert deferred == (world == 2 and chunk >= 1792)
+        assert bool(routed) == (world == 2 and chunk >= 2048)
 
 
 _ROW_LOCAL_MOE = {
