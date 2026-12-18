@@ -540,6 +540,17 @@ def get_max_tokens_across_dispatchers(input: torch.Tensor) -> int:
     return input.item()
 
 
+def routing_folds_routed_scale(layer) -> bool:
+    """Whether ``routed_scaling_factor`` is folded into the routing weights
+    (the sigmoid route) rather than applied by the model afterwards: when the
+    layer fuses its shared expert into the routed table, whether routing
+    appends the shared column itself (LEGACY_AITER) or the all2all dispatch
+    appends it later (LOCAL_REPLICA / EPLB_ROUTED). The one place that decides
+    it: `_select_logical` passes it to the route and MiniMax-M3's combine skips
+    its own scaling on it."""
+    return layer.num_fused_shared_experts > 0
+
+
 def _select_logical(
     layer: torch.nn.Module,
     x: torch.Tensor,
@@ -564,8 +575,7 @@ def _select_logical(
         num_fused_shared_experts=num_fused_shared_experts,
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
-        # Fold the routed scale whenever the shared expert is fused, by dispatch too.
-        fold_routed_scale=layer.num_fused_shared_experts > 0,
+        fold_routed_scale=routing_folds_routed_scale(layer),
     )
 
 
@@ -2276,6 +2286,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             x,
             router_logits,
             layout.num_routed,
+            # The all2all layouts append the shared column in `place_experts`;
+            # the routed scale is still folded (`routing_folds_routed_scale`).
             0 if layout.uses_all2all_fusion else layer.num_fused_shared_experts,
         )
 
@@ -6003,6 +6015,10 @@ class FusedMoE(torch.nn.Module):
         routed_scaling_factor: float = 1.0,
         fold_routed_scale: bool = False,
     ):
+        # fold_routed_scale (`routing_folds_routed_scale`): the non-grouped
+        # sigmoid route folds routed_scaling_factor even when the shared column
+        # is appended later by the dispatch. Grouped top-k always folds it and
+        # softmax never takes it, so neither reads this flag.
 
         # custom_routing_function takes precedence (e.g. DeepSeek-V4 hash routing
         # in the first 3 layers, where topk_ids are looked up from a per-token
@@ -6071,8 +6087,8 @@ class FusedMoE(torch.nn.Module):
                     )
 
                 # MiniMax-M3 applies the routed scale outside MoE unless its
-                # shared experts are fused (here or by the all2all dispatch);
-                # DeepSeek-V4 folds it into routing.
+                # shared expert is fused (here or by the all2all dispatch:
+                # `routing_folds_routed_scale`); DeepSeek-V4 folds it into routing.
                 route_scale = (
                     routed_scaling_factor
                     if fuse_shared

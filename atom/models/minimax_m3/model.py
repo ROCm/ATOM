@@ -60,7 +60,7 @@ from atom.model_ops.module_dispatch_ops import (
     tp_mega_next_norm_mxfp8_op,
     tp_mega_next_norm_op,
 )
-from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
+from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, routing_folds_routed_scale
 from atom.model_ops.swiglu_oai import (
     swiglu_oai_mxfp8_fusable,
     swiglu_oai_mxfp8_supported,
@@ -505,6 +505,9 @@ class MiniMaxM3MoE(nn.Module):
         self.fuse_shared_experts = (
             getattr(self.experts, "num_fused_shared_experts", 0) > 0
         )
+        # Whether routing already folded routed_scaling_factor; `combine` then
+        # skips it. Read from the one place routing decides it.
+        self.routing_folds_routed_scale = routing_folds_routed_scale(self.experts)
         # TP MegaMoE: the shared expert in AITER's layout, and the backend
         # `initialize_sp_mega_moe` attaches.
         self.tp_mega = _tp_mega_layer(config, layer_id)
@@ -742,7 +745,7 @@ class MiniMaxM3MoE(nn.Module):
     ) -> torch.Tensor:
         """The routed experts' output scaled, plus the shared expert's, in place on
         ``routed_output`` (SP prefill's FlyDSL chain output too)."""
-        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
+        if not self.routing_folds_routed_scale and self.routed_scaling_factor != 1.0:
             routed_output.mul_(self.routed_scaling_factor)
         if shared_output is not None:
             routed_output.add_(shared_output)
