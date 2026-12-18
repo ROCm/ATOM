@@ -126,8 +126,8 @@ def _validate_one_tool(tool: Any, index: int, budget: list) -> str:
     except ValueError as exc:
         raise ValueError(f"tools[{index}].{exc}") from exc
     try:
-        # A reachable subschema without a finite value: walle (Kimi Vendor
-        # Verifier) refuses it, even behind an optional property.
+        # A $ref the walk reaches (properties, items, anyOf) naming a schema
+        # without a finite value: walle (Kimi Vendor Verifier) refuses it.
         check_schema_terminates(fn.get("parameters"), budget)
     except ValueError as exc:
         raise ValueError(f"tools[{index}].function.parameters: {exc}") from exc

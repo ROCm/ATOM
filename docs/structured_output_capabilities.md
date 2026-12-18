@@ -230,24 +230,26 @@ Vendor Verifier checks servers against (`TraverseAndCheckRefs` and
 never more strictly: even where the parameters have a finite value, such as a
 loop behind an optional property. It applies on every model: it reads only the
 client's schema, whichever model serves the tool, and refuses no schema walle
-admits. Every `$ref` reached from the root through
-`properties` (unless `required` is an empty list; not a property named `$defs`
-or `additionalProperties`, which walle skips), `items` and `anyOf` branches
-that can end must name a schema with a finite value, where a `type` besides
-`object` and `array` ends a schema whatever else it says, an object needs its
-required, declared properties, an array with a positive `minItems` its
-`items`, and of `anyOf` branches one must end; `allOf`, `oneOf`, `prefixItems`
-and `additionalProperties` are neither walked nor read, as in walle. A
-typeless schema with `properties`, `required` or `additionalProperties` is
-read as an object, and one with `items`, `prefixItems`, `minItems` or
-`maxItems` as an array; where it has both, either reading that ends is enough
-(walle reads it as an object). Other contradictions are not refused. A `$ref`
-to an `$anchor`, through an array index or longer than 4 KiB is read as
-ending. A schema with a nested `$id` (which rebases its references), or nested
-past Python's recursion limit, is admitted, as is everything after the check
-has spent 16,384 units on a request's tools (a schema evaluated, a list entry
-read there, or a child taken by the walk that finds the refusal; the walk that
-collects each tool's `$ref`s reads each schema once and is not counted).
+admits. Every `$ref` reached from the root through `properties` (unless
+`required` is an empty list; not a property named `$defs` or
+`additionalProperties`, which walle skips), `items` and `anyOf` branches
+(those that can end, or all when none can) must name a schema with a finite
+value, where a `type` besides `object` and `array` ends a schema whatever else
+it says, as does a `const` or `enum`, an object needs its required, declared
+properties, an array with a positive `minItems` its `items`, and of `anyOf`
+branches one must end; `allOf` and `oneOf` are neither walked nor read, as in
+walle, and `prefixItems` and `additionalProperties` are read only as the shape
+of a typeless schema. A typeless schema with `properties`, `required` or
+`additionalProperties` is read as an object, and one with `items`,
+`prefixItems`, `minItems` or `maxItems` as an array; where it has both, either
+reading that ends is enough (walle reads it as an object). Other
+contradictions are not refused. A `$ref` to an `$anchor`, through an array
+index or longer than 4 KiB is read as ending. A schema with a nested `$id`
+(which rebases its references), or nested past Python's recursion limit, is
+admitted, as is everything after the check has spent 16,384 units on a
+request's tools (a schema evaluated, a list entry read there, or a child taken
+by the walk that finds the refusal; the walk that collects each tool's `$ref`s
+reads each schema once and is not counted).
 
 Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
 walle's reading of it: an undeclared `required` name is not required where

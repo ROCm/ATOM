@@ -973,6 +973,11 @@ _UNENDING = {
         "anyOf": [_obj(node=_ref("Loop")), {"type": "null"}],
         "$defs": {"Loop": _LOOP},
     },
+    # An anyOf none of whose branches ends: walle walks its branches too.
+    "loop_inside_an_any_of_without_a_way_out": {
+        **_obj(x={"anyOf": [_ref("Loop")]}),
+        "$defs": {"Loop": _LOOP},
+    },
     # Only a nested $id rebases refs; one at the root does not.
     "root_id": {
         **_obj(node=_ref("N")),
