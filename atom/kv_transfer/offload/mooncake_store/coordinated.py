@@ -538,6 +538,21 @@ class CoordinatedStoreMixin:
                 self._coord_writing.add(digest)
             self.coordinator_stats["writes"] += 1
 
+    def _coord_write_cut(self, seq, written: int, end: int) -> None:
+        """A write-back's late save covers only ``[.., written)`` of the run
+        ending at `end` (a block of it evicted since the grant, or nothing
+        resident): the chunks past the cut failed."""
+        chunk = int(self.chunk_size)
+        first, last = written // chunk, end // chunk
+        if first >= last:
+            return
+        hashes = prompt_chunk_hashes(seq, chunk)
+        cut = [chunk_digest(hashes, index) for index in range(first, last)]
+        cut = [digest for digest in cut if digest in self._coord_writing]
+        if cut:
+            self.coordinator_stats["writes_cut"] += len(cut)
+            self._coord_write_done(cut, False)
+
     def _coord_write_done(
         self, digests, succeeded: bool | None, now: float | None = None
     ) -> None:

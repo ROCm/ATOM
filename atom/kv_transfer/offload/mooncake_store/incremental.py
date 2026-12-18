@@ -841,6 +841,13 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             if record is not None and record.seq is seq:
                 self._incr_drop(sid)
                 self.incremental_stats["prewrite_truncated_dropped"] += 1
+            if self._coord:
+                # A granted run cut short: its chunks past the cut get no
+                # terminal from this save, so they are failed writes now --
+                # asked for again (a pin kept), not WRITING until the
+                # coordinator's deadline with their pins held all along.
+                written = int(source[0]) if source is not None else int(saved)
+                self._coord_write_cut(seq, written, int(aligned))
         return source
 
     # -- removals ------------------------------------------------------------

@@ -1526,3 +1526,51 @@ def test_write_back_pool_handling_alone_cannot_collapse_hybrid_hbm_hits(blocks):
     handled = _hybrid_hits(blocks, write_backs=True)
     assert plain > 0
     assert handled >= 0.8 * plain, (plain, handled)
+
+
+def test_a_write_back_cut_short_fails_its_tail_instead_of_holding_it():
+    """TW STK2P: writes_timed_out 1510, pins at the cap all run. A granted run
+    whose first chunk lost a block between the grant and the late save is
+    cut there; the pinned chunk after it got no terminal -- WRITING until the
+    coordinator's deadline, its pin held. Now it fails at once, keeps its pin
+    and is granted again."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0")
+    seq = _computed(m0, list(range(16)))
+    table = list(seq.block_table)
+    p0.update_state_after_alloc(seq)
+    seq.num_cached_tokens = 16
+    p0.request_finished(seq)
+    m0.deallocate(seq)
+    head, tail = _digests(seq, 0, 2)
+    p0._coord_known_stored(head)  # cold unpinned; then gone from the Store
+    p0._incr_tail = 1.0
+    p0.build_connector_meta()  # both cold, only `tail` pinned
+    assert set(p0._coord_pins) == {tail}
+    p0._incr_tail = 0.0
+    hub.step()  # WRITE both: the Store lacks them
+    emit = p0._coord_emit_writes
+
+    def emit_then_evict(now):
+        emit(now)
+        if head in p0._coord_writing:
+            m0.kv.allocate(table[0])  # the head's first block, before the save
+
+    p0._coord_emit_writes = emit_then_evict
+    meta = p0.build_connector_meta()
+    p0._coord_emit_writes = emit
+    assert _saves(meta) == []  # nothing resident from the run's start
+    assert tail not in p0._coord_writing  # failed, not held until a deadline
+    assert tail in p0._coord_pins and p0.coordinator_stats["writes_cut"] == 1
+    p0.build_connector_meta()
+    hub.step()
+    assert hub.core.stats["writes_failed"] == 1
+    assert hub.core.stats["writes_timed_out"] == 0
+    hub.now += coord_mod._REGRANT_BACKOFF_S + 1
+    hub.step()  # granted again
+    meta = p0.build_connector_meta()
+    [save] = _saves(meta)
+    assert save.save_spec.skip_leading_tokens == CHUNK  # from the tail's own start
+    _complete(p0, m0, meta)
+    assert p0._coord_pins == {} and not p0._coord_writing
