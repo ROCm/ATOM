@@ -172,15 +172,29 @@ KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 PD_UNPULLED_SOURCE_TIMEOUT_S = 300.0
 # A source given back without a completed send is remembered this long, and up
 # to this many of them (oldest dropped first), so a write request that still
-# comes for one is refused at once. Forgotten, that request fails as well, after
-# waiting PREFILL_LOOKUP_TIMEOUT in a send worker for a save that is gone. Not
-# for longer: a legacy transfer id is the producer's sequence id, which a
-# front-end worker, a gRPC Session window or the API process of a server with
-# --grpc-port issues again after 2^24 newer requests, and the request that
-# gets it is to be served. The time is the router's default request timeout,
-# past which the router has given the request up.
+# comes for one is refused at once. Forgotten, that request fails as well where
+# the rank knows a source by more than the request: a TP-TP rank and a PP
+# prefill's stage 0 wait PREFILL_LOOKUP_TIMEOUT in a send worker for a save, or
+# for word of the prefill's end, that does not come (`_holds_source`), and a
+# stage's send process for the stage's READY, dropped with the source. A PP
+# stage past 0 that sends in process reads the blocks the request names, and
+# serves a request for a source it has forgotten: one that reaches it this
+# long after stage 0 gave the source back, from a decode rank stage 0 served
+# before that (decode needs every stage's write, and stage 0 writes nothing of
+# a source it does not hold). Not for longer: a legacy transfer id is the
+# producer's sequence id, which a front-end worker, a gRPC Session window or
+# the API process of a server with --grpc-port issues again after 2^24 newer
+# requests, and the request that gets it is to be served. The time is the
+# router's default request timeout, past which the router has given the
+# request up.
 PD_RETIRED_SOURCE_TTL_S = 1800.0
 PD_RETIRED_SOURCES_MAX = 1 << 16
+# A PP prefill's stage 0 gives a source back only once every other stage told
+# it that it writes none of it (`_retire_unpulled_sources`). It asks a stage
+# that has not answered again this often, and logs the wait once it has lasted
+# this long.
+PD_RETIRE_ASK_INTERVAL_S = 5.0
+PD_RETIRE_STALL_LOG_S = 30.0
 # How often the consumer's write-request thread polls the compute-stream events
 # its queued write requests wait for (`_wait_write_fences`).
 WRITE_FENCE_POLL_S = 0.0002
@@ -389,6 +403,13 @@ PD_META_TIMEOUT_MS = 10_000
 # PP-prefill only: consumer tells stage-0 a request's KV is fully received from
 # every stage, so stage-0 may reuse the shared page table (see _record_release).
 MSG_RELEASE = b"release"
+# PP-prefill only, between the stages of one prefill. Stage 0, about to give
+# back sources whose releases are overdue, tells every other stage to refuse
+# later write requests of them (see _retire_for_stage_0) ...
+MSG_RETIRE_SOURCE = b"retire_source"
+# ... and each stage answers once no write request of one is queued or running
+# there: stage 0 gives a source back when all have (see _record_stage_retired).
+MSG_SOURCE_RETIRED = b"source_retired"
 
 
 # ---------------------------------------------------------------------------
@@ -1382,23 +1403,58 @@ class _RdmaBatch:
         return True
 
 
+class _SourceRetirement:
+    """A PP prefill's stage 0 giving one source back: the stages that have not
+    yet said they write none of it, since when it waits for them, and when it
+    last asked them."""
+
+    __slots__ = ("asked_at", "logged", "pending", "since")
+
+    def __init__(self, pending: set[int], now: float) -> None:
+        self.pending = pending
+        self.since = self.asked_at = now
+        self.logged = False
+
+
 class _SourceLife:
-    """A producer rank's saved prefills between their save and a completed send
-    (TP-TP legacy sends; read and written under ``_completed_prefills_lock``)."""
+    """A producer rank's finished prefills between their end and a completed
+    legacy send: at TP-TP its saved prefills, at a PP prefill's stage 0 the
+    prefills no decode rank has released yet. Every PP stage keeps its write
+    requests in flight and the sources stage 0 gave back. Read and written
+    under ``_completed_prefills_lock``."""
 
     def __init__(self) -> None:
-        # When each saved prefill with no write request of its own was cached,
-        # or last written from (time.monotonic()).
+        # When each saved prefill (at a PP prefill's stage 0: each awaited one)
+        # with no write request of its own queued or running was cached, or
+        # last written from (time.monotonic()), oldest first (`restart_clock`).
         self.unpulled_since: dict[ReqId, float] = {}
         # Write requests received and not yet ended, per transfer: a source
-        # with one is never given back.
+        # with one has no clock and is never given back.
         self.writers: dict[TransferId, int] = {}
         # Transfers one of whose writes failed while others still ran.
         self.failed: set[TransferId] = set()
         # When each source given back without a completed send was, oldest
         # first: a write request for one is refused, until it is forgotten
-        # (`_forget_old_retired_sources`) or its id is saved again.
+        # (`_forget_old_retired_sources`) or its id is saved or awaited again.
         self.retired: dict[TransferId, float] = {}
+        # A PP prefill's stage 0: the finished prefills that wait for the
+        # decode ranks' releases (`await_release`); `unpulled_since` is their
+        # clock too, and stage 0 serves a write request for these alone
+        # (`_holds_source`).
+        self.awaiting_release: set[TransferId] = set()
+        # A PP prefill's stage 0: the sources it gives back, their releases
+        # overdue, until every other stage answered; the one asked longest ago
+        # first (`_retire_unpulled_sources`).
+        self.retiring: dict[TransferId, _SourceRetirement] = {}
+        # A PP stage past 0: the sources stage 0 gives back while a write
+        # request of theirs is queued or running here; stage 0 is answered
+        # when the last one ended (`_legacy_write_ended`).
+        self.answer_after_write: set[TransferId] = set()
+
+    def restart_clock(self, transfer_id: TransferId, now: float) -> None:
+        """Count ``transfer_id``'s wait from ``now``, as the newest clock."""
+        self.unpulled_since.pop(transfer_id, None)
+        self.unpulled_since[transfer_id] = now
 
 
 class _SendTransfer(threading.local):
@@ -1670,8 +1726,8 @@ class MooncakeConnector(KVConnectorBase):
         self._admission_results: set[ConnectorCompletion] = set()
         self._transfer_refcount: dict[ReqId, int] = {}
         self._transfer_refcount_lock = threading.Lock()
-        # Saved prefills between their save and a completed send
-        # (`_retire_unpulled_sources`).
+        # Finished prefills between their end and a completed send, and the
+        # write requests in flight (`_SourceLife`).
         self._source_life = _SourceLife()
 
         # --- Consumer: pending receive tracking ---
@@ -1714,7 +1770,9 @@ class MooncakeConnector(KVConnectorBase):
         # table until every stage has written the KV out.
         self._release_targets: dict[ReqId, tuple[str, int, int]] = {}
         self._release_count: dict[TransferId, int] = {}
-        self._released_transfers: set[TransferId] = set()
+        # When each transfer was released, by its decode ranks or by the
+        # bound, oldest first (`_forget_old_releases`).
+        self._released_transfers: dict[TransferId, float] = {}
         # Filled in by the listener thread once it has actually bound. Picking a
         # free port here and binding it later leaves a window in which any of
         # the other ranks starting up on this node can take it, and the loser
@@ -2354,11 +2412,11 @@ class MooncakeConnector(KVConnectorBase):
                     life.retired.pop(transfer_id, None)
                     # A write request already waiting for it stops the clock.
                     if transfer_id not in life.writers:
-                        life.unpulled_since[transfer_id] = now
+                        life.restart_clock(transfer_id, now)
             self._completed_prefills_cv.notify_all()
 
     # -----------------------------------------------------------------
-    # Producer: a saved prefill no send completes for
+    # Producer: a finished prefill no send completes for
     # -----------------------------------------------------------------
     #
     # The scheduler frees a finished request's source once this rank reports
@@ -2375,6 +2433,23 @@ class MooncakeConnector(KVConnectorBase):
     # page either. A save under the id of a source given back is a later
     # request's (sequence ids come round again) and ends the refusal, so that
     # request is served.
+    #
+    # A PP stage keeps no saved prefill: it reads the blocks a write request
+    # names, in the page table stage 0 owns, and the head frees a request on
+    # stage 0's report alone. Stage 0 made that report on the decode ranks'
+    # releases, which a rank sends after every stage's write of it, and waited
+    # for them for good. It waits `unpulled_source_timeout_s` for them now,
+    # counted from the end of the prefill and again from the end of each write
+    # request it served, and then gives the source back in two steps, because
+    # another stage may still hold a write request of it: it refuses later
+    # write requests and tells every other stage to (`MSG_RETIRE_SOURCE`), and
+    # reports only once each answered that no write request of the source is
+    # queued or running there (`MSG_SOURCE_RETIRED`). A source some stage does
+    # not answer for stays held, as every such source was before. Stage 0 also
+    # serves a write request only for a prefill it awaits the releases of
+    # (`_holds_source`), so no decode rank gets every stage's write of a source
+    # stage 0 does not hold. What a stage past 0 does with a write request once
+    # it forgot a give-back is said at `PD_RETIRED_SOURCE_TTL_S`.
     #
     # One case stays as it was. A write request is matched to a saved prefill
     # by its transfer id alone, so one of an id's earlier owner that reaches a
@@ -2395,8 +2470,9 @@ class MooncakeConnector(KVConnectorBase):
         if life is None:
             self._send_executor.submit(self._execute_transfer, request_data)
             return
-        # A PP stage keeps no saved prefill, so nothing of its is given back
-        # (stage 0 frees on the consumer's releases, `_record_release`).
+        # A PP stage keeps no saved prefill, and counts its write requests in
+        # flight as a TP-TP rank does: stage 0 gives no source back while one
+        # of them is queued or running on any stage.
         transfer_id = request_data.get("transfer_id", request_data["request_id"])
         try:
             hash(transfer_id)
@@ -2428,7 +2504,9 @@ class MooncakeConnector(KVConnectorBase):
             )
             return
         try:
-            future = self._send_executor.submit(self._execute_transfer, request_data)
+            future = self._send_executor.submit(
+                self._serve_legacy_write, request_data, transfer_id
+            )
         except BaseException:
             # Not queued (the pool is shut down): only the count is undone.
             with self._completed_prefills_lock:
@@ -2439,6 +2517,62 @@ class MooncakeConnector(KVConnectorBase):
         future.add_done_callback(
             functools.partial(self._legacy_write_ended, transfer_id)
         )
+
+    def _serve_legacy_write(
+        self, request_data: dict, transfer_id: TransferId
+    ) -> bool | None:
+        """A send worker's turn at a legacy write request: its transfer, where
+        this rank holds the source it is asked for."""
+        if self._holds_source(transfer_id, request_data.get("_deadline")):
+            return self._execute_transfer(request_data)
+        logger.error(
+            "[PRODUCER] write request for req %s refused: stage 0 holds no "
+            "source for transfer_id=%s (its prefill's end was not reported "
+            "here, or its source was released or given back)",
+            request_data["request_id"],
+            transfer_id,
+        )
+        # It started no write, so D need not hold its pages.
+        self._notify_transfer_result(request_data, success=False, started_writes=False)
+        return None
+
+    def _holds_source(self, transfer_id: TransferId, deadline: float | None) -> bool:
+        """Whether this rank may read what a legacy write request asks for.
+
+        A TP-TP rank finds its saved prefill or fails (`_wait_for_prefill_data`).
+        A PP stage has no save to miss, so stage 0, which hears of a prefill's
+        end, of its decode ranks' releases and gives its source back, answers
+        for the prefill: it serves a transfer whose releases it awaits. A
+        write request that came ahead of the stage's word of the end waits for
+        it, no longer than a TP-TP transfer for its save: that word follows
+        the end at the head's next scheduling turn, with the next batch's
+        metadata and ahead of its forward, or on an idle engine within its
+        idle drain interval. A PP stage past 0 reads what it is asked: it
+        refused what stage 0 gave back (`_submit_legacy_write`), and decode
+        needs stage 0's write too.
+        """
+        if self.pp_size == 1 or self.pp_rank != 0:
+            return True
+        timeout = PREFILL_LOOKUP_TIMEOUT
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        life = self._source_life
+        with self._completed_prefills_cv:
+            if transfer_id in life.awaiting_release:
+                return True
+            started = time.monotonic()
+            held = self._completed_prefills_cv.wait_for(
+                lambda: transfer_id in life.awaiting_release,
+                timeout=max(timeout, 0.0),
+            )
+        if held:
+            logger.debug(
+                "[PRODUCER] write request for transfer_id=%s waited %.1f ms for "
+                "word of its prefill's end",
+                transfer_id,
+                (time.monotonic() - started) * 1e3,
+            )
+        return held
 
     def _legacy_write_ended(self, transfer_id: TransferId, future) -> None:
         """A write request of ``transfer_id`` left the send pool."""
@@ -2457,39 +2591,98 @@ class MooncakeConnector(KVConnectorBase):
                 return
             failed = transfer_id in life.failed
             life.failed.discard(transfer_id)
-            if transfer_id not in self._completed_prefills:
-                return  # Every consumer was served, or nothing was saved.
-            if not failed:
-                # More consumers of this rank are still to ask.
-                life.unpulled_since[transfer_id] = time.monotonic()
-                return
-            self._retire_source(transfer_id)
+            answer = transfer_id in life.answer_after_write
+            life.answer_after_write.discard(transfer_id)
+            if not answer:
+                if transfer_id in life.awaiting_release:
+                    # A PP prefill's stage 0. The decode rank releases the
+                    # source whether its transfer was served or failed: the
+                    # wait for that starts again.
+                    life.restart_clock(transfer_id, time.monotonic())
+                    return
+                if transfer_id not in self._completed_prefills:
+                    return  # Every consumer was served, or nothing was saved.
+                if not failed:
+                    # More consumers of this rank are still to ask.
+                    life.restart_clock(transfer_id, time.monotonic())
+                    return
+                self._retire_source(transfer_id)
+        if answer:
+            # A PP stage past 0 that stage 0 asked while this write ran.
+            self._answer_stage_0([transfer_id])
+            return
         self._report_retired_sources([transfer_id], "a write of it failed")
 
     def _retire_unpulled_sources(self) -> None:
-        """Give back the saved prefills no consumer asked for in time."""
+        """Give back the finished prefills whose wait ended: the saved prefills
+        no consumer asked for in time and, at a PP prefill's stage 0, those no
+        decode rank released in time, each once every other stage answered."""
         life = self._source_life
         timeout = self._unpulled_source_timeout_s
         if life is None or timeout <= 0:
             return
         now = time.monotonic()
+        asks: dict[int, list] = {}
+        stalled: list[TransferId] = []
+        silent: set[int] = set()
         with self._completed_prefills_lock:
-            expired = [
-                transfer_id
-                for transfer_id, since in life.unpulled_since.items()
-                if now - since >= timeout and transfer_id not in life.writers
-            ]
+            expired = []
+            for transfer_id, since in life.unpulled_since.items():
+                if now - since < timeout:
+                    break  # Oldest first: the rest still wait.
+                expired.append(transfer_id)
             for transfer_id in expired:
                 self._retire_source(transfer_id)
-        self._report_retired_sources(
-            expired, f"no consumer asked for it within {timeout:.0f}s"
-        )
+            if self.pp_size > 1:
+                # Stage 0: no other stage has a clock. Another stage may hold
+                # a write request of these, so each is asked; so is, again,
+                # each that has not answered an earlier turn's.
+                again = []
+                for transfer_id, retirement in life.retiring.items():
+                    if now - retirement.asked_at < PD_RETIRE_ASK_INTERVAL_S:
+                        break  # Asked longest ago first.
+                    again.append(transfer_id)
+                for transfer_id in again:
+                    retirement = life.retiring.pop(transfer_id)
+                    retirement.asked_at = now
+                    life.retiring[transfer_id] = retirement
+                    waited = now - retirement.since
+                    if not retirement.logged and waited >= PD_RETIRE_STALL_LOG_S:
+                        retirement.logged = True
+                        stalled.append(transfer_id)
+                        silent |= retirement.pending
+                for transfer_id in expired:
+                    life.retiring[transfer_id] = _SourceRetirement(
+                        set(range(1, self.pp_size)), now
+                    )
+                for transfer_id in again + expired:
+                    for pp_rank in life.retiring[transfer_id].pending:
+                        asks.setdefault(pp_rank, []).append(transfer_id)
+        if self.pp_size == 1:
+            self._report_retired_sources(
+                expired, f"no consumer asked for it within {timeout:.0f}s"
+            )
+            return
+        if stalled:
+            logger.warning(
+                "[PRODUCER] %d source(s) whose releases are overdue have waited "
+                "%.0fs for stage(s) %s to say they write none of them, and stay "
+                "held until they do: %s%s",
+                len(stalled),
+                PD_RETIRE_STALL_LOG_S,
+                sorted(silent),
+                stalled[:16],
+                "" if len(stalled) <= 16 else " ...",
+            )
+        self._ask_stages_to_retire(asks)
 
     def _retire_source(self, transfer_id: TransferId) -> None:
         """Refuse later write requests for ``transfer_id``; caller holds
-        ``_completed_prefills_lock`` and saw no write request of it in flight."""
+        ``_completed_prefills_lock``. Only a PP stage past 0, told by stage 0,
+        may have a write request of it in flight (`_retire_for_stage_0`)."""
         life = self._source_life
         life.unpulled_since.pop(transfer_id, None)
+        life.awaiting_release.discard(transfer_id)
         now = time.monotonic()
         life.retired.pop(transfer_id, None)  # Re-inserted as the newest.
         life.retired[transfer_id] = now
@@ -2509,6 +2702,99 @@ class MooncakeConnector(KVConnectorBase):
                 break
             del retired[oldest]
 
+    def _stage_listener(self, pp_rank: int) -> str:
+        """Where stage ``pp_rank`` of this prefill listens, on this rank's DP
+        and TP rank: the stages share a host, each on its own port, as a
+        consumer reaches them (`start_load_kv`)."""
+        rank = (self.dp_rank, self.tp_rank, self.tp_size)
+        sizes = (self.pp_size, self.dp_size)
+        port = (
+            self._side_channel_port
+            - _port_offset(*rank, self.pp_rank, *sizes)
+            + _port_offset(*rank, pp_rank, *sizes)
+        )
+        return make_zmq_path("tcp", self.local_ip, port)
+
+    def _ask_stages_to_retire(self, asks: dict[int, list]) -> None:
+        """Stage 0 of a PP prefill: tell each stage which sources it gives
+        back. A stage that cannot be told is asked again with the silent ones."""
+        for pp_rank, transfer_ids in asks.items():
+            payload = msgpack.dumps({"transfer_ids": transfer_ids})
+            try:
+                self._send_on_socket(
+                    self._stage_listener(pp_rank), [MSG_RETIRE_SOURCE, payload]
+                )
+            except Exception:
+                logger.exception(
+                    "[PRODUCER] telling stage %d to retire %d source(s) failed; "
+                    "it is asked again",
+                    pp_rank,
+                    len(transfer_ids),
+                )
+
+    def _retire_for_stage_0(self, transfer_ids: list) -> None:
+        """A PP stage past 0: stage 0 gives these sources back. Refuse later
+        write requests of them, and answer for each once no write request of
+        it is queued or running here: stage 0 holds its pages until then."""
+        if self.pp_size == 1 or self.pp_rank == 0:
+            logger.error(
+                "[PRODUCER] a request to retire %d source(s) reached pp_rank=%d "
+                "of %d, which takes none; ignored",
+                len(transfer_ids),
+                self.pp_rank,
+                self.pp_size,
+            )
+            return
+        life = self._source_life
+        idle = []
+        with self._completed_prefills_lock:
+            for transfer_id in transfer_ids:
+                self._retire_source(transfer_id)
+                if transfer_id in life.writers:
+                    life.answer_after_write.add(transfer_id)
+                else:
+                    idle.append(transfer_id)
+        self._answer_stage_0(idle)
+
+    def _answer_stage_0(self, transfer_ids: list) -> None:
+        """This stage writes none of these sources any more: drop what it kept
+        of them, as stage 0 does of a source it gives back, and tell stage 0."""
+        if not transfer_ids:
+            return
+        with self._transfer_refcount_lock:
+            for transfer_id in transfer_ids:
+                self._transfer_refcount.pop(transfer_id, None)
+        for transfer_id in transfer_ids:
+            self._drop_completed_prefill(transfer_id)
+        payload = msgpack.dumps({"transfer_ids": transfer_ids, "pp_rank": self.pp_rank})
+        try:
+            self._send_on_socket(self._stage_listener(0), [MSG_SOURCE_RETIRED, payload])
+        except Exception:
+            # Stage 0 asks again, and is answered at once then.
+            logger.exception(
+                "[PRODUCER] telling stage 0 that %d source(s) are retired here failed",
+                len(transfer_ids),
+            )
+
+    def _record_stage_retired(self, transfer_ids: list, pp_rank: int) -> None:
+        """Stage 0 of a PP prefill: stage ``pp_rank`` writes none of these
+        sources any more. One that every stage answered for is given back."""
+        life = self._source_life
+        given_back = []
+        with self._completed_prefills_lock:
+            for transfer_id in transfer_ids:
+                retirement = life.retiring.get(transfer_id)
+                if retirement is None:
+                    continue  # Released meanwhile, or answered for before.
+                retirement.pending.discard(pp_rank)
+                if not retirement.pending:
+                    del life.retiring[transfer_id]
+                    given_back.append(transfer_id)
+        self._report_retired_sources(
+            given_back,
+            f"no consumer released it within {self._unpulled_source_timeout_s:.0f}s",
+        )
+
     def _report_retired_sources(self, transfer_ids: list, why: str) -> None:
         """Tell the scheduler these sources are free, as a completed send does."""
         if not transfer_ids:
@@ -2517,8 +2803,21 @@ class MooncakeConnector(KVConnectorBase):
             for transfer_id in transfer_ids:
                 self._transfer_refcount.pop(transfer_id, None)
         with self._completion_lock:
+            if self.pp_size > 1:
+                # The decode ranks' releases may have come meanwhile: one of the
+                # two frees the source, and a later release finds it recorded.
+                now = time.monotonic()
+                transfer_ids = [
+                    t for t in transfer_ids if t not in self._released_transfers
+                ]
+                for transfer_id in transfer_ids:
+                    self._release_count.pop(transfer_id, None)
+                    self._released_transfers[transfer_id] = now
+                self._forget_old_releases(now)
             for transfer_id in transfer_ids:
                 self._mark_done_sending(transfer_id)
+        if not transfer_ids:
+            return
         for transfer_id in transfer_ids:
             self._drop_completed_prefill(transfer_id)
         logger.warning(
@@ -2625,6 +2924,11 @@ class MooncakeConnector(KVConnectorBase):
                 if self.pp_size > 1:
                     # PP writes take blocks and slot from the consumer; a cached
                     # save would outlive a transfer that finished before it came.
+                    # Stage 0 frees on the decode ranks' releases, waits for
+                    # them no longer than a TP-TP source for its consumer, and
+                    # serves the prefill's write requests from this word on.
+                    if self.pp_rank == 0:
+                        self.await_release([req_id])
                     continue
                 self.cache_saved_prefills(
                     {
@@ -3232,7 +3536,8 @@ class MooncakeConnector(KVConnectorBase):
                     # Expire queued lookups without depending on scheduler polling
                     # or another incoming message to wake this listener.
                     self._dispatch_ready_chunked_requests()
-                    # Likewise the saved prefills no consumer comes for.
+                    # Likewise the finished prefills no consumer comes for,
+                    # and the stages a PP prefill's stage 0 still waits for.
                     self._retire_unpulled_sources()
                     if not sock.poll(timeout=1000):
                         continue
@@ -3303,6 +3608,31 @@ class MooncakeConnector(KVConnectorBase):
                             data["transfer_id"], data.get("consumer_tp_size", 1)
                         )
 
+                    elif msg_type == MSG_RETIRE_SOURCE:
+                        try:
+                            self._retire_for_stage_0(
+                                msgpack.loads(parts[2])["transfer_ids"]
+                            )
+                        except Exception:
+                            # Write requests arrive on this thread too, and
+                            # stage 0 asks again.
+                            logger.exception(
+                                "[PRODUCER] handling stage 0's retire request failed"
+                            )
+
+                    elif msg_type == MSG_SOURCE_RETIRED:
+                        try:
+                            data = msgpack.loads(parts[2])
+                            self._record_stage_retired(
+                                data["transfer_ids"], int(data["pp_rank"])
+                            )
+                        except Exception:
+                            # Write requests arrive on this thread too, and
+                            # that stage is asked again.
+                            logger.exception(
+                                "[PRODUCER] handling a stage's retire answer failed"
+                            )
+
                     else:
                         logger.error("Unknown message type: %s", msg_type)
         except BaseException as exc:
@@ -3336,28 +3666,92 @@ class MooncakeConnector(KVConnectorBase):
                 request_data["request_id"],
             )
 
+    def await_release(self, transfer_ids: list) -> None:
+        """A PP prefill's stage 0: these prefills finished. Their sources wait
+        for the decode ranks' releases (`_record_release`), no longer than
+        ``unpulled_source_timeout_s`` with no write request of theirs queued or
+        running (`_retire_unpulled_sources`), and their write requests are
+        served from here on (`_holds_source`)."""
+        if not transfer_ids:
+            return
+        life = self._source_life
+        now = time.monotonic()
+        awaited = []
+        with self._completion_lock:
+            self._forget_old_releases(now)
+            for transfer_id in transfer_ids:
+                released_at = self._released_transfers.get(transfer_id)
+                if (
+                    released_at is not None
+                    and now - released_at < PREFILL_LOOKUP_TIMEOUT
+                ):
+                    # Its transfer ended before this report of its end came.
+                    continue
+                # A release recorded before that is an earlier owner's:
+                # sequence ids come round again.
+                self._released_transfers.pop(transfer_id, None)
+                awaited.append(transfer_id)
+        with self._completed_prefills_cv:
+            now = time.monotonic()
+            for transfer_id in awaited:
+                # What an earlier owner of the id left: sequence ids come
+                # round again.
+                life.retired.pop(transfer_id, None)
+                life.retiring.pop(transfer_id, None)
+                life.awaiting_release.add(transfer_id)
+                # A write request already here for it stops the clock.
+                if transfer_id not in life.writers:
+                    life.restart_clock(transfer_id, now)
+            # A write request that came ahead of this word waits for it.
+            self._completed_prefills_cv.notify_all()
+
+    def _forget_old_releases(self, now: float) -> None:
+        """Drop the release records ``PD_RETIRED_SOURCE_TTL_S`` old or older,
+        and the oldest beyond ``PD_RETIRED_SOURCES_MAX``; caller holds
+        ``_completion_lock``."""
+        released = self._released_transfers
+        while released:
+            oldest = next(iter(released))
+            if (
+                len(released) <= PD_RETIRED_SOURCES_MAX
+                and now - released[oldest] < PD_RETIRED_SOURCE_TTL_S
+            ):
+                break
+            del released[oldest]
+
     def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
         """Count a consumer-rank release; free the shared page after all ranks.
 
         PP-prefill only. Each decode rank sends one release once it has received
         the KV from every stage, so ``consumer_tp_size`` releases mean all
         stage×rank writes for this request are done and stage-0 may reuse the
-        page table. Marks the request in ``done_sending`` for the scheduler.
+        page table. Marks the request in ``done_sending`` for the scheduler,
+        unless the stage gave the source back first, its releases overdue.
         """
         with self._completion_lock:
             if transfer_id in self._released_transfers:
-                # Already released once; a duplicate/late release must not
-                # re-add to done_sending (the block was already freed → the
-                # scheduler would assert on a missing deferred block).
+                # Already released once, or given back when its releases were
+                # overdue; a duplicate/late release must not re-add to
+                # done_sending (the block was already freed → the scheduler
+                # would assert on a missing deferred block).
                 return
             count = self._release_count.get(transfer_id, 0) + 1
             if count < consumer_tp_size:
                 self._release_count[transfer_id] = count
                 return
             self._release_count.pop(transfer_id, None)
-            self._released_transfers.add(transfer_id)
+            now = time.monotonic()
+            self._released_transfers[transfer_id] = now
+            self._forget_old_releases(now)
             self._mark_done_sending(transfer_id)
         self._drop_completed_prefill(transfer_id)
+        life = self._source_life
+        with self._completed_prefills_lock:
+            life.awaiting_release.discard(transfer_id)
+            life.unpulled_since.pop(transfer_id, None)
+            # The bound may have ended meanwhile: the other stages' answers
+            # find nothing left to give back.
+            life.retiring.pop(transfer_id, None)
         logger.debug(
             "[PRODUCER] All %d decode ranks released transfer_id=%s; page freed",
             consumer_tp_size,
@@ -3566,12 +3960,15 @@ class MooncakeConnector(KVConnectorBase):
             if all_done:
                 if self.pp_size > 1:
                     if self.pp_rank != 0:
-                        # Stage 0 frees its ready event on release, which only
-                        # it receives.
+                        # Stage 0 frees its ready event with the source: on
+                        # the releases, which only it receives, or when it
+                        # gives the source back.
                         self._drop_completed_prefill(transfer_id)
                     # PP-prefill: this stage's write is done, but stage-0 must not
                     # reuse the shared page until ALL stages finish. Freeing is
-                    # deferred to _record_release (driven by consumer releases).
+                    # stage 0's: on the consumer's releases (_record_release),
+                    # or, those overdue, once every stage said it writes none
+                    # of the request (_retire_unpulled_sources).
                     logger.debug(
                         "[PRODUCER] stage pp_rank=%d served %d consumers for "
                         "transfer_id=%s; awaiting release",
@@ -5535,9 +5932,12 @@ class MooncakeConnector(KVConnectorBase):
         (``_report_held_failures``): Mooncake gives up on a sync write without
         cancelling the work it posted, so a failed write may still land in
         the request's pages, which the scheduler frees once it hears of the
-        failure (it aborts the request). The staging row and stage-0's page
-        table stay held as long. A failure no producer stage wrote any of
-        (``started_writes=False``) is reported at once.
+        failure (it aborts the request). The staging row stays held as long,
+        and so does stage-0's page table, which this rank's release frees,
+        unless stage 0's own wait for the releases ends first
+        (``unpulled_source_timeout_s``): what still lands then lands in pages
+        this rank holds, of a request it fails. A failure no producer stage
+        wrote any of (``started_writes=False``) is reported at once.
         """
         with self._completion_lock:
             pending_handoff = self._pending_handoffs.pop(req_id, None)

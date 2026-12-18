@@ -32,7 +32,7 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-READY, SAVED, STOP = "ready", "saved", "stop"
+READY, SAVED, AWAITED, STOP = "ready", "saved", "awaited", "stop"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
@@ -49,7 +49,7 @@ STATE_KEYS = (
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
     "_kv_staging_reserve", "_num_send_workers", "_cuda_device", "_transfers_state",
-    "_unpulled_source_timeout_s",
+    "_unpulled_source_timeout_s", "dp_size",
     "_has_slot_regions", "_slot_region_consumer_indices", "_slot_region_tp_segments",
     "_slot_region_tp_replicated",
 )  # fmt: skip
@@ -223,6 +223,9 @@ class StageLink:
     def ready(self, event, req_ids: list) -> None:
         self._queue.put((READY, (event, list(req_ids))))
 
+    def awaited(self, transfer_ids: list) -> None:
+        self._queue.put((AWAITED, list(transfer_ids)))
+
     def _relay_loop(self) -> None:
         try:
             while True:
@@ -325,6 +328,11 @@ def stage_class():
 
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
+
+        def await_release(self, transfer_ids: list) -> None:
+            # The send process hears the releases, the write requests that
+            # stop the wait for them, and the other stages' answers.
+            self._send_process.awaited(transfer_ids)
 
         def get_finished(self):
             released = self._send_process.poll_done()  # raises once it is gone
@@ -461,6 +469,13 @@ def _connector_class():
                 return super()._execute_transfer(request_data)
             finally:
                 vars(transfer).clear()
+
+        def _holds_source(self, transfer_id, deadline) -> bool:
+            # The stage's READY is its word here: a transfer waits for it and
+            # fails without it (`_get_kv_cache_ready_event`), and it is dropped
+            # with the source, on its release or when it is given back. The
+            # stage's AWAITED may come behind a later forward's READY.
+            return True
 
         def _get_kv_cache_ready_event(self, req_id):
             timeout_s = mc.PREFILL_LOOKUP_TIMEOUT
@@ -599,7 +614,8 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
 
 def _follow_stage(connector, from_stage) -> None:
-    """Apply the stage's READY and SAVED until STOP or the stage is gone."""
+    """Apply the stage's READY, SAVED and AWAITED until STOP or the stage is
+    gone."""
     while True:
         try:
             kind, payload = from_stage.recv()
@@ -609,5 +625,7 @@ def _follow_stage(connector, from_stage) -> None:
             connector._ready.mark(payload)
         elif kind == SAVED:
             connector.cache_saved_prefills(payload)
+        elif kind == AWAITED:
+            connector.await_release(payload)
         else:
             return
