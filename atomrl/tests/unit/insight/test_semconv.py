@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Weight-sync keys of the three sync paths, as canonical phases."""
+"""Weight-sync keys of the sync paths, as canonical phases."""
 
 from __future__ import annotations
 
@@ -59,6 +59,17 @@ SHARED_FOLDER = {
     "weight_sync/bytes": 6.1e10,
     "weight_sync/backend_shared_folder": 1.0,
 }
+# What RLTrainer._send_weights_generic records, here for vllm_nccl.
+GENERIC = {
+    "timing/weight_sync_s": 2.6,
+    "timing/weight_sync_prepare_s": 0.2,
+    "timing/weight_sync_send_s": 2.3,
+    "timing/weight_sync_recv_s": 2.4,
+    "weight_sync/bytes": 1.6e10,
+    "weight_sync/gbps": 55.0,
+    "weight_sync/version": 3.0,
+    "weight_sync/backend_vllm_nccl": 1.0,
+}
 
 
 def test_ipc_keys() -> None:
@@ -96,6 +107,15 @@ def test_shared_folder_keys() -> None:
     assert mapped["fields"] == {"bytes": 6.1e10}
 
 
+def test_generic_backend_keys() -> None:
+    mapped = map_weight_sync(GENERIC)
+    # Named by its flag, though its send key is IPC's.
+    assert mapped["backend"] == "vllm_nccl"
+    assert mapped["phases"] == {"pack": 0.2, "transfer": 2.3}
+    assert mapped["fields"] == {"bytes": 1.6e10, "gbps": 55.0, "version": 3.0}
+    assert set(mapped["raw"]) == {"timing/weight_sync_s", "timing/weight_sync_recv_s"}
+
+
 def test_other_metrics_are_ignored() -> None:
     assert map_weight_sync({"loss": 1.0})["raw"] == {}
     assert set(PHASES) >= {"gather", "pack", "transfer", "install", "verify"}
@@ -105,7 +125,7 @@ def test_the_trainer_emits_no_unlisted_weight_sync_literal() -> None:
     """A new literal key in the trainer must be mapped here or listed as raw."""
     source = Path(rl_trainer.__file__).read_text(encoding="utf-8")
     literals = set(re.findall(r'"((?:timing/|mem/)?weight_sync[\w/]*)"', source))
-    known = set(IPC) | set(RDMA) | set(SHARED_FOLDER) | {"timing/weight_sync_s"}
+    known = set(IPC) | set(RDMA) | set(SHARED_FOLDER) | set(GENERIC)
     known_prefixes = (
         "timing/weight_sync_sender_",
         "timing/weight_sync_recv_",

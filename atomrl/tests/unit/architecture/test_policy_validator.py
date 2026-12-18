@@ -9,10 +9,17 @@ from atomrl.architecture.assembly.policy_validator import validate_backend_polic
 from atomrl.architecture.config.assembly_config import RuntimeAssemblyConfig
 
 
-def test_rejects_non_atom_inference_backend() -> None:
+def test_accepts_both_rollout_engines_rl_trainer_runs() -> None:
+    for engine in ("atom", "vllm"):
+        validate_backend_policy(
+            RuntimeAssemblyConfig(training_backend="fsdp", inference_backend=engine)
+        )
+
+
+def test_rejects_inference_backend_outside_allowlist() -> None:
     cfg = RuntimeAssemblyConfig(
         training_backend="fsdp",
-        inference_backend="vllm",
+        inference_backend="sglang",
     )
     with pytest.raises(ValueError, match="Inference backend"):
         validate_backend_policy(cfg)

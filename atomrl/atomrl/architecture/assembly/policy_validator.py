@@ -9,7 +9,8 @@ from __future__ import annotations
 from atomrl.architecture.config.assembly_config import RuntimeAssemblyConfig
 
 ALLOWED_TRAINING = {"fsdp", "fsdp2"}
-ALLOWED_INFERENCE = {"atom"}
+# The rollout engines RLTrainer runs: ATOM, and vLLM (policy.generation_backend).
+ALLOWED_INFERENCE = {"atom", "vllm"}
 
 
 def validate_backend_policy(cfg: RuntimeAssemblyConfig) -> None:

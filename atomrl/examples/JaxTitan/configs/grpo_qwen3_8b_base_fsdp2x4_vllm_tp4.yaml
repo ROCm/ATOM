@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# The torch baseline of jax-titan's JAX actor: Qwen3-8B-Base GRPO, synchronous,
+# on one node. AtomRL's FSDP2 actor trains on 4 GPUs, one TP4 vLLM replica rolls
+# out on the other 4, and the weights go through a shared folder after every
+# step. grpo_qwen3_8b_base_jax_titan_vllm_tp4.yaml is this run with jax-titan's
+# JaxActorWorker in place of the FSDP2 actor; nothing else differs.
+#
+# DAPO-Math-17k with the dapo scorer at lr 1e-6, where reward rises within a run
+# (0.24 to 0.47 in 30 steps in AtomRL's DAPO run on Qwen3-30B-A3B), so a trainer
+# whose updates are lost falls outside the run-to-run spread. No reference KL,
+# so neither actor runs a reference forward; token-level importance sampling
+# against vLLM's log-probs, as AtomRL's vLLM runs do. Nothing here is an option
+# the JAX actor refuses.
+#
+#   python3 examples/DAPO/tools/prepare_data.py --data-root $DATA_ROOT --models Qwen3-8B-Base
+#
+# The other arms, as overrides:
+#   four TP1 replicas:   policy.generation.vllm_cfg.tensor_parallel_size=1
+#   Qwen3-0.6B-Base:     policy.model_name=$DATA_ROOT/models/Qwen3-0.6B-Base
+#   AtomRL's RCCL sync:  weight_sync.backend=rdma weight_sync.rdma.require_rdma=false
+#                        weight_sync.rdma.interface=<this host's NIC>
+
+cluster:
+  num_nodes: 1
+  gpus_per_node: 8
+
+weight_sync:
+  backend: shared_folder
+  # Every process that writes or reloads the weights sees this path; for two
+  # containers, mount it in both (with --ipc=host they share /dev/shm).
+  shared_folder: "${oc.env:ATOMRL_SHARED_WEIGHTS,/dev/shm/atomrl_shared_weights}"
+  timeout_s: 900
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    ref_in_actor: false
+    actor:
+      num_workers: 4
+      dispatch_mode: dp_compute_proto
+    rollout:
+      num_workers: 4
+
+policy:
+  model_name: "${oc.env:DATA_ROOT}/models/Qwen3-8B-Base"
+  training_backend: fsdp2
+  generation_backend: vllm
+  max_total_sequence_length: 4096
+  max_response_length: 3072
+  max_prompt_length: 1024
+  train_global_batch_size: 512          # 32 prompts x 16 generations
+  gen_batch_size: 0
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 16384
+  learning_rate: 1.0e-6
+  lr_warmup_steps: 10
+  weight_decay: 0.1
+  max_grad_norm: 1.0
+  lr_decay_style: constant
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  training:
+    optimizer_dtype: bf16               # compute dtype; master weights stay fp32
+    fsdp_cfg:
+      param_offload: false
+      optimizer_offload: false
+      reshard_after_forward: true
+  generation:
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.85
+      max_model_len: 4096
+      dtype: bfloat16
+      enforce_eager: false
+      enable_chunked_prefill: true
+      max_num_batched_tokens: 16384
+      max_num_seqs: 256
+      quantization: ""
+      calculate_log_probs: true
+      enable_sleep_mode: false          # the rollout GPUs are its own
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  force_on_policy_ratio: false
+  loss_agg_mode: token-mean
+  clip_ratio: 0.2
+  clip_ratio_high: 0.28
+  grpo:
+    num_generations: 16
+    kl_coeff: 0.0
+    clip_ratio: 0.2
+    num_ppo_epochs: 1
+    num_mini_batches: 1
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: token
+    rollout_is_threshold: 2.0
+    rollout_is_batch_normalize: false
+
+moe:
+  r3:
+    enabled: false
+
+reward:
+  scorer: dapo
+  num_workers: 8
+  dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet"
+  shuffle: true
+  shuffle_seed: 42
+
+val_dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/aime-2024.filtered.parquet"
+val_steps: 10
+val_batch_size: 0
+eval:
+  enabled: false
+  num_samples: 0
+
+checkpointing:
+  checkpoint_dir: ""
+  save_steps: 100000
+  save_total_limit: 0
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 60
+seed: 42

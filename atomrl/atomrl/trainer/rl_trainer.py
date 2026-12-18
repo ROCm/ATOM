@@ -1065,6 +1065,13 @@ class RLTrainer:
         from atomrl.algorithms.score_centering import vllm_engine_kwargs
 
         engine_kwargs.update(vllm_engine_kwargs(self.config.algorithm.score_centering))
+        weight_sync = self._weight_sync_spec
+        if weight_sync.generic:
+            # vLLM builds its weight-transfer engine at launch, so the receiver
+            # is named here; AtomRL's worker extension still serves the rest.
+            engine_kwargs["weight_transfer_config"] = {
+                "backend": weight_sync.vllm_backend
+            }
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
         if colocation_wg is not self._actor_wg:
@@ -1100,6 +1107,8 @@ class RLTrainer:
                 timeout_s=int(self.config.weight_sync.timeout_s),
                 group_name=group_name,
             )
+        elif weight_sync.generic:
+            self._setup_generic_weight_sync(mgr)
         logger.info(
             "Ray vLLM rollout ready: %d replicas (TP=%d, separation=%s, weight_sync=%s).",
             mgr.num_replicas,
@@ -1642,14 +1651,21 @@ class RLTrainer:
             self._sync_weights_safetensors(mgr)
             return
         if backend != "auto":
+            if self._weight_sync_spec.generic:
+                self._sync_weights_generic(mgr)
+                return
             raise ValueError(
                 f"Unsupported weight_sync.backend={backend!r}; "
-                "expected auto, shared_folder, or rdma"
+                "expected auto, shared_folder, rdma or a generic backend"
             )
 
         fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
         separated = getattr(self, "_rollout_wg", None) is not None
-        if separated or not self._ipc_endpoints_match_actors(mgr):
+        if (
+            separated
+            or not self._actor_sends_ipc
+            or not self._ipc_endpoints_match_actors(mgr)
+        ):
             if fp8_sync:
                 # The safetensors fallback exports BF16 through disk and has no
                 # quantization hook, so honouring fp8_quantize here would silently
@@ -1905,6 +1921,154 @@ class RLTrainer:
         if sleeping:
             rollout_engine.wake(tags=["kv_cache"])
 
+    def _setup_generic_weight_sync(self, mgr) -> None:
+        """Join the actor's sender to every replica's receiver, for a generic
+        backend (``architecture/abc/weight_sync.py``).
+
+        The sender returns one transport config per replica, in replica order,
+        and each replica's receiver takes its own. The sender's connect and the
+        receivers' inits run together, since each waits for the others.
+        """
+        import ray
+
+        backend = self._weight_sync_spec
+        cfg = self.config.weight_sync
+        tp = int(mgr.tensor_parallel_size)
+        replicas = [{"ranks": tp} for _ in range(int(mgr.num_replicas))]
+        configs = self._actor_wg.call_single(
+            0, "weight_sync_setup", backend.name, replicas, dict(cfg.options or {})
+        )
+        if len(configs) != len(replicas):
+            raise RuntimeError(
+                f"weight_sync_setup returned {len(configs)} transport configs for "
+                f"{len(replicas)} replicas"
+            )
+        refs = [self._actor_wg.call_single_async(0, "weight_sync_connect")]
+        refs.extend(mgr.start_init_weight_transfer(configs))
+        ray.get(refs, timeout=float(cfg.timeout_s))
+        logger.info(
+            "Weight sync %s joined: the actor and %d replicas of %d ranks.",
+            backend.name,
+            len(replicas),
+            tp,
+        )
+
+    def _sync_weights_generic(self, mgr) -> None:
+        """One version through a generic backend. A failed sync rebuilds the
+        backend's group and runs once more, since a receiver may hold a
+        half-received model."""
+        import ray
+
+        try:
+            self._send_weights_generic(mgr)
+        except (ray.exceptions.RayError, RuntimeError, TimeoutError) as exc:
+            name = self._weight_sync_spec.name
+            logger.warning(
+                "Weight sync %s failed (%s); rebuilding its group and syncing again.",
+                name,
+                exc,
+            )
+            self._actor_wg.call_single(0, "weight_sync_close")
+            self._setup_generic_weight_sync(mgr)
+            self._send_weights_generic(mgr)
+        if self.config.weight_sync.verify_with_files and not getattr(
+            self, "_weight_sync_verified", False
+        ):
+            self._verify_weight_sync_against_files(mgr)
+            self._weight_sync_verified = True
+
+    def _send_weights_generic(self, mgr) -> None:
+        import ray
+
+        backend = self._weight_sync_spec
+        timeout = float(self.config.weight_sync.timeout_s)
+        rollout_engine = self._ray_vllm_engine
+        sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
+        if sleeping:
+            rollout_engine.wake(tags=["weights"])
+        version = int(self.global_step) + 1
+        started = time.perf_counter()
+        info = self._actor_wg.call_single(0, "weight_sync_prepare", version)
+        prepared = time.perf_counter()
+        send = self._actor_wg.call_single_async(0, "weight_sync_send", version)
+        receive = mgr.start_receive_weight_transfer(info, version)
+        # Joined as they finish, so that one side's error surfaces at once
+        # instead of after the other side's wait for it times out.
+        results: dict[Any, Any] = {}
+        pending = [send, *receive]
+        deadline = time.monotonic() + timeout
+        while pending:
+            done, pending = ray.wait(
+                pending,
+                num_returns=1,
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+            if not done:
+                raise TimeoutError(
+                    f"weight sync {backend.name} v{version} did not finish in "
+                    f"{timeout:.0f}s"
+                )
+            results[done[0]] = ray.get(done[0])
+        sent = results[send]
+        received = [results[ref] for ref in receive]
+        committed = {int(r.get("version", -1)) for r in received}
+        if committed != {version}:
+            raise RuntimeError(
+                f"weight sync {backend.name}: the replicas committed versions "
+                f"{sorted(committed)}, not {version}"
+            )
+        total = time.perf_counter() - started
+        self._last_weight_sync_metrics = {
+            "timing/weight_sync_s": total,
+            "timing/weight_sync_prepare_s": prepared - started,
+            "timing/weight_sync_send_s": float(sent.get("seconds", 0.0) or 0.0),
+            "timing/weight_sync_recv_s": max(
+                float(r.get("total_s", 0.0) or 0.0) for r in received
+            ),
+            "weight_sync/bytes": float(sent.get("bytes", 0.0) or 0.0),
+            "weight_sync/gbps": float(sent.get("gbps", 0.0) or 0.0),
+            "weight_sync/version": float(version),
+            f"weight_sync/backend_{backend.name}": 1.0,
+        }
+        logger.info(
+            "Weight sync %s committed v%d to %d replicas: %.1f GB in %.2fs.",
+            backend.name,
+            version,
+            len(received),
+            float(sent.get("bytes", 0.0) or 0.0) / 1e9,
+            total,
+        )
+        if sleeping:
+            rollout_engine.wake(tags=["kv_cache"])
+
+    def _verify_weight_sync_against_files(self, mgr) -> None:
+        """Bring-up check (``weight_sync.verify_with_files``): every rollout
+        parameter the last sync loaded equals, by hash, what a reload of the
+        same weights from files gives."""
+        synced = mgr.parameter_hashes()
+        metrics = self._last_weight_sync_metrics
+        self._sync_weights_safetensors(mgr)
+        self._last_weight_sync_metrics = metrics
+        reloaded = mgr.parameter_hashes()
+        differ = []
+        for replica, (a_workers, b_workers) in enumerate(zip(synced, reloaded)):
+            for worker, (a, b) in enumerate(zip(a_workers, b_workers)):
+                differ.extend(
+                    f"replica {replica} worker {worker}: {name}"
+                    for name in sorted(set(a) | set(b))
+                    if a.get(name) != b.get(name)
+                )
+        if differ:
+            raise RuntimeError(
+                f"weight sync {self._weight_sync_spec.name} loaded {len(differ)} "
+                "parameters that differ from a reload of the same weights from "
+                f"files, starting with {differ[:8]}"
+            )
+        logger.info(
+            "Weight sync %s: every rollout parameter equals a reload from files.",
+            self._weight_sync_spec.name,
+        )
+
     def _sync_weights_safetensors(self, mgr) -> None:
         """Weight sync for TP>1 ATOM: export HF weights to /dev/shm, ATOM reloads."""
         t0 = time.time()
@@ -2075,6 +2239,7 @@ class RLTrainer:
                 pool=rollout_pool,
                 num_workers=rollout_role.num_workers,
                 worker_kwargs={},
+                **self._role_placement(rollout_role),
             )
             self._rollout_wg.start()
             logger.info(
@@ -2084,12 +2249,15 @@ class RLTrainer:
 
         use_ref = kl_coeff > 0.0
         self._ref_in_actor = bool(use_ref and ray_cfg.ref_in_actor)
+        actor_cls = self._actor_cls
         if self._ref_in_actor:
-            if not self._megatron_native:
+            if not self._actor_holds_reference:
                 raise ValueError(
                     "controller.ray.ref_in_actor runs the reference forward through "
-                    "the actor's Megatron model; policy.training_backend="
-                    f"{self.config.policy.training_backend!r}"
+                    "the actor's own model, which the built-in actor holds only "
+                    "under Megatron; policy.training_backend="
+                    f"{self.config.policy.training_backend!r}, actor "
+                    f"{actor_cls.__name__}"
                 )
             if ray_cfg.fuse_actor_ref:
                 raise ValueError(
@@ -2101,7 +2269,7 @@ class RLTrainer:
                     "controller.ray.fuse_actor_ref requires actor/ref num_workers to match."
                 )
             fused_cls = create_fused_worker_cls(
-                {"actor": AtomActorWorker, "ref": RefPolicyWorker},
+                {"actor": actor_cls, "ref": RefPolicyWorker},
                 name="ActorRefFusedWorker",
             )
             fused_wg = RayWorkerGroup(
@@ -2113,6 +2281,7 @@ class RLTrainer:
                 detached=actor_role.detached,
                 role="actor+ref",
                 launch_hook=self.launch_hook,
+                **self._role_placement(actor_role),
             )
             fused_wg.start()
             self._rendezvous_ray_group(fused_wg)
@@ -2128,7 +2297,7 @@ class RLTrainer:
             self._ref_wg.setup_dispatch_collect_info()
         else:
             self._actor_wg = RayWorkerGroup(
-                worker_cls=AtomActorWorker,
+                worker_cls=actor_cls,
                 pool=actor_pool,
                 num_workers=actor_workers,
                 worker_kwargs={"config": cfg_dict},
@@ -2136,6 +2305,7 @@ class RLTrainer:
                 detached=actor_role.detached,
                 role="actor",
                 launch_hook=self.launch_hook,
+                **self._role_placement(actor_role),
             )
             self._actor_wg.start()
             self._rendezvous_ray_group(self._actor_wg)
@@ -2186,6 +2356,7 @@ class RLTrainer:
                 detached=ref_role.detached,
                 role="ref",
                 launch_hook=self.launch_hook,
+                **self._role_placement(ref_role),
             )
             self._ref_wg.start()
             self._rendezvous_ray_group(self._ref_wg)
@@ -5872,7 +6043,73 @@ class RLTrainer:
 
     @property
     def _trainer_path(self) -> TrainerPath:
-        return TrainerPath("rl", self._megatron_native, self._rollout_kind)
+        return TrainerPath(
+            "rl",
+            self._megatron_native,
+            self._rollout_kind,
+            actor_capabilities=self._actor_capabilities,
+            actor=self._actor_cls.__name__,
+        )
+
+    @functools.cached_property
+    def _actor_cls(self) -> type:
+        """The actor worker class ``assembly.role_impl_keys.actor`` names: the
+        built-in torch actor by default, or one from the worker-role registry,
+        which other packages extend through entry points."""
+        assembly = getattr(self.config, "assembly", None)
+        key = str((getattr(assembly, "role_impl_keys", None) or {}).get("actor", ""))
+        if key in ("", "actor.default"):
+            return AtomActorWorker
+        from atomrl.controller.worker_group_factory import resolve_worker_class
+
+        return resolve_worker_class(key)
+
+    @property
+    def _actor_capabilities(self) -> frozenset[str] | None:
+        """What the actor class declares it serves, or None for the built-in
+        torch actor, whose options follow from the training backend."""
+        declared = getattr(self._actor_cls, "capabilities", None)
+        return None if declared is None else frozenset(declared)
+
+    @property
+    def _actor_holds_reference(self) -> bool:
+        capabilities = self._actor_capabilities
+        if capabilities is None:
+            return self._megatron_native
+        return "ref_in_actor" in capabilities
+
+    @property
+    def _actor_sends_ipc(self) -> bool:
+        capabilities = self._actor_capabilities
+        return capabilities is None or "weight_sync:ipc" in capabilities
+
+    @functools.cached_property
+    def _weight_sync_spec(self):
+        from atomrl.architecture.abc.weight_sync import resolve_weight_sync
+
+        return resolve_weight_sync(
+            str(getattr(self.config.weight_sync, "backend", "auto"))
+        )
+
+    @property
+    def _sync_before_first_rollout(self) -> bool:
+        """Whether a fresh start syncs the actor's weights before it rolls out.
+
+        The built-in actor and the rollout load one checkpoint; an actor on
+        another framework holds its own conversion of it, and a generic
+        backend's receiver is checked by its first sync, so the rollout never
+        samples from weights the actor does not hold.
+        """
+        return self._actor_capabilities is not None or self._weight_sync_spec.generic
+
+    @staticmethod
+    def _role_placement(role: Any) -> dict[str, Any]:
+        """A role's placement fields, as RayWorkerGroup takes them."""
+        return {
+            "gpus_per_worker": float(getattr(role, "gpus_per_worker", 0.0) or 0.0),
+            "resources": dict(getattr(role, "resources", None) or {}),
+            "runtime_env": dict(getattr(role, "runtime_env", None) or {}),
+        }
 
     def _force_on_policy_ratio(self) -> bool:
         """Whether ``algorithm.force_on_policy_ratio`` is on, handing rollout IS
@@ -5927,6 +6164,12 @@ class RLTrainer:
                     "Resume: syncing restored actor weights to Ray rollout before first rollout."
                 )
                 self._sync_weights_ipc()
+        elif use_ray_rollout and self._sync_before_first_rollout:
+            logger.info(
+                "Syncing the actor's initial weights to the Ray rollout before the "
+                "first rollout."
+            )
+            self._sync_weights_ipc()
 
         # Policy version loaded in the rollout engine, counted in optimizer steps.
         rollout_version = start_step
