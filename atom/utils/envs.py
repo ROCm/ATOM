@@ -1284,6 +1284,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # row whose wave groups split the pages) instead of the separate PS reduce
     # kernel (`sparse_attn_nvfp4.fused_reduce_split`). Opt-in for A/B.
     "ATOM_M3_PA_FUSED_REDUCE": lambda: _flag_env("ATOM_M3_PA_FUSED_REDUCE"),
+    # Its plan-free cluster launch's `xcd_rows` (consecutive sequences a XCD,
+    # `sparse_attn_nvfp4._pa_placement`) when positive; 0 (default) keeps a
+    # request's rows (8 at MTP 8 with one KV head). The grid pads to xcd_rows x
+    # XCDs clusters, so 8 runs 1-4 requests on the first 1-4 XCDs of a 512-CTA
+    # grid while 4 spreads them over 2-8 XCDs. MI455X TP4 decode (8 rows a
+    # request, top-16), us a launch at 1/2/3/4 requests: 8: 4.4/4.3/4.6/5.2,
+    # 4: 3.7/4.0/4.1/4.2. Placement only: the same bytes.
+    "ATOM_M3_PA_XCD_ROWS": lambda: _int_env("ATOM_M3_PA_XCD_ROWS", 0),
     # MiniMax-M3 NVFP4 sparse prefill on gfx1250: aiter's K/V-reuse kernel
     # (`pa_sparse_prefill_nvfp4`: a CTA walks the union of the selected pages of
     # ATOM_M3_SPARSE_PREFILL_REUSE_TQ consecutive tokens) instead of the

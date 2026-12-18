@@ -255,6 +255,10 @@ def _pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows):
             "head_rows": rows_per_request,
             "head_kv": num_kv_heads,
         }
+    if cluster_rows == 1 and envs.ATOM_M3_PA_XCD_ROWS > 0:
+        # A fixed share a XCD instead of a request's rows: 1-4 requests' rows
+        # then fill 2-8 XCDs instead of the first 1-4 (ATOM_M3_PA_XCD_ROWS).
+        return {"xcd_rows": envs.ATOM_M3_PA_XCD_ROWS}
     return {"xcd_rows": rows_per_request * num_kv_heads}
 
 
