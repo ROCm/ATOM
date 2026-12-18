@@ -1153,6 +1153,7 @@ class PagedStateCheckpointCoordinator:
         self._retained: dict[int, tuple[int, object]] = {}
         self._retained_issued: list[tuple[int, object]] = []
         self.anchors_retained = 0
+        self.anchors_no_room = 0
         self.pending_forgotten = 0
         # Per live request, by `id(seq)` like `_pending`: the image it resumed
         # from (`begin_restore`) and the boundaries it stored
@@ -1378,7 +1379,7 @@ class PagedStateCheckpointCoordinator:
                 self.pending_forgotten += 1
         self.store.cancel_queued_restore(seq.state_slot)
 
-    def retain_pending(self, seq: Sequence, release) -> bool:
+    def retain_pending(self, seq: Sequence, release, room: bool = True) -> bool:
         """Keep the boundaries `seq` has pending past its free: True if it has
         any, and then its committed slot is this coordinator's until the drain
         that stores them has been issued (`release(slot)` then).
@@ -1393,6 +1394,11 @@ class PagedStateCheckpointCoordinator:
         if slot < 0 or not any(
             key[0] == seq_id for filed in (self._pending, self._staged) for key in filed
         ):
+            return False
+        if not room:
+            # Holding the slot would leave no room to admit a request, and
+            # only a batch hands it back: given up (counted, and forgotten).
+            self.anchors_no_room += 1
             return False
         self.store.cancel_queued_restore(slot)
         self._retained[seq_id] = (slot, release)
@@ -1679,6 +1685,7 @@ class PagedStateCheckpointCoordinator:
             "checkpoints_demoted": self.checkpoints_demoted,
             # Boundaries a free kept for the next drain, and ones it dropped.
             "anchors_retained": self.anchors_retained,
+            "anchors_no_room": self.anchors_no_room,
             "pending_forgotten": self.pending_forgotten,
         }
         # `getattr`, not a direct call: `attach_offload` accepts anything that

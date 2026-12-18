@@ -283,3 +283,55 @@ def test_a_preempted_request_does_not_hold_its_slot():
     bm.deallocate(seq)  # preempted, not finished: it comes back as `seq`
     checkpoints = bm.paged_state_checkpoints
     assert checkpoints.anchors_retained == 0 and checkpoints.pending_forgotten == 1
+
+
+def test_held_anchor_slots_never_stall_admission():
+    """STK2P: every finished request held its state slot for its anchor, and
+    the slot goes back only once a batch has drained it. Three one-token
+    requests finishing together on a three-slot pool held all three: nothing
+    could be admitted, so no batch came, so nothing went back -- running 0,
+    waiting > 0, for good. A slot is held only while one request's slots stay
+    free besides."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    rebuild = StateRebuild(tokens=64, resume_read_tokens=48, late_anchor_tokens=16)
+    bm = make_block_manager(
+        ckpt_config(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=400,
+            max_num_batched_tokens=4096,
+            max_model_len=4096,
+            pool_entries={"state": 3},
+            state_checkpoint_interval_tokens=-1,
+            state_checkpoint_demand=False,
+            state_rebuild=rebuild,
+        ),
+        state_runtime=PAGED_COPY_RUNTIME,
+    )
+    waiting = [list(range(1000 * i, 1000 * i + 200)) for i in range(6)]
+    finished, idle_steps = 0, 0
+    for _step in range(12):
+        batch = []
+        while waiting:
+            seq = Sequence(waiting[0], BLOCK, has_per_req_cache=True)
+            hit = bm.can_allocate(seq)
+            if hit < 0:
+                break
+            assert bm.allocate(seq, hit)
+            waiting.pop(0)
+            batch.append(seq)
+        if not batch:
+            idle_steps += 1 if waiting else 0
+            continue
+        bm.take_state_maintenance_ops()  # this batch's drain
+        bm.complete_previous_state_batch()
+        for seq in batch:  # one forward, finished and freed by the same step
+            seq.num_forwards += 1
+            bm.hash_blocks(seq, seq.num_prompt_tokens, start_tokens=0)
+            seq.num_cached_tokens = seq.num_prompt_tokens
+            seq.status = SequenceStatus.FINISHED
+            bm.deallocate(seq)
+            finished += 1
+    assert idle_steps == 0 and finished == 6 and not waiting
+    checkpoints = bm.paged_state_checkpoints
+    assert checkpoints.anchors_retained > 0 and checkpoints.anchors_no_room > 0

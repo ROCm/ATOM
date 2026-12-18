@@ -4191,13 +4191,22 @@ class BlockManager:
         retained = False
         if self.paged_state_checkpoints is not None:
             # Finished only: a preempted seq comes back as the same object,
-            # and its next boundaries must not be read from this slot.
+            # and its next boundaries must not be read from this slot. And
+            # only while one request's slots stay free besides: the slot goes
+            # back after a batch drains it, and if what it holds left no room
+            # to admit anyone, no batch would come -- a stall (STK2P).
+            room = (
+                self.state.num_free() + len(seq.state_slots) - 1
+                >= self.state_slots_per_req
+            )
             retained = (
                 seq.is_finished
                 and seq.has_per_req_cache
                 and bool(seq.state_slots)
                 and seq.offload_joint.load_hash == -1
-                and self.paged_state_checkpoints.retain_pending(seq, self.state.release)
+                and self.paged_state_checkpoints.retain_pending(
+                    seq, self.state.release, room=room
+                )
             )
             if not retained:
                 self.paged_state_checkpoints.forget_pending(seq)
