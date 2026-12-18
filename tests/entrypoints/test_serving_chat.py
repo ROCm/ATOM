@@ -973,6 +973,11 @@ _UNENDING = {
         "anyOf": [_obj(node=_ref("Loop")), {"type": "null"}],
         "$defs": {"Loop": _LOOP},
     },
+    # An anyOf none of whose branches ends: walle walks its branches too.
+    "loop_inside_an_any_of_without_a_way_out": {
+        **_obj(x={"anyOf": [_ref("Loop")]}),
+        "$defs": {"Loop": _LOOP},
+    },
     # Only a nested $id rebases refs; one at the root does not.
     "root_id": {
         **_obj(node=_ref("N")),
@@ -1131,6 +1136,9 @@ _ENDING = {
         **_obj(["$defs"], **{"$defs": _ref("Loop")}),
         "$defs": {"Loop": _LOOP},
     },
+    # An $anchor or another document's ref is not resolved: it reads as ending.
+    "required_anchor_ref": _needs({}, {"$ref": "#node"}),
+    "required_external_ref": _needs({}, {"$ref": "https://example.com/s.json"}),
     "required_empty_list": {
         **_obj(node=_ref("Loop")),
         "required": [],

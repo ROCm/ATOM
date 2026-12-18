@@ -237,14 +237,16 @@ Vendor Verifier checks servers against (`TraverseAndCheckRefs` and
 never more strictly: even where the parameters have a finite value, such as a
 loop behind an optional property. It applies on every model: it reads only the
 client's schema, whichever model serves the tool, and refuses no schema walle
-admits. Every `$ref` reached from the root through
-`properties` (unless `required` is an empty list; not a property named `$defs`
-or `additionalProperties`, which walle skips), `items` and `anyOf` branches
-that can end must name a schema with a finite value, where a `type` besides
-`object` and `array` ends a schema whatever else it says, an object needs its
-required, declared properties, an array with a positive `minItems` its
-`items`, and of `anyOf` branches one must end; `allOf`, `oneOf`, `prefixItems`
-and `additionalProperties` are neither walked nor read, as in walle. A
+admits. Every `$ref` reached from the root through `properties` (unless
+`required` is an empty list; not a property named `$defs` or
+`additionalProperties`, which walle skips), `items` and `anyOf` branches
+(those that can end, or all when none can) must name a schema with a finite
+value, where a `type` besides `object` and `array` ends a schema whatever else
+it says, a `const` or `enum` ends one whose `$ref` and `anyOf` end, an object
+needs its required, declared properties, an array with a positive `minItems`
+its `items`, and of `anyOf` branches one must end; `allOf` and `oneOf` are
+neither walked nor read, as in walle, and `prefixItems` and
+`additionalProperties` are read only as the shape of a typeless schema. A
 typeless schema with `properties`, `required` or `additionalProperties` is
 read as an object, and one with `items`, `prefixItems`, `minItems` or
 `maxItems` as an array; where it has both, either reading that ends is enough

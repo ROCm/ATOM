@@ -184,9 +184,10 @@ def check_schema_terminates(schema, budget=None):
     MoonshotAI/walle ``validator.go`` at 1c465b9), never stricter: every
     ``$ref`` reached from the root through ``properties`` (unless ``required``
     is an empty list; not a property named ``$defs`` or
-    ``additionalProperties``), ``items`` and ``anyOf`` branches that can end
-    must name a schema with a finite instance. Only a ``$ref`` cycle can fail this: a ``type``
-    besides object and array ends a schema first, an object needs its
+    ``additionalProperties``), ``items`` and ``anyOf`` branches (those that can end, or all when
+    none can) must name a schema with a finite instance. Only a ``$ref`` cycle can fail this: a ``type``
+    besides object and array ends a schema first, a ``const`` or ``enum``
+    ends one whose ``$ref`` and ``anyOf`` end, an object needs its
     required, declared properties, an array with a positive ``minItems`` its
     ``items``, and of ``anyOf`` branches one must end; any other value is
     finite. Other contradictions (``minLength`` above
@@ -281,8 +282,11 @@ def _unending_recursion(schema, budget):
                     pending.append((child, (path, "properties", name)))
         if "items" in node:
             pending.append((node["items"], (path, "items")))
-        for i, child in enumerate(_list(node, "anyOf")):
-            if finite(child, done, memo):
+        branches = _list(node, "anyOf")
+        ends = [finite(child, done, memo) for child in branches]
+        for i, child in enumerate(branches):
+            # walle walks every branch; here those that end, or all if none does
+            if ends[i] or not any(ends):
                 pending.append((child, (path, "anyOf", i)))
     return None
 
