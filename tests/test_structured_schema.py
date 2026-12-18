@@ -551,6 +551,11 @@ def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonic
             "properties": {"v": {"$ref": "#/$defs/L/allOf/0/anyOf/0"}},
             "$defs": {"L": {"allOf": [{"anyOf": [{"type": "integer"}]}]}},
         },
+        # An enum a ref points into keeps its entries where the ref finds them.
+        {
+            "properties": {"v": {"$ref": "#/$defs/E/enum/1"}},
+            "$defs": {"E": {"type": "object", "enum": ["s", {"type": "integer"}, {}]}},
+        },
         # An index spelled 01 is index 1 to the grammar compiler.
         {
             "properties": {
@@ -590,6 +595,16 @@ def test_a_property_named_id_does_not_stop_the_collapse():
     # A `$id` at the root rebases nothing below it: the collapse still holds.
     rooted = normalization.canonical_tool_parameters({"$id": "urn:t", **schema})
     assert rooted["properties"]["value"] == {"type": "null", "enum": [None]}
+
+
+def test_a_definition_named_by_4301_digits_is_read():
+    name = "1" * 4301  # past what int() reads
+    schema = {
+        "properties": {"a": {"$ref": f"#/$defs/{name}"}},
+        "$defs": {name: {"anyOf": [{"type": "integer"}]}},
+    }
+    out = normalization.canonical_tool_parameters(schema)
+    assert out["$defs"][name] == {"type": "integer"}
 
 
 def test_canonical_tool_parameters_reads_a_long_ref_once():

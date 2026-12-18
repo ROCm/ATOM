@@ -398,6 +398,7 @@ def _canonical(schema, at: dict | None, collapse: bool, root: bool = False):
         isinstance(out.get("enum"), list)
         and isinstance(kinds, list)
         and all(k in (*_TYPES, "integer") for k in kinds)
+        and not (at and "enum" in at)  # a ref into an entry must keep naming it
     ):
         checker = Draft202012Validator.TYPE_CHECKER
         # Each value is checked against each distinct type once (at most 7).
@@ -431,7 +432,9 @@ def _index_key(part: str) -> str:
     """A ref segment as the trie keys it: an index spelled `01` or `+1` is
     index 1, as the grammar compiler reads it (a key so spelled shares its
     entry, which only keeps a collapse from happening)."""
-    return str(int(part)) if re.fullmatch(r"\+?[0-9]+", part) else part
+    if re.fullmatch(r"\+?[0-9]+", part):  # no int(): it refuses 4,301 digits
+        return part.lstrip("+").lstrip("0") or "0"
+    return part
 
 
 def _pattern(validator, pattern, instance, schema):
