@@ -783,10 +783,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 ATOM_DEEPSEEK_V41_PROXY_LAYER_NAME
             )
             if proxy is not None:
-                proxy._atom_v41_model = self.model
                 proxy._atom_v41_builder = self._deepseek_v41_builder
-                # The KV-transfer connector's handle on this wrapper at
-                # `register_kv_caches`, before any forward has run.
+                # Single handle for both KV-transfer registration and per-step
+                # staging (`proxy.atom_v41_owner.model`), so an extension that
+                # replaces `self.model` stays consistent everywhere.
                 proxy.atom_v41_owner = self
 
     # Attributes whose writes on the outer model must propagate to the
@@ -1275,12 +1275,45 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
 
         return hidden_states
 
+    def _load_and_install_model(
+        self,
+        load_fn,
+        *,
+        is_draft: bool = False,
+    ) -> set[str]:
+        """Run ``load_fn`` then, for non-draft targets with an active extension
+        installer, snapshot post-load parameter identities, invoke the installer,
+        and remap loaded weight names if the module hierarchy changed."""
+        from atom.plugin.prepare import (
+            install_extension_model,
+            resolve_extension_model_installer,
+        )
+
+        orig_model = self.model
+        loaded = load_fn()
+        if is_draft or resolve_extension_model_installer(self.atom_config) is None:
+            return loaded
+        # Snapshot AFTER load_fn() so parameters rebound during loading (e.g.
+        # online quantization replacing weights/scales) are tracked accurately.
+        orig_param_ids = _snapshot_param_ids(orig_model, prefix="model.")
+        installed_model = install_extension_model(
+            orig_model,
+            self.atom_config,
+            metadata_builder=self._metadata_builder,
+        )
+        if installed_model is not orig_model:
+            loaded = _remap_loaded_weight_names(
+                loaded, orig_param_ids, installed_model, prefix="model."
+            )
+            self.model = installed_model
+        return loaded
+
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
         # prevent circular import
-        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
+        from atom.model_loader.loader import load_model_in_plugin_mode
 
         is_mtp_draft_model = self.model_arch in _MTP_DRAFT_MODEL_ARCHES
         draft_hf_config = None
@@ -1310,23 +1343,17 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             if not draft_model_path:
                 raise ValueError(f"{self.model_arch} draft model path is missing.")
 
-        orig_model = self.model
-        orig_param_ids = _snapshot_param_ids(orig_model, prefix="model.")
-        loaded_weights_record, installed_model = load_and_install_model_in_plugin_mode(
-            orig_model,
-            self.atom_config,
-            prefix="model.",
-            spec_decode=is_mtp_draft_model,
-            hf_config_override=draft_hf_config,
-            model_name_or_path_override=draft_model_path,
+        loaded_weights_record = self._load_and_install_model(
+            lambda: load_model_in_plugin_mode(
+                model=self.model,
+                config=self.atom_config,
+                prefix="model.",
+                spec_decode=is_mtp_draft_model,
+                hf_config_override=draft_hf_config,
+                model_name_or_path_override=draft_model_path,
+            ),
             is_draft=is_mtp_draft_model or self._is_standalone_draft,
-            metadata_builder=self._metadata_builder,
         )
-        if installed_model is not orig_model:
-            loaded_weights_record = _remap_loaded_weight_names(
-                loaded_weights_record, orig_param_ids, installed_model, prefix="model."
-            )
-            self.model = installed_model
         if self.is_eagle3_draft_model:
             self.has_own_embed_tokens = any(
                 "embed_tokens" in name for name in loaded_weights_record
@@ -1421,22 +1448,7 @@ class ATOMForConditionalGeneration(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
-        from atom.plugin.prepare import install_extension_model
-
-        orig_model = self.model
-        orig_param_ids = _snapshot_param_ids(orig_model, prefix="model.")
-        loaded = orig_model.load_weights(weights)
-        installed_model = install_extension_model(
-            orig_model,
-            self.atom_config,
-            metadata_builder=self._metadata_builder,
-        )
-        if installed_model is not orig_model:
-            loaded = _remap_loaded_weight_names(
-                loaded, orig_param_ids, installed_model, prefix="model."
-            )
-            self.model = installed_model
-        return loaded
+        return self._load_and_install_model(lambda: self.model.load_weights(weights))
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

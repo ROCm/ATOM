@@ -243,6 +243,28 @@ def prepare_model(config: Any, engine: str):
     raise ValueError(f"prepare_model does not support engine {engine!r}")
 
 
+def resolve_extension_model_installer(atom_config) -> str | None:
+    """Return the extension-registered ``mono_decode_installers[arch]`` qualname
+    for ``atom_config``, or ``None`` when no extension installer applies."""
+    from atom import extensions
+
+    if not extensions.loaded_extensions():
+        return None
+    arches = atom_config.hf_config.architectures
+    if not arches:
+        return None
+    from atom.models.registry import (
+        _BUILTIN_MONO_DECODE_INSTALLERS,
+        mono_decode_installers,
+    )
+
+    arch = arches[0]
+    installer = mono_decode_installers.get(arch)
+    if installer is None or installer == _BUILTIN_MONO_DECODE_INSTALLERS.get(arch):
+        return None
+    return installer
+
+
 def install_extension_model(
     model,
     atom_config,
@@ -260,23 +282,11 @@ def install_extension_model(
     returned object), refuses at startup if an extension installer returns a
     replacement instance.
     """
-    from atom import extensions
-
-    if not extensions.loaded_extensions():
+    installer = resolve_extension_model_installer(atom_config)
+    if installer is None:
         return model
-    arches = atom_config.hf_config.architectures
-    if not arches:
-        return model
-    from atom.models.registry import (
-        _BUILTIN_MONO_DECODE_INSTALLERS,
-        mono_decode_installers,
-    )
     from atom.utils import resolve_obj_by_qualname
 
-    arch = arches[0]
-    installer = mono_decode_installers.get(arch)
-    if installer is None or installer == _BUILTIN_MONO_DECODE_INSTALLERS.get(arch):
-        return model
     installed = resolve_obj_by_qualname(installer)(
         model,
         atom_config,
@@ -284,6 +294,7 @@ def install_extension_model(
         metadata_builder=metadata_builder,
     )
     if not allow_replace and installed is not model:
+        arch = atom_config.hf_config.architectures[0]
         raise RuntimeError(
             f"Plugin wrapper for {arch} cannot replace its model instance "
             f"with the object returned by extension installer {installer!r}"

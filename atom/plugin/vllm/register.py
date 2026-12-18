@@ -1,6 +1,5 @@
 import hashlib
 import logging
-import weakref
 
 import torch
 from transformers import AutoConfig, PretrainedConfig
@@ -446,18 +445,19 @@ def _patch_vllm_harmony_parser_manager() -> None:
     ParserManager.get_parser = classmethod(get_parser)
 
 
-_PATCHED_VLLM_HASH_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
+_PATCHED_VLLM_HASH_CLS: type | None = None
 
 
 def _install_vllm_compile_hash_patch() -> None:
     """Fold ``atom.extensions.compile_cache_key()`` into ``VllmConfig.compute_hash``
     without modifying vLLM's source. Installed only when at least one extension
     loaded, so flag-off runs leave ``VllmConfig`` untouched."""
+    global _PATCHED_VLLM_HASH_CLS
     from functools import wraps
 
     from vllm.config import VllmConfig
 
-    if VllmConfig in _PATCHED_VLLM_HASH_CLASSES:
+    if _PATCHED_VLLM_HASH_CLS is VllmConfig:
         return
 
     original_compute_hash = VllmConfig.compute_hash
@@ -465,15 +465,14 @@ def _install_vllm_compile_hash_patch() -> None:
     @wraps(original_compute_hash)
     def compute_hash_with_extensions(self, *args, **kwargs) -> str:
         base_hash = original_compute_hash(self, *args, **kwargs)
-        if (ext_key := extensions.compile_cache_key()) is None:
-            return base_hash
+        ext_key = extensions.compile_cache_key()
         return hashlib.md5(
             str((base_hash, ("extensions", ext_key))).encode(),
             usedforsecurity=False,
         ).hexdigest()[:10]
 
     VllmConfig.compute_hash = compute_hash_with_extensions
-    _PATCHED_VLLM_HASH_CLASSES.add(VllmConfig)
+    _PATCHED_VLLM_HASH_CLS = VllmConfig
 
 
 def register_model() -> None:

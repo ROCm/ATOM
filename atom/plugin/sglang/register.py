@@ -4,7 +4,6 @@
 import hashlib
 import logging
 import os
-import weakref
 
 from atom import extensions
 from atom.plugin.sglang.models.kimi_k3_processor import (
@@ -251,7 +250,7 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     qsa_config._atom_keep_full_attn = True
 
 
-_PATCHED_SGLANG_HASH_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
+_PATCHED_SGLANG_HASH_CLS: type | None = None
 
 
 def _install_sglang_compile_hash_patch() -> None:
@@ -259,24 +258,24 @@ def _install_sglang_compile_hash_patch() -> None:
     ``InductorAdaptor.compute_hash`` so piecewise compilation isolates both
     ``TORCHINDUCTOR_CACHE_DIR`` and ``TRITON_CACHE_DIR`` per extension set and
     compile-cache factors, without modifying SGLang's source."""
+    global _PATCHED_SGLANG_HASH_CLS
     from sglang.srt.compilation.compiler_interface import InductorAdaptor
 
-    if InductorAdaptor in _PATCHED_SGLANG_HASH_CLASSES:
+    if _PATCHED_SGLANG_HASH_CLS is InductorAdaptor:
         return
 
     original_compute_hash = InductorAdaptor.compute_hash
 
     def compute_hash_with_extensions(self, *args, **kwargs) -> str:
         base_hash = original_compute_hash(self, *args, **kwargs)
-        if (ext_key := extensions.compile_cache_key()) is None:
-            return base_hash
+        ext_key = extensions.compile_cache_key()
         return hashlib.md5(
             str((base_hash, ("extensions", ext_key))).encode(),
             usedforsecurity=False,
         ).hexdigest()[:10]
 
     InductorAdaptor.compute_hash = compute_hash_with_extensions
-    _PATCHED_SGLANG_HASH_CLASSES.add(InductorAdaptor)
+    _PATCHED_SGLANG_HASH_CLS = InductorAdaptor
 
 
 def _scope_sglang_compile_cache() -> None:
@@ -286,8 +285,7 @@ def _scope_sglang_compile_cache() -> None:
     # Guard before `compile_cache_key()`, which freezes `_keyed` in this process.
     if not extensions.loaded_extensions():
         return
-    if (ext_key := extensions.compile_cache_key()) is None:
-        return
+    ext_key = extensions.compile_cache_key()
     _install_sglang_compile_hash_patch()
     tag = (
         "ext_"
