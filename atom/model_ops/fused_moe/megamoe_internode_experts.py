@@ -1,45 +1,48 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""aiter MegaMoEInternode (two-node EP16 fused MoE) behind ``MegaFusedExperts``.
+"""AITER MegaMoEInternode (two-node EP16 fused MoE): the implementation the Mega
+method and ``MegaFusedExperts`` run on two-node EP16 (``mega_op_for``).
 
-``moe_backend="mega"`` on two-node EP16 replaces dispatch + GEMM1 + activation + GEMM2 +
-combine of an MXFP4 MoE layer with aiter's ``MegaMoEInternode``, which quantizes
-the bf16 rows itself in the format ``MegaMxfp4MoEMethod.mega_quant(self.moe)``
-picks (under ``ATOM_MEGA_MOE_QUANT=auto``, the checkpoint's declared expert
-activation quantization -- A8W4 for DSv4.1, A4W4 for checkpoints declaring MXFP4
-activations -- or overridden by ``ATOM_MEGA_MOE_QUANT``).
+``moe_backend="mega"`` on two-node EP16 replaces dispatch + GEMM1 + activation +
+GEMM2 + combine of a SiLU-gated MXFP4 MoE layer with aiter's
+``MegaMoEInternode``, which quantizes the bf16 rows itself in the format
+``MegaMxfp4MoEMethod.mega_quant(self.moe)`` picks. Its operators live in the
+Mega method's instance cache (``cached_mega_instance``) beside MegaMoEV2's, and
+it logs the capacity each step selects as MegaMoEV2 does
+(``log_mega_capacity``). What is its own:
 
-Capacities. The prefill capacity rounds the scheduler's token budget (the same
-on every rank, as on one node) up to a power of two, between 32 and 4096;
-larger steps are chunked. The scheduler budget also bounds captured
-token rows. Instances are shared by every shape-identical MoE layer (weights
-are bound per call):
-
-* decode: ``mtpr`` in ``_DECODE_MTPRS`` below the prefill capacity, the
-  smallest that fits the group-agreed row count;
-* prefill: the budgeted capacity; a larger step is split into chunks.
-
-Every rank must issue the same sequence of collective forwards, so the
-capacity and the chunk count come from the group-agreed row count
-(``_group_rows``), never from this rank's own row count; a rank with fewer
-rows runs empty chunks.
+* Capacities. The prefill capacity rounds the scheduler's token budget (the
+  same on every rank, as on one node) up to a power of two, between 32 and
+  4096; the decode capacities in ``_DECODE_MTPRS`` below it serve the steps
+  that fit. A step larger than the prefill capacity runs in chunks. Every rank
+  must issue the same sequence of collective forwards, so the capacity and the
+  chunk count come from the group-agreed row count (``_group_rows``), never
+  from this rank's own; a rank with fewer rows runs empty chunks.
+* Communicators: one cco communicator per operator family, sized for all of
+  its capacities (``mega_cco.mega_communicator``).
+* Weights: laid out by ``MegaMoEInternode.prepare_weights`` from the raw
+  checkpoint layout (gate rows then up rows).
 
 Pad rows, which ATOM routes to ``-1``, are invalid slots to the op: they are
 not dispatched.
-
-Weights: laid out by ``MegaMoEInternode.prepare_weights`` from the raw
-checkpoint layout (gate rows then up rows).
 """
 
 from __future__ import annotations
 
 import logging
 from contextlib import ExitStack
+from typing import NamedTuple
 
 import torch
 
-from atom.model_ops.fused_moe.flydsl_mega_experts import _max_tokens_hint
+from atom.model_ops.fused_moe.flydsl_mega_experts import (
+    _max_tokens_hint,
+    cached_mega_instance,
+    log_mega_capacity,
+    mega_swiglu_limit,
+    pop_mega_instances,
+)
 from atom.model_ops.fused_moe.mega_cco import mega_communicator, register_closer
 from atom.utils import forward_context
 
@@ -51,26 +54,26 @@ _DECODE_MTPRS = (32, 64, 128, 256, 512, 1024)
 # Prefill capacity cap: each capacity owns its symmetric buffers, so a larger
 # prefill step runs in chunks of this size instead.
 _PREFILL_MTPR = 4096
+# Tags this implementation's keys in the Mega method's instance cache.
+_KEY = "internode"
 
-_INSTANCES: dict = {}
-# Instance key without the capacity -> the cco communicator all of its
-# capacities allocate on (mega_cco.mega_communicator).
+# Operator family (the instance key without the capacity) -> the cco
+# communicator all of its capacities allocate on (mega_cco.mega_communicator).
 _COMMUNICATORS: dict = {}
 
 
 def close_internode_instances() -> None:
-    """Close cached operators, newest first, while their communicators and
-    the distributed groups are alive (mega_cco.close_mega_operators runs this
-    first), attempting every close even when one raises."""
-    instances = list(_INSTANCES.values())
-    _INSTANCES.clear()
+    """Close this implementation's cached operators, newest first, while their
+    communicators and the distributed groups are alive (mega_cco's
+    close_mega_operators runs this first), attempting every close even when
+    one raises."""
+    instances = pop_mega_instances(_KEY)
     _COMMUNICATORS.clear()
-    _CAPACITY_LOGGED.clear()
     if instances:
         logger.info("[MEGA-INTERNODE] closing %d cached capacities", len(instances))
     with ExitStack() as cleanup:
         for instance in instances:
-            cleanup.callback(instance["op"].close)
+            cleanup.callback(instance.close)
 
 
 def build_internode_weights(layer) -> None:
@@ -156,22 +159,25 @@ def _communicator(family, capacities, *, model_dim, inter_dim, experts, topk, qu
     return comm
 
 
-def _get_instance(
-    mtpr,
-    *,
-    capacities,
-    model_dim,
-    inter_dim,
-    experts,
-    topk,
-    quant,
-    layer,
-    swiglu_limit,
-):
-    """The operator of ``mtpr``, one of the family's ``capacities``."""
-    # swiglu_limit is baked into GEMM1 at compile time.
+class InternodeRoute(NamedTuple):
+    """A layer's operators, built at its first call: the prefill capacity's,
+    then each decode capacity's, smallest first; and this rank in the EP
+    group."""
+
+    rank: int
+    prefill: object
+    decode: tuple
+
+
+def _route(layer, *, model_dim, inter_dim, experts, topk, quant, max_tokens):
+    """Build ``layer``'s capacities, every rank in the same order (symmetric
+    allocations), on its family's communicator."""
     rank, world = _rank_world()
+    swiglu_limit = mega_swiglu_limit(layer)
+    # SiLU (refuse_unsupported_activation); swiglu_limit is baked into GEMM1 at
+    # compile time.
     family = (
+        _KEY,
         torch.cuda.current_device(),
         rank,
         world,
@@ -182,25 +188,17 @@ def _get_instance(
         quant,
         swiglu_limit,
     )
-    key = (*family, mtpr)
-    inst = _INSTANCES.get(key)
-    if inst is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                f"internode MegaMoE capacity {mtpr} was not built before graph capture"
-            )
-        from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+    # The op takes a power-of-two capacity. Keep the minimum decode capacity;
+    # the larger ones are built only when the budget can reach them. EP keeps
+    # rows local and the runner caps graph token rows at this same budget.
+    rounded = 1 << (max_tokens - 1).bit_length()
+    prefill = min(_PREFILL_MTPR, max(_DECODE_MTPRS[0], rounded))
+    capacities = (prefill, *(m for m in _DECODE_MTPRS if m < prefill))
 
-        communicator = _communicator(
-            family,
-            capacities,
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            experts=experts,
-            topk=topk,
-            quant=quant,
-        )
-        with torch.inference_mode(False), torch.no_grad():
+    def instance(mtpr):
+        def build():
+            from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+
             op = MegaMoEInternode(
                 rank=rank,
                 world_size=world,
@@ -215,33 +213,30 @@ def _get_instance(
                 w2_scale=layer._mega_w2_scale,
                 max_tok_per_rank=mtpr,
                 swiglu_limit=swiglu_limit,
-                communicator=communicator,
+                communicator=_communicator(
+                    family,
+                    capacities,
+                    model_dim=model_dim,
+                    inter_dim=inter_dim,
+                    experts=experts,
+                    topk=topk,
+                    quant=quant,
+                ),
             )
-            inst = {"op": op}
-            _INSTANCES[key] = inst
-        if rank == 0:
-            logger.info(
-                "[MEGA-INTERNODE] built capacity=%d ep=%d experts/rank=%d topk=%d",
-                mtpr,
-                world,
-                experts // world,
-                topk,
-            )
-    return inst
+            if rank == 0:
+                logger.info(
+                    "[MEGA-INTERNODE] built capacity=%d ep=%d experts/rank=%d topk=%d",
+                    mtpr,
+                    world,
+                    experts // world,
+                    topk,
+                )
+            return op
 
+        return cached_mega_instance((*family, mtpr), build, capacity=mtpr)
 
-def _run_chunk(inst, layer, x, ids, wts, start, n):
-    """Run rows [start, start+n) of this rank (n may be 0) through one op call."""
-    op = inst["op"]
-    # Record quantization packs these inputs directly into operator-owned storage.
-    # Invalid expert IDs are skipped by the operator regardless of their weights.
-    # Slicing also handles an empty local chunk without forwarding stale buffer rows.
-    end = start + n
-    op.bind_weights(
-        layer._mega_w1, layer._mega_w1_scale, layer._mega_w2, layer._mega_w2_scale
-    )
-    with torch.inference_mode(False), torch.no_grad():
-        return op.forward(x[start:end].contiguous(), wts[start:end], ids[start:end])
+    ops = [instance(m) for m in capacities]
+    return InternodeRoute(rank, ops[0], tuple(ops[1:]))
 
 
 def _group_rows(fc) -> int:
@@ -253,107 +248,123 @@ def _group_rows(fc) -> int:
     return int(fc.dp_metadata.max_tokens_across_dp)
 
 
-_CAPACITY_LOGGED: set = set()
-
-
-def _log_capacity(fc, group_rows: int, capacity: int) -> None:
-    """Log each (phase, capacity) on rank 0 the first time a step uses it."""
-    context = fc.context
-    is_draft = bool(context is not None and context.is_draft)
-    key = (is_draft, capacity)
-    if key in _CAPACITY_LOGGED:
-        return
-    _CAPACITY_LOGGED.add(key)
-    if _rank_world()[0] != 0:
-        return
-    logger.info(
-        "[MEGA-CAPACITY] phase=%s tokens=%d capacity=%d",
-        "draft" if is_draft else "target",
-        group_rows,
-        capacity,
+def _run_chunk(op, layer, x, ids, wts, start, n):
+    """Run rows [start, start+n) of this rank (n may be 0) through one op call."""
+    # Record quantization packs these inputs directly into operator-owned storage.
+    # Invalid expert IDs are skipped by the operator regardless of their weights.
+    # Slicing also handles an empty local chunk without forwarding stale buffer rows.
+    end = start + n
+    op.bind_weights(
+        layer._mega_w1, layer._mega_w1_scale, layer._mega_w2, layer._mega_w2_scale
     )
+    with torch.inference_mode(False), torch.no_grad():
+        return op.forward(x[start:end].contiguous(), wts[start:end], ids[start:end])
 
 
-class InternodeMegaMoE:
-    """MegaMoEInternode behind ``MegaFusedExperts`` on two-node EP16: the
-    capacities of one layer and its forward over them."""
+class MegaInternode:
+    """AITER MegaMoEInternode (gfx950, two-node EP16) as the implementation
+    behind the Mega method and ``MegaFusedExperts`` (``mega_op_for``)."""
 
-    def __init__(
-        self, layer, *, model_dim: int, inter_dim: int, max_tokens: int, quant: str
-    ):
-        if max_tokens <= 0:
+    # The op takes no shared expert: each layer keeps its own MLP.
+    takes_shared_in = False
+
+    def validate(self, moe) -> None:
+        """Refuse a sharding the op does not run, before any weight is
+        allocated."""
+        from atom.config import validate_internode_mega_topology
+
+        parallel = moe.moe_parallel_config
+        validate_internode_mega_topology(
+            use_ep=parallel.use_ep,
+            tp_size=parallel.tp_size,
+            dp_size=parallel.dp_size,
+            ep_size=parallel.ep_size,
+            local_ep_size=parallel.local_ep_size,
+        )
+        # The inherited routing/layout/forward paths use this selector to keep
+        # rows local; refuse the DP-gather fallback.
+        if not parallel.use_mori_kernels:
             raise ValueError(
-                f"internode MegaMoE token budget must be positive: {max_tokens}"
+                "internode MegaMoE requires the MoRI all-to-all path: use "
+                "moe_all2all_backend='auto' or 'mori', install MoRI, and "
+                "unset ATOM_DISABLE_MORI_EP"
             )
-        self._layer = layer
-        self._quant = quant
-        self._model_dim = model_dim
-        self._inter_dim = inter_dim
-        # The op takes a power-of-two capacity. Keep the minimum decode
-        # capacity; the larger ones are built only when the budget can reach
-        # them. EP keeps rows local and the runner caps graph token rows
-        # at this same scheduler budget.
-        rounded_tokens = 1 << (max_tokens - 1).bit_length()
-        self._prefill_mtpr = min(_PREFILL_MTPR, max(_DECODE_MTPRS[0], rounded_tokens))
-        self._decode_mtprs = tuple(m for m in _DECODE_MTPRS if m < self._prefill_mtpr)
-        # (prefill, decode capacities), built on the first call, where the
-        # layer's expert count and top-k arrive.
-        self._instances = None
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-        *,
-        experts: int,
-        moe_extra_args: dict,
-    ) -> torch.Tensor:
-        # SiLU gating (refuse_unsupported_activation); a positive swiglu_limit
-        # (DeepSeek-V4: 10) clamps it.
-        limit = float(moe_extra_args["swiglu_limit"])
-        layer = self._layer
+    def init_method(self, method) -> None:
+        """Keep the inherited routing on the EP all-to-all path."""
+        method.use_triton_ep = False
+
+    def register_layer(self, layer) -> None:
+        refuse_unsupported_activation(layer)
+
+    def prepare_weights(self, layer) -> None:
+        build_internode_weights(layer)
+        # The raw scales are rebuilt into the op's layouts as well.
+        for name in ("w13_weight_scale", "w2_weight_scale"):
+            tensor = getattr(layer, name)
+            tensor.data = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+
+    def routed_expert_copies(self, layer):
+        """MegaMoEInternode's layout is its own, so it keeps none: mono refuses
+        DP attention over 16 ranks today, and a mono path that did not must not
+        read these as MegaMoEV2's."""
+        raise NotImplementedError(
+            "internode MegaMoE keeps no routed-expert copies for mono decode"
+        )
+
+    def shared_stream_allowed(self, moe, layer, *, model_dim, inter_dim, quant):
+        """Never: the op has no staged route; its fused launch is persistent
+        and waits on the peer ranks."""
+        return False
+
+    def run(self, experts, x, topk_weights, topk_ids, *, num_experts, activation):
+        del activation  # SiLU, refused otherwise at create_weights
+        layer = experts._layer
+        route = experts._route
+        if route is None:
+            route = experts._route = _route(
+                layer,
+                model_dim=experts._model_dim,
+                inter_dim=experts._inter_dim,
+                experts=num_experts,
+                topk=int(topk_ids.shape[1]),
+                quant=experts._quant,
+                max_tokens=experts._mtpr,
+            )
         rows = int(x.shape[0])
-        topk = int(topk_ids.shape[1])
         ids = topk_ids.to(torch.int32).contiguous()
         wts = topk_weights.to(torch.float32).contiguous()
-        if self._instances is None:
-            build = {
-                "model_dim": self._model_dim,
-                "inter_dim": self._inter_dim,
-                "experts": experts,
-                "topk": topk,
-                "quant": self._quant,
-                "layer": layer,
-                "swiglu_limit": limit,
-            }
-            build["capacities"] = (self._prefill_mtpr, *self._decode_mtprs)
-            # Same construction order on every rank (symmetric allocations).
-            self._instances = (
-                _get_instance(self._prefill_mtpr, **build),
-                [_get_instance(m, **build) for m in self._decode_mtprs],
-            )
-        inst_p, inst_ds = self._instances
-
         fc = forward_context.get_forward_context()
         group_rows = _group_rows(fc)
         if rows > group_rows:
             raise RuntimeError(
                 f"internode MegaMoE: local rows {rows} > group rows {group_rows}"
             )
-        out = torch.empty(rows, self._model_dim, dtype=torch.bfloat16, device=x.device)
-        for inst_d in inst_ds:
-            if group_rows <= inst_d["op"].mtpr:
-                _log_capacity(fc, group_rows, inst_d["op"].mtpr)
-                res = _run_chunk(inst_d, layer, x, ids, wts, 0, rows)
-                out.copy_(res[:rows])
-                return out
-        cap = self._prefill_mtpr
-        _log_capacity(fc, group_rows, cap)
+        out = torch.empty(
+            rows, experts._model_dim, dtype=torch.bfloat16, device=x.device
+        )
+        op = next((op for op in route.decode if group_rows <= op.mtpr), None)
+        cap = route.prefill.mtpr if op is None else op.mtpr
+        if route.rank == 0:
+            context = fc.context
+            log_mega_capacity(
+                bool(context is not None and context.is_draft), group_rows, cap
+            )
+        if op is not None:
+            res = _run_chunk(op, layer, x, ids, wts, 0, rows)
+            out.copy_(res[:rows])
+            return out
         for c in range((group_rows + cap - 1) // cap):
             start = c * cap
             n = max(0, min(rows - start, cap))
-            res = _run_chunk(inst_p, layer, x, ids, wts, start, n)
+            res = _run_chunk(route.prefill, layer, x, ids, wts, start, n)
             if n > 0:
                 out[start : start + n].copy_(res[:n])
         return out
+
+    def m_tile(self, route, rows_per_rank: int) -> None:
+        """None: MegaMoEInternode runs at its compiled capacity and answers no
+        M-tile query."""
+
+
+MEGA_INTERNODE = MegaInternode()

@@ -1624,6 +1624,11 @@ def test_mega_refuses_experts_with_biases(atom_modules, bias, internode):
     refused by ATOM at load instead of running with its biases dropped."""
     import atom.model_ops.fused_moe.flydsl_mega_experts as mega
 
+    op = mega.MEGA_V2
+    if internode:
+        from atom.model_ops.fused_moe.megamoe_internode_experts import MEGA_INTERNODE
+
+        op = MEGA_INTERNODE
     layer = SimpleNamespace(
         prefix="model.layers.0.mlp.experts",
         activation=ActivationType.Swiglu,
@@ -1633,16 +1638,12 @@ def test_mega_refuses_experts_with_biases(atom_modules, bias, internode):
     with pytest.raises(
         NotImplementedError, match="mega does not support MoE experts with biases"
     ):
-        mega.MegaFusedExperts(
-            layer, model_dim=16, inter_dim=8, mtpr=256, internode=internode
-        )
+        mega.MegaFusedExperts(layer, model_dim=16, inter_dim=8, mtpr=256, op=op)
 
     unbiased = SimpleNamespace(
         prefix=layer.prefix, has_bias=False, w13_bias=None, w2_bias=None
     )
-    mega.MegaFusedExperts(
-        unbiased, model_dim=16, inter_dim=8, mtpr=256, internode=internode
-    )
+    mega.MegaFusedExperts(unbiased, model_dim=16, inter_dim=8, mtpr=256, op=op)
 
 
 def test_m31_experts_built_from_the_text_config_take_mega_a4w4(

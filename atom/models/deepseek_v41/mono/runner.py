@@ -1609,7 +1609,7 @@ def deploy_ranks() -> tuple[int, int]:
 
 
 def _on_mega(block) -> bool:
-    # Two-node EP16 (`MegaMxfp4MoEMethod.internode`) passes this check too; it
+    # Two-node EP16 (`MegaMxfp4MoEMethod` on `MegaInternode`) passes this check too; it
     # never reaches mono: `common_refusals` takes DP attention only over
     # SUPPORTED_DPA (2, 8) ranks (it runs over 16), and without DP attention
     # refuses expert parallelism.

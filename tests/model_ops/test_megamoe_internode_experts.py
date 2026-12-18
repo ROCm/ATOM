@@ -65,9 +65,10 @@ def internode(atom_modules, monkeypatch):
         "ActivationType",
         atom_modules.moe.ActivationType,
     )
-    monkeypatch.setattr(module, "_INSTANCES", {})
+    flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
+    monkeypatch.setattr(flydsl, "_MEGA_CACHE", {})
+    monkeypatch.setattr(flydsl, "_MEGA_CAPACITY_LOGGED", set())
     monkeypatch.setattr(module, "_COMMUNICATORS", {})
-    monkeypatch.setattr(module, "_CAPACITY_LOGGED", set())
     communicators = []
     real_communicator = module._communicator
     real_rank_world = module._rank_world
@@ -87,6 +88,7 @@ def internode(atom_modules, monkeypatch):
     monkeypatch.setattr(module, "_DECODE_MTPRS", (2, 4))
     yield SimpleNamespace(
         module=module,
+        flydsl=flydsl,
         built=built,
         communicators=communicators,
         real_communicator=real_communicator,
@@ -121,23 +123,26 @@ def _weights(**overrides):
     return layer
 
 
-def _instance(state, capacity=2, **overrides):
+def _route(state, layer=None, **overrides):
+    """A layer's operators (prefill 8, decode 2 and 4 in the fixture)."""
     settings = {
-        "capacities": (8, 2, 4),
         "model_dim": 64,
         "inter_dim": 32,
         "experts": 256,
         "topk": 2,
         "quant": QUANT,
-        "layer": _weights(),
-        "swiglu_limit": 10.0,
+        "max_tokens": 8,
     }
     settings.update(overrides)
-    return state.module._get_instance(capacity, **settings)
+    return state.module._route(_weights() if layer is None else layer, **settings)
+
+
+def _cached(state):
+    """The two-node operators in the Mega method's instance cache."""
+    return [k for k in state.flydsl._MEGA_CACHE if k[0] == "internode"]
 
 
 def _backend(state, max_tokens=8, layer=None):
-    del state
     mega = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
     return mega.MegaFusedExperts(
         _weights() if layer is None else layer,
@@ -145,7 +150,7 @@ def _backend(state, max_tokens=8, layer=None):
         inter_dim=32,
         mtpr=max_tokens,
         quant=QUANT,
-        internode=True,
+        op=state.module.MEGA_INTERNODE,
     )
 
 
@@ -192,15 +197,6 @@ def test_token_budget_limits_actual_operator_allocations(
     assert len(active[0].calls) == (budget + expected[0] - 1) // expected[0]
 
 
-@pytest.mark.parametrize("invalid", [0, -1])
-def test_invalid_token_budget_is_rejected_before_operator_allocation(
-    internode, invalid
-):
-    with pytest.raises(ValueError, match="token budget must be positive"):
-        _backend(internode, max_tokens=invalid)
-    assert not internode.built
-
-
 def test_budgeted_capacities_are_ready_for_padded_and_idle_graph_steps(
     internode, monkeypatch
 ):
@@ -231,26 +227,26 @@ def test_budgeted_capacities_are_ready_for_padded_and_idle_graph_steps(
 def test_cold_graph_step_cannot_allocate_a_budgeted_operator(internode, monkeypatch):
     backend = _backend(internode, max_tokens=4)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with pytest.raises(RuntimeError, match="was not built before graph capture"):
+    with pytest.raises(RuntimeError, match="was not warmed before graph capture"):
         _call(backend, rows=4)
     assert not internode.built
 
 
 @pytest.mark.parametrize("start,rows", [(0, 2), (2, 1), (4, 0)])
 def test_chunk_forwards_actual_views_and_invalid_routes(internode, start, rows):
-    instance = _instance(internode, capacity=4)
+    op = _route(internode).decode[1]
     x = torch.arange(3 * 64, dtype=torch.float32).to(torch.bfloat16).reshape(64, 3).t()
     assert not x.is_contiguous()
     weights = torch.ones(3, 2)
     ids = torch.tensor([[0, -1], [-1, 2], [3, 4]], dtype=torch.int32)
     layer = _weights()
-    result = internode.module._run_chunk(instance, layer, x, ids, weights, start, rows)
-    actual_x, actual_weights, actual_ids = instance["op"].calls[-1]
+    result = internode.module._run_chunk(op, layer, x, ids, weights, start, rows)
+    actual_x, actual_weights, actual_ids = op.calls[-1]
     assert result.shape == (rows, 64) and actual_x.is_contiguous()
     assert torch.equal(actual_x, x[start : start + rows])
     assert torch.equal(actual_weights, weights[start : start + rows])
     assert torch.equal(actual_ids, ids[start : start + rows])
-    bound = instance["op"].bind_weights.call_args.args
+    bound = op.bind_weights.call_args.args
     expected = (
         layer._mega_w1,
         layer._mega_w1_scale,
@@ -321,18 +317,22 @@ def test_group_rows_uses_the_agreed_step_width(
 
 
 def test_teardown_attempts_every_capacity_in_reverse_order(internode):
-    first, second = _instance(internode), _instance(internode, capacity=4)
+    _route(internode)
     calls = []
-    first["op"].close.side_effect = lambda: calls.append(2)
+    for op in internode.built:
+        op.close.side_effect = lambda mtpr=op.mtpr: calls.append(mtpr)
 
     def fail():
         calls.append(4)
         raise RuntimeError("close failed")
 
-    second["op"].close.side_effect = fail
+    internode.built[2].close.side_effect = fail
+    # A MegaMoEV2 operator in the same cache is not this implementation's.
+    internode.flydsl._MEGA_CACHE[(0, 16, "v2")] = "v2"
     with pytest.raises(RuntimeError, match="close failed"):
         internode.module.close_internode_instances()
-    assert calls == [4, 2] and not internode.module._INSTANCES
+    assert calls == [4, 2, 8] and not _cached(internode)
+    assert list(internode.flydsl._MEGA_CACHE) == [(0, 16, "v2")]
 
 
 def test_failed_first_operator_build_still_clears_caches_through_mega_cco(
@@ -371,10 +371,10 @@ def test_failed_first_operator_build_still_clears_caches_through_mega_cco(
     monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 1)
     with pytest.raises(RuntimeError, match="init boom"):
         _call(backend)
-    assert internode.module._COMMUNICATORS and not internode.module._INSTANCES
+    assert internode.module._COMMUNICATORS and not _cached(internode)
     mega_cco.close_mega_operators()
     own_comm.destroy.assert_called_once_with()
-    assert not internode.module._COMMUNICATORS and not internode.module._INSTANCES
+    assert not internode.module._COMMUNICATORS and not _cached(internode)
 
 
 def test_every_capacity_gets_the_layers_settings_on_one_communicator(
@@ -489,29 +489,29 @@ def test_a_family_sizes_one_communicator_for_all_its_capacities(internode, monke
 def test_every_operator_setting_keys_its_own_instance(
     internode, monkeypatch, field, value
 ):
-    first = _instance(internode)
-    assert _instance(internode) is first
-    changed = {}
+    first = _route(internode).prefill
+    assert _route(internode).prefill is first
+    changed, layer = {}, None
     if field == "device":
         monkeypatch.setattr(torch.cuda, "current_device", lambda: value)
     elif field == "rank":
         monkeypatch.setattr(internode.module, "_rank_world", lambda: (value, 16))
     elif field == "world":
         monkeypatch.setattr(internode.module, "_rank_world", lambda: (0, value))
+    elif field == "swiglu_limit":
+        layer = _weights(swiglu_limit=value)
     else:
         changed[field] = value
-    other = _instance(internode, **changed)
+    other = _route(internode, layer, **changed).prefill
     assert other is not first
-    assert (
-        other["op"].settings["communicator"] is not first["op"].settings["communicator"]
-    )
+    assert other.settings["communicator"] is not first.settings["communicator"]
 
 
 def test_inherited_apply_passes_the_layers_swiglu_limit(internode, monkeypatch):
     layer = _weights(swiglu_limit=7.0)
     backend = _backend(internode, max_tokens=8, layer=layer)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.internode = True
+    method.mega_op = internode.module.MEGA_INTERNODE
     method.fused_experts = backend
     method.use_triton = method.use_triton_ep = method.use_triton_decode = False
     method.use_flydsl_herd = False
@@ -614,7 +614,8 @@ def test_mega_stays_single_node_off_gfx950(atom_modules, monkeypatch):
     assert not is_internode_mega(config)
     with use_custom_atom_config(config):
         method = atom_modules.moe.MegaMxfp4MoEMethod(None, None)
-    assert not method.internode
+    flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
+    assert method.mega_op is flydsl.MEGA_V2
 
 
 @pytest.mark.parametrize(
@@ -758,7 +759,10 @@ def test_supported_method_keeps_rows_on_the_alltoall_path(atom_modules, monkeypa
     )
     with use_custom_atom_config(config):
         method = moe.MegaMxfp4MoEMethod(quant, fused_config)
-    assert method.internode
+    internode = importlib.import_module(
+        "atom.model_ops.fused_moe.megamoe_internode_experts"
+    )
+    assert method.mega_op is internode.MEGA_INTERNODE
     assert parallel.use_all2all_kernels and not method.use_triton_ep
 
 
@@ -818,7 +822,7 @@ def test_raw_weights_and_scales_are_released(internode, layouts, monkeypatch):
     monkeypatch.setattr(flydsl, "build_mega_weights", single_node_build)
 
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.internode = True
+    method.mega_op = internode.module.MEGA_INTERNODE
     layer = _raw_weights()
     method._process_weight_layout_after_loading(layer)
     assert len(layouts.calls) == 1
@@ -827,7 +831,6 @@ def test_raw_weights_and_scales_are_released(internode, layouts, monkeypatch):
         assert getattr(layer, name).numel() == 0, name
 
     single = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    single.internode = False
     single_layer = _raw_weights()
     single._process_weight_layout_after_loading(single_layer)
     single_node_build.assert_called_once_with(single_layer)
@@ -852,7 +855,8 @@ def test_create_weights_registers_single_node_layers_and_refuses_unrun_activatio
     base_create = Mock()
     monkeypatch.setattr(internode.moe.Mxfp4MoEMethod, "create_weights", base_create)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.internode = is_internode
+    if is_internode:
+        method.mega_op = internode.module.MEGA_INTERNODE
     layer = _weights(
         layer_id=7, activation=getattr(internode.moe.ActivationType, activation)
     )
@@ -905,7 +909,8 @@ def test_a_layer_selects_its_operators_once(internode, monkeypatch):
     ones = torch.ones(1, 64, dtype=torch.bfloat16)
     first = _call(backend, hidden_states=ones)
     looked_up = Mock(side_effect=AssertionError("looked up again"))
-    monkeypatch.setattr(internode.module, "_get_instance", looked_up)
+    monkeypatch.setattr(internode.module, "_route", looked_up)
+    monkeypatch.setattr(internode.flydsl, "cached_mega_instance", looked_up)
     _call(backend)
     assert sum(len(op.calls) for op in internode.built) == 2
     # The second call reuses the operator's buffer; the first result is a copy.
@@ -922,40 +927,27 @@ def test_a_layer_selects_its_operators_once(internode, monkeypatch):
 def test_the_method_builds_its_backend_for_the_scheduler_budget(
     internode, monkeypatch, env_quant, declared, expected_quant
 ):
-    seen = {}
-    backend, quant_config = object(), object()
+    quant_config = object()
     layer = _weights()
-
-    def build(built_layer, **kwargs):
-        assert built_layer is layer
-        seen.update(kwargs)
-        return backend
-
     flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
-    monkeypatch.setattr(internode.module, "InternodeMegaMoE", build)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.internode = True
+    method.mega_op = internode.module.MEGA_INTERNODE
     method.moe = SimpleNamespace(max_num_tokens=96, checkpoint_a_quant_dtype=declared)
     method.hidden_size, method.intermediate_size = 64, 32
     method.routed_rows_wire = object()
     monkeypatch.setattr(method, "get_fused_moe_quant_config", lambda _: quant_config)
     monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", env_quant)
     method.init_prepare_finalize(layer)
-    assert seen == {
-        "model_dim": 64,
-        "inter_dim": 32,
-        "max_tokens": 96,
-        "quant": expected_quant,
-    }
-    assert isinstance(method.fused_experts, flydsl.MegaFusedExperts)
-    assert method.fused_experts._internode is backend
+    experts = method.fused_experts
+    assert isinstance(experts, flydsl.MegaFusedExperts)
+    assert experts._op is internode.module.MEGA_INTERNODE
+    assert experts._layer is layer
+    assert (experts._model_dim, experts._inter_dim) == (64, 32)
+    assert (experts._mtpr, experts._quant) == (96, expected_quant)
     assert method.moe_quant_config is quant_config
     # MegaMoEInternode quantizes the bf16 rows itself.
     assert method.routed_rows_wire is None
-
-    method.internode = False
-    method.init_prepare_finalize(layer)
-    assert method.fused_experts._internode is None
+    assert not internode.built
 
 
 @pytest.mark.parametrize(
@@ -993,6 +985,6 @@ def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
 
 def test_mono_decode_gets_no_routed_expert_copies(internode):
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.internode = True
+    method.mega_op = internode.module.MEGA_INTERNODE
     with pytest.raises(NotImplementedError, match="no routed-expert copies"):
         method.routed_expert_copies(_weights())

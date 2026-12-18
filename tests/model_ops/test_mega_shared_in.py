@@ -200,7 +200,7 @@ def test_other_layers_keep_their_shared_expert(modules, env, case):
         overrides["quant_method"] = object.__new__(modules.moe.Mxfp4MoEMethod)
     if case.get("internode_method"):
         method = object.__new__(modules.moe.MegaMxfp4MoEMethod)
-        method.internode = True
+        method.mega_op = SimpleNamespace(takes_shared_in=False)
         overrides["quant_method"] = method
     layer = _layer(modules, **overrides)
     env.sp = case.get("sp", False)
