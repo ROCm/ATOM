@@ -169,6 +169,52 @@ def test_required_key_outside_properties_stays_required():
     assert feed(m, arg("path", "a") + END_CALL)
 
 
+def test_a_required_key_the_object_forbids_is_not_required():
+    # KVV required_undeclared_canonical: walle drops `start_time` from
+    # `required`; holding it there made the model write a key the schema forbids.
+    when = {"type": "string", "format": "date-time"}
+    params = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"startTime": when, "endTime": when},
+        "required": ["start_time", "end_time"],
+    }
+    m = matcher([tool(params)])
+    assert feed(m, HEAD) and allowed(m, CLOSE)
+    assert not feed(matcher([tool(params)]), HEAD + arg("start_time", "x"))
+    assert feed(matcher([tool(params)]), HEAD + arg("startTime", "x") + END_CALL)
+
+
+@pytest.mark.parametrize("anyof", [False, True])
+def test_enum_values_the_type_forbids_are_dropped(anyof):
+    # KVV (anyof_)enum_all_type_conflict: walle reads it as {"type": ["null"]}.
+    value = {"type": ["null"], "enum": [False]}
+    value = {"anyOf": [value]} if anyof else value
+    params = {"type": "object", "properties": {"v": value}, "required": ["v"]}
+    assert not feed(matcher([tool(params)]), HEAD + arg("v", "false", "boolean"))
+    assert feed(matcher([tool(params)]), HEAD + arg("v", "null", "null") + END_CALL)
+
+
+@pytest.mark.parametrize("name", ["L", "L" * 4100])
+def test_a_ref_into_a_lone_any_of_branch_still_resolves(name):
+    # A lone anyOf branch stands for its schema, but not where a ref points
+    # into it: `#/$defs/L/anyOf/0` must still name the branch, however long.
+    params = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "properties": {"v": {"$ref": f"#/$defs/{name}/anyOf/0"}},
+                "required": ["v"],
+            }
+        },
+        "$defs": {name: {"anyOf": [{"type": "integer"}]}},
+    }
+    good = HEAD + arg("a", '{"v": 3}', "object") + END_CALL
+    assert feed(matcher([tool(params)]), good)
+    assert not feed(matcher([tool(params)]), HEAD + arg("a", '{"v": "x"}', "object"))
+
+
 def test_undeclared_key_rule_cannot_reuse_a_declared_key():
     # SLEEP leaves additionalProperties open; `seconds` must still be a number.
     m = matcher([SLEEP])
