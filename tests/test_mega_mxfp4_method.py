@@ -406,6 +406,74 @@ def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
     assert captured["swiglu_limit"] == 7.0
 
 
+def test_m31_hands_its_shared_expert_to_the_routed_call(monkeypatch):
+    """M3.1's MoE block attaches its SwiGLU-OAI shared expert where the
+    constants are MegaMoE's, and an attached block's forward returns the routed
+    call's output (2 * routed + shared) without running the shared expert."""
+    m3 = pytest.importorskip("atom.models.minimax_m3.model")
+
+    class Experts(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.quant_method = None
+            self.scoring_func = kwargs["scoring_func"]
+            self.routed_scaling_factor = kwargs["config"].routed_scaling_factor
+            self._shared_in_expert = None
+
+        def forward(self, hidden_states, router_logits):
+            return hidden_states + 1
+
+    class Shared(torch.nn.Module):
+        def __init__(self, config, **_kwargs):
+            super().__init__()
+            self.swiglu_alpha = config.swiglu_alpha
+            self.swiglu_beta = 1.0
+            self.swiglu_limit = config.swiglu_limit
+
+        def forward(self, x):
+            raise AssertionError("ran")
+
+    calls = []
+    monkeypatch.setattr(m3, "FusedMoE", Experts)
+    monkeypatch.setattr(m3, "MiniMaxM3MLP", Shared)
+    monkeypatch.setattr(m3, "ReplicatedLinear", lambda *_a, **_k: torch.nn.Identity())
+    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(m3, "_tp_mega_layer", lambda config, layer_id: False)
+    monkeypatch.setattr(
+        m3,
+        "attach_mega_shared_expert",
+        lambda experts, shared, **kw: calls.append((experts, shared, kw)),
+    )
+
+    def block(alpha):
+        config = SimpleNamespace(
+            num_local_experts=128,
+            num_experts_per_tok=4,
+            hidden_size=16,
+            intermediate_size=8,
+            n_shared_experts=1,
+            swiglu_alpha=alpha,
+            swiglu_limit=7.0,
+            routed_scaling_factor=2.0,
+        )
+        return m3.MiniMaxM3MoE(config, layer_id=3)
+
+    moe = block(1.702)
+    assert calls == [
+        (
+            moe.experts,
+            moe.shared_experts,
+            {"is_draft_layer": False, "tp_size": 1, "use_dual_stream": False},
+        )
+    ]
+    block(1.5)  # a SwiGLU alpha MegaMoE's shared tiles do not apply
+    assert len(calls) == 1
+
+    moe.experts._shared_in_expert = moe.shared_experts
+    x = torch.zeros(2, 16)
+    assert torch.equal(moe._forward(x), x + 1)
+
+
 def _m31_vl_config():
     """MiniMax-M3.1's config as ATOM loads it: the checkpoint's Quark
     quantization_config on the VL root, none on the text_config the model's

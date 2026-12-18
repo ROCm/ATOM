@@ -31,12 +31,23 @@ def modules():
 
 
 class _SharedExpertInput:
-    """ROCm/aiter#8878's constructor and dense fallback."""
+    """ROCm/aiter#8878's constructor (with ``w_scale_1x32``) and dense fallback."""
 
-    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale, dense):
+    def __init__(
+        self,
+        x_fp8,
+        x_scale,
+        gate_up,
+        gate_up_scale,
+        down,
+        down_scale,
+        dense,
+        w_scale_1x32=False,
+    ):
         self.x_fp8, self.x_scale = x_fp8, x_scale
         self.gate_up, self.gate_up_scale = gate_up, gate_up_scale
         self.down, self.down_scale = down, down_scale
+        self.w_scale_1x32 = w_scale_1x32
         self._dense = dense
         self.used_dense = False
 
@@ -45,15 +56,26 @@ class _SharedExpertInput:
         return self._dense()
 
 
+# AITER's swigluoai_shared_in_layout: MiniMax-M3.1 EP4 / EP8 (world size,
+# experts a rank, model dim, intermediate dim).
+_M31_LAYOUTS = {(4, 32, 6144, 3072), (8, 16, 6144, 3072)}
+
+
 @pytest.fixture
 def env(modules, monkeypatch):
-    """AITER's mega_moe weights module with shared_in, a gfx950 whose group32
-    weights are preshuffled by default, and a recording stand-in of ATOM's
-    MXFP8 quantization."""
+    """AITER's mega_moe weights module with shared_in, the SwiGLU-OAI shared_in
+    layouts, a gfx950 whose group32 weights are preshuffled by default, and a
+    recording stand-in of ATOM's MXFP8 quantization."""
     state = SimpleNamespace(quantized=[], sp=False)
     weights = ModuleType("aiter.ops.flydsl.kernels.mega_moe.weights")
     weights.SharedExpertInput = _SharedExpertInput
+    # A stand-in order, told apart from the row-major one.
+    weights.block_major_shared_scales = lambda scale: scale.flip(0)
     monkeypatch.setitem(sys.modules, weights.__name__, weights)
+    shared = ModuleType("aiter.ops.flydsl.kernels.mega_moe.v41_shared_expert")
+    shared.swigluoai_shared_in_layout = lambda *layout: layout in _M31_LAYOUTS
+    monkeypatch.setitem(sys.modules, shared.__name__, shared)
+    monkeypatch.delenv("ATOM_MEGA_MOE_QUANT", raising=False)
 
     def quantize_fp8(x):
         pair = (x.to(torch.float8_e4m3fn), torch.zeros(x.shape[0], x.shape[1] // 32))
@@ -246,7 +268,7 @@ def test_row_major_weights_are_not_attached_and_warn_once(
         ({}, {"native_a8_group_rows": None}),
         ({}, {"bias": torch.zeros(64)}),
     ],
-    ids=["no scale", "BF16 fallback", "1x32 blocks", "not native group32", "bias"],
+    ids=["no scale", "BF16 fallback", "mixed blocks", "not native group32", "bias"],
 )
 def test_weights_aiter_cannot_tell_apart_are_not_attached(modules, env, gate_up, w2):
     layer = _layer(modules)
@@ -255,6 +277,134 @@ def test_weights_aiter_cannot_tell_apart_are_not_attached(modules, env, gate_up,
     )
     assert not _attach(modules, layer, expert)
     assert layer._shared_in_expert is None
+
+
+def _proj_1x32(modules, fill=0):
+    """A native 1x32 FP8 linear: one E8M0 scale a weight row and 32-K group."""
+    return _proj(
+        modules,
+        weight=torch.full((64, 64), fill, dtype=torch.uint8),
+        weight_scale=torch.arange(128, dtype=torch.uint8).view(64, 2) + fill,
+        native_a8_group_rows=1,
+    )
+
+
+def _m31_layer(modules, ep_size=8):
+    """MiniMax-M3.1's experts at EP ``ep_size``: 128 of d6144 / i3072,
+    SwiGLU-OAI clamped at 7, the checkpoint declaring no activation quant."""
+    method = object.__new__(modules.moe.MegaMxfp4MoEMethod)
+    method.moe = SimpleNamespace(checkpoint_a_quant_dtype=None)
+    method.hidden_size, method.intermediate_size = 6144, 3072
+    return _layer(
+        modules,
+        quant_method=method,
+        activation=importlib.import_module("aiter").ActivationType.Swiglu,
+        swiglu_limit=7.0,
+        global_num_experts=128,
+        moe_parallel_config=SimpleNamespace(
+            pcp_merge=False, dp_logical_ratio=1, ep_size=ep_size
+        ),
+    )
+
+
+class _M3Expert(torch.nn.Module):
+    """MiniMax-M3's shared MLP: ``gate_up_proj`` / ``down_proj``, 1x32."""
+
+    def __init__(self, modules):
+        super().__init__()
+        object.__setattr__(self, "gate_up_proj", _proj_1x32(modules, 1))
+        object.__setattr__(self, "down_proj", _proj_1x32(modules, 2))
+
+    def forward(self, x):
+        return x * 2
+
+
+@pytest.mark.parametrize(
+    "gfx, block_major, quant, ep_size, attached",
+    [
+        ("gfx950", True, "auto", 8, True),
+        ("gfx950", True, "auto", 4, True),
+        ("gfx1250", True, "auto", 8, False),
+        ("gfx950", False, "auto", 8, False),
+        ("gfx950", True, "a4w4", 8, False),
+        ("gfx950", True, "auto", 2, False),
+    ],
+    ids=["EP8", "EP4", "shuffled scales", "aiter without 1x32", "a4w4", "EP2"],
+)
+def test_a_1x32_shared_expert_attaches_where_the_small_input_kernel_computes_it(
+    modules, env, monkeypatch, gfx, block_major, quant, ep_size, attached
+):
+    """AITER's SwiGLU-OAI shared tiles: gfx950's row-major 1x32 scales in
+    AITER's block-major order, A8W4, and the M3.1 EP4 / EP8 layouts."""
+    monkeypatch.setattr(
+        importlib.import_module("aiter.jit.utils.chip_info"), "get_gfx", lambda: gfx
+    )
+    if not block_major:
+        weights = sys.modules["aiter.ops.flydsl.kernels.mega_moe.weights"]
+        monkeypatch.delattr(weights, "block_major_shared_scales")
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", quant)
+    layer, expert = _m31_layer(modules, ep_size), _M3Expert(modules)
+    assert _attach(modules, layer, expert) is attached
+    assert (layer._shared_in_expert is expert) is attached
+
+
+def test_1x32_scales_go_block_major_once_and_in_place(modules, env):
+    """post_load makes AITER's order of both scales; a later load rewrites the
+    same tensors, which shared_in passes with ``w_scale_1x32``."""
+    layer, expert = _m31_layer(modules), _M3Expert(modules)
+    modules.mega.prepare_mega_shared_scales(layer)  # nothing attached
+    assert layer._shared_in_scales_1x32 is None
+    assert _attach(modules, layer, expert)
+    modules.mega.prepare_mega_shared_scales(layer)
+    held = layer._shared_in_scales_1x32
+    for scale, proj in zip(held, (expert.gate_up_proj, expert.down_proj)):
+        assert torch.equal(scale, proj.weight_scale.flip(0))
+
+    expert.down_proj.weight_scale += 10
+    modules.mega.prepare_mega_shared_scales(layer)
+    assert all(a is b for a, b in zip(layer._shared_in_scales_1x32, held))
+    assert torch.equal(held[1], expert.down_proj.weight_scale.flip(0))
+
+    x = torch.randn(6, 64)
+    shared_in = modules.mega._shared_expert_input(expert, x, None, held)
+    assert shared_in.w_scale_1x32
+    assert shared_in.gate_up is expert.gate_up_proj.weight
+    assert shared_in.down is expert.down_proj.weight
+    assert shared_in.gate_up_scale is held[0] and shared_in.down_scale is held[1]
+    assert torch.equal(shared_in.dense(), x * 2)
+
+
+def test_an_attached_layer_folds_the_routed_scale_into_its_routing(
+    modules, monkeypatch
+):
+    """The routed call returns routed + shared, so a sigmoid router writes the
+    routed scale into the top-k weights (as with a fused shared expert)."""
+    moe = modules.moe
+    scales = []
+
+    def topk_gating(weights, ids, logits, bias, renormalize, scale, **_kw):
+        scales.append(scale)
+
+    monkeypatch.setattr(moe, "topk_gating", topk_gating)
+    monkeypatch.setattr(moe, "pass_scheduled_tokens_gpu", lambda rows: None)
+    layer = _layer(
+        modules,
+        use_grouped_topk=False,
+        top_k=2,
+        renormalize=True,
+        topk_group=None,
+        num_expert_group=None,
+        custom_routing_function=None,
+        scoring_func="sigmoid",
+        e_score_correction_bias=None,
+        shared_expert_scoring_func=None,
+        routed_scaling_factor=2.0,
+    )
+    x, logits = torch.zeros(3, 8), torch.zeros(3, 4)
+    moe._select_logical(layer, x, logits, 4, 0)
+    object.__setattr__(layer, "_shared_in_expert", _Expert(modules))
+    moe._select_logical(layer, x, logits, 4, 0)
+    assert scales == [1.0, 2.0]
 
 
 def _built_v4_moe(monkeypatch, modules, layer_id, *, alt_stream=None):
