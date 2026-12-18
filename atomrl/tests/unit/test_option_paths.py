@@ -78,6 +78,58 @@ def test_the_spec_distill_cases_are_found() -> None:
     assert _SPEC_DISTILL_CONFIGS, _SDDD
 
 
+@pytest.mark.parametrize("backend", ["atom", "ATOM"])
+def test_atom_tp_override_is_refused_before_workers_start(backend) -> None:
+    cfg = AtomRLConfig()
+    cfg.policy.generation_backend = backend
+    atom = cfg.policy.generation.atom_cfg
+    path = TrainerPath("rl", rollout="ray_http")
+    atom.engine_kwargs["tensor_parallel_size"] = 8
+    with pytest.raises(ValueError, match="atom_cfg.engine_kwargs.tensor_parallel_size"):
+        check_setup(cfg, path)
+    atom.tensor_parallel_size = 8
+    check_setup(cfg, path)
+    atom.engine_kwargs.clear()
+    atom.tensor_parallel_size = 0
+    with pytest.raises(ValueError, match="tensor_parallel_size must be positive"):
+        check_setup(cfg, path)
+
+
+@pytest.mark.parametrize(
+    "backend", ["megatron", "megatron_native", "megatron-native", "megatron_lumen_dsv4"]
+)
+def test_megatron_replay_requires_the_switch_the_actor_reads(backend) -> None:
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = backend
+    path = TrainerPath("rl", rollout="ray_http")
+    cfg.moe.r3.rollout_replay = True
+    with pytest.raises(ValueError, match="moe.r3.enabled=true"):
+        check_setup(cfg, path)
+    cfg.moe.r3.rollout_replay = False
+    cfg.policy.training.megatron_cfg.moe_enable_routing_replay = True
+    with pytest.raises(ValueError, match="moe.r3.enabled=true"):
+        check_setup(cfg, path)
+    cfg.moe.r3.enabled = True
+    check_setup(cfg, path)
+
+
+def test_megatron_param_offload_needs_an_engine_with_ddp_buffers() -> None:
+    cfg = AtomRLConfig()
+    meg = cfg.policy.training.megatron_cfg
+    meg.param_offload = True
+    meg.use_distributed_optimizer = True
+    cfg.policy.training_backend = "megatron_native"
+    with pytest.raises(ValueError, match="megatron_cfg.param_offload"):
+        check_setup(cfg, TrainerPath("rl", megatron_native=True, rollout="ray_http"))
+    path = TrainerPath("rl", rollout="ray_http")
+    for backend in ("megatron", "megatron_lumen_dsv4"):
+        cfg.policy.training_backend = backend
+        check_setup(cfg, path)
+    meg.use_distributed_optimizer = False
+    with pytest.raises(ValueError, match="use_distributed_optimizer=true"):
+        check_setup(cfg, path)
+
+
 @pytest.mark.parametrize("path", _SPEC_DISTILL_CONFIGS, ids=lambda p: p.name)
 def test_a_shipped_spec_distill_case_passes_the_setup_checks(
     path, monkeypatch: pytest.MonkeyPatch
@@ -103,6 +155,7 @@ def test_the_in_actor_reference_is_refused_with_routing_replay() -> None:
     engine_config = worker._build_engine_config("megatron_native", {}, {})
     assert engine_config["moe_enable_routing_replay"] is True
     cfg = AtomRLConfig()
+    cfg.policy.generation_backend = "vllm"
     cfg.algorithm.name = "grpo"
     cfg.algorithm.grpo.kl_coeff = 0.01
     cfg.controller.ray.ref_in_actor = True
@@ -130,4 +183,27 @@ def test_routing_replay_needs_room_below_the_sequence_length(switch) -> None:
     with pytest.raises(ValueError, match="moe.r3 with policy.max_prompt_length"):
         check_setup(cfg, on_ray)
     cfg.policy.max_prompt_length = 4095
+    check_setup(cfg, on_ray)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [TrainerPath("rl", rollout="fifo"), TrainerPath("rl", rollout="engine")],
+    ids=["fifo", "engine"],
+)
+def test_only_the_ray_http_atom_rollout_takes_r3_or_a_dsv4_fp8_actor(path) -> None:
+    """The ATOM Ray servers return the routed experts and run the FP8 formats
+    the DSV4 actor's fake quant follows; the in-process AtomEngine does neither."""
+    on_ray = TrainerPath("rl", rollout="ray_http")
+    cfg = AtomRLConfig()
+    cfg.policy.generation_backend = "atom"
+    cfg.moe.r3.enabled = True
+    with pytest.raises(ValueError, match="moe.r3 with policy.generation_backend"):
+        check_setup(cfg, path)
+    check_setup(cfg, on_ray)
+    cfg.moe.r3.enabled = False
+    cfg.policy.training_backend = "megatron_lumen_dsv4"
+    cfg.quantization.training.fp8 = "e4m3"
+    with pytest.raises(ValueError, match="quantization.training.fp8 on megatron_lumen"):
+        check_setup(cfg, path)
     check_setup(cfg, on_ray)

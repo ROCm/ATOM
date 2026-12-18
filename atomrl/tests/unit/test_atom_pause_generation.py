@@ -46,6 +46,7 @@ class Engine:
 def _server(core_mgr: CoreMgr) -> ATOMRayServer:
     server = object.__new__(ATOMRayServer)
     server.engine = Engine(core_mgr)
+    server.engine_kwargs = {}
     return server
 
 
