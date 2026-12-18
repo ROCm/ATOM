@@ -143,6 +143,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         # Set by ModelRunner when it loads a checkpoint; a runner that builds
         # its weights another way leaves it None.
         self._checkpoint_param_names: frozenset[str] | None = None
+        # The checkpoint-format sync this rank is writing, and the tensors the
+        # checkpoint stores, read once (`_checkpoint_format_sync`).
+        self._checkpoint_sync = None
+        self._checkpoint_table: dict[str, tuple] | None = None
 
     def _sync_target_model(self) -> torch.nn.Module:
         """The model the trainer's parameter names are relative to.
@@ -173,6 +177,14 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             if inner is None:
                 return model
             model = inner
+
+    def weight_digests(self, *, dequantize_blocks: bool = False) -> dict[str, str]:
+        """Validate a sync by reading the target model's weights and buffers."""
+        from atom.utils.debug_helper.state_checksum import weight_digests
+
+        return weight_digests(
+            self._sync_target_model(), dequantize_blocks=dequantize_blocks
+        )
 
     def _warn_if_nothing_matched(self, updated: int, skipped: int) -> None:
         """A sync that matched nothing is the failure this whole path is about.
@@ -206,6 +218,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         self._packed_weight_accum.clear()
         self._expert_relayout_pending.clear()
         self._sync = None
+        self._checkpoint_sync = None
 
     def discard_failed_weight_sync(self) -> bool:
         """Worker RPC used to clear every peer after any one rank failed."""
@@ -1156,12 +1169,21 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
 
                 param.data.copy_(native_1x32_scale_layout(module, param.data))
 
+    def _check_sync_format(self, *, checkpoint_format: bool) -> None:
+        """Only the writer that opened a sync can complete its coverage and layout."""
+        other = self._sync if checkpoint_format else self._checkpoint_sync
+        if other is not None:
+            raise WeightReloadRefused(
+                f"{self.label}: cannot change weight format during a sync"
+            )
+
     def _open_sync(self) -> WeightSyncRecord:
         """The record of the sync this update belongs to, opened by its first.
 
         A model whose weights a reload cannot rewrite is refused here, before
         anything is written, whichever path carries the sync.
         """
+        self._check_sync_format(checkpoint_format=False)
         if self._sync is None:
             refusal = self._reload_refusal()
             if refusal is not None:
@@ -1535,6 +1557,67 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         finally:
             shm.close()
 
+    def _checkpoint_format_sync(self):
+        """The checkpoint-format sync a bucket belongs to, begun on its first.
+
+        Refused here, before anything is written, by a model that cannot take
+        one. Beginning it writes no weight either.
+        """
+        self._check_sync_format(checkpoint_format=True)
+        if self._checkpoint_sync is not None:
+            return self._checkpoint_sync
+        refusal = self._checkpoint_format_refusal()
+        if refusal is not None:
+            raise WeightReloadRefused(
+                f"{self.label}: no checkpoint-format weight sync: {refusal}"
+            )
+        from atom.model_loader.loader import (
+            default_weight_loader,
+            shared_expert_fusion_rule,
+        )
+        from atom.model_loader.weight_iterator import tensor_table
+        from atom.model_loader.weight_utils import local_model_dir
+        from atom.rollout.checkpoint_sync import CheckpointFormatSync
+
+        if self._checkpoint_table is None:
+            model_dir = local_model_dir(self.config.model)
+            table = tensor_table(model_dir)
+            if not table:
+                raise FileNotFoundError(
+                    f"no safetensors checkpoint in {model_dir}: a "
+                    f"checkpoint-format sync checks every tensor against it"
+                )
+            self._checkpoint_table = table
+        model = self._sync_target_model()
+        self._checkpoint_sync = CheckpointFormatSync(
+            model,
+            self.config.hf_config,
+            self._checkpoint_table,
+            default_weight_loader=default_weight_loader,
+            fuse_shared_expert=shared_expert_fusion_rule(model),
+            fence=self._await_readers_of,
+            param_to_module=self._get_param_to_module_mapping(),
+        )
+        return self._checkpoint_sync
+
+    def _write_checkpoint_format_bucket(self, sync, views, is_last: bool) -> int:
+        """One bucket of a checkpoint-format sync; the last re-derives layouts."""
+        for name, src in views:
+            # The loaders copy out of the buffer, so no clone of their own.
+            sync.apply(name, src.to(device=self.device))
+        if is_last:
+            # Always a full sync: finish() refuses one missing a checkpoint
+            # tensor.
+            finished = sync.finish()
+            self._checkpoint_sync = None
+            self._after_weight_update()
+            self.clear_kv_cache()
+            logger.info(
+                f"{self.label}: checkpoint-format weight sync done, layouts "
+                f"re-derived for {finished} layer(s)"
+            )
+        return len(views)
+
     @_one_update
     @_discard_sync_state_on_error
     def update_weights_from_ipc(
@@ -1544,6 +1627,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         is_last: bool = True,
         ipc_handles: dict | None = None,
         require_full: bool = False,
+        checkpoint_format: bool = False,
     ) -> int:
         """Update model weights by reading tensor data from a CUDA IPC shared buffer.
 
@@ -1572,6 +1656,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 When provided, each ModelRunner opens the handle for its own
                 GPU (same-GPU IPC, safe on ROCm).
             require_full: See ``_complete_sync``.
+            checkpoint_format: The buckets carry the checkpoint's own tensors
+                -- names, dtypes, FP8 weights with their scales -- for a model
+                loaded from that checkpoint; see `atom.rollout.checkpoint_sync`.
+                Every bucket of one sync has to say so.
 
         Returns:
             Number of parameters successfully updated in this bucket.
@@ -1611,6 +1699,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     )
 
             views = decode_bucket(bucket_entries(bucket_meta), self._ipc_buffer)
+            checkpoint_sync = (
+                self._checkpoint_format_sync() if checkpoint_format else None
+            )
 
         def copy(src: torch.Tensor) -> torch.Tensor:
             # One at a time, so the sender can overwrite its buffer without
@@ -1619,6 +1710,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             return src.clone() if src.device == self.device else src.to(self.device)
 
         try:
+            if checkpoint_sync is not None:
+                return self._write_checkpoint_format_bucket(
+                    checkpoint_sync, views, is_last
+                )
             return self._write_batch(
                 "IPC",
                 views,

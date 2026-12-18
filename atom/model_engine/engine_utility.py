@@ -12,6 +12,7 @@ from typing import ClassVar
 import numpy as np
 
 from atom.model_engine.capabilities import (
+    CHECKPOINT_FORMAT_SYNC_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
@@ -73,6 +74,16 @@ def memory_tags(args) -> tuple[str, ...]:
     return ("weights", "kv_cache") if tags is None else tuple(tags)
 
 
+def release_frees_memory(config) -> bool:
+    """Whether a release under *config* frees what it names rather than keeping
+    it resident, as the runner's `sleep_keeps_memory_resident` decides, with
+    its defaults."""
+    return bool(
+        getattr(config, "enforce_eager", True)
+        or not getattr(config, "sleep_keeps_memory_resident", False)
+    )
+
+
 def kv_change(cmd: str, args) -> str | None:
     """What *cmd* does to the KV pool: ``"weights"`` if it commits new weights
     (the update's last step clears the KV cache), ``"kv"`` if it zeroes, frees
@@ -103,6 +114,15 @@ def physical_block_count(tables: Iterable[BlockTable], num_blocks: int) -> int:
     for table in tables:
         seen[np.frombuffer(table, dtype=np.int32)] = True
     return int(seen.sum())
+
+
+def weight_sync_feature(cmd: str, args: dict) -> str:
+    """The capability the requested writer needs, at both admission gates."""
+    if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
+        return RDMA_WEIGHT_RECEIVE_FEATURE
+    if cmd == "update_weights_ipc" and args.get("checkpoint_format", False):
+        return CHECKPOINT_FORMAT_SYNC_FEATURE
+    return WEIGHT_RELOAD_FEATURE
 
 
 def completes_weight_sync(cmd: str, args: dict) -> bool:
@@ -256,7 +276,8 @@ class EngineUtilityHandler:
         self.scheduler = scheduler
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
-        self._weight_sync_in_progress = False
+        # The writer of the sync in progress, chosen by its first bucket.
+        self._sync_feature: str | None = None
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
         self._weight_sync_failure: str | None = None
@@ -289,9 +310,8 @@ class EngineUtilityHandler:
         between the last empty get and a later clear lost its flag and sat
         unseen until another arrived. For a FINISH that cost a whole sync.
 
-        Memory residency stays on ``engine._is_rl_weights_offloaded``; weight
-        synchronization safety uses ``engine._weight_sync_fenced``. The busy
-        loop skips model execution while either is true.
+        Weight and KV residency hold scheduling independently of the weight
+        sync fence and an explicit generation pause.
 
         The fence goes up with a sync's first update and comes down at its
         FINISH. After a sync failed or was abandoned the weights are not whole
@@ -342,9 +362,9 @@ class EngineUtilityHandler:
             if args.get("sync_id") != self._sync_id:
                 self._begin_weight_sync(args.get("sync_id"))
             if starts_sync:
+                self._sync_feature = weight_sync_feature(cmd, args)
                 self._fenced_before_sync = fenced
                 self._sync_wrote = False
-            self._weight_sync_in_progress = True
         if refusal is None:
             reply = self._execute_utility_command(cmd, args)
             if change is not None and not _wrote_nothing(reply):
@@ -354,6 +374,9 @@ class EngineUtilityHandler:
             reply = self._refuse(cmd, args, refusal)
         # Track sleep/wake transitions
         if cmd == "release_memory":
+            # Even on error, a peer may already have released its pool.
+            if change == "kv":
+                engine._is_rl_kv_offloaded = True
             if "weights" in memory_tags(args):
                 # Some ranks may already have released their weights
                 # before a peer reports failure. Conservatively stop
@@ -373,9 +396,11 @@ class EngineUtilityHandler:
                 else:
                     logger.info(f"{self.label}: engine entered sleep mode")
         elif cmd == "resume_memory":
-            if "weights" in memory_tags(args) and not (
-                isinstance(reply, dict) and reply.get("error")
-            ):
+            if not isinstance(reply, dict) or "error" in reply:
+                return
+            if change == "kv":
+                engine._is_rl_kv_offloaded = False
+            if "weights" in memory_tags(args):
                 engine._is_rl_weights_offloaded = False
                 if engine._weight_sync_fenced:
                     logger.warning(
@@ -383,12 +408,12 @@ class EngineUtilityHandler:
                         f"stays fenced until a complete sync succeeds"
                     )
                 else:
-                    logger.info(f"{self.label}: engine exited sleep mode")
+                    logger.info(f"{self.label}: weights resumed")
         elif cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             failed = isinstance(reply, dict) and bool(reply.get("error"))
             self._sync_wrote = self._sync_wrote or not _wrote_nothing(reply)
             if failed:
-                self._weight_sync_in_progress = False
+                self._sync_feature = None
                 self._weight_sync_failure = self._weight_sync_failure or str(
                     reply["error"]
                 )
@@ -423,7 +448,7 @@ class EngineUtilityHandler:
                 f"here; serving is unchanged"
             )
         elif cmd == DISCARD_WEIGHT_SYNC_CMD:
-            self._weight_sync_in_progress = False
+            self._sync_feature = None
             self._awaiting_finish = None
             self._awaiting_finish_stream = None
             self._weight_sync_failure = self._weight_sync_failure or str(
@@ -442,7 +467,7 @@ class EngineUtilityHandler:
                     f"stays fenced: {reply['error']}"
                 )
             else:
-                self._weight_sync_in_progress = False
+                self._sync_feature = None
                 self._weight_sync_failure = None
                 self._awaiting_finish = None
                 if self._awaiting_finish_stream is not None:
@@ -452,16 +477,13 @@ class EngineUtilityHandler:
                 engine._rl_weights_inconsistent = False
                 engine._weight_sync_fenced = False
                 engine._is_rl_weights_offloaded = False
-                logger.info(
-                    f"{self.label}: globally complete weight sync "
-                    f"committed; engine exited sleep mode"
-                )
+                logger.info(f"{self.label}: globally complete weight sync committed")
 
     def _continues_weight_sync(self, cmd: str, args) -> bool:
         """Whether *cmd* is a later bucket of the sync in progress."""
         return (
             cmd in WEIGHT_UPDATE_UTILITY_CMDS
-            and self._weight_sync_in_progress
+            and self._sync_feature is not None
             and args.get("sync_id") == self._sync_id
         )
 
@@ -484,19 +506,18 @@ class EngineUtilityHandler:
         return None
 
     def _sync_refusal(self, cmd: str, args) -> str | None:
-        """Why the runners cannot take the sync *cmd* would start, if they
-        cannot.
-
-        Decided before its first update, so a refusal writes nothing and
-        fences nothing.
-        """
-        if cmd not in WEIGHT_UPDATE_UTILITY_CMDS or self._continues_weight_sync(
-            cmd, args
-        ):
+        """Check availability before writing, then keep the same writer until FINISH."""
+        if cmd not in WEIGHT_UPDATE_UTILITY_CMDS:
             return None
-        if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
-            return self._unavailable.get(RDMA_WEIGHT_RECEIVE_FEATURE)
-        return self._unavailable.get(WEIGHT_RELOAD_FEATURE)
+        feature = weight_sync_feature(cmd, args)
+        if self._continues_weight_sync(cmd, args):
+            if feature != self._sync_feature:
+                return (
+                    f"cannot change weight format during a sync: "
+                    f"{self._sync_feature} -> {feature}"
+                )
+            return None
+        return self._unavailable.get(feature)
 
     def _prepare_engine(self, engine, cmd: str, change: str | None, args) -> str | None:
         """Ready *engine* for *cmd*; return why it cannot be, or None.
@@ -508,6 +529,10 @@ class EngineUtilityHandler:
         starts_sync = cmd in WEIGHT_UPDATE_UTILITY_CMDS and not (
             self._continues_weight_sync(cmd, args)
         )
+        if cmd == "release_memory":
+            refusal = self._release_refusal(change, args)
+            if refusal is not None:
+                return refusal
         if change is None and not starts_sync:
             return None
         args = args if isinstance(args, dict) else {}
@@ -521,6 +546,24 @@ class EngineUtilityHandler:
                 engine.prepare_kv_change(weights=change == "weights", deadline=deadline)
         except RuntimeError as exc:
             return str(exc)
+        return None
+
+    def _release_refusal(self, change: str | None, args) -> str | None:
+        """Why a ``release_memory`` with *args* must not free anything, if it
+        must not. Decided before preemption, so a refusal leaves serving as it
+        was."""
+        # The shared-cache PrefillScheduler has no config or connector.
+        config = getattr(self.scheduler, "config", None)
+        if config is None or not release_frees_memory(config):
+            return None
+        # Connectors retain views into the pool.
+        if change == "kv" and config.kv_transfer_config:
+            return "cannot release KV memory with a KV connector registered"
+        # Resumed, discarded weights are allocated, not written, and only a
+        # sync that rewrites every parameter lets the engine serve again.
+        reload_refusal = self._unavailable.get(WEIGHT_RELOAD_FEATURE)
+        if "weights" in memory_tags(args) and reload_refusal is not None:
+            return f"cannot discard weights the runners cannot reload: {reload_refusal}"
         return None
 
     def _refuse(self, cmd: str, args, reason: str) -> dict:
@@ -732,7 +775,7 @@ class EngineUtilityHandler:
         Its id is all that marks a sync's first update. Without one, the rest
         of a failed sync's buckets passed for a new sync and committed.
         """
-        abandoned = self._weight_sync_in_progress
+        abandoned = self._sync_feature is not None
         self._sync_id = sync_id
         self._weight_sync_failure = None
         if abandoned:
@@ -888,7 +931,7 @@ class EngineUtilityHandler:
             "cmd": "get_weight_sync_status",
             "result": {
                 "fenced": self.engine._weight_sync_fenced,
-                "in_progress": self._weight_sync_in_progress,
+                "in_progress": self._sync_feature is not None,
                 "failure": self._weight_sync_failure,
                 "whole": not self.engine._rl_weights_inconsistent,
             },
@@ -943,6 +986,9 @@ class EngineUtilityHandler:
 
         When ``ipc_handles`` (per-GPU dict) is present, each ModelRunner
         opens only its own GPU's handle — always same-GPU IPC, safe on ROCm.
+
+        ``checkpoint_format`` marks buckets that carry the checkpoint's own
+        tensors (`atom.rollout.checkpoint_sync`).
         """
         reply = self._update_on_every_rank(
             "update_weights_ipc",
@@ -953,6 +999,9 @@ class EngineUtilityHandler:
             args.get("is_last", True),
             args.get("ipc_handles"),
             barrier=True,
+            call_kwargs=(
+                {"checkpoint_format": True} if args.get("checkpoint_format") else None
+            ),
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
@@ -1086,7 +1135,7 @@ class EngineUtilityHandler:
                     reply = {
                         "cmd": PAUSE_GENERATION_CMD,
                         "refused": "cannot drain: the engine is held (paused, weights "
-                        "offloaded, a weight sync)",
+                        "or KV offloaded, a weight sync)",
                     }
                 else:
                     engine.scheduler.admission_closed = True

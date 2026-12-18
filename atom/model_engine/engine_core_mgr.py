@@ -75,6 +75,7 @@ from atom.model_engine.engine_utility import (
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
+    weight_sync_feature,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
 from atom.model_engine.request import RequestOutput, server_abort
@@ -2382,7 +2383,7 @@ class CoreManager:
             ctx = self._weight_sync_context
             outer = getattr(ctx, "active", False)
             if not outer:
-                ctx.sync_id = uuid.uuid4().hex
+                ctx.sync_id = None
                 ctx.failure = None
                 ctx.abort_sent = False
             ctx.active = True
@@ -2504,7 +2505,6 @@ class CoreManager:
             finally:
                 self._dp_sync_lock.release()
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
-            self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
             # takes it again rather than waiting on itself.
             with self._weight_sync_lock:
@@ -2586,7 +2586,12 @@ class CoreManager:
             finally:
                 self._drain_lock.release()
 
-    def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
+    def weight_reload_refusal(self) -> str | None:
+        """Why some engine's runners cannot reload the weights, as they said at
+        startup; None if every engine can or none was asked."""
+        return self._weight_syncs_unavailable.get(WEIGHT_RELOAD_FEATURE)
+
+    def _refuse_what_an_engine_cannot_take(self, cmd: str, args: dict) -> None:
         """Refuse a reload some engine's runners cannot take, before any
         engine runs it: each engine refuses only what its own cannot, so under
         PP the head would have written by the time a later stage refused.
@@ -2594,12 +2599,9 @@ class CoreManager:
         Not a weight stream: its trainer is already broadcasting, so each
         engine takes it in and refuses it there.
         """
-        reason = self._weight_syncs_unavailable.get(WEIGHT_RELOAD_FEATURE)
+        reason = self._weight_syncs_unavailable.get(weight_sync_feature(cmd, args))
         if cmd == RECEIVE_WEIGHTS_RDMA_CMD or reason is None:
             return
-        if in_session:
-            ctx = self._weight_sync_context
-            ctx.failure = ctx.failure or f"{cmd}: refused: {reason}"
         raise RuntimeError(
             f"{self.label}: utility command {cmd!r} refused before any engine "
             f"ran it: {reason}"
@@ -2614,6 +2616,7 @@ class CoreManager:
         failure closes the session's sync and a finish starts its next one.
         """
         if not in_session:
+            self._refuse_what_an_engine_cannot_take(cmd, kwargs)
             return self._broadcast_and_wait(
                 cmd, timeout, sync_id=uuid.uuid4().hex, **kwargs
             )
@@ -2625,6 +2628,12 @@ class CoreManager:
                 f"retry it from a new weight_sync_session()"
             )
         try:
+            if ctx.sync_id is None:
+                # Only the first bucket can be refused locally. A changed
+                # writer mid-sync must reach the engines so they fence the
+                # earlier writes, discard scratch and drain any RDMA stream.
+                self._refuse_what_an_engine_cannot_take(cmd, kwargs)
+                ctx.sync_id = uuid.uuid4().hex
             responses = self._broadcast_and_wait(
                 cmd, timeout, sync_id=ctx.sync_id, **kwargs
             )
@@ -2632,7 +2641,7 @@ class CoreManager:
             ctx.failure = f"{cmd}: {type(exc).__name__}: {exc}"
             raise
         if completes_weight_sync(cmd, kwargs):
-            ctx.sync_id = uuid.uuid4().hex
+            ctx.sync_id = None
         return responses
 
     def _utility_phases(self, cmd: str, args: dict) -> list[range]:

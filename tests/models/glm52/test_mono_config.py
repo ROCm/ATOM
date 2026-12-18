@@ -24,6 +24,11 @@ from atom.models.glm52.mono.kernels.geometry_config import (
 from atom.mono.plan.shard import ShardError, shard_refusal
 
 
+@pytest.fixture(autouse=True)
+def _served_arch(monkeypatch):
+    monkeypatch.setattr("atom.models.glm52.mono.config._is_gfx950", lambda: True)
+
+
 def test_tp4_and_tp8_are_the_supported_shards():
     assert SUPPORTED_TP == (4, 8)
     dims = Dims(4)

@@ -23,6 +23,7 @@ from atom.model_engine.capabilities import (
 )
 from atom.rollout.capabilities import CapabilityProviderMixin
 from atom.rollout.weight_updater import WeightUpdaterMixin
+from atom.utils.selector import Family
 
 # ── harness ────────────────────────────────────────────────────────────────
 
@@ -38,6 +39,7 @@ class _Config:
     pipeline_parallel_size = 3
     prefill_context_parallel_size = 2
     kv_cache_dtype = "fp8"
+    speculative_config = None
     parallel_config = _Parallel()
 
 
@@ -74,6 +76,10 @@ class _Runner(CapabilityProviderMixin):
     # Inherited by every RLHFModelRunner, quantised or not.
     _is_fp8_param = staticmethod(WeightUpdaterMixin._is_fp8_param)
     _requantized_on_sync = WeightUpdaterMixin._requantized_on_sync
+    _sync_target_model = WeightUpdaterMixin._sync_target_model
+    _reload_topology_refusal = WeightUpdaterMixin._reload_topology_refusal
+    _checkpoint_format_refusal = WeightUpdaterMixin._checkpoint_format_refusal
+    attn_family = Family.MHA
 
     def __init__(self, rank=0, methods=(), fp8=False, vocab=0):
         self.rank = rank
@@ -192,6 +198,28 @@ def test_rdma_is_claimed_where_the_receiver_takes_a_stream():
     assert report["unavailable"]["rdma_weight_receive"] == "pipeline_parallel_size=2"
 
 
+def test_checkpoint_format_sync_is_claimed_only_where_every_layer_restores():
+    class _PostProcesses(nn.Module):
+        def process_weights_after_loading(self):
+            pass
+
+    runner = _Runner(fp8=True)
+    runner.config.prefill_context_parallel_size = 1
+    report = runner.get_worker_capabilities()
+    assert "checkpoint_format_weight_update" in report["features"]
+    assert "checkpoint_format_weight_update" not in report["unavailable"]
+
+    runner.model.layer.extra = _PostProcesses()  # and says nothing of a sync
+    report = runner.get_worker_capabilities()
+    assert "checkpoint_format_weight_update" not in report["features"]
+    # With the reason, for a caller that needs the sync.
+    assert "_PostProcesses" in report["unavailable"]["checkpoint_format_weight_update"]
+
+    runner.model = None
+    report = runner.get_worker_capabilities()
+    assert "checkpoint_format_weight_update" not in report["features"]
+
+
 def test_the_report_is_plain_data():
     """It crosses the worker boundary, so it must not require both sides to
     share a class definition."""
@@ -200,6 +228,45 @@ def test_the_report_is_plain_data():
     report = _Runner(fp8=True).get_worker_capabilities()
     assert isinstance(report, dict)
     assert pickle.loads(pickle.dumps(report)) == report
+
+
+def test_weight_digests_cover_every_tensor_and_see_one_flipped_bit():
+    """A sync check compares them before and after an update, so one bit of
+    one tensor must show, under that tensor's name and no other."""
+
+    class _Digester(_Runner):
+        weight_digests = WeightUpdaterMixin.weight_digests
+
+    runner = _Digester(fp8=True)
+    runner.model.layer.register_buffer("cos_cache", torch.arange(4.0))
+    before = runner.weight_digests()
+    assert set(before) == {"layer.weight", "layer.weight_scale", "layer.cos_cache"}
+    assert runner.weight_digests() == before
+    runner.model.layer.weight.data.view(torch.uint8)[1, 1] ^= 1
+    after = runner.weight_digests()
+    assert {name for name in before if after[name] != before[name]} == {"layer.weight"}
+    assert "weight_digests" in runner.get_worker_capabilities()["methods"]
+
+
+def test_block_digests_compare_values_not_just_codes_and_scales():
+    class _Digester(_Runner):
+        weight_digests = WeightUpdaterMixin.weight_digests
+
+    runner = _Digester(fp8=True)
+    layer = runner.model.layer
+    layer.quant_type = SimpleNamespace(name="per_1x128")
+    layer.weight.data = torch.full((129, 256), 224.0).to(torch.float8_e4m3fn)
+    layer.weight_scale.data = torch.tensor([[2.0, 1.0], [4.0, 2.0]])
+    key = "layer.weight.dequantized"
+    base = runner.weight_digests(dequantize_blocks=True)
+    layer.weight.data[128:, 128:] = torch.full((1, 128), 448.0).to(layer.weight.dtype)
+    layer.weight_scale.data[1, 1] = 1.0
+    synced = runner.weight_digests(dequantize_blocks=True)
+    assert synced[key] == base[key]
+    assert synced["layer.weight"] != base["layer.weight"]
+    assert synced["layer.weight_scale"] != base["layer.weight_scale"]
+    layer.weight_scale.data[1, 1] = 0.5
+    assert runner.weight_digests(dequantize_blocks=True)[key] != base[key]
 
 
 def test_the_provider_is_mixed_into_the_rlhf_runner():

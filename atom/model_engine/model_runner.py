@@ -2903,7 +2903,9 @@ class ModelRunner:
         # moment before a request could. Only the owner warms its state copies.
         self.state_builder.warmup_per_req_cache()
 
-    def allocate_kv_cache(self, num_kvcache_blocks):
+    def allocate_kv_cache(self, num_kvcache_blocks, barrier: bool = True):
+        """``barrier`` False: the caller synchronizes the ranks itself, as a
+        rank that raises here never reaches the barrier."""
         pre_alloc = torch.cuda.memory_stats()["allocated_bytes.all.current"]
 
         config = self.config
@@ -3028,7 +3030,8 @@ class ModelRunner:
         # which can OOM/fail on single-card runs. The process group stays
         # initialized so get_tp_group() and friends keep working.
         if (
-            torch.distributed.is_initialized()
+            barrier
+            and torch.distributed.is_initialized()
             and torch.distributed.get_world_size() > 1
         ):
             torch.distributed.barrier()
@@ -5824,12 +5827,12 @@ class RapidServeModelRunner(ModelRunner):
             }
         return super().get_num_blocks()
 
-    def allocate_kv_cache(self, num_kvcache_blocks):
+    def allocate_kv_cache(self, num_kvcache_blocks, barrier: bool = True):
         # Decode in disagg mode: kvcache is imported from prefill, not allocated.
         if self.config.disagg_is_decode:
             logger.info("decode skipping kv cache allocation")
             return True
-        return super().allocate_kv_cache(num_kvcache_blocks)
+        return super().allocate_kv_cache(num_kvcache_blocks, barrier=barrier)
 
     @_profile_runner_stage
     @torch.inference_mode()
