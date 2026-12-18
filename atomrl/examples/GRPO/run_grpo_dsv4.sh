@@ -141,15 +141,18 @@ echo "════════════════════════�
 #   RAY_ROLE=worker  join HEAD_IP from NODE_IP, then exit
 #   RAY_ROLE=driver  run the trainer against that cluster (keeps it running)
 # Unset: the existing behaviour, governed by ATOMRL_KEEP_RAY_CLUSTER.
+# RAY_START_ARGS adds options to the head's and a worker's `ray start`, such as
+# other ports on a host that runs another cluster.
 case "${RAY_ROLE:-}" in
   head|worker)
     ray stop --force >/dev/null 2>&1 || true
+    read -ra ray_start_args <<< "${RAY_START_ARGS:-}"
     if [ "$RAY_ROLE" = head ]; then
       ray start --head --node-ip-address="${NODE_IP:?}" --port="${RAY_PORT:-6379}" \
-        --num-gpus="${GPUS_PER_NODE:-8}" --dashboard-host=0.0.0.0
+        --num-gpus="${GPUS_PER_NODE:-8}" --dashboard-host=0.0.0.0 "${ray_start_args[@]}"
     else
       ray start --address="${HEAD_IP:?}:${RAY_PORT:-6379}" --node-ip-address="${NODE_IP:?}" \
-        --num-gpus="${GPUS_PER_NODE:-8}"
+        --num-gpus="${GPUS_PER_NODE:-8}" "${ray_start_args[@]}"
     fi
     exit $? ;;
   driver) export ATOMRL_KEEP_RAY_CLUSTER=1 ;;
