@@ -59,11 +59,6 @@ impl KvTiers {
         hits
     }
 
-    /// The KV event index alone, for a policy that counts a worker's device cache only.
-    pub(crate) fn index(&self) -> Arc<dyn PrefixMatchProvider> {
-        self.index.clone()
-    }
-
     /// Predicts that `worker` will hold `tokens`, routed to it.
     pub(crate) fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
         self.index.on_routed(tokens, worker);
@@ -196,7 +191,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        testing::{stores, Pool},
+        testing::{serve, stores, Pool},
         *,
     };
     use crate::core::BasicWorkerBuilder;
@@ -267,17 +262,67 @@ mod tests {
         // One store, asked once for all its readers.
         assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
 
-        // A store that does not answer leaves its readers' loads unknown, not the others'.
+        // A store that does not answer leaves unknown the load of a reader it could add to.
+        // Not that of the reader whose device holds 8, which would load nothing of it
+        // whatever it held, nor the others'.
         pool.fail.store(true, Ordering::Relaxed);
         let got = tiers.tiered_hits(&prompt, &workers).await;
-        let want = vec![
-            hits[0],
-            None,
-            loaded(hits[2], None),
-            loaded(hits[3], None),
-            hits[4],
-        ];
+        let want = vec![hits[0], None, loaded(hits[2], None), hits[3], hits[4]];
         assert_eq!(got, want);
+    }
+
+    /// A store declared to the router, a vLLM engine's, answers for the workers it names as
+    /// a reported one does: by the blocks of the prompt it holds under the engine's keys,
+    /// past what each worker's device cache holds. A worker it does not name loads
+    /// nothing.
+    #[tokio::test]
+    async fn a_declared_store_answers_for_the_workers_it_names() {
+        use std::time::Duration;
+
+        use crate::kv_storage::{KeyRule, StorageBackend, StorageSourceConfig, VllmBlockRule};
+
+        let (workers, hits) = workers_and_hits();
+        // The store's one pool holds the first 5 of the prompt's 6 blocks of 2 tokens.
+        let pool = Arc::new(Pool::default());
+        pool.held.store(5, Ordering::Relaxed);
+        let admin = format!("http://127.0.0.1:{}", serve(pool.clone()).await);
+        // The tiers of that store, declared for `readers` at a weight of 1.
+        let reading = |readers: &[&str]| {
+            let stores = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+            stores.declare(&StorageSourceConfig {
+                id: "p-store".into(),
+                model: "model".into(),
+                backend: StorageBackend::MooncakeAdmin(vec![admin.clone()]),
+                key_rule: KeyRule::VllmBlock(VllmBlockRule {
+                    key_prefix: "model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
+                    hash: Default::default(),
+                    seed: "0".into(),
+                    hash_block_tokens: 2,
+                    block_tokens: 2,
+                    lookahead_tokens: 0,
+                }),
+                readers: readers.iter().map(|reader| reader.to_string()).collect(),
+            });
+            for url in URLS {
+                stores.join(url, "model");
+            }
+            let index = Arc::new(Index(hits.clone()));
+            KvTiers::new(index, Some(Arc::new(stores)), TierWeights { stored: 1.0 })
+        };
+        let loaded = |hit: Option<TieredHit>, stored| hit.map(|hit| TieredHit { stored, ..hit });
+        // The store names all five. The worker with nothing on its device loads 10 tokens,
+        // the one that holds 8 the 2 past them; the decode and encode workers and the one
+        // the index does not know are not asked for. The store is asked once.
+        let prompt: Vec<u32> = (0..13).collect();
+        let got = reading(&URLS).tiered_hits(&prompt, &workers).await;
+        let (cold, warm) = (loaded(hits[2], Some(10)), loaded(hits[3], Some(2)));
+        assert_eq!(got, vec![hits[0], None, cold, warm, hits[4]]);
+        assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
+
+        // A store that names the first of the two alone answers for it alone: the other,
+        // which the index knows, loads nothing past what its device holds.
+        let got = reading(&[URLS[2]]).tiered_hits(&prompt, &workers).await;
+        assert_eq!(got, vec![hits[0], None, cold, hits[3], hits[4]]);
     }
 
     /// At a weight of 0 a tier is not asked: no request goes to a store.
