@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""DP placement policies and their request-lifecycle hooks."""
+"""DP placement policies and their request-lifecycle hooks, and the prefix
+credit they give once the engines' READY says what a resume can restore
+(`PrefixCredit`)."""
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
+from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.dp_routing.route import Route
+
+logger = logging.getLogger("atom")
 
 
 class LoadPolicy:
@@ -48,6 +55,11 @@ class SessionPolicy(LoadPolicy):
     more requests than the mean while that one runs at least as many fewer.
     Under DP-attention every rank waits for the busiest one's step, and the
     move costs only the copy of its history from the old rank's pool.
+
+    `resumable_local` turns the history a session's rank holds into the part
+    a resume can restore its per-request state at (`OffloadTierProfile.
+    resumable_local`, narrowed by the engines' READY), which is what the
+    session is credited.
     """
 
     stateful = True
@@ -62,6 +74,7 @@ class SessionPolicy(LoadPolicy):
         parent_ignored: Callable[[], None],
         rank_reqs: Callable[[], list[int]] | None = None,
         margin: float = 0.1,
+        resumable_local: Callable[[int], int] = int,
     ) -> None:
         super().__init__(lightest)
         self.select_session = select_session
@@ -71,6 +84,7 @@ class SessionPolicy(LoadPolicy):
         self.parent_ignored = parent_ignored
         self.rank_reqs = rank_reqs
         self.margin = margin
+        self.resumable_local = resumable_local
 
     def _relieve(self, owner: int) -> int | None:
         """The rank a session on crowded `owner` moves to, or None."""
@@ -106,7 +120,9 @@ class SessionPolicy(LoadPolicy):
                 owner = target
                 decision = "affinity_spill_total"
         self.owners[session] = owner
-        return Route(owner, decision, self.prompts.get(session, 0))
+        return Route(
+            owner, decision, self.resumable_local(self.prompts.get(session, 0))
+        )
 
     def charge(self, seq: Any, credit: int) -> int:
         session = getattr(seq, "dp_session_id", None)
@@ -165,3 +181,72 @@ class ShareCachePolicy(PrefixPolicy):
     def charge(self, seq: Any, credit: int) -> int:
         seq.dp_est_cached_tokens = hit = super().charge(seq, credit)
         return hit
+
+
+@dataclass(frozen=True)
+class PrefixCredit:
+    """The engines' `PrefixResume` and a tier-less profile narrowed by it, which
+    a session's history is credited through (`resumable_local`). The prefix
+    router credits through its own tier, narrowed by `narrowed` too."""
+
+    resume: PrefixResume | None = None
+    profile: OffloadTierProfile = field(default_factory=OffloadTierProfile)
+
+    def resumable_local(self, tokens: int) -> int:
+        """The part of `tokens` of a rank's own history a resume restores."""
+        return self.profile.resumable_local(tokens)
+
+    def narrowed(
+        self,
+        resume: PrefixResume,
+        router: Any,
+        *,
+        session_affinity: bool,
+        prefix_owner: bool,
+    ) -> PrefixCredit:
+        """This credit under the engines' `resume`, applied once; narrows
+        `router`'s tier in place when there is a prefix router, and says at
+        startup what the narrowing turns off."""
+        credit = PrefixCredit(resume, self.profile.with_prefix_resume(resume))
+        if router is None:
+            if session_affinity and not credit.profile.credits_local:
+                owner = (
+                    ", and ATOM_DP_SESSION_PREFIX_OWNER_TOKENS moves no new session"
+                    if prefix_owner
+                    else ""
+                )
+                logger.warning(
+                    "Session affinity credits no session history%s: the "
+                    "model's per-request state is resumed only from a "
+                    "checkpoint, and state checkpointing is off "
+                    "(--state-checkpoint-interval-tokens resolves to 0)",
+                    owner,
+                )
+            return credit
+        before = router.tier
+        router.tier = tier = before.with_prefix_resume(resume)
+        if tier.rebuild_tail_tokens:
+            if before.credits_local and not tier.credits_local:
+                logger.warning(
+                    "Shared-prefix DP routing credits no prefix a rank holds "
+                    "itself: state checkpointing is off "
+                    "(--state-checkpoint-interval-tokens resolves to 0). A tier "
+                    "load is still credited up to where the state is rebuilt "
+                    "on the load"
+                )
+        elif before.credits_local and not tier.credits_local:
+            logger.warning(
+                "Shared-prefix DP routing credits no cached prefix: the "
+                "model's per-request state is resumed only from a checkpoint, "
+                "and state checkpointing is off "
+                "(--state-checkpoint-interval-tokens resolves to 0). Placement "
+                "still keeps a request on its prefix's rank, for no reuse: use "
+                "--dp-load-balance least_tokens, or turn checkpointing on"
+            )
+        elif before.restores_state and not tier.restores_state:
+            logger.warning(
+                "Shared-prefix DP routing credits no offload tier load: the "
+                "tier keeps state images on its chunk grid only, and no "
+                "checkpoint interval places one there"
+            )
+        return credit

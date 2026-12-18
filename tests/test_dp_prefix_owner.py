@@ -403,3 +403,71 @@ def test_confirmed_hits_require_every_ancestor():
     assert router.confirmed_hits(seq, 2) == {0: 256}
     router.pending[(root, 0)] = 123
     assert router.confirmed_hits(seq, 2) == {}
+
+
+def _resume(interval, needs=True):
+    """An engine's `PrefixResume`: a state resumed only from a checkpoint
+    (Kimi-K3's KDA), the hash blocks here, anchors on a 256-token grid."""
+    from atom.kv_transfer.offload.tier import PrefixResume
+
+    return PrefixResume(needs, interval, 0, HBS, 256, HBS, 0, False)
+
+
+@pytest.mark.parametrize(
+    "resume,charged",
+    [(_resume(0, needs=False), 256), (_resume(0), 8448), (_resume(8192), 512)],
+)
+def test_a_returning_session_is_credited_only_what_its_state_resumes(
+    monkeypatch, resume, charged
+):
+    """Checkpointing off, its rank resumes nothing; on, the previous prompt's
+    end anchor (7936 of 8192). The policy exists before READY narrows it."""
+    mgr = _mgr(monkeypatch, owner_tokens=0)
+    mgr._get_dp_policy()
+    mgr._record_ready_payload({"prefix_resume": resume})
+    first = _Seq(1, 8192, session="s")
+    owner = _route(mgr, first)
+    _finish(mgr, first)
+    assert _route(mgr, _Seq(2, 8448, session="s")) == owner
+    assert _count(mgr, "affinity_owner_hit_total") == 1
+    assert mgr._seq_load[2][2] == charged
+
+
+@pytest.mark.parametrize(
+    "resume,gained",
+    [
+        (_resume(0, needs=False), 65_536),
+        # The anchor of the 65536-token prefix: 65408 floored to 256.
+        (_resume(8192), 65_280),
+        # Checkpointing off: the owner's prefix restores nothing, so the
+        # session stays on the lightest rank, the prefix refused as too small.
+        (_resume(0), 0),
+    ],
+)
+def test_a_session_follows_a_prefix_only_for_what_its_state_resumes(
+    monkeypatch, resume, gained
+):
+    mgr = _mgr(monkeypatch)
+    mgr._record_ready_payload({"prefix_resume": resume})
+    _, owner = _first_session(mgr)
+    mgr._rank_tokens[owner] = 20_000
+    rank = _route(mgr, _Seq(2, 70_000, session="child"))
+    assert mgr._seq_load[2][2] == 70_000 - gained
+    if gained:
+        assert rank == owner
+        assert _counters(mgr) == {**NOTHING, "follows": 1, "gained_tokens": gained}
+    else:
+        assert rank == 1 - owner
+        assert _counters(mgr) == {**NOTHING, "refused_threshold": 1}
+
+
+@pytest.mark.parametrize("owner_tokens,names_switch", [(0, False), (16384, True)])
+def test_the_checkpointing_off_warning_names_the_prefix_owner_switch_only_when_set(
+    monkeypatch, caplog, owner_tokens, names_switch
+):
+    mgr = _mgr(monkeypatch, owner_tokens=owner_tokens)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": _resume(0)})
+    (message,) = [record.getMessage() for record in caplog.records]
+    assert message.startswith("Session affinity credits no session history")
+    assert (SWITCH in message) is names_switch

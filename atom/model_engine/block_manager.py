@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import islice
-from math import inf, isinf
+from math import gcd, inf, isinf
 from time import monotonic
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -23,6 +23,7 @@ from atom.distributed.kv_events import (
     KVCacheEvent,
 )
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
+from atom.kv_transfer.offload.tier import PrefixResume
 from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
@@ -865,6 +866,60 @@ class BlockManager:
         return self.num_pool_blocks(
             seq_len + self.draft_lookahead
         ) - self.num_pool_blocks(seq_len)
+
+    @property
+    def prefix_resume(self) -> PrefixResume:
+        """What resuming at a cached prefix needs, for DP routing credit
+        (`OffloadTierProfile.with_prefix_resume`): the gates `_evaluate` and
+        `_joint_kv_boundary` apply, and where `_record_checkpoint_end` puts
+        an anchor. Sent in READY: the router's process builds no BlockManager.
+        """
+        hbs = self.hash_block_size
+        stateful = self.enable_prefix_caching and self.num_state_slots > 0
+        needs_checkpoint = (
+            stateful
+            and not self.state_replay_tokens
+            and (
+                self.paged_state_checkpoints is not None
+                or not self.state.transfer.replays
+            )
+        )
+        # Where `replay_start` begins a replayed state's prefill below a hit.
+        replay_backoff, kv_only_replay = 0, False
+        if stateful and self.state.transfer.replays:
+            replay_backoff = hbs
+        elif stateful and self.state_replay_tokens:
+            # `_replay_hit`: a load under it is KV-only (`replay_kv_load`).
+            replay_backoff, kv_only_replay = self.state_replay_tokens, True
+        # The room `_record_checkpoint_end` and `checkpoint_limit` leave behind a
+        # checkpoint. A resume needs every class's, so the widest room bounds
+        # the anchor; `inf`: some class keeps none at all.
+        room = max((c.successor_room for c in self.state_caches), default=inf)
+        interval = self.state_checkpoint_interval_tokens
+        if isinf(room):
+            interval, room = 0, 0
+        room = max(room, self.min_final_prefill_rows, self.state_checkpoint_end_margin)
+        backoff = max(hbs, -(-int(room) // hbs) * hbs)
+        if self.plans_midstep:
+            # A readable forward files the anchor at its own grid position at
+            # or below it (`midstep_positions`).
+            backoff += self.midstep_grid - gcd(self.midstep_grid, hbs)
+        rebuild_tail = 0
+        if self.state_rebuild is not None and self.state_offload is not None:
+            rebuild_tail = self.state_rebuild.tokens
+        # The floor `_record_checkpoint_end` applies: the joint load's chunk,
+        # or the one an LMCache MP scheduler set when it bound.
+        grid = self._anchor_grid_tokens()
+        return PrefixResume(
+            needs_checkpoint=bool(needs_checkpoint),
+            checkpoint_interval=interval,
+            rebuild_tail_tokens=rebuild_tail if self._joint_chunk_tokens > 0 else 0,
+            anchor_backoff_tokens=backoff,
+            anchor_grid_tokens=grid if grid > hbs and grid % hbs == 0 else hbs,
+            hash_block_tokens=hbs,
+            replay_backoff_tokens=replay_backoff,
+            kv_only_replay=kv_only_replay,
+        )
 
     @property
     def max_pool_tokens(self) -> int:

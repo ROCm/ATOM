@@ -346,7 +346,8 @@ class PrefixSpreadRouter:
           could not start there -- and another rank is about to idle (under
           idle, with a free slot): that idle rank (`_idle_target`). It is
           credited what it holds plus what the tier can load: the longest part
-          some request finished prefilling (`_tier_hit`). If the request
+          some request finished prefilling (`_tier_hit`), each as far as a
+          resume restores the request's state (`_credit`). If the request
           computing the prefix is still prefilling and no shorter copy is
           finished, the tier has nothing and the request is charged everything
           but the target's own part. A load below the minimum also keeps this
@@ -368,7 +369,9 @@ class PrefixSpreadRouter:
             rank_tokens[owner] > 2 * self.idle_tokens
             or rank_reqs[owner] >= self.max_seqs
         ):
-            target = self._idle_target(owner, hits, rank_tokens, rank_reqs, rank_load)
+            target = self._idle_target(
+                seq, path, owner, hits, rank_tokens, rank_reqs, rank_load
+            )
             if target is not None:
                 rank = target
 
@@ -430,13 +433,16 @@ class PrefixSpreadRouter:
         self._record(seq.prompt_hash_chain, rank, seq.id, 0)
 
     def _credit(self, seq, rank, hits, owner, path, in_tier=None):
-        local = hits.get(rank, 0)
+        held = hits.get(rank, 0)
+        local = self.tier.resumable_local(held)
         if rank == owner or not self.tier.loads:
             return local, 0
         if in_tier is None:
             in_tier = self._tier_hit(path)
-        loaded = self.tier.loadable_tokens(local, in_tier, seq.num_prompt_tokens)
-        return self.tier.credited_tokens(local, loaded), loaded
+        loaded = self.tier.loadable_tokens(
+            local, in_tier, seq.num_prompt_tokens, resident=held
+        )
+        return self.tier.credited_tokens(local, loaded, resident=held), loaded
 
     def _independent_hit(self, seq, rank, credit, path, in_tier=None):
         """Credit available without waiting for a same-rank producer.
@@ -448,16 +454,21 @@ class PrefixSpreadRouter:
         confirmed_path = self._continuous_local_path(
             path, (rank,), include_pending=False
         )
-        local = confirmed_path[-1][1] if confirmed_path else 0
+        held = confirmed_path[-1][1] if confirmed_path else 0
+        local = self.tier.resumable_local(held)
         if not self.tier.loads:
             return min(credit, local)
         if in_tier is None:
             in_tier = self._tier_hit(path)
-        loaded = self.tier.loadable_tokens(local, in_tier, seq.num_prompt_tokens)
-        return min(credit, self.tier.credited_tokens(local, loaded))
+        loaded = self.tier.loadable_tokens(
+            local, in_tier, seq.num_prompt_tokens, resident=held
+        )
+        return min(credit, self.tier.credited_tokens(local, loaded, resident=held))
 
     def _idle_target(
         self,
+        seq: Any,
+        path: list,
         owner: int,
         hits: dict[int, int],
         rank_tokens: list[int],
@@ -472,7 +483,10 @@ class PrefixSpreadRouter:
         prefill, the quantity the rule is about,
         not by the combined load. Among those within idle / 2 of the least
         queued, the one holding the longest part of the prefix (it loads only
-        the rest), then the least queued, then the lowest `least_tokens` load.
+        the rest) -- or, where a resume restores the state only part of the
+        way (`OffloadTierProfile.limits_state`), the one credited the most
+        (`_credit`) -- then the least queued, then the lowest `least_tokens`
+        load.
         """
         idle = self.idle_tokens
         cands = [
@@ -484,7 +498,13 @@ class PrefixSpreadRouter:
             return None
         floor = min(rank_tokens[r] for r in cands)
         near = [r for r in cands if rank_tokens[r] <= floor + idle // 2]
-        return min(near, key=lambda r: (-hits.get(r, 0), rank_tokens[r], rank_load(r)))
+        reuse = hits
+        if self.tier.limits_state:
+            in_tier = self._tier_hit(path)
+            reuse = {
+                r: self._credit(seq, r, hits, owner, path, in_tier)[0] for r in near
+            }
+        return min(near, key=lambda r: (-reuse.get(r, 0), rank_tokens[r], rank_load(r)))
 
     # -- prefix index ---------------------------------------------------------
 
