@@ -36,9 +36,8 @@ XFER_NEVER = str(4 * 1024 * 1024)
 def _launcher_env(monkeypatch):
     # setenv first: delenv of a variable that is not set records nothing, so
     # a value the code under test writes would outlive the test.
-    for name in (XFER,):
-        monkeypatch.setenv(name, "")
-        monkeypatch.delenv(name)
+    monkeypatch.setenv(XFER, "")
+    monkeypatch.delenv(XFER)
 
 
 class _Recorder:

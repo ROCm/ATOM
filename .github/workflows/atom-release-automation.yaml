@@ -59,7 +59,7 @@ jobs:
     # credential checkout persists, and those pushes ride GITHUB_TOKEN on
     # purpose: a push made with GITHUB_TOKEN triggers no workflow events, so
     # creating the tag cannot fire this workflow's own `on: push: tags` and
-    # start a second two-flavor build of the same release. The 2026-09-22
+    # start a second build of the same release. The 2026-09-22
     # dispatch proved the hazard live: its tag push started run 35682961559.
     # An app token handed to checkout would both trigger events and carry the
     # app's name. The write permission the pushes need is granted here

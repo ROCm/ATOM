@@ -173,10 +173,7 @@ jobs:
           -f docker/atom_release.dockerfile .
           docker inspect "${CI_IMAGE}"
 
-      # Everything the image knows about itself, read out of the image: the
-      # tag suffix it publishes under, and the labels that record the stack it
-      # was built from. Read rather than assumed -- a nickname says what we
-      # called the line, the image knows what is actually in it.
+      # Label the image with the stack versions read from it.
       - name: Read the image's versions and stamp them on it
         run: |
           set -euo pipefail
@@ -199,7 +196,6 @@ jobs:
           # commit that was actually built. The build step only has a ref name
           # (a branch, usually), which is not what "revision" means.
           ATOM_SHA=$(read_in_image 'git -C /app/ATOM rev-parse HEAD 2>/dev/null || true')
-
 
           # Stamp the stack onto the image. A tag cannot carry this much and
           # stay pullable, and the only label the image had was ubuntu's
@@ -236,14 +232,8 @@ jobs:
             DEVICE_FLAG="--device /dev/dri"
           fi
 
-          # Serve the smoke model from the runner's shared cache rather than
-          # pulling it from the hub every night, on every line. On 2026-09-18
-          # the rocm10.0 line died 11s in when huggingface.co dropped the
-          # connection under list_repo_templates. That call falls back to
-          # local files on httpx.NetworkError, but a mid-request disconnect
-          # raises RemoteProtocolError -- a sibling class, not a subclass --
-          # which escapes. A local path skips the call outright. Probe order
-          # matches .github/actions/setup-gpu-container.
+          # Serve the smoke model from the runner's cache (probe order as
+          # .github/actions/setup-gpu-container).
           MODEL_HOST_ROOT=""
           for d in /shared_nfs/huggingface_models /models /data/models; do
             if [ -d "$d" ]; then
@@ -257,7 +247,7 @@ jobs:
             MODEL_MOUNT="-v ${MODEL_HOST_ROOT}:/models"
             echo "Model cache: ${MODEL_HOST_ROOT} -> /models"
           else
-            echo "::warning::No model cache directory on this runner; falling back to fetching ${SMOKE_MODEL} from the hub. That fallback is the path that failed on 2026-09-18."
+            echo "::warning::No model cache directory on this runner; falling back to fetching ${SMOKE_MODEL} from the hub."
           fi
 
           echo "Starting container: ${CI_CONTAINER} (image: ${CI_IMAGE})"
@@ -274,11 +264,7 @@ jobs:
             --name "${CI_CONTAINER}" \
             "${CI_IMAGE}"
 
-          # Populate the cache under a lock on the shared mount. The script
-          # defaults MODEL_LOCK_ROOT to /tmp, inside the container, so the two
-          # lines would hold two flocks on two pods while guarding one
-          # directory on shared storage. Free on a cache hit; on a revision
-          # change both would mv the same path.
+          # Lock on the shared mount, not the container's /tmp.
           MODEL_PATH="${SMOKE_MODEL}"
           if [ -n "${MODEL_HOST_ROOT}" ]; then
             docker exec \
@@ -321,17 +307,8 @@ jobs:
 
           echo ""
           echo "========== Comparing output with golden outputs =========="
-          # golden_outputs is a directory; the file inside is named for the
-          # model the test runs. The path here used to be
-          # ".github/workflows/golden_outputs.txt", which has never existed:
-          # diff failed to open it every time, and the `|| true` that used to
-          # follow turned that into "Output matches golden outputs." So this
-          # comparison has never actually run. Now that the exit code is
-          # honoured, a wrong path fails every build instead -- check the file
-          # is there and say so plainly, rather than reporting a missing
-          # golden file as a mismatch.
-          # Skipped until a baseline from the ROCm 10 image is committed: the
-          # file there predates it. Set GOLDEN_IS_AUTHORITATIVE=1 then.
+          # Skipped until a ROCm 10 baseline is committed; set
+          # GOLDEN_IS_AUTHORITATIVE=1 then.
           GOLDEN=".github/workflows/golden_outputs/Meta-Llama-3-8B-Instruct_golden_output.txt"
           if [ "${GOLDEN_IS_AUTHORITATIVE:-0}" != "1" ]; then
             echo "Golden comparison skipped: no ROCm 10 baseline yet."
@@ -529,9 +506,7 @@ jobs:
           docker rm "${CI_CONTAINER}" || true
           # This job's own build images.
           docker rmi "${CI_IMAGE}" "${CI_OOT_IMAGE}" "${CI_SGLANG_IMAGE}" || true
-          # ...and exactly the rocm/atom-dev tags this job created, rather
-          # than everything matching a glob: the other line's images are on
-          # the same daemon and may not have been pushed yet.
+          # Remove the tags this job pushed.
           if [ -s "${RUNNER_TEMP}/pushed_tags.txt" ]; then
             sort -u "${RUNNER_TEMP}/pushed_tags.txt" | xargs -r docker rmi || true
             rm -f "${RUNNER_TEMP}/pushed_tags.txt"

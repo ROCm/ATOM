@@ -1,24 +1,28 @@
 ARG GPU_ARCH="gfx942;gfx950"
-ARG BASE_IMAGE_ROCM10="ubuntu:24.04"
+# Pin the Triton build AITER's kernel configs are tuned against (a tile that
+# fits LDS under one build can overflow it under another, ROCm/aiter#8266).
+ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
+ARG TRITON_PIN_VERSION="3.9.0+amd.rocm10.3.0.git24d5394c"
+ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm10.3.0.git24d5394c"
 
 # ====================================================================
 # ATOM image: multi-stage parallel build
 #
 # BuildKit runs independent builder stages in parallel:
-#   rocm10-base ── base ── build_aiter ── atom_image (install MORI/ATOM)
+#   rocm-base ── base ── build_aiter ── atom_image (install MORI/ATOM)
 #
 # Triton is NOT built from source: the base stage pins an AMD wheel, and both
 # AITER installs keep it via AITER_USE_SYSTEM_TRITON=1.
 # ====================================================================
 
 # --------------------------------------------------------------------
-# Stage -1: ROCm 10 base (pip SDK assembly on plain Ubuntu).
+# Stage 0: ROCm base (pip SDK assembly on plain Ubuntu).
 #
 # ROCm comes as pip wheels in site-packages (ported from sglang's rocm1000-base).
 # Pinned to 10.3.0rc0: no GA yet has HIP's device-memory queue signals, the TP8
 # queue fix (rocm-systems #15732) and the H2D wait fix (#16927).
 # --------------------------------------------------------------------
-FROM ${BASE_IMAGE_ROCM10} AS rocm10-base
+FROM ubuntu:24.04 AS rocm-base
 
 # Redeclare the global selector here so --build-arg GPU_ARCH lands in this
 # stage too; every device payload below is derived from it.
@@ -54,10 +58,7 @@ RUN python3 -m venv "$VIRTUAL_ENV"
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 RUN python3 -m pip install --no-cache-dir -U pip setuptools setuptools_scm wheel
 
-# Unlike the sglang rocm1000 flavors (one device payload per image), the ATOM
-# release image is a single multi-arch image: GPU_ARCH="gfx942;gfx950" gets a
-# device payload for every listed arch. Loop over GPU_ARCH_LIST so adding an
-# arch stays a GPU_ARCH change, not a new package list.
+# One device payload per arch in GPU_ARCH.
 RUN set -eux; \
     for arch in $(printf '%s' "${GPU_ARCH}" | tr ';' ' '); do \
         python3 -m pip install --no-cache-dir \
@@ -140,9 +141,9 @@ RUN mkdir -p /etc/atom/constraints && \
     cat /etc/atom/constraints/torch-rocm.txt
 
 # --------------------------------------------------------------------
-# Stage 0: Common base (apt + pip foundations, shared by all builders)
+# Stage 1: Common base (apt + pip foundations, shared by all builders)
 # --------------------------------------------------------------------
-FROM rocm10-base AS base
+FROM rocm-base AS base
 
 ARG GPU_ARCH
 ENV GPU_ARCH_LIST=$GPU_ARCH
@@ -158,9 +159,8 @@ ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 
 # Build-time only (ARG, not ENV): wheels pip downloads during the build are not
 # left in /root/.cache/pip of a layer, while pip inside the shipped image keeps
-# its default cache. Stages built FROM base inherit it (the redeclaration in
-# atom_image is redundant but harmless); images built FROM the shipped image do
-# not, so the plugin Dockerfiles declare their own.
+# its default cache. atom_image declares it again; images built FROM the
+# shipped image do not inherit it, so the plugin Dockerfiles declare their own.
 ARG PIP_NO_CACHE_DIR=1
 
 # AITER's prebuilt and runtime-JIT modules must use the same pybind ABI.
@@ -197,32 +197,24 @@ RUN python -m pip check && \
         exit 1; \
     fi
 
-# Pin the Triton build AITER's kernel configs are tuned against (a tile that
-# fits LDS under one build can overflow it under another, ROCm/aiter#8266).
-ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
-ARG TRITON_PIN_VERSION="3.9.0+amd.rocm10.3.0.git24d5394c"
-ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm10.3.0.git24d5394c"
-RUN if [ -n "${TRITON_PIN_VERSION}" ]; then \
-        echo "========== [base] Pin Triton ${TRITON_PIN_VERSION} (index ${TRITON_INDEX_URL}) =========="; \
-        pip install --index-url "${TRITON_INDEX_URL}" --force-reinstall --no-deps \
-            "triton==${TRITON_PIN_VERSION}" \
-            "triton_kernels==${TRITON_KERNELS_PIN_VERSION}" && \
-        python -c "import importlib.metadata as m; print('triton pinned ->', m.version('triton'))"; \
-    fi
-
-
+ARG TRITON_INDEX_URL
+ARG TRITON_PIN_VERSION
+ARG TRITON_KERNELS_PIN_VERSION
+RUN echo "========== [base] Pin Triton ${TRITON_PIN_VERSION} (index ${TRITON_INDEX_URL}) ==========" && \
+    pip install --index-url "${TRITON_INDEX_URL}" --force-reinstall --no-deps \
+        "triton==${TRITON_PIN_VERSION}" \
+        "triton_kernels==${TRITON_KERNELS_PIN_VERSION}" && \
+    python -c "import importlib.metadata as m; print('triton pinned ->', m.version('triton'))"
 
 # --------------------------------------------------------------------
-# Stage 1: Aiter
+# Stage 2: Aiter
 # --------------------------------------------------------------------
 FROM base AS build_aiter
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG AITER_COMMIT="HEAD"
 ARG PREBUILD_KERNELS=1
 ARG MAX_JOBS
-# AITER must keep the Triton the base stage installed, on every flavor:
-# without this, AITER's setup.py runs install_triton.sh and replaces it.
-# The final-stage AITER install sets the same variable.
+# Keep the base stage's Triton (skip AITER's install_triton.sh).
 ENV AITER_USE_SYSTEM_TRITON=1
 
 RUN pip install --upgrade setuptools_scm
@@ -252,7 +244,7 @@ RUN cd /app/aiter-test/aiter/jit && \
     fi
 
 # --------------------------------------------------------------------
-# Stage 2: Final merge — collect all build artifacts + install MORI/ATOM
+# Stage 3: Final merge — collect all build artifacts + install MORI/ATOM
 # --------------------------------------------------------------------
 FROM base AS atom_image
 ARG ATOM_REPO="https://github.com/ROCm/ATOM.git"
@@ -432,9 +424,7 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 
 # Aiter: copy compiled source tree + re-register editable install
 # (pip install -e creates egg-link automatically, no need to COPY them)
-# AITER_USE_SYSTEM_TRITON=1 as in build_aiter: without it AITER's setup.py runs
-# install_triton.sh, which uninstalls and reinstalls Triton here and writes a
-# second full copy of it (~1.6 GB) into this layer.
+# Same AITER_USE_SYSTEM_TRITON=1 as build_aiter.
 COPY --from=build_aiter /app/aiter-test /app/aiter-test
 RUN cd /app/aiter-test && \
     AITER_USE_SYSTEM_TRITON=1 pip install -e . --no-build-isolation && \
@@ -499,19 +489,19 @@ RUN echo "========== Install atomesh binary ==========" && \
 # Built from source: no ROCm 10 wheel. Needs >= v0.5.0 for C++20 (torch 2.14).
 ARG LMCACHE_TAG=v0.5.6
 RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, arch=${PYTORCH_ROCM_ARCH}) ==========" && \
-          git clone https://github.com/LMCache/LMCache.git /opt/LMCache && \
-          cd /opt/LMCache && git checkout ${LMCACHE_TAG} && \
-          "${VENV_PYTHON}" -m pip install -r requirements/build.txt && \
-          CXX=hipcc BUILD_WITH_HIP=1 \
-            "${VENV_PYTHON}" -m pip install -e . --no-build-isolation --no-deps && \
-          "${VENV_PYTHON}" -m pip install \
-              --extra-index-url "${ROCM_INDEX_URL}" \
-              -r requirements/common.txt \
-              cupy-rocm-7-0 && \
-          # common.txt pins prometheus_client<=0.24.1, downgrading ATOM's required
-          # >=0.25; restore ATOM's pin (lmcache only uses it for optional metrics).
-          "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
-          "${VENV_PYTHON}" -c "import torch; \
+    git clone https://github.com/LMCache/LMCache.git /opt/LMCache && \
+    cd /opt/LMCache && git checkout ${LMCACHE_TAG} && \
+    "${VENV_PYTHON}" -m pip install -r requirements/build.txt && \
+    CXX=hipcc BUILD_WITH_HIP=1 \
+      "${VENV_PYTHON}" -m pip install -e . --no-build-isolation --no-deps && \
+    "${VENV_PYTHON}" -m pip install \
+        --extra-index-url "${ROCM_INDEX_URL}" \
+        -r requirements/common.txt \
+        cupy-rocm-7-0 && \
+    # common.txt pins prometheus_client<=0.24.1, downgrading ATOM's required
+    # >=0.25; restore ATOM's pin (lmcache only uses it for optional metrics).
+    "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
+    "${VENV_PYTHON}" -c "import torch; \
       torch.cuda.is_available = lambda: True; \
       import lmcache, lmcache.cuda_ops; \
       from lmcache.v1.cache_engine import LMCacheEngineBuilder; \
@@ -564,17 +554,15 @@ print('final stack: torch', torch.__version__, '| triton', version('triton'))" &
     python -c "import mori, atom"
 
 # Re-pin Triton if a later install replaced it, then assert the exact build.
-ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
-ARG TRITON_PIN_VERSION="3.9.0+amd.rocm10.3.0.git24d5394c"
-ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm10.3.0.git24d5394c"
-RUN if [ -n "${TRITON_PIN_VERSION}" ]; then \
-        cur="$("${VENV_PYTHON}" -c 'import importlib.metadata as m; print(m.version("triton"))' 2>/dev/null || echo none)"; \
-        if [ "${cur}" != "${TRITON_PIN_VERSION}" ]; then \
-            echo "[atom_image] Triton drifted to ${cur}; re-pinning ${TRITON_PIN_VERSION}"; \
-            "${VENV_PYTHON}" -m pip install --index-url "${TRITON_INDEX_URL}" --force-reinstall --no-deps \
-                "triton==${TRITON_PIN_VERSION}" "triton_kernels==${TRITON_KERNELS_PIN_VERSION}"; \
-        fi; \
-        "${VENV_PYTHON}" -c "import importlib.metadata as m; v=m.version('triton'); assert v == '${TRITON_PIN_VERSION}', 'Triton dist is '+v+', expected ${TRITON_PIN_VERSION}'; print('[atom_image] final triton', v)"; \
-    fi
+ARG TRITON_INDEX_URL
+ARG TRITON_PIN_VERSION
+ARG TRITON_KERNELS_PIN_VERSION
+RUN cur="$("${VENV_PYTHON}" -c 'import importlib.metadata as m; print(m.version("triton"))' 2>/dev/null || echo none)"; \
+    if [ "${cur}" != "${TRITON_PIN_VERSION}" ]; then \
+        echo "[atom_image] Triton drifted to ${cur}; re-pinning ${TRITON_PIN_VERSION}"; \
+        "${VENV_PYTHON}" -m pip install --index-url "${TRITON_INDEX_URL}" --force-reinstall --no-deps \
+            "triton==${TRITON_PIN_VERSION}" "triton_kernels==${TRITON_KERNELS_PIN_VERSION}"; \
+    fi; \
+    "${VENV_PYTHON}" -c "import importlib.metadata as m; v=m.version('triton'); assert v == '${TRITON_PIN_VERSION}', 'Triton dist is '+v+', expected ${TRITON_PIN_VERSION}'; print('[atom_image] final triton', v)"
 
 CMD ["/bin/bash"]
