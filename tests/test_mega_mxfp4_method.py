@@ -311,6 +311,7 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
 def _m31_block(monkeypatch, num_fused_shared_experts=0, routed_scaling_factor=1.0):
     """MiniMax-M3.1's MoE block through its constructor, its FusedMoE recorded."""
     import atom.models.minimax_m3.model as m3
+    from atom.model_ops.moe import routing_folds_routed_scale
 
     class Experts(torch.nn.Module):
         def __init__(self, **kwargs):
@@ -318,6 +319,8 @@ def _m31_block(monkeypatch, num_fused_shared_experts=0, routed_scaling_factor=1.
             self.activation = kwargs["activation"]
             self.quant_method = None
             self.num_fused_shared_experts = num_fused_shared_experts
+            # As FusedMoE.__init__ decides it.
+            self.routing_folds_routed_scale = routing_folds_routed_scale(self)
 
     monkeypatch.setattr(m3, "FusedMoE", Experts)
     monkeypatch.setattr(m3, "ReplicatedLinear", lambda *_a, **_k: torch.nn.Identity())

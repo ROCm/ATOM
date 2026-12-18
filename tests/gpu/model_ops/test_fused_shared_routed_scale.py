@@ -45,7 +45,7 @@ def _layer(mode: SharedExpertMode, bias: torch.Tensor) -> _Layer:
         eplb_enabled=mode is SharedExpertMode.EPLB_ROUTED,
     )
     assert layout.mode is mode
-    return _Layer(
+    layer = _Layer(
         expert_layout=layout,
         num_fused_shared_experts=int(fused),
         ep_size=EP_SIZE if all2all else 1,
@@ -66,6 +66,9 @@ def _layer(mode: SharedExpertMode, bias: torch.Tensor) -> _Layer:
         e_score_correction_bias=bias,
         shared_expert_scoring_func=None,
     )
+    # As FusedMoE.__init__ decides it.
+    layer.routing_folds_routed_scale = routing_folds_routed_scale(layer)
+    return layer
 
 
 def _logical(layer: _Layer, ids: torch.Tensor) -> torch.Tensor:
@@ -96,7 +99,7 @@ def _coefficients(mode: SharedExpertMode, logits, bias) -> torch.Tensor:
     block = SimpleNamespace(
         # As MiniMaxM3MoE.__init__ sets them from its FusedMoE layer.
         fuse_shared_experts=layer.num_fused_shared_experts > 0,
-        routing_folds_routed_scale=routing_folds_routed_scale(layer),
+        routing_folds_routed_scale=layer.routing_folds_routed_scale,
         routed_scaling_factor=RSF,
     )
     shared_output = None

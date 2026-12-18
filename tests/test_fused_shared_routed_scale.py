@@ -53,5 +53,8 @@ def test_dispatch_fused_shared_expert_folds_the_routed_scale(
         moe_mod, "topk_gating", lambda *args, **kwargs: seen.append(args[5])
     )
     logits = torch.zeros(3, 128)
-    moe_mod._select_logical(_layer(scoring_func, fused), logits, logits, 128, 0)
+    layer = _layer(scoring_func, fused)
+    # As FusedMoE.__init__ decides it.
+    layer.routing_folds_routed_scale = moe_mod.routing_folds_routed_scale(layer)
+    moe_mod._select_logical(layer, logits, logits, 128, 0)
     assert seen == [scale]

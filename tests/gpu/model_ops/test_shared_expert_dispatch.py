@@ -62,6 +62,8 @@ def _dispatch_layer(*, ep_rank: int = 1) -> _FakeMoELayer:
         e_score_correction_bias=None,
         shared_expert_scoring_func=None,
     )
+    # As FusedMoE.__init__ decides it.
+    ns.routing_folds_routed_scale = moe_module.routing_folds_routed_scale(ns)
     return ns
 
 
