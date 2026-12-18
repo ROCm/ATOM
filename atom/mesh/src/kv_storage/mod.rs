@@ -7,10 +7,14 @@
 //! worker's engine will load from the store it reads, looked up on the request path
 //! (`lookup`), counts in `cache_aware`'s match rate and estimate: the policy asks
 //! `StorageSources::cached_tokens` for it. `GET /kv_storage/sources` shows every source.
+//! `vllm_keys` is the rule by which a vLLM engine's Mooncake Store connector keys its
+//! blocks: no source is read by it yet.
 
 pub(crate) mod keys;
 mod lookup;
 pub(crate) mod mooncake;
 pub mod sources;
+pub mod vllm_keys;
 
 pub use sources::{OffloadReport, StorageSources};
+pub use vllm_keys::{HashAlgo, VllmBlockRule};
