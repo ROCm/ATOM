@@ -1873,6 +1873,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # ATOM_STORE_MODE=incremental only: 0 removes nothing from the Store (no
     # removal on HBM reuse or after a load); everything else stays incremental.
+    # ATOM_STORE_MODE=incremental with several prefill servers on one Store:
+    # the Store coordinator's endpoint (e.g. tcp://10.0.0.1:26999) and this
+    # server's member id, one of the coordinator's fixed --members. The
+    # coordinator then decides every write and removal. Unset: none.
+    "ATOM_STORE_COORDINATOR": lambda: os.getenv("ATOM_STORE_COORDINATOR", "").strip(),
+    "ATOM_STORE_COORDINATOR_MEMBER": lambda: os.getenv(
+        "ATOM_STORE_COORDINATOR_MEMBER", ""
+    ).strip(),
     "ATOM_STORE_INCREMENTAL_REMOVALS": lambda: _flag_env(
         "ATOM_STORE_INCREMENTAL_REMOVALS", "1"
     ),

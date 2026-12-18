@@ -1,0 +1,642 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""The Store coordinator of ``ATOM_STORE_MODE=incremental`` with several P.
+
+One process per Store decides every write and every delete of a KV chunk
+(256 tokens, named by its prefix-chain digest; all PP/TP ranks of a chunk are
+one entry). Each prefill server (a *member*) streams what its HBM prefix cache
+holds; the coordinator keeps a chunk in the Store unless every member holds it.
+
+Rules (coord_design.md section 6, with the review gates):
+
+* **Fixed membership.** The members are named at start (``--members``). A
+  member that is absent, restarting or out of sync blocks deletes; it never
+  enables one. Messages carry the member's incarnation and a per-member
+  sequence number; a gap or a new incarnation makes the member unsynced until
+  it sends a snapshot.
+* **Held.** A member holds a chunk when every block of it is resident and
+  indexed, reachable by its contiguous prefix walk from chunk 0, and has its
+  draft rows. The member reports ADD / EVICT (an eviction also evicts every
+  descendant); the coordinator only counts.
+* **Delete** a chunk only when every member is synced and holds it, no member
+  reported it COLD, no member reads it (READ / UNREAD around a Store load), and
+  no write or delete of it is in flight -- after a non-leasing probe found it,
+  with one unforced remove of every rank's (and draft rank's) object. A remove
+  refused for a lease is retried later.
+* **Write back before loss.** A member reports COLD when a held chunk enters
+  its LRU tail; it pins the chunk's blocks then. COLD stays until that member
+  evicts the chunk (or resyncs), so a chunk written back is not deleted again
+  while the old holders still count. The coordinator answers each COLD with a
+  grant: SKIP if a fresh non-leasing probe finds the chunk in the Store, WRITE
+  to one member otherwise (others wait for its outcome: one write per chunk).
+  A grant waits while a remove of the chunk is in flight, so a repair put never
+  races an older remove. The member releases its pin only after its write is
+  confirmed (WROTE ok); a failed write keeps the pin, and the chunk is granted
+  again after a backoff.
+* **Start fence.** No delete for ``fence_s`` after start: a previous
+  coordinator's removes settle first.
+
+`CoordinatorCore` is the whole policy, single threaded, with no I/O: it takes
+messages and Store results and returns actions (send, probe, remove), so it
+runs on a fake clock in tests. `CoordinatorServer` runs it over ZMQ with the
+Store calls on a worker; `CoordinatorClient` is a member's non-blocking end.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import pickle
+import queue
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any
+
+logger = logging.getLogger("atom")
+
+# Store state of a chunk as the coordinator knows it.
+UNKNOWN, ABSENT, STORED, WRITING, DELETING = (
+    "unknown",
+    "absent",
+    "stored",
+    "writing",
+    "deleting",
+)
+
+_FENCE_S = 120.0
+_WRITE_DEADLINE_S = 300.0
+_REGRANT_BACKOFF_S = 5.0
+_REMOVE_RETRY_S = 11.0
+_REMOVE_RETRY_MAX_S = 60.0
+_STATS_INTERVAL_S = 60.0
+
+
+@dataclass
+class _Chunk:
+    holders: set = field(default_factory=set)
+    cold: set = field(default_factory=set)
+    readers: Counter = field(default_factory=Counter)
+    store: str = UNKNOWN
+    writer: str | None = None
+    write_deadline: float = 0.0
+    # Members whose COLD awaits a grant, and when one may be granted again.
+    waiting: set = field(default_factory=set)
+    grant_after: float = 0.0
+    verify: bool = False
+    remove_attempts: int = 0
+    remove_after: float = 0.0
+    probing: bool = False
+
+
+@dataclass
+class _Member:
+    incarnation: Any = None
+    next_seq: int = 0
+    synced: bool = False
+    held: set = field(default_factory=set)
+
+
+class CoordinatorCore:
+    """The coordinator's policy. Every method returns a list of actions:
+    ``("send", member, message)``, ``("probe", request, digests)`` (a
+    non-leasing presence check of every rank's object; answered through
+    `probe_done`) and ``("remove", request, digests)`` (unforced; answered
+    through `remove_done` with "removed" / "gone" / "retry" / "failed" per
+    digest)."""
+
+    def __init__(
+        self, members, *, now: float, generation: Any = None, fence_s: float = _FENCE_S
+    ) -> None:
+        self.members = {str(m): _Member() for m in members}
+        if not self.members:
+            raise ValueError("the coordinator needs at least one member")
+        self.generation = generation if generation is not None else now
+        self.fence_until = now + fence_s
+        self.chunks: dict[bytes, _Chunk] = {}
+        self.layout: dict | None = None
+        self._dirty: set[bytes] = set()
+        self._requests = 0
+        self._pending: dict[int, tuple[str, list]] = {}
+        self._outbox: list = []
+        self.stats: Counter = Counter()
+
+    # -- messages -------------------------------------------------------------
+    def on_message(self, message: dict, now: float) -> list:
+        member = str(message.get("m"))
+        state = self.members.get(member)
+        if state is None:
+            self.stats["rejected_unknown_member"] += 1
+            return [("send", member, {"t": "reject", "gen": self.generation})]
+        kind = message.get("t")
+        if kind == "hello":
+            return self._hello(member, state, message)
+        if message.get("inc") != state.incarnation:
+            # A message of an incarnation not (or no longer) introduced.
+            self.stats["stale_messages"] += 1
+            return [self._need_snapshot(member)]
+        if kind == "snap":
+            return self._snapshot(member, state, message, now)
+        if kind == "ev":
+            if not state.synced or message.get("seq") != state.next_seq:
+                self.stats["sequence_gaps"] += int(state.synced)
+                self._unsync(member, state)
+                return [self._need_snapshot(member)]
+            state.next_seq += 1
+            for event in message.get("ev", ()):
+                self._event(member, state, event, now)
+            return []
+        return []
+
+    def _hello(self, member: str, state: _Member, message: dict) -> list:
+        layout = message.get("layout")
+        if layout is not None:
+            if self.layout is None:
+                self.layout = layout
+            elif layout != self.layout:
+                self.stats["rejected_layout"] += 1
+                return [("send", member, {"t": "reject", "gen": self.generation})]
+        if message.get("inc") != state.incarnation:
+            self._unsync(member, state)
+            state.incarnation = message.get("inc")
+        return [self._need_snapshot(member)]
+
+    def _need_snapshot(self, member: str):
+        return ("send", member, {"t": "need_snap", "gen": self.generation})
+
+    def _unsync(self, member: str, state: _Member) -> None:
+        """Forget what `member` held, read and reported cold."""
+        state.synced = False
+        for digest in state.held:
+            chunk = self.chunks.get(digest)
+            if chunk is not None:
+                chunk.holders.discard(member)
+                chunk.cold.discard(member)
+                self._dirty.add(digest)
+        state.held = set()
+        for digest, chunk in self.chunks.items():
+            if member in chunk.readers or member in chunk.waiting:
+                chunk.readers.pop(member, None)
+                chunk.waiting.discard(member)
+                self._dirty.add(digest)
+            if chunk.writer == member:
+                self._write_failed(digest, chunk, 0.0)
+
+    def _snapshot(self, member: str, state: _Member, message: dict, now: float) -> list:
+        self._unsync(member, state)
+        for digest in message.get("held", ()):
+            self._add(member, state, digest)
+        for digest in message.get("cold", ()):
+            self._cold(member, digest, now)
+        for digest in message.get("reads", ()):
+            self._chunk(digest).readers[member] += 1
+        for digest in message.get("writing", ()):
+            # A write the member still runs, granted before the resync.
+            chunk = self._chunk(digest)
+            if member in chunk.holders and chunk.store not in (WRITING, DELETING):
+                chunk.waiting.discard(member)
+                chunk.store, chunk.writer = WRITING, member
+                chunk.write_deadline = now + _WRITE_DEADLINE_S
+        state.next_seq = int(message.get("seq", 0)) + 1
+        state.synced = True
+        self.stats["snapshots"] += 1
+        return [("send", member, {"t": "synced", "gen": self.generation})]
+
+    def _event(self, member: str, state: _Member, event, now: float) -> None:
+        kind, digest = event[0], bytes(event[1])
+        if kind == "add":
+            self._add(member, state, digest)
+        elif kind == "evict":
+            state.held.discard(digest)
+            chunk = self.chunks.get(digest)
+            if chunk is not None:
+                chunk.holders.discard(member)
+                chunk.cold.discard(member)  # COLD lasts until the holder goes
+                chunk.waiting.discard(member)
+                if chunk.writer == member:
+                    self._write_failed(digest, chunk, now)
+                self._dirty.add(digest)
+        elif kind == "cold":
+            self._cold(member, digest, now)
+        elif kind == "read":
+            self._chunk(digest).readers[member] += 1
+        elif kind == "unread":
+            chunk = self.chunks.get(digest)
+            if chunk is not None and chunk.readers[member] > 0:
+                chunk.readers[member] -= 1
+                if not chunk.readers[member]:
+                    del chunk.readers[member]
+                self._dirty.add(digest)
+        elif kind == "wrote":
+            chunk = self.chunks.get(digest)
+            if chunk is None or chunk.writer != member:
+                return
+            if event[2] is None:
+                # A terminal that does not say whether the put succeeded: the
+                # Store is asked (`tick`); the writer keeps its pin meanwhile.
+                chunk.verify = True
+            elif event[2]:
+                chunk.store, chunk.writer = STORED, None
+                self.stats["writes_confirmed"] += 1
+                # The others waiting for this chunk keep nothing to write.
+                skipped = sorted(chunk.waiting)
+                chunk.waiting.clear()
+                for other in skipped:
+                    self._outbox.append(("send", other, self._grant(skip=[digest])))
+            else:
+                self.stats["writes_failed"] += 1
+                self._write_failed(digest, chunk, now)
+            self._dirty.add(digest)
+
+    def _chunk(self, digest: bytes) -> _Chunk:
+        chunk = self.chunks.get(digest)
+        if chunk is None:
+            chunk = self.chunks[digest] = _Chunk()
+        self._dirty.add(digest)
+        return chunk
+
+    def _add(self, member: str, state: _Member, digest: bytes) -> None:
+        state.held.add(bytes(digest))
+        self._chunk(bytes(digest)).holders.add(member)
+
+    def _cold(self, member: str, digest: bytes, now: float) -> None:
+        chunk = self._chunk(bytes(digest))
+        if member not in chunk.holders:
+            return
+        chunk.cold.add(member)
+        if chunk.writer != member:
+            chunk.waiting.add(member)
+
+    def _write_failed(self, digest: bytes, chunk: _Chunk, now: float) -> None:
+        writer, chunk.writer = chunk.writer, None
+        chunk.store = ABSENT
+        if writer is not None and writer in chunk.cold and writer in chunk.holders:
+            chunk.waiting.add(writer)  # it still holds its pin: ask again
+        chunk.grant_after = now + _REGRANT_BACKOFF_S
+        self._dirty.add(digest)
+
+    def _grant(self, write=(), skip=()) -> dict:
+        return {
+            "t": "grant",
+            "gen": self.generation,
+            "write": list(write),
+            "skip": list(skip),
+        }
+
+    # -- the step -------------------------------------------------------------
+    def tick(self, now: float) -> list:
+        actions, self._outbox = self._outbox, []
+        to_probe_grant, to_probe_delete, to_verify = [], [], []
+        dirty, self._dirty = self._dirty, set()
+        for digest in list(self.chunks):
+            chunk = self.chunks[digest]
+            if chunk.store == WRITING and now > chunk.write_deadline:
+                self.stats["writes_timed_out"] += 1
+                self._write_failed(digest, chunk, now)
+                dirty.add(digest)
+        for digest in dirty:
+            chunk = self.chunks.get(digest)
+            if chunk is None or chunk.probing:
+                continue
+            if chunk.verify and chunk.store == WRITING:
+                to_verify.append(digest)
+                continue
+            if chunk.waiting and chunk.store not in (WRITING, DELETING):
+                if now >= chunk.grant_after:
+                    to_probe_grant.append(digest)
+                else:
+                    self._dirty.add(digest)
+                continue
+            verdict = self._deletable(chunk, now)
+            if verdict == "yes":
+                to_probe_delete.append(digest)
+            elif verdict == "later":
+                self._dirty.add(digest)
+            elif (
+                not chunk.holders
+                and not chunk.readers
+                and not chunk.waiting
+                and chunk.writer is None
+                and chunk.store in (UNKNOWN, ABSENT, STORED)
+            ):
+                del self.chunks[digest]  # nothing to decide about it
+        for purpose, digests in (
+            ("grant", to_probe_grant),
+            ("delete", to_probe_delete),
+            ("verify", to_verify),
+        ):
+            if digests:
+                for digest in digests:
+                    self.chunks[digest].probing = True
+                actions.append(("probe", self._request(purpose, digests), digests))
+        return actions
+
+    def _deletable(self, chunk: _Chunk, now: float) -> str:
+        """ "yes", "later" (only the start fence or a remove backoff holds it)
+        or "no"."""
+        if not (
+            chunk.holders == set(self.members)
+            and all(state.synced for state in self.members.values())
+            and not chunk.cold
+            and not chunk.readers
+            and not chunk.waiting
+            and chunk.store not in (WRITING, DELETING, ABSENT)
+        ):
+            return "no"
+        if now < self.fence_until or now < chunk.remove_after:
+            return "later"
+        return "yes"
+
+    def _request(self, purpose: str, digests: list) -> int:
+        self._requests += 1
+        self._pending[self._requests] = (purpose, list(digests))
+        return self._requests
+
+    def probe_done(self, request: int, present: list, now: float) -> list:
+        """`present[i]`: True / False / None (unknown) for digest i."""
+        purpose, digests = self._pending.pop(request)
+        actions, removes, writes = [], [], {}
+        for digest, found in zip(digests, present):
+            chunk = self.chunks.get(digest)
+            if chunk is None:
+                continue
+            chunk.probing = False
+            if purpose == "verify":
+                chunk.verify = False
+                if chunk.store != WRITING:
+                    continue
+                if found:
+                    # Confirmed: the writer and the members waiting unpin.
+                    writer, chunk.writer, chunk.store = chunk.writer, None, STORED
+                    for member in sorted(chunk.waiting | ({writer} - {None})):
+                        actions.append(("send", member, self._grant(skip=[digest])))
+                    chunk.waiting.clear()
+                    self.stats["writes_confirmed"] += 1
+                else:
+                    self.stats["writes_failed"] += 1
+                    self._write_failed(digest, chunk, now)
+                continue
+            if purpose == "grant":
+                if not chunk.waiting or chunk.store in (WRITING, DELETING):
+                    self._dirty.add(digest)
+                    continue
+                if found:
+                    chunk.store = STORED
+                    for member in sorted(chunk.waiting):
+                        actions.append(("send", member, self._grant(skip=[digest])))
+                    self.stats["grants_skip"] += len(chunk.waiting)
+                    chunk.waiting.clear()
+                else:
+                    writer = min(chunk.waiting)
+                    chunk.waiting.discard(writer)
+                    chunk.store, chunk.writer = WRITING, writer
+                    chunk.write_deadline = now + _WRITE_DEADLINE_S
+                    writes.setdefault(writer, []).append(digest)
+                    self.stats["grants_write"] += 1
+            else:  # delete
+                if self._deletable(chunk, now) != "yes":
+                    self._dirty.add(digest)
+                    continue
+                if found is False:
+                    chunk.store = ABSENT
+                    self._dirty.add(digest)
+                elif found:
+                    chunk.store = DELETING
+                    removes.append(digest)
+        for member, digests_ in writes.items():
+            actions.append(("send", member, self._grant(write=digests_)))
+        if removes:
+            actions.append(("remove", self._request("remove", removes), removes))
+        return actions
+
+    def remove_done(self, request: int, outcomes: dict, now: float) -> list:
+        _purpose, digests = self._pending.pop(request)
+        for digest in digests:
+            chunk = self.chunks.get(digest)
+            if chunk is None:
+                continue
+            outcome = outcomes.get(digest, "failed")
+            if outcome in ("removed", "gone"):
+                chunk.store = ABSENT
+                chunk.remove_attempts = 0
+                self.stats["deletes"] += outcome == "removed"
+            else:
+                # Refused (a reader's lease) or failed: still there.
+                chunk.store = STORED
+                chunk.remove_attempts += 1
+                chunk.remove_after = now + min(
+                    _REMOVE_RETRY_MAX_S,
+                    _REMOVE_RETRY_S * 2 ** (chunk.remove_attempts - 1),
+                )
+                self.stats["deletes_refused"] += 1
+            # A COLD that waited for the remove to settle is granted now.
+            self._dirty.add(digest)
+        return []
+
+
+# -- transport ------------------------------------------------------------------
+
+
+class CoordinatorClient:
+    """A member's end: non-blocking sends, replies drained by `poll`.
+
+    Never waits: a send the socket cannot take now is dropped and the member
+    resyncs (`lost` -> the caller sends a snapshot)."""
+
+    def __init__(self, endpoint: str, member: str) -> None:
+        import zmq
+
+        self._zmq = zmq
+        self._socket = zmq.Context.instance().socket(zmq.DEALER)
+        self._socket.setsockopt(zmq.IDENTITY, member.encode())
+        self._socket.setsockopt(zmq.SNDHWM, 10000)
+        self._socket.setsockopt(zmq.LINGER, 0)
+        self._socket.connect(endpoint)
+        self.lost = False
+
+    def send(self, message: dict) -> bool:
+        try:
+            self._socket.send(pickle.dumps(message), flags=self._zmq.NOBLOCK)
+            return True
+        except self._zmq.Again:
+            self.lost = True
+            return False
+
+    def poll(self) -> list[dict]:
+        out = []
+        while True:
+            try:
+                out.append(pickle.loads(self._socket.recv(flags=self._zmq.NOBLOCK)))
+            except self._zmq.Again:
+                return out
+
+    def close(self) -> None:
+        self._socket.close(0)
+
+
+class CoordinatorServer:
+    """`CoordinatorCore` over a ZMQ ROUTER, its Store calls on a worker."""
+
+    def __init__(self, bind: str, core: CoordinatorCore, store) -> None:
+        import zmq
+
+        self._zmq = zmq
+        self.core = core
+        self.store = store
+        self._socket = zmq.Context.instance().socket(zmq.ROUTER)
+        self._socket.setsockopt(zmq.LINGER, 0)
+        self._socket.bind(bind)
+        self._work: queue.SimpleQueue = queue.SimpleQueue()
+        self._results: queue.SimpleQueue = queue.SimpleQueue()
+        self._stop = threading.Event()
+        threading.Thread(target=self._worker, daemon=True, name="store-coord").start()
+
+    def _worker(self) -> None:
+        while not self._stop.is_set():
+            kind, request, digests = self._work.get()
+            try:
+                if kind == "probe":
+                    result = self.store.probe(digests)
+                else:
+                    result = self.store.remove(digests)
+            except Exception:  # unknown: retried
+                logger.warning("store coordinator: %s failed", kind, exc_info=True)
+                result = [None] * len(digests) if kind == "probe" else {}
+            self._results.put((kind, request, result))
+
+    def _apply(self, actions) -> None:
+        for action in actions:
+            if action[0] == "send":
+                _kind, member, message = action
+                self._socket.send_multipart([member.encode(), pickle.dumps(message)])
+            else:
+                self._work.put(action)
+
+    def run(self, *, poll_ms: int = 50) -> None:
+        poller = self._zmq.Poller()
+        poller.register(self._socket, self._zmq.POLLIN)
+        next_stats = time.monotonic() + _STATS_INTERVAL_S
+        while not self._stop.is_set():
+            if poller.poll(poll_ms):
+                while True:
+                    try:
+                        _ident, payload = self._socket.recv_multipart(
+                            flags=self._zmq.NOBLOCK
+                        )
+                    except self._zmq.Again:
+                        break
+                    self._apply(
+                        self.core.on_message(pickle.loads(payload), time.monotonic())
+                    )
+            now = time.monotonic()
+            while True:
+                try:
+                    kind, request, result = self._results.get_nowait()
+                except queue.Empty:
+                    break
+                done = (
+                    self.core.probe_done if kind == "probe" else self.core.remove_done
+                )
+                self._apply(done(request, result, now))
+            self._apply(self.core.tick(now))
+            if now >= next_stats:
+                next_stats = now + _STATS_INTERVAL_S
+                logger.info(
+                    "[STORE-COORD] chunks=%d %s",
+                    len(self.core.chunks),
+                    " ".join(f"{k}={v}" for k, v in sorted(self.core.stats.items())),
+                )
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+class LookupStoreOps:
+    """The coordinator's Store calls through a `_StoreLookup` (its pools and
+    key layout): a non-leasing probe of every rank's object of a chunk, and an
+    unforced removal of them all."""
+
+    def __init__(self, lookup) -> None:
+        self.lookup = lookup
+
+    def _keys(self, digests: list) -> tuple[list, int]:
+        joined = b"".join(digests)
+        chunks = range(len(digests))
+        keys = self.lookup._keys_by_rank(
+            self.lookup._namespace, range(self.lookup._world), joined, chunks
+        ) + self.lookup._draft_keys(joined, chunks)
+        return keys, len(digests)
+
+    def probe(self, digests: list) -> list:
+        keys, count = self._keys(digests)
+        merged = self.lookup._ask(keys, method="probe")
+        if merged is None:
+            return [None] * count
+        result = []
+        for index in range(count):
+            codes = merged[index::count]
+            if all(code == 1 for code in codes):
+                result.append(True)
+            elif any(code == 0 for code in codes):
+                result.append(False)
+            else:
+                result.append(None)
+        return result
+
+    def remove(self, digests: list) -> dict:
+        keys, _count = self._keys(digests)
+        box = {}
+        self.lookup._remove_everywhere(
+            keys, digests, lambda _removed, _refused, outcomes: box.update(outcomes)
+        )
+        return box
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--bind", required=True, help="e.g. tcp://*:26999")
+    parser.add_argument("--members", required=True, help="comma-separated P ids")
+    parser.add_argument("--masters", required=True, help="comma-separated masters")
+    parser.add_argument("--metadata", required=True)
+    parser.add_argument("--namespace", required=True)
+    parser.add_argument("--world", type=int, required=True)
+    parser.add_argument("--chunk-tokens", type=int, default=256)
+    parser.add_argument("--draft-ranks", default="", help="e.g. 3 or 2,3")
+    parser.add_argument("--local-hostname", default="127.0.0.1")
+    parser.add_argument("--fence-s", type=float, default=_FENCE_S)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
+
+    from types import SimpleNamespace
+
+    from atom.kv_transfer.offload.mooncake_store.config import StorePool
+    from atom.kv_transfer.offload.mooncake_store.scheduler import _StoreLookup
+
+    cfg = SimpleNamespace(
+        store_masters=lambda: [
+            StorePool(master, args.metadata) for master in args.masters.split(",")
+        ],
+        local_hostname=args.local_hostname,
+    )
+    draft = [int(r) for r in args.draft_ranks.split(",") if r]
+    lookup = _StoreLookup(
+        cfg,
+        namespace=args.namespace,
+        world=args.world,
+        chunk_tokens=args.chunk_tokens,
+        draft_window=object() if draft else None,
+        draft_ranks=range(min(draft), max(draft) + 1) if draft else range(0),
+    )
+    lookup._coevict = False
+    now = time.monotonic()
+    core = CoordinatorCore(
+        [m for m in args.members.split(",") if m], now=now, fence_s=args.fence_s
+    )
+    CoordinatorServer(args.bind, core, LookupStoreOps(lookup)).run()
+
+
+if __name__ == "__main__":
+    main()

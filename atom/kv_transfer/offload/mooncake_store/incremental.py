@@ -86,6 +86,7 @@ from typing import Any
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
+from atom.kv_transfer.offload.mooncake_store.coordinated import CoordinatedStoreMixin
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -163,7 +164,7 @@ class _Removal:
     attempt: int = 0
 
 
-class StoreIncrementalMixin:
+class StoreIncrementalMixin(CoordinatedStoreMixin):
     """The ``ATOM_STORE_MODE=incremental`` hooks of a chunked Store scheduler."""
 
     _incremental = False
@@ -254,6 +255,9 @@ class StoreIncrementalMixin:
             tail_pct,
             "removed" if self._incr_removals else "kept (removals off)",
         )
+        # ATOM_STORE_COORDINATOR: the coordinator decides every write and
+        # removal instead (`coordinated.CoordinatedStoreMixin`).
+        self._coord_init_from_env()
 
     # -- hooks ---------------------------------------------------------------
     def _save_held(self, seq) -> bool:
@@ -272,10 +276,18 @@ class StoreIncrementalMixin:
         self._incr_flush_preload()
         return meta
 
+    def bind_block_manager(self, block_manager) -> None:
+        super().bind_block_manager(block_manager)
+        if self._coord:
+            self._coord_bind(block_manager)
+
     def request_finished(self, seq) -> None:
         if self._incremental:
             seq._incr_finished = True
             sid = str(seq.id)
+            if self._coord:
+                self._coord_add_prefix(seq)
+                self._coord_unread(sid)
             self._store_lookup.release_hit(sid)
             self._store_lookup.forget_presence(sid)
             entry = self._incr_presence.get(sid)
@@ -413,6 +425,8 @@ class StoreIncrementalMixin:
         if end <= first:
             return 0
         self._incr_lease_run(sid, seq, first * chunk, end * chunk)
+        if self._coord:
+            self._coord_read(sid, seq, first * chunk, end * chunk)
         return end * chunk
 
     def _incr_lease_run(self, sid: str, seq, start: int, end: int) -> None:
@@ -436,11 +450,15 @@ class StoreIncrementalMixin:
         super()._clear_pending_load(sid)
         if self._incremental and sid not in self._active_load_operations:
             self._store_lookup.release_hit(sid)
+            if self._coord:
+                self._coord_unread(sid)
 
     def detach_lookup(self, seq, num_hbm_tokens: int) -> bool:
         detached = super().detach_lookup(seq, num_hbm_tokens)
         if detached and self._incremental:
             self._store_lookup.release_hit(str(seq.id))  # it loads nothing
+            if self._coord:
+                self._coord_unread(str(seq.id))
         return detached
 
     def cancel_preadmission(self, seq) -> None:
@@ -471,6 +489,8 @@ class StoreIncrementalMixin:
         finished = super().load_finished(req_id)
         if finished:
             self._store_lookup.release_hit(sid)  # read: no lease to keep
+            if self._coord:
+                self._coord_unread(sid)
         if not finished or load is None:
             return finished
         seq, operation, hbm, end = load
@@ -538,8 +558,8 @@ class StoreIncrementalMixin:
         if operation is not None and self._incr_claims.get(operation) is not None:
             # This terminal does not say whether the put succeeded: the chunks
             # become unknown, not STORED (a later put of a held key moves
-            # nothing).
-            self._incr_write_done(operation, False)
+            # nothing); the coordinator checks the Store itself.
+            self._incr_write_done(operation, None)
             self._incr_settle_claim(operation)
 
     def abandon_save(self, req_id) -> None:
@@ -593,6 +613,8 @@ class StoreIncrementalMixin:
         ):
             return
         del self._save_tracker[sid]
+        if self._coord:
+            return  # the coordinator grants every write
         saved = int(entry[1])
         computed = min(int(seq.num_cached_tokens), int(seq.num_prompt_tokens))
         frontier = self._chunk_floor(computed)
@@ -726,6 +748,8 @@ class StoreIncrementalMixin:
                 pinned += estimate  # promoted, not emitted yet
             elif not tracked:
                 del self._incr_pins[sid]
+        if self._coord:
+            pinned += self._coord_pinned_blocks()  # cold chunks, until written
         return pinned
 
     def _incr_pin_cap(self) -> int:
@@ -803,10 +827,12 @@ class StoreIncrementalMixin:
             if waiting_sid == sid and waiting_owner is owner:
                 del self._incr_after_write[digest]
 
-    def _incr_write_done(self, operation, succeeded: bool) -> None:
+    def _incr_write_done(self, operation, succeeded: bool | None) -> None:
         write = self._incr_writes.pop(operation, None)
         if write is None:
             return
+        if self._coord:
+            self._coord_write_done(write[0], succeeded)
         now = time.monotonic()
         waiting: dict = {}
         for digest in write[0]:
@@ -1033,6 +1059,8 @@ class StoreIncrementalMixin:
         self._incr_keepalive(now)
         self._incr_issue(now)
         if now < self._incr_next_check:
+            if self._coord:
+                self._coord_tick(now, None)
             return
         self._incr_next_check = now + _CHECK_INTERVAL_S
         # A write whose terminal never came (a reclaimed lease) stops holding
@@ -1043,6 +1071,9 @@ class StoreIncrementalMixin:
                 if now - at > timeout:
                     self._incr_write_done(operation, False)
                     self._incr_reclaim_claim(operation)
+        if self._coord:
+            coldest = getattr(self._block_manager.kv, "coldest_cached_ids", None)
+            self._coord_tick(now, coldest(self._incr_tail) if coldest else None)
         if self._incr_records:
             kv = self._block_manager.kv
             coldest = getattr(kv, "coldest_cached_ids", None)
