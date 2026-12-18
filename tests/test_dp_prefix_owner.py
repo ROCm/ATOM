@@ -57,6 +57,7 @@ def _config(**overrides):
         "asyncio_mode": False,
         "kv_events_config": KVEventsConfig(),
         "enable_prefix_caching": True,
+        "enable_dwdp": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
