@@ -29,10 +29,19 @@ Mooncake Store scheduler:
    window: `_incr_settle_claim` / `_incr_reclaim_claim`). Leading chunks this scheduler knows are
    written or being written are skipped. A newer record whose prefix covers
    an older one (same chain digest at the older's last chunk) drops the older.
-3. **Delete on reuse.** Chunks a request reuses from HBM (at admission, up to
-   the Store hit its lookup found) or loads from the Store (once the load
-   succeeded) are removed from the Store, never those below
-   ``ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS``, and the request's save floor is
+3. **Hit from the HBM floor.** A lookup probes every chunk without a read
+   lease and keeps a per-chunk presence vector (`_StoreLookup._presence_of`:
+   every rank, and every draft rank inside the draft read window). The tier
+   hit is the run of present chunks from the request's chunk-aligned HBM floor
+   (`_incr_run_hit`, before the park decision and the hit lowering; recounted
+   from admission's final floor in `update_state_after_alloc`), never past a
+   missing chunk; only that run is leased. Chunks below the floor come from
+   HBM whatever the Store holds, so a hole there no longer ends the hit. The
+   save floor is the first absent chunk from chunk 0. Co-evict is forced off.
+4. **Delete on reuse** (unless ``ATOM_STORE_INCREMENTAL_REMOVALS=0``). Chunks a
+   request reuses from HBM (at admission: those its lookup found present and
+   whose blocks have their draft rows) or loads from the Store (once the load
+   succeeded) are removed from the Store, from chunk 0, and the request's save floor is
    lowered to the first removed chunk so its own record puts them again once
    they cool. The removal is one unforced ``remove_many`` per pool on a
    background worker (`_StoreLookup.remove_chunk_objects`), issued
@@ -52,7 +61,7 @@ Mooncake Store scheduler:
    keepalive covers only holds leased `_RENEW_AGE_S` or more ago, of the
    `_incr_near` earliest waiters and of loads in flight; a load's own pre-get
    renewal never blocks the scheduler (`_incr_ensure_lookup_pin`).
-4. **Ordering.** A per-chunk state map (bounded, oldest forgotten first) owned
+5. **Ordering.** A per-chunk state map (bounded, oldest forgotten first) owned
    by the scheduler thread: WRITING (a save in flight), STORED, DELETING. A
    delete of a WRITING chunk waits for the write's terminal; a pre-write
    skips STORED / WRITING chunks and waits while a removal of one of its
@@ -82,6 +91,11 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 STORE_MODES = ("full", "incremental")
+
+# A chunk's presence in a lookup's per-chunk vector
+# (`_StoreLookup._presence_of`): every rank (and draft rank in the draft read
+# window) holds it, one answered it absent, or no pool answered.
+ABSENT, PRESENT, UNKNOWN = 0, 1, 2
 
 WRITING = "writing"
 STORED = "stored"
@@ -169,13 +183,26 @@ class StoreIncrementalMixin:
             raise ValueError(
                 f"ATOM_STORE_INCREMENTAL_TAIL_PCT needs 1-50, got {tail_pct:g}"
             )
-        keep = int(envs.ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS)
-        if keep < 0:
-            raise ValueError(
-                f"ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS needs >= 0, got {keep}"
-            )
         self._incr_tail = tail_pct / 100.0
-        self._incr_keep_chunks = -(-keep // int(self.chunk_size))
+        # ATOM_STORE_INCREMENTAL_REMOVALS=0: nothing is removed from the Store;
+        # everything else stays incremental.
+        self._incr_removals = bool(envs.ATOM_STORE_INCREMENTAL_REMOVALS)
+        backend = self._store_lookup
+        if backend._coevict:
+            # A hole a removal made on purpose must not cascade into removing
+            # the suffix above it.
+            backend._coevict = False
+            logger.info(
+                "Mooncake Store offload: ATOM_STORE_COEVICT_ORPHANS is off under "
+                "ATOM_STORE_MODE=incremental"
+            )
+        # Lookups probe without a lease and keep a per-chunk presence vector;
+        # the hit is the run from the request's HBM floor (`_incr_run_hit`).
+        backend._probed_lookups = True
+        # sid -> [seq, presence vector, stranded counted] of its last lookup,
+        # and the chunk-aligned HBM floor its run was counted from.
+        self._incr_presence: dict[str, list] = {}
+        self._incr_floor: dict[str, int] = {}
         self._incr_records: OrderedDict[str, _Deferred] = OrderedDict()
         self._incr_by_end: dict[bytes, str] = {}
         self._incr_state: OrderedDict[bytes, str] = OrderedDict()
@@ -223,9 +250,9 @@ class StoreIncrementalMixin:
         logger.info(
             "Mooncake Store offload: ATOM_STORE_MODE=incremental: no write-through; "
             "finished prefixes are put from the coldest %.1f%% of the HBM "
-            "prefix-cache LRU, reused chunks from token %d on are removed",
+            "prefix-cache LRU, reused chunks are %s",
             tail_pct,
-            self._incr_keep_chunks * int(self.chunk_size),
+            "removed" if self._incr_removals else "kept (removals off)",
         )
 
     # -- hooks ---------------------------------------------------------------
@@ -250,6 +277,11 @@ class StoreIncrementalMixin:
             seq._incr_finished = True
             sid = str(seq.id)
             self._store_lookup.release_hit(sid)
+            self._store_lookup.forget_presence(sid)
+            entry = self._incr_presence.get(sid)
+            if entry is not None and entry[0] is seq:
+                del self._incr_presence[sid]
+                self._incr_floor.pop(sid, None)
             load = self._incr_loads.get(sid)
             if load is not None and load[0] is seq:
                 del self._incr_loads[sid]
@@ -257,27 +289,68 @@ class StoreIncrementalMixin:
         super().request_finished(seq)
 
     def update_state_after_alloc(self, seq) -> None:
-        super().update_state_after_alloc(seq)
         if not self._incremental:
-            return
+            return super().update_state_after_alloc(seq)
         sid = str(seq.id)
-        if not self._is_tracked(sid, seq):
-            return
-        # What the Store holds by this request's lookup: the floor the save
-        # tracker started from.
-        held = max(
-            self._lmcache_hit_save_floor(self._load_specs.get(sid)),
-            int(self._hit_save_floors.get(sid, 0)),
-        )
         chunk = int(self.chunk_size)
         hbm = self._chunk_floor(int(getattr(seq, "num_cached_tokens", 0)))
-        start, end = self._incr_keep_chunks, min(hbm, held) // chunk
-        if start < end:
-            self._incr_remove(sid, seq, seq, start, end)
-            self._lower_save_floor(sid, seq, start * chunk)
+        vector = self._incr_vector(seq, sid)
+        spec = self._load_specs.get(sid)
+        if vector is not None and spec is not None:
+            # Admission's HBM hit is final (gates and chunk lowering applied):
+            # count the run again from it, and never load past a hole.
+            first = min(hbm // chunk, len(vector))
+            end = self._run_from(vector, first) * chunk
+            self._incr_floor[sid] = first * chunk
+            if end < int(spec.lmcache_cached_tokens):
+                self.incremental_stats["run_shortened_at_admission"] += 1
+                spec.lmcache_cached_tokens = end
+            if (
+                spec.transfer_end_tokens is not None
+                and spec.transfer_end_tokens > spec.lmcache_cached_tokens
+            ):
+                spec.transfer_end_tokens = spec.lmcache_cached_tokens
+            self._store_lookup.hold_hit(sid, seq, int(spec.lmcache_cached_tokens))
+        super().update_state_after_alloc(seq)
+        if not self._is_tracked(sid, seq):
+            return
+        if vector is not None:
+            # The Store holds [0, first absent chunk) only.
+            self._lower_save_floor(sid, seq, self._run_from(vector, 0) * chunk)
+            reused = [
+                index
+                for index in range(min(hbm // chunk, len(vector)))
+                if vector[index] == PRESENT
+            ]
+        else:
+            # What the Store holds by the save floor the tracker started from.
+            held = max(
+                self._lmcache_hit_save_floor(spec),
+                int(self._hit_save_floors.get(sid, 0)),
+            )
+            reused = list(range(min(hbm, held) // chunk))
+        if self._draft_window is not None:
+            # A chunk whose blocks lack their draft rows is not held: its
+            # Store copy (and its draft objects) stays.
+            table = list(seq.block_table)
+            reused = [i for i in reused if not self._draft_rows_missing_in(table, i)]
+        if reused and self._incr_removals:
+            self._incr_remove(sid, seq, seq, reused)
+            self._lower_save_floor(sid, seq, reused[0] * chunk)
 
     def _answer_from_tier_hit(self, seq, sid: str, hit: int) -> tuple[int, bool]:
+        if not self._incremental:
+            return super()._answer_from_tier_hit(seq, sid, hit)
+        vector = self._incr_vector(seq, sid)
+        if vector is not None:
+            hit = self._incr_run_hit(seq, sid, vector, hit)
         answer = super()._answer_from_tier_hit(seq, sid, hit)
+        if vector is not None:
+            # The Store holds [0, first absent chunk), not [0, hit): a hole
+            # this request holds in HBM is put again by its own record.
+            absent = self._run_from(vector, 0) * int(self.chunk_size)
+            floor = self._hit_save_floors.get(sid)
+            self._hit_save_floors[sid] = absent if floor is None else min(floor, absent)
         if self._incremental:
             spec = self._load_specs.get(sid)
             if spec is not None:
@@ -291,6 +364,73 @@ class StoreIncrementalMixin:
             else:
                 self._store_lookup.release_hit(sid)  # nothing to load
         return answer
+
+    def _fresh_tier_lookup(self, seq, sid: str):
+        hit = super()._fresh_tier_lookup(seq, sid)
+        if self._incremental:
+            vector = self._store_lookup.presence(sid)
+            if vector is not None:
+                self._incr_presence[sid] = [seq, vector, False]
+        return hit
+
+    def _incr_vector(self, seq, sid: str) -> bytes | None:
+        entry = self._incr_presence.get(sid)
+        return entry[1] if entry is not None and entry[0] is seq else None
+
+    @staticmethod
+    def _run_from(vector: bytes, first: int) -> int:
+        """The chunk at which the run of present chunks from `first` ends."""
+        index = max(0, int(first))
+        while index < len(vector) and vector[index] == PRESENT:
+            index += 1
+        return index
+
+    def _incr_hbm_floor(self, seq) -> int:
+        """`seq`'s HBM prefix, chunk-floored, before admission: the admission
+        walk (`BlockManager.hbm_prefix_tokens`), or what it already holds."""
+        hbm = int(getattr(seq, "num_cached_tokens", 0) or 0)
+        manager = self._block_manager
+        if manager is not None and hasattr(manager, "hbm_prefix_tokens"):
+            hbm = max(hbm, int(manager.hbm_prefix_tokens(seq)))
+        return self._chunk_floor(hbm)
+
+    def _incr_run_hit(self, seq, sid: str, vector: bytes, hit: int) -> int:
+        """The tier hit counted from the HBM floor: the end of the run of
+        chunks the Store holds from the floor's chunk (every rank, and the
+        draft objects in the draft read window), 0 when it holds nothing
+        there. Chunks below the floor come from HBM, held or not in the Store.
+        The run is leased now (it was probed without a lease)."""
+        chunk = int(self.chunk_size)
+        first = min(self._incr_hbm_floor(seq) // chunk, len(vector))
+        end = self._run_from(vector, first)
+        self._incr_floor[sid] = first * chunk
+        entry = self._incr_presence[sid]
+        if not entry[2]:
+            entry[2] = True
+            stranded = sum(1 for code in vector[end:] if code == PRESENT)
+            if stranded:
+                self.incremental_stats["lookup_stranded_chunks"] += stranded
+        if end <= first:
+            return 0
+        self._incr_lease_run(sid, seq, first * chunk, end * chunk)
+        return end * chunk
+
+    def _incr_lease_run(self, sid: str, seq, start: int, end: int) -> None:
+        """Lease ``[start, end)`` with the step's pre-load batch, unless the
+        hold's keys were leased `_RENEW_AGE_S` ago or later."""
+        for (
+            held_sid,
+            held_seq,
+            _hit,
+            _at,
+            leased_at,
+        ) in self._store_lookup.held_snapshot():
+            if held_sid == sid and held_seq is seq:
+                if time.monotonic() - leased_at < _RENEW_AGE_S:
+                    return
+                break
+        self._incr_preload.append((sid, (seq, start, end)))
+        self.incremental_stats["run_leases"] += 1
 
     def _clear_pending_load(self, sid: str) -> None:
         super()._clear_pending_load(sid)
@@ -338,9 +478,9 @@ class StoreIncrementalMixin:
             return finished
         del self._incr_loads[sid]
         chunk = int(self.chunk_size)
-        start = max(self._incr_keep_chunks, hbm // chunk)
-        if start < end // chunk:
-            self._incr_remove(sid, None, seq, start, end // chunk)
+        start = hbm // chunk
+        if start < end // chunk and self._incr_removals:
+            self._incr_remove(sid, None, seq, range(start, end // chunk))
             self._lower_save_floor(sid, seq, start * chunk)
         return finished
 
@@ -619,12 +759,14 @@ class StoreIncrementalMixin:
         while len(state) > _STATE_CAP:
             state.popitem(last=False)
 
-    def _incr_remove(self, sid: str, owner, seq, start: int, end: int) -> None:
-        """Queue the removal of `seq`'s chunks ``[start, end)``."""
+    def _incr_remove(self, sid: str, owner, seq, indices) -> None:
+        """Queue the removal of `seq`'s chunks `indices`."""
+        if not self._incr_removals:
+            return
         hashes = prompt_chunk_hashes(seq, int(self.chunk_size))
         due = time.monotonic() + _REMOVE_DELAY_S
         batch = []
-        for index in range(start, end):
+        for index in indices:
             digest = chunk_digest(hashes, index)
             current = self._incr_state.get(digest)
             if current == WRITING:
@@ -805,7 +947,9 @@ class StoreIncrementalMixin:
                 loading.append((sid, seq, load[2], load[3], leased_at))
                 continue
             spec = self._load_specs.get(sid)
-            start = int(spec.hbm_cached_tokens) if spec is not None else 0
+            start = self._incr_floor.get(
+                sid, int(spec.hbm_cached_tokens) if spec is not None else 0
+            )
             waiting.append((sid, seq, start, hit, leased_at))
         # Arrival order stands for queue order: `Sequence.id` counts arrivals.
         waiting.sort(key=lambda entry: _arrival(entry[1]))
@@ -949,9 +1093,12 @@ class StoreIncrementalMixin:
 
 
 __all__ = [
+    "ABSENT",
     "DELETING",
+    "PRESENT",
     "STORED",
     "STORE_MODES",
+    "UNKNOWN",
     "WRITING",
     "StoreIncrementalMixin",
 ]

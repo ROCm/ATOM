@@ -85,7 +85,8 @@ class FakeClient:
 @pytest.fixture
 def incremental_env(monkeypatch):
     monkeypatch.setenv("ATOM_STORE_MODE", "incremental")
-    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "0")
+    monkeypatch.delenv("ATOM_STORE_INCREMENTAL_REMOVALS", raising=False)
+    monkeypatch.delenv("ATOM_STORE_COEVICT_ORPHANS", raising=False)
     monkeypatch.setattr(incremental_mod, "_CHECK_INTERVAL_S", 0.0)
     monkeypatch.setattr(incremental_mod, "_REMOVE_DELAY_S", 0.0)
 
@@ -199,7 +200,7 @@ def test_full_mode_adds_no_thread_state_tail_scan_or_removal(monkeypatch):
     the incremental parameters set (they are read only in incremental mode)."""
     monkeypatch.setenv("ATOM_STORE_MODE", "full")
     monkeypatch.setenv("ATOM_STORE_INCREMENTAL_TAIL_PCT", "not a number")
-    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "-1")
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_REMOVALS", "not a flag")
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("full mode must not call this")
@@ -259,13 +260,6 @@ def test_full_mode_adds_no_thread_state_tail_scan_or_removal(monkeypatch):
             {"ATOM_STORE_MODE": "incremental", "ATOM_STORE_INCREMENTAL_TAIL_PCT": "51"},
             "ATOM_STORE_INCREMENTAL_TAIL_PCT needs 1-50",
         ),
-        (
-            {
-                "ATOM_STORE_MODE": "incremental",
-                "ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS": "-1",
-            },
-            "ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS needs >= 0",
-        ),
     ],
 )
 def test_bad_settings_are_refused_at_init(monkeypatch, env, match):
@@ -278,11 +272,12 @@ def test_bad_settings_are_refused_at_init(monkeypatch, env, match):
 def test_incremental_defaults(monkeypatch):
     monkeypatch.setenv("ATOM_STORE_MODE", "incremental")
     monkeypatch.delenv("ATOM_STORE_INCREMENTAL_TAIL_PCT", raising=False)
-    monkeypatch.delenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", raising=False)
+    monkeypatch.delenv("ATOM_STORE_INCREMENTAL_REMOVALS", raising=False)
     scheduler = MooncakeStoreOffloadScheduler(_config())
     assert scheduler._incremental is True
     assert scheduler._incr_tail == 0.15
-    assert scheduler._incr_keep_chunks * CHUNK == 32768
+    assert scheduler._incr_removals is True
+    assert not hasattr(scheduler, "_incr_keep_chunks")  # no kept prefix
     # A decode-only (load) server is unaffected.
     assert MooncakeStoreOffloadScheduler(_config("kv_consumer"))._incremental is False
 
@@ -393,10 +388,8 @@ def test_a_block_evicted_before_the_prewrite_truncates_it(incremental_env):
 # --- delete on reuse ----------------------------------------------------------
 
 
-def test_hbm_hit_removes_its_chunks_off_the_scheduler_thread(
-    incremental_env, monkeypatch
-):
-    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "16")
+def test_hbm_hit_removes_its_chunks_off_the_scheduler_thread(incremental_env):
+    """No prefix is kept: every chunk the HBM hit covers goes, from chunk 0."""
     scheduler, manager, [client] = _scheduler(world=2)
     seq = _computed(manager, range(48))
     sid = str(seq.id)
@@ -405,36 +398,43 @@ def test_hbm_hit_removes_its_chunks_off_the_scheduler_thread(
     seq.num_cached_tokens = 40  # and HBM covers them
     scheduler.update_state_after_alloc(seq)
     # The save floor drops to the first removed chunk: its record puts them.
-    assert scheduler._save_tracker[sid][1] == 16
+    assert scheduler._save_tracker[sid][1] == 0
     assert client.removed == []  # queued, issued by the next step
     scheduler.build_connector_meta()
     _wait(client)
     [removed] = client.removed
-    assert sorted(removed) == sorted(_keys(scheduler, seq, 2, 5, world=2))
+    assert sorted(removed) == sorted(_keys(scheduler, seq, 0, 5, world=2))
     assert client.threads[0] is not threading.main_thread()
-    # Never the chunks below the kept prefix.
-    assert set(_keys(scheduler, seq, 0, 2, world=2)) <= client.objects
+    assert client.objects == set()
     deadline = time.monotonic() + 5
     while not scheduler._incr_done and time.monotonic() < deadline:
         time.sleep(0.01)
     scheduler.build_connector_meta()
-    assert scheduler.incremental_stats["objects_removed"] == 6
+    assert scheduler.incremental_stats["objects_removed"] == 10
     assert chunk_digest(prompt_chunk_hashes(seq, CHUNK), 2) not in (
         scheduler._incr_state
     )
 
 
-def test_hit_inside_the_kept_prefix_removes_nothing(incremental_env, monkeypatch):
-    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "40")
+def test_removals_off_removes_nothing_and_keeps_the_save_floor(
+    incremental_env, monkeypatch
+):
+    """ATOM_STORE_INCREMENTAL_REMOVALS=0: no removal on HBM reuse or after a
+    load; deferral and pre-writes stay."""
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_REMOVALS", "0")
     scheduler, manager, [client] = _scheduler()
+    assert scheduler._incr_removals is False
     seq = _computed(manager, range(48))
-    scheduler._hit_save_floors[str(seq.id)] = 40
+    sid = str(seq.id)
+    client.objects.update(_keys(scheduler, seq, 0, 5))
+    scheduler._hit_save_floors[sid] = 40
     seq.num_cached_tokens = 40
     scheduler.update_state_after_alloc(seq)
     scheduler.build_connector_meta()
-    assert scheduler._incr_queue == type(scheduler._incr_queue)()
-    assert client.removed == []
-    assert scheduler._save_tracker[str(seq.id)][1] == 40
+    assert not scheduler._incr_queue and client.removed == []
+    assert scheduler._save_tracker[sid][1] == 40  # the Store keeps [0, 40)
+    seq.num_cached_tokens = 48
+    assert _saves(scheduler.build_connector_meta()) == []  # still no write-through
 
 
 def test_a_taken_back_admission_withdraws_its_removal(incremental_env):
@@ -449,8 +449,7 @@ def test_a_taken_back_admission_withdraws_its_removal(incremental_env):
     assert scheduler.incremental_stats["removals_issued"] == 0
 
 
-def test_a_completed_store_load_removes_what_it_loaded(incremental_env, monkeypatch):
-    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "16")
+def test_a_completed_store_load_removes_what_it_loaded(incremental_env):
     scheduler, manager, [client] = _scheduler()
     scheduler._min_load_tokens = 0
     seq = Sequence(list(range(48)), BLOCK, sampling_params=SamplingParams())
@@ -463,10 +462,10 @@ def test_a_completed_store_load_removes_what_it_loaded(incremental_env, monkeypa
     scheduler.build_connector_meta()
     assert client.removed == []  # not while the load runs
     assert scheduler.load_finished(load.load_operation)
-    assert scheduler._save_tracker[sid][1] == 16
+    assert scheduler._save_tracker[sid][1] == 0
     scheduler.build_connector_meta()
     _wait(client)
-    assert sorted(client.removed[0]) == sorted(_keys(scheduler, seq, 2, 5))
+    assert sorted(client.removed[0]) == sorted(_keys(scheduler, seq, 0, 5))
 
 
 def test_a_failed_store_load_removes_nothing(incremental_env):
@@ -1020,7 +1019,7 @@ def fake_clock(monkeypatch):
 def _pair(store, *, p1_mode="incremental", monkeypatch):
     """P0 and P1, each with its own HBM pool, on one Store."""
     servers = []
-    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", "0")
+    monkeypatch.delenv("ATOM_STORE_INCREMENTAL_REMOVALS", raising=False)
     for mode in ("incremental", p1_mode):
         monkeypatch.setenv("ATOM_STORE_MODE", mode)
         scheduler, manager, _ = _scheduler(blocks=64)
@@ -1271,3 +1270,152 @@ def test_keepalive_renews_only_old_holds_of_the_nearest_waiters(
     p0._incr_keepalive(1018.0)
     assert rounds[-1] == [(waiters[2].id, 0, 40)]
     assert p0.incremental_stats["keepalive_skipped_far"] == 2 + 2 + 2 + 2 + 1
+
+
+# --- the Store hit counted from the HBM floor (coord_design 6.1, 6.3, 6.9) ----
+
+
+def _floor_case(store_chunks, *, hbm_tokens=16, prompt=64):
+    """A Store holding `store_chunks` of a `prompt`-token prompt, and HBM
+    holding its first `hbm_tokens` (a finished request's cached blocks)."""
+    scheduler, manager, [client] = _scheduler(blocks=128)
+    scheduler._min_load_tokens = 0
+    if hbm_tokens:
+        manager.deallocate(_computed(manager, range(hbm_tokens)))
+    seq = Sequence(list(range(prompt)), BLOCK, sampling_params=SamplingParams())
+    for index in store_chunks:
+        client.objects.update(_keys(scheduler, seq, index, index + 1))
+    return scheduler, manager, client, seq
+
+
+def _admit(scheduler, manager, seq, hit=None):
+    hit = manager.can_allocate(seq) if hit is None else hit
+    assert manager.allocate(seq, hit)
+    scheduler.update_state_after_alloc(seq)
+    return scheduler._load_specs.get(str(seq.id))
+
+
+@pytest.mark.parametrize("removals", ["1", "0"])
+def test_a_suffix_above_a_deleted_chunk_loads_from_the_hbm_floor(
+    incremental_env, monkeypatch, removals
+):
+    """Chunk 1 was removed (this server held it in HBM); chunks 2-6 are
+    retained. The HBM floor (16 tokens) covers the hole, so the run from the
+    floor loads [16, 56); counted from chunk 0 the hit would end at 8."""
+    monkeypatch.setenv("ATOM_STORE_INCREMENTAL_REMOVALS", removals)
+    scheduler, manager, _client, seq = _floor_case([0, 2, 3, 4, 5, 6])
+    assert _completed_match(scheduler, seq) == (56, True)
+    spec = _admit(scheduler, manager, seq)
+    assert seq.num_cached_tokens == 16 and spec.lmcache_cached_tokens == 56
+    assert scheduler.should_park_for_load_after_alloc(seq)
+    [load] = [r for r in scheduler.build_connector_meta().requests if r.load_spec]
+    assert load.load_spec.hbm_cached_tokens == 16
+    assert len(load.chunk_hashes) == 7 * keys.DIGEST_BYTES
+    # The save floor is the first absent chunk from 0 (8), not the hit: the
+    # hole this request holds in HBM is put again by its own record. With
+    # removals on, its HBM reuse also removes chunk 0, so it starts at 0.
+    assert scheduler._save_tracker[str(seq.id)][1] == (0 if removals == "1" else 8)
+
+
+def test_the_run_stops_at_a_hole_above_the_floor(incremental_env):
+    scheduler, manager, _client, seq = _floor_case([0, 1, 2, 3, 5, 6])
+    assert _completed_match(scheduler, seq) == (32, True)
+    spec = _admit(scheduler, manager, seq)
+    assert spec.lmcache_cached_tokens == 32  # never past the hole at chunk 4
+
+
+def test_a_lowered_hbm_hit_recounts_the_run_from_the_lower_floor(incremental_env):
+    """The walk saw 16 HBM tokens; admission claims only 8 (a gate lowered
+    it). From chunk 1, absent, the Store adds nothing: no load, no park."""
+    scheduler, manager, _client, seq = _floor_case([0, 2, 3, 4, 5, 6])
+    assert _completed_match(scheduler, seq) == (56, True)
+    spec = _admit(scheduler, manager, seq, hit=2)  # 2 blocks = 8 tokens
+    assert spec.lmcache_cached_tokens == 8
+    assert scheduler.incremental_stats["run_shortened_at_admission"] == 1
+    assert not scheduler.should_park_for_load_after_alloc(seq)
+
+
+def test_the_draft_gate_cuts_the_run(incremental_env):
+    """A chunk in the draft read window whose draft object some draft rank
+    lacks is not present: the run stops there."""
+    scheduler, _manager, _client, _seq = _floor_case([])
+    backend = scheduler._store_lookup
+    present = incremental_mod.PRESENT
+    absent = incremental_mod.ABSENT
+    # 4 chunks, world 1; draft window chunks 2-3, two draft ranks (rank-major).
+    merged = [1, 1, 1, 1] + [1, 1, 1, 0]
+    assert backend._presence_of(merged, 4, range(2, 4)) == bytes(
+        [present, present, present, absent]
+    )
+    assert backend._presence_of([1, 1, 1, 1, 1, None], 4, range(2, 4))[3] == (
+        incremental_mod.UNKNOWN
+    )
+    vector = backend._presence_of(merged, 4, range(2, 4))
+    assert scheduler._run_from(vector, 1) == 3
+    assert scheduler._run_from(vector, 3) == 3
+
+
+def test_a_chunk_without_its_draft_rows_is_not_held(incremental_env):
+    """Removal on HBM reuse skips a chunk whose blocks lack their draft rows:
+    its Store copy (with the draft objects) is the only complete one."""
+    scheduler, manager, _ = _scheduler()
+    scheduler._draft_window = object()  # a draft read window is configured
+    seq = _computed(manager, range(48))
+    table = list(seq.block_table)
+    manager.kv.block(table[1]).draft_rows_missing = True  # chunk 0
+    sid = str(seq.id)
+    scheduler._hit_save_floors[sid] = 40
+    seq.num_cached_tokens = 40
+    scheduler.update_state_after_alloc(seq)
+    [(_due, _order, removal)] = scheduler._incr_queue
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    assert removal.digests == [chunk_digest(hashes, i) for i in range(1, 5)]
+    assert scheduler._save_tracker[sid][1] == 8
+
+
+def test_lookups_probe_and_lease_only_the_run_they_load(fake_clock, monkeypatch):
+    """The lookup asks every key without a lease; the run the load reads,
+    [floor, end), is leased once the floor is known, nothing else."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    m0.deallocate(_computed(m0, range(16)))
+    seq = Sequence(list(range(64)), BLOCK, sampling_params=SamplingParams())
+    for index in (0, 2, 3, 4, 6):
+        store.objects.update(_keys(p0, seq, index, index + 1))
+    assert _completed_match(p0, seq) == (40, True)
+    assert store.lease_until == {}  # probed, not leased
+    p0.build_connector_meta()
+    _quiet(p0)
+    deadline = time.monotonic() + 5
+    while not p0._incr_preload_done and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert set(store.lease_until) == set(_keys(p0, seq, 2, 5))
+    assert p0.incremental_stats["run_leases"] == 1
+    assert p0.incremental_stats["lookup_stranded_chunks"] == 1  # chunk 6
+
+
+def test_this_server_never_removes_the_run_its_waiter_will_load(
+    fake_clock, monkeypatch
+):
+    """The guard covers the waiter's run from its floor, [16, 56): another
+    request's HBM reuse removes chunks 0-1 (below that floor) only."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    m0.deallocate(_computed(m0, range(16)))
+    waiter = Sequence(list(range(64)), BLOCK, sampling_params=SamplingParams())
+    store.objects.update(_keys(p0, waiter, 0, 7))
+    assert _completed_match(p0, waiter) == (56, True)
+    _run_until(fake_clock, 1001.0, p0)  # a keepalive round records the hold
+    _hbm_reuse(p0, m0, list(range(64)), 56)
+    assert p0.incremental_stats["removals_held"] == 5
+    [(_due, _order, removal)] = p0._incr_queue
+    hashes = prompt_chunk_hashes(waiter, CHUNK)
+    assert removal.digests == [chunk_digest(hashes, i) for i in range(2)]
+
+
+@pytest.mark.parametrize("mode", ["incremental", "full"])
+def test_coevict_is_forced_off_in_incremental_only(monkeypatch, mode):
+    monkeypatch.setenv("ATOM_STORE_MODE", mode)
+    monkeypatch.setenv("ATOM_STORE_COEVICT_ORPHANS", "1")
+    scheduler = MooncakeStoreOffloadScheduler(_config())
+    assert scheduler._store_lookup._coevict is (mode == "full")

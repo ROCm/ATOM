@@ -44,7 +44,12 @@ from atom.kv_transfer.offload.mooncake_store.config import (
     parse_mooncake_store_config,
     store_draft_window,
 )
-from atom.kv_transfer.offload.mooncake_store.incremental import StoreIncrementalMixin
+from atom.kv_transfer.offload.mooncake_store.incremental import (
+    ABSENT,
+    PRESENT,
+    UNKNOWN,
+    StoreIncrementalMixin,
+)
 from atom.kv_transfer.offload.mooncake_store.keys import (
     DIGEST_BYTES,
     STORE_TAINT_KEY,
@@ -212,6 +217,12 @@ class _StoreLookup(StoreLookupBase):
         # reported), whose read leases the scheduler keeps alive
         # (`keepalive_async`). None in full mode: nothing is held.
         self.held_hits: OrderedDict[str, tuple] | None = None
+        # Lookup id -> per-chunk presence (`_presence_of`) of its last lookup,
+        # and whether lookups probe without a lease; both incremental only.
+        self._presence: OrderedDict[str, bytes] = OrderedDict()
+        self._probed_lookups = False
+        # Whether the last lookup probed (one backend call runs at a time).
+        self._probe_ok = False
         self.held_version = 0
         self._held_lock = threading.Lock()
         # Lease keepalive and pre-load renewal workers, by kind, opened on use.
@@ -234,9 +245,10 @@ class _StoreLookup(StoreLookupBase):
         asked_at = time.monotonic()
         hit = self._lookup_hit(seq, lookup_id)
         if self.held_hits is not None and lookup_id is not None:
-            if hit:
-                # Its keys' read leases run from the query.
-                self.hold_hit(lookup_id, seq, hit, leased_at=asked_at)
+            if hit or self.presence(lookup_id):
+                # Its keys' read leases run from the query, unless it probed.
+                leased = None if self._probed_lookups and self._probe_ok else asked_at
+                self.hold_hit(lookup_id, seq, hit or 0, leased_at=leased)
             else:
                 self.release_hit(lookup_id)
         return hit
@@ -265,10 +277,22 @@ class _StoreLookup(StoreLookupBase):
             return self._lookup_coevict(
                 hashes, chunks, keys, images, image_keys, lookup_id, started, draft
             )
-        merged = self._ask(keys + image_keys)
+        self._probe_ok = self._probed_lookups and self._pools_can_probe()
+        if self._probe_ok:
+            # ATOM_STORE_MODE=incremental: no lease for what the load will not
+            # read; the scheduler leases the run it loads once it knows its
+            # HBM floor. State images keep the leasing ask.
+            merged = self._ask(keys, method="probe")
+            if merged is not None and image_keys:
+                images_answer = self._ask(image_keys)
+                merged = None if images_answer is None else merged + images_answer
+        else:
+            merged = self._ask(keys + image_keys)
         if merged is None:
             return None
         merged, image_codes = merged[: len(keys)], merged[len(keys) :]
+        if self.held_hits is not None and lookup_id is not None:
+            self._keep_presence(lookup_id, self._presence_of(merged, chunks, draft))
         # Per rank, the run of chunks from chunk 0 some pool holds: at least
         # `held` (an unanswered key counts as absent), at most `bound` (as
         # present).
@@ -303,6 +327,59 @@ class _StoreLookup(StoreLookupBase):
         if probe is not None and lookup_id is not None:
             self._keep_found_images(lookup_id, probe.present(images, image_codes))
         return hit
+
+    def _pools_can_probe(self) -> bool:
+        """Whether every pool to ask has `batch_probe_key`; warns once if not
+        (the lookup then leases every key it asks, as in full mode)."""
+        if all(
+            getattr(pool.client, "can_probe", False) for pool in self._pools_to_ask()
+        ):
+            return True
+        if not self._probe_warned:
+            self._probe_warned = True
+            logger.warning(
+                "Mooncake Store offload: ATOM_STORE_MODE=incremental: this Mooncake "
+                "build has no batch_probe_key; lookups lease every chunk they ask"
+            )
+        return False
+
+    @staticmethod
+    def _code(codes) -> int:
+        """1 every code present, 0 one answered absent, 2 otherwise (unknown)."""
+        if all(code == 1 for code in codes):
+            return PRESENT
+        return ABSENT if any(code == 0 for code in codes) else UNKNOWN
+
+    def _presence_of(self, merged: list, chunks: int, draft: range) -> bytes:
+        """Per chunk of the prompt, whether every rank holds it (and, inside
+        the draft read window `draft`, every draft rank its draft object):
+        `PRESENT`, `ABSENT` or `UNKNOWN` (no pool answered a key of it)."""
+        world = self._world
+        width = len(draft)
+        draft_codes = merged[world * chunks :]
+        vector = bytearray(chunks)
+        for index in range(chunks):
+            codes = [merged[rank * chunks + index] for rank in range(world)]
+            if index in draft:
+                codes += draft_codes[index - draft.start :: width]
+            vector[index] = self._code(codes)
+        return bytes(vector)
+
+    def _keep_presence(self, lookup_id: str, vector: bytes) -> None:
+        with self._found_lock:
+            self._presence[lookup_id] = vector
+            self._presence.move_to_end(lookup_id)
+            while len(self._presence) > _FOUND_IMAGES_CAP:
+                self._presence.popitem(last=False)
+
+    def presence(self, lookup_id: str) -> bytes | None:
+        """The per-chunk presence `lookup_id`'s last lookup found (kept)."""
+        with self._found_lock:
+            return self._presence.get(lookup_id)
+
+    def forget_presence(self, lookup_id: str) -> None:
+        with self._found_lock:
+            self._presence.pop(lookup_id, None)
 
     def _keep_found_images(self, lookup_id: str, found: list[int]) -> None:
         with self._found_lock:
@@ -798,7 +875,7 @@ class _StoreLookup(StoreLookupBase):
         for executor in self._keepalive_executors.values():
             executor.shutdown()
 
-    def _ask(self, keys: list[str]) -> list[int | None] | None:
+    def _ask(self, keys: list[str], method: str = "exists") -> list[int | None] | None:
         """Per key: 1 if a pool holds it, 0 if a pool answered and none holds
         it, None if no pool answered. None when no pool answered any key.
         """
@@ -807,9 +884,12 @@ class _StoreLookup(StoreLookupBase):
             answers.append([0] * len(keys))
         pools = self._pools_to_ask()
         if pools:
-            answers += [
-                answer for answer in self._exists_on(pools, keys) if answer is not None
-            ]
+            asked = (
+                self._exists_on(pools, keys)
+                if method == "exists"
+                else self._exists_on(pools, keys, method=method)
+            )
+            answers += [answer for answer in asked if answer is not None]
         return self._merge(answers)
 
     @staticmethod

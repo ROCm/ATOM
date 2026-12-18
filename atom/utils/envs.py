@@ -1863,16 +1863,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # computed chunk through to the Store as the prefill runs; `incremental`
     # puts a finished request's prefix only once its blocks reach the coldest
     # ATOM_STORE_INCREMENTAL_TAIL_PCT percent (1-50) of the HBM prefix-cache LRU,
-    # and removes from the Store the chunks a request reuses from HBM or loads,
-    # except those below ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS. Any other
+    # and removes from the Store the chunks a request reuses from HBM or loads
+    # (ATOM_STORE_INCREMENTAL_REMOVALS). Any other
     # value is refused at connector init; the two below are read only then.
     "ATOM_STORE_MODE": lambda: os.getenv("ATOM_STORE_MODE", "").strip().lower()
     or "full",
     "ATOM_STORE_INCREMENTAL_TAIL_PCT": lambda: _finite_float_env(
         "ATOM_STORE_INCREMENTAL_TAIL_PCT", 15.0, allow_zero=True
     ),
-    "ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS": lambda: _int_env(
-        "ATOM_STORE_INCREMENTAL_KEEP_PREFIX_TOKENS", 32768
+    # ATOM_STORE_MODE=incremental only: 0 removes nothing from the Store (no
+    # removal on HBM reuse or after a load); everything else stays incremental.
+    "ATOM_STORE_INCREMENTAL_REMOVALS": lambda: _flag_env(
+        "ATOM_STORE_INCREMENTAL_REMOVALS", "1"
     ),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier

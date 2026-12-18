@@ -1937,6 +1937,16 @@ class BlockManager:
             return -1 if seq.offload_joint.rebuilds_state else joint_hash
         return -1 if self.tier_resume_replays(seq) else hit_hash
 
+    def hbm_prefix_tokens(self, seq: Sequence) -> int:
+        """`seq`'s contiguous HBM prefix in tokens as the admission walk finds
+        it, before the admission gates (memoised where the delayer memoises
+        the walk). For a tier that plans its load from the HBM floor before
+        admission; admission's own hit is at most this."""
+        if not self.enable_prefix_caching:
+            return 0
+        walk_of = self._memoised_walk if self.walk_memo else self._walk_prefix
+        return len(walk_of(seq).hashes) * self._hash_block_size()
+
     def lower_hit_to_chunk(
         self,
         seq: Sequence,
