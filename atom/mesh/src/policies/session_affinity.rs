@@ -19,6 +19,10 @@
 //! that was not inherited is also placed again (`rebalance`) when its worker's
 //! prefill load exceeds the least load among the workers it may move to times
 //! the factor, plus the slack.
+//!
+//! A session stays on its worker while the inner policy's `has_room_to_stay` admits
+//! the request; else it moves to one whose `has_room` does (`full`), or stays when none
+//! does (`overflow`).
 
 use std::{
     collections::HashMap,
@@ -30,20 +34,27 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 
 use super::{
+    decode_cache::{cost_pick, ctx_changed, ctx_terms, CacheLease, DecodeCacheModel, RankCost},
     dp_sticky::{prefill_load, prompt_tokens},
-    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+    get_healthy_worker_indices, LateDecodeBinder, LoadBalancingPolicy, RouteDecision,
+    SelectWorkerInfo,
 };
 use crate::{
+    config::DpSessionCacheConfig,
     core::Worker,
     observability::metrics::{
         metrics_labels::{
-            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW, AFFINITY_REBALANCE,
-            AFFINITY_REBIND, WORKER_CHANGE_RANK_MAPPING,
+            AFFINITY_COLD, AFFINITY_EXPIRED, AFFINITY_FULL, AFFINITY_HIT, AFFINITY_INHERIT,
+            AFFINITY_MOVED, AFFINITY_NEW, AFFINITY_OVERFLOW, AFFINITY_REBALANCE, AFFINITY_REBIND,
+            LATE_BIND_KEPT, LATE_BIND_MOVED, WORKER_CHANGE_RANK_MAPPING,
         },
         MeshMetrics,
     },
-    routers::comm::header_utils::{extract_parent_session_id, extract_sticky_routing_key},
+    routers::comm::header_utils::extract_parent_session_id,
 };
+
+/// The branch of a request without a session key.
+const NO_SESSION: &str = "no_session";
 
 const SESSION_REASSIGNMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120 * 60);
 
@@ -293,6 +304,8 @@ pub(crate) struct SessionProfile {
     pub inherit_parent: bool,
     /// A PD prefill pool's charging and rebalancing; `None` elsewhere.
     pub prefill: Option<PrefillProfile>,
+    /// The header value that names a request's session.
+    pub key: fn(Option<&http::HeaderMap>) -> Option<&str>,
 }
 
 /// How the table charges and moves sessions in a PD prefill pool: a placement
@@ -316,6 +329,12 @@ pub struct SessionAffinityPolicy {
     /// binding, so a burst of new sessions does not land on one worker and the
     /// inner policy's pick is the one that is bound.
     assign_lock: tokio::sync::Mutex<()>,
+    /// `dp_session`'s decode cache model: with it, every request is placed by the cost.
+    cache: Option<Arc<DecodeCacheModel>>,
+    /// The decode leg fixes the rank (`LateDecodeBinder`); plan time only proposes one.
+    late_bind: bool,
+    /// Cost ties go to the lowest index instead of at random (replay parity tests).
+    lowest_ties: bool,
 }
 
 impl std::fmt::Debug for SessionAffinityPolicy {
@@ -336,7 +355,33 @@ impl SessionAffinityPolicy {
             table: SessionTable::new(SESSION_REASSIGNMENT_IDLE_TIMEOUT),
             inner,
             assign_lock: tokio::sync::Mutex::new(()),
+            cache: None,
+            late_bind: false,
+            lowest_ties: false,
         }
+    }
+
+    /// Places by `cache`'s cost, binding the rank at plan time or, with `late_bind`, at
+    /// the decode leg.
+    pub(crate) fn with_decode_cache(
+        mut self,
+        cache: Arc<DecodeCacheModel>,
+        late_bind: bool,
+    ) -> Self {
+        self.cache = Some(cache);
+        self.late_bind = late_bind;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_cache(&self) -> Option<&Arc<DecodeCacheModel>> {
+        self.cache.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lowest_ties(mut self) -> Self {
+        self.lowest_ties = true;
+        self
     }
 
     #[cfg(test)]
@@ -346,22 +391,25 @@ impl SessionAffinityPolicy {
 
     /// The table key for a request.
     fn binding_key<'a>(&self, headers: Option<&'a http::HeaderMap>) -> Option<&'a str> {
-        extract_sticky_routing_key(headers)
+        (self.profile.key)(headers)
     }
 
     /// The worker of a new session's parent session, when the parent is bound
-    /// to a usable candidate that is within the live-session bound: at most
+    /// to a usable candidate with room that is within the live-session bound: at most
     /// the fewest live sessions any usable candidate holds, plus
     /// `max(1, 10% of their mean)`. A self-referencing parent finds none: a new
     /// session is not bound yet while the caller holds `assign_lock`.
     fn parent_index(
         &self,
-        headers: Option<&http::HeaderMap>,
+        info: &SelectWorkerInfo<'_>,
         workers: &[Arc<dyn Worker>],
         now: Instant,
     ) -> Option<usize> {
-        let parent = extract_parent_session_id(headers)?;
+        let parent = extract_parent_session_id(info.headers)?;
         let index = self.table.bound_index(parent, workers, now)?;
+        if !self.inner.has_room(workers[index].as_ref(), info) {
+            return None;
+        }
         let counts = self.table.counts_for(workers, now);
         let usable: Vec<usize> = (0..workers.len())
             .filter(|&candidate| workers[candidate].is_available())
@@ -467,7 +515,8 @@ impl SessionAffinityPolicy {
             false,
             prompt,
         );
-        let decision = if self.profile.result_as_branch {
+        // A placement no candidate had room for keeps the inner policy's `overflow`.
+        let decision = if self.profile.result_as_branch && decision.branch != AFFINITY_OVERFLOW {
             RouteDecision {
                 prefill_tokens: decision.prefill_tokens,
                 ..RouteDecision::branch(result)
@@ -477,6 +526,215 @@ impl SessionAffinityPolicy {
         };
         (Some(selected), decision)
     }
+
+    /// `key`'s worker `bound` has no room to stay: move the session to a usable worker
+    /// with room (`full`), or keep it when none has (`overflow`). Caller holds `assign_lock`.
+    async fn relieve(
+        &self,
+        key: &str,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        now: Instant,
+        bound: usize,
+        prompt: Option<usize>,
+    ) -> (Option<usize>, RouteDecision) {
+        let room = |index: usize| {
+            index != bound
+                && workers[index].is_available()
+                && self.inner.has_room(workers[index].as_ref(), info)
+        };
+        if !(0..workers.len()).any(room) {
+            return (Some(bound), RouteDecision::branch(AFFINITY_OVERFLOW));
+        }
+        let full = [WorkerIdentity::from_worker(&workers[bound])];
+        self.place(key, workers, info, now, AFFINITY_FULL, &full, prompt, None)
+            .await
+    }
+}
+
+impl SessionAffinityPolicy {
+    /// The candidates' costs: `rows` and `kv` count every request placed, or at the decode
+    /// leg (`late`) only those sent; a warm rank admits up to the stay bar, a cold one a seat.
+    /// The context term, when on, reads every worker's `kv` the same way.
+    #[allow(clippy::too_many_arguments)]
+    fn rank_costs(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        candidates: &[usize],
+        held: &[usize],
+        info: &SelectWorkerInfo<'_>,
+        late: bool,
+        cfg: &DpSessionCacheConfig,
+        prompt_len: usize,
+    ) -> Vec<RankCost> {
+        let ctx = (cfg.ctx_weight > 0.0).then(|| {
+            let kv: Vec<usize> = (workers.iter())
+                .map(|worker| rank_counts(worker.as_ref(), late).1)
+                .collect();
+            ctx_terms(workers, &kv, prompt_len, cfg)
+        });
+        candidates
+            .iter()
+            .map(|&index| {
+                let worker = workers[index].as_ref();
+                let (rows, kv) = rank_counts(worker, late);
+                let admits = if held[index] >= cfg.warm_tokens {
+                    self.inner.has_room_to_stay(worker, info)
+                } else {
+                    self.inner.has_room(worker, info)
+                };
+                RankCost {
+                    index,
+                    held: held[index],
+                    rows,
+                    kv,
+                    admits,
+                    ctx: ctx.as_ref().map_or(0.0, |ctx| ctx[index]),
+                }
+            })
+            .collect()
+    }
+
+    /// The cost placement of the prompt `units` over `workers`, the session's failed
+    /// workers left out while another is healthy; None without a trusted model for each.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_by_content(
+        &self,
+        cache: &DecodeCacheModel,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        units: &[u64],
+        prompt_len: usize,
+        avoid: &[WorkerIdentity],
+        late: bool,
+    ) -> Option<(usize, bool, Vec<usize>)> {
+        let healthy = get_healthy_worker_indices(workers);
+        let held = cache.held(workers, &healthy, units, prompt_len)?;
+        let candidates: Vec<usize> = match excluding(workers, avoid) {
+            Some(keep) => keep
+                .into_iter()
+                .filter(|&index| workers[index].is_available())
+                .collect(),
+            None => healthy,
+        };
+        let cfg = cache.config();
+        let costs = self.rank_costs(workers, &candidates, &held, info, late, cfg, prompt_len);
+        let (pick, overflow) = cost_pick(&costs, cfg.row_tokens, self.lowest_ties)?;
+        // Counted where the pick binds, as the prediction is.
+        if cfg.ctx_weight > 0.0
+            && (late || !self.late_bind)
+            && ctx_changed(&costs, cfg.row_tokens, pick)
+        {
+            MeshMetrics::record_decode_ctx_term_changed();
+        }
+        Some((pick, overflow, held))
+    }
+
+    /// Plan time under the cache model: None falls back to the placement without it (no
+    /// prompt, or no trusted model). With `late_bind` the pick only proposes the rank.
+    async fn place_by_content(
+        &self,
+        cache: &DecodeCacheModel,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> Option<(Option<usize>, RouteDecision)> {
+        let tokens = info.tokens.filter(|tokens| !tokens.is_empty())?;
+        let units = cache.units(tokens);
+        let key = self.binding_key(info.headers);
+        let _assign_guard = self.assign_lock.lock().await;
+        let now = Instant::now();
+        let (bound, result, avoid) = match key.map(|key| self.table.lookup(key, workers, now)) {
+            None => (None, NO_SESSION, Vec::new()),
+            Some(Lookup::Hit(index)) => (Some(index), AFFINITY_HIT, Vec::new()),
+            Some(Lookup::Miss { result, avoid }) => (None, result, avoid),
+        };
+        let (pick, overflow, held) =
+            self.pick_by_content(cache, workers, info, &units, tokens.len(), &avoid, false)?;
+        let warm = cache.config().warm_tokens;
+        let branch = match bound {
+            _ if overflow => AFFINITY_OVERFLOW,
+            None => result,
+            Some(bound) if bound == pick => AFFINITY_HIT,
+            Some(bound) if held[bound] < warm => AFFINITY_COLD,
+            Some(_) => AFFINITY_MOVED,
+        };
+        if !self.late_bind {
+            if let Some(key) = key.filter(|_| bound != Some(pick)) {
+                let moved = if bound.is_some() {
+                    AFFINITY_MOVED
+                } else {
+                    result
+                };
+                let worker = WorkerIdentity::from_worker(&workers[pick]);
+                self.table.bind(key, worker, now, moved, false, None);
+            }
+            MeshMetrics::record_decode_cache_prediction(held[pick], tokens.len());
+        }
+        let mut decision = RouteDecision::branch(branch);
+        decision.estimated_hit_ratio = Some(held[pick] as f64 / tokens.len() as f64);
+        Some((Some(pick), decision))
+    }
+}
+
+#[async_trait]
+impl LateDecodeBinder for SessionAffinityPolicy {
+    /// The cost placement again with what the ranks' engines were sent; without a trusted
+    /// model the planned rank. Binds the session there and claims the lease.
+    async fn rebind(
+        &self,
+        ranks: &[Arc<dyn Worker>],
+        planned: &Arc<dyn Worker>,
+        tokens: &[u32],
+        headers: Option<&http::HeaderMap>,
+        lease: Option<&mut CacheLease>,
+    ) -> Option<usize> {
+        let cache = self.cache.as_ref()?;
+        let lease = lease?;
+        let planned = ranks.iter().position(|rank| rank.url() == planned.url())?;
+        let key = self.binding_key(headers);
+        let info = SelectWorkerInfo {
+            tokens: Some(tokens),
+            headers,
+            ..Default::default()
+        };
+        let _assign_guard = self.assign_lock.lock().await;
+        let now = Instant::now();
+        let avoid = key.map(|key| self.table.avoided(key)).unwrap_or_default();
+        let (units, prompt_len) = (lease.units(), tokens.len());
+        let placed = self.pick_by_content(cache, ranks, &info, units, prompt_len, &avoid, true);
+        let pick = placed.as_ref().map_or(planned, |(pick, _, _)| *pick);
+        if let Some((pick, _, held)) = &placed {
+            MeshMetrics::record_decode_cache_prediction(held[*pick], prompt_len);
+        }
+        if let Some(key) = key {
+            let bound = self.table.bound_index(key, ranks, now);
+            if bound != Some(pick) {
+                let result = if bound.is_some() {
+                    AFFINITY_MOVED
+                } else {
+                    AFFINITY_NEW
+                };
+                let worker = WorkerIdentity::from_worker(&ranks[pick]);
+                self.table.bind(key, worker, now, result, false, None);
+            }
+        }
+        cache.claim_on(lease, &ranks[pick]);
+        let outcome = if pick == planned {
+            LATE_BIND_KEPT
+        } else {
+            LATE_BIND_MOVED
+        };
+        MeshMetrics::record_decode_late_bind(outcome);
+        Some(pick)
+    }
+}
+
+/// `worker`'s requests and their prompt tokens, as the cost counts them: every request placed
+/// and not ended, or at the decode leg (`late`) only those its engine was sent.
+pub(super) fn rank_counts(worker: &dyn Worker, late: bool) -> (usize, usize) {
+    let (unsent, unsent_kv) = if late { worker.unsent() } else { (0, 0) };
+    let rows = worker.load().saturating_sub(unsent);
+    (rows, worker.kv_tokens().saturating_sub(unsent_kv))
 }
 
 /// The indexes of `workers` not in `avoid`, if one of them is available.
@@ -513,6 +771,11 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
     ) -> (Option<usize>, RouteDecision) {
+        if let Some(cache) = &self.cache {
+            if let Some(placed) = self.place_by_content(cache, workers, info).await {
+                return placed;
+            }
+        }
         let Some(key) = self.binding_key(info.headers) else {
             return self.inner.select_with_decision(workers, info).await;
         };
@@ -529,8 +792,9 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         } else {
             Vec::new()
         };
+        let room = |index: usize| self.inner.has_room_to_stay(workers[index].as_ref(), info);
         if let Lookup::Hit(index) = self.table.lookup(key, workers, now) {
-            if !self.should_rebalance(key, workers, index, &avoided) {
+            if room(index) && !self.should_rebalance(key, workers, index, &avoided) {
                 return self.hit(key, index, prompt);
             }
         }
@@ -550,10 +814,11 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                 )
                 .await
             }
-            Lookup::Hit(index) => self.hit(key, index, prompt),
+            Lookup::Hit(index) if room(index) => self.hit(key, index, prompt),
+            Lookup::Hit(index) => self.relieve(key, workers, info, now, index, prompt).await,
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
-                    if let Some(index) = self.parent_index(info.headers, workers, now) {
+                    if let Some(index) = self.parent_index(info, workers, now) {
                         self.table.bind(
                             key,
                             WorkerIdentity::from_worker(&workers[index]),
@@ -575,6 +840,14 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 
     fn on_request_complete(&self, worker_url: &str, success: bool) {
         self.inner.on_request_complete(worker_url, success);
+    }
+
+    fn has_room(&self, worker: &dyn Worker, info: &SelectWorkerInfo<'_>) -> bool {
+        self.inner.has_room(worker, info)
+    }
+
+    fn has_room_to_stay(&self, worker: &dyn Worker, info: &SelectWorkerInfo<'_>) -> bool {
+        self.inner.has_room_to_stay(worker, info)
     }
 
     fn on_dispatch(
@@ -633,6 +906,21 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 
     fn reset(&self) {
         self.inner.reset();
+        if let Some(cache) = &self.cache {
+            cache.clear();
+        }
+    }
+
+    fn decode_lease(&self, tokens: &[u32], worker: &Arc<dyn Worker>) -> Option<CacheLease> {
+        let mut lease = self.cache.as_ref()?.lease(tokens, worker)?;
+        if !self.late_bind {
+            lease.claim_on(worker.as_ref());
+        }
+        Some(lease)
+    }
+
+    fn late_binder(&self) -> Option<&dyn LateDecodeBinder> {
+        (self.cache.is_some() && self.late_bind).then_some(self as &dyn LateDecodeBinder)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -643,7 +931,9 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::BasicWorkerBuilder;
+    use crate::{
+        core::BasicWorkerBuilder, routers::comm::header_utils::extract_sticky_routing_key,
+    };
 
     /// Records each trait call the session layer forwards to it.
     #[derive(Debug, Default)]
@@ -673,6 +963,16 @@ mod tests {
 
         fn on_request_complete(&self, _worker_url: &str, _success: bool) {
             self.record("on_request_complete");
+        }
+
+        fn has_room(&self, _worker: &dyn Worker, _info: &SelectWorkerInfo<'_>) -> bool {
+            self.record("has_room");
+            true
+        }
+
+        fn has_room_to_stay(&self, _worker: &dyn Worker, _info: &SelectWorkerInfo<'_>) -> bool {
+            self.record("has_room_to_stay");
+            true
         }
 
         fn on_dispatch(
@@ -753,6 +1053,7 @@ mod tests {
                     result_as_branch: true,
                     inherit_parent,
                     prefill: None,
+                    key: extract_sticky_routing_key,
                 },
             );
             let parent = request("parent", None);
@@ -786,6 +1087,7 @@ mod tests {
                 result_as_branch: false,
                 inherit_parent: false,
                 prefill: None,
+                key: extract_sticky_routing_key,
             },
         );
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:8000").build());
@@ -800,6 +1102,8 @@ mod tests {
         let (selected, decision) = policy.select_with_decision(&workers, &info).await;
         assert_eq!((selected, decision.branch), (Some(0), "inner"));
         policy.on_request_complete(worker.url(), true);
+        policy.has_room(worker.as_ref(), &info);
+        policy.has_room_to_stay(worker.as_ref(), &info);
         policy.on_dispatch("regular", Some(&headers), &worker);
         policy.on_dispatch_failed(Some(&headers), &worker);
         policy.needs_request_text();
@@ -813,6 +1117,8 @@ mod tests {
             [
                 "select_with_decision",
                 "on_request_complete",
+                "has_room",
+                "has_room_to_stay",
                 "on_dispatch",
                 "on_dispatch_failed",
                 "needs_request_text",

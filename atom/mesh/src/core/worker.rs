@@ -186,6 +186,27 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Release tokens taken by `charge_prefill_tokens`.
     fn release_prefill_tokens(&self, tokens: usize);
 
+    /// Prompt tokens of the P/D requests placed on this decode worker that have not
+    /// ended: the KV it holds for them, less their output.
+    fn kv_tokens(&self) -> usize;
+
+    /// Charge KV tokens; pair with `release_kv_tokens` through a [`WorkerLoadGuard`].
+    fn charge_kv_tokens(&self, tokens: usize);
+
+    /// Release tokens taken by `charge_kv_tokens`.
+    fn release_kv_tokens(&self, tokens: usize);
+
+    /// Requests placed on this decode worker that it has not been sent yet, and their KV
+    /// tokens: the part of `load` and `kv_tokens` still prefilling elsewhere.
+    fn unsent(&self) -> (usize, usize);
+
+    /// Count a request of `kv_tokens` as unsent; pair with `release_unsent` through a
+    /// [`WorkerLoadGuard`].
+    fn charge_unsent(&self, kv_tokens: usize);
+
+    /// Release a request taken by `charge_unsent`.
+    fn release_unsent(&self, kv_tokens: usize);
+
     /// Get the worker routing key load tracker
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad;
 
@@ -533,6 +554,9 @@ pub struct BasicWorker {
     pub metadata: WorkerMetadata,
     pub load_counter: Arc<AtomicUsize>,
     pub prefill_token_counter: Arc<AtomicUsize>,
+    pub kv_token_counter: Arc<AtomicUsize>,
+    pub unsent_counter: Arc<AtomicUsize>,
+    pub unsent_kv_token_counter: Arc<AtomicUsize>,
     pub worker_routing_key_load: Arc<WorkerRoutingKeyLoad>,
     pub processed_counter: Arc<AtomicUsize>,
     pub healthy: Arc<AtomicBool>,
@@ -712,6 +736,50 @@ impl Worker for BasicWorker {
             );
         }
         MeshMetrics::set_worker_prefill_tokens(self.url(), previous.saturating_sub(tokens));
+    }
+
+    fn kv_tokens(&self) -> usize {
+        self.kv_token_counter.load(Ordering::Relaxed)
+    }
+
+    fn charge_kv_tokens(&self, tokens: usize) {
+        self.kv_token_counter.fetch_add(tokens, Ordering::Relaxed);
+    }
+
+    fn release_kv_tokens(&self, tokens: usize) {
+        let previous = self
+            .kv_token_counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(tokens))
+            })
+            .unwrap_or_else(|current| current);
+        if previous < tokens {
+            tracing::warn!(
+                worker_url = %self.metadata.url,
+                tokens,
+                previous,
+                "Released more KV tokens than were charged"
+            );
+        }
+    }
+
+    fn unsent(&self) -> (usize, usize) {
+        (
+            self.unsent_counter.load(Ordering::Relaxed),
+            self.unsent_kv_token_counter.load(Ordering::Relaxed),
+        )
+    }
+
+    fn charge_unsent(&self, kv_tokens: usize) {
+        self.unsent_counter.fetch_add(1, Ordering::Relaxed);
+        self.unsent_kv_token_counter
+            .fetch_add(kv_tokens, Ordering::Relaxed);
+    }
+
+    fn release_unsent(&self, kv_tokens: usize) {
+        self.unsent_counter.fetch_sub(1, Ordering::Relaxed);
+        self.unsent_kv_token_counter
+            .fetch_sub(kv_tokens, Ordering::Relaxed);
     }
 
     fn reset_load(&self) {
@@ -947,6 +1015,30 @@ impl Worker for DPAwareWorker {
         self.base_worker.release_prefill_tokens(tokens);
     }
 
+    fn kv_tokens(&self) -> usize {
+        self.base_worker.kv_tokens()
+    }
+
+    fn charge_kv_tokens(&self, tokens: usize) {
+        self.base_worker.charge_kv_tokens(tokens);
+    }
+
+    fn release_kv_tokens(&self, tokens: usize) {
+        self.base_worker.release_kv_tokens(tokens);
+    }
+
+    fn unsent(&self) -> (usize, usize) {
+        self.base_worker.unsent()
+    }
+
+    fn charge_unsent(&self, kv_tokens: usize) {
+        self.base_worker.charge_unsent(kv_tokens);
+    }
+
+    fn release_unsent(&self, kv_tokens: usize) {
+        self.base_worker.release_unsent(kv_tokens);
+    }
+
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad {
         self.base_worker.worker_routing_key_load()
     }
@@ -1027,6 +1119,10 @@ impl Worker for DPAwareWorker {
 pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
     prefill_tokens: usize,
+    kv_tokens: usize,
+    unsent: bool,
+    /// The decode cache model's claim of the request's prompt, released with the guard.
+    lease: Option<crate::policies::CacheLease>,
 }
 
 impl WorkerLoadGuard {
@@ -1035,7 +1131,50 @@ impl WorkerLoadGuard {
         Self {
             worker,
             prefill_tokens: 0,
+            kv_tokens: 0,
+            unsent: false,
+            lease: None,
         }
+    }
+
+    /// Also hold `lease` until the guard drops.
+    pub(crate) fn with_lease(mut self, lease: Option<crate::policies::CacheLease>) -> Self {
+        self.lease = lease;
+        self
+    }
+
+    pub(crate) fn lease_mut(&mut self) -> Option<&mut crate::policies::CacheLease> {
+        self.lease.as_mut()
+    }
+
+    /// The same load, prefill, KV and unsent charges, and lease, on `worker` instead.
+    pub(crate) fn retarget(&mut self, worker: Arc<dyn Worker>) {
+        worker.increment_load();
+        if self.prefill_tokens > 0 {
+            worker.charge_prefill_tokens(self.prefill_tokens);
+            self.worker.release_prefill_tokens(self.prefill_tokens);
+        }
+        if self.kv_tokens > 0 {
+            worker.charge_kv_tokens(self.kv_tokens);
+            self.worker.release_kv_tokens(self.kv_tokens);
+        }
+        if self.unsent {
+            worker.charge_unsent(self.kv_tokens);
+            self.worker.release_unsent(self.kv_tokens);
+        }
+        self.worker.decrement_load();
+        self.worker = worker;
+    }
+
+    /// Also charge `tokens` of KV to the worker until the guard drops. Call once, on
+    /// a new guard.
+    pub fn with_kv_tokens(mut self, tokens: usize) -> Self {
+        debug_assert_eq!(self.kv_tokens, 0, "KV already charged");
+        if tokens > 0 {
+            self.worker.charge_kv_tokens(tokens);
+            self.kv_tokens = tokens;
+        }
+        self
     }
 
     /// Also charge `tokens` of prefill to the worker until the guard drops or
@@ -1049,11 +1188,41 @@ impl WorkerLoadGuard {
         self
     }
 
-    /// The same load and prefill charge on `worker` instead.
-    pub fn moved_to(self, worker: Arc<dyn Worker>) -> Self {
-        let tokens = self.prefill_tokens;
+    /// Also count the request, with its KV tokens, as not sent to the worker yet, until
+    /// [`Self::sent`] runs or the guard drops. Call once, after `with_kv_tokens`.
+    pub fn unsent(mut self) -> Self {
+        self.mark_unsent();
+        self
+    }
+
+    /// [`Self::unsent`] on a guard held by reference.
+    pub fn mark_unsent(&mut self) {
+        debug_assert!(!self.unsent, "already unsent");
+        self.worker.charge_unsent(self.kv_tokens);
+        self.unsent = true;
+    }
+
+    /// The request is sent to the worker: it no longer counts as unsent.
+    pub fn sent(&mut self) {
+        if std::mem::take(&mut self.unsent) {
+            self.worker.release_unsent(self.kv_tokens);
+        }
+    }
+
+    /// The same load, prefill, KV and unsent charges on `worker` instead.
+    pub fn moved_to(mut self, worker: Arc<dyn Worker>) -> Self {
+        let (tokens, kv_tokens, unsent) = (self.prefill_tokens, self.kv_tokens, self.unsent);
+        let lease = self.lease.take();
         drop(self);
-        Self::new(worker, None).with_prefill_tokens(tokens)
+        let moved = Self::new(worker, None)
+            .with_prefill_tokens(tokens)
+            .with_kv_tokens(kv_tokens)
+            .with_lease(lease);
+        if unsent {
+            moved.unsent()
+        } else {
+            moved
+        }
     }
 
     /// Release the prefill charge while the request keeps counting as load.
@@ -1068,6 +1237,10 @@ impl WorkerLoadGuard {
 impl Drop for WorkerLoadGuard {
     fn drop(&mut self) {
         self.release_prefill();
+        self.sent();
+        if self.kv_tokens > 0 {
+            self.worker.release_kv_tokens(self.kv_tokens);
+        }
         self.worker.decrement_load();
     }
 }
@@ -1976,5 +2149,47 @@ mod tests {
         }
 
         assert_eq!(worker.load(), 0);
+    }
+
+    #[test]
+    fn a_load_guard_holds_its_kv_tokens_until_it_drops() {
+        use crate::core::DPAwareWorkerBuilder;
+
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| Arc::new(DPAwareWorkerBuilder::new("grpc://d:1", rank, 2).build()) as _)
+            .collect();
+        let guard = WorkerLoadGuard::new(ranks[0].clone(), None).with_kv_tokens(300);
+        assert_eq!((ranks[0].kv_tokens(), ranks[1].kv_tokens()), (300, 0));
+        let guard = guard.moved_to(ranks[1].clone());
+        assert_eq!((ranks[0].kv_tokens(), ranks[1].kv_tokens()), (0, 300));
+        drop(guard);
+        assert_eq!((ranks[1].kv_tokens(), ranks[1].load()), (0, 0));
+    }
+
+    #[test]
+    fn an_unsent_load_guard_counts_as_unsent_until_sent_or_dropped() {
+        use crate::core::DPAwareWorkerBuilder;
+
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| Arc::new(DPAwareWorkerBuilder::new("grpc://d:1", rank, 2).build()) as _)
+            .collect();
+        let counts = |rank: &Arc<dyn Worker>| (rank.load(), rank.kv_tokens(), rank.unsent());
+        let mut sent = WorkerLoadGuard::new(ranks[0].clone(), None)
+            .with_kv_tokens(300)
+            .unsent();
+        let unsent = WorkerLoadGuard::new(ranks[0].clone(), None)
+            .with_kv_tokens(200)
+            .unsent();
+        assert_eq!(counts(&ranks[0]), (2, 500, (2, 500)));
+        // Sent: still load and KV until the request ends, no longer unsent; once only.
+        sent.sent();
+        sent.sent();
+        assert_eq!(counts(&ranks[0]), (2, 500, (1, 200)));
+        let unsent = unsent.moved_to(ranks[1].clone());
+        assert_eq!(counts(&ranks[0]), (1, 300, (0, 0)));
+        assert_eq!(counts(&ranks[1]), (1, 200, (1, 200)));
+        drop((sent, unsent));
+        assert_eq!(counts(&ranks[0]), (0, 0, (0, 0)));
+        assert_eq!(counts(&ranks[1]), (0, 0, (0, 0)));
     }
 }

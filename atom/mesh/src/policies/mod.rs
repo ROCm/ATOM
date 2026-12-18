@@ -11,6 +11,9 @@ use crate::core::{HashRing, Worker};
 
 mod agentic;
 mod cache_aware;
+mod decode_cache;
+#[cfg(test)]
+mod dp_session_off_trace;
 mod dp_sticky;
 mod factory;
 mod power_of_two;
@@ -23,6 +26,7 @@ pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
 pub use cache_aware::CacheAwarePolicy;
+pub use decode_cache::{CacheLease, DecodeCacheModel};
 pub use dp_sticky::DpStickyConfig;
 pub use factory::PolicyFactory;
 pub use power_of_two::PowerOfTwoPolicy;
@@ -110,6 +114,19 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for stateless policies
     }
 
+    /// Whether `worker` can take the request `info` describes within its capacity.
+    /// The session layer moves a session, or places a child on its parent's worker,
+    /// only to a worker that can.
+    fn has_room(&self, _worker: &dyn Worker, _info: &SelectWorkerInfo<'_>) -> bool {
+        true
+    }
+
+    /// Whether the worker a session is bound to keeps the request: the session layer's
+    /// bar to stay, which a policy may set above `has_room`'s bar to enter.
+    fn has_room_to_stay(&self, worker: &dyn Worker, info: &SelectWorkerInfo<'_>) -> bool {
+        self.has_room(worker, info)
+    }
+
     /// Called when a request is sent to `worker` in `pool`, not when the worker
     /// is selected or reserved. DP rank mapping runs after selection, so it can
     /// differ from the selected worker.
@@ -171,8 +188,53 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for stateless policies
     }
 
+    /// The decode cache model's lease of the prompt `tokens` on `worker`, a decode the
+    /// router reserved; claimed there unless the rank is bound late. None without a model.
+    fn decode_lease(&self, _tokens: &[u32], _worker: &Arc<dyn Worker>) -> Option<CacheLease> {
+        None
+    }
+
+    /// What fixes a decode's rank when its decode leg is sent; None binds it at plan time.
+    fn late_binder(&self) -> Option<&dyn LateDecodeBinder> {
+        None
+    }
+
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// Fixes a P/D request's decode rank when its decode leg is sent, after its prefill answered.
+#[async_trait]
+pub trait LateDecodeBinder: Send + Sync {
+    /// The index in `ranks` (`planned`'s instance's healthy ranks) the decode goes to, its
+    /// `lease` claimed there and its session bound; None keeps `planned`, unclaimed.
+    async fn rebind(
+        &self,
+        ranks: &[Arc<dyn Worker>],
+        planned: &Arc<dyn Worker>,
+        tokens: &[u32],
+        headers: Option<&http::HeaderMap>,
+        lease: Option<&mut CacheLease>,
+    ) -> Option<usize>;
+}
+
+/// The late binder of the decode policy `policies` holds when a decode leg is sent.
+pub(crate) struct DecodePolicyBinder(pub Arc<PolicyRegistry>);
+
+#[async_trait]
+impl LateDecodeBinder for DecodePolicyBinder {
+    async fn rebind(
+        &self,
+        ranks: &[Arc<dyn Worker>],
+        planned: &Arc<dyn Worker>,
+        tokens: &[u32],
+        headers: Option<&http::HeaderMap>,
+        lease: Option<&mut CacheLease>,
+    ) -> Option<usize> {
+        let policy = self.0.get_decode_policy();
+        let binder = policy.late_binder()?;
+        binder.rebind(ranks, planned, tokens, headers, lease).await
+    }
 }
 
 /// Configuration for cache-aware policy

@@ -16,13 +16,14 @@ use super::{
 };
 use crate::{
     app_context::AppContext,
-    config::types::{BackendType, RetryConfig},
+    config::types::{BackendType, PolicyConfig, RetryConfig},
     core::{
         is_retryable_status,
         placement::backend::vllm::{fetch_vllm_prefill_info, PrefillTransport, VllmAdapter},
         ConnectionMode, RetryExecutor, RuntimeType, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{metrics_labels, MeshMetrics},
+    policies::DecodePolicyBinder,
     protocols::{
         chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
     },
@@ -58,8 +59,27 @@ impl GrpcPDRouter {
             ctx.policy_registry.clone(),
             ctx.router_config.grpc_prefill_on_decode_rank(),
         );
+        let decode_policy = (ctx.router_config.mode).get_decode_policy(&ctx.router_config.policy);
+        let late_bind = matches!(
+            decode_policy,
+            PolicyConfig::DpSession {
+                late_bind: true,
+                ..
+            }
+        );
+        let group_all = matches!(
+            decode_policy,
+            PolicyConfig::DpSession { cache: Some(cache), .. } if cache.group_all
+        );
         let pipeline = {
-            let pairs = AtomPairs::new(worker_registry.clone(), mapping);
+            let mut pairs = AtomPairs::new(worker_registry.clone(), mapping);
+            // Also binds a vLLM Mooncake pair's decode rank late (`vllm_pd`).
+            if late_bind {
+                let binder = DecodePolicyBinder(ctx.policy_registry.clone());
+                pairs = pairs
+                    .with_late_binder(Arc::new(binder))
+                    .with_late_group_all(group_all);
+            }
             let mut engine = GrpcEngine::with_atom_pairs(pairs);
             if let Some(adapter) = vllm_mooncake {
                 engine = engine.with_vllm_mooncake(adapter);

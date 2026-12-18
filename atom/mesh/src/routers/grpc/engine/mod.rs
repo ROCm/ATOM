@@ -23,6 +23,8 @@ use http::HeaderMap;
 use crate::core::placement::backend::vllm::VllmAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::observability::metrics::metrics_labels;
+use crate::observability::route_trace::record_dispatch;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -83,6 +85,37 @@ impl PlanLoads {
                 prefill: load(prefill).with_prefill_tokens(*prefill_tokens),
                 decode: load(decode),
             },
+        }
+    }
+
+    /// D's load also holds the prompt's `tokens` of KV, which `dp_session` bounds a
+    /// decode rank by.
+    pub(crate) fn with_decode_kv_tokens(self, tokens: usize) -> Self {
+        match self {
+            Self::Pair { prefill, decode } => Self::Pair {
+                prefill,
+                decode: decode.with_kv_tokens(tokens),
+            },
+            single => single,
+        }
+    }
+
+    /// The load of a single worker: D's once P's is taken.
+    fn single_mut(&mut self) -> Option<&mut WorkerLoadGuard> {
+        match self {
+            Self::Single(load) => Some(load),
+            Self::Pair { .. } => None,
+        }
+    }
+
+    /// D's load also holds the decode cache model's `lease` of the prompt.
+    pub(crate) fn attach_decode_lease(self, lease: Option<crate::policies::CacheLease>) -> Self {
+        match (self, lease) {
+            (Self::Pair { prefill, decode }, Some(lease)) => Self::Pair {
+                prefill,
+                decode: decode.with_lease(Some(lease)),
+            },
+            (loads, _) => loads,
         }
     }
 
@@ -285,9 +318,10 @@ impl GrpcEngine {
             }
             (_, _, loads) => loads,
         };
-        let (prefill_load, loads) = loads.take_prefill();
+        let (prefill_load, mut loads) = loads.take_prefill();
         let handle = match placement {
             PlacementPlan::Single { worker, .. } => {
+                record_dispatch(metrics_labels::WORKER_REGULAR, worker);
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
                     .await
             }
@@ -295,8 +329,17 @@ impl GrpcEngine {
                 prefill, decode, ..
             } if self.vllm_mooncake.is_some() => {
                 let adapter = self.vllm_mooncake.as_deref().expect("guarded");
-                vllm_pd::dispatch_vllm_mooncake(adapter, prefill, decode, payload, prefill_load)
-                    .await
+                let decode_load = loads.single_mut();
+                vllm_pd::dispatch_vllm_mooncake(
+                    adapter,
+                    prefill,
+                    decode,
+                    payload,
+                    prefill_load,
+                    decode_load,
+                    self.atom_pairs.as_deref().map(|pairs| (pairs, ctx)),
+                )
+                .await
             }
             PlacementPlan::Pair {
                 prefill, decode, ..
@@ -318,6 +361,8 @@ impl GrpcEngine {
                     bootstrap_room: (rand::random::<u32>() & (i32::MAX as u32)) as i32,
                 });
                 let payload_ref: &GenerationPayload = payload;
+                record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
+                record_dispatch(metrics_labels::WORKER_DECODE, decode);
                 let decode_opened = tokio::sync::Notify::new();
                 let prefill_leg = async {
                     let role = ProtoErrorRole::Prefill;

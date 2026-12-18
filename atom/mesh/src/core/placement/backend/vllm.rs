@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
 use tracing::info;
@@ -26,12 +26,31 @@ impl std::fmt::Debug for VllmPrefillInfo {
 #[derive(Debug)]
 pub struct VllmAdapter {
     pub prefill_info: Arc<VllmPrefillInfo>,
+    /// Send decode only once prefill finished ([`PdFlow::PullAfterPrefill`]),
+    /// so decode holds no KV for a prompt still queued or prefilling.
+    pub pull_after_prefill: bool,
 }
 
 impl VllmAdapter {
     pub fn new(prefill_info: Arc<VllmPrefillInfo>) -> Self {
-        Self { prefill_info }
+        Self {
+            prefill_info,
+            pull_after_prefill: pull_after_prefill_from_env(),
+        }
     }
+}
+
+/// `ATOMESH_VLLM_PD_PULL_AFTER_PREFILL`, read once.
+fn pull_after_prefill_from_env() -> bool {
+    static PULL: OnceLock<bool> = OnceLock::new();
+    *PULL.get_or_init(|| {
+        let on = std::env::var("ATOMESH_VLLM_PD_PULL_AFTER_PREFILL")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+        if on {
+            info!("ATOMESH_VLLM_PD_PULL_AFTER_PREFILL: vLLM Mooncake decode is sent after its prefill finished");
+        }
+        on
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +124,9 @@ pub async fn fetch_vllm_prefill_info(
 
     for worker in prefill_workers {
         let worker_url = worker.url().to_string();
-        let parsed = url::Url::parse(&worker_url)
+        // A DP-aware worker's URL ends in `@rank`, which a URL parser reads as
+        // userinfo and the rank as the host.
+        let parsed = url::Url::parse(worker.base_url())
             .map_err(|e| format!("Invalid prefill URL {}: {}", worker_url, e))?;
         let host = parsed
             .host_str()
@@ -251,7 +272,11 @@ pub(super) fn require_moriio_servable_request(body: &Value) -> Result<(), Adapte
 impl BackendAdapter for VllmAdapter {
     fn profile(&self) -> PdProfile {
         PdProfile {
-            flow: PdFlow::Push,
+            flow: if self.pull_after_prefill {
+                PdFlow::PullAfterPrefill
+            } else {
+                PdFlow::Push
+            },
             owns_worker_request_id: false,
         }
     }
@@ -317,6 +342,15 @@ impl BackendAdapter for VllmAdapter {
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String> {
         downcast(ctx).ok().map(|c| c.transfer_id.clone())
+    }
+
+    /// A Mooncake prefill answers no params: decode's are the pair's own.
+    fn decode_kv_from_prefill(
+        &self,
+        _prefill_body: &Value,
+        ctx: &PairCtx,
+    ) -> Result<Value, AdapterError> {
+        Ok(decode_kv_transfer_params(downcast(ctx)?))
     }
 }
 

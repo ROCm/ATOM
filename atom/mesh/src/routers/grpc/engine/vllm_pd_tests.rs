@@ -15,7 +15,9 @@ use crate::core::placement::backend::vllm::{
     fetch_vllm_prefill_info, inject_prefill, PrefillTransport, VllmAdapter,
 };
 use crate::core::placement::PlacementPlan;
-use crate::core::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType};
+use crate::core::{
+    BasicWorkerBuilder, ConnectionMode, DPAwareWorkerBuilder, RuntimeType, Worker, WorkerType,
+};
 use crate::protocols::common::StringOrArray;
 use crate::routers::grpc::engine::payload_to_proto::to_vllm_prefill_leg;
 use crate::routers::grpc::engine::vllm_engine::proto::{
@@ -745,6 +747,37 @@ async fn multi_rank_prefill_behind_one_grpc_endpoint_is_refused() {
     assert_eq!(info.engine_ids[pw.url()].len(), 4);
 }
 
+/// A DP-aware prefill (`grpc://host:port@rank`) is told to decode by its host,
+/// not by the rank a URL parser reads as the host after `@`.
+#[tokio::test]
+async fn dp_aware_prefill_bootstrap_is_on_the_worker_host() {
+    let p = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-dp0"), (1, "eng-dp1")]).await;
+    let pw: Arc<dyn Worker> = Arc::new(
+        DPAwareWorkerBuilder::new_with_type(
+            &p.url,
+            1,
+            2,
+            WorkerType::Prefill {
+                bootstrap_port: Some(bport),
+            },
+        )
+        .connection_mode(ConnectionMode::Grpc { port: None })
+        .runtime_type(RuntimeType::Vllm)
+        .build(),
+    );
+    assert!(pw.url().ends_with("@1"));
+    let info = fetch_vllm_prefill_info(
+        std::slice::from_ref(&pw),
+        &reqwest::Client::new(),
+        PrefillTransport::Grpc,
+    )
+    .await
+    .unwrap();
+    let host = url::Url::parse(&p.url).unwrap().host_str().unwrap().to_string();
+    assert_eq!(info.bootstrap_addrs[pw.url()], format!("http://{host}:{bport}"));
+}
+
 #[tokio::test]
 async fn prefill_failure_before_decode_answers_fails_and_aborts_decode() {
     let p = spawn_mock(Behavior::PrefillStatus { delay_ms: 20 }).await;
@@ -1084,5 +1117,452 @@ async fn single_vllm_stream_complete_carries_the_whole_output() {
             assert_eq!(usage.completion_tokens, 3);
         }
         other => panic!("expected Complete, got {other:?}"),
+    }
+}
+
+async fn engine_pulling_after_prefill(prefills: &[Arc<dyn Worker>]) -> GrpcEngine {
+    let info = fetch_vllm_prefill_info(prefills, &reqwest::Client::new(), PrefillTransport::Grpc)
+        .await
+        .unwrap();
+    let mut adapter = VllmAdapter::new(Arc::new(info));
+    adapter.pull_after_prefill = true;
+    GrpcEngine::new().with_vllm_mooncake(Arc::new(adapter))
+}
+
+/// With `pull_after_prefill`, decode gets its request only once prefill
+/// finished; without it, beside prefill.
+#[tokio::test]
+async fn pull_after_prefill_sends_decode_only_once_prefill_finished() {
+    for pull in [false, true] {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1, 2],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+        let pws = [pw.clone()];
+        let engine = if pull {
+            engine_pulling_after_prefill(&pws).await
+        } else {
+            engine_for(&pws).await
+        };
+
+        let run = tokio::spawn(async move {
+            let handle = dispatch(&engine, &pair(&pw, &dw), &mut payload(true)).await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| p.request_count() == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(d.request_count(), usize::from(!pull), "pull={pull}");
+        let items = run.await.unwrap().unwrap();
+        assert_eq!(partial_ids(&items), vec![1, 2]);
+        assert_eq!(d.request_count(), 1);
+        assert_eq!(
+            kv(&d.request(0))["transfer_id"],
+            kv(&p.request(0))["transfer_id"]
+        );
+        assert_eq!((p.abort_count(), d.abort_count()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn pull_after_prefill_never_sends_decode_after_prefill_failed() {
+    let p = spawn_mock(Behavior::PrefillStatus { delay_ms: 20 }).await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_pulling_after_prefill(std::slice::from_ref(&pw)).await;
+
+    match dispatch(&engine, &pair(&pw, &dw), &mut payload(true)).await {
+        Err(EngineError::Prefill(m)) => assert!(m.contains("prefill engine failed"), "{m}"),
+        Err(other) => panic!("expected Prefill, got {other:?}"),
+        Ok(_) => panic!("prefill failure must fail the dispatch"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!((d.request_count(), d.abort_count()), (0, 0));
+}
+
+/// With `pull_after_prefill`, D's load counts its request, with the prompt's KV, as unsent
+/// while P runs (`dp_session`'s sent room), and as sent once D's leg is; without it,
+/// never as unsent.
+#[tokio::test]
+async fn pull_after_prefill_counts_decode_unsent_until_its_leg_is_sent() {
+    for pull in [false, true] {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1, 2],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+        let pws = [pw.clone()];
+        let engine = if pull {
+            engine_pulling_after_prefill(&pws).await
+        } else {
+            engine_for(&pws).await
+        };
+
+        let plan = pair(&pw, &dw);
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let mut payload = payload(true);
+            let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
+            let handle = engine.dispatch(&plan, loads, &mut payload, ctx).await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| p.request_count() == 1).await;
+        if pull {
+            assert_eq!((dw.load(), dw.kv_tokens(), dw.unsent()), (1, 4, (1, 4)));
+        } else {
+            // D was sent beside P; it may even have answered already.
+            assert_eq!(dw.unsent(), (0, 0));
+        }
+        let items = run.await.unwrap().unwrap();
+        assert_eq!(partial_ids(&items), vec![1, 2]);
+        assert_eq!((dw.load(), dw.kv_tokens(), dw.unsent()), (0, 0, (0, 0)));
+    }
+}
+
+mod late_bind {
+    use super::*;
+    use crate::config::types::AtomPdRankMappingPolicy;
+    use crate::core::WorkerRegistry;
+    use crate::policies::{CacheLease, LateDecodeBinder};
+    use crate::routers::grpc::engine::atom::pair::AtomPairs;
+
+    /// A late binder that answers `pick` and records how many ranks it was offered.
+    struct FixedBinder {
+        pick: Option<usize>,
+        offered: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LateDecodeBinder for FixedBinder {
+        async fn rebind(
+            &self,
+            ranks: &[Arc<dyn Worker>],
+            _planned: &Arc<dyn Worker>,
+            _tokens: &[u32],
+            _headers: Option<&http::HeaderMap>,
+            _lease: Option<&mut CacheLease>,
+        ) -> Option<usize> {
+            self.offered.lock().unwrap().push(ranks.len());
+            self.pick
+        }
+    }
+
+    /// A DP 2 vLLM decode behind `d`, both ranks registered; P on `p`; the engine with
+    /// `binder` and `pull` (pull-after-prefill).
+    async fn setup(
+        p: &Mock,
+        d: &Mock,
+        binder: Option<Arc<FixedBinder>>,
+        pull: bool,
+    ) -> (GrpcEngine, Arc<dyn Worker>, Vec<Arc<dyn Worker>>) {
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let pw = prefill_worker(p, bport);
+        let dw: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| {
+                let worker =
+                    DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc { port: None })
+                        .runtime_type(RuntimeType::Vllm)
+                        .build();
+                Arc::new(worker) as Arc<dyn Worker>
+            })
+            .collect();
+        let registry = Arc::new(WorkerRegistry::new());
+        for rank in &dw {
+            registry.register(rank.clone());
+        }
+        let mut pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None);
+        if let Some(binder) = binder {
+            pairs = pairs.with_late_binder(binder);
+        }
+        let info = fetch_vllm_prefill_info(
+            std::slice::from_ref(&pw),
+            &reqwest::Client::new(),
+            PrefillTransport::Grpc,
+        )
+        .await
+        .unwrap();
+        let mut adapter = VllmAdapter::new(Arc::new(info));
+        adapter.pull_after_prefill = pull;
+        let engine = GrpcEngine::with_atom_pairs(pairs).with_vllm_mooncake(Arc::new(adapter));
+        (engine, pw, dw)
+    }
+
+    /// Pull-after-prefill: D's leg, sent after P finished, goes to the rank the binder
+    /// picks among the instance's ranks, with D's load and KV charge; the pair context
+    /// (P's engine and transfer id) is unchanged.
+    #[tokio::test]
+    async fn pull_after_prefill_sends_decode_to_the_late_bound_rank() {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 50,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1, 2],
+            delay_ms: 200,
+            then_hang: false,
+        })
+        .await;
+        let binder = Arc::new(FixedBinder {
+            pick: Some(1),
+            offered: Mutex::default(),
+        });
+        let (engine, pw, dw) = setup(&p, &d, Some(binder.clone()), true).await;
+        let plan = pair(&pw, &dw[0]);
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
+            let handle = engine
+                .dispatch(&plan, loads, &mut payload(true), ctx)
+                .await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| d.request_count() == 1).await;
+        assert_eq!(d.request(0).data_parallel_rank, Some(1));
+        assert_eq!(*binder.offered.lock().unwrap(), [2]);
+        let counts = |w: &Arc<dyn Worker>| (w.load(), w.kv_tokens(), w.unsent());
+        assert_eq!(
+            (counts(&dw[0]), counts(&dw[1])),
+            ((0, 0, (0, 0)), (1, 4, (0, 0)))
+        );
+        let items = run.await.unwrap().unwrap();
+        assert_eq!(partial_ids(&items), vec![1, 2]);
+        assert_eq!(kv(&d.request(0))["remote_engine_id"], "eng-p");
+        assert_eq!(
+            kv(&d.request(0))["transfer_id"],
+            kv(&p.request(0))["transfer_id"]
+        );
+        assert!(dw.iter().all(|w| w.load() == 0 && w.kv_tokens() == 0));
+    }
+
+    /// D sent beside P offers the binder only its planned rank; no binder, or no pick,
+    /// keeps the planned rank.
+    #[tokio::test]
+    async fn decode_keeps_its_planned_rank_unless_bound_after_prefill() {
+        for (pick, pull) in [(Some(1), false), (None, true)] {
+            let p = spawn_mock(Behavior::Prefill {
+                delay_ms: 0,
+                finish_reason: "length",
+            })
+            .await;
+            let d = spawn_mock(Behavior::Decode {
+                tokens: vec![1],
+                delay_ms: 0,
+                then_hang: false,
+            })
+            .await;
+            let binder = Arc::new(FixedBinder {
+                pick,
+                offered: Mutex::default(),
+            });
+            let (engine, pw, dw) = setup(&p, &d, Some(binder.clone()), pull).await;
+            let items = collect(
+                dispatch(&engine, &pair(&pw, &dw[0]), &mut payload(false))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert!(matches!(
+                items.last(),
+                Some(Ok(TokenChunk::Complete { .. }))
+            ));
+            assert_eq!(d.request(0).data_parallel_rank, Some(0), "pull={pull}");
+            let offered = if pull { 2 } else { 1 };
+            assert_eq!(*binder.offered.lock().unwrap(), [offered]);
+        }
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let (engine, pw, dw) = setup(&p, &d, None, true).await;
+        dispatch(&engine, &pair(&pw, &dw[1]), &mut payload(false))
+            .await
+            .unwrap();
+        assert_eq!(d.request(0).data_parallel_rank, Some(1));
+    }
+
+    /// The route log and mesh_selected_dp_rank_total name the rank each leg is sent to:
+    /// for a decode moved by its late binder, the bound rank, once.
+    #[tokio::test]
+    async fn a_pair_records_the_ranks_its_legs_are_sent_to() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let binder = Arc::new(FixedBinder {
+            pick: Some(1),
+            offered: Mutex::default(),
+        });
+        let (engine, pw, dw) = setup(&p, &d, Some(binder), true).await;
+        let plan = pair(&pw, &dw[0]);
+        crate::observability::route_trace::sampled(async {
+            let handle = dispatch(&engine, &plan, &mut payload(false)).await.unwrap();
+            collect(handle).await;
+        })
+        .await;
+
+        let rendered = handle.render();
+        let counted = |pool: &str, url: &str, rank: &str| {
+            let line = format!(
+                r#"mesh_selected_dp_rank_total{{pool="{pool}",worker="{url}",dp_rank="{rank}"}} "#
+            );
+            rendered
+                .lines()
+                .find_map(|l| l.strip_prefix(line.as_str()))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            counted("prefill", &p.url, "none").as_deref(),
+            Some("1"),
+            "{rendered}"
+        );
+        assert_eq!(
+            counted("decode", &d.url, "1").as_deref(),
+            Some("1"),
+            "{rendered}"
+        );
+        assert_eq!(counted("decode", &d.url, "0"), None, "{rendered}");
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let decode_line =
+            regex::Regex::new(r#"Selected worker.*\bpool="decode".*\bdp_rank=(\d+)"#).unwrap();
+        let bound: Vec<_> = (text.lines())
+            .filter_map(|line| decode_line.captures(line))
+            .map(|c| c[1].to_string())
+            .collect();
+        assert_eq!(bound, ["1"], "{text}");
+    }
+
+    /// With the instance group, the binder is offered every decode URL's ranks, and D's leg
+    /// goes to the picked worker's own URL with its per-URL rank.
+    #[tokio::test]
+    async fn the_instance_group_all_sends_decode_to_another_url() {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let mut decodes = Vec::new();
+        for _ in 0..2 {
+            let d = spawn_mock(Behavior::Decode {
+                tokens: vec![1],
+                delay_ms: 0,
+                then_hang: false,
+            })
+            .await;
+            decodes.push(d);
+        }
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let pw = prefill_worker(&p, bport);
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut dw: Vec<Arc<dyn Worker>> = Vec::new();
+        for d in &decodes {
+            for rank in 0..2 {
+                let worker =
+                    DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc { port: None })
+                        .runtime_type(RuntimeType::Vllm)
+                        .build();
+                let worker = Arc::new(worker) as Arc<dyn Worker>;
+                registry.register(worker.clone());
+                dw.push(worker);
+            }
+        }
+        dw.sort_by_key(|w| (w.base_url().to_string(), w.dp_rank()));
+        let binder = Arc::new(FixedBinder {
+            pick: Some(3),
+            offered: Mutex::default(),
+        });
+        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None)
+            .with_late_binder(binder.clone())
+            .with_late_group_all(true);
+        let info = fetch_vllm_prefill_info(
+            std::slice::from_ref(&pw),
+            &reqwest::Client::new(),
+            PrefillTransport::Grpc,
+        )
+        .await
+        .unwrap();
+        let mut adapter = VllmAdapter::new(Arc::new(info));
+        adapter.pull_after_prefill = true;
+        let engine = GrpcEngine::with_atom_pairs(pairs).with_vllm_mooncake(Arc::new(adapter));
+        let plan = pair(&pw, &dw[0]);
+        let items = collect(dispatch(&engine, &plan, &mut payload(false)).await.unwrap()).await;
+        assert!(matches!(
+            items.last(),
+            Some(Ok(TokenChunk::Complete { .. }))
+        ));
+        assert_eq!(*binder.offered.lock().unwrap(), [4]);
+        let (planned, picked) = if dw[0].base_url() == decodes[0].url {
+            (&decodes[0], &decodes[1])
+        } else {
+            (&decodes[1], &decodes[0])
+        };
+        assert_eq!(planned.request_count(), 0);
+        assert_eq!(picked.request(0).data_parallel_rank, Some(1));
+        assert_eq!(
+            kv(&picked.request(0))["transfer_id"],
+            kv(&p.request(0))["transfer_id"]
+        );
+        assert!(dw.iter().all(|w| w.load() == 0));
     }
 }

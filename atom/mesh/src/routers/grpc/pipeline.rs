@@ -43,6 +43,8 @@ pub(crate) struct Pipeline {
     planner: Arc<dyn PdPlanner>,
     engine: Arc<dyn Dispatcher>,
     backend_label: &'static str,
+    /// The decode policy a pair's decode load takes its cache lease from.
+    policies: Option<Arc<PolicyRegistry>>,
 }
 
 impl Pipeline {
@@ -57,6 +59,7 @@ impl Pipeline {
             planner,
             engine,
             backend_label,
+            policies: None,
         }
     }
 }
@@ -105,13 +108,14 @@ impl Pipeline {
     ) -> Self {
         let planner = DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::new(worker_registry)),
-            Arc::new(PolicyRegistryAdapter::new(policy_registry)),
+            Arc::new(PolicyRegistryAdapter::new(policy_registry.clone())),
         )
         .with_prefill_on_decode_rank(prefill_on_decode_rank);
         Self {
             planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
+            policies: Some(policy_registry),
         }
     }
 
@@ -268,7 +272,15 @@ impl Pipeline {
         ctx: &ResponseContext,
     ) -> Result<TokenHandle, Response> {
         let placement = self.plan_for(payload, ctx).await?;
-        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref())
+            .with_decode_kv_tokens(payload.token_ids.len());
+        let loads = match (&self.policies, &placement) {
+            (Some(policies), PlacementPlan::Pair { decode, .. }) => {
+                let decode_policy = policies.get_decode_policy();
+                loads.attach_decode_lease(decode_policy.decode_lease(&payload.token_ids, decode))
+            }
+            _ => loads,
+        };
         self.engine
             .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
             .await

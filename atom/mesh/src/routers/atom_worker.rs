@@ -18,17 +18,22 @@ const SESSION_HEADERS: [&str; 3] = ["x-dynamo-session-id", "x-session-id", "x-co
 
 /// A request's DP session and parent session ids from its headers.
 pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
-    let header = |name: &str| {
+    let parent = crate::routers::comm::header_utils::extract_parent_session_id(Some(headers));
+    (
+        dp_session_id(Some(headers)).map(str::to_string),
+        parent.map(str::to_string),
+    )
+}
+
+/// A request's DP session id: its first non-empty session header.
+pub(crate) fn dp_session_id(headers: Option<&HeaderMap>) -> Option<&str> {
+    let headers = headers?;
+    SESSION_HEADERS.iter().find_map(|name| {
         headers
-            .get(name)
+            .get(*name)
             .and_then(|v| v.to_str().ok())
             .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
-    (
-        SESSION_HEADERS.iter().find_map(|name| header(name)),
-        header(crate::routers::comm::header_utils::PARENT_SESSION_HEADER),
-    )
+    })
 }
 
 /// Why an ATOM worker cannot serve `payload`, over the bridge or gRPC alike, rather

@@ -142,6 +142,7 @@ impl ConfigValidator {
         }
 
         Self::validate_compatibility(config)?;
+        Self::validate_dp_session_late_bind(config)?;
 
         let retry_cfg = config.effective_retry_config();
         let cb_cfg = config.effective_circuit_breaker_config();
@@ -236,6 +237,9 @@ impl ConfigValidator {
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
             PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::DpSession {
+                cache, late_bind, ..
+            } => Self::validate_dp_session_cache(cache.as_deref(), *late_bind)?,
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -337,6 +341,108 @@ impl ConfigValidator {
                     });
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn validate_dp_session_cache(
+        cache: Option<&DpSessionCacheConfig>,
+        late_bind: bool,
+    ) -> ConfigResult<()> {
+        let Some(cache) = cache else {
+            if late_bind {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--dp-session-late-bind needs --dp-session-cache-model".to_string(),
+                });
+            }
+            return Ok(());
+        };
+        for (field, value) in [
+            ("dp_session_cache_unit_tokens", cache.unit_tokens),
+            ("dp_session_cache_row_tokens", cache.row_tokens),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: value.to_string(),
+                    reason: "Must be greater than zero".to_string(),
+                });
+            }
+        }
+        if !(cache.pool_scale.is_finite() && cache.pool_scale > 0.0) {
+            return Err(ConfigError::InvalidValue {
+                field: "dp_session_cache_pool_scale".to_string(),
+                value: cache.pool_scale.to_string(),
+                reason: "Must be a finite number > 0".to_string(),
+            });
+        }
+        for (field, value, valid, reason) in [
+            (
+                "dp_session_cache_ctx_weight",
+                cache.ctx_weight,
+                cache.ctx_weight.is_finite() && cache.ctx_weight >= 0.0,
+                "Must be a finite number >= 0",
+            ),
+            (
+                "dp_session_cache_ctx_temp_ms",
+                cache.ctx_temp_ms,
+                (0.05..=10.0).contains(&cache.ctx_temp_ms),
+                "Must be within [0.05, 10] ms",
+            ),
+            (
+                "dp_session_cache_ctx_ms_per_mtok",
+                cache.ctx_ms_per_mtok,
+                cache.ctx_ms_per_mtok.is_finite() && cache.ctx_ms_per_mtok > 0.0,
+                "Must be a finite number > 0",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: value.to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Late binding runs only in the gRPC P/D pairs (ATOM, vLLM Mooncake), on a decode rank no
+    /// prefill is tied to.
+    fn validate_dp_session_late_bind(config: &RouterConfig) -> ConfigResult<()> {
+        let late = |policy: Option<&PolicyConfig>| {
+            matches!(
+                policy,
+                Some(PolicyConfig::DpSession {
+                    late_bind: true,
+                    ..
+                })
+            )
+        };
+        let main = &config.policy;
+        let (decode, others) = match &config.mode {
+            RoutingMode::PrefillDecode { encode, .. } => (
+                late(Some(config.mode.get_decode_policy(main))),
+                late(Some(config.mode.get_prefill_policy(main)))
+                    || (!encode.urls.is_empty() && late(Some(config.mode.get_encode_policy(main)))),
+            ),
+            RoutingMode::Regular { .. } => (false, late(Some(main))),
+        };
+        if others {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-late-bind binds only a P/D decode pool's rank".to_string(),
+            });
+        }
+        if decode
+            && !(matches!(config.connection_mode, ConnectionMode::Grpc { .. })
+                && matches!(config.backend, BackendType::Atom | BackendType::Vllm)
+                && !config.grpc_prefill_on_decode_rank())
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason:
+                    "--dp-session-late-bind needs gRPC ATOM or vLLM workers and no prefill rank mapping"
+                        .to_string(),
+            });
         }
         Ok(())
     }
@@ -787,6 +893,91 @@ mod tests {
             assert!(error.to_string().contains("prepare_pool."), "{error}");
         }
         RouterConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn dp_session_late_binding_needs_the_cache_model_and_the_grpc_atom_relay() {
+        let dp = |cache: Option<DpSessionCacheConfig>, late_bind: bool| PolicyConfig::DpSession {
+            sent_room: true,
+            stay_slack: 4,
+            cache: cache.map(Box::new),
+            late_bind,
+        };
+        let pd = |prefill: Option<PolicyConfig>, decode: PolicyConfig| RouterConfig {
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: prefill,
+                decode_policy: Some(decode),
+                encode: Default::default(),
+            },
+            connection_mode: ConnectionMode::Grpc { port: None },
+            backend: BackendType::Atom,
+            ..Default::default()
+        };
+        let model = Some(DpSessionCacheConfig::default());
+        pd(None, dp(model, true)).validate().unwrap();
+        pd(None, dp(model, false)).validate().unwrap();
+        pd(None, dp(None, false)).validate().unwrap();
+        let refused = |config: RouterConfig| config.validate().unwrap_err().to_string();
+        assert!(refused(pd(None, dp(None, true))).contains("--dp-session-cache-model"));
+        let mut http = pd(None, dp(model, true));
+        http.connection_mode = ConnectionMode::Http;
+        assert!(refused(http).contains("gRPC ATOM"));
+        let mut vllm = pd(None, dp(model, true));
+        vllm.backend = BackendType::Vllm;
+        vllm.validate().unwrap();
+        let mut idx2idx = pd(None, dp(model, true));
+        idx2idx.atom_pd_rank_mapping_policy = AtomPdRankMappingPolicy::Idx2Idx;
+        assert!(refused(idx2idx).contains("no prefill rank mapping"));
+        let on_prefill = pd(Some(dp(model, true)), dp(None, false));
+        assert!(refused(on_prefill).contains("decode pool"));
+        for bad in [
+            DpSessionCacheConfig {
+                unit_tokens: 0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                row_tokens: 0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                pool_scale: f64::NAN,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_weight: -1.0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_weight: f64::NAN,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_temp_ms: 0.01,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_temp_ms: 11.0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_ms_per_mtok: 0.0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_ms_per_mtok: f64::INFINITY,
+                ..Default::default()
+            },
+        ] {
+            assert!(refused(pd(None, dp(Some(bad), false))).contains("dp_session_cache_"));
+        }
+        let ctx = DpSessionCacheConfig {
+            ctx_weight: 200.0,
+            ctx_temp_ms: 0.05,
+            ..Default::default()
+        };
+        pd(None, dp(Some(ctx), true)).validate().unwrap();
     }
 
     #[test]

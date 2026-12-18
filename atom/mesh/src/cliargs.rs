@@ -298,6 +298,67 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub dp_sticky_rebalance_slack: u64,
 
+    /// dp_session: a decode rank's room (max_num_seqs, max_pool_tokens) counts only the
+    /// requests sent to its engine, not those still prefilling (vLLM: with
+    /// ATOMESH_VLLM_PD_PULL_AFTER_PREFILL); the least-loaded pick still counts every
+    /// request placed on the rank
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub dp_session_sent_room: bool,
+
+    /// dp_session: a session leaves its decode rank only once the rank holds this many
+    /// requests past max_num_seqs (a move costs the session's decode prefix); a move's
+    /// destination still needs a free seat
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub dp_session_stay_slack: usize,
+
+    /// dp_session: model each decode rank's prefix cache from the router's own placements and
+    /// place on the least rows + (best cached - cached) / row tokens among ranks with room
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub dp_session_cache_model: bool,
+
+    /// dp_session cache model: cached prompt tokens worth one decode row
+    #[arg(long, default_value_t = 16384, help_heading = "Routing Policy")]
+    pub dp_session_cache_row_tokens: usize,
+
+    /// dp_session cache model: cached prompt tokens from which a rank keeps the stay bar
+    #[arg(long, default_value_t = 4096, help_heading = "Routing Policy")]
+    pub dp_session_cache_warm_tokens: usize,
+
+    /// dp_session cache model: prompt tokens in one modelled cache unit
+    #[arg(long, default_value_t = 256, help_heading = "Routing Policy")]
+    pub dp_session_cache_unit_tokens: usize,
+
+    /// dp_session cache model: modelled units per rank are max_pool_tokens / unit tokens
+    /// times this
+    #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
+    pub dp_session_cache_pool_scale: f64,
+
+    /// dp_session cache model: add this many rows per ms the decode instance's smooth-max
+    /// context cost rises with the request on a rank (DP ranks step at the busiest one's
+    /// pace); 0 leaves context out of the cost
+    #[arg(long, default_value_t = 0.0, help_heading = "Routing Policy")]
+    pub dp_session_cache_ctx_weight: f64,
+
+    /// dp_session cache model: smooth-max temperature of the context term, in ms
+    #[arg(long, default_value_t = 0.5, help_heading = "Routing Policy")]
+    pub dp_session_cache_ctx_temp_ms: f64,
+
+    /// dp_session cache model: decode step ms per million context tokens on a rank
+    #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
+    pub dp_session_cache_ctx_ms_per_mtok: f64,
+
+    /// dp_session cache model: which decode workers step together. `url` (default): each
+    /// decode URL's DP ranks; `all`: every decode worker, across URLs (one DP engine behind
+    /// several URLs, e.g. vLLM hybrid LB), for the context term and late binding
+    #[arg(long, default_value = "url", value_parser = ["url", "all"], help_heading = "Routing Policy")]
+    pub dp_session_instance_group: String,
+
+    /// dp_session: fix the decode rank when the decode leg is sent, after the prefill answered
+    /// (gRPC ATOM P/D relay, or vLLM Mooncake with ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1;
+    /// needs --dp-session-cache-model)
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub dp_session_late_bind: bool,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
@@ -367,10 +428,11 @@ pub struct CliArgs {
     )]
     pub prefill_policy: Option<String>,
 
-    /// Specific policy for decode nodes in PD mode
+    /// Specific policy for decode nodes in PD mode; dp_session pins a session to one
+    /// rank of a DP-attention decode (with --dp-aware) while the rank has room
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
+        value_parser = ["random", "round_robin", "dp_sticky", "dp_session", "cache_aware", "power_of_two", "prefix_hash", "agentic"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -665,6 +727,23 @@ impl CliArgs {
                 rebalance_factor: self.dp_sticky_rebalance_factor,
                 rebalance_slack: self.dp_sticky_rebalance_slack,
             },
+            "dp_session" => PolicyConfig::DpSession {
+                sent_room: self.dp_session_sent_room,
+                stay_slack: self.dp_session_stay_slack,
+                cache: self.dp_session_cache_model.then(|| {
+                    Box::new(crate::config::DpSessionCacheConfig {
+                        unit_tokens: self.dp_session_cache_unit_tokens,
+                        row_tokens: self.dp_session_cache_row_tokens,
+                        warm_tokens: self.dp_session_cache_warm_tokens,
+                        pool_scale: self.dp_session_cache_pool_scale,
+                        ctx_weight: self.dp_session_cache_ctx_weight,
+                        ctx_temp_ms: self.dp_session_cache_ctx_temp_ms,
+                        ctx_ms_per_mtok: self.dp_session_cache_ctx_ms_per_mtok,
+                        group_all: self.dp_session_instance_group == "all",
+                    })
+                }),
+                late_bind: self.dp_session_late_bind,
+            },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
                 balance_abs_threshold: self.balance_abs_threshold,
@@ -700,11 +779,27 @@ impl CliArgs {
         }
     }
 
+    /// The context weight lives in the cache model's config: without the model it would be lost.
+    fn validate_dp_session_cache_args(&self) -> ConfigResult<()> {
+        if self.dp_session_instance_group != "url" && !self.dp_session_cache_model {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-instance-group needs --dp-session-cache-model".to_string(),
+            });
+        }
+        if self.dp_session_cache_ctx_weight != 0.0 && !self.dp_session_cache_model {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-cache-ctx-weight needs --dp-session-cache-model".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn to_router_config(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
     ) -> ConfigResult<RouterConfig> {
         self.validate_tls_args()?;
+        self.validate_dp_session_cache_args()?;
 
         // Determine routing mode based on PD disaggregation flag
         let encode = EncodeConfig {
@@ -1274,6 +1369,73 @@ mod tests {
     }
 
     #[test]
+    fn dp_session_counts_sent_room_and_stay_slack_only_when_asked() {
+        let parse = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            cli.router_args.parse_policy("dp_session")
+        };
+        let off = parse("atomesh --pd-disaggregation --decode-policy dp_session");
+        assert!(matches!(
+            off,
+            PolicyConfig::DpSession {
+                sent_room: false,
+                stay_slack: 0,
+                cache: None,
+                late_bind: false,
+            }
+        ));
+        // Off writes the config it wrote before the flags existed.
+        let json = serde_json::to_string(&off).unwrap();
+        assert_eq!(json, r#"{"type":"dp_session"}"#);
+        let on = parse(
+            "atomesh --pd-disaggregation --decode-policy dp_session --dp-session-sent-room \
+             --dp-session-stay-slack 4",
+        );
+        let json = serde_json::to_string(&on).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"dp_session","sent_room":true,"stay_slack":4}"#
+        );
+        let parsed: PolicyConfig = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            PolicyConfig::DpSession {
+                sent_room: true,
+                stay_slack: 4,
+                cache: None,
+                late_bind: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn dp_session_cache_model_and_late_binding_are_off_unless_asked() {
+        let policy = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            serde_json::to_string(&cli.router_args.parse_policy("dp_session")).unwrap()
+        };
+        let b3g = "atomesh --pd-disaggregation --decode-policy dp_session --dp-session-sent-room \
+                   --dp-session-stay-slack 4";
+        // Off, the config is the one B3g ran, written as before the flags existed.
+        assert_eq!(
+            policy(b3g),
+            r#"{"type":"dp_session","sent_room":true,"stay_slack":4}"#
+        );
+        let on = policy(&format!(
+            "{b3g} --dp-session-cache-model --dp-session-late-bind \
+             --dp-session-cache-row-tokens 8192 --dp-session-cache-pool-scale 0.95"
+        ));
+        let cache =
+            r#""cache":{"unit_tokens":256,"row_tokens":8192,"warm_tokens":4096,"pool_scale":0.95}"#;
+        let expected = format!(
+            r#"{{"type":"dp_session","sent_room":true,"stay_slack":4,{cache},"late_bind":true}}"#
+        );
+        assert_eq!(on, expected);
+        let parsed: PolicyConfig = serde_json::from_str(&on).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), expected);
+    }
+
+    #[test]
     fn dp_sticky_rebalances_only_when_asked() {
         let parse = |flags: &str| {
             let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
@@ -1307,6 +1469,86 @@ mod tests {
             (request_token_equivalent, rebalance_factor, rebalance_slack),
             (256, Some(2.5), 65536)
         );
+    }
+
+    #[test]
+    fn dp_session_cache_context_term_is_off_unless_asked_and_needs_the_cache_model() {
+        use crate::config::DpSessionCacheConfig;
+        // A config written before the context fields reads as the term off and writes the same.
+        let old = r#"{"unit_tokens":256,"row_tokens":8192,"warm_tokens":4096,"pool_scale":0.95}"#;
+        let cfg: DpSessionCacheConfig = serde_json::from_str(old).unwrap();
+        let ctx =
+            |cfg: &DpSessionCacheConfig| (cfg.ctx_weight, cfg.ctx_temp_ms, cfg.ctx_ms_per_mtok);
+        assert_eq!(ctx(&cfg), (0.0, 0.5, 1.0));
+        assert_eq!(serde_json::to_string(&cfg).unwrap(), old);
+        let flags =
+            "atomesh --pd-disaggregation --decode-policy dp_session --dp-session-cache-model \
+                     --dp-session-cache-ctx-weight 200 --dp-session-cache-ctx-temp-ms 0.25 \
+                     --dp-session-cache-ctx-ms-per-mtok 1.0235";
+        let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+        let PolicyConfig::DpSession {
+            cache: Some(cache), ..
+        } = cli.router_args.parse_policy("dp_session")
+        else {
+            panic!("dp_session with the cache model");
+        };
+        assert_eq!(ctx(&cache), (200.0, 0.25, 1.0235));
+        let json = serde_json::to_string(&cache).unwrap();
+        let tail = r#""ctx_weight":200.0,"ctx_temp_ms":0.25,"ctx_ms_per_mtok":1.0235}"#;
+        assert!(json.ends_with(tail), "{json}");
+        assert_eq!(
+            serde_json::from_str::<DpSessionCacheConfig>(&json).unwrap(),
+            *cache
+        );
+        // Without the model the weight would be dropped: refused.
+        let refused = |flags: &[&str]| {
+            let args = CliArgs::try_parse_from(flags).unwrap();
+            args.to_router_config(Vec::new())
+                .err()
+                .map(|error| error.to_string())
+        };
+        let lost = refused(&["atomesh", "--dp-session-cache-ctx-weight", "200"]);
+        assert!(lost.is_some_and(|error| error.contains("--dp-session-cache-model")));
+        let with_model = [
+            "atomesh",
+            "--dp-session-cache-model",
+            "--dp-session-cache-ctx-weight",
+            "200",
+        ];
+        assert_eq!(refused(&with_model), None);
+    }
+
+    #[test]
+    fn dp_session_instance_group_is_per_url_unless_asked_and_needs_the_cache_model() {
+        let policy = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            cli.router_args.parse_policy("dp_session")
+        };
+        let base =
+            "atomesh --pd-disaggregation --decode-policy dp_session --dp-session-cache-model";
+        let PolicyConfig::DpSession {
+            cache: Some(off), ..
+        } = policy(base)
+        else {
+            panic!("dp_session with the cache model");
+        };
+        assert!(!off.group_all);
+        assert!(!serde_json::to_string(&off).unwrap().contains("group_all"));
+        let PolicyConfig::DpSession {
+            cache: Some(all), ..
+        } = policy(&format!("{base} --dp-session-instance-group all"))
+        else {
+            panic!("dp_session with the cache model");
+        };
+        assert!(all.group_all);
+        let json = serde_json::to_string(&all).unwrap();
+        assert!(json.ends_with(r#""group_all":true}"#), "{json}");
+        let args = ["atomesh", "--dp-session-instance-group", "all"];
+        let refused = CliArgs::try_parse_from(args)
+            .unwrap()
+            .to_router_config(Vec::new());
+        assert!(refused.is_err_and(|e| e.to_string().contains("--dp-session-cache-model")));
+        assert!(CliArgs::try_parse_from(["atomesh", "--dp-session-instance-group", "x"]).is_err());
     }
 
     #[test]
@@ -1346,6 +1588,18 @@ impl Default for CliArgs {
             agentic_request_token_equivalent: crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
+            dp_session_sent_room: false,
+            dp_session_stay_slack: 0,
+            dp_session_cache_model: false,
+            dp_session_cache_row_tokens: 16384,
+            dp_session_cache_warm_tokens: 4096,
+            dp_session_cache_unit_tokens: 256,
+            dp_session_cache_pool_scale: 1.0,
+            dp_session_cache_ctx_weight: 0.0,
+            dp_session_cache_ctx_temp_ms: 0.5,
+            dp_session_cache_ctx_ms_per_mtok: 1.0,
+            dp_session_instance_group: "url".to_string(),
+            dp_session_late_bind: false,
             dp_aware: false,
             kv_events: false,
             kv_event_source: Vec::new(),

@@ -497,6 +497,26 @@ pub enum PolicyConfig {
         rebalance_slack: u64,
     },
 
+    /// A DP-attention decode's rank per session (`--dp-aware`), kept while the rank
+    /// has room for the request; new sessions go to the least loaded rank with room.
+    #[serde(rename = "dp_session")]
+    DpSession {
+        /// Room counts only the requests sent to a rank's engine, not those still
+        /// prefilling (default: false, every request placed on the rank)
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sent_room: bool,
+        /// Requests past `max_num_seqs` a session's rank may hold before the session
+        /// leaves it (default: 0, it leaves once the rank has no free seat)
+        #[serde(default, skip_serializing_if = "is_zero")]
+        stay_slack: usize,
+        /// Place by a router-side model of each rank's prefix cache (default: unset, off)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache: Option<Box<DpSessionCacheConfig>>,
+        /// Fix the rank when D's leg is sent rather than at plan time; needs `cache`
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        late_bind: bool,
+    },
+
     #[serde(rename = "cache_aware")]
     CacheAware {
         cache_threshold: f32,
@@ -568,6 +588,78 @@ fn default_load_factor() -> f64 {
     1.25
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// `dp_session`'s model of each decode rank's prefix cache and its placement cost.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DpSessionCacheConfig {
+    /// Prompt tokens in one modelled cache unit (a prefix-chained hash block)
+    pub unit_tokens: usize,
+    /// Cached prompt tokens worth one decode row in the placement cost
+    pub row_tokens: usize,
+    /// Cached prompt tokens from which a rank counts as warm and keeps the stay bar
+    pub warm_tokens: usize,
+    /// Modelled units per rank: max_pool_tokens / unit_tokens times this
+    pub pool_scale: f64,
+    /// Rows per ms the decode instance's smooth-max context cost rises with the request on a
+    /// rank; 0 leaves context out of the cost
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub ctx_weight: f64,
+    /// Smooth-max temperature of the context term, in ms
+    #[serde(
+        default = "default_ctx_temp_ms",
+        skip_serializing_if = "is_default_ctx_temp_ms"
+    )]
+    pub ctx_temp_ms: f64,
+    /// Decode step ms per million context tokens on a rank
+    #[serde(
+        default = "default_ctx_ms_per_mtok",
+        skip_serializing_if = "is_default_ctx_ms_per_mtok"
+    )]
+    pub ctx_ms_per_mtok: f64,
+    /// Every decode worker (all URLs' DP ranks) is one lockstep instance: one context smooth
+    /// max, and late binding over all of them (`--dp-session-instance-group all`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_all: bool,
+}
+
+impl Default for DpSessionCacheConfig {
+    fn default() -> Self {
+        Self {
+            unit_tokens: 256,
+            row_tokens: 16384,
+            warm_tokens: 4096,
+            pool_scale: 1.0,
+            ctx_weight: 0.0,
+            ctx_temp_ms: default_ctx_temp_ms(),
+            ctx_ms_per_mtok: default_ctx_ms_per_mtok(),
+            group_all: false,
+        }
+    }
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+fn default_ctx_temp_ms() -> f64 {
+    0.5
+}
+
+fn is_default_ctx_temp_ms(value: &f64) -> bool {
+    *value == default_ctx_temp_ms()
+}
+
+fn default_ctx_ms_per_mtok() -> f64 {
+    1.0
+}
+
+fn is_default_ctx_ms_per_mtok(value: &f64) -> bool {
+    *value == default_ctx_ms_per_mtok()
+}
+
 impl PolicyConfig {
     /// `dp_sticky` with its defaults: load-aware prefill placement, no rebalancing.
     pub fn dp_sticky() -> Self {
@@ -584,6 +676,7 @@ impl PolicyConfig {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
             PolicyConfig::DpSticky { .. } => "dp_sticky",
+            PolicyConfig::DpSession { .. } => "dp_session",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
