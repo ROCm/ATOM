@@ -2626,14 +2626,18 @@ def test_a_crowded_rank_moves_its_session_to_the_emptiest_over_a_shared_pool():
 @pytest.mark.parametrize(
     "tier, history, prompt, charged",
     [
-        # A pool copied between ranks: the whole history moves.
+        # A pool copied between ranks: routing credits the whole history.
         (None, 256, 300, 44),
         # An offload tier loads only past its floor (512) in whole chunks (256).
         ("store", 256, 300, 300),
         ("store", 1000, 1100, 1100 - 768),
-        # A compacted context: the history is longer than the new prompt.
-        ("store", 2000, 1000, 1000 - 768),
-        ("store", 300, 300, 300),
+        # A compacted context with no hash chains to show what of the
+        # history survived: none of it is credited.
+        ("store", 2000, 1000, 1000),
+        (None, 2000, 1000, 1000),
+        # The same prompt again: the tier serves it less one token (767),
+        # floored to a chunk.
+        ("store", 768, 768, 256),
     ],
 )
 def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
@@ -2665,6 +2669,82 @@ def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
     queued = mgr._rank_tokens[emptiest]
     assert _route(mgr, [_FakeSeq("s-1", prompt, dp_session_id="s")]) == [emptiest]
     assert mgr._rank_tokens[emptiest] - queued == charged
+
+
+@pytest.mark.parametrize(
+    "tier, history, prompt, rewritten, charged",
+    [
+        # Compacted, keeping the old prompt's start: 896 tokens (7 blocks of
+        # 128) match, of which the Store loads 768 (3 chunks of 256).
+        ("store", 2000, 1000, False, 1000 - 768),
+        # Compacted, its first block rewritten: no chunk matches.
+        ("store", 2000, 1000, True, 1000),
+        # Grown, but its start rewritten: none of the history is reused.
+        ("store", 1000, 1100, True, 1100),
+        ("store", 1000, 1100, False, 1100 - 768),
+        # A copied pool is credited the matching blocks, no chunk or floor.
+        (None, 2000, 1000, False, 1000 - 896),
+        (None, 2000, 1000, True, 1000),
+    ],
+)
+def test_a_moved_session_is_credited_the_history_its_prompt_still_starts_with(
+    tier, history, prompt, rewritten, charged
+):
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+    from atom.model_engine.dp_routing.policies import tier_move_credit
+
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    if tier:
+        mgr._session_policy = functools.partial(
+            mgr._session_policy,
+            moved_credit=tier_move_credit(
+                OffloadTierProfile(
+                    loads=True,
+                    min_load_tokens=512,
+                    load_chunk_tokens=256,
+                    lowers_hbm_hit_to_chunk=True,
+                )
+            ),
+        )
+    (owner,) = _route(mgr, [_chain_seq("s-0", history, session="s")])
+    emptiest = (owner + 1) % 4
+    mgr._rank_reqs = [
+        12 if r == owner else (0 if r == emptiest else 4) for r in range(4)
+    ]
+    queued = mgr._rank_tokens[emptiest]
+    turn = _chain_seq("s-1", prompt, first_block=10**6 if rewritten else 0, session="s")
+    assert _route(mgr, [turn]) == [emptiest]
+    assert mgr._rank_tokens[emptiest] - queued == charged
+
+
+def test_session_chains_stay_within_their_budget(monkeypatch):
+    """The chains kept for a move are bounded; the oldest session's goes
+    first, and a session without one is credited as if it had no chain."""
+    from atom.model_engine.dp_routing.policies import SessionPolicy
+
+    monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 20)
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    for session in ("a", "b", "c"):
+        _route(mgr, [_chain_seq(f"{session}-0", 8 * 128, session=session)])
+    policy = mgr._get_dp_policy()
+    assert list(policy.chains) == ["b", "c"] and policy.chain_hashes == 16
+    _route(mgr, [_chain_seq("b-1", 4 * 128, session="b")])
+    assert list(policy.chains) == ["c", "b"] and policy.chain_hashes == 12
+    mgr.reset_dp_router()
+    assert not policy.chains and policy.chain_hashes == 0
+
+
+def test_chain_overlap_needs_chains_hashed_alike():
+    from atom.model_engine.dp_routing.policies import chain_overlap_tokens
+
+    a = _chain_seq(1, 1024).prompt_hash_chain
+    assert chain_overlap_tokens(a, _chain_seq(2, 512).prompt_hash_chain) == 512
+    assert chain_overlap_tokens(a, None) is None
+    coarser = _chain_seq(3, 1024, hbs=64).prompt_hash_chain
+    assert chain_overlap_tokens(a, coarser) is None
+    assert chain_overlap_tokens(a, a._replace(cache_seed=1)) is None
 
 
 def test_a_session_stays_while_its_rank_is_within_the_margin():

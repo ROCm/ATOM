@@ -488,8 +488,9 @@ class KVConnectorFactory:
 
                     # A worker can read only its NIC's pool. Backend-wide
                     # prefix credit is valid only when all NIC aliases address
-                    # the same master/metadata pair. Other routing policies do
-                    # not ask for this profile and retain per-NIC pools.
+                    # the same master/metadata pair. Shared-prefix routing and
+                    # session moves (a set session_migrate_margin) ask for this
+                    # profile; other routing policies retain per-NIC pools.
                     extras = connector_extras(sub.kv_transfer_config)
                     if "mooncake_store.pools" in extras:
                         store = parse_mooncake_store_config(sub.kv_transfer_config)

@@ -350,8 +350,9 @@ def _choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
 def _margin(name: str, value: Any) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise ValueError(f"{name} must be a number")  # noqa: TRY004
+    number = isinstance(value, Real) and not isinstance(value, bool)
+    if not number:
+        raise ValueError(f"{name} must be a number")
     margin = float(value)
     if not math.isfinite(margin) or margin < 0:
         raise ValueError(f"{name} must be finite and >= 0, got {value!r}")

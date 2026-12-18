@@ -130,6 +130,10 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
                     route = Route(rank, route.decision, hits[rank])
         return route
 
+    def _local_prefix(self, seq: Any, rank: int) -> int:
+        """The index's completed prefix of `seq`'s prompt on `rank`."""
+        return self.index.confirmed_hits(seq, self.rank_count).get(rank, 0)
+
     def _too_crowded(self, rank: int, reqs: list[int]) -> bool:
         """Whether a new session must not follow its prefix to `rank`."""
         if reqs[rank] - min(reqs[: self.rank_count]) > self.owner_extra_reqs:

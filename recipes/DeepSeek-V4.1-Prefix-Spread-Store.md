@@ -59,7 +59,8 @@ Store cannot be combined with Mooncake P/D in the same server. Store capacity is
 If using `mooncake_store.pools` to name requester NICs, every NIC alias must
 resolve to the same `(master, metadata)` pair. Active `prefix_spread` rejects
 distinct per-NIC pools: the destination worker cannot load another pool's
-prefix. Other routing policies can still use distinct pools.
+prefix. Session affinity with `mooncake_store.session_migrate_margin` set
+rejects them too. Other routing policies can still use distinct pools.
 
 ## Validation and performance
 

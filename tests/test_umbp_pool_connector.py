@@ -111,7 +111,7 @@ class TestRegistry:
     def test_a_store_without_a_margin_leaves_routing_to_the_pool(self):
         """A Store's hook answers None with no margin; the pool beside it in
         a multi still sets the margin, and routing knows it came from the pool
-        (whose moves copy the whole history, not a Store load)."""
+        (credited the whole history as a routing estimate, not a Store load)."""
         store = {
             "kv_connector": "mooncake_store",
             "kv_role": "offload",

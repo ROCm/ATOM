@@ -322,7 +322,7 @@ The compressed prefix index stores consecutive chained-hash intervals, retaining
 
 With one routable engine, pipeline parallelism or RapidServe, `prefix_spread` and `share_cache` have no effect and their routing requirements are not enforced. LMCache MP requires the configured chunk to match the server when this router is active; PAGE-only single-engine runs use the server's chunk. Native-state transfers retain their own chunk-matching requirement.
 
-When `prefix_spread` or `share_cache` is active, Mooncake Store must expose one shared `(master, metadata)` pair to all DP ranks. Per-NIC aliases in `mooncake_store.pools` are accepted only when every alias names that same pair. Distinct per-NIC pools are rejected at router startup because a worker can load only from its selected NIC's pool; a scheduler lookup across pools does not make those prefixes transferable. Distinct pools remain available with other routing policies, or when neither router is active.
+When `prefix_spread` or `share_cache` is active, Mooncake Store must expose one shared `(master, metadata)` pair to all DP ranks. Per-NIC aliases in `mooncake_store.pools` are accepted only when every alias names that same pair. Distinct per-NIC pools are rejected at router startup because a worker can load only from its selected NIC's pool; a scheduler lookup across pools does not make those prefixes transferable. Session affinity with `mooncake_store.session_migrate_margin` set has the same requirement and refuses distinct pools at startup too: a moved session loads its history from the pool its new rank reads. Distinct pools remain available with other routing policies, and with session affinity when the margin is unset.
 
 Choose `OFFLOAD_MIN_LOAD_TOKENS` for the model and backend. It measures the aligned missing prefix, so an owner with 16384 tokens and an idle target with 13312 tokens still sends the request to the target when the 3072-token difference is below the minimum; the target recomputes that difference. A warmed Qwen3-0.6B DP2/TP1 LMCache MP probe on MI355X, with a 512-token chunk and 13312 local tokens, favored recomputation at an 8192-token difference (median TTFT 102.2 ms versus 134.7 ms with loading), was near break-even at 12288, and favored loading at 16384 (150.6 ms versus 198.2 ms). Each arm used four samples. For that configuration, 16384 is a conservative minimum; it is not a measured default for other models, backends or decode load. Include restoration, replay and prefill scheduling in the comparison, rather than timing the copy alone.
 
@@ -359,9 +359,16 @@ owner to the emptiest rank. Child correlation IDs are independent sessions and d
 not inherit the parent's rank. For an established session that stays on its
 owner, load accounting charges only positive prompt-length growth rather than
 repeatedly charging the complete cached conversation. A moved session is charged
-on its new rank: with `umbp_pool` the history is copied whole, so again only the
-growth; with `mooncake_store` the prompt minus the history the Store tier loads
-(whole chunks, at least `OFFLOAD_MIN_LOAD_TOKENS`).
+on its new rank its prompt less an estimate of what that rank need not
+prefill: the prefix the rank already holds where the router knows it (its
+prefix index, with `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`), and the part of
+the old prompt the new one still starts with (compared by prompt hash chain;
+without chains, a prompt shorter than the last one counts as rewritten and is
+credited none). With `umbp_pool` all of that history is credited, a routing
+estimate: only blocks that reached the shared part of the pool can be copied,
+and blocks still in the old owner's private part are recomputed. With
+`mooncake_store` it is credited as the Store tier loads it: whole chunks past
+the rank's own prefix, at least `OFFLOAD_MIN_LOAD_TOKENS`.
 
 The OpenAI server reads the session ID from `X-Dynamo-Session-ID`, falling back
 to `X-Correlation-ID`; `X-Dynamo-Parent-Session-ID` is retained for routing

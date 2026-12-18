@@ -521,6 +521,7 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
             kv_transfer_config=kvc,
             offload_min_load_tokens=512,
             parallel_config=SimpleNamespace(is_multinode_dp=False),
+            enable_dwdp=False,
         ),
         label="test",
         local_engine_count=0,
@@ -537,10 +538,13 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
 
             chunk = store_chunk_tokens(kvc)
             # Under the floor (512): nothing loads, the new rank prefills it all.
-            assert credit(256, 300) == 0
-            assert credit(1000, 1100) == 1000 // chunk * chunk
+            assert credit(0, 256, 300) == 0
+            assert credit(0, 1000, 1100) == 1000 // chunk * chunk
             # A history longer than the new prompt loads no more than the prompt.
-            assert credit(5000, 1100) == credit(1100, 1100)
+            assert credit(0, 5000, 1100) == credit(0, 1100, 1100)
+            # A warm new rank keeps its own prefix; the floor applies past it.
+            assert credit(256, 256, 300) == 256
+            assert credit(512, 1000, 1100) == 512
     finally:
         mgr.close()
         mgr.ctx.term()
@@ -548,8 +552,9 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
 
 @pytest.mark.parametrize("beside_a_store", [False, True])
 def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(beside_a_store):
-    """umbp_pool sets a margin but is no offload tier: a moved session's
-    history is copied whole, so no load floor or chunk bounds its credit, even
+    """umbp_pool sets a margin but is no offload tier: routing credits a moved
+    session's whole history (an estimate: only blocks in the pool's shared
+    part copy), so no load floor or chunk bounds its credit, even
     beside a Store (no margin of its own) whose tier routing could find."""
     from atom.config import KVEventsConfig
     from atom.model_engine.engine_core_mgr import CoreManager
@@ -573,6 +578,7 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(beside_a_sto
             kv_transfer_config=kvc,
             offload_min_load_tokens=512,
             parallel_config=SimpleNamespace(is_multinode_dp=False),
+            enable_dwdp=False,
         ),
         label="test",
         local_engine_count=0,

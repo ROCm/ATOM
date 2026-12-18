@@ -8,7 +8,8 @@ Session affinity places a new session on the lightest rank. With the switch
 set, a new session goes to the rank whose completed prefills cover the longest
 prefix of its prompt instead, when that is enough tokens more than the
 lightest rank holds and the rank is not too far ahead in requests in flight.
-Later turns stay on the session's rank.
+Later turns stay on the session's rank, or leave it once it is crowded where
+the KV connector sets `session_migrate_margin`.
 
 Managers with their shared state set up as at startup (`_init_shared_state`)
 and no engine cores, sockets or GPU.
@@ -326,6 +327,41 @@ def test_a_session_is_not_sent_to_a_rank_its_next_turn_would_leave(
     counters = _counters(mgr)
     assert counters["refused_guard"] == int(migrate)
     assert counters["follows"] == int(not migrate)
+
+
+@pytest.mark.parametrize("warm, charged", [(False, 300), (True, 300 - 256)])
+def test_a_moved_session_keeps_the_prefix_its_new_rank_holds(
+    monkeypatch, warm, charged
+):
+    """A session spilled onto a rank whose completed prefills hold its prompt's
+    prefix is charged only past it; the Store floor (512) applies to what
+    lies beyond, so a cold rank, with 256 tokens of history to load, is
+    charged the whole prompt."""
+    from atom.model_engine.dp_routing.policies import tier_move_credit
+
+    mgr = _mgr(monkeypatch)
+    mgr._session_migrate_margin = 0.1
+    store = OffloadTierProfile(
+        loads=True,
+        min_load_tokens=512,
+        load_chunk_tokens=256,
+        lowers_hbm_hit_to_chunk=True,
+    )
+    mgr._session_policy = functools.partial(
+        mgr._session_policy, moved_credit=tier_move_credit(store)
+    )
+    first = _Seq(1, 256, session="s")
+    assert _route(mgr, first, explicit_rank=0) == 0
+    _finish(mgr, first)
+    if warm:
+        other = _Seq(2, 256, session="other")
+        assert _route(mgr, other, explicit_rank=1) == 1
+        _finish(mgr, other)
+    mgr._rank_reqs[:] = [10, 0]
+    turn = _Seq(3, 300, session="s")
+    assert _route(mgr, turn) == 1
+    assert _count(mgr, "affinity_spill_total") == 1
+    assert mgr._seq_load[3][2] == charged
 
 
 def _owner_lines(caplog):
