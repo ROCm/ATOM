@@ -94,7 +94,7 @@ Contract tests that verify serialization/deserialization behavior of protocol ty
 |------|-------|-------------|
 | `inflight_tracker_test.rs` | 3 | Inflight request tracker for observability. Tests increment/decrement of active request counts and concurrent tracking accuracy. |
 | `load_guard_raii_test.rs` | 6 | `WorkerLoadGuard` RAII pattern with response body attachment. Verifies that load counters properly decrement when response bodies are consumed or dropped (client disconnect simulation), including dual prefill/decode guard scenarios. |
-| `metrics_aggregator_test.rs` | 5 | Prometheus metrics aggregation from multiple workers. Tests merging of counter, gauge, and histogram metrics with label injection and deduplication. |
+| `metrics_aggregator_test.rs` | 12 | The merge of several workers' Prometheus text for `/engine_metrics`: names, values and labels as the engine writes them, each family once with every worker's samples, the label added, the lines left out. |
 
 ## Running Tests
 

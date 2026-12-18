@@ -194,13 +194,15 @@ impl Router {
         response
     }
 
+    /// The URL of the instance that serves the first healthy worker. Not the worker's
+    /// own: a DP rank's is `url@rank`, which is no address.
     fn select_first_worker(&self) -> Result<String, String> {
         let workers = self.worker_registry.get_all();
         let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
         if healthy_workers.is_empty() {
             Err("No workers are available".to_string())
         } else {
-            Ok(healthy_workers[0].url().to_string())
+            Ok(healthy_workers[0].base_url().to_string())
         }
     }
 
@@ -720,6 +722,43 @@ mod tests {
         };
         let result = router.select_first_worker();
         assert!(result.is_err());
+    }
+
+    /// What the router asks of the first worker's engine, it asks at the URL of the
+    /// worker's instance: the ranks of a DP-aware instance are workers at `url@rank`.
+    #[tokio::test]
+    async fn the_first_workers_engine_is_asked_at_its_instances_url() {
+        use crate::core::{DPAwareWorkerBuilder, Worker};
+
+        let model_info = || async { "the engine's model info" };
+        let app = axum::Router::new().route("/get_model_info", axum::routing::get(model_info));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let instance = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for rank in 0..2 {
+            let worker = DPAwareWorkerBuilder::new(&instance, rank, 2).build();
+            assert_eq!(worker.url(), format!("{instance}@{rank}"));
+            worker_registry.register(Arc::new(worker));
+        }
+        let policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::types::PolicyConfig::RoundRobin,
+        ));
+        let router = Router {
+            worker_registry,
+            policies: Arc::new(PolicyRegistryAdapter::new(policy_registry)),
+            client: Client::new(),
+            retry_config: RetryConfig::default(),
+            rank_carrier: RankCarrier::Body,
+        };
+        assert_eq!(router.select_first_worker().unwrap(), instance);
+        let response = router.get_model_info(Request::new(Body::empty())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"the engine's model info");
     }
 
     #[test]

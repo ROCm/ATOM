@@ -618,7 +618,8 @@ impl PDRouter {
         headers: Option<Vec<(String, String)>>,
     ) -> Response {
         let workers = self.worker_registry.get_prefill_workers();
-        let first_worker_url = workers.first().map(|w| w.url().to_string());
+        // The worker's instance: a DP rank's own URL is `url@rank`, which is no address.
+        let first_worker_url = workers.first().map(|w| w.base_url().to_string());
 
         if let Some(worker_url) = first_worker_url {
             self.proxy_to_worker(worker_url, endpoint, headers).await
@@ -2923,11 +2924,13 @@ impl RouterTrait for PDRouter {
             Err(err) => return placement_err_to_response(err, None),
         };
 
-        let prefill_url = format!("{}/health_generate", prefill.url());
+        // At the workers' instances: a DP rank's own URL is `url@rank`, which is no address.
         let (prefill_result, decode_result) = tokio::join!(
-            self.client.get(&prefill_url).send(),
             self.client
-                .get(format!("{}/health_generate", decode.url()))
+                .get(prefill.endpoint_url("/health_generate"))
+                .send(),
+            self.client
+                .get(decode.endpoint_url("/health_generate"))
                 .send()
         );
 
@@ -4355,6 +4358,45 @@ mod tests {
             st.plain_bodies[0]["kv_transfer_params"]["prompt_token_ids"],
             json!([7, 8, 9])
         );
+    }
+
+    /// What the router asks of a worker's engine, it asks at the URL of the worker's
+    /// instance: the ranks of a DP-aware instance are workers at `url@rank`.
+    #[tokio::test]
+    async fn the_engines_of_dp_ranks_are_asked_at_their_instances_urls() {
+        use axum::routing::get;
+
+        // An instance that answers `answer` at `/get_server_info` and `/health_generate`.
+        let instance = |answer: &'static str| async move {
+            let app = axum::Router::new()
+                .route("/get_server_info", get(move || async move { answer }))
+                .route("/health_generate", get(move || async move { answer }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            base_url
+        };
+        let (prefill, decode) = (instance("prefill").await, instance("decode").await);
+        let router = create_test_pd_router();
+        for rank in 0..2 {
+            let prefill_pool = WorkerType::Prefill {
+                bootstrap_port: None,
+            };
+            for (base_url, pool) in [(&prefill, prefill_pool), (&decode, WorkerType::Decode)] {
+                let worker = create_test_dp_worker(base_url, rank, 2, pool, true);
+                assert_eq!(worker.url(), format!("{base_url}@{rank}"));
+                router.worker_registry.register(worker);
+            }
+        }
+
+        let response = router.get_server_info(Request::new(Body::empty())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"prefill");
+        let response = router.health_generate(Request::new(Body::empty())).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     pub(super) fn create_test_pd_router() -> PDRouter {
