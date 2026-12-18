@@ -1911,6 +1911,7 @@ def test_eplb_worker_cpu_group_created_with_timeout(monkeypatch):
                 self.ep_size = 2
                 self.ep_rank = 0
                 self.gathers_dp_rows = False
+                self.quant_method = SimpleNamespace(places_experts=True)
                 self.w13_weight = torch.zeros((2, 4), dtype=torch.float32)
                 self.w2_weight = torch.zeros((2, 4), dtype=torch.float32)
 

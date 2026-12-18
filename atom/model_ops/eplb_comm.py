@@ -1992,6 +1992,7 @@ class _AsyncRebalanceJob:
     transfer_fn: Callable[
         [int, Any, Any, torch.cuda.Stream | None], list[tuple[int, int]]
     ]
+    communicator: EplbCommunicator | None = None
 
 
 class AsyncEplbWorker:
@@ -2079,6 +2080,7 @@ class AsyncEplbWorker:
         transfer_fn: Callable[
             [int, Any, Any, torch.cuda.Stream | None], list[tuple[int, int]]
         ],
+        communicator: EplbCommunicator | None = None,
     ) -> None:
         if not layer_ids:
             return
@@ -2098,6 +2100,7 @@ class AsyncEplbWorker:
                 old_meta=old_meta,
                 new_meta=new_meta,
                 transfer_fn=transfer_fn,
+                communicator=communicator,
             )
             self._cancel_requested = False
             self._in_progress = True
@@ -2126,6 +2129,12 @@ class AsyncEplbWorker:
             if job is None:
                 continue
             try:
+                job_comm = (
+                    job.communicator
+                    if job.communicator is not None
+                    else self._communicator
+                )
+                job_comm.set_stream(bg_stream)
                 total = len(job.layer_ids)
                 for idx, layer_id in enumerate(job.layer_ids):
                     slot = idx % self._num_buffers
@@ -2180,7 +2189,7 @@ class AsyncEplbWorker:
                             with self._lock:
                                 self._pending_queue.append(pending)
                         break
-                    self._communicator.set_buffer_slot(slot)
+                    job_comm.set_buffer_slot(slot)
                     with torch.profiler.record_function(
                         f"eplb.bg.transfer_layer_{layer_id}"
                     ):
