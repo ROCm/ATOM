@@ -27,6 +27,10 @@ def test_a_head_ends_on_the_state_a_forward_ending_there_would():
         _kda_gate_lower_bound=-5.0,
     )
     stub._run_kda = attn._run_kda.__get__(stub)
+    stub._chunk_kda = attn._chunk_kda.__get__(stub)
+    from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+
+    stub._chunk_kimi_delta_attn = chunk_kimi_delta_attn
 
     def bf16(*shape):
         return torch.randn(1, t, *shape, device=dev, dtype=torch.bfloat16)
@@ -39,6 +43,7 @@ def test_a_head_ends_on_the_state_a_forward_ending_there_would():
     builder = SimpleNamespace(
         device=dev,
         _midstep_targets=lambda batch, grid: [(1, 7, at, 0, 3), (1, 8, 1100, 1, 3)],
+        _kda_off_main=False,  # the head re-run's layout
         ring_planner=None,
     )
     batch = SimpleNamespace(state_save_all=[[True]], num_scheduled_tokens=lens)
