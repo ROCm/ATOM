@@ -75,6 +75,8 @@ def _make_block(monkeypatch, mode, tp, hidden):
         layer.expert_layout = SimpleNamespace(
             num_routed=512, num_fused_shared_experts=1
         )
+        # As FusedMoE.__init__ decides it.
+        layer.routing_folds_routed_scale = moe.routing_folds_routed_scale(layer)
         layer.global_num_experts = 512
         layer.expert_map = layer.expert_mask = None
         layer.intermediate_size_per_partition = 640 // tp
