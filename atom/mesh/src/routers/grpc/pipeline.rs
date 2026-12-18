@@ -46,6 +46,9 @@ pub(crate) struct Pipeline {
     planner: Arc<dyn PdPlanner>,
     engine: Arc<dyn Dispatcher>,
     backend_label: &'static str,
+    /// What a request may carry on the engine's route, beyond its model's
+    /// workers (`GrpcEngine::route_capabilities`); all by default.
+    route_caps: Capabilities,
 }
 
 impl Pipeline {
@@ -60,6 +63,7 @@ impl Pipeline {
             planner,
             engine,
             backend_label,
+            route_caps: Capabilities::default(),
         }
     }
 }
@@ -92,9 +96,15 @@ impl Pipeline {
         )
     }
 
+    /// What a request may carry on its route, beyond its model's workers.
+    pub(crate) fn route_capabilities(&self) -> &Capabilities {
+        &self.route_caps
+    }
+
     /// Dispatches through `engine`, which the router built from its config.
     pub(crate) fn with_engine(self, engine: GrpcEngine) -> Self {
         Self {
+            route_caps: engine.route_capabilities(),
             engine: Arc::new(engine),
             ..self
         }
@@ -115,6 +125,7 @@ impl Pipeline {
             planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
+            route_caps: Capabilities::default(),
         }
     }
 
@@ -131,7 +142,7 @@ impl Pipeline {
 
     /// `execute_chat`, rendering the prompt with the chat's body as `sent`
     /// where the caller has it (`prepare::prepare_chat_with`). A chat the model's
-    /// workers cannot take is refused (`Capabilities::refuse_chat`).
+    /// workers, or its route, cannot take is refused (`Capabilities::refuse_chat`).
     pub async fn execute_chat_with(
         &self,
         req: Arc<ChatCompletionRequest>,
@@ -142,6 +153,9 @@ impl Pipeline {
     ) -> Response {
         let caps = Capabilities::of(&components, model_id.as_deref());
         if let Some(refused) = caps.refuse_chat(&req, sent.as_deref()) {
+            return refused;
+        }
+        if let Some(refused) = self.route_caps.refuse_chat(&req, sent.as_deref()) {
             return refused;
         }
         let start = Instant::now();
@@ -189,7 +203,7 @@ impl Pipeline {
         response
     }
 
-    /// A `/generate` the model's workers cannot take is refused
+    /// A `/generate` the model's workers, or its route, cannot take is refused
     /// (`Capabilities::refuse_generate`).
     pub async fn execute_generate(
         &self,
@@ -200,6 +214,9 @@ impl Pipeline {
     ) -> Response {
         let caps = Capabilities::of(&components, model_id.as_deref());
         if let Some(refused) = caps.refuse_generate(&req) {
+            return refused;
+        }
+        if let Some(refused) = self.route_caps.refuse_generate(&req) {
             return refused;
         }
         let start = Instant::now();

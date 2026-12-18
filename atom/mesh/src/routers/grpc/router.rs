@@ -228,7 +228,8 @@ impl RouterTrait for GrpcRouter {
         sent: &[u8],
         model_id: Option<&str>,
     ) -> Result<Option<SentChatBody>, Response> {
-        prepare::sent_chat_body(sent, model_id, &self.app_context)
+        let route = self.pipeline.route_capabilities();
+        prepare::sent_chat_body(sent, model_id, &self.app_context, route)
     }
 
     async fn route_chat_as_sent(
