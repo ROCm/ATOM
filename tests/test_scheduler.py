@@ -2522,8 +2522,9 @@ class TestLongPrefillTokenThreshold:
         batch, _ = sched.schedule()
         assert list(batch.num_scheduled_tokens) == [20]
 
-    def test_caps_single_long_request(self, seq_factory):
+    def test_caps_single_long_request(self, seq_factory, monkeypatch):
         """A 20-token prompt with threshold=8 → first step does 8 tokens."""
+        monkeypatch.delenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", raising=False)
         sched = Scheduler(
             MockConfig(
                 num_kvcache_blocks=100,
@@ -2551,6 +2552,224 @@ class TestLongPrefillTokenThreshold:
         sched.add(seq_factory([1, 2, 3, 4, 5]))
         batch, _ = sched.schedule()
         assert list(batch.num_scheduled_tokens) == [5]
+
+    def test_lift_when_alone(self, seq_factory, monkeypatch):
+        """ATOM_LONG_PREFILL_LIFT_WHEN_ALONE: the only prefill on the rank is not
+        clamped; the budget it would leave idle is spent on it."""
+        monkeypatch.setenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", "1")
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_batched_tokens=1000,
+                long_prefill_token_threshold=8,
+                enable_chunked_prefill=True,
+            )
+        )
+        sched.add(seq_factory(list(range(20))))
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [20]
+        assert sched._lpt_lift_stats == [1, 1]
+
+    def test_lift_keeps_clamp_when_shared(self, seq_factory, monkeypatch):
+        """Two long prompts on the rank: the clamp stays so both share the step."""
+        monkeypatch.setenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", "1")
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_batched_tokens=1000,
+                long_prefill_token_threshold=8,
+                enable_chunked_prefill=True,
+            )
+        )
+        sched.add(seq_factory(list(range(20))))
+        sched.add(seq_factory(list(range(20, 40))))
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [8, 8]
+        assert sched._lpt_lift_stats == [1, 0]
+
+    def test_lift_follows_the_partial_until_another_prefill_arrives(
+        self, seq_factory, monkeypatch
+    ):
+        """A long request alone on the rank takes the whole batch budget on its
+        first chunk and on each resumed chunk; once another prefill is
+        admittable the clamp is back, so both share the step."""
+        monkeypatch.setenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", "1")
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=400,
+                kv_cache_block_size=4,
+                max_model_len=1024,
+                max_num_batched_tokens=64,
+                long_prefill_token_threshold=16,
+                enable_chunked_prefill=True,
+            )
+        )
+        a = seq_factory(list(range(200)))
+        sched.add(a)
+        batch1, _ = sched.schedule()
+        assert list(batch1.num_scheduled_tokens) == [64]
+        # As postprocess would leave it: a partial prefill with 64 computed.
+        a.num_cached_tokens = 64
+        a.is_partial_prefill = True
+        sched._partial_prefill_count += 1
+
+        batch2, _ = sched.schedule()
+        assert list(batch2.num_scheduled_tokens) == [64]
+        assert sched._lpt_lift_stats == [2, 2]
+        assert not sched._lpt_lifted  # cleared once the pass returns
+        a.num_cached_tokens = 128
+
+        sched.add(seq_factory(list(range(500, 520))))
+        batch3, _ = sched.schedule()
+        assert list(batch3.num_scheduled_tokens) == [16, 16]
+        assert sched._lpt_lift_stats == [3, 2]
+
+    def _lift_sched(self, monkeypatch, **overrides):
+        monkeypatch.setenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", "1")
+        cfg = {
+            "num_kvcache_blocks": 400,
+            "kv_cache_block_size": 4,
+            "max_model_len": 1024,
+            "max_num_batched_tokens": 64,
+            "long_prefill_token_threshold": 16,
+            "enable_chunked_prefill": True,
+        }
+        cfg.update(overrides)
+        return Scheduler(MockConfig(**cfg))
+
+    def test_lift_ignores_a_waiter_without_a_free_slot(self, seq_factory, monkeypatch):
+        """With every running slot taken the waiting request cannot be admitted
+        this tick, so the running partial is alone and keeps the lift."""
+        sched = self._lift_sched(monkeypatch, max_num_seqs=1)
+        a = seq_factory(list(range(200)))
+        sched.add(a)
+        assert list(sched.schedule()[0].num_scheduled_tokens) == [64]
+        a.num_cached_tokens = 64
+        a.is_partial_prefill = True
+        sched._partial_prefill_count += 1
+        sched.add(seq_factory(list(range(500, 520))))
+
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [64]
+        assert sched._lpt_lift_stats == [2, 2]
+
+    def test_lift_counts_no_more_waiters_than_free_slots(
+        self, seq_factory, monkeypatch
+    ):
+        """Two long prompts but one running slot: only the first can be
+        admitted this tick, so it is alone and takes the whole budget."""
+        sched = self._lift_sched(monkeypatch, max_num_seqs=1)
+        sched.add(seq_factory(list(range(200))))
+        sched.add(seq_factory(list(range(500, 700))))
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [64]
+        assert sched._lpt_lift_stats == [1, 1]
+
+    def test_lift_ignores_a_waiter_that_cannot_allocate(self, seq_factory, monkeypatch):
+        """Phase 2 stops at the first waiter whose blocks do not fit, so that
+        waiter (and any behind it) is no competitor of the running partial."""
+        sched = self._lift_sched(monkeypatch)
+        a = seq_factory(list(range(200)))
+        b = seq_factory(list(range(500, 520)))
+        sched.add(a)
+        sched.add(b)
+        refused = {b.id}
+        real = sched.block_manager.can_allocate_memoized
+        monkeypatch.setattr(
+            sched.block_manager,
+            "can_allocate_memoized",
+            lambda seq: -1 if seq.id in refused else real(seq),
+        )
+        sched._decide_long_prefill_lift()
+        assert sched._lpt_lifted
+        refused.clear()
+        sched._decide_long_prefill_lift()
+        assert not sched._lpt_lifted
+
+        # With a connector, Phase 2 may skip that waiter at its admission gate
+        # and admit the one behind it: the refusal is inconclusive, so the
+        # clamp stays (the gate itself is not queried).
+        refused.add(b.id)
+        sched.add(seq_factory(list(range(600, 610))))
+        sched.kv_connector = SimpleNamespace(
+            admission_ready=lambda seq: pytest.fail("the gate was queried")
+        )
+        monkeypatch.setattr(sched, "_head_waits_on_tier_lookup", lambda seq: False)
+        sched._decide_long_prefill_lift()
+        assert not sched._lpt_lifted
+
+    def test_lift_ignores_a_partial_held_for_its_checkpoint(
+        self, seq_factory, monkeypatch
+    ):
+        """A partial whose next chunk waits for its state checkpoint does not
+        run this tick (Phase 1 skips it), so it does not share the budget."""
+        sched = self._lift_sched(monkeypatch)
+        a = seq_factory(list(range(200)))
+        b = seq_factory(list(range(300, 500)))
+        for seq in (a, b):
+            sched.add(seq)
+        sched.schedule()
+        for seq in (a, b):
+            seq.is_partial_prefill = True
+        sched._partial_prefill_count = 2
+        sched._decide_long_prefill_lift()
+        assert not sched._lpt_lifted
+        sched._checkpoint_holds[b.id] = 16
+        sched._decide_long_prefill_lift()
+        assert sched._lpt_lifted
+
+    def test_lift_ignores_a_waiter_blocked_on_its_tier_lookup(
+        self, seq_factory, monkeypatch
+    ):
+        """A waiter Phase 2 walks past for its in-flight tier lookup is no
+        competitor; one that Phase 2 could admit is."""
+        sched = self._lift_sched(monkeypatch)
+        a = seq_factory(list(range(200)))
+        b = seq_factory(list(range(500, 520)))
+        sched.add(a)
+        sched.add(b)
+        blocked = {b.id}
+        monkeypatch.setattr(
+            sched, "_head_waits_on_tier_lookup", lambda seq: seq.id in blocked
+        )
+        sched._decide_long_prefill_lift()
+        assert sched._lpt_lifted
+        blocked.clear()
+        sched._decide_long_prefill_lift()
+        assert not sched._lpt_lifted
+
+    def test_lift_counts_a_failed_receive_awaiting_fallback(
+        self, seq_factory, monkeypatch
+    ):
+        """A failed remote receive still parked for its local-prefill fallback
+        is prefill work Phase 2 resolves this tick: the clamp stays."""
+        sched = self._lift_sched(monkeypatch)
+        sched.add(seq_factory(list(range(200))))
+        sched.failed_recving_kv_req_ids.append(10**6)
+        sched._decide_long_prefill_lift()
+        assert not sched._lpt_lifted
+        sched.failed_recving_kv_req_ids.clear()
+        sched._decide_long_prefill_lift()
+        assert sched._lpt_lifted
+
+    def test_lift_off_by_default(self, seq_factory, monkeypatch):
+        """Without the variable a lone long request keeps the clamp."""
+        monkeypatch.delenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", raising=False)
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_batched_tokens=1000,
+                long_prefill_token_threshold=8,
+                enable_chunked_prefill=True,
+            )
+        )
+        sched.add(seq_factory(list(range(20))))
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [8]
+        assert sched._lpt_lift_stats == [0, 0]
 
     def test_applied_per_request_not_batch(self, seq_factory):
         """Two long prompts each capped at 8 → batch carries 16 tokens."""
