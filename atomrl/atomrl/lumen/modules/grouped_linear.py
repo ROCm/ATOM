@@ -174,7 +174,13 @@ class LumenGroupedLinear(nn.Module):
             offset += count
 
         if not outputs:
-            output = x.new_empty(0, self.out_features)
+            # No token reached any local expert. The empty output must stay on
+            # the autograd graph: a fresh new_empty() has no grad_fn, so the MoE
+            # combine all-to-all after it never runs its backward on this rank
+            # while every other EP rank's does, and the EP group hangs (seen in
+            # DSV4 pretraining). A zero-row linear keeps x and weight0 on the
+            # graph; weight0 gets a zero grad.
+            output = F.linear(x[:0], self.weight0)
         else:
             output = torch.cat(outputs, dim=0)
 

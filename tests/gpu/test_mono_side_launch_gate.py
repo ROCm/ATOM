@@ -56,8 +56,8 @@ class _Head:
     def __init__(self):
         self.launched = []
 
-    def key(self, rows):
-        return _HeadKey(rows)
+    def key(self, num_tokens):
+        return _HeadKey(num_tokens)
 
     def launch(self, launcher, hidden):
         self.launched.append(launcher)
@@ -103,7 +103,7 @@ def test_a_verify_head_width_the_gate_refuses_takes_the_fallback(gate, caplog):
     hidden = SimpleNamespace(shape=(96, 7168))
     with caplog.at_level("WARNING", logger="atom"):
         assert verify.sample_token_ids(hidden) == "triton"
-    assert not verify.draws_top_p(96)
+    assert not verify.samples_top_p(96)
     assert head.launched == [] and "needs 52 B of scratch" in caplog.text
 
 
@@ -111,7 +111,7 @@ def test_a_verify_head_width_the_gate_passes_takes_the_launch(gate):
     head = _Head()
     verify = MonoArgmaxVerifyHead(head, _Fallback(), None)
     hidden = SimpleNamespace(shape=(8, 7168), contiguous=lambda: "rows")
-    assert verify.draws_top_p(8)
+    assert verify.samples_top_p(8)
     assert verify.sample_token_ids(hidden) == "mono"
     assert head.launched == [_HEAD_LAUNCHER]
 

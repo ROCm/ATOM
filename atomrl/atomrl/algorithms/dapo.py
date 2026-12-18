@@ -122,9 +122,7 @@ class DAPOAlgorithm(BaseAlgorithm):
             denom = torch.clamp(sm.sum(dim=-1, keepdim=True), min=1.0)
             seq_logp = (logp * sm).sum(dim=-1, keepdim=True) / denom
             seq_old = (old_logp * sm).sum(dim=-1, keepdim=True) / denom
-            seq_adv = adv.sum(dim=-1, keepdim=True) / torch.clamp(
-                sm.sum(dim=-1, keepdim=True), min=1.0
-            )
+            seq_adv = (adv * sm).sum(dim=-1, keepdim=True) / denom
             pg = asymmetric_clip_loss(
                 seq_logp,
                 seq_old,
@@ -135,6 +133,17 @@ class DAPOAlgorithm(BaseAlgorithm):
                 clip_ratio_c=clip_c,
             )
 
+        # The local trainer sums microbatch gradients before DP averaging.
+        # Convert both row means to their share of the original rollout.
+        row_mean = loss_mode == "gmpo" or not cfg.token_level_pg
+        scale = 1.0
+        if (
+            row_mean
+            and "full_batch_num_tokens" in batch.meta
+            and batch.meta.get("global_batch_size")
+        ):
+            scale = logp.shape[0] * dp_size / batch.meta["global_batch_size"]
+            pg = pg * scale
         loss = pg
         metrics: dict[str, Any] = {"loss_pg": float(pg.detach().cpu())}
 
@@ -146,11 +155,12 @@ class DAPOAlgorithm(BaseAlgorithm):
             mask=sm,
             dp_size=dp_size,
             batch_num_tokens=batch_num_tokens,
-            row_mean=loss_mode == "gmpo" or not cfg.token_level_pg,
+            row_mean=row_mean,
         )
         if ref_kl is not None:
-            loss = loss + ref_kl.coeff * ref_kl.value
-            metrics["kl"] = float(ref_kl.value.detach().cpu())
+            kl = ref_kl.value * scale
+            loss = loss + ref_kl.coeff * kl
+            metrics["kl"] = float(kl.detach().cpu())
 
         metrics["loss_total"] = float(loss.detach().cpu())
         return loss, metrics

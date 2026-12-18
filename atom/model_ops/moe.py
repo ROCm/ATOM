@@ -48,6 +48,7 @@ from atom.model_ops.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
     FusedMoEConfig,
     FusedMoEQuantConfig,
+    building_draft_model,
     fp8_w8a8_moe_quant_config,
     moe_kernel_token_capacity,
     mxfp4_w4a8_moe_quant_config,
@@ -576,6 +577,9 @@ class FusedMoEMethodBase(QuantizeMethodBase):
 
     # Set by a method that fixes OCP E4M3 bytes up to E4M3FNUZ after loading.
     need_normalize_e4m3fn_to_e4m3fnuz: bool = False
+    # Whether `place_experts` maps routes to EPLB's placement and records
+    # their load; EPLB refuses to place the layers of a method that does not.
+    places_experts: bool = False
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()
@@ -1598,6 +1602,7 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     apply_takes_out = True
+    places_experts = True
 
     @property
     def takes_views(self) -> bool:
@@ -2814,6 +2819,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 _MEGA_MOE_QUANTS = ("a8w4", "a4w4")
 
 
+@cache
+def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
+    logger.info(
+        "MegaMoE: draft MoE layers keep the checkpoint activation format (%s); "
+        "ATOM_MEGA_MOE_QUANT=%s applies to target layers only",
+        checkpoint,
+        override,
+    )
+
+
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline: AITER
     MegaMoEV2 within a node, MegaMoEInternode on two-node EP16
@@ -2823,27 +2838,33 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
 
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:
-        """Activation x weight format of the MegaMoE instances. An explicit
-        ``ATOM_MEGA_MOE_QUANT`` (a8w4 or a4w4) picks it; ``auto`` (the default)
-        takes the checkpoint's declared expert activation quant: a4w4 where it
-        declares MXFP4 activations, else a8w4 (FP8/MXFP8, none declared, or no
-        ``moe``). The declaration includes the root config, so a VL model's
-        experts built from its text_config count. The MXFP4 expert weights and
-        their layout are the same for both formats. Each process reads its own
+        """Activation x weight format of the MegaMoE instances. ``auto`` (the
+        default ``ATOM_MEGA_MOE_QUANT``) takes the checkpoint's declared expert
+        activation quant: a4w4 where it declares MXFP4 activations, else a8w4
+        (FP8/MXFP8, none declared, or no ``moe``). The declaration includes the
+        root config, so a VL model's experts built from its text_config count.
+        An explicit a8w4 / a4w4 picks it for the target model's layers only: a
+        speculative draft's layers (``moe.is_draft``) keep the ``auto`` format,
+        the precision the draft ships in. The MXFP4 expert weights and their
+        layout are the same for both formats. Each process reads its own
         environment, so the variable must be set the same on every rank/node:
         EP ranks built with different formats cannot exchange tokens."""
         quant = envs.ATOM_MEGA_MOE_QUANT
-        if quant != "auto":
-            if quant not in _MEGA_MOE_QUANTS:
-                raise ValueError(
-                    f"ATOM_MEGA_MOE_QUANT must be auto, a8w4 or a4w4, got {quant!r}"
-                )
+        if quant != "auto" and quant not in _MEGA_MOE_QUANTS:
+            raise ValueError(
+                f"ATOM_MEGA_MOE_QUANT must be auto, a8w4 or a4w4, got {quant!r}"
+            )
+        draft = bool(getattr(moe, "is_draft", False))
+        if quant != "auto" and not draft:
             return quant
         declared = getattr(moe, "checkpoint_a_quant_dtype", None)
         if declared is None:
             declared = getattr(moe, "a_quant_dtype", None)
         act_quant = MoEActivationQuant.from_model_config(declared)
-        return "a4w4" if act_quant is MoEActivationQuant.FP4 else "a8w4"
+        checkpoint = "a4w4" if act_quant is MoEActivationQuant.FP4 else "a8w4"
+        if quant != "auto":
+            _log_draft_keeps_checkpoint_quant(checkpoint, quant)
+        return checkpoint
 
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         self.internode = is_internode_mega(get_current_atom_config())
@@ -4227,6 +4248,7 @@ class FusedMoE(torch.nn.Module):
             a_quant_dtype=a_quant_dtype,
             checkpoint_a_quant_dtype=checkpoint_a_quant_dtype,
             mxfp4_fp8_activations=mxfp4_fp8_activations,
+            is_draft=building_draft_model(),
             max_num_tokens=moe_token_capacity,
             has_bias=self.has_bias,
             # is_act_and_mul=True,
