@@ -1507,6 +1507,93 @@ mod tests {
         assert_eq!(hits(0.9), [hit(8, 0), None, hit(12, 0), hit(12, 0)]);
     }
 
+    /// A rank copies in from the ranks of its group in its own partition, and from no other:
+    /// a prefill and a decode rank on one UMBP server are one group in two partitions. The
+    /// decode rank's lane has the id that a prefill rank of no group has among the prefill
+    /// ranks, and what that rank holds is not counted as the group's.
+    #[tokio::test]
+    async fn a_rank_copies_nothing_in_from_its_group_in_another_partition() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let pool = || {
+            Some(KvPoolReport {
+                backend: "umbp_pool".into(),
+                address: "unix:///a".into(),
+                group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
+                share_ratio: 1.0,
+                fetch: true,
+                store: String::new(),
+            })
+        };
+        // Its engine never binds, so only the test writes the rank's lane.
+        let source = |kv_pool| KvEventSource {
+            endpoint: "tcp://127.0.0.1:1".into(),
+            topic: "kv".into(),
+            block_size: 4,
+            kv_pool,
+            ..Default::default()
+        };
+        // A prefill rank of no group, then the two ranks of the group: prefill and decode.
+        let urls = [
+            "http://127.0.0.1:8000@0",
+            "http://127.0.0.1:8000@1",
+            "http://127.0.0.1:8001@0",
+        ]
+        .map(String::from);
+        monitor.attach(&urls[0], "model", "prefill", 0, source(None));
+        monitor.attach(&urls[1], "model", "prefill", 1, source(pool()));
+        monitor.attach(&urls[2], "model", "decode", 0, source(pool()));
+        assert_eq!(grouped(&monitor), 2);
+        connect(&monitor, &urls, true);
+        let lane = |url: &String| {
+            let subscription = monitor.subscriptions.get(url).unwrap();
+            subscription.holder.as_ref().unwrap().lane()
+        };
+        let (lone, copier, donor) = (lane(&urls[0]), lane(&urls[1]), lane(&urls[2]));
+        assert!(Arc::ptr_eq(&lone.0, &copier.0) && !Arc::ptr_eq(&lone.0, &donor.0));
+        assert_eq!(donor.1, lone.1);
+        assert_ne!(donor.1, copier.1);
+        // The lone rank and the decode rank each hold the prompt's three blocks.
+        let prompt: Vec<u32> = (1..=13).collect();
+        let stored = || KvEvent::Stored {
+            parent: None,
+            blocks: (0..3)
+                .map(|b| StoredBlock {
+                    hash: EngineHash(b as u64 + 1),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        for rank in [0, 2] {
+            let subscription = monitor.subscriptions.get(&urls[rank]).unwrap();
+            let holder = subscription.holder.clone().unwrap();
+            drop(subscription);
+            holder.write(false, vec![stored()]).await;
+        }
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let device = [Some(12), Some(0), Some(12)];
+        matched(&monitor, &prompt, &workers, &device).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let hit = |device| {
+            Some(TieredHit {
+                device,
+                shared: 0,
+                dram: 0,
+                stored: Some(0),
+            })
+        };
+        // The prefill rank of the group copies nothing in: its group's other rank is not
+        // in its partition, and the lone rank, whose lane has that rank's id, is not in
+        // its group.
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(12), hit(0), hit(12)]);
+    }
+
     /// A rank that keeps some of its blocks private adds none to what its group holds, as
     /// its events do not say which it shares, and copies in what the others hold. A rank
     /// that does not copy in is copied from all the same.
