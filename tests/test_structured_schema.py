@@ -586,6 +586,13 @@ def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonic
             "properties": {"v": {"$ref": "#/$defs/L/allOf/0/anyOf/0"}},
             "$defs": {"L": {"allOf": [{"anyOf": [{"type": "integer"}]}]}},
         },
+        # An index spelled 01 is index 1 to the grammar compiler.
+        {
+            "properties": {
+                "x": {"anyOf": [{"type": "integer"}, {"anyOf": [{"type": "string"}]}]},
+                "y": {"$ref": "#/properties/x/anyOf/01/anyOf/0"},
+            }
+        },
         # Under a nested $id a ref resolves against it, not the root.
         {
             "properties": {
