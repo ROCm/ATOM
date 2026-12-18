@@ -1558,9 +1558,13 @@ class ExpertLoadMonitor:
         # ATOM_EPLB_DECODE_STATS: commit every real pass that ran tokens,
         # decode included, not only pure-prefill ones.
         self.count_all_steps: bool = bool(envs.ATOM_EPLB_DECODE_STATS)
+        # Draft models (DSpark, Eagle MTP steps i >= 1) execute with
+        # context.is_prefill=False even inside pure-prefill steps; keep RECORD
+        # enabled on draft monitors so draft load is always captured.
+        self.always_record_passes: bool = False
         # Set when TR_HYBRID token graphs are active so capture_cudagraph()'s
-        # decode warmup pass compiles the same RECORD=True kernel that the
-        # immediately following tr_graph=="record" pass captures.
+        # decode warmup pass (in_hipgraph=True, tr_graph=None) compiles the same
+        # RECORD=True kernel that the following tr_graph=="record" pass captures.
         self.tr_hybrid_capture: bool = False
         # Called with each real pass's counts (a placement policy's own
         # statistics, `set_pass_observer`).
@@ -1663,14 +1667,20 @@ class ExpertLoadMonitor:
         decode forwards avoids per-layer ``tl.histogram`` + ``tl.atomic_add``
         work. During ``TokenGraph`` recording (``tr_graph == "record"``) and
         its preceding ``TR_HYBRID`` warmup pass (``tr_hybrid_capture`` with
-        ``in_hipgraph`` and ``is_dummy_run``), recording stays enabled so
+        ``in_hipgraph=True``), recording stays enabled so
         ``@token_graph(per_phase=False)`` buckets capture ``RECORD=True`` and
         compile that specialization during warmup rather than inside
-        ``hipStreamBeginCapture``.
+        ``hipStreamBeginCapture``. Draft monitors set ``always_record_passes``
+        so DSpark and Eagle MTP ``i >= 1`` passes (which run with
+        ``is_prefill=False`` even during pure-prefill steps) always record.
         """
         if not self.enabled or self._cur_pass_count is None:
             return False
-        if self.count_all_steps or self._pass_observer is not None:
+        if (
+            self.count_all_steps
+            or self.always_record_passes
+            or self._pass_observer is not None
+        ):
             return True
         fwd_ctx = get_forward_context()
         if fwd_ctx.tr_graph == "record":
@@ -1678,7 +1688,7 @@ class ExpertLoadMonitor:
         ctx = fwd_ctx.context
         if ctx is None or ctx.is_prefill:
             return True
-        return bool(self.tr_hybrid_capture and fwd_ctx.in_hipgraph and ctx.is_dummy_run)
+        return bool(self.tr_hybrid_capture and fwd_ctx.in_hipgraph)
 
     def on_forward_start(self) -> None:
         if not self.enabled or self._cur_pass_count is None:
@@ -2347,6 +2357,7 @@ class EPLBManager:
         self._check_decode_stats_layers(layers)
         monitor = ExpertLoadMonitor(enabled=True, window_size=self.monitor.window_size)
         monitor.count_all_steps = self.monitor.count_all_steps
+        monitor.always_record_passes = True
         monitor.tr_hybrid_capture = self.monitor.tr_hybrid_capture
         monitor.set_load_group(ep, cpu_group=self._eplb_main_cpu_group)
         draft = ExpertPlacement(monitor, RebalancePolicy(_placement_naive), "draft ")
@@ -3466,12 +3477,12 @@ class EPLBManager:
                 len(layer_ids),
                 self.communicator_name,
             )
-            self._async_active_placement = p
-            self._async_announced_layers = list(layer_ids)
             if self._move_listeners:
                 layers = {i: p.layers[i] for i in layer_ids}
                 for before, _ in self._move_listeners:
                     before(layers)
+            self._async_active_placement = p
+            self._async_announced_layers = list(layer_ids)
             try:
                 # Snapshot both old and new p2l on CPU once on the main thread so:
                 #  1) main-thread commits of earlier layers cannot mutate old_p2l

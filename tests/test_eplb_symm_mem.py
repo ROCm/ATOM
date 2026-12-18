@@ -673,10 +673,63 @@ def test_mori_cco_standalone_init_and_fallback(monkeypatch):
 
     _run_ranks(2, _fail_worker, timeout=5.0)
 
-    # Verify _desc_fabric_info handles non-UTF-8 msgpack str16 (C char[N]),
-    # bin8, and uint8-array encodings without requiring optional msgpack pkg.
+    # Single-rank Communicator.barrier() failure after init under
+    # probe_consensus=True closes cco_comm and raises _ProbeFallbackError on all ranks.
+    barrier_destroyed: list[int] = []
+
+    class _FailingBarrierComm:
+        @staticmethod
+        def get_unique_id() -> bytes:
+            return b"uid"
+
+        @staticmethod
+        def init(world_size: int, rank: int, uid: bytes, per_rank_vmm: int = 0):
+            def _bar() -> None:
+                if rank == 1:
+                    raise RuntimeError("injected CCO barrier failure")
+
+            return SimpleNamespace(
+                barrier=_bar,
+                destroy=lambda: barrier_destroyed.append(rank),
+            )
+
+    def _fail_barrier_worker(rank: int) -> None:
+        rank_tls.rank = rank
+        with pytest.raises(eplb_comm._ProbeFallbackError):
+            eplb_comm.MoriCcoSymmMemEplbCommunicator(
+                cpu_group=group,
+                rank=rank,
+                world_size=2,
+                template_layer=[torch.zeros((2, 4), dtype=torch.float32)],
+                mori_cco_module=SimpleNamespace(Communicator=_FailingBarrierComm),
+                probe_consensus=True,
+            )
+
+    _run_ranks(2, _fail_barrier_worker, timeout=5.0)
+    assert sorted(barrier_destroyed) == [0, 1]
+
+    # Verify _desc_fabric_info handles non-UTF-8 msgpack str8 (64-byte C char[64]),
+    # str16, signed int8 array, and rejects truncated descriptors cleanly.
+    raw_str8_64 = bytes([0xD9, 64]) + bytes([0xFF]) + bytes(63)
+    raw_str8_zero = bytes([0xD9, 64]) + bytes(64)
     raw_non_utf8 = b"\xda\x00\x04\xff\xfe\xfd\x00"
     raw_zero = b"\xda\x00\x04\x00\x00\x00\x00"
+    payload_str8 = (
+        bytes([0x9C, 0, 1, 2, 3, 4, 5, 6, 7])
+        + raw_str8_64
+        + bytes([0])
+        + raw_str8_64
+        + bytes([5])
+    )
+    assert eplb_comm._desc_fabric_info(payload_str8) == (True, 5)
+    payload_str8_zero = (
+        bytes([0x9C, 0, 1, 2, 3, 4, 5, 6, 7])
+        + raw_str8_64
+        + bytes([0])
+        + raw_str8_zero
+        + bytes([5])
+    )
+    assert eplb_comm._desc_fabric_info(payload_str8_zero) == (False, 5)
     payload_str = (
         bytes([0x9C, 0, 1, 2, 3, 4, 5, 6, 7])
         + raw_non_utf8
@@ -693,8 +746,10 @@ def test_mori_cco_standalone_init_and_fallback(monkeypatch):
         + bytes([4])
     )
     assert eplb_comm._desc_fabric_info(payload_str_zero) == (False, 4)
-    payload_arr = msgspec.msgpack.encode([0] * 10 + [[0, 1, 0], 11])
+    payload_arr = msgspec.msgpack.encode([0] * 10 + [[-1, 0, 1], 11])
     assert eplb_comm._desc_fabric_info(payload_arr) == (True, 11)
+    with pytest.raises(RuntimeError, match="Unexpected MoRIIO MemoryDesc field count"):
+        eplb_comm._desc_fabric_info(msgspec.msgpack.encode([0, 1, 2]))
 
 
 @pytest.mark.parametrize("probe_consensus", [False, True])
@@ -1110,12 +1165,14 @@ def test_coalesce_ptr_copies_and_move_from_buffer_cpu():
             copied_slices.append(key)
             return weight_raw[key]
 
-    plan = [(0, 0), (1, 1), (2, 2), (4, 4), (5, 5), (6, 6), (4, 7)]
+    # Include consecutive src_slot with non-consecutive dst_slot ((2, 3) -> (3, 5))
+    # to pin dst-contiguity splitting in move_from_buffer.
+    plan = [(0, 0), (1, 1), (2, 3), (3, 5), (4, 6), (5, 7)]
     eplb.move_from_buffer(plan, temp, [_CountingWeight()])
-    assert copied_slices == [slice(0, 3), slice(4, 7), slice(7, 8)]
-    assert torch.equal(weight_raw[0:3], temp[0][0:3])
-    assert torch.equal(weight_raw[4:7], temp[0][4:7])
-    assert torch.equal(weight_raw[7], temp[0][4])
+    assert copied_slices == [slice(0, 2), slice(3, 4), slice(5, 8)]
+    assert torch.equal(weight_raw[0:2], temp[0][0:2])
+    assert torch.equal(weight_raw[3], temp[0][2])
+    assert torch.equal(weight_raw[5:8], temp[0][3:6])
 
     meta_a = eplb.ExpertLocationMetadata.from_trivial(
         num_layers=2,
@@ -1744,11 +1801,12 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
     assert mon.should_record_current_pass() is False
     assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is None
     # FULL cudagraph capture keeps RECORD=False on both warmup and capture
+    # (note: native build_for_cudagraph_capture sets is_dummy_run=False)
     fake_fwd.in_hipgraph = True
-    fake_fwd.context.is_dummy_run = True
     assert mon.should_record_current_pass() is False
     assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is None
-    # TR_HYBRID warmup and tr_graph=="record" capture both keep RECORD=True
+    # TR_HYBRID warmup (in_hipgraph=True, is_dummy_run=False, tr_graph=None)
+    # and tr_graph=="record" capture BOTH keep RECORD=True
     mon.tr_hybrid_capture = True
     assert mon.should_record_current_pass() is True
     assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is not None
@@ -1758,10 +1816,13 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
     # Eager decode under TR_HYBRID still skips RECORD
     fake_fwd.tr_graph = None
     fake_fwd.in_hipgraph = False
-    fake_fwd.context.is_dummy_run = False
     assert mon.should_record_current_pass() is False
     assert eplb._route_tables(mgr.target, 0, torch.device("cpu")).load is None
     mon.tr_hybrid_capture = False
+    # count_all_steps (ATOM_EPLB_DECODE_STATS) forces RECORD=True on decode
+    mon.count_all_steps = True
+    assert mon.should_record_current_pass() is True
+    mon.count_all_steps = False
     # Explicit tr_graph=="record" keeps RECORD=True even if tr_hybrid_capture is False
     fake_fwd.tr_graph = "record"
     assert mon.should_record_current_pass() is True
@@ -1779,6 +1840,8 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
     assert int(mon._cur_pass_count.sum().item()) == 0
 
     # 3b. _maybe_initialize_runtime with include_draft_layers=True + non-RCCL + Gloo barrier
+    # Also verify owned_expert_buffers adoption and draft always_record_passes=True
+    # (DSpark & Eagle MTP i>=1 run with is_prefill=False even during prefill steps).
     new_group_calls.clear()
     create_comm_kwargs.clear()
     cfg_stub.eplb_config.include_draft_layers = True
@@ -1789,6 +1852,32 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
         def __init__(self) -> None:
             super().__init__()
             self.moe = draft_layer
+
+    owned_slots = [
+        [
+            torch.zeros((2, 4), dtype=torch.float32),
+            torch.zeros((2, 4), dtype=torch.float32),
+        ],
+        [
+            torch.zeros((2, 4), dtype=torch.float32),
+            torch.zeros((2, 4), dtype=torch.float32),
+        ],
+    ]
+
+    class _OwnedRingComm(_RingComm):
+        @property
+        def owned_expert_buffers(self):
+            return owned_slots
+
+    def _spy_create_owned_comm(**kw):
+        create_comm_kwargs.append(kw)
+        c = _OwnedRingComm(
+            num_buffers=kw["num_buffers"], cpu_group=kw["runtime_cpu_group"]
+        )
+        created_comms.append(c)
+        return c
+
+    monkeypatch.setattr(eplb, "create_eplb_communicator", _spy_create_owned_comm)
 
     mon_draft = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
     mon_draft.tr_hybrid_capture = True
@@ -1809,12 +1898,27 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
             )
         )
         assert len(mgr_draft.placements) == 2
+        assert mgr_draft.target.temp_slots is owned_slots
+        assert mgr_draft.target.temp is owned_slots[0]
         draft_p = mgr_draft.placements[1]
         assert draft_p.monitor.tr_hybrid_capture is True
+        assert draft_p.monitor.always_record_passes is True
+        assert draft_p.monitor.should_record_current_pass() is True
+        assert eplb._route_tables(draft_p, 1, torch.device("cpu")).load is not None
         assert draft_p.communicator is not None
         assert len(create_comm_kwargs) == 2
         mgr_draft._migration_barrier()
         assert any(dev == "cpu" and grp is fake_main_pg for dev, _op, grp in reduced_on)
+        # _move() resets communicator active slot back to 0 even if left at 1
+        mgr_draft.target.communicator.set_buffer_slot(1)
+        assert mgr_draft.target.communicator.active_buffer_slot == 1
+        mgr_draft._move(
+            [0],
+            mgr_draft.target.meta,
+            mgr_draft.target.meta,
+            placement=mgr_draft.target,
+        )
+        assert mgr_draft.target.communicator.active_buffer_slot == 0
     finally:
         cfg_stub.eplb_config.include_draft_layers = False
         mgr_draft.close(timeout=5.0)

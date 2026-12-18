@@ -179,8 +179,13 @@ def _clear_hip_last_error() -> None:
         fn()
 
 
+# Concrete exception types caught around collective pre/post-barrier transfers
+# so single-rank failures always reach lockstep group_max error consensus.
+_TRANSFER_ERRORS = (RuntimeError, OSError, ValueError, KeyError, IndexError, TypeError)
+
+
 def _raw_msgpack_bytes(raw: msgspec.Raw) -> bytes:
-    """Extract payload bytes from a msgpack bin, str, or uint8-array item
+    """Extract payload bytes from a msgpack bin, str, or integer-array item
     (handles non-UTF-8 C ``char[N]`` buffers encoded as msgpack str)."""
     buf = memoryview(raw)
     if not buf:
@@ -195,14 +200,17 @@ def _raw_msgpack_bytes(raw: msgspec.Raw) -> bytes:
     if tag in (0xC6, 0xDB):  # bin32 / str32
         return bytes(buf[5:])
     decoded = msgspec.msgpack.decode(raw)
-    if isinstance(decoded, (bytes, bytearray)):
-        return bytes(decoded)
-    return bytes(decoded) if isinstance(decoded, list) else b""
+    return bytes(x & 0xFF for x in decoded) if isinstance(decoded, list) else b""
 
 
 def _desc_fabric_info(packed_desc: bytes) -> tuple[bool, int]:
     """Return ``(has_fabric_handle, vpod_id)`` from a packed MoRIIO MemoryDesc."""
     fields = msgspec.msgpack.decode(packed_desc, type=list[msgspec.Raw])
+    if len(fields) <= _DESC_VPOD_ID:
+        raise RuntimeError(
+            f"Unexpected MoRIIO MemoryDesc field count {len(fields)} "
+            f"(need > {_DESC_VPOD_ID})"
+        )
     handle = _raw_msgpack_bytes(fields[_DESC_FABRIC_HANDLE])
     vpod_id = msgspec.msgpack.decode(fields[_DESC_VPOD_ID], type=int)
     return bool(handle) and any(handle), int(vpod_id)
@@ -642,45 +650,55 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
         self._sends = []
 
         # 1. Stage each unique outgoing local expert row into the send slab.
-        staged_slots: set[int] = set()
-        if sends:
-            with _stream_ctx(self._stream):
-                for src_tensors, _dst_rank, _dst_slot, src_slot in sends:
-                    if src_slot in staged_slots:
-                        continue
-                    staged_slots.add(src_slot)
-                    for src_t, stg_t in zip(src_tensors, self._send_staging):
-                        _as_flat_u8(stg_t[src_slot]).copy_(
-                            _as_flat_u8(src_t), non_blocking=True
-                        )
+        pre_err: BaseException | None = None
+        try:
+            staged_slots: set[int] = set()
+            if sends:
+                with _stream_ctx(self._stream):
+                    for src_tensors, _dst_rank, _dst_slot, src_slot in sends:
+                        if src_slot in staged_slots:
+                            continue
+                        staged_slots.add(src_slot)
+                        for src_t, stg_t in zip(src_tensors, self._send_staging):
+                            _as_flat_u8(stg_t[src_slot]).copy_(
+                                _as_flat_u8(src_t), non_blocking=True
+                            )
+            _sync_stream(self._stream)
+        except _TRANSFER_ERRORS as exc:
+            pre_err = exc
 
-        # 2. Pre-write barrier: local send staging is visible AND every peer's
-        #    active recv slot has been drained by the previous commit_layer.
-        _sync_stream(self._stream)
-        _cpu_barrier(self._cpu_group)
+        # 2. Lockstep pre-write barrier + error consensus: local send staging
+        #    is visible AND every peer's active recv slot has been drained.
+        if group_max(int(pre_err is not None), self._cpu_group):
+            if pre_err is not None:
+                raise pre_err
+            raise RuntimeError(
+                f"MoRIIO {self._BACKEND_TAG} EPLB staging failed on a peer rank "
+                f"(rank={self._rank})"
+            )
 
         # 3. Group writes per dst_rank and issue one batch_write per peer.
         recv_base = self._active_slot * self._layer_bytes
         per_peer: dict[int, tuple[list[int], list[int], list[int]]] = {}
-        for _src_tensors, dst_rank, dst_slot, src_slot in sends:
-            l_offs, r_offs, sizes = per_peer.setdefault(dst_rank, ([], [], []))
-            for t_off, row_bytes in zip(self._offsets, self._tensor_row_bytes):
-                local_off = self._send_base_offset + t_off + src_slot * row_bytes
-                remote_off = recv_base + t_off + dst_slot * row_bytes
-                l_offs.append(local_off)
-                r_offs.append(remote_off)
-                sizes.append(row_bytes)
-
         statuses: list[tuple[int, Any]] = []
         local_err: BaseException | None = None
         try:
+            for _src_tensors, dst_rank, dst_slot, src_slot in sends:
+                l_offs, r_offs, sizes = per_peer.setdefault(dst_rank, ([], [], []))
+                for t_off, row_bytes in zip(self._offsets, self._tensor_row_bytes):
+                    local_off = self._send_base_offset + t_off + src_slot * row_bytes
+                    remote_off = recv_base + t_off + dst_slot * row_bytes
+                    l_offs.append(local_off)
+                    r_offs.append(remote_off)
+                    sizes.append(row_bytes)
+
             for dst_rank, (l_offs, r_offs, sizes) in per_peer.items():
                 uid = self._engine.allocate_transfer_uid()
                 status = self._sessions[dst_rank].batch_write(
                     l_offs, r_offs, sizes, uid
                 )
                 statuses.append((dst_rank, status))
-        except (RuntimeError, OSError, ValueError) as exc:
+        except _TRANSFER_ERRORS as exc:
             local_err = exc
 
         for dst_rank, status in statuses:
@@ -692,7 +710,7 @@ class _MoriIoSlabCommunicator(EplbCommunicator):
                         f"{self._rank} -> {dst_rank} failed: "
                         f"code={status.Code()} msg={status.Message()}"
                     )
-            except (RuntimeError, OSError, ValueError) as exc:
+            except _TRANSFER_ERRORS as exc:
                 if local_err is None:
                     local_err = exc
 
@@ -1298,7 +1316,26 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                     )
                     raise _ProbeFallbackError(reason) from init_exc
                 assert self._cco_comm is not None
-                self._cco_comm.barrier()
+                barrier_exc: BaseException | None = None
+                try:
+                    self._cco_comm.barrier()
+                except (RuntimeError, OSError, ValueError) as exc:
+                    _clear_hip_last_error()
+                    if not probe_consensus:
+                        self.close()
+                        raise
+                    barrier_exc = exc
+
+                if probe_consensus and not group_agree(
+                    barrier_exc is None, self._init_cpu_group
+                ):
+                    self.close()
+                    reason = (
+                        f"{type(barrier_exc).__name__}: {barrier_exc}"
+                        if barrier_exc is not None
+                        else "mori.cco.Communicator.barrier failed on peer rank"
+                    )
+                    raise _ProbeFallbackError(reason) from barrier_exc
             else:
                 self._cco_comm = cco_comm
                 self._owns_comm = False
@@ -1512,10 +1549,11 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         assert self._desc_src_h is not None and self._desc_src_d is not None
         assert self._desc_dst_h is not None and self._desc_dst_d is not None
         assert self._desc_sz_h is not None and self._desc_sz_d is not None
-        assert num_ops <= self._desc_src_h.shape[0], (
-            f"CCO P2P descriptor count {num_ops} exceeds pre-allocated "
-            f"capacity {self._desc_src_h.shape[0]}"
-        )
+        if num_ops > self._desc_src_h.shape[0]:
+            raise RuntimeError(
+                f"CCO P2P descriptor count {num_ops} exceeds pre-allocated "
+                f"capacity {self._desc_src_h.shape[0]}"
+            )
 
         src_row = self._desc_src_h
         dst_row = self._desc_dst_h
@@ -1586,10 +1624,21 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
         keepalive: list[torch.Tensor] = []
         local_err: BaseException | None = None
         with _stream_ctx(self._stream):
-            # 1. Every peer's active receive buffer slot is free to overwrite.
+            # 1. Lockstep pre-write barrier + error consensus.
+            pre_err: BaseException | None = None
             with torch.profiler.record_function("eplb.cco.pre_barrier"):
-                _sync_stream(self._stream)
-                _cpu_barrier(self._cpu_group)
+                try:
+                    _sync_stream(self._stream)
+                except _TRANSFER_ERRORS as exc:
+                    pre_err = exc
+                pre_failed = group_max(int(pre_err is not None), self._cpu_group)
+            if pre_failed:
+                if pre_err is not None:
+                    raise pre_err
+                raise RuntimeError(
+                    f"MoRI CCO EPLB pre-barrier sync failed on a peer rank "
+                    f"(rank={self._rank})"
+                )
             # 2. Direct P2P writes into peers' symmetric LSA windows.
             with torch.profiler.record_function("eplb.cco.p2p_copy"):
                 try:
@@ -1605,7 +1654,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                                     _as_flat_u8(src_t), non_blocking=True
                                 )
                     _sync_stream(self._stream)
-                except (RuntimeError, OSError, ValueError) as exc:
+                except _TRANSFER_ERRORS as exc:
                     local_err = exc
                 finally:
                     keepalive.clear()
