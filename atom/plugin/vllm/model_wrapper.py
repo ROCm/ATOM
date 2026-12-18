@@ -1064,10 +1064,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         self.supports_eagle3 = True
         self.has_own_lm_head = False
         self.has_own_embed_tokens = False
-        self.set_aux_hidden_state_layers = self._set_aux_hidden_state_layers
         self.get_eagle3_default_aux_hidden_state_layers = (
             self._resolve_eagle3_aux_hidden_state_layers
         )
+        self.set_aux_hidden_state_layers = self._set_aux_hidden_state_layers
         if self.is_dspark:
             # A DSpark draft has no output projection of its own and expects
             # the target's under the name vLLM uses. Nothing fails without it:
