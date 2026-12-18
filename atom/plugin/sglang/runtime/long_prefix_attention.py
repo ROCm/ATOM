@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """MI308X BF16 sparse attention for single-request continuation prefill chunks."""
-import triton
-import triton.language as tl
+
 from functools import wraps
 
 import torch
+import triton
+import triton.language as tl
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 from atom.model_ops.v4_kernels import paged_2src
 from atom.model_ops.v4_kernels.pool_index import row_offset
 from atom.plugin.sglang.runtime.context import get_current_forward_batch
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 
 @triton.jit
