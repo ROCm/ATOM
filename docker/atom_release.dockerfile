@@ -161,7 +161,11 @@ RUN set -eux; \
 
 ENV ROCM_HOME=$VIRTUAL_ENV/lib/python3.12/site-packages/_rocm_sdk_devel
 ENV ROCM_PATH=$ROCM_HOME
-ENV CPATH=$ROCM_HOME/include
+# 10.3.0rc0 moves hipCUB / rocPRIM / libhipcxx under include/hipccl (with
+# include/hipcub a symlink into it); hipCUB then looks for <cuda/std/...> and
+# fails "libhipcxx could not be found" unless include/hipccl is searched too.
+# A missing directory here is harmless on SDKs without that layout.
+ENV CPATH=$ROCM_HOME/include:$ROCM_HOME/include/hipccl
 ENV LIBRARY_PATH=$ROCM_HOME/lib
 ENV LD_LIBRARY_PATH=$ROCM_HOME/lib
 RUN echo 'export PATH=$ROCM_HOME/llvm/bin:$ROCM_HOME/bin:$PATH' >> /etc/bash.bashrc
