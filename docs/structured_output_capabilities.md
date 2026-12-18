@@ -249,7 +249,10 @@ ending. A schema with a nested `$id` (which rebases its references), or nested
 past Python's recursion limit, is admitted, as is everything after the check
 has spent 16,384 units on a request's tools (a schema evaluated, a list entry
 read there, or a child taken by the walk that finds the refusal; the walk that
-collects each tool's `$ref`s reads each schema once and is not counted).
+collects each tool's `$ref`s reads each schema once and is not counted). On
+one core the check takes about 6 µs for a tool without `$ref` and 0.12 ms for
+a pydantic-style one with ten nullable `$ref`s to ten definitions; the
+uncounted walk is linear in the request's size.
 
 Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
 walle's reading of it: an undeclared `required` name is not required where

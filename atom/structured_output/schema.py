@@ -33,6 +33,8 @@ _SINGLES = (
 
 
 _ARRAYS = ("allOf", "anyOf", "oneOf", "prefixItems")
+# The same groups as sets: a walk reads each node's own keys against them.
+_MAP_KEYS, _SINGLE_KEYS, _ARRAY_KEYS = map(frozenset, (_MAPS, _SINGLES, _ARRAYS))
 
 
 def _no_retrieval(uri):
@@ -208,15 +210,18 @@ def _unending_recursion(schema, budget):
         seen.add(id(node))
         if "$id" in node and node is not schema:
             return None  # shortcut: refs below it are not read from the root; admitted
-        ref = node.get("$ref")
-        if isinstance(ref, str) and ref not in targets:
-            targets[ref] = _pointer(ref, schema)
-            pending.append(targets[ref])
-        for key in _MAPS:
-            pending += _dict(node, key).values()
-        pending += [node[key] for key in _SINGLES if key in node]
-        for key in _ARRAYS:
-            pending += _list(node, key)
+        for key, value in node.items():  # its own keys, not every keyword
+            if key in _MAP_KEYS:
+                if isinstance(value, dict):
+                    pending += value.values()
+            elif key in _SINGLE_KEYS:
+                pending.append(value)
+            elif key in _ARRAY_KEYS:
+                if isinstance(value, list):
+                    pending += value
+            elif key == "$ref" and isinstance(value, str) and value not in targets:
+                targets[value] = _pointer(value, schema)
+                pending.append(targets[value])
     if not targets:
         return None
 
