@@ -1203,13 +1203,15 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
         # Forced acceptance: every request, greedy or sampled, keeps its
         # drafts while each position's accept uniform is below its rate; the
         # rest of the verify runs as it would.
-        accept_uniform = [
+        # (Its own name: the sampled branch below assigns ``accept_uniform``
+        # under a dynamic if, which a value from here could not feed.)
+        forced_uniform = [
             philox_uniform(args["step"], ACCEPT_TEST_PURPOSE, rs, reads.noise_stream_id)
             for rs in position
         ]
         sample_position = first_forced_rejection(
             is_draft_position,
-            accept_uniform,
+            forced_uniform,
             position,
             num_draft_tokens,
             synthetic_rates,
@@ -1233,13 +1235,10 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
                 d.select(fx.min(fx.max(n, 0), num_q_candidates), Int32(0))
                 for d, n in zip(is_draft_position, stored_counts)
             ]
-        if const_expr(not is_forced):
-            accept_uniform = [
-                philox_uniform(
-                    args["step"], ACCEPT_TEST_PURPOSE, rs, reads.noise_stream_id
-                )
-                for rs in position
-            ]
+        accept_uniform = [
+            philox_uniform(args["step"], ACCEPT_TEST_PURPOSE, rs, reads.noise_stream_id)
+            for rs in position
+        ]
         # Each position's residual uniform, read at the sample position.
         residual_uniform = [
             philox_uniform(
