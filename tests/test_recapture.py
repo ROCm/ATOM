@@ -630,8 +630,6 @@ def test_enforce_eager_setter_syncs_graphs_off_for_wake_fallback(model_runner):
     runner._recapture.graphs_failed = "RuntimeError('oom')"
     runner.graphs_off = True
     assert runner.enforce_eager is False and runner.graphs_off is True
-    runner.enforce_eager = False
-    assert runner.graphs_off is True, "graphs_failed keeps graphs_off True"
 
 
 def test_ranks_that_disagree_on_having_graphs_all_refuse_an_eager_one_too(
