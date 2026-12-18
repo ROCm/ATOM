@@ -76,6 +76,28 @@ def _bm_with_events(**overrides) -> BlockManager:
     return BlockManager(cfg)
 
 
+def _chain_hashes(bm: BlockManager, seq, blocks: int) -> list[int]:
+    """`seq`'s first `blocks` chained hashes, one `compute_hash` per block,
+    independent of the manager's chain cache."""
+    hbs, h, out = bm.hash_block_size, seq.cache_seed, []
+    for i in range(blocks):
+        h = bm.compute_hash(seq.token_ids[i * hbs : (i + 1) * hbs], h)
+        out.append(h)
+    return out
+
+
+def _cache_chain_under_seed(bm: BlockManager, seq, seed: int) -> None:
+    """Leave `seq`'s whole prompt chain cached, by its production writer,
+    under `seed` in place of the seq's own (restored before returning)."""
+    own, seq.cache_seed = seq.cache_seed, seed
+    try:
+        chain = bm.full_prompt_chain(seq)
+        assert chain == _chain_hashes(bm, seq, len(chain))
+    finally:
+        seq.cache_seed = own
+    assert bm._prompt_hash_chains[seq][0] == seed
+
+
 def _token_ids(event: BlockStored) -> list[int]:
     """An event's tokens as a decoder reads them: the block manager hands the
     encoder the `array("i")` a sequence keeps them in."""
@@ -547,18 +569,23 @@ class TestBlockManagerHooks:
         seed = 2**64 - 1
         seq = seq_factory(tokens, multimodal_data={"cache_seed": seed})
         bm.allocate(seq)
+        hashes = _chain_hashes(bm, seq, 70)
         bm.hash_blocks(seq, 4)
-        hashes = list(bm.full_prompt_chain(seq))
-        assert len(hashes) == 70
         assert bm.kv.block(seq.block_table[0]).hash == hashes[0]
-        # Stand-in for another prompt's (or seed's) chain: every link differs.
-        foreign = [h ^ 1 for h in hashes]
-        bm._prompt_hash_chains[seq] = {
-            "full": (seed, hashes),
-            "first_40": (seed, hashes[:40]),
-            "stale_link": (seed, foreign),
-            "other_seed": (seed - 1, foreign),
-        }[chain]
+        # The chain is cached by its production writer (`_prompt_hashes`).
+        if chain == "full":
+            assert bm.full_prompt_chain(seq) == hashes
+        elif chain == "first_40":
+            assert bm.prefix_hash_chain(seq, [], 40) == hashes[:40]
+        elif chain == "other_seed":
+            _cache_chain_under_seed(bm, seq, seed ^ 1)
+        else:
+            # Defensive guard only: no production path is known to leave a
+            # chain under the seq's own seed whose link before the load
+            # differs from the block table, so this state is written by hand.
+            bm._prompt_hash_chains[seq] = (seed, [h ^ 1 for h in hashes])
+        cached = len(bm._prompt_hash_chains[seq][1])
+        assert cached == (40 if chain == "first_40" else 70)
         bm.take_events()
         calls, got = self._spy_hashing(bm, monkeypatch)
 
@@ -580,10 +607,11 @@ class TestBlockManagerHooks:
         tokens = list(range(70 * 4 + 3))
         seq = seq_factory(tokens)
         bm.allocate(seq)
-        hashes = list(bm.full_prompt_chain(seq))
+        hashes = _chain_hashes(bm, seq, 70)
         if other_seed:
-            foreign = [h ^ 1 for h in hashes]
-            bm._prompt_hash_chains[seq] = (seq.cache_seed ^ 1, foreign)
+            _cache_chain_under_seed(bm, seq, 7)  # the seq's own is -1
+        else:
+            assert bm.full_prompt_chain(seq) == hashes
         bm.take_events()
         calls, got = self._spy_hashing(bm, monkeypatch)
 
