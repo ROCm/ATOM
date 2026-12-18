@@ -29,6 +29,7 @@ from atom.config import (
     Config,
     QuantizationConfig,
     get_current_atom_config,
+    is_internode_mega,
 )
 from atom.distributed.comm_utils import gather_rows
 from atom.distributed.pcp_utils import (
@@ -66,7 +67,6 @@ from atom.model_ops.fused_moe.expert_layout import (
     zero_pad_tail,
     zero_unpacked_expert_padding,
 )
-from atom.model_ops.fused_moe.mega_impl import MEGA_V2, mega_impl_for
 from atom.model_ops.fused_moe.modular_kernel import (
     FusedMoEModularKernel,
     FusedMoEPrepareAndFinalize,
@@ -2828,13 +2828,26 @@ def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
     )
 
 
+def mega_impl_for(config: Config):
+    """The MegaMoE implementation the Mega method runs under ``config``:
+    MegaMoEInternode on gfx950 two-node EP16 (``is_internode_mega``), else
+    MegaMoEV2."""
+    if is_internode_mega(config):
+        from atom.model_ops.fused_moe.megamoe_internode_experts import (
+            MEGA_INTERNODE,
+        )
+
+        return MEGA_INTERNODE
+    from atom.model_ops.fused_moe.flydsl_mega_experts import MEGA_V2
+
+    return MEGA_V2
+
+
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline, over one
     implementation (``mega_impl``, picked by ``mega_impl_for``): AITER
     MegaMoEInternode on gfx950 two-node EP16 (``is_internode_mega``), else
     MegaMoEV2."""
-
-    mega_impl = MEGA_V2
 
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:

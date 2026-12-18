@@ -9,11 +9,11 @@ lives inside aiter, so there is no ``ATOM_FLYDSL_KERNELS_PATH`` and no
 ``FUSED_MEGA_*`` env var to set.
 
 ``MegaFusedExperts`` and the Mega method run one implementation, picked by
-``mega_impl.mega_impl_for``: MegaMoEV2 (``MegaV2``, whose forward is
-``run_mega_v2`` here) or, on gfx950 two-node EP16, ``MegaInternode`` (AITER
-``MegaMoEInternode``, ``megamoe_internode_experts``). Both keep their operators
-in this module's instance cache (``cached_mega_instance``); the rest of this
-docstring is about MegaMoEV2.
+``atom.model_ops.moe.mega_impl_for``: MegaMoEV2 (``MegaV2`` here) or, on gfx950
+two-node EP16, ``MegaInternode`` (AITER ``MegaMoEInternode``,
+``megamoe_internode_experts``). Both keep their operators in this module's
+instance cache (``cached_mega_instance``); the rest of this docstring is about
+MegaMoEV2.
 
 MegaMoEV2 auto-selects its execution config from the runtime token count and
 ``max_tok_per_rank`` (MTPR): MTPR<=255 -> low-latency fixed-slot path,
@@ -71,7 +71,6 @@ from typing import NamedTuple
 
 import torch
 
-from atom.model_ops.fused_moe.mega_impl import MEGA_V2
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
 
@@ -961,58 +960,118 @@ def run_mega_moe(
     return out
 
 
-def run_mega_v2(
-    fused_experts, hidden_states, topk_weights, topk_ids, *, num_experts, activation
-):
-    """``MegaV2.run``: refuse what MegaMoEV2 does not run, fix the layer's
-    route at its first call, and run it."""
-    from aiter import ActivationType
+class MegaV2:
+    """AITER MegaMoEV2 as the implementation behind the Mega method and
+    ``MegaFusedExperts`` on every Mega EP launch but gfx950 two-node EP16, which
+    runs ``MegaInternode``."""
 
-    acts = {ActivationType.Silu: "silu", ActivationType.Swiglu: "swigluoai"}
-    if activation is not None and activation not in acts:
-        raise NotImplementedError(
-            f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
-        )
-    layer = fused_experts._layer
-    local_weight_experts = int(layer._mega_w1.shape[0])
-    if local_weight_experts != layer.local_num_experts:
-        raise RuntimeError(
-            "MegaMoE weight/dispatch layout changed after preparation: "
-            f"weights={local_weight_experts}, "
-            f"expected={layer.local_num_experts}"
-        )
-    route = fused_experts._route
-    if route is None:
-        route = fused_experts._route = mega_route(
-            layer,
-            model_dim=fused_experts._model_dim,
-            inter_dim=fused_experts._inter_dim,
-            experts=num_experts,
-            # Infer top-k from the routing tensors, same as the standard
-            # kernels.
-            topk=int(topk_ids.shape[1]),
-            # run_mega_moe selects the small instance using this pass's
-            # padded token count; request count alone is insufficient
-            # under MTP.
-            mtpr=fused_experts._mtpr,
+    # Its kernels add the layer's shared expert (`attach_mega_shared_expert`).
+    takes_shared_in = True
+
+    def validate(self, moe) -> None:
+        """Any sharding the Mega method takes."""
+
+    def init_method(self, method) -> None:
+        """Nothing beyond the Mega method's own setup."""
+
+    def on_create_weights(self, layer) -> None:
+        # The large-input route gives each layer id its own protocol slot.
+        register_mega_layer(layer)
+
+    def prepare_weights(self, layer) -> None:
+        build_mega_weights(layer)
+
+    def routed_expert_copies(self, layer) -> dict:
+        """Mega's own copies (``build_mega_weights``): the parameters are
+        released. On gfx950 these are the bytes the FlyDSL path's shuffle
+        writes too (aiter's ``shuffle_weight`` / ``shuffle_scale``, gate / up
+        interleaved, 16x16 tiles); on gfx1250 they are not."""
+        return {
+            "w13_weight": layer._mega_w1,
+            "w13_weight_scale": layer._mega_w1_scale,
+            "w2_weight": layer._mega_w2,
+            "w2_weight_scale": layer._mega_w2_scale,
+        }
+
+    def shared_stream_allowed(self, moe, layer, *, model_dim, inter_dim, quant):
+        """MegaMoEV2's fused small- and large-input kernels keep every CTA
+        resident and wait on the peer ranks; a shared-expert kernel holding CUs
+        on one rank next to them deadlocks the group (EP4 V4.1-Flash hung in
+        decode-graph warm-up and serving). Its staged route does not wait so,
+        and a layout AITER does not fuse takes only that one. The layout is the
+        one ``MegaFusedExperts`` builds its instances for."""
+        return not mega_builds_fused_route(
+            world_size=moe.ep_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=moe.num_experts,
+            topk=moe.experts_per_token,
+            quant=quant,
             swiglu_limit=mega_swiglu_limit(layer),
             act=mega_act(layer),
-            combine_wire=mega_combine_wire(layer),
-            quant=fused_experts._quant,
         )
-    return run_mega_moe(layer, hidden_states, topk_weights, topk_ids, route=route)
+
+    def run(
+        self,
+        fused_experts,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        *,
+        num_experts,
+        activation,
+    ):
+        """Refuse what MegaMoEV2 does not run, fix the layer's route at its
+        first call, and run it."""
+        from aiter import ActivationType
+
+        acts = {ActivationType.Silu: "silu", ActivationType.Swiglu: "swigluoai"}
+        if activation is not None and activation not in acts:
+            raise NotImplementedError(
+                f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
+            )
+        layer = fused_experts._layer
+        local_weight_experts = int(layer._mega_w1.shape[0])
+        if local_weight_experts != layer.local_num_experts:
+            raise RuntimeError(
+                "MegaMoE weight/dispatch layout changed after preparation: "
+                f"weights={local_weight_experts}, "
+                f"expected={layer.local_num_experts}"
+            )
+        route = fused_experts._route
+        if route is None:
+            route = fused_experts._route = mega_route(
+                layer,
+                model_dim=fused_experts._model_dim,
+                inter_dim=fused_experts._inter_dim,
+                experts=num_experts,
+                # Infer top-k from the routing tensors, same as the standard
+                # kernels.
+                topk=int(topk_ids.shape[1]),
+                # run_mega_moe selects the small instance using this pass's
+                # padded token count; request count alone is insufficient
+                # under MTP.
+                mtpr=fused_experts._mtpr,
+                swiglu_limit=mega_swiglu_limit(layer),
+                act=mega_act(layer),
+                combine_wire=mega_combine_wire(layer),
+                quant=fused_experts._quant,
+            )
+        return run_mega_moe(layer, hidden_states, topk_weights, topk_ids, route=route)
+
+    def m_tile(self, route, rows_per_rank: int) -> int | None:
+        """The Stage1 tile (``MegaMoEV2.m_tile``) of the instance a unified
+        decode step of ``rows_per_rank`` rows this rank selects (the route's
+        decode-capacity switch, ``_select_decode_mtpr_rows``); None while the
+        instance is not built: the query reads, never builds."""
+        mtpr = route.mtpr
+        if route.use_decode_capacity:
+            mtpr = _select_decode_mtpr_rows(rows_per_rank, mtpr)
+        mega = _MEGA_CACHE.get(_mega_cache_key(mtpr=mtpr, **route.key_args))
+        return None if mega is None else mega.m_tile(rows_per_rank, rows_per_rank)
 
 
-def mega_v2_m_tile(route, rows_per_rank: int) -> int | None:
-    """The Stage1 tile (``MegaMoEV2.m_tile``) of the instance a unified
-    decode step of ``rows_per_rank`` rows this rank selects (the route's
-    decode-capacity switch, ``_select_decode_mtpr_rows``); None while the
-    instance is not built: the query reads, never builds."""
-    mtpr = route.mtpr
-    if route.use_decode_capacity:
-        mtpr = _select_decode_mtpr_rows(rows_per_rank, mtpr)
-    mega = _MEGA_CACHE.get(_mega_cache_key(mtpr=mtpr, **route.key_args))
-    return None if mega is None else mega.m_tile(rows_per_rank, rows_per_rank)
+MEGA_V2 = MegaV2()
 
 
 class MegaFusedExperts:

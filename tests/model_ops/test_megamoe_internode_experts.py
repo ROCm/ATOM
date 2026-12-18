@@ -1007,7 +1007,7 @@ def test_the_method_builds_its_backend_for_the_scheduler_budget(
     assert method.routed_rows_wire is None
     assert not internode.built
 
-    del method.mega_impl  # the class's own: MegaMoEV2
+    method.mega_impl = flydsl.MEGA_V2
     method.init_prepare_finalize(layer)
     assert method.fused_experts._impl is flydsl.MEGA_V2
 

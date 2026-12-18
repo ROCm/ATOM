@@ -6,7 +6,8 @@ builds its MegaMoEV2 instances and asks AITER's fused-route query for.
 
 `atom.model_ops.moe` is imported against the stand-in AITER, so Pre Checkin
 (no AITER) runs this file. The MegaMoE module the method imports at call time
-is replaced by a fake that records the `quant` each call passes."""
+is replaced by a fake that records the `quant` each call passes; its
+MegaMoEV2 implementation answers the shared-stream question."""
 
 import pathlib
 import sys
@@ -31,17 +32,16 @@ def mega(monkeypatch):
     calls = SimpleNamespace(route=[], built=[])
     fake = ModuleType(MEGA_MODULE)
 
-    def mega_builds_fused_route(**kwargs):
-        calls.route.append(kwargs["quant"])
-        return True
+    class MegaV2:
+        def shared_stream_allowed(self, moe, layer, *, quant, **dims):
+            calls.route.append(quant)
+            return False
 
     class MegaFusedExperts:
         def __init__(self, layer, **kwargs):
             calls.built.append(kwargs["quant"])
 
-    fake.mega_builds_fused_route = mega_builds_fused_route
-    fake.mega_swiglu_limit = lambda layer: 0.0
-    fake.mega_act = lambda layer: "silu"
+    fake.MEGA_V2 = MegaV2()
     fake.MegaFusedExperts = MegaFusedExperts
     monkeypatch.setitem(sys.modules, MEGA_MODULE, fake)
     monkeypatch.delenv("ATOM_MEGA_MOE_QUANT", raising=False)
@@ -57,6 +57,7 @@ def _method():
     method.intermediate_size = 32
     method.moe = SimpleNamespace(max_num_tokens=256)
     method.get_fused_moe_quant_config = lambda layer: None
+    method.mega_impl = sys.modules[MEGA_MODULE].MEGA_V2
     return method
 
 

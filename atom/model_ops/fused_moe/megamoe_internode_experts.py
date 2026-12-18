@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """AITER MegaMoEInternode (two-node EP16 fused MoE): the implementation the Mega
 method and ``MegaFusedExperts`` run on gfx950 two-node EP16
-(``mega_impl.mega_impl_for``).
+(``atom.model_ops.moe.mega_impl_for``).
 
 ``moe_backend="mega"`` on two-node EP16 replaces dispatch + GEMM1 + activation +
 GEMM2 + combine of a SiLU-gated MXFP4 MoE layer with aiter's
