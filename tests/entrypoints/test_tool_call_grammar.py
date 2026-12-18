@@ -451,8 +451,8 @@ def test_a_ref_into_a_literal_carries_what_its_target_refers_to(target, x):
 
 
 def test_a_ref_into_a_definition_carries_what_its_other_branches_name():
-    """`#/$defs/L/anyOf/0` carries `L` but not `M`, which only `L`'s other
-    branch names: the compiler follows refs from the target alone."""
+    """`#/$defs/L/anyOf/0` carries all of `L`, and `M` that only `L`'s
+    other branch names."""
     params = {
         "type": "object",
         "properties": {

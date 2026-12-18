@@ -1042,6 +1042,26 @@ def test_a_ref_into_a_literal_carries_what_its_target_refers_to(controller, targ
     assert controller.compile(None, _strict_spec(parameters))
 
 
+def test_a_pointer_crosses_arrays_by_their_indices_only():
+    from atom.structured_output.dsml_grammar import node_at
+
+    root = {"a": [{"b": 1}, {"b": 2}]}
+    assert node_at(["a", "1", "b"], root) == 2
+    assert node_at(["a", "01", "b"], root) is None  # RFC 6901: no leading zero
+    assert node_at(["a", "\u00b2"], root) is None  # a superscript is no index
+
+
+def test_a_ref_into_a_definition_carries_what_its_other_branches_name(controller):
+    """`#/$defs/L/anyOf/0` carries all of `L`, and `M` that its other branch
+    names: the lexeme's safety check resolves every ref it carries."""
+    defs = {
+        "L": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/M"}]},
+        "M": {"type": "string"},
+    }
+    parameters = _strict_object({"a": {"$ref": "#/$defs/L/anyOf/0"}}, **{"$defs": defs})
+    assert controller.compile(None, _strict_spec(parameters))
+
+
 def test_parameters_taking_one_enum_share_its_rule():
     """An enum behind a reference is one rule, not a copy per parameter."""
     from atom.structured_output.dsml_grammar import dsml_grammar

@@ -360,7 +360,9 @@ def node_at(path: list[str], root: Any) -> Any:
     too, as `referencing` and the grammar compiler resolve it, or None."""
     node = root
     for part in path:
-        if isinstance(node, list) and part.isdecimal() and int(part) < len(node):
+        # RFC 6901: an array index has no leading zero (`01` names nothing).
+        index = part.isdecimal() and (part == "0" or part[0] != "0")
+        if isinstance(node, list) and index and int(part) < len(node):
             node = node[int(part)]
         elif isinstance(node, dict) and part in node:
             node = node[part]
@@ -378,9 +380,9 @@ def reached_defs(
     """``carried`` (the root's `$defs` / `definitions`) cut to the
     definitions ``schema``'s refs reach, directly or through other refs (``#``
     included): what a JSON value's lexeme must carry to compile on its own.
-    A ref carries the definition it enters and is read at its target, even
-    inside a literal (`#/$defs/X/default`) or across an array: the compiler
-    resolves only the refs it follows from there. A ref by anchor, or a
+    A ref carries the whole definition it enters, with what all of it refers
+    to, and is read at its target too, even inside a literal
+    (`#/$defs/X/default`) or across an array. A ref by anchor, or a
     `$dynamicRef`, carries them all. Each node is read
     once; ``spend`` is charged with the work (arguments may share a large
     target)."""
@@ -407,6 +409,9 @@ def reached_defs(
             defs = carried.get(path[0]) if path else None
             if len(path) > 1 and isinstance(defs, dict) and path[1] in defs:
                 reached[path[0]][path[1]] = defs[path[1]]
+                # All of it: DSML's lexeme passes the safety check, which
+                # resolves every ref in the definitions it carries.
+                stack.append(defs[path[1]])
             stack.append(node_at(path, root))
         for key, value in node.items():
             if key in _NAME_MAPS and isinstance(value, dict):
