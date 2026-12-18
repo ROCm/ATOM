@@ -89,6 +89,9 @@ def test_unplaced_layer_allocates_no_redundant_weights(
         )
     if refused:
         return
+    # Routing folds routed_scaling_factor exactly where the shared expert is
+    # fused, here a LOCAL_REPLICA the dispatch appends after routing.
+    assert layer.routing_folds_routed_scale is fused
     # A fused LOCAL_REPLICA takes one more slot on every rank.
     slots = (52 if enable_eplb else 48) + fused
     assert layer.num_redundant_experts == (32 if enable_eplb else 0)

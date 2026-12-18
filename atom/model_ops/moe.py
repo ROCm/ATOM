@@ -570,6 +570,19 @@ def get_max_tokens_across_dispatchers(input: torch.Tensor) -> int:
     return input.item()
 
 
+def routing_folds_routed_scale(layer) -> bool:
+    """Whether ``routed_scaling_factor`` is folded into the routing weights
+    (the sigmoid route) rather than applied by the model afterwards: when the
+    layer fuses its shared expert into the routed table, whether routing
+    appends the shared column itself (LEGACY_AITER) or the all2all dispatch
+    appends it later (LOCAL_REPLICA / EPLB_ROUTED). Decided once per layer at
+    construction (`FusedMoE.routing_folds_routed_scale`) for the routes that go
+    through `_select_logical`, which pass it to the route; MiniMax-M3's block
+    reads it to skip its own scaling in `combine`. TP MegaMoE's `_topk_routes`
+    always folds the factor on its own."""
+    return layer.num_fused_shared_experts > 0
+
+
 def _select_logical(
     layer: torch.nn.Module,
     x: torch.Tensor,
@@ -594,6 +607,7 @@ def _select_logical(
         num_fused_shared_experts=num_fused_shared_experts,
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
+        fold_routed_scale=layer.routing_folds_routed_scale,
     )
 
 
@@ -2304,6 +2318,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             x,
             router_logits,
             layout.num_routed,
+            # The all2all layouts append the shared column in `place_experts`;
+            # the routed scale is still folded (`routing_folds_routed_scale`).
             0 if layout.uses_all2all_fusion else layer.num_fused_shared_experts,
         )
 
@@ -4066,6 +4082,7 @@ class FusedMoE(torch.nn.Module):
         )
         if self.moe_parallel_config.use_mori_kernels:
             refuse_unsupported_local_replica(self.expert_layout)
+        self.routing_folds_routed_scale = routing_folds_routed_scale(self)
         # Dispatch space: the id bound the kernels see, not the routed width.
         self.global_num_experts = self.expert_layout.num_physical
         self.num_redundant_experts = self.expert_layout.num_redundant
@@ -6033,7 +6050,12 @@ class FusedMoE(torch.nn.Module):
         num_fused_shared_experts: int = 0,
         fused_shared_experts_scoring_func: str | None = None,
         routed_scaling_factor: float = 1.0,
+        fold_routed_scale: bool = False,
     ):
+        # fold_routed_scale (`routing_folds_routed_scale`): the non-grouped
+        # sigmoid route folds routed_scaling_factor even when the shared column
+        # is appended later by the dispatch. Grouped top-k always folds it and
+        # softmax never takes it, so neither reads this flag.
 
         # custom_routing_function takes precedence (e.g. DeepSeek-V4 hash routing
         # in the first 3 layers, where topk_ids are looked up from a per-token
@@ -6101,11 +6123,14 @@ class FusedMoE(torch.nn.Module):
                         device=router_logits.device,
                     )
 
-                # MiniMax-M3 applies the routed scale outside MoE when shared
-                # experts are not fused; DeepSeek-V4 folds it into routing.
+                # MiniMax-M3 applies the routed scale outside MoE unless its
+                # shared expert is fused (here or by the all2all dispatch:
+                # `routing_folds_routed_scale`); DeepSeek-V4 folds it into routing.
                 route_scale = (
                     routed_scaling_factor
-                    if fuse_shared or scoring_func == "sqrtsoftplus"
+                    if fuse_shared
+                    or fold_routed_scale
+                    or scoring_func == "sqrtsoftplus"
                     else 1.0
                 )
                 topk_gating(
