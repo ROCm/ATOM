@@ -137,11 +137,12 @@ class _AtomCausalLMBaseForSglang(nn.Module):
         # Under SGLang dp-attention, ATOM runtime interprets non-MoE modules
         # like lm_head with tp=1 semantics, so plugin logits must not perform
         # an extra TP all-gather after local lm_head matmul.
+        self._logits_skip_all_gather = bool(
+            self.atom_config.enable_dp_attention or handles_all_gather
+        )
         self.logits_processor = LogitsProcessor(
             config,
-            skip_all_gather=bool(
-                self.atom_config.enable_dp_attention or handles_all_gather
-            ),
+            skip_all_gather=self._logits_skip_all_gather,
         )
         self.load_lm_head_from_target = getattr(
             self.model, "load_lm_head_from_target", False
@@ -192,7 +193,8 @@ class _AtomCausalLMBaseForSglang(nn.Module):
     def _rebind_logits_head(self, model: nn.Module) -> None:
         self.logits_head, handles_all_gather = self._resolve_logits_head(model)
         new_skip = bool(self.atom_config.enable_dp_attention or handles_all_gather)
-        if self.logits_processor.skip_all_gather != new_skip:
+        if new_skip != self._logits_skip_all_gather:
+            self._logits_skip_all_gather = new_skip
             self.logits_processor = LogitsProcessor(
                 self.config, skip_all_gather=new_skip
             )

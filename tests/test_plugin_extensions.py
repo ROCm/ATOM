@@ -807,14 +807,15 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
         "LogitsProcessor",
         lambda config, skip_all_gather=False: (
             rebuilt_processors.append(skip_all_gather),
-            types.SimpleNamespace(skip_all_gather=skip_all_gather),
+            object(),
         )[1],
     )
     base_owner = types.SimpleNamespace(
         config=types.SimpleNamespace(),
         model=orig_base,
         logits_head=orig_base.lm_head,
-        logits_processor=types.SimpleNamespace(skip_all_gather=True),
+        logits_processor=object(),
+        _logits_skip_all_gather=True,
         atom_tbo_wrapper=types.SimpleNamespace(model=orig_base),
         atom_config=cfg,
         model_arch="FakeSglArch",
@@ -831,7 +832,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert isinstance(base_owner.model, ReplacedLM)
     assert base_owner.model("tok") == ("installed_lm_called", ("tok",))
     assert base_owner.logits_head is base_owner.model.lm_head
-    assert base_owner.logits_processor.skip_all_gather is False
+    assert base_owner._logits_skip_all_gather is False
     assert rebuilt_processors == [False]
     assert base_owner.atom_tbo_wrapper.model is base_owner.model
     assert tbo_rebuilt == [base_owner.model]
