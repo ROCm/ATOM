@@ -780,7 +780,9 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
             )
             from atom.plugin.prepare import install_extension_model
 
-            atom_model = install_extension_model(atom_model, atom_model.atom_config)
+            atom_model = install_extension_model(
+                atom_model, atom_model.atom_config, allow_replace=False
+            )
             named = dict(atom_model.named_parameters(remove_duplicate=False))
             required = {
                 W.embedding: "model.embed_tokens.weight",

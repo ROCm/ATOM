@@ -565,6 +565,7 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             self.model.hot_token_id = None
             return result
 
+        from atom import extensions
         from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
         orig_model = self.model
@@ -572,11 +573,17 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             loaded, installed = load_and_install_model_in_plugin_mode(
                 orig_model, self.atom_config, prefix="model."
             )
-            if installed is not orig_model:
-                self.model = installed
-                self.logits_head, _ = self._resolve_logits_head(installed)
-                if self.atom_tbo_wrapper is not None:
-                    self.atom_tbo_wrapper = SGLangPluginUBatchWrapper(installed)
+            if installed is not orig_model or extensions.loaded_extensions():
+                if installed is not orig_model:
+                    self.model = installed
+                    if self.atom_tbo_wrapper is not None:
+                        self.atom_tbo_wrapper = SGLangPluginUBatchWrapper(installed)
+                self.logits_head, handles_all_gather = self._resolve_logits_head(
+                    self.model
+                )
+                self.logits_processor.skip_all_gather = bool(
+                    self.atom_config.enable_dp_attention or handles_all_gather
+                )
         return loaded
 
 

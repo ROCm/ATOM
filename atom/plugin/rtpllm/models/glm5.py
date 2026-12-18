@@ -795,7 +795,9 @@ class ATOMGlm5Moe(DeepSeekV2):
             self._assert_norm_weights_loaded(atom_model)
             from atom.plugin.prepare import install_extension_model
 
-            atom_model = install_extension_model(atom_model, atom_config)
+            atom_model = install_extension_model(
+                atom_model, atom_config, allow_replace=False
+            )
             self._inject_rtp_projection_weights(atom_model)
         finally:
             torch.set_default_dtype(old_default_dtype)

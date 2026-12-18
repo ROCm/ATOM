@@ -1311,6 +1311,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 raise ValueError(f"{self.model_arch} draft model path is missing.")
 
         orig_model = self.model
+        orig_param_ids = _snapshot_param_ids(orig_model, prefix="model.")
         loaded_weights_record, installed_model = load_and_install_model_in_plugin_mode(
             orig_model,
             self.atom_config,
@@ -1323,7 +1324,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         )
         if installed_model is not orig_model:
             loaded_weights_record = _remap_loaded_weight_names(
-                loaded_weights_record, orig_model, installed_model, prefix="model."
+                loaded_weights_record, orig_param_ids, installed_model, prefix="model."
             )
             self.model = installed_model
         if self.is_eagle3_draft_model:
@@ -1382,9 +1383,18 @@ class ATOMForCausalLM(ATOMModelBase, VllmModelForTextGeneration): ...
 class ATOMMoEForCausalLM(ATOMModelBase, VllmModelForTextGeneration): ...
 
 
+def _snapshot_param_ids(model: object, *, prefix: str = "model.") -> dict[str, int]:
+    """Snapshot ``prefixed_name -> id(param)`` before an extension installer runs,
+    so parameter movement into a replacement hierarchy preserves exact loaded tracking.
+    """
+    if not isinstance(model, nn.Module):
+        return {}
+    return {f"{prefix}{name}": id(param) for name, param in model.named_parameters()}
+
+
 def _remap_loaded_weight_names(
     loaded_weights: set[str],
-    orig_model: object,
+    orig_param_ids: dict[str, int],
     installed_model: object,
     *,
     prefix: str = "model.",
@@ -1392,18 +1402,12 @@ def _remap_loaded_weight_names(
     """Translate ``loaded_weights`` names by parameter identity when an extension
     installer wraps/replaces ``self.model`` with a different ``nn.Module`` hierarchy,
     so vLLM's strict post-load parameter check tracks the exact loaded tensors."""
-    if not (
-        isinstance(orig_model, nn.Module) and isinstance(installed_model, nn.Module)
-    ):
+    if not orig_param_ids or not isinstance(installed_model, nn.Module):
         return loaded_weights
-    orig_params = dict(orig_model.named_parameters())
-    orig_names = {f"{prefix}{n}" for n in orig_params} | set(orig_params)
     loaded_param_ids = {
-        id(param)
-        for name, param in orig_params.items()
-        if f"{prefix}{name}" in loaded_weights or name in loaded_weights
+        pid for name, pid in orig_param_ids.items() if name in loaded_weights
     }
-    remapped = {name for name in loaded_weights if name not in orig_names}
+    remapped = {name for name in loaded_weights if name not in orig_param_ids}
     for name, param in installed_model.named_parameters():
         if id(param) in loaded_param_ids:
             remapped.add(f"{prefix}{name}")
@@ -1420,6 +1424,7 @@ class ATOMForConditionalGeneration(
         from atom.plugin.prepare import install_extension_model
 
         orig_model = self.model
+        orig_param_ids = _snapshot_param_ids(orig_model, prefix="model.")
         loaded = orig_model.load_weights(weights)
         installed_model = install_extension_model(
             orig_model,
@@ -1428,7 +1433,7 @@ class ATOMForConditionalGeneration(
         )
         if installed_model is not orig_model:
             loaded = _remap_loaded_weight_names(
-                loaded, orig_model, installed_model, prefix="model."
+                loaded, orig_param_ids, installed_model, prefix="model."
             )
             self.model = installed_model
         return loaded

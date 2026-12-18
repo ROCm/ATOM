@@ -644,7 +644,8 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
 
     _register_fake_installer(monkeypatch, "FakeSglArch", replacing_installer)
     cfg = types.SimpleNamespace(
-        hf_config=types.SimpleNamespace(architectures=["FakeSglArch"])
+        hf_config=types.SimpleNamespace(architectures=["FakeSglArch"]),
+        enable_dp_attention=False,
     )
 
     with atom_under_stubs() as load_mod:
@@ -667,6 +668,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     base_owner = types.SimpleNamespace(
         model=orig_base,
         logits_head=orig_base.lm_head,
+        logits_processor=types.SimpleNamespace(skip_all_gather=True),
         atom_tbo_wrapper=types.SimpleNamespace(model=orig_base),
         atom_config=cfg,
         model_arch="FakeSglArch",
@@ -680,6 +682,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert isinstance(base_owner.model, ReplacedLM)
     assert base_owner.model("tok") == ("installed_lm_called", ("tok",))
     assert base_owner.logits_head is base_owner.model.lm_head
+    assert base_owner.logits_processor.skip_all_gather is False
     assert base_owner.atom_tbo_wrapper.model is base_owner.model
     assert tbo_rebuilt == [base_owner.model]
     assert sglang_seen == [True]
@@ -776,10 +779,11 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     q35_cfg_ok = types.SimpleNamespace(
         hf_config=types.SimpleNamespace(architectures=["FakeQ35InPlace"])
     )
-    q35_lm = types.SimpleNamespace(patched=False)
+    q35_lm = types.SimpleNamespace(patched=False, model=object(), lm_head=object())
     q35_owner_ok = types.SimpleNamespace(
         atom_config=q35_cfg_ok,
-        model=types.SimpleNamespace(_atom_lm=q35_lm),
+        model=types.SimpleNamespace(_atom_lm=q35_lm, model=None),
+        lm_head=None,
     )
     loaded = (
         q35_mod._Qwen3_5ConditionalGenerationSglangBase._load_weights_in_plugin_mode(
@@ -788,6 +792,8 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     )
     assert loaded == {"loaded.weight"}
     assert q35_lm.patched is True and in_place_hits == [True]
+    assert q35_owner_ok.model.model is q35_lm.model
+    assert q35_owner_ok.lm_head is q35_lm.lm_head
 
     q35_owner_replace = types.SimpleNamespace(
         atom_config=cfg,

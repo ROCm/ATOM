@@ -388,6 +388,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         del weights
+        from atom import extensions
         from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
         orig_lm = self._atom_lm
@@ -403,6 +404,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
                 # Preserve non-registering alias (see __init__) so state_dict()
                 # never gains duplicate parameter subtrees.
                 self.__dict__["_atom_lm"] = installed
+            if installed is not orig_lm or extensions.loaded_extensions():
                 self.model = installed.model
                 self.lm_head = installed.lm_head
         return loaded

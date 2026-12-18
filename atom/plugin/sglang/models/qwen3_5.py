@@ -475,6 +475,7 @@ class _Qwen3_5ConditionalGenerationSglangBase:
         weights_mapper: WeightsMapper | None = None,
         load_fused_expert_weights_fn=None,
     ) -> set[str]:
+        from atom import extensions
         from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
@@ -487,6 +488,9 @@ class _Qwen3_5ConditionalGenerationSglangBase:
                 weights_mapper=weights_mapper,
                 load_fused_expert_weights_fn=load_fused_expert_weights_fn,
             )
+            if extensions.loaded_extensions():
+                self.model.model = self.model._atom_lm.model
+                self.lm_head = self.model._atom_lm.lm_head
             return loaded
 
     @property
