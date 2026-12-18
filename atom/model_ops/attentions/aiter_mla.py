@@ -3310,7 +3310,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _fp4_prefill_plane_capacity(self) -> int:
         """fp32 elements of the logits plane the FP4 prefill bands against, 0
         for none: a step's rows (a PCP rank's) at the model length, within the
-        budget.
+        budget; under the TP split (`_index_prefill_tp_world`) a TP rank's
+        share of them, the most `_prefill_fp4_row_split` hands one rank.
         Not a pooled indexer's, which scores its prefill as concat rows, nor
         DCP's, whose ranks score their share in bands of the budget alone.
         Sized at the raw model length, not ``aligned_spans`` as the FP8 plane
@@ -3320,7 +3321,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
         ):
             return 0
-        rows = cdiv(self.max_num_batched_tokens, get_pcp_world_size())
+        rows = cdiv(
+            cdiv(self.max_num_batched_tokens, get_pcp_world_size()),
+            self._index_prefill_tp_world,
+        )
         return plane_capacity(rows, self.model_runner.config.max_model_len)
 
     def _plan_concat_passes(self, bs, row_ends, pcp_split, has_cached, group, prefix):
