@@ -43,8 +43,7 @@ from atom.model_ops.qwen4_exp.ops.moe_decode import moe_decode_single_token
 from atom.model_ops.qwen4_exp.ple_layer import Qwen4ExpPLELayer
 from atom.model_ops.qwen4_exp.qsa_attention import (
     Qwen4ExpAttention,
-    live_prefill_tokens,
-    pad_rows_to,
+    live_ple_delta,
 )
 from atom.model_ops.qwen4_exp.sp_sdma import (
     PendingReduceScatter,
@@ -1046,16 +1045,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         """The PLE contribution. It reads per-request starts and the n-gram /
         convolution state, so a token graph's eager region (`_ple_region`).
         A prefill padded to a token-graph bucket runs its scheduled rows,
-        which lead the bucket; the pad rows' contribution is zero."""
-        forward_context = get_forward_context()
-        ple_metadata = getattr(forward_context.attn_metadata, "ple_metadata", None)
-        if ple_metadata is not None:
-            rows = hidden_states.shape[0]
-            live = live_prefill_tokens(forward_context.context, rows)
-            out = self.ple.forward_with_state(
-                hidden_states[:live], input_ids.reshape(-1)[:live], ple_metadata
-            )
-            return pad_rows_to(out, rows)
+        which lead the bucket (`live_ple_delta`)."""
+        delta = live_ple_delta(self.ple, hidden_states, input_ids)
+        if delta is not None:
+            return delta
         starts = torch.tensor(
             [0, hidden_states.shape[0]], device=hidden_states.device, dtype=torch.int32
         )

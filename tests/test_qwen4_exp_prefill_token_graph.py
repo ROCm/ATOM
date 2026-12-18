@@ -233,19 +233,13 @@ def _model_source(*names):
     return [found[n] for n in names]
 
 
-def _ple_delta(m, step):
-    """`Qwen4ExpDecoderLayer._ple_delta`, compiled against ``step`` as the
-    forward context."""
-    (delta,) = _model_source("_ple_delta")
-    scope = {
-        "torch": torch,
-        "get_forward_context": lambda: step,
-        "live_prefill_tokens": m.qsa.live_prefill_tokens,
-        "pad_rows_to": m.qsa.pad_rows_to,
-    }
-    code = compile(ast.Module([delta], []), str(_MODEL), "exec")
-    exec(code, scope)  # noqa: S102 - only AST nodes from this repository's source
-    return scope["_ple_delta"]
+def _ple_step(monkeypatch, m, metadata, is_prefill=True, scheduled=0):
+    """Make the forward context a step with ``metadata`` as its PLE metadata."""
+    step = SimpleNamespace(
+        attn_metadata=SimpleNamespace(ple_metadata=metadata),
+        context=SimpleNamespace(is_prefill=is_prefill, scheduled_tokens=scheduled),
+    )
+    monkeypatch.setattr(m.qsa, "get_forward_context", lambda: step)
 
 
 class _RecordingPle:
@@ -259,39 +253,116 @@ class _RecordingPle:
         return hidden_states * 3 + input_ids.reshape(-1, 1)
 
 
-def test_a_padded_prefill_runs_its_scheduled_rows_through_the_ple(m):
+def test_a_padded_prefill_runs_its_scheduled_rows_through_the_ple(monkeypatch, m):
     live, bucket = 5, 8
     hidden = torch.randn(bucket, 2 * D)
     ids = torch.arange(bucket)
     metadata = object()
 
-    def run(rows_hidden, rows_ids, scheduled):
-        step = SimpleNamespace(
-            attn_metadata=SimpleNamespace(ple_metadata=metadata),
-            context=SimpleNamespace(is_prefill=True, scheduled_tokens=scheduled),
-        )
-        layer = SimpleNamespace(ple=_RecordingPle())
-        return _ple_delta(m, step)(layer, rows_hidden, rows_ids), layer.ple.calls
+    def run(rows_hidden, rows_ids):
+        _ple_step(monkeypatch, m, metadata, scheduled=live)
+        ple = _RecordingPle()
+        return m.qsa.live_ple_delta(ple, rows_hidden, rows_ids), ple.calls
 
-    out, (call,) = run(hidden, ids, live)
+    out, (call,) = run(hidden, ids)
     assert call[0].shape[0] == call[1].shape[0] == live and call[2] is metadata
-    reference, _ = run(hidden[:live], ids[:live], live)
+    reference, _ = run(hidden[:live], ids[:live])
     assert out.shape == hidden.shape
     torch.testing.assert_close(out[:live], reference)
     assert not out[live:].any()
 
     # A decode, and an eager prefill, hand it every row.
     for is_prefill, scheduled in ((False, live), (True, bucket)):
-        step = SimpleNamespace(
-            attn_metadata=SimpleNamespace(ple_metadata=metadata),
-            context=SimpleNamespace(is_prefill=is_prefill, scheduled_tokens=scheduled),
+        _ple_step(monkeypatch, m, metadata, is_prefill, scheduled)
+        ple = _RecordingPle()
+        assert m.qsa.live_ple_delta(ple, hidden, ids).shape == hidden.shape
+        assert ple.calls[0][0].shape[0] == bucket
+
+
+def test_a_forward_without_ple_metadata_takes_the_profiling_path(monkeypatch, m):
+    _ple_step(monkeypatch, m, None)
+    ple = _RecordingPle()
+    assert m.qsa.live_ple_delta(ple, torch.randn(8, 2 * D), torch.arange(8)) is None
+    assert not ple.calls
+
+
+# ---------------------------------------------------------- QSA forward --
+
+
+class _ForwardLayer:
+    """A QSA layer whose projections are identities around a spied `_core`."""
+
+    num_heads, num_kv_heads, head_dim = H, 1, D
+    q_size, kv_size = H * D, D
+    rotary_emb = None
+
+    def __init__(self):
+        self.cores = []
+
+    def qkv_proj(self, hidden_states):
+        rows = hidden_states.shape[0]
+        return (
+            torch.arange(rows * (2 * self.q_size + 2 * self.kv_size))
+            .view(rows, -1)
+            .float()
         )
-        layer = SimpleNamespace(ple=_RecordingPle())
-        assert _ple_delta(m, step)(layer, hidden, ids).shape == hidden.shape
-        assert layer.ple.calls[0][0].shape[0] == bucket
+
+    def qk_norm(self, q, k):
+        return q, k
+
+    def o_proj(self, x):
+        return x
+
+    def _core(self, query, key, value, hidden_states, positions, rows=None):
+        self.cores.append((query, key, value, hidden_states, positions, rows))
+        return torch.ones_like(query)
+
+
+@pytest.mark.parametrize("rows", [None, "shard"])
+def test_the_qsa_forward_runs_its_core_through_the_eager_region(monkeypatch, m, rows):
+    """`forward` hands `_core` its query, key and value: through
+    `_qsa_core_region` (a token graph's break) on an unsharded forward,
+    directly on a sequence-parallel one, whose sharding the region does not
+    take."""
+    monkeypatch.setattr(m.qsa, "qsa_apply_mrope", lambda rope, pos, q, k: (q, k))
+    monkeypatch.setattr(m.qsa, "is_per_token_fp8_linear", lambda proj: False)
+    monkeypatch.setattr(m.qsa, "sigmoid_mul", lambda x, gate: x)
+    regions = []
+    region = m.qsa._qsa_core_region
+
+    def spy(*args):
+        regions.append(args)
+        return region(*args)
+
+    monkeypatch.setattr(m.qsa, "_qsa_core_region", spy)
+    layer = _ForwardLayer()
+    hidden, positions = torch.randn(8, 2 * D), torch.arange(8)
+    out = m.qsa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)
+
+    (core,) = layer.cores
+    assert len(regions) == (rows is None)
+    assert core[5] == rows and core[3] is hidden and core[4] is positions
+    assert core[0].shape == (8, H, D) and core[1].shape == core[2].shape == (8, 1, D)
+    assert torch.equal(out, torch.ones(8, H * D))
 
 
 # ------------------------------------------------------------------ model --
+
+
+def _calls(node):
+    return {ast.unparse(n.func) for n in ast.walk(node) if isinstance(n, ast.Call)}
+
+
+def test_the_decoder_layer_adds_the_ple_through_its_eager_region():
+    """The model module needs the GPU stack to import, so its wiring is read
+    from source: `_apply_ple` adds `_ple_region`, which runs `_ple_delta`,
+    which takes the live rows through `live_ple_delta` (tested above)."""
+    apply, delta, region = _model_source("_apply_ple", "_ple_delta", "_ple_region")
+    assert ast.unparse(apply.body[-1]) == (
+        "return hidden_states + _ple_region(self, hidden_states, input_ids)"
+    )
+    assert "layer._ple_delta" in _calls(region)
+    assert "live_ple_delta" in _calls(delta)
 
 
 def test_the_model_records_its_prefill_buckets_apart_from_its_decode_ones():

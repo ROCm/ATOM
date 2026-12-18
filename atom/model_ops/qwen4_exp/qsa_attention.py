@@ -683,7 +683,9 @@ class Qwen4ExpAttention(nn.Module):
         )
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         if rows is None:
-            attn_out = _qsa_core_region(self, query, key, value, hidden_states, positions)
+            attn_out = _qsa_core_region(
+                self, query, key, value, hidden_states, positions
+            )
         else:
             attn_out = self._core(query, key, value, hidden_states, positions, rows)
 
@@ -880,6 +882,24 @@ def live_prefill_tokens(context, rows: int) -> int:
         return rows
     scheduled = context.scheduled_tokens
     return scheduled if 0 < scheduled < rows else rows
+
+
+def live_ple_delta(ple, hidden_states, input_ids):
+    """The stateful PLE contribution of the forward's live rows, or None for a
+    forward without PLE metadata (a profiling or capture pass). A prefill
+    padded to a token-graph bucket hands ``ple`` its scheduled rows, which
+    lead the bucket (`live_prefill_tokens`); the pad rows' contribution is
+    zero."""
+    forward_context = get_forward_context()
+    ple_metadata = getattr(forward_context.attn_metadata, "ple_metadata", None)
+    if ple_metadata is None:
+        return None
+    rows = hidden_states.shape[0]
+    live = live_prefill_tokens(forward_context.context, rows)
+    out = ple.forward_with_state(
+        hidden_states[:live], input_ids.reshape(-1)[:live], ple_metadata
+    )
+    return pad_rows_to(out, rows)
 
 
 def pad_rows_to(x: torch.Tensor, rows: int) -> torch.Tensor:
