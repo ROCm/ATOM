@@ -256,9 +256,13 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(
 # -- tp_multinode, a worker node's TP ranks -------------------------------
 
 
-def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
+@pytest.mark.parametrize("torch_profiler_dir", [None, "/tmp/prof"])
+def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(
+    monkeypatch, torch_profiler_dir
+):
     import atom.config
 
+    monkeypatch.setenv(PROF, "0")
     store = dist.TCPStore("127.0.0.1", 0, is_master=True)
     port = store.port
     info = {
@@ -267,7 +271,10 @@ def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
         "engine_id": "e",
         "env": {},
         "args": (
-            SimpleNamespace(parallel_config=SimpleNamespace(), torch_profiler_dir=None),
+            SimpleNamespace(
+                parallel_config=SimpleNamespace(),
+                torch_profiler_dir=torch_profiler_dir,
+            ),
         ),
         "handle": None,
         "runner": "pkg.ModelRunner",
@@ -291,6 +298,7 @@ def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
         assert tp_multinode.serve_remote_tp_ranks(args) == 0
     assert recorder.at_start == ["0"] * 4
     assert recorder.xfer_at_start == [XFER_NEVER] * 4
+    assert recorder.prof_at_start == ["1" if torch_profiler_dir else "0"] * 4
     assert VAR not in os.environ
     assert XFER not in os.environ
 
