@@ -135,3 +135,23 @@ def test_other_rows_and_inputs_keep_the_separate_steps(ropes):
 def test_without_the_aiter_op(monkeypatch):
     monkeypatch.setattr(attention, "inverse_rope_group_gemv", None)
     assert not attention._woa_rope_fusable(HEADS, HEAD_DIM, GROUPS, RANK)
+
+
+@pytest.mark.parametrize(
+    "arch, cus, fusable",
+    [
+        ("gfx942:sramecc+:xnack-", 80, True),
+        ("gfx942:sramecc+:xnack-", 304, False),
+        ("gfx950:sramecc+:xnack-", 80, False),
+    ],
+)
+def test_only_the_80_cu_gfx942_fuses(monkeypatch, arch, cus, fusable):
+    monkeypatch.setattr(attention, "inverse_rope_group_gemv", Mock())
+    monkeypatch.setattr(
+        attention, "INVERSE_ROPE_GROUP_GEMV_SHAPE", (HEADS, HEAD_DIM, 64, GROUPS, RANK)
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    props = SimpleNamespace(gcnArchName=arch, multi_processor_count=cus)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    assert attention._woa_rope_fusable(HEADS, HEAD_DIM, GROUPS, RANK) is fusable
