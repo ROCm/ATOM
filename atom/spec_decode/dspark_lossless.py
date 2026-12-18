@@ -191,14 +191,9 @@ class DSparkLossless:
                 "by construction and the probability-ratio rule is exact, so "
                 "there is no defensible way to apply both. Turn one off."
             )
-        if drafter.speculative_config.synthetic_acceptance_rates is not None:
-            # The synthetic accept pattern replaces every verify, so the q the
-            # sampled draft stores would never be read.
-            raise ValueError(
-                "ATOM_SPEC_LOSSLESS_SAMPLING and synthetic_acceptance_rates are "
-                "mutually exclusive: synthetic acceptance replaces the verify, "
-                "so the probability-ratio rule would never run. Turn one off."
-            )
+        # Forced acceptance (``synthetic_acceptance_rates``) arms too: the
+        # sampled draft and the whole ratio verify run, only its accept
+        # decision following the rates (`RejectionSampler.verify`).
         return cls(drafter)
 
     def __init__(self, drafter):
@@ -300,6 +295,16 @@ class DSparkLossless:
                     else f"1 of {shard.tp_size} vocab shards"
                 ),
             )
+            if drafter.speculative_config.synthetic_acceptance_rates is not None:
+                # Forced acceptance keeps the sampled draft and the whole
+                # probability-ratio verify; only the accept decision follows
+                # the rates (`chain_speculative_sampling_from_renorm`).
+                logger.info(
+                    "Lossless speculative sampling under forced acceptance: "
+                    "requests keep their sampling, the draft samples and the "
+                    "ratio verify runs; the accepted count follows the "
+                    "configured rates."
+                )
 
     def stage(
         self,

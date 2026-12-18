@@ -424,11 +424,14 @@ def verify(
     noise_stream_ids=None,
     num_vocab_shards=1,
     num_padded_tokens=3,
+    synthetic=None,
     **args,
 ):
     """`ratio_verify` on `verify_batch` arguments: the verify of the store
     ``q`` at Philox ``step`` under these filters, by the block rule where
-    ``block``; ``q`` None is a store no request reads (every row base -1);
+    ``block``, under forced acceptance where ``synthetic`` (each draft
+    position's conditional rate, `RatioVerifyInputs.synthetic_rates`) is
+    given; ``q`` None is a store no request reads (every row base -1);
     ``noise_stream_ids`` None puts every request on stream 0. The logits as the
     LM head lays them, ``num_vocab_shards`` vocab shards, the all2all's
     receive buffer ``num_padded_tokens`` tokens past the step's
@@ -460,6 +463,7 @@ def verify(
             top_ps=top_ps,
             scratch=args["ratio_scratch"],
             block=block,
+            synthetic_rates=None if synthetic is None else tuple(synthetic),
         ),
         steps,
     )
@@ -798,12 +802,19 @@ def _sample_reference(p_row, q_row, stored_ids, weight, u):
 _H_RTOL = 1e-4
 
 
-def _block_reference(q_x, p_x, p_f, q_dense, coins, cut_near):
+def _block_reference(q_x, p_x, p_f, q_dense, coins, cut_near, forced_stop=None):
     """``(tau, w_tau, near)`` of one request under the block rule (see
     `ratio_verify_reference`): position j's q(x_j), p_f(x_j), p_f, dense q,
-    accept coin, and whether its cut is undecided."""
+    accept coin, and whether its cut is undecided; ``tau`` ``forced_stop``
+    where given (forced acceptance), only ``w_tau`` the rule's."""
     weight, tau, weight_at_tau, near = 1.0, 0, 1.0, False
     n = len(q_x)
+    if forced_stop is not None:
+        for j in range(forced_stop):
+            q, p = q_x[j], p_x[j]
+            weight = min(weight * p / q, 1.0) if q > 0 else 0.0
+            near = near or cut_near[j]
+        return forced_stop, weight, near
     for j in range(n):
         q, p = q_x[j], p_x[j]
         weight = min(weight * p / q, 1.0) if q > 0 else 0.0
@@ -838,10 +849,11 @@ def _stored_q(q, vocab_size) -> _StoredQ:
     return _StoredQ(dense, ids)
 
 
-def _sampled_request(pf, drafts, stored, q_base, coins, block):
+def _sampled_request(pf, drafts, stored, q_base, coins, block, forced_stop=None):
     """``(stop, weight, near)`` of a sampled request's walk: position j's
     ``pf.p_f[j]`` and ``drafts[j]``, its q from ``stored`` at row ``q_base +
-    j`` (0 throughout where ``q_base`` < 0)."""
+    j`` (0 throughout where ``q_base`` < 0); under forced acceptance it stops
+    at ``forced_stop``, the block rule's weight there."""
     n = len(drafts)
     has_q = q_base >= 0
     q_dense = [
@@ -852,7 +864,9 @@ def _sampled_request(pf, drafts, stored, q_base, coins, block):
     p_x = [float(pf.p_f[j, x]) for j, x in enumerate(drafts)]
     cut_near = pf.near.tolist()
     if block and has_q:
-        return _block_reference(q_x, p_x, pf.p_f, q_dense, coins, cut_near)
+        return _block_reference(q_x, p_x, pf.p_f, q_dense, coins, cut_near, forced_stop)
+    if forced_stop is not None:
+        return forced_stop, 1.0, any(cut_near[: forced_stop + 1])
     near = False
     for j in range(n):
         u_q = coins[j] * q_x[j]
@@ -865,8 +879,25 @@ def _sampled_request(pf, drafts, stored, q_base, coins, block):
     return n, 1.0, near
 
 
+def forced_stop_reference(coins, synthetic) -> int:
+    """Where forced acceptance stops a request of ``len(coins)`` drafts: its
+    first draft whose accept coin is not below its position's conditional
+    rate (``synthetic``; a position past them keeps nothing)."""
+    for j, u in enumerate(coins):
+        if not (j < len(synthetic) and u < synthetic[j]):
+            return j
+    return len(coins)
+
+
 def ratio_verify_reference(
-    args, q, step, top_ks=None, top_ps=None, block=False, noise_stream_ids=None
+    args,
+    q,
+    step,
+    top_ks=None,
+    top_ps=None,
+    block=False,
+    noise_stream_ids=None,
+    synthetic=None,
 ):
     """The ratio verify of `verify_batch` ``args`` over the store ``q`` at
     Philox ``step``, under per-request filters (or None), in fp64 torch from
@@ -894,7 +925,15 @@ def ratio_verify_reference(
     position it stops at it emits `_sample_reference`'s sample from
     ``relu(w p_f - q)`` (q 0 past the drafts, so the bonus token's p_f), or
     that token's argmax where it has no p. Then the -1 tail and the verdict
-    (accepted, rejected, anchor token + accepted)."""
+    (accepted, rejected, anchor token + accepted).
+
+    With ``synthetic`` (forced acceptance: each draft position's conditional
+    rate) every request -- greedy, sampled, without q, block -- stops at its
+    first draft whose accept coin is not below its position's rate
+    (`forced_stop_reference`), and emits there what it would emit stopping
+    there: a greedy request the argmax, a sampled one the sample from
+    ``relu(w p_f - q)``, ``w`` the block rule's weight at that ``tau`` (1 by
+    the token rule)."""
     logits = args["step_logits"]
     vocab_size = logits.shape[1]
     steps = args["num_spec_steps"]
@@ -944,15 +983,18 @@ def ratio_verify_reference(
         argmax = mine.argmax.tolist()
         noise_stream_id = noise_stream_ids[req_idx]
         weight, near = 1.0, False
+        coins = uniform53(ACCEPT_KEY | step, torch.arange(n), noise_stream_id).tolist()
+        forced_stop = None
+        if synthetic is not None:
+            forced_stop = forced_stop_reference(coins, synthetic)
         if greedy[req_idx]:
             stop = next((j for j in range(n) if x[j] != argmax[j]), n)
+            if forced_stop is not None:
+                stop = forced_stop
             token = argmax[stop]
         else:
-            coins = uniform53(
-                ACCEPT_KEY | step, torch.arange(n), noise_stream_id
-            ).tolist()
             stop, weight, near = _sampled_request(
-                mine, x, stored, q_row_base[req_idx], coins, block
+                mine, x, stored, q_row_base[req_idx], coins, block, forced_stop
             )
             token = argmax[stop]
             if mine.sound[stop]:

@@ -12,7 +12,10 @@ stages:
    argmax on a greedy request (`first_greedy_mismatch`); else
    ``u q(x) < p_f(x)`` for each draft x, token by token
    (`first_rejected_draft`) or, with ``block_verification``, as one block
-   (`block_verify`).
+   (`block_verify`). A build under forced acceptance (``synthetic_rates``)
+   stops every request, greedy or sampled, at its first draft whose accept
+   uniform is not below its position's rate (`first_forced_rejection`),
+   the block rule's weight and residual taken there; the rest is the same.
 2. One sample at the position the request stops at
    (`residual_inverse_cdf_sampling`): the rejected position's residual
    ``relu(w p_f - q)``, or the bonus position's p_f, by inverse CDF on one
@@ -341,6 +344,23 @@ def first_rejected_draft(draft, px, qx, accept_uniform, positions, num_draft_tok
     return slot_min(stops)
 
 
+def first_forced_rejection(
+    draft, accept_uniform, positions, num_draft_tokens, synthetic_rates
+):
+    """The position a request stops at under forced acceptance, whatever its
+    sampling: its first draft whose ``accept_uniform`` is not below its
+    position's conditional rate (``synthetic_rates``, the build's; a
+    position past them keeps nothing); ``num_draft_tokens`` if none
+    (per-position values as `first_greedy_mismatch`'s)."""
+    stops = []
+    for d, us, rs in zip(draft, accept_uniform, positions):
+        rate = Float64(0.0)
+        for i, value in enumerate(synthetic_rates):
+            rate = (rs == i).select(Float64(value), rate)
+        stops.append((d & ~(us < rate)).select(rs, num_draft_tokens))
+    return slot_min(stops)
+
+
 #: The draft slots' words a thread holds at once in the block rule (a slot's
 #: stored ids, q and p_f at them, ``3 q_entries_per_thread``): past it the
 #: slots are read and summed a batch at a time (`slot_batches`).
@@ -609,17 +629,26 @@ def _block_weights_and_stop_probs(
 
 @traced
 def block_accepted_prefix(
-    weight_at_slot, stop_prob_at_slot, accept_uniform, positions, num_draft_tokens
+    weight_at_slot,
+    stop_prob_at_slot,
+    accept_uniform,
+    positions,
+    num_draft_tokens,
+    forced_stop=None,
 ):
     """The block rule's ``(tau, w_tau)`` from
     `_block_weights_and_stop_probs`' ``w`` and ``h`` and each position's
     uniform ``u`` (``accept_uniform``; per-position values, ``positions``
-    `slot_lanes`')."""
-    keeps = []
-    for rs, us, hs in zip(positions, accept_uniform, stop_prob_at_slot):
-        keep = (rs < num_draft_tokens) & (us <= Float64(hs))
-        keeps.append(keep.select(rs + 1, Int32(0)))
-    tau = slot_max(keeps)
+    `slot_lanes`'); under forced acceptance ``tau`` is ``forced_stop``
+    (`first_forced_rejection`) and only ``w_tau`` is the rule's."""
+    if const_expr(forced_stop is not None):
+        tau = forced_stop
+    else:
+        keeps = []
+        for rs, us, hs in zip(positions, accept_uniform, stop_prob_at_slot):
+            keep = (rs < num_draft_tokens) & (us <= Float64(hs))
+            keeps.append(keep.select(rs + 1, Int32(0)))
+        tau = slot_max(keeps)
     w_tau = Float32(1.0)
     if tau > 0:
         w_tau = slot_readlane(weight_at_slot, tau - 1)
@@ -627,10 +656,15 @@ def block_accepted_prefix(
 
 
 @traced
-def block_verify(lds, q_store_ptrs, position_values, token_rule_result, ctx):
+def block_verify(
+    lds, q_store_ptrs, position_values, token_rule_result, ctx, is_forced=False
+):
     """The block rule's ``(sample position, weight, each position's residual
     mass on its stored ids)`` for a request with q; the token rule's
-    ``token_rule_result`` without q. The draft slots (`_draft_slot`) of its
+    ``token_rule_result`` without q. ``is_forced`` (forced acceptance): the
+    sample position stays ``token_rule_result``'s, the forced one
+    (`first_forced_rejection`), the weight and residual masses the block
+    rule's there. The draft slots (`_draft_slot`) of its
     first batch (`slot_batches`) are read before it knows whether it has q
     where the positions are one group (`_first_batch`).
     ``lds.block_residual_sums`` holds the waves' sums of a batch's drafts
@@ -647,6 +681,9 @@ def block_verify(lds, q_store_ptrs, position_values, token_rule_result, ctx):
     sample_position, weight, residual_on_q_candidates = token_rule_result
     tid, lane, wave, slots_per_req, q_entries_per_thread, num_q_candidates = ctx
     positions = slot_lanes(lane, slots_per_req)
+    forced_stop = None
+    if const_expr(is_forced):
+        forced_stop = sample_position
     src = (
         (q_ids, q_probs, p_at_ptr),
         q_base,
@@ -688,6 +725,7 @@ def block_verify(lds, q_store_ptrs, position_values, token_rule_result, ctx):
             accept_uniform,
             positions,
             num_draft_tokens,
+            forced_stop,
         )
     return sample_position, weight, residual_on_q_candidates
 
@@ -799,7 +837,9 @@ def _tile_masses_at_sample_position(
 
 class _ChainBuild(NamedTuple):
     """A chain build's constants (`_build`'s); ``finish`` the renorm's
-    under which its floor units finish the pending slots, None unfiltered."""
+    under which its floor units finish the pending slots, None unfiltered;
+    ``synthetic_rates`` forced acceptance's conditional rates, None without
+    it (`first_forced_rejection`)."""
 
     slots_per_req: int
     geometry: LogitShards
@@ -807,6 +847,7 @@ class _ChainBuild(NamedTuple):
     block_verification: bool
     fmt: LogitFormat
     finish: RenormBuildParams | None
+    synthetic_rates: tuple[float, ...] | None = None
 
 
 def _request_args(params, build: _ChainBuild) -> dict:
@@ -1156,9 +1197,27 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
     q_probs = args["q_probs"]
     p_at_q_candidates_ptr = args["p_at_q_candidates_ptr"]
     residual_on_q_candidates = [Float64(0.0) for _ in position]
-    sample_position = first_greedy_mismatch(
-        is_draft_position, x, argmax, position, num_draft_tokens
-    )
+    synthetic_rates = build.synthetic_rates
+    is_forced = synthetic_rates is not None
+    if const_expr(is_forced):
+        # Forced acceptance: every request, greedy or sampled, keeps its
+        # drafts while each position's accept uniform is below its rate; the
+        # rest of the verify runs as it would.
+        accept_uniform = [
+            philox_uniform(args["step"], ACCEPT_TEST_PURPOSE, rs, reads.noise_stream_id)
+            for rs in position
+        ]
+        sample_position = first_forced_rejection(
+            is_draft_position,
+            accept_uniform,
+            position,
+            num_draft_tokens,
+            synthetic_rates,
+        )
+    else:
+        sample_position = first_greedy_mismatch(
+            is_draft_position, x, argmax, position, num_draft_tokens
+        )
     token = slot_readlane(argmax, sample_position)
     if temperature > SAMPLER_EPS:
         # A request without a live q reads q as 0: its first draft is
@@ -1174,10 +1233,13 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
                 d.select(fx.min(fx.max(n, 0), num_q_candidates), Int32(0))
                 for d, n in zip(is_draft_position, stored_counts)
             ]
-        accept_uniform = [
-            philox_uniform(args["step"], ACCEPT_TEST_PURPOSE, rs, reads.noise_stream_id)
-            for rs in position
-        ]
+        if const_expr(not is_forced):
+            accept_uniform = [
+                philox_uniform(
+                    args["step"], ACCEPT_TEST_PURPOSE, rs, reads.noise_stream_id
+                )
+                for rs in position
+            ]
         # Each position's residual uniform, read at the sample position.
         residual_uniform = [
             philox_uniform(
@@ -1185,9 +1247,10 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
             )
             for rs in position
         ]
-        sample_position = first_rejected_draft(
-            is_draft_position, px, qx, accept_uniform, position, num_draft_tokens
-        )
+        if const_expr(not is_forced):
+            sample_position = first_rejected_draft(
+                is_draft_position, px, qx, accept_uniform, position, num_draft_tokens
+            )
         weight = Float32(1.0)
         # Whether the block rule summed the sample position's residual
         # mass (every draft past the first); else the sample sums it.
@@ -1219,6 +1282,7 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
                     q_entries_per_thread,
                     num_q_candidates,
                 ),
+                is_forced,
             )
         # A scalar sample position keeps its q row's buffer resources
         # scalar: no load is wrapped in a readfirstlane loop.
@@ -1405,6 +1469,7 @@ def _build(
     has_per_req_top_k: bool,
     has_per_req_top_p: bool,
     num_index_entry_words: int,
+    synthetic_rates: tuple[float, ...] | None = None,
 ):
     """The chain of every request, a CTA each (filtered, the requests a
     request CTA takes, `chain_grid`), over logits of ``fmt``;
@@ -1412,7 +1477,9 @@ def _build(
     past its requests, counts the pending slots' floors and finishes them
     under the renorm build of ``filtered`` .. ``num_index_entry_words``
     (`renorm_build_params`), running the chain of each request whose last
-    pending slot it finished (`_run_filtered_cta`)."""
+    pending slot it finished (`_run_filtered_cta`); under forced acceptance
+    each request's accepted count by ``synthetic_rates``
+    (`first_forced_rejection`)."""
     q_entries_per_thread = q_entries_per_thread_for(num_q_candidates)
     # The sampled tile's stored-id bitmap, an id a bit
     # (`residual_inverse_cdf_sampling`).
@@ -1440,6 +1507,7 @@ def _build(
         block_verification,
         fmt,
         finish,
+        synthetic_rates,
     )
 
     @fx.struct
@@ -1486,6 +1554,7 @@ def _build(
         has_per_req_top_k,
         has_per_req_top_p,
         num_index_entry_words,
+        synthetic_rates,
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -1724,18 +1793,27 @@ def chain_speculative_sampling_from_renorm(
     batch_size: int,
     block_verification: bool,
     num_helper_ctas: int | None = None,
+    synthetic_rates: tuple[float, ...] | None = None,
 ) -> None:
     """Launch the chain over the batch's ``batch_size`` requests (module
     doc), from the renorm's ``regions`` (``build`` its build), into the
     step's output tensors; ``layout`` the logits' and ``values`` the step's
     (`ratio_verify`). Filtered, `chain_grid`'s request CTAs and its helper
     CTAs, or ``num_helper_ctas`` of them (a test's: any number past 0, no
-    CTA waiting on one that is not running)."""
+    CTA waiting on one that is not running). ``synthetic_rates``: forced
+    acceptance's conditional rate of each draft position, compiled into the
+    build (`first_forced_rejection`), or None."""
     geometry = layout.geometry
     slots_per_req = build.slots_per_req
     num_q_candidates = build.num_q_candidates
     filtered = build.filters.filtered
     assert geometry.tile_size == TILE, geometry
+    if synthetic_rates is not None:
+        synthetic_rates = tuple(float(rate) for rate in synthetic_rates)
+        assert len(synthetic_rates) >= slots_per_req - 1, (
+            synthetic_rates,
+            slots_per_req,
+        )
     if batch_size == 0:
         return
     # The finish's renorm build beyond the chain's own key: none compiled in
@@ -1756,6 +1834,7 @@ def chain_speculative_sampling_from_renorm(
         block_verification,
         layout.fmt,
         *finish,
+        synthetic_rates,
     )
     args = (
         *step_args(
