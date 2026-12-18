@@ -6,7 +6,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 
 | ATOM Class | File | AITER Kernel / Import | Purpose |
 |---|---|---|---|
-| `LinearBase` | `linear.py` | `tgemm.mm`, `gemm_a8w8`, `gemm_a8w8_bpreshuffle`, `gemm_a8w8_blockscale_bpreshuffle`, `gemm_a4w4` | Quantized linear dispatch |
+| `LinearBase` | `linear.py` | `tgemm.mm`, `gemm_a8w8`, `gemm_a8w8_bpreshuffle`, `gemm_a8w8_bpreshuffle_fused_quant`, `gemm_a8w8_blockscale_bpreshuffle`, `gemm_a4w4` | Quantized linear dispatch |
 | `ColumnParallelLinear` | `linear.py` | (inherits `LinearBase`) | Column-sharded TP linear |
 | `RowParallelLinear` | `linear.py` | (inherits `LinearBase`) | Row-sharded TP linear |
 | `QKVParallelLinear` | `linear.py` | (inherits `ColumnParallelLinear`) | Fused Q/K/V projection |
@@ -50,6 +50,7 @@ ATOM is a thin model-level inference engine. Every compute-heavy operation deleg
 | `LinearBase.forward` (per_Tensor FP8) | `aiter.tuned_gemm.tgemm.mm` with scales | hipBLASLt |
 | `LinearBase.forward` (per_Token INT8) | `aiter.gemm_a8w8` | CK |
 | `LinearBase.forward` (per_Token FP8) | `aiter.gemm_a8w8_bpreshuffle` | CK |
+| `LinearBase.forward` (per_Token FP8, one bf16 token, gfx942) | `aiter.gemm_a8w8_bpreshuffle_fused_quant` | HIP |
 | `LinearBase.forward` (per_1x128 FP8) | `aiter.gemm_a8w8_blockscale_bpreshuffle` | CK |
 | `LinearBase.forward` (per_1x32 MXFP4) | `aiter.gemm_a4w4` | CK |
 | MHA prefill | `aiter.flash_attn_varlen_func` | ASM / CK |
@@ -99,6 +100,10 @@ LinearBase (nn.Module)
 | `per_1x32` | MXFP4 (`fp4x2`) | `gemm_a4w4` (preshuffled: K a multiple of 256, see MXFP4 K alignment) | `[N, ceil(K/32)]` (e8m0) |
 
 When `x_scale` is not provided, the input is dynamically quantized via `get_hip_quant(quant_type)`.
+A `per_Token` FP8 layer given one unquantized bf16 token, with a preshuffled weight, no bias, no
+static input scale and a bf16 output, instead runs `gemm_a8w8_bpreshuffle_fused_quant`: the same
+per-token quant and the GEMV in one launch, where `gemm_a8w8_bpreshuffle_fused_quant_supported`
+accepts the shapes (gfx942).
 
 ### Tensor parallel sharding
 
