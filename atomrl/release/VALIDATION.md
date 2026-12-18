@@ -157,17 +157,30 @@ below the catalog's band of 0.59–1.25; its `k3_kl` is inside its band.
 | 7 DAPO Qwen3-30B-A3B, Megatron EP=8 | FAIL, entropy 0.569 | 0.00160 | 0.00161 ±50% | −0.6% | 7.9 min |
 | 7, second run | FAIL, entropy 0.551 | 0.00154 | 0.00161 ±50% | −4.2% | 7.9 min |
 
-Example 7's entropy follows the ATOM sources, which this change does not touch.
-On the same image with the same AtomRL and ATOM replaced through `--atom-src`,
-example 7 passed with the ATOM of the 261209b image (`05d76146e`, entropy
-0.657) and with main's ATOM at `e8f2357d2`, `69cdc3e1`, `dc4ab7ae`, `cb2ebb33`
-and `b7065c48` (0.636 to 0.844), and failed with main's ATOM at `3381c7e0`
-(0.595) and `9b009e92` (0.567). On image `746db4f70e99`, whose ATOM is
-`05d76146e`, it passed twice (0.693 and 0.682). Between `b7065c48` and
-`3381c7e0`, main changed `atom/` in ROCm/ATOM#4457 and ROCm/ATOM#4201; at
-`ef1818e2`, which has the first of the two, two runs gave 0.618 and 0.614. Each
-revision ran once except where two values are given, and the two runs at
-`b7065c48` gave 0.636 and 0.833. `k3_kl` stayed inside its band in every run.
+Example 7's entropy moves with the ATOM sources, which this change does not
+touch, and from run to run. On the same image with the same AtomRL and ATOM
+replaced through `--atom-src`, example 7 passed with the ATOM of the 261209b
+image (`05d76146e`, entropy 0.657) and with main's ATOM at `e8f2357d2`,
+`69cdc3e1`, `dc4ab7ae`, `cb2ebb33`, `b7065c48`, `ef1818e2` and `3381c7e0`, and
+failed only with main's ATOM at `9b009e92` (0.567), besides the image's own ATOM
+above. On image `746db4f70e99`, whose ATOM is `05d76146e`, it passed twice
+(0.693 and 0.682). Revisions near the band's floor were run again on
+2026-12-18, interleaved:
+
+| ATOM | Step-1 entropy, every run | Verdict |
+|---|---|---|
+| `cb2ebb33` | 0.679, 0.664, 0.835, 0.647 | PASS |
+| `b7065c48` | 0.636, 0.833 | PASS |
+| `ef1818e2` | 0.618, 0.614, 0.634, 0.682, 0.648 | PASS |
+| `3381c7e0` | 0.595, 0.670, 0.683, 0.600 | PASS |
+| `9b009e92` | 0.567 | FAIL |
+
+`e8f2357d2`, `69cdc3e1` and `dc4ab7ae` ran once each (0.753, 0.768 and 0.844).
+Every run at or before `3381c7e0` is inside the band, two of them within 0.011
+of its floor, so the drop below it comes after `3381c7e0`; between it and
+`9b009e92` main changed `atom/` in `10fb33f8d`, `ba306b728` and `9b009e926`,
+which were not run apart.
+`k3_kl` stayed inside its band in every run.
 
 On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
 AITER step with its own pin `c813348a`, was built without GPUs. Its default base,
