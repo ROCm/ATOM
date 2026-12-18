@@ -602,6 +602,7 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     assert tables.tolist() == [[0, 1, 0, 0, 0, 0], [2, 3, 4, 0, 0, 0]]
 
 
+@gfx950
 def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
     """The real builder under DCP with TBO: its constructor sizes the DCP
     prefill's staging buffers, the step's and each micro-batch's ``ub{i}_``
