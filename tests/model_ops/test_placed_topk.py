@@ -96,7 +96,7 @@ def _routing(moe, **overrides):
         "top_k": 6,
         "num_fused_shared_experts": 0,
         "layer_id": 5,
-        "eplb_enabled": True,
+        "eplb_may_place": True,
     }
     fields.update(overrides)
     return fields
@@ -152,7 +152,7 @@ def test_the_draft_shape_is_taken(fr_modules, fake_aiter):
         ({"balance_router_logits": object()}, "no balance logits"),
         ({"apply_router_weight_on_input": True}, "no router weight on input"),
         ({"quant_method": object()}, "mxfp4 method"),
-        ({"eplb_enabled": False}, "EPLB enabled"),
+        ({"eplb_may_place": False}, "EPLB may place"),
     ],
 )
 def test_refuses(fr_modules, fake_aiter, overrides, reason):
@@ -291,14 +291,23 @@ def test_first_route(fr_modules):
 
 
 @pytest.mark.parametrize(
-    "record, recording, widest",
-    [(True, True, 512), (True, False, 1024), (False, True, 1024)],
+    "record, recording, capturing, widest",
+    [
+        (True, True, False, 512),
+        (True, False, False, 1024),
+        (False, True, False, 1024),
+        (True, True, True, 1024),
+    ],
 )
-def test_row_caps(fr_modules, fake_aiter, monkeypatch, record, recording, widest):
-    """A step that may record: up to PLACED_RECORD_MAX_ROWS (its per-slot
-    atomics queue on hot experts); nothing to record (EPLB frozen, or no
-    buffer): up to PLACED_MAX_ROWS."""
+def test_row_caps(
+    fr_modules, fake_aiter, monkeypatch, record, recording, capturing, widest
+):
+    """An eager step that may record: up to PLACED_RECORD_MAX_ROWS (its
+    per-slot atomics queue on hot experts); nothing to record (EPLB frozen, or
+    no buffer): up to PLACED_MAX_ROWS. A launch captured into a CUDA graph,
+    replayed past the freeze: up to PLACED_MAX_ROWS while EPLB still learns."""
     module = fr_modules.module
+    monkeypatch.setattr(module, "_capturing", lambda: capturing)
     assert (module.PLACED_RECORD_MAX_ROWS, module.PLACED_MAX_ROWS) == (512, 1024)
     tables = _tables(fr_modules.eplb, record=record, recording=recording)
     route, _ = _route(fr_modules, monkeypatch, tables)
@@ -478,13 +487,13 @@ def test_v41_moe_without_eplb_gets_no_placed_topk(
     fr_modules, fake_aiter, monkeypatch, num_redundant
 ):
     """A layer EPLB never places (EPLB off, or a V4.1 decoder layer built
-    without it) gets no PlacedTopk: its steps past FusedRoute never ask
+    without it and no draft layers placed) gets no PlacedTopk: its steps past FusedRoute never ask
     aiter or the placement tables, and select as before."""
     module = fr_modules.module
     monkeypatch.setattr(module, "_HAS_TRITON", True)
     monkeypatch.setattr(module, "_is_gfx9", lambda: True)
     experts, method = _experts(fr_modules, monkeypatch, num_redundant)
-    experts.eplb_enabled = False
+    experts.eplb_may_place = False
     _v41_moe(fr_modules, monkeypatch, experts)
     if num_redundant:
         assert experts.fused_route is None

@@ -355,13 +355,22 @@ class FusedRoute:
 # atomics queue longer the hotter the experts): from 513 to about 850 rows a
 # learning step gives up to ~0.5 us a layer (600 rows: 5.83 against 6.37) for
 # that margin. A step with nothing to record (EPLB frozen, or no record buffer)
-# takes it up to PLACED_MAX_ROWS. The choice reads the monitor's host state when
-# the step is launched or captured: a graph captured while EPLB still learns
-# keeps the separate launches for its 513-1024 rows (correct, both paths read
-# the record flag on device, only not the cheaper one once frozen). Both paths
-# write the same ids, weights and counts, so the caps move only time.
+# takes it up to PLACED_MAX_ROWS. An eager step reads the monitor's host state
+# when it is launched. A launch captured into a CUDA graph takes the one launch
+# up to PLACED_MAX_ROWS whatever that state: graphs are captured at engine
+# start, while EPLB still learns (V4.1 captures FULL graphs, every decode
+# bucket), and replayed for the server's life, nearly all of it frozen, where
+# the one launch is the cheaper (1024 rows: 3.22 against 7.04); while learning
+# such a graph pays at most ~0.5 us a layer (1024 rows: 7.53 against 7.04).
+# Both paths read the record flag on device and write the same ids, weights
+# and counts, so the caps move only time.
 PLACED_MAX_ROWS = 1024
 PLACED_RECORD_MAX_ROWS = 512
+
+
+def _capturing() -> bool:
+    """Whether this launch is being captured into a CUDA graph."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
 class PlacedTopk:
@@ -404,10 +413,10 @@ class PlacedTopk:
 
         layout = layer.expert_layout
         checks = (
-            # EPLB may place the layer (FusedMoE's `eplb_enabled`: EPLB on,
-            # EP, and the layer built with EPLB -- V4.1's unplaced decoder
-            # layers are not): elsewhere `eplb_route_tables` is always None.
-            ("EPLB enabled", lambda: bool(layer.eplb_enabled)),
+            # EPLB may place the layer (FusedMoE's `eplb_may_place`: EPLB on
+            # with EP, and the layer built with EPLB or a drafter's under
+            # include_draft_layers): elsewhere `eplb_route_tables` is None.
+            ("EPLB may place", lambda: bool(layer.eplb_may_place)),
             # `Mxfp4MoEMethod.place_experts`: the EPLB map and record, then
             # `to_dispatch_space`, the identity without a dispatch remap.
             ("mxfp4 method", lambda: isinstance(layer.quant_method, Mxfp4MoEMethod)),
@@ -484,6 +493,7 @@ class PlacedTopk:
             tables.load is not None
             and tables.recording
             and rows > PLACED_RECORD_MAX_ROWS
+            and not _capturing()
         ):
             return None
         ids = torch.empty((rows, self.top_k), dtype=torch.int32, device=device)

@@ -98,3 +98,68 @@ def test_unplaced_layer_allocates_no_redundant_weights(
     base_experts = int((layer.expert_map[:384] >= 0).sum())
     expected_base = (52 if rank < 7 else 20) if enable_eplb else 48
     assert base_experts == expected_base
+
+
+@pytest.mark.parametrize(
+    "eplb_enable, enable_eplb, include_draft, may_place",
+    [
+        (False, True, False, False),
+        (False, True, True, False),
+        (True, True, False, True),
+        # An unplaced decoder layer.
+        (True, False, False, False),
+        # A drafter's layer built without redundant slots, which
+        # include_draft_layers places as a permutation.
+        (True, False, True, True),
+    ],
+)
+def test_eplb_may_place(
+    atom_modules, monkeypatch, eplb_enable, enable_eplb, include_draft, may_place
+):
+    """`eplb_may_place`: the layers EPLB can place, so the routes that only
+    run on placed layers (V4.1's `PlacedTopk`) are installed on them alone."""
+    moe = atom_modules.moe
+    parallel = moe.FusedMoEParallelConfig(
+        tp_size=1,
+        dp_size=8,
+        ep_size=8,
+        tp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        use_ep=True,
+        local_ep_size=8,
+        requested_all2all_backend="none",
+    )
+    monkeypatch.setattr(moe.FusedMoEParallelConfig, "make", lambda *args: parallel)
+    group = SimpleNamespace(world_size=8, rank_in_group=0)
+    monkeypatch.setattr(moe, "get_dp_group", lambda: group)
+    monkeypatch.setattr(moe, "get_tp_group", lambda: group)
+    monkeypatch.setattr(
+        moe,
+        "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
+        lambda *a, **k: False,
+    )
+    config = SimpleNamespace(
+        eplb_enable=eplb_enable,
+        eplb_config=SimpleNamespace(
+            num_redundant_experts=0, include_draft_layers=include_draft
+        ),
+        torch_dtype=torch.float32,
+        fake_eplb=False,
+        enable_dp_attention=True,
+        max_num_batched_tokens=16,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
+    layer = moe.FusedMoE(
+        num_experts=128,
+        top_k=6,
+        hidden_size=8,
+        intermediate_size=8,
+        tp_size=1,
+        dp_size=8,
+        layer_id=43,
+        prefix="mtp.0.ffn.experts",
+        enable_eplb=enable_eplb,
+    )
+    assert layer.eplb_may_place is may_place
