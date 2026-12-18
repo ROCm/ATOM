@@ -9,7 +9,9 @@ the same object hierarchy and skips the vision tower/projector tensors.
 """
 
 import logging
+import math
 import weakref
+from collections.abc import Callable
 from functools import lru_cache
 from typing import ClassVar
 
@@ -22,6 +24,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.tuned_gemm import tgemm
 from einops import rearrange
 from torch import nn
 
@@ -101,15 +104,24 @@ _MOE_ROW_SHARD_TP_SIZE = 8
 
 
 @lru_cache(maxsize=32)
-def _log_fused_kda_route(tp_size, max_seqs, num_heads, capacity):
+def _log_fused_kda_route(
+    tp_size, max_seqs, num_heads, capacity, one_wave=0, lean_min=0
+):
     # After pool qualification; deduplicate the same geometry across layers.
     log = logging.getLogger("atom")
     if capacity:
+        # A one-wave class (GLM) has no lean range: its floor lies past the max.
+        lean = (
+            f", then from {lean_min} to {max_seqs} (lean launch)"
+            if lean_min <= max_seqs
+            else ""
+        )
         log.info(
-            "Fused KDA one-wave guard: at most %d padded requests per step and "
-            "%d rows per verify window (tp=%d, local_heads=%d); other steps use "
+            "Fused KDA wave guard: up to %d padded requests per step%s, and %d "
+            "rows per verify window (tp=%d, local_heads=%d); other steps use "
             "the split fallback.",
-            max_seqs,
+            one_wave,
+            lean,
             capacity,
             tp_size,
             num_heads,
@@ -223,8 +235,7 @@ def _is_e8m0_blockscale(
     quant_config: QuantizationConfig | None, quant_type: QuantType
 ) -> bool:
     """Whether a per_1x128 consumer runs E8M0 block scales (same test as
-    LinearBase). The MLA q/kv norm then emits E8M0 scales; the FP32-scale o_proj
-    producer stands down."""
+    LinearBase). The MLA q/kv norm and the out gate then emit E8M0 scales."""
     return (
         quant_config is not None
         and quant_type.value == QuantType.per_1x128.value
@@ -360,6 +371,91 @@ class KimiMLP(nn.Module):
         act, act_scale = self.act_fn(self.gate_up_proj(x, x_scale))
         return self.down_proj(act, x_scale=act_scale)
 
+    def act_and_down_proj(
+        self, gate_up: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        # act_fn always returns (activation, scale): (fp8, scale) when it fused the
+        # down_proj activation quant, else (bf16, None) so down_proj self-quantizes.
+        act, act_scale = self.act_fn(gate_up)
+        if out is None:
+            return self.down_proj(act, x_scale=act_scale)
+        return self.down_proj(act, x_scale=act_scale, out=out)
+
+
+class MergedBF16Linears(nn.Module):
+    """One BF16 GEMM for linears that read the same input, over their weights
+    concatenated by rows; returns each linear's output as a view.
+
+    `linears` returns them, looked up on use so that building this does not
+    reach into the owner's children. The post-load hook builds the merged
+    weight and points each linear's weight at its rows, releasing the old
+    storage after the temporary load-time copy. The linears still serve
+    callers that run them alone. The owner
+    registers this after those linears: the loader runs a module's hook before
+    its children's, so a sibling registered last sees their settled layouts.
+    If any of them is not a plain BF16 GEMM by then, `merged_weight` stays None
+    and the owner runs them apart.
+    Limitation: `merged_weight` is a plain tensor with no
+    `release_weight_memory`/`resume_weight_memory`, so a level-2 rollout sleep
+    keeps it on the GPU. In-place weight reload is refused for Kimi (MLA), so
+    it never goes stale.
+    """
+
+    def __init__(self, linears: Callable[[], tuple[nn.Module, ...]]):
+        super().__init__()
+        self.linears = linears
+        self.merged_weight: torch.Tensor | None = None
+
+    def process_weights_after_loading(self) -> None:
+        linears = self.linears()
+        if self.merged_weight is not None or any(
+            type(linear) not in (MergedColumnParallelLinear, ReplicatedLinear)
+            for linear in linears
+        ):
+            return
+        weights = [linear.weight for linear in linears]
+        if not all(
+            linear.quant_type.value == QuantType.No.value
+            and linear.native_a8_group_rows is None
+            and not linear.is_output_padded
+            and not linear.reduce_results
+            and linear.bias is None
+            and w.dtype == torch.bfloat16
+            and w.is_contiguous()
+            and w.shape == (linear.output_size, linear.input_size)
+            and w.shape[1] == weights[0].shape[1]
+            and w.device == weights[0].device
+            for linear, w in zip(linears, weights)
+        ):
+            return
+        self.merged_weight = torch.cat(weights)
+        rows = self.merged_weight.split([w.shape[0] for w in weights])
+        for w, merged_rows in zip(weights, rows):
+            w.data = merged_rows
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        y = tgemm.mm(x, self.merged_weight, otype=dtypes.bf16)
+        return y.split([linear.weight.shape[0] for linear in self.linears()], dim=-1)
+
+
+# At this many rows and above the front runs main's split projections. Timed
+# on TP8 gfx950 prefill: merged faster at 1.9K and 3.3K rows; the split row
+# tail (`row_sharded_moe`) faster at 8.9K (+0.55% TTFT merged); 3.3K-4095 not
+# timed. The bound acts on steps the row tail does not take: TP other than 8,
+# and TP8 under CUDA-graph capture. Under TBO the merged front never runs.
+_FRONT_MERGE_MAX_ROWS = _MOE_ROW_SHARD_MIN_TOKENS
+
+
+def _front_merged(moe: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """Whether to run this input through `moe.front_proj`'s merged GEMM."""
+    front = moe.front_proj
+    return (
+        front is not None
+        and front.merged_weight is not None
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.shape[0] < _FRONT_MERGE_MAX_ROWS
+    )
+
 
 class KimiSparseMoeBlock(nn.Module):
     def __init__(
@@ -485,6 +581,22 @@ class KimiSparseMoeBlock(nn.Module):
                 else None
             )
 
+        # Registered last, so its hook runs after the linears it merges.
+        self.front_proj = (
+            MergedBF16Linears(
+                lambda: (
+                    self.shared_experts.gate_up_proj,
+                    self.gate,
+                    self.routed_expert_down_proj,
+                )
+            )
+            if self.use_latent_moe and self.shared_experts is not None
+            else None
+        )
+        # Whether `experts` takes the merged front's latent view. Read on the
+        # first merged step: the runner attaches SP MegaMoE after loading.
+        self._experts_take_views: bool | None = None
+
         # Dual-stream gate: overlap the shared-expert GEMMs (on alt_stream) with
         # the routed-expert path (on the main stream). Only meaningful when a
         # shared branch exists and an alt_stream was threaded in. TBO already
@@ -585,18 +697,30 @@ class KimiSparseMoeBlock(nn.Module):
             # single-tensor op sum internally.
             summed = maybe_dual_stream_forward_op(hidden_states, self.prefix)
             return summed, None
-        return self.split_moe_forward(hidden_states)
+        # Without the dual-stream op this call may be traced, where the merged
+        # front's row bound would freeze as a compile-time guard, so it always
+        # runs the split front. Eager callers without dual-stream (a non-default
+        # config) take that cost too.
+        return self.split_moe_forward(hidden_states, merge_front=False)
 
-    def routed_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def routed_expert_forward(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+        routed_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Routed-expert path only. For the latent MoE this includes the routed
         all-reduce (required before the nonlinear routed_expert_norm); the shared
-        branch is handled by the caller."""
-        router_logits = self.gate(hidden_states)
-        routed_input = (
-            self.routed_expert_down_proj(hidden_states)
-            if self.use_latent_moe
-            else hidden_states
-        )
+        branch is handled by the caller. A caller that already ran the gate and
+        the latent down-projection passes their outputs."""
+        if router_logits is None:
+            router_logits = self.gate(hidden_states)
+        if routed_input is None:
+            routed_input = (
+                self.routed_expert_down_proj(hidden_states)
+                if self.use_latent_moe
+                else hidden_states
+            )
         routed_output = self.experts(routed_input, router_logits)
         if self.use_latent_moe:
             # self.experts runs with reduce_results=False, so routed_output is a
@@ -632,6 +756,18 @@ class KimiSparseMoeBlock(nn.Module):
         """
         return self._assert_split(self.split_moe_forward(hidden_states))
 
+    def _front(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The merged front's outputs; the latent row view goes to the experts
+        as is only when the experts layer takes views."""
+        gate_up, router_logits, routed_input = self.front_proj(hidden_states)
+        if self._experts_take_views is None:
+            self._experts_take_views = self.experts.takes_views
+        if not self._experts_take_views:
+            routed_input = routed_input.contiguous()
+        return gate_up, router_logits, routed_input
+
     def takes_row_tail(self, num_tokens: int) -> bool:
         """Row-shard eligible TP8 blocks outside capture/TBO, above the stream threshold
         and at least the row floor, for the decoder's post-attention path."""
@@ -650,7 +786,11 @@ class KimiSparseMoeBlock(nn.Module):
         prefix_rows: torch.Tensor,
     ) -> torch.Tensor:
         """Scatter routed/shared partials, normalize and project local rows,
-        fold prefix/routed/shared in FP32, then cast once and gather."""
+        fold prefix/routed/shared in FP32, then cast once and gather.
+
+        Runs the three front projections apart: at these row counts (>=
+        `_MOE_ROW_SHARD_MIN_TOKENS`) the merged GEMM measured slower than the
+        split ones (8.9K-token prefill +0.55% TTFT on gfx950)."""
         router_logits = self.gate(hidden_states)
         routed_input = self.routed_expert_down_proj(hidden_states)
         routed_output = self.experts(routed_input, router_logits)
@@ -677,10 +817,25 @@ class KimiSparseMoeBlock(nn.Module):
         return routed, shared
 
     def split_moe_forward(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, merge_front: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Routed and shared branches, returned unsummed where deferring is
-        legal. See `forward` for why the add is worth deferring."""
+        legal. See `forward` for why the add is worth deferring.
+        `merge_front`: the caller runs eagerly (inside an opaque op), so the
+        merged front's per-step row bound is decided per step."""
+        if merge_front and _front_merged(self, hidden_states):
+            gate_up, router_logits, routed_input = self._front(hidden_states)
+            if self.tp_size > 1 and self.shared_experts.down_proj.supports_out():
+                return self._one_reduce_split(
+                    hidden_states, gate_up, router_logits, routed_input
+                )
+            routed_output = self.routed_expert_forward(
+                hidden_states, router_logits, routed_input
+            )
+            shared_output = self.shared_experts.act_and_down_proj(gate_up)
+            if self.tp_size > 1:
+                shared_output = tensor_model_parallel_all_reduce(shared_output)
+            return routed_output, shared_output
         identity = hidden_states
         routed_output = self.routed_expert_forward(hidden_states)
         if self.use_latent_moe:
@@ -709,6 +864,32 @@ class KimiSparseMoeBlock(nn.Module):
         if self.tp_size > 1:
             routed_output = tensor_model_parallel_all_reduce(routed_output)
         return routed_output, None
+
+    def _one_reduce_split(
+        self,
+        hidden_states: torch.Tensor,
+        gate_up: torch.Tensor,
+        router_logits: torch.Tensor,
+        routed_input: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reduce contiguous latent/shared blocks together, before routed norm."""
+        latent_numel = routed_input.numel()
+        partials = hidden_states.new_empty(latent_numel + hidden_states.numel())
+        self.experts(
+            routed_input,
+            router_logits,
+            out=partials[:latent_numel].view_as(routed_input),
+        )
+        self.shared_experts.act_and_down_proj(
+            gate_up, out=partials[latent_numel:].view_as(hidden_states)
+        )
+        reduced = tensor_model_parallel_all_reduce(partials)
+        return (
+            self._apply_routed_norm_and_up_proj(
+                reduced[:latent_numel].view_as(routed_input)
+            ),
+            reduced[latent_numel:].view_as(hidden_states),
+        )
 
     def dual_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Summed dual-stream dispatch target, for callers that cannot defer."""
@@ -960,13 +1141,13 @@ class KimiFullAttention(nn.Module):
         self.input_quant_prefix = f"{prefix}.fused_qkv_a_proj"
         # Fuse sigmoid(g_proj) * attn_out + activation quant into one triton kernel
         # when o_proj runs FP8 in a scheme the fused kernel emits: per-token
-        # (ptpc_fp8) or per-1x128 block.
+        # (ptpc_fp8) or per-1x128 block (FP32 or E8M0 scales).
         o_type, o_dtype = effective_layer_quant(quant_config, f"{prefix}.o_proj")
-        self.fuse_sigmoid_mul_quant = (
-            o_dtype == dtypes.fp8
-            and o_type in (QuantType.per_Token, QuantType.per_1x128)
-            and not _is_e8m0_blockscale(quant_config, o_type)
+        self.fuse_sigmoid_mul_quant = o_dtype == dtypes.fp8 and o_type in (
+            QuantType.per_Token,
+            QuantType.per_1x128,
         )
+        self.o_proj_e8m0_scale = _is_e8m0_blockscale(quant_config, o_type)
         # .value, like qknorm_quant_type_value above: comparing the pybind11
         # QuantType inside forward() graph-breaks Dynamo.
         self.o_proj_quant_type_value = (
@@ -1066,6 +1247,7 @@ class KimiFullAttention(nn.Module):
             gate,
             quant=self.fuse_sigmoid_mul_quant and fuse_o_quant,
             quant_type_value=self.o_proj_quant_type_value,
+            e8m0_scale=self.o_proj_e8m0_scale,
         )
 
     def forward(
@@ -1229,6 +1411,22 @@ def _kda_recurrence(
 
 
 class KimiKDAAttention(nn.Module):
+    # Fused KDA decode/verify takes one wave of programs (one per padded
+    # request x local head) before the split path, and in the setup below two:
+    # past one wave it launches lean (two programs a CU). 43 requests at TP8 (a
+    # third wave) lost to the split path.
+    # The second wave pays only from this many programs a CU: on
+    # MI355X at TP8 (K5, 128K, 3 paired rounds) the decode step was slower
+    # fused-lean than split at 24 and 28 requests (1.13, 1.31 a CU), tied at
+    # 32 (1.5), and faster at 36 and 40 (1.69, 1.88). Between one wave and
+    # this (22-35 requests at TP8), steps keep the split path.
+    fused_kda_lean_from = 1.65
+    # The one setup the second wave was measured in, (local heads, CUs,
+    # ReplaySSM records, verify rows, state pool dtype): TP8 on a 256-CU gfx950
+    # (measured on MI355X), the default record cache and fp32 pool, a K5
+    # drafter. Any other setup keeps one wave; None keeps one everywhere.
+    fused_kda_lean_measured = (12, 256, 16, 6, torch.float32)
+
     @property
     def mamba_type(self) -> str:
         return "kimi_kda"
@@ -1451,8 +1649,12 @@ class KimiKDAAttention(nn.Module):
         ).contiguous()
         self._in_proj_fused = True
 
-    def _init_fused_kda_decode(self) -> None:
-        """Cache device/model constants once after normal or cached-weight loading."""
+    def _init_fused_kda_decode(
+        self, records: int, rows: int, state_dtype: torch.dtype
+    ) -> None:
+        """Cache device/model constants once after normal or cached-weight
+        loading; ``records`` is the ReplaySSM record cache's length, ``rows``
+        a verify window's, ``state_dtype`` the KDA state pool's."""
         supported = (
             get_gfx_runtime() == "gfx950"
             and self.head_dim == 128
@@ -1466,9 +1668,16 @@ class KimiKDAAttention(nn.Module):
         )
         if supported and not plain_fb and self.tp_rank == 0:
             _log_fused_kda_route(self.tp_size, 0, self.num_local_heads, 0)
-        # One program per sequence/head; admit only batches that fit one wave.
+        # One program per sequence/head: padded requests one wave holds.
         num_cus = get_cu_num() if supported and plain_fb else 0
-        self._fused_kda_max_seqs = num_cus // self.num_local_heads
+        self._fused_kda_one_wave = num_cus // self.num_local_heads
+        # Padded requests from which a second wave takes the fused kernel.
+        self._fused_kda_lean_min_seqs = math.ceil(
+            self.fused_kda_lean_from * num_cus / self.num_local_heads
+        )
+        setup = (self.num_local_heads, num_cus, records, rows, state_dtype)
+        waves = 2 if setup == self.fused_kda_lean_measured else 1
+        self._fused_kda_max_seqs = waves * num_cus // self.num_local_heads
         self._fused_kda_pool = None
 
     def _fused_kda_query_capacity(self, cache) -> int:
@@ -1506,6 +1715,8 @@ class KimiKDAAttention(nn.Module):
                 self._fused_kda_max_seqs,
                 self.num_local_heads,
                 capacity,
+                self._fused_kda_one_wave,
+                self._fused_kda_lean_min_seqs,
             )
         # Parent post-load precedes f_b's online quantization. First use sees
         # its final weight; weak references do not retain replaced allocations.
@@ -1643,16 +1854,24 @@ class KimiKDAAttention(nn.Module):
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
         f_a_view = fused_in[..., 4 * lp + nlh : 4 * lp + nlh + hd]
-        # One program serves each sequence/head; the one-wave guard is an
+        # One program serves each sequence/head; the wave guard is an
         # admission policy, not a kernel legality constraint. Use the padded
         # request bucket so replay never changes the selected path.
         num_seqs = 0
+        past_one_wave = False
         if kda_metadata.num_prefills == 0 and getattr(kda_metadata, "replayssm", False):
             if self._fused_kda_max_seqs is None:
-                self._init_fused_kda_decode()
+                self._init_fused_kda_decode(
+                    cache.replay_buf_k.shape[2],
+                    kda_metadata.replayssm_max_query_len,
+                    cache.v_cache.dtype,
+                )
             if self._fused_kda_max_seqs > 0:
                 num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
-                if num_seqs > self._fused_kda_max_seqs:
+                past_one_wave = num_seqs > self._fused_kda_one_wave
+                if num_seqs > self._fused_kda_max_seqs or (
+                    past_one_wave and num_seqs < self._fused_kda_lean_min_seqs
+                ):
                     num_seqs = 0
         fused = (
             num_seqs > 0
@@ -1803,6 +2022,8 @@ class KimiKDAAttention(nn.Module):
                 o=out,
                 lower_bound=self._kda_gate_lower_bound,
                 fork_slots=kda_metadata.replayssm_fork_slots,
+                # Two programs a CU only pay once one a CU needs a second round.
+                lean=past_one_wave,
             )
         elif kda_metadata.num_decodes > 0:
             # Slice the per-token cache-slot indices once (used for both the

@@ -1088,9 +1088,15 @@ class AtomActorWorker(BaseWorker):
         # exp() of a log-ratio: clamp so a pathological sequence cannot turn the
         # whole metric into inf and hide the rest.
         w = torch.exp(delta.clamp(-10.0, 10.0))
-        seq_delta = delta.sum(dim=-1).clamp(-10.0, 10.0)
-        w_seq = torch.exp(seq_delta)
-        n_seq = float(delta.shape[0])
+        # FSDP2 pads uneven microbatch counts with fully masked rows. They
+        # contribute neither a sequence observation nor a squared deviation.
+        valid_seq = mask.bool().any(dim=-1)
+        seq_delta = delta.sum(dim=-1).masked_fill(~valid_seq, 0.0)
+        w_seq = torch.exp(seq_delta.clamp(-10.0, 10.0))
+        # Read the total and count together to keep one device synchronization.
+        seq_sum, n_seq = torch.stack(
+            ((w_seq - 1.0).square().sum(), valid_seq.sum())
+        ).tolist()
         return {
             # mean |delta|: the magnitude that the signed mean cancels away
             "mismatch_abs_sum": float(delta.abs().sum()),
@@ -1099,7 +1105,7 @@ class AtomActorWorker(BaseWorker):
             # second moment of the token-level IS weight: predicts gradient variance
             "mismatch_chi2_tok_sum": float((((w - 1.0) ** 2) * mask).sum()),
             # same at sequence level, where TIS actually clips
-            "mismatch_chi2_seq_sum": float(((w_seq - 1.0) ** 2).sum()),
+            "mismatch_chi2_seq_sum": seq_sum,
             "mismatch_seq_n": n_seq,
             # tail mass: the population driving the divergence (expert flips)
             "mismatch_tail_sum": float(((delta.abs() > 0.1).float() * mask).sum()),
@@ -1116,11 +1122,9 @@ class AtomActorWorker(BaseWorker):
         """
         if self._engine is None:
             raise RuntimeError("init_model() must be called before get_state_dict().")
-        from torch.distributed.tensor import DTensor
-
         params, _ = self._engine.get_per_tensor_param()
         out: dict[str, torch.Tensor] = {}
-        for name, param in params:
+        for name, full in _whole_tensors(params):
             # Megatron collectives inside get_per_tensor_param() must run on
             # every rank, but returning a complete CPU state from every Ray
             # actor multiplies host/object-store usage by world size.  The
@@ -1128,7 +1132,6 @@ class AtomActorWorker(BaseWorker):
             # in the generator collectives and discard the resulting tensors.
             if self.rank != 0:
                 continue
-            full = param.full_tensor() if isinstance(param, DTensor) else param
             out[name] = full.detach().cpu()
         return out
 
@@ -1717,7 +1720,9 @@ class AtomActorWorker(BaseWorker):
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
-        params, _ = self._engine.get_per_tensor_param(stack_experts=stack_experts)
+        params, _ = self._engine.get_per_tensor_param(
+            stack_experts=stack_experts, stage_on_gpu=False
+        )
         gather_s = 0.0
 
         def _gen():
@@ -1729,7 +1734,12 @@ class AtomActorWorker(BaseWorker):
                     name, param = next(it)
                 except StopIteration:
                     break
-                full = param.full_tensor() if isinstance(param, DTensor) else param
+                if isinstance(param, DTensor):
+                    if param.device.type != param.device_mesh.device_type:
+                        param = param.to("cuda", non_blocking=True)
+                    full = param.full_tensor()
+                else:
+                    full = param
                 full = full.detach()
                 if full.dtype == torch.float32 and not keep_fp32:
                     full = full.to(torch.bfloat16)

@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 import numpy as np
 import torch
@@ -20,6 +20,7 @@ from atom.distributed.pcp_utils import (
     pcp_pad_len,
 )
 from atom.model_loader.loader import load_model
+from atom.model_ops.fused_moe.config import draft_model_build
 from atom.models.utils import PPMissingLayer
 from atom.spec_decode.draft_graph import DraftGraph
 from atom.utils import CpuGpuBuffer, resolve_obj_by_qualname
@@ -313,6 +314,51 @@ support_draft_model_arch_dict = {
 }
 
 
+class VerifyLogitsIndices(NamedTuple):
+    """A verify's tokens in the step's logits (`verify_logits_indices`)."""
+
+    num_draft_tokens: np.ndarray
+    cu_num_draft_tokens: np.ndarray
+    target_logits_indices: np.ndarray
+    bonus_logits_indices: np.ndarray
+
+
+def verify_logits_indices(
+    num_sampled_tokens: np.ndarray,
+    cu_num_sampled_tokens: np.ndarray,
+    num_spec_steps: int,
+) -> VerifyLogitsIndices:
+    """Where a verify's tokens lie in the logits, the one layout every
+    verify reads: the tokens the forward samples, in order, request
+    ``req_idx``'s ``num_draft_tokens[req_idx]`` drafts and then its bonus,
+    so its draft ``j`` (its bonus at ``j = num_draft_tokens[req_idx]``) is
+    at ``cu_num_draft_tokens[req_idx - 1] + req_idx + j``. The verify kernels
+    derive each from ``cu_num_draft_tokens`` by this formula
+    (`logits.verify_token_index`) and read no index; the indices are for the host
+    and the torch paths."""
+    num_sampled = np.asarray(num_sampled_tokens, dtype=np.int32)
+    num_draft_tokens = num_sampled - 1
+    assert ((num_draft_tokens >= 0) & (num_draft_tokens <= num_spec_steps)).all(), (
+        f"a verify samples 1 .. {num_spec_steps + 1} tokens a request, "
+        f"got {num_sampled}"
+    )
+    assert (
+        cu_num_sampled_tokens == np.cumsum(num_sampled)
+    ).all(), "a verify's sampled tokens are packed in request order"
+    cu_num_draft_tokens = np.cumsum(num_draft_tokens, dtype=np.int32)
+    total = int(cu_num_draft_tokens[-1]) if len(num_sampled) else 0
+    req_indices = np.arange(len(num_sampled), dtype=np.int32)
+    target_logits_indices = np.arange(total, dtype=np.int32) + np.repeat(
+        req_indices, num_draft_tokens
+    )
+    return VerifyLogitsIndices(
+        num_draft_tokens,
+        cu_num_draft_tokens,
+        target_logits_indices,
+        cu_num_draft_tokens + req_indices,
+    )
+
+
 class Drafter(abc.ABC):
     """Abstract speculative-decode drafter.
 
@@ -364,7 +410,9 @@ class Drafter(abc.ABC):
         model_class = resolve_obj_by_qualname(
             support_draft_model_arch_dict[draft_hf.architectures[0]]
         )
-        self.model = self._build_draft_model(model_class)
+        # Its MoE layers are draft layers (`FusedMoEConfig.is_draft`).
+        with draft_model_build():
+            self.model = self._build_draft_model(model_class)
 
         # Drafter-owned aux capture state (armed by arm_aux_capture).
         self._captures_aux = False
@@ -787,7 +835,7 @@ class Drafter(abc.ABC):
         # so they are decided separately (here and in attach_to_target) rather
         # than by one method probe.
         spec = self.speculative_config
-        standalone_ckpt = spec.method == "eagle3" or spec.use_dspark_with_draft()
+        standalone_ckpt = spec.standalone_checkpoint()
         return load_model(
             self.model,
             spec.model if standalone_ckpt else self.config.model,
@@ -956,37 +1004,20 @@ class Drafter(abc.ABC):
         reads them.
         """
         scheduled_bs = len(num_sampled_tokens)
-
-        # num_draft = num_sampled - 1 per request. num_sampled_tokens is the
-        # per-seq token count for THIS forward (anchor + drafts). In Phase 1 that
-        # is mtp_k+1 (full). With DSpark plan Y the q-bucket already shrank it to
-        # q (uniform), so deriving num_draft from num_sampled keeps draft / target
-        # / bonus indices consistent with the actual forward layout — no separate
-        # mtp_k constant that could desync (the A-bug: 98%->52%).
-        num_draft_tokens = np.asarray(num_sampled_tokens, dtype=np.int32) - 1
-        np.clip(num_draft_tokens, 0, self.mtp_k, out=num_draft_tokens)
-        sum_drafted_tokens = int(num_draft_tokens.sum())
-
-        # Compute the bonus logits indices.
-        bonus_logits_indices = cu_num_sampled_tokens - 1
-
-        # Compute the draft logits indices.
-        # cu_num_draft_tokens: [3, 3, 5, 5, 6]
-        # arange: [0, 1, 2, 0, 1, 0]
-        cu_num_draft_tokens, arange = self.runner._get_cumsum_and_arange(
-            num_draft_tokens, cumsum_dtype=np.int32
+        # num_sampled_tokens is THIS forward's per-request count (anchor +
+        # drafts), already shrunk by a DSpark q-bucket, so the indices follow
+        # the forward's layout with no separate mtp_k that could desync.
+        indices = verify_logits_indices(
+            num_sampled_tokens, cu_num_sampled_tokens, self.mtp_k
         )
-        # [0, 0, 0, 5, 5, 9]
-        target_logits_indices = np.repeat(
-            cu_num_sampled_tokens - num_sampled_tokens, num_draft_tokens
-        )
-        # [0, 1, 2, 5, 6, 9]
-        target_logits_indices += arange
+        sum_drafted_tokens = len(indices.target_logits_indices)
 
         var = self.runner.forward_vars
-        var["target_logits_indices"].np[:sum_drafted_tokens] = target_logits_indices
-        var["cu_num_draft_tokens"].np[:scheduled_bs] = cu_num_draft_tokens
-        var["bonus_logits_indices"].np[:scheduled_bs] = bonus_logits_indices
+        var["target_logits_indices"].np[
+            :sum_drafted_tokens
+        ] = indices.target_logits_indices
+        var["cu_num_draft_tokens"].np[:scheduled_bs] = indices.cu_num_draft_tokens
+        var["bonus_logits_indices"].np[:scheduled_bs] = indices.bonus_logits_indices
         publication_group.set_counts(
             {
                 "target_logits_indices": sum_drafted_tokens,
@@ -994,7 +1025,7 @@ class Drafter(abc.ABC):
                 "bonus_logits_indices": scheduled_bs,
             }
         )
-        return num_draft_tokens, sum_drafted_tokens
+        return indices.num_draft_tokens, sum_drafted_tokens
 
     def calc_spec_decode_metadata(
         self,

@@ -27,6 +27,7 @@ from aiter.ops.fused_norm_rope_attn_rope_cast import (
 from aiter.ops.mla_sparse_prefill import (
     get_mla_sparse_prefill_v41_backend,
     mla_sparse_prefill_v41,
+    mla_sparse_prefill_v41_fused,
 )
 
 from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
@@ -360,15 +361,18 @@ def fused_sparse_attn_v41_paged_2src(
     positions,
     out=None,
     out_scale=None,
+    tail_plan=None,
 ):
     """Raw BF16 Q to inverse-rotated MXFP8 output."""
     dim = query.shape[-1]
+    pool = _split(pool, dim)
+    kv = _split(kv, dim)
     output, output_scale, _ = fused_norm_rope_attn_rope_cast(
         query,
-        *_split(pool, dim),
+        *pool,
         kv_indices_prefix,
         kv_indptr_prefix,
-        *_split(kv, dim),
+        *kv,
         kv_indices_extend,
         kv_indptr_extend,
         attn_sink,
@@ -381,8 +385,46 @@ def fused_sparse_attn_v41_paged_2src(
         q_is_rotated=False,
         q_norm=False,
         num_splits=0,
+        tail_plan=tail_plan,
     )
     return output, output_scale
+
+
+@mark_trace
+def fused_a8w4_attention(
+    query,
+    pool,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv,
+    kv_indices_extend,
+    kv_indptr_extend,
+    attn_sink,
+    softmax_scale,
+    *,
+    rope,
+    positions,
+    out,
+    out_scale,
+):
+    """Write inverse-rotated MXFP8 rows into the grouped projection buffers."""
+    dim = query.shape[-1]
+    mla_sparse_prefill_v41_fused(
+        query,
+        rope.cos_cache,
+        rope.sin_cache,
+        positions.flatten().to(torch.int64),
+        *_split(pool, dim, torch.float8_e4m3fn),
+        *_split(kv, dim),
+        kv_indptr_prefix,
+        kv_indices_prefix,
+        kv_indptr_extend,
+        kv_indices_extend,
+        attn_sink,
+        softmax_scale,
+        out=out.view_as(query),
+        out_scale=out_scale.view(torch.uint8).view(*query.shape[:-1], dim // 32),
+    )
 
 
 def dequantize_rows(values, scales):

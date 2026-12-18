@@ -44,6 +44,7 @@ from atom.model_engine.block_manager import (
     BlockManager,
     draft_kv_lookahead,
 )
+from atom.model_engine.block_pool import RetainingBlockPool
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
     USEFUL_SHRINK_REFERENCE_CHUNKS,
@@ -56,6 +57,12 @@ from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
+from atom.model_engine.prefill_order import (
+    ARRIVAL_ORDER,
+    ArrivalOrder,
+    choose_prefill_order,
+)
+from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
     Replay,
@@ -994,7 +1001,15 @@ class Scheduler:
     # on to keep what was running (see `preempt_running`); an image decode leg
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
+    # Whether admission runs through `_schedule`, which refreshes the waiting
+    # window queue-aware eviction orders by (`WaitingRetention.refresh`). A
+    # subclass that admits elsewhere sets False, and then gets a plain pool
+    # whatever `ATOM_SCHED_RETAIN_WAITING_PREFIX` says.
+    uses_waiting_retention = True
     pd_admission: PdAdmissionController | None = None
+    # Who gets the prefill tokens of a step first (`prefill_order.py`); chosen
+    # once in `__init__`.
+    prefill_order: ArrivalOrder = ARRIVAL_ORDER
     # A PP=1 P/D producer's, deferred or not: `max_tokens` capped at 1 for
     # each handoff request (`_cap_handoff_output`). A deferred one's: the
     # in-flight holds' watchdog.
@@ -1048,11 +1063,33 @@ class Scheduler:
         from atom.utils.forward_context import get_kvconnector
 
         self.kv_connector = get_kvconnector("scheduler", config)
+        self.prefill_order = choose_prefill_order(self, config)
+        # Queue-aware eviction (`queue_retention.py`), decided here alone: the
+        # block manager builds a `RetainingBlockPool` iff `retain` and no
+        # connector supplies the pool, and the window runs iff it did.
+        wanted = bool(
+            envs.ATOM_SCHED_RETAIN_WAITING_PREFIX and config.enable_prefix_caching
+        )
+        retain = wanted and self.uses_waiting_retention
         self.block_manager = BlockManager(
             config,
             state_runtime=state_runtime,
             kv_connector=self.kv_connector,
+            retain_waiting_prefix=retain,
         )
+        self.waiting_retention = None
+        if isinstance(self.block_manager.kv, RetainingBlockPool):
+            self.waiting_retention = WaitingRetention(self.block_manager)
+        elif wanted:
+            logger.warning(
+                "ATOM_SCHED_RETAIN_WAITING_PREFIX: %s; queue-aware eviction is off",
+                (
+                    f"the connector's block pool "
+                    f"({type(self.block_manager.kv).__name__}) orders no claims"
+                    if retain
+                    else f"{type(self).__name__} admits outside the scheduling pass"
+                ),
+            )
         self.stages_state_on_finish = self.block_manager.num_state_transfer_slots > 0
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -1916,6 +1953,48 @@ class Scheduler:
             kind=ChunkKind.NEXT,
         )
         return chunk if start + chunk > resume else 0
+
+    def _resume_partial_prefills(
+        self,
+        seqs: Iterable[Sequence],
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        budget: int,
+    ) -> tuple[int, int]:
+        """Phase 1 of `_schedule`: the next chunk of every partial prefill in
+        `seqs` (`running`, or the part of it the prefill order names), until
+        one gets no room within `budget` (`_prefill_limits().tokens`)."""
+        for seq in seqs:
+            if num_seqs_prefill >= self.max_num_seqs:
+                break
+            if not seq.is_partial_prefill:
+                continue
+            if seq.id in self._checkpoint_holds:
+                continue
+            resume = seq.num_cached_tokens
+            start = self.block_manager.replay_start(seq, resume, hit=False)
+            chunk = self._partial_prefill_chunk(
+                seq,
+                start,
+                resume,
+                num_batched_tokens,
+                cap_from=max(resume, seq.replay_until),
+                budget=budget,
+            )
+            if chunk:
+                self._resume_prefill(seq, start, hit=False)
+                chunk = self._finalize_prefill_chunk(seq, start, chunk)
+            if chunk <= 0:
+                break
+            self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
+            num_batched_tokens += chunk
+            num_seqs_prefill += 1
+            seq.type = SequenceType.PREFILL
+            scheduled_seqs[seq.id] = seq
+            num_scheduled_tokens.append(chunk)
+        return num_seqs_prefill, num_batched_tokens
 
     def _preview_prefill_chunk(
         self, seq: Sequence, start: int, resume: int, chunk: int
@@ -2903,6 +2982,8 @@ class Scheduler:
             )
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
+        if self.waiting_retention is not None:
+            self.waiting_retention.refresh(self.waiting)
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
         # whose load is in flight is not counted as prefillable work (and so a
@@ -3033,37 +3114,24 @@ class Scheduler:
         # Phase 2 in lockstep. Inside that, skip the running-queue scan entirely
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
-        if delayer_allows and prefill_budget > 0 and self._partial_prefill_count > 0:
-            for seq in self.running:
-                if num_seqs_prefill >= self.max_num_seqs:
-                    break
-                if not seq.is_partial_prefill:
-                    continue
-                if seq.id in self._checkpoint_holds:
-                    continue
-                resume = seq.num_cached_tokens
-                start = self.block_manager.replay_start(seq, resume, hit=False)
-                chunk = self._partial_prefill_chunk(
-                    seq,
-                    start,
-                    resume,
-                    num_batched_tokens,
-                    cap_from=max(resume, seq.replay_until),
-                    budget=prefill_budget,
-                )
-                if chunk:
-                    self._resume_prefill(seq, start, hit=False)
-                    chunk = self._finalize_prefill_chunk(seq, start, chunk)
-                if chunk <= 0:
-                    break
-                self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
-                num_batched_tokens += chunk
-                num_seqs_prefill += 1
-                seq.type = SequenceType.PREFILL
-                scheduled_seqs[seq.id] = seq
-                num_scheduled_tokens.append(chunk)
+        # Which of them, and in what order, is the prefill order's.
+        if delayer_allows and prefill_budget > 0:
+            num_seqs_prefill, num_batched_tokens = self.prefill_order.resume(
+                self,
+                scheduled_seqs,
+                num_scheduled_tokens,
+                num_seqs_prefill,
+                num_batched_tokens,
+                prefill_budget,
+            )
+            # What the order keeps of the step for `after_admission`, below:
+            # Phase 2 admits within the rest. Nothing, in arrival order.
+            prefill_budget -= self.prefill_order.held
 
         # ---- Phase 2: new requests from waiting ----
+        # As many of its heads as the prefill order leaves to this pass: all,
+        # in arrival order.
+        heads_left = self.prefill_order.phase2_heads
         prefix_waiters: deque[Sequence] = deque()
         prefix_bypass_left = self._prefix_bypass_limit()
         # Early-loading requests held in `prefix_waiters` (they keep their place
@@ -3073,6 +3141,7 @@ class Scheduler:
             delayer_allows
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
             and self.waiting
+            and heads_left > 0
             and num_seqs_prefill < self.max_num_seqs
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
@@ -3089,6 +3158,7 @@ class Scheduler:
                         break
                     prefix_bypass_left -= 1
             seq = self.waiting.popleft()
+            heads_left -= 1
 
             # Client disconnected before this seq ever ran: it holds no KV yet
             # and needs no forward pass, so finish it outright and route via
@@ -3561,6 +3631,16 @@ class Scheduler:
             # leaves the next sizing drawing the same arm.
             self._commit_calibration_arm()
             self._inflight_prefix_wait.pop(seq.id, None)
+
+        # The prefill order's turn after admission, with the whole step.
+        num_seqs_prefill, num_batched_tokens = self.prefill_order.after_admission(
+            self,
+            scheduled_seqs,
+            num_scheduled_tokens,
+            num_seqs_prefill,
+            num_batched_tokens,
+            prefill_budget + self.prefill_order.held,
+        )
 
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0
@@ -7367,6 +7447,8 @@ class DecodeScheduler(Scheduler):
     # Its `_schedule` decodes every running seq and `DecodeEngineCore` has no
     # idle flush, so a held seq would gain nothing and could not be preempted.
     holds_inflight_budget = False
+    # It admits through `allocate_waiting`, which never refreshes the window.
+    uses_waiting_retention = False
 
     def abort_request(self, req_id: int) -> bool:
         # RapidServe does not drain the standard scheduler's rejection queue.

@@ -1603,6 +1603,11 @@ class SpeculativeConfig:
         cfg = self.draft_model_hf_config
         return bool(getattr(cfg, "dspark_with_draft", False))
 
+    def standalone_checkpoint(self) -> bool:
+        """Whether the draft's weights are a checkpoint of their own (an Eagle3
+        head, a DSpark draft given with --draft-model), not inside the target's."""
+        return self.method == "eagle3" or self.use_dspark_with_draft()
+
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
 
@@ -1938,6 +1943,11 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
+    # Also place the drafter's MoE layers (DSpark / MTP): a placement of
+    # their own (`ExpertPlacement`) on their own load window and count, at
+    # the target's rebalance points; a permutation of the draft's experts over
+    # its slots (the draft keeps no redundant slots).
+    include_draft_layers: bool = False
 
     def __post_init__(self):
         self.load_window_size = int(self.load_window_size)
@@ -1974,6 +1984,11 @@ class EPLBConfig:
         assert (
             self.placement_policy != "swap" or self.num_redundant_experts == 0
         ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+        if not isinstance(self.include_draft_layers, bool):
+            raise TypeError(
+                "eplb.include_draft_layers must be true or false, got "
+                f"{self.include_draft_layers!r}"
+            )
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":
@@ -2273,7 +2288,7 @@ def indexer_cp_unsupported_reason(
     # Speculative decoding is deliberately NOT rejected. The whole chain takes
     # max_query_len as a runtime argument and validates against it --
     # indexer_context_scores, local_candidate_keys, merge_candidate_keys --
-    # and ``tests/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
+    # and ``tests/gpu/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
     # the native kernel at both qlen 1 and qlen 4 (EAGLE3 with 3 draft tokens).
     #
     # Rejecting it is also a throughput loss, though NOT for the reason an
@@ -2575,14 +2590,16 @@ class Config:
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
     enable_request_context_metrics: bool = False
-    # --sampler-independent-noise: draw a fresh exponential noise row per
-    # stochastic row of an unfiltered temperature batch instead of broadcasting
+    # --sampler-independent-noise: sample a fresh exponential noise row per
+    # stochastic token of an unfiltered temperature batch instead of broadcasting
     # one row, so ordinary n=1 requests (not only fan-out siblings and
     # speculative verification) are sampled independently. Off by default; the
     # option costs a (num_tokens, vocab_size) float32 allocation per sampler
-    # call and changes the RNG stream. The top-k/top-p path already draws
-    # per-row noise, so the option is inert there by design; greedy rows never
-    # draw noise. Native ATOM engine only.
+    # call and changes the RNG stream. The top-k/top-p path already samples
+    # per-token noise, so the option is inert there by design; greedy tokens never
+    # sample noise. The lossless verify (ATOM_SPEC_LOSSLESS_SAMPLING) samples
+    # every request on its own noise stream, keyed by its request id, whether
+    # this is on or off. Native ATOM engine only.
     sampler_independent_noise: bool = False
     # Seconds between engine-status lines. Validated > 0 by EngineStats.
     throughput_log_interval: float = 10.0
