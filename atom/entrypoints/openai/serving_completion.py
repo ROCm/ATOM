@@ -92,6 +92,7 @@ async def stream_completion_response(
     """
     num_tokens_input = num_prompt_tokens
     num_tokens_output = 0
+    num_cached_tokens = 0
     null_usage = usage_on_finish and include_usage
 
     # Assume abort until the engine's finished chunk arrives. On client
@@ -112,6 +113,7 @@ async def stream_completion_response(
             new_text = echo + chunk_data["text"]
             echo = ""
             num_tokens_output += len(chunk_data.get("token_ids", []))
+            num_cached_tokens = chunk_data.get("num_cached_tokens") or num_cached_tokens
             engine_reason = chunk_data.get("finish_reason") or engine_reason
 
             extra_fields: dict[str, Any] = {}
@@ -143,6 +145,7 @@ async def stream_completion_response(
                         "prompt_tokens": num_tokens_input,
                         "completion_tokens": num_tokens_output,
                         "total_tokens": num_tokens_input + num_tokens_output,
+                        "prompt_tokens_details": {"cached_tokens": num_cached_tokens},
                     },
                 }
                 finish = create_completion_chunk(
@@ -193,6 +196,9 @@ def build_completion_response(
             "completion_tokens": final_output["num_tokens_output"],
             "total_tokens": final_output["num_tokens_input"]
             + final_output["num_tokens_output"],
+            "prompt_tokens_details": {
+                "cached_tokens": final_output.get("num_cached_tokens", 0)
+            },
             "ttft_s": round(final_output.get("ttft", 0.0), 4),
             "tpot_s": round(final_output.get("tpot", 0.0), 4),
             "latency_s": round(final_output.get("latency", 0.0), 4),
@@ -235,6 +241,9 @@ def build_completion_response_multi(
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": final_outputs[0].get("num_cached_tokens", 0)
+            },
             "ttft_s": round(
                 max((out.get("ttft", 0.0) for out in final_outputs), default=0.0), 4
             ),
@@ -284,6 +293,7 @@ async def stream_completion_response_fanout(
     n = len(seq_ids)
     num_tokens_input = num_prompt_tokens
     num_tokens_output = [0] * n
+    num_cached_tokens = 0
     finished = [False] * n
     engine_reasons: list[str | None] = [None] * n
 
@@ -301,6 +311,7 @@ async def stream_completion_response_fanout(
             new_text = pending_echo[idx] + chunk_data["text"]
             pending_echo[idx] = ""
             num_tokens_output[idx] += len(chunk_data.get("token_ids", []))
+            num_cached_tokens = chunk_data.get("num_cached_tokens") or num_cached_tokens
             engine_reasons[idx] = chunk_data.get("finish_reason") or engine_reasons[idx]
 
             extra_fields: dict[str, Any] = {}
@@ -327,6 +338,7 @@ async def stream_completion_response_fanout(
             "completion_tokens": sum(num_tokens_output),
             "total_tokens": num_tokens_input + sum(num_tokens_output),
             "num_choices": n,
+            "prompt_tokens_details": {"cached_tokens": num_cached_tokens},
         }
         usage_chunk = {
             "id": request_id,
