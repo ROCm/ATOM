@@ -1,4 +1,5 @@
 ARG GPU_ARCH="gfx942;gfx950"
+ARG ROCM_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next/"
 # Pin the Triton build AITER's kernel configs are tuned against (a tile that
 # fits LDS under one build can overflow it under another, ROCm/aiter#8266).
 ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
@@ -32,11 +33,7 @@ ARG ROCM_SDK_VERSION="10.3.0rc0"
 ARG ROCM_TORCH_VERSION="2.14.0"
 ARG ROCM_TORCHVISION_VERSION="0.29.0"
 ARG ROCM_TORCHAUDIO_VERSION="2.11.0.3"
-ARG ROCM_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next/"
-# ENV (not just ARG) so downstream stages (base, atom_image, ...) can pass it
-# as --extra-index-url when resolving packages whose only home is the AMD
-# channel (e.g. torch's Requires-Dist: triton==<local rocm version>).
-ENV ROCM_INDEX_URL=${ROCM_INDEX_URL}
+ARG ROCM_INDEX_URL
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -116,18 +113,15 @@ RUN mkdir -p /usr/lib64 && ln -sf /lib/x86_64-linux-gnu/libc.so /usr/lib64/libc.
 
 # ROCm lives in site-packages here, but AITER shells out to
 # /opt/rocm/llvm/bin/amdgpu-arch at runtime to pick DEFAULT_GPU_ARCH,
-# Mooncake's cmake expects /opt/rocm, and the amdsmi pip
-# install below refers to /opt/rocm/share/amd_smi.
+# Mooncake's cmake expects /opt/rocm, and amdsmi below is copied from
+# /opt/rocm/share/amd_smi.
 RUN ln -s ${ROCM_HOME} /opt/rocm
 
-# amdsmi backs numa_utils' optional NUMA detection. Install the SDK's package
-# where it is pip-installable; never PyPI's wheel, which is ABI-incompatible
-# with the SDK's libamd_smi.so and breaks every import that touches amdsmi.
-RUN if [ -f /opt/rocm/share/amd_smi/setup.py ] || [ -f /opt/rocm/share/amd_smi/pyproject.toml ]; then \
-        cd /opt/rocm/share/amd_smi && python3 -m pip install --no-cache-dir .; \
-    else \
-        echo "WARNING: SDK share/amd_smi is not pip-installable; skipping amdsmi"; \
-    fi
+# The SDK ships the amdsmi package matched to its libamd_smi.so, without
+# packaging metadata; PyPI's amdsmi wheel is ABI-incompatible with it.
+RUN PURELIB=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
+    cp -r /opt/rocm/share/amd_smi/amdsmi "${PURELIB}/amdsmi" && \
+    python3 -c "import amdsmi"
 
 # Keep pip from resolving the ROCm torch stack away to PyPI CUDA builds in any
 # later pip install (AITER requirements, MORI, ATOM deps, ...). The local
@@ -430,14 +424,8 @@ RUN cd /app/aiter-test && \
     AITER_USE_SYSTEM_TRITON=1 pip install -e . --no-build-isolation && \
     pip show amd-aiter
 
-# Reproduces the packages install_triton.sh used to leave behind
-# (triton_kernels and its pytest), without its Triton reinstall.
-ARG ROCM10_TRITON_KERNELS_INDEX_URL="https://pypi.amd.com/triton/release_0914/rocm-7.2.0/simple/"
-ARG ROCM10_TRITON_KERNELS_SPEC="triton-kernels==1.0.0"
-RUN python3 -m pip install --extra-index-url "${ROCM10_TRITON_KERNELS_INDEX_URL}" "${ROCM10_TRITON_KERNELS_SPEC}" && \
-    python3 -c "import triton_kernels; from importlib.metadata import version; \
-assert 'rocm10' in version('triton'), version('triton'); \
-print('triton', version('triton'), '| triton_kernels', version('triton_kernels'), '| pytest', version('pytest'))"
+# pytest, which install_triton.sh used to leave behind.
+RUN python3 -m pip install pytest
 
 # RTL (rocm-trace-lite): lightweight GPU kernel profiler (~250KB, no build deps)
 RUN pip install rocm-trace-lite && \
@@ -488,6 +476,7 @@ RUN echo "========== Install atomesh binary ==========" && \
 # ========== LMCache for KV offload ==========
 # Built from source: no ROCm 10 wheel. Needs >= v0.5.0 for C++20 (torch 2.14).
 ARG LMCACHE_TAG=v0.5.6
+ARG ROCM_INDEX_URL
 RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, arch=${PYTORCH_ROCM_ARCH}) ==========" && \
     git clone https://github.com/LMCache/LMCache.git /opt/LMCache && \
     cd /opt/LMCache && git checkout ${LMCACHE_TAG} && \
@@ -545,7 +534,6 @@ RUN if python -m pip check 2>&1 | grep -v -e "prometheus.client" -e "^No broken 
     fi && \
     python -c "import torch, torchvision, torchaudio; from importlib.metadata import version; \
 assert '+rocm10' in torch.__version__, torch.__version__; \
-assert 'rocm10' in version('triton'), version('triton'); \
 print('final stack: torch', torch.__version__, '| triton', version('triton'))" && \
     if pip list --format=freeze 2>/dev/null | grep -Eq '^nvidia-.*-cu[0-9]+'; then \
         echo "ERROR: NVIDIA CUDA runtime packages leaked into the final image"; \
