@@ -158,13 +158,19 @@ worker environments **before startup**:
 export ATOM_FLASH_PD_VERIFY_DIR=/tmp/flash-pd-checks
 ```
 
+For an FP8 target KV run, replace `--kv-cache-dtype bf16` with
+`--kv-cache-dtype fp8_e4m3 --speculative-draft-kv-cache-dtype bf16` on both
+workers. For a BF16 reference, use the same build, checkpoint, settings, and
+requests with the original BF16 flags and a fresh verification directory.
+
 P hashes every registered K/V and state buffer before its final send; D hashes
 the corresponding destination pages/slots after transfer and before its first
 decode. Every buffer is compared with SHA-256. A mismatch writes a diagnostic
 JSON file and raises; success logs `ATOM Flash PD byte verification passed`.
-For the 48-layer target plus one MTP layer, each rank checks 128 buffers,
-including SGLang's two auxiliary PLE buffers. Source and destination physical
-IDs may differ.
+For the 48-layer target plus one MTP layer, each rank checks 128 buffers with
+BF16 KV, including SGLang's two auxiliary PLE buffers. FP8 target KV adds 24
+scale buffers, one K and one V buffer per target QSA layer. Source and
+destination physical IDs may differ.
 
 This diagnostic synchronizes the GPU and copies selected data to the CPU.
 It is disabled by default; unset the variable on both sides and restart before
@@ -241,6 +247,20 @@ ATOM applies this weight alignment in its model/method layer;
 handled separately from the expert intermediate padding. For correctness
 comparisons, keep the speculative horizon, sampling parameters, SSM dtype,
 cache settings and prompt template the same across runs.
+
+## FP8 KV cache
+
+On MI308X (gfx942, 80 CUs) with SGLang v0.5.22, use
+`--kv-cache-dtype fp8_e4m3` for the target's QSA K/V. With EAGLE, add
+`--speculative-draft-kv-cache-dtype bf16` to keep the draft cache in BF16.
+The FP8 QSA pool stores one FP32 scale per token and KV head for each of
+K and V. The ATOM indexer caches still use BF16.
+
+Use the regular NHD paged KV pool. `ATOM_QSA_FLYDSL_ATTN=1` runs
+eligible eager QSA prefill on AITER's FlyDSL FP8 kernel when AITER includes
+[ROCm/aiter#8149](https://github.com/ROCm/aiter/pull/8149). The kernel reads
+the paged K/V and their scales through a slot table for fresh prefill and
+extends with cached prefixes.
 
 ## Long-context high-throughput serving (no MTP)
 
@@ -426,7 +446,7 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
 
 ## Boundaries
 
-- Use BF16 KV and page size 64. Pure TP2/TP4 with BF16 MTP uses the gfx942
+- Use page size 64. Pure TP2/TP4 with BF16 MTP uses the gfx942
   configuration above. Other platforms, expert quantization formats and TP
   sizes are outside that configuration's validation scope.
 - Leave PLE embeddings in Native ATOM; do not enable PLE embedding offload.

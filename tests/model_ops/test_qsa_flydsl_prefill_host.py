@@ -35,6 +35,7 @@ def _layer(**overrides):
     layer = SimpleNamespace(
         indexer=SimpleNamespace(compress_ratio=4, token_topk=2048),
         k_scale_cache=None,
+        v_scale_cache=None,
         num_kv_heads=1,
         num_heads=12,
         head_dim=256,
@@ -97,11 +98,14 @@ def flydsl(modules, monkeypatch):
         qa, "qsa_sparse_prefill_supports_selection", _supports_selection
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(
-        qa,
-        "qsa_sparse_prefill",
-        lambda q, k, v, indices, **kw: calls.append((k, v, indices, kw)) or q,
-    )
+
+    def kernel(q, k, v, indices, *, k_scale=None, v_scale=None, compute="fp8", **kw):
+        calls.append(
+            (k, v, indices, dict(kw, k_scale=k_scale, v_scale=v_scale, compute=compute))
+        )
+        return q
+
+    monkeypatch.setattr(qa, "qsa_sparse_prefill", kernel)
     return calls
 
 
@@ -135,9 +139,9 @@ def test_short_context_selects_into_the_narrowest_width(modules, flydsl, budget)
     [
         {"indexer": SimpleNamespace(compress_ratio=4, token_topk=1536)},
         {"indexer": SimpleNamespace(compress_ratio=8, token_topk=2048)},
-        {"k_scale_cache": torch.ones(1)},
+        {"k_cache": torch.zeros(4, 8, 1, 256, dtype=torch.float16)},
     ],
-    ids=["unsupported-budget", "ratio-8", "fp8-kv"],
+    ids=["unsupported-budget", "ratio-8", "unsupported-kv-dtype"],
 )
 def test_unsupported_layer_falls_back(modules, flydsl, overrides):
     qsa = _qsa(modules)
@@ -247,6 +251,45 @@ def test_prefixed_layout_reads_the_pool_through_the_slot_table(modules, flydsl):
     assert kwargs["kv_slots"] is slots and kwargs["prefix_lens"] == (5,)
     assert k.data_ptr() == layer.k_cache.data_ptr() and k.shape == (32, 1, 256)
     assert v.data_ptr() == layer.v_cache.data_ptr() and v.shape == (32, 1, 256)
+
+
+@pytest.mark.parametrize("prefix", [0, 5], ids=["fresh", "cached"])
+def test_fp8_layout_passes_the_slot_table_and_both_scale_planes(
+    modules, flydsl, prefix
+):
+    fp8 = modules.qsa_attention.FP8_DTYPE
+    slots = torch.arange(16, 24, dtype=torch.int32)
+    layer = _layer(
+        k_cache=torch.zeros(4, 8, 1, 256, dtype=fp8),
+        v_cache=torch.zeros(4, 8, 1, 256, dtype=fp8),
+        k_scale_cache=torch.ones(4, 8, 1),
+        v_scale_cache=torch.full((4, 8, 1), 2.0),
+    )
+    tokens = TOKENS - prefix
+    qsa = _qsa(modules, tokens=tokens, prefix=prefix, context_slots=slots)
+    assert _attend(modules, layer, qsa, _query(tokens)) is not None
+
+    ((k, v, _, kwargs),) = flydsl
+    assert k.dtype == v.dtype == fp8
+    assert k.data_ptr() == layer.k_cache.data_ptr()
+    assert v.data_ptr() == layer.v_cache.data_ptr()
+    assert kwargs["kv_slots"] is slots and kwargs["prefix_lens"] == (prefix,)
+    assert kwargs["compute"] == "fp8"
+    for name in ("k", "v"):
+        scale = kwargs[f"{name}_scale"]
+        assert scale.shape == (32, 1) and scale.is_contiguous()
+        assert scale.data_ptr() == getattr(layer, f"{name}_scale_cache").data_ptr()
+
+
+def test_fp8_falls_back_on_a_bf16_only_aiter(modules, flydsl, monkeypatch):
+    qa = modules.qsa_attention
+    monkeypatch.setattr(qa, "qsa_sparse_prefill", lambda q, k, v, indices: q)
+    assert "lacks FP8 KV support" in qa.flydsl_fallback_reason(
+        4, 2048, 12, 1, 256, kv_dtype=qa.FP8_DTYPE
+    )
+    assert (
+        qa.flydsl_fallback_reason(4, 2048, 12, 1, 256, kv_dtype=torch.bfloat16) is None
+    )
 
 
 def test_draft_rows_trim_drops_the_layout(modules, flydsl):
