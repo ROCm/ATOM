@@ -248,6 +248,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     # -- the backend ------------------------------------------------------
     @classmethod
+    def _pool_class_for(cls, cfg: Any) -> type[TransferSlotPool]:
+        return cls.POOL_CLASS
+
+    @classmethod
     def _parse_store_config(cls, kv_transfer_config: Any) -> Any:
         """The backend's parsed settings (``chunk_tokens``, pool sizes,
         ``save_abandon_timeout_s`` and its own)."""
@@ -382,10 +386,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         kvc = getattr(config, "kv_transfer_config", {}) or {}
         cfg = cls._parse_store_config(kvc)
         threads = envs.OFFLOAD_COPY_WORKERS + envs.OFFLOAD_LOAD_WORKERS
-        return (
-            pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
-            + threads * _staging_buffer_bound()
+        pool_hbm = (
+            0
+            if cls._pool_class_for(cfg).PINNED_HOST
+            else pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
         )
+        return pool_hbm + threads * _staging_buffer_bound()
 
     def close(self) -> None:
         """Join the executors, then release the GPU connector, pool and client.
@@ -480,7 +486,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         client = pool = None
         try:
             client = self._open_client(endpoint)
-            pool = self.POOL_CLASS(
+            pool = self._pool_class_for(cfg)(
                 device=device,
                 chunk_bytes=gpu_connector.gpu_staging_chunk_bytes,
                 save_bytes=cfg.save_pool_bytes,
@@ -512,7 +518,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # DSV4/M3 PAGE codec) also restores a run of padded slots in place;
         # saves into padded slots still stage. The fused kernel exists only on
         # the GPU.
-        self._in_place = self._codec.has_fused_chunk_major_staging
+        self._in_place = (
+            not pool.PINNED_HOST and self._codec.has_fused_chunk_major_staging
+        )
         self._next_stats_log_at = time.monotonic() + _STATS_LOG_INTERVAL_S
         logger.info(
             "%s worker rank=%d world=%d: namespace=%s %s "
@@ -1186,7 +1194,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         leaves the slots quarantined.
         """
         try:
-            _synchronize(pool.device)
+            _synchronize(pool.copy_device)
         except Exception:
             logger.exception(
                 "%s: device synchronize failed after a "
