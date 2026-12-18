@@ -605,6 +605,18 @@ def test_canonical_tool_parameters_keeps_what_holds_together(schema):
     assert normalization.canonical_tool_parameters(schema) == schema
 
 
+def test_a_property_named_id_does_not_stop_the_collapse():
+    # Only a `$id` keyword rebases refs; a property or literal named so does not.
+    schema = {
+        "properties": {
+            "$id": {"type": "string", "default": {"$id": "x"}},
+            "value": {"anyOf": [{"type": "null", "enum": [None, False]}]},
+        }
+    }
+    out = normalization.canonical_tool_parameters(schema)
+    assert out["properties"]["value"] == {"type": "null", "enum": [None]}
+
+
 def test_canonical_tool_parameters_reads_a_long_ref_once():
     # Each ref was kept as every prefix of its path: one entering 40,000
     # anyOfs, in a literal, built 8e8 entries. Read once, of any length, as
