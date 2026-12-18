@@ -919,7 +919,7 @@ Eagle-style speculative decoding framework.
   drafts with Triton kernels and accepts each request's prefix up to the first
   rejection; appends a bonus token if all drafts are accepted. By default a
   draft is accepted iff it equals the target's own token: its argmax for a
-  greedy request, its temperature/top-k/top-p draw otherwise. With
+  greedy request, its temperature/top-k/top-p sample otherwise. With
   `ATOM_SPEC_LOSSLESS_SAMPLING=1`, sampled DSpark drafts are verified by the
   probability ratio instead (`u * q(x) < p(x)`). See `RejectionSampler` in
   [`model_ops_guide.md`](model_ops_guide.md) for every rule.

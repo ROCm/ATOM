@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A model's DSA indexers on the mono indexer kernel (``kernel``).
 
 Whether the kernel serves a deployment is decided once, from static
@@ -15,6 +16,7 @@ run -- calls the indexer's own forward on every rank alike.
 """
 
 import logging
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cache
@@ -260,6 +262,22 @@ def prepare_weights(indexers: dict) -> None:
             shuffle_weights(module.wq_b.weight)
 
 
+def dual_score_device(device=None) -> bool:
+    """Whether ``device`` runs the 512-CTA score grid: an unmasked 256-CU
+    gfx950. Decided here, at bind, into the build key (``score_blocks``,
+    ``short_gemm``): a build compiles from its key alone."""
+    if not torch.cuda.is_available() or any(
+        os.environ.get(name)
+        for name in ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK")
+    ):
+        return False
+    props = torch.cuda.get_device_properties(device)
+    return (
+        getattr(props, "gcnArchName", "").split(":", 1)[0] == "gfx950"
+        and props.multi_processor_count == BLOCKS
+    )
+
+
 def bind_indexers(inner, tp: int, rank: int) -> IndexerBinding | None:
     """The DSA layers' indexers, or None (with the reason logged) when the
     kernel cannot serve them."""
@@ -283,7 +301,7 @@ def bind_indexers(inner, tp: int, rank: int) -> IndexerBinding | None:
         and kix.dual_score_shape(shape)
         and device.type == "cuda"
     ):
-        dual = kix.dual_score_device(device)
+        dual = dual_score_device(device)
     short_gemm = (
         replicated
         and tp > 1
@@ -291,7 +309,7 @@ def bind_indexers(inner, tp: int, rank: int) -> IndexerBinding | None:
         and shape.heads == 32
         and shape.head_dim == 128
         and shape.q_lora in (1024, 1536, 2048)
-        and kix.dual_score_device(device)
+        and dual_score_device(device)
     )
     dc1 = kix.dc1_default(shape)
     if not dc1:

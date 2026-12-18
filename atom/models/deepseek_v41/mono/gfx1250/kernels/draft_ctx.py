@@ -178,10 +178,10 @@ def stage_block_state(c, B, W):
 @ASTRewriter.transform
 def draft_meta(c, B, W):
     """The draft block's step metadata from this step's verify (write_draft_step_meta, dspark_draft_runner.backbone):
-    request q's anchor is its verify row q (W + 1) + f (f = accepted drafts, verdict[0][q]) at target position
+    request q's anchor is its verify row q (W + 1) + f (f = accepted drafts, verify_outcome[0][q]) at target position
     rpos[q (W + 1) + f]; its W block rows sit at anchor + 1 .. anchor + W, write their keys at slot * slot_rows +
     pos % ring_slots of each draft layer's ring, and see the window max(anchor - window + 1, 0) .. anchor + W. A pad
-    request (kvw -1) or one whose slot is outside 0 .. num_slots - 1 writes and reads nothing. c: verdict (i32 [3][8]),
+    request (kvw -1) or one whose slot is outside 0 .. num_slots - 1 writes and reads nothing. c: verify_outcome (i32 [3][8]),
     rpos (i64 [T]), kvw (i32 [T]: the step's ring rows), dgeom
     (i32: window, slot_rows, ring_slots, num_slots, -, -, -, -, then the B requests' slots), kmeta_d (i32 [B W][4]),
     kvw_d (i32 [B W]), rpos_d (i64 [B W]). One thread a draft row (CTA 0)."""
@@ -195,7 +195,7 @@ def draft_meta(c, B, W):
         ring = hx.gload(g + i64(8), I32)
         nslots = hx.gload(g + i64(12), I32)
         slot = hx.gload(g + i64(32) + i64(q) * 4, I32)
-        f = hx.gload(c["verdict"] + i64(q) * 4, I32)
+        f = hx.gload(c["verify_outcome"] + i64(q) * 4, I32)
         anchor = hx.gload(c["rpos"] + i64(q * (W + 1) + f) * 8, fx.Int64)
         # a pad request (its verify rows' kvw -1, ``write_step_meta``: its staged slot the filler 0, a running
         # request's) or a slot outside the pool writes and reads nothing
@@ -359,38 +359,56 @@ def stage_wkv_skb(c, T):
 
 
 # ---------------------------------------------------------------- the step tail block (after the target layers)
-CTPTRS = ['aux8', 'auxs', 'mpw', 'mps', 'mnw', 'hpre', 'h8', 'hs', 'wkv0', 'wkv1', 'wkv2', 'wks0', 'wks1', 'wks2',
-          'knw0', 'knw1', 'knw2', 'kvp', 'rcos', 'rsin', 'kvw', 'ring', 'roff', 'hpref']   # roff: int32 [3] ring row offsets
+# the context KV's 4 stages, each with the table pointers it reads (`roff`: the ring row offsets, roff0..roff2)
+CTX_STAGES = (
+    (stage_proj_skb, ('aux8', 'auxs', 'mpw', 'mps', 'hpref')),
+    (stage_hnorm, ('h8', 'hs', 'mnw', 'hpref')),
+    (stage_wkv_skb, ('h8', 'hs', 'kvp', 'wkv0', 'wkv1', 'wkv2', 'wks0', 'wks1', 'wks2')),
+    (stage_kvrow, ('knw0', 'knw1', 'knw2', 'kvp', 'kvw', 'rcos', 'rsin', 'ring', 'roff')),
+)
+# every pointer the stages read, in their order of first read: one contiguous run of the table
+CTX_STAGE_PTRS = tuple(dict.fromkeys(n for _, names in CTX_STAGES for n in names))
+# The run of the table read at the kernel's entry: CTX_STAGE_PTRS and hpre (the projection's bf16 output, which the
+# stages do not read through the table), 24 pointers, three whole s_load_b512 (with 23, a trailing b64 issued past
+# the others' wait took a wait of its own).
+CTX_TABLE_RUN = CTX_STAGE_PTRS + ('hpre',)
+# The context-KV table's ABI (the host fills it in this order, 8 B a pointer): CTX_TABLE_RUN at bytes [0, 192).
+# roff: int32 [3] ring row offsets.
+CTPTRS = list(CTX_TABLE_RUN)
 
 
-def ctptr(tab, name):
-    """pointer `name` of the context-KV table (wave-uniform)."""
-    v = hx.gload(tab + i64(CTPTRS.index(name) * 8), I32, 2)
-    rf = lambda x: I32(hx.intrin(hx.i32(), "llvm.amdgcn.readfirstlane.i32", [I32(x)]))
-    return (fx.Int64(rf(v[1])) << 32) | (fx.Int64(rf(v[0])) & fx.Int64(0xFFFFFFFF))
+def ctx_ptrs(tab):
+    """Every pointer the context KV's stages read (``CTX_STAGE_PTRS``), off its table ``tab``: ``CTX_TABLE_RUN`` read
+    at once (``hx.table_group``) at the kernel's entry, the stages running inside the sampling's exchanges with no
+    wait in front of them to cover a load's latency."""
+    return hx.table_group(tab, CTPTRS, CTX_TABLE_RUN)
 
 
-def ctx_parts(tab, t, b, T, smoff):
-    """ctx_tail's 4 stages as callables (no handoffs: the caller separates them by grid-wide barriers -- the target
-    sampling's handoffs, which use the same agent-scope fences), LDS at lds_base + smoff."""
-    c = {k: ctptr(tab, k) for k in CTPTRS if k != 'roff'}
-    ro = ctptr(tab, 'roff')
-    c.update(t=t, b=b, w=t // 32, l=t % 32, sm=hx.lds_base() + smoff, roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
-             roff2=hx.gload(ro + i64(8), I32))
-    return [lambda: stage_proj_skb(c, T), lambda: stage_hnorm(c, T), lambda: stage_wkv_skb(c, T), lambda: stage_kvrow(c, T)]
+def ctx_stage_c(ptrs, names, wv, b, smoff, roffs):
+    """A context-KV stage's context, made where the stage starts: its pointers (`names`, of ``ctx_ptrs``' ``ptrs``; the
+    ring row offsets ``roffs``) and its own thread index, none held from an earlier stage."""
+    t = hx.thread_id(wv)
+    c = dict(t=t, b=b, w=t // 32, l=t % 32, sm=hx.lds_base() + smoff)
+    c.update({k: ptrs[k] for k in names if k != 'roff'})
+    if 'roff' in names:
+        c.update(roffs)
+    return c
 
 
-def ctx_tail(tab, t, b, T, cnt, handoff, hdev=False):
+def ctx_parts(ptrs, wv, b, T, smoff):
+    """The context KV's 4 stages (``CTX_STAGES``) as callables (no handoffs: the caller separates them by grid-wide
+    barriers -- the target sampling's handoffs, which use the same agent-scope fences), LDS at lds_base + smoff, on the
+    pointers ``ptrs`` (``ctx_ptrs``'); each makes its context where it runs (``ctx_stage_c``). The ring row offsets are
+    read here, where the caller takes the parts."""
+    ro = ptrs['roff']
+    roffs = dict(roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32), roff2=hx.gload(ro + i64(8), I32))
+    return [lambda st=st, names=names: st(ctx_stage_c(ptrs, names, wv, b, smoff, roffs), T) for st, names in CTX_STAGES]
+
+
+def ctx_tail(tab, wv, b, T, cnt, handoff, hdev=False):
     """main_proj -> main_norm -> 3 x wkv -> kv_norm / RoPE / QAT -> ring (aux8 / auxs written by stage_tap1 in the target
-    loop). cnt: 3 zeroed handoff counters (16 B apart)."""
-    c = {k: ctptr(tab, k) for k in CTPTRS if k != 'roff'}
-    ro = ctptr(tab, 'roff')
-    c.update(t=t, b=b, w=t // 32, l=t % 32, sm=hx.lds_base(), roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
-             roff2=hx.gload(ro + i64(8), I32))
-    stage_proj_skb(c, T)   # split-K GEMV tiles, a weight operand shared by all row tiles
-    handoff(cnt, t, hdev)
-    stage_hnorm(c, T)
-    handoff(cnt + i64(16), t, hdev)
-    stage_wkv_skb(c, T)
-    handoff(cnt + i64(32), t, hdev)
-    stage_kvrow(c, T)
+    loop), a handoff between stages. cnt: 3 zeroed handoff counters (16 B apart)."""
+    for i, run in enumerate(ctx_parts(ctx_ptrs(tab), wv, b, T, 0)):
+        if i:
+            handoff(cnt + i64(16 * (i - 1)), hx.thread_id(wv), hdev)
+        run()
