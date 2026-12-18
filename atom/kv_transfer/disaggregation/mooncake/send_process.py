@@ -32,7 +32,7 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-READY, SAVED, STOP = "ready", "saved", "stop"
+READY, SAVED, AWAITED, STOP = "ready", "saved", "awaited", "stop"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
@@ -223,6 +223,9 @@ class StageLink:
     def ready(self, event, req_ids: list) -> None:
         self._queue.put((READY, (event, list(req_ids))))
 
+    def awaited(self, transfer_ids: list) -> None:
+        self._queue.put((AWAITED, list(transfer_ids)))
+
     def _relay_loop(self) -> None:
         try:
             while True:
@@ -325,6 +328,11 @@ def stage_class():
 
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
+
+        def await_release(self, transfer_ids: list) -> None:
+            # The send process hears the releases, and the write requests
+            # that stop the wait for them.
+            self._send_process.awaited(transfer_ids)
 
         def get_finished(self):
             released = self._send_process.poll_done()  # raises once it is gone
@@ -599,7 +607,8 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
 
 def _follow_stage(connector, from_stage) -> None:
-    """Apply the stage's READY and SAVED until STOP or the stage is gone."""
+    """Apply the stage's READY, SAVED and AWAITED until STOP or the stage is
+    gone."""
     while True:
         try:
             kind, payload = from_stage.recv()
@@ -609,5 +618,7 @@ def _follow_stage(connector, from_stage) -> None:
             connector._ready.mark(payload)
         elif kind == SAVED:
             connector.cache_saved_prefills(payload)
+        elif kind == AWAITED:
+            connector.await_release(payload)
         else:
             return

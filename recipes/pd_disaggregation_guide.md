@@ -63,11 +63,14 @@ set `0`. Past the bound the prefill rank is also no longer held back by
 decode: it has the slot of the request it gave back and admits the next one.
 
 `atom:requests_deferred_free` on the prefill counts the finished requests still
-waiting. The bound covers whole-prompt (non-chunked) transfers at PP=1: those
-of a prefill that does not hand off early (`ATOM_PD_EARLY_HANDOFF=0`, or a
-decode that cannot take it) and is not asked for chunked transfers. A chunked
-transfer gives its source back 60 s after it finished with no reader left, and
-a PP prefill is not covered.
+waiting. The bound covers whole-prompt (non-chunked) transfers: those of a
+prefill that does not hand off early (`ATOM_PD_EARLY_HANDOFF=0`, or a decode
+that cannot take it) and is not asked for chunked transfers. A PP prefill's
+stage 0 frees a request once every decode rank released it, which a decode
+rank does whether its transfer was served or failed; there the bound is on
+those releases, counted from the end of the prefill and again from the end of
+each write request stage 0 served. A chunked transfer gives its source back
+60 s after it finished with no reader left.
 
 ## Decode admission
 

@@ -12,6 +12,7 @@ import ctypes
 import importlib.machinery
 import multiprocessing
 import os
+import queue
 import signal
 import socket
 import sys
@@ -1140,6 +1141,34 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
     assert not c._ready.wait("xfer-a", 0)
     assert meta.engine_id == f"{state['local_ip']}:17002"
     assert meta.kv_caches_base_addr == [v.data_ptr() for v in h.src_views]
+
+
+def test_the_stage_tells_its_send_process_which_prefills_wait_for_a_release():
+    stage = send_stage()
+    stage._send_process = object.__new__(sp.StageLink)
+    stage._send_process._queue = queue.SimpleQueue()
+    stage.await_release(["xfer-a"])
+    assert stage._send_process._queue.get_nowait() == (sp.AWAITED, ["xfer-a"])
+
+
+def test_the_send_process_gives_back_a_pp_prefill_no_decode_rank_releases(
+    monkeypatch,
+):
+    # It hears the releases and the write requests, so the wait is its own; a
+    # source it gives back reaches the stage as a release does.
+    c = as_child(Harness(FIRST, 0), monkeypatch, ready=())
+    now = [1000.0]
+    monkeypatch.setattr(mc.time, "monotonic", lambda: now[0])
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    for message in ((sp.AWAITED, ["xfer-a"]), (sp.STOP, None)):
+        writer.send(message)
+    sp._follow_stage(c, reader)
+
+    now[0] += c._unpulled_source_timeout_s
+    c._retire_unpulled_sources()  # its write listener's turn
+    assert c._done_ids == ["xfer-a"] and not c.done_sending
+    c._record_release("xfer-a", 1)  # a decode rank that comes after all
+    assert c._done_ids == ["xfer-a"]
 
 
 def test_stage_before_registration_has_nothing_to_send():

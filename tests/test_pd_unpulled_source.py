@@ -12,6 +12,10 @@ kept its pages and its state slot for good, and enough of them stopped a
 prefill rank from admitting anything. Such a source is given back: at once
 after a failed write, after `unpulled_source_timeout_s` with no consumer at
 all, and never while a write request for it is queued or running.
+
+Stage 0 of a PP prefill frees a source on its decode ranks' releases, which a
+decode rank sends whether its transfer was served or failed, and waited for
+them for good: it is given back once they are that long overdue.
 """
 
 from __future__ import annotations
@@ -434,6 +438,211 @@ def test_a_pp_stage_serves_its_write_requests_as_before(monkeypatch, clock):
 
     assert conn.executed == ["decode-1", "decode-2"]
     assert _sent(conn) == set()
+
+
+# ---- Stage 0 of a PP prefill: the source waits for the decode ranks' releases
+
+
+def _stage0(hold=False):
+    """Stage 0 of a PP prefill, whose transfers write and leave the source to
+    the decode ranks' releases."""
+    conn = _producer(hold=hold)
+    conn.pp_size = 2
+
+    def execute(request):
+        conn.executed.append(request["request_id"])
+        return True
+
+    conn._execute_transfer = execute
+    return conn
+
+
+def _release(conn, transfer_id, decode_ranks=2):
+    for _ in range(decode_ranks):
+        conn._record_release(transfer_id, decode_ranks)
+
+
+def test_a_pp_prefill_no_decode_rank_releases_is_given_back_after_the_timeout(clock):
+    conn = _stage0()
+    conn.await_release([7])
+
+    clock.pass_(TIMEOUT_S - 1)
+    assert _sent(conn) == set(), "the decode ranks may still come"
+
+    clock.pass_(1)
+    assert _sent(conn) == {7}, "the scheduler frees a finished source on this report"
+    assert _sent(conn) == set(), "reported once"
+    assert not conn._source_life.awaiting_release
+
+
+def test_the_decode_ranks_releases_free_a_pp_prefill_once(clock):
+    conn = _stage0()
+    conn.await_release([7])
+
+    conn._record_release(7, 2)
+    assert _sent(conn) == set(), "the other decode rank still receives"
+    conn._record_release(7, 2)
+    assert _sent(conn) == {7}
+    life = conn._source_life
+    assert not life.awaiting_release and not life.unpulled_since, "its wait is over"
+
+    clock.pass_(10 * TIMEOUT_S)
+    conn._record_release(7, 2)  # a duplicate
+    assert _sent(conn) == set(), "neither the bound nor a late release frees it again"
+
+
+def test_a_release_recorded_as_the_bound_ends_frees_a_pp_prefill_once(clock):
+    # The releases come on the listener's thread and the bound may end on the
+    # scheduler's: whichever records the source first frees it.
+    conn = _stage0()
+    conn.await_release([7])
+    clock.pass_(TIMEOUT_S - 1)
+    with conn._completion_lock:  # the release, its wait not yet cleared
+        conn._released_transfers[7] = clock.now
+        conn._mark_done_sending(7)
+    assert _sent(conn) == {7}
+
+    clock.pass_(1)
+    assert _sent(conn) == set(), "the bound finds it released"
+
+
+def test_a_pp_prefill_being_written_waits_and_then_waits_again_for_its_release(
+    monkeypatch, clock
+):
+    conn = _stage0(hold=True)
+    conn.await_release([7])
+    _receive(monkeypatch, conn, _write_request(7))
+
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == set(), "its pages are being read"
+
+    conn._send_executor.run_next()
+    assert conn.executed == ["decode-1"]
+    clock.pass_(TIMEOUT_S - 1)
+    assert _sent(conn) == set(), "the decode rank's release may still come"
+    clock.pass_(1)
+    assert _sent(conn) == {7}
+
+
+def test_a_write_request_ahead_of_a_pp_prefill_s_end_stops_its_clock(
+    monkeypatch, clock
+):
+    conn = _stage0(hold=True)
+    _receive(monkeypatch, conn, _write_request(7))
+    conn.await_release([7])
+
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == set(), "its pages are being read"
+
+    conn._send_executor.run_next()
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == {7}
+
+
+def test_a_failed_write_leaves_a_pp_prefill_to_the_decode_ranks_release(
+    monkeypatch, clock
+):
+    # A decode rank releases the request it fails, so stage 0 waits for that
+    # and gives nothing back at once, as a TP-TP rank does.
+    conn = _stage0()
+    conn._execute_transfer = _failing(conn)
+    conn.await_release([7])
+
+    _receive(monkeypatch, conn, _write_request(7))
+    assert conn.write_done == [("decode-1", False, False)]
+    assert _sent(conn) == set()
+
+    _release(conn, 7)
+    assert _sent(conn) == {7}
+    clock.pass_(10 * TIMEOUT_S)
+    assert _sent(conn) == set()
+
+
+def test_a_write_request_for_a_pp_prefill_given_back_is_refused_and_its_release_ignored(
+    monkeypatch, clock
+):
+    conn = _stage0()
+    conn.await_release([7])
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == {7}
+
+    _receive(monkeypatch, conn, _write_request(7))
+    assert conn.executed == [], "its pages may hold another request's KV by now"
+    # Stage 0's refusal fails the request on decode, whatever the other stages wrote.
+    assert conn.write_done == [("decode-1", False, False)]
+
+    _release(conn, 7)  # the decode ranks release the request they failed
+    assert _sent(conn) == set()
+
+
+def test_a_pp_prefill_released_before_its_end_is_reported_waits_for_nothing(clock):
+    # The decode ranks can be done before the stage's next step reports the end.
+    conn = _stage0()
+    _release(conn, 7)
+    assert _sent(conn) == {7}
+
+    clock.pass_(mc.PREFILL_LOOKUP_TIMEOUT - 1)
+    conn.await_release([7])
+    clock.pass_(10 * TIMEOUT_S)
+    assert _sent(conn) == set()
+
+
+def test_a_pp_prefill_issued_the_id_of_one_released_before_is_freed_as_its_own(clock):
+    # Sequence ids come round again: the record of an earlier owner's release
+    # stands neither for the later request's releases nor for its bound.
+    conn = _stage0()
+    _release(conn, 7)
+    assert _sent(conn) == {7}
+
+    clock.pass_(mc.PREFILL_LOOKUP_TIMEOUT)
+    conn.await_release([7])
+    _release(conn, 7)
+    assert _sent(conn) == {7}, "the later request's own releases"
+
+    clock.pass_(mc.PREFILL_LOOKUP_TIMEOUT)
+    conn.await_release([7])
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == {7}, "and the one after it, which no decode rank releases"
+
+
+def test_a_timeout_of_zero_keeps_a_pp_prefill_until_its_releases(clock):
+    conn = _stage0()
+    conn._unpulled_source_timeout_s = 0.0
+    conn.await_release([7])
+
+    clock.pass_(100 * TIMEOUT_S)
+    assert _sent(conn) == set()
+    _release(conn, 7)
+    assert _sent(conn) == {7}
+
+
+@pytest.mark.parametrize("pp_rank, waits", [(0, True), (1, False)])
+def test_only_stage_0_waits_for_a_whole_prompt_prefill_s_releases(
+    pp_rank, waits, clock
+):
+    # The other stages hold no claim: stage 0 owns the page table.
+    conn = _stage0()
+    conn.pp_rank = pp_rank
+    metadata = mc.ConnectorMetadata()
+    metadata.add_new_req_to_save(7, [3, 4], {})
+
+    conn.start_load_kv(metadata)
+
+    assert 7 not in conn._completed_prefills, "a PP stage keeps no saved prefill"
+    clock.pass_(TIMEOUT_S)
+    assert _sent(conn) == ({7} if waits else set())
+
+
+def test_the_releases_are_remembered_up_to_a_bound(monkeypatch, clock):
+    monkeypatch.setattr(mc, "PD_RETIRED_SOURCES_MAX", 2)
+    conn = _stage0()
+    for transfer_id in (1, 2, 3):
+        _release(conn, transfer_id)
+    assert list(conn._released_transfers) == [2, 3]
+
+    clock.pass_(mc.PD_RETIRED_SOURCE_TTL_S)
+    _release(conn, 4)
+    assert list(conn._released_transfers) == [4]
 
 
 @pytest.mark.parametrize(

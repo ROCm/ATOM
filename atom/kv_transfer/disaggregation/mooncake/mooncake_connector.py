@@ -1383,8 +1383,10 @@ class _RdmaBatch:
 
 
 class _SourceLife:
-    """A producer rank's saved prefills between their save and a completed send
-    (TP-TP legacy sends; read and written under ``_completed_prefills_lock``)."""
+    """A producer rank's finished prefills between their end and a completed
+    legacy send: at TP-TP its saved prefills, at a PP prefill's stage 0 the
+    prefills no decode rank has released yet. Read and written under
+    ``_completed_prefills_lock``."""
 
     def __init__(self) -> None:
         # When each saved prefill with no write request of its own was cached,
@@ -1399,6 +1401,10 @@ class _SourceLife:
         # first: a write request for one is refused, until it is forgotten
         # (`_forget_old_retired_sources`) or its id is saved again.
         self.retired: dict[TransferId, float] = {}
+        # A PP prefill's stage 0: the finished prefills that wait for the
+        # decode ranks' releases (`await_release`); `unpulled_since` is their
+        # clock too.
+        self.awaiting_release: set[TransferId] = set()
 
 
 class _SendTransfer(threading.local):
@@ -1714,7 +1720,9 @@ class MooncakeConnector(KVConnectorBase):
         # table until every stage has written the KV out.
         self._release_targets: dict[ReqId, tuple[str, int, int]] = {}
         self._release_count: dict[TransferId, int] = {}
-        self._released_transfers: set[TransferId] = set()
+        # When each transfer was released, by its decode ranks or by the
+        # bound, oldest first (`_forget_old_releases`).
+        self._released_transfers: dict[TransferId, float] = {}
         # Filled in by the listener thread once it has actually bound. Picking a
         # free port here and binding it later leaves a window in which any of
         # the other ranks starting up on this node can take it, and the loser
@@ -2395,8 +2403,8 @@ class MooncakeConnector(KVConnectorBase):
         if life is None:
             self._send_executor.submit(self._execute_transfer, request_data)
             return
-        # A PP stage keeps no saved prefill, so nothing of its is given back
-        # (stage 0 frees on the consumer's releases, `_record_release`).
+        # A PP stage keeps no saved prefill. Its stage 0 frees on the decode
+        # ranks' releases (`_record_release`), or once they are overdue.
         transfer_id = request_data.get("transfer_id", request_data["request_id"])
         try:
             hash(transfer_id)
@@ -2457,6 +2465,12 @@ class MooncakeConnector(KVConnectorBase):
                 return
             failed = transfer_id in life.failed
             life.failed.discard(transfer_id)
+            if transfer_id in life.awaiting_release:
+                # A PP prefill's stage 0. The decode rank releases the source
+                # whether its transfer was served or failed: the wait for that
+                # starts again.
+                life.unpulled_since[transfer_id] = time.monotonic()
+                return
             if transfer_id not in self._completed_prefills:
                 return  # Every consumer was served, or nothing was saved.
             if not failed:
@@ -2481,8 +2495,9 @@ class MooncakeConnector(KVConnectorBase):
             ]
             for transfer_id in expired:
                 self._retire_source(transfer_id)
+        waited_for = "released" if self.pp_size > 1 else "asked for"
         self._report_retired_sources(
-            expired, f"no consumer asked for it within {timeout:.0f}s"
+            expired, f"no consumer {waited_for} it within {timeout:.0f}s"
         )
 
     def _retire_source(self, transfer_id: TransferId) -> None:
@@ -2490,6 +2505,7 @@ class MooncakeConnector(KVConnectorBase):
         ``_completed_prefills_lock`` and saw no write request of it in flight."""
         life = self._source_life
         life.unpulled_since.pop(transfer_id, None)
+        life.awaiting_release.discard(transfer_id)
         now = time.monotonic()
         life.retired.pop(transfer_id, None)  # Re-inserted as the newest.
         life.retired[transfer_id] = now
@@ -2517,8 +2533,21 @@ class MooncakeConnector(KVConnectorBase):
             for transfer_id in transfer_ids:
                 self._transfer_refcount.pop(transfer_id, None)
         with self._completion_lock:
+            if self.pp_size > 1:
+                # The decode ranks' releases may have come meanwhile: one of the
+                # two frees the source, and a later release finds it recorded.
+                now = time.monotonic()
+                transfer_ids = [
+                    t for t in transfer_ids if t not in self._released_transfers
+                ]
+                for transfer_id in transfer_ids:
+                    self._release_count.pop(transfer_id, None)
+                    self._released_transfers[transfer_id] = now
+                self._forget_old_releases(now)
             for transfer_id in transfer_ids:
                 self._mark_done_sending(transfer_id)
+        if not transfer_ids:
+            return
         for transfer_id in transfer_ids:
             self._drop_completed_prefill(transfer_id)
         logger.warning(
@@ -2625,6 +2654,10 @@ class MooncakeConnector(KVConnectorBase):
                 if self.pp_size > 1:
                     # PP writes take blocks and slot from the consumer; a cached
                     # save would outlive a transfer that finished before it came.
+                    # Stage 0 frees on the decode ranks' releases, and waits
+                    # for them no longer than a TP-TP source for its consumer.
+                    if self.pp_rank == 0:
+                        self.await_release([req_id])
                     continue
                 self.cache_saved_prefills(
                     {
@@ -3336,6 +3369,52 @@ class MooncakeConnector(KVConnectorBase):
                 request_data["request_id"],
             )
 
+    def await_release(self, transfer_ids: list) -> None:
+        """A PP prefill's stage 0: these prefills finished, and their sources
+        wait for the decode ranks' releases (`_record_release`), no longer than
+        ``unpulled_source_timeout_s`` with no write request of theirs queued or
+        running (`_retire_unpulled_sources`)."""
+        life = self._source_life
+        if life is None or not transfer_ids:
+            return
+        now = time.monotonic()
+        awaited = []
+        with self._completion_lock:
+            self._forget_old_releases(now)
+            for transfer_id in transfer_ids:
+                released_at = self._released_transfers.get(transfer_id)
+                if (
+                    released_at is not None
+                    and now - released_at < PREFILL_LOOKUP_TIMEOUT
+                ):
+                    # Its transfer ended before this report of its end came.
+                    continue
+                # A release recorded before that is an earlier owner's:
+                # sequence ids come round again.
+                self._released_transfers.pop(transfer_id, None)
+                awaited.append(transfer_id)
+        with self._completed_prefills_lock:
+            for transfer_id in awaited:
+                life.retired.pop(transfer_id, None)
+                life.awaiting_release.add(transfer_id)
+                # A write request already here for it stops the clock.
+                if transfer_id not in life.writers:
+                    life.unpulled_since[transfer_id] = now
+
+    def _forget_old_releases(self, now: float) -> None:
+        """Drop the release records ``PD_RETIRED_SOURCE_TTL_S`` old or older,
+        and the oldest beyond ``PD_RETIRED_SOURCES_MAX``; caller holds
+        ``_completion_lock``."""
+        released = self._released_transfers
+        while released:
+            oldest = next(iter(released))
+            if (
+                len(released) <= PD_RETIRED_SOURCES_MAX
+                and now - released[oldest] < PD_RETIRED_SOURCE_TTL_S
+            ):
+                break
+            del released[oldest]
+
     def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
         """Count a consumer-rank release; free the shared page after all ranks.
 
@@ -3346,18 +3425,26 @@ class MooncakeConnector(KVConnectorBase):
         """
         with self._completion_lock:
             if transfer_id in self._released_transfers:
-                # Already released once; a duplicate/late release must not
-                # re-add to done_sending (the block was already freed → the
-                # scheduler would assert on a missing deferred block).
+                # Already released once, or given back when its releases were
+                # overdue; a duplicate/late release must not re-add to
+                # done_sending (the block was already freed → the scheduler
+                # would assert on a missing deferred block).
                 return
             count = self._release_count.get(transfer_id, 0) + 1
             if count < consumer_tp_size:
                 self._release_count[transfer_id] = count
                 return
             self._release_count.pop(transfer_id, None)
-            self._released_transfers.add(transfer_id)
+            now = time.monotonic()
+            self._released_transfers[transfer_id] = now
+            self._forget_old_releases(now)
             self._mark_done_sending(transfer_id)
         self._drop_completed_prefill(transfer_id)
+        life = self._source_life
+        if life is not None:
+            with self._completed_prefills_lock:
+                life.awaiting_release.discard(transfer_id)
+                life.unpulled_since.pop(transfer_id, None)
         logger.debug(
             "[PRODUCER] All %d decode ranks released transfer_id=%s; page freed",
             consumer_tp_size,
