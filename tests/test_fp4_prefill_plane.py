@@ -187,7 +187,6 @@ def _init_planes(monkeypatch, max_bs):
     config = SimpleNamespace(
         max_model_len=INIT_MODEL_LEN,
         max_num_batched_tokens=INIT_TOKENS,
-        tensor_parallel_size=1,  # the sampled top-k reserve reads it
         kv_cache_dtype="bf16",
         index_cache_dtype="fp4",
         mla_kv_format=None,

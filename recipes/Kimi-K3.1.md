@@ -62,11 +62,6 @@ before them were taken at `dbaffe23ed` plus
   (`causal_conv1d_split_qkv_triton_tile_fn`, ROCm/aiter#3803) and FlashKDA on a
   paged `state_cache`/`out` (`chunk_kimi_delta_attn`,
   [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)).
-- The DSA prefill indexer's sampled top-k (`aiter.ops.topk`:
-  `top_k_per_row_prefill_sampled`, `topk_sampled_supports`,
-  `topk_sampled_workspace_size`), with the stable mode of
-  [ROCm/aiter#7137](https://github.com/ROCm/aiter/pull/7137); ATOM imports
-  these wherever the MLA backend loads.
 - Any stage at TP <= 2, such as the P/D prefill below:
   [ROCm/aiter#8297](https://github.com/ROCm/aiter/pull/8297). It re-bases
   each expert of a stacked MXFP4 MoE weight larger than 4 GiB; K3.1's w1 is

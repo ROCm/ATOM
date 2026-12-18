@@ -87,7 +87,6 @@ from atom.model_ops.indexer import (
     fp4_stage,
     fp8_rows,
     packed_concat_rows,
-    sampled_select,
 )
 from atom.model_ops.indexer.layout import MFMA, fp4_scale_byte
 from atom.model_ops.indexer.schedule import any_layer_skips_index_topk
@@ -865,7 +864,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 **i32_kwargs,
             )
         if self._indexer_fp4:
-            self._reserve_sampled_topk()
             # The FP4 prefill's rows grouped by request -- under PCP the rows
             # this rank owns, the padding rows one more group.
             mla_metadata["index_query_start_loc"] = CpuGpuBuffer(
@@ -3857,7 +3855,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
             return
         # A prefill is eager, so its plane is as wide as its longest row.
-        index_rows = self._prefill_fp4_rows(
+        attn_metadata.index_rows = self._prefill_fp4_rows(
             ends,
             staged.width,
             attn_metadata,
@@ -3865,34 +3863,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.max_seqlen_q,
             split,
         )
-        # How full each band is, off the host bounds just uploaded: the top-k
-        # keeps a band of short rows in a wide plane on the one-block kernel
-        # (`sampled_select.takes`). Only a stable top-k (TP > 1) over a plane
-        # the gate can take reads them.
-        if (
-            self.model_runner.config.tensor_parallel_size > 1
-            and sampled_select.MIN_WIDTH <= index_rows.width <= sampled_select.MAX_WIDTH
-        ):
-            host = var[f"{prefix}index_row_ends"].np[:rows]
-            index_rows = index_rows._replace(
-                band_fills=tuple(
-                    int(host[first:end].sum(dtype=np.int64))
-                    / ((end - first) * index_rows.width)
-                    for first, end in index_rows.bands
-                )
-            )
-        attn_metadata.index_rows = index_rows
-
-    def _reserve_sampled_topk(self) -> None:
-        """Hold what the sampled prefill top-k uses before the memory profile,
-        like the step buffers: only where a band can take it, a stable top-k
-        (TP > 1) over planes of at least `sampled_select.MIN_WIDTH` columns."""
-        config = self.model_runner.config
-        width = int(aligned_spans(config.max_model_len))
-        if config.tensor_parallel_size > 1 and width >= sampled_select.MIN_WIDTH:
-            sampled_select.reserve(
-                self.device, min(width, sampled_select.MAX_WIDTH), self.index_topk
-            )
 
     def _prefill_fp4_rows(
         self,
