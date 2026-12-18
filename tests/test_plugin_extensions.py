@@ -717,10 +717,16 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     # run the real AtomDeepseekV41ProxyMetadataBuilder._build_and_attach after
     # _load_and_install_model replaces vlm_owner.model, and assert it stages the
     # installed replacement model rather than the pre-install model.
+    class _VllmStubMeta(type):
+        def __getattr__(cls, name):
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
+            return name
+
     def _vllm_stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
             raise AttributeError(attr)
-        return type(attr, (), {})
+        return _VllmStubMeta(attr, (), {"__init__": lambda self, *a, **kw: None})
 
     class _VllmStubLoader(importlib.abc.Loader):
         def create_module(self, spec):
@@ -1215,7 +1221,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
             return lambda *a, **kw: (
                 a[0] if len(a) == 1 and callable(a[0]) else (lambda fn: fn)
             )
-        return type(attr, (), {})
+        return type(attr, (), {"__init__": lambda self, *a, **kw: None})
 
     class _RtpStubLoader(importlib.abc.Loader):
         def create_module(self, spec):
