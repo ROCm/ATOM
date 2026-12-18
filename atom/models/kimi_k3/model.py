@@ -248,6 +248,8 @@ class SituAndMul(nn.Module):
         # kernel always applies the linear-beta tanh, so it needs linear_beta.
         self.e8m0_scale = e8m0_scale
         self.fused_quant = fused_quant and (e8m0_scale or linear_beta is not None)
+        # the E8M0 scale's layout: column-major for a preshuffled down_proj
+        self.transpose_scale = e8m0_scale and envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         from atom.model_ops.kimi_k3 import situ_and_mul_maybe_quant
@@ -260,6 +262,7 @@ class SituAndMul(nn.Module):
             self.linear_beta,
             quant=self.fused_quant,
             e8m0_scale=self.e8m0_scale,
+            transpose_scale=self.transpose_scale,
         )
 
 

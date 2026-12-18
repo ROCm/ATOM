@@ -359,8 +359,9 @@ def situ_and_mul_fp8_e8m0_quant(
     if m:
         has_linear = linear_beta is not None
         # 8 rows: the best of 4-64 rows x 2-8 warps, d 768 / 4224, M 1-16384 (MI455X)
-        block_m = min(8, triton.next_power_of_2(m))
-        _situ_and_mul_e8m0_kernel[(triton.cdiv(m, block_m), d // 128)](
+        # plain ints: triton's next_power_of_2 / cdiv cost host time here
+        block_m = min(8, 1 << (m - 1).bit_length())
+        _situ_and_mul_e8m0_kernel[((m + block_m - 1) // block_m, d // 128)](
             x2,
             out,
             scale,
@@ -387,6 +388,7 @@ def situ_and_mul_maybe_quant(
     linear_beta: float | None,
     quant: bool = False,
     e8m0_scale: bool = False,
+    transpose_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """SiTUv2 gated activation, optionally fused with down_proj's FP8 quant.
 
@@ -400,14 +402,11 @@ def situ_and_mul_maybe_quant(
       return ``(fp8 [m, d], scale [m, 1])`` for down_proj's ``x_scale=`` path
       (dense-MLP / shared-expert under ptpc_fp8).
     - ``e8m0_scale``: per-1x128 FP8 with E8M0 scales instead, from ATOM's kernel
-      (aiter's ``situv2_and_mul_quant`` is per-token only).
+      (aiter's ``situv2_and_mul_quant`` is per-token only); ``transpose_scale``:
+      the column-major scale a preshuffled down_proj reads.
     """
     if quant and e8m0_scale:
-        from atom.utils import envs
-
-        return situ_and_mul_fp8_e8m0_quant(
-            x, beta, linear_beta, envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
-        )
+        return situ_and_mul_fp8_e8m0_quant(x, beta, linear_beta, transpose_scale)
     if quant:
         return situ_and_mul_quant(x, beta, linear_beta)
     return situ_and_mul(x, beta, linear_beta), None
