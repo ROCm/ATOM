@@ -430,6 +430,7 @@ def test_profile_to_serving_full_graph_rebinds_real_engram_and_cache(
                 engram_head_dim=mapping.config.head_dim,
                 parallel_config=SimpleNamespace(data_parallel_size=1),
                 compilation_config=SimpleNamespace(static_forward_context={}),
+                enable_dwdp=False,
             )
             proxy = bridge.AtomDeepseekV41ProxyAttention()
             model = SimpleNamespace()

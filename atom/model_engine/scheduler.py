@@ -49,6 +49,7 @@ from atom.model_engine.block_manager import (
     draft_kv_lookahead,
 )
 from atom.model_engine.block_pool import RetainingBlockPool
+from atom.model_engine.capabilities import forward_pulls_peer_weights
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
     USEFUL_SHRINK_REFERENCE_CHUNKS,
@@ -133,8 +134,15 @@ def defers_output(config, family=None) -> bool:
     consumer. Opt-in because, on DeepSeek-V4.1-Flash P/D with a Mooncake
     Store at c2048, it cut the producer's Store hits and throughput.
     `family` is the config's `attn_family`, resolved here when not given.
+
+    Not where every forward pulls the peers' weights
+    (`forward_pulls_peer_weights`): a deferred prefill token surfaces only in
+    the next forward, so a request ending at prefill would wait a forward for
+    it and, with nothing else to run, pay a whole forward -- one more pull.
     """
     if getattr(config, "pipeline_parallel_size", 1) > 1:
+        return False
+    if forward_pulls_peer_weights(config):
         return False
     if not kv_config_has_producer(getattr(config, "kv_transfer_config", {}) or {}):
         return True

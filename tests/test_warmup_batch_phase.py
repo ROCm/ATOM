@@ -33,6 +33,8 @@ def test_warmup_batch_is_a_prefill(
         max_num_batched_tokens=warmup_tokens,
         enable_dp_attention=True,
         speculative_config=None,
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=2),
     )
     runner.block_size = 16
     runner.label = "test"
@@ -96,6 +98,8 @@ def test_dp_decode_warmup_independent_of_mixed(
             if width > 1
             else None
         ),
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
     )
     runner.block_size, runner.label = 16, "test"
     seen, events = [], []
@@ -157,6 +161,8 @@ def test_every_stage_warms_up_on_the_rows_the_last_stage_does(
             enable_dp_attention=False,
             prefill_context_parallel_size=1,
             speculative_config=SimpleNamespace(use_dspark=lambda: True),
+            enable_dwdp=False,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
         )
         if drafter is not None:
             runner.drafter = drafter
@@ -191,6 +197,8 @@ def test_a_block_drafter_warms_up_on_no_more_sequences_than_a_step_holds(
         enable_dp_attention=False,
         prefill_context_parallel_size=1,
         speculative_config=SimpleNamespace(use_dspark=lambda: True),
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
     )
     runner.drafter = SimpleNamespace(is_block_drafter=True)
     runner.block_size, runner.label = 16, "stage"
@@ -368,6 +376,8 @@ def test_warmup_agrees_on_a_mega_moe_timeout_after_the_dummy_forward(
         max_num_batched_tokens=4096,
         enable_dp_attention=False,
         speculative_config=None,
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
     )
     runner.block_size = 16
     runner.label = "test"

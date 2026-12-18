@@ -563,8 +563,8 @@ class BlockManager:
         # capability above is the same gate the tier itself uses.
         if kv_offload_enabled:
             self._joint_chunk_tokens = state_tier_chunk_tokens(config)
-        # The prompt-end anchor's grid when no joint load sets one: the CPU
-        # tier's chunk, set by the scheduler once its connector is known
+        # The prompt-end anchor's grid when no joint load sets one: the LMCache
+        # MP server's chunk, set when the native-state scheduler binds
         # (`align_anchor_to_tier_chunk`, `ATOM_SCHED_ANCHOR_TIER_CHUNK`).
         self._anchor_chunk_tokens = 0
         self.state_offload: StateOffloadIndex | None = None

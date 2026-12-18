@@ -1599,7 +1599,7 @@ def test_a_deferral_whose_store_is_dropped_is_freed_by_the_next_engine_step(
     assert one.id in engine.deferred_free_blocks, "never held for its store"
     assert one.block_table
     checkpoints = engine.block_manager.paged_state_checkpoints
-    anchor = engine.block_manager.prompt_anchor_hash(one)
+    anchor = engine.kv_connector._impl._boundary_hash(one, 24)  # on the 8 grid
     assert checkpoints.store.contains_or_pending(anchor)
     checkpoints.unindex(anchor)  # dropped before it lands
     engine.schedule()
@@ -1620,36 +1620,34 @@ def _deferred_out(ids_tokens):
     )
 
 
+def _anchor_chunk(monkeypatch, switch="1", **overrides):
+    """The anchor grid a real `Scheduler` + `BlockManager` gets from binding
+    the real LMCache MP shell (server chunk 8, hash block 4)."""
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", switch)
+    engine, _, _ = engine_scheduler(monkeypatch, adapter=_ReachAdapter(32), **overrides)
+    return engine.block_manager._anchor_chunk_tokens
+
+
+@pytest.mark.parametrize("role", ["offload", "kv_producer"])
+def test_a_tier_saving_images_floors_anchors_to_the_server_chunk(monkeypatch, role):
+    """`ATOM_SCHED_ANCHOR_TIER_CHUNK`: the native-state bind floors prompt-end
+    anchors to the server's chunk. A save-only role saves on the same grid."""
+    assert _anchor_chunk(monkeypatch, role=role) == 8
+
+
 @pytest.mark.parametrize(
-    "role, saves", [("offload", True), ("kv_producer", True), ("kv_consumer", False)]
+    "off",
+    [
+        {"role": "kv_consumer"},  # saves nothing
+        {"state_replay_tokens": _REPLAY},  # PAGE KV alone: no image on the grid
+        {"switch": "0"},
+    ],
 )
-def test_the_scheduler_says_whether_it_saves_state_images(monkeypatch, role, saves):
-    """Read by the anchor floor (`ATOM_SCHED_ANCHOR_TIER_CHUNK`)."""
-    scheduler, _, _ = make_scheduler(monkeypatch, role=role)
-    assert scheduler.saves_state_images is saves
-
-
-@pytest.mark.parametrize("replay, saves", [(0, True), (_REPLAY, False)])
-def test_the_shell_says_whether_its_tier_saves_state_images(monkeypatch, replay, saves):
-    """Through the scheduler-side shell the engine holds (the base class's
-    default would hide the impl's answer). Bounded replay stores the PAGE KV
-    alone, so the floor stays off."""
-    _, connector, _ = engine_scheduler(
-        monkeypatch, adapter=_ReachAdapter(32), state_replay_tokens=replay
-    )
-    assert connector.saves_state_images is saves
-
-
-@pytest.mark.parametrize("replay, chunk", [(0, 8), (_REPLAY, 0)])
-def test_the_floor_engages_through_the_real_shell(monkeypatch, replay, chunk):
-    """`ATOM_SCHED_ANCHOR_TIER_CHUNK` through the real LMCache MP shell: the
-    gate is read after `bind_block_manager` makes the native scheduler, so a
-    tier that saves images gets its chunk and a PAGE-only one keeps none."""
-    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
-    engine, _, _ = engine_scheduler(
-        monkeypatch, adapter=_ReachAdapter(32), state_replay_tokens=replay
-    )
-    assert engine.block_manager._anchor_chunk_tokens == chunk
+def test_no_floor_without_image_saves_or_with_the_switch_off(monkeypatch, off):
+    """Beside the same engine with the floor engaged, so the case is what
+    keeps the anchors where they are."""
+    assert _anchor_chunk(monkeypatch) == 8
+    assert _anchor_chunk(monkeypatch, **off) == 0
 
 
 @pytest.mark.parametrize("switch", ["0", "1"])

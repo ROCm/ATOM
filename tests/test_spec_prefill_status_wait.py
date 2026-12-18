@@ -119,6 +119,7 @@ def _runner(runner_module, monkeypatch, batch, *, builder_defers=False):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,
         enable_tbo_decode=False,
+        enable_dwdp=False,
     )
     runner.enforce_eager = True
     runner.capture_sizes_np = np.array([], np.int64)

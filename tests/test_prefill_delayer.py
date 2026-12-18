@@ -1118,6 +1118,7 @@ def _delayer_from_env(monkeypatch, **env):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         max_num_batched_tokens=MAX_BATCHED,
         prefill_admit_policy="interval",
+        enable_dwdp=False,
     )
     EngineCore._init_prefill_delayer(engine, config)
     return delayers[0]
