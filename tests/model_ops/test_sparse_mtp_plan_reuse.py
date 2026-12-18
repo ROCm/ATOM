@@ -17,12 +17,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.model_ops.test_sparse_mla_decode_plan import (  # noqa: F401 -- fixture
-    WORK,
-    runtime,
-    selection,
-    setup,
-)
+from tests.model_ops import test_sparse_mla_decode_plan as _plan
+from tests.model_ops.test_sparse_mla_decode_plan import WORK, selection, setup
+
+# The decode-plan tests' fixture, shared rather than copied.
+runtime = _plan.runtime
 
 ROOT = Path(__file__).parents[2]
 AITER_MLA = "atom/model_ops/attentions/aiter_mla.py"
@@ -36,12 +35,12 @@ def step(builder, md, tokens):
 
 
 @pytest.fixture
-def reuse(runtime):  # noqa: F811
+def reuse(runtime):
     runtime["envs"].ATOM_MLA_SPARSE_MTP_PLAN_REUSE = True
     return runtime
 
 
-def test_off_plans_every_step(runtime):  # noqa: F811
+def test_off_plans_every_step(runtime):
     builder, md, _ = setup(runtime, 16, 8)
     for _ in range(3):
         assert step(builder, md, 16) is not None
@@ -88,7 +87,7 @@ def decode_steps(ns, steps):
     return seen
 
 
-def test_reused_template_decodes_as_a_fresh_one(runtime):  # noqa: F811
+def test_reused_template_decodes_as_a_fresh_one(runtime):
     fresh = decode_steps(runtime, STEPS)
     assert len(runtime["calls"]) == len(STEPS)
     runtime["envs"].ATOM_MLA_SPARSE_MTP_PLAN_REUSE = True
