@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Mapping
 from contextlib import nullcontext
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from atomrl.algorithms.loss_functions import (
     sft_loss,
 )
 from atomrl.algorithms.score_centering import NO_SCORE_CENTERING, ScoreCentering
+from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, MegatronConfig
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName, TrainingBackend
 from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
@@ -56,6 +58,14 @@ from atomrl.workers.numa_affinity import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Defaults of the megatron_native-only options, for an engine config built from
+# a partial megatron_cfg.
+_NATIVE_ONLY_DEFAULTS = {
+    f.name: f.default
+    for f in fields(MegatronConfig)
+    if f.name in MEGATRON_NATIVE_ONLY_OPTIONS
+}
 
 
 def apply_memory_cap(training_cfg: Mapping[str, Any]) -> None:
@@ -362,18 +372,11 @@ class AtomActorWorker(BaseWorker):
                     )
             native = backend in ("megatron_native", "megatron-native")
             if not native:
+                # overlap_grad_reduce has its own warning below.
                 ignored = [
                     name
-                    for name in (
-                        "reference_weights_on_cpu",
-                        "release_grads_between_updates",
-                        "skip_nonfinite_grad",
-                        "mask_nonfinite_rollout_logprobs",
-                        "ddp_bucket_size",
-                        "apply_rope_fusion",
-                        "bias_activation_fusion",
-                    )
-                    if meg_cfg.get(name)
+                    for name in MEGATRON_NATIVE_ONLY_OPTIONS
+                    if name != "overlap_grad_reduce" and meg_cfg.get(name)
                 ]
                 if ignored:
                     logger.warning(
@@ -522,20 +525,11 @@ class AtomActorWorker(BaseWorker):
                 ),
                 # Native has always reduced in FP32, even for a partial config.
                 "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", native),
-                "reference_weights_on_cpu": meg_cfg.get(
-                    "reference_weights_on_cpu", False
-                ),
-                "release_grads_between_updates": meg_cfg.get(
-                    "release_grads_between_updates", False
-                ),
-                "skip_nonfinite_grad": meg_cfg.get("skip_nonfinite_grad", False),
-                "mask_nonfinite_rollout_logprobs": meg_cfg.get(
-                    "mask_nonfinite_rollout_logprobs", False
-                ),
-                "ddp_bucket_size": meg_cfg.get("ddp_bucket_size"),
+                **{
+                    name: meg_cfg.get(name, default)
+                    for name, default in _NATIVE_ONLY_DEFAULTS.items()
+                },
                 "overlap_grad_reduce": overlap,
-                "apply_rope_fusion": meg_cfg.get("apply_rope_fusion", False),
-                "bias_activation_fusion": meg_cfg.get("bias_activation_fusion", False),
                 "attention_softmax_in_fp32": meg_cfg.get(
                     "attention_softmax_in_fp32", False
                 ),

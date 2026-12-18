@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from atomrl.core.config import AtomRLConfig
+from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, AtomRLConfig
 
 
 @dataclass(frozen=True)
@@ -91,16 +91,7 @@ OPTIONS: dict[str, Option] = {
             lambda cfg, path: _megatron_native(cfg, path) and path.on_ray,
             "RLTrainer with Ray and policy.training_backend='megatron_native'",
         )
-        for field in (
-            "reference_weights_on_cpu",
-            "release_grads_between_updates",
-            "skip_nonfinite_grad",
-            "mask_nonfinite_rollout_logprobs",
-            "ddp_bucket_size",
-            "overlap_grad_reduce",
-            "apply_rope_fusion",
-            "bias_activation_fusion",
-        )
+        for field in MEGATRON_NATIVE_ONLY_OPTIONS
     },
     "policy.training.megatron_cfg.reference_weights_on_cpu with reference KL": Option(
         lambda cfg: cfg.policy.training.megatron_cfg.reference_weights_on_cpu

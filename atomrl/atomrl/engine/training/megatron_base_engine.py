@@ -835,7 +835,7 @@ class MegatronBaseEngine(BaseEngine):
         Nothing reads them between an optimizer step and the next update's
         ``zero_grad_buffer``; ``main_grad`` and the buckets are views of the
         same storage, which ``restore_grad_buffers`` sizes back."""
-        if not self.engine_config.get("release_grads_between_updates") or getattr(
+        if not self._engine_flag("release_grads_between_updates") or getattr(
             self, "_released_grad_nbytes", None
         ):
             return
@@ -866,7 +866,7 @@ class MegatronBaseEngine(BaseEngine):
         reference is the initial model. Refuses ``overlap_param_gather`` here,
         at setup, rather than at the first reference forward after a rollout."""
         self._refuse_overlap_param_gather()
-        on_cpu = bool(self.engine_config.get("reference_weights_on_cpu"))
+        on_cpu = self._engine_flag("reference_weights_on_cpu")
         pin = on_cpu and torch.cuda.is_available()
 
         def keep(p: torch.Tensor) -> torch.Tensor:
@@ -1367,6 +1367,8 @@ class MegatronBaseEngine(BaseEngine):
                 bad |= ~torch.isfinite(chunk).all()
         flag = bad.to(torch.float32)
         if dist.is_available() and dist.is_initialized():
+            # On NCCL the all-reduce is ordered after the chunk checks on the
+            # current stream, so it reads the final ``bad``.
             dist.all_reduce(flag, op=dist.ReduceOp.MAX)
         return not bool(flag)
 

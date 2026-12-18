@@ -3293,3 +3293,30 @@ def test_default_shards_keep_prompt_groups(rows, group_size, split):
         shard, metrics = trainer._rollout_shard(torch.ones(rows, 4), group_size)
         assert shard == expected
         assert not metrics
+
+
+def test_megatron_native_only_options_are_listed_once() -> None:
+    """Both MegatronConfig classes declare each megatron_native-only option
+    alike, the trainer gates each one, and the actor worker passes each on
+    with the dataclass default."""
+    from dataclasses import fields
+
+    from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, MegatronConfig
+    from atomrl.engine.training.config import MegatronConfig as EngineMegatronConfig
+    from atomrl.trainer.option_paths import OPTIONS
+    from atomrl.workers import actor_worker
+
+    def declared(cls) -> dict:
+        return {
+            f.name: (f.type, f.default)
+            for f in fields(cls)
+            if f.name in MEGATRON_NATIVE_ONLY_OPTIONS
+        }
+
+    assert set(declared(MegatronConfig)) == set(MEGATRON_NATIVE_ONLY_OPTIONS)
+    assert declared(EngineMegatronConfig) == declared(MegatronConfig)
+    for name in MEGATRON_NATIVE_ONLY_OPTIONS:
+        assert f"policy.training.megatron_cfg.{name}" in OPTIONS
+    assert actor_worker._NATIVE_ONLY_DEFAULTS == {
+        name: default for name, (_, default) in declared(MegatronConfig).items()
+    }

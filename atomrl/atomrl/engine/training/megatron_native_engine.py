@@ -94,6 +94,19 @@ def _te_attention_backend(ec) -> str | None:
     return None if name in (None, "auto") else name
 
 
+def _refuse_for_own_config(spec, options: list[str]) -> None:
+    """Refuse ``options`` (engine config keys that were set) for a model family
+    that builds its own TransformerConfig (``spec.build_config``), which would
+    otherwise drop them."""
+    if not options or spec.build_config is None:
+        return
+    them = "it" if len(options) == 1 else "them"
+    raise ValueError(
+        f"{', '.join(options)}: {spec.name} builds its own TransformerConfig "
+        f"and does not take {them}; leave {them} unset."
+    )
+
+
 def _fusion_kwargs(ec, spec) -> dict:
     """TransformerConfig kwargs for the fused kernels, as NeMo-RL's Megatron
     defaults set them: TE's fused RoPE and Megatron's fused SwiGLU. Their
@@ -107,12 +120,7 @@ def _fusion_kwargs(ec, spec) -> dict:
         for key in ("apply_rope_fusion", "bias_activation_fusion")
         if ec.get(key)
     }
-    if kwargs and spec.build_config is not None:
-        them = "it" if len(kwargs) == 1 else "them"
-        raise ValueError(
-            f"{', '.join(kwargs)}: {spec.name} builds its own TransformerConfig "
-            f"and does not take {them}; leave {them} unset."
-        )
+    _refuse_for_own_config(spec, list(kwargs))
     return kwargs
 
 
@@ -123,11 +131,7 @@ def _te_attention_kwargs(ec, spec) -> dict:
     name = _te_attention_backend(ec)
     if not name:
         return {}
-    if spec.build_config is not None:
-        raise ValueError(
-            f"te_attention_backend: {spec.name} builds its own TransformerConfig "
-            "and does not take it; leave it unset."
-        )
+    _refuse_for_own_config(spec, ["te_attention_backend"])
     from megatron.core.transformer.enums import AttnBackend
 
     return {"attention_backend": AttnBackend[name]}

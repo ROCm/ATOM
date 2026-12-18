@@ -336,6 +336,21 @@ class MegatronConfig:
     moe_enable_routing_replay: bool = False
 
 
+# The MegatronConfig options only megatron_native implements. The actor worker
+# passes them to the engine and warns when another backend is given them, and
+# the trainer refuses them off that path (trainer/option_paths.py).
+MEGATRON_NATIVE_ONLY_OPTIONS = (
+    "reference_weights_on_cpu",
+    "release_grads_between_updates",
+    "skip_nonfinite_grad",
+    "mask_nonfinite_rollout_logprobs",
+    "ddp_bucket_size",
+    "overlap_grad_reduce",
+    "apply_rope_fusion",
+    "bias_activation_fusion",
+)
+
+
 @dataclass
 class AtomConfig:
     tensor_parallel_size: int = 1
