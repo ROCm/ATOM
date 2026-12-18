@@ -1627,12 +1627,18 @@ class Scheduler:
         slots = self.max_num_seqs - len(self.running)
         parked = self._num_parked_remote_kv
         # A P/D prefill server's Phase 2 walks past a head it cannot admit
-        # (short of HBM or of the budget, `BlockedHeadWalk`), up to the
-        # lookup bypass bound; so does this probe, or it would report no work
-        # while admission takes the request behind.
+        # (short of HBM or of the budget, `BlockedHeadWalk`), and from then on
+        # every further head it reaches spends the lookup bypass bound (an
+        # early load in flight is not reached: `_waiting_prefills` skips it);
+        # so does this probe, or it would count what admission cannot reach.
         now = time.monotonic()
-        walks = self._prefix_bypass_limit()
+        walked = False
+        bypass_left = self._prefix_bypass_limit()
         for seq in self._waiting_prefills():
+            if walked:
+                if bypass_left == 0:
+                    break
+                bypass_left -= 1
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
             if tier_waiter is not None:
@@ -1646,8 +1652,8 @@ class Scheduler:
                     # Phase 2 stops at the first allocation refusal too, except
                     # on a P/D prefill server, which walks past it
                     # (`BlockedHeadWalk`).
-                    if walks > 0 and self._blocked_head_skippable(seq, now):
-                        walks -= 1
+                    if self._blocked_head_skippable(seq, now):
+                        walked = True
                         continue
                     break
                 if slots <= parked:
@@ -1679,8 +1685,8 @@ class Scheduler:
             )
             if chunk is None or (atomic and chunk < remaining):
                 # What the batch budget has left cannot take this request.
-                if walks > 0 and self._blocked_head_skippable(seq, now):
-                    walks -= 1
+                if self._blocked_head_skippable(seq, now):
+                    walked = True
                     continue
                 return prefillable, pending, fresh, True
             if self._waits_below_resume(seq, cached, chunk, resume):

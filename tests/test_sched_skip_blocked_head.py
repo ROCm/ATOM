@@ -282,3 +282,31 @@ def test_the_local_probe_walks_past_a_head_over_the_budget(monkeypatch, on):
         PrefillLimits(sched.max_num_batched_tokens)
     )
     assert prefillable and (pending, fresh) == ((28, 2) if on else (20, 1))
+
+
+def test_the_local_probe_reaches_as_far_as_admission_past_a_blocked_head(
+    monkeypatch,
+):
+    """Past a walked-past head every further head spends the lookup bypass
+    bound (16), in Phase 2 and in the probe alike. Under a 64-token budget: a
+    20-token prompt, a 50-token one that must prefill whole and no longer
+    fits, then forty one-token requests, of which admission takes 16; the
+    probe counts the same."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=200, max_num_seqs=64, max_num_batched_tokens=64)
+    )
+    _producer(monkeypatch, sched, True)
+    first, big = _seq(20), _seq(50)
+    small = [_seq(1) for _ in range(40)]
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq is big)
+    for seq in (first, big, *small):
+        sched.add(seq)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    admitted = _scheduled_ids(sched)
+    assert first.id in admitted and big.id not in admitted and len(admitted) == 17
+    assert prefillable and (pending, fresh) == (20 + 16, 17)
