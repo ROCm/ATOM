@@ -200,7 +200,11 @@ message Frames {
 }
 
 // The chat's StructuredOutput and the request fields the chat route also reads,
-// each as the Session's RequestSpec carries it.
+// each as the Session's RequestSpec carries it. One exception: the decode leg of
+// a P/D relay is prepared before its prefill hands off, with its role in the pair
+// alone as kv_transfer_params_json
+// ({"do_remote_prefill":true,"do_remote_decode":false}); the RequestSpec that
+// follows carries what the prefill handed off.
 message PrepareStructuredOutputRequest {
   StructuredOutput structured_output = 1;
   atom.engine.v1.SamplingParams sampling = 2;

@@ -225,6 +225,15 @@ class LogitsWorkspace:
         query rows, as many as the logits budget allows."""
         return cls(plane_capacity(rows, width), device)
 
+    @classmethod
+    def over(cls, logits: torch.Tensor) -> "LogitsWorkspace":
+        """A plane over `logits`, flat fp32 that another plane already holds
+        (its first elements, say): no allocation of its own."""
+        plane = cls.__new__(cls)
+        plane.capacity = logits.numel()
+        plane._logits = logits
+        return plane
+
     @property
     def nbytes(self) -> int:
         return self._logits.numel() * self._logits.element_size()

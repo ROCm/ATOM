@@ -70,8 +70,8 @@ skipped after a failed prefill adds none.
 | `mesh_session_affinity_evicted_total` | Counter, bindings | `scope` | A sweep finds its table over `--session-affinity-max-entries`. |
 | `mesh_worker_decode_kv_tokens` | Gauge, tokens | `worker` (`url@rank`) | PD routers, whatever the decode policy: a decode worker's charge rises by the prompt tokens when the request is placed and falls when its decode response ends. Only requests the router tokenized add to it. gRPC PD tokenizes every request; HTTP PD tokenizes only when the prefill or the decode policy uses tokens (`least_load` does), so on HTTP with `round_robin` on both pools it stays 0. `least_load` ranks decode workers by it, first under `--least-load-order tokens` and among equal in-flight counts under `requests`, unless a request without a token count is in play (see [Branches](#branches)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
-| `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers send a request, after DP rank mapping (see [below](#dp-ranks)). |
-| `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
+| `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | The HTTP and gRPC routers send a request to a worker, after DP rank mapping (see [below](#dp-ranks)). |
+| `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers: the response reported cached tokens. gRPC routers: an ATOM worker's answer, which always reports them. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
 | `mesh_route_cache_estimate_error_ratio` | Histogram, ratio -1 to 1 | `pool` | Same requests: (estimated - actual) / prompt tokens. |
 | `mesh_kv_events_dropped_predictions_total` | Counter, prompts | `model`, `pool` | `--kv-events`: a prompt routed to a worker is left out of the KV index's predictions, as the writer of its partition is behind. The first drop in a partition also logs a warning. |
@@ -275,6 +275,17 @@ that ran the prompt: `regular`, or `prefill` in PD. A PD response comes from
 decode, but its cached count is prefill's: in a Kimi-K3 1P1D run, every one of
 226 responses matched the tokens prefill had cached, while decode's own prefix
 cache hit rate stayed at 0 ([#3142](https://github.com/ROCm/ATOM/pull/3142)).
+
+Over gRPC the count comes with the engine's answer, and only ATOM workers are
+recorded, when the answer completes: one sample for the prompt, also for a
+request sampling `n` above 1. A regular worker's answer is recorded on
+`regular`. An ATOM pair's answer is its decode's, and the `cached_tokens` of
+that Complete is what prefill reused, as in an HTTP PD response: it is recorded
+on `prefill`, whatever the prefill's own Complete says. Either is recorded as
+the answer completes, not after the last attempt: a request retried after its
+answer completed adds a sample for each such attempt; a pair whose decode fails
+is not recorded; and a streamed answer is recorded whether or not the client
+asked for usage.
 
 `kind="estimated"` is the router's guess at selection time:
 round(estimated hit ratio x prompt tokens). `cache_aware` estimates its prefix
