@@ -20,9 +20,10 @@ shapes keep the gate's own GEMM.
 tokens. Mixed image/text prefills use the shared fused two-bias router;
 expert dispatch, quantization, shared overlap and combination stay in V4.
 
-Where the shared expert is native MXFP8 and runs on the layer's stream, it
-reads the MXFP8 pair of its input that the FFN seam writes with the norm
-(`takes_mxfp8_input`), so it launches no quantize of its own.
+Where the shared expert is native MXFP8 (on single-stream, dual-stream, or
+comm-fused layers), it reads the MXFP8 pair of its input that the FFN seam
+writes with the norm (`takes_mxfp8_input`), so it launches no quantize of its
+own.
 
 The shared expert is its own module unless it has the routed experts' format:
 an FP4PTPC checkpoint's per-channel FP8 one is fused into the routed experts
@@ -185,8 +186,15 @@ class MoE(V4MoE):
         width = hidden.shape[-1]
         if hidden_fp8 is None:
             return super().forward(hidden.reshape(-1, width)).view_as(hidden)
-        return self.single_stream_moe_forward(
-            hidden.reshape(-1, width),
-            hidden_fp8.reshape(-1, width),
-            hidden_scale.reshape(-1, width // 32),
-        ).view_as(hidden)
+        assert hidden_scale is not None, "hidden_scale must accompany hidden_fp8"
+        x = hidden.reshape(-1, width)
+        x_fp8 = hidden_fp8.reshape(-1, width)
+        x_scale = hidden_scale.reshape(-1, width // 32)
+        if self._use_dual_stream or self._use_comm_fused_dispatch:
+            return torch.ops.aiter.maybe_dual_stream_forward_mxfp8(
+                x,
+                x_fp8.view(torch.uint8),
+                x_scale.view(torch.uint8),
+                self.prefix,
+            ).view_as(hidden)
+        return self.single_stream_moe_forward(x, x_fp8, x_scale).view_as(hidden)
