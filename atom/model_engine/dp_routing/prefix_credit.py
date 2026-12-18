@@ -7,7 +7,7 @@ says what a resume can restore (`PrefixResume`)."""
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
@@ -22,7 +22,7 @@ class PrefixCredit:
     router credits through its own tier, narrowed by `narrowed` too."""
 
     resume: PrefixResume | None = None
-    profile: OffloadTierProfile = OffloadTierProfile()
+    profile: OffloadTierProfile = field(default_factory=OffloadTierProfile)
 
     def resumable_local(self, tokens: int) -> int:
         """The part of `tokens` of a rank's own history a resume restores."""
