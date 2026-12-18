@@ -103,6 +103,128 @@ def test_env_is_registered_and_documented():
     assert "**ATOM_MEGA_MOE_QUANT**" in doc
 
 
+def _moe(a_quant_dtype=None, *, is_draft=False):
+    return SimpleNamespace(
+        checkpoint_a_quant_dtype=a_quant_dtype,
+        a_quant_dtype=a_quant_dtype,
+        is_draft=is_draft,
+    )
+
+
+@pytest.mark.parametrize(
+    "raw, declared, target, draft",
+    [
+        # DeepSeek-V4.1-Flash: MXFP8 activations declared (or none).
+        ("a4w4", "fp8_e4m3", "a4w4", "a8w4"),
+        ("a4w4", None, "a4w4", "a8w4"),
+        ("a8w4", "fp8_e4m3", "a8w4", "a8w4"),
+        # A checkpoint declaring MXFP4 activations (MiniMax-M3.1).
+        ("a8w4", "fp4", "a8w4", "a4w4"),
+        ("a4w4", "fp4", "a4w4", "a4w4"),
+        ("auto", "fp8_e4m3", "a8w4", "a8w4"),
+        ("auto", "fp4", "a4w4", "a4w4"),
+    ],
+)
+def test_override_applies_to_target_layers_only(
+    monkeypatch, raw, declared, target, draft
+):
+    """A draft's MoE layers keep the checkpoint's format (the `auto` answer)
+    whatever ATOM_MEGA_MOE_QUANT says; target layers follow it."""
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", raw)
+    assert Method.mega_quant(_moe(declared)) == target
+    assert Method.mega_quant(_moe(declared, is_draft=True)) == draft
+
+
+@pytest.mark.parametrize("raw", ["fp4", "a16w4"])
+def test_draft_layer_still_rejects_an_unknown_quant(monkeypatch, raw):
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", raw)
+    with pytest.raises(ValueError, match="ATOM_MEGA_MOE_QUANT"):
+        Method.mega_quant(_moe("fp8_e4m3", is_draft=True))
+
+
+def test_draft_and_target_instances_and_route_queries_differ(monkeypatch, mega):
+    """Under a4w4 the target's instances and AITER route query are a4w4 and
+    the draft's a8w4, each layer asking with its own config."""
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", "a4w4")
+    for is_draft in (False, True):
+        method = _method()
+        method.moe = SimpleNamespace(
+            max_num_tokens=256,
+            checkpoint_a_quant_dtype="fp8_e4m3",
+            is_draft=is_draft,
+            ep_size=8,
+            num_experts=256,
+            experts_per_token=6,
+        )
+        method.init_prepare_finalize(SimpleNamespace())
+        Method.shared_stream_allowed(
+            method.moe, SimpleNamespace(), model_dim=64, inter_dim=32
+        )
+    assert mega.built == ["a4w4", "a8w4"]
+    assert mega.route == ["a4w4", "a8w4"]
+
+
+def test_draft_keep_is_logged_once(monkeypatch):
+    logged = []
+    monkeypatch.setattr(
+        moe_mod.logger, "info", lambda msg, *args: logged.append(msg % args)
+    )
+    moe_mod._log_draft_keeps_checkpoint_quant.cache_clear()
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", "a4w4")
+    for _ in range(3):
+        Method.mega_quant(_moe("fp8_e4m3", is_draft=True))
+    Method.mega_quant(_moe("fp8_e4m3"))
+    expected = (
+        "MegaMoE: draft MoE layers keep the checkpoint activation format "
+        "(a8w4); ATOM_MEGA_MOE_QUANT=a4w4 applies to target layers only"
+    )
+    assert logged == [expected]
+
+
+def test_draft_model_build_scope_marks_layers():
+    # The config module the stubbed moe module was loaded with.
+    moe_config = SimpleNamespace(**moe_mod.building_draft_model.__globals__)
+
+    assert not moe_config.building_draft_model()
+    with moe_config.draft_model_build():
+        assert moe_config.building_draft_model()
+        with moe_config.draft_model_build():
+            assert moe_config.building_draft_model()
+        assert moe_config.building_draft_model()
+    assert not moe_config.building_draft_model()
+    with pytest.raises(RuntimeError), moe_config.draft_model_build():
+        raise RuntimeError
+    assert not moe_config.building_draft_model()
+    assert moe_config.FusedMoEConfig.__dataclass_fields__["is_draft"].default is False
+
+
+def test_drafter_builds_its_model_in_the_draft_scope():
+    """Every native draft flavor is constructed through Drafter.__init__'s
+    `_build_draft_model` call, inside `draft_model_build`."""
+    import ast
+    import inspect
+    import textwrap
+
+    FusedMoE = moe_mod.FusedMoE
+
+    drafter = pathlib.Path(__file__).parents[1] / "atom/spec_decode/drafter.py"
+    tree = ast.parse(drafter.read_text())
+    scoped = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and getattr(item.context_expr.func, "id", None) == "draft_model_build"
+            for item in node.items
+        )
+        and "_build_draft_model" in ast.unparse(node)
+    ]
+    assert len(scoped) == 1
+    init = textwrap.dedent(inspect.getsource(FusedMoE.__init__))
+    assert "is_draft=building_draft_model()" in init
+
+
 class _Log:
     def __init__(self):
         self.warnings = []
