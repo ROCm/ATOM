@@ -122,18 +122,20 @@ def test_vllm_v41_dp_ep_enables_dp_attention(
 
 
 @pytest.mark.parametrize(
-    ("values", "expected"),
+    ("values", "any_prefill", "expected"),
     [
-        ([], True),
-        ([16], True),
-        ([16, 16, 16, 16, 16, 16, 16, 16], True),
-        ([0, 0, 0, 0], True),
-        ([16, 0, 16, 0], False),
-        ([16, 16, 16, 15], False),
+        ([], False, True),
+        ([16], False, True),
+        ([16], True, True),
+        ([16, 16, 16, 16, 16, 16, 16, 16], False, True),
+        ([16, 16, 16, 16], True, False),
+        ([0, 0, 0, 0], False, True),
+        ([16, 0, 16, 0], False, False),
+        ([16, 16, 16, 15], False, False),
     ],
 )
 def test_running_tokens_are_unified_from_gathered_dp_ranks(
-    monkeypatch, values, expected
+    monkeypatch, values, any_prefill, expected
 ):
     from aiter_stub import atom_under_stubs
 
@@ -142,4 +144,86 @@ def test_running_tokens_are_unified_from_gathered_dp_ranks(
         bridge = load_mod("atom.plugin.vllm.deepseek_v41_bridge")
 
     arr = np.asarray(values, dtype=np.int32)
-    assert bridge._running_tokens_are_unified(arr) is expected
+    assert (
+        bridge._running_tokens_are_unified(arr, any_rank_has_prefill=any_prefill)
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("peer_tokens", "peer_prefill", "local_state", "expected_unified"),
+    [
+        ([16, 16], [0, 0], "decode", True),
+        ([16, 16], [0, 1], "decode", False),
+        ([16, 0], [0, 0], "decode", False),
+        ([16, 16], [1, 1], "prefill", False),
+    ],
+)
+def test_forward_context_publishes_unified_flag_and_single_dp_collective(
+    monkeypatch, peer_tokens, peer_prefill, local_state, expected_unified
+):
+    import torch
+    import torch.distributed as dist
+    from aiter_stub import atom_under_stubs
+
+    _stub_vllm_modules(monkeypatch)
+    with atom_under_stubs() as load_mod:
+        bridge = load_mod("atom.plugin.vllm.deepseek_v41_bridge")
+
+        reduce_calls = []
+
+        def fake_all_reduce(tensor, group=None):
+            reduce_calls.append(tensor.numel())
+            tensor[:-1].copy_(torch.tensor(peer_tokens, dtype=torch.int32))
+            tensor[-1] = sum(peer_prefill)
+
+        monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+        import aiter.dist.parallel_state as ps
+
+        monkeypatch.setattr(
+            ps, "get_dp_group", lambda: types.SimpleNamespace(cpu_group="dp_cpu")
+        )
+
+        captured_ctx = {}
+
+        def fake_set_forward_context(**kwargs):
+            captured_ctx.update(kwargs)
+
+        monkeypatch.setattr(bridge, "set_forward_context", fake_set_forward_context)
+        monkeypatch.setattr(bridge, "reset_forward_context", lambda: None)
+
+        step = types.SimpleNamespace(
+            running_bs=len(peer_tokens),
+            running_tokens=peer_tokens[0],
+            scheduled_bs=1,
+            scheduled_tokens=peer_tokens[0],
+        )
+        metadata = types.SimpleNamespace(
+            state=types.SimpleNamespace(value=local_state),
+            step=step,
+            positions=torch.zeros(peer_tokens[0], dtype=torch.long),
+        )
+        builder = types.SimpleNamespace(
+            consume_staged_step=lambda: metadata,
+            stage_dummy_step=lambda *a, **kw: metadata,
+        )
+        atom_config = types.SimpleNamespace(
+            parallel_config=types.SimpleNamespace(
+                data_parallel_size=len(peer_tokens),
+                data_parallel_rank=0,
+            )
+        )
+        vllm_config = types.SimpleNamespace(
+            compilation_config=types.SimpleNamespace(static_forward_context={})
+        )
+        input_ids = torch.zeros(peer_tokens[0], dtype=torch.long)
+        positions = torch.zeros(peer_tokens[0], dtype=torch.long)
+
+        with bridge.atom_deepseek_v41_forward_context(
+            builder, atom_config, vllm_config, input_ids, positions
+        ):
+            pass
+
+    assert len(reduce_calls) == 1
+    assert captured_ctx["context"].running_tokens_are_unified is expected_unified
+    assert captured_ctx["running_tokens_per_dp_rank"].tolist() == peer_tokens

@@ -184,14 +184,39 @@ def v41_enable_dp_attention(vllm_config) -> bool:
     )
 
 
-def _running_tokens_are_unified(running_tokens_per_dp_rank) -> bool:
-    """Whether every DP rank holds the same ``running_tokens`` count.
+def _gather_dp_running_tokens_and_prefill(
+    parallel_config, running_tokens: int, is_prefill: bool
+) -> tuple[np.ndarray, bool]:
+    """Gather every DP rank's ``running_tokens`` and whether any DP rank is
+    prefilling in one CPU all-reduce (no collective when ``dp_size == 1``)."""
+    dp_size = parallel_config.data_parallel_size
+    if dp_size <= 1:
+        return np.asarray([running_tokens], dtype=np.int32), False
+    table = np.zeros(dp_size + 1, dtype=np.int32)
+    table[parallel_config.data_parallel_rank] = running_tokens
+    table[dp_size] = int(is_prefill)
+    import torch.distributed as dist
+    from aiter.dist.parallel_state import get_dp_group
+
+    dist.all_reduce(torch.from_numpy(table), group=get_dp_group().cpu_group)
+    counts = table[:dp_size]
+    any_prefill = bool(table[dp_size])
+    return counts, any_prefill
+
+
+def _running_tokens_are_unified(
+    running_tokens_per_dp_rank: np.ndarray, *, any_rank_has_prefill: bool = False
+) -> bool:
+    """Whether every DP rank executes a uniform decode width (matching native
+    ``forward_context.py``: equal per-rank token counts and no prefilling peer).
 
     Uses ``tolist().count(...)`` rather than ``np.all(arr == arr[0])`` to avoid
     per-step NumPy broadcast overhead on the forward hot path.
     """
     if running_tokens_per_dp_rank.size <= 1:
         return True
+    if any_rank_has_prefill:
+        return False
     counts = running_tokens_per_dp_rank.tolist()
     return counts.count(counts[0]) == len(counts)
 
@@ -2044,17 +2069,20 @@ def atom_deepseek_v41_forward_context(
             vllm_config,
         )
 
-    running_tokens_per_dp_rank = DPMetadata.gather_running_tokens(
-        atom_config.parallel_config, running_tokens
+    is_prefill = metadata.state.value.startswith("prefill")
+    running_tokens_per_dp_rank, any_rank_has_prefill = (
+        _gather_dp_running_tokens_and_prefill(
+            atom_config.parallel_config, running_tokens, is_prefill
+        )
     )
     # `Context.running_tokens_are_unified` defaults to True, which tells
-    # EP-coordinated MoE backends (e.g. MegaMoE decode fast path) that every DP
-    # rank holds the same `running_tokens` and can choose its symmetric-heap
-    # capacity from its own row count. On vLLM DP+EP eager steps, active and
-    # idle DP ranks have different row counts, so derive uniformity from the
-    # gathered per-rank table instead of leaving the default True.
-    running_tokens_are_unified = _running_tokens_are_unified(running_tokens_per_dp_rank)
-    is_prefill = metadata.state.value.startswith("prefill")
+    # EP-coordinated MoE backends (e.g. MegaMoE decode fast path and MoRI v2
+    # combine-wire selection) that every DP rank holds the same decode width
+    # with no prefilling peer. Derive it from the single DP gather above.
+    running_tokens_are_unified = _running_tokens_are_unified(
+        running_tokens_per_dp_rank,
+        any_rank_has_prefill=any_rank_has_prefill,
+    )
     context = Context(
         positions=step_positions,
         is_prefill=is_prefill,
