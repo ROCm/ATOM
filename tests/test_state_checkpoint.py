@@ -5724,7 +5724,8 @@ class TestPrefixResume:
         """`StateTransfer.none()` keeps no checkpoint (`successor_room` inf):
         whatever interval is configured, a resume finds none."""
         bm = make_block_manager(
-            ckpt_config(state_checkpoint_interval_tokens=8), state_runtime=StateRuntime()
+            ckpt_config(state_checkpoint_interval_tokens=8),
+            state_runtime=StateRuntime(),
         )
         resume = bm.prefix_resume
         assert resume.needs_checkpoint
