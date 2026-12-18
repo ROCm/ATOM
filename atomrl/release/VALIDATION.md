@@ -133,6 +133,42 @@ examples include compiling the AITER modules.
 | DAPO Qwen3-30B-A3B fully async, ATOM, two nodes | PASS | 0.00171 | 0.00157 ×/÷3 | +8.8% | 29.3 min |
 | GRPO Qwen3-30B-A3B, ATOM, two nodes | PASS | 0.00184 | 0.0017 ×/÷3 | +8.4% | 30.4 min |
 
+On 2026-12-17, the release recipe at this change was built without GPUs with
+`release/build_image.sh` on its default base (registry digest
+`sha256:d25fe72536cb…`) in 26 minutes, and given its AITER kernels with
+`release/precompile_kernels.sh` (image `3ac805a6b8e5`). A first build stopped
+in the AtomRL step: AtomRL's requirement `accelerate>=1.16`, added on main, let
+pip replace the base's ROCm build of PyTorch with `2.16.0+cu132` from PyPI,
+because the base's PyTorch requires a Triton build that the base does not ship,
+and the Apex build then failed. The recipe now installs Accelerate and AtomRL
+without their dependencies and stops if PyTorch changes. In the image, AITER is
+at `9afd8548`, PyTorch `2.10.0+rocm7.2.4` and Triton 3.9.0 are the base's, and
+ATOM and AtomRL are this change. With AtomRL from this change, examples 1, 2,
+5, 6 and 7 ran on that image on 8 MI355X GPUs. Examples 1, 2, 5 and 6 pass, one
+run each. Example 7 fails in both of its runs on its step-1 entropy, which is
+below the catalog's band of 0.59–1.25; its `k3_kl` is inside its band.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| 1 DAPO Qwen3-8B, vLLM BF16 | PASS | 0.00107 | 0.00110 ±30% | −2.6% | 3.9 min |
+| 2 DAPO Qwen3-8B, vLLM FP8 rollout | PASS | 0.00476 | 0.00481 ±30% | −1.0% | 3.8 min |
+| 5 DAPO Qwen3-8B, ATOM BF16 | PASS | 0.00107 | 0.000954 ±50% | +11.7% | 9.1 min |
+| 6 DAPO Qwen3-30B-A3B, vLLM | PASS | 0.00158 | 0.00144 ±50% | +9.6% | 9.1 min |
+| 7 DAPO Qwen3-30B-A3B, Megatron EP=8 | FAIL, entropy 0.569 | 0.00160 | 0.00161 ±50% | −0.6% | 7.9 min |
+| 7, second run | FAIL, entropy 0.551 | 0.00154 | 0.00161 ±50% | −4.2% | 7.9 min |
+
+Example 7's entropy follows the ATOM sources, which this change does not touch.
+On the same image with the same AtomRL and ATOM replaced through `--atom-src`,
+example 7 passed with the ATOM of the 261209b image (`05d76146e`, entropy
+0.657) and with main's ATOM at `e8f2357d2`, `69cdc3e1`, `dc4ab7ae`, `cb2ebb33`
+and `b7065c48` (0.636 to 0.844), and failed with main's ATOM at `3381c7e0`
+(0.595) and `9b009e92` (0.567). On image `746db4f70e99`, whose ATOM is
+`05d76146e`, it passed twice (0.693 and 0.682). Between `b7065c48` and
+`3381c7e0`, main changed `atom/` in ROCm/ATOM#4457 and ROCm/ATOM#4201; at
+`ef1818e2`, which has the first of the two, two runs gave 0.618 and 0.614. Each
+revision ran once except where two values are given, and the two runs at
+`b7065c48` gave 0.636 and 0.833. `k3_kl` stayed inside its band in every run.
+
 On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
 AITER step with its own pin `c813348a`, was built without GPUs. Its default base,
 `rocm/atom-dev:latest` as present on the build node (image ID `ea74fa0b05d8`,
