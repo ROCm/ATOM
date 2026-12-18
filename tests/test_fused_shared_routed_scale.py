@@ -46,7 +46,7 @@ def test_dispatch_fused_shared_expert_folds_the_routed_scale(
     monkeypatch, moe_mod, scoring_func, fused, scale
 ):
     """An all2all layout appends the shared column after routing: routing gets
-    no shared column but still folds the routed scale (ROCm/aiter#8734)."""
+    no shared column but still folds the routed scale."""
     seen = []
     monkeypatch.setattr(moe_mod, "pass_scheduled_tokens_gpu", lambda rows: None)
     monkeypatch.setattr(
