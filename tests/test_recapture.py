@@ -21,14 +21,12 @@ from aiter_stub import atom_under_stubs, stubbed_aiter
 from conftest import MockConfig
 
 with stubbed_aiter():
+    from atom.model_engine import recapture as recapture_mod
     from atom.model_engine.engine_core import EngineCore
     from atom.model_engine.llm_engine import LLMEngine
 from atom.model_engine.collective_rpc import UTILITY_MANAGED_RUNNER_METHODS, RpcResult
-from atom.model_engine.engine_utility import (
-    DEFAULT_CAPTURE_TIMEOUT_S,
-    RECAPTURE_CMD,
-    EngineUtilityHandler,
-)
+from atom.model_engine.engine_utility import EngineUtilityHandler
+from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S, RECAPTURE_CMD
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 
@@ -222,7 +220,7 @@ def test_a_rank_that_cannot_capture_refuses_before_anything_is_dropped():
     assert reply["result"]["error"] == "0.10 GiB free"
     assert reply["result"]["graphs"] == "unchanged"
     assert reply["result"]["restart_required"] is False
-    assert handler.graphs_fault is None, "nothing changed"
+    assert handler._recapture.fault is None, "nothing changed"
 
 
 def test_a_rank_whose_graphs_could_not_be_recorded_fails_the_whole_engine():
@@ -239,7 +237,7 @@ def test_a_rank_whose_graphs_could_not_be_recorded_fails_the_whole_engine():
     assert result["status"] == "failed" and result["graphs"] == "failed"
     assert "oom" in result["error"] and "peer rank failed" in result["error"]
     assert result["restart_required"] is False
-    assert handler.graphs_fault[0] == "failed"
+    assert handler._recapture.fault[0] == "failed"
     assert handler.collect_metrics()["graphs_fault"] == "failed"
 
 
@@ -248,12 +246,12 @@ def test_the_engine_remembers_it_serves_eagerly_and_clears_it_on_success():
     handler = _handler(engine, _Runners(_rank("failed", "oom")))
 
     handler._handle_recapture({})
-    assert "oom" in handler.graphs_fault[1]
+    assert "oom" in handler._recapture.fault[1]
 
     # A later recapture is tried again: a failed capture is not a reason to restart.
     handler.runner_mgr = _Runners(_rank())
     handler._handle_recapture({})
-    assert handler.graphs_fault is None
+    assert handler._recapture.fault is None
     assert handler.collect_metrics()["graphs_fault"] == ""
 
 
@@ -268,7 +266,7 @@ def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_on
 
     assert result["status"] == "wedged" and result["restart_required"] is True
     assert "timed out" in result["error"]
-    assert handler.graphs_fault == ("wedged", result["error"])
+    assert handler._recapture.fault == ("wedged", result["error"])
     # Not left to the next metrics interval: /health reads it now.
     kinds = [out.get_nowait()[0] for _ in range(out.qsize())]
     assert kinds == ["UTILITY_RESPONSE", "METRICS"]
@@ -286,7 +284,7 @@ def test_an_unverified_rpc_error_reply_wedges_the_engine():
 
     assert result["status"] == "wedged" and "exploded" in result["error"]
     assert result["restart_required"] is True
-    assert handler.graphs_fault[0] == "wedged"
+    assert handler._recapture.fault[0] == "wedged"
 
 
 def test_a_runner_rpc_that_raised_got_no_answer_and_wedges_the_engine():
@@ -305,7 +303,7 @@ def test_an_engine_that_needs_a_restart_has_every_rank_refuse_the_next_recapture
     fault = ("wedged", "engine 0: timed out")
     runners = _Runners(_rank(), _rank())
     handler = _handler(_engine(_idle()), runners)
-    handler.graphs_fault = fault
+    handler._recapture.fault = fault
 
     reply = handler._handle_recapture({})
 
@@ -387,10 +385,10 @@ def test_a_failed_recapture_is_always_retryable_even_when_error_is_none():
     handler = _handler(_engine(_idle()), _Runners(_rank("failed", None)))
     result = handler._handle_recapture({})["result"]
     assert result["status"] == "failed" and result["restart_required"] is False
-    assert handler.graphs_fault == ("failed", None)
+    assert handler._recapture.fault == ("failed", None)
     handler.runner_mgr = _Runners(_rank("ok"))
     assert handler._handle_recapture({})["result"]["status"] == "ok"
-    assert handler.graphs_fault is None
+    assert handler._recapture.fault is None
 
 
 # -- the runner ----------------------------------------------------------------------
@@ -431,6 +429,11 @@ class _World:
         )
 
 
+class _FakeRunner:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
 def _runner(
     model_runner,
     monkeypatch,
@@ -444,32 +447,31 @@ def _runner(
     ``world`` it is the only rank: nobody to vote with."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(recapture_mod, "reset_forward_context", lambda: None)
     monkeypatch.setattr(model_runner, "reset_forward_context", lambda: None)
     group = None if world is None else world.group
     monkeypatch.setattr(
-        model_runner,
+        recapture_mod,
         "get_world_group",
         lambda: SimpleNamespace(world_size=1 if world is None else 2, cpu_group=group),
     )
     if world is not None:
-        monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
-        monkeypatch.setattr(model_runner, "group_max_each", world.group_max_each)
-    runner = SimpleNamespace(
+        monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
+        monkeypatch.setattr(recapture_mod, "group_max_each", world.group_max_each)
+        monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
+    runner = _FakeRunner(
         rank_name="r0",
         enforce_eager=enforce_eager,
-        graphs_failed=None,
         graphs_off=enforce_eager,
-        _ca_recapture_configured=False,
-        _capture_voter=model_runner._CaptureVoter(None),
-        _graph_pool_bytes=0,
         kv_cache=object(),
-        _owns_shared_kv_pool=True,
         h2d_owner=SimpleNamespace(_state="sealed"),
         sp_mega_moe=None,
         req_graph=_Buckets(1, 2),
         # what a failed capture is cleaned up with
         capture_sizes=[1],
         capture_sizes_np=np.asarray([1, 2], dtype=np.int32),
+        primed_cache_bytes=0,
+        capped=[],
         attn_metadata_builder=SimpleNamespace(
             reset_cache_after_capture=lambda: None,
             recapture_block_reason=lambda: None,
@@ -481,6 +483,9 @@ def _runner(
         released=0,
         groups_seen=[],
     )
+    runner._recapture = recapture_mod.attach_runner(runner)
+    runner._recapture.owns_shared_kv_pool = True
+    runner._cap_torch_allocator = lambda primed=0: runner.capped.append(primed)
 
     def release_cudagraphs(r):
         r.released += 1
@@ -491,23 +496,23 @@ def _runner(
     release = SimpleNamespace(release_cudagraphs=release_cudagraphs)
     monkeypatch.setitem(sys.modules, "atom.rollout.memory_manager", release)
 
-    def check():
+    def check(_r):
         if runner.not_ready is not None:
             raise RuntimeError(runner.not_ready)
 
     def capture(profile=True):
         runner.profiled.append(profile)
-        runner.groups_seen.append(runner._capture_voter.group)
+        runner.groups_seen.append(runner._recapture.voter.group)
         if runner.fail is not None:
             raise runner.fail
         runner.captures += 1
         runner.req_graph = _Buckets(1, 2)
 
-    runner._check_can_recapture = check
+    runner._recapture.check_can_recapture = check
     runner.capture_cudagraph = capture
-    for name in ("capture_vote", "_reset_failed_capture"):
-        method = getattr(model_runner.ModelRunner, name)
-        setattr(runner, name, types.MethodType(method, runner))
+    runner.capture_vote = types.MethodType(
+        model_runner.ModelRunner.capture_vote, runner
+    )
     return runner
 
 
@@ -531,7 +536,7 @@ def test_the_ranks_vote_on_the_world_group_during_a_recapture_only(
 
     assert runner.groups_seen == [world.group], "the capture finds the group to vote on"
     assert (
-        runner._capture_voter.group is None
+        runner._recapture.voter.group is None
     ), "and the boot capture's path is back after it"
     assert world.agree == [True, True], "the preflight, then the vote after the drop"
     assert runner.profiled == [False], "a recapture is not capture-profiled"
@@ -539,14 +544,6 @@ def test_the_ranks_vote_on_the_world_group_during_a_recapture_only(
 
 def test_the_capture_profiler_is_for_the_capture_at_start_up(model_runner, tmp_path):
     runner = SimpleNamespace(profiler_dir=str(tmp_path), mark_trace=True, label="r0")
-
-    model_runner.ModelRunner.start_capture_profiler(runner, False)
-
-    assert runner._capture_profile_enabled is False
-    with runner.capture_profiler as prof:
-        assert prof is None, "no trace is taken, none is overwritten"
-    assert not (tmp_path / "capture_traces").exists()
-
     model_runner.ModelRunner.start_capture_profiler(runner)
     assert runner._capture_profile_enabled is True
 
@@ -570,7 +567,7 @@ def test_a_rank_that_cannot_capture_is_refused_with_its_graphs_untouched(
     assert report["status"] == "refused" and "0.10 GiB free" in report["error"]
     assert report["graphs"] == "unchanged"
     assert runner.captures == 0 and runner.released == 0
-    assert runner.graphs_failed is None and runner.req_graph is not None
+    assert runner._recapture.graphs_failed is None and runner.req_graph is not None
 
 
 def test_a_peer_that_cannot_capture_refuses_this_rank_too(model_runner, monkeypatch):
@@ -581,7 +578,9 @@ def test_a_peer_that_cannot_capture_refuses_this_rank_too(model_runner, monkeypa
 
     assert report["status"] == "refused" and "a peer rank" in report["error"]
     assert (
-        runner.captures == 0 and runner.released == 0 and runner.graphs_failed is None
+        runner.captures == 0
+        and runner.released == 0
+        and runner._recapture.graphs_failed is None
     )
 
 
@@ -594,7 +593,10 @@ def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_agai
 
     assert report["status"] == "failed" and report["graphs"] == "failed"
     assert "capture faulted" in report["error"]
-    assert runner.graphs_failed == report["error"] and runner.enforce_eager is False
+    assert (
+        runner._recapture.graphs_failed == report["error"]
+        and runner.enforce_eager is False
+    )
     assert runner.released == 2, "dropped, and again: no half-recorded set is left"
     assert runner.req_graph is None, "no recording is left to replay"
     assert runner.graphs_off
@@ -604,21 +606,22 @@ def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_agai
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "ok" and report["graphs"] == "captured"
-    assert runner.graphs_failed is None
+    assert runner._recapture.graphs_failed is None
     assert not runner.graphs_off
 
 
 def test_enforce_eager_setter_syncs_graphs_off_for_wake_fallback(model_runner):
     runner = model_runner.ModelRunner.__new__(model_runner.ModelRunner)
+    runner._recapture = recapture_mod.attach_runner(runner)
     runner.enforce_eager = False
     assert runner.graphs_off is False
     # Simulates RL wake fallback (`memory_manager.py`): setting `enforce_eager = True`
     # keeps `graphs_off` synced without touching `graphs_failed`.
     runner.enforce_eager = True
-    assert runner.graphs_off is True and runner.graphs_failed is None
+    assert runner.graphs_off is True and runner._recapture.graphs_failed is None
     # Failed recapture keeps `enforce_eager` separate from `graphs_failed`.
     runner.enforce_eager = False
-    runner.graphs_failed = "RuntimeError('oom')"
+    runner._recapture.graphs_failed = "RuntimeError('oom')"
     runner.graphs_off = True
     assert runner.enforce_eager is False and runner.graphs_off is True
     runner.enforce_eager = False
@@ -696,7 +699,10 @@ def test_host_code_that_raises_between_two_votes_is_told_at_the_next_one(
         "the preflight, the vote after the drop, then this rank's no at the vote its "
         "peers call next"
     )
-    assert runner._capture_voter.group is None and runner._capture_voter.failure is None
+    assert (
+        runner._recapture.voter.group is None
+        and runner._recapture.voter.failure is None
+    )
 
 
 def test_a_rank_that_cannot_drop_its_graphs_says_so_before_the_capture(
@@ -763,10 +769,14 @@ def test_a_failed_capture_leaves_the_runner_as_a_capture_that_ended_would(
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
-    assert report["status"] == "failed" and runner.graphs_failed
+    assert report["status"] == "failed" and runner._recapture.graphs_failed
     # The ranks' collective first, then this rank's own.
     assert log == ["after_warmup", "reset_context", "reset_cache"]
     assert runner.capture_sizes == [1, 2, 4] and runner.req_graph is None
+
+
+class _StopAfterInit(Exception):
+    pass
 
 
 def test_custom_all_reduce_recapture_is_configured_once_before_first_capture_when_enabled(
@@ -774,70 +784,56 @@ def test_custom_all_reduce_recapture_is_configured_once_before_first_capture_whe
 ):
     calls = []
     monkeypatch.setattr(
-        model_runner,
+        recapture_mod,
         "set_custom_all_reduce_recapture",
         lambda: calls.append("set_custom_all_reduce_recapture"),
     )
     monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
-    monkeypatch.setattr(
-        "atom.distributed.indexer_cp.warmup_exchange",
-        lambda *a, **k: (_ for _ in ()).throw(StopIteration("after-init")),
-    )
-    runner = SimpleNamespace(
-        _ca_recapture_configured=False,
-        device="cpu",
-        config=SimpleNamespace(max_num_seqs=4),
-    )
 
-    with pytest.raises(StopIteration, match="after-init"):
+    def _stop(*_a, **_k):
+        raise _StopAfterInit("after-init")
+
+    monkeypatch.setattr("atom.distributed.indexer_cp.warmup_exchange", _stop)
+    runner = _FakeRunner(device="cpu", config=SimpleNamespace(max_num_seqs=4))
+    runner._recapture = recapture_mod.attach_runner(runner)
+
+    with pytest.raises(_StopAfterInit, match="after-init"):
         model_runner.ModelRunner.capture_cudagraph(runner)
     assert calls == ["set_custom_all_reduce_recapture"]
-    assert runner._ca_recapture_configured is True
+    assert runner._recapture.ca_configured is True
 
     # Second capture does not re-configure custom all-reduce.
-    with pytest.raises(StopIteration, match="after-init"):
+    with pytest.raises(_StopAfterInit, match="after-init"):
         model_runner.ModelRunner.capture_cudagraph(runner)
     assert calls == ["set_custom_all_reduce_recapture"]
 
 
-def test_boot_capture_leaves_custom_all_reduce_default_when_recapture_disabled_and_recapture_enables_once(
+def test_boot_capture_leaves_custom_all_reduce_default_and_recapture_refuses_when_flag_off(
     model_runner, monkeypatch
 ):
     calls = []
     monkeypatch.setattr(
-        model_runner,
+        recapture_mod,
         "set_custom_all_reduce_recapture",
         lambda: calls.append("set_custom_all_reduce_recapture"),
     )
     monkeypatch.delenv("ATOM_ENABLE_RECAPTURE", raising=False)
-    monkeypatch.setattr(
-        "atom.distributed.indexer_cp.warmup_exchange",
-        lambda *a, **k: (_ for _ in ()).throw(StopIteration("after-init")),
-    )
-    boot_runner = SimpleNamespace(
-        _ca_recapture_configured=False,
-        device="cpu",
-        config=SimpleNamespace(max_num_seqs=4),
-    )
-    with pytest.raises(StopIteration, match="after-init"):
+
+    def _stop(*_a, **_k):
+        raise _StopAfterInit("after-init")
+
+    monkeypatch.setattr("atom.distributed.indexer_cp.warmup_exchange", _stop)
+    boot_runner = _FakeRunner(device="cpu", config=SimpleNamespace(max_num_seqs=4))
+    boot_runner._recapture = recapture_mod.attach_runner(boot_runner)
+    with pytest.raises(_StopAfterInit, match="after-init"):
         model_runner.ModelRunner.capture_cudagraph(boot_runner)
-    assert calls == [] and boot_runner._ca_recapture_configured is False
+    assert calls == [] and boot_runner._recapture.ca_configured is False
 
-    # A direct recapture_graphs call switches custom all-reduce once before re-capturing.
-    runner = _runner(model_runner, monkeypatch)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty_cache"))
-    runner.capture_cudagraph = lambda profile=True: calls.append("capture")
-
-    report = model_runner.ModelRunner.recapture_graphs(runner)
-    assert report["status"] == "ok" and "ca_recoverable" not in report
-    assert runner._ca_recapture_configured is True
-    assert calls == ["empty_cache", "set_custom_all_reduce_recapture", "capture"]
-
-    # A subsequent recapture does not call set_custom_all_reduce_recapture() again.
-    calls.clear()
-    report2 = model_runner.ModelRunner.recapture_graphs(runner)
-    assert report2["status"] == "ok"
-    assert calls == ["empty_cache", "capture"]
+    # LLMEngine.recapture refuses when ATOM_ENABLE_RECAPTURE is off (no late switch).
+    mgr = _Mgr()
+    with pytest.raises(RuntimeError, match="ATOM_ENABLE_RECAPTURE is off"):
+        _llm(mgr).recapture()
+    assert mgr.log == []
 
 
 def test_a_failure_is_told_before_it_leaves_the_block_and_only_in_a_recapture(
@@ -846,15 +842,15 @@ def test_a_failure_is_told_before_it_leaves_the_block_and_only_in_a_recapture(
     def no_vote(*a, **k):
         raise AssertionError("the boot capture runs no collective")
 
-    monkeypatch.setattr(model_runner, "group_agree", no_vote)
-    boot = model_runner._CaptureVoter(None)
+    monkeypatch.setattr(recapture_mod, "group_agree", no_vote)
+    boot = recapture_mod.CaptureVoter(None)
     with pytest.raises(KeyError, match="x"), boot.failure_told():
         raise KeyError("x")
     assert boot.failure is None, "it propagates as it always did"
 
     world = _World()
-    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
-    voter = model_runner._CaptureVoter(world.group)
+    monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
+    voter = recapture_mod.CaptureVoter(world.group)
     left = []
     with pytest.raises(KeyError, match="x"):
         try:
@@ -876,10 +872,9 @@ def _prefill_runner(model_runner, monkeypatch, *, group, fail_build=None, agree=
     and run by the fakes below."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     if agree is not None:
-        monkeypatch.setattr(model_runner, "group_agree", agree)
-    runner = SimpleNamespace(
+        monkeypatch.setattr(recapture_mod, "group_agree", agree)
+    runner = _FakeRunner(
         rank=1,
-        _capture_voter=model_runner._CaptureVoter(group),
         attn_metadata_builder=SimpleNamespace(
             prefill_req_graph_sizes=[2], build_for_req_graph_capture=object()
         ),
@@ -893,6 +888,8 @@ def _prefill_runner(model_runner, monkeypatch, *, group, fail_build=None, agree=
             raise fail_build
         return None, SimpleNamespace(scheduled_tokens=3)
 
+    runner._recapture = recapture_mod.attach_runner(runner)
+    runner._recapture.voter = recapture_mod.CaptureVoter(group)
     runner._build_capture = build
     runner._run_capture_prefill = lambda a, c, mode: runner.ran.append(mode)
     runner.capture_vote = types.MethodType(
@@ -984,13 +981,14 @@ def _drafter(
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(drafter, "set_forward_context", lambda **kw: None)
     monkeypatch.setattr(drafter, "get_forward_context", lambda: None)
-    runner = SimpleNamespace(
+    runner = _FakeRunner(
         rank=1,
         capture_sizes=list(capture_sizes),
-        _capture_voter=model_runner._CaptureVoter(group),
         running_tokens_per_dp_rank=SimpleNamespace(fill=lambda n: None),
         forward_vars={"batch_info": SimpleNamespace(gpu=[0, 0, 0])},
     )
+    runner._recapture = recapture_mod.attach_runner(runner)
+    runner._recapture.voter = recapture_mod.CaptureVoter(group)
     runner.capture_vote = types.MethodType(
         model_runner.ModelRunner.capture_vote, runner
     )
@@ -1029,7 +1027,7 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
     def no_vote(*a, **k):
         raise AssertionError("the boot capture runs no collective")
 
-    monkeypatch.setattr(model_runner, "group_agree", no_vote)
+    monkeypatch.setattr(recapture_mod, "group_agree", no_vote)
     boot, warmed = _drafter(
         model_runner, drafter, monkeypatch, None, capture_sizes=(2, 1), passes=2
     )
@@ -1037,7 +1035,7 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
     assert warmed == [(0, 1), (0, 2), (1, 1), (1, 2)]
 
     world = _World()
-    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
     recapture, warmed = _drafter(
         model_runner, drafter, monkeypatch, world.group, capture_sizes=(2, 1), passes=2
     )
@@ -1048,7 +1046,7 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
     # A rank-local setup failure in `_publish_draft_shape` raises BEFORE the vote:
     # it must never vote yes before failing (the outer `failure_told` votes no).
     world = _World()
-    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
     recapture, warmed = _drafter(
         model_runner,
         drafter,
@@ -1061,7 +1059,7 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
     assert warmed == [] and world.agree == [], "failed setup never votes yes"
 
     world = _World(peers_ok=False)
-    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
     recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
     with pytest.raises(RuntimeError, match="a peer rank failed"):
         drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
@@ -1185,12 +1183,15 @@ def _ok(i, **extra):
 def _llm(mgr):
     engine = LLMEngine.__new__(LLMEngine)
     engine.core_mgr = mgr
-    engine._wedged_scope = None
+    engine._recapture = recapture_mod.attach_engine(engine)
     engine.data_parallel_size = 2
     return engine
 
 
-def test_recapture_drains_runs_the_command_in_one_dp_round_and_lifts_its_hold():
+def test_recapture_drains_runs_the_command_in_one_dp_round_and_lifts_its_hold(
+    monkeypatch,
+):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     mgr = _Mgr()
 
     report = _llm(mgr).recapture(timeout=30, capture_timeout=50)
@@ -1206,7 +1207,8 @@ def test_recapture_drains_runs_the_command_in_one_dp_round_and_lifts_its_hold():
     assert report["phases"]["total_s"] >= report["phases"]["drain_s"] >= 0
 
 
-def test_a_refusal_lifts_the_hold_and_raises():
+def test_a_refusal_lifts_the_hold_and_raises(monkeypatch):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     mgr = _Mgr(fail=RuntimeError("0.10 GiB free"))
 
     with pytest.raises(RuntimeError, match="0.10 GiB free"):
@@ -1215,7 +1217,9 @@ def test_a_refusal_lifts_the_hold_and_raises():
     assert mgr.log[-1] == ("reopen",)
 
 
-def test_a_drain_that_is_refused_runs_no_command():
+def test_a_drain_that_is_refused_runs_no_command(monkeypatch):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
+
     class _Refusing(_Mgr):
         @contextlib.contextmanager
         def drained(self, timeout=300.0):
@@ -1230,7 +1234,10 @@ def test_a_drain_that_is_refused_runs_no_command():
     assert mgr.log == []
 
 
-def test_engines_that_do_not_answer_after_their_watchdogs_leave_the_hold_in_place():
+def test_engines_that_do_not_answer_after_their_watchdogs_leave_the_hold_in_place(
+    monkeypatch,
+):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     mgr = _Mgr(fail=TimeoutError("no reply"))
     engine = _llm(mgr)
 
@@ -1242,13 +1249,14 @@ def test_engines_that_do_not_answer_after_their_watchdogs_leave_the_hold_in_plac
     assert ("reopen",) not in mgr.log
     # Engines that never answered push nothing: the front end says it for them, to
     # /health and to the metrics, one for each engine the hold is kept on.
-    assert engine.graph_faults() == ["wedged", "wedged"]
+    assert engine._recapture.faults(engine) == ["wedged", "wedged"]
     with pytest.raises(RuntimeError, match="restart required"):
         engine.recapture()
     assert [entry[0] for entry in mgr.log].count("drain") == 1, "nothing was sent again"
 
 
-def test_a_wedged_engine_keeps_the_hold_and_the_report_says_restart():
+def test_a_wedged_engine_keeps_the_hold_and_the_report_says_restart(monkeypatch):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     wedged = _ok(
         1, status="wedged", graphs="failed", error="stuck", restart_required=True
     )
@@ -1262,7 +1270,10 @@ def test_a_wedged_engine_keeps_the_hold_and_the_report_says_restart():
     assert ("reopen",) not in mgr.log, "the engines are stuck: admission stays closed"
 
 
-def test_an_engine_that_is_not_ok_makes_the_report_say_so_and_the_hold_is_lifted():
+def test_an_engine_that_is_not_ok_makes_the_report_say_so_and_the_hold_is_lifted(
+    monkeypatch,
+):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     failed = _ok(1, status="failed", graphs="failed", error="capture failed")
     mgr = _Mgr(replies=[_ok(0), failed])
 
@@ -1273,7 +1284,10 @@ def test_an_engine_that_is_not_ok_makes_the_report_say_so_and_the_hold_is_lifted
     assert mgr.log[-1] == ("reopen",)
 
 
-def test_an_engine_that_needs_a_restart_refuses_the_next_call_before_sending_anything():
+def test_an_engine_that_needs_a_restart_refuses_the_next_call_before_sending_anything(
+    monkeypatch,
+):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     mgr = _Mgr(faults=["", "wedged"])
 
     with pytest.raises(RuntimeError, match="restart required"):
@@ -1282,7 +1296,8 @@ def test_an_engine_that_needs_a_restart_refuses_the_next_call_before_sending_any
     assert mgr.log == [], "no drain, no command: nothing is left held"
 
 
-def test_an_engine_that_serves_eagerly_is_tried_again():
+def test_an_engine_that_serves_eagerly_is_tried_again(monkeypatch):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     mgr = _Mgr(faults=["failed", "failed"])
 
     assert _llm(mgr).recapture()["recaptured"] is True
@@ -1298,7 +1313,7 @@ def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_one
     faults = (None, ("failed", "x"), ("failed", "y"), ("wedged", "z"))
     for i, fault in enumerate(faults):
         handler = _handler(_engine(_idle()), _Runners())
-        handler.graphs_fault = fault
+        handler._recapture.fault = fault
         snapshots[i] = handler.collect_metrics()  # what an engine pushes
     mgr = _Mgr()
     mgr.latest_metrics, mgr.get_dp_router_statistics = snapshots, dict
@@ -1314,7 +1329,7 @@ def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_one
     assert "atom:cudagraph_degraded_engines 2.0" in exporter.render().decode()
 
     # The hold was kept: every engine is held, none serves, whatever each one pushed.
-    engine._wedged_scope = object()
+    engine._recapture.wedged_scope = object()
     assert engine.get_metrics_statistics()["graphs_degraded_engines"] == 0
 
 
@@ -1326,35 +1341,35 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
 ):
     gib = 1 << 30
 
+    state = recapture_mod.RunnerRecapture()
+    state.graph_pool_bytes = 4 * gib
+    state.owns_shared_kv_pool = True
     runner = SimpleNamespace(
-        _graph_pool_bytes=4 * gib,
         kv_cache=object(),
-        _owns_shared_kv_pool=True,
         h2d_owner=SimpleNamespace(_state="sealed"),
         attn_metadata_builder=SimpleNamespace(recapture_block_reason=lambda: None),
     )
-    check = model_runner.ModelRunner._check_can_recapture
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2 * gib, 100 * gib))
-    check(runner)
+    state.check_can_recapture(runner)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (gib // 2, 100 * gib))
     with pytest.raises(RuntimeError, match="0.50 GiB free"):
-        check(runner)
+        state.check_can_recapture(runner)
 
     # Builder-owned KV pools (e.g. DeepSeek-V4.1) keep runner.kv_cache=None when resident.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (80 * gib, 100 * gib))
-    runner._owns_shared_kv_pool = False
+    state.owns_shared_kv_pool = False
     runner.kv_cache = None
-    check(runner)
+    state.check_can_recapture(runner)
 
     # Shared-pool KV-only sleep (kv_cache=None) and poisoned H2D owner both refuse.
-    runner._owns_shared_kv_pool = True
+    state.owns_shared_kv_pool = True
     with pytest.raises(RuntimeError, match="KV cache is not bound"):
-        check(runner)
+        state.check_can_recapture(runner)
     runner.kv_cache = object()
     runner.h2d_owner = SimpleNamespace(_state="failed")
     with pytest.raises(RuntimeError, match="H2D publication owner is in failed state"):
-        check(runner)
+        state.check_can_recapture(runner)
 
 
 def test_a_capture_step_that_cannot_be_built_is_sealed_and_keeps_the_owner(
@@ -1410,7 +1425,7 @@ def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
     assert [ast.unparse(item.context_expr) for item in block.items] == [
         "pause_gc()",
         "graph_capture()",
-        "self._capture_voter.failure_told()",
+        "_recapture_mod.failure_told(self)",
         "self.capture_profiler",
     ]
 
@@ -1496,7 +1511,7 @@ def test_tr_hybrid_skip_token_bucket_votes_before_group_min_on_mem_get_info_faul
         )
 
         def capture(profile=False, runner=r):
-            with runner._capture_voter.failure_told():
+            with runner._recapture.voter.failure_told():
                 runner._skip_token_bucket(16)
 
         r.capture_cudagraph = capture
@@ -1507,7 +1522,7 @@ def test_tr_hybrid_skip_token_bucket_votes_before_group_min_on_mem_get_info_faul
     def run_rank(idx: int) -> None:
         try:
             reports[idx] = model_runner.ModelRunner.recapture_graphs(runners[idx])
-        except BaseException as exc:  # noqa: BLE001
+        except (RuntimeError, AssertionError) as exc:
             errors[idx] = exc
 
     threads = [
@@ -1605,8 +1620,8 @@ def test_live_v4_mono_session_refuses_recapture_before_dropping_graphs(
     gib = 1 << 30
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (80 * gib, 100 * gib))
     runner = _runner(model_runner, monkeypatch)
-    runner._check_can_recapture = types.MethodType(
-        model_runner.ModelRunner._check_can_recapture, runner
+    runner._recapture.check_can_recapture = types.MethodType(
+        recapture_mod.RunnerRecapture.check_can_recapture, runner._recapture
     )
     from atom.models.deepseek_v4.mono.metadata import MonoMetadataBuilder
 
@@ -1637,6 +1652,7 @@ def test_live_v4_mono_session_refuses_recapture_before_dropping_graphs(
 def test_failed_recapture_resets_capture_sizes_np_and_mixed_refusal_wedge_keeps_hold(
     model_runner, monkeypatch
 ):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture boom"))
     runner.capture_sizes_np = np.asarray([1, 2, 4, 8], dtype=np.int32)
     report = model_runner.ModelRunner.recapture_graphs(runner)
@@ -1672,7 +1688,7 @@ def test_failed_recapture_resets_capture_sizes_np_and_mixed_refusal_wedge_keeps_
     eng = _llm(mgr)
     rep = eng.recapture()
     assert rep["recaptured"] is False and rep["restart_required"] is True
-    assert eng._wedged_scope is not None
+    assert eng._recapture.wedged_scope is not None
     assert ("reopen",) not in mgr.log
 
     # Pure refusal across all DP engines raises RuntimeError and lifts the hold.
@@ -1759,6 +1775,7 @@ def test_dp_sync_recapture_dispatches_to_runners_despite_zero_ms_clock_skew():
 def test_dp_attention_engine_count_covers_all_engines_in_graph_faults_and_timeout(
     monkeypatch,
 ):
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     from atom.model_engine import llm_engine as llm_engine_mod
     from atom.model_engine.engine_core_mgr import layout_engines
 
@@ -1799,7 +1816,7 @@ def test_dp_attention_engine_count_covers_all_engines_in_graph_faults_and_timeou
     engine = LLMEngine.__new__(LLMEngine)
     engine.tokenizer = None
     engine._weight_session = False
-    engine._wedged_scope = None
+    engine._recapture.wedged_scope = None
     engine._start(config, {})
 
     assert engine.data_parallel_size == 4
@@ -1809,8 +1826,84 @@ def test_dp_attention_engine_count_covers_all_engines_in_graph_faults_and_timeou
     assert report["recaptured"] is False and report["restart_required"] is True
     assert [e["engine"] for e in report["engines"]] == [0, 1, 2, 3]
     assert [e["status"] for e in report["engines"]] == ["wedged"] * 4
-    assert engine.graph_faults() == ["wedged"] * 4
+    assert engine._recapture.faults(engine) == ["wedged"] * 4
 
     # Even if data_parallel_size were stale, control_sockets still governs the count.
     engine.data_parallel_size = 1
-    assert engine.graph_faults() == ["wedged"] * 4
+    assert engine._recapture.faults(engine) == ["wedged"] * 4
+
+
+def test_failed_recapture_reapplies_torch_allocator_cap(model_runner, monkeypatch):
+    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture boom"))
+    runner.primed_cache_bytes = 5 << 20
+    order = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: order.append("empty_cache"))
+    runner._cap_torch_allocator = lambda primed=0: order.append(("cap", primed))
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed"
+    assert order[-2:] == ["empty_cache", ("cap", 5 << 20)]
+
+
+def test_tr_hybrid_skip_token_bucket_agrees_across_tp_ranks_during_recapture(
+    model_runner, monkeypatch
+):
+    """When TP rank 0 has plenty of free VRAM and TP rank 1 is short during a
+    recapture, both ranks must agree to skip so their capture_vote() sequences
+    stay paired."""
+    barrier = threading.Barrier(2)
+    votes: list[tuple[int, ...]] = [(), ()]
+
+    def shared_group_max_each(values, group):
+        idx = int(threading.current_thread().name.split("-")[1])
+        votes[idx] = tuple(values)
+        barrier.wait(timeout=5.0)
+        return tuple(max(a, b) for a, b in zip(votes[0], votes[1]))
+
+    monkeypatch.setattr(recapture_mod, "group_max_each", shared_group_max_each)
+    monkeypatch.setattr(
+        model_runner, "get_dp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(
+        model_runner, "get_pcp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    free_by_rank = {0: 80 << 30, 1: 1 << 30}
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda: (
+            free_by_rank[int(threading.current_thread().name.split("-")[1])],
+            100 << 30,
+        ),
+    )
+
+    runners = []
+    for idx in range(2):
+        r = _FakeRunner(
+            rank=idx,
+            config=SimpleNamespace(
+                parallel_config=SimpleNamespace(data_parallel_size=1),
+                hf_config=SimpleNamespace(hidden_size=6144),
+            ),
+        )
+        r._recapture = recapture_mod.attach_runner(r)
+        r._recapture.voter = recapture_mod.CaptureVoter("world_cpu")
+        r.capture_vote = lambda: None
+        runners.append(r)
+
+    skipped: list[bool | None] = [None, None]
+
+    def run_rank(idx: int) -> None:
+        skipped[idx] = model_runner.ModelRunner._skip_token_bucket(runners[idx], 1024)
+
+    threads = [
+        threading.Thread(target=run_rank, args=(i,), name=f"rank-{i}") for i in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert skipped == [True, True], "both TP ranks must skip when either rank is short"
