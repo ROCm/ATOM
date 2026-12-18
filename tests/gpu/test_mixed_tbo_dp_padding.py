@@ -10,11 +10,6 @@ import numpy as np
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip("requires GPU streams for the TBO workers", allow_module_level=True)
-
-pytest.importorskip("aiter")
-
 from atom.model_ops.attentions.deepseek_v4_attn import (
     AttentionMetaData_DSV4,
     DeepseekV4AttentionMetadataBuilder,
