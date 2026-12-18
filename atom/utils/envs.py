@@ -2520,6 +2520,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_COPY_BUDGET": lambda: _finite_float_env(
         "ATOM_POOL_COPY_BUDGET", 0.0, allow_zero=True
     ),
+    # Share of the KV pool's usable blocks a prefill admission leaves free or
+    # cached once the request has taken its blocks (`BlockManager._evaluate`).
+    # A prefill engine whose pool is a write-back L1 cache (a UMBP pool shared
+    # with the decode engine) otherwise admits prompts until the pool is
+    # drained: each request in partial prefill holds its whole context, the
+    # admissions evict the prefix cache the next requests hit, and the newest
+    # cached blocks go before their writes have landed and are lost. 0: off.
+    "ATOM_POOL_ADMIT_HEADROOM": lambda: _finite_float_env(
+        "ATOM_POOL_ADMIT_HEADROOM", 0.0, allow_zero=True
+    ),
     # Waiting requests the early pool copy looks at
     # (`_early_copy_shared_prefixes`). With a small pool (P on PP2) the
     # prefixes of 64 waiting requests are more than it holds, and their copies

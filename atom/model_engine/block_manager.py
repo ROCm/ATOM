@@ -271,6 +271,10 @@ class BlockManager:
         # Admission protects the mixed tick's decodes. The scheduler updates
         # this after P/D promotion and clears it before selecting decodes.
         self.reserved_decode_blocks = 0
+        # Prefill admission leaves this share of the pool free or cached
+        # (ATOM_POOL_ADMIT_HEADROOM); counted in blocks on first use.
+        self._admit_headroom_share: float = envs.ATOM_POOL_ADMIT_HEADROOM
+        self._admit_headroom_blocks: int | None = None
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
         self.state_rebuild: StateRebuild | None = config.state_rebuild
@@ -895,6 +899,19 @@ class BlockManager:
             protected_hash=protected_hash,
         )
 
+    def _admit_headroom(self) -> int:
+        """Blocks an admission leaves free or cached (ATOM_POOL_ADMIT_HEADROOM).
+
+        Only the fit check of a prompt (`_evaluate`) charges them: allocation
+        and the decode reservation are unchanged.
+        """
+        if self._admit_headroom_blocks is None:
+            share = self._admit_headroom_share
+            self._admit_headroom_blocks = (
+                int(share * self.kv.num_usable_blocks) if share > 0 else 0
+            )
+        return self._admit_headroom_blocks
+
     def _has_page_units(
         self, count: int, protected_checkpoint_hash: int | None = None
     ) -> bool:
@@ -1501,7 +1518,7 @@ class BlockManager:
             block_hashes.clear()
         if seq.has_per_req_cache and not self.state.has_free(self.state_slots_per_req):
             return -1
-        reserved = self.reserved_decode_blocks
+        reserved = self.reserved_decode_blocks + self._admit_headroom()
         if not self.enable_prefix_caching:
             num_new_blocks = self.num_pool_blocks(
                 len(seq)

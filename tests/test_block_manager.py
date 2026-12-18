@@ -1451,3 +1451,30 @@ class TestStateTierVerifyWindow:
         assert bm._joint_chunk_tokens == 0
         assert bm.state_offload.verified_for_s == so.tier_verified_for_s(0)
         assert sum(r.exc_info is not None for r in caplog.records) == 1
+
+
+# ── admission headroom (ATOM_POOL_ADMIT_HEADROOM) ──────────────────────────
+
+
+class TestAdmitHeadroom:
+    @staticmethod
+    def _admit_all(bm, seq_factory):
+        admitted, token = 0, 1
+        while True:
+            seq = seq_factory(list(range(token, token + 4)))
+            token += 4
+            if bm.can_allocate(seq) < 0:
+                return admitted
+            bm.allocate(seq)
+            admitted += 1
+
+    def test_admission_leaves_the_headroom_free(self, seq_factory, monkeypatch):
+        monkeypatch.setenv("ATOM_POOL_ADMIT_HEADROOM", "0.5")
+        bm = BlockManager(MockConfig(num_kvcache_blocks=8, kv_cache_block_size=4))
+        usable = bm.kv.num_usable_blocks
+        assert self._admit_all(bm, seq_factory) == usable - int(0.5 * usable)
+
+    def test_without_headroom_admission_fills_the_pool(self, seq_factory, monkeypatch):
+        monkeypatch.delenv("ATOM_POOL_ADMIT_HEADROOM", raising=False)
+        bm = BlockManager(MockConfig(num_kvcache_blocks=8, kv_cache_block_size=4))
+        assert self._admit_all(bm, seq_factory) == bm.kv.num_usable_blocks
