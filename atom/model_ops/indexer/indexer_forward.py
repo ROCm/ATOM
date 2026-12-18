@@ -31,6 +31,7 @@ from atom.model_ops.dcp_ops import (
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import eager_region, live_prefill_rows
 from atom.utils.tbo.ubatching import tbo_active
 
 from .layout import MFMA, PRESHUFFLE
@@ -129,7 +130,56 @@ def sparse_attn_indexer(
     use_qk_rope_cache_fusion: bool,
     stable_topk: bool,
     kv_cache_scale: torch.Tensor | None = None,
+    breaks: bool = True,
 ) -> None:
+    """The DSA indexer op. An eager call runs here, in one frame; a prefill
+    recording breaks at `_indexer_region` (a decode one keeps the call inline),
+    which runs this op again on the live step with ``breaks=False``."""
+    forward_context = get_forward_context()
+    context = forward_context.context
+    if breaks and forward_context.tr_graph == "record" and context.is_prefill:
+        return _indexer_region(
+            hidden_states,
+            k_cache_prefix,
+            kv_cache,
+            q_input,
+            k,
+            weights,
+            quant_block_size,
+            scale_fmt,
+            topk_tokens,
+            head_dim,
+            max_model_len,
+            total_seq_lens,
+            sparse_kv_indices_buffer,
+            dcp_sparse_kv_indptr_buffer,
+            dcp_owned_counts_buffer,
+            k_norm_weight,
+            k_norm_bias,
+            k_norm_eps,
+            positions,
+            cos_cache,
+            sin_cache,
+            weights_scale,
+            is_neox_style,
+            use_qk_rope_cache_fusion,
+            stable_topk,
+            kv_cache_scale,
+            breaks=False,
+        )
+    attn_metadata = forward_context.attn_metadata
+    slot_mapping = attn_metadata.slot_mapping
+    if (
+        forward_context.tr_graph is not None
+        and context.is_prefill
+        and (live := live_prefill_rows(context, hidden_states.shape[0])) is not None
+    ):
+        # Later readers keep the bucket's slots.
+        hidden_states, q_input, k, weights = (
+            t[:live] for t in (hidden_states, q_input, k, weights)
+        )
+        positions = None if positions is None else positions[:live]
+        slot_mapping = slot_mapping[:live]
     # Room for the DCP prefill all-gather to land in place. It produces
     # `world_size * ceil(N_q / world_size)` rows, up to `world_size - 1` more
     # than there are prefill rows; giving the allocation that slack is what
@@ -144,11 +194,6 @@ def sparse_attn_indexer(
         dtype=torch.int32,
         device=hidden_states.device,
     )
-    # careful! this will be None in dummy run
-    forward_context = get_forward_context()
-    attn_metadata = forward_context.attn_metadata
-    context = forward_context.context
-    slot_mapping = attn_metadata.slot_mapping
     # Skip for dummy runs to avoid corrupting KV cache
     if forward_context.context.is_dummy_run:
         # dummy runner
@@ -534,6 +579,9 @@ def _index_cache(indexer, kv_cache, attn_metadata, is_prefill) -> IndexCache:
         )
     return IndexCache(kv_cache, scales, block, layout)
 
+
+# The indexer as a prefill recording's break.
+_indexer_region = eager_region()(sparse_attn_indexer)
 
 # The selection buffers are declared mutated so a compiled graph orders the
 # write before every sparse MLA layer's read; the op writes the forward's own
