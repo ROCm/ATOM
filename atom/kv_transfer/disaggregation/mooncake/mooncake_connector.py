@@ -2416,7 +2416,7 @@ class MooncakeConnector(KVConnectorBase):
             self._completed_prefills_cv.notify_all()
 
     # -----------------------------------------------------------------
-    # Producer: a saved prefill no send completes for
+    # Producer: a finished prefill no send completes for
     # -----------------------------------------------------------------
     #
     # The scheduler frees a finished request's source once this rank reports
@@ -2558,10 +2558,21 @@ class MooncakeConnector(KVConnectorBase):
             timeout = min(timeout, deadline - time.monotonic())
         life = self._source_life
         with self._completed_prefills_cv:
-            return self._completed_prefills_cv.wait_for(
+            if transfer_id in life.awaiting_release:
+                return True
+            started = time.monotonic()
+            held = self._completed_prefills_cv.wait_for(
                 lambda: transfer_id in life.awaiting_release,
                 timeout=max(timeout, 0.0),
             )
+        if held:
+            logger.debug(
+                "[PRODUCER] write request for transfer_id=%s waited %.1f ms for "
+                "word of its prefill's end",
+                transfer_id,
+                (time.monotonic() - started) * 1e3,
+            )
+        return held
 
     def _legacy_write_ended(self, transfer_id: TransferId, future) -> None:
         """A write request of ``transfer_id`` left the send pool."""

@@ -1037,23 +1037,34 @@ def test_the_releases_are_remembered_up_to_a_bound(monkeypatch, clock):
 # ---- Stage 0 of a PP prefill serves a write request only for a prefill it awaits
 
 
-def test_stage_0_serves_a_write_request_ahead_of_the_prefill_s_end_once_it_hears_of_it():
+def test_stage_0_serves_a_write_request_ahead_of_the_prefill_s_end_once_it_hears_of_it(
+    caplog,
+):
     # Decode can ask before the stage's next step reports the end: its send
     # worker waits for that word, as a TP-TP transfer waits for its save.
     conn = _stage0()
     worker = threading.Thread(
         target=conn._serve_legacy_write, args=(_write_request(7), 7), daemon=True
     )
-    worker.start()
-    wait_until(lambda: conn._completed_prefills_cv._waiters, "the send worker to wait")
-    assert conn.executed == []
+    with caplog.at_level(logging.DEBUG, logger="atom"):
+        worker.start()
+        wait_until(
+            lambda: conn._completed_prefills_cv._waiters, "the send worker to wait"
+        )
+        assert conn.executed == []
 
-    conn.await_release([7])
-    worker.join(WAIT_S / 4)  # woken by that word, not by the end of its wait
+        conn.await_release([7])
+        worker.join(WAIT_S / 4)  # woken by that word, not by the end of its wait
 
     assert not worker.is_alive()
     assert conn.executed == ["decode-1"]
     assert conn.write_done == []
+    assert "for word of its prefill's end" in caplog.text, "how long it waited"
+
+    with caplog.at_level(logging.DEBUG, logger="atom"):
+        caplog.clear()
+        assert conn._serve_legacy_write(_write_request(7, "decode-2"), 7)
+    assert "for word of its prefill's end" not in caplog.text, "this one did not wait"
 
 
 def test_stage_0_fails_a_write_request_for_a_prefill_it_never_hears_the_end_of(
