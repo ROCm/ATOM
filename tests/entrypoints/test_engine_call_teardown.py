@@ -110,3 +110,42 @@ def test_a_submission_failing_part_way_aborts_every_seq(engine, name, n):
         asyncio.run(_call(name, SamplingParams(n=n, temperature=1.0)))
     assert engine.aborted == engine.made and len(engine.made) == n
     assert engine.io_processor.requests == {}
+
+
+MUSE = SimpleNamespace(
+    model_type="muse_spark", architectures=["MuseSparkForConditionalGeneration"]
+)
+OTHER = SimpleNamespace(
+    model_type="deepseek_v4", architectures=["DeepseekV4ForCausalLM"]
+)
+
+
+@pytest.mark.parametrize(
+    "name", ["setup_streaming_request", "setup_streaming_request_fanout"]
+)
+@pytest.mark.parametrize(
+    "hf_config, coalesces", [(MUSE, True), (OTHER, False), (None, False)]
+)
+def test_only_muse_spark_streams_coalesce(engine, name, hf_config, coalesces):
+    engine.release.set()
+    engine.config.hf_config = hf_config
+    seqs, collector, _ = asyncio.run(
+        getattr(api_server, name)([1, 2], SamplingParams(temperature=1.0), "r")
+    )
+    fanout = name == "setup_streaming_request_fanout"
+
+    def put(token):
+        chunk = {"token_ids": [token], "text": str(token)}
+        collector.put_nowait((0, chunk) if fanout else chunk)
+
+    # The first token is published at once; the second only if the stream does
+    # not coalesce.
+    put(1)
+    assert len(collector._pending) == 1
+    collector._pending.clear()
+    put(2)
+    assert bool(collector._pending) is not coalesces
+
+    for seq_id in seqs if fanout else [seqs]:
+        api_server.cleanup_stream(seq_id)
+    api_server.cleanup_request("r")

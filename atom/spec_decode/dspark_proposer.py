@@ -70,6 +70,49 @@ def _stage_anchors_kernel(
     )
 
 
+@triton.jit(do_not_specialize=["scheduled_bs", "entry_tokens", "ncols", "pad_ctx_len"])
+def _stage_block_kernel(
+    slots_out,  # [running_bs, T] int64
+    ctx_lens_out,  # [running_bs] int32
+    block_positions,  # [running_bs, T] int64, already anchor + 1..T
+    anchor_positions,  # [running_bs] int64, padded (pad rows anchor at 0)
+    block_tables,  # [running_bs, ncols] page ids
+    scheduled_bs,
+    entry_tokens,
+    ncols,
+    pad_ctx_len,
+    T: tl.constexpr,
+):
+    """The paged block's device-side staging after the position ramp, in one
+    launch: every block row's slot from the page table, and each request's
+    context length. Rows past `scheduled_bs` (the padded batch) get the
+    warmup-shaped tail: slot -1, `pad_ctx_len`.
+
+    Pure integer arithmetic -- bit-identical to the torch chain it replaces
+    (`div` / `gather` / `remainder` / `mul` / `add` / `masked_fill` / `copy_`,
+    plus the tail `fill_`s), but ~a dozen eager launches become one.
+    """
+    i = tl.program_id(0)
+    real = i < scheduled_bs
+    anchor = tl.load(anchor_positions + i)
+    if real:
+        # Each request's KV spans [0, anchor] (context) ++ the T block rows.
+        tl.store(ctx_lens_out + i, (anchor + (1 + T)).to(tl.int32))
+    else:
+        tl.store(ctx_lens_out + i, pad_ctx_len)
+    base = i * T
+    for t in tl.static_range(T):
+        pos = tl.load(block_positions + base + t)
+        page = pos // entry_tokens
+        in_table = real & (page < ncols)
+        # Positions the table cannot address are dropped, not clamped: the
+        # clamp only keeps the gather in bounds (see `_block_page_idx`).
+        page = tl.minimum(page, ncols - 1)
+        entry = tl.load(block_tables + i * ncols + page)
+        slot = entry.to(tl.int64) * entry_tokens + (pos % entry_tokens)
+        tl.store(slots_out + base + t, tl.where(in_table, slot, -1))
+
+
 class DSparkProposer(Drafter):
     """DSpark block-parallel drafter (sibling of ``EagleProposer``).
 
@@ -346,7 +389,7 @@ class DSparkProposer(Drafter):
     def _init_draft_block_buffers(self) -> None:
         """Preallocate the block-pass metadata the separate-draft path rebinds."""
         max_bs = self.config.max_num_seqs
-        t = self.mtp_k
+        t = self.draft_tokens_per_seq
         i64 = {"dtype": torch.int64, "device": self.device}
         i32 = {"dtype": torch.int32, "device": self.device}
         # Block absolute positions, [max_bs, T]; passed into forward_spec.
@@ -580,6 +623,8 @@ class DSparkProposer(Drafter):
         `[context ++ draft]` is the request's own length, not a ring.
         """
         window = getattr(self.model, "window_size", None)
+        if getattr(self.model, "draft_block_has_anchor", False):
+            return self.mtp_k + 1
         return self.mtp_k if window is None else min(self.mtp_k, int(window))
 
     def _resolve_mtp_k(self) -> int:
@@ -1220,9 +1265,9 @@ class DSparkProposer(Drafter):
         running_bs = anchor_positions.shape[0]
         # Each request's KV spans [0, anchor] (context) ++ the T block rows.
         ctx_lens = self._blk_ctx_lens[:running_bs]  # stable
-        global_lens = anchor_positions + (1 + T)
         entry_tokens = self._draft_entry_tokens
         if self._draft_is_dcp_sharded:
+            global_lens = anchor_positions + (1 + T)
             # DCP shards KV token-wise round-robin: one block table entry covers
             # block_size*dcp_world_size GLOBAL tokens, and rank r holds the
             # positions p with p % dcp_world_size == r, packed densely into its
@@ -1259,19 +1304,24 @@ class DSparkProposer(Drafter):
             # Unfiltered: this rank holds the whole token axis, so `ctx_lens`
             # is the global length. slot = page_id * entry_tokens +
             # offset_in_entry, derived on-device from the block table so there
-            # is no host sync.
-            page_idx, in_table = self._block_page_idx(
-                block_positions, entry_tokens, block_tables
+            # is no host sync. One launch covers the pad tail too (slot -1 and
+            # the warmup-shaped `_paged_pad_ctx_len`), replacing the torch
+            # elementwise/gather chain this used to run each step.
+            _stage_block_kernel[(running_bs,)](
+                slots,
+                ctx_lens,
+                block_positions,
+                anchor_positions,
+                block_tables,
+                scheduled_bs,
+                entry_tokens,
+                block_tables.shape[1],
+                int(self._paged_pad_ctx_len),
+                T=T,
+                num_warps=1,
             )
-            slots.copy_(torch.gather(block_tables, 1, page_idx))
-            slots.mul_(entry_tokens)
-            slots.add_(torch.remainder(block_positions, entry_tokens))
-            # Positions the table cannot address are dropped, not clamped --
-            # see `_block_page_idx`.
-            slots.masked_fill_(~in_table, -1)
-            ctx_lens.copy_(global_lens)
 
-        if running_bs > scheduled_bs:
+        if running_bs > scheduled_bs and self._draft_is_dcp_sharded:
             # See the docstring for why this tail reads a page rather than
             # nothing.
             slots[scheduled_bs:].fill_(-1)
@@ -1528,4 +1578,4 @@ class DSparkProposer(Drafter):
                 self._set_verify_lengths(confidence, attn_metadata, scheduled_bs, T)
             else:
                 self.verify_scheduler.set_last_ell(None)
-        return draft_token_ids[:scheduled_bs, :T]
+        return draft_token_ids[:scheduled_bs, : self.mtp_k]
