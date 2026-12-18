@@ -338,10 +338,13 @@ def test_sglang_register_plugin_sets_framework_before_loading_extensions(
     monkeypatch.setattr(sgl_reg, "setup_sglang_plugin_process", lambda *_a, **_kw: None)
     monkeypatch.setattr(sgl_reg, "_aiter_gpu_archs", lambda: None)
     monkeypatch.setattr(
-        sgl_reg, "_register_tc_piecewise_attention_split_ops", lambda: None
+        sgl_reg,
+        "_install_model_config_quant_patch",
+        lambda: (_ for _ in ()).throw(_StopAfterExtensions("stop after cache scope")),
     )
 
-    sgl_reg.register_plugin()
+    with pytest.raises(_StopAfterExtensions):
+        sgl_reg.register_plugin()
     assert observed_sglang == [True]
     scoped = os.environ["TORCHINDUCTOR_CACHE_DIR"]
     assert os.path.dirname(scoped) == base
