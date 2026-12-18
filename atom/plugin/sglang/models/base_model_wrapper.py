@@ -133,22 +133,9 @@ class _AtomCausalLMBaseForSglang(nn.Module):
         if hasattr(self.model, "end_layer"):
             self.end_layer = self.model.end_layer
 
-        if self.model_arch == "LlamaForCausalLMEagle3" and hasattr(
-            self.model, "compute_logits"
-        ):
-            self.logits_head = _ComputeLogitsHeadAdapter(self.model)
-            logits_head_handles_all_gather = True
-        elif hasattr(self.model, "lm_head"):
-            self.logits_head = self.model.lm_head
-            logits_head_handles_all_gather = False
-        elif hasattr(self.model, "compute_logits"):
-            self.logits_head = _ComputeLogitsHeadAdapter(self.model)
-            logits_head_handles_all_gather = True
-        else:
-            raise AttributeError(
-                f"ATOM model {type(self.model).__name__} must define lm_head "
-                "or compute_logits for SGLang logits processing"
-            )
+        self.logits_head, logits_head_handles_all_gather = self._resolve_logits_head(
+            self.model
+        )
 
         # Under SGLang dp-attention, ATOM runtime interprets non-MoE modules
         # like lm_head with tp=1 semantics, so plugin logits must not perform
@@ -190,6 +177,20 @@ class _AtomCausalLMBaseForSglang(nn.Module):
                     "using the normal SGLang forward path",
                     self.model_arch,
                 )
+
+    def _resolve_logits_head(self, model: nn.Module) -> tuple[Any, bool]:
+        if self.model_arch == "LlamaForCausalLMEagle3" and hasattr(
+            model, "compute_logits"
+        ):
+            return _ComputeLogitsHeadAdapter(model), True
+        if hasattr(model, "lm_head"):
+            return model.lm_head, False
+        if hasattr(model, "compute_logits"):
+            return _ComputeLogitsHeadAdapter(model), True
+        raise AttributeError(
+            f"ATOM model {type(model).__name__} must define lm_head "
+            "or compute_logits for SGLang logits processing"
+        )
 
     def _log_tbo_fallback_once(self, reason: str) -> None:
         if reason in self._tbo_fallback_reasons_logged:
@@ -573,11 +574,8 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             )
             if installed is not orig_model:
                 self.model = installed
-                if hasattr(installed, "lm_head"):
-                    self.logits_head = installed.lm_head
-                elif hasattr(installed, "compute_logits"):
-                    self.logits_head = _ComputeLogitsHeadAdapter(installed)
-                if getattr(self, "atom_tbo_wrapper", None) is not None:
+                self.logits_head, _ = self._resolve_logits_head(installed)
+                if self.atom_tbo_wrapper is not None:
                     self.atom_tbo_wrapper = SGLangPluginUBatchWrapper(installed)
         return loaded
 

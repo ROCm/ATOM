@@ -633,6 +633,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
         def __init__(self, inner):
             self.inner = inner
             self.model = types.SimpleNamespace(tag="replaced_inner_model")
+            self.lm_head = types.SimpleNamespace(tag="replaced_lm_head")
 
         def __call__(self, *args, **kwargs):
             return ("installed_lm_called", args)
@@ -671,10 +672,14 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
         model_arch="FakeSglArch",
         _is_mtp_draft=False,
     )
+    base_owner._resolve_logits_head = types.MethodType(
+        base_mod._AtomCausalLMBaseForSglang._resolve_logits_head, base_owner
+    )
     loaded = base_mod._AtomCausalLMBaseForSglang.load_weights(base_owner, [])
     assert loaded == {"loaded.weight"}
     assert isinstance(base_owner.model, ReplacedLM)
     assert base_owner.model("tok") == ("installed_lm_called", ("tok",))
+    assert base_owner.logits_head is base_owner.model.lm_head
     assert base_owner.atom_tbo_wrapper.model is base_owner.model
     assert tbo_rebuilt == [base_owner.model]
     assert sglang_seen == [True]
@@ -689,6 +694,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
             self.model = nn.Linear(2, 2, bias=False)
             self.lm_head = nn.Linear(2, 2, bias=False)
             self.tag = tag
+            self.__dict__["language_model"] = self
 
     class FakeQ4Wrapper(nn.Module):
         def __init__(self, atom_lm, atom_config):

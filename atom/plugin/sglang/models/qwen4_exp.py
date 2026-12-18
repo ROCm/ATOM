@@ -403,10 +403,8 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
                 # Preserve non-registering alias (see __init__) so state_dict()
                 # never gains duplicate parameter subtrees.
                 self.__dict__["_atom_lm"] = installed
-                if hasattr(installed, "model"):
-                    self.model = installed.model
-                if hasattr(installed, "lm_head"):
-                    self.lm_head = installed.lm_head
+                self.model = installed.model
+                self.lm_head = installed.lm_head
         return loaded
 
     @torch.no_grad()

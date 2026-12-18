@@ -4,6 +4,7 @@
 import hashlib
 import logging
 import os
+import weakref
 
 from atom import extensions
 from atom.plugin.sglang.models.kimi_k3_processor import (
@@ -250,6 +251,9 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     qsa_config._atom_keep_full_attn = True
 
 
+_PATCHED_SGLANG_HASH_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
+
+
 def _install_sglang_compile_hash_patch() -> None:
     """Fold ``atom.extensions.compile_cache_key()`` into SGLang's
     ``InductorAdaptor.compute_hash`` so piecewise compilation isolates both
@@ -257,7 +261,7 @@ def _install_sglang_compile_hash_patch() -> None:
     compile-cache factors, without modifying SGLang's source."""
     from sglang.srt.compilation.compiler_interface import InductorAdaptor
 
-    if getattr(InductorAdaptor, "_atom_ext_compile_hash_patched", False):
+    if InductorAdaptor in _PATCHED_SGLANG_HASH_CLASSES:
         return
 
     original_compute_hash = InductorAdaptor.compute_hash
@@ -272,7 +276,7 @@ def _install_sglang_compile_hash_patch() -> None:
         ).hexdigest()[:10]
 
     InductorAdaptor.compute_hash = compute_hash_with_extensions
-    InductorAdaptor._atom_ext_compile_hash_patched = True
+    _PATCHED_SGLANG_HASH_CLASSES.add(InductorAdaptor)
 
 
 def _scope_sglang_compile_cache() -> None:

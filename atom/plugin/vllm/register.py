@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import weakref
 
 import torch
 from transformers import AutoConfig, PretrainedConfig
@@ -445,6 +446,9 @@ def _patch_vllm_harmony_parser_manager() -> None:
     ParserManager.get_parser = classmethod(get_parser)
 
 
+_PATCHED_VLLM_HASH_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
+
+
 def _install_vllm_compile_hash_patch() -> None:
     """Fold ``atom.extensions.compile_cache_key()`` into ``VllmConfig.compute_hash``
     without modifying vLLM's source. Installed only when at least one extension
@@ -453,7 +457,7 @@ def _install_vllm_compile_hash_patch() -> None:
 
     from vllm.config import VllmConfig
 
-    if getattr(VllmConfig, "_atom_ext_compile_hash_patched", False):
+    if VllmConfig in _PATCHED_VLLM_HASH_CLASSES:
         return
 
     original_compute_hash = VllmConfig.compute_hash
@@ -469,7 +473,7 @@ def _install_vllm_compile_hash_patch() -> None:
         ).hexdigest()[:10]
 
     VllmConfig.compute_hash = compute_hash_with_extensions
-    VllmConfig._atom_ext_compile_hash_patched = True
+    _PATCHED_VLLM_HASH_CLASSES.add(VllmConfig)
 
 
 def register_model() -> None:
