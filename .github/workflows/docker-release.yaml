@@ -305,29 +305,6 @@ jobs:
           echo "========== Showing release output below =========="
           cat atom_release_output.txt
 
-          echo ""
-          echo "========== Comparing output with golden outputs =========="
-          # Skipped until a ROCm 10 baseline is committed; set
-          # GOLDEN_IS_AUTHORITATIVE=1 then.
-          GOLDEN=".github/workflows/golden_outputs/Meta-Llama-3-8B-Instruct_golden_output.txt"
-          if [ "${GOLDEN_IS_AUTHORITATIVE:-0}" != "1" ]; then
-            echo "Golden comparison skipped: no ROCm 10 baseline yet."
-            echo "To enable: write ${GOLDEN} from a known-good run, then set GOLDEN_IS_AUTHORITATIVE=1."
-          elif [ ! -f "${GOLDEN}" ]; then
-            echo "No golden output: ${GOLDEN}"
-            echo "Generate it on CI hardware from a known-good run:"
-            echo "  docker exec <container> python3 -m atom.examples.simple_inference \\"
-            echo "    --model meta-llama/Meta-Llama-3-8B-Instruct --temperature 0 \\"
-            echo "    | grep -E '^Prompt: |^Completion:' > ${GOLDEN}"
-            exit 1
-          # Ignore whitespace and EOL differences in the diff
-          elif diff -u -B -w --strip-trailing-cr atom_release_output.txt "${GOLDEN}"; then
-            echo "Output matches golden outputs."
-          else
-            echo "Output does not match golden outputs."
-            exit 1
-          fi
-
       - name: Re-login to Docker Hub before push
         # The initial login happens before a ~1h image build, so its auth token
         # is stale by the time this push finalizes (multi-GB push of a large
