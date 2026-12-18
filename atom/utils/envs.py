@@ -547,7 +547,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gfx95x when ATOM_USE_TRITON_GEMM is set.
     "ATOM_USE_TRITON_MOE": lambda: os.getenv("ATOM_USE_TRITON_MOE", "0") == "1",
     # Qwen3.8-Flash-Next eager prefill on SGLang-ATOM: run QSA sparse attention
-    # with aiter's FlyDSL kernel (BF16 D256, one KV head per rank) instead of
+    # with aiter's FlyDSL kernel (BF16 D256, positive divisible head counts with
+    # 1..16 query heads per KV head per rank) instead of
     # qsa_sparse_paged_gqa, where aiter reports it runs
     # (aiter.ops.qsa.qsa_sparse_prefill_widths()). Other steps keep the native
     # kernel. On by default; 0 / false / off disables. qsa_attention imports

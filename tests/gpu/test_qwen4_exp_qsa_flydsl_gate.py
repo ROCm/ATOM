@@ -224,6 +224,108 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
 
 
 @pytest.mark.parametrize(
+    "heads, kv_heads",
+    [(16, 2), (8, 1), (4, 1), (24, 2)],
+    ids=["16q-2kv", "8q-1kv", "4q-1kv", "24q-2kv"],
+)
+@pytest.mark.arch("gfx942")  # aiter's FlyDSL QSA prefill
+def test_expanded_head_shapes_match_native_kernel(monkeypatch, heads, kv_heads):
+    """Verify newly accepted Q/KV head shapes (including HK > 1) match the native
+    Triton kernel on both prefixed and fresh requests."""
+    from atom.model_ops.qwen4_exp.ops.qsa import (
+        qsa_select_paged_tokens,
+        qsa_sparse_paged_gqa,
+    )
+    from atom.plugin.sglang.qwen4_exp_bridge import _flydsl_prefill_layout
+
+    assert qsa_attention.qsa_sparse_prefill_widths(), "no FlyDSL QSA prefill here"
+    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
+
+    device, block, ratio, budget, dim = "cuda", 64, 4, 2048, 256
+    prefixes, extends = (200, 0), (300, 512)
+    gen = torch.Generator(device=device).manual_seed(0)
+
+    def randn(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device=device, generator=gen)
+
+    seqs = [p + e for p, e in zip(prefixes, extends)]
+    width = max(-(-s // block) for s in seqs)
+    pages = len(seqs) * width
+    tables = (
+        torch.randperm(pages, device=device, generator=gen)
+        .view(len(seqs), width)
+        .to(torch.int32)
+    )
+    positions = torch.cat(
+        [torch.arange(p, p + e, device=device) for p, e in zip(prefixes, extends)]
+    )
+    token_to_req = torch.cat(
+        [
+            torch.full((e,), r, dtype=torch.int32, device=device)
+            for r, e in enumerate(extends)
+        ]
+    )
+    index_q = randn(positions.numel(), 4, 128)
+    compressed = randn(pages, block // ratio, 1, 128)
+
+    k_cache = randn(pages, block, kv_heads, dim)
+    v_cache = randn(pages, block, kv_heads, dim)
+    query = randn(positions.numel(), heads, dim)
+    slots = (
+        tables[token_to_req.long(), positions // block].long() * block
+        + positions % block
+    )
+    batch = SimpleNamespace(extend_seq_lens_cpu=list(extends), seq_lens_cpu=seqs)
+    host_lens, context_slots = _flydsl_prefill_layout(
+        batch, len(seqs), positions.numel(), tables, block
+    )
+    layer = _layer(
+        compressed,
+        indexer=SimpleNamespace(compress_ratio=ratio, token_topk=budget),
+        num_heads=heads,
+        num_kv_heads=kv_heads,
+        k_cache=k_cache,
+        v_cache=v_cache,
+    )
+    qsa = _qsa(tables, seqs, host_lens, context_slots)
+    plan = qsa_attention._FlyDSLPrefill.of(layer, query, qsa)
+    assert plan.ready
+    selected = qsa_select_paged_tokens(
+        index_q,
+        compressed,
+        tables,
+        token_to_req,
+        positions,
+        torch.tensor(seqs, dtype=torch.int32, device=device),
+        budget,
+        ratio,
+        out=plan.selection_out(device),
+        max_seq_len=max(seqs),
+        allow_flydsl=True,
+    )
+    flydsl = Qwen4ExpAttention._flydsl_attention(
+        layer,
+        query,
+        k_cache.flatten(0, 1)[slots],
+        v_cache.flatten(0, 1)[slots],
+        plan,
+        qsa,
+    )
+    assert flydsl is not None
+    native = qsa_sparse_paged_gqa(
+        query,
+        k_cache,
+        v_cache,
+        selected,
+        tables,
+        token_to_req,
+        softmax_scale=layer.scaling,
+        num_decode_requests=None,
+    )
+    torch.testing.assert_close(flydsl, native, atol=1.6e-2, rtol=1.6e-2)
+
+
+@pytest.mark.parametrize(
     "prefixes, extends",
     [
         ((6080,), (2112,)),
