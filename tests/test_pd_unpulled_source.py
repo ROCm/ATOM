@@ -402,6 +402,26 @@ def test_a_write_request_with_an_unhashable_id_fails_in_its_transfer(
     assert [r["transfer_id"] for r in conn.executed] == [[7], 8]
 
 
+@pytest.mark.parametrize("queued", [0, 1])
+def test_a_write_request_a_shut_down_pool_refuses_is_not_counted(queued):
+    # A source with a write request counted in flight is never given back.
+    conn = _producer(hold=True)
+    conn._execute_transfer = _served(conn, 7)
+    conn.cache_saved_prefills({7: dict(SAVED)})
+    for _ in range(queued):
+        conn._submit_legacy_write(_write_request(7))
+
+    def shut_down(*_args, **_kwargs):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    conn._send_executor.submit = shut_down
+    with pytest.raises(RuntimeError, match="after shutdown"):
+        conn._submit_legacy_write(_write_request(7, "decode-2"))
+
+    in_flight = {7: queued} if queued else {}
+    assert conn._source_life.writers == in_flight, "the requests the pool took"
+
+
 def test_a_pp_stage_serves_its_write_requests_as_before(monkeypatch, clock):
     # A PP stage keeps no saved prefill (stage 0 frees on the consumer's
     # releases), so nothing of its is ever given back or refused.
