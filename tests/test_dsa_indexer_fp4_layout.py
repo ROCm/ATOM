@@ -347,3 +347,39 @@ def test_fp4_stage_takes_the_switch_and_the_mfma_layout(
         fp4_stage = load("atom.model_ops.indexer.fp4_stage")
     monkeypatch.setenv("ATOM_DCP_FP4_INDEX_STAGE_FUSED", flag)
     assert fp4_stage.enabled(layout) is want
+
+
+@pytest.mark.parametrize(
+    "fp4, dcp, flag, layout, staged",
+    [
+        (True, 8, "1", "mfma", True),
+        (True, 8, "0", "mfma", False),
+        (True, 8, "1", "preshuffle", False),
+        (True, 1, "1", "mfma", False),
+        (False, 8, "1", "mfma", False),
+    ],
+)
+def test_the_builder_stages_a_dcp_fp4_prefill_only_where_the_gate_says(
+    monkeypatch, fp4, dcp, flag, layout, staged
+):
+    """`AiterMLAMetadataBuilder._init_dcp_fp4_staging`: an FP4 index cache
+    under DCP builds the row-swizzle table, and stages through `fp4_stage` (its
+    kernels warmed) only with the switch on and the MFMA layout."""
+    from aiter_stub import atom_under_stubs
+
+    with atom_under_stubs() as load:
+        aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+        fp4_stage = load("atom.model_ops.indexer.fp4_stage")
+    warmed = []
+    monkeypatch.setattr(aiter_mla, "fp4_stage", fp4_stage)
+    monkeypatch.setattr(fp4_stage, "warmup", warmed.append)
+    monkeypatch.setattr(aiter_mla, "decompose_slots_triton", lambda *a: None)
+    monkeypatch.setenv("ATOM_DCP_FP4_INDEX_STAGE_FUSED", flag)
+    builder = SimpleNamespace(_indexer_fp4=fp4, dcp_world_size=dcp, device="cpu")
+    runner = SimpleNamespace(
+        block_size=64, config=SimpleNamespace(index_cache_layout=layout)
+    )
+    aiter_mla.AiterMLAMetadataBuilder._init_dcp_fp4_staging(builder, runner)
+    assert (builder._fp4_scale_row_lut is not None) is (fp4 and dcp > 1)
+    assert builder._fp4_stage_rows is staged
+    assert warmed == (["cpu"] if staged else [])

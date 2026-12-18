@@ -695,20 +695,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         self.indexes_by_token_table = indexes_by_token_table(
             self.is_sparse, self.dcp_world_size, self.index_kpool
         )
-        # e8m0 row-swizzle table for decompose_slots_triton. Compile the kernel
-        # now: warmup never reaches a long DCP prefill.
-        self._fp4_scale_row_lut = None
-        if self._indexer_fp4 and self.dcp_world_size > 1:
-            block = model_runner.block_size
-            rows = torch.arange(block, dtype=torch.int32, device=self.device)
-            self._fp4_scale_row_lut = fp4_index_scale_rows(rows, block)
-            decompose_slots_triton(rows[:1], 1, block, self._fp4_scale_row_lut)
-        # `fp4_stage` reads each staged slot's key row (`stage_row_of`).
-        self._fp4_stage_rows = self._fp4_scale_row_lut is not None and (
-            fp4_stage.enabled(model_runner.config.index_cache_layout)
-        )
-        if self._fp4_stage_rows:
-            fp4_stage.warmup(self.device)
+        self._init_dcp_fp4_staging(model_runner)
 
         # DCP decode all-gathers Q on the head dim, so the head count reaching
         # mla_decode_fwd (and thus the persistent decode metadata) is the padded
@@ -2883,6 +2870,24 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.sparse_kv_last_page_lens,
             local_heads=kv_plan is not None,
         )
+
+    def _init_dcp_fp4_staging(self, model_runner) -> None:
+        """An FP4 index cache under DCP: the e8m0 row-swizzle table for
+        decompose_slots_triton (its kernel compiled now: warmup never reaches a
+        long DCP prefill), and whether prefills stage through `fp4_stage`
+        (`ATOM_DCP_FP4_INDEX_STAGE_FUSED`, which reads each staged slot's key
+        row, `stage_row_of`)."""
+        self._fp4_scale_row_lut = None
+        if self._indexer_fp4 and self.dcp_world_size > 1:
+            block = model_runner.block_size
+            rows = torch.arange(block, dtype=torch.int32, device=self.device)
+            self._fp4_scale_row_lut = fp4_index_scale_rows(rows, block)
+            decompose_slots_triton(rows[:1], 1, block, self._fp4_scale_row_lut)
+        self._fp4_stage_rows = self._fp4_scale_row_lut is not None and (
+            fp4_stage.enabled(model_runner.config.index_cache_layout)
+        )
+        if self._fp4_stage_rows:
+            fp4_stage.warmup(self.device)
 
     def _resolve_dsa_row_parallel(self, config) -> bool:
         """Whether this builder plans row-parallel DSA prefill steps
