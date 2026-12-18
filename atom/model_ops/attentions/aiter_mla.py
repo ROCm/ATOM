@@ -135,6 +135,49 @@ from .token_layout.slots import slot_mapping
 
 logger = logging.getLogger("atom")
 
+
+class TemplatePlans:
+    """Which native decode template each set of persistent work buffers holds,
+    by the address of its ``work_info_set``.
+
+    The builder plans a template from its geometry alone (rows, heads, dtypes
+    and split parameters) over constant inputs: unit query and key ranges and
+    unit last pages. A layer then rewrites only its items' KV start and end
+    (`sparse_mla_work_plan.patch_work_kv_ranges`), so buffers that held a geometry's template still
+    hold it on the next step over that geometry. Anything that may leave them
+    otherwise must `forget` them. It keeps the buffers it vouches for, so no
+    reallocation can pass for them at their address.
+    """
+
+    def __init__(self):
+        self._held = {}
+
+    def holds(self, buffers: tuple[torch.Tensor, ...], template) -> bool:
+        """Whether ``buffers`` (``work_info_set`` first, then the planner's
+        other outputs and inputs) hold ``template``; never for None."""
+        held = self._held.get(buffers[0].data_ptr())
+        return (
+            template is not None
+            and held is not None
+            and held[0] == template
+            and all(a is b for a, b in zip(held[1], buffers, strict=True))
+        )
+
+    def wrote(self, buffers: tuple[torch.Tensor, ...], template) -> None:
+        """Record a planner write into ``buffers``: a template, or None for
+        any other plan."""
+        if template is None:
+            self._held.pop(buffers[0].data_ptr(), None)
+        else:
+            self._held[buffers[0].data_ptr()] = (template, buffers)
+
+    def forget(self) -> None:
+        self._held.clear()
+
+
+# The target's sparse MTP verify templates (ATOM_MLA_SPARSE_MTP_PLAN_REUSE).
+sparse_mtp_templates = TemplatePlans()
+
 # The step's per-token index buffers a TBO decode micro-batch reads its own
 # copy of (`_ubatch_decode_token_rows`), where the step allocated them.
 _UBATCH_INDEX_TOKEN_ROWS = (
@@ -1351,25 +1394,46 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         reduce_indptr = var["sparse_mtp_reduce_indptr"]
         reduce_final_map = var["sparse_mtp_reduce_final_map"]
         reduce_partial_map = var["sparse_mtp_reduce_partial_map"]
-        get_mla_metadata_v1(
-            var["sparse_cu_seqlens_q"].gpu[: rows + 1],
-            # Unit placeholders give even empty rows their own workgroup.
-            var["sparse_cu_seqlens_q" if plan else "sparse_kv_indptr"].gpu[: rows + 1],
-            var["sparse_kv_last_page_lens"].gpu[:rows],
-            heads,
-            1,  # nhead_kv
-            True,
-            work_meta_data,
+        # A native template is a function of these alone (`TemplatePlans`);
+        # any other plan depends on the step's key ranges.
+        template = (
+            (plan, tuple(split_params.items()), work_indptr.numel())
+            if plan is not None and envs.ATOM_MLA_SPARSE_MTP_PLAN_REUSE
+            else None
+        )
+        buffers = (
             work_info_set,
-            work_indptr,
+            work_meta_data,
+            var["sparse_mtp_work_indptr"],
             reduce_indptr,
             reduce_final_map,
             reduce_partial_map,
-            page_size=self.block_size,
-            dtype_q=self.dtype_q,
-            dtype_kv=self.dtype_kv,
-            **split_params,
+            var["sparse_cu_seqlens_q"].gpu,
+            var["sparse_kv_last_page_lens"].gpu,
         )
+        if not sparse_mtp_templates.holds(buffers, template):
+            get_mla_metadata_v1(
+                var["sparse_cu_seqlens_q"].gpu[: rows + 1],
+                # Unit placeholders give even empty rows their own workgroup.
+                var["sparse_cu_seqlens_q" if plan else "sparse_kv_indptr"].gpu[
+                    : rows + 1
+                ],
+                var["sparse_kv_last_page_lens"].gpu[:rows],
+                heads,
+                1,  # nhead_kv
+                True,
+                work_meta_data,
+                work_info_set,
+                work_indptr,
+                reduce_indptr,
+                reduce_final_map,
+                reduce_partial_map,
+                page_size=self.block_size,
+                dtype_q=self.dtype_q,
+                dtype_kv=self.dtype_kv,
+                **split_params,
+            )
+        sparse_mtp_templates.wrote(buffers, template)
         return {
             "sparse_mtp_work_meta_data": work_meta_data,
             "sparse_mtp_work_info_set": work_info_set,
@@ -2975,6 +3039,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
 
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):
+        sparse_mtp_templates.forget()
         super()._finish_prefill_batch(batch, attn_metadata, prefix)
         bs = batch.scheduled_bs
         var = self.model_runner.forward_vars
@@ -4201,8 +4266,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         is_sparse_mtp = self.is_sparse and max_seqlen_q > 1
         if is_sparse_mtp:
-            ctx_mla_ps = self.set_mla_persistent_worker_buffers(
-                running_bs, max_seqlen_q
+            # The sparse layers read the sparse_mtp_ plan below; this dense
+            # plan only a dense MLA layer decoding under the target's metadata
+            # reads (a block drafter such as DSpark plans its own block).
+            ctx_mla_ps = (
+                self.set_mla_persistent_worker_buffers(running_bs, max_seqlen_q)
+                if batch.is_dummy_run
+                or not envs.ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
+                or self._has_dense_prefill_layer
+                else {}
             )
             # Plan the sparse per-token work over the REAL tokens only, as the
             # cprr branch below does for its requests. This plan is not the
@@ -4371,9 +4443,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if is_sparse_mtp:
             # Two sets: normal for dense layers, sparse_mtp for sparse layers
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(bs, max_q_len)
+            # A capture may record the planner without running it.
+            sparse_mtp_templates.forget()
             ctx_mla_ps_sparse = self._set_mla_persistent_worker_buffers_sparse_mtp(
                 scheduled_tokens
             )
+            sparse_mtp_templates.forget()
         else:
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
                 bs, max_q_len, is_cp_round_robin=cp_round_robin

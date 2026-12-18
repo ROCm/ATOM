@@ -78,8 +78,12 @@ def runtime():
         "_MLA_SPLIT_BUDGET_AUTO": -1,
         "_mla_seg_meta_kwargs": dict,
         "envs": SimpleNamespace(
-            ATOM_MLA_PAGE_SIZE=1, ATOM_MLA_DCP_DECODE_HEAD_SPLIT=False
+            ATOM_MLA_PAGE_SIZE=1,
+            ATOM_MLA_DCP_DECODE_HEAD_SPLIT=False,
+            ATOM_MLA_SPARSE_MTP_PLAN_REUSE=False,
         ),
+        # The builder's template registry, one per test.
+        "sparse_mtp_templates": stub_aiter_mla.TemplatePlans(),
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
     }
     ns["get_mla_decode_shape_support"] = lambda *a, **kw: SimpleNamespace(
@@ -501,9 +505,13 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
         _build_token_block_tables=lambda *a: None,
         _decode_index_rows=lambda *a: None,
         _mtp_index_rows=lambda rows: None,
+        _has_dense_prefill_layer=True,
     )
     batch = SimpleNamespace(
-        total_seqs_num_decode=3, total_tokens_num_decode=12, total_tokens_num=12
+        total_seqs_num_decode=3,
+        total_tokens_num_decode=12,
+        total_tokens_num=12,
+        is_dummy_run=False,
     )
     md = SimpleNamespace(
         block_tables=None, kv_indices=None, kv_indptr=None, max_seqlen_k=1
