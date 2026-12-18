@@ -298,7 +298,8 @@ class LogprobsProcessor:
 
     def discard_resolved(self, held_text):
         # Called only after the tool parser and pending SSE deltas are drained.
-        # Keep the UTF-8 prefix and reasoning marker prefix, including any token
+        # Keep the UTF-8 prefix and the reader's held text (a marker prefix, or
+        # answer text that may start a stop string), including any token
         # straddling their boundaries. Everything older has been classified.
         offset = self.source_end - len(self.decoder.getstate()[0])
         if held_text:
