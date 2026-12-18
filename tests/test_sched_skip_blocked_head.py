@@ -370,3 +370,22 @@ def test_the_head_probe_spends_the_bound_past_a_walk_as_admission_does(
     assert sched._prefix_bypass_limit() == 3
     assert not sched._can_admit_head_prefill()
     assert _scheduled_ids(sched) == set()
+
+
+def test_a_lookup_waiter_past_a_walk_is_charged_once(monkeypatch):
+    """Past a walked blocked head each lookup waiter spends one of the bound
+    (16), as in Phase 2, not two: eight of them and then a fitting request
+    leave the probe reporting that request."""
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))  # holds 8 of the 10 blocks
+    assert sched.schedule() is not None
+    big, small = _seq(16), _seq(4)
+    waiters = [_seq(4) for _ in range(8)]
+    for seq in (big, *waiters, small):
+        sched.add(seq)
+    ids = {seq.id for seq in waiters}
+    monkeypatch.setattr(sched, "_head_waits_on_tier_lookup", lambda seq: seq.id in ids)
+    assert sched._prefix_bypass_limit() == 16
+    assert sched._can_admit_head_prefill()

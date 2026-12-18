@@ -2135,17 +2135,21 @@ class Scheduler:
                 # Phase 2 parks it among the prefix waiters until its prefix
                 # lands from another rank's pool. Asking starts that copy, as
                 # a walk below would, so the probe reports what Phase 2 does.
-                lookup_skips -= 1
-                if lookup_skips < 0:
-                    break
+                # Past a walk it was charged above already.
+                if not walked:
+                    lookup_skips -= 1
+                    if lookup_skips < 0:
+                        break
                 continue
             if self._head_waits_on_tier_lookup(seq):
                 # Phase 2 skips it until its lookup answers (`prefix_waiters`),
                 # so reporting it prefillable would make the delayer count a
-                # rank that then runs a dummy prefill.
-                lookup_skips -= 1
-                if lookup_skips < 0:
-                    break
+                # rank that then runs a dummy prefill. Past a walk it was
+                # charged above already.
+                if not walked:
+                    lookup_skips -= 1
+                    if lookup_skips < 0:
+                        break
                 continue
             examined += 1
             num_new_tokens = seq.num_tokens - seq.num_cached_tokens
