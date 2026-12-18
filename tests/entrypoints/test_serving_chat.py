@@ -1136,6 +1136,9 @@ _ENDING = {
         **_obj(["$defs"], **{"$defs": _ref("Loop")}),
         "$defs": {"Loop": _LOOP},
     },
+    # An $anchor or another document's ref is not resolved: it reads as ending.
+    "required_anchor_ref": _needs({}, {"$ref": "#node"}),
+    "required_external_ref": _needs({}, {"$ref": "https://example.com/s.json"}),
     "required_empty_list": {
         **_obj(node=_ref("Loop")),
         "required": [],
