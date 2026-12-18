@@ -75,9 +75,9 @@ ENV PYTHONPATH="/opt/aiter:${PYTHONPATH:-}"
 # Lumen + AtomRL dependencies. Install the two distributions separately so
 # ATOM's inference package does not absorb AtomRL's Ray/OmegaConf dependencies.
 # Ray and OmegaConf are resolved on their own and Accelerate and AtomRL go in
-# without their dependencies, as in Dockerfile.release, so this layer's
-# resolution never reaches torch; the comparison at the end fails the build if
-# anything here replaced the base's PyTorch.
+# without their dependencies, as in Dockerfile.release. The Lumen requirements
+# still install with theirs (PEFT's reach torch), so the comparison at the end
+# fails the build if anything in this layer replaced the base's PyTorch.
 RUN set -eux; \
     torch_before="$(python -c 'import torch; print(torch.__version__)')"; \
     pip install -r /workspace/ATOM/atomrl/lumen/requirements.txt; \

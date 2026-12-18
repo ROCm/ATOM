@@ -198,6 +198,32 @@ def test_atomrl_install_keeps_the_base_pytorch(recipe):
         assert spec in layer, dependency
 
 
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "docker/Dockerfile.release",
+        "docker/Dockerfile.lumen",
+        "docker/Dockerfile.lumenrelease",
+        "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
+    ],
+)
+def test_atomrl_install_stops_if_pytorch_changes(recipe):
+    # The layer that installs AtomRL records PyTorch's version before its first
+    # pip install and fails the build if it differs after its last one.
+    atomrl = Path(__file__).resolve().parents[2]
+    text = (atomrl / recipe).read_text().replace("\\\n", " ")
+    runs = [line for line in text.splitlines() if line.startswith("RUN ")]
+    (layer,) = [run for run in runs if "-e ./atomrl" in run]
+    version = "\"$(python -c 'import torch; print(torch.__version__)')\""
+    before, after = f"torch_before={version};", f"torch_after={version};"
+    compare = 'if [ "${torch_before}" != "${torch_after}" ]; then'
+    assert layer.startswith("RUN set -eux;"), recipe
+    assert layer.index(before) < layer.index("pip install"), recipe
+    assert layer.rindex("pip install") < layer.index(after), recipe
+    tail = layer[layer.index(after) :]
+    assert compare in tail and "exit 1;" in tail.split(compare, 1)[1], recipe
+
+
 def test_every_documented_aiter_install_keeps_the_base_triton():
     # The shell steps in the docs, the fallback install included.
     atomrl = Path(__file__).resolve().parents[2]
