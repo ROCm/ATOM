@@ -321,6 +321,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
         os.getenv("ATOM_PREFIX_CACHE_PROTECTED_RATIO", "0.5")
     ),
+    # Queue-aware eviction (off by default): a free cached KV block or a PAGE
+    # state checkpoint whose hash is in a waiting request's prompt chain is spent only
+    # after every other evictable one, and then from the request furthest back
+    # in the queue first (a checkpoint store's many-block take can still reach
+    # claimed blocks while an unclaimed image survives, as on main). Under FIFO
+    # admission plain LRU evicts the queue head's prefix first -- it was
+    # released longest ago -- which is exactly the one needed next. Order only:
+    # nothing is pinned, so admission fit is unchanged.
+    "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
+        "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
+    ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)
@@ -756,6 +767,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launches.
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
+    ),
+    # Once the engine is built (after graph capture), cap torch's caching
+    # allocator so the device keeps this many GiB free beside what lives
+    # outside torch (RCCL, ROCr scratch, HIP graphs): past the cap the
+    # allocator frees its unused blocks and retries, instead of growing its
+    # cache to the device's end. 0 (default): no cap. Changes the memory
+    # policy (atom/utils/torch_reserved_cap.py). Applied after ATOM's CUDA-graph
+    # capture only: not in plugin mode or under --enforce-eager.
+    "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(
+        os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
     ),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
