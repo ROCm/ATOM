@@ -133,8 +133,9 @@ examples include compiling the AITER modules.
 | DAPO Qwen3-30B-A3B fully async, ATOM, two nodes | PASS | 0.00171 | 0.00157 ×/÷3 | +8.8% | 29.3 min |
 | GRPO Qwen3-30B-A3B, ATOM, two nodes | PASS | 0.00184 | 0.0017 ×/÷3 | +8.4% | 30.4 min |
 
-On 2026-12-17, the release recipe at this change was built without GPUs with
-`release/build_image.sh` on its default base (registry digest
+On 2026-12-17, the release recipe at `9d82aa8` (`docker/Dockerfile.release`
+and `release/` other than this file have not changed since) was built without
+GPUs with `release/build_image.sh` on its default base (registry digest
 `sha256:d25fe72536cb…`) in 26 minutes, and given its AITER kernels with
 `release/precompile_kernels.sh` (image `3ac805a6b8e5`). A first build stopped
 in the AtomRL step: AtomRL's requirement `accelerate>=1.16`, added on main, let
@@ -143,7 +144,7 @@ because the base's PyTorch requires a Triton build that the base does not ship,
 and the Apex build then failed. The recipe now installs Accelerate and AtomRL
 without their dependencies and stops if PyTorch changes. In the image, AITER is
 at `9afd8548`, PyTorch `2.10.0+rocm7.2.4` and Triton 3.9.0 are the base's, and
-ATOM and AtomRL are this change. With AtomRL from this change, examples 1, 2,
+ATOM and AtomRL are `9d82aa8`. With AtomRL from `9d82aa8`, examples 1, 2,
 5, 6 and 7 ran on that image on 8 MI355X GPUs. Examples 1, 2, 5 and 6 pass, one
 run each. Example 7 fails in both of its runs on its step-1 entropy, which is
 below the catalog's band of 0.59–1.25; its `k3_kl` is inside its band.
@@ -196,13 +197,20 @@ in that layer. The next step then stopped the build as intended:
 `pip install -e ./atomrl` replaced the ROCm build of PyTorch 2.10.0 with
 `2.16.0+cu132` from PyPI, which the Dockerfile's PyTorch check refused. That
 step now installs AtomRL without its dependencies, as the release recipe now
-does. On
+does; it has not been built since, so that layer is unverified. On
 `rocm/atom-dev:vllm-latest` (`de0921825d3e`), the AITER step fails with the
 Dockerfile from main as with this one: `pip install -r requirements.txt`
 replaces the base's FlyDSL 0.5.3 with 0.5.0 and leaves an installation pip
 cannot uninstall, and AITER `c813348a`'s `setup.py` then fails to reinstall
 FlyDSL 0.5.0 for the editable install. The example's image did not build on
 either base, with this change or without it.
+
+On 2026-12-18, `docker/Dockerfile.lumen` as of `4ecfb4afe`, which installs
+Accelerate and AtomRL without their dependencies, was built without GPUs on its
+default base `rocm/atom-dev:latest` (image ID `ea74fa0b05d8`) in 3 minutes
+(image `ff16af7cb748`). PyTorch stayed `2.10.0+rocm7.2.4.git3d3aa833` across the
+AtomRL step and the image's ROCm check passed; Accelerate is 1.16.0.
+`docker/Dockerfile.lumenrelease` has the same change and was not built.
 
 Every t0, t1 and t2 example on the release image has a run at `9afd8548` above.
 The four plugin examples of tier t1, which use their own images, and the long-tier
@@ -440,14 +448,18 @@ deviation of a run from that mean.
 |---|---|---|---|---|---|
 | 1 | 0.00112 / 0.00107 / 0.00112 | 0.00110 | 2.6% | 0.628 | ±30% / ±25% |
 | 2 | 0.00471 / 0.00485 / 0.00485 | 0.00481 | 2.0% | 0.791 | ±30% / ±25% |
-| 3 | 0.00481 / 0.00373 / 0.00375 | 0.00410 | 17.2% | 0.790 | ±30% / ±25% |
+| 3 | 0.00481 / 0.00373 / 0.00375 | 0.00410 | 17.2% | 0.790 | ±35% / ±25% |
 | 4 | 0.00460 / 0.00339 / 0.00426 / 0.00499 / 0.00271 | 0.00399 | 32.1% | 0.599 | ±50% / ±50% |
-| 5 | 0.000841 / 0.000993 / 0.00103 | 0.000954 | 11.8% | 0.667 | ±50% / ±60% |
+| 5 | 0.000841 / 0.000993 / 0.00103 | 0.000954 | 11.8% | 0.85 | ±50% / ±55% |
 | 6 | 0.00136 / 0.00157 / 0.00138 | 0.00144 | 9.2% | 0.620 | ±50% / ±60% |
-| 7 | 0.00166 / 0.00160 / 0.00157 | 0.00161 | 3.2% | 0.68 | ±50% / ±60% |
+| 7 | 0.00166 / 0.00160 / 0.00157 | 0.00161 | 3.2% | 0.92 | ±50% / ±36% |
 | 9 | 0.00158 / 0.00146 / 0.00154 | 0.00153 | 4.7% | 0.683 | ±50% / ±60% |
 
-Example 7's entropy reference is 0.68 since 2026-11-26 (see the 261125 results above).
+The references and tolerances are the catalog's (`examples/DAPO/examples.yaml`).
+It later widened two `entropy` checks for step-1 noise: example 5's to
+0.85 ±55% (0.667, 0.67, 0.78 and 1.27 across runs of the same code) and
+example 7's to 0.92 ±36%, 0.589 to 1.251 (0.597 to 1.243 on the pinned model
+and the 261125 stack).
 
 `rollout_corr/k3_kl` is the primary criterion; `entropy` is a coarse secondary check;
 `rollout_corr/kl` must stay within a factor of 10 of its reference. A run also needs
