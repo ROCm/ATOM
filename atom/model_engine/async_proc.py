@@ -868,10 +868,9 @@ class AsyncIOProcManager:
                 for rank in range(self.proc_num)
             ]
 
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                f"{self.label}: collective_rpc {func_name} id={payload.request_id}"
-            )
+        logger.debug(
+            "%s: collective_rpc %s id=%s", self.label, func_name, payload.request_id
+        )
         with self._rpc_lock:
             barrier = getattr(self, "all_ranks_barrier", None)
             if payload.barrier and barrier is not None and barrier.broken:

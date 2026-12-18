@@ -369,11 +369,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 if not wrote:
                     return "unwritten"
                 self._credit_requantised(module, param)
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        f"{self.label}: FP8 packed weight updated: {atom_name} "
-                        f"(composed from {len(expected)} shards)"
-                    )
+                logger.debug(
+                    "%s: FP8 packed weight updated: %s (composed from %d shards)",
+                    self.label,
+                    atom_name,
+                    len(expected),
+                )
                 return "updated"
             return "accumulated"
 
@@ -1062,8 +1063,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         self._post_process_fp8_weight(module, param)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                f"{self.label}: FP8 requantized {param_name} on {type(module).__name__}, "
-                f"quant_type={quant_type}, scale_shape={weight_scale.shape}"
+                "%s: FP8 requantized %s on %s, quant_type=%s, scale_shape=%s",
+                self.label,
+                param_name,
+                type(module).__name__,
+                quant_type,
+                weight_scale.shape,
             )
         return True
 
@@ -1216,8 +1221,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 elif "weight_scale" in name or "input_scale" in name:
                     ignored_scales += 1
                 else:
-                    if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug(f"{self.label}: Unmatched parameter: {name}")
+                    logger.debug("%s: Unmatched parameter: %s", self.label, name)
                     skipped += 1
                 continue
 

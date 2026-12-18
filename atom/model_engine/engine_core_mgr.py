@@ -1253,7 +1253,9 @@ class CoreManager:
         tracing.bind_sequences(seqs)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                f"{self.label}: Add request, sequence ids: {[seq.id for seq in seqs]}"
+                "%s: Add request, sequence ids: %s",
+                self.label,
+                [seq.id for seq in seqs],
             )
         hints = None
         if self.pp_size == 1 and self._routable_engine_count > 1:
@@ -1267,8 +1269,7 @@ class CoreManager:
         if self.pp_size > 1 or self._routable_engine_count == 1:
             # Pipeline parallel (dp=1): requests enter only at stage 0, which
             # drives the pipeline downstream. Else the single routable engine.
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(f"{self.label}: Add {len(seqs)} requests to engine 0")
+            logger.debug("%s: Add %d requests to engine 0", self.label, len(seqs))
             try:
                 self._send_request(0, _add_frame(seqs))
             except Exception:
@@ -3131,10 +3132,7 @@ class DisaggCoreManager(CoreManager):
     def add_request(self, seqs: list[Sequence]):
         """Fan-out: send every new sequence to BOTH prefill and decode."""
         tracing.bind_sequences(seqs, unsupported="pd")
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                f"{self.label}: fan-out {len(seqs)} seqs to prefill and decode"
-            )
+        logger.debug("%s: fan-out %d seqs to prefill and decode", self.label, len(seqs))
         # Register stream callbacks before sending (decode will produce output).
         for seq in seqs:
             if seq.stream_callback is not None:
