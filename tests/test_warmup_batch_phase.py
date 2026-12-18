@@ -41,6 +41,7 @@ def test_warmup_batch_is_a_prefill(
     runner.tokenID_processor = SimpleNamespace(clean=lambda: None)
     runner.warmup_max_tokens = lambda: warmup_tokens
     seen = []
+    runner.model = SimpleNamespace(warmup_prefill_kernels=seen.append)
     runner.forward = seen.append
     monkeypatch.setattr(
         runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=2)
@@ -52,7 +53,8 @@ def test_warmup_batch_is_a_prefill(
 
     runner.warmup_model()
 
-    batch, decode = seen
+    prewarmed, batch, decode = seen
+    assert prewarmed == batch.total_tokens_num
     assert batch.has_prefill
     assert batch.total_tokens_num == sum(batch.num_scheduled_tokens)
     assert not decode.has_prefill
