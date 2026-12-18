@@ -20,15 +20,17 @@ Design notes (aligned with vLLM's ``SymmMemEplbCommunicator`` and
   Gloo collectives on the same communicator.
 
 Supported backends:
-  - ``symm_mem``: automatic MoRI symmetric-memory selector — prefers
-    ``mori_cco`` on a single node (lowest latency, 1x layer buffer, zero send
-    staging), falling back to ``mori_io_fabric`` then ``mori_io_rdma``; across
-    nodes tries ``mori_io_fabric`` (Helios UALoE scale-up fabric) then
+  - ``symm_mem``: automatic MoRI symmetric-memory selector — tries
+    ``mori_cco`` first (lowest latency, 1x layer buffer, zero send staging;
+    works both intra-node and across nodes inside one unified LSA / Helios
+    UALoE fabric domain), falling back cleanly when ``lsa_size < world_size``
+    to ``mori_io_fabric`` (Helios UALoE scale-up fabric) then
     ``mori_io_rdma`` (IB/RoCE).
   - ``mori_cco``: MoRI CCO symmetric window (``alloc_mem`` +
     ``register_window`` + ``DevCommHandle`` flat LSA VA) direct peer GPU
-    pointer P2P copy via a batched persistent Triton kernel (intra-node,
-    avoiding HIP memcpy on peer CCO windows).
+    pointer P2P copy via a batched persistent Triton kernel (intra-node XGMI
+    or unified scale-up fabric where ``lsa_size == world_size``, avoiding HIP
+    memcpy on peer CCO windows).
   - ``mori_io_fabric``: MoRIIO ``BackendType.FABRIC`` over
     ``mori.io.fabric_alloc`` VMM buffers (intra-node XGMI & cross-node Helios
     UALoE scale-up fabric). Sender-push via ``session.batch_write``.
@@ -114,6 +116,22 @@ def _slice_layer_views(
         end = start + tmpl.nbytes
         views.append(flat_u8[start:end].view(tmpl.dtype).view(tmpl.shape))
     return views
+
+
+def _clear_hip_last_error() -> None:
+    """Drain any sticky HIP error left behind by a failed native C++ call.
+
+    ``mori.io.fabric_alloc`` on non-fabric GPUs (e.g. MI355X / ``gfx950``)
+    internally fails ``hipMemCreate(..., hipMemHandleTypeFabric)`` with
+    ``hipErrorNotSupported`` and returns NULL without clearing the thread's
+    HIP error state. Without draining ``hipGetLastError()``, the very next
+    PyTorch CUDA/HIP call during ``mori_io_rdma`` fallback raises that stale
+    ``hipErrorNotSupported``.
+    """
+    with contextlib.suppress(Exception):
+        import ctypes
+
+        ctypes.CDLL("libamdhip64.so").hipGetLastError()
 
 
 def _desc_fabric_info(packed_desc: bytes) -> tuple[bool, int]:
@@ -504,8 +522,13 @@ class MoriIoFabricEplbCommunicator(EplbCommunicator):
             if device.type == "cuda"
             else contextlib.nullcontext()
         ):
-            ptr = self._mori_io.fabric_alloc(nbytes, device_id)
+            try:
+                ptr = self._mori_io.fabric_alloc(nbytes, device_id)
+            except Exception:
+                _clear_hip_last_error()
+                raise
             if not ptr:
+                _clear_hip_last_error()
                 raise RuntimeError(
                     f"mori.io.fabric_alloc({nbytes}, dev={device_id}) returned NULL"
                 )
@@ -969,8 +992,10 @@ def _resolve_cco_lsa_ptrs(
     world_size: int,
     device: torch.device,
     *,
+    cpu_group: Any = None,
     expected_rank: int | None = None,
     total_bytes: int = 0,
+    probe_consensus: bool = False,
 ) -> tuple[list[int], Any]:
     """Resolve every peer rank's direct P2P base pointer for a MoRI CCO window.
 
@@ -980,41 +1005,88 @@ def _resolve_cco_lsa_ptrs(
     Resolution order:
       1. ``window.lsa_ptr(rank, 0)`` if exposed directly by the wheel.
       2. ``cco_comm.create_dev_comm()`` flat LSA VA geometry
-         (``flat_base + rank * per_rank_size + local_offset``), the standard
-         host-side API in ``mori.cco.Communicator``.
+         (``flat_base + peer_lsa_rank * per_rank_size + peer_local_offset``),
+         the standard host-side API in ``mori.cco.Communicator``.
       3. 1-wave FlyDSL fallback querying ``mori.cco.device.flydsl.Window``.
     """
     if hasattr(window, "lsa_ptr"):
         return [int(window.lsa_ptr(r, 0)) for r in range(world_size)], None
 
     if hasattr(cco_comm, "create_dev_comm"):
-        dev_comm = cco_comm.create_dev_comm()
-        if hasattr(cco_comm, "barrier"):
-            cco_comm.barrier()
-        flat_base = int(dev_comm.flat_base)
-        per_rank_size = int(dev_comm.per_rank_size)
-        lsa_rank = int(dev_comm.lsa_rank)
-        lsa_size = int(dev_comm.lsa_size)
-        if lsa_size < world_size:
-            raise RuntimeError(
-                f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
-                "all EP ranks must share one intra-node LSA P2P domain"
+        dev_comm = None
+        dev_exc: BaseException | None = None
+        try:
+            dev_comm = cco_comm.create_dev_comm()
+        except Exception as exc:
+            _clear_hip_last_error()
+            if not probe_consensus:
+                raise
+            dev_exc = exc
+
+        if probe_consensus and not _probe_all_ranks_ok(
+            cpu_group, dev_exc is None and dev_comm is not None
+        ):
+            if dev_comm is not None and hasattr(dev_comm, "close"):
+                with contextlib.suppress(Exception):
+                    dev_comm.close()
+            reason = (
+                f"{type(dev_exc).__name__}: {dev_exc}"
+                if dev_exc is not None
+                else "create_dev_comm failed on peer rank"
             )
-        if expected_rank is not None and lsa_rank != expected_rank:
-            raise RuntimeError(
-                f"mori.cco lsa_rank={lsa_rank} != expected rank={expected_rank}"
-            )
-        local_off = int(local_ptr) - (flat_base + lsa_rank * per_rank_size)
-        if local_off < 0 or (local_off + int(total_bytes)) > per_rank_size:
-            raise RuntimeError(
-                f"mori.cco local_ptr={local_ptr:#x} out of LSA slot bounds "
-                f"(flat_base={flat_base:#x}, lsa_rank={lsa_rank}, "
-                f"per_rank_size={per_rank_size}, local_off={local_off}, "
-                f"total_bytes={total_bytes})"
-            )
-        peer_ptrs = [
-            flat_base + r * per_rank_size + local_off for r in range(world_size)
-        ]
+            raise _ProbeFallbackError(reason) from dev_exc
+
+        assert dev_comm is not None
+        try:
+            if hasattr(cco_comm, "barrier"):
+                cco_comm.barrier()
+            flat_base = int(dev_comm.flat_base)
+            per_rank_size = int(dev_comm.per_rank_size)
+            lsa_rank = int(dev_comm.lsa_rank)
+            lsa_size = int(dev_comm.lsa_size)
+            lsa_ok = lsa_size >= world_size
+            if probe_consensus:
+                if not _probe_all_ranks_ok(cpu_group, lsa_ok):
+                    raise _ProbeFallbackError(
+                        f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
+                        "EP ranks do not share one LSA P2P/fabric domain"
+                    )
+            elif not lsa_ok:
+                raise RuntimeError(
+                    f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
+                    "all EP ranks must share one LSA P2P/fabric domain"
+                )
+            local_off = int(local_ptr) - (flat_base + lsa_rank * per_rank_size)
+            if local_off < 0 or (local_off + int(total_bytes)) > per_rank_size:
+                raise RuntimeError(
+                    f"mori.cco local_ptr={local_ptr:#x} out of LSA slot bounds "
+                    f"(flat_base={flat_base:#x}, lsa_rank={lsa_rank}, "
+                    f"per_rank_size={per_rank_size}, local_off={local_off}, "
+                    f"total_bytes={total_bytes})"
+                )
+            if cpu_group is not None and world_size > 1:
+                gathered: list[Any] = [None] * world_size
+                torch.distributed.all_gather_object(
+                    gathered, (lsa_rank, local_off), group=cpu_group
+                )
+                peer_ptrs = [
+                    flat_base + int(peer_lsa_rank) * per_rank_size + int(peer_off)
+                    for peer_lsa_rank, peer_off in gathered
+                ]
+            else:
+                if expected_rank is not None and lsa_rank != expected_rank:
+                    raise RuntimeError(
+                        f"mori.cco lsa_rank={lsa_rank} != expected rank={expected_rank}"
+                    )
+                peer_ptrs = [
+                    flat_base + r * per_rank_size + local_off
+                    for r in range(world_size)
+                ]
+        except BaseException:
+            if hasattr(dev_comm, "close"):
+                with contextlib.suppress(Exception):
+                    dev_comm.close()
+            raise
         return peer_ptrs, dev_comm
 
     import flydsl.compiler as flyc
@@ -1260,21 +1332,12 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             )
             raise _ProbeFallbackError(reason) from local_exc
 
-        # Verify all EP ranks are on the same node (CCO LSA is intra-node P2P).
-        hosts: list[Any] = [None] * self._world_size
-        torch.distributed.all_gather_object(
-            hosts, socket.gethostname(), group=self._cpu_group
-        )
-        if len(set(hosts)) != 1:
-            self.close()
-            msg = (
-                "mori_cco EPLB requires all EP ranks on one node (LSA P2P), "
-                f"got hosts={sorted(set(hosts))}; use 'mori_io_fabric' "
-                "('symm_mem') or 'mori_io_rdma' across nodes."
-            )
-            if probe_consensus:
-                raise _ProbeFallbackError(msg)
-            raise ValueError(msg)
+        # Note: Do not gate on same hostname here — on Helios (gfx1250), a
+        # unified scale-up UALoE fabric spans multiple trays inside one vPOD
+        # with ``dev_comm.lsa_size == world_size``. Multi-node clusters without
+        # cross-node LSA (e.g. MI355X or cross-vPOD Helios) report
+        # ``lsa_size < world_size`` in ``_resolve_cco_lsa_ptrs`` and fall back
+        # cleanly via ``_ProbeFallbackError`` under ``probe_consensus=True``.
 
         self._offsets, self._layer_bytes = _compute_layer_slab_layout(template_layer)
         self._tensor_row_bytes = [t.nbytes // int(t.shape[0]) for t in template_layer]
@@ -1338,6 +1401,7 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
             try:
                 self._local_raw = self._cco_comm.alloc_mem(self._alloc_bytes)
             except Exception as exc:
+                _clear_hip_last_error()
                 if not probe_consensus:
                     self.close()
                     raise
@@ -1406,8 +1470,10 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                         local_ptr,
                         self._world_size,
                         device,
+                        cpu_group=self._cpu_group,
                         expected_rank=self._rank,
                         total_bytes=self._total_bytes,
+                        probe_consensus=probe_consensus,
                     )
                     for r, ptr in enumerate(peer_ptrs):
                         if not ptr:
@@ -1730,17 +1796,17 @@ def _auto_select_symm_mem_communicator(
 ) -> EplbCommunicator:
     """Auto-select the fastest available MoRI symmetric-memory backend in
     lockstep across all EP ranks:
-      - Single node: ``mori_cco`` -> ``mori_io_fabric`` -> ``mori_io_rdma``
-      - Multi-node:  ``mori_io_fabric`` -> ``mori_io_rdma``
+      ``mori_cco`` -> ``mori_io_fabric`` -> ``mori_io_rdma``
+
+    ``mori_cco`` works both intra-node and across nodes inside a unified
+    scale-up LSA / Helios UALoE fabric domain (``lsa_size == world_size``),
+    and falls back cleanly via ``_ProbeFallbackError`` when ranks span
+    multiple LSA domains (e.g. multi-node MI355X or cross-vPOD Helios).
     """
     hosts: list[Any] = [None] * int(world_size)
     torch.distributed.all_gather_object(hosts, socket.gethostname(), group=cpu_group)
     is_single_node = len(set(hosts)) == 1
-    candidates = (
-        ("mori_cco", "mori_io_fabric", "mori_io_rdma")
-        if is_single_node
-        else ("mori_io_fabric", "mori_io_rdma")
-    )
+    candidates = ("mori_cco", "mori_io_fabric", "mori_io_rdma")
 
     first_layer = expert_weights_of_layer[min(expert_weights_of_layer)]
     errors: list[str] = []

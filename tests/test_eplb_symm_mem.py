@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -651,16 +652,55 @@ def test_mori_cco_standalone_init_and_destroy(monkeypatch):
         assert seen[r]["destroyed"] == 1
 
 
-def test_mori_cco_rejects_multinode(monkeypatch):
+@pytest.mark.parametrize(
+    ("probe_consensus", "exc_cls"),
+    [
+        (False, RuntimeError),
+        (True, eplb_comm._ProbeFallbackError),
+    ],
+)
+def test_mori_cco_rejects_split_lsa_domain(monkeypatch, probe_consensus, exc_cls):
+    """When ranks span multiple LSA domains (lsa_size < world_size, e.g.
+    multi-node MI355X or cross-vPOD Helios), explicit mori_cco raises
+    RuntimeError while probe_consensus=True raises _ProbeFallbackError."""
     world_size = 2
     group = _FakeCpuGroup(world_size)
-    cco_world = _FakeCcoWorld(world_size)
-    errors: list[BaseException] = []
     rank_tls = threading.local()
     _install_fake_dist(monkeypatch, group, rank_tls)
     monkeypatch.setattr(
         eplb_comm.socket, "gethostname", lambda: f"node-{rank_tls.rank}"
     )
+
+    class _SplitLsaDevComm:
+        flat_base = 0x10000000
+        per_rank_size = 0x01000000
+        lsa_rank = 0
+        lsa_size = 1
+
+        def __init__(self, closed_log: list[int]) -> None:
+            self._closed_log = closed_log
+
+        def close(self) -> None:
+            self._closed_log.append(1)
+
+    class _SplitLsaComm:
+        def __init__(self, closed_log: list[int]) -> None:
+            self._closed_log = closed_log
+
+        def alloc_mem(self, nbytes: int):
+            return SimpleNamespace(ptr=0x10000000, size=nbytes, close=lambda: None)
+
+        def register_window(self, ptr: int, size: int):
+            return SimpleNamespace(handle=1, close=lambda: None)
+
+        def create_dev_comm(self):
+            return _SplitLsaDevComm(self._closed_log)
+
+        def barrier(self) -> None:
+            pass
+
+    errors: list[BaseException] = []
+    closed_log: list[int] = []
 
     def _worker(rank: int) -> None:
         rank_tls.rank = rank
@@ -670,18 +710,16 @@ def test_mori_cco_rejects_multinode(monkeypatch):
                 rank=rank,
                 world_size=world_size,
                 template_layer=[torch.zeros((2, 8))],
-                cco_comm=cco_world.make_comm(rank),
+                cco_comm=_SplitLsaComm(closed_log),
+                probe_consensus=probe_consensus,
             )
-        except ValueError as exc:
+        except exc_cls as exc:
             errors.append(exc)
 
-    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert len(errors) == 2
-    assert all("one node" in str(e) for e in errors)
+    _run_ranks(world_size, _worker)
+    assert len(errors) == world_size
+    assert all("lsa_size=1 < world_size=2" in str(e) for e in errors)
+    assert len(closed_log) == world_size
 
 
 # ---------------------------------------------------------------------------
@@ -863,9 +901,27 @@ def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
         has_fabric: bool,
         with_cco: bool,
         expected_cls: type,
-    ) -> None:
+        cco_lsa_size: int | None = None,
+        cco_dev_comm_fails: bool = False,
+        fabric_alloc_returns_null: bool = False,
+    ) -> int:
         group = _FakeCpuGroup(world_size)
         mori_world = _FakeMoriIoWorld(has_fabric=has_fabric)
+        if fabric_alloc_returns_null:
+            # Wrap mori_world without ``fabric_alloc_tensor`` so
+            # ``_alloc_fabric_buffer`` exercises the real ``fabric_alloc()``
+            # NULL path and clears sticky HIP errors.
+            class _NullFabricWorld:
+                def __getattr__(self, name: str) -> Any:
+                    if name == "fabric_alloc_tensor":
+                        raise AttributeError(name)
+                    if name == "fabric_alloc":
+                        return lambda _nbytes, _dev: 0
+                    return getattr(mori_world, name)
+
+            mori_io_arg: Any = _NullFabricWorld()
+        else:
+            mori_io_arg = mori_world
         cco_world = _FakeCcoWorld(world_size) if with_cco else None
         rank_tls = threading.local()
         _install_fake_dist(monkeypatch, group, rank_tls)
@@ -875,6 +931,10 @@ def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
             lambda: host_fn(rank_tls.rank),
         )
         monkeypatch.setattr(eplb_comm, "_get_local_ip", lambda: "127.0.0.1")
+        hip_clears: list[int] = []
+        monkeypatch.setattr(
+            eplb_comm, "_clear_hip_last_error", lambda: hip_clears.append(1)
+        )
 
         class _FakeCcoMod:
             class Communicator:
@@ -889,10 +949,29 @@ def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
 
                     class _W:
                         def alloc_mem(self, nbytes: int):
+                            if cco_lsa_size is not None or cco_dev_comm_fails:
+                                return SimpleNamespace(
+                                    ptr=0x10000000, size=nbytes, close=lambda: None
+                                )
                             return inner.alloc_mem(nbytes)
 
                         def register_window(self, ptr: int, size: int):
+                            if cco_lsa_size is not None or cco_dev_comm_fails:
+                                return SimpleNamespace(handle=1, close=lambda: None)
                             return inner.register_window(ptr, size)
+
+                        def create_dev_comm(self):
+                            if cco_dev_comm_fails:
+                                raise RuntimeError("ccoDevCommCreate failed: -1")
+                            return SimpleNamespace(
+                                flat_base=0x10000000,
+                                per_rank_size=0x01000000,
+                                lsa_rank=0,
+                                lsa_size=cco_lsa_size
+                                if cco_lsa_size is not None
+                                else ws,
+                                close=lambda: None,
+                            )
 
                         def barrier(self):
                             pass
@@ -913,7 +992,7 @@ def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
                 rank=rank,
                 world_size=world_size,
                 expert_weights_of_layer={0: w},
-                mori_io_module=mori_world,
+                mori_io_module=mori_io_arg,
                 mori_cco_module=_FakeCcoMod if with_cco else None,
             )
             chosen[rank] = comm
@@ -923,6 +1002,7 @@ def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
         _run_ranks(world_size, _worker)
         for r in range(world_size):
             assert isinstance(chosen[r], expected_cls)
+        return len(hip_clears)
 
     # 1. Single node + CCO available -> MoriCcoSymmMemEplbCommunicator
     _run_case(
@@ -931,20 +1011,32 @@ def test_symm_mem_auto_selection_single_and_multinode(monkeypatch):
         with_cco=True,
         expected_cls=eplb_comm.MoriCcoSymmMemEplbCommunicator,
     )
-    # 2. Multi-node + fabric handle -> MoriIoFabricEplbCommunicator
+    # 2. Multi-node + unified LSA CCO (Helios same-vPOD) -> MoriCcoSymmMemEplbCommunicator
     _run_case(
         host_fn=lambda r: f"node-{r}",
         has_fabric=True,
         with_cco=True,
-        expected_cls=eplb_comm.MoriIoFabricEplbCommunicator,
+        expected_cls=eplb_comm.MoriCcoSymmMemEplbCommunicator,
     )
-    # 3. Multi-node + no fabric handle -> MoriIoRdmaEplbCommunicator
+    # 3. Multi-node + split LSA CCO (lsa_size < world_size) + fabric -> MoriIoFabric
     _run_case(
         host_fn=lambda r: f"node-{r}",
+        has_fabric=True,
+        with_cco=True,
+        cco_lsa_size=1,
+        expected_cls=eplb_comm.MoriIoFabricEplbCommunicator,
+    )
+    # 4. Multi-node + CCO create_dev_comm fails + fabric_alloc returns NULL ->
+    #    clears sticky HIP errors and falls back cleanly to MoriIoRdma
+    clears = _run_case(
+        host_fn=lambda r: f"node-{r}",
         has_fabric=False,
-        with_cco=False,
+        with_cco=True,
+        cco_dev_comm_fails=True,
+        fabric_alloc_returns_null=True,
         expected_cls=eplb_comm.MoriIoRdmaEplbCommunicator,
     )
+    assert clears >= world_size * 2
 
 
 def test_async_eplb_worker_double_buffer_slow_consumer(monkeypatch):
