@@ -15,7 +15,7 @@ from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial, wraps
-from typing import Any, ClassVar, NamedTuple
+from typing import Any, Callable, ClassVar, NamedTuple
 
 import numpy as np
 import torch
@@ -932,6 +932,10 @@ class tokenIDProcessor:
         else:
             self.draft_token_ids = draft_token_ids
             self.pre_num_decode_token_per_seq = self.num_spec_tokens + 1
+            if getattr(self, "_skip_next_draft_recv", False):
+                self._skip_next_draft_recv = False
+                self.send_draft_token_ids_to_cpu(draft_token_ids)
+                return np.empty(0, dtype=np.int32)
             token_ids = self.recv_draft_token_ids()
             self.send_draft_token_ids_to_cpu(draft_token_ids)
             ret = (
@@ -1099,6 +1103,11 @@ class ModelRunner:
         self.tbo_decode_graphs = False
         # The last step's DP sync (`prepare_model`); None before the first.
         self.step_dp_sync: DPSyncResult | None = None
+        # Post-reply drafter overlap state (armed by AsyncIOProc.busy_loop).
+        self._async_io_post_reply_enabled: bool = False
+        self._deferred_draft_args: tuple | None = None
+        self._post_reply_work: Callable[[], None] | None = None
+        self._bound_post_reply_draft = self._run_post_reply_draft
 
         init_exit_handler(self)
         default_dtype = self.config.torch_dtype
@@ -4383,11 +4392,32 @@ class ModelRunner:
                     spec_counts, ready=self.forward_done_event
                 )
                 self.tokenID_processor.prev_token_ids = next_token_ids
-                # A producer that skips propose keeps the bookkeeping above:
-                # its next step reads `prev_token_ids` like any other's.
-                draft_token_ids = self._draft_or_commit(
-                    batch, hidden_states, next_token_ids, num_reject_tokens, anchors
-                )
+                if self._can_defer_post_reply_draft(batch):
+                    # Overlap draft proposal (`_draft_or_commit`) with ZMQ reply
+                    # and EngineCore scheduling: step t's ScheduledBatchOutput
+                    # returns step (t-1)'s already-queued D2H draft ids
+                    # (`recv_draft_token_ids`), which have zero dependency on
+                    # step t's proposal.
+                    tp = self.tokenID_processor
+                    prev_drafts = tp.recv_draft_token_ids()
+                    draft_token_ids = (
+                        prev_drafts
+                        if tp.prev_req_ids is not None
+                        else np.array([], dtype=np.int32)
+                    )
+                    self._deferred_draft_args = (
+                        batch,
+                        hidden_states,
+                        next_token_ids,
+                        num_reject_tokens,
+                        anchors,
+                    )
+                else:
+                    # A producer that skips propose keeps the bookkeeping above:
+                    # its next step reads `prev_token_ids` like any other's.
+                    draft_token_ids = self._draft_or_commit(
+                        batch, hidden_states, next_token_ids, num_reject_tokens, anchors
+                    )
 
             elif prev_batch is not None:
                 prev_rejected_num = np.zeros(prev_batch.total_seqs_num, dtype=np.int32)
@@ -4516,6 +4546,78 @@ class ModelRunner:
         if callable(callback):
             callback(req_ids)
 
+    def _can_defer_post_reply_draft(self, batch: ScheduledBatch) -> bool:
+        """Whether step t's draft proposal may safely run after the ZMQ reply.
+
+        Requires:
+        - Worker driven by ``AsyncIOProc.busy_loop`` (which runs ``_post_reply_work``
+          immediately after replying and before dequeuing the next RPC) and
+          ``ATOM_POST_REPLY_DRAFTER`` enabled.
+        - Deferred output (``is_deferred_out=True``), so the reply returns step
+          (t-1)'s already-queued D2H draft IDs rather than step t's.
+        - Non-KV-producer worker (``not is_pd_producer``, ``_final_chunk_ready``
+          is ``None``, no ``kv_queue``, and no prefill KV-connector ready hook),
+          so a PD prefill/KV-producer can never reply before
+          ``_record_kv_cache_ready(batch)`` records KV transfer readiness.
+        - Standard proposing drafter (``not context_kv_only`` and no
+          ``verify_scheduler`` whose ``ell_nonblocking()`` must be packed into
+          ``ScheduledBatchOutput``).
+        """
+        if not getattr(self, "_async_io_post_reply_enabled", False):
+            return False
+        if not envs.ATOM_POST_REPLY_DRAFTER:
+            return False
+        tp = self.tokenID_processor
+        if not tp.is_deferred_out:
+            return False
+        if getattr(tp, "is_pd_producer", False):
+            return False
+        if getattr(self, "_final_chunk_ready", None) is not None:
+            return False
+        if getattr(self, "kv_queue", None) is not None:
+            return False
+        if batch.total_seqs_num_prefill > 0:
+            connector = get_kvconnector()
+            if connector is not None and (
+                callable(getattr(connector, "publish_prefill_chunks", None))
+                or callable(getattr(connector, "record_kv_cache_ready", None))
+            ):
+                return False
+        drafter = getattr(self, "drafter", None)
+        if drafter is None or drafter.context_kv_only:
+            return False
+        if getattr(drafter, "verify_scheduler", None) is not None:
+            return False
+        return True
+
+    @torch.inference_mode()
+    def _run_post_reply_draft(self) -> None:
+        """Run the deferred draft proposal and step cleanup after ZMQ reply.
+
+        Bound once per runner (``self._bound_post_reply_draft``) to avoid
+        per-step closure allocations. Always resets ``_skip_next_draft_recv``
+        and forward context in ``finally`` so an exception cannot leak state.
+        """
+        args = self._deferred_draft_args
+        if args is None:
+            return
+        self._deferred_draft_args = None
+        tp = self.tokenID_processor
+        prof_ctx = (
+            record_function("ATOM::post_reply_draft")
+            if getattr(self, "profiler", None) is not None
+            else nullcontext()
+        )
+        with prof_ctx:
+            tp._skip_next_draft_recv = True
+            try:
+                self._draft_or_commit(*args)
+                self._record_forward_vars_event()
+                self._record_kv_cache_ready(args[0])
+            finally:
+                tp._skip_next_draft_recv = False
+                reset_forward_context()
+
     def _settle_target_pcp_split(self) -> None:
         """Snapshot the target forward's `pcp_split` before drafting clears it.
         Call right after `run_model`."""
@@ -4621,16 +4723,29 @@ class ModelRunner:
                 draft_token_ids=None,
             )
 
-        fwd_output = self.postprocess(
-            batch,
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
-            self.run_lm_head(batch, hidden_states, all_greedy),
-            hidden_states,
-            needs_independent_noise=needs_independent_noise,
-        )
+        try:
+            fwd_output = self.postprocess(
+                batch,
+                temperatures,
+                top_ks,
+                top_ps,
+                all_greedy,
+                self.run_lm_head(batch, hidden_states, all_greedy),
+                hidden_states,
+                needs_independent_noise=needs_independent_noise,
+            )
+        except BaseException:
+            self._deferred_draft_args = None
+            self._post_reply_work = None
+            raise
+
+        if getattr(self, "_deferred_draft_args", None) is not None:
+            bound = getattr(self, "_bound_post_reply_draft", None)
+            if bound is None:
+                bound = self._run_post_reply_draft
+                self._bound_post_reply_draft = bound
+            self._post_reply_work = bound
+            return fwd_output
 
         reset_forward_context()
         self._record_forward_vars_event()

@@ -31,6 +31,32 @@ def _owned(value: Any, clones: Any) -> Any:
     return value
 
 
+def _alloc_ring_slot(value: Any, clones: Any) -> Any:
+    """Pre-allocate one reusable output slot matching ``_owned``'s structure."""
+    if isinstance(value, torch.Tensor):
+        return torch.empty_like(value) if clones else None
+    if isinstance(value, tuple):
+        return tuple(
+            _alloc_ring_slot(v, c) for v, c in zip(value, clones, strict=True)
+        )
+    return None
+
+
+def _copy_into_ring_slot(value: Any, clones: Any, slot_buf: Any) -> Any:
+    """Copy graph-pool outputs into pre-allocated ``slot_buf`` with zero dynamic allocs."""
+    if isinstance(value, torch.Tensor):
+        if clones:
+            slot_buf.copy_(value)
+            return slot_buf
+        return value
+    if isinstance(value, tuple):
+        return tuple(
+            _copy_into_ring_slot(v, c, b)
+            for v, c, b in zip(value, clones, slot_buf, strict=True)
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class StagedInput:
     """One staged input's type: everything but the batch axis, which sits at
@@ -87,6 +113,8 @@ class DraftGraph:
     # Keyed by `running_bs` alone: a pass drafts the same tokens per sequence
     # on every step.
     _graph: ReqGraph = field(init=False, default_factory=ReqGraph)
+    _out_rings: dict[int, tuple[Any, Any]] = field(init=False, default_factory=dict)
+    _out_slot: dict[int, int] = field(init=False, default_factory=dict)
 
     @property
     def name(self) -> str:
@@ -262,6 +290,8 @@ class DraftGraph:
         `bind` for the very reason that a capture must not be the thing that
         allocates them.
         """
+        self._out_rings.clear()
+        self._out_slot.clear()
         return self._graph.release_graphs()
 
     @property
@@ -290,7 +320,14 @@ class DraftGraph:
         else:
             out = self._graph.replay(key=running_bs)
             if self.capture_epilogue:
-                out = _owned(out, self._graph.allocated(running_bs, out))
+                clones = self._graph.allocated(running_bs, out)
+                ring = self._out_rings.get(running_bs)
+                if ring is not None:
+                    idx = self._out_slot.get(running_bs, 0)
+                    self._out_slot[running_bs] = idx ^ 1
+                    out = _copy_into_ring_slot(out, clones, ring[idx])
+                else:
+                    out = _owned(out, clones)
         return (
             out
             if self.capture_epilogue
@@ -322,5 +359,12 @@ class DraftGraph:
             lambda: self._to_capture(running_bs, **staged), key=running_bs
         )
         if self.capture_epilogue:
-            # which outputs a replay copies, worked out here, not mid-serving
-            self._graph.allocated(running_bs, out)
+            # which outputs a replay copies, worked out here, not mid-serving;
+            # pre-allocate a 2-slot output ring outside graph capture so `run`
+            # never calls `.clone()`.
+            clones = self._graph.allocated(running_bs, out)
+            self._out_rings[running_bs] = (
+                _alloc_ring_slot(out, clones),
+                _alloc_ring_slot(out, clones),
+            )
+            self._out_slot[running_bs] = 0

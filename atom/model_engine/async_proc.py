@@ -296,6 +296,8 @@ class AsyncIOProc:
 
     def busy_loop(self):
         """Main event loop: dequeue RPCs and dispatch to runners."""
+        for runner in self.runners:
+            runner._async_io_post_reply_enabled = True
         while True:
             func_name, args = self.get_func()
             if self._side_kv_error is not None:
@@ -354,6 +356,10 @@ class AsyncIOProc:
                         self.primary_output.send(out)
                     if self.kv_output is not None and func_name in self._KV_FUNC_NAMES:
                         self.kv_output.send(out)
+                post_work = getattr(runner, "_post_reply_work", None)
+                if post_work is not None:
+                    runner._post_reply_work = None
+                    post_work()
             if func_name == "exit":
                 break
         logger.debug(f"{self.label}: exit busy_loop...")
