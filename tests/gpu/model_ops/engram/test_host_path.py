@@ -46,6 +46,20 @@ def make_op(hidden=16, engram_hidden=24, hc=2):
     return op
 
 
+@pytest.mark.parametrize("world", [2, 4])
+def test_wkv_rows_cover_the_projection(world):
+    """The ranks' row slices, concatenated in rank order, are the projection."""
+    op = make_op(hidden=64, engram_hidden=96, hc=3).cuda()
+    op.wkv.weight.data.normal_(std=0.1)
+    x = torch.randn(5, 96, dtype=torch.bfloat16).cuda()
+    parts = [op.wkv_rows(rank, world)(x) for rank in range(world)]
+    assert torch.equal(torch.cat(parts, dim=-1), op.wkv(x))
+
+
+def test_wkv_rows_need_32_row_tiles():
+    assert make_op(hidden=16, engram_hidden=24, hc=2).wkv_rows(0, 2) is None
+
+
 def test_engram_op_is_token_flat():
     """ATOM residual streams are [num_tokens, hc, dim], not [batch, seq, ...]."""
     op = make_op().cuda()
