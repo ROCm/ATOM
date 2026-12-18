@@ -1635,9 +1635,7 @@ class Scheduler:
         walked = False
         bypass_left = self._prefix_bypass_limit()
         for seq in self.waiting:
-            if walked and not (
-                seq.id in self._early_load.entries and self._still_loading(seq)
-            ):
+            if walked and self._spends_bypass(seq):
                 if bypass_left == 0:
                     break
                 bypass_left -= 1
@@ -2106,7 +2104,14 @@ class Scheduler:
         # request, which then ran alone after a vacuous FIRE.
         examined = 0
         lookup_skips = self._prefix_bypass_limit()
+        # Past a walked blocked head, every further entry spends the bound
+        # as in Phase 2 (`_spends_bypass`).
+        walked = False
         for seq in self.waiting:
+            if walked and self._spends_bypass(seq):
+                lookup_skips -= 1
+                if lookup_skips < 0:
+                    break
             if examined >= 4:
                 break
             if self._held_back(seq):
@@ -2162,12 +2167,19 @@ class Scheduler:
             if not self._blocked_head_skippable(seq, time.monotonic()):
                 return False
             # Phase 2 walks past it (`_walk_past_blocked_head`), so this probe
-            # does, and like a lookup wait it does not count as examined.
+            # does, and like a lookup wait it does not count as examined; what
+            # follows spends the bound (above).
             examined -= 1
-            lookup_skips -= 1
-            if lookup_skips < 0:
-                break
+            walked = True
         return False
+
+    def _spends_bypass(self, seq: Sequence) -> bool:
+        """Whether Phase 2 spends the lookup bypass bound on reaching `seq`
+        once a head waits among `prefix_waiters` (a lookup waiter, or a
+        blocked head walked past): every waiting entry, admittable or not,
+        except an early load still loading. The probes charge by the same
+        rule (`_can_admit_head_prefill`, `_probe_local_prefill_work`)."""
+        return not (seq.id in self._early_load.entries and self._still_loading(seq))
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
@@ -3247,17 +3259,16 @@ class Scheduler:
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
         ):
-            if len(prefix_waiters) > early_waiting:
-                # A lookup waiter is parked, so each further head spends the
-                # bypass budget -- except an early load in flight, which is
-                # walked past for free, as `_can_admit_head_prefill` does.
-                head = self.waiting[0]
-                if not (
-                    head.id in self._early_load.entries and self._still_loading(head)
-                ):
-                    if prefix_bypass_left == 0:
-                        break
-                    prefix_bypass_left -= 1
+            # A lookup waiter or a walked-past head is parked, so each further
+            # head spends the bypass budget -- except an early load in flight,
+            # which is walked past for free (`_spends_bypass`, which the
+            # probes charge by too).
+            if len(prefix_waiters) > early_waiting and self._spends_bypass(
+                self.waiting[0]
+            ):
+                if prefix_bypass_left == 0:
+                    break
+                prefix_bypass_left -= 1
             seq = self.waiting.popleft()
             heads_left -= 1
 

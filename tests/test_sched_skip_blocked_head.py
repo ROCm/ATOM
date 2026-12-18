@@ -343,3 +343,30 @@ def test_entries_admission_cannot_take_still_spend_the_bound_past_a_walk(
     )
     assert prefillable and (pending, fresh) == (20, 1)
     assert _scheduled_ids(sched) == {first.id}
+
+
+def test_the_head_probe_spends_the_bound_past_a_walk_as_admission_does(
+    monkeypatch,
+):
+    """`_can_admit_head_prefill` charges the bound by Phase 2's rule
+    (`_spends_bypass`) once it walked past a blocked head: with a bound of 3
+    (`max_num_seqs` 3), three parked loads in flight between an HBM-short head
+    and a fitting request spend it, so admission takes nothing and the probe
+    reports no prefill."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=3))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))  # holds 8 of the 10 blocks
+    assert sched.schedule() is not None
+    big, small = _seq(16), _seq(4)
+    sched.add(big)
+    for _ in range(3):  # parked for a load still in flight
+        seq = _seq(4)
+        seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched.waiting.append(seq)
+    sched.add(small)
+    assert sched._prefix_bypass_limit() == 3
+    assert not sched._can_admit_head_prefill()
+    assert _scheduled_ids(sched) == set()
