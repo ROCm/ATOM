@@ -662,7 +662,7 @@ def test_the_transport_never_unpickles(tmp_path):
     client = coord_mod.CoordinatorClient(endpoint, "p0")
     try:
         raw.send(pickle.dumps(Payload()))
-        client.send({"t": "hello", "m": "p0", "inc": 1, "layout": None})
+        client.send({"t": "hello", "m": "p0", "inc": 1, "layout": _LAYOUT})
         deadline = time.monotonic() + 5
         replies = []
         while not replies and time.monotonic() < deadline:
@@ -675,6 +675,110 @@ def test_the_transport_never_unpickles(tmp_path):
         raw.close(0)
     assert not marker.exists()
     assert coord_mod._decode(pickle.dumps(Payload())) is None
+
+
+_LAYOUT = {"namespace": "ns", "world": 4, "chunk": 256, "draft_ranks": [3]}
+
+
+def test_a_member_introduces_the_store_layout():
+    hub = Hub(["p0"], FakeStore())
+    p0, _m0 = _member(hub, "p0")
+    lookup = p0._store_lookup
+    assert hub.core.layout == {
+        "namespace": lookup._namespace,
+        "world": lookup._world,
+        "chunk": CHUNK,
+        "draft_ranks": list(lookup.draft_ranks),
+    }
+
+
+def test_a_member_of_another_layout_is_refused_and_nothing_runs_before_one():
+    core = CoordinatorCore(["p0", "p1"], now=0.0, fence_s=0.0)
+    core._chunk(b"x" * 16).waiting.add("p0")  # would be probed
+    assert [a for a in core.tick(1.0) if a[0] != "send"] == []  # no layout yet
+    hello = {"t": "hello", "inc": 1}
+    assert (
+        core.on_message({**hello, "m": "p0", "layout": _LAYOUT}, 1.0)[0][2]["t"]
+        == "need_snap"
+    )
+    other = dict(_LAYOUT, world=8, draft_ranks=[6, 7])
+    for layout in (other, None, dict(_LAYOUT, draft_ranks=[4]), {"world": 4}):
+        [(_kind, member, reply)] = core.on_message(
+            {**hello, "m": "p1", "layout": layout}, 1.0
+        )
+        assert (member, reply["t"]) == ("p1", "reject")
+    assert core.stats["rejected_layout"] == 4
+    assert core.layout == _LAYOUT and core.members["p1"].incarnation is None
+
+
+def test_the_cli_takes_the_prefill_pools_json(monkeypatch):
+    """`--pools-json` is the prefill's `mooncake_store.pools`; the Store calls
+    are built from the first layout, over every pool, opening no client."""
+    import json
+
+    servers = []
+
+    class Server:
+        def __init__(self, bind, core, store=None, store_factory=None):
+            servers.append((bind, core, store, store_factory))
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(coord_mod, "CoordinatorServer", Server)
+    pools = {
+        f"rdma{k}": {
+            "master": f"10.0.0.1:{26051 + 100 * k}",
+            "metadata": f"http://10.0.0.1:{26080 + 100 * k}/metadata",
+        }
+        for k in range(4)
+    }
+    coord_mod.main(
+        [
+            "--bind=tcp://*:26999",
+            "--members=p0,p1",
+            "--pools-json=" + json.dumps(pools),
+            "--local-hostname=10.0.0.1",
+        ]
+    )
+    [(bind, core, store, factory)] = servers
+    assert bind == "tcp://*:26999" and store is None
+    assert set(core.members) == {"p0", "p1"}
+    ops = factory(_LAYOUT)
+    assert sorted(pool.pool.master for pool in ops.lookup._pools) == sorted(
+        pool["master"] for pool in pools.values()
+    )
+    assert all(pool.client is None for pool in ops.lookup._pools)  # lazy
+    keys, count = ops._keys([b"\x01" * 16])
+    assert count == 1 and len(keys) == 5  # 4 ranks + the draft rank's object
+    assert keys[0] == "ns/w0of4/" + "01" * 16
+    assert keys[-1].endswith("/w3of4/" + "01" * 16) and keys[-1] != keys[3]
+
+
+def test_the_server_builds_its_store_calls_on_the_first_store_call():
+    import time
+
+    built = []
+    store = FakeStore()
+
+    def factory(layout):
+        built.append(layout)
+        return store
+
+    core = CoordinatorCore(["p0"], now=time.monotonic(), fence_s=0.0)
+    server = coord_mod.CoordinatorServer(
+        "tcp://127.0.0.1:*", core, store_factory=factory
+    )
+    try:
+        server._apply(core.on_message({"t": "hello", "m": "p0", "inc": 1}, 0.0))
+        assert built == [] and server.store is None  # refused: no layout
+        core.on_message({"t": "hello", "m": "p0", "inc": 1, "layout": _LAYOUT}, 0.0)
+        assert built == []
+        server._apply([("probe", core._request("grant", []), [])])
+        assert built == [_LAYOUT] and server.store is store
+    finally:
+        server.stop()
+        server._work.put(("probe", 0, []))
 
 
 def test_incremental_without_a_coordinator_is_unchanged(monkeypatch):
@@ -703,7 +807,7 @@ def test_the_zmq_transport_round_trips():
     thread.start()
     client = coord_mod.CoordinatorClient(endpoint, "p0")
     try:
-        client.send({"t": "hello", "m": "p0", "inc": 1, "layout": None})
+        client.send({"t": "hello", "m": "p0", "inc": 1, "layout": _LAYOUT})
         deadline = time.monotonic() + 5
         replies = []
         while not replies and time.monotonic() < deadline:

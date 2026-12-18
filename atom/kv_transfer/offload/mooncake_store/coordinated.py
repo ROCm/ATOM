@@ -182,9 +182,14 @@ class CoordinatedStoreMixin:
             self.coordinator_stats["send_dropped"] += 1
 
     def _coord_hello(self, now: float | None = None) -> None:
+        # The Store's key layout, which the coordinator's probes and removes
+        # use (`coordinator.store_layout`): the same for every member.
+        lookup = self._store_lookup
         layout = {
-            "namespace": getattr(self, "_namespace", None),
+            "namespace": str(lookup._namespace),
+            "world": int(lookup._world),
             "chunk": int(self.chunk_size),
+            "draft_ranks": [int(rank) for rank in lookup.draft_ranks],
         }
         self._coord_events = []  # the snapshot that follows covers them
         self._coord_hello_at = time.monotonic() if now is None else now

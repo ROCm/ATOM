@@ -39,6 +39,10 @@ Rules (coord_design.md section 6, with the review gates):
   again after a backoff.
 * **Start fence.** No delete for ``fence_s`` after start: a previous
   coordinator's removes settle first.
+* **Layout from the members.** Each HELLO carries the Store key layout
+  (namespace, world, chunk tokens, draft ranks). The first one is adopted;
+  a member whose layout differs is refused. No probe or remove is issued
+  before a layout is known: the Store calls are built from it.
 
 `CoordinatorCore` is the whole policy, single threaded, with no I/O: it takes
 messages and Store results and returns actions (send, probe, remove), so it
@@ -107,6 +111,31 @@ class _Member:
     held: set = field(default_factory=set)
 
 
+def store_layout(value: Any) -> dict | None:
+    """A member's Store key layout, normalized; None if malformed."""
+    if not isinstance(value, dict):
+        return None
+    namespace, world = value.get("namespace"), value.get("world")
+    chunk, draft = value.get("chunk"), value.get("draft_ranks")
+    ints = (world, chunk, *(draft if isinstance(draft, list) else ["x"]))
+    if (
+        not isinstance(namespace, str)
+        or not namespace
+        or any(isinstance(v, bool) or not isinstance(v, int) for v in ints)
+        or world <= 0
+        or chunk <= 0
+        or any(not 0 <= rank < world for rank in draft)
+        or draft != list(range(draft[0], draft[-1] + 1) if draft else [])
+    ):
+        return None
+    return {
+        "namespace": namespace,
+        "world": world,
+        "chunk": chunk,
+        "draft_ranks": draft,
+    }
+
+
 class CoordinatorCore:
     """The coordinator's policy. Every method returns a list of actions:
     ``("send", member, message)``, ``("probe", request, digests)`` (a
@@ -164,13 +193,25 @@ class CoordinatorCore:
         return []
 
     def _hello(self, member: str, state: _Member, message: dict) -> list:
-        layout = message.get("layout")
-        if layout is not None:
-            if self.layout is None:
-                self.layout = layout
-            elif layout != self.layout:
-                self.stats["rejected_layout"] += 1
-                return [("send", member, {"t": "reject", "gen": self.generation})]
+        layout = store_layout(message.get("layout"))
+        if layout is None or (self.layout is not None and layout != self.layout):
+            self.stats["rejected_layout"] += 1
+            logger.error(
+                "store coordinator: member %s REFUSED: its Store layout %r %s",
+                member,
+                message.get("layout"),
+                (
+                    "is malformed"
+                    if layout is None
+                    else f"differs from the adopted {self.layout!r}"
+                ),
+            )
+            return [("send", member, {"t": "reject", "gen": self.generation})]
+        if self.layout is None:
+            self.layout = layout
+            logger.info(
+                "store coordinator: Store layout from member %s: %r", member, layout
+            )
         if message.get("inc") != state.incarnation:
             self._unsync(member, state)
             state.incarnation = message.get("inc")
@@ -334,6 +375,8 @@ class CoordinatorCore:
             message = self._grant()
             message.update(kinds)
             actions.append(("send", member, message))
+        if self.layout is None:
+            return actions  # no Store calls without the key layout
         to_probe_grant, to_probe_delete, to_verify = [], [], []
         dirty, self._dirty = self._dirty, set()
         for digest in list(self.chunks):
@@ -544,14 +587,22 @@ class CoordinatorClient:
 
 
 class CoordinatorServer:
-    """`CoordinatorCore` over a ZMQ ROUTER, its Store calls on a worker."""
+    """`CoordinatorCore` over a ZMQ ROUTER, its Store calls on a worker.
 
-    def __init__(self, bind: str, core: CoordinatorCore, store) -> None:
+    `store` (``probe`` / ``remove``), or None and `store_factory(layout)`
+    builds it from the first layout the core adopts."""
+
+    def __init__(
+        self, bind: str, core: CoordinatorCore, store=None, store_factory=None
+    ) -> None:
         import zmq
 
+        if store is None and store_factory is None:
+            raise ValueError("the coordinator server needs a store or a factory")
         self._zmq = zmq
         self.core = core
         self.store = store
+        self._store_factory = store_factory
         self._socket = zmq.Context.instance().socket(zmq.ROUTER)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.bind(bind)
@@ -579,6 +630,9 @@ class CoordinatorServer:
                 _kind, member, message = action
                 self._socket.send_multipart([member.encode(), _encode(message)])
             else:
+                if self.store is None:
+                    # The core issues Store calls only once a layout is known.
+                    self.store = self._store_factory(self.core.layout)
                 self._work.put(action)
 
     def run(self, *, poll_ms: int = 50) -> None:
@@ -669,47 +723,68 @@ class LookupStoreOps:
         return box
 
 
+def lookup_store_ops(pools: dict, local_hostname: str):
+    """A factory of the coordinator's Store calls over `pools` (RDMA device
+    -> {"master", "metadata"}, the prefill servers' ``mooncake_store.pools``):
+    every pool is asked, as a prefill's lookup asks them. The calls are master
+    RPCs over a tcp client that mounts no segment: no RDMA, no GPU."""
+    from types import SimpleNamespace
+
+    from atom.kv_transfer.offload.mooncake_store.config import _pools
+    from atom.kv_transfer.offload.mooncake_store.scheduler import _StoreLookup
+
+    by_device = _pools(pools)
+    cfg = SimpleNamespace(
+        store_masters=lambda: sorted(set(by_device.values())),
+        local_hostname=local_hostname,
+    )
+
+    def build(layout: dict) -> LookupStoreOps:
+        draft = layout["draft_ranks"]
+        lookup = _StoreLookup(
+            cfg,
+            namespace=layout["namespace"],
+            world=layout["world"],
+            chunk_tokens=layout["chunk"],
+            # Only the draft keys are asked of it; their ranks are the layout's.
+            draft_window=object() if draft else None,
+            draft_ranks=range(draft[0], draft[-1] + 1) if draft else range(0),
+        )
+        lookup._coevict = False
+        logger.info(
+            "store coordinator: Store calls on %d pool(s): %s",
+            len(lookup._pools),
+            ", ".join(pool.pool.master for pool in lookup._pools),
+        )
+        return LookupStoreOps(lookup)
+
+    return build
+
+
 def main(argv=None) -> None:
+    import json
+
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bind", required=True, help="e.g. tcp://*:26999")
     parser.add_argument("--members", required=True, help="comma-separated P ids")
-    parser.add_argument("--masters", required=True, help="comma-separated masters")
-    parser.add_argument("--metadata", required=True)
-    parser.add_argument("--namespace", required=True)
-    parser.add_argument("--world", type=int, required=True)
-    parser.add_argument("--chunk-tokens", type=int, default=256)
-    parser.add_argument("--draft-ranks", default="", help="e.g. 3 or 2,3")
-    parser.add_argument("--local-hostname", default="127.0.0.1")
+    parser.add_argument(
+        "--pools-json",
+        required=True,
+        help="the prefill servers' mooncake_store.pools object: "
+        '{"<rdma device>": {"master": "host:port", "metadata": "<url>"}, ...}',
+    )
+    parser.add_argument(
+        "--local-hostname",
+        required=True,
+        help="this host's address, as the Store clients register it",
+    )
     parser.add_argument("--fence-s", type=float, default=_FENCE_S)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-
-    from types import SimpleNamespace
-
-    from atom.kv_transfer.offload.mooncake_store.config import StorePool
-    from atom.kv_transfer.offload.mooncake_store.scheduler import _StoreLookup
-
-    cfg = SimpleNamespace(
-        store_masters=lambda: [
-            StorePool(master, args.metadata) for master in args.masters.split(",")
-        ],
-        local_hostname=args.local_hostname,
-    )
-    draft = [int(r) for r in args.draft_ranks.split(",") if r]
-    lookup = _StoreLookup(
-        cfg,
-        namespace=args.namespace,
-        world=args.world,
-        chunk_tokens=args.chunk_tokens,
-        draft_window=object() if draft else None,
-        draft_ranks=range(min(draft), max(draft) + 1) if draft else range(0),
-    )
-    lookup._coevict = False
-    now = time.monotonic()
-    core = CoordinatorCore(
-        [m for m in args.members.split(",") if m], now=now, fence_s=args.fence_s
-    )
-    CoordinatorServer(args.bind, core, LookupStoreOps(lookup)).run()
+    factory = lookup_store_ops(json.loads(args.pools_json), args.local_hostname)
+    members = [m for m in args.members.split(",") if m]
+    core = CoordinatorCore(members, now=time.monotonic(), fence_s=args.fence_s)
+    CoordinatorServer(args.bind, core, store_factory=factory).run()
 
 
 if __name__ == "__main__":
