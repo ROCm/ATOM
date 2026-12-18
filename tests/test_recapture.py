@@ -1878,6 +1878,7 @@ def test_tr_hybrid_skip_token_bucket_agrees_across_tp_ranks_during_recapture(
         barrier.wait(timeout=5.0)
         return tuple(max(a, b) for a, b in zip(votes[0], votes[1]))
 
+    monkeypatch.setattr(recapture_mod, "group_agree", lambda ok, group: True)
     monkeypatch.setattr(recapture_mod, "group_max_each", shared_group_max_each)
     monkeypatch.setattr(
         model_runner, "get_dp_group", lambda: SimpleNamespace(world_size=1)
