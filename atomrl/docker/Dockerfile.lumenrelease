@@ -74,13 +74,25 @@ ENV PYTHONPATH="/opt/aiter:${PYTHONPATH:-}"
 
 # Lumen + AtomRL dependencies. Install the two distributions separately so
 # ATOM's inference package does not absorb AtomRL's Ray/OmegaConf dependencies.
-RUN pip install -r /workspace/ATOM/atomrl/lumen/requirements.txt && \
+# Ray and OmegaConf are resolved on their own and Accelerate and AtomRL go in
+# without their dependencies, as in Dockerfile.release, so this layer's
+# resolution never reaches torch; the comparison at the end fails the build if
+# anything here replaced the base's PyTorch.
+RUN set -eux; \
+    torch_before="$(python -c 'import torch; print(torch.__version__)')"; \
+    pip install -r /workspace/ATOM/atomrl/lumen/requirements.txt; \
     pip install datasets "math_verify[antlr4_13_2]" safetensors \
-        'peft==0.21.2' 'accelerate==1.15.0' \
-        pytest pytest-xdist && \
-    cd /workspace/ATOM && \
-    pip install --no-build-isolation --no-deps -e . && \
-    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation -e ./atomrl
+        pytest pytest-xdist; \
+    pip install "ray[default]>=2.9" "omegaconf>=2.3,<2.4"; \
+    pip install --no-deps "accelerate>=1.16,<2" 'peft==0.21.2'; \
+    cd /workspace/ATOM; \
+    pip install --no-build-isolation --no-deps -e .; \
+    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation --no-deps -e ./atomrl; \
+    torch_after="$(python -c 'import torch; print(torch.__version__)')"; \
+    if [ "${torch_before}" != "${torch_after}" ]; then \
+      echo "FATAL: PyTorch changed: ${torch_before} -> ${torch_after}" >&2; \
+      exit 1; \
+    fi
 
 # Environment
 ENV PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH}"
