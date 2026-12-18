@@ -275,7 +275,7 @@
         <article role="main" id="furo-main-content">
           <section id="fsdp2-model-initialization">
 <h1>FSDP2 model initialization<a class="headerlink" href="#fsdp2-model-initialization" title="Link to this heading">¶</a></h1>
-<p>AtomRL’s distributed <code class="docutils literal notranslate"><span class="pre">full_shard</span></code> backend initializes Hugging Face models using
+<p>AtomRL’s distributed <code class="docutils literal notranslate"><span class="pre">full_shard</span></code> backend by default initializes Hugging Face models using
 the CPU/meta and full-state broadcast approach used by verl and miles.</p>
 <p>For models with <code class="docutils literal notranslate"><span class="pre">tie_word_embeddings=false</span></code>, rank zero loads the pretrained
 model on CPU while the other ranks call the same HF constructor under
@@ -312,9 +312,33 @@ The standalone async actor and OPD student also use the shared initialization
 entry point. Independent reference, teacher and model-reward workers still load
 full replicas. The speculative draft trainer currently selects <code class="docutils literal notranslate"><span class="pre">replicate</span></code>;
 that strategy intentionally retains complete weights per rank.</p>
-<p>This initialization does not convert HF files to DCP checkpoints. Existing
-<code class="docutils literal notranslate"><span class="pre">rank_*.pt</span></code> checkpoint recovery remains separate. A future direct DCP path must
-select its checkpoint before construction so that it can skip HF weight loading.</p>
+</section>
+<section id="optional-distributed-checkpoint-initialization">
+<h2>Optional distributed checkpoint initialization<a class="headerlink" href="#optional-distributed-checkpoint-initialization" title="Link to this heading">¶</a></h2>
+<p>Convert a local, unquantized Hugging Face safetensors model once. Use a new
+directory on storage readable by every training rank.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>atomrl.dcp_weights<span class="w"> </span>/shared/model<span class="w"> </span>/shared/model-dcp<span class="w"> </span>--chunk-mib<span class="w"> </span><span class="m">16</span>
+</pre></div>
+</div>
+<p>For either Ray or non-Ray FSDP2 actors, keep the matching HF configuration
+and tokenizer available and set the checkpoint path before trainer setup.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">policy</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">model_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/shared/model</span>
+<span class="w">  </span><span class="nt">training</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">fsdp_cfg</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">dcp_path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/shared/model-dcp</span>
+</pre></div>
+</div>
+<p>With distributed <code class="docutils literal notranslate"><span class="pre">full_shard</span></code>, each rank constructs the model from configuration
+on meta, wraps it with FSDP2 and loads the chunks intersecting its local shards.
+Rank zero synchronizes non-persistent buffers. Runtime parameter offload remains
+optional. Omit <code class="docutils literal notranslate"><span class="pre">dcp_path</span></code> to use the default HF broadcast loader.</p>
+<p>Use a trusted checkpoint with matching parameter names and shapes. Conversion
+needs disk space for another copy of the weights. Chunks target 16 MiB by
+default with at least one row per chunk. Smaller chunks can reduce redundant
+reads but increase metadata overhead. This path does not support adapters,
+quantized checkpoints or architecture-specific key remapping. Rollout model
+loading and recovery from <code class="docutils literal notranslate"><span class="pre">rank_*.pt</span></code> training checkpoints remain separate.</p>
 </section>
 </section>
 
@@ -375,6 +399,7 @@ select its checkpoint before construction so that it can skip HF weight loading.
             <ul>
 <li><a class="reference internal" href="#">FSDP2 model initialization</a><ul>
 <li><a class="reference internal" href="#requirements-and-migration">Requirements and migration</a></li>
+<li><a class="reference internal" href="#optional-distributed-checkpoint-initialization">Optional distributed checkpoint initialization</a></li>
 </ul>
 </li>
 </ul>
