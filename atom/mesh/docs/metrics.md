@@ -199,18 +199,22 @@ the least-loaded worker (`no_session`). Its branches:
   again does, and places it once more. Under `--atom-pd-rank-mapping-policy
   idx2idx`, a failed prefill also releases the decode pin, although the decode
   was never sent. HTTP, PD and ext_proc routing report failures. gRPC routing
-  reports a worker no connection can be made to and an ATOM worker's failure up
-  to its first answer; an ATOM prefill that answered its handoff early and then
+  reports a worker no connection can be made to and a worker's failure up to
+  its first answer; an ATOM prefill that answered its handoff early and then
   fails is reported until its decode's first answer, after which its failure
   ends the stream. With `--atom-grpc-session` an instance's Session that
   ends fails every request open on it, and each it had not answered yet
-  releases its session's pin: an engine that dies shows that way. gRPC routing
-  reports no failure of a request sent to a vLLM or SGLang worker: a call that
-  does not open is answered 400, as a request that could not be built, and a
-  later failure arrives in the stream. For HTTP and PD routing a body that
-  breaks after a successful status is not a failure, nor for gRPC a stream that
-  breaks after its first answer; ext_proc also reports an upstream reset or
-  timeout after the response started;
+  releases its session's pin: an engine that dies shows that way. A vLLM or
+  SGLang worker fails a call by its gRPC status, SGLang also by an error
+  message. A status that stands for a server error (`UNKNOWN`,
+  `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE`, `DATA_LOSS`)
+  and an error message that names no client error are failures; any other is
+  the request's own, answered 400 or with the status the message names, and
+  not retried. Of a vLLM or SGLang P/D pair, a leg whose call does not open is
+  reported, and what fails after it opened arrives in the stream. For HTTP and
+  PD routing a body that breaks after a successful status is not a failure, nor
+  for gRPC a stream that breaks after its first answer; ext_proc also reports
+  an upstream reset or timeout after the response started;
 - `expired`: the session was idle for more than `--session-affinity-ttl-secs`
   (120 minutes) and is placed again, still away from the workers it failed on
   since its last hit;

@@ -22,7 +22,7 @@ use crate::core::{Worker, WorkerLoadGuard, WorkerType};
 use crate::observability::route_trace;
 use crate::policies::LoadBalancingPolicy;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
-    ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
+    ProtoGenerateError, ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
 use crate::routers::prepare::generation_payload::{GenerationPayload, PdMetadata};
@@ -452,15 +452,66 @@ impl GrpcEngine {
         };
 
         ctx.sending(worker);
-        // Of this request no failure is told to the policy: a call that does not open is
-        // answered as a request that could not be built, and what fails later arrives
-        // in the stream.
-        let stream = client
-            .generate(proto_request)
-            .await
-            .map_err(|e| EngineError::RequestBuildFailed(e.to_string()))?;
+        // A call that does not open for the worker's reason is the worker's failure.
+        let opened = client.generate(proto_request).await;
+        let stream = opened
+            .map_err(|e| open_error(role, e))
+            .inspect_err(|e| ctx.failed(worker, e))?;
+        let source = ProtoStreamSource::new(stream, role);
+        match role {
+            // One worker's first answer is read before the dispatch returns, as ATOM's
+            // is: a failure up to it is the worker's, as a status is over HTTP.
+            ProtoErrorRole::Worker => {
+                let answered = source.answered().await;
+                Ok(TokenHandle::new(
+                    answered.inspect_err(|e| ctx.failed(worker, e))?,
+                ))
+            }
+            // A pair's legs are read by the merge: what fails after a leg opened
+            // arrives in its stream and is not told.
+            ProtoErrorRole::Prefill | ProtoErrorRole::Decode => Ok(TokenHandle::new(source)),
+        }
+    }
+}
 
-        Ok(TokenHandle::new(ProtoStreamSource::new(stream, role)))
+/// Whether a gRPC status stands for a server error: the codes that gRPC's HTTP mapping
+/// answers with a 5xx. Any other is the request's own, as a 4xx is over HTTP.
+fn is_server_status(code: tonic::Code) -> bool {
+    use tonic::Code;
+    matches!(
+        code,
+        Code::Unknown
+            | Code::DeadlineExceeded
+            | Code::Unimplemented
+            | Code::Internal
+            | Code::Unavailable
+            | Code::DataLoss
+    )
+}
+
+/// The status a vLLM or SGLang call ended with before its first answer, as the error of
+/// its `role`: the worker's failure where the status is a server's (the worker cannot be
+/// reached, refuses for now, failed), else a request that could not be built, a 400.
+fn call_error(role: ProtoErrorRole, status: tonic::Status) -> EngineError {
+    if !is_server_status(status.code()) {
+        return EngineError::RequestBuildFailed(status.to_string());
+    }
+    match role {
+        ProtoErrorRole::Worker => EngineError::Transport(status),
+        ProtoErrorRole::Prefill => EngineError::Prefill(status.to_string()),
+        ProtoErrorRole::Decode => EngineError::DecodeError(status.to_string()),
+    }
+}
+
+/// A call that did not open: by its status, or a request that could not be built where
+/// the client gives none.
+fn open_error(
+    role: ProtoErrorRole,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> EngineError {
+    match error.downcast::<tonic::Status>() {
+        Ok(status) => call_error(role, *status),
+        Err(other) => EngineError::RequestBuildFailed(other.to_string()),
     }
 }
 
@@ -477,6 +528,8 @@ pub(crate) enum ProtoErrorRole {
 pub(crate) struct ProtoStreamSource {
     stream: ProtoStream,
     role: ProtoErrorRole,
+    /// The first answer `answered` read, until the reader takes it.
+    first: Option<TokenChunk>,
     finished: bool,
 }
 
@@ -485,13 +538,37 @@ impl ProtoStreamSource {
         Self {
             stream,
             role,
+            first: None,
             finished: false,
         }
     }
 
-    fn classify_proto_error(&self, message: String) -> EngineError {
+    /// The stream once its worker has answered: its first chunk or Complete is kept for
+    /// the reader. A status or an error message in its place fails the call, as one
+    /// that did not open; so does a call that ends with no answer.
+    async fn answered(mut self) -> Result<Self, EngineError> {
+        let first = std::future::poll_fn(|cx| Pin::new(&mut self).poll_next(cx)).await;
+        match first {
+            Some(Ok(chunk)) => {
+                self.first = Some(chunk);
+                Ok(self)
+            }
+            // The call's own status, where it came after the response's headers.
+            Some(Err(EngineError::Transport(status))) => Err(call_error(self.role, status)),
+            Some(Err(error)) => Err(error),
+            None => Err(EngineError::DecodeIncomplete),
+        }
+    }
+
+    fn classify_proto_error(&self, error: &ProtoGenerateError) -> EngineError {
+        let message = error.message().to_string();
         match self.role {
-            ProtoErrorRole::Worker => EngineError::Transport(tonic::Status::internal(message)),
+            // One worker's own client error keeps its status, as over HTTP: the
+            // request's, not the worker's failure.
+            ProtoErrorRole::Worker => match error.http_status() {
+                Some(status) if status.is_client_error() => EngineError::Http { status, message },
+                _ => EngineError::Transport(tonic::Status::internal(message)),
+            },
             ProtoErrorRole::Prefill => EngineError::Prefill(message),
             ProtoErrorRole::Decode => EngineError::DecodeError(message),
         }
@@ -502,6 +579,9 @@ impl Stream for ProtoStreamSource {
     type Item = Result<TokenChunk, EngineError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(chunk) = self.first.take() {
+            return Poll::Ready(Some(Ok(chunk)));
+        }
         if self.finished {
             return Poll::Ready(None);
         }
@@ -540,7 +620,7 @@ impl Stream for ProtoStreamSource {
                     }
                     ProtoResponseVariant::Error(err) => {
                         self.finished = true;
-                        let engine_err = self.classify_proto_error(err.message().to_string());
+                        let engine_err = self.classify_proto_error(&err);
                         return Poll::Ready(Some(Err(engine_err)));
                     }
                     ProtoResponseVariant::None => continue,

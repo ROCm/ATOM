@@ -36,9 +36,8 @@ use crate::protocols::generate::GenerateRequest as GenerateBody;
 use crate::routers::grpc::engine::{
     worker_client_cache::GrpcClient, DispatchContext, GrpcEngine, PlanLoads,
 };
-use crate::routers::grpc::router::GrpcRouter;
 use crate::routers::prepare::{build_generate_payload, generation_payload::GenerationPayload};
-use crate::routers::test_mocks;
+use crate::routers::test_mocks::{self, sticky_grpc_router as sticky_router};
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{FinishReason, SeqTiming, TokenChunk};
 use crate::routers::RouterTrait;
@@ -920,23 +919,6 @@ fn refusing() -> (tokio::net::TcpSocket, String) {
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let url = format!("grpc://{}", socket.local_addr().unwrap());
     (socket, url)
-}
-
-/// The gRPC router over `workers`, which `dp_sticky` places for model "m".
-async fn sticky_router(workers: &[Arc<dyn Worker>]) -> GrpcRouter {
-    let context = test_mocks::app_context::app_context_with_router_config(Default::default());
-    let id = TokenizerRegistry::generate_id();
-    let tokenizer = || async { Ok(test_mocks::tokenizer()) };
-    let loaded = context.tokenizer_registry.load(&id, "m", "mock", tokenizer);
-    loaded.await.unwrap();
-    for worker in workers {
-        context.worker_registry.register(worker.clone());
-    }
-    let policy = context
-        .policy_registry
-        .on_worker_added("m", Some("dp_sticky"));
-    assert_eq!(policy.name(), "dp_sticky");
-    GrpcRouter::new(&context).await.unwrap()
 }
 
 /// A /generate request of `session` through `router`, to its response.
