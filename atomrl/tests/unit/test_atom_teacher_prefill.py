@@ -208,6 +208,8 @@ def test_teacher_reads_qwen35_text_backbone_weights(tmp_path):
             "lm_head.weight": head,
             "model.language_model.embed_tokens.weight": embed,
             "model.language_model.norm.weight": norm,
+            "auxiliary.embed_tokens.weight": torch.zeros_like(embed),
+            "auxiliary.model.norm.weight": torch.zeros_like(norm),
         },
         tmp_path / "model.safetensors",
     )
