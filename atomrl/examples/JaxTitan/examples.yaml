@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# jax-titan's JAX actor under AtomRL, and the torch run it is judged against.
+# configs/grpo_qwen3_8b_base_jax_titan_vllm_tp4.yaml is the baseline below with
+# the JAX actor in place of FSDP2; it needs the JAX image's Ray node in the
+# cluster (see its header), which run.sh does not start, so only the baseline
+# is described here. jax-titan's scripts/atomrl_run.sh runs the JAX one.
+
+defaults:
+  image: release
+  command: bash {examples}/GRPO/run_grpo.sh
+  nodes: 1
+  tier: long
+  status: unvalidated
+  prepare: python3 {examples}/DAPO/tools/prepare_data.py --data-root {data_root} --models Qwen3-8B-Base
+  requires:
+    - models/Qwen3-8B-Base
+    - data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet
+    - data_cached/qwen3-8b-maxprompt1024/aime-2024.filtered.parquet
+  env:
+    MODE: longrun
+    BACKEND: vllm
+    CONFIG_OVERRIDE: "{config}"
+    MODEL_PATH: "{data_root}/models/Qwen3-8B-Base"
+    TRAIN_FILE: "{data_root}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet"
+    VAL_FILE: "{data_root}/data_cached/qwen3-8b-maxprompt1024/aime-2024.filtered.parquet"
+    CKPT_DIR: "{data_root}/ckpts/atomrl-examples/{id}"
+    RESUME_OVERRIDE: "false"
+    WEIGHT_SYNC_BACKEND: shared_folder
+    WANDB_MODE: disabled
+    NCCL_DEBUG: WARN
+
+examples:
+  - id: jax-titan-baseline-qwen3-8b
+    title: "Qwen3-8B-Base GRPO, FSDP2 x 4 + vLLM TP4 on one node, shared-folder sync: the JAX actor's torch baseline"
+    notes: >-
+      Reward must rise by more than the spread of two full runs; the JAX run is
+      then held to that spread with the same data, seeds and hyperparameters.
+    smoke:
+      config: configs/grpo_qwen3_8b_base_fsdp2x4_vllm_tp4.yaml
+      steps: 3
+      timeout_min: 90
+      checks:
+        step: 3
+        metrics:
+          - {name: reward/mean, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_8b_base_fsdp2x4_vllm_tp4.yaml
+      steps: 60
+      timeout_min: 720
+      stall_min: 60
+      checks:
+        step: 60
+        metrics:
+          - {name: reward/mean, info: true}
+          - {name: reward/accuracy, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}

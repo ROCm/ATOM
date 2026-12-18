@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# jax-titan's JAX actor under AtomRL: grpo_qwen3_8b_base_fsdp2x4_vllm_tp4.yaml
+# with jax-titan's JaxActorWorker (entry point actor.jax_titan) in place of the
+# FSDP2 actor, and so without policy.training_backend, which picks the built-in
+# actor's engine. Nothing else changes, so the two runs compare reward,
+# validation accuracy, the rollout mismatch and the step breakdown directly.
+#
+# One JAX process drives the 4 trainer GPUs from an image with JAX, MaxText,
+# jax-titan, AtomRL, Ray and a CPU torch, as one data-parallel rank to AtomRL.
+# Its Ray node joins the cluster of AtomRL's image (driver and vLLM) with the
+# trainer GPUs and the custom resource that places the actor there:
+#
+#   ray start --address=<head>:6379 --num-gpus=4 --resources='{"jax_trainer": 1}'
+#
+# jax-titan's scripts/atomrl_run.sh starts that cluster on one node, from its
+# two images, and runs this config. The two images share Ray, Python and the
+# shared folder below. The trainer's
+# starting weights are a MaxText checkpoint of policy.model_name, converted in
+# the JAX image; MAXTEXT_CKPT names its 0/items directory, as the JAX image sees
+# it, in the driver's environment:
+#
+#   python3 -m maxtext.checkpoint_conversion.to_maxtext maxtext/configs/base.yml \
+#     model_name=qwen3-8b scan_layers=True hardware=cpu skip_jax_distributed_system=True \
+#     base_output_directory=<dir> --hf_model_path=$DATA_ROOT/models/Qwen3-8B-Base
+#
+# Qwen3-0.6B-Base, the first model to run: policy.model_name as in the baseline,
+# assembly.role_options.actor.maxtext_model=qwen3-0.6b and its own checkpoint.
+
+cluster:
+  num_nodes: 1
+  gpus_per_node: 8
+
+weight_sync:
+  backend: shared_folder
+  # Every process that writes or reloads the weights sees this path; for two
+  # containers, mount it in both (with --ipc=host they share /dev/shm).
+  shared_folder: "${oc.env:ATOMRL_SHARED_WEIGHTS,/dev/shm/atomrl_shared_weights}"
+  timeout_s: 900
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    ref_in_actor: false
+    actor:
+      num_workers: 1
+      gpus_per_worker: 4
+      resources: {jax_trainer: 1}
+      dispatch_mode: dp_compute_proto
+    rollout:
+      num_workers: 4
+
+assembly:
+  role_impl_keys:
+    actor: actor.jax_titan
+  role_options:
+    actor:
+      maxtext_model: qwen3-8b
+      load_parameters_path: "${oc.env:MAXTEXT_CKPT}"
+
+policy:
+  model_name: "${oc.env:DATA_ROOT}/models/Qwen3-8B-Base"
+  generation_backend: vllm
+  max_total_sequence_length: 4096
+  max_response_length: 3072
+  max_prompt_length: 1024
+  train_global_batch_size: 512          # 32 prompts x 16 generations
+  gen_batch_size: 0
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 16384
+  learning_rate: 1.0e-6
+  lr_warmup_steps: 10
+  weight_decay: 0.1
+  max_grad_norm: 1.0
+  lr_decay_style: constant
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  training:
+    optimizer_dtype: bf16               # compute dtype; master weights stay fp32
+    fsdp_cfg:
+      param_offload: false
+      optimizer_offload: false
+      reshard_after_forward: true
+  generation:
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.85
+      max_model_len: 4096
+      dtype: bfloat16
+      enforce_eager: false
+      enable_chunked_prefill: true
+      max_num_batched_tokens: 16384
+      max_num_seqs: 256
+      quantization: ""
+      calculate_log_probs: true
+      enable_sleep_mode: false          # the rollout GPUs are its own
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  force_on_policy_ratio: false
+  loss_agg_mode: token-mean
+  clip_ratio: 0.2
+  clip_ratio_high: 0.28
+  grpo:
+    num_generations: 16
+    kl_coeff: 0.0
+    clip_ratio: 0.2
+    num_ppo_epochs: 1
+    num_mini_batches: 1
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: token
+    rollout_is_threshold: 2.0
+    rollout_is_batch_normalize: false
+
+moe:
+  r3:
+    enabled: false
+
+reward:
+  scorer: dapo
+  num_workers: 8
+  dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet"
+  shuffle: true
+  shuffle_seed: 42
+
+val_dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt1024/aime-2024.filtered.parquet"
+val_steps: 10
+val_batch_size: 0
+eval:
+  enabled: false
+  num_samples: 0
+
+checkpointing:
+  checkpoint_dir: ""
+  save_steps: 100000
+  save_total_limit: 0
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 60
+seed: 42

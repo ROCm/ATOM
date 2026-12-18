@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -18,4 +19,11 @@ class RuntimeAssemblyConfig:
     topology: str = "decoupled"
     strict_policy: bool = True
     use_new_assembler: bool = True
+    # Role -> worker implementation key, such as {"actor": "actor.jax_titan"}:
+    # a built-in binding, a key another package declares under the
+    # atomrl.worker_roles entry-point group, or a qualified "module:Class".
     role_impl_keys: dict[str, str] = field(default_factory=dict)
+    # Role -> settings passed untouched to that role's worker class, which reads
+    # them from its config under assembly.role_options.<role>; an external
+    # actor's model, checkpoint and the like.
+    role_options: dict[str, dict[str, Any]] = field(default_factory=dict)

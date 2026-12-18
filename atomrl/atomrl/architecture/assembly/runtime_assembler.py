@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from atomrl.architecture.assembly.default_bindings import register_default_bindings
 from atomrl.architecture.assembly.policy_validator import validate_backend_policy
@@ -16,6 +17,7 @@ from atomrl.architecture.registry.component_registries import (
     training_backend_registry,
     worker_role_registry,
 )
+from atomrl.architecture.registry.entry_points import WORKER_ROLES, resolve
 from atomrl.core.config import AtomRLConfig
 
 
@@ -44,8 +46,8 @@ class RuntimeAssembler:
         trainer_key = self._resolve_trainer_key()
 
         graph = RuntimeGraph(
-            actor_worker_cls=worker_role_registry.get(actor_key),
-            rollout_worker_cls=worker_role_registry.get(rollout_key),
+            actor_worker_cls=resolve(worker_role_registry, WORKER_ROLES, actor_key),
+            rollout_worker_cls=resolve(worker_role_registry, WORKER_ROLES, rollout_key),
             trainer_cls=trainer_registry.get(trainer_key),
             training_backend_cls=training_backend_registry.get(
                 self.config.assembly.training_backend
@@ -55,6 +57,17 @@ class RuntimeAssembler:
             ),
         )
         return graph.__dict__
+
+    def build_trainer(self) -> Any:
+        """The trainer the graph selects. The RL trainer runs the graph's actor
+        class rather than resolving it again."""
+        from atomrl.trainer.rl_trainer import RLTrainer
+
+        graph = self.build_graph()
+        trainer_cls = graph["trainer_cls"]
+        if issubclass(trainer_cls, RLTrainer):
+            return trainer_cls(self.config, actor_cls=graph["actor_worker_cls"])
+        return trainer_cls(self.config)
 
     def _resolve_trainer_key(self) -> str:
         algo = self.config.algorithm.name.lower()
