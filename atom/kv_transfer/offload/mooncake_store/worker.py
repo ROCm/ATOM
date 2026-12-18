@@ -113,6 +113,13 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         # Places the taint marker in this worker's Store; and when a load
         # next looks for one there (`_load_refusal`).
         self._taint_marker: TaintMarker | None = None
+        if self._store_cfg.save_policy == "lazy" and not self._early_release:
+            # A lazy demotion ends on the store terminal, which only early
+            # block release reports (`_record_store_terminal`).
+            raise ValueError(
+                f"mooncake_store.save_policy 'lazy' needs early block release "
+                f"on the worker; {type(self).__name__} has it off"
+            )
 
     # -- the backend ------------------------------------------------------
     @classmethod

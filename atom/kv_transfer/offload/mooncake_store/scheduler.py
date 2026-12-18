@@ -17,6 +17,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -107,6 +108,44 @@ class _PoolLookups:
 _FOUND_IMAGES_CAP = 4096
 
 
+@dataclass(frozen=True)
+class ChunkPresence:
+    """A Store lookup's answer for a lazy tier (`mooncake_store.lazy`): which
+    of a prompt's chunks the Store holds, rank by rank, rather than the run
+    from chunk 0 an eager tier's hit is.
+
+    ``ranks[r][i]`` is rank ``r``'s object of chunk ``i``: `PRESENT`, `ABSENT`
+    (a pool answered and none holds it) or `UNANSWERED` (no pool answered).
+    ``asked_at`` is when the query left (``time.monotonic()``): every chunk
+    found present holds a read lease from then (`_StoreLookup.lookup`).
+    """
+
+    PRESENT = 1
+    ABSENT = 0
+    UNANSWERED = 2
+
+    chunks: int
+    ranks: tuple[bytes, ...]
+    asked_at: float
+
+    @classmethod
+    def from_codes(
+        cls, codes: list[int | None], world: int, chunks: int, asked_at: float
+    ) -> ChunkPresence:
+        """From `_StoreLookup._ask`'s merged codes of `_rank_keys` order."""
+        mapped = bytes(
+            cls.UNANSWERED if code is None else (cls.PRESENT if code == 1 else 0)
+            for code in codes
+        )
+        return cls(
+            chunks=chunks,
+            ranks=tuple(
+                mapped[rank * chunks : (rank + 1) * chunks] for rank in range(world)
+            ),
+            asked_at=asked_at,
+        )
+
+
 class _StoreLookup(StoreLookupBase):
     """The chunked scheduler's lookup client, answered by the Store's masters.
 
@@ -142,9 +181,13 @@ class _StoreLookup(StoreLookupBase):
         namespace: str,
         world: int,
         chunk_tokens: int,
+        presence: bool = False,
     ) -> None:
         super().__init__(namespace=namespace, world=world, chunk_tokens=chunk_tokens)
         self._cfg = cfg
+        # A lazy tier's lookups answer a `ChunkPresence`, which the scheduler
+        # reads from wherever the HBM hit ends (`mooncake_store.lazy`).
+        self._presence = bool(presence)
         # Exact while every server on these pools puts each rank on the same
         # NIC; see the offload README for what a different placement costs.
         self._pools = [_PoolLookups(pool) for pool in cfg.store_masters()]
@@ -162,8 +205,12 @@ class _StoreLookup(StoreLookupBase):
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         self._found_lock = threading.Lock()
 
-    def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
-        """Tokens of ``seq``'s prompt prefix the Store holds on every rank.
+    def lookup(
+        self, seq: Any, lookup_id: str | None = None
+    ) -> int | ChunkPresence | None:
+        """Tokens of ``seq``'s prompt prefix the Store holds on every rank; for
+        a lazy tier, which chunks each rank's objects are present for
+        (`ChunkPresence`).
 
         None, not 0, when the Store did not answer -- no pool reached, or the
         keys no pool answered decide the hit: the scheduler retries a
@@ -180,10 +227,14 @@ class _StoreLookup(StoreLookupBase):
         keys = self._rank_keys(hashes, 0, chunks)
         probe = self.image_probe
         images, image_keys = probe.keys(seq) if probe is not None else ([], [])
+        asked_at = time.monotonic()
         merged = self._ask(keys + image_keys)
         if merged is None:
             return None
         merged, image_codes = merged[: len(keys)], merged[len(keys) :]
+        if self._presence:
+            # The scheduler counts it once it knows where the HBM hit ends.
+            return ChunkPresence.from_codes(merged, self._world, chunks, asked_at)
         # Per rank, the run of chunks from chunk 0 some pool holds: at least
         # `held` (an unanswered key counts as absent), at most `bound` (as
         # present).
@@ -218,6 +269,12 @@ class _StoreLookup(StoreLookupBase):
                 while len(self._found_images) > _FOUND_IMAGES_CAP:
                     self._found_images.popitem(last=False)
         return hit
+
+    @property
+    def tainted(self) -> bool:
+        """Whether a pool carries the taint marker: it holds nothing for the
+        lookups from then on."""
+        return any(pool.tainted for pool in self._pools)
 
     def take_found_images(self, lookup_id: str) -> list[int]:
         """The state images `lookup_id`'s last lookup found, once."""
@@ -426,6 +483,8 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     """Chunked offload scheduling with the Mooncake Store as the tier."""
 
     LABEL = "Mooncake Store offload"
+    # Whether lookups answer a `ChunkPresence` instead of a hit (a lazy tier).
+    lookup_answers_presence = False
     # It answers `lookup_ready`, so the scheduler may start its loads early.
     supports_early_load = True
     # Whether a load may park on its lease renewal (`ATOM_STORE_ASYNC_RENEW`).
@@ -455,7 +514,11 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             world=world,
             lookup_client=AsyncStoreLookup(
                 _StoreLookup(
-                    cfg, namespace=namespace, world=world, chunk_tokens=cfg.chunk_tokens
+                    cfg,
+                    namespace=namespace,
+                    world=world,
+                    chunk_tokens=cfg.chunk_tokens,
+                    presence=self.lookup_answers_presence,
                 )
             ),
             endpoint="masters=" + ",".join(pool.master for pool in cfg.store_masters()),
@@ -653,6 +716,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
 
 
 __all__ = [
+    "ChunkPresence",
     "MooncakeStoreOffloadScheduler",
     "monotonic_clock_id",
     "prompt_chunk_hashes",

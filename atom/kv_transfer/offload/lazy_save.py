@@ -76,6 +76,16 @@ The shell builds :class:`LazyOffloadScheduler` for the layouts whose scheduler
 is the dense one (dense and MiniMax-M3), with a worker that stores a
 `PrehashedSave`: :class:`LazyDenseOffloadConnector`, or M3's own.
 
+Backends. :class:`LazySaveSchedulerMixin` is the policy above, whatever the
+tier; a backend's scheduler mixes it in and answers its hooks: what else the
+tier needs at startup (`_check_lazy_backend`), how a block's chunk is named in
+the tier (`_lazy_chunk_keys`), the request that stores a demotion
+(`_lazy_demotion_request`), the tier's size (`_lazy_tier_room_chunks`), what a
+stored demotion tells the tier's other bookkeeping (`_lazy_chunks_stored`),
+whether a prompt salted by its media is keyed at all (`_lazy_skips_salted`)
+and how long demotions pause after a failure (`_lazy_failure_backoff_s`).
+LMCache's answers are :class:`LazyOffloadScheduler`'s.
+
 Where it falls short:
 
 * Dirty blocks outlive clean ones, hotter ones included: HBM keeps what the
@@ -140,12 +150,58 @@ _DUP_RECLAIM_HELD_SHARE = 0.25
 class LazySaveSchedulerMixin:
     """Scheduler half of ``save_policy: lazy`` (see the module doc).
 
-    Mixed in ahead of a ``PrehashedSaveSchedulerMixin`` scheduler; call
-    :meth:`_init_lazy_save` at the end of ``__init__``. The worker is the
-    prehashed one, unchanged.
+    Mixed in ahead of a backend's ``ChunkedOffloadSchedulerBase`` scheduler,
+    which answers the hooks below; call :meth:`_init_lazy_save` at the end of
+    ``__init__``. The worker stores a demotion as the request
+    `_lazy_demotion_request` builds.
     """
 
     needs_hbm_probe_before_lookup = True
+    # The backend's: the prefix of each demotion's request id (module doc); how
+    # logs name the policy, the tier and what holds its chunks; and the
+    # setting that sizes a chunk.
+    _DEMOTION_REQ_ID: str
+    _LAZY_LABEL: str
+    _LAZY_TIER: str
+    _LAZY_TIER_HOLDER: str
+    _LAZY_CHUNK_SETTING: str
+    # What duplicate-first does (`_reclaim_dup`), as the startup line says it.
+    _DUP_FIRST_MODE = "duplicate-first tier eviction on"
+
+    # -- the backend's hooks -------------------------------------------------
+    def _check_lazy_backend(self) -> None:
+        """Refuse, at startup, what the tier cannot run lazy saves on."""
+        raise NotImplementedError
+
+    def _lazy_chunk_keys(self, seq, n_chunks: int):
+        """The tier's names of `seq`'s first `n_chunks` prompt chunks, one per
+        block (hashable, as `_block_keys` keeps them)."""
+        raise NotImplementedError
+
+    def _lazy_demotion_request(
+        self, operation, block_ids: list[int], chunk_keys: list, now: float
+    ) -> LMCacheReqMeta:
+        """The request that stores `block_ids[i]` as chunk `chunk_keys[i]`,
+        reported failed unless the tier then holds every one. `now` is the
+        dispatch time the demotion's abandon clock starts at."""
+        raise NotImplementedError
+
+    def _lazy_tier_room_chunks(self) -> int | None:
+        """The chunks the tier holds before it evicts, None if unknown."""
+        raise NotImplementedError
+
+    def _lazy_chunks_stored(self, chunk_keys) -> None:
+        """A demotion of `chunk_keys` reported stored on every rank."""
+
+    def _lazy_skips_salted(self, seq) -> bool:
+        """Whether `seq`'s blocks go unkeyed because its media salted them."""
+        return getattr(seq, "cache_seed", -1) != -1
+
+    def _lazy_failure_backoff_s(self, failures_in_a_row: int) -> float:
+        """Seconds no demotion starts after a failed one: the
+        `failures_in_a_row`-th since one was stored, demotions in flight
+        together counting once."""
+        return _DEMOTION_BACKOFF_S
 
     def _init_lazy_save(self) -> None:
         chunk = int(self.chunk_size)
@@ -157,42 +213,18 @@ class LazySaveSchedulerMixin:
         # size, and the worker maps chunks onto that same grid.
         if chunk != self.virtual_block_size:
             raise ValueError(
-                f"save_policy 'lazy' stores one LMCache chunk per KV block: the "
-                f"LMCache chunk size ({chunk}) must equal the tokens a block "
-                f"spans ({self.virtual_block_size}: the block size, times the "
-                f"DCP size under DCP)"
+                f"save_policy 'lazy' stores one {self._LAZY_TIER} chunk per KV "
+                f"block: the {self._LAZY_CHUNK_SETTING} ({chunk}) must equal the "
+                f"tokens a block spans ({self.virtual_block_size}: the block "
+                f"size, times the DCP size under DCP)"
             )
-        if not self._prehashed:
-            raise ValueError(
-                "save_policy 'lazy' needs prehashed saves "
-                "(ATOM_OFFLOAD_PREHASHED_SAVE=1), which are off (with the flag "
-                "set, the 'ATOM_OFFLOAD_PREHASHED_SAVE ignored' line above says "
-                "why)"
-            )
-        kvc = getattr(self._config, "kv_transfer_config", None)
-        if getattr(offcfg.build_lmcache_config(kvc), "enable_kv_events", False):
-            raise ValueError(
-                "save_policy 'lazy' cannot emit LMCache KV events: a demotion "
-                "stores blocks of many prefixes as one save, whose events would "
-                "name the wrong parents and tokens"
-            )
-        # Checked now rather than on the first prompt (`_prefix_chunk_hashes`):
-        # a demotion has no token path to fall back to, so a mismatch found
-        # while serving would leave the tier empty.
-        tokens = list(range(2 * chunk))
-        chain: list[int] = []
-        self._extend_prehash_chain(chain, tokens, 2)
-        if not self._verify_prehash_chain(tokens, chain, 2):
-            raise ValueError(
-                "save_policy 'lazy': the scheduler's chunk hashes do not match "
-                "LMCache's"
-            )
+        self._check_lazy_backend()
         # No request saves its prompt: the save tracker, the save loop and the
         # deferred free all follow `_do_save`.
         self._do_save = False
-        # Pool block id -> (GPU block hash, LMCache chunk hash, saved): one
+        # Pool block id -> (GPU block hash, the tier's chunk key, saved): one
         # entry per block at most, valid while the block has that hash.
-        self._block_keys: dict[int, tuple[int, int, bool]] = {}
+        self._block_keys: dict[int, tuple[int, object, bool]] = {}
         # sid -> (seq, first chunk, end chunk) a finished load filled from the
         # tier; their GPU hashes are published only when the request wakes.
         self._loaded_chunks: dict[str, tuple[object, int, int]] = {}
@@ -207,6 +239,11 @@ class LazySaveSchedulerMixin:
         # when a look is owed.
         self._looked_at: tuple[int, int, int, int | None] | None = None
         self._backoff_until = 0.0
+        # Failed demotions since one was stored (`_lazy_failure_backoff_s`),
+        # and when the last of them counted: one fault fails every demotion in
+        # flight when it strikes, and only a demotion sent after that counts.
+        self._demotion_failures_in_a_row = 0
+        self._failure_counted_at = float("-inf")
         # Demotions reported failed (the tier refused one of their chunks, a
         # fence or an unhealthy engine): their blocks stay dirty.
         self.total_lazy_demotions_failed = 0
@@ -249,8 +286,8 @@ class LazySaveSchedulerMixin:
         self._dup_rate = float(envs.ATOM_OFFLOAD_LAZY_DUP_FIRST_RATE)
         self._dup_first = bool(envs.ATOM_OFFLOAD_LAZY_DUP_FIRST) and self._dup_rate > 0
         self._dups: OrderedDict[int, None] = OrderedDict()
-        horizon = offcfg.lmcache_tier_horizon_tokens(self._config)
-        self._tier_room = 0 if horizon is None else horizon // chunk
+        room = self._lazy_tier_room_chunks()
+        self._tier_room = 0 if room is None else room
         self._dup_owed = 0.0
         self.total_lazy_dups_reclaimed = 0
 
@@ -266,10 +303,12 @@ class LazySaveSchedulerMixin:
         super().bind_block_manager(block_manager)
         if self._dup_first:
             logger.info(
-                "LMCache lazy: duplicate-first tier eviction on (%.2f reclaimed "
+                "%s: %s (%.2f reclaimed "
                 "per stored chunk once the tier holds %d chunks, while at most "
                 "%d blocks are held; ATOM_OFFLOAD_LAZY_DUP_FIRST=0 keeps every "
                 "copy)",
+                self._LAZY_LABEL,
+                self._DUP_FIRST_MODE,
                 self._dup_rate,
                 self._tier_room,
                 int(_DUP_RECLAIM_HELD_SHARE * block_manager.kv.num_blocks),
@@ -301,7 +340,7 @@ class LazySaveSchedulerMixin:
         hash, unsaved, held content HBM evicted that the tier never got.
         """
         loaded = self._loaded_chunks.pop(str(seq.id), None)
-        if getattr(seq, "cache_seed", -1) != -1:
+        if self._lazy_skips_salted(seq):
             # A multimodal prompt's blocks hold KV its media seeded, which
             # token-hashed tier keys cannot tell apart.
             self._perf_bump("lazy_skipped_salted")
@@ -316,7 +355,7 @@ class LazySaveSchedulerMixin:
         # window that reaches the protected queue.
         self._looked_at = None
         first, end = loaded[1:] if loaded is not None and loaded[0] is seq else (0, 0)
-        chain = self._prefix_chunk_hashes(seq, n)
+        chain = self._lazy_chunk_keys(seq, n)
         pool = self._block_manager.kv
         blocks, indexed = pool.blocks, pool.index_get
         keys = self._block_keys
@@ -478,20 +517,11 @@ class LazySaveSchedulerMixin:
             for block_id in block_ids:
                 pool.claim_unreused(block_id)
             nonce = self._save_nonce
-            operation = SaveOperationId(f"{_DEMOTION_REQ_ID}-{nonce}", nonce)
+            operation = SaveOperationId(f"{self._DEMOTION_REQ_ID}-{nonce}", nonce)
             self._save_nonce += 1
             meta.add_request(
-                LMCacheReqMeta(
-                    req_id=operation.req_id,
-                    token_ids=[],
-                    block_ids=block_ids,
-                    save_spec=SaveSpec(skip_leading_tokens=0),
-                    save_operation=operation,
-                    prehashed_save=PrehashedSave(
-                        start=0,
-                        hashes=tuple(h for _, h in batch),
-                        must_store_all=True,
-                    ),
+                self._lazy_demotion_request(
+                    operation, block_ids, [h for _, h in batch], now
                 )
             )
             self._demotions[operation] = (block_ids, now)
@@ -539,7 +569,6 @@ class LazySaveSchedulerMixin:
         owed = self._dup_owed + self._dup_rate * stored
         dups, keys = self._dups, self._block_keys
         blocks, indexed = pool.blocks, pool.index_get
-        cold = meta.tier_cold_chunks
         while owed >= 1 and dups:
             block_id, _ = dups.popitem(last=True)
             key = keys.get(block_id)
@@ -552,14 +581,20 @@ class LazySaveSchedulerMixin:
             if key[0] != h or indexed(h) != block_id:
                 self._perf_bump("lazy_dup_stale")
                 continue
-            keys[block_id] = (h, key[1], False)
-            cold.append(key[1])
+            self._reclaim_dup(meta, block_id, h, key[1])
             owed -= 1
-            self.total_lazy_dups_reclaimed += 1
         if owed >= 1:
             self._perf_bump("lazy_dup_none_left")
         # No duplicate left owes nothing.
         self._dup_owed = owed if dups else 0.0
+
+    def _reclaim_dup(self, meta, block_id: int, h: int, chunk_key) -> None:
+        """Reclaim one duplicate `_reclaim_dups` picked: key its block unsaved
+        and name its chunk in `meta`, so this build's stores evict that copy
+        first. A backend that cannot reorder its tier only counts it."""
+        self._block_keys[block_id] = (h, chunk_key, False)
+        meta.tier_cold_chunks.append(chunk_key)
+        self.total_lazy_dups_reclaimed += 1
 
     def _warn_evicted_unsaved(self, pool) -> None:
         """At most one line a minute while dirty blocks are being lost."""
@@ -568,9 +603,10 @@ class LazySaveSchedulerMixin:
         if pool.blocks_evicted_dirty == count or now - at < 60.0:
             return
         logger.warning(
-            "LMCache lazy: %d unsaved blocks evicted from HBM since the last "
+            "%s: %d unsaved blocks evicted from HBM since the last "
             "report (no clean block left to evict); %d held, %d demotions "
             "failed so far",
+            self._LAZY_LABEL,
             pool.blocks_evicted_dirty - count,
             pool.num_held,
             self.total_lazy_demotions_failed,
@@ -587,8 +623,9 @@ class LazySaveSchedulerMixin:
         for operation, (block_ids, at) in list(self._demotions.items()):
             if now - at >= timeout:
                 logger.warning(
-                    "LMCache lazy demotion %s of %d blocks did not report in "
+                    "%s demotion %s of %d blocks did not report in "
                     "%.0fs; unpinning it unsaved",
+                    self._LAZY_LABEL,
                     operation,
                     len(block_ids),
                     timeout,
@@ -606,8 +643,8 @@ class LazySaveSchedulerMixin:
             for block_id in block_ids:
                 keys[block_id] = (*keys[block_id][:2], True)
             self._tier_room = max(0, self._tier_room - len(block_ids))
-            if self._tier_index is not None:
-                self._tier_index.touch(keys[block_id][1] for block_id in block_ids)
+            self._demotion_failures_in_a_row = 0
+            self._lazy_chunks_stored([keys[block_id][1] for block_id in block_ids])
             self._finish_save_statistics(operation)
         else:
             self._cancel_save_statistics(operation)
@@ -626,20 +663,30 @@ class LazySaveSchedulerMixin:
             or completion.operation_id not in self._demotions
         ):
             return super().connector_completion(completion)
-        self._end_demotion(completion.operation_id, stored=completion.succeeded)
+        operation = completion.operation_id
+        dispatched_at = self._demotions[operation][1]
+        self._end_demotion(operation, stored=completion.succeeded)
         if not completion.succeeded:
             self.total_lazy_demotions_failed += 1
+            if dispatched_at > self._failure_counted_at:
+                self._demotion_failures_in_a_row += 1
+                self._failure_counted_at = time.monotonic()
+            backoff = self._lazy_failure_backoff_s(
+                max(1, self._demotion_failures_in_a_row)
+            )
             failed = self.total_lazy_demotions_failed
             if failed & (failed - 1) == 0:
                 # The 1st, 2nd, 4th, ...: a line, not a line per demotion.
                 logger.warning(
-                    "LMCache lazy demotion failed (%d so far): the CPU tier "
+                    "%s demotion failed (%d so far): %s "
                     "refused a chunk or the store failed; its blocks stay "
                     "unsaved and demotions pause %.0fs",
+                    self._LAZY_LABEL,
                     failed,
-                    _DEMOTION_BACKOFF_S,
+                    self._LAZY_TIER_HOLDER,
+                    backoff,
                 )
-            self._backoff_until = time.monotonic() + _DEMOTION_BACKOFF_S
+            self._backoff_until = time.monotonic() + backoff
         # Handled, and no request's save terminal.
         return None
 
@@ -662,10 +709,71 @@ class LazyOffloadScheduler(
     the dense scheduler: it sees token counts, block tables and the tier's
     answers, never the KV bytes a layout's worker moves."""
 
+    _DEMOTION_REQ_ID = _DEMOTION_REQ_ID
+    _LAZY_LABEL = "LMCache lazy"
+    _LAZY_TIER = "LMCache"
+    _LAZY_TIER_HOLDER = "the CPU tier"
+    _LAZY_CHUNK_SETTING = "LMCache chunk size"
+
     def __init__(self, config) -> None:
         super().__init__(config)
         self._init_prehashed_save()
         self._init_lazy_save()
+
+    # -- LMCache's answers to the lazy hooks ---------------------------------
+    def _check_lazy_backend(self) -> None:
+        chunk = int(self.chunk_size)
+        if not self._prehashed:
+            raise ValueError(
+                "save_policy 'lazy' needs prehashed saves "
+                "(ATOM_OFFLOAD_PREHASHED_SAVE=1), which are off (with the flag "
+                "set, the 'ATOM_OFFLOAD_PREHASHED_SAVE ignored' line above says "
+                "why)"
+            )
+        kvc = getattr(self._config, "kv_transfer_config", None)
+        if getattr(offcfg.build_lmcache_config(kvc), "enable_kv_events", False):
+            raise ValueError(
+                "save_policy 'lazy' cannot emit LMCache KV events: a demotion "
+                "stores blocks of many prefixes as one save, whose events would "
+                "name the wrong parents and tokens"
+            )
+        # Checked now rather than on the first prompt (`_prefix_chunk_hashes`):
+        # a demotion has no token path to fall back to, so a mismatch found
+        # while serving would leave the tier empty.
+        tokens = list(range(2 * chunk))
+        chain: list[int] = []
+        self._extend_prehash_chain(chain, tokens, 2)
+        if not self._verify_prehash_chain(tokens, chain, 2):
+            raise ValueError(
+                "save_policy 'lazy': the scheduler's chunk hashes do not match "
+                "LMCache's"
+            )
+
+    def _lazy_chunk_keys(self, seq, n_chunks: int) -> list[int]:
+        # The request's prehash chain: LMCache's chunk hashes.
+        return self._prefix_chunk_hashes(seq, n_chunks)
+
+    def _lazy_demotion_request(
+        self, operation, block_ids: list[int], chunk_keys: list, now: float
+    ) -> LMCacheReqMeta:
+        return LMCacheReqMeta(
+            req_id=operation.req_id,
+            token_ids=[],
+            block_ids=block_ids,
+            save_spec=SaveSpec(skip_leading_tokens=0),
+            save_operation=operation,
+            prehashed_save=PrehashedSave(
+                start=0, hashes=tuple(chunk_keys), must_store_all=True
+            ),
+        )
+
+    def _lazy_tier_room_chunks(self) -> int | None:
+        horizon = offcfg.lmcache_tier_horizon_tokens(self._config)
+        return None if horizon is None else horizon // int(self.chunk_size)
+
+    def _lazy_chunks_stored(self, chunk_keys) -> None:
+        if self._tier_index is not None:
+            self._tier_index.touch(chunk_keys)
 
 
 class LazyDenseOffloadConnector(PrehashedSaveWorkerMixin, DenseOffloadConnector):

@@ -24,6 +24,10 @@ from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
 _PROTOCOLS = ("rdma", "tcp")
+# `mooncake_store.save_policy`: `eager` stores every prompt chunk a prefill
+# computes; `lazy` only the blocks the GPU prefix cache is about to evict
+# (`mooncake_store.lazy`).
+SAVE_POLICIES = ("eager", "lazy")
 
 
 class StorePool(NamedTuple):
@@ -54,6 +58,15 @@ class MooncakeStoreOffloadConfig:
     load_pool_mib: int
     save_pool_mib: int
     save_abandon_timeout_s: float
+    save_policy: str = "eager"
+    # The master's settings a lazy tier reckons with (`mooncake_store.lazy`),
+    # read nowhere else: the Store's capacity in GiB, every owner's together
+    # (None: unknown), the share of it the master fills before it evicts
+    # (`--eviction_high_watermark_ratio`), and how long a lookup's read lease
+    # keeps a chunk from eviction and removal (`--default_kv_lease_ttl`).
+    capacity_gib: float | None = None
+    eviction_high_watermark: float = 0.89
+    lease_ttl_s: float = 10.0
 
     @property
     def load_pool_bytes(self) -> int:
@@ -110,6 +123,7 @@ def parse_mooncake_store_config(
             without rdma.
     """
     extra = offcfg.connector_extras(kv_transfer_config)
+    _refuse_bare_save_policy(kv_transfer_config)
     values: dict[str, Any] = {}
     for key, value in extra.items():
         if not (isinstance(key, str) and key.startswith(KEY_PREFIX)):
@@ -180,6 +194,48 @@ def parse_mooncake_store_config(
             "mooncake_store.save_abandon_timeout_s",
             values.get("save_abandon_timeout_s", 300.0),
         ),
+        save_policy=_choice(
+            "mooncake_store.save_policy",
+            values.get("save_policy", "eager"),
+            SAVE_POLICIES,
+        ),
+        capacity_gib=(
+            None
+            if values.get("capacity_gib") is None
+            else _positive_number("mooncake_store.capacity_gib", values["capacity_gib"])
+        ),
+        eviction_high_watermark=_ratio(
+            "mooncake_store.eviction_high_watermark",
+            values.get("eviction_high_watermark", 0.89),
+        ),
+        lease_ttl_s=_positive_seconds(
+            "mooncake_store.lease_ttl_s", values.get("lease_ttl_s", 10.0)
+        ),
+    )
+
+
+def _refuse_bare_save_policy(kv_transfer_config: Mapping[str, Any] | None) -> None:
+    """Refuse an unprefixed ``save_policy``: the Store's is
+    ``mooncake_store.save_policy``, and ``lmcache_offload``'s spelling would
+    otherwise be ignored here, leaving the tier eager without a word."""
+    kvc = kv_transfer_config or {}
+    for source in (offcfg.connector_extras(kvc), kvc):
+        if "save_policy" in source:
+            raise ValueError(
+                "the Mooncake Store offload reads mooncake_store.save_policy, "
+                f"not save_policy (got save_policy={source['save_policy']!r})"
+            )
+
+
+def store_save_policy(kv_transfer_config: Mapping[str, Any] | None) -> str:
+    """``mooncake_store.save_policy`` alone, for picking the connector classes
+    before the rest of the settings are parsed (`store_scheduler_class`)."""
+    _refuse_bare_save_policy(kv_transfer_config)
+    extra = offcfg.connector_extras(kv_transfer_config)
+    return _choice(
+        "mooncake_store.save_policy",
+        extra.get(KEY_PREFIX + "save_policy", "eager"),
+        SAVE_POLICIES,
     )
 
 
@@ -192,10 +248,29 @@ def store_state_tier(config: Any) -> bool:
     return tier_keeps_state("mooncake_store", layout, config)
 
 
+def _refuse_lazy_state_tier(config: Any) -> None:
+    """``save_policy: lazy`` stores KV pages only, when HBM evicts them; a state
+    tier's checkpoint images are stored when they turn ready, and its joint
+    loads need the Store's KV from chunk 0. Refused on both sides."""
+    if store_save_policy(getattr(config, "kv_transfer_config", None)) != "lazy":
+        return
+    layout = offcfg.select_offload_layout(config)
+    raise ValueError(
+        "mooncake_store.save_policy 'lazy' does not run with a state tier "
+        f"(the {layout!r} layout keeps per-request state here): a prefix hit "
+        "there also needs the state checkpoint at its boundary, and a demotion "
+        "moves only KV pages"
+    )
+
+
 def store_worker_class(config: Any) -> type:
     """The Store's worker connector class for `config`: the state tier's for a
-    layout whose state the Store keeps."""
+    layout whose state the Store keeps. A lazy tier's worker is the eager one:
+    a demotion is an ordinary save request (`mooncake_store.lazy`)."""
+    # Read for its refusals (an unknown or unprefixed save_policy) alone.
+    store_save_policy(getattr(config, "kv_transfer_config", None))
     if store_state_tier(config):
+        _refuse_lazy_state_tier(config)
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateConnector,
         )
@@ -209,13 +284,21 @@ def store_worker_class(config: Any) -> type:
 
 
 def store_scheduler_class(config: Any) -> type:
-    """The Store's scheduler connector class for `config`, as `store_worker_class`."""
+    """The Store's scheduler connector class for `config`, as `store_worker_class`;
+    `LazyMooncakeStoreOffloadScheduler` under ``mooncake_store.save_policy: lazy``."""
     if store_state_tier(config):
+        _refuse_lazy_state_tier(config)
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateScheduler,
         )
 
         return MooncakeStoreStateScheduler
+    if store_save_policy(getattr(config, "kv_transfer_config", None)) == "lazy":
+        from atom.kv_transfer.offload.mooncake_store.lazy import (
+            LazyMooncakeStoreOffloadScheduler,
+        )
+
+        return LazyMooncakeStoreOffloadScheduler
     from atom.kv_transfer.offload.mooncake_store.scheduler import (
         MooncakeStoreOffloadScheduler,
     )
@@ -308,6 +391,24 @@ def _choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
     if value not in choices:
         raise ValueError(f"{name} must be one of {list(choices)}, got {value!r}")
     return value
+
+
+def _positive_number(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a number")  # noqa: TRY004
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{name} must be finite and > 0, got {value!r}")
+    return number
+
+
+def _ratio(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a number")  # noqa: TRY004
+    ratio = float(value)
+    if not 0 < ratio <= 1:
+        raise ValueError(f"{name} must be in (0, 1], got {value!r}")
+    return ratio
 
 
 def _positive_seconds(name: str, value: Any) -> float:

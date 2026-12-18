@@ -375,12 +375,19 @@ def test_offload_totals_sum_the_lazy_evicted_unsaved_count():
         ranks[rank] = EngineUtilityHandler(
             None, Queue(), scheduler=scheduler
         ).collect_metrics()
-        ranks[rank]["offload"] = {"lazy_evicted_unsaved": count}
+        ranks[rank]["offload"] = {
+            "lazy_evicted_unsaved": count,
+            "lazy_answer_stale": count + 1,
+            "lazy_lookup_reasked": 10 * count,
+        }
     engine = SimpleNamespace(
         core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict)
     )
     stats = LLMEngine.get_metrics_statistics(engine)
     assert stats["offload"]["lazy_evicted_unsaved"] == 7
+    # The Mooncake Store's lazy lookups (`mooncake_store.lazy`), summed too.
+    assert stats["offload"]["lazy_answer_stale"] == 9
+    assert stats["offload"]["lazy_lookup_reasked"] == 70
 
 
 def test_cache_tiers_preserve_admitted_reuse_through_snapshots():

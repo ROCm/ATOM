@@ -389,6 +389,8 @@ def test_lazy_tier_and_lookup_pin_counters_are_exported():
                 "lazy_demotions_failed": 2,
                 "lazy_held_blocks": 7,
                 "lookup_pinned_tokens": 384,
+                "lazy_answer_stale": 3,
+                "lazy_lookup_reasked": 11,
             },
         }
     )
@@ -398,5 +400,7 @@ def test_lazy_tier_and_lookup_pin_counters_are_exported():
         ("atom:lmcache_lazy_demotions_failed_total", 2),
         ("atom:lmcache_lazy_held_blocks", 7),
         ("atom:lmcache_lookup_pinned_tokens", 384),
+        ("atom:mooncake_store_lazy_answers_stale_total", 3),
+        ("atom:mooncake_store_lazy_lookups_reasked_total", 11),
     ):
         assert samples[(name, ())] == value

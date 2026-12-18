@@ -16,6 +16,7 @@ dense offload's; this package adds the transport:
 * ``client`` -- a pure zero-copy Store client;
 * ``pool`` -- the registered transfer slots, in HBM;
 * ``scheduler`` -- Store lookups and the requests the workers receive;
+* ``lazy`` -- ``save_policy: lazy``: the Store holds what HBM evicted;
 * ``worker`` -- windowed put/get through the pool, and the startup probe.
 
 Registered with the KV connector factory in ``atom.kv_transfer.offload``.
