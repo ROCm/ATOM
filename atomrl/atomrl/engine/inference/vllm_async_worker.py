@@ -89,7 +89,12 @@ def _on_term(signum, frame):
 
 
 # Detach from torchrun's distributed env so vLLM starts its own process group.
-os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+for _k in (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+):
+    os.environ.pop(_k, None)
 for _k in list(os.environ.keys()):
     if any(
         _k.startswith(p)

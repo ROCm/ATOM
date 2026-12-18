@@ -803,6 +803,14 @@ class VLLMReplicaManager(EngineStatsPollMixin):
                 "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
                 "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
                 "NCCL_CUMEM_ENABLE": "0",
+                # Expandable segments, run_grpo.sh's default for the node, break
+                # vLLM's custom all-reduce, which shares its CUDA-graph buffers
+                # through IPC: with TP > 1 and CUDA graphs every worker dies in
+                # custom_all_reduce_hip.cuh. Empty, under each name torch reads,
+                # is PyTorch's default; Ray's env_vars cannot unset a variable.
+                "PYTORCH_ALLOC_CONF": "",
+                "PYTORCH_CUDA_ALLOC_CONF": "",
+                "PYTORCH_HIP_ALLOC_CONF": "",
                 # This is the native vLLM backend.  ATOM's out-of-tree
                 # platform plugin can otherwise override ROCm platform
                 # detection, and a plugin import failure leaves device_type
