@@ -5709,6 +5709,32 @@ class TestPrefixResume:
         assert bm.prefix_resume.rebuild_tail_tokens == 12
         assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
 
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_reports_no_rebuild_without_a_joint_chunk(self, monkeypatch, hosted):
+        """No state tier, or one whose chunk could not be read
+        (`state_tier_chunk_tokens` returns 0): `_rebuild_boundary` rebuilds
+        nothing, so no rebuild tail is reported."""
+        from atom.model_engine import state_offload
+
+        monkeypatch.setattr(state_offload, "state_tier_chunk_tokens", lambda _c: 0)
+        tier = {}
+        if hosted:
+            tier = {
+                "hf_config": SimpleNamespace(
+                    model_type="kimi_linear", num_hidden_layers=4
+                ),
+                "kv_transfer_config": {
+                    "kv_connector": "mooncake_store",
+                    "kv_role": "offload",
+                },
+            }
+        config = paged_copy_config(
+            state_rebuild=StateRebuild(tokens=12, resume_read_tokens=4), **tier
+        )
+        bm = make_block_manager(config, state_runtime=PAGED_COPY_RUNTIME)
+        assert (bm.state_offload is not None) is hosted
+        assert bm.prefix_resume.rebuild_tail_tokens == 0
+
     def test_reports_the_tier_chunk_an_lmcache_mp_scheduler_floors_anchors_to(self):
         """`align_anchor_to_tier_chunk`, as the native-state scheduler calls it
         when it binds (`ATOM_SCHED_ANCHOR_TIER_CHUNK`), before READY."""
@@ -5740,6 +5766,7 @@ class TestPrefixResume:
         )
         assert bm.paged_state_checkpoints is not None
         assert not bm.prefix_resume.needs_checkpoint
+        assert bm.prefix_resume.kv_only_replay
 
     def test_anchor_backoff_covers_a_midstep_snap(self):
         """A readable forward on a 4-block grid files the anchor up to three

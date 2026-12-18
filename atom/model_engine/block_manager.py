@@ -885,11 +885,12 @@ class BlockManager:
             )
         )
         # Where `replay_start` begins a replayed state's prefill below a hit.
-        replay_backoff = 0
+        replay_backoff, kv_only_replay = 0, False
         if stateful and self.state.transfer.replays:
             replay_backoff = hbs
         elif stateful and self.state_replay_tokens:
-            replay_backoff = self.state_replay_tokens
+            # `_replay_hit`: a load under it is KV-only (`replay_kv_load`).
+            replay_backoff, kv_only_replay = self.state_replay_tokens, True
         # The room `_record_checkpoint_end` and `checkpoint_limit` leave behind a
         # checkpoint. A resume needs every class's, so the widest room bounds
         # the anchor; `inf`: some class keeps none at all.
@@ -917,6 +918,7 @@ class BlockManager:
             anchor_grid_tokens=grid if grid > hbs and grid % hbs == 0 else hbs,
             hash_block_tokens=hbs,
             replay_backoff_tokens=replay_backoff,
+            kv_only_replay=kv_only_replay,
         )
 
     @property

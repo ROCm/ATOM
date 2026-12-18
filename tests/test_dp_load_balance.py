@@ -1545,12 +1545,14 @@ def _store_tier():
     return KVConnectorFactory.offload_tier(config)
 
 
-def _resume(interval, *, needs=True, tail=0, backoff=128, grid=256, replay=0):
+def _resume(
+    interval, *, needs=True, tail=0, backoff=128, grid=256, replay=0, kv_only=False
+):
     """An engine's `PrefixResume`: by default a state resumed only from a
     checkpoint (Kimi-K3's KDA), 128-token hash blocks, anchors on a 256 grid."""
     from atom.kv_transfer.offload.tier import PrefixResume
 
-    return PrefixResume(needs, interval, tail, backoff, grid, 128, replay)
+    return PrefixResume(needs, interval, tail, backoff, grid, 128, replay, kv_only)
 
 
 def _moved_charge(tier, resume, history, extended):
@@ -1684,25 +1686,30 @@ def test_a_moved_request_goes_to_the_idle_rank_credited_the_most():
     assert mgr._seq_load[seq.id][2] == 256
 
 
-@pytest.mark.parametrize("store,loaded", [(False, 3840), (True, 4096)])
+@pytest.mark.parametrize(
+    "store,kv_only,credit,loaded",
+    [(False, False, 8064, 3840), (True, False, 8064, 4096), (False, True, 4096, 0)],
+)
 def test_a_replayed_load_on_a_rank_holding_part_of_the_prefix_starts_at_its_hit(
-    store, loaded
+    store, kv_only, credit, loaded
 ):
     """A 4224-token hit, off the 256-token chunk grid. A tier that keeps the
     HBM hit (LMCache MP) loads from its next chunk, 4352, to 8192; the Store
     lowers it to 4096 and loads from there. Either way the prefill starts the
-    replay below the load's end, 8192 - 128."""
+    replay below the load's end, 8192 - 128. A bounded replay's KV-only load
+    is refused there (`replay_unaligned_hbm`): it replays from the hit."""
     from atom.kv_transfer.offload.tier import OffloadTierProfile
 
     tier = _store_tier() if store else OffloadTierProfile(True, 512, 256)
-    tier = tier.with_prefix_resume(_resume(0, needs=False, replay=128))
+    resume = _resume(0, needs=False, replay=128, kv_only=kv_only)
+    tier = tier.with_prefix_resume(resume)
     router = _make_spread_mgr(n_ranks=2, tier=tier)._prefix_router
     for seq_id, rank, tokens in ((1, 0, 8192), (2, 1, 4224)):
         seq = _chain_seq(seq_id, tokens)
         router.charge(seq.id, router.place(seq, rank, 2).credit)
         router.prefill_complete(seq.id)
     route = router.place(_chain_seq(3, 8448), 1, 2)
-    assert (route.credit, route.moved_tokens) == (8064, loaded)
+    assert (route.credit, route.moved_tokens) == (credit, loaded)
 
 
 def test_ranks_reporting_different_prefix_resumes_refuse_to_start():

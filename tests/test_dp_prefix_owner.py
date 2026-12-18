@@ -410,7 +410,7 @@ def _resume(interval, needs=True):
     (Kimi-K3's KDA), the hash blocks here, anchors on a 256-token grid."""
     from atom.kv_transfer.offload.tier import PrefixResume
 
-    return PrefixResume(needs, interval, 0, HBS, 256, HBS, 0)
+    return PrefixResume(needs, interval, 0, HBS, 256, HBS, 0, False)
 
 
 @pytest.mark.parametrize(

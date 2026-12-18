@@ -22,6 +22,9 @@ class PrefixResume:
     rebuilds (`StateTransfer.replay`, `state_replay_tokens`).
     `replay_backoff_tokens`: how far below a hit such a replay starts
     (`replay_start`): a hash block, or `state_replay_tokens`; 0 for none.
+    `kv_only_replay`: the replay is DeepSeek-V4's bounded one, whose tier load
+    brings KV alone (`replay_kv_load`) and is refused at an HBM hit off the
+    chunk grid (`replay_unaligned_hbm`).
     `checkpoint_interval`: the snapped `state_checkpoint_interval_tokens`; 0
     also when some state class can keep no checkpoint at all.
     `rebuild_tail_tokens`: a joint tier load can instead rebuild the state on
@@ -41,6 +44,7 @@ class PrefixResume:
     anchor_grid_tokens: int
     hash_block_tokens: int
     replay_backoff_tokens: int
+    kv_only_replay: bool
 
 
 @dataclass(frozen=True)
@@ -87,6 +91,7 @@ class OffloadTierProfile:
     local_grid_tokens: int = 1
     local_floor_tokens: int = 1
     replay_backoff_tokens: int = 0
+    kv_only_replay: bool = False
     restores_state: bool = True
     state_backoff_tokens: int = 0
     state_grid_tokens: int = 1
@@ -118,6 +123,7 @@ class OffloadTierProfile:
                 self,
                 limits_state=True,
                 replay_backoff_tokens=resume.replay_backoff_tokens,
+                kv_only_replay=resume.kv_only_replay,
             )
         fields = {
             "limits_state": True,
@@ -172,6 +178,13 @@ class OffloadTierProfile:
             return 0
         chunk = self.load_chunk_tokens
         if self.replay_backoff_tokens:
+            if (
+                self.kv_only_replay
+                and not self.lowers_hbm_hit_to_chunk
+                and resident % chunk
+            ):
+                # `replay_unaligned_hbm`: no load, the replay is from the HBM hit.
+                return 0
             local = resident
         if self.lowers_hbm_hit_to_chunk:
             local = chunk_floor(local, chunk)
