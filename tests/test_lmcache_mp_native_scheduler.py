@@ -1397,6 +1397,121 @@ def test_the_shell_forwards_a_taken_back_admission_to_the_scheduler(monkeypatch)
 
 
 @pytest.mark.parametrize("switch", ["0", "1"])
+def test_a_decoding_requests_save_waits_until_it_finishes(monkeypatch, switch):
+    """`OFFLOAD_MP_DEFER_DECODE_SAVE`: once the prompt is computed, the save is
+    held while the request decodes (prefill saves are not) and goes out at the
+    first build after the request finishes."""
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", switch)
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    prefilling = sequence(request_id=1, count=24, computed=16)
+    checkpoint(scheduler, checkpoints, prefilling, 16)
+    decoding = sequence(request_id=2, count=16, computed=16, token_offset=100)
+    h, _ = checkpoint(scheduler, checkpoints, decoding, 16)
+    for seq in (prefilling, decoding):
+        scheduler.update_state_after_alloc(seq)
+        seq.status = SequenceStatus.RUNNING
+
+    emitted = {r.req_id for r in scheduler.build_connector_meta().requests}
+    assert emitted == ({1} if switch == "1" else {1, 2})
+    if switch == "0":
+        return
+    assert scheduler.build_connector_meta().requests == []
+    assert scheduler._perf_counters["save_deferred_steps"] == 2
+    assert scheduler.should_defer_free(decoding) is False  # preemptable
+
+    decoding.leave_reason = "stop"  # as `Scheduler._mark_finished`
+    assert scheduler.should_defer_free(decoding) is True  # the late save is owed
+    scheduler.request_finished(decoding)
+    decoding.status = SequenceStatus.FINISHED
+    [request] = scheduler.build_connector_meta().requests
+    assert request.req_id == 2
+    assert request.native_state.prefix_hash == h
+    assert request.native_state.boundary_tokens == 16
+    terminal(scheduler, request.save_operation)
+    assert scheduler.should_defer_free(decoding) is False
+
+
+def test_held_decode_saves_never_pin_their_requests(monkeypatch):
+    """Every decoding request may hold its save, and none is pinned by it:
+    preempting one drops its held save; one with a save in flight, or one
+    finishing, stays pinned."""
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    first = sequence(request_id=1, count=16, computed=16)
+    checkpoint(scheduler, checkpoints, first, 16)
+    second = sequence(request_id=2, count=16, computed=16, token_offset=100)
+    checkpoint(scheduler, checkpoints, second, 16)
+    for seq in (first, second):
+        scheduler.update_state_after_alloc(seq)
+        seq.status = SequenceStatus.RUNNING
+
+    prefilling = sequence(request_id=3, count=24, computed=16, token_offset=200)
+    checkpoint(scheduler, checkpoints, prefilling, 16)
+    scheduler.update_state_after_alloc(prefilling)
+    prefilling.status = SequenceStatus.RUNNING
+
+    [request] = scheduler.build_connector_meta().requests  # the other two hold
+    assert request.req_id == 3
+    assert scheduler._perf_counters["save_deferred_steps"] == 2
+    assert scheduler.should_defer_free(first) is False
+    assert scheduler.should_defer_free(second) is False
+    prefilling.num_cached_tokens = 24  # decoding now, its prefill save in flight
+    assert scheduler.should_defer_free(prefilling) is True
+    second.status = SequenceStatus.ABORTED  # aborted, its leave reason not set yet
+    assert scheduler.should_defer_free(second) is True
+    second.status = SequenceStatus.RUNNING
+    scheduler._active_load_operations["1"] = (first, None)  # a load into its blocks
+    assert scheduler.should_defer_free(first) is True
+    del scheduler._active_load_operations["1"]
+
+    first.status = SequenceStatus.WAITING  # as `Scheduler.preempt`, before the free
+    scheduler.release_stalled_save(first)
+    assert "1" not in scheduler._save_tracker
+    first.num_cached_tokens = 0
+    assert scheduler.build_connector_meta().requests == []  # nothing reads its blocks
+
+    second.leave_reason = "stop"
+    assert scheduler.should_defer_free(second) is True
+    scheduler.request_finished(second)
+    second.status = SequenceStatus.FINISHED
+    [late] = scheduler.build_connector_meta().requests
+    assert late.req_id == 2
+    assert scheduler.should_defer_free(second) is True  # in flight
+    scheduler.release_stalled_save(second)
+    assert "2" in scheduler._save_tracker
+
+
+def test_dropping_a_held_save_cleans_up_only_its_own_lifecycle(monkeypatch):
+    """Preempting a holder whose earlier save failed drops its retry record
+    with the held save; releasing a stale request object leaves the tracker
+    entry of a newer request under the same id alone."""
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence(request_id=1, count=24, computed=16)
+    checkpoint(scheduler, checkpoints, seq, 16)
+    scheduler.update_state_after_alloc(seq)
+    seq.status = SequenceStatus.RUNNING
+    [request] = scheduler.build_connector_meta().requests  # a prefill save
+    terminal(scheduler, request.save_operation, succeeded=False)
+    assert scheduler._failed_save_retries["1"][0] is seq
+    seq.num_cached_tokens = 24  # decoding now: its save is held
+    assert scheduler.build_connector_meta().requests == []
+    assert scheduler.should_defer_free(seq) is False
+
+    seq.status = SequenceStatus.WAITING  # as `Scheduler.preempt`
+    scheduler.release_stalled_save(seq)
+    assert "1" not in scheduler._save_tracker
+    assert "1" not in scheduler._failed_save_retries
+
+    newer = sequence(request_id=1, count=16, computed=16, token_offset=100)
+    checkpoint(scheduler, checkpoints, newer, 16)
+    scheduler.update_state_after_alloc(newer)  # the same id, a new request
+    seq.num_cached_tokens = 24
+    scheduler.release_stalled_save(seq)  # the stale object again
+    assert scheduler._save_tracker["1"][0] is newer
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
 def test_a_request_finishing_before_its_checkpoint_is_ready_still_saves(
     monkeypatch, switch
 ):
