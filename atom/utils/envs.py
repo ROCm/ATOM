@@ -758,6 +758,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
     ),
+    # Once the engine is built (after graph capture), cap torch's caching
+    # allocator so the device keeps this many GiB free beside what lives
+    # outside torch (RCCL, ROCr scratch, HIP graphs): past the cap the
+    # allocator frees its unused blocks and retries, instead of growing its
+    # cache to the device's end. 0 (default): no cap. Changes the memory
+    # policy (atom/utils/torch_reserved_cap.py). Applied after ATOM's CUDA-graph
+    # capture only: not in plugin mode or under --enforce-eager.
+    "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(
+        os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
+    ),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
     # [rows, topk] results are all-gathered back over TP. The indexer is
