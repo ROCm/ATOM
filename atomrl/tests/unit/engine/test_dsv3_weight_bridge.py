@@ -213,3 +213,35 @@ def test_sequential_expert_layout_round_trips_too(tiny_model):
     back = dsv3.hf_to_megatron(hf, dsv3.build_dsv3_dims(TINY), use_grouped_mlp=False)
     assert "decoder.layers.1.mlp.experts.local_experts.0.linear_fc1.weight" in back
     assert "decoder.layers.1.mlp.experts.linear_fc1.weight0" not in back
+
+
+def test_leaving_out_routed_experts_never_reads_them():
+    """A lazy state (the planner probe's) must not fetch tensors that are left out,
+    or every probe rank would cache the whole checkpoint's experts."""
+    from collections.abc import Mapping
+
+    dims = dsv3.build_dsv3_dims(TINY)
+    hf = {"model.embed_tokens.weight": torch.zeros(2, 2)}
+    for layer in range(dims.num_layers):
+        for e in range(dims.num_experts):
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                hf[f"model.layers.{layer}.mlp.experts.{e}.{proj}.weight"] = torch.zeros(
+                    2, 2
+                )
+    read = []
+
+    class Spy(Mapping):
+        def __getitem__(self, k):
+            read.append(k)
+            return hf[k]
+
+        def __iter__(self):
+            return iter(hf)
+
+        def __len__(self):
+            return len(hf)
+
+    back = dsv3.hf_to_megatron(Spy(), dims, use_grouped_mlp=True, routed_experts=False)
+    assert "embedding.word_embeddings.weight" in back
+    assert not [k for k in read if ".mlp.experts." in k]
+    assert not [k for k in back if ".mlp.experts." in k]

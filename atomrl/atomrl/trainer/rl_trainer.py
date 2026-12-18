@@ -1019,6 +1019,9 @@ class RLTrainer:
         self.config.weight_sync.validate_fp8_quantization_location(
             getattr(vcfg, "quantization", None),
         )
+        weight_backend = str(getattr(self.config.weight_sync, "backend", "auto"))
+        if weight_backend == "mori_pull":
+            self._check_mori_pull_weight_sync()
         seed = self.config.seed if getattr(vcfg, "seed", None) is None else vcfg.seed
         tp = int(getattr(vcfg, "tensor_parallel_size", 1) or 1)
         engine_kwargs: dict[str, Any] = {
@@ -1035,6 +1038,8 @@ class RLTrainer:
             "enable_sleep_mode": bool(vcfg.enable_sleep_mode),
             "disable_log_stats": True,
         }
+        if bool(getattr(vcfg, "enable_expert_parallel", False)):
+            engine_kwargs["enable_expert_parallel"] = True
         # "" is the same sentinel as "auto": both mean "let vLLM select". Passing
         # "" through reaches vLLM as an explicit request for a backend named "",
         # which an unquantized MoE model rejects outright.
@@ -1089,7 +1094,6 @@ class RLTrainer:
             sleep_level=int(vcfg.sleep_level),
             enable_sleep=bool(vcfg.enable_sleep_mode),
         )
-        weight_backend = str(getattr(self.config.weight_sync, "backend", "auto"))
         if weight_backend == "rdma":
             rdma_cfg = self.config.weight_sync.rdma
             group_name = f"lumen-rdma-weights-{os.getpid()}"
@@ -1101,6 +1105,8 @@ class RLTrainer:
                 timeout_s=int(self.config.weight_sync.timeout_s),
                 group_name=group_name,
             )
+        elif weight_backend == "mori_pull":
+            self._init_mori_pull_weight_sync(mgr, engine_kwargs)
         logger.info(
             "Ray vLLM rollout ready: %d replicas (TP=%d, separation=%s, weight_sync=%s).",
             mgr.num_replicas,
@@ -1108,6 +1114,98 @@ class RLTrainer:
             colocation_wg is not self._actor_wg,
             weight_backend,
         )
+
+    def _check_mori_pull_weight_sync(self) -> None:
+        """Fail before the replicas launch if ``mori_pull`` can't serve this run."""
+        from atomrl.transfer.mori_pull_sync import require_weight_sync
+
+        require_weight_sync()
+        backend = str(getattr(self.config.policy, "training_backend", "")).lower()
+        if backend not in ("megatron_native", "megatron-native"):
+            raise ValueError(
+                "weight_sync.backend=mori_pull needs "
+                f"policy.training_backend=megatron_native, got {backend!r}"
+            )
+        # The loop sleeps the rollout engine after each generation and the sync does not
+        # wake it. Sleep frees (level 2) or offloads (level 1) the weight memory that
+        # mori_pull registered once at startup, so the reads would land in released
+        # pages. Sleeping only pays when trainer and rollout share GPUs, and the
+        # sync is cross-node.
+        if bool(self.config.policy.generation.vllm_cfg.enable_sleep_mode):
+            raise ValueError(
+                "weight_sync.backend=mori_pull needs "
+                "policy.generation.vllm_cfg.enable_sleep_mode=false: the sync reads "
+                "into weight memory registered once at startup, which sleep releases "
+                "(sleep only helps when trainer and rollout share GPUs)"
+            )
+
+    def _init_mori_pull_weight_sync(self, mgr, engine_kwargs: dict) -> None:
+        """Register trainer sources and vLLM sinks through ``atomrl.mori_pull``."""
+        import asyncio
+
+        from atomrl.mori_pull.session import Session, resolve_plan
+        from atomrl.transfer.mori_pull_sync import (
+            AtomRLDispatcher,
+            megatron_engine_config_from_config,
+            rollout_prepare_from_config,
+        )
+
+        cfg = self.config.weight_sync.mori_pull
+        plan_path = resolve_plan(
+            plan=str(cfg.plan),
+            plan_cache_dir=str(cfg.plan_cache_dir),
+            model_dir=str(self.config.policy.model_name),
+            trainer=("megatron", megatron_engine_config_from_config(self.config)),
+            rollout=("vllm", dict(engine_kwargs)),
+            n_trainer=int(self._actor_wg.num_workers),
+            n_vllm=int(mgr.num_replicas),
+            rollout_prepare=rollout_prepare_from_config(self.config),
+        )
+        self._weight_sync_loop = asyncio.new_event_loop()
+        self._weight_sync = Session(
+            AtomRLDispatcher(self._actor_wg, mgr.servers),
+            int(mgr.num_replicas),
+            plan_path=plan_path,
+            window=int(cfg.window),
+            num_streams=int(cfg.num_streams),
+            strided=bool(cfg.strided),
+        )
+        # A resumed run's trainer weights differ from the checkpoint the
+        # replicas loaded, so the startup comparison would fail.
+        check = bool(cfg.startup_check) and int(self._resume_step or 0) == 0
+        info = self._weight_sync_loop.run_until_complete(
+            self._weight_sync.init(check=check)
+        )
+        logger.info(
+            "mori_pull weight sync ready in %.2fs: %d trainer ranks, %d rollout ranks "
+            "over %s, plan %s",
+            info["ready_s"],
+            info["n_src"],
+            info["n_dst"],
+            "+".join(info["transports"]),
+            plan_path,
+        )
+        if check:
+            logger.info("mori_pull startup check passed (%.3fs)", info["check_s"])
+
+    def _sync_weights_mori_pull(self, mgr) -> None:
+        """One ``mori.pull`` transfer after the optimizer step."""
+        import ray
+
+        t0 = time.perf_counter()
+        stats = self._weight_sync_loop.run_until_complete(
+            self._weight_sync.sync(
+                int(self.global_step) + 1,
+                verify=bool(self.config.weight_sync.mori_pull.verify),
+            )
+        )
+        # Cached prefixes were computed with the old weights.
+        ray.get([s.reset_prefix_cache.remote() for s in mgr.servers])
+        self._last_weight_sync_metrics = {
+            "timing/weight_sync_mori_pull_s": time.perf_counter() - t0,
+            "timing/weight_sync_mori_pull_transfer_s": stats["transfer_s"],
+            "weight_sync/backend_mori_pull": 1.0,
+        }
 
     def _release_actor_cached_memory(self) -> None:
         """Drop the actors' cached-but-unused device memory before a colocated
@@ -1642,10 +1740,13 @@ class RLTrainer:
         if backend == "shared_folder":
             self._sync_weights_safetensors(mgr)
             return
+        if backend == "mori_pull":
+            self._sync_weights_mori_pull(mgr)
+            return
         if backend != "auto":
             raise ValueError(
                 f"Unsupported weight_sync.backend={backend!r}; "
-                "expected auto, shared_folder, or rdma"
+                "expected auto, shared_folder, rdma, or mori_pull"
             )
 
         fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
@@ -2222,6 +2323,14 @@ class RLTrainer:
         )
         self._ray_rollout_mgr = None
         self._ray_vllm_engine = None
+        if (
+            str(getattr(self.config.weight_sync, "backend", "auto")) == "mori_pull"
+            and not self._ray_use_vllm
+        ):
+            raise ValueError(
+                "weight_sync.backend=mori_pull supports the vLLM Ray rollout only "
+                "(a vLLM engine on the ray_http rollout)"
+            )
         if self._ray_use_vllm:
             self._setup_ray_vllm_rollout(model_name, vcfg)
             self._atom_engine = None
