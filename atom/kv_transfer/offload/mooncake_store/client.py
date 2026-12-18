@@ -256,18 +256,12 @@ class MooncakeStoreClient:
             self._count("exists", batch, None, codes, failed=lambda code: code < 0)
         return results
 
-    @property
-    def can_probe(self) -> bool:
-        """Whether this Mooncake build answers :meth:`probe` (``batch_probe_key``)."""
-        return hasattr(self._store, "batch_probe_key")
-
     def probe(self, keys: list[str]) -> list[int]:
         """:meth:`exists` without the read lease: per key 1, 0 or negative.
 
         ``batch_probe_key(keys, "none")`` asks the master's ``BatchProbeKey``
         with no lease mode: a point-in-time answer that leaves every key's
         lease deadline, and with it its place in the eviction order, as it was.
-        Only on a build that has it (:attr:`can_probe`).
         """
         results: list[int] = []
         for start in range(0, len(keys), _LOOKUP_BATCH_KEYS):
@@ -360,18 +354,13 @@ class MooncakeStoreClient:
     def remove_many(self, keys: list[str], *, force: bool = False) -> list[int]:
         """Remove each key; per key 0 or a negative code, order kept.
 
-        One ``batch_remove`` where the build has it, else one ``remove`` per
-        key. Without ``force`` a key under a read lease is refused
-        (OBJECT_HAS_LEASE) and stays.
+        One ``batch_remove``. Without ``force`` a key under a read lease is
+        refused (OBJECT_HAS_LEASE) and stays.
         """
         if not keys:
             return []
-        batch_remove = getattr(self._store, "batch_remove", None)
-        if batch_remove is not None:
-            codes = [int(code) for code in batch_remove(list(keys), force)]
-            require_answer_per_key("Mooncake Store", "batch_remove", codes, keys)
-        else:
-            codes = [int(self._store.remove(key, force)) for key in keys]
+        codes = [int(code) for code in self._store.batch_remove(list(keys), force)]
+        require_answer_per_key("Mooncake Store", "batch_remove", codes, keys)
         self._count("remove", keys, None, codes, failed=lambda code: code != 0)
         return codes
 

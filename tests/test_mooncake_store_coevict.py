@@ -35,11 +35,10 @@ METADATA = "http://10.0.0.1:26080/metadata"
 class FakeClient:
     """A `MooncakeStoreClient` stand-in for one pool."""
 
-    def __init__(self, *, can_probe=True):
+    def __init__(self):
         self.objects: set[str] = set()
         self.calls: list[tuple[str, list[str]]] = []
         self.leased: set[str] = set()
-        self.can_probe = can_probe
         self.remove_raises = False
         self.remove_codes: dict[str, int] = {}
 
@@ -50,7 +49,6 @@ class FakeClient:
         return codes
 
     def probe(self, asked):
-        assert self.can_probe
         self.calls.append(("probe", list(asked)))
         return [int(key in self.objects) for key in asked]
 
@@ -109,7 +107,7 @@ def clock(monkeypatch):
     return clock
 
 
-def _lookup(monkeypatch, *, on, world=2, pools=2, can_probe=True):
+def _lookup(monkeypatch, *, on, world=2, pools=2):
     if on:
         monkeypatch.setenv("ATOM_STORE_COEVICT_ORPHANS", "1")
     else:
@@ -122,7 +120,7 @@ def _lookup(monkeypatch, *, on, world=2, pools=2, can_probe=True):
         cfg, namespace=NAMESPACE, world=world, chunk_tokens=CHUNK
     )
     for pool in lookup._pools:
-        pool.client = FakeClient(can_probe=can_probe)
+        pool.client = FakeClient()
     return lookup
 
 
@@ -475,19 +473,6 @@ def test_on_a_probe_key_no_pool_answered_is_no_answer(monkeypatch, clock):
     assert lookup.lookup(_seq(48)) is None
 
 
-def test_on_without_probe_a_key_no_pool_answered_is_no_answer(monkeypatch, clock):
-    lookup = _lookup(monkeypatch, on=True, can_probe=False)
-    _store(lookup, 0, 0, range(6))
-    _store(lookup, 1, 1, range(6))
-    for pool in lookup._pools:
-        exists = pool.client.exists
-        pool.client.exists = lambda asked, exists=exists: [
-            store_client.RPC_FAIL if k == _key(1, 0) else c
-            for k, c in zip(asked, exists(asked))
-        ]
-    assert lookup.lookup(_seq(48)) is None
-
-
 def test_on_a_full_removal_queue_counts_the_orphans_skipped(monkeypatch, clock):
     lookup = _lookup(monkeypatch, on=True)
     _hole_at_2(lookup)
@@ -604,43 +589,19 @@ def test_on_a_lease_pass_error_is_no_answer_not_a_shorter_hit(monkeypatch, clock
     assert lookup.lookup(_seq(48)) is None
 
 
-def test_on_without_probe_leases_as_before_and_removes_nothing(
-    monkeypatch, clock, caplog
-):
-    lookup = _lookup(monkeypatch, on=True, can_probe=False)
-    _hole_at_2(lookup)
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        assert lookup.lookup(_seq(48)) == 2 * CHUNK
-        clock.now += scheduler_mod._COEVICT_HOLE_GRACE_S
-        assert lookup.lookup(_seq(48)) == 2 * CHUNK
-    assert caplog.text.count("no batch_probe_key") == 1
-    every = [keys.STORE_TAINT_KEY] + [
-        _key(index, rank) for rank in range(2) for index in range(6)
-    ]
-    assert lookup._pools[0].client.asked("exists")[0] == every
-    # The leasing lookup just leased every orphan: no removal is tried.
-    assert all(p.client.asked("remove") == [] for p in lookup._pools)
-    assert lookup.orphan_removed == 0
-
-
 # --- the client ------------------------------------------------------------------
 
 
 class _Native:
-    def __init__(self, *, probe=True, batch_remove=True):
+    def __init__(self, *, remove_code=0):
         self.calls = []
-        if probe:
-            self.batch_probe_key = lambda k, policy, n: (
-                self.calls.append(("probe", list(k), policy, n)) or [1] * len(k)
-            )
-        if batch_remove:
-            self.batch_remove = lambda k, force: (
-                self.calls.append(("batch_remove", list(k), force)) or [0] * len(k)
-            )
-
-    def remove(self, key, force):
-        self.calls.append(("remove", key, force))
-        return store_client.OBJECT_HAS_LEASE
+        self.batch_probe_key = lambda k, policy, n: (
+            self.calls.append(("probe", list(k), policy, n)) or [1] * len(k)
+        )
+        self.batch_remove = lambda k, force: (
+            self.calls.append(("batch_remove", list(k), force))
+            or [remove_code] * len(k)
+        )
 
 
 def _client(native):
@@ -653,18 +614,15 @@ def _client(native):
 def test_client_probe_asks_no_lease_mode():
     native = _Native()
     client = _client(native)
-    assert client.can_probe
     assert client.probe(["a", "b"]) == [1, 1]
     assert native.calls == [("probe", ["a", "b"], "none", 1)]
-    assert not _client(_Native(probe=False)).can_probe
 
 
-def test_client_remove_many_batches_or_falls_back_unforced():
+def test_client_remove_many_is_one_unforced_batch():
     native = _Native()
     assert _client(native).remove_many(["a", "b"]) == [0, 0]
     assert native.calls == [("batch_remove", ["a", "b"], False)]
-    native = _Native(batch_remove=False)
+    native = _Native(remove_code=store_client.OBJECT_HAS_LEASE)
     client = _client(native)
     assert client.remove_many(["a", "b"]) == [store_client.OBJECT_HAS_LEASE] * 2
-    assert native.calls == [("remove", "a", False), ("remove", "b", False)]
     assert client.stats()["failures"] == {"remove:OBJECT_HAS_LEASE(-706)": 2}

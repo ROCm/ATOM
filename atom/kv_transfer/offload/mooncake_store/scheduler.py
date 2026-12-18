@@ -178,7 +178,6 @@ class _StoreLookup(StoreLookupBase):
         self._coevict_refused = False
         # Hole key -> (first, last) time.monotonic() it was seen truncating a hit.
         self._holes: OrderedDict[str, tuple[float, float]] = OrderedDict()
-        self._probe_warned = False
         self._next_coevict_warning_at = 0.0
         # Orphan objects removed, refused or failed, and skipped (queue full).
         self.orphan_removed = 0
@@ -219,22 +218,10 @@ class _StoreLookup(StoreLookupBase):
         if merged is None:
             return None
         merged, image_codes = merged[: len(keys)], merged[len(keys) :]
-        # Per rank, the run of chunks from chunk 0 some pool holds: at least
-        # `held` (an unanswered key counts as absent), at most `bound` (as
-        # present).
-        held, bound = self._rank_prefixes(merged, chunks)
-        hit_chunks = min(held)
-        upper = min(bound)
-        if upper != hit_chunks:
-            logger.debug(
-                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d: keys no pool answered "
-                "decide the hit (%d to %d chunks); no answer",
-                lookup_id,
-                chunks,
-                hit_chunks,
-                upper,
-            )
+        decided = self._hit_chunks(merged, chunks, lookup_id)
+        if decided is None:
             return None
+        hit_chunks, held = decided
         self._count_lookup(sum(present - hit_chunks for present in held))
         hit = hit_chunks * self._chunk_tokens
         if debug:
@@ -249,6 +236,30 @@ class _StoreLookup(StoreLookupBase):
         if probe is not None and lookup_id is not None:
             self._keep_found_images(lookup_id, probe.present(images, image_codes))
         return hit
+
+    def _hit_chunks(
+        self, merged: list[int | None], chunks: int, lookup_id: str | None
+    ) -> tuple[int, list[int]] | None:
+        """The hit in chunks and each rank's held run, from merged chunk codes
+        over ``chunks`` chunks; None when keys no pool answered decide it.
+
+        Per rank, the run of chunks from chunk 0 some pool holds: at least
+        `held` (an unanswered key counts as absent), at most `bound` (as
+        present). The hit is the shortest over ranks.
+        """
+        held, bound = self._rank_prefixes(merged, chunks)
+        hit_chunks = min(held)
+        if min(bound) != hit_chunks:
+            logger.debug(
+                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d: keys no pool answered "
+                "decide the hit (%d to %d chunks); no answer",
+                lookup_id,
+                chunks,
+                hit_chunks,
+                min(bound),
+            )
+            return None
+        return hit_chunks, held
 
     def _keep_found_images(self, lookup_id: str, found: list[int]) -> None:
         with self._found_lock:
@@ -281,11 +292,7 @@ class _StoreLookup(StoreLookupBase):
            on; a chunk lost between the two calls shortens the hit, never
            lengthens it. A chunk past the first hole of any rank is never
            leased by a lookup, so it ages out in the master's lease order
-           instead of being kept alive by every probe of its prefix. On a
-           Mooncake build without ``batch_probe_key`` the chunks are asked
-           with ``batch_is_exist`` as without the switch (warned once), and
-           step 2 is off: that call just leased every orphan, and the Store
-           refuses an unforced removal of a leased key.
+           instead of being kept alive by every probe of its prefix.
         2. A hit some rank truncated leaves the other ranks' chunks past it
            (and the truncating rank's own past its hole) unusable: a chunk key
            is the content hash of its chunk chained from chunk 0 (and the
@@ -309,68 +316,36 @@ class _StoreLookup(StoreLookupBase):
            chunk costs one re-put of the removed chunks by the next prefill,
            whose save checks every rank's chunks again before it puts.
         """
-        pools = self._pools_to_ask()
-        use_probe = bool(pools) and all(
-            getattr(pool.client, "can_probe", False) for pool in pools
-        )
-        if pools and not use_probe and not self._probe_warned:
-            self._probe_warned = True
-            logger.warning(
-                "Mooncake Store offload: ATOM_STORE_COEVICT_ORPHANS: this Mooncake "
-                "build has no batch_probe_key; lookups lease every chunk they ask "
-                "as without the switch, and no orphan is removed"
-            )
-        asked = keys if use_probe else keys + image_keys
-        answers: list[list[int]] = []
-        if any(pool.tainted for pool in self._pools):
-            answers.append([0] * len(asked))
-        per_pool = (
-            self._exists_on(pools, asked, method="probe" if use_probe else "exists")
-            if pools
-            else []
-        )
-        answers += [answer for answer in per_pool if answer is not None]
-        merged = self._merge(answers)
+        merged, pools, per_pool = self._ask_each(keys, method="probe")
         if merged is None:
             return None
         if self._holes:
             # A remembered hole this probe found present was repaired (before
-            # either pass can return early): if it
-            # opens again, a new save is writing it and its grace starts over.
+            # either pass can return early): if it opens again, a new save is
+            # writing it and its grace starts over.
             with self._coevict_lock:
                 for key, code in zip(keys, merged):
                     if code == 1:
                         self._holes.pop(key, None)
-        held, bound = self._rank_prefixes(merged[: len(keys)], chunks)
-        probe_hit = min(held)
-        if min(bound) != probe_hit:
-            logger.debug(
-                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d: keys no pool answered "
-                "decide the hit (%d to %d chunks); no answer",
-                lookup_id,
-                chunks,
-                probe_hit,
-                min(bound),
-            )
+        decided = self._hit_chunks(merged, chunks, lookup_id)
+        if decided is None:
             return None
+        probe_hit, held = decided
+        # Lease what the load reads: every rank's chunks [0, hit), and the
+        # state images.
         hit_chunks = probe_hit
-        image_codes = merged[len(keys) :]
-        if use_probe:
-            # Lease what the load reads: every rank's chunks [0, hit).
-            lease_keys = self._rank_keys(hashes, 0, hit_chunks) + image_keys
-            leased = self._ask(lease_keys) if lease_keys else []
-            if leased is None:
+        lease_keys = self._rank_keys(hashes, 0, hit_chunks) + image_keys
+        leased = self._ask(lease_keys) if lease_keys else []
+        if leased is None:
+            return None
+        if hit_chunks:
+            decided = self._hit_chunks(
+                leased[: len(lease_keys) - len(image_keys)], hit_chunks, lookup_id
+            )
+            if decided is None:
                 return None
-            if hit_chunks:
-                leased_held, leased_bound = self._rank_prefixes(
-                    leased[: len(lease_keys) - len(image_keys)], hit_chunks
-                )
-                hit_chunks = min(leased_held)
-                if min(leased_bound) != hit_chunks:
-                    # As in the probe pass: a key no pool answered decides
-                    # the hit, so retry rather than remember a shorter one.
-                    return None
-            image_codes = leased[len(lease_keys) - len(image_keys) :]
+            hit_chunks = decided[0]
+        image_codes = leased[len(lease_keys) - len(image_keys) :]
         self._count_lookup(sum(present - probe_hit for present in held))
         # Every configured pool answered every key: a pool not asked, or one
         # that erred on a key, may hold what the merge calls absent.
@@ -384,21 +359,20 @@ class _StoreLookup(StoreLookupBase):
                 for answer in per_pool
             )
         )
-        # Only with the lease-free probe: the leasing fallback just leased
-        # every orphan, and an unforced removal of a leased key is refused.
-        if use_probe and complete and probe_hit < chunks:
+        if complete and probe_hit < chunks:
             self._coevict_orphans(keys, chunks, probe_hit, held, pools, per_pool)
         hit = hit_chunks * self._chunk_tokens
-        logger.debug(
-            "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d probe_hit=%d "
-            "elapsed_ms=%.2f",
-            lookup_id,
-            chunks,
-            len(keys),
-            hit,
-            probe_hit * self._chunk_tokens,
-            (time.perf_counter() - started) * 1000,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d probe_hit=%d "
+                "elapsed_ms=%.2f",
+                lookup_id,
+                chunks,
+                len(keys),
+                hit,
+                probe_hit * self._chunk_tokens,
+                (time.perf_counter() - started) * 1000,
+            )
         probe = self.image_probe
         if probe is not None and lookup_id is not None:
             self._keep_found_images(lookup_id, probe.present(images, image_codes))
@@ -589,15 +563,25 @@ class _StoreLookup(StoreLookupBase):
         """Per key: 1 if a pool holds it, 0 if a pool answered and none holds
         it, None if no pool answered. None when no pool answered any key.
         """
+        return self._ask_each(keys)[0]
+
+    def _ask_each(
+        self, keys: list[str], method: str = "exists"
+    ) -> tuple[list[int | None] | None, list[_PoolLookups], list[list[int] | None]]:
+        """`_ask` with the client's ``method`` (`_exists_on`), also returning
+        the pools asked and each one's answer (None where it gave none)."""
         answers: list[list[int]] = []
         if any(pool.tainted for pool in self._pools):
             answers.append([0] * len(keys))
         pools = self._pools_to_ask()
-        if pools:
-            answers += [
-                answer for answer in self._exists_on(pools, keys) if answer is not None
-            ]
-        return self._merge(answers)
+        if not pools:
+            per_pool = []
+        elif method == "exists":
+            per_pool = self._exists_on(pools, keys)
+        else:
+            per_pool = self._exists_on(pools, keys, method=method)
+        answers += [answer for answer in per_pool if answer is not None]
+        return self._merge(answers), pools, per_pool
 
     @staticmethod
     def _merge(answers: list[list[int]]) -> list[int | None] | None:

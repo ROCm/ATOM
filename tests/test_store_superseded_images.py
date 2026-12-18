@@ -288,6 +288,21 @@ def test_a_retired_successor_stored_again_retires_the_images_waiting_on_it():
     assert not index.could_serve(4) and policy.take_removes() == [4]
 
 
+@pytest.mark.parametrize("why", ["two_uses", "hbm_shared"])
+def test_a_shared_image_is_kept_when_its_successor_is_already_fresh(why):
+    index, policy = _index()  # a 5 s verified window
+    index.note_stored(4)
+    index.note_stored(9)  # the successor is fresh before the release
+    if why == "two_uses":
+        index.on_restore(4)
+        index.on_restore(4)
+        shared = _shared()
+    else:
+        shared = _shared(4)
+    index.on_release("r1", 4, (9,), shared)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
 def test_a_coordinator_record_restored_twice_is_shared():
     c = PagedStateCheckpointCoordinator(
         BlockPool(9),

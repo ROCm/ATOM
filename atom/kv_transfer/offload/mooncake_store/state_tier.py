@@ -82,15 +82,6 @@ def _image_key(key_prefix: str, h: int) -> str:
     return f"{key_prefix}/{int(h) & _HASH_MASK:016x}"
 
 
-def _data_parallel_size(config) -> int:
-    """DP replicas of this server, each an engine on the same Store keys."""
-    for src in (config, getattr(config, "parallel_config", None)):
-        size = getattr(src, "data_parallel_size", None) if src is not None else None
-        if size:
-            return int(size)
-    return 1
-
-
 class SupersededImages:
     """``ATOM_STORE_STATE_DROP_SUPERSEDED``: the Store tier's retention policy
     on the engine's `StateOffloadIndex` (`StateOffloadIndex.retention`).
@@ -169,6 +160,10 @@ class SupersededImages:
         # Out of the index: earlier residency evidence no longer holds, and a
         # later discovery (`note_stored(found=True)`) does not restore it.
         self._fresh.pop(h, None)
+
+    def has_removes(self) -> bool:
+        """Whether retired images wait for the next metadata."""
+        return bool(self._pending)
 
     def take_removes(self) -> list[int]:
         removes = list(self._pending)
@@ -656,12 +651,12 @@ class MooncakeStoreStateConnector(
         """The step's superseded images, queued for the remove thread: a Store
         remove is a master round trip with no timeout. Best effort; a refusal
         or failure leaves the image to the Store's eviction."""
-        removes = getattr(metadata, "state_removes", None)
-        stores = getattr(metadata, "state_stores", None) or ()
+        removes = metadata.state_removes
+        stores = metadata.state_stores
         if self._state_tier is None or not (removes or self._remove_queue):
             return
         with self._remove_lock:
-            for h in removes or ():
+            for h in removes:
                 if len(self._remove_queue) >= _REMOVE_QUEUE_CAP:
                     self.state_image_removes_dropped += 1
                 else:
@@ -669,7 +664,7 @@ class MooncakeStoreStateConnector(
             # An image this step stores again is live: its queued removal
             # must not run after the new put.
             for op, _units in stores:
-                self._remove_queue.pop(getattr(op, "prefix_hash", None), None)
+                self._remove_queue.pop(op.prefix_hash, None)
         self._send_removes()
 
     def _send_removes(self) -> None:
@@ -813,12 +808,15 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def has_pending_work(self) -> bool:
         policy = self._superseded
-        return super().has_pending_work() or bool(policy and policy._pending)
+        return super().has_pending_work() or (
+            policy is not None and policy.has_removes()
+        )
 
     def build_connector_meta(self):
         meta = super().build_connector_meta()
         policy = self._superseded
-        meta.state_removes = policy.take_removes() if policy is not None else []
+        if policy is not None:
+            meta.state_removes = policy.take_removes()
         if meta.state_stores or meta.state_loads:
             meta.state_dispatched_at = self._state_dispatched_at
             meta.state_dispatch_clock = monotonic_clock_id()
@@ -836,7 +834,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             and index is not None
             and index.can_store
         ):
-            if _data_parallel_size(self._config) > 1:
+            dp_size = self._config.parallel_config.data_parallel_size
+            if dp_size > 1:
                 # Every DP rank reads and writes the same image keys, and the
                 # policy sees only this engine's resumes: an image another
                 # rank resumes from would not count as shared.
@@ -844,7 +843,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
                     "Mooncake Store state tier: ATOM_STORE_STATE_DROP_SUPERSEDED "
                     "is off: %d DP ranks share the Store namespace, and the "
                     "policy counts only this engine's resumes",
-                    _data_parallel_size(self._config),
+                    dp_size,
                 )
             else:
                 # A producer stores without loading: retention needs no probe.

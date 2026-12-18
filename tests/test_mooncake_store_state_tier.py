@@ -500,7 +500,9 @@ def test_a_steps_touches_ask_the_store_once(k3_worker):
     assert codec.put(1, [0, 1]) and codec.put(2, [2, 3])
     touches = [StateTouchId(h, i) for i, h in enumerate((1, 2, 3))]
     asked = sum(1 for call in store.calls if call[0] == "exists")
-    worker._touch_states(SimpleNamespace(state_touches=touches))
+    worker._touch_states(
+        SimpleNamespace(state_touches=touches, state_removes=[], state_stores=[])
+    )
     worker._touch_inflight[1].result(timeout=WAIT_S)
     assert sum(1 for call in store.calls if call[0] == "exists") == asked + 1
     assert _touch_verdicts(worker) == dict(zip(touches, (True, True, False)))
@@ -521,8 +523,14 @@ def test_a_hung_store_master_never_holds_the_step_thread(k3_worker, monkeypatch)
 
     monkeypatch.setattr(codec, "touch_many", touch_many)
     first, second, third = (StateTouchId(h, h) for h in (1, 2, 3))
-    worker._touch_states(SimpleNamespace(state_touches=[first]))
-    worker._touch_states(SimpleNamespace(state_touches=[second, third]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[first], state_removes=[], state_stores=[])
+    )
+    worker._touch_states(
+        SimpleNamespace(
+            state_touches=[second, third], state_removes=[], state_stores=[]
+        )
+    )
     assert _touch_verdicts(worker) == {}  # the step went on without a verdict
     master.set()
     worker._touch_inflight[1].result(timeout=WAIT_S)
@@ -543,10 +551,16 @@ def test_a_hung_master_holds_one_queued_touch_per_hash(k3_worker, monkeypatch):
         return [TouchResult.PRESENT] * len(hashes)
 
     monkeypatch.setattr(worker._state_tier.codec, "touch_many", touch_many)
-    worker._touch_states(SimpleNamespace(state_touches=[StateTouchId(9, 0)]))
+    worker._touch_states(
+        SimpleNamespace(
+            state_touches=[StateTouchId(9, 0)], state_removes=[], state_stores=[]
+        )
+    )
     repeats = [StateTouchId(h, g) for g in range(1, 50) for h in (1, 2)]
     for touch in repeats:
-        worker._touch_states(SimpleNamespace(state_touches=[touch]))
+        worker._touch_states(
+            SimpleNamespace(state_touches=[touch], state_removes=[], state_stores=[])
+        )
     assert sorted(t.prefix_hash for t in worker._touch_queue) == [1, 2]
     assert _touch_verdicts(worker) == dict.fromkeys(repeats[2:], True)
     master.set()
@@ -565,7 +579,11 @@ def test_closing_under_a_hung_touch_returns_and_keeps_the_client_open(
         return [TouchResult.PRESENT] * len(hashes)
 
     monkeypatch.setattr(worker._state_tier.codec, "touch_many", touch_many)
-    worker._touch_states(SimpleNamespace(state_touches=[StateTouchId(1, 1)]))
+    worker._touch_states(
+        SimpleNamespace(
+            state_touches=[StateTouchId(1, 1)], state_removes=[], state_stores=[]
+        )
+    )
     assert inside.wait(timeout=WAIT_S)
     worker.close()
     # close() came back while the touch was still hung on the master.
@@ -576,7 +594,11 @@ def test_closing_under_a_hung_touch_returns_and_keeps_the_client_open(
 
 def test_closing_after_a_finished_touch_closes_the_client(k3_worker):
     worker, _backend, store = k3_worker()
-    worker._touch_states(SimpleNamespace(state_touches=[StateTouchId(1, 1)]))
+    worker._touch_states(
+        SimpleNamespace(
+            state_touches=[StateTouchId(1, 1)], state_removes=[], state_stores=[]
+        )
+    )
     worker._touch_inflight[1].result(timeout=WAIT_S)
     worker.close()
     assert store.closed
@@ -600,7 +622,9 @@ def test_only_an_absent_answer_drops_an_image(k3_worker, monkeypatch):
 
     monkeypatch.setattr(codec, "touch_many", unreachable)
     touch = StateTouchId(1, 1)
-    worker._touch_states(SimpleNamespace(state_touches=[touch]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[touch], state_removes=[], state_stores=[])
+    )
     with pytest.raises(RuntimeError):
         worker._touch_inflight[1].result(timeout=WAIT_S)
     assert _touch_verdicts(worker) == {touch: True}
@@ -1250,7 +1274,9 @@ def test_a_worker_removes_superseded_images_in_one_batch(k3_worker):
     worker, _backend, store = k3_worker()
     codec = worker._state_tier.codec
     assert codec.put(1, [0, 1]) and codec.put(2, [2, 3])
-    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[1, 3]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[1, 3], state_stores=[])
+    )
     # The counters move in the completion callback, after `done()` turns true.
     wait_until(
         lambda: worker.state_images_removed == 1
@@ -1267,13 +1293,17 @@ def test_one_remove_batch_is_out_at_a_time_and_keeps_the_client_open(k3_worker):
     pending = Future()
     worker._remove_inflight = pending
     assert not worker._store_calls_done()
-    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[5, 6, 5]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[5, 6, 5], state_stores=[])
+    )
     # Queued behind the batch still out, coalesced, not submitted.
     assert worker._remove_inflight is pending
     assert list(worker._remove_queue) == [5, 6]
     pending.set_result([0])
     assert worker._store_calls_done()
-    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[], state_stores=[])
+    )
     assert worker._remove_inflight is not pending and not worker._remove_queue
 
 
@@ -1283,7 +1313,9 @@ def test_the_remove_queue_is_bounded(k3_worker, monkeypatch):
     monkeypatch.setattr(store_k3, "_REMOVE_QUEUE_CAP", 2)
     worker, _backend, _store = k3_worker()
     worker._remove_inflight = Future()
-    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[1, 2, 3]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[1, 2, 3], state_stores=[])
+    )
     assert list(worker._remove_queue) == [1, 2]
     assert worker.state_image_removes_dropped == 1
     worker._remove_inflight.set_result([])
@@ -1312,7 +1344,9 @@ def test_a_finished_remove_batch_sends_the_queued_one_without_another_step(
     assert codec.put(7, [0, 1])
     first = Future()
     worker._remove_inflight = first
-    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[7]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[7], state_stores=[])
+    )
     assert list(worker._remove_queue) == [7]
     first.add_done_callback(worker._note_removes)
     first.set_result([0])  # the batch out finishes; no metadata follows
@@ -1325,7 +1359,9 @@ def test_a_state_store_drops_its_queued_removal(k3_worker):
 
     worker, _backend, _store = k3_worker()
     worker._remove_inflight = Future()
-    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[7, 8]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[7, 8], state_stores=[])
+    )
     op = SimpleNamespace(prefix_hash=7)
     worker._remove_states(
         SimpleNamespace(state_touches=[], state_removes=[], state_stores=[(op, [0])])
@@ -1407,7 +1443,9 @@ def test_images_a_lookup_finds_are_no_store_events_for_retention(
 
 def test_the_remove_thread_starts_only_with_a_removal(k3_worker):
     worker, _backend, _store = k3_worker()
-    worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[], state_stores=[])
+    )
     assert worker._remove_executor is None
     worker.close()
     worker._remove_queue[5] = None
@@ -1473,7 +1511,9 @@ def test_a_refused_remove_thread_is_logged_once_and_never_leaves_the_step(
     monkeypatch.setattr(store_k3, "DaemonExecutor", refuse)
     with caplog.at_level(logging.WARNING, logger="atom"):
         for _ in range(2):
-            worker._touch_states(SimpleNamespace(state_touches=[], state_removes=[1]))
+            worker._touch_states(
+                SimpleNamespace(state_touches=[], state_removes=[1], state_stores=[])
+            )
     assert caplog.text.count("no thread for state-image removals") == 1
     assert worker._removes_closed and worker._remove_executor is None
 
