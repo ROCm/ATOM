@@ -1054,8 +1054,12 @@ class EngineUtilityHandler:
         return reply
 
     def _handle_recapture(self, args: dict) -> dict:
-        """Record this engine's CUDA graphs again, in place, over the KV pool it holds."""
-        return self._recapture.handle(self, args, _remaining_timeout)
+        """Record this engine's CUDA graphs again over the KV pool it holds."""
+        reply, push = self._recapture.handle(self, args, _remaining_timeout)
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        if push:
+            self.push_metrics()
+        return reply
 
     def _handle_clear_kv_cache(self, args: dict) -> dict:
         """Handle KV cache clear command."""

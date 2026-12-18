@@ -771,7 +771,7 @@ def test_a_failed_capture_leaves_the_runner_as_a_capture_that_ended_would(
         reset_cache_after_capture=lambda: log.append("reset_cache")
     )
     monkeypatch.setattr(
-        model_runner, "reset_forward_context", lambda: log.append("reset_context")
+        recapture_mod, "reset_forward_context", lambda: log.append("reset_context")
     )
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
@@ -1833,7 +1833,7 @@ def test_dp_attention_engine_count_covers_all_engines_in_graph_faults_and_timeou
     engine = LLMEngine.__new__(LLMEngine)
     engine.tokenizer = None
     engine._weight_session = False
-    engine._recapture.wedged_scope = None
+    engine._recapture = recapture_mod.attach_engine(engine)
     engine._start(config, {})
 
     assert engine.data_parallel_size == 4

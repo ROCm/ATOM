@@ -5094,7 +5094,7 @@ class ModelRunner:
         if dp_size > 1:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
-        self.capture_vote()
+        _recapture_mod.vote(self)
         for group in (get_dp_group(), get_pcp_group()):
             if group.world_size > 1:
                 free = group_min(free, group.cpu_group)

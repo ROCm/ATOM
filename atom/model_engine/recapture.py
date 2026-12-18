@@ -71,10 +71,13 @@ class CaptureVoter:
         try:
             yield
         except _RECAPTURE_ERRORS as exc:
-            if exc is not self.verdict:
+            if (
+                self.group is not None
+                and exc is not self.verdict
+                and exc is not self.failure
+            ):
                 self.failure = exc
-                if self.group is not None:
-                    group_agree(False, self.group)
+                group_agree(False, self.group)
             raise
 
 
@@ -239,7 +242,7 @@ class UtilityRecapture:
     def __init__(self) -> None:
         self.fault: tuple[str, str] | None = None
 
-    def handle(self, handler, args: dict, remaining_timeout_fn) -> dict:
+    def handle(self, handler, args: dict, remaining_timeout_fn) -> tuple[dict, bool]:
         capture_timeout = remaining_timeout_fn(args, DEFAULT_CAPTURE_TIMEOUT_S)
         if args.get("dp_sync") and handler.engine.dp_group is not None:
             capture_timeout = max(capture_timeout, 1.0)
@@ -254,8 +257,7 @@ class UtilityRecapture:
                     "restart_required": False,
                 },
             }
-            handler.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-            return reply
+            return reply, False
         blocked = None
         if self.fault is not None and self.fault[0] != "failed":
             blocked = f"restart required: {self.fault[1]}"
@@ -306,8 +308,7 @@ class UtilityRecapture:
                     "restart_required": False,
                 },
             }
-            handler.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-            return reply
+            return reply, False
         graphs = values[0]["graphs"] if status == "ok" else "failed"
         if graphs != "eager":
             handler._forget_cached_prefixes()
@@ -325,9 +326,7 @@ class UtilityRecapture:
                 "restart_required": status == "wedged",
             },
         }
-        handler.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-        handler.push_metrics()
-        return reply
+        return reply, True
 
 
 class EngineRecapture:
