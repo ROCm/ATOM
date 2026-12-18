@@ -13,7 +13,8 @@ element format (`LogitFormat`), ``filtered`` / ``has_per_req_top_k`` /
 ``has_per_req_top_p``, ``num_q_candidates`` the q store's,
 ``index_entry_words`` the words of an input id, ``slices_per_tile`` the
 waves a tile of the tile statistics, ``block_verification`` the chain's
-block rule.
+block rule, ``sr`` a digest of the chain's forced acceptance rates (present
+only where it has one, `synthetic_rates_tag`).
 
 The step arguments: each launch's `launch_replay.StepArg` names one, and
 `ratio_verify` resolves every one of them once a step (`StepValues`: a
@@ -21,6 +22,8 @@ tensor's address, 0 for an absent one; the logits' vocab shard stride; a
 filter's value; the Philox step; a filtered launch's tag), so no kernel's
 host entry takes a tensor for its address alone."""
 
+import hashlib
+import struct
 from collections.abc import Mapping
 from enum import StrEnum
 
@@ -92,11 +95,16 @@ def chain_speculative_sampling_symbol(
     has_per_req_top_k: bool,
     has_per_req_top_p: bool,
     num_index_entry_words: int,
+    synthetic_rates: tuple[float, ...] | None = None,
 ) -> str:
     """`chain_speculative_sampling_from_renorm`'s build; filtered, its
     floor units' counts and finish (``filtered`` ..
     ``num_index_entry_words`` the renorm's, `renorm_symbol`; 0
-    unfiltered)."""
+    unfiltered); under forced acceptance its conditional rates
+    (`synthetic_rates_tag`), a build without them named as before."""
+    forced = {}
+    if synthetic_rates is not None:
+        forced["sr"] = synthetic_rates_tag(synthetic_rates)
     return kernel_symbol(
         "chain_speculative_sampling",
         slots_per_req=slots_per_req,
@@ -109,7 +117,21 @@ def chain_speculative_sampling_symbol(
         has_per_req_top_k=has_per_req_top_k,
         has_per_req_top_p=has_per_req_top_p,
         index_entry_words=num_index_entry_words,
+        **forced,
     )
+
+
+def synthetic_rates_tag(synthetic_rates: tuple[float, ...]) -> str:
+    """Forced acceptance's conditional rates as a symbol field: the first 12
+    hex digits of the SHA-1 of each rate's fp32 bits in hex, ``x`` between
+    them. The build compiles the rates in; the symbol (and the compile
+    cache's directory it names) stays one fixed length past the unforced
+    name, whatever the slot count."""
+    bits = "x".join(
+        f"{struct.unpack('<I', struct.pack('<f', rate))[0]:08x}"
+        for rate in synthetic_rates
+    )
+    return hashlib.sha1(bits.encode()).hexdigest()[:12]
 
 
 class VerifyArg(StrEnum):

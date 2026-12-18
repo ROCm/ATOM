@@ -298,7 +298,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # other role, holding each handoff request's T0 in flight instead of
     # decoding it (`defers_output`, `Scheduler._inflight_token_block`).
     # Default 0 = such a producer runs undeferred. Paged producers always
-    # defer; PP never does.
+    # defer; PP and --enable-dwdp never do (ignored there).
     "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
         "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
     ),
@@ -320,6 +320,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFIX_CACHE_POLICY": lambda: os.getenv("ATOM_PREFIX_CACHE_POLICY", "lru"),
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
         os.getenv("ATOM_PREFIX_CACHE_PROTECTED_RATIO", "0.5")
+    ),
+    # Floor each prompt-end state checkpoint (the anchor the next turn resumes
+    # from) onto the offload tier's chunk grid, as the joint load does. The
+    # LMCache MP native-state tier stores a boundary only on that grid, so an
+    # off-grid anchor never reaches the CPU tier. Off by default.
+    "ATOM_SCHED_ANCHOR_TIER_CHUNK": lambda: _flag_env(
+        "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
+    ),
+    # LMCache MP native-state saves for a request that finishes while its
+    # on-grid prompt-end image is already being stored (a max_tokens=1 request
+    # whose finish lands a step after its prefill): keep the save open until
+    # the image lands. An image not yet begun does not count. Off by default.
+    "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
     ),
     # Queue-aware eviction (off by default): a free cached KV block or a PAGE
     # state checkpoint whose hash is in a waiting request's prompt chain is spent only
@@ -395,6 +409,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_DP_PREFIX_IDLE_TOKENS", min_value=1
     )
     or 32768,
+    # --enable-dwdp: after mapping the peers' expert slices, stage every layer
+    # once and check each block against its owner's, the shared tail too (byte
+    # sums), before serving.
+    "ATOM_DWDP_VERIFY": lambda: os.getenv("ATOM_DWDP_VERIFY", "0") == "1",
+    # --enable-dwdp: time the compute stream's waits on the expert copies and
+    # log them every 50 forwards (two events per MoE layer run).
+    "ATOM_DWDP_STATS": lambda: os.getenv("ATOM_DWDP_STATS", "0") == "1",
+    # --enable-dwdp without a P/D kv_producer role: aggregated serving, where
+    # every decode step pulls every peer's experts. Off: DWDP is for prefill.
+    "ATOM_DWDP_AGGREGATED": lambda: os.getenv("ATOM_DWDP_AGGREGATED", "0") == "1",
     # Place a new agent session on the lightest DP rank, then keep every later
     # request on that immutable cache owner. Existing sessions never spill;
     # child correlation ids are independently load-placed rather than
