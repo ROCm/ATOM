@@ -59,13 +59,14 @@ def test_eager_linear_keeps_gemm_metadata_with_out(monkeypatch):
         activities = [torch.profiler.ProfilerActivity.CPU]
         with torch.profiler.profile(activities=activities) as p:
             layer(x)
+            layer(x, out=None)
             layer(x, out=out)
 
     names = [e.name for e in p.events() if e.name.startswith("down_proj")]
     expected = (
         "down_proj[M=8,N=64,K=128,a=torch.bfloat16,w=torch.bfloat16,o=torch.bfloat16]"
     )
-    assert names == [expected, expected]
+    assert names == [expected] * 3
 
 
 @pytest.mark.parametrize("strided", [False, True])
