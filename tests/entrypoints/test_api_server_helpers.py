@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Unit tests for helpers in ``atom.entrypoints.openai.api_server`` that do
 not require a GPU or a running engine.
@@ -303,6 +304,14 @@ class TestCoerceN:
     def test_n_collapses_to_one_under_greedy_sampling(self):
         # temperature==0 => greedy, so n>1 would produce identical siblings.
         assert api_server._coerce_n(4, 0.0) == 1
+
+    @pytest.mark.parametrize("temperature", [1e-12, 1e-10])
+    def test_n_collapses_to_one_at_or_below_the_greedy_temperature(self, temperature):
+        # (0, SAMPLER_EPS] is greedy wherever it is judged (`is_greedy`).
+        assert api_server._coerce_n(4, temperature) == 1
+
+    def test_n_passes_through_just_above_the_greedy_temperature(self):
+        assert api_server._coerce_n(4, 1e-6) == 4
 
     def test_n_collapses_to_one_when_temperature_missing(self):
         assert api_server._coerce_n(4, None) == 1

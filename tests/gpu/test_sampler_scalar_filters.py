@@ -27,10 +27,12 @@ def test_uniform_verification_filters_preserve_scalars(monkeypatch, top_k, top_p
     )
 
 
-@pytest.mark.parametrize("rows,k_rows", [(1, 1), (4, 1), (4, 4)])
-def test_kept_ties_take_a_per_row_k_without_readback(monkeypatch, rows, k_rows):
-    """A one-element k (a bs=1 batch, or a verify's one k for all its rows)
-    reaches the joint op per row, not read back to a scalar first."""
+@pytest.mark.parametrize("num_tokens,num_top_k_entries", [(1, 1), (4, 1), (4, 4)])
+def test_kept_ties_take_a_per_token_k_without_readback(
+    monkeypatch, num_tokens, num_top_k_entries
+):
+    """A one-element k (a bs=1 batch, or a verify's one k for all its tokens)
+    reaches the joint op per token, not read back to a scalar first."""
     from types import SimpleNamespace
 
     seen = {}
@@ -47,19 +49,19 @@ def test_kept_ties_take_a_per_row_k_without_readback(monkeypatch, rows, k_rows):
     )
     instance = sampler.Sampler()
     instance.keep_ties(torch.full((8,), 4, dtype=torch.int32))
-    probs, temperatures = torch.full((rows, 8), 1 / 8), torch.ones(rows)
-    k = torch.full((k_rows,), 4, dtype=torch.int32)
+    probs, temperatures = torch.full((num_tokens, 8), 1 / 8), torch.ones(num_tokens)
+    k = torch.full((num_top_k_entries,), 4, dtype=torch.int32)
     with monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, "item", lambda *_: pytest.fail("filter readback"))
         patch.setattr(torch, "full", lambda *_, **__: pytest.fail("k allocated"))
         instance._aiter_sample(probs, k, 0.9, True, True, temperatures)
-    assert seen["k_tensor"].tolist() == [4] * rows
+    assert seen["k_tensor"].tolist() == [4] * num_tokens
     assert seen["k_scalar"] == 0 and seen["p_scalar"] == 0.9
 
 
-def test_kept_ties_read_a_uniform_k_from_the_published_rows(monkeypatch):
-    """The runner hands a uniform k as a scalar; `Sampler` reads it per row
-    from the runner's published buffer (`keep_ties`), so no draw allocates."""
+def test_kept_ties_read_a_uniform_k_from_the_published_buffer(monkeypatch):
+    """The runner hands a uniform k as a scalar; `Sampler` reads it per token
+    from the runner's published buffer (`keep_ties`), so no sample allocates."""
     from types import SimpleNamespace
 
     seen = []
@@ -77,12 +79,14 @@ def test_kept_ties_read_a_uniform_k_from_the_published_rows(monkeypatch):
     published = torch.full((8,), 6, dtype=torch.int32)
     instance = sampler.Sampler()
     instance.keep_ties(published)
-    draws = [(torch.full((rows, 16), 1 / 16), k) for rows, k in ((8, 6), (3, 6))]
+    sample_inputs = [
+        (torch.full((num_tokens, 16), 1 / 16), k) for num_tokens, k in ((8, 6), (3, 6))
+    ]
     with monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, "item", lambda *_: pytest.fail("filter readback"))
         for alloc in ("empty", "full", "tensor"):
             patch.setattr(torch, alloc, lambda *_, **__: pytest.fail("k allocated"))
-        for probs, k in draws:
+        for probs, k in sample_inputs:
             instance._aiter_sample(probs, k, 0.9, True, True, probs[:, 0])
     base = published.data_ptr()
     assert seen == [(base, [6] * 8, 0), (base, [6] * 3, 0)]
@@ -93,15 +97,15 @@ def test_a_sampler_keeps_aiters_own_law_until_armed():
 
 
 @pytest.mark.parametrize("path", ["aiter", "native"])
-@pytest.mark.parametrize("rows", [1, 8])
+@pytest.mark.parametrize("num_tokens", [1, 8])
 @pytest.mark.parametrize("top_k,top_p", [(3, None), (None, 0.75), (3, 0.75), (-1, 1.0)])
 def test_scalar_filters_match_legacy_tensor_sampling(
-    monkeypatch, path, rows, top_k, top_p
+    monkeypatch, path, num_tokens, top_k, top_p
 ):
     monkeypatch.setattr(sampler, "AITER_TOPK_TOPP_AVAILABLE", path == "aiter")
     instance = sampler.Sampler()
-    logits = torch.randn(rows, 4096, device="cuda")
-    temperatures = torch.linspace(0.5, 1.5, rows, device="cuda")
+    logits = torch.randn(num_tokens, 4096, device="cuda")
+    temperatures = torch.linspace(0.5, 1.5, num_tokens, device="cuda")
     k = (
         None
         if top_k is None
@@ -116,7 +120,7 @@ def test_scalar_filters_match_legacy_tensor_sampling(
     with monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, "item", lambda *_: pytest.fail("filter readback"))
         actual = instance(logits, temperatures, top_k, top_p)
-    assert actual.dtype == torch.int32 and actual.shape == (rows,)
+    assert actual.dtype == torch.int32 and actual.shape == (num_tokens,)
     assert torch.equal(actual, expected)
 
 
