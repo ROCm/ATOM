@@ -580,6 +580,9 @@ def test_a_property_named_id_does_not_stop_the_collapse():
     }
     out = normalization.canonical_tool_parameters(schema)
     assert out["properties"]["value"] == {"type": "null", "enum": [None]}
+    # A `$id` at the root rebases nothing below it: the collapse still holds.
+    rooted = normalization.canonical_tool_parameters({"$id": "urn:t", **schema})
+    assert rooted["properties"]["value"] == {"type": "null", "enum": [None]}
 
 
 def test_canonical_tool_parameters_reads_a_long_ref_once():
