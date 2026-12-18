@@ -142,6 +142,9 @@ def test_teacher_weight_selection_is_independent_of_index_order(
         "mtp.0.lm_head.weight": torch.zeros_like(head),
         "mtp.0.embed_tokens.weight": torch.zeros_like(embed),
         "mtp.0.model.norm.weight": torch.zeros_like(norm),
+        "auxiliary.lm_head.weight": torch.zeros_like(head),
+        "auxiliary.embed_tokens.weight": torch.zeros_like(embed),
+        "auxiliary.model.norm.weight": torch.zeros_like(norm),
     }
     save_file(target, tmp_path / "first.safetensors")
     save_file(decoys, tmp_path / "last.safetensors")
@@ -188,6 +191,25 @@ def test_teacher_loads_unique_wrapped_weights_among_mtp_weights(tmp_path):
     }
     save_file({**tensors, **target}, tmp_path / "model.safetensors")
     actual_weights = _read_worker_weights(tmp_path, "qwen3")
+    for actual, expected in zip(actual_weights, (head, embed, norm)):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_teacher_reads_qwen35_text_backbone_weights(tmp_path):
+    from safetensors.torch import save_file
+
+    head = torch.ones(3, 2)
+    embed = torch.full((3, 2), 2.0)
+    norm = torch.full((2,), 3.0)
+    save_file(
+        {
+            "lm_head.weight": head,
+            "model.language_model.embed_tokens.weight": embed,
+            "model.language_model.norm.weight": norm,
+        },
+        tmp_path / "model.safetensors",
+    )
+    actual_weights = _read_worker_weights(tmp_path, "qwen3_5_text")
     for actual, expected in zip(actual_weights, (head, embed, norm)):
         torch.testing.assert_close(actual, expected)
 
