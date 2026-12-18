@@ -231,7 +231,8 @@ class ReasoningFilter:
 
     @property
     def held_text(self) -> str:
-        """Unresolved marker prefix that may still become visible text."""
+        """Text not yet released: answer text that may still start a client
+        stop string, then an unresolved marker prefix."""
         held = self._scanner.held if self._scanner is not None else ""
         return join_text((self._stop_held, held)) if self._stop_held else held
 
@@ -408,7 +409,8 @@ class ReasoningFilter:
         ]
 
     def flush(self, *, stopped: bool) -> list:
-        """End of stream: whatever is held never became a marker.
+        """End of stream: whatever is held never became a marker, and the
+        answer is cut at a stop the held text completes.
 
         ``stopped`` is :func:`~.protocol.ended_by_stop` of the finish reason. An output
         cut off at `max_tokens` right after a quoted answer closer looks like a
