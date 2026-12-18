@@ -3657,7 +3657,8 @@ class ModelRunner:
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
             prefill_graph_eligible=(
-                batch.has_prefill
+                not self.enforce_eager
+                and batch.has_prefill
                 and self.attn_metadata_builder.can_start_prefill_graph(batch)
             ),
         )
