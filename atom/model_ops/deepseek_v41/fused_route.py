@@ -524,21 +524,32 @@ class PlacedTopk:
 
 def eplb_may_place(layer, enable_eplb: bool, draft: bool = False) -> bool:
     """Whether EPLB can place `layer`, decided when the model is built: EPLB on
-    with EP, and a target layer built with EPLB (`enable_eplb`; V4.1's
-    unplaced decoder layers are not), or a drafter's layer where
-    include_draft_layers places the drafter (`EPLBManager._draft_placement`;
-    built without redundant slots, `draft_eplb_slots`, so `enable_eplb` does
-    not say it). Elsewhere `eplb_route_tables` is always None, so a route
-    that only runs on placed layers (`PlacedTopk`) is not installed."""
+    with EP, and
+    - a target layer built with EPLB (`enable_eplb`), or any target layer
+      under a policy that places every layer (`places_all_layers`, the "swap"
+      policy: `EPLBManager` places V4.1's decoder layers too, which V4.1
+      builds without EPLB under bounded replay because `eplb_layer_end` stops
+      before them; swap allows no redundant slots, so their build is the
+      layout EPLB places);
+    - a drafter's layer where include_draft_layers places the drafter
+      (`EPLBManager._draft_placement`; built without redundant slots,
+      `draft_eplb_slots`, so `enable_eplb` does not say it).
+    Elsewhere `eplb_route_tables` is always None, so a route that only runs on
+    placed layers (`PlacedTopk`) is not installed."""
     from atom.config import get_current_atom_config
 
     config = get_current_atom_config()
     if not (getattr(config, "eplb_enable", False) and layer.use_ep):
         return False
+    eplb_config = getattr(config, "eplb_config", None)
     if draft:
-        eplb_config = getattr(config, "eplb_config", None)
         return bool(getattr(eplb_config, "include_draft_layers", False))
-    return bool(enable_eplb)
+    if enable_eplb:
+        return True
+    from atom.model_ops.eplb import make_placement_policy
+
+    policy = make_placement_policy(getattr(eplb_config, "placement_policy", None))
+    return bool(policy.places_all_layers)
 
 
 def first_route(*routes):

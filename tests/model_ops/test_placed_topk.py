@@ -24,6 +24,8 @@ def fr_modules():
             moe=load("atom.model_ops.moe"),
             eplb=load("atom.model_ops.eplb"),
             v41=load("atom.models.deepseek_v41.moe"),
+            v41_model=load("atom.models.deepseek_v41.model"),
+            v41_dspark=load("atom.models.deepseek_v41.dspark"),
         )
 
 
@@ -531,20 +533,29 @@ def test_v41_moe_asks_eplb_may_place_with_its_build(
 
 
 @pytest.mark.parametrize(
-    "use_ep, eplb_enable, enable_eplb, draft, include_draft, may_place",
+    "use_ep, eplb_enable, enable_eplb, draft, include_draft, policy, may_place",
     [
-        (True, False, True, False, False, False),
-        (False, True, True, False, False, False),
-        (True, True, True, False, False, True),
+        (True, False, True, False, False, "naive", False),
+        (False, True, True, False, False, "naive", False),
+        (True, True, True, False, False, "naive", True),
         # An unplaced target decoder layer, with or without draft placement.
-        (True, True, False, False, False, False),
-        (True, True, False, False, True, False),
+        (True, True, False, False, False, "naive", False),
+        (True, True, False, False, True, "naive", False),
+        (True, True, False, False, False, "biased", False),
+        (True, True, False, False, False, None, False),
+        # "swap" places every layer: a V4.1 decoder layer built without EPLB
+        # (past `eplb_layer_end`) is placed, but only with EPLB on and EP.
+        (True, True, False, False, False, "swap", True),
+        (True, True, True, False, False, "swap", True),
+        (True, False, False, False, False, "swap", False),
+        (False, True, False, False, False, "swap", False),
         # A drafter's layer (built without redundant slots): placed only
-        # under include_draft_layers.
-        (True, True, False, True, True, True),
-        (True, True, False, True, False, False),
-        (True, True, True, True, False, False),
-        (True, False, False, True, True, False),
+        # under include_draft_layers, whatever the policy.
+        (True, True, False, True, True, "naive", True),
+        (True, True, False, True, False, "naive", False),
+        (True, True, True, True, False, "naive", False),
+        (True, False, False, True, True, "naive", False),
+        (True, True, False, True, False, "swap", False),
     ],
 )
 def test_eplb_may_place(
@@ -555,11 +566,14 @@ def test_eplb_may_place(
     enable_eplb,
     draft,
     include_draft,
+    policy,
     may_place,
 ):
     config = SimpleNamespace(
         eplb_enable=eplb_enable,
-        eplb_config=SimpleNamespace(include_draft_layers=include_draft),
+        eplb_config=SimpleNamespace(
+            include_draft_layers=include_draft, placement_policy=policy
+        ),
     )
     monkeypatch.setattr(
         sys.modules["atom.config"], "get_current_atom_config", lambda: config
@@ -567,3 +581,72 @@ def test_eplb_may_place(
     layer = SimpleNamespace(use_ep=use_ep)
     got = fr_modules.module.eplb_may_place(layer, enable_eplb, draft)
     assert got is may_place
+
+
+def test_swap_places_the_v41_decoder_layers(fr_modules):
+    """What `eplb_may_place` reads for "swap" is what the manager places by:
+    `collect_ep_moe_layers` takes the layers past a model's `eplb_layer_end`
+    (V4.1's decoder layers under bounded replay, built without EPLB) exactly
+    when the policy places every layer."""
+    eplb = fr_modules.eplb
+
+    class _Layer(torch.nn.Module):
+        def __init__(self, layer_id):
+            super().__init__()
+            self.layer_id = layer_id
+            self.use_ep = True
+            self.w13_weight = torch.nn.Parameter(torch.zeros(1))
+            self.w2_weight = torch.nn.Parameter(torch.zeros(1))
+
+    model = torch.nn.ModuleList([_Layer(i) for i in range(4)])
+    model.eplb_layer_end = 2
+    for name, all_layers in (("naive", False), ("biased", False), ("swap", True)):
+        policy = eplb.make_placement_policy(name)
+        assert policy.places_all_layers is all_layers
+        layers = eplb.collect_ep_moe_layers(model, all_layers=policy.places_all_layers)
+        assert sorted(layers) == ([0, 1, 2, 3] if all_layers else [0, 1])
+
+
+def test_v41_blocks_say_whether_the_moe_is_a_drafters(fr_modules, monkeypatch):
+    """`DraftBlock` builds its MoE with ``eplb_draft=True`` through `Block`,
+    which forwards it; a target `Block` builds it with ``eplb_draft=False``.
+    That flag is what lets `eplb_may_place` place a drafter's layer under
+    include_draft_layers, which is built with ``enable_eplb=False`` unless
+    its shared expert is fused (`draft_eplb_slots`)."""
+    model, dspark = fr_modules.v41_model, fr_modules.v41_dspark
+    built = []
+
+    class _Built(Exception):
+        pass
+
+    def moe(config, layer_id, prefix="", **kwargs):
+        built.append((prefix, kwargs["enable_eplb"], kwargs["eplb_draft"]))
+        raise _Built
+
+    def attention(*args, **kwargs):
+        return torch.nn.Module()
+
+    monkeypatch.setattr(model, "MoE", moe)
+    monkeypatch.setattr(model.Block, "attention_cls", attention)
+    monkeypatch.setattr(dspark.DraftBlock, "attention_cls", attention)
+    monkeypatch.setattr(dspark, "draft_eplb_slots", lambda quant, prefix: False)
+    spec = SimpleNamespace(layer_id=3)
+    with pytest.raises(_Built):
+        model.Block(SimpleNamespace(), spec, prefix="layers.3", moe_quant_config=None)
+    with pytest.raises(_Built):
+        model.Block(
+            SimpleNamespace(),
+            spec,
+            prefix="layers.3",
+            moe_quant_config=None,
+            enable_eplb=False,
+        )
+    with pytest.raises(_Built):
+        dspark.DraftBlock(
+            SimpleNamespace(), spec, 0, prefix="mtp.0", moe_quant_config=None
+        )
+    assert built == [
+        ("layers.3.ffn", True, False),
+        ("layers.3.ffn", False, False),
+        ("mtp.0.ffn", False, True),
+    ]
