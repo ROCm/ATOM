@@ -999,9 +999,27 @@ def test_native_override_is_not_ignored_by_other_trainers(trainer, field):
         field,
         1024 if field == "ddp_bucket_size" else True,
     )
+    if field == "ddp_bucket_size":
+        cfg.policy.training.megatron_cfg.overlap_grad_reduce = True
     with pytest.raises(ValueError, match=field):
         check_setup(cfg, TrainerPath(trainer))
     check_setup(cfg, TrainerPath("rl", megatron_native=True, rollout="ray_http"))
+
+
+def test_ddp_bucket_size_is_refused_without_overlap_grad_reduce():
+    """megatron-core's DistributedDataParallel sets bucket_size to None when
+    overlap_grad_reduce is off, so the option alone would do nothing."""
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.policy.training.megatron_cfg.ddp_bucket_size = 1024
+    path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
+    with pytest.raises(ValueError, match="overlap_grad_reduce"):
+        check_setup(cfg, path)
+    cfg.policy.training.megatron_cfg.overlap_grad_reduce = True
+    check_setup(cfg, path)
 
 
 @pytest.mark.parametrize(

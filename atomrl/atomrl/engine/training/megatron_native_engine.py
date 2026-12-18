@@ -860,10 +860,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
         oc = self.optimizer_config
         self._clip = float(oc.get("clip_grad", 1.0))
         # A single monolithic coalesced all-gather of the whole param set can hit
-        # a pathological RCCL path. A finite ``bucket_size`` splits it into pipelined
-        # gathers, and ``overlap_param_gather`` defers those behind the next
-        # forward. Both default to the previous behaviour and are opt-in via
-        # megatron_cfg. ``overlap_param_gather`` requires ``overlap_grad_reduce``.
+        # a pathological RCCL path. With ``overlap_grad_reduce`` on, a finite
+        # ``bucket_size`` splits it into pipelined gathers (megatron-core drops
+        # ``bucket_size`` when gradient reduction does not overlap), and
+        # ``overlap_param_gather`` defers those behind the next forward. All
+        # default to the previous behaviour and are opt-in via megatron_cfg.
+        # ``overlap_param_gather`` requires ``overlap_grad_reduce``.
         _bucket = ec.get("ddp_bucket_size", None)
         self._overlap_grad_reduce = bool(ec.get("overlap_grad_reduce", False))
         self._overlap_param_gather = bool(ec.get("overlap_param_gather", False))

@@ -115,6 +115,14 @@ OPTIONS: dict[str, Option] = {
         "algorithm.score_centering.enabled=false: the mask drops a token but keeps "
         "its sampler head, which score centering still reads",
     ),
+    "policy.training.megatron_cfg.ddp_bucket_size without overlap_grad_reduce": Option(
+        lambda cfg: bool(cfg.policy.training.megatron_cfg.ddp_bucket_size)
+        and not cfg.policy.training.megatron_cfg.overlap_grad_reduce,
+        _never,
+        "policy.training.megatron_cfg.overlap_grad_reduce=true: megatron-core's "
+        "DistributedDataParallel drops bucket_size when gradient reduction does "
+        "not overlap",
+    ),
     "policy.lr_warmup_init": Option(
         lambda cfg: cfg.policy.lr_warmup_init != 0.0,
         _megatron_native,
