@@ -71,7 +71,7 @@
 ## Multi-Process / ZMQ
 
 - **Architecture:** `CoreManager` → ZMQ → `EngineCore` (per DP rank) → `AsyncIOProcManager` → `ModelRunner` (per TP rank)
-- **[COMMON] DP hang on startup:** EngineCore sends `READY` only after model load + CUDA graph capture. If one rank OOMs, all hang. **Fix:** Check per-rank logs
+- **[COMMON] DP hang on startup:** EngineCore sends `READY` only after model load + CUDA graph capture. If one rank fails while it loads (OOM, an I/O error), the launch stops: look for `failed on this rank alone` in that rank's log and `proc died unexpectedly` from the manager. A rank that hangs without raising still stalls the others. **Fix:** Check per-rank logs
 - **Process crash silent failure:** `AsyncIOProcManager` monitors children. If `ModelRunner` dies, `EXECUTOR_FAILED` is sent
 - **Multiprocessing start method:** Must be `spawn`. `fork` causes CUDA re-init issues
 

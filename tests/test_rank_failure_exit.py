@@ -15,52 +15,74 @@ came up nor stopped.
 
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# `AsyncIOProc` as a rank's process runs it, around a runner whose teardown
-# waits for the other ranks as `ModelRunner.exit` does, and they never come.
-# argv[1]: "build" (the runner's constructor raises), "call" (its first call
-# raises), "told to exit" (the call raises after the teardown has run, as it
-# does where SIGTERM lands in the middle of a call).
+# What the rank's process does, argv[1] of `_CHILD`. A rank that fails alone:
+# its runner's constructor raises, or its first call does (with the process's
+# output going nowhere, for the last one).
+ALONE = ("build", "call", "call, its output unwritable")
+# A rank that is told to exit, and whose teardown has run by the time the
+# exception is raised: SIGTERM in the middle of the build or of a call, which
+# then raises as code does whose model the teardown has freed; and the `exit`
+# call, whose teardown raises a close error at its end.
+TOLD_TO_EXIT = ("SIGTERM in the build", "SIGTERM in a call", "exit call")
+# The line the child prints once SIGTERM can be sent to it.
+INTERRUPTIBLE = "interruptible"
+
+# `AsyncIOProc` as a rank's process runs it, around a runner that registers
+# its exit handler in its constructor as `ModelRunner` does. Its teardown
+# waits for the other ranks as `ModelRunner.exit` does: they never come where
+# the rank fails alone, and are there where every rank was told to exit.
 _CHILD = textwrap.dedent("""
-    import sys, threading, types
+    import os, sys, threading, time, types
     from unittest import mock
     sys.path.insert(0, {tests_dir!r})
     from aiter_stub import stubbed_aiter
     with stubbed_aiter():
         from atom.model_engine import async_proc
-    from atom.utils import init_exit_handler
 
     failure = sys.argv[1]
+
+    def interrupted(runner):
+        print({interruptible!r}, flush=True)
+        while runner.still_running:  # until SIGTERM's handler has torn it down
+            time.sleep(0.01)
+        raise OSError(5, "Input/output error")
 
     class Runner:
         label = "Runner"
 
         def __init__(self, rank, config):
-            init_exit_handler(self)
+            async_proc.init_exit_handler(self)
             if failure == "build":
                 raise OSError(5, "Input/output error")
+            if failure == "SIGTERM in the build":
+                interrupted(self)
 
         def step(self):
+            if failure == "SIGTERM in a call":
+                interrupted(self)
             raise OSError(5, "Input/output error")
 
         def exit(self):
-            if self.still_running:
-                self.still_running = False
+            if not self.still_running:
+                return
+            self.still_running = False
+            if failure in {alone!r}:
                 threading.Event().wait()
+            if failure == "exit call":
+                raise RuntimeError("close failed")
 
     def get_func(worker):
-        if failure == "told to exit":
-            worker.still_running = False
-            for runner in worker.runners:
-                runner.still_running = False
-        return "step", ()
+        return ("exit" if failure == "exit call" else "step"), ()
 
     config = types.SimpleNamespace(
         master_addr="127.0.0.1", port=0, mono_poll_sleep_units=None
@@ -69,6 +91,7 @@ _CHILD = textwrap.dedent("""
         MessageQueue=mock.Mock(),
         PushSender=mock.Mock(),
         numa_bind_to_node=mock.Mock(),
+        cap_worker_threads=mock.Mock(),
         local_device_index=mock.Mock(return_value=0),
         worker_process_name=mock.Mock(return_value="rank"),
         set_process_title=mock.Mock(),
@@ -82,52 +105,91 @@ _CHILD = textwrap.dedent("""
         mock.patch.object(async_proc.AsyncIOProc, "get_func", get_func),
     ):
         print("ready", flush=True)
+        if failure.endswith("its output unwritable"):
+            # A pipe whose reader has gone, as a `| tee` that died leaves it.
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            os.dup2(write_end, 1)
+            os.dup2(write_end, 2)
         async_proc.AsyncIOProc(
             "rank", None, 0, "Runner", 1, None, None, config, rpc_output_addr=""
         )
     """)
 
 
+def _output_through(proc, line: str, timeout: float, output: bytes = b"") -> bytes:
+    """`output`, read on from the child's pipe until it holds `line`."""
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as sel:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        while f"{line}\n".encode() not in output:
+            assert sel.select(max(deadline - time.monotonic(), 0)), (
+                f"no {line!r} line from the rank within {timeout}s:\n"
+                f"{output.decode(errors='replace')}"
+            )
+            read = os.read(proc.stdout.fileno(), 1 << 16)
+            assert read, (
+                f"the rank ended before its {line!r} line:\n"
+                f"{output.decode(errors='replace')}"
+            )
+            output += read
+    return output
+
+
 def _rank_process(
     failure: str, timeout: float = 10, start_timeout: float = 300
 ) -> tuple[int, str]:
-    """The exit code and the output of a rank's process that fails as
-    `failure` says; it has `timeout` from its "ready" line to end, so a slow
-    torch import is not taken for the hang."""
+    """The exit code and the output of a rank's process that does what
+    `failure` says. It has `timeout` to end, counted from its "ready" line
+    (from the SIGTERM sent to it, where `failure` has one), so a slow torch
+    import is not taken for the hang."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", _CHILD.format(tests_dir=TESTS_DIR), failure],
+        [
+            sys.executable,
+            "-c",
+            _CHILD.format(
+                tests_dir=TESTS_DIR, interruptible=INTERRUPTIBLE, alone=ALONE
+            ),
+            failure,
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
     )
     try:
-        with selectors.DefaultSelector() as sel:
-            sel.register(proc.stdout, selectors.EVENT_READ)
-            started = sel.select(start_timeout)
-        assert started, f"the rank did not start within {start_timeout}s"
+        output = _output_through(proc, "ready", start_timeout)
+        if failure.startswith("SIGTERM"):
+            output = _output_through(proc, INTERRUPTIBLE, timeout, output)
+            proc.send_signal(signal.SIGTERM)
         try:
-            output, _ = proc.communicate(timeout=timeout)
+            rest, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             pytest.fail(f"the rank's process had not ended {timeout}s after it failed")
-        return proc.returncode, output
+        return proc.returncode, (output + rest).decode(errors="replace")
     finally:
         proc.kill()
         proc.wait()
 
 
-@pytest.mark.parametrize("failure", ["build", "call"])
+@pytest.mark.parametrize("failure", ALONE)
 def test_a_rank_that_fails_alone_ends_its_process(failure):
     exitcode, output = _rank_process(failure)
     assert exitcode == 1
+    if failure.endswith("its output unwritable"):
+        return  # the report went nowhere; the process still had to end
     # The failure is in the log, with the rank that had it.
     assert "AsyncIOProc(rank): failed on this rank alone" in output
     assert "Input/output error" in output
 
 
-def test_a_rank_told_to_exit_is_not_one_that_failed_alone():
-    """SIGTERM runs the teardown inside whatever call it interrupts, and that
-    call may then raise: a shutdown, which the log must not call a failure."""
-    exitcode, output = _rank_process("told to exit")
+@pytest.mark.parametrize("failure", TOLD_TO_EXIT)
+def test_a_rank_told_to_exit_is_not_one_that_failed_alone(failure):
+    """A shutdown runs the teardown inside the build or the call it reaches,
+    and what was running may then raise: the exception is raised as it always
+    was, and the log does not call the rank one that failed."""
+    exitcode, output = _rank_process(failure)
     assert exitcode == 1
-    assert "Input/output error" in output
+    assert "Traceback" in output
+    assert ("close failed" if failure == "exit call" else "Input/output error") in (
+        output
+    )
     assert "failed on this rank alone" not in output
