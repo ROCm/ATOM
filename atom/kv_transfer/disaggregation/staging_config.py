@@ -77,10 +77,12 @@ def mla_landing_configured(config) -> bool:
     """Whether a Mooncake connector with ``config`` gets an MLA landing pool.
 
     ``config`` holds one Mooncake connector's ``kv_transfer_config`` (see
-    ``KVConnectorFactory.kv_budget_reserve_bytes``). Only a ``kv_consumer``
-    running DCP on a plain MLA model (``plain_mla_model``) lands. The reserve
-    and the allocation in ``register_kv_caches`` both ask this, so no pool
-    goes unreserved.
+    ``KVConnectorFactory.kv_budget_reserve_bytes``). This is the plain-MLA
+    gate: a ``kv_consumer`` running DCP on a plain MLA model
+    (``plain_mla_model``). A Kimi-K3 DCP decode lands through
+    ``kimi_mla_landing_configured`` instead. The reserve and the allocation in
+    ``register_kv_caches`` both ask ``landing_spec``, which admits either, so
+    no pool goes unreserved.
     """
 
     return bool(
@@ -164,7 +166,7 @@ class LandingSpec:
 
 def landing_spec(config):
     # MLA lands only with DCP and MHA only without it, so at most one applies.
-    if mla_landing_configured(config):
+    if mla_landing_configured(config) or kimi_mla_landing_configured(config):
         return LandingSpec(
             config.kv_cache_block_size,
             mla_landing_table_segments(config),
@@ -187,12 +189,24 @@ def kimi_k3_model(config) -> bool:
 
 
 def kimi_mla_admitted(config) -> bool:
-    """Whether the slot path stages ``config``'s MLA rows: Kimi-K3 only.
+    """Whether the slot path stages and lands ``config``'s MLA rows: Kimi-K3
+    only.
 
     GLM-5.3-Flash shares the attention family but not the gate.
     """
 
     return kimi_k3_model(config)
+
+
+def kimi_mla_landing_configured(config) -> bool:
+    """Whether a Kimi DCP decode gets the MLA row landing pool."""
+
+    return bool(
+        envs.ATOM_PD_MLA_LANDING
+        and getattr(config, "decode_context_parallel_size", 1) > 1
+        and config.kv_transfer_config.get("kv_role") == "kv_consumer"
+        and kimi_mla_admitted(config)
+    )
 
 
 def staging_reserve_bytes(config):
