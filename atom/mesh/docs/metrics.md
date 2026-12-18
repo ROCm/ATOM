@@ -206,7 +206,8 @@ the least-loaded worker (`no_session`). Its branches:
 - `expired`: the session was idle for more than `--session-affinity-ttl-secs`
   (120 minutes) and is placed again, still away from the workers it failed on
   since its last hit;
-- `rebalance`: only with `--dp-sticky-rebalance-factor` F, in a prefill pool:
+- `rebalance`: in a prefill pool with `--dp-sticky-rebalance-factor` F, or in a
+  decode or regular pool with `--dp-sticky-migrate-gap` N. In a prefill pool:
   the pinned worker's prefill load exceeds the least load times F plus
   `--dp-sticky-rebalance-slack`, so a session not placed by `inherit` moves to
   the least-loaded worker at this request, leaving its prefix cache behind.

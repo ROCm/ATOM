@@ -365,13 +365,16 @@ impl SessionTable {
 
     /// Record where a request of `key` was sent. Returns why the session moved
     /// when this worker differs from the one its previous request was sent to,
-    /// and a decode-gap move's prompt tokens, once, when that move is sent.
+    /// and, independently, a decode-gap move's prompt tokens, once, when the
+    /// moved request is sent (also when it is the session's first dispatch).
     fn record_dispatch(
         &self,
         key: &str,
         worker: WorkerIdentity,
-    ) -> Option<(&'static str, Option<usize>)> {
-        let mut entry = self.assignments.get_mut(key)?;
+    ) -> (Option<&'static str>, Option<usize>) {
+        let Some(mut entry) = self.assignments.get_mut(key) else {
+            return (None, None);
+        };
         // Only the request sent to the worker the move bound takes the move's
         // tokens: an older request of the session still sent to the old
         // worker leaves them for the moved one.
@@ -391,7 +394,7 @@ impl SessionTable {
             .as_ref()
             .is_some_and(|previous| *previous != worker);
         entry.dispatched = Some(worker);
-        moved.then_some((reason, moved_tokens))
+        (moved.then_some(reason), moved_tokens)
     }
 
     /// Drop idle bindings.
@@ -743,7 +746,6 @@ impl SessionAffinityPolicy {
     }
 }
 
-/// The indexes of `workers` not in `avoid`, if one of them is available.
 /// The least load among the workers a move may pick: the usable workers
 /// outside `avoid`, or every usable worker when none outside it is. None when
 /// no worker is usable.
@@ -762,6 +764,7 @@ fn least_movable_load<L: Ord>(
         .min()
 }
 
+/// The indexes of `workers` not in `avoid`, if one of them is available.
 fn excluding(workers: &[Arc<dyn Worker>], avoid: &[WorkerIdentity]) -> Option<Vec<usize>> {
     if avoid.is_empty() {
         return None;
@@ -881,14 +884,14 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let Some(key) = self.binding_key(headers) else {
             return;
         };
-        if let Some((reason, moved_tokens)) = self
+        let (reason, moved_tokens) = self
             .table
-            .record_dispatch(&key, WorkerIdentity::from_worker(worker))
-        {
+            .record_dispatch(&key, WorkerIdentity::from_worker(worker));
+        if let Some(reason) = reason {
             MeshMetrics::record_session_worker_change(pool, reason);
-            if let Some(tokens) = moved_tokens {
-                MeshMetrics::record_session_rebalance_tokens(pool, tokens as u64);
-            }
+        }
+        if let Some(tokens) = moved_tokens {
+            MeshMetrics::record_session_rebalance_tokens(pool, tokens as u64);
         }
     }
 

@@ -434,6 +434,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_move_sent_as_the_sessions_first_dispatch_is_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = with_gap(Some(2));
+        let ranks = dp_ranks(2);
+        let s = headers("s");
+        let text = "x".repeat(80);
+        // A is placed on rank 0 but not yet sent (still in prefill).
+        assert_eq!(place(&policy, &ranks, &s, &text).await.0, Some(0));
+        add_load(&ranks[0], 2);
+        // B moves the session to rank 1 and is sent first: the session's
+        // first dispatch is no worker change, yet the move is counted.
+        assert_eq!(place(&policy, &ranks, &s, &text).await.1, "rebalance");
+        policy.on_dispatch("regular", Some(&s), &ranks[1]);
+        assert_eq!(
+            rebalance_tokens(&handle.render()),
+            [r#"mesh_session_rebalance_prompt_tokens_total{pool="regular"} 20"#]
+        );
+    }
+
+    #[tokio::test]
     async fn a_migration_never_sent_counts_nothing() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
