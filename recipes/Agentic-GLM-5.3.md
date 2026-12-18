@@ -223,6 +223,7 @@ verification) and run GSM8K through chat completions, 5-shot, greedy, with
 `num_concurrent` equal to the point's concurrency:
 
 ```bash
+export CONC=${CONC:-1}
 python3 -m lm_eval \
   --model local-chat-completions \
   --apply_chat_template \
