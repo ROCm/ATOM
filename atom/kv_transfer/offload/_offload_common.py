@@ -1170,6 +1170,29 @@ class OffloadSchedulerMixin(ABC):
         seq.offload_loaded_tokens = hbm
         self._perf_bump("skip_" + reason)
         self._perf_bump("skip_tokens_" + reason, max(0, lmc - hbm))
+        if reason.startswith("joint_"):
+            # A joint boundary the KV leg then refused costs the whole prompt
+            # (the scheduler disowns it and recomputes from 0): report it at
+            # INFO, the first few of each reason and then one in a hundred,
+            # since DEBUG is off in every serving run.
+            n = self.__dict__.setdefault("_joint_skip_logged", collections.Counter())
+            n[reason] += 1
+            if n[reason] <= 10 or n[reason] % 100 == 0:
+                oj = getattr(seq, "offload_joint", None)
+                logger.info(
+                    "offload: joint boundary refused seq=%s reason=%s (#%d) "
+                    "hbm=%d lmc=%d need=%d joint=%d kv=%d claim=%d prompt=%d",
+                    seq.id,
+                    reason,
+                    n[reason],
+                    hbm,
+                    lmc,
+                    need,
+                    int(getattr(oj, "boundary_tokens", 0) or 0),
+                    int(getattr(oj, "kv_tokens", 0) or 0),
+                    int(getattr(oj, "claim_tokens", 0) or 0),
+                    int(getattr(seq, "num_prompt_tokens", 0) or 0),
+                )
         min_load = int(self._min_load_tokens)
         logger.debug(
             "[OFFLOAD-LOAD-SKIP] seq=%s hbm_cached=%d lmc_cached=%d "

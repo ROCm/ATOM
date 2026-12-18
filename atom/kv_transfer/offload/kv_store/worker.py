@@ -54,9 +54,10 @@ answers (``_put_chunks`` / ``_settle_put``, ``_get_chunks`` /
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from typing import Any
@@ -72,7 +73,7 @@ from atom.kv_transfer.disaggregation.types import (
     SaveOperationId,
     SaveSourceGroupId,
 )
-from atom.kv_transfer.offload import atom_lmcache_staging
+from atom.kv_transfer.offload import _l1_stats, atom_lmcache_staging
 from atom.kv_transfer.offload._block_gpu_connector import (
     _DEFAULT_GPU_STAGING_BYTES,
     BlockGPUConnector,
@@ -111,6 +112,17 @@ _WARNING_INTERVAL_S = 30.0
 # A save stops reading its source blocks this long (at most) before the
 # scheduler may reclaim them; see `_source_read_deadline`.
 _MAX_SOURCE_READ_MARGIN_S = 60.0
+# Windows of a save whose pack kernel is enqueued while an earlier one is still
+# being put (host-mapped packs only; see `_do_save_req`). Each pack runs on the
+# forward's stream, i.e. at the next step boundary, so with N in flight a save
+# moves N windows per boundary instead of one.
+_SAVE_PACK_AHEAD = 4
+# Windows of a load whose block-id metadata is built and uploaded together
+# (host-mapped unpacks). Every torch call a copy thread makes is a GIL hand-off
+# to the engine's busy main thread, up to one interpreter switch interval
+# (5 ms) each, so a window's metadata is built with numpy in one upload per
+# batch and a window's enqueue is one kernel launch and one event record.
+_HOST_PREPARE_WINDOWS = 16
 
 
 def _staging_buffer_bound() -> int:
@@ -181,6 +193,77 @@ def _held_runs(window: range, held: list[bool]) -> list[tuple[range, bool]]:
     return runs
 
 
+class _LoadSlotReaper:
+    """Returns the pool slots of unpack-ahead loads once the GPU has read them.
+
+    A pinned-host load used to wait, per window, for its own
+    unpack to finish (``fence_submitted_work``), and the unpack runs on the
+    forward's stream, behind whatever step is in flight: 58 ms of decode,
+    1.27 s of a 24.5k-row prefill. So every window paid a step, and a 134k-token
+    restore (75 windows) paid 75 of them. Now the load thread enqueues the
+    window's unpack and goes on to the next get; its slots are held here until
+    the event recorded after the unpack completes, then released. The stream's
+    own order is what makes the data visible to the forward that follows.
+    """
+
+    def __init__(self, label: str, device: torch.device) -> None:
+        self._label = label
+        self._device = device
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._thread = threading.Thread(
+            target=self._run, name="kv-load-slot-reaper", daemon=True
+        )
+        self._thread.start()
+
+    def submit(self, event: Any, pool: TransferSlotPool, slots: list[Slot]) -> None:
+        self._queue.put((event, pool, slots))
+
+    def submit_after(self, event: Any, after: Callable[[bool], None]) -> None:
+        """Call ``after(ok)`` once ``event`` is done, after everything queued before it."""
+        self._queue.put((event, None, after))
+
+    def _run(self) -> None:
+        if self._device.type == "cuda":
+            torch.cuda.set_device(self._device)
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            event, pool, slots = item
+            if pool is None:  # `submit_after`: `slots` is the callback
+                try:
+                    event.synchronize()
+                    ok = True
+                except Exception:  # the GPU write is unconfirmed
+                    logger.exception(
+                        "%s: a load's last unpack did not complete", self._label
+                    )
+                    ok = False
+                try:
+                    slots(ok)
+                except Exception:  # nothing else to do with it
+                    logger.exception(
+                        "%s: a load's completion report failed", self._label
+                    )
+                continue
+            try:
+                event.synchronize()
+            except Exception:  # the GPU read is unconfirmed
+                logger.exception(
+                    "%s: a load's unpack did not complete; its slots stay out of use",
+                    self._label,
+                )
+                pool.quarantine(slots, reason="an unpack-ahead load did not fence")
+                continue
+            pool.release(slots)
+
+    def close(self, timeout: float = 30.0) -> bool:
+        """Release what is queued, then stop; False if the thread is still busy."""
+        self._queue.put(None)
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+
 class KVStoreOffloadConnector(DenseOffloadConnector):
     """Offload worker whose tier is an external KV store, reached directly.
 
@@ -199,6 +282,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # those kernels hold while they wait for it: the engine hangs. A backend
     # turns this off only where it has shown not to.
     STAGES_ON_FORWARD_STREAM = True
+    # Pinned-host slots + a codec that can read them in a kernel + a forward
+    # stream: loads enqueue their unpacks and do not wait (`_LoadSlotReaper`).
+    _host_unpack: bool = False
+    _load_reaper: _LoadSlotReaper | None = None
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -247,6 +334,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         )
 
     # -- the backend ------------------------------------------------------
+    @classmethod
+    def _pool_class_for(cls, cfg: Any) -> type[TransferSlotPool]:
+        return cls.POOL_CLASS
+
     @classmethod
     def _parse_store_config(cls, kv_transfer_config: Any) -> Any:
         """The backend's parsed settings (``chunk_tokens``, pool sizes,
@@ -382,10 +473,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         kvc = getattr(config, "kv_transfer_config", {}) or {}
         cfg = cls._parse_store_config(kvc)
         threads = envs.OFFLOAD_COPY_WORKERS + envs.OFFLOAD_LOAD_WORKERS
-        return (
-            pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
-            + threads * _staging_buffer_bound()
+        pool_hbm = (
+            0
+            if cls._pool_class_for(cfg).PINNED_HOST
+            else pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
         )
+        return pool_hbm + threads * _staging_buffer_bound()
 
     def close(self) -> None:
         """Join the executors, then release the GPU connector, pool and client.
@@ -407,6 +500,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 executor.shutdown(wait=False)
             drained = self._sender.close()
         super().close()
+        reaper, self._load_reaper = self._load_reaper, None
+        if reaper is not None and not reaper.close():
+            logger.warning("%s: the load slot reaper is still busy", self.LABEL)
         # The load threads are joined: no terminal is still on its way out.
         pusher, self._load_terminal_pusher = self._load_terminal_pusher, None
         if pusher is not None:
@@ -480,7 +576,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         client = pool = None
         try:
             client = self._open_client(endpoint)
-            pool = self.POOL_CLASS(
+            pool = self._pool_class_for(cfg)(
                 device=device,
                 chunk_bytes=gpu_connector.gpu_staging_chunk_bytes,
                 save_bytes=cfg.save_pool_bytes,
@@ -512,7 +608,24 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # DSV4/M3 PAGE codec) also restores a run of padded slots in place;
         # saves into padded slots still stage. The fused kernel exists only on
         # the GPU.
-        self._in_place = self._codec.has_fused_chunk_major_staging
+        self._in_place = (
+            not pool.PINNED_HOST and self._codec.has_fused_chunk_major_staging
+        )
+        # With the slots in pinned host memory the fused
+        # kernel can read them directly (one launch per window, no GPU staging),
+        # and every GPU access is on the forward's stream, so a load need not
+        # wait for its unpacks: the forward enqueued after them sees the bytes.
+        self._host_unpack = bool(
+            pool.PINNED_HOST
+            and self._forward_stream is not None
+            and torch.cuda.is_available()
+            and self._codec.has_fused_chunk_major_staging
+            and hasattr(self._codec, "prepare_host_block_id_groups")
+            and hasattr(self._codec, "chunk_major_host_buffer_to_gpu_prepared")
+            and hasattr(self._codec, "gpu_to_chunk_major_host_buffer_prepared")
+        )
+        if self._host_unpack:
+            self._load_reaper = _LoadSlotReaper(self.LABEL, self._codec.device)
         self._next_stats_log_at = time.monotonic() + _STATS_LOG_INTERVAL_S
         logger.info(
             "%s worker rank=%d world=%d: namespace=%s %s "
@@ -552,6 +665,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         received_at,
                         f"req={req.req_id}",
                     )
+                if req.load_spec is not None:
+                    req._l1_submit_t = received_at
         super().start_load_kv(metadata)
 
     def _dispatch_time(
@@ -734,6 +849,26 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         windows_reached = put_chunks = held_chunks = 0
         pack_ms = put_ms = exists_ms = 0.0
         t_store0 = time.perf_counter()
+        # Pack-ahead (write direction): with pinned slots a window is packed
+        # by one kernel that writes them over PCIe, enqueued without a wait; the
+        # put of an earlier window overlaps it, and the save waits for a pack only
+        # when `_SAVE_PACK_AHEAD` are in flight. Without the sender (it overlaps
+        # puts its own way).
+        ahead = sender is None and self._host_unpack
+        pending: deque = deque()
+
+        def drain_to(limit: int) -> None:
+            nonlocal failure, detail, put_ms, put_chunks, put_bytes
+            while len(pending) > limit and failure is None:
+                kind, why, ms, nchunks, nbytes = self._settle_packed(
+                    req, client, pool, pending.popleft()
+                )
+                put_ms += ms
+                put_chunks += nchunks
+                put_bytes += nbytes
+                if kind is not None:
+                    failure, detail = kind, why
+
         segments = self._save_segments(
             client if sender is None else sender.lookahead(req, windows),
             req,
@@ -749,6 +884,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     windows_reached += 1
                     exists_ms += lookup_ms
                 if held:
+                    # Packs enqueued earlier report first: the chunks go safe
+                    # highest first, as before.
+                    if pending:
+                        drain_to(0)
+                        if failure is not None:
+                            break
                     # Already in the store: neither read nor put, and source-safe
                     # at once, highest first like the rest.
                     self._chunks_source_safe(req.save_operation, reversed(segment))
@@ -770,6 +911,25 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     )
                     break
                 segments_run += 1
+                host_run = pool.contiguous_view(slots) if ahead else None
+                if host_run is not None:
+                    t_pack0 = time.perf_counter()
+                    try:
+                        event = self._enqueue_host_pack(
+                            host_run, segment, req.block_ids, producer_event
+                        )
+                    except BaseException:
+                        self._free_pending_after_error(pool, pending)
+                        self._release_once_device_idle(pool, slots)
+                        raise
+                    pack_ms += (time.perf_counter() - t_pack0) * 1000
+                    read_from = segment.start
+                    in_place_segments += 1
+                    pending.append((segment, keys, slots, event))
+                    drain_to(_SAVE_PACK_AHEAD)
+                    if failure is not None:
+                        break
+                    continue
                 run = pool.contiguous_view(slots) if self._in_place else None
                 t_pack0 = time.perf_counter()
                 try:
@@ -824,11 +984,19 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     failure, detail = "put_failed", problem
                     break
                 put_bytes += self._chunk_bytes * len(slots)
+            if failure is None:
+                drain_to(0)
         except StreamStopped as exc:  # the sender closed, or an earlier put failed
             failure, detail = "stream_stopped", str(exc)
+        except BaseException:
+            self._free_pending_after_error(pool, pending)
+            raise
         finally:
             if sender is not None:
                 sender.note_read_from(req, read_from)
+        # After a failure: the packs still queued are waited for, reported safe and freed.
+        while pending:
+            self._discard_packed(req, pool, pending.popleft())
         if sender is not None:
             sender.release_preparing()
             completed = sender.drain_request(req)
@@ -914,10 +1082,30 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         pc = self._config.parallel_config
         return PPKVStatusPusher(pc.pipeline_parallel_rank, pc.pp_kv_status_addr)
 
+    def _l1_note_load_terminal(self, req: LMCacheReqMeta) -> None:
+        """Log-only timing of this load (rank 0): queue wait, thread work, tail to completion."""
+        try:
+            if self._rank != 0:
+                return
+            now = time.monotonic()
+            submit = getattr(req, "_l1_submit_t", None)
+            start = getattr(req, "_l1_start_t", None)
+            end = getattr(req, "_l1_end_t", None)
+            if submit is None or start is None:
+                return
+            _l1_stats.LOAD_QUEUE.add(start - submit)
+            if end is not None:
+                _l1_stats.LOAD_WORK.add(end - start)
+                _l1_stats.LOAD_TAIL.add(now - end)
+            _l1_stats.LOAD_TOTAL.add(now - submit)
+        except Exception:  # log-only
+            logger.debug("%s: load timing stats dropped", self.LABEL, exc_info=True)
+
     def _report_load_terminal(self, req: LMCacheReqMeta, ok: bool) -> None:
         """A load's one terminal: pushed to the PP head when a pusher is open and
         takes it, else kept for this stage's next KV poll (`get_finished`)."""
         completion = self._load_completion_id(req)
+        self._l1_note_load_terminal(req)
         with self._lock:
             if not ok:
                 self._record_load_error_blocks(req)
@@ -945,6 +1133,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         hbm = int(ls.hbm_cached_tokens)
         lmc = int(ls.lmcache_cached_tokens)
         t_total0 = time.perf_counter()
+        req._l1_start_t = time.monotonic()
         if lmc <= hbm:
             self._report_load_terminal(req, ok=True)
             return
@@ -979,8 +1168,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         )
         failure = detail = None
         windows_run = loaded_chunks = in_place_windows = 0
+        unpack_ahead_windows = 0
+        last_event = None
         get_ms = unpack_ms = 0.0
-        for window in windows:
+        host_prepared: list = []
+        for window_index, window in enumerate(windows):
             # Checked before every get: a save thread may give up a put
             # while this load runs, and the store may be marked meanwhile.
             refusal = self._load_refusal(client)
@@ -1014,6 +1206,23 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             if problem is not None:
                 failure, detail = "get_failed", problem
                 break
+            if self._host_unpack:
+                host_run = pool.contiguous_view(slots)
+                if host_run is not None:
+                    t_unpack0 = time.perf_counter()
+                    try:
+                        owner, group = self._host_prepared(
+                            host_prepared, windows, window_index, req.block_ids
+                        )
+                        last_event = self._enqueue_host_unpack(host_run, owner, group)
+                    except BaseException:
+                        self._release_once_device_idle(pool, slots)
+                        raise
+                    self._load_reaper.submit(last_event, pool, slots)
+                    unpack_ms += (time.perf_counter() - t_unpack0) * 1000
+                    loaded_chunks += len(window)
+                    unpack_ahead_windows += 1
+                    continue
             run = pool.contiguous_view(slots) if self._in_place else None
             chunk_stride_bytes = None
             if run is None and self._in_place and self._codec.supports_strided_restore:
@@ -1067,7 +1276,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             total_bytes = loaded_chunks * self._chunk_bytes
             logger.info(
                 "[OFFLOAD-LOAD-PROF] rank=%s req=%s hbm=%d lmc=%d retrieved=%d "
-                "status=%s chunks=%d windows=%d in_place_windows=%d total_bytes=%d "
+                "status=%s chunks=%d windows=%d in_place_windows=%d "
+                "unpack_ahead_windows=%d total_bytes=%d "
                 "get_ms=%.2f unpack_ms=%.2f retrieve_ms=%.2f total_ms=%.2f "
                 "effective_gbps=%.2f",
                 self._rank,
@@ -1079,6 +1289,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 end - first,
                 windows_run,
                 in_place_windows,
+                unpack_ahead_windows,
                 total_bytes,
                 get_ms,
                 unpack_ms,
@@ -1087,8 +1298,144 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 total_bytes / retrieve_ms / 1e6 if retrieve_ms > 0 else 0.0,
             )
         self._maybe_log_store_stats()
+        req._l1_end_t = time.monotonic()
+        if last_event is not None:
+            # Unpacks were enqueued: the terminal goes out once the GPU has written
+            # the last of them (the reaper reports it, after releasing the slots of
+            # every window before it), so a load never reports blocks the stream
+            # has not filled yet, whichever stream the forward runs on. The load
+            # thread does not wait. A load that FAILED after some windows were
+            # enqueued goes the same way: those unpacks are still writing the
+            # request's blocks, and the scheduler may reuse them the moment it
+            # sees the terminal.
+            load_ok = failure is None
+            self._load_reaper.submit_after(
+                last_event,
+                lambda ok: self._report_load_terminal(req, ok=ok and load_ok),
+            )
+            return
         # Last, for the reason `_do_save_req` gives.
         self._report_load_terminal(req, ok=failure is None)
+
+    def _window_block_groups(self, window: range, block_ids: list[int]) -> list:
+        """The block ids of ``window``'s chunks, the way the codec's prepared
+        upload takes them (only the window's part of the table)."""
+        chunk = self.chunk_size
+        per_chunk = chunk // self.virtual_block_size
+        offsets = range(len(window))
+        return self._gpu_connector._ranges_to_block_ids(
+            [offset * chunk for offset in offsets],
+            [(offset + 1) * chunk for offset in offsets],
+            block_ids=block_ids[window.start * per_chunk : window.stop * per_chunk],
+        )
+
+    def _enqueue_host_pack(
+        self,
+        run: torch.Tensor,
+        window: range,
+        block_ids: list[int],
+        producer_event: Any,
+    ) -> Any:
+        """Enqueue the pack of ``window``'s KV blocks into its pinned slots and
+        return the event that follows it. Never waits for the GPU.
+
+        Ordered after ``producer_event`` like every pack; the slots may be put
+        only once the event is done, and the source blocks are read until then.
+        """
+        codec = self._codec
+        stream = self._in_place_stream()
+        if producer_event is not None:
+            stream.wait_event(producer_event)
+        owner = codec.prepare_host_block_id_groups(
+            [self._window_block_groups(window, block_ids)],
+            device=codec.device,
+            stream=stream,
+        )
+        codec.gpu_to_chunk_major_host_buffer_prepared(run, owner, 0, stream=stream)
+        event = torch.cuda.Event(blocking=True)
+        event.record(stream)
+        return event
+
+    def _settle_packed(
+        self, req: LMCacheReqMeta, client: KVStoreClient, pool: TransferSlotPool, entry
+    ) -> tuple[str | None, str | None, float, int, int]:
+        """A pack-ahead window, oldest first: wait for its pack, report its source
+        blocks safe, put it, settle the put. Returns ``(failure, detail, put_ms,
+        put_chunks, put_bytes)``; the failure kinds are the serial path's."""
+        segment, keys, slots, event = entry
+        try:
+            event.synchronize()
+        except BaseException:
+            pool.quarantine(slots, reason="a pack-ahead save did not fence")
+            raise
+        # Highest first, as the block GPU connector reports them.
+        self._chunks_source_safe(req.save_operation, reversed(segment))
+        t_put0 = time.perf_counter()
+        try:
+            answer = self._put_chunks(client, req, segment, keys, slots)
+        except CallRefused as exc:
+            pool.release(slots)
+            return "put_refused", str(exc), 0.0, 0, 0
+        except Exception as exc:  # noqa: BLE001  # reported by the caller
+            pool.quarantine(slots, reason="a put raised")
+            self._distrust_store(f"a put raised {exc!r}")
+            return "put_raised", repr(exc), 0.0, 0, 0
+        put_ms = (time.perf_counter() - t_put0) * 1000
+        problem = self._settle_put(pool, slots, answer)
+        if problem is not None:
+            return "put_failed", problem, put_ms, len(slots), 0
+        return None, None, put_ms, len(slots), self._chunk_bytes * len(slots)
+
+    def _discard_packed(
+        self, req: LMCacheReqMeta, pool: TransferSlotPool, entry
+    ) -> None:
+        """After a failure: wait for a pack-ahead window's pack, report its source
+        safe and free its slots without a put."""
+        segment, _keys, slots, event = entry
+        try:
+            event.synchronize()
+        except Exception:  # noqa: BLE001  # the GPU read is unconfirmed
+            pool.quarantine(slots, reason="a pack-ahead save did not fence")
+            return
+        self._chunks_source_safe(req.save_operation, reversed(segment))
+        pool.release(slots)
+
+    def _free_pending_after_error(self, pool: TransferSlotPool, pending) -> None:
+        """An exception left pack-ahead windows queued: fence the device for each
+        (an unconfirmed fence quarantines its slots) and free them."""
+        while pending:
+            _segment, _keys, slots, _event = pending.popleft()
+            self._release_once_device_idle(pool, slots)
+
+    def _host_prepared(
+        self, cache: list, windows: list, index: int, block_ids: list[int]
+    ) -> tuple[Any, int]:
+        """The prepared metadata and group index of ``windows[index]``: one upload
+        per ``_HOST_PREPARE_WINDOWS`` windows (``cache`` holds the current batch)."""
+        if cache and cache[0] <= index < cache[0] + _HOST_PREPARE_WINDOWS:
+            return cache[1], index - cache[0]
+        codec = self._codec
+        batch = windows[index : index + _HOST_PREPARE_WINDOWS]
+        owner = codec.prepare_host_block_id_groups(
+            [self._window_block_groups(window, block_ids) for window in batch],
+            device=codec.device,
+            stream=self._in_place_stream(),
+        )
+        cache[:] = [index, owner]
+        return owner, 0
+
+    def _enqueue_host_unpack(self, run: torch.Tensor, owner: Any, group: int) -> Any:
+        """Enqueue the unpack of one window's pinned slots into its KV blocks (one
+        kernel that reads them over PCIe) and return the event that follows it.
+        Never waits for the GPU. The slots must stay leased until the event
+        completes (`_LoadSlotReaper`)."""
+        stream = self._in_place_stream()
+        self._codec.chunk_major_host_buffer_to_gpu_prepared(
+            run, owner, group, stream=stream
+        )
+        event = torch.cuda.Event(blocking=True)
+        event.record(stream)
+        return event
 
     # -- in-place copies ---------------------------------------------------
     def _in_place_stream(self) -> torch.cuda.Stream:
@@ -1186,7 +1533,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         leaves the slots quarantined.
         """
         try:
-            _synchronize(pool.device)
+            _synchronize(pool.copy_device)
         except Exception:
             logger.exception(
                 "%s: device synchronize failed after a "

@@ -498,6 +498,23 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     # pinned its units or committed its slot: where their reclaim clocks start.
     _state_dispatched_at: float | None = None
 
+    def can_partially_deallocate_state(self, seq) -> bool:
+        """A finished request's state slot is not a source of anything queued.
+
+        The Store's state images are read from the checkpoint coordinator's
+        PAGE units, pinned from the hand-out to the worker until its report; the
+        request's own slot is read only by the checkpoint copies the next
+        batches carry, which `BlockManager.deallocate_state` waits for. So the
+        slot can go back while the request's KV blocks wait for their save: a
+        save queue as long as the Store is slow would otherwise hold every slot.
+        """
+        manager = self._block_manager
+        return (
+            bool(getattr(seq, "has_per_req_cache", False))
+            and manager is not None
+            and manager.paged_state_checkpoints is not None
+        )
+
     def _save_stall_s(self) -> float:
         # Under the Store's own abandon window, not LMCache's pin timeout.
         timeout = self.save_abandon_timeout_s()
