@@ -205,6 +205,16 @@ jobs:
             --target-dir atom/mesh/mocker/target/mesh \
             --profile ci --features ext-proc --tests
 
+      # The ext-proc integration tests: the Envoy ext-proc service end to end,
+      # its prefill charge and release on the worker's load guard included.
+      - name: Run atomesh ext-proc tests
+        run: |
+          set -euo pipefail
+          cargo test \
+            --manifest-path atom/mesh/Cargo.toml \
+            --target-dir atom/mesh/mocker/target/mesh \
+            --profile ci --features ext-proc --test ext_proc_tests
+
       # The atomesh wheel is the router alone: every default feature but
       # `python`, the token bridge and its pyo3, so that it links no libpython
       # (atomesh-release.yaml). Nothing else builds that set; checking it, its
