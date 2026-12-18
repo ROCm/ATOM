@@ -37,10 +37,7 @@ import numpy as np
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
-from atom.kv_transfer.disaggregation.pd_producer import (
-    disaggregated_kv_role,
-    pd_consumer_configured,
-)
+from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
@@ -1036,8 +1033,6 @@ class Scheduler:
     # A P/D prefill server's admission past a blocked head (`BlockedHeadWalk`);
     # None on every other role.
     blocked_heads: BlockedHeadWalk | None = None
-    # A P/D prefill server (`disaggregated_kv_role` kv_producer).
-    pd_prefill_server: bool = False
 
     def __init__(
         self,
@@ -1170,16 +1165,13 @@ class Scheduler:
         is_pd_producer = kv_config_has_producer(
             getattr(config, "kv_transfer_config", {}) or {}
         )
-        # The P/D transport's role, by connector name (`disaggregated_kv_role`):
-        # an offload tier's kv_producer / kv_consumer is not a P/D role.
-        pd_role = disaggregated_kv_role(config)
-        self.pd_prefill_server = pd_role == "kv_producer"
-        # A P/D decode (consumer) transport, `kv_both` included as the
-        # transports build it: its receives may pass a holding prefill delayer
-        # (`_receive_bypasses_delayer`).
-        self._pd_consumer = pd_consumer_configured(config)
-        # Admission past a blocked head: a P/D prefill server only.
-        self.blocked_heads = BlockedHeadWalk() if self.pd_prefill_server else None
+        # The P/D transport roles (`pd_roles`; an offload tier's kv_producer /
+        # kv_consumer is not one). A decode (consumer) lets its receives pass a
+        # holding prefill delayer (`_receive_bypasses_delayer`); a prefill
+        # server (producer) walks past a blocked head.
+        roles = pd_roles(config)
+        self._pd_consumer = roles.consumer
+        self.blocked_heads = BlockedHeadWalk() if roles.producer else None
         has_spec = config.speculative_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
@@ -1634,6 +1626,12 @@ class Scheduler:
         # A chunk counts the rows its forward computes, not the reused prefix.
         slots = self.max_num_seqs - len(self.running)
         parked = self._num_parked_remote_kv
+        # A P/D prefill server's Phase 2 walks past a head it cannot admit
+        # (short of HBM or of the budget, `BlockedHeadWalk`), up to the
+        # lookup bypass bound; so does this probe, or it would report no work
+        # while admission takes the request behind.
+        now = time.monotonic()
+        walks = self._prefix_bypass_limit()
         for seq in self._waiting_prefills():
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
@@ -1648,6 +1646,9 @@ class Scheduler:
                     # Phase 2 stops at the first allocation refusal too, except
                     # on a P/D prefill server, which walks past it
                     # (`BlockedHeadWalk`).
+                    if walks > 0 and self._blocked_head_skippable(seq, now):
+                        walks -= 1
+                        continue
                     break
                 if slots <= parked:
                     # A connector query can pin remote KV, so leave it to
@@ -1678,6 +1679,9 @@ class Scheduler:
             )
             if chunk is None or (atomic and chunk < remaining):
                 # What the batch budget has left cannot take this request.
+                if walks > 0 and self._blocked_head_skippable(seq, now):
+                    walks -= 1
+                    continue
                 return prefillable, pending, fresh, True
             if self._waits_below_resume(seq, cached, chunk, resume):
                 break

@@ -4590,17 +4590,27 @@ class Config:
         return hash_str
 
 
-def pp_aux_relay_resident(config) -> bool:
-    """Whether a DSpark PP aux relay captures into resident rows
-    (`PPPrefillTokenGraphs.reserve_relay`): PP prefill token graphs under
-    --enforce-eager, on an architecture they cover."""
-    from atom.models.registry import records_pp_prefill_token_graphs
-
+def pp_prefill_token_graphs_on(config) -> bool:
+    """Whether `config` records PP prefill token graphs
+    (`ATOM_PP_PREFILL_TOKEN_GRAPH`, `atom.model_engine.pp_prefill_token_graphs`):
+    pipeline parallel under --enforce-eager with the flag on. The one place
+    this is decided: the engine core, the runner, the RLHF rollout refusal and
+    the compile-cache key all ask it."""
     return bool(
         config.enforce_eager
         and envs.ATOM_PP_PREFILL_TOKEN_GRAPH
         and config.pipeline_parallel_size > 1
-        and records_pp_prefill_token_graphs(config)
+    )
+
+
+def pp_aux_relay_resident(config) -> bool:
+    """Whether a DSpark PP aux relay captures into resident rows
+    (`PPPrefillTokenGraphs.reserve_relay`): PP prefill token graphs, on an
+    architecture they cover."""
+    from atom.models.registry import records_pp_prefill_token_graphs
+
+    return pp_prefill_token_graphs_on(config) and records_pp_prefill_token_graphs(
+        config
     )
 
 

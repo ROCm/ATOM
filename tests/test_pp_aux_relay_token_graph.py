@@ -314,3 +314,49 @@ def test_an_architecture_no_run_covers_stays_eager(m, monkeypatch, arch):
     )
     assert m.tg.PPPrefillTokenGraphs(runner).record() == 0
     assert seen == []
+
+
+def _keyed_run(monkeypatch, variant, args):
+    """`_run_token_graph` on a replay step: the key it replays under, and
+    whether it spread a container of named tensors."""
+    from atom.utils import forward_context as fc
+    from atom.utils import region_graph
+    from atom.utils.region_graph import TokenGraph
+
+    spread = []
+    flatten = region_graph._flatten_named_tensors
+
+    def watched(*a):
+        spread.append(True)
+        return flatten(*a)
+
+    monkeypatch.setattr(region_graph, "_flatten_named_tensors", watched)
+    monkeypatch.setattr(TokenGraph, "has", lambda self, key, phase=None: True)
+    monkeypatch.setattr(
+        TokenGraph,
+        "replay",
+        lambda self, args=(), kwargs=None, key=None, phase=None: key,
+    )
+    ctx = types.SimpleNamespace(tr_graph="replay", token_graph_variant=variant)
+    monkeypatch.setattr(fc, "get_forward_context", lambda: ctx)
+    owner = types.SimpleNamespace()
+    key = region_graph._run_token_graph(owner, lambda *a: None, args, {})
+    TokenGraph._live.discard(owner.__dict__["_token_graph"])
+    return key, bool(spread)
+
+
+def test_a_pp_stage_container_is_spread_and_keyed_by_its_ring_slot(m, monkeypatch):
+    """PP prefill token graphs (a ring slot set): a stage's
+    `IntermediateTensors` are spread into tensors and the key carries the slot."""
+    ids = torch.zeros(8)
+    it = m.utils.IntermediateTensors({"hidden_states": torch.zeros(8, HIDDEN)})
+    key, spread = _keyed_run(monkeypatch, 1, (ids, it))
+    assert spread and key == ((8,), (8, HIDDEN), ("variant", 1))
+
+
+def test_the_default_path_keys_by_its_arguments_alone(monkeypatch):
+    """No ring slot (every other `@token_graph` user): nothing is spread or
+    scanned for a container, and the key is the arguments' shapes, as before."""
+    ids = torch.zeros(8)
+    key, spread = _keyed_run(monkeypatch, None, (ids, ids))
+    assert not spread and key == ((8,), (8,))

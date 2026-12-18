@@ -608,7 +608,6 @@ def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
         self.label = "pp-head"
         self.scheduler = SimpleNamespace(
             block_manager=SimpleNamespace(enable_prefix_caching=False),
-            pd_prefill_server=False,
         )
 
     # The class's own module and base: modules imported under the stub are dropped.

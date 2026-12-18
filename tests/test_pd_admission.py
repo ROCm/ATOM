@@ -13,8 +13,7 @@ from atom.kv_transfer.disaggregation.pd_admission import (
     ReceivePlan,
 )
 from atom.kv_transfer.disaggregation.pd_producer import (
-    disaggregated_kv_role,
-    pd_consumer_configured,
+    pd_roles,
 )
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.blocked_head_walk import BlockedHeadWalk
@@ -1198,12 +1197,12 @@ def test_local_prefill_still_waits_for_the_delayer(build, monkeypatch, seq_facto
 
 def _role_scheduler(transfer_config):
     """A scheduler whose role comes from ``transfer_config`` the way
-    `Scheduler.__init__` reads it (`pd_consumer_configured`)."""
+    `Scheduler.__init__` reads it (`pd_roles`)."""
     sched = Scheduler.__new__(Scheduler)
     sched.kv_connector = object()
-    sched._pd_consumer = pd_consumer_configured(
+    sched._pd_consumer = pd_roles(
         SimpleNamespace(kv_transfer_config=transfer_config)
-    )
+    ).consumer
     return sched
 
 
@@ -1226,12 +1225,11 @@ def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     """Built from the config: a P/D decode lets receives pass the delayer and
     keeps FIFO admission; a P/D prefill server walks past blocked heads."""
     consumer, _ = build()
-    assert consumer._pd_consumer and not consumer.pd_prefill_server
-    assert consumer.blocked_heads is None
+    assert consumer._pd_consumer and consumer.blocked_heads is None
     producer, _ = build(
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
     )
-    assert not producer._pd_consumer and producer.pd_prefill_server
+    assert not producer._pd_consumer
     assert isinstance(producer.blocked_heads, BlockedHeadWalk)
 
 
@@ -1245,10 +1243,11 @@ def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     ],
 )
 def test_a_pd_prefill_server_is_told_by_its_transport(transfer_config, prefill_server):
-    """`Scheduler.pd_prefill_server` (blocked-head walk, PP coalescing) is
-    the P/D role by connector name, not any kv_producer role."""
-    role = disaggregated_kv_role(SimpleNamespace(kv_transfer_config=transfer_config))
-    assert (role == "kv_producer") is prefill_server
+    """A P/D prefill server (blocked-head walk, PP coalescing, the late
+    anchor) is the P/D role by connector name (`pd_roles`), not any
+    kv_producer role."""
+    roles = pd_roles(SimpleNamespace(kv_transfer_config=transfer_config))
+    assert roles.producer is prefill_server
 
 
 def test_a_receive_is_told_by_its_pd_key(seq_factory):

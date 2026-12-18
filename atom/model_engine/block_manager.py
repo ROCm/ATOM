@@ -22,7 +22,6 @@ from atom.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
 )
-from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 from atom.kv_transfer.offload.load_math import (
     anchor_backoff,
     anchor_end,
@@ -288,20 +287,15 @@ class BlockManager:
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
         self.state_rebuild: StateRebuild | None = config.state_rebuild
         # How far past the prompt-end anchor a forward may run and still file
-        # it (`StateRebuild.late_anchor_tokens`, `_late_anchor`); 0: the
-        # prefill is cut onto the anchor.
-        self.late_anchor_tokens = int(
-            getattr(self.state_rebuild, "late_anchor_tokens", 0) or 0
+        # it (`StateRebuild.late_anchor_tokens`, `_late_anchor`): set only on a
+        # P/D producer (`draft_window.state_rebuild`); 0: the prefill is cut
+        # onto the anchor.
+        self.late_anchor_tokens = (
+            0 if self.state_rebuild is None else self.state_rebuild.late_anchor_tokens
         )
-        # Only a P/D producer takes the late anchor (`_late_anchor_covers`):
-        # the ring carries its extra blocks only on a P/D pair (`draft_window`),
-        # and the anchor cut it saves is a pipeline forward of the prefill.
-        self.takes_late_anchor = pd_producer_configured(config)
         # Whether `file_late_anchor` can ever file anything: the scheduler
         # skips its per-row call otherwise.
-        self.files_late_anchors = bool(
-            self.takes_late_anchor and self.late_anchor_tokens
-        )
+        self.files_late_anchors = self.late_anchor_tokens > 0
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -3063,10 +3057,11 @@ class BlockManager:
         interval grid or a demand point, up to and at its end) keeps the cut at
         the anchor: that checkpoint would supersede the late one, and an
         identical resend needs the anchor. And only a P/D producer takes the
-        late anchor (`takes_late_anchor`): the ring holds the 2 extra blocks
-        that make room for it only on a P/D pair (`draft_window`), where both
-        sides must agree on the geometry, and the cut it saves is a forward of
-        the prefill server's pipeline. Its image is copied right after the
+        late anchor (`late_anchor_tokens` is 0 elsewhere,
+        `draft_window.state_rebuild`): the ring holds the 2 extra blocks that
+        make room for it only on a P/D pair (`draft_window`), where both sides
+        must agree on the geometry, and the cut it saves is a forward of the
+        prefill server's pipeline. Its image is copied right after the
         forward that runs past it (`file_late_anchor`), so it holds wherever
         the request ends."""
         prompt_end = seq.num_prompt_tokens
@@ -3077,8 +3072,6 @@ class BlockManager:
             and prompt_end - anchor <= self.late_anchor_tokens
             and anchor == seq.checkpoint_end_pos
         ):
-            return False
-        if not self.takes_late_anchor:
             return False
         applicable = [c for c in self.state_caches if c.applies(seq)]
         if applicable != [self.paged_state_checkpoints] or (

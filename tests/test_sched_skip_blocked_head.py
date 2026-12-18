@@ -254,3 +254,31 @@ def test_a_request_parked_for_its_load_starts_a_fresh_window(monkeypatch):
     sched.add(small)
     assert _admitted(sched) == [first.id, small.id]
     assert second in sched.waiting
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_local_probe_walks_past_a_blocked_head_as_admission_does(monkeypatch, on):
+    """The local coalescer's probe (`_probe_local_prefill_work`) counts the
+    request behind an HBM-short head on a P/D prefill server, as Phase 2 admits
+    it; elsewhere it stops at that head, as Phase 2 does."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    sched, _big, small = _setup(monkeypatch, on=on)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert (prefillable, pending, fresh) == ((True, 4, 1) if on else (False, 0, 0))
+    assert _scheduled_ids(sched) == ({small.id} if on else set())
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_local_probe_walks_past_a_head_over_the_budget(monkeypatch, on):
+    """The same for a head the step's budget cannot take whole: the probe
+    counts the 8-token request behind it on a P/D prefill server."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    sched, _first, _big, _small = _budget_setup(monkeypatch, on=on)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert prefillable and (pending, fresh) == ((28, 2) if on else (20, 1))

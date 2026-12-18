@@ -127,11 +127,13 @@ BLOCK = 16
 PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 
 
-def _bm(late, interval=-1, transfer=PRODUCER):
+def _bm(late, interval=-1):
+    """A P/D producer's block manager: `late` is the late window
+    `draft_window.state_rebuild` gives it (0 on every other role)."""
     rebuild = StateRebuild(tokens=64, resume_read_tokens=48, late_anchor_tokens=late)
     return make_block_manager(
         ckpt_config(
-            kv_transfer_config=transfer,
+            kv_transfer_config=PRODUCER,
             kv_cache_block_size=BLOCK,
             num_kvcache_blocks=600,
             max_num_batched_tokens=4096,
@@ -236,24 +238,6 @@ def test_a_checkpoint_inside_the_tail_keeps_the_anchor_cut(monkeypatch):
     assert not _covers(bm, tokens, 192)
 
 
-@pytest.mark.parametrize(
-    "transfer",
-    [
-        None,  # standalone
-        {"kv_connector": "mooncake", "kv_role": "kv_consumer"},  # P/D decode
-        {"kv_connector": "mooncake_store", "kv_role": "kv_producer"},  # offload only
-    ],
-)
-@pytest.mark.parametrize("max_tokens", [1, 2, 64])
-def test_only_a_pd_producer_takes_the_late_anchor(transfer, max_tokens):
-    """Elsewhere a request may end with its final prefill (max_tokens 1, or a
-    first token that stops it) and free its slot before the late copy runs;
-    a P/D producer keeps the slot until the handoff."""
-    tokens = list(range(100, 100 + 200))
-    assert not _covers(_bm(16, transfer=transfer), tokens, 192, max_tokens=max_tokens)
-    assert _covers(_bm(16), tokens, 192, max_tokens=max_tokens)
-
-
 def test_a_rung_inside_a_margined_tail_keeps_the_anchor(monkeypatch):
     """ATOM_STATE_CHECKPOINT_END_MARGIN 5, a prompt 3 tokens past a 192-token
     rung: the anchor (176) sits before the rung, which the late window would
@@ -346,18 +330,11 @@ def test_a_pd_producer_schedule_carries_the_anchor_copy_in_its_own_batch(
     assert not ops.checkpoint_stores
 
 
-@pytest.mark.parametrize(
-    "transfer, late, files",
-    [(PRODUCER, 16, True), (None, 16, False), (PRODUCER, 0, False)],
-)
-def test_whether_late_anchors_are_filed_is_decided_at_construction(
-    transfer, late, files
-):
-    """Only a P/D producer with a late window (a kept ring) files them."""
-    bm = make_block_manager(
-        _late_config(late, kv_transfer_config=transfer),
-        state_runtime=PAGED_COPY_RUNTIME,
-    )
+@pytest.mark.parametrize("late, files", [(16, True), (0, False)])
+def test_whether_late_anchors_are_filed_is_decided_at_construction(late, files):
+    """From the state's late window alone, which only a P/D producer's
+    `state_rebuild` sets (`test_draft_window_state`)."""
+    bm = make_block_manager(_late_config(late), state_runtime=PAGED_COPY_RUNTIME)
     assert bm.files_late_anchors is files
 
 
@@ -371,7 +348,7 @@ def test_a_server_that_files_no_late_anchor_never_asks(monkeypatch):
         "file_late_anchor",
         lambda *a: pytest.fail("asked on a server that files no late anchor"),
     )
-    sched = Scheduler(_late_config(16), state_runtime=PAGED_COPY_RUNTIME)
+    sched = Scheduler(_late_config(0), state_runtime=PAGED_COPY_RUNTIME)
     assert not sched.block_manager.files_late_anchors
     sched.add(Sequence(list(range(100, 300)), BLOCK, has_per_req_cache=True))
     batch, _ = sched.schedule()

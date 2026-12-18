@@ -769,6 +769,7 @@ def test_the_post_forward_stores_go_to_the_state_owner(delegated):
         execute_paged_state_copies=copier("builder"),
     )
     runner = SimpleNamespace(attn_metadata_builder=builder, _fv_ring=[{}])
+    runner.state_builder = runner_module.ModelRunner.state_builder.fget(runner)
     runner._post_forward_descriptor_slots = lambda: (
         runner_module.ModelRunner._post_forward_descriptor_slots(runner)
     )
@@ -798,6 +799,7 @@ def test_post_forward_copies_never_stage_through_builds_slot(ring):
     )
     builder = SimpleNamespace(state_owner=owner)
     runner = SimpleNamespace(attn_metadata_builder=builder, _fv_ring=[{}] * ring)
+    runner.state_builder = runner_module.ModelRunner.state_builder.fget(runner)
     runner._post_forward_descriptor_slots = lambda: (
         runner_module.ModelRunner._post_forward_descriptor_slots(runner)
     )
@@ -812,28 +814,23 @@ def test_post_forward_copies_never_stage_through_builds_slot(ring):
     assert len(set(slots)) == max(2, ring)
 
 
-_PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
-
-
 @pytest.mark.parametrize(
-    "page, late, transfer, reserves",
+    "page, late, reserves",
     [
-        (True, 16, _PRODUCER, True),  # a P/D producer with PAGE and a late window
-        (True, 16, {"kv_connector": "Mooncake"}, True),  # default role, any spelling
-        (False, 16, _PRODUCER, False),  # no PAGE checkpoints
-        (True, 0, _PRODUCER, False),  # no late window
-        (True, 16, {"kv_connector": "mooncake", "kv_role": "kv_consumer"}, False),
-        (True, 16, None, False),  # standalone
-        (True, 16, {"kv_connector": "mooncake_store", "kv_role": "kv_producer"}, False),
+        (True, 16, True),  # PAGE checkpoints and a late window: a P/D producer
+        (False, 16, False),  # no PAGE checkpoints
+        (True, 0, False),  # no late window: every other role (`state_rebuild`)
+        (True, None, False),  # no rebuilt state at all
     ],
 )
 @pytest.mark.parametrize("ring", [1, 4])
 def test_the_post_forward_descriptors_are_reserved_where_late_anchors_are_filed(
-    page, late, transfer, reserves, ring
+    page, late, reserves, ring
 ):
     """`_reserve_post_forward_descriptors` (at KV allocation) pins exactly the
     slots the post-forward stores rotate through on a server that can file a
-    late anchor, and none elsewhere: a slot reserved late would allocate, and
+    late anchor (a late window, which only a P/D producer's `state_rebuild`
+    sets), and none elsewhere: a slot reserved late would allocate, and
     synchronize, inside a serving step."""
     from atom.model_engine.per_request_state import StateRebuild
 
@@ -841,10 +838,13 @@ def test_the_post_forward_descriptors_are_reserved_where_late_anchors_are_filed(
     runner = SimpleNamespace(
         state_runtime=SimpleNamespace(checkpoint_spec=object() if page else None),
         config=SimpleNamespace(
-            state_rebuild=StateRebuild(
-                tokens=64, resume_read_tokens=48, late_anchor_tokens=late
+            state_rebuild=(
+                None
+                if late is None
+                else StateRebuild(
+                    tokens=64, resume_read_tokens=48, late_anchor_tokens=late
+                )
             ),
-            kv_transfer_config=transfer or {},
         ),
         state_builder=SimpleNamespace(
             reserve_checkpoint_descriptors=lambda slots: reserved.append(list(slots))

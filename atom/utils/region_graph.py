@@ -786,20 +786,23 @@ def _run_token_graph(owner, forward: Callable, args, kwargs, per_phase=False):
     (`ForwardContext.tr_graph`): recorded once per token bucket (and phase,
     when ``per_phase``) in a "record" pass, replayed where its bucket was
     recorded in a "replay" one, and run directly otherwise."""
-    mode = getattr(forward_context.get_forward_context(), "tr_graph", None)
+    ctx = forward_context.get_forward_context()
+    mode = getattr(ctx, "tr_graph", None)
     if mode is None or _recorder() is not None:
         return forward(*args, **kwargs)
     graph = owner.__dict__.get("_token_graph")
     if graph is None:
         graph = owner.__dict__["_token_graph"] = TokenGraph()
-    args, kwargs, forward = _flatten_named_tensors(args, kwargs, forward)
-    key = TokenGraph.key(args, kwargs)
-    variant = getattr(
-        forward_context.get_forward_context(), "token_graph_variant", None
-    )
-    if variant is not None:
+    # Set only by PP prefill token graphs (one recording per ring slot), the
+    # one user whose stages pass a container of named tensors; the default
+    # path pays this one read.
+    variant = getattr(ctx, "token_graph_variant", None)
+    if variant is None:
+        key = TokenGraph.key(args, kwargs)
+    else:
+        args, kwargs, forward = _flatten_named_tensors(args, kwargs, forward)
         # After the shapes: `captured_sizes` reads a bucket off the first.
-        key = (*key, ("variant", variant))
+        key = (*TokenGraph.key(args, kwargs), ("variant", variant))
     phase = _phase() if per_phase else None
     if graph.has(key, phase):
         if mode == "replay":
