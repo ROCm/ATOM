@@ -1051,6 +1051,9 @@ def test_a_pointer_crosses_arrays_by_their_indices_only():
     assert node_at(["a", "01", "b"], root) == node_at(["a", "+1", "b"], root) == 2
     for part in ("-1", "1_0", " 1", "\u00b2"):  # only Python's int() reads these
         assert node_at(["a", part], root) is None
+    # An index past what int() reads (4,300 digits) names nothing, no error.
+    assert node_at(["a", "1" * 4301], root) is None
+    assert node_at(["a", "0" * 4300 + "1", "b"], root) == 2
 
 
 def test_a_ref_into_a_definition_carries_what_its_other_branches_name(controller):
