@@ -233,6 +233,15 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
     """SGLang-facing name matches checkpoint `architectures`."""
 
     sglang_skip_quant_config = True
+    # The loader reads checkpoint-name rewrites off this wrapper
+    # (`atom/model_loader/loading_core.py` -> `getattr(model, "weights_mapping")`),
+    # not off the wrapped `atom_lm`. Without it the stacked BF16 expert tensors
+    # (`experts.gate_up_proj` / `experts.down_proj`) are never renamed onto
+    # `w13_weight` / `w2_weight`, so `get_parameter` misses and every routed
+    # expert is silently dropped -- the service still comes up healthy and then
+    # emits garbage. Released FP8 checkpoints are unaffected: they name each
+    # expert individually and go through `get_expert_mapping()` instead.
+    weights_mapping = getattr(_NativeQwen4Exp, "weights_mapping", {})
     packed_modules_mapping = getattr(_NativeQwen4Exp, "packed_modules_mapping", {})
     hf_to_sglang_mapper = _QWEN4_EXP_HF_MAPPER
 
