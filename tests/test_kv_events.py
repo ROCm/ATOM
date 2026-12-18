@@ -446,6 +446,41 @@ class TestBlockManagerHooks:
         assert (rest.block_hashes, rest.parent_block_hash) == (hashes[2:], hashes[1])
         assert (rest.token_offset, _token_ids(rest)) == (8, tokens[8:])
 
+    @pytest.mark.parametrize("collision", [None, 1, 34, 49])
+    def test_loaded_prefix_across_hash_batches(self, seq_factory, collision):
+        # Block 0 is cached. Load block 1, then two batches of 32 and a tail.
+        # A collision must stop publication even if later hashes are ready.
+        bm = _bm_with_events(num_kvcache_blocks=96)
+        tokens = list(range(70 * 4 + 3))
+        seed = 2**64 - 1
+        seq = seq_factory(tokens, multimodal_data={"cache_seed": seed})
+        bm.allocate(seq)
+        hashes = []
+        for i in range(70):
+            piece = seq.token_ids[i * 4 : i * 4 + 4]
+            hashes.append(bm.compute_hash(piece, hashes[-1] if hashes else seed))
+        bm.hash_blocks(seq, 4)
+        if collision is not None:
+            other = seq_factory([0, 1, 2, 3])
+            bm.allocate(other)
+            bm.kv.publish(other.block_table[0], hashes[collision], other.token_ids)
+        bm.take_events()
+
+        stop = collision if collision is not None else len(hashes)
+        assert bm.publish_loaded_prefix(seq, 4, len(tokens)) == (stop - 1) * 4
+        assert [bm.kv.block(b).hash for b in seq.block_table[:stop]] == hashes[:stop]
+        assert all(bm.kv.block(b).hash == -1 for b in seq.block_table[stop:])
+        assert list(seq.token_ids) == tokens
+        if stop == 1:
+            assert not bm.take_events()
+            return
+        (event,) = bm.take_events()
+        assert event.parent_block_hash == hashes[0]
+        assert event.block_hashes == hashes[1:stop]
+        assert event.token_offset == 4
+        assert _token_ids(event) == tokens[4 : stop * 4]
+        assert len(event.extra_keys) == stop - 1
+
     def test_packed_token_ids_decode_as_the_list(self):
         # The array header changes form at 16 and at 65536 tokens.
         for n in (0, 1, 15, 16, 127, 128, 4096, 65535, 65536, 70000):

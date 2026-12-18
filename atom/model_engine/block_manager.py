@@ -3839,11 +3839,19 @@ class BlockManager:
         # than doubled what the load costs the scheduler thread. A block
         # already indexed reports nothing, and the next one starts a run.
         run: BlockStored | None = None
+        # Check the first block alone so a conflict there costs one hash.
+        # Bound temporary buffers on long loads. A batch boundary does not
+        # break the event run or reset the parent hash.
+        stop = start_block
         for i in range(start_block, end_block):
-            token_ids = self._hash_block_tokens(seq, i)
+            if i == stop:
+                first = i
+                stop = min(end_block, i + (1 if i == start_block else 32))
+                hashes, tokens = self._hash_run(seq, i, stop, parent_hash)
+            block_hash = hashes[i - first]
+            token_bytes = tokens[i - first]
             block_id = seq.block_table[i]
             block = self.kv.block(block_id)
-            block_hash = self.compute_hash(token_ids, parent_hash)
             canonical_id = self.kv.lookup(block_hash)
 
             if block.hash not in (-1, block_hash):
@@ -3857,7 +3865,7 @@ class BlockManager:
 
             if canonical_id != -1:
                 canonical = self.kv.block(canonical_id)
-                if canonical.token_bytes != token_ids.tobytes():
+                if canonical.token_bytes != token_bytes:
                     logger.warning(
                         "Hash collision while publishing offload prefix: "
                         "seq=%s block=%d canonical=%d",
@@ -3873,22 +3881,21 @@ class BlockManager:
                 # separates `Block.update` from `BlockPool.publish` here, and it
                 # is safe because `_unindex` only drops an entry that still
                 # points at the block being reused.
-                block.update(block_hash, token_ids)
+                block.update(block_hash, token_bytes)
                 run = None
             else:
-                self.kv.publish(block_id, block_hash, token_ids)
+                self.kv.publish(block_id, block_hash, token_bytes)
                 if log is not None:
                     if run is not None and log[-1] is run:
                         run.block_hashes.append(block_hash)
-                        run.token_ids.extend(token_ids)
+                        run.token_ids.frombytes(token_bytes)
                         if run.extra_keys is not None:
                             run.extra_keys.append(run.extra_keys[0])
                     else:
                         run = _make_block_stored(
                             [block_hash],
-                            # The run grows this fresh slice in place: the
-                            # block keeps its own bytes (`Block.token_bytes`).
-                            token_ids,
+                            # Keep event tokens separate from the prompt.
+                            self._hash_block_tokens(seq, i),
                             parent_hash if parent_hash != -1 else None,
                             hbs,
                             token_offset=i * hbs,
