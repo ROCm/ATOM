@@ -51,7 +51,7 @@ query($owner: String!, $name: String!, $after: String) {
     pullRequests(states: OPEN, first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number isDraft
+        number isDraft reviewDecision
         commits(last: 1) { nodes { commit { status { contexts { context } } } } }
       }
     }
@@ -178,20 +178,43 @@ def prs_with_commit(gh: GitHub, sha: str) -> list[int]:
     return [item["number"] for item in found["items"]]
 
 
+def _rotation(ring: list[int], step: int, pass_index: int) -> list[int]:
+    """`ring` sorted, then rotated by `step` for each `pass_index`: its first
+    `step` are a window that moves by `step`, so over ceil(len(ring) / step)
+    consecutive indices each comes first once."""
+    ring = sorted(ring)
+    start = (pass_index * step) % len(ring) if ring else 0
+    return ring[start:] + ring[:start]
+
+
 def select_for_pass(
-    missing: list[int], other: list[int], limit: int, pass_index: int
+    approved: list[int],
+    missing: list[int],
+    other: list[int],
+    limit: int,
+    pass_index: int,
 ) -> list[int]:
     """At most `limit` PRs for one scheduled pass, without state kept between
-    passes. The others take a window of a fixed size that moves by that size
-    with `pass_index`, so over ceil(len(other) / window) consecutive indices
-    each is taken however many miss a Status; those missing one (newest
-    first) take the rest."""
-    # Half each, so with a limit of 2 or more both kinds get a slot.
+    passes. Each kind has slots of its own whenever it has PRs, so none waits
+    on another. A window's size does not depend on how many PRs miss a
+    Status, and it moves by that size with `pass_index`.
+    - The others: a window of half the pass, so over
+      ceil(len(other) / window) consecutive indices each is taken however
+      many PRs are approved or miss a Status.
+    - Approved PRs: their Statuses decide merges, and one a lost event left
+      out of date would hold an approved PR until the others' window reached
+      it. A window of half the slots the others leave, plus any of those
+      slots no PR missing a Status takes.
+    - PRs missing a Status, newest first: the rest of those slots."""
+    # Half each, so with a limit of 3 or more every kind gets a slot.
     window = min(len(other), limit // 2)
-    ring = sorted(other)
-    start = (pass_index * window) % len(ring) if ring else 0
-    rotated = (ring[start:] + ring[:start])[:window]
-    return sorted(missing, reverse=True)[: limit - window] + rotated
+    slots = limit - window
+    approved_window = min(len(approved), max(1, slots // 2))
+    approved_order = _rotation(approved, approved_window, pass_index)
+    picked = approved_order[:approved_window]
+    picked += sorted(missing, reverse=True)[: slots - len(picked)]
+    picked += approved_order[approved_window:][: slots - len(picked)]
+    return picked + _rotation(other, window, pass_index)[:window]
 
 
 def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
@@ -200,6 +223,7 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
     pass. Every one is a candidate: a Status depends on the PR's text, its
     runs and its dependencies, which this page does not show, so after a lost
     event any Status may be out of date."""
+    approved: list[int] = []
     missing: list[int] = []
     other: list[int] = []
     after = None
@@ -211,12 +235,17 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
         for node in page["nodes"]:
             if node["isDraft"]:
                 continue
-            target = missing if _misses_a_status(node) else other
+            if node["reviewDecision"] == "APPROVED":
+                target = approved
+            elif _misses_a_status(node):
+                target = missing
+            else:
+                target = other
             target.append(node["number"])
         if not page["pageInfo"]["hasNextPage"]:
             break
         after = page["pageInfo"]["endCursor"]
-    return select_for_pass(missing, other, limit, pass_index)
+    return select_for_pass(approved, missing, other, limit, pass_index)
 
 
 def _misses_a_status(node: dict) -> bool:
@@ -348,17 +377,17 @@ def resolve(gh: GitHub) -> list[int]:
 
 
 def parse_pass_size(text: str) -> int:
-    """How many PRs a scheduled pass evaluates: an ASCII number from 2 (a
-    slot for the rotation and one for a PR missing a Status) to the jobs a
-    matrix holds (each PR is a job of the evaluate matrix), or the default
-    when unset."""
+    """How many PRs a scheduled pass evaluates: an ASCII number from 3 (a
+    slot each for the rotation, an approved PR and a PR missing a Status) to
+    the jobs a matrix holds (each PR is a job of the evaluate matrix), or the
+    default when unset."""
     if not text.strip():
         return _DEFAULT_MAX_PRS
     if not re.fullmatch(r"[1-9][0-9]*", text.strip()) or not (
-        2 <= int(text) <= _MAX_MATRIX_JOBS
+        3 <= int(text) <= _MAX_MATRIX_JOBS
     ):
         raise InputError(
-            f"CI_GATE_MAX_PRS must be a number from 2 to {_MAX_MATRIX_JOBS}: {text!r}"
+            f"CI_GATE_MAX_PRS must be a number from 3 to {_MAX_MATRIX_JOBS}: {text!r}"
         )
     return int(text)
 
