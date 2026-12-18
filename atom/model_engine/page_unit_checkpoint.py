@@ -1379,6 +1379,10 @@ class PagedStateCheckpointCoordinator:
                 self.pending_forgotten += 1
         self.store.cancel_queued_restore(seq.state_slot)
 
+    def slots_held(self) -> int:
+        """State slots finished requests hold for their pending boundaries."""
+        return len(self._retained) + len(self._retained_issued)
+
     def retain_pending(self, seq: Sequence, release, room: bool = True) -> bool:
         """Keep the boundaries `seq` has pending past its free: True if it has
         any, and then its committed slot is this coordinator's until the drain

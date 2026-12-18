@@ -409,3 +409,80 @@ def test_anchors_are_kept_while_a_batch_is_sure_to_follow():
     assert before[3] == 8 and before[2] == 3  # the room rule alone
     # Only the very last request, with nothing left running, gives its up.
     assert after[3] == 1 and after[2] == 11
+
+
+def test_a_transfer_slot_is_not_held_for_an_anchor():
+    """A P/D producer's finished request moved to a transfer slot
+    (`move_state_to_transfer_slot`) and freed before a drain: that slot is
+    the send's, and goes back to the transfer list -- held for the anchor it
+    went back through the live pool's `release`, a transfer id in it."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    rebuild = StateRebuild(tokens=64, resume_read_tokens=48, late_anchor_tokens=16)
+    bm = make_block_manager(
+        ckpt_config(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=400,
+            max_num_batched_tokens=4096,
+            max_model_len=4096,
+            pool_entries={"state": 6},
+            state_transfer_slots=2,
+            state_checkpoint_interval_tokens=-1,
+            state_checkpoint_demand=False,
+            state_rebuild=rebuild,
+        ),
+        state_runtime=PAGED_COPY_RUNTIME,
+    )
+    live = bm.num_state_slots
+    seq = Sequence(list(range(100, 300)), BLOCK, has_per_req_cache=True)
+    assert bm.allocate(seq, bm.can_allocate(seq))
+    bm.take_state_maintenance_ops()
+    seq.num_forwards += 1
+    bm.hash_blocks(seq, 200, start_tokens=0)  # the late anchor: pending
+    seq.num_cached_tokens = 200
+    seq.status = SequenceStatus.FINISHED
+    assert bm.move_state_to_transfer_slot(seq) is not None
+    bm.deallocate(seq)
+    for _ in range(2):  # the drain, then the batch after it
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+    assert bm.paged_state_checkpoints.anchors_retained == 0
+    assert len(bm._free_transfer_slots) == 2
+    assert all(slot < live for slot in bm.state._free)
+    assert bm.state.num_free() == live
+
+
+def test_admission_waits_on_held_anchors_are_counted():
+    from atom.model_engine.sequence import SequenceStatus
+
+    rebuild = StateRebuild(tokens=64, resume_read_tokens=48, late_anchor_tokens=16)
+    bm = make_block_manager(
+        ckpt_config(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=400,
+            max_num_batched_tokens=4096,
+            max_model_len=4096,
+            pool_entries={"state": 2},
+            state_checkpoint_interval_tokens=-1,
+            state_checkpoint_demand=False,
+            state_rebuild=rebuild,
+        ),
+        state_runtime=PAGED_COPY_RUNTIME,
+    )
+    first = Sequence(list(range(100, 300)), BLOCK, has_per_req_cache=True)
+    other = Sequence(list(range(500, 700)), BLOCK, has_per_req_cache=True)
+    for seq in (first, other):
+        assert bm.allocate(seq, bm.can_allocate(seq))
+    bm.take_state_maintenance_ops()
+    first.num_forwards += 1
+    bm.hash_blocks(first, 200, start_tokens=0)
+    first.num_cached_tokens = 200
+    first.status = SequenceStatus.FINISHED
+    bm.state_drain_follows = True  # `other` still runs
+    bm.deallocate(first)
+    bm.state_drain_follows = False
+    waiting = Sequence(list(range(900, 1100)), BLOCK, has_per_req_cache=True)
+    assert bm.can_allocate(waiting) < 0  # both slots taken: one held
+    fates = bm.state_checkpoint_fates()
+    assert fates["admit_waits_no_slot"] == 1
+    assert fates["admit_waits_on_held_anchor"] == 1

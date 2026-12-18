@@ -355,6 +355,10 @@ class BlockManager:
         # others stay running: a batch follows, which drains (and hands back)
         # a finished request's slot held for its pending checkpoint.
         self.state_drain_follows = False
+        # Admission refusals for want of a state slot, and those of them while
+        # anchors held slots (`state_checkpoint_fates`).
+        self.admit_waits_no_slot = 0
+        self.admit_waits_on_held_anchor = 0
         self.state_slots_per_req = int(pool_per_req.get(STATE_SLOT_CLASS, 1)) or 1
         # A P/D producer's transfer slots, sized by the runner past the live ones:
         # the top of the pool, where a finished request's state waits for its push.
@@ -700,6 +704,9 @@ class BlockManager:
                 continue
             for k, v in fates_fn().items():
                 totals[k] = totals.get(k, 0) + v
+        if self.paged_state_checkpoints is not None:
+            totals["admit_waits_no_slot"] = self.admit_waits_no_slot
+            totals["admit_waits_on_held_anchor"] = self.admit_waits_on_held_anchor
         return totals
 
     def _note_index_change(self, h: int) -> None:
@@ -1438,6 +1445,13 @@ class BlockManager:
         if block_hashes is not None:
             block_hashes.clear()
         if seq.has_per_req_cache and not self.state.has_free(self.state_slots_per_req):
+            # Counted per refusal, and apart while finished requests hold slots
+            # for their anchors (`retain_pending`): what holding them costs.
+            self.admit_waits_no_slot += 1
+            if self.paged_state_checkpoints is not None and (
+                self.paged_state_checkpoints.slots_held()
+            ):
+                self.admit_waits_on_held_anchor += 1
             return -1
         reserved = self.reserved_decode_blocks
         if not self.enable_prefix_caching:
@@ -4206,10 +4220,13 @@ class BlockManager:
                 self.state.num_free() + len(seq.state_slots) - 1
                 >= self.state_slots_per_req
             )
+            # Not a P/D producer's transfer slot (`move_state_to_transfer_slot`):
+            # it is the send's, and goes back to its own list, not the pool.
             retained = (
                 seq.is_finished
                 and seq.has_per_req_cache
                 and bool(seq.state_slots)
+                and 0 <= seq.state_slot < self.num_state_slots
                 and seq.offload_joint.load_hash == -1
                 and self.paged_state_checkpoints.retain_pending(
                     seq, self.state.release, room=room

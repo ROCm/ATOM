@@ -6612,79 +6612,84 @@ class Scheduler:
             )
         if self._producer_watch is not None:
             self._producer_watch.observe(self._inflight_token_block)
-        # Whether another batch is sure to come: a request still running is
-        # scheduled again, and that batch's drain stores (and then hands back)
-        # what the frees below hold for a pending state checkpoint.
+        # Whether a request is still running as these go: the frees below may
+        # then hold a slot for a pending state checkpoint past the room rule,
+        # for that request's next batch (or the next after a hold or a park)
+        # to drain and hand back. The last running request to leave sees
+        # False, so the room rule frees a slot whatever follows: no stall.
+        # Reset however the loop exits.
         self.block_manager.state_drain_follows = any(
             other.status == SequenceStatus.RUNNING for other in self.running
         )
-        for seq in finished_seqs:
-            logger.debug("Freeing blocks for finished seq %s", seq.id)
-            if seq.is_partial_prefill:
-                seq.is_partial_prefill = False
-                self._partial_prefill_count -= 1
-            if self.kv_connector is not None:
-                # `request_finished` already ran once, above, while the reason
-                # was being settled -- it must not run again now that the claim
-                # it takes is a side effect.
-                if self._connector_should_defer_free(seq):
-                    protected = self._connector_protected_block_ids(seq)
-                    state_safe = (
-                        not seq.has_per_req_cache
-                        or self._connector_can_partially_deallocate_state(seq)
-                    )
-                    if protected is not None and state_safe:
-                        # Early block release: only the save's exact source
-                        # blocks stay pinned; everything else in this
-                        # finished request's block_table -- decode blocks, an
-                        # unaligned prompt tail, already-saved ranges -- frees
-                        # now instead of waiting behind `deferred_free_blocks`.
-                        before = len(seq.block_table)
-                        # `state_safe` holds on this branch; restate it so the
-                        # block manager's own fail-closed check stays armed.
-                        self.block_manager.deallocate_partial(
-                            seq, protected, per_request_state_safe=True
+        try:
+            for seq in finished_seqs:
+                logger.debug("Freeing blocks for finished seq %s", seq.id)
+                if seq.is_partial_prefill:
+                    seq.is_partial_prefill = False
+                    self._partial_prefill_count -= 1
+                if self.kv_connector is not None:
+                    # `request_finished` already ran once, above, while the reason
+                    # was being settled -- it must not run again now that the claim
+                    # it takes is a side effect.
+                    if self._connector_should_defer_free(seq):
+                        protected = self._connector_protected_block_ids(seq)
+                        state_safe = (
+                            not seq.has_per_req_cache
+                            or self._connector_can_partially_deallocate_state(seq)
                         )
-                        activate = getattr(
-                            self.kv_connector, "activate_block_leases", None
-                        )
-                        if callable(activate):
-                            activate(seq, protected)
-                        released = before - len(protected)
-                        record = getattr(
-                            self.kv_connector, "record_early_release", None
-                        )
-                        if callable(record):
-                            record(released)
-                        logger.debug(
-                            "Early-released %d/%d block(s) for seq %s; %d "
-                            "still leased to an in-flight save.",
-                            released,
-                            before,
-                            seq.id,
-                            len(protected),
-                        )
+                        if protected is not None and state_safe:
+                            # Early block release: only the save's exact source
+                            # blocks stay pinned; everything else in this
+                            # finished request's block_table -- decode blocks, an
+                            # unaligned prompt tail, already-saved ranges -- frees
+                            # now instead of waiting behind `deferred_free_blocks`.
+                            before = len(seq.block_table)
+                            # `state_safe` holds on this branch; restate it so the
+                            # block manager's own fail-closed check stays armed.
+                            self.block_manager.deallocate_partial(
+                                seq, protected, per_request_state_safe=True
+                            )
+                            activate = getattr(
+                                self.kv_connector, "activate_block_leases", None
+                            )
+                            if callable(activate):
+                                activate(seq, protected)
+                            released = before - len(protected)
+                            record = getattr(
+                                self.kv_connector, "record_early_release", None
+                            )
+                            if callable(record):
+                                record(released)
+                            logger.debug(
+                                "Early-released %d/%d block(s) for seq %s; %d "
+                                "still leased to an in-flight save.",
+                                released,
+                                before,
+                                seq.id,
+                                len(protected),
+                            )
+                        else:
+                            logger.debug(
+                                "Deferring block free for seq %s until every KV "
+                                "owner releases it.",
+                                seq.id,
+                            )
+                            # Stamp when the save was deferred so the reconciler
+                            # can reclaim it if the completion report never
+                            # arrives.
+                            seq._deferred_save_at = time.monotonic()
+                            self.deferred_free_blocks[seq.id] = seq
                     else:
-                        logger.debug(
-                            "Deferring block free for seq %s until every KV "
-                            "owner releases it.",
-                            seq.id,
-                        )
-                        # Stamp when the save was deferred so the reconciler
-                        # can reclaim it if the completion report never
-                        # arrives.
-                        seq._deferred_save_at = time.monotonic()
-                        self.deferred_free_blocks[seq.id] = seq
+                        self.block_manager.deallocate(seq)
                 else:
                     self.block_manager.deallocate(seq)
-            else:
-                self.block_manager.deallocate(seq)
-            if self.pd_admission is not None:
-                # A request aborted after promotion but before its first batch
-                # never reaches `scheduled`, which would otherwise return this.
-                self.pd_admission.release(seq)
-            self.running.remove(seq)
-        self.block_manager.state_drain_follows = False
+                if self.pd_admission is not None:
+                    # A request aborted after promotion but before its first batch
+                    # never reaches `scheduled`, which would otherwise return this.
+                    self.pd_admission.release(seq)
+                self.running.remove(seq)
+        finally:
+            self.block_manager.state_drain_follows = False
 
         self.engine_stats.update_throughput(
             num_generation_tokens=num_new_generation_tokens
