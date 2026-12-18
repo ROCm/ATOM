@@ -114,6 +114,9 @@ def _model(m, *, emit_confidence=False, tp_size=4, bias=None, fused=True):
         markov_w2=SimpleNamespace(weight=torch.zeros(8, 4)),
     )
     model._mk_packed = torch.zeros(T, 4, dtype=torch.int64)
+    # These cases are the TP-sharded and whole-head paths; the DP-vocab shard
+    # (`_dp_markov_sample_pad`) is tested in test_minimax_m3_dspark_dp_markov.py.
+    model._dp_markov_sample_pad = lambda hidden, anchor_ids: None
     return model
 
 
@@ -255,7 +258,7 @@ def test_the_persistent_block_has_an_off_switch(monkeypatch, m, flag):
         m.dspark.MarkovPersistent, "build", staticmethod(lambda *a: built)
     )
     model = _model(m)
-    model.max_num_seqs = 4
+    model.max_num_seqs, model._dp_size = 4, 1
     monkeypatch.setattr(model, "_sharded_markov_sample", lambda: True)
     model._alloc_markov_block(T, "cpu")
     assert model._mk_persistent is (built if flag else None)
