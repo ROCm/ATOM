@@ -169,6 +169,58 @@ def _build_v41_pool_geometry(
     )
 
 
+def v41_enable_dp_attention(vllm_config) -> bool:
+    """True when vLLM serves DeepSeek-V4.1 under DP+EP with TP=1.
+
+    vLLM DP+EP runs attention per DP rank (TP=1) and shards MoE experts across
+    DP x TP; DeepSeek-V4.1's runtime validator and DP-aware MoE paths require
+    ``enable_dp_attention=True`` in that layout.
+    """
+    parallel = vllm_config.parallel_config
+    return bool(
+        parallel.enable_expert_parallel
+        and parallel.data_parallel_size > 1
+        and parallel.tensor_parallel_size == 1
+    )
+
+
+def _gather_dp_running_tokens_and_prefill(
+    parallel_config, running_tokens: int, is_prefill: bool
+) -> tuple[np.ndarray, bool]:
+    """Gather every DP rank's ``running_tokens`` and whether any DP rank is
+    prefilling in one CPU all-reduce (no collective when ``dp_size == 1``)."""
+    dp_size = parallel_config.data_parallel_size
+    if dp_size <= 1:
+        return np.asarray([running_tokens], dtype=np.int32), False
+    table = np.zeros(dp_size + 1, dtype=np.int32)
+    table[parallel_config.data_parallel_rank] = running_tokens
+    table[dp_size] = int(is_prefill)
+    import torch.distributed as dist
+    from aiter.dist.parallel_state import get_dp_group
+
+    dist.all_reduce(torch.from_numpy(table), group=get_dp_group().cpu_group)
+    counts = table[:dp_size]
+    any_prefill = bool(table[dp_size])
+    return counts, any_prefill
+
+
+def _running_tokens_are_unified(
+    running_tokens_per_dp_rank: np.ndarray, *, any_rank_has_prefill: bool = False
+) -> bool:
+    """Whether every DP rank executes a uniform decode width (matching native
+    ``forward_context.py``: equal per-rank token counts and no prefilling peer).
+
+    Uses ``tolist().count(...)`` rather than ``np.all(arr == arr[0])`` to avoid
+    per-step NumPy broadcast overhead on the forward hot path.
+    """
+    if running_tokens_per_dp_rank.size <= 1:
+        return True
+    if any_rank_has_prefill:
+        return False
+    counts = running_tokens_per_dp_rank.tolist()
+    return counts.count(counts[0]) == len(counts)
+
+
 def v41_kv_cache_dtype(vllm_config) -> str:
     """Map vLLM's ``--kv-cache-dtype`` onto ATOM's V4.1 pool dtype.
 
@@ -1992,7 +2044,6 @@ def atom_deepseek_v41_forward_context(
     """
     from atom.utils.forward_context import (
         Context,
-        DPMetadata,
         reset_forward_context,
         set_forward_context,
     )
@@ -2018,6 +2069,20 @@ def atom_deepseek_v41_forward_context(
         )
 
     is_prefill = metadata.state.value.startswith("prefill")
+    running_tokens_per_dp_rank, any_rank_has_prefill = (
+        _gather_dp_running_tokens_and_prefill(
+            atom_config.parallel_config, running_tokens, is_prefill
+        )
+    )
+    # `Context.running_tokens_are_unified` defaults to True; plugin-reachable
+    # consumers (`gathers_dp_rows`, `M_eff` trims, `combine_wire_for_step`,
+    # `all_ranks_decode`) rely on it to mean every DP rank is decoding with
+    # equal running widths and no prefilling peer. Derive it from the single
+    # DP gather above.
+    running_tokens_are_unified = _running_tokens_are_unified(
+        running_tokens_per_dp_rank,
+        any_rank_has_prefill=any_rank_has_prefill,
+    )
     context = Context(
         positions=step_positions,
         is_prefill=is_prefill,
@@ -2026,15 +2091,14 @@ def atom_deepseek_v41_forward_context(
         scheduled_tokens=metadata.step.scheduled_tokens,
         running_bs=running_bs,
         running_tokens=running_tokens,
+        running_tokens_are_unified=running_tokens_are_unified,
         input_ids=input_ids,
     )
     set_forward_context(
         attn_metadata=metadata,
         atom_config=atom_config,
         context=context,
-        running_tokens_per_dp_rank=DPMetadata.gather_running_tokens(
-            atom_config.parallel_config, running_tokens
-        ),
+        running_tokens_per_dp_rank=running_tokens_per_dp_rank,
         # False on this path, and not because nothing is being captured.
         #
         # `in_hipgraph` reads as "a graph is recording" but its one consumer

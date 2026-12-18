@@ -73,7 +73,9 @@ def _parallel(**sizes):
 )
 def test_parallelism_without_a_v41_split_is_refused(axis):
     refuse = _refusals()._refuse_v41_multi_axis_parallelism
-    with pytest.raises(ValueError, match="tensor parallel only") as raised:
+    with pytest.raises(
+        ValueError, match="does not support pipeline or context"
+    ) as raised:
         refuse(_parallel(**{axis: 2}))
     # The message has to name the axis; "unsupported parallelism" sends the
     # reader back to the flags to work out which one.

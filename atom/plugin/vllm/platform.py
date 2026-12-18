@@ -215,10 +215,10 @@ def _refuse_v41_multi_axis_parallelism(vllm_config) -> None:
     if not unsupported:
         return
     msg = (
-        "DeepSeek-V4.1 on the vLLM plugin supports tensor parallel only; it has "
-        "no pipeline or context parallel split. Refused: "
+        "DeepSeek-V4.1 on the vLLM plugin does not support pipeline or context "
+        "parallelism. Refused: "
         + ", ".join(f"{name}={size}" for name, size in unsupported)
-        + ". Use --tensor-parallel-size for the whole device group."
+        + "."
     )
     logger.error(msg)
     raise ValueError(msg)
