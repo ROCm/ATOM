@@ -2074,10 +2074,11 @@ def atom_deepseek_v41_forward_context(
             atom_config.parallel_config, running_tokens, is_prefill
         )
     )
-    # `Context.running_tokens_are_unified` defaults to True, which tells
-    # EP-coordinated MoE backends (e.g. MegaMoE decode fast path and MoRI v2
-    # combine-wire selection) that every DP rank holds the same decode width
-    # with no prefilling peer. Derive it from the single DP gather above.
+    # `Context.running_tokens_are_unified` defaults to True; plugin-reachable
+    # consumers (`gathers_dp_rows`, `M_eff` trims, `combine_wire_for_step`,
+    # `all_ranks_decode`) rely on it to mean every DP rank is decoding with
+    # equal running widths and no prefilling peer. Derive it from the single
+    # DP gather above.
     running_tokens_are_unified = _running_tokens_are_unified(
         running_tokens_per_dp_rank,
         any_rank_has_prefill=any_rank_has_prefill,
