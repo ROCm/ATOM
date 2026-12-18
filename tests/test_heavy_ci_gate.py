@@ -1424,6 +1424,49 @@ def test_only_a_new_head_or_closing_cancels_a_running_pr_run(filename):
     assert not cancels("pull_request_review", "submitted")
 
 
+# Whether a run of each non-PR trigger a workflow has cancels the run in
+# progress: main's push and schedule runs never do, and a manual run does
+# only off main (ATOMesh Benchmark's manual runs never do). Push runs only on
+# main in every gated workflow; vLLM and SGLang have no non-PR trigger.
+NON_PR_CANCELS = {
+    "atom-test.yaml": {
+        ("push", "refs/heads/main"): False,
+        ("schedule", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/feature"): True,
+    },
+    "atomesh-accuracy-validation.yaml": {
+        ("push", "refs/heads/main"): False,
+        ("schedule", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/feature"): True,
+    },
+    "atomesh-benchmark.yaml": {
+        ("push", "refs/heads/main"): False,
+        ("schedule", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/main"): False,
+        ("workflow_dispatch", "refs/heads/feature"): False,
+    },
+    "atom-vllm-test.yaml": {},
+    "atom-sglang-test.yaml": {},
+}
+
+
+@pytest.mark.parametrize("filename", GATED_WORKFLOWS)
+def test_non_pr_runs_keep_their_cancel_behaviour(filename):
+    config = yaml.safe_load((REPO_ROOT / ".github/workflows" / filename).read_text())
+    triggers = config.get(True, config.get("on"))
+    expected = NON_PR_CANCELS[filename]
+    # The table covers exactly the non-PR triggers the workflow has.
+    non_pr = {"push", "schedule", "workflow_dispatch"} & set(triggers)
+    assert {event for event, _ in expected} == non_pr
+    assert triggers.get("push", {}).get("branches", ["main"]) == ["main"]
+    cancel_in_progress = config["concurrency"]["cancel-in-progress"]
+    for (event_name, ref), cancels in expected.items():
+        value = github_expressions(cancel_in_progress, event_name, ref=ref)
+        assert value == str(cancels), (event_name, ref, value)
+
+
 def _run_evaluate_gate(tmp_path, **overrides):
     action = yaml.safe_load(
         (REPO_ROOT / ".github/actions/evaluate-test-gate/action.yml").read_text()
