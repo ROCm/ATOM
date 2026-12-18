@@ -189,8 +189,10 @@ def test_forward_context_publishes_unified_flag_and_single_dp_collective(
         def fake_set_forward_context(**kwargs):
             captured_ctx.update(kwargs)
 
-        monkeypatch.setattr(bridge, "set_forward_context", fake_set_forward_context)
-        monkeypatch.setattr(bridge, "reset_forward_context", lambda: None)
+        import atom.utils.forward_context as fc
+
+        monkeypatch.setattr(fc, "set_forward_context", fake_set_forward_context)
+        monkeypatch.setattr(fc, "reset_forward_context", lambda: None)
 
         step = types.SimpleNamespace(
             running_bs=len(peer_tokens),
