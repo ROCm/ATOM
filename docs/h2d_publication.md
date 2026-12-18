@@ -164,21 +164,28 @@ are validated and source ownership acquired before any host write.
 CPU preparation and successful GPU publication have separate revisions.
 Prefill can prepare CPU slots without uploading a table. Publication reuses the
 GPU table only when its destination, prepared revision and requested row count
-match. A table whose buffer is at most `WHOLE_PREFIX_BYTES` (4 MiB), or whose
+match. A table whose buffer is at most `WHOLE_PREFIX_BYTES` (1 MiB), or whose
 rows are not whole 16-byte words, is a plain `BlockTableState` and always goes
 up whole. A larger buffer gets a `TrackedBlockTableState`, which runs the same
-plain code while untracked: at a count whose prefix fits in 4 MiB, on a step
-whose prepare wrote nothing, on a busy step (its prepare changed more than half
-of the published rows) and for a group that is not packed. Above 4 MiB it
-counts the rows each prepare writes; any other step enters the tracking, from
-unknown, so that first stage sends every row at full width. Tracked, a step
-sends only the rows the destination does not hold, each only as wide as its
-pages and the destination's old nonzero bound need (`_row_plan`); a busy step,
-a step at a small count (a prefill staging the same buffer) or a plan covering
-more than half of the rows goes up whole instead, and the rows sent stay
-recorded either way, so the next step can plan. Eight busy steps in a row, or
-eight small stages in a row, leave the tracking; a whole copy because of a wide
-plan counts as neither. A stage into a group that is not packed, or a direct
+plain code while untracked: at a count whose prefix fits in 1 MiB, on a step
+whose prepare wrote nothing, on a busy step (its planned transfer bytes
+`rows * width * itemsize` exceed half of the whole prefix
+`count * columns * itemsize` or fail the net savings floor
+`whole_bytes - 1.6 * planned_bytes >= MIN_PLAN_SAVED_BYTES`, 512 KiB)
+and for a group that is not packed. Above 1 MiB it counts the rows each prepare
+writes (and reuses `prepare`'s `max_length` in O(1)); any other step enters the tracking, from unknown, so that
+first stage sends every row at full width. Tracked, a step sends only the rows
+the destination does not hold, each only as wide as its pages and the
+destination's old nonzero bound need (`_row_plan`); a busy step, a step at a
+small count (a prefill staging the same buffer) or a plan exceeding the
+transfer byte budget (`PLAN_MAX_CHANGED_FRACTION` / `MIN_PLAN_SAVED_BYTES`)
+goes up whole instead, and the rows sent stay recorded either way, so the next
+step can plan. Gating on transfer bytes rather than raw row count lets narrow
+active-context batches (e.g. 4K-64K context in a 128K table) keep using
+`RowPlan` even when 65%-100% of rows change per step, while full-width high
+churn still falls back to whole-prefix copies to avoid CPU `gather_rows`
+overhead. Eight busy steps in a row, or eight small stages in a row, leave the
+tracking; a whole copy because of a wide plan counts as neither. A stage into a group that is not packed, or a direct
 `publish()`, stops the tracking at once. The transport also copies whole a
 member that is the group's only active one. Provided the table is not prepared
 again between its stage and the publish, the destination ends byte-identical to
