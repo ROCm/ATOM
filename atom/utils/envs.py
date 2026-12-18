@@ -1899,6 +1899,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_INCR_HOLD_SAVES": lambda: _flag_env("ATOM_STORE_INCR_HOLD_SAVES", "1"),
     "ATOM_STORE_COORD_DELETES": lambda: _flag_env("ATOM_STORE_COORD_DELETES", "1"),
     "ATOM_STORE_INCR_DIAG": lambda: _flag_env("ATOM_STORE_INCR_DIAG", "0"),
+    # ATOM_STORE_MODE=incremental: chunks the lease keepalive holds leased at
+    # once (loads in flight, then waiters by arrival while they fit).
+    "ATOM_STORE_INCR_KEEPALIVE_CHUNKS": lambda: _nonnegative_int_env(
+        "ATOM_STORE_INCR_KEEPALIVE_CHUNKS", 16384
+    ),
     "ATOM_STORE_INCR_CONTROL": lambda: os.getenv("ATOM_STORE_INCR_CONTROL", "").strip(),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier

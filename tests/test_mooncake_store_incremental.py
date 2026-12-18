@@ -1245,11 +1245,12 @@ def test_a_slow_master_does_not_hold_the_dispatch_of_loads(incremental_env):
 def test_keepalive_renews_only_old_holds_of_the_nearest_waiters(
     fake_clock, monkeypatch
 ):
-    """(b) A round renews the holds of the `_incr_near` earliest waiters whose
-    keys were leased `_RENEW_AGE_S` or more ago, and loads in flight."""
+    """(b) A round renews the holds of the earliest waiters whose chunks fit
+    the keepalive bound (here two of 5 chunks each) and whose keys were leased
+    `_RENEW_AGE_S` or more ago, and loads in flight."""
     store = LeaseStore(fake_clock)
     (p0, _m0), _ = _pair(store, monkeypatch=monkeypatch)
-    p0._incr_near = 2
+    p0._incr_keepalive_chunks = 10
     waiters = [
         _waiting_hit(p0, store, list(range(i * 1000, i * 1000 + 48))) for i in range(4)
     ]
@@ -1450,7 +1451,7 @@ def test_a_far_waiters_run_is_leased_before_dispatch_and_cut_at_a_loss(
     survives an eviction between the dispatch and the get."""
     store = LeaseStore(fake_clock)
     (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
-    p0._incr_near = 0
+    p0._incr_keepalive_chunks = 0
     seq = _waiting_hit(p0, store, list(range(48)))
     _run_until(fake_clock, 1030.0, p0)
     assert p0.incremental_stats["keepalive_skipped_far"] > 0
@@ -1485,7 +1486,7 @@ def test_a_young_hold_is_not_leased_again_at_admission(fake_clock, monkeypatch):
 def test_admission_leases_are_bounded_per_step(fake_clock, monkeypatch):
     store = LeaseStore(fake_clock)
     (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
-    p0._incr_near = 0
+    p0._incr_keepalive_chunks = 0
     limit = incremental_mod._ADMIT_LEASES_PER_STEP
     seqs = [
         _waiting_hit(p0, store, list(range(i * 1000, i * 1000 + 48)))
@@ -1501,3 +1502,34 @@ def test_admission_leases_are_bounded_per_step(fake_clock, monkeypatch):
 
 def manager_admits(manager, seq) -> bool:
     return bool(manager.allocate(seq, manager.can_allocate(seq)))
+
+
+def test_keepalive_covers_every_waiter_that_fits_its_chunk_bound(
+    fake_clock, monkeypatch
+):
+    """Not a fixed count of waiters: all 60 here (5 chunks each, 300 in all)
+    fit the default bound and are renewed. Under a bound of 52 chunks the
+    first ten fit, by arrival; the other 50 and their 250 chunks are counted
+    unprotected."""
+    store = LeaseStore(fake_clock)
+    (p0, _m0), _ = _pair(store, monkeypatch=monkeypatch)
+    waiters = [
+        _waiting_hit(p0, store, list(range(i * 1000, i * 1000 + 48))) for i in range(60)
+    ]
+    rounds = []
+
+    def capture(ranges, done):
+        rounds.append([seq.id for seq, _start, _end in ranges])
+        done(1, 0, 0.0)
+        return True
+
+    monkeypatch.setattr(p0._store_lookup, "keepalive_async", capture)
+    p0._incr_keepalive(1006.0)
+    assert sorted(rounds[-1]) == sorted(seq.id for seq in waiters)
+    assert p0.incremental_stats["keepalive_skipped_far"] == 0
+    p0._incr_keepalive_chunks = 52
+    p0._incr_keepalive(1012.0)
+    assert rounds[-1] == [seq.id for seq in waiters[:10]]
+    assert p0.incremental_stats["keepalive_skipped_far"] == 50
+    assert p0.incremental_stats["keepalive_unprotected_chunks"] == 250
+    assert p0._incr_protected == (10, 250)

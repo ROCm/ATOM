@@ -58,8 +58,9 @@ Mooncake Store scheduler:
    `_KEEPALIVE_S` (`_incr_keepalive`), so neither this server's removals nor
    another prefill server's succeed under a waiting reader; and this server
    never removes a chunk another of its requests holds that way. The
-   keepalive covers only holds leased `_RENEW_AGE_S` or more ago, of the
-   `_incr_near` earliest waiters and of loads in flight; a load's own pre-get
+   keepalive covers only holds leased `_RENEW_AGE_S` or more ago: every load
+   in flight, and the waiters, earliest arrival first, while the chunks it
+   leases fit `ATOM_STORE_INCR_KEEPALIVE_CHUNKS`; a load's own pre-get
    renewal never blocks the scheduler (`_incr_ensure_lookup_pin`).
 5. **Ordering.** A per-chunk state map (bounded, oldest forgotten first) owned
    by the scheduler thread: WRITING (a save in flight), STORED, DELETING. A
@@ -129,8 +130,6 @@ _HOLD_MAX_S = 600.0
 # A hold whose keys were leased less than this ago is not renewed: the lease
 # (10 s) still covers the next round.
 _RENEW_AGE_S = 5.0
-# Waiters the keepalive covers when the config names no max_num_seqs.
-_NEAR_DEFAULT = 48
 # Admissions a step leases on the scheduler thread (`_incr_admit_lease`); the
 # rest renew off it with the step's pre-load batch. One such lease slower than
 # _ADMIT_LEASE_SLOW_S stops them for _ADMIT_LEASE_BACKOFF_S: a slow master
@@ -249,10 +248,11 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         self._incr_keepalive_busy = False
         self._incr_keepalive_done: deque = deque()
         self._incr_held: dict[bytes, str | None] = {}
-        # Waiters whose hits the keepalive covers: about twice the requests a
-        # step can hold, the ones likely to load next.
-        max_seqs = int(getattr(self._config, "max_num_seqs", 0) or 0)
-        self._incr_near = 2 * max_seqs if max_seqs > 0 else _NEAR_DEFAULT
+        # Chunks the keepalive holds leased at once: loads in flight, then
+        # waiters by arrival while they fit (a bound on what the leases keep
+        # the Store from evicting).
+        self._incr_keepalive_chunks = int(envs.ATOM_STORE_INCR_KEEPALIVE_CHUNKS)
+        self._incr_protected = (0, 0)
         # Loads a step dispatched whose keys are renewed off this thread.
         self._incr_preload: list = []
         self._incr_preload_done: deque = deque()
@@ -391,7 +391,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         its hold's keys were leased `_RENEW_AGE_S` ago or earlier, and cut the
         load at the first chunk the Store no longer holds.
 
-        A waiter past the keepalive's `_incr_near` holds no lease, so the
+        A waiter past the keepalive's chunk bound holds no lease, so the
         master may evict its chunks before it is admitted; renewed only after
         the dispatch (`_incr_flush_preload`), the load's all-or-nothing get
         then fails and the whole prompt is prefilled. Leasing here, before the
@@ -1093,10 +1093,14 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         finds nothing. Bounded, since every key is a master lookup:
         - only holds whose keys were leased `_RENEW_AGE_S` or more ago (a
           fresh lookup's own lease covers the rest);
-        - of the waiters, only the `_incr_near` earliest arrivals, the ones
-          likely to load next (``keepalive_skipped_far`` counts the rest: if
-          another server removes their chunks meanwhile they miss and
-          recompute); loads in flight always, they read now;
+        - loads in flight always, they read now; then the waiters, earliest
+          arrival first (the ones likely to load next), each while its chunks
+          still fit the `ATOM_STORE_INCR_KEEPALIVE_CHUNKS` bound with those
+          before it: leased, the Store cannot evict them, so the bound keeps
+          the leases from filling it. ``keepalive_skipped_far`` counts the
+          waiters left out and ``keepalive_unprotected_chunks`` their chunks:
+          the Store may evict or another server remove them meanwhile, and
+          their loads miss;
         - only ``[hbm, hit)`` of a waiter, ``[hbm, transfer_end)`` of a load.
         Holds end when the load reports, the request finishes or no load
         follows (`_clear_pending_load`), and after `_HOLD_MAX_S`.
@@ -1129,12 +1133,23 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             waiting.append((sid, seq, start, hit, leased_at))
         # Arrival order stands for queue order: `Sequence.id` counts arrivals.
         waiting.sort(key=lambda entry: _arrival(entry[1]))
-        far = waiting[self._incr_near :]
-        if far:
-            self.incremental_stats["keepalive_skipped_far"] += len(far)
+        budget = self._incr_keepalive_chunks - sum(
+            max(0, end // chunk - start // chunk) for _s, _q, start, end, _l in loading
+        )
+        protected, unprotected = list(loading), 0
+        for entry in waiting:
+            size = max(0, entry[3] // chunk - entry[2] // chunk)
+            if size <= budget:
+                budget -= size
+                protected.append(entry)
+            else:
+                self.incremental_stats["keepalive_skipped_far"] += 1
+                unprotected += size
+        self.incremental_stats["keepalive_unprotected_chunks"] += unprotected
+        self._incr_protected = (len(protected) - len(loading), unprotected)
         held: dict[bytes, str | None] = {}
         ranges, renewed = [], []
-        for sid, seq, start, end, leased_at in loading + waiting[: self._incr_near]:
+        for sid, seq, start, end, leased_at in protected:
             first, last = start // chunk, end // chunk
             if first >= last:
                 continue
@@ -1305,12 +1320,12 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             )
             logger.info(
                 "[OFFLOAD-INCREMENTAL] interval=%.0fs loads_dispatched=%d %s "
-                "holds=%d near=%d",
+                "holds=%d protected_waiters=%d unprotected_chunks=%d",
                 _STATS_INTERVAL_S,
                 window["loads_dispatched"],
                 timings,
                 len(self._store_lookup.held_snapshot()),
-                self._incr_near,
+                *self._incr_protected,
             )
             window.clear()
 
