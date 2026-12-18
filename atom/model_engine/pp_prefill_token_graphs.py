@@ -42,22 +42,13 @@ logger = logging.getLogger("atom")
 SIZES = (64, 128, 192, 256, 384, 512, 768, 1024, 1280, 1536)
 
 
-def wanted(config) -> bool:
-    """Whether a runner on ``config`` records PP prefill token graphs."""
-    return bool(
-        config.enforce_eager
-        and envs.ATOM_PP_PREFILL_TOKEN_GRAPH
-        and config.pipeline_parallel_size > 1
-    )
-
-
 def owned_output(model_output):
     """A PP stage's outputs as its IPC send may keep them: cloned on the
     forward's stream when a token graph replayed, whose outputs lie in the
     graph pool the next replay writes over while the send's copy (its own
     stream) may still be reading them. The NCCL send clones on its own
     (`async_send_intermediate_tensors`)."""
-    if getattr(get_forward_context(), "tr_graph", None) != "replay":
+    if get_forward_context().tr_graph != "replay":
         return model_output
     return IntermediateTensors({k: v.clone() for k, v in model_output.tensors.items()})
 

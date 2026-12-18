@@ -31,7 +31,7 @@ from aiter.dist.parallel_state import (
 from torch.profiler import record_function
 
 from atom import extensions, structured_output
-from atom.config import Config, set_current_atom_config
+from atom.config import Config, pp_prefill_token_graphs_on, set_current_atom_config
 from atom.distributed.group_agreement import agree_kv_budget, group_agree, group_min
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -61,7 +61,6 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
-from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine import pp_prefill_token_graphs
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
@@ -1045,7 +1044,7 @@ class ModelRunner:
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
         self.enforce_eager = config.enforce_eager
-        if pp_prefill_token_graphs.wanted(config):
+        if pp_prefill_token_graphs_on(config):
             self.pp_token_graphs = PPPrefillTokenGraphs(self)
         # world_size: the logical TP width, i.e. how many shards each weight is
         # cut into -- what the KV-head math below divides by.
@@ -4503,8 +4502,7 @@ class ModelRunner:
         ops = batch.state_maintenance_ops
         if ops is None or not ops.post_forward_stores:
             return
-        builder = self.attn_metadata_builder
-        owner = builder.state_owner or builder
+        owner = self.state_builder
         # Descriptor staging of its own, not `build()`'s slot 0: uploaded after
         # the forward, slot 0 would make the next step's pre-forward copies
         # wait for this forward. Rotated, so a slot is reused only once its
@@ -4525,7 +4523,8 @@ class ModelRunner:
     def _reserve_post_forward_descriptors(self) -> None:
         """Allocate the post-forward stores' pinned staging before serving
         (allocating it synchronizes), where they can occur: PAGE checkpoints
-        and a late prompt-end anchor on a P/D producer."""
+        and a late prompt-end anchor, which only a P/D producer files
+        (`StateRebuild.late_anchor_tokens`, as `BlockManager` reads it)."""
         runtime = self.state_runtime
         rebuild = self.config.state_rebuild
         if (
@@ -4533,7 +4532,6 @@ class ModelRunner:
             or runtime.checkpoint_spec is None
             or rebuild is None
             or not rebuild.late_anchor_tokens
-            or not pd_producer_configured(self.config)
         ):
             return
         self.state_builder.reserve_checkpoint_descriptors(

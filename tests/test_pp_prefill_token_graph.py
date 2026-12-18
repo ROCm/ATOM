@@ -179,20 +179,19 @@ def test_each_ring_slot_records_and_replays_its_own_bucket(monkeypatch):
 
 
 def test_only_eager_pp_with_the_flag_records(monkeypatch):
-    from aiter_stub import stubbed_aiter
-
-    with stubbed_aiter():
-        from atom.model_engine import pp_prefill_token_graphs as tg
+    """The one predicate (`config.pp_prefill_token_graphs_on`) the engine
+    core, the runner, the rollout refusal and the compile-cache key ask."""
+    from atom.config import pp_prefill_token_graphs_on as on
 
     def cfg(eager=True, pp=2):
         return types.SimpleNamespace(enforce_eager=eager, pipeline_parallel_size=pp)
 
     monkeypatch.delenv("ATOM_PP_PREFILL_TOKEN_GRAPH", raising=False)
-    assert not tg.wanted(cfg())
+    assert not on(cfg())
     monkeypatch.setenv("ATOM_PP_PREFILL_TOKEN_GRAPH", "1")
-    assert tg.wanted(cfg())
-    assert not tg.wanted(cfg(eager=False))
-    assert not tg.wanted(cfg(pp=1))
+    assert on(cfg())
+    assert not on(cfg(eager=False))
+    assert not on(cfg(pp=1))
 
 
 def test_a_rollout_runner_refuses_the_flag_before_it_builds():
@@ -219,7 +218,66 @@ def test_a_rollout_runner_refuses_the_flag_before_it_builds():
     )
     order = [ast.unparse(stmt) for stmt in init.body]
     refusal = next(
-        i for i, text in enumerate(order) if "pp_prefill_token_graphs.wanted" in text
+        i for i, text in enumerate(order) if "pp_prefill_token_graphs_on(" in text
     )
     build = next(i for i, text in enumerate(order) if "super().__init__" in text)
     assert refusal < build and "raise ValueError" in order[refusal]
+
+
+class _Decided(Exception):
+    """Stops `prepare_model` right after the step's shape is settled."""
+
+
+def test_the_runner_pads_an_eager_pp_prefill_to_its_recorded_bucket(monkeypatch):
+    """Through the real `ModelRunner.prepare_model`: a runner holding PP
+    prefill token graphs (`pp_token_graphs`) hands that to `ForwardMode`, and
+    the step is padded to the recorded bucket; without them it stays at its
+    own size."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        runner_module = load("atom.model_engine.model_runner")
+
+    def runner(graphs):
+        decided = []
+
+        def cut(mode, batch):
+            decided.append(mode)
+            raise _Decided
+
+        r = types.SimpleNamespace(
+            config=types.SimpleNamespace(
+                enable_dwdp=True, enable_tbo=False, enable_tbo_decode=False
+            ),
+            enforce_eager=True,
+            pp_token_graphs=graphs,
+            attn_metadata_builder=types.SimpleNamespace(
+                step_needs_eager=lambda batch: False
+            ),
+            capture_sizes_np=LADDER,
+            running_tokens_per_dp_rank=np.zeros(1, dtype=np.int32),
+            tbo_decode_graphs=None,
+            _dspark_apply_q_bucket=lambda batch: None,
+            _local_tbo_eligibility=lambda batch: (False, False, 0, 0),
+            _producer_graph_shapes=lambda: None,
+            _cut_ubatches=cut,
+        )
+        return r, decided
+
+    batch = _prefill(300)
+    batch.num_spec_step = 0
+    modes = {}
+    with mock.patch.object(
+        TokenGraph,
+        "captured_sizes",
+        staticmethod(lambda phase=None: BUCKETS if phase == "prefill" else ()),
+    ):
+        for graphs in (object(), None):
+            r, decided = runner(graphs)
+            try:
+                runner_module.ModelRunner.prepare_model(r, batch)
+            except _Decided:
+                pass
+            (modes[graphs is not None],) = decided
+    assert modes[True].prefill_token_graph and modes[True].running_tokens == 512
+    assert not modes[False].token_graph and modes[False].running_tokens == 300

@@ -161,21 +161,14 @@ def draft_window(config: Any) -> DraftWindow | None:
     window = windowed_draft(config)
     if window is None or not config.dspark.draft_window_state:
         return None
-    # The late anchor's blocks only where a P/D producer may take it; both
-    # sides of a P/D pair carry them, so their ring geometry agrees. A
-    # standalone or offload-only server keeps the plain ring.
-    from atom.kv_transfer.disaggregation.factory import (
-        PD_TRANSFER_BACKENDS,
-        KVConnectorFactory,
-    )
+    # The late anchor's blocks on both sides of a P/D pair (any P/D transport,
+    # whatever its role), so their ring geometry agrees; only the producer
+    # files the anchor (`state_rebuild`). A standalone or offload-only server
+    # keeps the plain ring.
+    from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 
-    # Any P/D transport, whatever its role (a Mooncake decode on `kv_both` is
-    # a consumer too), by canonical leaf name as `draft_window_refusal` reads
-    # it: both sides of the pair must agree, whatever spelling each was given.
-    if not any(
-        name in PD_TRANSFER_BACKENDS
-        for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
-    ):
+    roles = pd_roles(config)
+    if not (roles.producer or roles.consumer):
         return window
     return replace(window, extra_blocks=LATE_ANCHOR_BLOCKS)
 
@@ -185,12 +178,19 @@ def state_rebuild(config: Any) -> StateRebuild:
     it (`per_request_state.state_rebuild`): it holds the last `ring_tokens`
     positions, and a resume from a checkpoint reads exactly the draft's
     `window` rows back, a checkpoint sitting on a block boundary, which is on
-    the `read_page` grid."""
+    the `read_page` grid. Late anchors are filed only by a P/D producer (the
+    prompt-end cut they save is a forward of the prefill server's pipeline),
+    so only there `late_anchor_tokens` is the window's late window; 0
+    elsewhere, where every prefill is cut onto its anchor."""
+    from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+
     window = draft_window(config)
     return StateRebuild(
         tokens=window.ring_tokens,
         resume_read_tokens=window.window,
-        late_anchor_tokens=window.late_anchor_tokens,
+        late_anchor_tokens=(
+            window.late_anchor_tokens if pd_roles(config).producer else 0
+        ),
     )
 
 

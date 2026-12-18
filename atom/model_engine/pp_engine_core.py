@@ -16,6 +16,7 @@ from atom.distributed.pp_transport import (
     PPStageTransport,
     stages_push_load_terminals,
 )
+from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
 from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
@@ -79,7 +80,7 @@ class PPEngineCoreProc(EngineCore):
         )
         self._in_flight: deque = deque()
         # Decode and mixed serving never hold (`_holds_small_launch`).
-        self._coalesces_small = self.is_head and self.scheduler.pd_prefill_server
+        self._coalesces_small = self.is_head and pd_roles(config).producer
         self._coalesce_since = None
         # Stage load terminals land any time: the head also polls between launches.
         self._stages_push_load_terminals = stages_push_load_terminals(config)

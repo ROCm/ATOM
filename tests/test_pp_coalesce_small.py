@@ -137,20 +137,34 @@ def test_a_held_head_launches_nothing_below_a_raised_cap(monkeypatch):
     core.runner_mgr.call_func.assert_called_once_with("flush_pp_send", wait_out=True)
 
 
+_ROLES = {
+    "producer": {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+    "decode": {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+    "offload": {"kv_connector": "mooncake_store", "kv_role": "kv_producer"},
+    "mixed": {},
+}
+
+
 @pytest.mark.parametrize(
-    ("rank", "producer", "coalesces"),
-    [(0, True, True), (0, False, False), (1, True, False), (1, False, False)],
+    ("rank", "role", "coalesces"),
+    [
+        (0, "producer", True),
+        (0, "decode", False),
+        (0, "offload", False),  # an offload tier's kv_producer is no P/D role
+        (0, "mixed", False),
+        (1, "producer", False),
+    ],
 )
-def test_only_a_producers_head_coalesces(monkeypatch, rank, producer, coalesces):
-    """The real constructor decides it: a P/D prefill server's PP head, never a
-    decode or mixed head, never a downstream stage."""
+def test_only_a_producers_head_coalesces(monkeypatch, rank, role, coalesces):
+    """The real constructor decides it from its config's P/D role
+    (`pd_roles`): a P/D prefill server's PP head, never a decode or mixed head,
+    never a downstream stage."""
     monkeypatch.setenv("ATOM_PP_IPC", "0")
 
     def engine_core_init(self, config, input_address, output_address):
         self.label = "pp-stage"
         self.scheduler = SimpleNamespace(
             block_manager=SimpleNamespace(enable_prefix_caching=False),
-            pd_prefill_server=producer,
         )
 
     monkeypatch.setitem(
@@ -160,7 +174,7 @@ def test_only_a_producers_head_coalesces(monkeypatch, rank, producer, coalesces)
     config = SimpleNamespace(
         pipeline_parallel_size=2,
         tensor_parallel_size=1,
-        kv_transfer_config={},
+        kv_transfer_config=_ROLES[role],
         parallel_config=SimpleNamespace(
             pipeline_parallel_rank=rank, pp_meta_addrs=[], pp_token_addr=""
         ),

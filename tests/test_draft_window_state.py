@@ -737,6 +737,27 @@ def test_a_prefill_rebuilds_the_state_by_writing_the_ring(transfer, ring):
     assert state_rebuild(_config(on=False, transfer=transfer)) is None
 
 
+@pytest.mark.parametrize(
+    "transfer, late",
+    [
+        ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, 370),
+        ({"kv_connector": "mooncake"}, 370),  # default role: a producer
+        (PD[4], 370),  # a differently spelled producer
+        (PD[5], 370),  # a producer beside an offload tier
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, 0),
+        ({"kv_connector": "mooncake", "kv_role": "kv_both"}, 0),  # a decode
+        (None, 0),  # standalone
+        ({"kv_connector": "mooncake_store", "kv_role": "kv_producer"}, 0),
+    ],
+)
+def test_only_a_pd_producer_gets_the_late_window(transfer, late):
+    """`state_rebuild` sets the late window (`late_anchor_tokens`) only where
+    late anchors are filed: a P/D producer. Its decode carries the same ring
+    (`extra_blocks`) and files none; an offload tier's kv_producer is no P/D
+    role."""
+    assert state_rebuild(_config(transfer=transfer)).late_anchor_tokens == late
+
+
 def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
     """A checkpoint is on a block boundary, on the window's read page grid."""
     assert M31.block_size % M31.read_page == 0 and M31.window % M31.read_page == 0
