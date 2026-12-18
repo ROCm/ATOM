@@ -1794,6 +1794,9 @@ class MooncakeConnector(KVConnectorBase):
     def kv_budget_reserve_bytes(cls, config) -> int:
         """The KV staging pool (producer) and landing pool (consumer).
 
+        The staging pool holds plain MLA rows, Kimi-K3's MLA rows and MiniMax
+        pages; KDA state goes direct and reserves nothing.
+
         ``register_kv_caches`` allocates both after the KV cache is sized.
         """
         return staging_reserve_bytes(config) + landing_reserve_bytes(config)
@@ -2064,7 +2067,11 @@ class MooncakeConnector(KVConnectorBase):
         self._await_listener()
 
     def _build_kv_staging(self, tt) -> KVTransferRegion | None:
-        """One bounded pool for every eligible byte-layout adapter on this P rank."""
+        """One bounded pool for every eligible byte-layout adapter on this P rank.
+
+        Kimi-K3 stages only its MLA rows here; its index pages have a pool of
+        their own and its KDA slots go direct.
+        """
         # Slot regions (a draft ring) go direct beside it: the reserve is what
         # admits a model's PAGEs to staging.
         if not self._kv_staging_reserve:
@@ -3850,11 +3857,7 @@ class MooncakeConnector(KVConnectorBase):
                 request_data, src_block_ids, dst_block_ids
             )
             sharded_runs = sharded_plan.token_runs(dst_block_ids)
-            # Without the ready event the gather could read KV still being
-            # written, so such a request keeps the per-token path.
-            stages_token_units = (
-                self._kv_staging is not None and kv_cache_ready_event is not None
-            )
+            stages_token_units = self._stages_token_units(kv_cache_ready_event)
             stages_sharded_index = self._stages_sharded_index(interleave)
 
         staged_regions: list[tuple[int, int, int]] = []
@@ -3910,9 +3913,7 @@ class MooncakeConnector(KVConnectorBase):
                     logger.error("[PRODUCER] block transfer failed for req %s", req_id)
                     return False
                 continue
-            if stages_token_units and region_idx in self._kv_source_views:
-                # Validate only: _make_staging_plan addresses its tokens.
-                self._dcp_token_unit(region_idx, bpb)
+            if self._stages_token_region(stages_token_units, region_idx, bpb):
                 staged_token_regions.append(region_idx)
                 continue
             if not batch.add(
@@ -3936,24 +3937,19 @@ class MooncakeConnector(KVConnectorBase):
                 batch.count,
                 batch.nbytes,
             )
-        if staged_token_regions:
-            plan = self._make_staging_plan(
-                request_data,
-                src_block_ids,
-                dst_block_ids,
-                cmap,
-                staged_token_regions,
-                token_ownership=sharded_plan,
-            )
-            if not self._execute_staged_transfer(
-                request_data,
-                target,
-                plan,
-                req_id,
-                kv_cache_ready_event,
-                engine=engine,
-            ):
-                return False
+        if staged_token_regions and not self._send_staged_rows(
+            request_data,
+            target,
+            src_block_ids,
+            dst_block_ids,
+            cmap,
+            staged_token_regions,
+            sharded_plan,
+            req_id,
+            kv_cache_ready_event,
+            engine=engine,
+        ):
+            return False
         return self._execute_staged_index_regions(
             target,
             sharded_plan,
@@ -3963,6 +3959,58 @@ class MooncakeConnector(KVConnectorBase):
             kv_cache_ready_event,
             engine=engine,
             deadline=deadline,
+        )
+
+    def _stages_token_units(self, kv_cache_ready_event) -> bool:
+        """Whether an unsharded producer stages token rows for a DCP consumer.
+
+        Without the ready event the gather could read KV still being written,
+        so such a request keeps the per-token path. Both the block-only and
+        the slot path ask this, then ``_stages_token_region`` per region.
+        """
+        return self._kv_staging is not None and kv_cache_ready_event is not None
+
+    def _stages_token_region(self, stages: bool, region_idx: int, bpb: int) -> bool:
+        """Whether a staging request stages ``region_idx``'s token rows.
+
+        Validates the row unit only: ``_make_staging_plan`` addresses them.
+        """
+        if not (stages and region_idx in self._kv_source_views):
+            return False
+        self._dcp_token_unit(region_idx, bpb)
+        return True
+
+    def _send_staged_rows(
+        self,
+        request_data: dict,
+        target: str,
+        src_block_ids: list[int],
+        dst_block_ids: list[int],
+        cmap: list[int],
+        regions: list[int],
+        ownership: DCPShardPlan | None,
+        req_id: str,
+        kv_cache_ready_event: torch.cuda.Event | None,
+        *,
+        consumer_addrs: list[int] | None = None,
+        engine=None,
+    ) -> bool:
+        """Plan and push the token rows of ``regions`` through the staging pool."""
+        return self._execute_staged_transfer(
+            request_data,
+            target,
+            self._make_staging_plan(
+                request_data,
+                src_block_ids,
+                dst_block_ids,
+                cmap,
+                regions,
+                token_ownership=ownership,
+                consumer_addrs=consumer_addrs,
+            ),
+            req_id,
+            kv_cache_ready_event,
+            engine=engine,
         )
 
     def _stages_sharded_index(self, interleave: int) -> bool:
@@ -4076,9 +4124,17 @@ class MooncakeConnector(KVConnectorBase):
         regions: list[int],
         *,
         token_ownership: DCPShardPlan | None = None,
+        consumer_addrs: list[int] | None = None,
     ) -> TransferPlan:
-        """Resolve rank ownership before byte addressing; no attention-family dispatch."""
+        """Resolve rank ownership before byte addressing; no attention-family dispatch.
+
+        ``consumer_addrs`` are the consumer's PAGE region bases, which a slot
+        request sends under its own key; a block-only one's are the default.
+        """
         widths = request.get("consumer_block_bpb")
+        bases = (
+            request["consumer_base_addrs"] if consumer_addrs is None else consumer_addrs
+        )
         layouts = []
         for region in regions:
             consumer = cmap[region]
@@ -4087,7 +4143,7 @@ class MooncakeConnector(KVConnectorBase):
                 RegionLayout(
                     region,
                     consumer,
-                    request["consumer_base_addrs"][consumer],
+                    bases[consumer],
                     width,
                     widths[consumer] if widths is not None else width,
                 )
@@ -4561,6 +4617,7 @@ class MooncakeConnector(KVConnectorBase):
         sharded_plan = None
         sharded_runs = None
         stages_sharded_index = False
+        stages_token_units = False
         if consumer_dcp_size > 1 and self.dcp_size == 1:
             sharded_plan = self._consumer_dcp_plan(
                 request_data, src_block_ids, dst_block_ids
@@ -4569,7 +4626,9 @@ class MooncakeConnector(KVConnectorBase):
             stages_sharded_index = self._stages_sharded_index(
                 request_data.get("consumer_dcp_interleave", 1)
             )
+            stages_token_units = self._stages_token_units(kv_cache_ready_event)
         staged_index_regions: list[tuple[int, int, int]] = []
+        staged_token_regions: list[int] = []
         deadline = request_data.get("_deadline")
         batch = _RdmaBatch(
             lambda srcs, dsts, lens: self._rdma_write(
@@ -4613,6 +4672,9 @@ class MooncakeConnector(KVConnectorBase):
             ):
                 staged_index_regions.append((region_idx, dst_base, bpb))
                 continue
+            elif self._stages_token_region(stages_token_units, region_idx, bpb):
+                staged_token_regions.append(region_idx)
+                continue
             else:
                 srcs, dsts, lens = self._dcp_token_descriptors(
                     region_idx, src_base, dst_base, bpb, sharded_runs
@@ -4624,9 +4686,9 @@ class MooncakeConnector(KVConnectorBase):
         if blocks_only:
             # Unreachable: the chunked path refuses a slot transfer to a DCP
             # consumer (`has_slot_regions` with `consumer_dcp_size > 1`).
-            if staged_index_regions:
+            if staged_index_regions or staged_token_regions:
                 raise RuntimeError(
-                    "staged DSA index regions in a chunked slot transfer"
+                    "staged MLA or DSA index regions in a chunked slot transfer"
                 )
             return batch.flush()
 
@@ -4667,6 +4729,22 @@ class MooncakeConnector(KVConnectorBase):
 
         if not batch.flush():
             logger.error("[PRODUCER] block transfer failed for req %s", req_id)
+            return False
+        # MLA rows, then index pages, then KDA state (direct): all before
+        # write-done.
+        if staged_token_regions and not self._send_staged_rows(
+            request_data,
+            target,
+            src_block_ids,
+            dst_block_ids,
+            block_cmap,
+            staged_token_regions,
+            sharded_plan,
+            req_id,
+            kv_cache_ready_event,
+            consumer_addrs=consumer_block_addrs,
+            engine=engine,
+        ):
             return False
         if staged_index_regions and not self._execute_staged_index_regions(
             target,
