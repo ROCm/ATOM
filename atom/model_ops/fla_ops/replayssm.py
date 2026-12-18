@@ -1384,6 +1384,559 @@ def _replayssm_ut_fwd_kernel(
         tl.store(p_bg, b_gt.to(p_bg.dtype.element_ty), mask=m_t)
 
 
+@triton.jit
+def _rnorm_qk_vec(ptr, off, mask, scale, USE_NORM: tl.constexpr):
+    if USE_NORM:
+        x = tl.load(ptr + off, mask=mask, other=0.0).to(tl.float32)
+        return scale / tl.sqrt(tl.sum(x * x) + 1e-6)
+    return scale
+
+
+@triton.jit
+def _load_qk_vec(
+    q, k, bos, t_idx, T, H, i_h, K, o_k, mask_k, scale, USE_NORM: tl.constexpr
+):
+    valid = t_idx < T
+    off = ((bos + t_idx) * H + i_h) * K + o_k
+    bq = tl.load(q + off, mask=mask_k & valid, other=0.0).to(tl.float32)
+    bk = tl.load(k + off, mask=mask_k & valid, other=0.0).to(tl.float32)
+    if USE_NORM:
+        bq = bq / tl.sqrt(tl.sum(bq * bq) + 1e-6)
+        bk = bk / tl.sqrt(tl.sum(bk * bk) + 1e-6)
+    bq = bq * scale
+    return tl.where(valid, bq, 0.0), tl.where(valid, bk, 0.0)
+
+
+@triton.jit(do_not_specialize=["N", "T_TOT", "T_MAX", "CAP"])
+def _replayssm_factorized_t4_fwd_kernel(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    o,
+    ckpt,
+    buf_k,
+    buf_u,
+    buf_g,
+    write_pos,
+    slot_idx,
+    cu_seqlens,
+    scale,
+    N,
+    T_TOT,
+    T_MAX,
+    CAP,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    BH: tl.constexpr,
+    BK_TILE: tl.constexpr,
+    stride_ckpt_slot: tl.constexpr,
+    stride_bufk_slot: tl.constexpr,
+    stride_bufk_pos: tl.constexpr,
+    stride_bufk_hv: tl.constexpr,
+    stride_bufu_slot: tl.constexpr,
+    stride_bufu_pos: tl.constexpr,
+    stride_bufu_hv: tl.constexpr,
+    stride_bufg_slot: tl.constexpr,
+    stride_bufg_pos: tl.constexpr,
+    stride_bufg_hv: tl.constexpr,
+    stride_beta_tok: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+):
+    """Factorized scalar-gate ReplaySSM for 1 <= T <= 4 with NV=1 (BV=V=128).
+
+    Streams the checkpoint S_0 once in BK_TILE slices to compute S_0^T @ K[0..3]
+    and S_0^T @ Q[0..3] without materializing S_h [K, V] on non-flush steps,
+    then runs the 4-step recurrence purely on [V] vectors. Because NV == 1,
+    each (slot, i_hv) is owned by a single CTA with zero cross-CTA barrier.
+    """
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+
+    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+    T = eos - bos
+    if T == 0:
+        return
+
+    slot = tl.load(slot_idx + i_n).to(tl.int64)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_v = o_v < V
+    if slot < 0:
+        p_o = o + (bos * HV + i_hv) * V + o_v
+        zero_pad_output(p_o, T, mask_v, HV * V)
+        return
+
+    h = tl.maximum(tl.load(write_pos + slot).to(tl.int32), 0)
+    do_flush = h + 2 * T_MAX > CAP
+    base = tl.where(do_flush, 0, h).to(tl.int64)
+
+    o_k = tl.arange(0, BK)
+    mask_k = o_k < K
+    p_ckpt = ckpt + slot * stride_ckpt_slot + i_hv * K * V
+
+    # Pass 1: stream S_0 in BK_TILE slices before loading record buffers so
+    # record tiles do not occupy VGPRs across the checkpoint scan.
+    s0k0 = tl.zeros([BV], dtype=tl.float32)
+    s0k1 = tl.zeros([BV], dtype=tl.float32)
+    s0k2 = tl.zeros([BV], dtype=tl.float32)
+    s0k3 = tl.zeros([BV], dtype=tl.float32)
+    s0q0 = tl.zeros([BV], dtype=tl.float32)
+    s0q1 = tl.zeros([BV], dtype=tl.float32)
+    s0q2 = tl.zeros([BV], dtype=tl.float32)
+    s0q3 = tl.zeros([BV], dtype=tl.float32)
+
+    qr0 = _rnorm_qk_vec(
+        q,
+        ((bos + 0) * H + i_h) * K + o_k,
+        mask_k & (0 < T),
+        scale,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    kr0 = _rnorm_qk_vec(
+        k,
+        ((bos + 0) * H + i_h) * K + o_k,
+        mask_k & (0 < T),
+        1.0,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    qr1 = _rnorm_qk_vec(
+        q,
+        ((bos + 1) * H + i_h) * K + o_k,
+        mask_k & (1 < T),
+        scale,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    kr1 = _rnorm_qk_vec(
+        k,
+        ((bos + 1) * H + i_h) * K + o_k,
+        mask_k & (1 < T),
+        1.0,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    qr2 = _rnorm_qk_vec(
+        q,
+        ((bos + 2) * H + i_h) * K + o_k,
+        mask_k & (2 < T),
+        scale,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    kr2 = _rnorm_qk_vec(
+        k,
+        ((bos + 2) * H + i_h) * K + o_k,
+        mask_k & (2 < T),
+        1.0,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    qr3 = _rnorm_qk_vec(
+        q,
+        ((bos + 3) * H + i_h) * K + o_k,
+        mask_k & (3 < T),
+        scale,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+    kr3 = _rnorm_qk_vec(
+        k,
+        ((bos + 3) * H + i_h) * K + o_k,
+        mask_k & (3 < T),
+        1.0,
+        USE_QK_L2NORM_IN_KERNEL,
+    )
+
+    for k_start in tl.static_range(0, BK, BK_TILE):
+        ok = k_start + tl.arange(0, BK_TILE)
+        mk = ok < K
+        b_s = tl.load(
+            p_ckpt + ok[:, None] * V + o_v[None, :],
+            mask=mk[:, None] & mask_v[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        bk0 = (
+            tl.load(
+                k + ((bos + 0) * H + i_h) * K + ok, mask=mk & (0 < T), other=0.0
+            ).to(tl.float32)
+            * kr0
+        )
+        bq0 = (
+            tl.load(
+                q + ((bos + 0) * H + i_h) * K + ok, mask=mk & (0 < T), other=0.0
+            ).to(tl.float32)
+            * qr0
+        )
+        s0k0 += tl.sum(b_s * bk0[:, None], 0)
+        s0q0 += tl.sum(b_s * bq0[:, None], 0)
+        bk1 = (
+            tl.load(
+                k + ((bos + 1) * H + i_h) * K + ok, mask=mk & (1 < T), other=0.0
+            ).to(tl.float32)
+            * kr1
+        )
+        bq1 = (
+            tl.load(
+                q + ((bos + 1) * H + i_h) * K + ok, mask=mk & (1 < T), other=0.0
+            ).to(tl.float32)
+            * qr1
+        )
+        s0k1 += tl.sum(b_s * bk1[:, None], 0)
+        s0q1 += tl.sum(b_s * bq1[:, None], 0)
+        bk2 = (
+            tl.load(
+                k + ((bos + 2) * H + i_h) * K + ok, mask=mk & (2 < T), other=0.0
+            ).to(tl.float32)
+            * kr2
+        )
+        bq2 = (
+            tl.load(
+                q + ((bos + 2) * H + i_h) * K + ok, mask=mk & (2 < T), other=0.0
+            ).to(tl.float32)
+            * qr2
+        )
+        s0k2 += tl.sum(b_s * bk2[:, None], 0)
+        s0q2 += tl.sum(b_s * bq2[:, None], 0)
+        bk3 = (
+            tl.load(
+                k + ((bos + 3) * H + i_h) * K + ok, mask=mk & (3 < T), other=0.0
+            ).to(tl.float32)
+            * kr3
+        )
+        bq3 = (
+            tl.load(
+                q + ((bos + 3) * H + i_h) * K + ok, mask=mk & (3 < T), other=0.0
+            ).to(tl.float32)
+            * qr3
+        )
+        s0k3 += tl.sum(b_s * bk3[:, None], 0)
+        s0q3 += tl.sum(b_s * bq3[:, None], 0)
+
+    # Pass 2: committed record weights and projections
+    o_h = tl.arange(0, BH)
+    m_h = o_h < h
+    b_g1 = tl.load(
+        buf_g + slot * stride_bufg_slot + o_h * stride_bufg_pos + i_hv * stride_bufg_hv,
+        mask=m_h,
+        other=0.0,
+    ).to(tl.float32)
+    c_h = tl.sum(b_g1, axis=0)
+    # Exclusive suffix sum without prefix subtraction so large negative reset
+    # gates (e.g. -1e8) cannot cancel subsequent committed record decays.
+    b_g_next = tl.load(
+        buf_g
+        + slot * stride_bufg_slot
+        + (o_h + 1) * stride_bufg_pos
+        + i_hv * stride_bufg_hv,
+        mask=(o_h + 1) < h,
+        other=0.0,
+    ).to(tl.float32)
+    b_w = tl.where(m_h, exp(tl.cumsum(b_g_next, axis=0, reverse=True)), 0.0)
+    b_decay = exp(c_h)
+    b_ru = tl.load(
+        buf_u
+        + slot * stride_bufu_slot
+        + o_h[:, None] * stride_bufu_pos
+        + i_hv * stride_bufu_hv
+        + o_v[None, :],
+        mask=m_h[:, None] & mask_v[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    b_rk = (
+        tl.load(
+            buf_k
+            + slot * stride_bufk_slot
+            + o_h[:, None] * stride_bufk_pos
+            + i_hv * stride_bufk_hv
+            + o_k[None, :],
+            mask=m_h[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        * b_w[:, None]
+    )
+
+    if do_flush:
+        for k_start in tl.static_range(0, BK, BK_TILE):
+            ok = k_start + tl.arange(0, BK_TILE)
+            mk = ok < K
+            b_h_tile = (
+                tl.load(
+                    p_ckpt + ok[:, None] * V + o_v[None, :],
+                    mask=mk[:, None] & mask_v[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                * b_decay
+            )
+            for j in range(h):
+                w_j = tl.sum(tl.where(o_h == j, b_w, 0.0))
+                rk_j = (
+                    tl.load(
+                        buf_k
+                        + slot * stride_bufk_slot
+                        + j * stride_bufk_pos
+                        + i_hv * stride_bufk_hv
+                        + ok,
+                        mask=mk,
+                        other=0.0,
+                    ).to(tl.float32)
+                    * w_j
+                )
+                ru_j = tl.load(
+                    buf_u
+                    + slot * stride_bufu_slot
+                    + j * stride_bufu_pos
+                    + i_hv * stride_bufu_hv
+                    + o_v,
+                    mask=mask_v,
+                    other=0.0,
+                ).to(tl.float32)
+                b_h_tile += rk_j[:, None] * ru_j[None, :]
+            tl.store(
+                p_ckpt + ok[:, None] * V + o_v[None, :],
+                b_h_tile.to(ckpt.dtype.element_ty),
+                mask=mk[:, None] & mask_v[None, :],
+            )
+
+    q0, k0 = _load_qk_vec(
+        q, k, bos, 0, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL
+    )
+    q1, k1 = _load_qk_vec(
+        q, k, bos, 1, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL
+    )
+    q2, k2 = _load_qk_vec(
+        q, k, bos, 2, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL
+    )
+    q3, k3 = _load_qk_vec(
+        q, k, bos, 3, T, H, i_h, K, o_k, mask_k, scale, USE_QK_L2NORM_IN_KERNEL
+    )
+
+    rk0 = tl.sum(tl.sum(b_rk * k0[None, :], 1)[:, None] * b_ru, 0)
+    rq0 = tl.sum(tl.sum(b_rk * q0[None, :], 1)[:, None] * b_ru, 0)
+    rk1 = tl.sum(tl.sum(b_rk * k1[None, :], 1)[:, None] * b_ru, 0)
+    rq1 = tl.sum(tl.sum(b_rk * q1[None, :], 1)[:, None] * b_ru, 0)
+    rk2 = tl.sum(tl.sum(b_rk * k2[None, :], 1)[:, None] * b_ru, 0)
+    rq2 = tl.sum(tl.sum(b_rk * q2[None, :], 1)[:, None] * b_ru, 0)
+    rk3 = tl.sum(tl.sum(b_rk * k3[None, :], 1)[:, None] * b_ru, 0)
+    rq3 = tl.sum(tl.sum(b_rk * q3[None, :], 1)[:, None] * b_ru, 0)
+
+    # Pass 3: 4-step recurrence purely on [BV] vectors
+    g0 = tl.load(g + (bos + 0) * HV + i_hv).to(tl.float32)
+    G0 = g0
+    eG0 = exp(G0)
+    eCG0 = exp(c_h + G0)
+    v0 = tl.load(v + ((bos + 0) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(
+        tl.float32
+    )
+    b0 = tl.load(beta + (bos + 0) * stride_beta_tok + i_hv).to(tl.float32)
+    u0 = b0 * (v0 - (eCG0 * s0k0 + eG0 * rk0))
+    out0 = eCG0 * s0q0 + eG0 * rq0 + tl.sum(k0 * q0) * u0
+    tl.store(
+        o + ((bos + 0) * HV + i_hv) * V + o_v, out0.to(o.dtype.element_ty), mask=mask_v
+    )
+    tl.store(
+        buf_u
+        + slot * stride_bufu_slot
+        + (base + 0) * stride_bufu_pos
+        + i_hv * stride_bufu_hv
+        + o_v,
+        u0.to(buf_u.dtype.element_ty),
+        mask=mask_v,
+    )
+    tl.store(
+        buf_k
+        + slot * stride_bufk_slot
+        + (base + 0) * stride_bufk_pos
+        + i_hv * stride_bufk_hv
+        + o_k,
+        k0.to(buf_k.dtype.element_ty),
+        mask=mask_k,
+    )
+    tl.store(
+        buf_g
+        + slot * stride_bufg_slot
+        + (base + 0) * stride_bufg_pos
+        + i_hv * stride_bufg_hv,
+        g0.to(buf_g.dtype.element_ty),
+    )
+
+    if T > 1:
+        g1 = tl.load(g + (bos + 1) * HV + i_hv).to(tl.float32)
+        G1 = G0 + g1
+        eG1 = exp(G1)
+        eCG1 = exp(c_h + G1)
+        e10 = exp(g1)
+        v1 = tl.load(v + ((bos + 1) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(
+            tl.float32
+        )
+        b1 = tl.load(beta + (bos + 1) * stride_beta_tok + i_hv).to(tl.float32)
+        u1 = b1 * (v1 - (eCG1 * s0k1 + eG1 * rk1 + (e10 * tl.sum(k0 * k1)) * u0))
+        out1 = (
+            eCG1 * s0q1
+            + eG1 * rq1
+            + (e10 * tl.sum(k0 * q1)) * u0
+            + tl.sum(k1 * q1) * u1
+        )
+        tl.store(
+            o + ((bos + 1) * HV + i_hv) * V + o_v,
+            out1.to(o.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_u
+            + slot * stride_bufu_slot
+            + (base + 1) * stride_bufu_pos
+            + i_hv * stride_bufu_hv
+            + o_v,
+            u1.to(buf_u.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_k
+            + slot * stride_bufk_slot
+            + (base + 1) * stride_bufk_pos
+            + i_hv * stride_bufk_hv
+            + o_k,
+            k1.to(buf_k.dtype.element_ty),
+            mask=mask_k,
+        )
+        tl.store(
+            buf_g
+            + slot * stride_bufg_slot
+            + (base + 1) * stride_bufg_pos
+            + i_hv * stride_bufg_hv,
+            g1.to(buf_g.dtype.element_ty),
+        )
+    else:
+        g1 = 0.0
+        u1 = tl.zeros([BV], dtype=tl.float32)
+        G1 = G0
+
+    if T > 2:
+        g2 = tl.load(g + (bos + 2) * HV + i_hv).to(tl.float32)
+        G2 = G1 + g2
+        eG2 = exp(G2)
+        eCG2 = exp(c_h + G2)
+        e20 = exp(g1 + g2)
+        e21 = exp(g2)
+        v2 = tl.load(v + ((bos + 2) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(
+            tl.float32
+        )
+        b2 = tl.load(beta + (bos + 2) * stride_beta_tok + i_hv).to(tl.float32)
+        u2 = b2 * (
+            v2
+            - (
+                eCG2 * s0k2
+                + eG2 * rk2
+                + (e20 * tl.sum(k0 * k2)) * u0
+                + (e21 * tl.sum(k1 * k2)) * u1
+            )
+        )
+        out2 = (
+            eCG2 * s0q2
+            + eG2 * rq2
+            + (e20 * tl.sum(k0 * q2)) * u0
+            + (e21 * tl.sum(k1 * q2)) * u1
+            + tl.sum(k2 * q2) * u2
+        )
+        tl.store(
+            o + ((bos + 2) * HV + i_hv) * V + o_v,
+            out2.to(o.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_u
+            + slot * stride_bufu_slot
+            + (base + 2) * stride_bufu_pos
+            + i_hv * stride_bufu_hv
+            + o_v,
+            u2.to(buf_u.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_k
+            + slot * stride_bufk_slot
+            + (base + 2) * stride_bufk_pos
+            + i_hv * stride_bufk_hv
+            + o_k,
+            k2.to(buf_k.dtype.element_ty),
+            mask=mask_k,
+        )
+        tl.store(
+            buf_g
+            + slot * stride_bufg_slot
+            + (base + 2) * stride_bufg_pos
+            + i_hv * stride_bufg_hv,
+            g2.to(buf_g.dtype.element_ty),
+        )
+    else:
+        g2 = 0.0
+        u2 = tl.zeros([BV], dtype=tl.float32)
+        G2 = G1
+
+    if T > 3:
+        g3 = tl.load(g + (bos + 3) * HV + i_hv).to(tl.float32)
+        G3 = G2 + g3
+        eG3 = exp(G3)
+        eCG3 = exp(c_h + G3)
+        e30 = exp(g1 + g2 + g3)
+        e31 = exp(g2 + g3)
+        e32 = exp(g3)
+        v3 = tl.load(v + ((bos + 3) * HV + i_hv) * V + o_v, mask=mask_v, other=0.0).to(
+            tl.float32
+        )
+        b3 = tl.load(beta + (bos + 3) * stride_beta_tok + i_hv).to(tl.float32)
+        u3 = b3 * (
+            v3
+            - (
+                eCG3 * s0k3
+                + eG3 * rk3
+                + (e30 * tl.sum(k0 * k3)) * u0
+                + (e31 * tl.sum(k1 * k3)) * u1
+                + (e32 * tl.sum(k2 * k3)) * u2
+            )
+        )
+        out3 = (
+            eCG3 * s0q3
+            + eG3 * rq3
+            + (e30 * tl.sum(k0 * q3)) * u0
+            + (e31 * tl.sum(k1 * q3)) * u1
+            + (e32 * tl.sum(k2 * q3)) * u2
+            + tl.sum(k3 * q3) * u3
+        )
+        tl.store(
+            o + ((bos + 3) * HV + i_hv) * V + o_v,
+            out3.to(o.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_u
+            + slot * stride_bufu_slot
+            + (base + 3) * stride_bufu_pos
+            + i_hv * stride_bufu_hv
+            + o_v,
+            u3.to(buf_u.dtype.element_ty),
+            mask=mask_v,
+        )
+        tl.store(
+            buf_k
+            + slot * stride_bufk_slot
+            + (base + 3) * stride_bufk_pos
+            + i_hv * stride_bufk_hv
+            + o_k,
+            k3.to(buf_k.dtype.element_ty),
+            mask=mask_k,
+        )
+        tl.store(
+            buf_g
+            + slot * stride_bufg_slot
+            + (base + 3) * stride_bufg_pos
+            + i_hv * stride_bufg_hv,
+            g3.to(buf_g.dtype.element_ty),
+        )
+
+
 def _serial_launch_config(
     N: int,
     HV: int,
@@ -1525,6 +2078,7 @@ def replayssm_gated_delta_rule(
 
     if route not in ("auto", "serial", "ut"):
         raise ValueError(f"unknown replayssm route {route!r}; expected auto|serial|ut")
+    requested_route = route
     ut_eligible = (not is_kda) and beta.ndim != v.ndim and max_query_len > 1
     if route == "auto":
         # Measured crossover on gfx950 (MI355X), Qwen3.5-like shape
@@ -1590,6 +2144,62 @@ def replayssm_gated_delta_rule(
             USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
             DOT_MODE=_replay_dot_mode(buf_u.dtype),
             num_warps=4 if BT >= 16 else 2,
+            num_stages=2,
+        )
+        return o
+
+    if (
+        requested_route == "auto"
+        and get_gfx_runtime() == "gfx942"
+        and not is_kda
+        and beta.ndim != v.ndim
+        and 1 < max_query_len <= 4
+        and K == 128
+        and V == 128
+        and N * HV >= 128
+        and cap - max_query_len <= 64
+    ):
+        BH = max(16, triton.next_power_of_2(cap - max_query_len))
+        _replayssm_factorized_t4_fwd_kernel[(1, N * HV)](
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            o=o,
+            ckpt=ckpt,
+            buf_k=buf_k,
+            buf_u=buf_u,
+            buf_g=buf_g,
+            write_pos=write_pos,
+            slot_idx=slot_idx,
+            cu_seqlens=cu_seqlens,
+            scale=scale,
+            N=N,
+            T_TOT=T_tot,
+            T_MAX=max_query_len,
+            CAP=cap,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BK=128,
+            BV=128,
+            BH=BH,
+            BK_TILE=64,
+            stride_ckpt_slot=ckpt.stride(0),
+            stride_bufk_slot=buf_k.stride(0),
+            stride_bufk_pos=buf_k.stride(2),
+            stride_bufk_hv=buf_k.stride(1),
+            stride_bufu_slot=buf_u.stride(0),
+            stride_bufu_pos=buf_u.stride(2),
+            stride_bufu_hv=buf_u.stride(1),
+            stride_bufg_slot=buf_g.stride(0),
+            stride_bufg_pos=buf_g.stride(2),
+            stride_bufg_hv=buf_g.stride(1),
+            stride_beta_tok=beta.stride(1),
+            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+            num_warps=1,
             num_stages=2,
         )
         return o
