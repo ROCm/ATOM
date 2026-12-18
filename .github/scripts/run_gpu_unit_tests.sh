@@ -73,7 +73,66 @@ done
 
 # -v: each test's line names its worker ([gwN]), so a failure's predecessors on
 # that worker can be read from the log.
-exec python -m pytest tests/gpu -m "not multi_gpu" \
+status=0
+python -m pytest tests/gpu -m "not multi_gpu" \
   "${workers[@]}" --dist worksteal \
   -v -rs \
-  --junitxml="${REPORTS}/gpu-unit-report.xml"
+  --junitxml="${REPORTS}/gpu-unit-report.xml" || status=$?
+if [ "${status}" -eq 0 ]; then
+  exit 0
+fi
+
+# TEMPORARY -- remove once the CI image moves to ROCm 10.3 (ROCm/ATOM#3534).
+# The 7.2.4 HIP runtime has a use-after-free in its graph activity reporting:
+# a ROCr signal-handler thread reads a freed graph's kernel names, which
+# segfaults the xdist worker under whatever graph test it is running. The
+# test itself is not at fault (upstream fix: ROCm/rocm-systems#6897, #8400;
+# in therock 10.2+, not backported to 7.2). Each test whose worker crashed
+# is run again, alone, in its own process. The suite passes only when every
+# failure was such a crash and every crashed test passes on its rerun; an
+# ordinary failure or error still fails it.
+mapfile -t crashed < <(python - "${REPORTS}/gpu-unit-report.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+crash = re.compile(r"worker '[^']+' crashed while running '([^']+)'")
+crashed, other = [], 0
+for case in ET.parse(sys.argv[1]).iter("testcase"):
+    for result in case:
+        if result.tag not in ("failure", "error"):
+            continue
+        text = (result.get("message") or "") + "\n" + (result.text or "")
+        match = crash.search(text)
+        if match:
+            crashed.append(match.group(1))
+        else:
+            other += 1
+if other:
+    # An ordinary failure: nothing to rerun, the suite fails as it stands.
+    sys.exit(0)
+for nodeid in dict.fromkeys(crashed):
+    print(nodeid)
+PY
+)
+if [ "${#crashed[@]}" -eq 0 ]; then
+  exit "${status}"
+fi
+
+echo "::warning::${#crashed[@]} GPU unit test(s) crashed their xdist worker (HIP 7.2.4 graph use-after-free); rerunning each alone"
+status=0
+index=0
+for nodeid in "${crashed[@]}"; do
+  index=$((index + 1))
+  echo "::group::rerun ${index}/${#crashed[@]}: ${nodeid}"
+  if HIP_VISIBLE_DEVICES="${gpus[0]}" python -m pytest "${nodeid}" -p no:cacheprovider -v -rs \
+      --junitxml="${REPORTS}/gpu-unit-report-rerun-${index}.xml"; then
+    echo "::endgroup::"
+    echo "::warning::rerun passed: ${nodeid}"
+  else
+    echo "::endgroup::"
+    echo "::error::rerun failed: ${nodeid}"
+    status=1
+  fi
+done
+exit "${status}"
