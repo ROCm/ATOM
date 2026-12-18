@@ -48,7 +48,10 @@ Mooncake Store scheduler:
    reported -- has the read leases of the chunks it will load renewed every
    `_KEEPALIVE_S` (`_incr_keepalive`), so neither this server's removals nor
    another prefill server's succeed under a waiting reader; and this server
-   never removes a chunk another of its requests holds that way.
+   never removes a chunk another of its requests holds that way. The
+   keepalive covers only holds leased `_RENEW_AGE_S` or more ago, of the
+   `_incr_near` earliest waiters and of loads in flight; a load's own pre-get
+   renewal never blocks the scheduler (`_incr_ensure_lookup_pin`).
 4. **Ordering.** A per-chunk state map (bounded, oldest forgotten first) owned
    by the scheduler thread: WRITING (a save in flight), STORED, DELETING. A
    delete of a WRITING chunk waits for the write's terminal; a pre-write
@@ -107,6 +110,19 @@ _RETRY_LIMIT = 5
 _KEEPALIVE_S = 4.0
 # A hit held longer than this is dropped from the keepalive.
 _HOLD_MAX_S = 600.0
+# A hold whose keys were leased less than this ago is not renewed: the lease
+# (10 s) still covers the next round.
+_RENEW_AGE_S = 5.0
+# Waiters the keepalive covers when the config names no max_num_seqs.
+_NEAR_DEFAULT = 48
+
+
+def _arrival(seq) -> int:
+    """Arrival order of `seq`; `Sequence.id` counts arrivals."""
+    try:
+        return int(seq.id)
+    except (TypeError, ValueError):
+        return 0
 
 
 @dataclass(eq=False)
@@ -193,6 +209,15 @@ class StoreIncrementalMixin:
         self._incr_keepalive_busy = False
         self._incr_keepalive_done: deque = deque()
         self._incr_held: dict[bytes, str | None] = {}
+        # Waiters whose hits the keepalive covers: about twice the requests a
+        # step can hold, the ones likely to load next.
+        max_seqs = int(getattr(self._config, "max_num_seqs", 0) or 0)
+        self._incr_near = 2 * max_seqs if max_seqs > 0 else _NEAR_DEFAULT
+        # Loads a step dispatched whose keys are renewed off this thread.
+        self._incr_preload: list = []
+        self._incr_preload_done: deque = deque()
+        # Per stats interval: loads dispatched, renewal latencies.
+        self._incr_window: Counter = Counter()
         self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
         self.incremental_stats: Counter = Counter()
         logger.info(
@@ -212,9 +237,13 @@ class StoreIncrementalMixin:
         )
 
     def build_connector_meta(self):
-        if self._incremental and self._do_save:
+        if not self._incremental:
+            return super().build_connector_meta()
+        if self._do_save:
             self._incr_tick(time.monotonic())
-        return super().build_connector_meta()
+        meta = super().build_connector_meta()
+        self._incr_flush_preload()
+        return meta
 
     def request_finished(self, seq) -> None:
         if self._incremental:
@@ -252,8 +281,13 @@ class StoreIncrementalMixin:
         if self._incremental:
             spec = self._load_specs.get(sid)
             if spec is not None:
-                # Remembered hits too: their lookup's lease is long gone.
-                self._store_lookup.hold_hit(sid, seq, int(spec.lmcache_cached_tokens))
+                # Remembered hits too: their lookup's lease may be long gone.
+                self._store_lookup.hold_hit(
+                    sid,
+                    seq,
+                    int(spec.lmcache_cached_tokens),
+                    leased_at=self._lookup_client.query_started(sid),
+                )
             else:
                 self._store_lookup.release_hit(sid)  # nothing to load
         return answer
@@ -279,6 +313,8 @@ class StoreIncrementalMixin:
             seq, load_spec, load_operation, transfer_end
         )
         if self._incremental:
+            self.incremental_stats["loads_dispatched"] += 1
+            self._incr_window["loads_dispatched"] += 1
             self._incr_loads[str(seq.id)] = (
                 seq,
                 load_operation,
@@ -730,39 +766,55 @@ class StoreIncrementalMixin:
 
     # -- the step ------------------------------------------------------------
     def _incr_keepalive(self, now: float) -> None:
-        """Every `_KEEPALIVE_S`, renew the read leases of the chunks every held
-        Store hit will load, ``[hbm, hit)`` (an in-flight load's
-        ``[hbm, transfer_end)``), on every pool in one batch, off this thread.
+        """Every `_KEEPALIVE_S`, renew the read leases of the chunks held Store
+        hits will load, off this thread (`_StoreLookup.keepalive_async`).
 
         The lease a lookup grants (10 s by master default) is shorter than a
         request may wait for KV blocks; without this an unforced removal --
         this server's or another's -- succeeds meanwhile and the load's get
-        finds nothing. Holds end when the load reports, the request finishes
-        or no load follows (`_clear_pending_load`), and after `_HOLD_MAX_S`.
+        finds nothing. Bounded, since every key is a master lookup:
+        - only holds whose keys were leased `_RENEW_AGE_S` or more ago (a
+          fresh lookup's own lease covers the rest);
+        - of the waiters, only the `_incr_near` earliest arrivals, the ones
+          likely to load next (``keepalive_skipped_far`` counts the rest: if
+          another server removes their chunks meanwhile they miss and
+          recompute); loads in flight always, they read now;
+        - only ``[hbm, hit)`` of a waiter, ``[hbm, transfer_end)`` of a load.
+        Holds end when the load reports, the request finishes or no load
+        follows (`_clear_pending_load`), and after `_HOLD_MAX_S`.
+        The same holds (near and loading) are what this server never removes.
         """
         while self._incr_keepalive_done:
-            rpcs, keys = self._incr_keepalive_done.popleft()
+            rpcs, keys, ms = self._incr_keepalive_done.popleft()
             self._incr_keepalive_busy = False
             self.incremental_stats["lookup_keepalive_rpcs"] += rpcs
             self.incremental_stats["lookup_keepalive_keys"] += keys
+            self._incr_time("keepalive", ms)
         if now < self._incr_next_keepalive:
             return
         self._incr_next_keepalive = now + _KEEPALIVE_S
         backend = self._store_lookup
         chunk = int(self.chunk_size)
-        held: dict[bytes, str | None] = {}
-        keys: list[str] = []
-        for sid, seq, hit, held_at in backend.held_snapshot():
+        loading, waiting = [], []
+        for sid, seq, hit, held_at, leased_at in backend.held_snapshot():
             if now - held_at > _HOLD_MAX_S or getattr(seq, "_incr_finished", False):
                 backend.release_hit(sid)
                 continue
             load = self._incr_loads.get(sid)
             if load is not None and load[0] is seq:
-                start, end = load[2], load[3]
-            else:
-                spec = self._load_specs.get(sid)
-                start = int(spec.hbm_cached_tokens) if spec is not None else 0
-                end = hit
+                loading.append((sid, seq, load[2], load[3], leased_at))
+                continue
+            spec = self._load_specs.get(sid)
+            start = int(spec.hbm_cached_tokens) if spec is not None else 0
+            waiting.append((sid, seq, start, hit, leased_at))
+        # Arrival order stands for queue order: `Sequence.id` counts arrivals.
+        waiting.sort(key=lambda entry: _arrival(entry[1]))
+        far = waiting[self._incr_near :]
+        if far:
+            self.incremental_stats["keepalive_skipped_far"] += len(far)
+        held: dict[bytes, str | None] = {}
+        ranges, renewed = [], []
+        for sid, seq, start, end, leased_at in loading + waiting[: self._incr_near]:
             first, last = start // chunk, end // chunk
             if first >= last:
                 continue
@@ -770,18 +822,69 @@ class StoreIncrementalMixin:
             for index in range(first, last):
                 digest = chunk_digest(hashes, index)
                 held[digest] = sid if held.get(digest, sid) == sid else None
-            keys += backend.renew_key_snapshot(seq, first * chunk, last * chunk)
+            if now - leased_at < _RENEW_AGE_S:
+                self.incremental_stats["keepalive_skipped_young"] += 1
+                continue
+            ranges.append((seq, first * chunk, last * chunk))
+            renewed.append(sid)
         self._incr_held = held
-        if not keys or self._incr_keepalive_busy:
+        if not ranges or self._incr_keepalive_busy:
             return
-        keys = list(dict.fromkeys(keys))
-        count = len(keys)
         self._incr_keepalive_busy = backend.keepalive_async(
-            keys,
-            lambda rpcs: self._incr_keepalive_done.append((rpcs, count)),
+            ranges, lambda *report: self._incr_keepalive_done.append(report)
         )
+        if self._incr_keepalive_busy:
+            backend.mark_leased(renewed, now)
+
+    def _incr_time(self, kind: str, ms: float) -> None:
+        """One timed renewal of `kind` in this stats interval."""
+        window = self._incr_window
+        window[f"{kind}_n"] += 1
+        window[f"{kind}_ms_sum"] += ms
+        window[f"{kind}_ms_max"] = max(window[f"{kind}_ms_max"], ms)
+
+    def _incr_ensure_lookup_pin(self, seq, sid, spec) -> bool:
+        """`_ensure_lookup_pin` in incremental mode (the scheduler's calls it).
+
+        Never renews on this thread: the keepalive holds the lease of a
+        waiting hit, so a load is dispatched at once and its keys, unless
+        leased `_RENEW_AGE_S` ago or later, are renewed in one batch per step
+        off this thread (`_incr_flush_preload`)."""
+        leased_at = 0.0
+        for held_sid, held_seq, _hit, _at, at in self._store_lookup.held_snapshot():
+            if held_sid == sid and held_seq is seq:
+                leased_at = at
+                break
+        if time.monotonic() - leased_at >= _RENEW_AGE_S:
+            end = (
+                spec.lmcache_cached_tokens
+                if spec.transfer_end_tokens is None
+                else spec.transfer_end_tokens
+            )
+            self._incr_preload.append(
+                (sid, (seq, int(spec.hbm_cached_tokens), int(end)))
+            )
+        return True
+
+    def _incr_flush_preload(self) -> None:
+        if not self._incr_preload:
+            return
+        batch, self._incr_preload = self._incr_preload, []
+        backend = self._store_lookup
+        if backend.renew_before_load_async(
+            [entry for _sid, entry in batch],
+            lambda *report: self._incr_preload_done.append(report),
+        ):
+            backend.mark_leased([sid for sid, _entry in batch], time.monotonic())
+        else:
+            self.incremental_stats["preload_renew_skipped"] += 1
 
     def _incr_tick(self, now: float) -> None:
+        while self._incr_preload_done:
+            rpcs, keys, ms = self._incr_preload_done.popleft()
+            self.incremental_stats["preload_renew_rpcs"] += rpcs
+            self.incremental_stats["preload_renew_keys"] += keys
+            self._incr_time("preload_renew", ms)
         self._incr_drain(now)
         self._incr_keepalive(now)
         self._incr_issue(now)
@@ -826,6 +929,23 @@ class StoreIncrementalMixin:
                 self._incr_pin_cap(),
             )
             self._incr_pinned_peak = 0  # the peak of each stats interval
+            window = self._incr_window
+            timings = " ".join(
+                f"{kind}=n:{window[kind + '_n']}"
+                f"/mean_ms:{window[kind + '_ms_sum'] / max(1, window[kind + '_n']):.1f}"
+                f"/max_ms:{window[kind + '_ms_max']:.1f}"
+                for kind in ("keepalive", "preload_renew")
+            )
+            logger.info(
+                "[OFFLOAD-INCREMENTAL] interval=%.0fs loads_dispatched=%d %s "
+                "holds=%d near=%d",
+                _STATS_INTERVAL_S,
+                window["loads_dispatched"],
+                timings,
+                len(self._store_lookup.held_snapshot()),
+                self._incr_near,
+            )
+            window.clear()
 
 
 __all__ = [

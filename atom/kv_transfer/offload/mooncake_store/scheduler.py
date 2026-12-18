@@ -214,7 +214,8 @@ class _StoreLookup(StoreLookupBase):
         self.held_hits: OrderedDict[str, tuple] | None = None
         self.held_version = 0
         self._held_lock = threading.Lock()
-        self._keepalive_executor: DaemonExecutor | None = None
+        # Lease keepalive and pre-load renewal workers, by kind, opened on use.
+        self._keepalive_executors: dict[str, DaemonExecutor] = {}
         # Orphan objects removed, refused or failed, and skipped (queue full).
         self.orphan_removed = 0
         self.orphan_remove_failed = 0
@@ -230,10 +231,12 @@ class _StoreLookup(StoreLookupBase):
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
         """`_lookup_hit`; with ATOM_STORE_MODE=incremental a hit is also held
         (`hold_hit`) for the scheduler's lease keepalive."""
+        asked_at = time.monotonic()
         hit = self._lookup_hit(seq, lookup_id)
         if self.held_hits is not None and lookup_id is not None:
             if hit:
-                self.hold_hit(lookup_id, seq, hit)
+                # Its keys' read leases run from the query.
+                self.hold_hit(lookup_id, seq, hit, leased_at=asked_at)
             else:
                 self.release_hit(lookup_id)
         return hit
@@ -577,17 +580,36 @@ class _StoreLookup(StoreLookupBase):
             executor = self._incremental_executor
         return executor.submit(self._remove_everywhere, keys, digests, done) is not None
 
-    def hold_hit(self, sid: str, seq: Any, hit: int) -> None:
-        """Hold ``sid``'s Store hit of ``hit`` tokens (any thread)."""
+    def hold_hit(
+        self, sid: str, seq: Any, hit: int, leased_at: float | None = None
+    ) -> None:
+        """Hold ``sid``'s Store hit of ``hit`` tokens (any thread).
+
+        ``leased_at``: when its keys were last leased, if this call knows (a
+        lookup does); a hold already there keeps its own otherwise, and a new
+        one without it counts as unleased."""
         with self._held_lock:
             held = self.held_hits
             if held is None:
                 return
             previous = held.get(sid)
-            if previous is None or previous[0] is not seq or previous[1] != hit:
+            if previous is None or previous[0] is not seq:
                 self.held_version += 1
-            held[sid] = (seq, int(hit), time.monotonic())
-            held.move_to_end(sid)
+                held[sid] = (seq, int(hit), time.monotonic(), leased_at or 0.0)
+            else:
+                last = previous[3] if leased_at is None else max(previous[3], leased_at)
+                held[sid] = (seq, int(hit), previous[2], last)
+
+    def mark_leased(self, sids, at: float) -> None:
+        """The keys of `sids`' holds were (asked to be) leased at `at`."""
+        with self._held_lock:
+            held = self.held_hits
+            if held is None:
+                return
+            for sid in sids:
+                entry = held.get(sid)
+                if entry is not None:
+                    held[sid] = (*entry[:3], max(entry[3], at))
 
     def release_hit(self, sid: str) -> None:
         with self._held_lock:
@@ -595,26 +617,50 @@ class _StoreLookup(StoreLookupBase):
                 self.held_version += 1
 
     def held_snapshot(self) -> list[tuple]:
-        """``(sid, seq, hit, held_at)`` of every held hit, oldest first."""
+        """``(sid, seq, hit, held_at, leased_at)`` of every held hit."""
         with self._held_lock:
             return [(sid, *entry) for sid, entry in (self.held_hits or {}).items()]
 
-    def keepalive_async(self, keys: list[str], done: Any) -> bool:
-        """Renew the read leases of ``keys`` on every pool, on a background
-        worker of its own: one ``batch_is_exist`` per pool (split by the
-        client), no pool state touched. ``done(rpcs)`` is called on the worker.
-        False while the previous keepalive is still queued or running."""
-        with self._coevict_lock:
-            if self._keepalive_executor is None:
-                self._keepalive_executor = DaemonExecutor(
-                    "mooncake-store-keepalive", limit=1
-                )
-            executor = self._keepalive_executor
-        return executor.submit(self._keepalive, keys, done) is not None
+    def keepalive_async(self, ranges: list[tuple], done: Any) -> bool:
+        """Renew the read leases of every rank's chunks of each ``(seq, start,
+        end)`` token range, on every pool, on a background worker of its own:
+        the keys are built there, then one ``batch_is_exist`` per pool (split
+        by the client), no pool state touched. ``done(rpcs, keys, ms)`` is
+        called on the worker. False while the previous round is still queued.
+        """
+        return (
+            self._renewal_executor("keepalive").submit(self._keepalive, ranges, done)
+            is not None
+        )
 
-    def _keepalive(self, keys: list[str], done: Any) -> None:
+    def renew_before_load_async(self, ranges: list[tuple], done: Any) -> bool:
+        """`keepalive_async` for the loads a step dispatched, on its own worker
+        so it never waits behind a keepalive round."""
+        return (
+            self._renewal_executor("preload").submit(self._keepalive, ranges, done)
+            is not None
+        )
+
+    def _renewal_executor(self, kind: str) -> DaemonExecutor:
+        with self._coevict_lock:
+            executor = self._keepalive_executors.get(kind)
+            if executor is None:
+                executor = self._keepalive_executors[kind] = DaemonExecutor(
+                    f"mooncake-store-{kind}", limit=1 if kind == "keepalive" else 8
+                )
+            return executor
+
+    def _keepalive(self, ranges: list[tuple], done: Any) -> None:
+        started = time.perf_counter()
+        keys = list(
+            dict.fromkeys(
+                key
+                for seq, start, end in ranges
+                for key in self.renew_key_snapshot(seq, start, end)
+            )
+        )
         rpcs = 0
-        for pool in self._pools:
+        for pool in self._pools if keys else ():
             client = pool.client
             if client is None or pool.tainted:
                 continue
@@ -623,13 +669,13 @@ class _StoreLookup(StoreLookupBase):
                 rpcs += 1
             except Exception as exc:  # noqa: BLE001  # best effort
                 logger.debug(
-                    "Mooncake Store offload: lease keepalive of %d keys on %s "
+                    "Mooncake Store offload: lease renewal of %d keys on %s "
                     "raised %r",
                     len(keys),
                     pool.pool.master,
                     exc,
                 )
-        done(rpcs)
+        done(rpcs, len(keys), (time.perf_counter() - started) * 1000)
 
     def _remove_everywhere(self, keys: list[str], digests: list[bytes], done) -> None:
         removed = refused = 0
@@ -749,8 +795,8 @@ class _StoreLookup(StoreLookupBase):
             self._coevict_executor.shutdown()
         if self._incremental_executor is not None:
             self._incremental_executor.shutdown()
-        if self._keepalive_executor is not None:
-            self._keepalive_executor.shutdown()
+        for executor in self._keepalive_executors.values():
+            executor.shutdown()
 
     def _ask(self, keys: list[str]) -> list[int | None] | None:
         """Per key: 1 if a pool holds it, 0 if a pool answered and none holds
@@ -1032,6 +1078,9 @@ class MooncakeStoreOffloadScheduler(StoreIncrementalMixin, KVStoreOffloadSchedul
         fails the worker's all-or-nothing get instead, and the request prefills
         once that failure reports (``load_failed``).
         """
+        if self._incremental:
+            # The lease keepalive holds it; renewed off this thread.
+            return self._incr_ensure_lookup_pin(seq, sid, spec)
         looked_up_at = self._looked_up_at.get(sid)
         pending = self._lookup_results.get(sid)
         if (

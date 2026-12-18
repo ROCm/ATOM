@@ -1010,8 +1010,9 @@ def fake_clock(monkeypatch):
         time=time.time,
     )
     from atom.kv_transfer.offload.kv_store import scheduler as store_scheduler_mod
+    from atom.kv_transfer.offload.mooncake_store import async_lookup
 
-    for module in (incremental_mod, scheduler_mod, store_scheduler_mod):
+    for module in (incremental_mod, scheduler_mod, store_scheduler_mod, async_lookup):
         monkeypatch.setattr(module, "time", fake)
     return clock
 
@@ -1106,7 +1107,9 @@ def test_another_servers_waiting_hit_survives_our_removal(fake_clock, monkeypatc
     load, code = _admit_and_load(p1, m1, store, waiting)
     assert code == 0, "P1's load lost its prefix to P0's removal"
     assert p1.load_finished(load.load_operation)
-    assert p1.incremental_stats["lookup_keepalive_rpcs"] >= 7
+    # Every other round: a hold leased under _RENEW_AGE_S ago is skipped.
+    assert p1.incremental_stats["lookup_keepalive_rpcs"] >= 3
+    assert p1.incremental_stats["keepalive_skipped_young"] >= 3
     assert p1.incremental_stats["lookup_keepalive_keys"] > 0
     # (b) No keepalive after the load: the removals land once its lease ran out.
     _run_until(fake_clock, 1031.0, p0, p1)  # a round already sent reports
@@ -1163,7 +1166,108 @@ def test_full_mode_holds_no_hit_and_renews_nothing(fake_clock, monkeypatch):
     _run_until(fake_clock, 1030.0, p1)
     backend = p1._store_lookup
     assert backend.held_hits is None
-    assert backend._keepalive_executor is None
+    assert backend._keepalive_executors == {}
     _load, code = _admit_and_load(p1, m1, store, waiting)
     assert code == 0  # nobody removed anything: P0 never reused the prefix
     assert not store.removes
+
+
+# --- the keepalive and the pre-load renewal stay off the scheduler (v17) -----
+
+
+class SlowMasterClient(FakeClient):
+    """A pool whose master takes `delay` seconds per batch_is_exist."""
+
+    def __init__(self, delay=1.0):
+        super().__init__()
+        self.delay = 0.0
+        self.slow = delay
+        self.asked: list[int] = []
+
+    def exists(self, asked):
+        if self.delay:
+            time.sleep(self.delay)
+        self.asked.append(len(asked))
+        return super().exists(asked)
+
+
+def test_a_slow_master_does_not_hold_the_dispatch_of_loads(incremental_env):
+    """(a) Pre-load renewals never block the scheduler: four loads whose hits
+    need renewing dispatch in one step, not in 4 x 1 s; their keys are renewed
+    in one batch on a worker."""
+    scheduler, manager, _ = _scheduler(blocks=128)
+    scheduler._min_load_tokens = 0
+    [pool] = scheduler._store_lookup._pools
+    client = pool.client = SlowMasterClient(delay=1.0)
+    seqs = []
+    for index in range(4):
+        tokens = list(range(index * 1000, index * 1000 + 48))
+        seq = Sequence(tokens, BLOCK, sampling_params=SamplingParams())
+        client.objects.update(_keys(scheduler, seq, 0, 6))
+        assert _completed_match(scheduler, seq) == (40, True)
+        seqs.append(seq)
+    backend = scheduler._store_lookup
+    with backend._held_lock:  # their lookups' leases are old by now
+        for sid, entry in backend.held_hits.items():
+            backend.held_hits[sid] = (*entry[:3], 0.0)
+    for sid in list(scheduler._looked_up_at):  # and so are the lookups
+        scheduler._looked_up_at[sid] = 0.0
+    client.delay = client.slow
+    scheduler._incr_next_keepalive = float("inf")  # isolate the pre-load path
+    for seq in seqs:
+        assert manager.allocate(seq, manager.can_allocate(seq))
+        scheduler.update_state_after_alloc(seq)
+    asked_before = len(client.asked)
+    started = time.monotonic()
+    meta = scheduler.build_connector_meta()
+    elapsed = time.monotonic() - started
+    assert len([r for r in meta.requests if r.load_spec]) == 4
+    assert elapsed < 0.5, f"dispatch took {elapsed:.2f}s"
+    deadline = time.monotonic() + 5
+    while not scheduler._incr_preload_done and time.monotonic() < deadline:
+        time.sleep(0.01)
+    scheduler.build_connector_meta()
+    assert len(client.asked) == asked_before + 1  # one batch for all four
+    assert client.asked[-1] == 4 * 5
+    stats = scheduler.incremental_stats
+    assert stats["loads_dispatched"] == 4
+    assert stats["preload_renew_rpcs"] == 1 and stats["preload_renew_keys"] == 20
+    assert scheduler._incr_window["preload_renew_n"] == 1
+    assert scheduler._incr_window["preload_renew_ms_max"] >= 900
+
+
+def test_keepalive_renews_only_old_holds_of_the_nearest_waiters(
+    fake_clock, monkeypatch
+):
+    """(b) A round renews the holds of the `_incr_near` earliest waiters whose
+    keys were leased `_RENEW_AGE_S` or more ago, and loads in flight."""
+    store = LeaseStore(fake_clock)
+    (p0, _m0), _ = _pair(store, monkeypatch=monkeypatch)
+    p0._incr_near = 2
+    waiters = [
+        _waiting_hit(p0, store, list(range(i * 1000, i * 1000 + 48))) for i in range(4)
+    ]
+    rounds = []
+    backend = p0._store_lookup
+
+    def capture(ranges, done):
+        rounds.append([(seq.id, start, end) for seq, start, end in ranges])
+        done(1, 0, 0.0)
+        return True
+
+    monkeypatch.setattr(backend, "keepalive_async", capture)
+    p0._incr_keepalive(1001.0)  # every hold was leased by its lookup at 1000
+    assert rounds == []
+    assert p0.incremental_stats["keepalive_skipped_young"] == 2
+    assert p0.incremental_stats["keepalive_skipped_far"] == 2
+    p0._incr_keepalive(1006.0)
+    assert rounds == [[(waiters[0].id, 0, 40), (waiters[1].id, 0, 40)]]
+    p0._incr_keepalive(1010.0)  # leased at 1006: young again
+    assert len(rounds) == 1
+    p0._incr_keepalive(1014.0)
+    assert len(rounds) == 2
+    # The nearest waiter goes: the next one comes into the near set.
+    p0.request_finished(waiters[0])
+    p0._incr_keepalive(1018.0)
+    assert rounds[-1] == [(waiters[2].id, 0, 40)]
+    assert p0.incremental_stats["keepalive_skipped_far"] == 2 + 2 + 2 + 2 + 1
