@@ -59,7 +59,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-import msgpack
+import msgspec
 import torch
 
 from atom.distributed.group_agreement import group_agree, group_max, group_max_each
@@ -179,11 +179,33 @@ def _clear_hip_last_error() -> None:
         fn()
 
 
+def _raw_msgpack_bytes(raw: msgspec.Raw) -> bytes:
+    """Extract payload bytes from a msgpack bin, str, or uint8-array item
+    (handles non-UTF-8 C ``char[N]`` buffers encoded as msgpack str)."""
+    buf = memoryview(raw)
+    if not buf:
+        return b""
+    tag = buf[0]
+    if 0xA0 <= tag <= 0xBF:  # fixstr
+        return bytes(buf[1:])
+    if tag in (0xC4, 0xD9):  # bin8 / str8
+        return bytes(buf[2:])
+    if tag in (0xC5, 0xDA):  # bin16 / str16
+        return bytes(buf[3:])
+    if tag in (0xC6, 0xDB):  # bin32 / str32
+        return bytes(buf[5:])
+    decoded = msgspec.msgpack.decode(raw)
+    if isinstance(decoded, (bytes, bytearray)):
+        return bytes(decoded)
+    return bytes(decoded) if isinstance(decoded, list) else b""
+
+
 def _desc_fabric_info(packed_desc: bytes) -> tuple[bool, int]:
     """Return ``(has_fabric_handle, vpod_id)`` from a packed MoRIIO MemoryDesc."""
-    fields = msgpack.unpackb(packed_desc, raw=True)
-    handle = fields[_DESC_FABRIC_HANDLE]
-    return bool(handle) and any(handle), int(fields[_DESC_VPOD_ID])
+    fields = msgspec.msgpack.decode(packed_desc, type=list[msgspec.Raw])
+    handle = _raw_msgpack_bytes(fields[_DESC_FABRIC_HANDLE])
+    vpod_id = msgspec.msgpack.decode(fields[_DESC_VPOD_ID], type=int)
+    return bool(handle) and any(handle), int(vpod_id)
 
 
 def _sync_stream(stream: torch.cuda.Stream | None) -> None:
@@ -1255,7 +1277,6 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                     )
                     self._cco_comm = cco_comm
                     self._owns_comm = True
-                    cco_comm.barrier()
                 except Exception as exc:
                     _clear_hip_last_error()
                     if not probe_consensus:
@@ -1263,6 +1284,9 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                         raise
                     init_exc = exc
 
+                # Agree on init success across all ranks BEFORE calling
+                # cco_comm.barrier() so a single-rank init failure never
+                # deadlocks healthy peers inside the CCO collective barrier.
                 if probe_consensus and not group_agree(
                     init_exc is None, self._init_cpu_group
                 ):
@@ -1273,6 +1297,8 @@ class MoriCcoSymmMemEplbCommunicator(EplbCommunicator):
                         else "mori.cco.Communicator.init failed on peer rank"
                     )
                     raise _ProbeFallbackError(reason) from init_exc
+                assert self._cco_comm is not None
+                self._cco_comm.barrier()
             else:
                 self._cco_comm = cco_comm
                 self._owns_comm = False

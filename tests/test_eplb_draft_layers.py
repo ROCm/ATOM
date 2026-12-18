@@ -97,6 +97,8 @@ def _config(include_draft_layers):
     return types.SimpleNamespace(
         eplb_enable=True,
         enable_dp_attention=True,
+        enforce_eager=False,
+        compilation_config=types.SimpleNamespace(cudagraph_mode=None),
         eplb_config=types.SimpleNamespace(
             load_window_size=2,
             rebalance_interval=4,

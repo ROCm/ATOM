@@ -3272,13 +3272,14 @@ class EPLBManager:
         default; rearrange + chunked migrate/commit), yielding between chunks
         so a forward pass can run in between.
 
-        Migration runs on the default/current stream (aligned with SGLang &
-        vllm). A dedicated stream would run the P2P + weight copies CONCURRENTLY
-        with the just-submitted (but not yet GPU-complete) forward pass on the
-        default stream, overwriting expert weights mid-read → HSA hardware
-        exception. Same-stream ordering makes migration naturally queue after
-        the last forward pass's kernels, no synchronize needed. A move listener
-        that needs a chunk written waits for the device itself.
+        In synchronous mode (``use_async=False``), migration runs on the
+        default/current stream (aligned with SGLang & vLLM) so weight updates
+        queue naturally after the last forward pass without overwriting live
+        expert weights mid-read. In asynchronous mode (``use_async=True``),
+        ``AsyncEplbWorker`` overlaps peer-to-peer transfers on a dedicated CUDA
+        stream into a double-buffered receive ring buffer while the main thread
+        commits each ready layer on the default stream between forward steps.
+        A move listener that needs a chunk written waits for the device itself.
         """
         p = placement or self.target
         plan = self._plan(placement=p)
@@ -3750,12 +3751,9 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
     monitor = get_expert_load_monitor(
         enabled=True, window_size=cfg.eplb_config.load_window_size
     )
-    comp_cfg = getattr(cfg, "compilation_config", None)
-    cg_mode = getattr(comp_cfg, "cudagraph_mode", None)
+    cg_mode = cfg.compilation_config.cudagraph_mode
     monitor.tr_hybrid_capture = bool(
-        not getattr(cfg, "enforce_eager", False)
-        and cg_mode is not None
-        and cg_mode.uses_tr_hybrid()
+        not cfg.enforce_eager and cg_mode is not None and cg_mode.uses_tr_hybrid()
     )
     return get_eplb_manager(
         enabled=True,

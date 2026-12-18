@@ -14,7 +14,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
-import msgpack
+import msgspec
 import pytest
 import torch
 
@@ -131,18 +131,19 @@ class _FakeDesc:
             b"\x01" * 64 if self.has_fabric else b"\x00" * 64
         )
         fields[eplb_comm._DESC_VPOD_ID] = int(self.vpod)
-        return msgpack.packb(fields)
+        return msgspec.msgpack.encode(fields)
 
     @classmethod
     def unpack(cls, raw: bytes) -> _FakeDesc:
-        fields = msgpack.unpackb(raw, raw=True)
-        handle = fields[eplb_comm._DESC_FABRIC_HANDLE]
+        fields = msgspec.msgpack.decode(raw, type=list[msgspec.Raw])
+        key_bytes = eplb_comm._raw_msgpack_bytes(fields[0])
+        handle = eplb_comm._raw_msgpack_bytes(fields[eplb_comm._DESC_FABRIC_HANDLE])
         return cls(
-            key=fields[0].decode(),
-            ptr=int(fields[1]),
-            size=int(fields[2]),
+            key=key_bytes.decode(),
+            ptr=int(msgspec.msgpack.decode(fields[1], type=int)),
+            size=int(msgspec.msgpack.decode(fields[2], type=int)),
             has_fabric=bool(handle) and any(handle),
-            vpod=int(fields[eplb_comm._DESC_VPOD_ID]),
+            vpod=int(msgspec.msgpack.decode(fields[eplb_comm._DESC_VPOD_ID], type=int)),
         )
 
 
@@ -639,7 +640,11 @@ def test_mori_cco_standalone_init_and_fallback(monkeypatch):
     assert sorted(destroyed) == [0, 1]
 
     # Single-rank Communicator.init failure under probe_consensus=True raises
-    # _ProbeFallbackError on all ranks without deadlocking.
+    # _ProbeFallbackError on all ranks without deadlocking on cco_comm.barrier().
+    # A real 2-rank threading.Barrier catches any AB-BA deadlock if barrier()
+    # were invoked before group_agree(init_exc is None).
+    cco_init_barrier = threading.Barrier(2)
+
     class _FailingInitComm:
         @staticmethod
         def get_unique_id() -> bytes:
@@ -649,7 +654,10 @@ def test_mori_cco_standalone_init_and_fallback(monkeypatch):
         def init(world_size: int, rank: int, uid: bytes, per_rank_vmm: int = 0):
             if rank == 1:
                 raise RuntimeError("injected CCO init failure")
-            return SimpleNamespace(barrier=lambda: None, destroy=lambda: None)
+            return SimpleNamespace(
+                barrier=lambda: cco_init_barrier.wait(timeout=3.0),
+                destroy=lambda: None,
+            )
 
     def _fail_worker(rank: int) -> None:
         rank_tls.rank = rank
@@ -664,6 +672,29 @@ def test_mori_cco_standalone_init_and_fallback(monkeypatch):
             )
 
     _run_ranks(2, _fail_worker, timeout=5.0)
+
+    # Verify _desc_fabric_info handles non-UTF-8 msgpack str16 (C char[N]),
+    # bin8, and uint8-array encodings without requiring optional msgpack pkg.
+    raw_non_utf8 = b"\xda\x00\x04\xff\xfe\xfd\x00"
+    raw_zero = b"\xda\x00\x04\x00\x00\x00\x00"
+    payload_str = (
+        bytes([0x9C, 0, 1, 2, 3, 4, 5, 6, 7])
+        + raw_non_utf8
+        + bytes([0])
+        + raw_non_utf8
+        + bytes([9])
+    )
+    assert eplb_comm._desc_fabric_info(payload_str) == (True, 9)
+    payload_str_zero = (
+        bytes([0x9C, 0, 1, 2, 3, 4, 5, 6, 7])
+        + raw_non_utf8
+        + bytes([0])
+        + raw_zero
+        + bytes([4])
+    )
+    assert eplb_comm._desc_fabric_info(payload_str_zero) == (False, 4)
+    payload_arr = msgspec.msgpack.encode([0] * 10 + [[0, 1, 0], 11])
+    assert eplb_comm._desc_fabric_info(payload_arr) == (True, 11)
 
 
 @pytest.mark.parametrize("probe_consensus", [False, True])
@@ -1596,6 +1627,8 @@ def test_eplb_runtime_init_gloo_groups_monitor_and_singleton(monkeypatch):
 
     cfg_stub = SimpleNamespace(
         eplb_enable=True,
+        enforce_eager=False,
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
         eplb_config=SimpleNamespace(
             load_window_size=1,
             rebalance_interval=1,
