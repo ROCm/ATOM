@@ -1487,6 +1487,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Combine-side codec. "none" (the MoRI default) sends bf16 back;
     # "fp8_blockwise" selects EpCombineIntraNodeKernel_*_fp8bwq_*.
     "ATOM_MORI_COMBINE_QUANT": lambda: os.getenv("ATOM_MORI_COMBINE_QUANT", "none"),
+    # Per-forward local expert counts, independent of EPLB and torch.profiler.
+    "ATOM_EP_LOAD_DUMP_DIR": lambda: os.getenv("ATOM_EP_LOAD_DUMP_DIR", ""),
     # --- EPLB ---
     # Stop periodic EPLB rebalancing after this many rebalances have run and
     # keep that expert placement for the rest of the process. Rebalances the
