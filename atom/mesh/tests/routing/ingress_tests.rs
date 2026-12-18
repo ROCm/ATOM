@@ -204,7 +204,7 @@ async fn fastokens_models_tokenize_up_to_their_own_limit() {
                         "{route} {model}"
                     );
                 } else {
-                    let tokens = result.unwrap().1.unwrap();
+                    let tokens = result.unwrap().1.unwrap().ids;
                     assert_eq!(
                         tokens,
                         hf.encode(&text, false).unwrap().token_ids(),
@@ -276,7 +276,7 @@ async fn chats_tokenize_with_the_effort_their_model_takes() {
             .await
             .unwrap();
         let tokens = result
-            .map(|(_, tokens)| tokens.unwrap())
+            .map(|(_, tokens)| tokens.unwrap().ids)
             .map_err(|error| error.code);
         let want = want.map(|prompt| hf.encode(prompt, false).unwrap().token_ids().to_vec());
         assert_eq!(tokens, want, "{body}");
@@ -689,6 +689,246 @@ async fn a_regular_server_or_transport_error_releases_the_session_binding() {
             next,
             "{bound}: {first}"
         );
+    }
+}
+
+/// A non-streaming request's prefill stays charged until its rank stores the prompt's
+/// last full block or, without that event, until the response's first byte. A text
+/// prompt is watched on the ids ingress encodes it to, with the special tokens.
+#[tokio::test]
+async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_byte() {
+    use crate::{
+        kv_events::monitor::tests::{followed, publish_stored},
+        tokenizer::{traits::Encoder, MockTokenizer},
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let replies = Arc::new(tokio::sync::Semaphore::new(0));
+    let engine = Router::new().fallback({
+        let replies = replies.clone();
+        move || {
+            let (arrived, replies) = (arrived.clone(), replies.clone());
+            async move {
+                arrived.send(()).unwrap();
+                replies.acquire().await.unwrap().forget();
+                ([(http::header::CONTENT_TYPE, "application/json")], "{}")
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+    let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+    let config = crate::config::RouterConfig {
+        policy: crate::config::PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 120,
+            max_tree_size: 1 << 20,
+        },
+        kv_events: true,
+        backend: crate::config::BackendType::Atom,
+        disable_retries: true,
+        ..Default::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap(),
+    );
+    let router: Arc<dyn crate::routers::RouterTrait> = Arc::new(
+        crate::routers::http_router::Router::new(&app)
+            .await
+            .unwrap(),
+    );
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(&url).model_id("m").build());
+    app.worker_registry.register(worker.clone());
+    app.policy_registry.on_worker_added("m", None);
+    let tokenizer: Arc<dyn crate::tokenizer::traits::Tokenizer> = Arc::new(MockTokenizer::new());
+    app.tokenizer_registry
+        .load("mock-id", "m", "mock", || async { Ok(tokenizer) })
+        .await
+        .unwrap();
+    let mut publisher = followed(app.kv_event_monitor.as_ref().unwrap(), &url).await;
+    let text = "Hello world test token system user assistant .";
+    let encoded = MockTokenizer::new().encode(text, true).unwrap();
+    let encoded = encoded.token_ids().to_vec();
+    for (seq, (body, prompt, event)) in [
+        (
+            json!({"input_ids": (1..=8).collect::<Vec<u32>>()}),
+            (1..=8).collect::<Vec<u32>>(),
+            false,
+        ),
+        (
+            json!({"input_ids": (11..=18).collect::<Vec<u32>>()}),
+            (11..=18).collect(),
+            true,
+        ),
+        (json!({"text": text}), encoded, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = body;
+        body["model"] = json!("m");
+        body["stream"] = json!(false);
+        let request = InferenceEnvelope::parse(
+            "/generate".parse().unwrap(),
+            json_headers(),
+            Bytes::from(body.to_string()),
+            &app,
+        )
+        .await
+        .unwrap();
+        let (router, routed_app) = (router.clone(), app.clone());
+        let response =
+            tokio::spawn(async move { router.route_inference(request, &routed_app).await });
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(worker.prefill_tokens(), 8, "{body}");
+        if event {
+            publish_stored(&mut publisher, seq as u64, &prompt).await;
+            for _ in 0..200 {
+                if worker.prefill_tokens() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        // Released by the event while the engine still holds the response.
+        assert_eq!(worker.prefill_tokens(), if event { 0 } else { 8 }, "{body}");
+        replies.add_permits(1);
+        let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(worker.prefill_tokens(), if event { 0 } else { 8 });
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(worker.prefill_tokens(), 0);
+    }
+    server.abort();
+}
+
+/// Without a watch to release it at the KV event, a non-streaming request is not charged,
+/// as its first byte comes only after the whole decode: with `--kv-events` off, on with
+/// the worker's rank not followed, or followed with routing tokens other than the ones the
+/// engine stores (`prefix_hash` encodes the prompt without the special tokens; the engine
+/// marks a media prompt's blocks, which the index drops), on a backend other than ATOM, or
+/// for a batch of prompts.
+#[tokio::test]
+async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
+    use crate::{config::BackendType, kv_events::monitor::tests::followed};
+    let agentic = crate::config::PolicyConfig::Agentic {
+        request_token_equivalent: 512,
+        eviction_interval_secs: 120,
+        max_tree_size: 1 << 20,
+    };
+    let prefix_hash = crate::config::PolicyConfig::PrefixHash {
+        prefix_token_count: 4,
+        load_factor: 1.25,
+    };
+    let input_ids =
+        json!({"model": "m", "input_ids": (1..=8).collect::<Vec<u32>>(), "stream": false});
+    let text = json!({"model": "m", "text": "Hello world test token Hello world test token", "stream": false});
+    let media = json!({"model": "m", "input_ids": (1..=8).collect::<Vec<u32>>(),
+        "image_data": "x.png", "stream": false});
+    let prompts = json!({"model": "m", "stream": false,
+        "prompt": ["Hello world test token", "Hello world test token"]});
+    let (atom, vllm) = (BackendType::Atom, BackendType::Vllm);
+    let generate = "/generate";
+    for (policy, kv_events, follow, backend, path, body) in [
+        (
+            agentic.clone(),
+            false,
+            false,
+            atom,
+            generate,
+            input_ids.clone(),
+        ),
+        (agentic.clone(), true, false, atom, generate, input_ids),
+        (
+            prefix_hash.clone(),
+            true,
+            true,
+            atom,
+            generate,
+            text.clone(),
+        ),
+        (prefix_hash, true, true, atom, generate, media),
+        // Only ATOM's encoding is verified; a batch's joined prompts are stored one by one.
+        (agentic.clone(), true, true, vllm, generate, text),
+        (agentic, true, true, atom, "/v1/completions", prompts),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let replies = Arc::new(tokio::sync::Semaphore::new(0));
+        let engine = Router::new().fallback({
+            let replies = replies.clone();
+            move || {
+                let (arrived, replies) = (arrived.clone(), replies.clone());
+                async move {
+                    arrived.send(()).unwrap();
+                    replies.acquire().await.unwrap().forget();
+                    ([(http::header::CONTENT_TYPE, "application/json")], "{}")
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+        let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+        let config = crate::config::RouterConfig {
+            policy,
+            kv_events,
+            backend,
+            disable_retries: true,
+            ..Default::default()
+        };
+        let app = Arc::new(
+            AppContext::from_config(config, 5, pool.handle())
+                .await
+                .unwrap(),
+        );
+        let router: Arc<dyn crate::routers::RouterTrait> = Arc::new(
+            crate::routers::http_router::Router::new(&app)
+                .await
+                .unwrap(),
+        );
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(&url).model_id("m").build());
+        app.worker_registry.register(worker.clone());
+        app.policy_registry.on_worker_added("m", None);
+        let tokenizer: Arc<dyn crate::tokenizer::traits::Tokenizer> =
+            Arc::new(crate::tokenizer::MockTokenizer::new());
+        app.tokenizer_registry
+            .load("mock-id", "m", "mock", || async { Ok(tokenizer) })
+            .await
+            .unwrap();
+        let _publisher = match follow {
+            true => Some(followed(app.kv_event_monitor.as_ref().unwrap(), &url).await),
+            false => None,
+        };
+        let request = InferenceEnvelope::parse(
+            path.parse().unwrap(),
+            json_headers(),
+            Bytes::from(body.to_string()),
+            &app,
+        )
+        .await
+        .unwrap();
+        let routed_app = app.clone();
+        let response =
+            tokio::spawn(async move { router.route_inference(request, &routed_app).await });
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let in_flight = (worker.prefill_tokens(), worker.load());
+        assert_eq!(in_flight, (0, 1), "{kv_events} {backend:?} {body}");
+        replies.add_permits(1);
+        let response = tokio::time::timeout(wait, response).await.unwrap().unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        server.abort();
     }
 }
 
@@ -1716,6 +1956,66 @@ async fn chat_tokens_differ_by_image_url_under_a_real_template() {
     }
     assert_ne!(tokens[0], tokens[1]);
     assert_eq!(tokens[0], tokens[2]);
+}
+
+/// On ATOM, a chat's `n` asks for samples of one prompt, so its encoded tokens stay the
+/// engine's; a `/v1/completions` prompt array's tokens encode its joined prompts, never
+/// stored as one.
+#[tokio::test]
+async fn a_chat_with_n_keeps_engine_ids_and_a_prompt_array_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = qwen2_vl_tokenizer(dir.path());
+    let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+    let config = crate::config::RouterConfig {
+        policy: crate::config::PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 120,
+            max_tree_size: 1 << 20,
+        },
+        backend: crate::config::BackendType::Atom,
+        ..Default::default()
+    };
+    let app = AppContext::from_config(config, 5, pool.handle())
+        .await
+        .unwrap();
+    let source = source.as_str();
+    let tokenizer: Arc<dyn crate::tokenizer::traits::Tokenizer> =
+        Arc::new(crate::tokenizer::HuggingFaceTokenizer::from_file(source).unwrap());
+    app.tokenizer_registry
+        .load("qwen2-vl-id", "m", source, || async { Ok(tokenizer) })
+        .await
+        .unwrap();
+    for (route, body, aligned) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": "m", "n": 2, "messages": [{"role": "user", "content": "0123"}]}),
+            true,
+        ),
+        (
+            "/v1/completions",
+            json!({"model": "m", "prompt": ["0123", "4567"]}),
+            false,
+        ),
+    ] {
+        let sent = serde_json::to_vec(&body).unwrap();
+        let parsed = ParsedInference::parse(route, &sent).unwrap();
+        let routing = IngressRouting::new(&app);
+        let (metadata, tokens) = app
+            .prepare_pool
+            .submit(app.prepare_pool.prepare_deadline(), move |ctx| {
+                routing.prepare(&parsed, &sent, ctx)
+            })
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.batch_size, Some(2), "{route}");
+        let tokens = tokens.unwrap();
+        assert!(!tokens.is_empty(), "{route}");
+        assert_eq!(tokens.engine_ids().is_some(), aligned, "{route}");
+    }
 }
 
 /// A batch's nested `image_data` counts the items it holds.

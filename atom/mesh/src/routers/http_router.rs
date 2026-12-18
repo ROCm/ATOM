@@ -23,6 +23,7 @@ use crate::{
         ConnectionMode, RetryExecutor, WorkerLoadGuard, WorkerRegistry, WorkerType,
         UNKNOWN_MODEL_ID,
     },
+    kv_events::KvEventMonitor,
     observability::{
         events::{self, Event},
         metrics::{metrics_labels, MeshMetrics},
@@ -34,7 +35,7 @@ use crate::{
             metrics_utils::{error_type_from_status, route_to_endpoint},
             placement_response::placement_err_to_response,
         },
-        ingress::{DpRanked, DP_RANK_HEADER},
+        ingress::{DpRanked, RoutingTokens, DP_RANK_HEADER},
         RouterTrait,
     },
 };
@@ -75,6 +76,8 @@ impl Router {
         descriptor: &RequestDescriptor<'_>,
         planner: &dyn PdPlanner,
         policy: Arc<dyn crate::policies::LoadBalancingPolicy>,
+        // The rank's KV event monitor, and the tokens it can match the prompt's blocks by.
+        kv_watch: Option<(&KvEventMonitor, &[u32])>,
     ) -> Response {
         use super::comm::error::IngressError;
         let metadata = &request.metadata;
@@ -102,6 +105,16 @@ impl Router {
         );
         let load = WorkerLoadGuard::new(worker.clone(), Some(&request.headers))
             .with_prefill_tokens(prefill_tokens);
+        // Non-streaming: held only while the rank's KV event can release it, as the first
+        // frame comes after the whole decode.
+        let charge = load.prefill_charge();
+        if !descriptor.stream
+            && !kv_watch.is_some_and(|(monitor, tokens)| {
+                monitor.watch_prefill(worker.url(), tokens, &charge)
+            })
+        {
+            charge.release();
+        }
         let mut headers = match header_utils::inference_request_headers(
             &request.headers,
             metadata.route,
@@ -498,7 +511,15 @@ impl RouterTrait for Router {
             &self.retry_config,
             |_| async {
                 let response = self
-                    .send_inference_once(&request, &descriptor, &planner, policy.clone())
+                    .send_inference_once(
+                        &request,
+                        &descriptor,
+                        &planner,
+                        policy.clone(),
+                        app.kv_event_monitor
+                            .as_deref()
+                            .zip(tokens.as_ref().and_then(RoutingTokens::engine_ids)),
+                    )
                     .await;
                 MeshMetrics::record_router_upstream_response(
                     metrics_labels::ROUTER_HTTP,

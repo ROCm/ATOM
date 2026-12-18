@@ -445,7 +445,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::WORKER_PREFILL_TOKENS,
         kind: MetricKind::Gauge,
-        help: "Tokens charged to a worker (url@rank) whose prefill has not finished: the policy's uncached estimate when it gives one (agentic), else the whole prompt; only P/D prefills (HTTP and gRPC) and streaming HTTP, ext-proc and gRPC single-worker requests with counted or estimated tokens are charged",
+        help: "Tokens charged to a worker (url@rank) whose prefill has not finished: the policy's uncached estimate when it gives one (agentic), else the whole prompt; P/D prefills (HTTP and gRPC), streaming HTTP, ext-proc and gRPC single-worker requests, and non-streaming ones on an ATOM backend for a single (non-batch) prompt without media and with a full block whose routing tokens are input_ids or encoded with special tokens (not prefix_hash's), on a rank whose KV events are followed, released when the rank stores the last one (other non-streaming requests are not charged), with counted or estimated tokens",
         status: MetricStatus::Active,
     },
     MetricSpec {
