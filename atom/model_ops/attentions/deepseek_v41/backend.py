@@ -713,6 +713,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             "DeepSeek-V4.1's arena and runner-held buffers sit outside what "
             "a release frees"
         )
+    @property
+    def has_private_kv_pools(self) -> bool:
+        return self.cache is not None
+
+    def clear_private_kv_pools(self) -> None:
+        self.cache.clear()
 
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and

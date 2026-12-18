@@ -457,20 +457,93 @@ def _report_weights_on_device(runner):
     runner.model = SimpleNamespace(parameters=lambda: [SimpleNamespace(is_cuda=True)])
 
 
-def test_wake_recaptures_with_only_a_resident_v4_kv_plane():
+@pytest.mark.parametrize("backend", ["v4", "v41"])
+def test_wake_recaptures_with_only_a_resident_native_cache(backend):
     runner = _Runner(enforce_eager=False, keep_resident=False)
     _report_weights_on_device(runner)
     del runner.kv_cache
+    with atom_without_aiter() as load:
+        if backend == "v4":
+            cls = load(
+                "atom.model_ops.attentions.deepseek_v4_attn"
+            ).DeepseekV4AttentionMetadataBuilder
+            owner = object.__new__(cls)
+            owner.model_runner = runner
+        else:
+            cls = load(
+                "atom.model_ops.attentions.deepseek_v41.backend"
+            ).DeepseekV41MetadataBuilder
+            owner = object.__new__(cls)
+            owner.cache = None
+    runner.attn_metadata_builder = owner
     runner._graphs_released_for_sleep = True
     runner._recapture_cudagraphs_if_needed()
     assert runner.captures == 0
-    runner.v4_kv_plane = torch.zeros(8)
+    if backend == "v4":
+        runner.v4_kv_plane = torch.zeros(8)
+    else:
+        owner.cache = object()
     runner._recapture_cudagraphs_if_needed()
     assert runner.captures == 1
     runner.kv_cache = None
     runner._graphs_released_for_sleep = True
     runner._recapture_cudagraphs_if_needed()
     assert runner.captures == 1
+
+
+def test_clear_resident_v4_cache_restores_index_and_state():
+    with atom_without_aiter() as load:
+        cls = load(
+            "atom.model_ops.attentions.deepseek_v4_attn"
+        ).DeepseekV4AttentionMetadataBuilder
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    del runner.kv_cache
+    builder = runner.attn_metadata_builder = object.__new__(cls)
+    builder.model_runner = runner
+    builder._plane_fields = [SimpleNamespace(bytes_per_entry=1)] * 2
+    builder._indexer_fp4 = True
+    runner.v4_kv_plane, runner.v4_kv_plane_rope = torch.ones(2, 8).unbind()
+    runner.v4_csa_idx_kv, runner.v4_csa_idx_kv_scale = torch.ones(2, 4).unbind()
+    runner.v4_state_pool = torch.ones(8)
+    score = runner.v4_kv_plane[:2]
+    runner.v4_state_arena = SimpleNamespace(
+        refill_live=lambda: score.fill_(-float("inf"))
+    )
+    runner.clear_kv_cache()
+    assert score.isneginf().all()
+    for value in (
+        runner.v4_kv_plane[2:],
+        runner.v4_kv_plane_rope,
+        runner.v4_csa_idx_kv,
+        runner.v4_csa_idx_kv_scale,
+        runner.v4_state_pool,
+    ):
+        assert not value.count_nonzero()
+
+
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+def test_clear_v41_cache_matches_fresh_allocation(kv_dtype):
+    from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+
+    with atom_without_aiter() as load:
+        cache_cls = load(
+            "atom.model_ops.attentions.deepseek_v41.cache"
+        ).PagedAttentionCache
+        cls = load(
+            "atom.model_ops.attentions.deepseek_v41.backend"
+        ).DeepseekV41MetadataBuilder
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    builder = runner.attn_metadata_builder = object.__new__(cls)
+    geometry = V41PoolGeometry(1, ((0, 2),), 128, 128, 512, 128, kv_dtype=kv_dtype)
+    cache = builder.cache = cache_cls(geometry, 2, 1, "cpu")
+    expected = [t.clone() for t in cache.allocations]
+    for t in cache.allocations:
+        t.fill_(5)
+    runner.kv_cache.fill_(7)
+    runner.clear_kv_cache()
+    assert not runner.kv_cache.count_nonzero()
+    for kept, fresh in zip(cache.allocations, expected, strict=True):
+        assert torch.equal(kept, fresh)
 
 
 def test_default_wake_recaptures_the_graphs_it_released():

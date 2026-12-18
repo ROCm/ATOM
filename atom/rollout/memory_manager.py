@@ -217,7 +217,7 @@ class MemoryManagerMixin:
         private = builder.has_private_kv_pools
         if private:
             builder.clear_private_kv_pools()
-        kv = self.kv_cache
+        kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
         if kv is not None:
