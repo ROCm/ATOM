@@ -72,14 +72,11 @@ ARG ROCM_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
 # as --extra-index-url when resolving packages whose only home is the AMD
 # channel (e.g. torch's Requires-Dist: triton==<local rocm version>).
 ENV ROCM_INDEX_URL=${ROCM_INDEX_URL}
-# Every ROCm component above is an ARG, so a future ROCm line (10.1 and on)
-# is a set of --build-arg values -- a base version, an index URL -- and not a
-# new stage. The nightly channel prunes old date-stamped builds, so such a
-# line has to resolve its versions at build time rather than pin them.
-#
-# Note the torch trio is pinned separately from the SDK: one nightly date
-# publishes several torch lines side by side (2.13, 2.14, 2.15, 2.16.0a0 against
-# the same SDK), so the SDK version alone does not determine them.
+# Every ROCm component above is an ARG, so moving the pin is a set of
+# --build-arg values -- an index URL, exact versions -- and not a new stage.
+# The torch trio is pinned separately from the SDK: a channel can publish
+# several torch lines against one SDK, so the SDK version alone does not
+# determine them.
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -185,9 +182,9 @@ RUN ln -s ${ROCM_HOME} /opt/rocm
 # host writes those signals through the BAR, and a tool's host atomics on them
 # are not atomic over PCIe. rocprofiler-register attaches on import of torch, so
 # a torch stack silently loses the optimisation even where DEBUG_CLR_DEV_SIGNALS
-# defaults on -- measured on 10.3.0a20261118 and 10.3.0rc0: queue signals 0
-# (profiler tool: 1) by default, 1 once this is 0. docker-release.yaml passes 0 so the image
-# carries the fix. Anything that needs rocprof/kineto sets 1 at runtime: an
+# defaults on -- measured on 10.3.0rc0: queue signals 0 (profiler tool: 1) by
+# default, 1 once this is 0. docker-release.yaml passes 0 so the image carries
+# the fix. Anything that needs rocprof/kineto sets 1 at runtime: an
 # ATOM server with --torch-profiler-dir does it for its own workers
 # (atom/process_env.py torch_profiler_env); under the vLLM / SGLang plugins the
 # host starts the workers, so a profiling user sets it there. At 0 a torch
@@ -323,17 +320,12 @@ RUN if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
 # build overflows it under another: ROCm/aiter#8266 reports gfx950
 # FF-A16W16-fused tiles needing 168864 B against a 163840 B limit. So take a
 # build AITER exercises in its own CI rather than whichever one the SDK channel
-# happened to produce that night.
+# ships.
 #
-# The index is per line: release_0914/rocm-7.2.0 for a rocm/pytorch base,
-# release-1031/rocm-10.3.0 for the ROCm 10 line. The 1031 release went public
-# on the release-1031 index (hyphen; the release_1031 the line first pinned
-# against was pre-release staging and is gone entirely), every ROCm subdir
-# 7.0.0 through 10.3.0 carrying the same git24d5394c build; rocm-10.3.0 matches
-# the line's SDK and is where AITER's own install_triton.sh resolves on it. The
-# ROCm 10 line used to be excluded from pinning entirely, which left it on the
-# SDK channel's nightly Triton -- same 3.9 series, but a build nobody had run
-# AITER against.
+# The index subdir follows the base's ROCm: rocm-7.2.0 for a rocm/pytorch base,
+# rocm-10.3.0 for the ROCm 10 line (docker-release.yaml passes it). Every subdir
+# of release-1031 carries the same git24d5394c build; rocm-10.3.0 is where
+# AITER's own install_triton.sh resolves on the ROCm 10 line.
 ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-7.2.0/simple/"
 ARG TRITON_PIN_VERSION="3.9.0+amd.rocm7.2.0.git24d5394c"
 ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git24d5394c"
@@ -798,7 +790,7 @@ ARG LMCACHE_WHEEL_SHA256=68c0f6870c82497b4a1fef5c365960119bedfe66715a410457ae45e
 # backend predicate is overridden only in the validation process below.
 # Two install paths, because the published wheel targets one ABI: its filename
 # pins rocm7.2.4 / torch 2.10, which is what the apt base image ships but not
-# the pip SDK's (torch 2.11 on ROCm 10.0, 2.13 on the 10.1 nightly), and the
+# the pip SDK's (torch 2.14 on the ROCm 10 line), and the
 # validation below asserts that exact version string. LMCache publishes no
 # ROCm 10 wheel today -- every rocm asset on their releases, up to v0.5.5rc7,
 # is built for ROCm 7.2 -- so the ROCm 10 line keeps building the HIP cuda_ops
@@ -806,13 +798,9 @@ ARG LMCACHE_WHEEL_SHA256=68c0f6870c82497b4a1fef5c365960119bedfe66715a410457ae45e
 # is set only by the rocm10-base stage and inherited through the image, so it
 # tells the two apart. Collapse this back to one path once a matching wheel
 # exists.
-# v0.4.5 pins -std=c++17 on most of its extensions. torch 2.14's ATen headers
-# use C++20 requires-clauses to separate overloads that differ only in return
-# type (TensorBase.h: symint::sizes), so c++17 compiles them as a redefinition
-# and the build dies in torch's own header. From v0.5.0 the ROCm build profile
-# passes no -std at all and inherits torch's default, which is c++20
-# (cpp_extension.py: common_cflags). v0.5.6 also matches the wheel the ROCm 7
-# line installs (0.5.6.dev139), so the two paths stop drifting apart.
+# At least v0.5.0: earlier releases pin -std=c++17, and torch 2.14's ATen
+# headers need C++20 (requires-clauses in TensorBase.h); from v0.5.0 the ROCm
+# build inherits torch's c++20. v0.5.6 matches the wheel path's 0.5.6.dev139.
 ARG LMCACHE_TAG=v0.5.6
 RUN --mount=type=bind,from=lmcache_wheel,target=/tmp/lmcache-wheel \
     if [ -z "${ROCM_HOME}" ]; then \
@@ -868,12 +856,9 @@ RUN --mount=type=bind,from=lmcache_wheel,target=/tmp/lmcache-wheel \
           # common.txt pins prometheus_client<=0.24.1, downgrading ATOM's required
           # >=0.25; restore ATOM's pin (lmcache only uses it for optional metrics).
           "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
-          # The extension is lmcache.cuda_ops, which is what the wheel branch
-          # above and .github/scripts/validate_lmcache_wheel_for_atom.py already
-          # assert; it was lmcache.c_ops up to v0.4.x and no alias was left
-          # behind. Import rather than glob a path: an editable install is free
-          # to keep the .so outside the source tree, and __file__ is the check
-          # that actually matters -- a python fallback would not end in .so.
+          # Import rather than glob a path: an editable install is free to keep
+          # the .so outside the source tree, and __file__ is the check that
+          # matters -- a python fallback would not end in .so.
           "${VENV_PYTHON}" -c "import torch; \
       torch.cuda.is_available = lambda: True; \
       import lmcache, lmcache.cuda_ops; \
@@ -962,10 +947,7 @@ print('component imports ok: mori, atom (aiter needs a GPU: runtime-only; amdsmi
 # Guarantee the pinned Triton survived every install above: re-pin if
 # something pulled a different one, then assert the exact version or fail the
 # build -- the image must never silently ship a Triton the prebuilt kernels
-# were not compiled against. The rocm10-base exclusion is gone with its reason:
-# it existed because this re-pin would have force-reinstalled a rocm7.2.0
-# wheel onto the ROCm 10 stack, and the workflow now passes each line's own
-# index and versions.
+# were not compiled against.
 ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-7.2.0/simple/"
 ARG TRITON_PIN_VERSION="3.9.0+amd.rocm7.2.0.git24d5394c"
 ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git24d5394c"

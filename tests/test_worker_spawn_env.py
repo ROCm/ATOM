@@ -62,6 +62,13 @@ def _rocm_root(tmp_path, version):
     return str(tmp_path)
 
 
+def _no_pip_sdk(monkeypatch):
+    def version(dist):
+        raise process_env.importlib.metadata.PackageNotFoundError(dist)
+
+    monkeypatch.setattr(process_env.importlib.metadata, "version", version)
+
+
 class _Recorder:
     """A multiprocessing context whose processes only note the value of the
     variable as ``start()`` is called."""
@@ -158,13 +165,6 @@ def test_rocm_major_version_prefers_the_pip_sdk(monkeypatch, tmp_path, sdk):
     )
     monkeypatch.setenv("ROCM_PATH", _rocm_root(tmp_path, "7.2.4"))
     assert rocm_major_version() == 10
-
-
-def _no_pip_sdk(monkeypatch):
-    def version(dist):
-        raise process_env.importlib.metadata.PackageNotFoundError(dist)
-
-    monkeypatch.setattr(process_env.importlib.metadata, "version", version)
 
 
 def test_torch_profiler_env_turns_the_images_zero_back_on(monkeypatch, caplog):

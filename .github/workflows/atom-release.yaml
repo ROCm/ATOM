@@ -94,7 +94,7 @@ on:
         required: false
         default: ''
       flavors:
-        description: 'Which ROCm line to release (one line is live; the choice is kept so the input stays stable for callers)'
+        description: 'Which ROCm line to release (one line is live)'
         type: choice
         default: 'rocm10'
         options:
@@ -174,16 +174,14 @@ jobs:
       max-parallel: 1
       fail-fast: false
       matrix:
-        # One live line, so the matrix is a single entry. It stays a matrix
-        # because every step below is written against matrix.flavor, and
-        # because a second line reappearing is a one-line change here.
+        # One live line; a matrix still, because every step below is written
+        # against matrix.flavor.
         flavor: ['rocm10']
 
     env:
       BUILD_REF: ${{ inputs.commit || github.ref }}
-      # Bare latest: the ROCm 10 line is the stable line now, and the nightly
-      # workflow publishes the stable line unsuffixed. There is no
-      # latest-rocm10.3 to pull -- the suffix disappeared with the promotion.
+      # Bare latest: docker-release publishes the stable (ROCm 10) line
+      # unsuffixed.
       BUILD_IMAGE: ${{ inputs.build_image || 'rocm/atom-dev:latest' }}
       ADD_DATE_STAMP: ${{ inputs.add_date_stamp || false }}
       DRAFT: ${{ inputs.draft || false }}
@@ -256,7 +254,7 @@ jobs:
           ROCM_VER=$(docker exec "atom_build_${{ matrix.flavor }}" bash -c 'cat /opt/rocm/.info/version 2>/dev/null' | tr -d '[:space:]')
           if [ -z "${ROCM_VER}" ]; then
             # ROCm 10's pip SDK names its version in rocm-sdk-core
-            # (10.3.0a20261118 -> 10.3.0). Not torch.version.hip: that is HIP's
+            # (10.3.0rc0 -> 10.3.0). Not torch.version.hip: that is HIP's
             # own version, 7.18 on ROCm 10.3.
             ROCM_VER=$(docker exec "atom_build_${{ matrix.flavor }}" bash -c \
               'python3 -c "import importlib.metadata as m, re; print(re.match(r\"\d+\.\d+\.\d+\", m.version(\"rocm-sdk-core\")).group())" 2>/dev/null' | tr -d '[:space:]')
@@ -480,9 +478,8 @@ jobs:
           # whoever pulls the missing one silently gets another line's wheel.
           # Uploading as each flavor finished would put exactly that
           # half-release in front of users for as long as the rest takes.
-          # One live line, so every value that used to mean "the whole set"
-          # now means the same single flavor. 'both' is still accepted because
-          # callers and the default below still spell it.
+          # One live line: 'both' (still passed by atom-release-automation.yaml)
+          # and an empty value mean that line.
           case "${FLAVORS}" in
             rocm10|both|'') expected=1; want="rocm10" ;;
             *) echo "Unexpected flavors value: ${FLAVORS}"; exit 1 ;;

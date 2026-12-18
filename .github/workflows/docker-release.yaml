@@ -76,16 +76,8 @@ on:
 # The one live line, defined once for the whole workflow. It owns the unsuffixed
 # tags (latest, nightly_<ts>, vllm-latest, sglang-latest) because it is the
 # stable line; nothing else is built unless base_image_override names an image.
-#
-# This was two lines until now, rocm7 alongside a suffixed ROCm 10 one. The
-# ROCm 10 line took over as stable and the ROCm 7 line stopped being built,
-# which is exactly the promotion the two-value design was written for -- the
-# suffix is not renamed, it disappears, because a stable line publishes
-# unsuffixed tags.
-#
-# Named for the major only, the way rocm7 was: the suffix/name agreement check
-# below only fires on a name carrying a minor (rocm[0-9]*.[0-9]*), and a stable
-# line has no suffix for it to disagree with anyway.
+# Named for the major only: the suffix/name agreement check below only fires on
+# a name carrying a minor (rocm[0-9]*.[0-9]*), and a stable line has no suffix.
 env:
   LINE_STABLE: rocm10
 
@@ -219,21 +211,11 @@ jobs:
             rocm10)
               # rocm10-base is a stage inside atom_release.dockerfile, not an
               # image to pull: the ROCm 10 stack is assembled from an AMD wheel
-              # channel on plain ubuntu:24.04.
-              #
-              # The ROCm 7 line that used to live here built on
-              # rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0.
-              # It is no longer a line; pass that reference to
-              # base_image_override to build on it one-off.
-              #
-              # The pin is a release candidate, 10.3.0rc0, deliberately: the
-              # device-memory queue signal work (rocm-systems #12988/#13424/
-              # #13507) is in no GA release yet -- 10.2 GA does not carry it --
-              # and rc0 also carries #15732 (no queue on every visible GPU at
-              # init; without it TP8 decode on MI355X runs 4-100x slower) and
-              # #16927 (pageable H2D copies no longer wait for the whole stream).
-              # It is the ROCm build UFB's ATOM image ships. See the ROCm 10
-              # comment in docker/atom_release.dockerfile.
+              # channel on plain ubuntu:24.04. Pinned to a release candidate,
+              # 10.3.0rc0, deliberately: why is the version-policy comment in
+              # docker/atom_release.dockerfile. For a one-off ROCm 7 build pass
+              # rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0
+              # to base_image_override.
               BASE_IMAGE="rocm10-base"
               EXTRA_BUILD_ARGS="--build-arg ROCM_INDEX_URL=https://rc.repo.amd.com/rocm/whl-next/"
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg ROCM_SDK_VERSION=10.3.0rc0"
@@ -254,17 +236,8 @@ jobs:
               # redefinition. Nothing is lost by skipping it: the pip SDK ships
               # librccl.so.1 and rccl/rccl.h, and the image keeps those.
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg BUILD_RCCL=0"
-              # Triton is pinned to the build AITER is tuned against, not left
-              # to the SDK channel's build. AITER's gfx950 FF-A16W16-fused
-              # configs overflow LDS and fail with OutOfResources on a Triton
-              # they were not tuned for (ROCm/aiter#8266 retunes them for this
-              # build). The 1031 release went public on the release-1031 index
-              # -- hyphen; the release_1031 this line first pinned against was
-              # pre-release staging and is gone entirely -- every ROCm subdir
-              # 7.0.0 through 10.3.0 carrying the same git24d5394c build.
-              # rocm-10.3.0 matches the line's SDK and is where AITER's own
-              # install_triton.sh resolves on it (torch depends on the pip rocm
-              # metapackage, so the script's ROCm probe sees 10.3.0).
+              # Triton: the build AITER is tuned against, not the SDK channel's
+              # (see the Triton pin in docker/atom_release.dockerfile).
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg TRITON_INDEX_URL=https://pypi.amd.com/triton/release-1031/rocm-10.3.0/simple/"
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg TRITON_PIN_VERSION=3.9.0+amd.rocm10.3.0.git24d5394c"
               EXTRA_BUILD_ARGS="${EXTRA_BUILD_ARGS} --build-arg TRITON_KERNELS_PIN_VERSION=1.0.0+amd.rocm10.3.0.git24d5394c"
@@ -302,13 +275,10 @@ jobs:
           } >> "${GITHUB_ENV}"
 
       - name: Build Docker image
-        # 180 was sized for the ROCm 7 line, which started from a ready-made
-        # rocm/pytorch image. The ROCm 10 line assembles the SDK from wheels
-        # (~4 GB) and builds AITER from source for both arches, which alone ran
-        # 114 min locally; an uncached build timed out at 180. Only the first
-        # build pays it: every version is pinned now, so the rocm10-base and
-        # build_aiter layers are cache-stable and a daily run re-does just the
-        # atom_image stage, which is what CACHEBUST invalidates.
+        # The ROCm 10 line assembles the SDK from wheels (~4 GB) and builds
+        # AITER from source for both arches (114 min alone, uncached). Only a
+        # cold build needs this: every version is pinned, so a daily run
+        # rebuilds just the atom_image stage that CACHEBUST invalidates.
         timeout-minutes: 300
         run: |
           ATOM_COMMIT="${{ inputs.atom_commit || env.ATOM_COMMIT }}"

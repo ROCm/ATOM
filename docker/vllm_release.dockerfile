@@ -136,8 +136,7 @@ RUN echo "========== [OOT 2/7] Verify base packages (atom/aiter/mori) ==========
 # amd-smi comes in two shapes. The rocm/pytorch apt images ship
 # /opt/rocm/share/amd_smi as a buildable project; the pip SDK ships the same
 # directory from 10.1 on but without pyproject.toml or setup.py, so there is
-# nothing for pip to build and the old `next(...)` raised StopIteration -- which
-# is how the ROCm 10 line failed here the first time it built this image.
+# nothing for pip to build.
 #
 # The package itself is there either way, and the SDK's copy is the one matched
 # to the libamd_smi.so the SDK ships, so when there is no metadata to build
