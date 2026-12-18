@@ -597,15 +597,24 @@ def test_canonical_tool_parameters_keeps_what_holds_together(schema):
 
 def test_canonical_tool_parameters_reads_a_long_ref_once():
     # Each ref was kept as every prefix of its path: one entering 20,000
-    # anyOfs, in a literal, built 2e8 entries. A ref past 4 KiB reads as
-    # unresolved, as `_pointer` reads it, so the lone branch still collapses.
-    long_ref = {"$ref": "#/" + "/".join(["anyOf", "0"] * 20_000)}
+    # anyOfs, in a literal, built 2e8 entries. Read once, of any length, as
+    # the grammar's readers follow it, it keeps the branch it points into.
+    schema = {
+        "default": {"$ref": "#/" + "/".join(["anyOf", "0"] * 20_000)},
+        "anyOf": [{"type": "integer"}],
+    }
     start = time.monotonic()
-    out = normalization.canonical_tool_parameters(
-        {"default": long_ref, "anyOf": [{"type": "integer"}]}
-    )
+    assert normalization.canonical_tool_parameters(schema) == schema
     assert time.monotonic() - start < 1
-    assert out == {"default": long_ref, "type": "integer"}
+
+
+def test_canonical_tool_parameters_reads_a_percent_encoded_ref():
+    # `#%2F$defs%2FL%2FanyOf%2F0` is `#/$defs/L/anyOf/0`, as `_pointer` reads it.
+    schema = {
+        "properties": {"v": {"$ref": "#%2F$defs%2FL%2FanyOf%2F0"}},
+        "$defs": {"L": {"anyOf": [{"type": "integer"}]}},
+    }
+    assert normalization.canonical_tool_parameters(schema) == schema
 
 
 def test_canonical_tool_parameters_reads_each_type_once():

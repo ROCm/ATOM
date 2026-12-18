@@ -144,20 +144,32 @@ def recursion_budget():
     return [_RECURSION_BUDGET]
 
 
-def _pointer(ref, root):
-    """What a local ``$ref`` (``#`` or ``#/a/b``) names in ``root``, or None."""
-    if not isinstance(ref, str) or not ref.startswith("#") or len(ref) > 4096:
-        return None  # shortcut: a longer ref reads as unresolved, so as ending
-    # RFC 6901 section 6: the fragment is percent-decoded before it is read
-    # as a pointer, so `#%2F$defs%2FN` is `#/$defs/N`.
+def local_ref_path(ref) -> list[str] | None:
+    """The segments a local ``$ref`` (``#`` or ``#/a/b``) names from the root,
+    or None for any other ref (an ``$anchor``, another document). RFC 6901
+    section 6: the fragment is percent-decoded before it is read as a
+    pointer, so `#%2F$defs%2FN` is `#/$defs/N`."""
+    if not isinstance(ref, str) or not ref.startswith("#"):
+        return None
     pointer = unquote(ref[1:])
     if not pointer:
-        return root
+        return []
     if not pointer.startswith("/"):
+        return None
+    return [
+        part.replace("~1", "/").replace("~0", "~") for part in pointer[1:].split("/")
+    ]
+
+
+def _pointer(ref, root):
+    """What a local ``$ref`` (``#`` or ``#/a/b``) names in ``root``, or None."""
+    if isinstance(ref, str) and len(ref) > 4096:
+        return None  # shortcut: a longer ref reads as unresolved, so as ending
+    path = local_ref_path(ref)
+    if path is None:
         return None  # an $anchor: unresolved, so read as ending
     node = root
-    for part in pointer[1:].split("/"):
-        part = part.replace("~1", "/").replace("~0", "~")
+    for part in path:
         if not isinstance(node, dict) or part not in node:
             return None  # into a list too: unresolved, so read as ending
         node = node[part]
@@ -347,12 +359,10 @@ def canonical_tool_parameters(schema):
         if isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, dict):
-            ref = node.get("$ref")
-            # A longer ref reads as unresolved (`_pointer`): it names no branch.
-            if isinstance(ref, str) and ref.startswith("#/") and len(ref) <= 4096:
-                at = pointed
-                for part in unquote(ref[2:]).split("/"):
-                    at = at.setdefault(part.replace("~1", "/").replace("~0", "~"), {})
+            # Every local ref, of any length or spelling, as the grammar follows it.
+            at = pointed
+            for part in local_ref_path(node.get("$ref")) or ():
+                at = at.setdefault(part, {})
             stack.extend(node.values())
     return _canonical(schema, pointed)
 
