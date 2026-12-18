@@ -49,7 +49,7 @@ STATE_KEYS = (
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
     "_kv_staging_reserve", "_num_send_workers", "_cuda_device", "_transfers_state",
-    "_unpulled_source_timeout_s",
+    "_unpulled_source_timeout_s", "dp_size",
     "_has_slot_regions", "_slot_region_consumer_indices", "_slot_region_tp_segments",
     "_slot_region_tp_replicated",
 )  # fmt: skip
@@ -330,8 +330,8 @@ def stage_class():
             self._send_process.saved(entries)
 
         def await_release(self, transfer_ids: list) -> None:
-            # The send process hears the releases, and the write requests
-            # that stop the wait for them.
+            # The send process hears the releases, the write requests that
+            # stop the wait for them, and the other stages' answers.
             self._send_process.awaited(transfer_ids)
 
         def get_finished(self):
@@ -469,6 +469,13 @@ def _connector_class():
                 return super()._execute_transfer(request_data)
             finally:
                 vars(transfer).clear()
+
+        def _holds_source(self, transfer_id, deadline) -> bool:
+            # The stage's READY is its word here: a transfer waits for it and
+            # fails without it (`_get_kv_cache_ready_event`), and it is dropped
+            # with the source, on its release or when it is given back. The
+            # stage's AWAITED may come behind a later forward's READY.
+            return True
 
         def _get_kv_cache_ready_event(self, req_id):
             timeout_s = mc.PREFILL_LOOKUP_TIMEOUT

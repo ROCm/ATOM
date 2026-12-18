@@ -96,6 +96,8 @@ def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c._kv_ready_done_event = None
     c._pending_chunked_requests = []
     c._completion_lock = threading.Lock()
+    c._source_life = mc._SourceLife()
+    c._released_transfers = {}
     c._pending_recv_acks = {}
     c._pending_recv_stall_watch = {}
     c._held_failures = {}

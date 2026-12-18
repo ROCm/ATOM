@@ -1126,7 +1126,7 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
         assert landed and write_dones == [write_done(FIRST[0], True, landed)]
         assert sent
         h.check(SRC, DST)
-        assert not released, "stage 0 frees its pages on release only"
+        assert not released, "stage 0 frees its pages on the releases, not its write"
         for _ in range(5):  # four decode ranks and a duplicate
             decode.send_multipart([mc.MSG_RELEASE, release])
         decode.send_multipart([mc.MSG_GET_META])  # answered after the releases
@@ -1154,9 +1154,14 @@ def test_the_stage_tells_its_send_process_which_prefills_wait_for_a_release():
 def test_the_send_process_gives_back_a_pp_prefill_no_decode_rank_releases(
     monkeypatch,
 ):
-    # It hears the releases and the write requests, so the wait is its own; a
-    # source it gives back reaches the stage as a release does.
-    c = as_child(Harness(FIRST, 0), monkeypatch, ready=())
+    # It hears the releases, the write requests and the other stages' answers,
+    # so the wait is its own; a source it gives back reaches the stage as a
+    # release does, and goes with the stage's READY, which a transfer needs.
+    c = as_child(Harness(FIRST, 0), monkeypatch)
+    to_stages = []
+    c._send_on_socket = lambda addr, parts, repeat=1: to_stages.append(
+        (addr, parts[0], msgpack.loads(parts[1]))
+    )
     now = [1000.0]
     monkeypatch.setattr(mc.time, "monotonic", lambda: now[0])
     reader, writer = multiprocessing.Pipe(duplex=False)
@@ -1166,9 +1171,38 @@ def test_the_send_process_gives_back_a_pp_prefill_no_decode_rank_releases(
 
     now[0] += c._unpulled_source_timeout_s
     c._retire_unpulled_sources()  # its write listener's turn
+    listeners = [f"tcp://{c.local_ip}:{c._side_channel_port + s}" for s in (1, 2, 3)]
+    assert sorted(to_stages) == [
+        (addr, mc.MSG_RETIRE_SOURCE, {"transfer_ids": ["xfer-a"]}) for addr in listeners
+    ], "the stage's DP size crossed too: its stages are that many ports apart"
+    assert c._done_ids == [] and c._ready.wait("xfer-a", 0), "they may still write it"
+    for stage in (1, 2, 3):  # their answers, on its listener
+        c._record_stage_retired(["xfer-a"], stage)
     assert c._done_ids == ["xfer-a"] and not c.done_sending
+    assert not c._ready.wait("xfer-a", 0)
     c._record_release("xfer-a", 1)  # a decode rank that comes after all
     assert c._done_ids == ["xfer-a"]
+
+
+def test_a_later_stage_s_send_process_answers_stage_0_and_drops_its_ready(
+    monkeypatch,
+):
+    # Stage 0 gives the source back: this stage's send process refuses its
+    # write requests from here on, and one that still comes once that is
+    # forgotten finds no READY to send on.
+    c = as_child(Harness(LAST, 0), monkeypatch)
+    to_stages = []
+    c._send_on_socket = lambda addr, parts, repeat=1: to_stages.append(
+        (addr, parts[0], msgpack.loads(parts[1]))
+    )
+
+    c._retire_for_stage_0(["xfer-a"])  # stage 0's word, on its listener
+
+    stage0 = f"tcp://{c.local_ip}:{c._side_channel_port - LAST[0]}"
+    answer = {"transfer_ids": ["xfer-a"], "pp_rank": LAST[0]}
+    assert to_stages == [(stage0, mc.MSG_SOURCE_RETIRED, answer)]
+    assert "xfer-a" in c._source_life.retired
+    assert not c._ready.wait("xfer-a", 0)
 
 
 def test_stage_before_registration_has_nothing_to_send():

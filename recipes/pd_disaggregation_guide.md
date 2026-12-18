@@ -65,12 +65,25 @@ decode: it has the slot of the request it gave back and admits the next one.
 `atom:requests_deferred_free` on the prefill counts the finished requests still
 waiting. The bound covers whole-prompt (non-chunked) transfers: those of a
 prefill that does not hand off early (`ATOM_PD_EARLY_HANDOFF=0`, or a decode
-that cannot take it) and is not asked for chunked transfers. A PP prefill's
-stage 0 frees a request once every decode rank released it, which a decode
-rank does whether its transfer was served or failed; there the bound is on
-those releases, counted from the end of the prefill and again from the end of
-each write request stage 0 served. A chunked transfer gives its source back
-60 s after it finished with no reader left.
+that cannot take it) and is not asked for chunked transfers. A chunked
+transfer gives its source back 60 s after it finished with no reader left.
+
+A PP prefill's stage 0 frees a request once every decode rank released it,
+which a rank does when every stage's write of it ended, served or failed.
+There the bound is on those releases, counted from the end of the prefill and
+again from the end of each write request stage 0 served, so add to the value
+above the longest time another stage may need to finish a write that stage 0
+has finished (the stages write the same request side by side, each behind its
+own send queue). When the bound ends stage 0 refuses the request's later write
+requests, as a TP-TP rank does, and tells the other stages to. It frees the
+request only once each of them answered that no write of it is queued or
+running there, because every stage reads the request's pages: a stage that is
+still writing delays the free, and one that does not answer keeps the request
+held, which the prefill logs after 30 s with the stages it waits for. A value
+too small for a deployment fails requests whose decode still comes, at PP as
+at TP-TP; it never lets a stage send pages that were freed. With stages at a
+TP above 1 a stage-0 rank does not reach its count of releases, so there the
+bound is what frees every request.
 
 ## Decode admission
 
