@@ -34,14 +34,17 @@ def _mtp_weights_quantized(model: str) -> bool:
     Qwen3.8-Flash-Next Quark MXFP4 checkpoint stores the whole MTP head in BF16
     but leaves ``mtp.fc_embedding`` and ``mtp.layers.0.mlp.experts`` off its
     exclude list. The names are the shard index's, else the shard headers'
-    (`safetensors_weight_map`); when neither is readable the configured policy
-    is kept.
+    (`safetensors_weight_map`); when the checkpoint has neither, or they are
+    malformed, the configured policy is kept. An I/O error reading them is
+    raised.
     """
     try:
         names = safetensors_weight_map(model)
-    # No checkpoint or an unreadable file (`OSError`); a corrupt index or shard
-    # header (`ValueError`); an index without ``weight_map`` or not an object.
-    except (OSError, ValueError, KeyError, TypeError):
+    # No checkpoint (`FileNotFoundError`); a corrupt index or shard header
+    # (`ValueError`); an index without ``weight_map`` or not an object. A
+    # checkpoint that is there and fails to read (an I/O error on a network
+    # mount) is not "keep the policy": that `OSError` is the caller's.
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
         return True
     mtp = [n for n in names if n.startswith("mtp.")]
     return not mtp or any("_scale" in n.rsplit(".", 1)[-1] for n in mtp)

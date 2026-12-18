@@ -56,11 +56,10 @@ def verify_shard_files_present(model_name_or_path: str) -> None:
     """Fail early when the shard index references files that are not on disk.
 
     An interrupted download leaves a complete ``model.safetensors.index.json``
-    next to an incomplete set of shards. Without this check the load happily
-    skips every tensor those shards held, and the first symptom is the far
-    downstream "MoE parameter(s) did not receive every routed expert" report --
-    which reads like a loader or quantization bug rather than a missing file.
-    Naming the absent shards here turns that into a one-line diagnosis.
+    next to an incomplete set of shards. The load reads the shards the index
+    names, so without this check it stops at the open of the first absent one,
+    after reading the shards before it, and names that one file. Naming every
+    absent shard here, before any read, turns that into a one-line diagnosis.
 
     No-op for single-file checkpoints, for a bare HF repo id (nothing to stat),
     and for an unreadable index (the existing load path already reports that).
@@ -323,8 +322,8 @@ def load_weights_into_model(
             rewritten[ckpt_name] = rewriter.rewrite(ckpt_name)
         return rewritten[ckpt_name] is not None
 
-    # Cheap stat-only preflight: an incomplete download otherwise surfaces as a
-    # confusing partial-expert-coverage error thousands of tensors later.
+    # Cheap stat-only preflight: an incomplete download otherwise surfaces at
+    # the open of its first absent shard, partway through the load.
     # Skipped under --load_dummy, which never touches the checkpoint.
     if not load_dummy:
         verify_shard_files_present(model_name_or_path)
@@ -345,16 +344,16 @@ def load_weights_into_model(
         # Reject by name before the tensor is materialized. A drafter load reads
         # the whole target checkpoint to pick out the MTP block, so most shards
         # can be skipped without being read at all. Under `--load_dummy` nothing
-        # is loaded, so nothing is wanted -- and the rewriter, which is allowed
-        # to raise on a checkpoint it cannot map, is never consulted.
+        # is loaded, so the iterator is not asked: no shard is looked for, no
+        # header read, no hub id downloaded -- and the rewriter, which is
+        # allowed to raise on a checkpoint it cannot map, is never consulted.
         _t0 = time.perf_counter()
-        for name, weight_tensor in weights_iterator(
-            model_name_or_path,
-            disable_mmap,
-            (lambda _: False) if load_dummy else wants,
-        ):
-            if load_dummy:
-                continue
+        weights = (
+            ()
+            if load_dummy
+            else weights_iterator(model_name_or_path, disable_mmap, wants)
+        )
+        for name, weight_tensor in weights:
             _orig_ckpt_name = name  # preserve for ckpt-side coverage report
             # Normally a cache hit: the iterator just asked. Recomputed only if
             # a caller supplied an iterator that ignores the predicate.
