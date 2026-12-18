@@ -1744,6 +1744,29 @@ class LinearBase(nn.Module):
             envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
         )
 
+    def supports_rows_out(self) -> bool:
+        """`supports_out`, or the per-token FP8 preshuffle GEMM, which writes a
+        dense bf16 `out` (e.g. a row range of a larger buffer) through AITER's
+        `gemm_a8w8_bpreshuffle_out`: the same kernel as the out-of-place call.
+        Separate from `supports_out`, so that its existing callers keep their
+        paths (this GEMM accepts only a dense, 16-byte aligned bf16 `out`).
+        False where an all-reduce follows the GEMM: its result would not be
+        `out`."""
+        if self.tp_dim == 1 and self.tp_size > 1 and self.reduce_results:
+            return False
+        return self.supports_out() or self._per_token_fp8_out()
+
+    def _per_token_fp8_out(self) -> bool:
+        return (
+            not self.runs_bf16
+            and self.native_a8_group_rows is None
+            and not self.is_output_padded
+            and self.bias is None
+            and self.quant_type.value == QuantType.per_Token.value
+            and self.params_dtype == dtypes.fp8
+            and not (use_triton_gemm() and gemm_a8w8_triton is not None)
+        )
+
     @mark_trace
     def forward(
         self,
@@ -1759,7 +1782,7 @@ class LinearBase(nn.Module):
                 "to MXFP4 during online quantization before forward."
             )
         # A quant path that cannot honour out= must not silently ignore it.
-        assert out is None or self.supports_out(), (
+        assert out is None or self.supports_rows_out(), (
             "Linear out= requested but this quant path does not support it "
             f"(quant_type={self.quant_type})."
         )
@@ -1854,13 +1877,24 @@ class LinearBase(nn.Module):
                         dtype=otype,
                     )
                 else:
-                    y = gemm_a8w8_bpreshuffle(
-                        x,
-                        self.weight,
-                        x_scale,
-                        self.weight_scale,
-                        dtype=otype,
-                    )
+                    if out is not None:
+                        # Only this path needs aiter#6437; any other model
+                        # keeps importing on an aiter without it.
+                        from aiter import gemm_a8w8_bpreshuffle_out
+
+                        assert otype == dtypes.bf16, "the FP8 out= GEMM writes bf16"
+                        gemm_a8w8_bpreshuffle_out(
+                            out, x, self.weight, x_scale, self.weight_scale
+                        )
+                        y = out
+                    else:
+                        y = gemm_a8w8_bpreshuffle(
+                            x,
+                            self.weight,
+                            x_scale,
+                            self.weight_scale,
+                            dtype=otype,
+                        )
                     if self.bias is not None:
                         y += self.bias
             elif self.quant_type.value == QuantType.per_1x128.value:

@@ -368,7 +368,16 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
             assert torch.equal(local, groups[4:])
             return groups
 
-        rows = SimpleNamespace(start=4, chunk=4, num_tokens=TOKENS, gather=gather)
+        # The projections as `_SequenceParallel`'s with no all-gather left to
+        # wait for; the reduce-scatter's collective is out of this test.
+        rows = SimpleNamespace(
+            start=4,
+            chunk=4,
+            num_tokens=TOKENS,
+            gather=gather,
+            project_input=lambda proj, x: proj(x),
+            project_scatter=lambda proj, x: proj(x),
+        )
     hidden = torch.zeros(TOKENS, 64, dtype=torch.bfloat16)
     positions = torch.arange(TOKENS)
     out = qa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)

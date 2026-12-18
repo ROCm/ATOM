@@ -260,11 +260,14 @@ def _fake_pending_reduce_scatter(summed, bounds):
 
 
 class _FakeAllGatherWriter:
-    """Checks that the pushed ranges tile this rank's rows as announced."""
+    """Checks that the pushed ranges tile this rank's rows as announced. Before
+    `wait()` the peers' rows of a `finish(wait=False)` result are NaN."""
 
-    def __init__(self, local_rows, num_tokens, pushes, hidden):
+    def __init__(self, local_rows, num_tokens, pushes, hidden, events=None):
         self.buf = torch.full((local_rows, hidden), float("nan"), dtype=torch.float64)
         self.num_tokens, self.pushes, self.pushed = num_tokens, pushes, []
+        self.events = events if events is not None else []
+        self._full = self._out = None
 
     def rows(self, r0, r1):
         return self.buf[r0:r1]
@@ -272,27 +275,56 @@ class _FakeAllGatherWriter:
     def push(self, r0, r1):
         self.pushed.append((r0, r1))
 
-    def finish(self):
+    def finish(self, *, wait=True):
         assert len(self.pushed) == self.pushes
         assert all(a < b for a, b in self.pushed)
         assert all(b0 == a1 for (_, b0), (a1, _) in itertools.pairwise(self.pushed))
         assert self.pushed[0][0] == 0 and self.pushed[-1][1] == self.buf.shape[0]
         # The fake SDMA writer reuses the CPU collective transport.
-        return tp_rows.get_tp_group().all_gather(self.buf, use_custom=True)[
-            : self.num_tokens
-        ]
+        group = tp_rows.get_tp_group()
+        self._full = group.all_gather(self.buf, use_custom=True)[: self.num_tokens]
+        rank, local = qwen4_exp.get_tensor_model_parallel_rank(), self.buf.shape[0]
+        self._out = torch.full_like(self._full, float("nan"))
+        own = slice(rank * local, (rank + 1) * local)
+        self._out[own] = self._full[own]
+        if wait:
+            self.wait()
+        return self._out
+
+    def wait(self):
+        self.events.append(("wait",))
+        self._out.copy_(self._full)
 
 
 class _FakeSdma:
     """`SdmaCollectives` over the simulated TP group."""
 
-    def __init__(self, world, hidden):
+    def __init__(self, world, hidden, events=None):
         self.world, self.hidden = world, hidden
+        self.events = events if events is not None else []
 
     def fits(self, local_rows):
         return True
 
-    def reduce_scatter(self, x, local_rows, chunks):
+    def reduce_scatter(self, x, local_rows, chunks, num_tokens=None):
+        if callable(x):
+            # The real call order: every peer's chunks, then this rank's rows.
+            rank = qwen4_exp.get_tensor_model_parallel_rank()
+            bounds = [local_rows * j // chunks for j in range(chunks + 1)]
+            ranges = [
+                (owner * local_rows + a, owner * local_rows + b)
+                for i in range(1, self.world)
+                for owner in [(rank + i) % self.world]
+                for a, b in itertools.pairwise(bounds)
+            ] + [(rank * local_rows, (rank + 1) * local_rows)]
+            parts = {}
+            for r0, r1 in ranges:
+                r1 = min(r1, num_tokens)
+                if r1 > r0:
+                    self.events.append(("produce", r0, r1))
+                    parts[r0] = x(r0, r1)
+            x = torch.cat([parts[r0] for r0 in sorted(parts)])
+            assert x.shape[0] == num_tokens
         padding = x.new_zeros(self.world * local_rows - x.shape[0], *x.shape[1:])
         padded = torch.cat((x, padding), dim=0)
         summed = tp_rows.get_tp_group().reduce_scatter_tensor(padded)
@@ -300,7 +332,9 @@ class _FakeSdma:
         return _fake_pending_reduce_scatter(summed, bounds)
 
     def all_gather(self, local_rows, num_tokens, pushes):
-        return _FakeAllGatherWriter(local_rows, num_tokens, pushes, self.hidden)
+        return _FakeAllGatherWriter(
+            local_rows, num_tokens, pushes, self.hidden, self.events
+        )
 
 
 class _FakeHyperConnection:
@@ -326,14 +360,19 @@ class _FakeHyperConnection:
         raw_out[rows] = raw
 
 
-# Per-rank rows 514 / 257 / 1025 (one chunk), 3001 (two) and 4501 (three).
+# Per-rank rows 514 / 257 / 1025 (one chunk), 3001 (two) and 4501 (three);
+# 2, with a padding-only rank.
+@pytest.mark.parametrize("router", [None, "plain", "reusing"])
 @pytest.mark.parametrize(
-    "world,tokens", [(2, 1027), (4, 1027), (4, 4099), (2, 6001), (2, 9001)]
+    "world,tokens", [(2, 1027), (4, 1027), (4, 5), (4, 4099), (2, 6001), (2, 9001)]
 )
-def test_sdma_mix_gather_matches_rccl(ranks, world, tokens):
+def test_sdma_mix_gather_matches_rccl(ranks, world, tokens, router):
     """Over SDMA, `mix_gather` mixes the reduce-scatter chunk by chunk and
     all-gathers the mixed rows range by range; the result must equal the
-    one-shot RCCL path, padded rows included."""
+    one-shot RCCL path, padded rows included. With a `route`r each rank
+    routes only its own mixed rows and gathers the routes with them: they
+    must equal routing the gathered rows, bit for bit, also from a router
+    that reuses its output buffer (`_ReusingRouter`)."""
     hidden = 6
     torch.manual_seed(0)
     partials = torch.randn(world, tokens, hidden, dtype=torch.float64)
@@ -347,15 +386,269 @@ def test_sdma_mix_gather_matches_rccl(ranks, world, tokens):
                 tokens, world, rank, _FakeSdma(world, hidden) if sdma else None
             )
             pending = (sp.scatter(partials[rank]), sp.shard(raw))
-            mixed, (h, r) = sp.mix_gather(
-                _FakeHyperConnection(), sp.shard(streams), pending
+            route = None
+            if sdma and router is not None:
+                route = _ReusingRouter() if router == "reusing" else _route_rows
+            mixed, (h, r), *routes = sp.mix_gather(
+                _FakeHyperConnection(), sp.shard(streams), pending, route=route
             )
-            results.append((mixed, h, r))
+            results.append((mixed, h, r, *routes))
         return results
 
     for rccl, sdma in ranks(world, on_rank):
+        for a, b in zip(rccl, sdma[:3]):
+            assert torch.equal(a, b)
+        if router is not None:
+            (weights, ids), (want_w, want_ids) = sdma[3], _route_rows(rccl[0])
+            assert ids.dtype == torch.int32
+            assert torch.equal(weights, want_w) and torch.equal(ids, want_ids)
+
+
+class _FakeProj:
+    """A row-wise projection; with `rows_out` it writes `out=` in place, as
+    `supports_rows_out` layers do. Reading a row that has not landed fails."""
+
+    def __init__(self, weight, events, rows_out=False):
+        self.weight, self.events, self.rows_out = weight, events, rows_out
+
+    def supports_rows_out(self):
+        return self.rows_out
+
+    def __call__(self, x, x_scale=None, out=None):
+        assert not torch.isnan(x).any(), "read a peer's row before it landed"
+        self.events.append(("proj", x.shape[0], out is not None))
+        # Row by row, so the result does not depend on how many rows a call has.
+        y = (x[:, None, :] * self.weight[None]).sum(-1)
+        if x_scale is not None:
+            y = y * x_scale
+        if out is None:
+            return y
+        out.copy_(y)
+        return out
+
+
+# Per-rank rows: 514, 257, 2 and 1791 below the projection overlap; 1792 and
+# 3001 at TP2 from it; 7500 at TP4, where it is not measured.
+@pytest.mark.parametrize("rows_out", [False, True])
+@pytest.mark.parametrize(
+    "world,tokens",
+    [(2, 1027), (4, 1027), (4, 5), (2, 3582), (2, 3584), (2, 6001), (4, 30000)],
+)
+def test_sdma_sub_layer_projections_match_rccl(ranks, world, tokens, rows_out):
+    """Over SDMA the sub-layer's input projection runs on this rank's rows
+    before waiting for the peers' (`project_input`), and its output projection
+    is produced chunk by chunk, the peers' rows first (`project_scatter`),
+    from 1792 rows a rank at TP2; otherwise the output projection runs whole
+    before its reduce-scatter. Both must equal the RCCL path, padding-only
+    ranks included."""
+    # A multiple of 8 wide: `project_input` writes in place only where each
+    # row range of the output starts 16-byte aligned.
+    hidden, width = 6, 8
+    torch.manual_seed(0)
+    streams = torch.randn(tokens, 2 * hidden, dtype=torch.float64)
+    weight = torch.randn(width, hidden, dtype=torch.float64)
+    w_out = torch.randn(world, hidden, width, dtype=torch.float64)
+    scale = torch.rand(tokens, 1, dtype=torch.float64)
+
+    def on_rank(rank):
+        results = []
+        for sdma in (False, True):
+            events = []
+            sp = qwen4_exp._SequenceParallel(
+                tokens, world, rank, _FakeSdma(world, hidden, events) if sdma else None
+            )
+            mixed, _ = sp.mix_gather(
+                _FakeHyperConnection(), sp.shard(streams), None, defer_wait=True
+            )
+            y = sp.project_input(_FakeProj(weight, events, rows_out), mixed)
+            # Later readers of the sub-layer input see every row.
+            assert not torch.isnan(mixed).any()
+            out = sp.project_scatter(_FakeProj(w_out[rank], events), y, scale)
+            if isinstance(out, qwen4_exp.PendingReduceScatter):
+                out = out.result()
+            results.append((y, out, events))
+        return results
+
+    for rank, ((y0, o0, _), (y1, o1, events)) in enumerate(ranks(world, on_rank)):
+        assert torch.equal(y0, y1) and torch.equal(o0, o1)
+        chunk = -(-tokens // world)
+        own = max(0, min(chunk, tokens - rank * chunk))
+        wait = events.index(("wait",))
+        # This rank's rows before the wait, the peers' after it; in place
+        # into the gathered output where the layer can.
+        assert [e[1] for e in events[:wait] if e[0] == "proj"] == ([own] if own else [])
+        produced = [i for i, e in enumerate(events) if e[0] == "produce"]
+        overlap = world == 2 and chunk >= 1792
+        assert bool(produced) == overlap
+        if overlap:
+            inputs = [e for e in events[: produced[0]] if e[0] == "proj"]
+            assert inputs and all(e[2] == rows_out for e in inputs)
+
+
+class _ReusingRouter:
+    """`_route_rows` into one buffer reused from row 0 by every call, as
+    AITER's fused shared-expert top-k (`topk_meta_rows`) does."""
+
+    def __init__(self):
+        self.w = torch.empty(16384, 3)
+        self.ids = torch.empty(16384, 2, dtype=torch.int32)
+
+    def __call__(self, rows):
+        w, ids = _route_rows(rows)
+        n = rows.shape[0]
+        self.w[:n], self.ids[:n] = w, ids
+        return self.w[:n], self.ids[:n]
+
+
+def _route_rows(rows):
+    """A row-wise stand-in router; one id column has the bits of an f32 NaN."""
+    weights = torch.softmax(rows[:, :3].float(), dim=-1)
+    ids = torch.stack(
+        [
+            (rows[:, 0] * 1e4).to(torch.int32),
+            torch.full((rows.shape[0],), 0x7FC00123, dtype=torch.int32),
+        ],
+        dim=1,
+    )
+    return weights, ids
+
+
+class _FakeMlp:
+    """A routed MoE block whose experts scale each row by its first route
+    weight; `routed` records the rows `forward_routed` received."""
+
+    def __init__(self):
+        self.routed = []
+
+    def sp_router(self):
+        return _route_rows
+
+    def forward_routed(self, hidden_states, weights, ids):
+        self.routed.append(hidden_states.shape[0])
+        return hidden_states * weights[:, :1].double()
+
+    def __call__(self, hidden_states, reduce_results=True):
+        weights, _ = _route_rows(hidden_states)
+        return hidden_states * weights[:, :1].double()
+
+
+# Per-rank rows at TP2: 514 (neither overlap), 1792 (projections only), 2048
+# and 3001 (both); 7500 at TP4, where neither is measured.
+@pytest.mark.parametrize(
+    "world,tokens", [(2, 1027), (2, 3584), (2, 4096), (2, 6001), (4, 30000)]
+)
+def test_decoder_layer_takes_each_sdma_overlap_from_its_gate(ranks, world, tokens):
+    """A fused decoder layer over SDMA defers the attention input's
+    all-gather wait to its first projection with the projection overlap, and
+    routes each rank's MoE rows under their all-gather with local routing,
+    each from its row count at TP2; the result equals the RCCL layer's."""
+    hidden = 6
+    torch.manual_seed(0)
+    streams = torch.randn(tokens, 2 * hidden, dtype=torch.float64)
+    w_in = torch.randn(hidden, hidden, dtype=torch.float64)
+    w_out = torch.randn(world, hidden, hidden, dtype=torch.float64)
+
+    def on_rank(rank):
+        results = []
+        for sdma in (False, True):
+            events, mlp = [], _FakeMlp()
+            sp = qwen4_exp._SequenceParallel(
+                tokens, world, rank, _FakeSdma(world, hidden, events) if sdma else None
+            )
+
+            def attn(mixed, quantized, rows, events=events):
+                y = rows.project_input(_FakeProj(w_in, events), mixed)
+                return rows.project_scatter(_FakeProj(w_out[rank], events), y)
+
+            layer = SimpleNamespace(
+                fused_hc=True,
+                ple=None,
+                layer_type="linear_attention",
+                linear_attn=attn,
+                mlp=mlp,
+                tp_size=world,
+                attn_hyper_connection=_FakeHyperConnection(),
+                mlp_hyper_connection=_FakeHyperConnection(),
+            )
+            h, (moe, raw) = qwen4_exp.Qwen4ExpDecoderLayer.forward(
+                layer, None, sp.shard(streams), None, None, sp
+            )
+            if isinstance(moe, qwen4_exp.PendingReduceScatter):
+                moe = moe.result()
+            results.append((h, moe, raw, events, mlp.routed))
+        return results
+
+    chunk = -(-tokens // world)
+    for (*rccl, _, _), (*sdma, events, routed) in ranks(world, on_rank):
         for a, b in zip(rccl, sdma):
             assert torch.equal(a, b)
+        first_proj = next(i for i, e in enumerate(events) if e[0] == "proj")
+        deferred = events.index(("wait",)) > first_proj
+        assert deferred == (world == 2 and chunk >= 1792)
+        assert bool(routed) == (world == 2 and chunk >= 2048)
+
+
+_ROW_LOCAL_MOE = {
+    "use_ep": False,
+    "dp_size": 1,
+    "pcp_merge": False,
+    "dp_logical_ratio": 1,
+    "sp_mega_moe": None,
+    "_comm_fused_moe": None,
+    "balance_router_logits": None,
+    "reduce_results": False,
+}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        (None, None),
+        ("fuse_shared", False),
+        ("use_ep", True),
+        ("dp_size", 2),
+        ("pcp_merge", True),
+        ("dp_logical_ratio", 2),
+        ("sp_mega_moe", object()),
+        ("_comm_fused_moe", object()),
+        ("balance_router_logits", torch.zeros(1)),
+        ("reduce_results", True),
+    ],
+)
+def test_sp_router_only_where_the_forward_routes_rows(field, value):
+    """`sp_router` routes a rank's own rows only where the MoE forward is that
+    routing plus the experts. Anything that gathers or reduces around them, or
+    replaces the routing, keeps the forward on the gathered rows. The routes
+    stay logical (`may_place=False`): `forward_routed` places them."""
+    fields = dict(_ROW_LOCAL_MOE, **({} if field is None else {field: value}))
+    calls = []
+
+    def route(rows, logits, may_place):
+        calls.append(may_place)
+        return logits.softmax(-1), logits.argmax(-1, keepdim=True), False
+
+    experts = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(
+            pcp_merge=fields.pop("pcp_merge"),
+            dp_logical_ratio=fields.pop("dp_logical_ratio"),
+        ),
+        _route=route,
+        **{k: v for k, v in fields.items() if k != "fuse_shared"},
+    )
+    block = SimpleNamespace(
+        experts=experts,
+        fuse_shared=fields.get("fuse_shared", True),
+        gate=lambda rows: rows[:, :4] * 2,
+    )
+    router = qwen4_exp.Qwen4ExpSparseMoeBlock.sp_router(block)
+    if field is not None:
+        assert router is None
+        return
+    rows = torch.randn(5, 6)
+    weights, ids = router(rows)
+    assert calls == [False]
+    assert torch.equal(ids, (rows[:, :4] * 2).argmax(-1, keepdim=True))
+    assert torch.equal(weights, (rows[:, :4] * 2).softmax(-1))
 
 
 class _Layer:
@@ -507,11 +800,15 @@ class _DraftLayer:
             # Token mixing: every rank must see all rows.
             seen.append(("attn", mixed.shape[0], rows is not None))
             assert mixed.shape[0] == tokens
-            return (
+            out = (
                 share
                 * torch.cumsum(mixed, 0)
                 / torch.arange(1, tokens + 1, dtype=mixed.dtype)[:, None]
             )
+            # As the real attention: its output projection reduce-scatters.
+            if rows is None:
+                return out
+            return rows.project_scatter(lambda x, x_scale=None: x, out)
 
         def mlp(mixed, reduce_results=True):
             seen.append(("mlp", mixed.shape[0], not reduce_results))
