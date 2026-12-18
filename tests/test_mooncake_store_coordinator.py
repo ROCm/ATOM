@@ -23,6 +23,7 @@ from test_mooncake_store_incremental import incremental_env as _incr_env  # noqa
 from test_mooncake_store_offload import _quiescent
 
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
+from atom.kv_transfer.offload.mooncake_store import coordinated as coordinated_mod
 from atom.kv_transfer.offload.mooncake_store import coordinator as coord_mod
 from atom.kv_transfer.offload.mooncake_store.coordinator import CoordinatorCore
 from atom.kv_transfer.offload.mooncake_store.scheduler import prompt_chunk_hashes
@@ -601,6 +602,47 @@ def test_a_chunk_known_stored_goes_cold_unpinned():
     p1.build_connector_meta()
     assert p1._coord_pins == {} and m1.kv.num_used == 0
     assert p1._coord_cold == set(_digests(seq, 0, 2))
+
+
+def test_a_chunk_stored_long_ago_is_pinned_when_it_goes_cold():
+    """p1 learned long ago that a chunk is in the Store; the Store has evicted
+    it since (it tells no one). Going cold, it is pinned like one not known
+    stored, so HBM keeps it until the rewrite the coordinator grants lands:
+    after HBM churn the Store holds it again (before: left unpinned on the
+    old belief, it was evicted from HBM first and lost from both tiers)."""
+    import time as time_mod
+
+    store = FakeStore()
+    hub = Hub(["p0", "p1"], store)
+    p0, m0 = _member(hub, "p0", tail=1.0)
+    p1, m1 = _member(hub, "p1", blocks=64)
+    tokens = list(range(16))
+    seq = _finish(p0, m0, tokens)
+    p0.build_connector_meta()
+    hub.step()
+    _complete(p0, m0, p0.build_connector_meta())
+    p0.build_connector_meta()
+    hub.step()
+    chunks = _digests(seq, 0, 2)
+    store.present.update(chunks)  # what p0 wrote
+    old = time_mod.monotonic() - 2 * getattr(coordinated_mod, "_STORED_TRUST_S", 60.0)
+    for digest in chunks:  # a STORED notice p1 took long ago
+        p1._coord_known_stored(digest)
+        p1._coord_stored[digest] = old
+    store.present -= set(chunks)  # the Store evicted them since
+    _finish(p1, m1, tokens)
+    p1._incr_tail = 1.0
+    p1.build_connector_meta()
+    assert set(p1._coord_pins) == set(chunks)
+    assert p1.coordinator_stats["cold_stale_stored"] == 2
+    for other in range(40):  # HBM churn before the grant: the pins hold
+        _finish(p1, m1, list(range(1000 * (other + 1), 1000 * (other + 1) + 16)))
+    hub.step()  # COLD: the coordinator finds them gone and grants WRITE
+    meta = p1.build_connector_meta()
+    _complete(p1, m1, meta)
+    _cycle(hub, (p0, m0), (p1, m1))
+    assert p1.coordinator_stats["written"] == 2
+    assert all(hub.core.chunks[d].store == coord_mod.STORED for d in chunks)
 
 
 def test_at_the_cap_the_coldest_chunks_are_pinned_first():

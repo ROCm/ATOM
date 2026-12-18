@@ -22,7 +22,8 @@ reuse or after a load, no deferred-record pre-write. Instead:
   when one of its blocks is in the coldest `ATOM_STORE_INCREMENTAL_TAIL_PCT`
   of the free LRU. A chunk not known to be in the Store is pinned (claimed)
   first, inside the pre-write pin cap, so it cannot be evicted before it is
-  written back; one known stored (SKIP or WROTE) is reported unpinned. COLD
+  written back; one known stored (SKIP or WROTE) less than `_STORED_TRUST_S`
+  ago is reported unpinned. COLD
   is never withdrawn; it ends with the chunk's eviction.
 * **Writes** only on the coordinator's grant: SKIP (the Store holds it) frees
   the pin; WRITE puts it with the late-save path, and the pin is freed only
@@ -64,6 +65,10 @@ logger = logging.getLogger("atom")
 _FALLBACK_S = 10.0
 # Most chunks remembered as stored.
 _STORED_CAP = 1 << 18
+# Seconds a chunk known stored is trusted to still be in the Store: well under
+# the time a small, busy Store takes to evict what it holds (minutes); a cold
+# chunk known stored longer ago is pinned like one not known stored.
+_STORED_TRUST_S = 60.0
 
 
 @dataclass(eq=False)
@@ -132,8 +137,9 @@ class CoordinatedStoreMixin:
         # Pinned chunks awaiting a grant (or a regrant), since when.
         self._coord_asked: dict[bytes, float] = {}
         # Chunks known to be in the Store (SKIP, WROTE ok, the coordinator's
-        # STORED notice), most recent last: cold, they are not pinned.
-        self._coord_stored: OrderedDict[bytes, None] = OrderedDict()
+        # STORED notice), most recent last, and since when: cold, those known
+        # for less than `_STORED_TRUST_S` are not pinned.
+        self._coord_stored: OrderedDict[bytes, float | None] = OrderedDict()
         # Chunks the coordinator reported deleted (and not stored since): a
         # load of one that fails is counted apart.
         self._coord_deleted: OrderedDict[bytes, None] = OrderedDict()
@@ -417,7 +423,7 @@ class CoordinatedStoreMixin:
             for digest in list(self._coord_by_block.get(kv.block(block_id).hash, ())):
                 if digest in self._coord_cold or digest not in self._coord_held:
                     continue
-                if digest not in self._coord_stored and self._incr_sw.coord_pins:
+                if not self._coord_trusted(digest, now) and self._incr_sw.coord_pins:
                     if pinned >= cap:
                         self.coordinator_stats["cold_unpinned"] += 1
                         continue  # asked again next scan; stored ones go on
@@ -470,11 +476,27 @@ class CoordinatedStoreMixin:
 
     def _coord_known_stored(self, digest: bytes) -> None:
         self._coord_deleted.pop(digest, None)
-        self._coord_remember(self._coord_stored, digest)
+        self._coord_remember(self._coord_stored, digest, time.monotonic())
+
+    def _coord_trusted(self, digest: bytes, now: float) -> bool:
+        """Known stored recently enough to leave unpinned when it turns cold.
+
+        The Store evicts on its own and tells no one: the coordinator learns
+        of it only when it next checks (a grant). A cold chunk left unpinned
+        on an old belief is evicted from HBM before the rewrite its grant
+        asks for -- lost from both tiers (`cold_stale_stored` counts the
+        beliefs too old to trust)."""
+        at = self._coord_stored.get(digest, -1.0)
+        if at is None or at < 0:
+            return False
+        if now - at < _STORED_TRUST_S:
+            return True
+        self.coordinator_stats["cold_stale_stored"] += 1
+        return False
 
     @staticmethod
-    def _coord_remember(history: OrderedDict, digest: bytes) -> None:
-        history[digest] = None
+    def _coord_remember(history: OrderedDict, digest: bytes, value=None) -> None:
+        history[digest] = value
         history.move_to_end(digest)
         while len(history) > _STORED_CAP:
             history.popitem(last=False)
