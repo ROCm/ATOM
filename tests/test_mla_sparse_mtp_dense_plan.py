@@ -84,28 +84,29 @@ def _finish(monkeypatch, runner, is_dummy_run=False):
     return built, md
 
 
-@pytest.mark.parametrize("flag", [None, "1"])
-def test_kimi_k3_dspark_skips_it(monkeypatch, flag):
+def test_kimi_k3_dspark_skips_it(monkeypatch):
     """K3.1: every target MLA layer is sparse; DSpark plans its own block."""
-    if flag is None:
-        monkeypatch.delenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", raising=False)
-    else:
-        monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", flag)
+    monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1")
     built, md = _finish(monkeypatch, _runner(_model(True, True), _dspark()))
     assert built == [("sparse", 15)]
     assert md.work_indptr is None
     assert md.sparse_mtp_work_indptr == "sparse"
 
 
-def test_switched_off_the_dense_plan_is_built(monkeypatch):
-    monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "0")
+@pytest.mark.parametrize("flag", [None, "0"])
+def test_switched_off_the_dense_plan_is_built(monkeypatch, flag):
+    """Off by default, as with the switch set to 0."""
+    if flag is None:
+        monkeypatch.delenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", flag)
     built, md = _finish(monkeypatch, _runner(_model(True, True), _dspark()))
     assert built == [("dense", 4, 5), ("sparse", 15)]
     assert md.work_indptr == "dense"
 
 
 def test_a_dummy_run_still_builds_it(monkeypatch):
-    monkeypatch.delenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", raising=False)
+    monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1")
     runner = _runner(_model(True, True), _dspark())
     built, _ = _finish(monkeypatch, runner, is_dummy_run=True)
     assert built == [("dense", 4, 5), ("sparse", 15)]
@@ -124,7 +125,16 @@ def _dense_reader(kind):
     "kind", ["dense target layer", "dense non-block drafter", "no MLA layer"]
 )
 def test_a_dense_reader_keeps_it(monkeypatch, kind):
-    monkeypatch.delenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", raising=False)
+    monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1")
     built, md = _finish(monkeypatch, _dense_reader(kind))
     assert built == [("dense", 4, 5), ("sparse", 15)]
     assert md.work_indptr == "dense"
+
+
+def test_both_verify_plan_switches_default_off(monkeypatch):
+    """Generic switches: the Kimi-K3.1 recipe turns them on."""
+    from atom.utils import envs
+
+    for name in ("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "ATOM_MLA_SPARSE_MTP_PLAN_REUSE"):
+        monkeypatch.delenv(name, raising=False)
+        assert getattr(envs, name) is False

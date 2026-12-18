@@ -114,6 +114,11 @@ python -m atom.entrypoints.openai_server \
   at DCP8 with 4 draft tokens the split saved a further 0.12 to 0.46 ms a step
   at 4 to 8 requests and nothing measurable elsewhere. Neither variable has
   been run in the P/D topology below.
+- With a speculative method (DSpark or MTP), set
+  `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1` and, under DCP,
+  `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step skips the dense MLA plan
+  no K3.1 layer reads and reuses its sparse plan template (bit-identical). At
+  DCP8 the step took 0.55 to 1.7% less at 1 to 16 requests.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
