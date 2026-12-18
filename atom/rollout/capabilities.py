@@ -13,6 +13,7 @@ import logging
 
 from atom.model_engine.capabilities import (
     COLLECTIVE_RPC_PROTOCOL_VERSION,
+    KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
@@ -26,7 +27,8 @@ class CapabilityProviderMixin:
 
     def get_worker_capabilities(self) -> dict:
         """Report this rank's protocol version, position, and what it supports,
-        with the reason for each weight sync it cannot take (``unavailable``).
+        with the reason for each weight sync or release it cannot take
+        (``unavailable``).
 
         Returns a plain dict rather than a dataclass so the reply stays
         picklable across the worker boundary without the engine and the worker
@@ -53,12 +55,14 @@ class CapabilityProviderMixin:
         # caller has one place to ask what this ATOM supports.
         features.add("pause_generation")
         # A weight sync that rewrites this model in place (direct, SHM, IPC),
-        # and AsyncLLMEngine.receive_weights_rdma. The engine asks once, at
-        # startup, and refuses a sync these rule out with the reason.
+        # AsyncLLMEngine.receive_weights_rdma, and a KV release that frees the
+        # pool. The engine asks once, at startup, and refuses what these rule
+        # out with the reason.
         unavailable = {}
         for feature, ask in (
             (WEIGHT_RELOAD_FEATURE, self._reload_refusal),
             (RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal),
+            (KV_RELEASE_FEATURE, self._kv_release_refusal),
         ):
             reason = ask()
             if reason is None:
@@ -75,6 +79,11 @@ class CapabilityProviderMixin:
             "features": sorted(features),
             "unavailable": unavailable,
         }
+
+    def _kv_release_refusal(self) -> str | None:
+        """Why a KV release must keep the pool resident, as the attention
+        builder, which owns what a release frees, decides."""
+        return self.attn_metadata_builder.kv_release_refusal
 
     def _holds_fp8_weights(self) -> bool:
         """Whether any loaded parameter is one a weight update requantizes.

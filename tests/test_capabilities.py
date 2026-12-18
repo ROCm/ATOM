@@ -74,6 +74,7 @@ class _Runner(CapabilityProviderMixin):
     # Inherited by every RLHFModelRunner, quantised or not.
     _is_fp8_param = staticmethod(WeightUpdaterMixin._is_fp8_param)
     _requantized_on_sync = WeightUpdaterMixin._requantized_on_sync
+    attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
 
     def __init__(self, rank=0, methods=(), fp8=False, vocab=0):
         self.rank = rank
@@ -190,6 +191,28 @@ def test_rdma_is_claimed_where_the_receiver_takes_a_stream():
     report = runner.get_worker_capabilities()
     assert "rdma_weight_receive" not in report["features"]
     assert report["unavailable"]["rdma_weight_receive"] == "pipeline_parallel_size=2"
+
+
+def test_a_kv_release_is_refused_where_the_builder_keeps_its_memory():
+    """The attention builder owns what a release frees, so it decides."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as import_module:
+        backends = import_module("atom.model_ops.attentions.backends")
+        v41 = import_module("atom.model_ops.attentions.deepseek_v41.backend")
+    runner = _Runner()
+    assert "kv_release" in runner.get_worker_capabilities()["features"]
+
+    for builder, refused in (
+        (backends.CommonAttentionBuilder, False),
+        (v41.DeepseekV41MetadataBuilder, True),
+    ):
+        # Read off the class: constructing a builder needs a model runner.
+        refusal = builder.kv_release_refusal.fget(None)
+        runner.attn_metadata_builder = SimpleNamespace(kv_release_refusal=refusal)
+        report = runner.get_worker_capabilities()
+        assert ("kv_release" in report["unavailable"]) is refused
+        assert ("kv_release" in report["features"]) is not refused
 
 
 def test_the_report_is_plain_data():

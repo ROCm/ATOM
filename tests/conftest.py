@@ -99,6 +99,8 @@ class MockConfig:
             "pipeline_parallel_size": 1,
             "enable_dwdp": False,
             "kv_transfer_config": {},
+            "enforce_eager": False,
+            "sleep_keeps_memory_resident": False,
             "state_transfer_slots": 0,
             "max_model_len": 64,
             "bos_token_id": 1,

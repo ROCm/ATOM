@@ -806,6 +806,7 @@ def test_m3_sleep_frees_the_pool_the_ctx_rope_plan_holds(monkeypatch):
 
     runner = types.SimpleNamespace(
         kv_cache=torch.empty(1),
+        attn_metadata_builder=types.SimpleNamespace(release_kv_pools=lambda: None),
         config=types.SimpleNamespace(num_kvcache_blocks=7),
         model=torch.nn.Sequential(),
         drafter=types.SimpleNamespace(model=draft),

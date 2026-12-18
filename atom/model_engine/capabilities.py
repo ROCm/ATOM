@@ -35,6 +35,8 @@ COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 # over the trainer's RDMA group.
 WEIGHT_RELOAD_FEATURE = "weight_reload"
 RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
+# A KV release that frees the pool rather than keeping it resident.
+KV_RELEASE_FEATURE = "kv_release"
 
 
 def pcp_group_size_of(config) -> int:

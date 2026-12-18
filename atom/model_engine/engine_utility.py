@@ -12,6 +12,7 @@ from typing import ClassVar
 import numpy as np
 
 from atom.model_engine.capabilities import (
+    KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
@@ -71,6 +72,12 @@ def memory_tags(args) -> tuple[str, ...]:
     means both, as the runner reads it."""
     tags = args.get("tags") if isinstance(args, dict) else None
     return ("weights", "kv_cache") if tags is None else tuple(tags)
+
+
+def release_frees_memory(config) -> bool:
+    """Whether a release under *config* frees what it names rather than keeping
+    it resident, as the runner's `sleep_keeps_memory_resident` decides."""
+    return bool(config.enforce_eager or not config.sleep_keeps_memory_resident)
 
 
 def kv_change(cmd: str, args) -> str | None:
@@ -141,8 +148,9 @@ def _remaining_timeout(args: dict, default: float) -> float:
 
 
 def ask_what_runners_cannot_take(runner_mgr, label: str) -> dict[str, str]:
-    """The weight syncs *runner_mgr*'s runners cannot take, by feature, with
-    why. Raises if a runner cannot answer: no sync could drive that one."""
+    """The weight syncs and memory releases *runner_mgr*'s runners cannot
+    take, by feature, with why. Raises if a runner cannot answer: no sync
+    could drive that one."""
     payload = RpcPayload(request_id=f"get_worker_capabilities-{uuid.uuid4().hex}")
     replies = runner_mgr.utility_rpc(
         "get_worker_capabilities", payload, timeout=_CAPABILITY_TIMEOUT_S
@@ -289,9 +297,8 @@ class EngineUtilityHandler:
         between the last empty get and a later clear lost its flag and sat
         unseen until another arrived. For a FINISH that cost a whole sync.
 
-        Memory residency stays on ``engine._is_rl_weights_offloaded``; weight
-        synchronization safety uses ``engine._weight_sync_fenced``. The busy
-        loop skips model execution while either is true.
+        Weight and KV residency hold scheduling independently of the weight
+        sync fence and an explicit generation pause.
 
         The fence goes up with a sync's first update and comes down at its
         FINISH. After a sync failed or was abandoned the weights are not whole
@@ -354,6 +361,9 @@ class EngineUtilityHandler:
             reply = self._refuse(cmd, args, refusal)
         # Track sleep/wake transitions
         if cmd == "release_memory":
+            # Even on error, a peer may already have released its pool.
+            if change == "kv":
+                engine._is_rl_kv_offloaded = True
             if "weights" in memory_tags(args):
                 # Some ranks may already have released their weights
                 # before a peer reports failure. Conservatively stop
@@ -373,9 +383,11 @@ class EngineUtilityHandler:
                 else:
                     logger.info(f"{self.label}: engine entered sleep mode")
         elif cmd == "resume_memory":
-            if "weights" in memory_tags(args) and not (
-                isinstance(reply, dict) and reply.get("error")
-            ):
+            if not isinstance(reply, dict) or "error" in reply:
+                return
+            if change == "kv":
+                engine._is_rl_kv_offloaded = False
+            if "weights" in memory_tags(args):
                 engine._is_rl_weights_offloaded = False
                 if engine._weight_sync_fenced:
                     logger.warning(
@@ -383,7 +395,7 @@ class EngineUtilityHandler:
                         f"stays fenced until a complete sync succeeds"
                     )
                 else:
-                    logger.info(f"{self.label}: engine exited sleep mode")
+                    logger.info(f"{self.label}: weights resumed")
         elif cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             failed = isinstance(reply, dict) and bool(reply.get("error"))
             self._sync_wrote = self._sync_wrote or not _wrote_nothing(reply)
@@ -452,10 +464,7 @@ class EngineUtilityHandler:
                 engine._rl_weights_inconsistent = False
                 engine._weight_sync_fenced = False
                 engine._is_rl_weights_offloaded = False
-                logger.info(
-                    f"{self.label}: globally complete weight sync "
-                    f"committed; engine exited sleep mode"
-                )
+                logger.info(f"{self.label}: globally complete weight sync committed")
 
     def _continues_weight_sync(self, cmd: str, args) -> bool:
         """Whether *cmd* is a later bucket of the sync in progress."""
@@ -508,6 +517,10 @@ class EngineUtilityHandler:
         starts_sync = cmd in WEIGHT_UPDATE_UTILITY_CMDS and not (
             self._continues_weight_sync(cmd, args)
         )
+        if cmd == "release_memory":
+            refusal = self._release_refusal(change, args)
+            if refusal is not None:
+                return refusal
         if change is None and not starts_sync:
             return None
         args = args if isinstance(args, dict) else {}
@@ -521,6 +534,27 @@ class EngineUtilityHandler:
                 engine.prepare_kv_change(weights=change == "weights", deadline=deadline)
         except RuntimeError as exc:
             return str(exc)
+        return None
+
+    def _release_refusal(self, change: str | None, args) -> str | None:
+        """Why a ``release_memory`` with *args* must not free anything, if it
+        must not. Decided before preemption, so a refusal leaves serving as it
+        was."""
+        # The shared-cache PrefillScheduler has no config or connector.
+        config = getattr(self.scheduler, "config", None)
+        if config is None or not release_frees_memory(config):
+            return None
+        # Connectors retain views into the pool.
+        if change == "kv" and config.kv_transfer_config:
+            return "cannot release KV memory with a KV connector registered"
+        kv_refusal = self._unavailable.get(KV_RELEASE_FEATURE)
+        if change == "kv" and kv_refusal is not None:
+            return f"cannot release KV memory; keep it resident: {kv_refusal}"
+        # Resumed, discarded weights are allocated, not written, and only a
+        # sync that rewrites every parameter lets the engine serve again.
+        reload_refusal = self._unavailable.get(WEIGHT_RELOAD_FEATURE)
+        if "weights" in memory_tags(args) and reload_refusal is not None:
+            return f"cannot discard weights the runners cannot reload: {reload_refusal}"
         return None
 
     def _refuse(self, cmd: str, args, reason: str) -> dict:
@@ -1086,7 +1120,7 @@ class EngineUtilityHandler:
                     reply = {
                         "cmd": PAUSE_GENERATION_CMD,
                         "refused": "cannot drain: the engine is held (paused, weights "
-                        "offloaded, a weight sync)",
+                        "or KV offloaded, a weight sync)",
                     }
                 else:
                     engine.scheduler.admission_closed = True

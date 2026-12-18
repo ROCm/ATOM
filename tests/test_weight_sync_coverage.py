@@ -738,6 +738,8 @@ def test_a_model_a_reload_cannot_rewrite_is_refused_on_every_path(
 class _ReportingRunner(CapabilityProviderMixin, _Runner):
     """A runner that also says what it supports, as ModelRunner does."""
 
+    attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
+
     def _rdma_receive_refusal(self):
         # RDMAWeightReceiverMixin's, for an engine without DP or PP.
         return self._reload_refusal()

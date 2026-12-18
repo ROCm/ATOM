@@ -776,6 +776,7 @@ class _Worker(
 
     label = "test"
     world_size = 1
+    attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
 
     def __init__(self, rank=0, **config):
         import torch
