@@ -995,13 +995,9 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     try:
         with atom_under_stubs() as load_mod:
             glm5_mod = load_mod("atom.plugin.rtpllm.models.glm5")
-            import atom
-
             monkeypatch.setattr(
-                atom,
-                "prepare_model",
+                "atom.plugin.prepare.prepare_model",
                 lambda config, engine: fake_atom_model,
-                raising=False,
             )
             monkeypatch.setattr(
                 glm5_mod,
@@ -1052,6 +1048,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
             with pytest.raises(RuntimeError, match="cannot replace its model instance"):
                 glm5_cls._create_python_model(owner)
     finally:
+        torch.set_default_device(None)
         for name in list(sys.modules):
             if name not in saved_modules and name.startswith("atom.mono"):
                 sys.modules.pop(name, None)
