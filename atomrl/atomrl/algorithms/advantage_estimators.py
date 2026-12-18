@@ -67,14 +67,33 @@ def register_adv_est(name: str) -> Callable:
 # ---------------------------------------------------------------------------
 
 
-def _masked_whiten(values: Tensor, mask: Tensor, shift_mean: bool = True) -> Tensor:
-    """Whiten *values* using only the entries where *mask* is nonzero."""
+def _masked_whiten(
+    values: Tensor, mask: Tensor, shift_mean: bool = True, *, distributed: bool = False
+) -> Tensor:
+    """Whiten valid returns over the original batch, even on an empty shard."""
     valid = values[mask.bool()]
-    if valid.numel() < 2:
-        return values
-    mean = valid.mean() if shift_mean else 0.0
-    std = valid.std().clamp(min=1e-8)
-    return (values - mean) / std * mask.float()
+    if distributed:
+        # All ranks join both reductions. Center before squaring to preserve
+        # the sample variance when rewards have a large common offset.
+        valid = valid.double()
+        stats = torch.stack((valid.sum(), valid.new_tensor(valid.numel())))
+        torch.distributed.all_reduce(stats)
+        if stats[1] < 2:
+            return values
+        mean = stats[0] / stats[1]
+        squares = (valid - mean).square().sum()
+        torch.distributed.all_reduce(squares)
+        std = (squares / (stats[1] - 1)).sqrt()
+    else:
+        if valid.numel() < 2:
+            return values
+        mean, std = valid.mean(), valid.std()
+    centered = values - mean if shift_mean else values
+    return centered / std.clamp(min=1e-8) * mask.float()
+
+
+def _sharded(batch: DataProto) -> bool:
+    return bool(batch.meta.get("balanced_data_parallel"))
 
 
 def _response_mask_from_batch(batch: DataProto) -> Tensor | None:
@@ -292,7 +311,12 @@ def compute_dapo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
 
     if cfg.dynamic_sampling:
         keep = std > 1e-6
-        if not torch.any(keep):
+        # A shard can contain only constant groups while another has signal.
+        # Fall back only when the entire rollout would otherwise be empty.
+        any_kept = keep.any().int()
+        if batch.meta.get("balanced_data_parallel"):
+            torch.distributed.all_reduce(any_kept, op=torch.distributed.ReduceOp.MAX)
+        if not any_kept:
             logger.warning("DAPO dynamic sampling removed all groups; keeping all.")
             keep = torch.ones_like(keep, dtype=torch.bool)
         row_mask = keep.unsqueeze(-1).expand(-1, g).reshape(-1)
@@ -409,7 +433,7 @@ def compute_reinforce_plus_plus_advantage(
         returns[:, step] = torch.where(valid, running, 0.0)
 
     # Apply masked whitening (zero-mean, unit-var within response_mask)
-    advantages = _masked_whiten(returns, response_mask_f, shift_mean=True)
+    advantages = _masked_whiten(returns, response_mask_f, distributed=_sharded(batch))
 
     batch.tensors["advantages"] = advantages
     logger.debug(
@@ -459,7 +483,9 @@ def compute_rloo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     # Scatter to token level and apply masked whitening
     # Expand [B] -> [B, T] using response_mask
     adv_tokens = adv_flat.unsqueeze(-1) * response_mask_f
-    advantages = _masked_whiten(adv_tokens, response_mask_f, shift_mean=True)
+    advantages = _masked_whiten(
+        adv_tokens, response_mask_f, distributed=_sharded(batch)
+    )
 
     batch.tensors["advantages"] = advantages
     logger.debug(
@@ -539,7 +565,9 @@ def compute_gdpo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     if mask is not None and mask.dim() > 1:
         mask_f = mask.float()
         advantages = normed.unsqueeze(-1) * mask_f
-        advantages = _masked_whiten(advantages, mask_f, shift_mean=True) * mask_f
+        advantages = (
+            _masked_whiten(advantages, mask_f, distributed=_sharded(batch)) * mask_f
+        )
     else:
         advantages = normed
     batch.tensors["advantages"] = advantages
@@ -611,7 +639,7 @@ def compute_reinforce_pp_baseline_advantage(
 
         if mask_f is not None and mask_f.dim() > 1:
             adv = scores.unsqueeze(-1).expand_as(mask_f) * mask_f
-            adv = _masked_whiten(adv, mask_f, shift_mean=True) * mask_f
+            adv = _masked_whiten(adv, mask_f, distributed=_sharded(batch)) * mask_f
         else:
             adv = scores
 
@@ -707,8 +735,12 @@ def compute_gpg_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
 
     with torch.no_grad():
         bsz = scores.shape[0]
+        population = bsz
         m = torch.count_nonzero(scores)
-        alpha = float(bsz) / max(int(m.item()), 1)
+        if batch.meta.get("balanced_data_parallel"):
+            torch.distributed.all_reduce(m)
+            population = batch.meta["global_batch_size"]
+        alpha = float(population) / max(int(m.item()), 1)
 
         for i in range(bsz):
             id2score[index[i]].append(scores[i])
