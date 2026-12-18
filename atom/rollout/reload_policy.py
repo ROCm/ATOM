@@ -149,11 +149,8 @@ class ReloadPolicyMixin:
                 unreloadable.append(f"{prefix}.{name}" if prefix else name)
         return unreloadable
 
-    def _reload_refusal(self) -> str | None:
-        """Why this model's weights cannot be reloaded in place, if they cannot.
-
-        Asked before any sync writes, whatever carries it.
-        """
+    def _reload_topology_refusal(self, model: torch.nn.Module) -> str | None:
+        """Restrictions shared by full-precision and checkpoint-format writes."""
         pcp = self.config.prefill_context_parallel_size
         if pcp > 1:
             return (
@@ -162,7 +159,6 @@ class ReloadPolicyMixin:
                 f"tensor by it as by a TP rank, so some workers would load "
                 f"another rank's shard"
             )
-        model = self._sync_target_model()
         if self.attn_family.is_mla:
             return (
                 "the model attends through MLA, whose decode reads W_K and W_V "
@@ -182,6 +178,14 @@ class ReloadPolicyMixin:
                 f"slots through expert_map, and the replicas are filled after "
                 f"loading, neither of which the updater tracks"
             )
+        return None
+
+    def _reload_refusal(self) -> str | None:
+        """Why this model cannot take a full-precision sync, on any transport."""
+        model = self._sync_target_model()
+        refusal = self._reload_topology_refusal(model)
+        if refusal is not None:
+            return refusal
         refused_experts = [
             (prefix, why)
             for prefix, module in model.named_modules()
@@ -197,5 +201,32 @@ class ReloadPolicyMixin:
                 f"a format a full-precision write cannot produce: FP4 or MXFP4 "
                 f"packed bytes, integer quantisation, or FP8 of a scheme the "
                 f"updater does not requantise"
+            )
+        return None
+
+    def _checkpoint_format_refusal(self) -> str | None:
+        """Why this model cannot take a sync in its checkpoint's own format
+        (`atom.rollout.checkpoint_sync`), if it cannot.
+
+        Asked for the capability report and before such a sync's first write.
+        """
+        if getattr(self.config, "speculative_config", None) is not None:
+            return (
+                "a draft model is loaded, and the sync writes the target model "
+                "only: the draft would keep its old weights"
+            )
+        from atom.rollout.checkpoint_sync import unsupported_layouts
+
+        model = self._sync_target_model()
+        if not isinstance(model, torch.nn.Module):
+            return "no model is loaded"
+        refusal = self._reload_topology_refusal(model)
+        if refusal is not None:
+            return refusal
+        reasons = unsupported_layouts(model)
+        if reasons:
+            return (
+                f"{len(reasons)} layer(s) cannot restore their load-time state "
+                f"after it, {reasons[0]!r} among them"
             )
         return None

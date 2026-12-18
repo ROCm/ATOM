@@ -12,6 +12,7 @@ useful failure.
 import logging
 
 from atom.model_engine.capabilities import (
+    CHECKPOINT_FORMAT_SYNC_FEATURE,
     COLLECTIVE_RPC_PROTOCOL_VERSION,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
@@ -52,13 +53,14 @@ class CapabilityProviderMixin:
         # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
         # caller has one place to ask what this ATOM supports.
         features.add("pause_generation")
-        # A weight sync that rewrites this model in place (direct, SHM, IPC),
-        # and AsyncLLMEngine.receive_weights_rdma. The engine asks once, at
-        # startup, and refuses a sync these rule out with the reason.
+        # The engine asks once at startup and checks the requested writer:
+        # a full-precision reload (direct, SHM, IPC), an RDMA stream, or a
+        # checkpoint-format reload (IPC).
         unavailable = {}
         for feature, ask in (
             (WEIGHT_RELOAD_FEATURE, self._reload_refusal),
             (RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal),
+            (CHECKPOINT_FORMAT_SYNC_FEATURE, self._checkpoint_format_refusal),
         ):
             reason = ask()
             if reason is None:

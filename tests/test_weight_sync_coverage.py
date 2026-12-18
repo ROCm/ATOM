@@ -707,16 +707,19 @@ def _redundant_expert_moe():
     return model
 
 
+_unsupported_topologies = [
+    (_mla_model, _MLA_CONFIG, "MLA"),
+    (_dense_model, _config(prefill_context_parallel_size=2), "prefill"),
+    (_expert_parallel_moe, None, "expert-parallel"),
+    (_redundant_expert_moe, None, "redundant expert"),
+]
 _unreloadable = pytest.mark.parametrize(
     ("model", "config", "reason"),
     [
-        (_mla_model, _MLA_CONFIG, "MLA"),
-        (_dense_model, _config(prefill_context_parallel_size=2), "prefill"),
+        *_unsupported_topologies,
         (_int8_model, None, "format a full-precision write cannot produce"),
-        (_expert_parallel_moe, None, "expert-parallel"),
-        (_redundant_expert_moe, None, "redundant expert"),
     ],
-    ids=["mla", "pcp", "int8", "ep", "redundant-experts"],
+    ids=["mla", "pcp", "ep", "redundant-experts", "int8"],
 )
 
 
@@ -748,6 +751,88 @@ def test_a_model_a_reload_cannot_rewrite_reports_why(model, config, reason):
     report = _ReportingRunner(model(), config).get_worker_capabilities()
     assert "weight_reload" not in report["features"]
     assert reason in report["unavailable"]["weight_reload"]
+
+
+@pytest.mark.parametrize(("model", "config", "reason"), _unsupported_topologies)
+def test_checkpoint_sync_still_refuses_unsafe_topologies(model, config, reason):
+    runner = _ReportingRunner(model(), config)
+    report = runner.get_worker_capabilities()
+    assert reason in report["unavailable"]["checkpoint_format_weight_update"]
+    assert "checkpoint_format_weight_update" not in report["features"]
+
+
+def test_checkpoint_sync_can_copy_an_int32_hash_table_without_requantizing_it():
+    model = _dense_model()
+    model.gate = nn.Module()
+    model.gate.tid2eid = _param(4, 2, dtype=torch.int32)
+    report = _ReportingRunner(model).get_worker_capabilities()
+    assert "gate.tid2eid" in report["unavailable"]["weight_reload"]
+    assert "checkpoint_format_weight_update" in report["features"]
+
+
+@pytest.mark.parametrize(
+    ("first", "last"),
+    [
+        ("checkpoint", "ipc"),
+        ("checkpoint", "direct"),
+        ("checkpoint", "shm"),
+        ("ipc", "checkpoint"),
+        ("shm", "checkpoint"),
+    ],
+)
+def test_mixed_sync_discards_both_writers_before_retry(
+    monkeypatch, tmp_path, first, last
+):
+    """Exercise the worker entry points even without engine admission checks."""
+    import sys
+
+    import safetensors.torch
+
+    # Only the loader's AITER-bound environment and the device handle are
+    # stand-ins. The checkpoint table, writer, bucket and retry are real.
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_loader.loader",
+        SimpleNamespace(
+            default_weight_loader=lambda p, t: p.data.copy_(t),
+            shared_expert_fusion_rule=lambda model: lambda *_: False,
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    config = _config(
+        model=str(tmp_path), hf_config=SimpleNamespace(num_hidden_layers=1)
+    )
+    model = nn.Module()
+    model.a = _param(2)
+    model.b = _param(2)
+    runner = _Runner(model, config)
+    checkpoint = {"a": torch.ones_like(model.a), "b": torch.ones_like(model.b)}
+    safetensors.torch.save_file(checkpoint, tmp_path / "model.safetensors")
+    flat, meta = _staged(checkpoint)
+
+    def send(writer, name, is_last):
+        if writer == "direct":
+            return runner.update_weights([(name, checkpoint[name])])
+        if writer == "shm":
+            with _shm_segment(flat) as segment:
+                return runner.update_weights_from_shm(
+                    segment, {name: meta[name]}, is_last
+                )
+        return runner.update_weights_from_ipc(
+            (lambda: flat, ()),
+            {name: meta[name]},
+            is_last=is_last,
+            checkpoint_format=writer == "checkpoint",
+        )
+
+    assert send(first, "a", False) == 1
+    with pytest.raises(WeightReloadRefused, match="cannot change weight format"):
+        send(last, "b", True)
+    assert not model.b.any() and runner.kv_cleared == 0
+    assert runner._sync is runner._checkpoint_sync is runner._ipc_buffer is None
+    assert send("checkpoint", "a", False) == 1
+    assert send("checkpoint", "b", True) == 1
+    assert model.b.equal(checkpoint["b"]) and runner.kv_cleared == 1
 
 
 def test_mla_is_what_the_config_declares_not_what_a_module_looks_like():
@@ -1038,3 +1123,125 @@ def test_a_fused_parameter_is_covered_only_once_whole():
     assert record.missing({"qkv": fused}) == ["qkv"]
     record.credit_part(fused, "k", ("q", "k"))
     assert record.missing({"qkv": fused}) == []
+
+
+class _Recorder:
+    def __init__(self):
+        self.applied = []
+        self.finished = 0
+
+    def apply(self, name, tensor):
+        self.applied.append((name, tensor.dtype, tuple(tensor.shape), tensor.clone()))
+
+    def finish(self):
+        self.finished += 1
+        return 1
+
+
+def test_the_runner_hands_each_bucket_tensor_to_the_sync_as_sent():
+    tensors = {
+        "a.weight": torch.randn(4, 4).to(torch.float8_e4m3fn),
+        "a.scale": torch.tensor([[0.5]]),
+    }
+    buffer, meta = _staged(tensors)
+    recorder = _Recorder()
+    runner = _Runner(_dense_model())
+    runner._ipc_buffer, runner._checkpoint_sync = buffer, recorder
+
+    assert (
+        runner.update_weights_from_ipc(
+            None, meta, is_last=False, checkpoint_format=True
+        )
+        == 2
+    )
+    assert runner._ipc_buffer is buffer  # kept open across buckets
+    assert recorder.finished == 0 and runner.kv_cleared == 0
+    for (name, dtype, shape, value), (want_name, want) in zip(
+        recorder.applied, tensors.items()
+    ):
+        assert (name, dtype, shape) == (want_name, want.dtype, tuple(want.shape))
+        assert torch.equal(value.view(torch.uint8), want.view(torch.uint8))
+
+
+def test_the_last_bucket_finishes_the_sync_and_releases_the_buffer(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    buffer, meta = _staged({"a.scale": torch.tensor([[0.5]])})
+    recorder = _Recorder()
+    told = []
+
+    class _DerivesFromWeights(nn.Module):
+        def after_weight_update(self):
+            told.append(recorder.finished)
+
+    runner = _Runner(_DerivesFromWeights())
+    runner._ipc_buffer, runner._checkpoint_sync = buffer, recorder
+    runner.update_weights_from_ipc(None, meta, is_last=True, checkpoint_format=True)
+    assert recorder.finished == 1
+    assert told == [1]  # after the layouts were re-derived
+    assert runner._checkpoint_sync is None
+    assert runner._ipc_buffer is None
+    assert runner.kv_cleared == 1
+
+
+def test_a_failed_bucket_abandons_the_sync():
+    class _Fails(_Recorder):
+        def apply(self, name, tensor):
+            raise KeyError(name)
+
+    buffer, meta = _staged({"a.scale": torch.tensor([[0.5]])})
+    runner = _Runner(_dense_model())
+    runner._ipc_buffer, runner._checkpoint_sync = buffer, _Fails()
+    with pytest.raises(KeyError):
+        runner.update_weights_from_ipc(
+            None, meta, is_last=False, checkpoint_format=True
+        )
+    assert runner._checkpoint_sync is None
+    assert runner._ipc_buffer is None
+
+
+class _Unsaid(nn.Module):
+    def process_weights_after_loading(self):
+        pass
+
+
+class _UnsaidQuantized(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.quant_method = SimpleNamespace(
+            process_weights_after_loading=lambda layer: None
+        )
+
+
+class _Refuses(nn.Module):
+    def process_weights_after_loading(self):
+        pass
+
+    def checkpoint_sync_refusal(self):
+        return "padded at load"
+
+
+@pytest.mark.parametrize(
+    "layer, reason",
+    [
+        (_Unsaid(), "checkpoint_sync_refusal"),
+        (_UnsaidQuantized(), "checkpoint_sync_refusal"),
+        (_Refuses(), "padded at load"),
+    ],
+)
+def test_a_model_it_cannot_restore_refuses_before_writing(layer, reason):
+    model = _dense_model()
+    model.extra = layer
+    runner = _Runner(model)
+    runner._ipc_buffer, meta = _staged(_dense_checkpoint())
+    with pytest.raises(WeightReloadRefused, match=reason):
+        runner.update_weights_from_ipc(
+            None, meta, is_last=False, checkpoint_format=True
+        )
+    assert not any(p.any() for p in model.parameters())
+
+
+def test_a_draft_model_refuses_the_sync():
+    runner = _Runner(_dense_model())
+    assert runner._checkpoint_format_refusal() is None
+    runner.config.speculative_config = object()
+    assert "draft" in runner._checkpoint_format_refusal()

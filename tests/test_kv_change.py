@@ -645,6 +645,96 @@ def test_a_reload_one_pipeline_stage_cannot_take_is_refused_before_the_head_writ
     assert not any(e._weight_sync_fenced or e._rl_weights_inconsistent for e in engines)
 
 
+def test_checkpoint_ipc_uses_its_own_capability_at_both_gates():
+    runner = _Runners({"weight_reload": "cannot requantize gate.tid2eid"})
+    mgr, (engine,) = _wired([_running(0)[0]], [runner])
+    mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    with mgr.weight_sync_session():
+        for last in (False, True):
+            mgr.broadcast_utility_command_sync(
+                "update_weights_ipc", checkpoint_format=True, is_last=last, timeout=5
+            )
+        # FINISH starts a fresh sync, with its own admission check.
+        with pytest.raises(RuntimeError, match="gate.tid2eid"):
+            mgr.broadcast_utility_command_sync("update_weights_ipc", timeout=5)
+    assert [method for method, _ in runner.calls] == ["update_weights_from_ipc"] * 2
+    assert all(payload.kwargs["checkpoint_format"] for _, payload in runner.calls)
+    assert not (engine._weight_sync_fenced or engine._rl_weights_inconsistent)
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_checkpoint_refusal_before_writing_at_manager_or_engine(ready):
+    runner = _Runners({"checkpoint_format_weight_update": "unsupported layout"})
+    mgr, (engine,) = _wired([_running(2)[0]], [runner])
+    if ready:
+        mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    with pytest.raises(RuntimeError, match="unsupported layout"):
+        mgr.broadcast_utility_command_sync(
+            "update_weights_ipc", checkpoint_format=True, timeout=5
+        )
+    assert [cmd for cmd, _ in runner.calls] == (
+        [] if ready else [DISCARD_WEIGHT_SYNC_CMD]
+    )
+    assert len(engine.scheduler.running) == 2
+    assert not (engine._weight_sync_fenced or engine._rl_weights_inconsistent)
+
+
+@pytest.mark.parametrize(
+    ("first", "last"),
+    [
+        ("checkpoint", "update_weights_ipc"),
+        ("checkpoint", "update_weights_shm"),
+        ("checkpoint", "update_weights"),
+        ("checkpoint", RECEIVE_WEIGHTS_RDMA_CMD),
+        ("update_weights_ipc", "checkpoint"),
+        ("update_weights_shm", "checkpoint"),
+    ],
+)
+def test_changing_writer_aborts_the_sync_on_every_engine(first, last):
+    # Even if the second writer is unavailable, the first bucket has landed:
+    # this must discard it on the engines, not just refuse at the manager.
+    unavailable = (
+        {"weight_reload": "cannot requantize"} if first == "checkpoint" else {}
+    )
+    runners = [_Runners(unavailable) for _ in range(2)]
+    mgr, engines = _wired([_running(0)[0] for _ in runners], runners)
+    mgr._record_ready_payload({"weight_syncs_unavailable": unavailable})
+
+    def send(writer, is_last):
+        if writer == "checkpoint":
+            return mgr.broadcast_utility_command_sync(
+                "update_weights_ipc", checkpoint_format=True, is_last=is_last, timeout=5
+            )
+        if writer == RECEIVE_WEIGHTS_RDMA_CMD:
+            return mgr.broadcast_utility_command_sync(
+                writer, group_name="g", version=1, timeout=5
+            )
+        return mgr.broadcast_utility_command_sync(writer, is_last=is_last, timeout=5)
+
+    with mgr.weight_sync_session():
+        send(first, False)
+        with pytest.raises(RuntimeError, match="cannot change weight format"):
+            send(last, True)
+        with pytest.raises(RuntimeError, match="already failed"):
+            send(first, True)
+    for runner, engine in zip(runners, engines):
+        assert engine._weight_sync_fenced and engine._rl_weights_inconsistent
+        assert runner.calls[-1][0] == DISCARD_WEIGHT_SYNC_CMD
+        if last == RECEIVE_WEIGHTS_RDMA_CMD:
+            method, payload = runner.calls[1]
+            assert (
+                method == last
+                and "cannot change weight format" in payload.kwargs["refusal"]
+            )
+        else:
+            assert len(runner.calls) == 2
+
+    with mgr.weight_sync_session():
+        send("checkpoint", True)
+    assert all(r.calls[-1][1].kwargs["require_full"] for r in runners)
+    assert not any(e._weight_sync_fenced or e._rl_weights_inconsistent for e in engines)
+
+
 def test_an_engine_says_what_its_runners_cannot_take_when_ready():
     core = object.__new__(EngineCore)
     core.scheduler = None

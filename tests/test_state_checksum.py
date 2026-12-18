@@ -4,6 +4,7 @@
 """CPU tests for atom.utils.debug_helper.state_checksum."""
 
 import json
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -45,6 +46,28 @@ def test_weighted_sum_sees_a_permutation():
     s1, s2 = sc.tensor_checksum(t)
     p1, p2 = sc.tensor_checksum(t.flip(0).contiguous())
     assert s1 == p1 and s2 != p2
+
+
+def test_expert_digests_compare_logical_values_across_preshuffle():
+    model = nn.Module()
+    model.quant_method = SimpleNamespace(quant_type=SimpleNamespace(name="per_1x128"))
+    codes = torch.arange(2 * 128 * 128).reshape(2, 128, 128) % 13
+    weight = nn.Parameter(codes.to(torch.float8_e4m3fn), requires_grad=False)
+    model.w13_weight = weight
+    model.register_buffer("w13_weight_scale", torch.tensor([1.0, 2.0]).view(2, 1, 1))
+    before = sc.weight_digests(model, dequantize_blocks=True)
+
+    # Each expert's 16x32 tiles are stored as two 16x16 halves.
+    weight.data = (
+        weight.data.view(2, 8, 16, 4, 2, 16)
+        .permute(0, 1, 3, 4, 2, 5)
+        .contiguous()
+        .view_as(weight)
+    )
+    weight.is_shuffled = True
+    after = sc.weight_digests(model, dequantize_blocks=True)
+    assert before["w13_weight"] != after["w13_weight"]
+    assert before["w13_weight.dequantized"] == after["w13_weight.dequantized"]
 
 
 def test_odd_byte_counts_and_small_dtypes():

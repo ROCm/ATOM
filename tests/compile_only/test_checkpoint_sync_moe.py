@@ -16,6 +16,7 @@ from torch import nn
 from atom.config import use_custom_atom_config
 from atom.quant_spec import LayerQuantConfig
 from atom.rollout.checkpoint_sync import unsupported_layouts
+from atom.rollout.weight_updater import WeightUpdaterMixin
 
 
 @pytest.fixture
@@ -61,6 +62,31 @@ def test_tp8_fp8_experts_accept_checkpoint_sync(experts):
     """A stale shared-expert field used to crash even an unstaged layer at startup."""
     assert experts.shared_expert_staging is None
     assert unsupported_layouts(experts) == []
+
+
+@pytest.mark.parametrize("field", ["w13_weight", "w2_weight"])
+def test_expert_digest_tracks_values_across_shuffle_and_requantization(experts, field):
+    runner = SimpleNamespace(_sync_target_model=lambda: experts)
+    weight = getattr(experts, field)
+    scale = getattr(experts, field + "_scale")
+    key = field + ".dequantized"
+
+    def digest():
+        return WeightUpdaterMixin.weight_digests(runner, dequantize_blocks=True)[key]
+
+    # Keep the expert axis and all 128x128 blocks distinguishable.
+    codes = torch.arange(weight.numel()).reshape(weight.shape) % 7
+    codes[1, 0, 0] = 224
+    weight.data.copy_(codes.float())
+    scale.data.fill_(2)
+    baseline = digest()
+    codes[1, :128, :128] *= 2
+    weight.data.copy_(codes.float())
+    scale.data[1, 0, 0] = 1
+    experts.quant_method.finish_weight_sync(experts)
+    assert digest() == baseline
+    scale.data[1, 0, 0] = 0.5
+    assert digest() != baseline
 
 
 def test_prepare_leaves_a_shared_routing_bias_on_its_own_loader(aiter_quant_arch):

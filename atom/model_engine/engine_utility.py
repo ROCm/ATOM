@@ -12,6 +12,7 @@ from typing import ClassVar
 import numpy as np
 
 from atom.model_engine.capabilities import (
+    CHECKPOINT_FORMAT_SYNC_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
@@ -113,6 +114,15 @@ def physical_block_count(tables: Iterable[BlockTable], num_blocks: int) -> int:
     for table in tables:
         seen[np.frombuffer(table, dtype=np.int32)] = True
     return int(seen.sum())
+
+
+def weight_sync_feature(cmd: str, args: dict) -> str:
+    """The capability the requested writer needs, at both admission gates."""
+    if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
+        return RDMA_WEIGHT_RECEIVE_FEATURE
+    if cmd == "update_weights_ipc" and args.get("checkpoint_format", False):
+        return CHECKPOINT_FORMAT_SYNC_FEATURE
+    return WEIGHT_RELOAD_FEATURE
 
 
 def completes_weight_sync(cmd: str, args: dict) -> bool:
@@ -266,7 +276,8 @@ class EngineUtilityHandler:
         self.scheduler = scheduler
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
-        self._weight_sync_in_progress = False
+        # The writer of the sync in progress, chosen by its first bucket.
+        self._sync_feature: str | None = None
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
         self._weight_sync_failure: str | None = None
@@ -351,9 +362,9 @@ class EngineUtilityHandler:
             if args.get("sync_id") != self._sync_id:
                 self._begin_weight_sync(args.get("sync_id"))
             if starts_sync:
+                self._sync_feature = weight_sync_feature(cmd, args)
                 self._fenced_before_sync = fenced
                 self._sync_wrote = False
-            self._weight_sync_in_progress = True
         if refusal is None:
             reply = self._execute_utility_command(cmd, args)
             if change is not None and not _wrote_nothing(reply):
@@ -402,7 +413,7 @@ class EngineUtilityHandler:
             failed = isinstance(reply, dict) and bool(reply.get("error"))
             self._sync_wrote = self._sync_wrote or not _wrote_nothing(reply)
             if failed:
-                self._weight_sync_in_progress = False
+                self._sync_feature = None
                 self._weight_sync_failure = self._weight_sync_failure or str(
                     reply["error"]
                 )
@@ -437,7 +448,7 @@ class EngineUtilityHandler:
                 f"here; serving is unchanged"
             )
         elif cmd == DISCARD_WEIGHT_SYNC_CMD:
-            self._weight_sync_in_progress = False
+            self._sync_feature = None
             self._awaiting_finish = None
             self._awaiting_finish_stream = None
             self._weight_sync_failure = self._weight_sync_failure or str(
@@ -456,7 +467,7 @@ class EngineUtilityHandler:
                     f"stays fenced: {reply['error']}"
                 )
             else:
-                self._weight_sync_in_progress = False
+                self._sync_feature = None
                 self._weight_sync_failure = None
                 self._awaiting_finish = None
                 if self._awaiting_finish_stream is not None:
@@ -472,7 +483,7 @@ class EngineUtilityHandler:
         """Whether *cmd* is a later bucket of the sync in progress."""
         return (
             cmd in WEIGHT_UPDATE_UTILITY_CMDS
-            and self._weight_sync_in_progress
+            and self._sync_feature is not None
             and args.get("sync_id") == self._sync_id
         )
 
@@ -495,19 +506,18 @@ class EngineUtilityHandler:
         return None
 
     def _sync_refusal(self, cmd: str, args) -> str | None:
-        """Why the runners cannot take the sync *cmd* would start, if they
-        cannot.
-
-        Decided before its first update, so a refusal writes nothing and
-        fences nothing.
-        """
-        if cmd not in WEIGHT_UPDATE_UTILITY_CMDS or self._continues_weight_sync(
-            cmd, args
-        ):
+        """Check availability before writing, then keep the same writer until FINISH."""
+        if cmd not in WEIGHT_UPDATE_UTILITY_CMDS:
             return None
-        if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
-            return self._unavailable.get(RDMA_WEIGHT_RECEIVE_FEATURE)
-        return self._unavailable.get(WEIGHT_RELOAD_FEATURE)
+        feature = weight_sync_feature(cmd, args)
+        if self._continues_weight_sync(cmd, args):
+            if feature != self._sync_feature:
+                return (
+                    f"cannot change weight format during a sync: "
+                    f"{self._sync_feature} -> {feature}"
+                )
+            return None
+        return self._unavailable.get(feature)
 
     def _prepare_engine(self, engine, cmd: str, change: str | None, args) -> str | None:
         """Ready *engine* for *cmd*; return why it cannot be, or None.
@@ -765,7 +775,7 @@ class EngineUtilityHandler:
         Its id is all that marks a sync's first update. Without one, the rest
         of a failed sync's buckets passed for a new sync and committed.
         """
-        abandoned = self._weight_sync_in_progress
+        abandoned = self._sync_feature is not None
         self._sync_id = sync_id
         self._weight_sync_failure = None
         if abandoned:
@@ -921,7 +931,7 @@ class EngineUtilityHandler:
             "cmd": "get_weight_sync_status",
             "result": {
                 "fenced": self.engine._weight_sync_fenced,
-                "in_progress": self._weight_sync_in_progress,
+                "in_progress": self._sync_feature is not None,
                 "failure": self._weight_sync_failure,
                 "whole": not self.engine._rl_weights_inconsistent,
             },
@@ -976,6 +986,9 @@ class EngineUtilityHandler:
 
         When ``ipc_handles`` (per-GPU dict) is present, each ModelRunner
         opens only its own GPU's handle — always same-GPU IPC, safe on ROCm.
+
+        ``checkpoint_format`` marks buckets that carry the checkpoint's own
+        tensors (`atom.rollout.checkpoint_sync`).
         """
         reply = self._update_on_every_rank(
             "update_weights_ipc",
@@ -986,6 +999,9 @@ class EngineUtilityHandler:
             args.get("is_last", True),
             args.get("ipc_handles"),
             barrier=True,
+            call_kwargs=(
+                {"checkpoint_format": True} if args.get("checkpoint_format") else None
+            ),
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply

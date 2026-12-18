@@ -31,10 +31,11 @@ from dataclasses import dataclass, field
 COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 
 # The weight syncs a runner may be unable to take, as keys of a capability
-# report's ``unavailable``: a reload in place (direct, SHM, IPC), and a stream
-# over the trainer's RDMA group.
+# report's ``unavailable``: a reload in place (direct, SHM, IPC), a stream
+# over the trainer's RDMA group, and a reload in the checkpoint's own format.
 WEIGHT_RELOAD_FEATURE = "weight_reload"
 RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
+CHECKPOINT_FORMAT_SYNC_FEATURE = "checkpoint_format_weight_update"
 
 
 def pcp_group_size_of(config) -> int:

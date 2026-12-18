@@ -20,6 +20,8 @@ import time
 import torch
 from torch import nn
 
+from atom.utils.weight_layout import unshuffle_linear_weight
+
 # int32 words per reduction chunk: bounds the temporary to 128 MiB.
 CHUNK = 32 * 1024 * 1024
 _PATTERN_MOD = 251
@@ -107,6 +109,68 @@ def block_sums(tensor: torch.Tensor) -> torch.Tensor:
     if full < out.numel():
         out[full] = flat[full * BLOCK_BYTES :].to(torch.int64).sum()
     return out
+
+
+def _block_fp8_digests(model: nn.Module, resident: dict[str, torch.Tensor]):
+    """Logical weights in checkpoint order for 128x128 FP8 linears and experts."""
+    for prefix, layer in model.named_modules():
+        for field in ("weight", "w13_weight", "w2_weight"):
+            name = f"{prefix}.{field}" if prefix else field
+            weight = resident.get(name)
+            if weight is None or weight.dtype != torch.float8_e4m3fn:
+                continue
+            # FusedMoE keeps the format on its quantization method. Each
+            # expert is shuffled independently, just like a dense linear.
+            expert = field != "weight"
+            owner = getattr(layer, "quant_method", None) if expert else layer
+            if getattr(getattr(owner, "quant_type", None), "name", None) != "per_1x128":
+                continue
+            if weight.ndim != (3 if expert else 2):
+                continue
+            *batch, n, k = weight.shape
+            scale = resident.get(name + "_scale")
+            if (
+                scale is None
+                or not scale.is_floating_point()
+                or scale.shape != (*batch, (n + 127) // 128, (k + 127) // 128)
+            ):
+                continue
+            weight = unshuffle_linear_weight(weight)
+            scales = scale.float().repeat_interleave(128, dim=-2)[..., :n, :]
+            values = weight.float()
+            if k % 128:
+                values = torch.nn.functional.pad(values, (0, -k % 128))
+            values.view(*batch, n, -1, 128).mul_(scales.unsqueeze(-1))
+            values = values[..., :k]
+            checksum = tensor_checksum(values)
+            if expert:
+                # The position weights restart each checksum chunk. Include
+                # ordered block sums so swapping whole expert chunks is visible.
+                checksum += tensor_checksum(block_sums(values))
+            yield name + ".dequantized", f"{tuple(weight.shape)}:{checksum}"
+            del values
+
+
+@torch.no_grad()
+def weight_digests(
+    model: nn.Module, *, dequantize_blocks: bool = False
+) -> dict[str, str]:
+    """Checksum resident bytes and optionally logical block-FP8 values.
+
+    A power-of-two requantization may change both codes and scales while
+    preserving their product. Other layouts stay byte-only.
+    """
+    resident = dict(model.named_parameters())
+    resident.update(
+        (name, tensor) for name, tensor in model.named_buffers() if name not in resident
+    )
+    digests = {}
+    for name, tensor in resident.items():
+        plain, weighted = tensor_checksum(tensor)
+        digests[name] = f"{tensor.dtype}{tuple(tensor.shape)}:{plain}:{weighted}"
+    if dequantize_blocks:
+        digests.update(_block_fp8_digests(model, resident))
+    return digests
 
 
 def changed_ranges(before: torch.Tensor, after: torch.Tensor, nbytes: int):
