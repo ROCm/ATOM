@@ -9,11 +9,13 @@ construction, from the configuration and the gate_up weight shape; only such
 an expert gets `_forward_gate_up_silu` as its forward, every other one keeps
 the plain forward unchanged. The fused forward branches on nothing that
 depends on the row count: it calls the functional op
-`torch.ops.aiter.v4_shared_gate_up_silu_quant`, whose eager body
-(`Expert.gate_up_silu_quant`) picks the fused kernel or the unfused chain from
-the real row count. The tests check what the body hands AITER and w2, that
-everything else keeps the unfused path, and that a fullgraph compile of the
-expert traced once still makes the right choice for every later row count."""
+`torch.ops.aiter.v4_shared_gate_up_silu_forward`, whose eager body
+(`Expert.gate_up_silu_forward`) picks the fused kernel or the plain forward
+from the real row count. The tests check what the body hands AITER and w2,
+that it reads x's MXFP8 pair from a caller that holds it instead of quantizing
+x again, that everything else keeps the plain forward, and that a fullgraph
+compile of the expert traced once still makes the right choice for every later
+row count."""
 
 import importlib
 import sys
@@ -28,23 +30,36 @@ import torch
 import torch.utils.flop_counter
 
 INTER, DIM = 64, 256
+# w2's output on the fused GEMM's pair (the AITER stand-in: codes 1, scale
+# bytes 2) and on the plain forward's BF16 activation.
+FUSED, PLAIN = INTER + 2 * (INTER // 32), -1
 
 
 class _W2:
-    """A traceable stand-in for w2 that records nothing and returns a value
-    depending on both of its inputs."""
+    """w2: the attributes `Expert` reads off it, its calls recorded, and a
+    [m, dim] BF16 output that tells which input it got: the byte sum of an
+    MXFP8 pair, or `PLAIN` for a BF16 activation it quantizes itself."""
 
     native_a8_group_rows = 32
+    runs_bf16 = False
+    quant_type = SimpleNamespace(value="per_1x32")
+    weight = torch.zeros(DIM, INTER, dtype=torch.float8_e4m3fn)
+
+    def __init__(self):
+        self.calls = []
 
     def __call__(self, act, x_scale=None):
+        self.calls.append((act, x_scale))
+        if x_scale is None:
+            return torch.full((act.shape[0], DIM), PLAIN, dtype=torch.bfloat16)
         codes = act.view(torch.uint8).to(torch.float32).sum(-1, keepdim=True)
         scales = x_scale.view(torch.uint8).to(torch.float32).sum(-1, keepdim=True)
-        return codes + scales
+        return (codes + scales).to(torch.bfloat16).expand(-1, DIM)
 
 
 class _GateUp(SimpleNamespace):
     """gate_up_proj: the weight attributes, called through `fn` (set by a
-    test that runs the unfused chain)."""
+    test that runs the plain forward)."""
 
     def __call__(self, x, **kwargs):
         return self.fn(x, **kwargs)
@@ -88,6 +103,7 @@ def _expert(
         weight_scale=torch.zeros(4, 8, dtype=torch.float8_e8m0fnu),
         native_a8_group_rows=group,
         quant_type="per_1x32",
+        runs_bf16=False,
     )
     expert.w2 = _W2() if w2_group == 32 else MagicMock(native_a8_group_rows=None)
     expert.swiglu_limit = limit
@@ -154,7 +170,8 @@ def flydsl(monkeypatch, atom_modules):
 
 @pytest.fixture
 def unfused(monkeypatch, atom_modules):
-    """The unfused chain's gate_up and silu_and_mul, recorded."""
+    """The plain forward's gate_up and silu_and_mul, recorded; as on gfx1250,
+    no `silu_and_mul_mxfp8`."""
     calls = {"gate_up": [], "gate_up_read": [], "silu": []}
 
     def gate_up(x, x_scale=None):
@@ -165,7 +182,9 @@ def unfused(monkeypatch, atom_modules):
     def silu_and_mul(out, x, limit):
         calls["silu"].append((x.shape[0], limit))
 
-    monkeypatch.setattr(atom_modules.deepseek_v4, "aiter_silu_and_mul", silu_and_mul)
+    v4 = atom_modules.deepseek_v4
+    monkeypatch.setattr(v4, "aiter_silu_and_mul", silu_and_mul)
+    monkeypatch.setattr(v4, "silu_and_mul_mxfp8_available", lambda: False)
     calls["gate_up_fn"] = gate_up
     return calls
 
@@ -177,9 +196,9 @@ def cpu_op(atom_modules):
     ops = importlib.import_module("atom.model_ops.module_dispatch_ops")
     lib = torch.library.Library("aiter", "IMPL")
     lib.impl(
-        "v4_shared_gate_up_silu_quant",
-        lambda x, x_fp8, x_scale, w, name: ops.v4_shared_gate_up_silu_quant(
-            x, x_fp8, x_scale, w, name
+        "v4_shared_gate_up_silu_forward",
+        lambda x, x_fp8, x_scale, name: ops.v4_shared_gate_up_silu_forward(
+            x, x_fp8, x_scale, name
         ),
         "CPU",
     )
@@ -194,8 +213,8 @@ def test_fused_rows_feed_w2_the_epilogue_quant(
     assert "forward" in vars(expert)
     assert flydsl["supported_shape"] == (2 * INTER, DIM)
     x = torch.zeros(3, DIM, dtype=torch.bfloat16)
-    act, act_scale = expert.gate_up_silu_quant(x)
-    xq, wq, xs, ws, limit, out, out_scale = flydsl["runs"][-1]
+    out = expert.gate_up_silu_forward(x)
+    xq, wq, xs, ws, limit, act, act_scale = flydsl["runs"][-1]
     # AITER gets quantize_fp8(x): the e4m3 rows and their E8M0 scales.
     assert flydsl["quantized"] == [x]
     x_fp8, x_scale = flydsl["quantized_out"][-1]
@@ -204,12 +223,15 @@ def test_fused_rows_feed_w2_the_epilogue_quant(
     assert xs.dtype == torch.float8_e8m0fnu and xs.shape == (3, DIM // 32)
     assert wq is expert.gate_up_proj.weight
     assert ws is expert.gate_up_proj.weight_scale
-    assert act is out and act_scale is out_scale
+    assert limit == 10.0
+    assert flydsl["shapes"][-1] == (3, 2 * INTER, DIM)
+    # w2 gets the epilogue's pair as it is; its output is the expert's.
+    ((w2_act, w2_scale),) = expert.w2.calls
+    assert w2_act is act and w2_scale is act_scale
     assert act.shape == (3, INTER) and act.dtype == torch.float8_e4m3fn
     assert act_scale.shape == (3, INTER // 32)
     assert act_scale.dtype == torch.float8_e8m0fnu
-    assert limit == 10.0
-    assert flydsl["shapes"][-1] == (3, 2 * INTER, DIM)
+    assert out.shape == (3, DIM) and torch.all(out == FUSED)
 
 
 def test_fused_rows_read_the_callers_mxfp8_pair(
@@ -220,27 +242,34 @@ def test_fused_rows_read_the_callers_mxfp8_pair(
     expert = _expert(monkeypatch, atom_modules)
     x = torch.zeros(3, DIM, dtype=torch.bfloat16)
     pair = _pair(3)
-    act, act_scale = expert.gate_up_silu_quant(x, **pair)
-    xq, _wq, xs, _ws, _limit, out, out_scale = flydsl["runs"][-1]
+    out = expert.gate_up_silu_forward(x, **pair)
+    xq, _wq, xs, _ws, _limit, act, act_scale = flydsl["runs"][-1]
     assert xq is pair["x_fp8"] and xs is pair["x_scale"]
     assert "quantized" not in flydsl
-    assert act is out and act_scale is out_scale
+    ((w2_act, w2_scale),) = expert.w2.calls
+    assert w2_act is act and w2_scale is act_scale
+    assert torch.all(out == FUSED)
 
 
+@pytest.mark.parametrize("pair", [False, True])
 @pytest.mark.parametrize("m", [0, 5000])  # an idle DEP rank, a prefill chunk
-def test_other_rows_run_the_unfused_chain(
-    monkeypatch, atom_modules, flydsl, unfused, atom_config, m
+def test_other_rows_run_the_plain_forward(
+    monkeypatch, atom_modules, flydsl, atom_config, m, pair
 ):
+    """Rows the kernel table leaves run `Expert.forward` itself, with the
+    caller's MXFP8 pair when there is one; nothing is quantized here."""
     expert = _expert(monkeypatch, atom_modules)
-    expert.gate_up_proj.fn = unfused["gate_up_fn"]
+    plain = MagicMock(return_value="plain")
+    monkeypatch.setattr(atom_modules.deepseek_v4.Expert, "forward", plain)
     x = torch.zeros(m, DIM, dtype=torch.bfloat16)
-    act, act_scale = expert.gate_up_silu_quant(x)
-    assert not flydsl["runs"]
-    assert unfused["gate_up"] == [m] and unfused["silu"] == [(m, 10.0)]
-    # quantize_fp8 of the bf16 activation: what w2 would compute itself.
-    (activation,) = flydsl["quantized"]
-    assert activation.shape == (m, INTER) and activation.dtype == torch.bfloat16
-    assert act.shape == (m, INTER) and act_scale.shape == (m, INTER // 32)
+    seam = _pair(m) if pair else {"x_fp8": None, "x_scale": None}
+    assert expert.gate_up_silu_forward(x, **seam) == "plain"
+    args, kwargs = plain.call_args
+    assert len(args) == 5 and not kwargs
+    assert args[0] is expert and args[1] is x and args[2] is None  # no gate
+    assert args[3] is seam["x_fp8"] and args[4] is seam["x_scale"]
+    assert flydsl["shapes"] == [(m, 2 * INTER, DIM)]
+    assert not flydsl["runs"] and "quantized" not in flydsl and not expert.w2.calls
 
 
 @pytest.mark.parametrize("pair", [False, True])
@@ -249,7 +278,7 @@ def test_traced_forward_picks_per_runtime_rows(
 ):
     """A fused expert called as a module (so through the forward chosen at
     construction), compiled once with fullgraph and dynamic shapes, then
-    replayed: the first (warmup-sized) row count runs the unfused chain and
+    replayed: the first (warmup-sized) row count runs the plain forward and
     later ones still get their own kernel, all through one graph. With x's
     MXFP8 pair from the caller, either GEMM reads it and x is never quantized
     here."""
@@ -269,26 +298,25 @@ def test_traced_forward_picks_per_runtime_rows(
     for m in (5000, 3, 1345, 4096):
         seam = _pair(m) if pair else {}
         y = compiled(torch.zeros(m, DIM, dtype=torch.bfloat16), **seam)
-        assert y.shape == (m, 1)
+        assert y.shape == (m, DIM)
         if m > 4096:
+            # The plain forward: gate_up, silu_and_mul, w2 on the activation.
             assert unfused["gate_up"][-1] == m and flydsl["runs"] == []
             read = (torch.float8_e4m3fn, True) if pair else (torch.bfloat16, False)
             assert unfused["gate_up_read"][-1] == read
-            # The quantize_fp8 stand-in: codes 3, scale bytes 4.
-            assert torch.all(y == 3 * INTER + 4 * (INTER // 32))
+            assert unfused["silu"][-1] == (m, 10.0)
+            assert torch.all(y == PLAIN)
         else:
             assert flydsl["runs"][-1][0].shape[0] == m
             assert flydsl["shapes"][-1] == (m, 2 * INTER, DIM)
-            # The launch stand-in: codes 1, scale bytes 2.
-            assert torch.all(y == INTER + 2 * (INTER // 32))
+            assert torch.all(y == FUSED)
             if pair:  # the launch read the caller's codes and scales
                 xq, _wq, xs = flydsl["runs"][-1][:3]
                 assert xq.data_ptr() == seam["x_fp8"].data_ptr()
                 assert xs.data_ptr() == seam["x_scale"].data_ptr()
     assert len(graphs) == 1
-    # quantize_fp8 ran on x ([m, DIM]) only where no pair came with it.
-    quantized_x = [q for q in flydsl["quantized"] if q.shape[-1] == DIM]
-    assert len(quantized_x) == (0 if pair else 3)
+    # quantize_fp8 ran on x only where no pair came with it (the fused rows).
+    assert len(flydsl.get("quantized", [])) == (0 if pair else 3)
     torch._dynamo.reset()
 
 
@@ -394,32 +422,23 @@ def test_init_decides_and_registers(
 
 @pytest.mark.parametrize("m", [0, 3, 5000])
 def test_op_fake_shapes_and_dtypes(atom_modules, m):
-    """The op's fake (what torch.compile traces with) returns w2's quantized
-    input: e4m3 [m, inter] and E8M0 [m, inter / 32], on x's device; directly
-    and through the registered op under FakeTensorMode, with and without x's
-    MXFP8 pair."""
+    """The op's fake (what torch.compile traces with) returns the expert's
+    output: [m, dim] in x's dtype on x's device, through the registered op
+    under FakeTensorMode, with and without x's MXFP8 pair."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    ops = importlib.import_module("atom.model_ops.module_dispatch_ops")
+    importlib.import_module("atom.model_ops.module_dispatch_ops")
+    op = torch.ops.aiter.v4_shared_gate_up_silu_forward
     x = torch.zeros(m, DIM, dtype=torch.bfloat16)
-    weight = torch.zeros(2 * INTER, DIM, dtype=torch.float8_e4m3fn)
-
-    def check(act, act_scale):
-        assert act.shape == (m, INTER) and act.dtype == torch.float8_e4m3fn
-        assert act_scale.shape == (m, INTER // 32)
-        assert act_scale.dtype == torch.float8_e8m0fnu
-        assert act.device == x.device and act_scale.device == x.device
-
-    op = torch.ops.aiter.v4_shared_gate_up_silu_quant
-    check(*ops._v4_shared_gate_up_silu_quant_fake(x, None, None, weight, "unused"))
+    pair = _pair(m)
     with FakeTensorMode() as mode:
         fx = mode.from_tensor(x)
-        fw = mode.from_tensor(weight)
-        check(*op(fx, None, None, fw, "unused"))
-        pair = _pair(m)
         fx_fp8 = mode.from_tensor(pair["x_fp8"])
         fx_scale = mode.from_tensor(pair["x_scale"])
-        check(*op(fx, fx_fp8, fx_scale, fw, "unused"))
+        for seam in ((None, None), (fx_fp8, fx_scale)):
+            out = op(fx, *seam, "unused")
+            assert out.shape == (m, DIM) and out.dtype == torch.bfloat16
+            assert out.device == x.device
 
 
 if __name__ == "__main__":
