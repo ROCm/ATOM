@@ -302,7 +302,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         o_proj=lambda x: x,
         _store_kv=lambda key, value, slots: None,
     )
-    for name in ("_select_tokens", "_flydsl_attention"):
+    for name in ("_core", "_core_rows", "_select_tokens", "_flydsl_attention"):
         setattr(layer, name, getattr(qa.Qwen4ExpAttention, name).__get__(layer))
 
     def native(*args, **kwargs):

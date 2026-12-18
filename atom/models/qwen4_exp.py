@@ -43,6 +43,8 @@ from atom.model_ops.qwen4_exp.ops.moe_decode import moe_decode_single_token
 from atom.model_ops.qwen4_exp.ple_layer import Qwen4ExpPLELayer
 from atom.model_ops.qwen4_exp.qsa_attention import (
     Qwen4ExpAttention,
+    live_prefill_tokens,
+    pad_rows_to,
 )
 from atom.model_ops.qwen4_exp.sp_sdma import (
     PendingReduceScatter,
@@ -63,6 +65,7 @@ from atom.models.utils import (
 from atom.quant_spec import LayerQuantConfig, will_online_requant
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import eager_region, token_graph
 
 
 def qwen4_exp_packed_modules_mapping(
@@ -1037,11 +1040,22 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return None
 
     def _apply_ple(self, hidden_states, input_ids):
-        ple_metadata = get_forward_context().attn_metadata.ple_metadata
+        return hidden_states + _ple_region(self, hidden_states, input_ids)
+
+    def _ple_delta(self, hidden_states, input_ids):
+        """The PLE contribution. It reads per-request starts and the n-gram /
+        convolution state, so a token graph's eager region (`_ple_region`).
+        A prefill padded to a token-graph bucket runs its scheduled rows,
+        which lead the bucket; the pad rows' contribution is zero."""
+        forward_context = get_forward_context()
+        ple_metadata = getattr(forward_context.attn_metadata, "ple_metadata", None)
         if ple_metadata is not None:
-            return hidden_states + self.ple.forward_with_state(
-                hidden_states, input_ids, ple_metadata
+            rows = hidden_states.shape[0]
+            live = live_prefill_tokens(forward_context.context, rows)
+            out = self.ple.forward_with_state(
+                hidden_states[:live], input_ids.reshape(-1)[:live], ple_metadata
             )
+            return pad_rows_to(out, rows)
         starts = torch.tensor(
             [0, hidden_states.shape[0]], device=hidden_states.device, dtype=torch.int32
         )
@@ -1051,7 +1065,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             device=hidden_states.device,
             dtype=torch.int64,
         )
-        return hidden_states + self.ple(hidden_states, input_ids, starts, context)
+        return self.ple(hidden_states, input_ids, starts, context)
 
     def _forward_unfused(
         self,
@@ -1117,6 +1131,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return self.mlp_hyper_connection.combine(moe_out, residual)
 
 
+@token_graph(per_phase=True)
 class Qwen4ExpModel(nn.Module):
     def __init__(
         self, atom_config: Config, prefix: str = "", quant_config=None
@@ -1315,6 +1330,9 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         # not a blacklist of untested serving modes in the shared Config.
         if atom_config.pipeline_parallel_size > 1:
             raise ValueError("Qwen3.8-Flash-Next does not support pipeline parallelism")
+        # Its prefills replay token graphs under the default FULL mode; a
+        # decode replays its whole-forward graph. Recording the decode as token
+        # graphs too (TR_HYBRID) is not measured.
         mode = atom_config.compilation_config.cudagraph_mode
         if not atom_config.enforce_eager and mode is not None and mode.uses_tr_hybrid():
             raise ValueError("Qwen3.8-Flash-Next has no TR_HYBRID graph support")
@@ -1454,3 +1472,9 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
             ckpt_up_proj_name="up_proj",
             num_experts=int(self.config.num_experts) + self.fused_shared_experts,
         )
+
+
+@eager_region()
+def _ple_region(layer, hidden_states, input_ids):
+    """`Qwen4ExpDecoderLayer._ple_delta` as one break in a recorded forward."""
+    return layer._ple_delta(hidden_states, input_ids)
