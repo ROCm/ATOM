@@ -1,7 +1,7 @@
 //! An engine's `/metrics` body (Prometheus text), read with the crate's parser,
-//! `openmetrics-parser`, with which [`super::engine_metrics`] merges such bodies: the
-//! samples of the metrics a caller names, by the name the engine writes, and their
-//! labels by name.
+//! `openmetrics-parser`: the samples of the metrics a caller names, by the name the
+//! engine writes, and their labels by name. [`super::engine_metrics`] merges such
+//! bodies whole, and does it without the parser.
 
 use openmetrics_parser::{
     prometheus::parse_prometheus, LabelSet, MetricsExposition, PrometheusType, PrometheusValue,

@@ -1,98 +1,91 @@
 use mesh::observability::metrics::engine_metrics::{aggregate_metrics, MetricPack};
+use openmetrics_parser::prometheus::parse_prometheus;
+
+/// The `/metrics` body `metrics_text` of the source `source`.
+fn pack(source: &str, metrics_text: &str) -> MetricPack {
+    MetricPack {
+        labels: vec![("source".to_string(), source.to_string())],
+        metrics_text: metrics_text.to_string(),
+    }
+}
 
 #[test]
 fn test_aggregate_simple() {
-    let pack1 = MetricPack {
-        labels: vec![("source".to_string(), "worker1".to_string())],
-        metrics_text: r#"
+    let pack1 = pack(
+        "worker1",
+        r#"
 # HELP http_requests_total The total number of HTTP requests.
 # TYPE http_requests_total counter
 http_requests_total{method="post",code="200"} 1027
 http_requests_total{method="post",code="400"} 3
-"#
-        .to_string(),
-    };
-    let pack2 = MetricPack {
-        labels: vec![("source".to_string(), "worker2".to_string())],
-        metrics_text: r#"
+"#,
+    );
+    let pack2 = pack(
+        "worker2",
+        r#"
 # HELP http_requests_total The total number of HTTP requests.
 # TYPE http_requests_total counter
 http_requests_total{method="post",code="200"} 500
-"#
-        .to_string(),
-    };
+"#,
+    );
 
-    let result = aggregate_metrics(vec![pack1, pack2]).unwrap();
+    let result = aggregate_metrics(vec![pack1, pack2]);
     let expected = r#"# HELP http_requests_total The total number of HTTP requests.
 # TYPE http_requests_total counter
-http_requests_total{code="200",method="post",source="worker1"} 1027
-http_requests_total{code="400",method="post",source="worker1"} 3
-http_requests_total{code="200",method="post",source="worker2"} 500
+http_requests_total{method="post",code="200",source="worker1"} 1027
+http_requests_total{method="post",code="400",source="worker1"} 3
+http_requests_total{method="post",code="200",source="worker2"} 500
 "#;
-    assert_eq!(result.trim(), expected.trim());
+    assert_eq!(result, expected);
 }
 
 #[test]
 fn test_aggregate_multiple_metrics() {
-    let pack1 = MetricPack {
-        labels: vec![("source".to_string(), "w1".to_string())],
-        metrics_text: r#"
+    let pack1 = pack(
+        "w1",
+        r#"
 # TYPE metric_a gauge
 metric_a{dim="x"} 1.0
 # TYPE metric_b_total counter
 metric_b_total 10
-"#
-        .to_string(),
-    };
-    let pack2 = MetricPack {
-        labels: vec![("source".to_string(), "w2".to_string())],
-        metrics_text: r#"
+"#,
+    );
+    let pack2 = pack(
+        "w2",
+        r#"
 # TYPE metric_a gauge
 metric_a{dim="y"} 2.0
-"#
-        .to_string(),
-    };
+"#,
+    );
 
-    let result = aggregate_metrics(vec![pack1, pack2]).unwrap();
+    let result = aggregate_metrics(vec![pack1, pack2]);
     let expected = r#"# TYPE metric_a gauge
-metric_a{dim="x",source="w1"} 1
-metric_a{dim="y",source="w2"} 2
-
+metric_a{dim="x",source="w1"} 1.0
+metric_a{dim="y",source="w2"} 2.0
 # TYPE metric_b_total counter
 metric_b_total{source="w1"} 10
 "#;
-    assert_eq_sorted(&result, expected);
+    assert_eq!(result, expected);
 }
 
 #[test]
 fn test_empty_input() {
-    let result = aggregate_metrics(vec![]).unwrap();
-    assert_eq!(result, "");
+    assert_eq!(aggregate_metrics(vec![]), "");
 }
 
 #[test]
 fn test_invalid_metrics_are_skipped() {
-    let pack1 = MetricPack {
-        labels: vec![("source".to_string(), "worker1".to_string())],
-        metrics_text: "invalid metrics text".to_string(),
-    };
-    let pack2 = MetricPack {
-        labels: vec![("source".to_string(), "worker2".to_string())],
-        metrics_text: "# TYPE valid_metric gauge\nvalid_metric 123\n".to_string(),
-    };
-    let result = aggregate_metrics(vec![pack1, pack2]).unwrap();
+    let pack1 = pack("worker1", "invalid metrics text");
+    let pack2 = pack("worker2", "# TYPE valid_metric gauge\nvalid_metric 123\n");
+    let result = aggregate_metrics(vec![pack1, pack2]);
     let expected = r#"# TYPE valid_metric gauge
 valid_metric{source="worker2"} 123
 "#;
-    assert_eq!(result.trim(), expected.trim());
+    assert_eq!(result, expected);
 }
 
-#[test]
-fn test_real() {
-    let pack1 = MetricPack {
-        labels: vec![("source".to_string(), "worker1".to_string())],
-        // https://docs.sglang.io/references/production_metrics.html
-        metrics_text: r###"# HELP sglang:prompt_tokens_total Number of prefill tokens processed.
+// https://docs.sglang.io/references/production_metrics.html
+const SGLANG: &str = r###"# HELP sglang:prompt_tokens_total Number of prefill tokens processed.
 # TYPE sglang:prompt_tokens_total counter
 sglang:prompt_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct"} 8.128902e+06
 # HELP sglang:generation_tokens_total Number of generation tokens processed.
@@ -149,123 +142,238 @@ sglang:gen_throughput{model_name="meta-llama/Llama-3.1-8B-Instruct"} 86.50814177
 # HELP sglang:num_queue_reqs The number of requests in the waiting queue
 # TYPE sglang:num_queue_reqs gauge
 sglang:num_queue_reqs{model_name="meta-llama/Llama-3.1-8B-Instruct"} 2826.0
-"###.to_string(),
-    };
-    let pack2 = MetricPack {
-        labels: vec![("source".to_string(), "worker2".to_string())],
-        metrics_text: pack1.metrics_text.clone(),
-    };
-    let result = aggregate_metrics(vec![pack1, pack2]).unwrap();
-    let expected = r###"# HELP sglang_token_usage The token usage
-# TYPE sglang_token_usage gauge
-sglang_token_usage{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 0.28
-sglang_token_usage{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 0.28
+"###;
 
-# HELP sglang_time_to_first_token_seconds Histogram of time to first token in seconds.
-# TYPE sglang_time_to_first_token_seconds histogram
-sglang_time_to_first_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.001"} 0
-sglang_time_to_first_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.005"} 0
-sglang_time_to_first_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.01"} 0
-sglang_time_to_first_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="+Inf"} 11008
-sglang_time_to_first_token_seconds_sum{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 2351897.9474117756
-sglang_time_to_first_token_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 11008
-sglang_time_to_first_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.001"} 0
-sglang_time_to_first_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.005"} 0
-sglang_time_to_first_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.01"} 0
-sglang_time_to_first_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="+Inf"} 11008
-sglang_time_to_first_token_seconds_sum{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 2351897.9474117756
-sglang_time_to_first_token_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 11008
-
-# HELP sglang_time_per_output_token_seconds Histogram of time per output token in seconds.
-# TYPE sglang_time_per_output_token_seconds histogram
-sglang_time_per_output_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.005"} 1
-sglang_time_per_output_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.01"} 73
-sglang_time_per_output_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.015"} 382
-sglang_time_per_output_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="+Inf"} 7400757
-sglang_time_per_output_token_seconds_sum{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 866964.5791549598
-sglang_time_per_output_token_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 7400757
-sglang_time_per_output_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.005"} 1
-sglang_time_per_output_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.01"} 73
-sglang_time_per_output_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.015"} 382
-sglang_time_per_output_token_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="+Inf"} 7400757
-sglang_time_per_output_token_seconds_sum{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 866964.5791549598
-sglang_time_per_output_token_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 7400757
-
-# HELP sglang_func_latency_seconds Function latency in seconds
-# TYPE sglang_func_latency_seconds histogram
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker1",le="0.05"} 14006
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker1",le="0.07500000000000001"} 14006
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker1",le="0.1125"} 14006
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker1",le="0.16875"} 14006
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker1",le="+Inf"} 14007
-sglang_func_latency_seconds_sum{name="generate_request",source="worker1"} 4.514771912145079
-sglang_func_latency_seconds_count{name="generate_request",source="worker1"} 14007
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker2",le="0.05"} 14006
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker2",le="0.07500000000000001"} 14006
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker2",le="0.1125"} 14006
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker2",le="0.16875"} 14006
-sglang_func_latency_seconds_bucket{name="generate_request",source="worker2",le="+Inf"} 14007
-sglang_func_latency_seconds_sum{name="generate_request",source="worker2"} 4.514771912145079
-sglang_func_latency_seconds_count{name="generate_request",source="worker2"} 14007
-
-# HELP sglang_num_used_tokens The number of used tokens
-# TYPE sglang_num_used_tokens gauge
-sglang_num_used_tokens{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 123859
-sglang_num_used_tokens{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 123859
-
-# HELP sglang_cache_hit_rate The cache hit rate
-# TYPE sglang_cache_hit_rate gauge
-sglang_cache_hit_rate{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 0.007507552643049313
-sglang_cache_hit_rate{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 0.007507552643049313
-
-# HELP sglang_num_queue_reqs The number of requests in the waiting queue
-# TYPE sglang_num_queue_reqs gauge
-sglang_num_queue_reqs{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 2826
-sglang_num_queue_reqs{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 2826
-
-# HELP sglang_generation_tokens_total Number of generation tokens processed.
-# TYPE sglang_generation_tokens_total counter
-sglang_generation_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 7557572
-sglang_generation_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 7557572
-
-# HELP sglang_num_running_reqs The number of running requests
-# TYPE sglang_num_running_reqs gauge
-sglang_num_running_reqs{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 162
-sglang_num_running_reqs{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 162
-
-# HELP sglang_e2e_request_latency_seconds Histogram of End-to-end request latency in seconds
-# TYPE sglang_e2e_request_latency_seconds histogram
-sglang_e2e_request_latency_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.3"} 0
-sglang_e2e_request_latency_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.5"} 6
-sglang_e2e_request_latency_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="0.8"} 6
-sglang_e2e_request_latency_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1",le="+Inf"} 11228
-sglang_e2e_request_latency_seconds_sum{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 3116093.850019932
-sglang_e2e_request_latency_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 11228
-sglang_e2e_request_latency_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.3"} 0
-sglang_e2e_request_latency_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.5"} 6
-sglang_e2e_request_latency_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="0.8"} 6
-sglang_e2e_request_latency_seconds_bucket{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2",le="+Inf"} 11228
-sglang_e2e_request_latency_seconds_sum{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 3116093.850019932
-sglang_e2e_request_latency_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 11228
-
-# HELP sglang_gen_throughput The generate throughput (token/s)
-# TYPE sglang_gen_throughput gauge
-sglang_gen_throughput{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 86.50814177726902
-sglang_gen_throughput{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 86.50814177726902
-
-# HELP sglang_prompt_tokens_total Number of prefill tokens processed.
-# TYPE sglang_prompt_tokens_total counter
-sglang_prompt_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker1"} 8128902
-sglang_prompt_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct",source="worker2"} 8128902"###;
-    println!("result=\n{result}");
-    assert_eq_sorted(result.trim(), expected.trim());
+/// An engine's whole body from two workers: every line of it is in the merged text as
+/// the engine wrote it, a descriptor once and a sample once a worker, and each family's
+/// lines are together, the first worker's samples before the second's.
+#[test]
+fn test_real() {
+    let result = aggregate_metrics(vec![pack("worker1", SGLANG), pack("worker2", SGLANG)]);
+    let labelled =
+        |line: &&str, source: &str| line.replace("\"}", &format!("\",source=\"{source}\"}}"));
+    let mut expected: Vec<String> = Vec::new();
+    // The body's families: the two descriptor lines of each, then its samples.
+    let lines: Vec<&str> = SGLANG.lines().collect();
+    for family in lines.chunk_by(|_, next| !next.starts_with("# HELP")) {
+        let (descriptors, samples) = family.split_at(2);
+        expected.extend(descriptors.iter().map(|line| line.to_string()));
+        for source in ["worker1", "worker2"] {
+            expected.extend(samples.iter().map(|line| labelled(line, source)));
+        }
+    }
+    assert_eq!(result.lines().collect::<Vec<_>>(), expected);
+    assert_eq!(result.matches("# TYPE sglang:").count(), 12);
+    assert!(!result.contains("sglang_"), "{result}");
 }
 
-fn assert_eq_sorted(result: &str, expected: &str) {
-    // Split into lines and sort to handle BTreeMap ordering issues between test environments
-    let mut result_lines: Vec<_> = result.trim().lines().map(|l| l.trim()).collect();
-    let mut expected_lines: Vec<_> = expected.trim().lines().map(|l| l.trim()).collect();
-    result_lines.sort();
-    expected_lines.sort();
-    assert_eq!(result_lines, expected_lines);
+/// A metric keeps the name its engine writes, colons and all, as do a label's value
+/// and the help, and a value its notation.
+#[test]
+fn a_line_is_passed_as_the_engine_wrote_it() {
+    let body = "# HELP vllm:prompt_tokens_total Number of prefill tokens processed: all sources.\n\
+                # TYPE vllm:prompt_tokens_total counter\n\
+                vllm:prompt_tokens_total{engine=\"0\",model_name=\"org/model:v1\"} 8.128902e+06\n\
+                # HELP atom:requests_running\n\
+                # TYPE atom:requests_running gauge\n\
+                atom:requests_running 9.0\n";
+    let expected = "# HELP vllm:prompt_tokens_total Number of prefill tokens processed: all sources.\n\
+                    # TYPE vllm:prompt_tokens_total counter\n\
+                    vllm:prompt_tokens_total{engine=\"0\",model_name=\"org/model:v1\",source=\"w1\"} 8.128902e+06\n\
+                    # HELP atom:requests_running\n\
+                    # TYPE atom:requests_running gauge\n\
+                    atom:requests_running{source=\"w1\"} 9.0\n";
+    assert_eq!(aggregate_metrics(vec![pack("w1", body)]), expected);
+
+    // Without a label to add, a sample is the engine's own.
+    let unlabelled = MetricPack {
+        labels: vec![],
+        metrics_text: body.to_string(),
+    };
+    assert_eq!(aggregate_metrics(vec![unlabelled]), body);
+}
+
+/// A family is written once, where it was first met, with the first help and type
+/// given of it and every pack's samples: a family the packs list in another order, one
+/// a pack lacks, and one whose type only a later pack tells.
+#[test]
+fn a_family_is_written_once_with_the_samples_of_every_pack() {
+    let pack1 = pack(
+        "w1",
+        "# HELP a The first help.\n\
+         # TYPE a gauge\n\
+         a{x=\"1\"} 1\n\
+         b 2\n\
+         # TYPE d gauge\n",
+    );
+    let pack2 = pack(
+        "w2",
+        "# TYPE c counter\n\
+         c 5\n\
+         # TYPE b gauge\n\
+         # HELP b Told after its type.\n\
+         b 3\n\
+         # HELP a Another help.\n\
+         # TYPE a counter\n\
+         a{x=\"2\"} 4\n",
+    );
+    let expected = "# HELP a The first help.\n\
+                    # TYPE a gauge\n\
+                    a{x=\"1\",source=\"w1\"} 1\n\
+                    a{x=\"2\",source=\"w2\"} 4\n\
+                    # HELP b Told after its type.\n\
+                    # TYPE b gauge\n\
+                    b{source=\"w1\"} 2\n\
+                    b{source=\"w2\"} 3\n\
+                    # TYPE d gauge\n\
+                    # TYPE c counter\n\
+                    c{source=\"w2\"} 5\n";
+    assert_eq!(aggregate_metrics(vec![pack1, pack2]), expected);
+}
+
+/// The series of a histogram and of a summary are samples of the one family, and what
+/// is named like a series of a family that has none is a family of its own.
+#[test]
+fn a_histogram_and_a_summary_keep_their_series_in_one_family() {
+    let body = "# TYPE h histogram\n\
+                h_bucket{le=\"0.5\"} 1\n\
+                h_bucket{le=\"+Inf\"} 2\n\
+                h_sum 0.7\n\
+                h_count 2\n\
+                # TYPE h_created gauge\n\
+                h_created 1.7e+09\n\
+                # TYPE s summary\n\
+                s{quantile=\"0.5\"} 0.2\n\
+                s_sum 3\n\
+                s_count 4\n\
+                # TYPE g gauge\n\
+                g 1\n\
+                g_sum 5\n";
+    let expected = "# TYPE h histogram\n\
+                    h_bucket{le=\"0.5\",source=\"w1\"} 1\n\
+                    h_bucket{le=\"+Inf\",source=\"w1\"} 2\n\
+                    h_sum{source=\"w1\"} 0.7\n\
+                    h_count{source=\"w1\"} 2\n\
+                    h_bucket{le=\"0.5\",source=\"w2\"} 1\n\
+                    h_bucket{le=\"+Inf\",source=\"w2\"} 2\n\
+                    h_sum{source=\"w2\"} 0.7\n\
+                    h_count{source=\"w2\"} 2\n\
+                    # TYPE h_created gauge\n\
+                    h_created{source=\"w1\"} 1.7e+09\n\
+                    h_created{source=\"w2\"} 1.7e+09\n\
+                    # TYPE s summary\n\
+                    s{quantile=\"0.5\",source=\"w1\"} 0.2\n\
+                    s_sum{source=\"w1\"} 3\n\
+                    s_count{source=\"w1\"} 4\n\
+                    s{quantile=\"0.5\",source=\"w2\"} 0.2\n\
+                    s_sum{source=\"w2\"} 3\n\
+                    s_count{source=\"w2\"} 4\n\
+                    # TYPE g gauge\n\
+                    g{source=\"w1\"} 1\n\
+                    g{source=\"w2\"} 1\n\
+                    g_sum{source=\"w1\"} 5\n\
+                    g_sum{source=\"w2\"} 5\n";
+    assert_eq!(
+        aggregate_metrics(vec![pack("w1", body), pack("w2", body)]),
+        expected
+    );
+}
+
+/// What costs a strict parser the whole body costs the merged text nothing: a
+/// histogram with a negative sum, as vLLM has written after requests ended in an
+/// error, a type the parser does not know, a sample given twice, and a blank inside a
+/// label block, which is written without.
+#[test]
+fn a_body_a_strict_parser_rejects_is_merged() {
+    let histogram = "# TYPE vllm:request_queue_time_seconds histogram\n\
+                     vllm:request_queue_time_seconds_sum{engine=\"0\"} -54196558.86587797\n\
+                     vllm:request_queue_time_seconds_bucket{engine=\"0\",le=\"+Inf\"} 6783.0\n\
+                     vllm:request_queue_time_seconds_count{engine=\"0\"} 6783.0\n";
+    let untyped = "# TYPE up untyped\nup 1\n";
+    let twice = "down{engine=\"0\"} 1\ndown{engine=\"0\"} 2\n";
+    let blank = "idle{engine=\"0\", model_name=\"m\" } 1\n";
+    for body in [histogram, untyped, twice, blank] {
+        assert!(parse_prometheus(&body.replace(':', "_")).is_err(), "{body}");
+    }
+    let body = [histogram, untyped, twice, blank].concat();
+    let expected = "# TYPE vllm:request_queue_time_seconds histogram\n\
+                    vllm:request_queue_time_seconds_sum{engine=\"0\",source=\"w1\"} -54196558.86587797\n\
+                    vllm:request_queue_time_seconds_bucket{engine=\"0\",le=\"+Inf\",source=\"w1\"} 6783.0\n\
+                    vllm:request_queue_time_seconds_count{engine=\"0\",source=\"w1\"} 6783.0\n\
+                    # TYPE up untyped\n\
+                    up{source=\"w1\"} 1\n\
+                    down{engine=\"0\",source=\"w1\"} 1\n\
+                    down{engine=\"0\",source=\"w1\"} 2\n\
+                    idle{engine=\"0\",model_name=\"m\",source=\"w1\"} 1\n";
+    assert_eq!(aggregate_metrics(vec![pack("w1", &body)]), expected);
+}
+
+/// A line that is no sample is left out, and the samples beside it are kept: an error
+/// page, a value that is no number, a label block that is none, more than a value and a
+/// timestamp. So is a comment that tells neither a help nor a type.
+#[test]
+fn a_line_that_is_no_sample_is_left_out() {
+    let kept = "up{engine=\"0\"} 1\n";
+    let expected = "up{engine=\"0\",source=\"w1\"} 1\n";
+    for line in [
+        "Internal Server Error",
+        r#"{"detail":"Not Found"}"#,
+        "<html><body>502 Bad Gateway</body></html>",
+        "down",
+        "down one",
+        "down 1 later",
+        "down 1 1700000000000 2",
+        "9down 1",
+        "do-wn 1",
+        r#"down{engine="0" 1"#,
+        r#"down{engine="0"}} 1"#,
+        r#"down{engine=0} 1"#,
+        r#"down{="0"} 1"#,
+        r#"down{engine="0" model_name="m"} 1"#,
+        r#"down{engine="0\"} 1"#,
+        r#"down{,} 1"#,
+        "# scraped by nobody",
+        "# EOF",
+        "# TYPE down",
+        "# HELPER down A help of no metric.",
+        "# HELP do-wn A help of no metric.",
+    ] {
+        for body in [format!("{line}\n{kept}"), format!("{kept}{line}\n")] {
+            assert_eq!(
+                aggregate_metrics(vec![pack("w1", &body)]),
+                expected,
+                "{body}"
+            );
+        }
+    }
+}
+
+/// A sample's labels are passed as written: an escaped quote and backslash, a brace
+/// and a comma inside a value, text that is not ASCII, a comma after the last label.
+/// So are a special value and a timestamp. The value of the label added is escaped.
+#[test]
+fn labels_values_and_timestamps_are_passed_as_written() {
+    let body =
+        "m{path=\"C:\\\\dir\\\\\\\"x\\\"\",note=\"a,b}c{d\",zh=\"模型\",} NaN 1700000000000\n\
+                m{le=\"+Inf\"} +Inf\n\
+                m{} -Inf\n\
+                m 1e-3\n";
+    let pack = MetricPack {
+        labels: vec![("src".to_string(), "w\"1\\\n".to_string())],
+        metrics_text: body.to_string(),
+    };
+    let expected = "m{path=\"C:\\\\dir\\\\\\\"x\\\"\",note=\"a,b}c{d\",zh=\"模型\",src=\"w\\\"1\\\\\\n\"} NaN 1700000000000\n\
+                    m{le=\"+Inf\",src=\"w\\\"1\\\\\\n\"} +Inf\n\
+                    m{src=\"w\\\"1\\\\\\n\"} -Inf\n\
+                    m{src=\"w\\\"1\\\\\\n\"} 1e-3\n";
+    assert_eq!(aggregate_metrics(vec![pack]), expected);
+}
+
+/// A label of a sample that is named as one the pack adds is kept as `exported_<name>`:
+/// the pack's tells the sources apart.
+#[test]
+fn a_label_named_as_one_added_is_kept_as_exported() {
+    let body = "up{source=\"engine\",job=\"x\"} 1\n";
+    let expected = "up{exported_source=\"engine\",job=\"x\",source=\"w1\"} 1\n";
+    assert_eq!(aggregate_metrics(vec![pack("w1", body)]), expected);
 }
