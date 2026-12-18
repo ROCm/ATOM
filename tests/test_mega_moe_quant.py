@@ -39,13 +39,11 @@ def mega(monkeypatch):
         def __init__(self, layer, **kwargs):
             calls.built.append(kwargs["quant"])
 
+    fake.mega_builds_fused_route = mega_builds_fused_route
+    fake.mega_swiglu_limit = lambda layer: 0.0
+    fake.mega_act = lambda layer: "silu"
     fake.MegaFusedExperts = MegaFusedExperts
     monkeypatch.setitem(sys.modules, MEGA_MODULE, fake)
-    # The method's implementation (MegaMoEV2) asks the route query.
-    real = type(moe_mod.MEGA_V2).shared_stream_allowed.__globals__
-    monkeypatch.setitem(real, "mega_builds_fused_route", mega_builds_fused_route)
-    monkeypatch.setitem(real, "mega_swiglu_limit", lambda layer: 0.0)
-    monkeypatch.setitem(real, "mega_act", lambda layer: "silu")
     monkeypatch.delenv("ATOM_MEGA_MOE_QUANT", raising=False)
     # A single-node launch: the shared-stream answer reads the topology.
     monkeypatch.setattr(moe_mod, "get_current_atom_config", atom_config_double)

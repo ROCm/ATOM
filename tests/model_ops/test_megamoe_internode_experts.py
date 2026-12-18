@@ -98,8 +98,6 @@ def internode(atom_modules, monkeypatch):
     module.close_internode_instances()
 
 
-# What the inherited `apply` passes for a SwiGLU layer.
-SILU = {"swiglu_limit": 10.0}
 # Not ATOM's default (a8w4), so a dropped quant argument shows.
 QUANT = "a4w4"
 
@@ -150,7 +148,7 @@ def _backend(state, max_tokens=8, layer=None):
         inter_dim=32,
         mtpr=max_tokens,
         quant=QUANT,
-        op=state.module.MEGA_INTERNODE,
+        impl=state.module.MEGA_INTERNODE,
     )
 
 
@@ -160,7 +158,6 @@ def _call(backend, rows=1, **overrides):
         "topk_weights": torch.ones(rows, 2),
         "topk_ids": torch.zeros(rows, 2, dtype=torch.int32),
         "global_num_experts": 256,
-        "moe_extra_args": SILU,
     }
     return backend(**(kwargs | overrides))
 
@@ -511,7 +508,7 @@ def test_inherited_apply_passes_the_layers_swiglu_limit(internode, monkeypatch):
     layer = _weights(swiglu_limit=7.0)
     backend = _backend(internode, max_tokens=8, layer=layer)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.mega_op = internode.module.MEGA_INTERNODE
+    method.mega_impl = internode.module.MEGA_INTERNODE
     method.fused_experts = backend
     method.use_triton = method.use_triton_ep = method.use_triton_decode = False
     method.use_flydsl_herd = False
@@ -615,7 +612,7 @@ def test_mega_stays_single_node_off_gfx950(atom_modules, monkeypatch):
     with use_custom_atom_config(config):
         method = atom_modules.moe.MegaMxfp4MoEMethod(None, None)
     flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
-    assert method.mega_op is flydsl.MEGA_V2
+    assert method.mega_impl is flydsl.MEGA_V2
 
 
 @pytest.mark.parametrize(
@@ -762,7 +759,7 @@ def test_supported_method_keeps_rows_on_the_alltoall_path(atom_modules, monkeypa
     internode = importlib.import_module(
         "atom.model_ops.fused_moe.megamoe_internode_experts"
     )
-    assert method.mega_op is internode.MEGA_INTERNODE
+    assert method.mega_impl is internode.MEGA_INTERNODE
     assert parallel.use_all2all_kernels and not method.use_triton_ep
 
 
@@ -822,7 +819,7 @@ def test_raw_weights_and_scales_are_released(internode, layouts, monkeypatch):
     monkeypatch.setattr(flydsl, "build_mega_weights", single_node_build)
 
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.mega_op = internode.module.MEGA_INTERNODE
+    method.mega_impl = internode.module.MEGA_INTERNODE
     layer = _raw_weights()
     method._process_weight_layout_after_loading(layer)
     assert len(layouts.calls) == 1
@@ -856,7 +853,7 @@ def test_create_weights_registers_single_node_layers_and_refuses_unrun_activatio
     monkeypatch.setattr(internode.moe.Mxfp4MoEMethod, "create_weights", base_create)
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
     if is_internode:
-        method.mega_op = internode.module.MEGA_INTERNODE
+        method.mega_impl = internode.module.MEGA_INTERNODE
     layer = _weights(
         layer_id=7, activation=getattr(internode.moe.ActivationType, activation)
     )
@@ -895,6 +892,25 @@ def test_quantized_rows_and_input_side_router_weights_are_refused(
     assert not any(op.calls for op in internode.built)
 
 
+def test_the_entry_hands_the_layers_activation_to_its_implementation(
+    atom_modules, monkeypatch
+):
+    flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
+    monkeypatch.setattr(
+        flydsl, "mega_route", Mock(side_effect=AssertionError("built a route"))
+    )
+    layer = SimpleNamespace(_mega_w1=torch.empty(4, 1), local_num_experts=4)
+    backend = flydsl.MegaFusedExperts(layer, model_dim=16, inter_dim=8, mtpr=256)
+    with pytest.raises(NotImplementedError, match="SiLU or SwiGLU-OAI"):
+        backend(
+            hidden_states=torch.zeros(1, 16, dtype=torch.bfloat16),
+            topk_weights=torch.ones(1, 4),
+            topk_ids=torch.zeros(1, 4, dtype=torch.int32),
+            global_num_experts=128,
+            activation=atom_modules.moe.ActivationType.Situv2,
+        )
+
+
 def test_local_rows_past_the_group_rows_are_refused(internode, monkeypatch):
     backend = _backend(internode)
     monkeypatch.setattr(internode.module, "_group_rows", lambda _fc=None: 2)
@@ -931,7 +947,7 @@ def test_the_method_builds_its_backend_for_the_scheduler_budget(
     layer = _weights()
     flydsl = importlib.import_module("atom.model_ops.fused_moe.flydsl_mega_experts")
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.mega_op = internode.module.MEGA_INTERNODE
+    method.mega_impl = internode.module.MEGA_INTERNODE
     method.moe = SimpleNamespace(max_num_tokens=96, checkpoint_a_quant_dtype=declared)
     method.hidden_size, method.intermediate_size = 64, 32
     method.routed_rows_wire = object()
@@ -940,7 +956,7 @@ def test_the_method_builds_its_backend_for_the_scheduler_budget(
     method.init_prepare_finalize(layer)
     experts = method.fused_experts
     assert isinstance(experts, flydsl.MegaFusedExperts)
-    assert experts._op is internode.module.MEGA_INTERNODE
+    assert experts._impl is internode.module.MEGA_INTERNODE
     assert experts._layer is layer
     assert (experts._model_dim, experts._inter_dim) == (64, 32)
     assert (experts._mtpr, experts._quant) == (96, expected_quant)
@@ -985,6 +1001,6 @@ def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
 
 def test_mono_decode_gets_no_routed_expert_copies(internode):
     method = object.__new__(internode.moe.MegaMxfp4MoEMethod)
-    method.mega_op = internode.module.MEGA_INTERNODE
+    method.mega_impl = internode.module.MEGA_INTERNODE
     with pytest.raises(NotImplementedError, match="no routed-expert copies"):
         method.routed_expert_copies(_weights())

@@ -26,6 +26,7 @@ def modules():
             linear=load("atom.model_ops.linear"),
             moe=load("atom.model_ops.moe"),
             mega=load("atom.model_ops.fused_moe.flydsl_mega_experts"),
+            internode=load("atom.model_ops.fused_moe.megamoe_internode_experts"),
             deepseek_v4=load("atom.models.deepseek_v4"),
         )
 
@@ -200,7 +201,7 @@ def test_other_layers_keep_their_shared_expert(modules, env, case):
         overrides["quant_method"] = object.__new__(modules.moe.Mxfp4MoEMethod)
     if case.get("internode_method"):
         method = object.__new__(modules.moe.MegaMxfp4MoEMethod)
-        method.mega_op = SimpleNamespace(takes_shared_in=False)
+        method.mega_impl = modules.internode.MEGA_INTERNODE
         overrides["quant_method"] = method
     layer = _layer(modules, **overrides)
     env.sp = case.get("sp", False)

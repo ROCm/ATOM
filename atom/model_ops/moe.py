@@ -66,7 +66,7 @@ from atom.model_ops.fused_moe.expert_layout import (
     zero_pad_tail,
     zero_unpacked_expert_padding,
 )
-from atom.model_ops.fused_moe.flydsl_mega_experts import MEGA_V2, mega_op_for
+from atom.model_ops.fused_moe.mega_impl import MEGA_V2, mega_impl_for
 from atom.model_ops.fused_moe.modular_kernel import (
     FusedMoEModularKernel,
     FusedMoEPrepareAndFinalize,
@@ -2830,10 +2830,11 @@ def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
 
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline, over one
-    implementation (``mega_op``, picked by ``mega_op_for``): AITER MegaMoEV2
-    within a node, MegaMoEInternode on two-node EP16 (``is_internode_mega``)."""
+    implementation (``mega_impl``, picked by ``mega_impl_for``): AITER
+    MegaMoEInternode on gfx950 two-node EP16 (``is_internode_mega``), else
+    MegaMoEV2."""
 
-    mega_op = MEGA_V2
+    mega_impl = MEGA_V2
 
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:
@@ -2866,15 +2867,15 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         return checkpoint
 
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
-        self.mega_op = mega_op_for(get_current_atom_config())
+        self.mega_impl = mega_impl_for(get_current_atom_config())
         # Refused before any setup, so before any weight is allocated.
-        self.mega_op.validate(moe)
+        self.mega_impl.validate(moe)
         super().__init__(quant_config, moe)
         # Mega owns the weight layout and the complete routed-MoE execution.
         # Standard Triton weight/forward paths must not preempt it.
         self.use_triton = False
         self.use_triton_decode = False
-        self.mega_op.init_method(self)
+        self.mega_impl.init_method(self)
 
     def allows_concurrent_shared_stream(self, layer: torch.nn.Module) -> bool:
         return self.shared_stream_allowed(
@@ -2890,11 +2891,11 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     ) -> bool:
         """``allows_concurrent_shared_stream`` of the Mega method on ``layer``,
         also for experts that switch to it when they quantize online, as the
-        implementation it runs answers (``mega_op_for``): MegaMoEV2's fused
+        implementation it runs answers (``mega_impl_for``): MegaMoEV2's fused
         routes and MegaMoEInternode keep every CTA resident and wait on the
         peer ranks, so a shared-expert kernel next to them deadlocks the
         group (``MegaV2.shared_stream_allowed``, ``MegaInternode``)."""
-        return mega_op_for(get_current_atom_config()).shared_stream_allowed(
+        return mega_impl_for(get_current_atom_config()).shared_stream_allowed(
             moe,
             layer,
             model_dim=model_dim,
@@ -2903,11 +2904,11 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         )
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
-        self.mega_op.register_layer(layer)
+        self.mega_impl.on_create_weights(layer)
         super().create_weights(layer, *args, **kwargs)
 
     def _process_weight_layout_after_loading(self, layer) -> None:
-        self.mega_op.prepare_weights(layer)
+        self.mega_impl.prepare_weights(layer)
         # Mega reads only its prepared weights. Release the raw AITER weight
         # copies and skip the standard shuffle so both layouts are not retained.
         layer.w13_weight.data = torch.empty(
@@ -2921,7 +2922,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
         """The implementation's prepared copies (``MegaV2.routed_expert_copies``;
         MegaMoEInternode keeps none): the parameters are released."""
-        return self.mega_op.routed_expert_copies(layer)
+        return self.mega_impl.routed_expert_copies(layer)
 
     def init_prepare_finalize(self, layer: torch.nn.Module):
         # Mega includes dispatch, both GEMMs, and combine, so it must not
@@ -2938,7 +2939,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             inter_dim=self.intermediate_size,
             mtpr=self.moe.max_num_tokens,
             quant=self.mega_quant(self.moe),
-            op=self.mega_op,
+            impl=self.mega_impl,
         )
         # MegaMoE quantizes the bf16 rows itself, inside its dispatch.
         self.routed_rows_wire = None

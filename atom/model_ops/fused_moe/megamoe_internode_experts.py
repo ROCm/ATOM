@@ -2,14 +2,15 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """AITER MegaMoEInternode (two-node EP16 fused MoE): the implementation the Mega
-method and ``MegaFusedExperts`` run on two-node EP16 (``mega_op_for``).
+method and ``MegaFusedExperts`` run on gfx950 two-node EP16
+(``mega_impl.mega_impl_for``).
 
 ``moe_backend="mega"`` on two-node EP16 replaces dispatch + GEMM1 + activation +
 GEMM2 + combine of a SiLU-gated MXFP4 MoE layer with aiter's
 ``MegaMoEInternode``, which quantizes the bf16 rows itself in the format
 ``MegaMxfp4MoEMethod.mega_quant(self.moe)`` picks. Its operators live in the
 Mega method's instance cache (``cached_mega_instance``) beside MegaMoEV2's, and
-it logs the capacity each step selects as MegaMoEV2 does
+it logs the capacity a unified step selects as MegaMoEV2 does
 (``log_mega_capacity``). What is its own:
 
 * Capacities. The prefill capacity rounds the scheduler's token budget (the
@@ -263,7 +264,7 @@ def _run_chunk(op, layer, x, ids, wts, start, n):
 
 class MegaInternode:
     """AITER MegaMoEInternode (gfx950, two-node EP16) as the implementation
-    behind the Mega method and ``MegaFusedExperts`` (``mega_op_for``)."""
+    behind the Mega method and ``MegaFusedExperts`` (``mega_impl_for``)."""
 
     # The op takes no shared expert: each layer keeps its own MLP.
     takes_shared_in = False
@@ -294,7 +295,7 @@ class MegaInternode:
         """Keep the inherited routing on the EP all-to-all path."""
         method.use_triton_ep = False
 
-    def register_layer(self, layer) -> None:
+    def on_create_weights(self, layer) -> None:
         refuse_unsupported_activation(layer)
 
     def prepare_weights(self, layer) -> None:
@@ -345,11 +346,14 @@ class MegaInternode:
         )
         op = next((op for op in route.decode if group_rows <= op.mtpr), None)
         cap = route.prefill.mtpr if op is None else op.mtpr
-        if route.rank == 0:
-            context = fc.context
-            log_mega_capacity(
-                bool(context is not None and context.is_draft), group_rows, cap
-            )
+        context = fc.context
+        if (
+            route.rank == 0
+            and context is not None
+            and context.running_tokens_are_unified
+            and context.running_tokens > 0
+        ):
+            log_mega_capacity(context.is_draft, group_rows, cap)
         if op is not None:
             res = _run_chunk(op, layer, x, ids, wts, 0, rows)
             out.copy_(res[:rows])
