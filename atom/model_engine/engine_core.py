@@ -645,6 +645,9 @@ class EngineCore:
             if time.monotonic() >= deadline:
                 raise RuntimeError("KV transfers are still in flight")
             self._next_idle_kv_drain = 0.0
+            # No `schedule()` runs here either: a save waiting on a store the
+            # last forward began (`ATOM_SCHED_SAVE_PENDING_CKPT`) needs it READY.
+            self._complete_last_checkpoint_copies()
             self._advance_idle_kv_transfer(dispatch_new=False)
             time.sleep(0.01)
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
@@ -740,6 +743,12 @@ class EngineCore:
                 else:
                     self.scheduler.engine_stats.note_idle(now)
                     if self.has_pending_kv_work():
+                        # As the DP idle path: the last batch's checkpoint
+                        # copies complete in the next `schedule()`, which an
+                        # idle pass never runs; a store begun there (a save
+                        # `ATOM_SCHED_SAVE_PENDING_CKPT` waits on) would stay
+                        # pending until the next request.
+                        self._complete_last_checkpoint_copies()
                         self._advance_idle_kv_transfer()
                     else:
                         self._wait_for_input()
@@ -966,6 +975,14 @@ class EngineCore:
         self._next_idle_kv_drain = now + KV_IDLE_DRAIN_INTERVAL_S
         self._dispatch_idle_offload_work(dispatch_new=dispatch_new)
         self._poll_kv_transfer_progress()
+
+    def _complete_last_checkpoint_copies(self) -> None:
+        """Complete the PAGE checkpoint copies the last batch issued, which
+        only a `schedule()` completes otherwise (RapidServe's prefill
+        scheduler has no block manager)."""
+        bm = self.scheduler.block_manager
+        if bm is not None:
+            bm.complete_previous_checkpoint_batch()
 
     def _drain_kv_work_at_exit(self) -> None:
         """Give in-flight KV transfers a bounded window to report back.
@@ -1533,7 +1550,7 @@ class DPEngineCoreProc(EngineCore):
                     # so they turn READY (reusable, evictable, storable to the
                     # CPU tier) instead of staying COPYING with their pins
                     # (`BlockManager.complete_previous_checkpoint_batch`).
-                    self.scheduler.block_manager.complete_previous_checkpoint_batch()
+                    self._complete_last_checkpoint_copies()
                     blocked = idle_when_blocked and bool(self.scheduler.waiting)
                     if self.has_pending_kv_work() or blocked:
                         # Local RPCs only. Anything that reaches schedule()
