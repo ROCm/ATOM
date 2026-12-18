@@ -243,7 +243,8 @@ def stage_positions(requests, buffers, cu, lengths, running_tokens, ratios, plan
         # the int32 the scorer reads and spares an expression's temporaries.
         visible = buffers[visible_buffer_name(ratio)].np[:running_tokens]
         np.add(positions.np[:running_tokens], 1, out=visible)
-        np.floor_divide(visible, ratio, out=visible)
+        if ratio != 1:
+            np.floor_divide(visible, ratio, out=visible)
     # Planners read the rows staged above and publish with them.
     planned, planned_host = {}, {}
     for planner in planners:
@@ -271,6 +272,7 @@ def prepare_batch_step(
     publication_group=None,
     query_prefix_ready=False,
     planners=(),
+    defer_positions=False,
 ):
     """Stage request metadata using the same persistent buffers/layout as V4.
 
@@ -343,10 +345,14 @@ def prepare_batch_step(
         )
     else:
         del required["batch_id_per_q_token"]
-    starts, planned, planned_host = stage_positions(
-        requests, buffers, cu.np, lengths, running_tokens, ratios, planners
-    )
-    required.update(planned)
+    if defer_positions:
+        starts = np.empty(0, dtype=buffers["positions"].np.dtype)
+        planned, planned_host = {}, {}
+    else:
+        starts, planned, planned_host = stage_positions(
+            requests, buffers, cu.np, lengths, running_tokens, ratios, planners
+        )
+        required.update(planned)
     if state_slot_out is None:
         # Isolated eager cache callers have no metadata builder. Serving passes
         # the already-published V4 state_slot_out view; it is never restaged here.
@@ -391,20 +397,22 @@ def prepare_batch_step(
         ("cu_seqlens_q", cu, running_bs + 1),
         ("batch_id_per_q_token", batches, running_tokens),
     ):
-        if name in published:
-            # A TBO microbatch's `ub{i}_` group published its own copy.
-            published[name] = staged.gpu[:count]
-        else:
+        if name not in published:
             published[name] = (
                 staged.gpu[:count] if query_prefix_ready else staged.copy_to_gpu(count)
             )
     if "block_tables" not in published:
         published["block_tables"] = tables.publish(running_bs)
+    slots = (
+        state_slot_out
+        if state_slot_out.shape[0] == running_bs
+        else state_slot_out[:running_bs]
+    )
     return BatchStep(
         requests,
         published["positions"],
         published["cu_seqlens_q"],
-        state_slot_out[:running_bs],
+        slots,
         published["batch_id_per_q_token"],
         published["block_tables"],
         scheduled_tokens=scheduled_tokens,

@@ -96,6 +96,7 @@ class _Unsettled:
     planners: tuple
     compress_plans: Callable | None
     group: object
+    deferred: bool = False
     state_owed: bool = False
 
 
@@ -825,7 +826,20 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 group=group,
             )
 
-        plans = compress_plans(spans)
+        # When `final_heads` will settle this decode step before `group`
+        # publishes, skip Pass #1 of positions, visibility, score planning,
+        # and compress plans here so `_settle` builds them once at the final
+        # heads. Dummy runs, prefills, TBO slices, device-round steps, and
+        # ungrouped callers keep eager staging.
+        defer_stage = (
+            final_heads is not None
+            and not batch.is_dummy_run
+            and not is_prefill
+            and not ubatch_slices
+            and group is not None
+            and service is not RoundService.DEVICE
+        )
+        plans = {} if defer_stage else compress_plans(spans)
         live = offset if engram_live and not batch.is_dummy_run else 0
         self._stage(
             ENGRAM_ROWS,
@@ -855,6 +869,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             start_histories=histories,
             publication_group=group,
             query_prefix_ready=True,
+            defer_positions=defer_stage,
         )
         step.request_resumes = resumes
         ubatch_slices = ubatch_slices or ()
@@ -899,6 +914,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 batch, spans, metadata, final_heads,
                 () if lean else self.step_planners,
                 None if lean else compress_plans, group,
+                deferred=defer_stage,
             )
         )  # fmt: skip
         return metadata, step.positions
@@ -913,13 +929,21 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
 
     def _settle(self, u: "_Unsettled") -> None:
         """An unsettled step at its final heads: the requests moved there
-        (`_settle_heads`) and their compress plans rebuilt, the step published,
+        (`_settle_heads`) and their compress plans built, the step published,
         then the state that reads where they start prepared (``state_owed``:
         `prepare_model_inputs` left it)."""
         metadata = u.metadata
         step = metadata.step
-        moved = self._settle_heads(u.batch, u.spans, step, u.final_heads(), u.planners)
-        if moved and u.compress_plans is not None:
+        staged = self._settle_heads(
+            u.batch,
+            u.spans,
+            step,
+            u.final_heads(),
+            u.planners,
+            force=u.deferred,
+            group=u.group,
+        )
+        if staged and u.compress_plans is not None:
             step.plans = u.compress_plans(u.spans)
         metadata.max_seqlen_k = max((span.end for span in step.requests), default=0)
         if u.group is not None:
@@ -927,12 +951,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         if u.state_owed:
             self._prepare_state(metadata, on_device=True)
 
-    def _settle_heads(self, batch, spans, step, heads, planners):
+    def _settle_heads(
+        self, batch, spans, step, heads, planners, *, force=False, group=None
+    ):
         """Move ``spans`` (in place) and their staged ``step`` to ``heads``,
         before the step is published: the positions and what the planners lay
-        out over them are restaged (`stage_positions`). True when a request
-        moved, its compress plans then the caller's to rebuild. Nothing else
-        a step stages depends on where its requests start."""
+        out over them are staged (`stage_positions`). True when positions were
+        staged (either a request moved or Pass #1 was deferred), its compress
+        plans then the caller's to build. Nothing else a step stages depends
+        on where its requests start."""
         if batch.is_dummy_run:  # fabricated requests have no verdict to move them
             return False
         moved = False
@@ -940,10 +967,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             if span.position != head:
                 spans[i] = replace(span, position=head)
                 moved = True
-        if not moved:
+        if not moved and not force:
             return False
         buffers = self.model_runner.forward_vars
-        step.request_positions, _, step.planned_host = stage_positions(
+        step.request_positions, planned, step.planned_host = stage_positions(
             spans,
             buffers,
             buffers["cu_seqlens_q"].np,
@@ -952,6 +979,28 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             tuple(ratio for ratio, _ in self.geometry.compress_ratios),
             planners,
         )
+        if planned:
+            if group is not None:
+                in_group = {
+                    name: count
+                    for name, count in planned.items()
+                    if name in group.indices
+                }
+                if in_group:
+                    group.set_counts(in_group)
+                step.planned = {
+                    name: (
+                        group.members[group.indices[name]].destination[:count]
+                        if name in in_group
+                        else buffers[name].copy_to_gpu(count)
+                    )
+                    for name, count in planned.items()
+                }
+            else:
+                step.planned = {
+                    name: buffers[name].copy_to_gpu(count)
+                    for name, count in planned.items()
+                }
         step.requests = tuple(spans)
         return True
 

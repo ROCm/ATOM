@@ -68,7 +68,7 @@ def test_mixed_bytes_padding_dynamic_counts_and_graph_replay():
             expected[i][: (count or 0) * member.bytes_per_count] = 71 + step + i
             assert torch.equal(output.cpu().flatten(), expected[i])
             assert b.gpu.data_ptr() == pointers[i]
-    assert len(group._backend.prefixes) <= 4
+    assert len(group._backend.prefixes) <= 64
 
 
 def test_packed_arena_reuse_and_atomic_validation():

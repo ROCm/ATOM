@@ -22,23 +22,38 @@ ROW_ALIGN = 64
 
 def aligned_spans(visible):
     """Each packed row's visibility rounded up to its store alignment."""
-    return (visible + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+    return (visible + (ROW_ALIGN - 1)) & ~(ROW_ALIGN - 1)
 
 
 def band_offsets(visible, capacity, out):
     """Pack visible rows into bands of `capacity`, each row's offset from its
     band's start into `out`. A row too long for any band is refused."""
-    spans = aligned_spans(visible.astype(np.int64))
-    if spans.size and int(spans.max()) > capacity:
+    n = len(visible)
+    if n == 0:
+        return ()
+    ends = np.empty(n, dtype=np.int64)
+    np.add(visible, ROW_ALIGN - 1, out=ends)
+    ends &= ~(ROW_ALIGN - 1)
+    np.cumsum(ends, out=ends)
+    if int(ends[-1]) <= capacity:
+        out[0] = 0
+        if n > 1:
+            out[1:n] = ends[:-1]
+        return ((0, n),)
+    max_span = int(ends[0])
+    if n > 1:
+        max_span = max(max_span, int(np.diff(ends).max()))
+    if max_span > capacity:
         raise ValueError(
-            f"a {int(spans.max())}-element row exceeds the {capacity}-element "
+            f"a {max_span}-element row exceeds the {capacity}-element "
             "packed logits buffer"
         )
-    ends = np.cumsum(spans)
     bands, first, base = [], 0, 0
-    while first < len(spans):
+    while first < n:
         end = int(np.searchsorted(ends, base + capacity, side="right"))
-        out[first:end] = ends[first:end] - spans[first:end] - base
+        out[first] = 0
+        if end > first + 1:
+            out[first + 1 : end] = ends[first : end - 1] - base
         bands.append((first, end))
         base, first = int(ends[end - 1]), end
     return tuple(bands)
