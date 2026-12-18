@@ -134,6 +134,11 @@ class _AtomMetricsCollector:
                 "Physical KV blocks of finished or aborted requests held whole until every connector releases them: a P/D decode pull, a whole-request offload save, or a load still writing into their blocks. Early-release offload leases are excluded. Shared prefix blocks are counted once.",
                 snapshot.get("kv_blocks_deferred_free", 0),
             ),
+            (
+                "atom:state_slots_deferred_free",
+                "Per-request state slots held by finished or aborted requests that wait with their KV blocks (see atom:requests_deferred_free). Slots a connector lets go of early are not counted.",
+                snapshot.get("state_slots_deferred_free", 0),
+            ),
         )
         for name, documentation, value in gauges:
             metric = GaugeMetricFamily(name, documentation)

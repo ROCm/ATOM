@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Muse Spark's DFlash2 draft ring on the Mooncake Store, on CPU: the layout and
+codec that keep the ring out of the PAGE chunks, the state tier that moves it as an
+image beside them, the namespace that keeps a ring server and a paged server from
+reading each other's objects, and what refuses the topologies that cannot move it."""
+
+# Pytest discovers these imported fixtures by their original names.
+# ruff: noqa: F811
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from test_mooncake_store_offload import (  # noqa: F401  # fixtures
+    CHUNK,
+    _config,
+    aiter_arch,
+    cluster,
+)
+from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
+    LAYOUT_ID,
+    UNIT,
+    _store_kvc,
+    k3_worker,
+)
+
+from atom.kv_transfer.disaggregation.page_region import page_region
+from atom.kv_transfer.disaggregation.types import KVTransferRegion, KVTransferTensors
+from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload.dense.kv_byte_codec import DenseKVByteCodec
+from atom.kv_transfer.offload.hybrid.dsv4.codec import DSV4PageSlotCodec
+from atom.kv_transfer.offload.kv_store.layouts import (
+    DENSE_CODEC_ID,
+    MUSE_STATE_CODEC_ID,
+)
+from atom.kv_transfer.offload.mooncake_store import keys
+from atom.kv_transfer.offload.mooncake_store import state_tier as store_tier
+from atom.kv_transfer.offload.mooncake_store.config import (
+    check_engine_compatibility,
+    parse_mooncake_store_config,
+    store_scheduler_class,
+    store_state_tier,
+    store_worker_class,
+)
+from atom.kv_transfer.offload.mooncake_store.layouts import (
+    build_mooncake_codec,
+    mooncake_codec_id,
+)
+from atom.model_engine import state_offload
+from atom.model_engine.per_request_state import holds_per_request_state
+
+RING_BLOCKS = 129  # a ring at block 16: ceil((2048 + 14) / 16)
+RING_ENTRY_BYTES = 81920
+
+
+def _muse(ring=True, **fields):
+    """A Muse Spark target with a DFlash2 draft that keeps its window as `ring`."""
+    draft = SimpleNamespace(
+        architectures=["DFlash2DraftModel"],
+        sliding_window=2048,
+        num_key_value_heads=8,
+    )
+    fields = {
+        "hf_config": SimpleNamespace(
+            num_hidden_layers=4,
+            model_type="muse_spark",
+            architectures=["MuseSparkForConditionalGeneration"],
+        ),
+        "speculative_config": SimpleNamespace(
+            draft_model_hf_config=draft, num_speculative_tokens=7
+        ),
+        "dspark": SimpleNamespace(draft_window_state=ring),
+        "enable_rapidserve": False,
+        "enable_dp_attention": False,
+        "kv_transfer_config": _store_kvc(),
+        **fields,
+    }
+    return _config(**fields)
+
+
+def _transfer(*, ring=True):
+    """A Muse target's PAGE regions, and the draft's ring as slot regions."""
+    fields = {
+        name: torch.zeros((4, width), dtype=torch.uint8)
+        for name, width in [("k", 2048), ("v", 2048)]
+    }
+    transfer = KVTransferTensors(
+        pages=[
+            page_region(t, semantic_role=f"muse.{name}") for name, t in fields.items()
+        ]
+    )
+    if ring:
+        transfer.slot_regions = [
+            KVTransferRegion(
+                base_addr=0x1000,
+                total_bytes=13 * RING_BLOCKS * RING_ENTRY_BYTES,
+                unit_bytes=RING_BLOCKS * RING_ENTRY_BYTES,
+                semantic_role="draft-ring:k",
+            )
+        ]
+        transfer.num_slots = 13
+    transfer.set_block_count(4)
+    return transfer
+
+
+# --- which layout a Muse server is on ---------------------------------------
+
+
+def test_a_ring_puts_muse_on_its_own_layout_and_pages_keep_dense():
+    assert holds_per_request_state(_muse(ring=True))
+    assert offcfg.select_offload_layout(_muse(ring=True)) == "muse"
+    assert not holds_per_request_state(_muse(ring=False))
+    assert offcfg.select_offload_layout(_muse(ring=False)) == "dense"
+    # A model that is not Muse never reaches the ring's layout.
+    assert offcfg.select_offload_layout(_config()) == "dense"
+
+
+def test_a_layout_override_cannot_drop_or_invent_the_ring():
+    ring, paged = _muse(ring=True), _muse(ring=False)
+    ring.kv_transfer_config["offload_layout"] = "dense"
+    with pytest.raises(ValueError, match="owns no tier for that state"):
+        offcfg.select_offload_layout(ring)
+    ring.kv_transfer_config["offload_layout"] = "muse"
+    assert offcfg.select_offload_layout(ring) == "muse"
+    paged.kv_transfer_config["offload_layout"] = "dense"
+    assert offcfg.select_offload_layout(paged) == "dense"
+    paged.kv_transfer_config["offload_layout"] = "muse"
+    with pytest.raises(ValueError, match="Muse Spark's layout"):
+        offcfg.select_offload_layout(paged)
+
+
+def test_the_store_accepts_the_ring_layout():
+    config = _muse()
+    extra = config.kv_transfer_config["kv_connector_extra_config"]
+    check_engine_compatibility(parse_mooncake_store_config(extra), config)
+
+
+# --- codec id and namespace -----------------------------------------------------
+
+
+@pytest.mark.parametrize("ring", [False, True], ids=["pages", "ring"])
+def test_a_ring_and_a_paged_muse_never_read_each_others_objects(monkeypatch, ring):
+    monkeypatch.setattr(offcfg, "build_page_namespace", lambda *args: "same-page")
+    config = _muse(ring=ring)
+    namespace = keys.store_namespace(config, CHUNK)
+    expected = MUSE_STATE_CODEC_ID if ring else DENSE_CODEC_ID
+    assert mooncake_codec_id(config) == expected
+    assert keys.store_namespace(_muse(ring=not ring), CHUNK) != namespace
+
+
+def test_a_paged_muse_keeps_the_namespace_it_had_before_the_ring_layout(monkeypatch):
+    """Objects stored by a server whose draft keeps pages are still its own."""
+    monkeypatch.setattr(offcfg, "build_page_namespace", lambda *args: "same-page")
+    paged = keys.store_namespace(_muse(ring=False), CHUNK)
+    ring = keys.store_namespace(_muse(ring=True), CHUNK)
+    # What a server before the ring layout computed: Muse was always dense.
+    monkeypatch.setattr(offcfg, "select_offload_layout", lambda _: "dense")
+    assert keys.store_namespace(_muse(ring=False), CHUNK) == paged
+    assert ring != paged
+
+
+def test_the_ring_codec_version_changes_only_the_rings_namespace(monkeypatch):
+    from atom.kv_transfer.offload.kv_store import layouts
+
+    monkeypatch.setattr(offcfg, "build_page_namespace", lambda *args: "same-page")
+    ring, paged = _muse(ring=True), _muse(ring=False)
+    ring_ns = keys.store_namespace(ring, CHUNK)
+    paged_ns = keys.store_namespace(paged, CHUNK)
+    monkeypatch.setattr(layouts, "MUSE_STATE_CODEC_ID", "muse-next-version")
+    assert keys.store_namespace(ring, CHUNK) != ring_ns
+    assert keys.store_namespace(paged, CHUNK) == paged_ns
+
+
+def test_the_page_namespace_names_the_ring_layout():
+    ring = offcfg.build_page_namespace(
+        _muse(ring=True), SimpleNamespace(chunk_size=CHUNK), 1
+    )
+    paged = offcfg.build_page_namespace(
+        _muse(ring=False), SimpleNamespace(chunk_size=CHUNK), 1
+    )
+    assert ring != paged
+
+
+def test_the_rings_state_images_are_keyed_under_its_namespace(monkeypatch):
+    monkeypatch.setattr(offcfg, "build_page_namespace", lambda *args: "same-page")
+    ring_ns = keys.store_namespace(_muse(ring=True), CHUNK)
+    paged_ns = keys.store_namespace(_muse(ring=False), CHUNK)
+    ring_keys = store_tier.state_key_prefixes(ring_ns, 0, 4, LAYOUT_ID)
+    paged_keys = store_tier.state_key_prefixes(paged_ns, 0, 4, LAYOUT_ID)
+    assert ring_keys[0] != paged_keys[0]
+    # A ring of another window or block size is another image layout.
+    other = store_tier.state_key_prefixes(ring_ns, 0, 4, "dspark-window-v1:w2048r33")
+    assert other[0] != ring_keys[0]
+
+
+# --- the codec -------------------------------------------------------------------
+
+
+def test_the_ring_codec_moves_the_targets_pages_and_leaves_the_ring_out(monkeypatch):
+    monkeypatch.setattr(
+        DSV4PageSlotCodec, "has_fused_chunk_major_staging", property(lambda _: True)
+    )
+    codec = build_mooncake_codec(
+        _muse(ring=True), {}, _transfer(), 4, permit_per_request_state=False
+    )
+    assert isinstance(codec, DSV4PageSlotCodec)
+    # k and v of the target: the ring's 13 x 129 entries are no part of a block.
+    assert codec.bytes_per_block == 2048 + 2048
+
+
+def test_the_ring_layout_refuses_a_server_that_publishes_no_ring():
+    config = _muse(ring=True)
+    for transfer in (None, _transfer(ring=False)):
+        with pytest.raises(ValueError, match="publishes no ring"):
+            build_mooncake_codec(
+                config, {}, transfer, 4, permit_per_request_state=False
+            )
+
+
+def test_a_paged_muse_still_builds_the_dense_codec():
+    kv_caches = {
+        "layer_0": SimpleNamespace(
+            k_cache=torch.zeros((4, 16), dtype=torch.uint8),
+            v_cache=torch.zeros((4, 16), dtype=torch.uint8),
+            k_scale=None,
+            v_scale=None,
+            index_cache=None,
+            index_scale=None,
+            extra_planes=(),
+            per_request_state=False,
+            scale_is_per_tensor=False,
+        )
+    }
+    codec = build_mooncake_codec(
+        _muse(ring=False), kv_caches, None, 4, permit_per_request_state=False
+    )
+    assert isinstance(codec, DenseKVByteCodec)
+
+
+# --- the state tier ----------------------------------------------------------------
+
+
+def test_the_store_hosts_a_state_tier_for_a_ring_only():
+    ring, paged = _muse(ring=True), _muse(ring=False)
+    assert store_state_tier(ring)
+    assert not store_state_tier(paged)
+    assert store_worker_class(ring) is store_tier.MooncakeStoreStateConnector
+    assert store_scheduler_class(ring) is store_tier.MooncakeStoreStateScheduler
+    assert store_worker_class(paged) is not store_tier.MooncakeStoreStateConnector
+    capability = state_offload.state_tier_capability(ring)
+    assert capability.hosts_state_tier, capability.reason
+    assert capability.can_store_state and capability.can_load_state
+    assert not state_offload.state_tier_capability(paged).hosts_state_tier
+
+
+def test_the_ring_state_tier_is_the_stores_alone():
+    lmcache = _muse(
+        ring=None,
+        kv_transfer_config={"kv_connector": "lmcache_offload", "kv_role": "offload"},
+    )
+    # LMCache cannot keep the window: the ring is off, so is its layout and tier.
+    assert not holds_per_request_state(lmcache)
+    assert not state_offload.state_tier_capability(lmcache).hosts_state_tier
+
+
+def test_the_ring_state_tier_does_not_span_pipeline_stages():
+    config = _muse(ring=None, pp=2)
+    assert not holds_per_request_state(config)
+    assert not state_offload.state_tier_capability(config).hosts_state_tier
+    assert not state_offload.state_tier_spans_pipeline("muse")
+
+
+def test_the_engine_joins_the_ring_to_the_stores_chunk_grid():
+    config = _muse(ring=True)
+    assert state_offload.state_tier_chunk_tokens(config) == 512
+    assert state_offload.state_tier_index_cap(SimpleNamespace(), config) is None
+
+
+def test_a_ring_image_round_trips_through_the_store(k3_worker):
+    """One ring checkpoint image put out of PAGE units and loaded back into a
+    slot's ring views byte for byte, with nothing else in the object."""
+    worker, backend, store = k3_worker()
+    codec = worker._state_tier.codec
+    assert codec.put(0x5EED, [3, 1])
+    assert codec.get(0x5EED, 2)
+    assert torch.equal(backend.slots[2, 0], backend.units[3])
+    assert torch.equal(backend.slots[2, 1], backend.units[1])
+    assert len(store.objects[codec.key(0x5EED)]) == 2 * UNIT
+
+
+def test_an_image_another_process_stored_is_found_only_whole():
+    probe = store_tier.StoreImageProbe(
+        "atomkv1-ring",
+        4,
+        [0, 1, 2, 3],
+        LAYOUT_ID,
+        hash_block_size=4,
+        chunk_tokens=8,
+    )
+    hashes = [11, 22]
+    # Every holder has hash 11's part, but rank 3 never stored 22's: 22 is no hit.
+    assert probe.present(hashes, [1] * 4 + [1, 1, 1, 0]) == [11]
+    assert probe.present(hashes, [0] * 8) == []

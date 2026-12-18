@@ -155,6 +155,11 @@ class _StoreLookup(StoreLookupBase):
         # (`state_tier.StoreImageProbe`), found ones kept by lookup id.
         self.image_probe = None
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
+        # An engine with the SWA tails of Muse Spark's hybrid layout asks for
+        # the tails the Store holds the same way (`muse_swa.StoreTailProbe`),
+        # found ones kept by lookup id.
+        self.window_probe = None
+        self._found_windows: OrderedDict[str, list[bytes]] = OrderedDict()
         self._found_lock = threading.Lock()
 
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
@@ -175,10 +180,19 @@ class _StoreLookup(StoreLookupBase):
         keys = self._rank_keys(hashes, 0, chunks)
         probe = self.image_probe
         images, image_keys = probe.keys(seq) if probe is not None else ([], [])
-        merged = self._ask(keys + image_keys)
+        window_probe = self.window_probe
+        windows, window_keys = (
+            window_probe.keys(hashes, chunks) if window_probe is not None else ([], [])
+        )
+        merged = self._ask(keys + image_keys + window_keys)
         if merged is None:
             return None
-        merged, image_codes = merged[: len(keys)], merged[len(keys) :]
+        image_end = len(keys) + len(image_keys)
+        merged, image_codes, window_codes = (
+            merged[: len(keys)],
+            merged[len(keys) : image_end],
+            merged[image_end:],
+        )
         # Per rank, the run of chunks from chunk 0 some pool holds: at least
         # `held` (an unanswered key counts as absent), at most `bound` (as
         # present).
@@ -212,12 +226,24 @@ class _StoreLookup(StoreLookupBase):
                 # A lookup whose request never reaches admission leaves one.
                 while len(self._found_images) > _FOUND_IMAGES_CAP:
                     self._found_images.popitem(last=False)
+        if window_probe is not None and lookup_id is not None:
+            found_windows = window_probe.present(windows, window_codes)
+            with self._found_lock:
+                self._found_windows[lookup_id] = found_windows
+                self._found_windows.move_to_end(lookup_id)
+                while len(self._found_windows) > _FOUND_IMAGES_CAP:
+                    self._found_windows.popitem(last=False)
         return hit
 
     def take_found_images(self, lookup_id: str) -> list[int]:
         """The state images `lookup_id`'s last lookup found, once."""
         with self._found_lock:
             return self._found_images.pop(lookup_id, [])
+
+    def take_found_windows(self, lookup_id: str) -> list[bytes]:
+        """The digests of the SWA tails `lookup_id`'s last lookup found, once."""
+        with self._found_lock:
+            return self._found_windows.pop(lookup_id, [])
 
     def renew(self, seq: Any, start: int, end: int) -> int:
         """Renew the read leases of every rank's chunks in tokens ``[start, end)``.

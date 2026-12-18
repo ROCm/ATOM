@@ -113,6 +113,10 @@ class AttentionBackend(ABC):
 class AttentionMetadataBuilder(ABC, Generic[T]):
     """Abstract class for attention metadata builders."""
 
+    # Whether the builder keeps state it read from the checkpoint itself: a
+    # write of other weights in place (a weight cache `load`) leaves it.
+    keeps_checkpoint_state = False
+
     #: The builder holding the per-request state when this one does not: a
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
@@ -446,6 +450,13 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         if store_ops or restore_ops:
             raise NotImplementedError(
                 f"{type(self).__name__} does not implement PAGE-backed state copy"
+            )
+
+    def execute_swa_window_copies(self, store_ops, restore_ops) -> None:
+        """Copy SWA windows between the window pool's pages and PAGE units. Only the dense builder with the window pool has any."""
+        if store_ops or restore_ops:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement SWA window checkpoints"
             )
 
     def reserve_checkpoint_descriptors(self, descriptor_slots) -> None:
@@ -1718,6 +1729,10 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         if state_ops.checkpoint_stores or state_ops.checkpoint_restores:
             owner.execute_paged_state_copies(
                 state_ops.checkpoint_stores, state_ops.checkpoint_restores
+            )
+        if state_ops.window_stores or state_ops.window_restores:
+            self.execute_swa_window_copies(
+                state_ops.window_stores, state_ops.window_restores
             )
         if state_ops.block_copies:
             self.copy_paged_blocks(state_ops.block_copies)
