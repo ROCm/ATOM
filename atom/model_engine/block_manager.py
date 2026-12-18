@@ -202,6 +202,10 @@ _WALK_HASH_ROUND_MAX = 1024
 # alone, then 16, growing 4x; bounds the lookups past the first miss to ~4x
 # the hit.
 _WALK_LOOKUP_ROUND_MIN = 16
+# Hash blocks `publish_loaded_prefix` hashes per call past the first block
+# (which goes alone) where the prompt chain does not name them: bounds the
+# hashes computed past a conflict to 31 and the token-bytes buffer per call.
+_LOADED_PREFIX_HASH_BATCH = 32
 
 
 @dataclass(slots=True)
@@ -2772,6 +2776,18 @@ class BlockManager:
         )
         return None
 
+    def _known_chain(
+        self, seq: Sequence, start: int, parent: int
+    ) -> list[int] | tuple[()]:
+        """The prompt chain (`_prompt_hashes`) `_hash_run` may name blocks from
+        when hashing from block `start` on, chained from `parent`; `()` when it
+        was cached for another seed or its block `start - 1` is not `parent`."""
+        known = self._prompt_hash_chains.get(seq)
+        known = known[1] if known and known[0] == seq.cache_seed else ()
+        if 0 < start <= len(known) and known[start - 1] != parent:
+            return ()
+        return known
+
     def hash_blocks(
         self,
         seq: Sequence,
@@ -2837,10 +2853,7 @@ class BlockManager:
         store_run_hashes: list[int] = []
         # Prompt blocks the seq's chain covers (`_prompt_hashes`) are named
         # from it; only the rest are hashed here.
-        known = self._prompt_hash_chains.get(seq)
-        known = known[1] if known and known[0] == seq.cache_seed else ()
-        if 0 < start <= len(known) and known[start - 1] != h:
-            known = ()
+        known = self._known_chain(seq, start, h)
         if end - start == 1 and start >= len(known):
             # A decode step's block, inline: one slice hashed and kept.
             block = seq.token_ids[start * hbs : end * hbs]
@@ -3839,15 +3852,21 @@ class BlockManager:
         # than doubled what the load costs the scheduler thread. A block
         # already indexed reports nothing, and the next one starts a run.
         run: BlockStored | None = None
-        # Check the first block alone so a conflict there costs one hash.
-        # Bound temporary buffers on long loads. A batch boundary does not
-        # break the event run or reset the parent hash.
+        # Blocks the seq's prompt chain covers are named from it, as in
+        # `hash_blocks`; only the rest are hashed. Check the first block alone
+        # so a conflict there costs at most one hash, then batches bound the
+        # speculative hashes and temporary buffers on long loads. A batch
+        # boundary does not break the event run or reset the parent hash.
+        known = self._known_chain(seq, start_block, parent_hash)
         stop = start_block
         for i in range(start_block, end_block):
             if i == stop:
                 first = i
-                stop = min(end_block, i + (1 if i == start_block else 32))
-                hashes, tokens = self._hash_run(seq, i, stop, parent_hash)
+                stop = min(
+                    end_block,
+                    i + (1 if i == start_block else _LOADED_PREFIX_HASH_BATCH),
+                )
+                hashes, tokens = self._hash_run(seq, i, stop, parent_hash, known)
             block_hash = hashes[i - first]
             token_bytes = tokens[i - first]
             block_id = seq.block_table[i]
