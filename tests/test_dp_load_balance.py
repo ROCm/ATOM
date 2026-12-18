@@ -1530,70 +1530,115 @@ def test_partial_store_hit_does_not_hide_recomputed_prefill(monkeypatch):
     assert _count(mgr, "prefix_moved_tokens") == 8192
 
 
-def _store_tier(interval, model_type):
-    """The profile a 256-token-chunk Mooncake Store gives `model_type`."""
-    from types import SimpleNamespace
-
+def _store_tier():
+    """The profile a 256-token-chunk Mooncake Store gives DP routing."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
     config = atom_config_double(
-        hf_config=SimpleNamespace(model_type=model_type, num_hidden_layers=4),
         kv_transfer_config={
             "kv_connector": "mooncake_store",
             "kv_role": "offload",
             "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 256},
         },
-        state_checkpoint_interval_tokens=interval,
         offload_min_load_tokens=512,
     )
     return KVConnectorFactory.offload_tier(config)
 
 
-# Kimi-K3 keeps KDA state that a Store hit restores only with a checkpoint at
-# the joint boundary; with checkpointing off (0, or an interval that snaps to 0
-# under the 16-token hash block) none is ever written and the hit is recomputed.
-_K3_CREDIT_CASES = [
-    (0, "kimi_linear", 0),
-    (8, "kimi_linear", 0),
-    (8192, "kimi_linear", 8192),
-    (-1, "kimi_linear", 8192),
-    # No per-request state: checkpointing has nothing to say about the load.
-    (0, "llama", 8192),
-]
+def _resume(interval, *, needs=True, rebuilds=False, backoff=128, grid=256):
+    """An engine's `PrefixResume`: by default a state resumed only from a
+    checkpoint (Kimi-K3's KDA), 128-token hash blocks, anchors on a 256 grid."""
+    from atom.kv_transfer.offload.tier import PrefixResume
+
+    return PrefixResume(needs, interval, rebuilds, backoff, grid)
 
 
-@pytest.mark.parametrize("interval,model_type,credit", _K3_CREDIT_CASES)
-def test_a_store_hit_is_credited_only_where_its_state_can_be_restored(
-    interval, model_type, credit
-):
-    """An unchanged 8192-token history extended to 8448 on a cold rank: it is
-    queued what the destination will prefill, all 8448 tokens when the
-    connector refuses the KV-only load."""
-    tier = _store_tier(interval, model_type)
-    assert tier.loads
+def _moved_charge(tier, resume, history, extended):
+    """What a continuation of a `history`-token prompt, moved to a cold rank,
+    is queued once every rank's READY reported `resume`."""
     mgr = _make_spread_mgr(n_ranks=2, tier=tier)
-    owner = _chain_seq(1, 8192)
+    for _rank in range(2):
+        mgr._record_ready_payload({"prefix_resume": resume})
+    owner = _chain_seq(1, history)
     placed = mgr._prefix_router.place(owner, 0, 2)
     mgr._charge_seq_load_locked(owner, 0, credit=placed.credit)
     mgr._mark_seq_prefill_complete(1)
     mgr._rank_tokens = [100_000, 0]
-    extended = _chain_seq(2, 8448)
-    assert _route(mgr, [extended]) == [1]
-    assert mgr._seq_load[extended.id][2] == 8448 - credit
+    seq = _chain_seq(2, extended)
+    assert _route(mgr, [seq]) == [1]
+    return mgr._seq_load[seq.id][2]
 
 
-@pytest.mark.parametrize("interval,model_type,credit", _K3_CREDIT_CASES)
-def test_share_cache_credits_a_store_hit_only_where_its_state_can_be_restored(
-    interval, model_type, credit
-):
+@pytest.mark.parametrize(
+    "resume,queued",
+    [
+        # No state, or one rebuilt without a checkpoint: the whole hit loads.
+        (_resume(0, needs=False), 256),
+        (_resume(0, rebuilds=True), 256),
+        # Checkpointing off: the connector refuses the KV-only load, and the
+        # destination prefills everything.
+        (_resume(0), 8448),
+        # On: the producer's prompt-end anchor, a hash block below its last
+        # full one, floored to the chunk.
+        (_resume(8192), 512),
+        (_resume(-1), 512),
+    ],
+)
+def test_a_store_hit_is_credited_only_up_to_a_restorable_state(resume, queued):
+    """An unchanged 8192-token history extended to 8448 on a cold rank is
+    queued what the destination will prefill."""
+    assert _moved_charge(_store_tier(), resume, 8192, 8448) == queued
+
+
+@pytest.mark.parametrize(
+    "resume,queued",
+    [
+        (_resume(8192, needs=False, backoff=128, grid=128), 256),
+        # Anchors on a 128 grid, images only at 512-token chunk boundaries: an
+        # anchor is never stored, the 8192 rung below the hit is.
+        (_resume(8192, backoff=128, grid=128), 16640 - 8192),
+        (_resume(-1, backoff=128, grid=128), 16640),
+        # Hash block as large as the chunk: every anchor is on the grid.
+        (_resume(8192, backoff=512, grid=512), 16640 - 15872),
+    ],
+)
+def test_an_lmcache_mp_hit_is_credited_only_at_a_stored_state_image(resume, queued):
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+    tier = OffloadTierProfile(True, 512, load_chunk_tokens=512)
+    assert _moved_charge(tier, resume, 16384, 16640) == queued
+
+
+@pytest.mark.parametrize(
+    "resume,credit", [(_resume(0, needs=False), 8192), (_resume(0), 0)]
+)
+def test_a_local_hit_is_credited_only_where_its_state_resumes(resume, credit):
+    """With checkpointing off a stateful request resumes nothing even from its
+    owner's HBM (`_gated_hit` finds no checkpoint)."""
+    mgr = _make_spread_mgr(n_ranks=2, tier=_store_tier())
+    mgr._record_ready_payload({"prefix_resume": resume})
+    (owner,) = _route(mgr, [_chain_seq(1, 8192)])
+    mgr._mark_seq_prefill_complete(1)
+    seq = _chain_seq(2, 8448)
+    assert _route(mgr, [seq]) == [owner]
+    assert _est(mgr, seq) == credit
+
+
+@pytest.mark.parametrize(
+    "resume,credit", [(_resume(0, needs=False), 8192), (_resume(0), 0)]
+)
+def test_share_cache_credits_only_a_restorable_state(resume, credit):
     from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
 
-    router = ShareCacheRouter(_store_tier(interval, model_type), backlog_req_equiv=0)
-    owner = _chain_seq(1, 8192)
-    router.charge(owner.id, router.place(owner, 0, 2).credit)
-    router.prefill_complete(owner.id)
-    route = router.place(_chain_seq(2, 8448), 1, 2)
-    assert (route.credit, route.moved_tokens) == (credit, credit)
+    router = ShareCacheRouter(
+        _store_tier().with_prefix_resume(resume), backlog_req_equiv=0
+    )
+    first = _chain_seq(1, 8192)
+    router.charge(first.id, router.place(first, 0, 2).credit)
+    router.prefill_complete(first.id)
+    moved = router.place(_chain_seq(2, 8448), 1, 2)
+    local = router.place(_chain_seq(3, 8448), 0, 2)
+    assert (local.credit, moved.credit, moved.moved_tokens) == (credit,) * 3
 
 
 def test_reset_keeps_the_prefix_index_across_batches():

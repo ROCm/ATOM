@@ -596,30 +596,6 @@ def state_tier_capability(config) -> StateTierCapability:
     )
 
 
-def tier_hit_restores_state(config) -> bool:
-    """Whether a tier hit can bring back the per-request state a resume needs
-    with its KV, from config alone (DP routing credit, `offload_tier`).
-
-    False only where the state rides the tier (`state_tier_capability`), no
-    prefill rebuilds it (`Config.state_rebuild`), and state checkpointing is off
-    (an interval of 0, or one that snaps to 0 as `BlockManager` snaps it): no
-    checkpoint is written, so `_joint_kv_boundary` finds no boundary and the
-    connector recomputes the whole prompt.
-    """
-    if not state_tier_capability(config).can_load_state:
-        return True
-    if config.state_rebuild is not None:
-        return True
-    from atom.model_engine.prefix_hash import hash_block_size_for
-    from atom.model_engine.state_runtime import snapped_checkpoint_interval
-
-    hash_block_size = hash_block_size_for(
-        config.kv_cache_block_size, config.decode_context_parallel_size
-    )
-    interval = max(-1, config.state_checkpoint_interval_tokens)
-    return snapped_checkpoint_interval(interval, hash_block_size) != 0
-
-
 def state_tier_cpu_bytes() -> int:
     """CPU bytes the state tier may keep per worker (`OFFLOAD_STATE_CPU_SIZE`,
     GiB, default 32), carved from the paged-KV LMCache pool it shares.

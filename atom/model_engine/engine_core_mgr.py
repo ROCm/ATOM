@@ -850,11 +850,15 @@ class CoreManager:
 
     def _record_ready_payload(self, data) -> None:
         """Fold one rank's READY facts into the manager's view of capacity,
-        and of the weight syncs some engine cannot take."""
+        of the weight syncs some engine cannot take, and of the prefix credit
+        its router may give."""
         if not data:
             return
         for feature, reason in data.get("weight_syncs_unavailable", {}).items():
             self._weight_syncs_unavailable.setdefault(feature, reason)
+        resume = data.get("prefix_resume")
+        if resume is not None and self._prefix_router is not None:
+            self._narrow_prefix_credit(resume)
         reported = data.get("max_pool_tokens")
         if reported is None:
             return
@@ -862,6 +866,26 @@ class CoreManager:
             self.max_pool_tokens = reported
         else:
             self.max_pool_tokens = min(self.max_pool_tokens, reported)
+
+    def _narrow_prefix_credit(self, resume) -> None:
+        """Credit only the prefix a resume can restore the state at
+        (`OffloadTierProfile.with_prefix_resume`)."""
+        router = self._prefix_router
+        before = router.tier
+        router.tier = before.with_prefix_resume(resume)
+        if before.credits_local and not router.tier.credits_local:
+            logger.warning(
+                "Shared-prefix DP routing credits no cached prefix: the "
+                "model's per-request state is resumed only from a checkpoint, "
+                "and state checkpointing is off "
+                "(--state-checkpoint-interval-tokens resolves to 0)"
+            )
+        elif before.restores_state and not router.tier.restores_state:
+            logger.warning(
+                "Shared-prefix DP routing credits no offload tier load: the "
+                "tier keeps state images on its chunk grid only, and no "
+                "checkpoint interval places one there"
+            )
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""

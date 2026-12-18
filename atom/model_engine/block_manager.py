@@ -23,6 +23,7 @@ from atom.distributed.kv_events import (
     KVCacheEvent,
 )
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
+from atom.kv_transfer.offload.tier import PrefixResume
 from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
@@ -861,6 +862,41 @@ class BlockManager:
         return self.num_pool_blocks(
             seq_len + self.draft_lookahead
         ) - self.num_pool_blocks(seq_len)
+
+    @property
+    def prefix_resume(self) -> PrefixResume:
+        """What resuming at a cached prefix needs, for DP routing credit
+        (`OffloadTierProfile.with_prefix_resume`): the gates `_evaluate` and
+        `_joint_kv_boundary` apply, and where `_record_checkpoint_end` puts
+        an anchor. Sent in READY: the router's process builds no BlockManager.
+        """
+        hbs = self.hash_block_size
+        needs_checkpoint = (
+            self.enable_prefix_caching
+            and self.num_state_slots > 0
+            and not self.state_replay_tokens
+            and (
+                self.paged_state_checkpoints is not None
+                or not self.state.transfer.replays
+            )
+        )
+        # The room `_record_checkpoint_end` and `checkpoint_limit` leave behind a
+        # checkpoint; `inf` means no class can keep one at all.
+        room = min((c.successor_room for c in self.state_caches), default=inf)
+        interval = self.state_checkpoint_interval_tokens
+        if isinf(room):
+            interval, room = 0, 0
+        room = max(room, self.min_final_prefill_rows, self.state_checkpoint_end_margin)
+        chunk = self._joint_chunk_tokens
+        return PrefixResume(
+            needs_checkpoint=bool(needs_checkpoint),
+            checkpoint_interval=interval,
+            rebuilds_on_load=(
+                self.state_rebuild is not None and self.state_offload is not None
+            ),
+            anchor_backoff_tokens=max(hbs, -(-int(room) // hbs) * hbs),
+            anchor_grid_tokens=chunk if chunk > hbs and chunk % hbs == 0 else hbs,
+        )
 
     @property
     def max_pool_tokens(self) -> int:

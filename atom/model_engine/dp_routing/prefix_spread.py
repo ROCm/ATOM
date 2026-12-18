@@ -430,7 +430,8 @@ class PrefixSpreadRouter:
         self._record(seq.prompt_hash_chain, rank, seq.id, 0)
 
     def _credit(self, seq, rank, hits, owner, path, in_tier=None):
-        local = hits.get(rank, 0)
+        # A rank's own HBM prefix resumes only where its state can.
+        local = hits.get(rank, 0) if self.tier.credits_local else 0
         if rank == owner or not self.tier.loads:
             return local, 0
         if in_tier is None:
@@ -448,7 +449,9 @@ class PrefixSpreadRouter:
         confirmed_path = self._continuous_local_path(
             path, (rank,), include_pending=False
         )
-        local = confirmed_path[-1][1] if confirmed_path else 0
+        local = (
+            confirmed_path[-1][1] if confirmed_path and self.tier.credits_local else 0
+        )
         if not self.tier.loads:
             return min(credit, local)
         if in_tier is None:

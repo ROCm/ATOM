@@ -5648,3 +5648,62 @@ def test_an_abort_after_a_failed_load_and_repark_waits_for_the_new_load():
     assert seq.id not in sched.deferred_free_blocks
     assert seq.id not in sched.finished_recving_kv_req_ids
     assert sched._num_parked_remote_kv == 0
+
+
+class TestPrefixResume:
+    """`BlockManager.prefix_resume`, what DP routing credits a cached prefix by
+    (`OffloadTierProfile.with_prefix_resume`), against the gates it reports."""
+
+    def test_checkpointing_off_resumes_no_local_prefix(self):
+        """Interval 0: a stateful request resumes nothing even from blocks
+        still in HBM, where a stateless one reuses them all."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=0),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.prefix_resume.needs_checkpoint
+        assert bm.prefix_resume.checkpoint_interval == 0
+        tokens = list(range(40))
+        run_prompt(bm, stateful_seq(tokens))
+        assert bm.can_allocate(stateful_seq(tokens + [99] * 8)) == 0
+        stateless = Sequence(tokens + [99] * 8, BLOCK)
+        assert bm.can_allocate(stateless) == 40 // BLOCK
+
+    @pytest.mark.parametrize("interval,reported", [(0, 0), (2, 0), (8, 8), (-1, -1)])
+    def test_reports_the_snapped_interval(self, interval, reported):
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=interval),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.prefix_resume.checkpoint_interval == reported
+
+    def test_anchor_backoff_covers_the_successor_room(self):
+        """A fork class's anchor sits its room below the prompt end; PAGE's a
+        hash block below the last full one."""
+        fork = make_block_manager(ckpt_config(state_checkpoint_interval_tokens=8))
+        assert fork.prefix_resume.anchor_backoff_tokens == MIN_FORK
+        paged = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=8),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert paged.prefix_resume.anchor_backoff_tokens == BLOCK
+        # No state tier hosted: anchors stay on the hash-block grid.
+        assert paged.prefix_resume.anchor_grid_tokens == BLOCK
+
+    @pytest.mark.parametrize(
+        "runtime,pool_entries,needs",
+        [
+            (PAGED_COPY_RUNTIME, {"state": 4}, True),
+            (DEFAULT_STATE_RUNTIME, {"state": 4}, True),
+            # Rebuilt by replay from the PAGE below any hit (V4.1).
+            (StateRuntime(transfer=StateTransfer.replay()), {"state": 4}, False),
+            (DEFAULT_STATE_RUNTIME, {}, False),
+        ],
+    )
+    def test_reports_whether_a_resume_needs_a_checkpoint(
+        self, runtime, pool_entries, needs
+    ):
+        bm = make_block_manager(
+            ckpt_config(pool_entries=pool_entries), state_runtime=runtime
+        )
+        assert bm.prefix_resume.needs_checkpoint is needs

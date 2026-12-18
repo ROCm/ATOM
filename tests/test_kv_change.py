@@ -540,6 +540,19 @@ def test_an_engine_says_what_its_runners_cannot_take_when_ready():
     }
 
 
+def test_an_engine_says_what_a_prefix_resume_needs_when_ready():
+    """DP routing's process builds no BlockManager: the engine sends it."""
+    core = object.__new__(EngineCore)
+    block_manager = SimpleNamespace(max_pool_tokens=64, prefix_resume="resume")
+    core.scheduler = SimpleNamespace(block_manager=block_manager)
+    core._weight_syncs_unavailable = {}
+
+    assert core._ready_payload() == {
+        "max_pool_tokens": 64,
+        "prefix_resume": "resume",
+    }
+
+
 def test_a_refusal_the_engines_were_not_told_of_fences_no_engine():
     """Not told at startup, each engine sent the update and its runners
     refused it before writing. DISCARD found every fence up and kept it, for
