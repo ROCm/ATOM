@@ -46,6 +46,8 @@ class FSDPEngineConfig:
     # Opt-in stub body for tests and offline development: when set, the engine
     # builds _TinyLM with this arch instead of loading ``local_path``.
     tiny_lm: dict | None = None
+    # Load FSDP2 actor shards from a shared checkpoint directory created by
+    # atomrl.dcp_weights. If unset, rank 0 loads the Hugging Face weights.
     dcp_path: str | None = None
 
 
