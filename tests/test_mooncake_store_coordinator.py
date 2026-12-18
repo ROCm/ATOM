@@ -1082,6 +1082,49 @@ def test_a_lease_only_block_goes_back_cold_however_releases_interleave():
     assert list(pool._cached) == [0, 2, 1]
 
 
+def test_a_write_back_does_not_make_state_images_look_colder(monkeypatch):
+    """The CAP2P collapse (HBM hit share 0.154 -> 0.005, and in the C2 runs
+    167 of 170 state checkpoints evicted against 231 of 1685 in FULL): HBM
+    state images and cached prefix blocks share one LRU, ordered by release
+    time (`PageUnitCheckpointStore._colder_victim`, `next_reusable_release`).
+    A write-back put its blocks back at the cold end stamped "now", so the
+    next block a take spends looked newer than every image, and the images
+    went first -- a hybrid model's HBM hit needs its image."""
+    import array
+    import itertools
+
+    from test_page_unit_checkpoint import make_store, ready
+
+    from atom.model_engine import block_pool, page_unit_checkpoint
+
+    ticks = itertools.count(1)
+    clock = lambda: float(next(ticks))
+    monkeypatch.setattr(block_pool, "monotonic", clock)
+    monkeypatch.setattr(page_unit_checkpoint, "monotonic", clock)
+    pool, store = make_store(num_units=12)
+    pool.leases_release_cold = True  # as incremental mode sets it
+    cold = []
+    for h in (7, 8, 9):  # prefix blocks released before the images
+        block_id = pool.pop()
+        pool.allocate(block_id)
+        pool.publish(block_id, h, array.array("i", [h]))
+        pool.free(block_id)
+        cold.append(block_id)
+    images = [ready(store, prefix)[0] for prefix in (101, 102)]
+    while pool.num_free - pool.num_reusable_free:
+        pool.allocate(pool.pop())  # no vacant block left
+    released_before = pool.next_reusable_release()
+    for block_id in cold:  # every cold block is written back
+        assert block_id in pool.coldest_cached_ids(1.0)
+        pool.claim_lease(block_id)
+        pool.free(block_id)
+    # The cold end is as old as it was: the blocks, not the images, go next.
+    assert pool.next_reusable_release() <= released_before
+    assert store.ensure_free_units(1)
+    assert store.evictions == 0
+    assert all(store.lookup(prefix) >= 0 for prefix in (101, 102)), images
+
+
 def test_a_lease_of_a_hot_block_releases_it_hot():
     """A deferred record's piece leases from its save floor: a shared head
     another request used and freed since is hot, and goes back hot."""

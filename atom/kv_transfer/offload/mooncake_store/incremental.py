@@ -1123,6 +1123,19 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 self._incr_pin_cap(),
             )
             self._incr_pinned_peak = 0  # the peak of each stats interval
+            kv = getattr(self._block_manager, "kv", None)
+            if kv is not None and hasattr(kv, "leases_released_cold"):
+                # Where the cold end stands: blocks returned there, and how
+                # old the next block a take spends looks to the state
+                # checkpoints weighing it (`next_reusable_release`; -1: none
+                # or unstamped).
+                released = kv.next_reusable_release() if kv.stamp_release else None
+                logger.info(
+                    "[OFFLOAD-INCREMENTAL] leases_released_cold=%d "
+                    "cold_end_age_s=%.1f",
+                    kv.leases_released_cold,
+                    -1.0 if released is None else time.monotonic() - released,
+                )
             if self._coord:
                 logger.info(
                     "[STORE-COORD-MEMBER] held=%d cold=%d pins=%d to_write=%d "

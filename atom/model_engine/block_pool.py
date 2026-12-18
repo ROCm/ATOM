@@ -103,9 +103,15 @@ class BlockPool(KVBlockPool):
         # last answer, still untouched), and every share of which since is a
         # lease; and those of them `free_cold` asked to go back to the cold
         # end once the last share goes. Empty unless leases are taken.
-        self._lease_only: set[int] = set()
+        # Each lease-only block maps to the release time it had in the LRU,
+        # which it gets back with its place: a block put back at the cold end
+        # stamped "now" would read as the newest content to whatever weighs
+        # release times (`next_reusable_release`), which then spends every
+        # state checkpoint image before it.
+        self._lease_only: dict[int, float] = {}
         self._cold_release: set[int] = set()
         self._tail: set[int] = set()
+        self.leases_released_cold = 0
         # Every lease-only block goes back to the cold end, as if `free_cold`:
         # for an owner whose leases read the tail.
         self.leases_release_cold = False
@@ -289,7 +295,7 @@ class BlockPool(KVBlockPool):
         for block_id in block_ids:
             block = blocks[block_id]
             if leases:
-                leases.discard(block_id)  # a use
+                leases.pop(block_id, None)  # a use
             if slru and block.hash != -1:
                 self._reused.add(block_id)
             if block_id in used:
@@ -424,7 +430,7 @@ class BlockPool(KVBlockPool):
         self._take_named(block_id)
         self._used.add(block_id)
         if self._lease_only:
-            self._lease_only.discard(block_id)  # fresh content, a use
+            self._lease_only.pop(block_id, None)  # fresh content, a use
             self._cold_release.discard(block_id)
         return block
 
@@ -437,7 +443,7 @@ class BlockPool(KVBlockPool):
         """
         block = self.blocks[block_id]
         if self._lease_only:
-            self._lease_only.discard(block_id)  # a use
+            self._lease_only.pop(block_id, None)  # a use
         return self._share(block_id, block)
 
     def _share(self, block_id: int, block: Block, lease: bool = False) -> Block:
@@ -462,7 +468,10 @@ class BlockPool(KVBlockPool):
         e.g. a whole chunk of which one block reached the tail)."""
         block = self.blocks[block_id]
         if block_id not in self._used and (cold or block_id in self._tail):
-            self._lease_only.add(block_id)
+            released = self._cached.get(block_id)
+            if released is None:
+                released = self._protected.get(block_id, 0.0)
+            self._lease_only[block_id] = released
         return self._share(block_id, block, lease=True)
 
     def free(self, block_id: int) -> None:
@@ -476,22 +485,27 @@ class BlockPool(KVBlockPool):
             return
         self._used.remove(block_id)
         self._free.add(block_id)
-        cold = False
+        cold = None
         if self._lease_only:
-            # Asked to go cold, and never used since it was taken.
-            cold = block_id in self._lease_only and (
+            # Asked to go cold, and never used since it was taken: the
+            # release time it had.
+            was = self._lease_only.pop(block_id, None)
+            if was is not None and (
                 self.leases_release_cold or block_id in self._cold_release
-            )
-            self._lease_only.discard(block_id)
+            ):
+                cold = was
         if self._cold_release:
             self._cold_release.discard(block_id)
         if block.hash != -1:
-            released = monotonic() if self.stamp_release else 0.0
-            if cold:
-                # Only read since it left the cold end: back where it was.
-                self._cached[block_id] = released
+            if cold is not None:
+                # Only read since it left the cold end: back there, no newer
+                # than what is there now.
+                front = next(iter(self._cached.values()), cold)
+                self._cached[block_id] = min(cold, front)
                 self._cached.move_to_end(block_id, last=False)
+                self.leases_released_cold += 1
                 return
+            released = monotonic() if self.stamp_release else 0.0
             if block_id in self._reused:
                 self._protected[block_id] = released
                 self._trim_protected()
@@ -640,11 +654,13 @@ class BlockPool(KVBlockPool):
         if source in self._reused:
             self._reused.discard(source)
             self._reused.add(destination)
-        for marks in (self._lease_only, self._cold_release):
-            marks.discard(destination)
-            if source in marks:
-                marks.discard(source)
-                marks.add(destination)
+        self._lease_only.pop(destination, None)
+        if source in self._lease_only:
+            self._lease_only[destination] = self._lease_only.pop(source)
+        self._cold_release.discard(destination)
+        if source in self._cold_release:
+            self._cold_release.discard(source)
+            self._cold_release.add(destination)
         dst.ref_count, dst.hash, dst.token_ids = src.ref_count, src.hash, src.token_ids
         dst.draft_rows_missing = src.draft_rows_missing
         src.draft_rows_missing = False
