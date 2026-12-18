@@ -2044,7 +2044,6 @@ def atom_deepseek_v41_forward_context(
     """
     from atom.utils.forward_context import (
         Context,
-        DPMetadata,
         reset_forward_context,
         set_forward_context,
     )
