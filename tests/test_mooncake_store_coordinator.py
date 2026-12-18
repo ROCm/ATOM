@@ -1616,3 +1616,80 @@ def test_a_write_back_cut_short_fails_its_tail_instead_of_holding_it():
     assert save.save_spec.skip_leading_tokens == CHUNK  # from the tail's own start
     _complete(p0, m0, meta)
     assert p0._coord_pins == {} and not p0._coord_writing
+
+
+# --- parent-first write-back (holes, v18k) ---------------------------------------
+
+
+def _cold_by_hand(scheduler, manager, digests):
+    """Report exactly `digests` cold: their blocks as the LRU tail."""
+    kv = manager.kv
+    tail = {
+        kv.lookup(block_hash): None
+        for digest in digests
+        for block_hash in scheduler._coord_held[digest].hashes
+    }
+    scheduler._coord_scan_cold(tail, scheduler._coord_heard_at)
+
+
+def test_a_written_back_suffix_takes_its_held_prefix_with_it():
+    """p0 holds a prompt whose prefix stays hot (never cold) while its suffix
+    goes cold and is written back. Written alone, the suffix sits in the
+    Store above a hole: a request on p1, which lacks the prefix in HBM,
+    loads nothing. Parent-first, the write-back run starts at chunk 0 and
+    p1 loads the whole prompt."""
+    from test_mooncake_store_incremental import _keys
+    from test_mooncake_store_offload import _completed_match
+
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    store = FakeStore()
+    hub = Hub(["p0", "p1"], store)
+    p0, m0 = _member(hub, "p0")
+    p1, _m1 = _member(hub, "p1")
+    p1._min_load_tokens = 0
+    tokens = list(range(64))
+    seq = _finish(p0, m0, tokens)
+    _computed(m0, tokens[:32])  # a running request keeps the prefix in use
+    _cold_by_hand(p0, m0, _digests(seq, 4, 8))
+    p0.build_connector_meta()
+    hub.step()  # grant WRITE: the Store lacks the suffix
+    meta = p0.build_connector_meta()
+    [save] = _saves(meta)
+    first = save.save_spec.skip_leading_tokens // CHUNK
+    last = len(save.block_ids) * BLOCK // CHUNK
+    assert (first, last) == (0, 8)
+    assert p0.coordinator_stats["ancestors_written"] == 4
+    [client] = [pool.client for pool in p1._store_lookup._pools]
+    client.objects.update(_keys(p1, seq, first, last))  # the workers' puts
+    _complete(p0, m0, meta)
+    reader = Sequence(tokens + [9999], BLOCK, sampling_params=SamplingParams())
+    assert _completed_match(p1, reader) == (64, True)
+
+
+def test_parent_first_stops_at_a_known_stored_ancestor_and_at_its_bound(
+    monkeypatch,
+):
+    """Chunks 0-5 in use, 6-7 cold: the run takes 5, 4, 3, 2 and stops at
+    chunk 1, known stored; bounded to one ancestor, it takes 5 only. A free
+    ancestor is not taken (the first test's prefix is in use)."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0")
+    seq = _finish(p0, m0, list(range(64)))
+    _computed(m0, list(range(48)))  # chunks 0-5 in use; 6-7 free
+    p0._coord_known_stored(_digests(seq, 1, 2)[0])  # chunk 1: in the Store
+    _cold_by_hand(p0, m0, _digests(seq, 6, 8))
+    p0.build_connector_meta()
+    hub.step()
+    [save] = _saves(p0.build_connector_meta())
+    assert save.save_spec.skip_leading_tokens // CHUNK == 2  # chunks 2-5 added
+    monkeypatch.setattr(coordinated_mod, "_ANCESTOR_CHUNKS", 1)
+    seq2 = _finish(p0, m0, list(range(500, 564)))
+    _computed(m0, list(range(500, 548)))
+    _cold_by_hand(p0, m0, _digests(seq2, 6, 8))
+    p0.build_connector_meta()
+    hub.step()
+    saves = _saves(p0.build_connector_meta())
+    assert [s.save_spec.skip_leading_tokens // CHUNK for s in saves] == [5]

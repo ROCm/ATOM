@@ -69,6 +69,8 @@ _STORED_CAP = 1 << 18
 # the time a small, busy Store takes to evict what it holds (minutes); a cold
 # chunk known stored longer ago is pinned like one not known stored.
 _STORED_TRUST_S = 60.0
+# Most held ancestors a write-back run takes with it (`_coord_emit_writes`).
+_ANCESTOR_CHUNKS = 64
 
 
 @dataclass(eq=False)
@@ -521,7 +523,19 @@ class CoordinatedStoreMixin:
 
     def _coord_emit_writes(self, now: float) -> None:
         """Put the granted chunks, one late save per run of a request's
-        contiguous chunks, at most one per request at a time."""
+        contiguous chunks, at most one per request at a time.
+
+        Parent-first: a run also takes the chunks below it this server holds
+        and does not know stored, while a running request uses them (at most
+        `_ANCESTOR_CHUNKS`, down to the first known stored -- however long
+        ago: a hot prefix is not put again every `_STORED_TRUST_S` --, being
+        written, or not in use). LRU order sends a suffix cold before the
+        prefix it extends, which a prefix in use never is: written alone, the
+        suffix would sit in the Store above a hole and no lookup counts past
+        a hole -- a request on another server, without the prefix in HBM,
+        would load nothing. In use, the ancestors are resident and their
+        reacquisition by the late save moves nothing in the LRU (a free one
+        would come back from it as just used) (``ancestors_written``)."""
         if now - self._coord_heard_at > _FALLBACK_S:
             # No answer for a pin, from a coordinator silent as long: write
             # it, unasked.
@@ -549,16 +563,39 @@ class CoordinatedStoreMixin:
                 if held.index != last + 1:
                     break
                 last = held.index
+            hashes = prompt_chunk_hashes(seq, chunk)
+            floor = max(0, first - _ANCESTOR_CHUNKS)
+            while first > floor:
+                below = chunk_digest(hashes, first - 1)
+                if (
+                    below in self._coord_writing
+                    or below in self._coord_stored
+                    or not self._coord_in_use(below)
+                ):
+                    break
+                first -= 1
+                self.coordinator_stats["ancestors_written"] += 1
             seq._offload_finished = True
             seq._offload_released = True
             seq._offload_finished_cached_tokens = (last + 1) * chunk
             self._save_tracker[sid] = [seq, first * chunk]
-            hashes = prompt_chunk_hashes(seq, chunk)
             for index in range(first, last + 1):
                 digest = chunk_digest(hashes, index)
                 self._coord_to_write.pop(digest, None)
                 self._coord_writing.add(digest)
             self.coordinator_stats["writes"] += 1
+
+    def _coord_in_use(self, digest: bytes) -> bool:
+        """Every block of held chunk `digest` is in the index and in use."""
+        held = self._coord_held.get(digest)
+        if held is None:
+            return False
+        kv = self._block_manager.kv
+        for block_hash in held.hashes:
+            block_id = kv.lookup(block_hash)
+            if block_id < 0 or kv.block(block_id).ref_count <= 0:
+                return False
+        return True
 
     def _coord_write_cut(self, seq, written: int, end: int) -> None:
         """A write-back's late save covers only ``[.., written)`` of the run
