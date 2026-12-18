@@ -534,15 +534,12 @@ def make_decode_query_window_attention(monkeypatch):
         patch.setenv("ATOM_DSV41_A8W4_ATTN", "off")
 
         class UnavailableBackend:
-            def __init__(self, missing_dependency):
-                self.missing_dependency = missing_dependency
+            def __init__(self, error):
+                self.error = error
 
             @property
             def decode_query_window(self):
-                raise ModuleNotFoundError(
-                    f"No module named {self.missing_dependency!r}",
-                    name=self.missing_dependency,
-                )
+                raise self.error
 
         def make_layer(kernel, case="supported"):
             flag = "ATOM_DSV41_DECODE_WQ_B_Q_KV"
@@ -572,8 +569,17 @@ def make_decode_query_window_attention(monkeypatch):
             patch.setattr(torch.cuda, "get_device_properties", get_properties)
             module_name = "atom.model_ops.deepseek_v41.decode_query_window"
             missing = {
-                "missing-provider": "flydsl",
-                "broken-provider": "atom.model_ops.internal_dependency",
+                "missing-flydsl": ModuleNotFoundError(
+                    "No module named 'flydsl'", name="flydsl"
+                ),
+                "missing-stream-helper": ImportError(
+                    "cannot import name 'current_stream_arg'",
+                    name="aiter.ops.flydsl.kernels.tensor_shim",
+                ),
+                "broken-provider": ModuleNotFoundError(
+                    "No module named 'atom.model_ops.internal_dependency'",
+                    name="atom.model_ops.internal_dependency",
+                ),
             }.get(case)
             provider = SimpleNamespace(decode_query_window=kernel)
             patch.setitem(
@@ -599,7 +605,8 @@ def make_decode_query_window_attention(monkeypatch):
                 "supported",
                 "wrong-architecture",
                 "wrong-cu-count",
-                "missing-provider",
+                "missing-flydsl",
+                "missing-stream-helper",
             }:
                 get_properties.assert_called_once_with(3)
             else:
@@ -637,18 +644,22 @@ def test_decode_query_window_loads_only_when_supported(
     assert layer._decode_query_window_op is (kernel if case == "supported" else None)
 
 
+@pytest.mark.parametrize(
+    "case, symbol",
+    [("missing-flydsl", "flydsl"), ("missing-stream-helper", "current_stream_arg")],
+)
 def test_decode_query_window_warns_once_when_backend_unavailable(
-    make_decode_query_window_attention, caplog
+    make_decode_query_window_attention, caplog, case, symbol
 ):
     _, make_layer = make_decode_query_window_attention
     for _ in range(2):
-        _, layer = make_layer(Mock(), "missing-provider")
+        _, layer = make_layer(Mock(), case)
         assert layer._decode_query_window_op is None
     warnings = [
         message for message in caplog.messages if "fusion is disabled" in message
     ]
     assert len(warnings) == 1
-    assert "flydsl" in warnings[0]
+    assert symbol in warnings[0]
 
 
 def test_decode_query_window_propagates_unexpected_import_error(
@@ -657,6 +668,38 @@ def test_decode_query_window_propagates_unexpected_import_error(
     _, make_layer = make_decode_query_window_attention
     with pytest.raises(ModuleNotFoundError, match="internal_dependency"):
         make_layer(Mock(), "broken-provider")
+
+
+def _load_decode_test_weights(layer, patch, case):
+    from atom.model_ops import linear, utils
+
+    # Exercise the real layout writer while replacing the AITER permutation.
+    patch.setattr(utils, "shuffle_weight", lambda weight, **kwargs: weight)
+    patch.setattr(linear, "use_triton_gemm", lambda: case == "unshuffled-weight")
+    patch.setattr(linear, "gemm_a8w8_triton", Mock())
+    dtype = torch.float8_e4m3fnuz
+    layer.weight.data = torch.empty((8192, 1280), dtype=dtype)
+    layer.weight.data.view(torch.uint8).zero_()
+    layer.weight_scale.data = torch.ones(8192, 1)
+    layer.process_weights_after_loading()
+
+    weight_layout = {
+        "weight-shape": lambda: layer.weight[:-1],
+        "weight-dtype": lambda: layer.weight.view(torch.int8),
+        "strided-weight": lambda: torch.empty((1280, 8192), dtype=dtype).T,
+        "misaligned-weight": lambda: torch.empty(8192 * 1280 + 1, dtype=dtype)[1:].view(
+            8192, 1280
+        ),
+    }.get(case)
+    if weight_layout is not None:
+        layer.weight.data = weight_layout()
+    scale_layout = {
+        "scale-count": lambda: layer.weight_scale[:-1],
+        "scale-dtype": lambda: layer.weight_scale.bfloat16(),
+        "strided-scale": lambda: torch.ones(8192, 2)[:, :1],
+    }.get(case)
+    if scale_layout is not None:
+        layer.weight_scale.data = scale_layout()
 
 
 @pytest.mark.parametrize("source", ["core", "plugin"])
@@ -674,11 +717,23 @@ def test_decode_query_window_propagates_unexpected_import_error(
         "bounded-queries",
         "misaligned-q",
         "misaligned-kv",
+        "strided-q",
+        "strided-kv",
         "eps",
         "kv-weight",
         "fp8-format",
         "other-norm",
         "unshuffled-weight",
+        "weight-shape",
+        "weight-dtype",
+        "strided-weight",
+        "misaligned-weight",
+        "scale-count",
+        "scale-dtype",
+        "strided-scale",
+        "pool-dtype",
+        "pool-width",
+        "strided-pool",
         "position-dtype",
         "empty-positions",
         "strided-positions",
@@ -708,6 +763,10 @@ def test_decode_query_window_dispatch(make_decode_query_window_attention, source
         q_lora = latents[..., 1:1281]
     elif case == "misaligned-kv":
         kv_pre = latents[..., 1279:1791]
+    elif case == "strided-q":
+        q_lora = torch.empty(1, 1, 2560, dtype=q_lora.dtype)[..., ::2]
+    elif case == "strided-kv":
+        kv_pre = torch.empty(1, 1, 1024, dtype=kv_pre.dtype)[..., ::2]
     qr = torch.empty_like(q_lora, dtype=torch.float8_e4m3fnuz)
     scale = torch.ones(1, 1, 1)
     kv = torch.ones_like(kv_pre)
@@ -729,9 +788,7 @@ def test_decode_query_window_dispatch(make_decode_query_window_attention, source
     if case == "eps":
         model.q_norm.eps = 1e-6
     model.qk_norm._norm = Mock(return_value=(qr.view(1, 1280), scale.view(1, 1)))
-    model.wq_b.weight.data = torch.empty(8192, 1280, dtype=qr.dtype)
-    if case != "unshuffled-weight":
-        model.wq_b.weight.is_shuffled = True
+    _load_decode_test_weights(model.wq_b, patch, case)
     model.wq_b.forward = Mock(return_value=torch.zeros_like(rotated).flatten(-2))
     model.project_qkv = Mock(return_value=(q_lora, kv_pre))
     model._fork_select = Mock()
@@ -806,12 +863,17 @@ def test_decode_query_window_dispatch(make_decode_query_window_attention, source
         else None
     )
     deferred = None if step.decode else kv
+    if case == "strided-pool":
+        pool = torch.empty(512, 128, dtype=torch.bfloat16).T
+    else:
+        dtype = torch.float32 if case == "pool-dtype" else torch.bfloat16
+        pool = torch.empty(128, 256 if case == "pool-width" else 512, dtype=dtype)
     cache = SimpleNamespace(
         current_step=step,
         kv_fp8=case == "kv-fp8",
         window_fp8=case == "window-fp8",
         packed=case == "packed",
-        pool=torch.empty(128, 512, dtype=torch.bfloat16),
+        pool=pool,
         geometry=SimpleNamespace(window=Mock(return_value=window)),
         num_pages=1,
         query_fp8=Mock(return_value=None),
