@@ -439,7 +439,7 @@ class PrefixSpreadRouter:
         loaded = self.tier.loadable_tokens(
             local, in_tier, seq.num_prompt_tokens, resident=held
         )
-        return self.tier.credited_tokens(local, loaded), loaded
+        return self.tier.credited_tokens(local, loaded, resident=held), loaded
 
     def _independent_hit(self, seq, rank, credit, path, in_tier=None):
         """Credit available without waiting for a same-rank producer.
@@ -460,7 +460,7 @@ class PrefixSpreadRouter:
         loaded = self.tier.loadable_tokens(
             local, in_tier, seq.num_prompt_tokens, resident=held
         )
-        return min(credit, self.tier.credited_tokens(local, loaded))
+        return min(credit, self.tier.credited_tokens(local, loaded, resident=held))
 
     def _idle_target(
         self,

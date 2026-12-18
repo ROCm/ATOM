@@ -165,16 +165,18 @@ class OffloadTierProfile:
         `hit` tokens: what the offload scheduler will load (`load_math`), so the
         router charges the rest as prefill. 0 when the load is under the
         minimum, or when the hit cannot restore the request's state.
-        `resident`: the rank's HBM hit before `resumable_local`."""
+        `resident`: the rank's HBM hit before `resumable_local`. A replayed
+        state loads from there, decided as the scheduler decides it; the
+        replay is taken off the credit (`credited_tokens`), not the load."""
         if not self.loads:
             return 0
         chunk = self.load_chunk_tokens
+        if self.replay_backoff_tokens:
+            local = resident
         if self.lowers_hbm_hit_to_chunk:
             local = chunk_floor(local, chunk)
         loadable = loadable_hit(hit, num_prompt, chunk)
-        if self.replay_backoff_tokens:
-            loadable -= self.replay_backoff_tokens
-        elif self.limits_state:
+        if self.limits_state and not self.replay_backoff_tokens:
             loadable = min(loadable, self._resumable_load(hit, num_prompt, resident))
         return tier_load_tokens(local, loadable, chunk, self.min_load_tokens)
 
@@ -195,8 +197,18 @@ class OffloadTierProfile:
                 resumable = max(resumable, rebuilt)
         return chunk_floor(resumable, self.load_chunk_tokens)
 
-    def credited_tokens(self, local: int, loaded: int) -> int:
-        """Reusable extent, without counting a reloaded HBM tail twice."""
+    def credited_tokens(self, local: int, loaded: int, resident: int = 0) -> int:
+        """Reusable extent, without counting a reloaded HBM tail twice. A
+        replayed state's load runs from `resident` (`loadable_tokens`) and its
+        prefill starts the replay below where the load ends."""
+        chunk = self.load_chunk_tokens
+        if loaded and self.replay_backoff_tokens:
+            # Where `tier_load_tokens` starts the load.
+            start = resident
+            if self.lowers_hbm_hit_to_chunk:
+                start = chunk_floor(start, chunk)
+            start = -(-start // chunk) * chunk
+            return max(local, start + loaded - self.replay_backoff_tokens)
         if loaded and self.lowers_hbm_hit_to_chunk:
-            return max(local, chunk_floor(local, self.load_chunk_tokens) + loaded)
+            return max(local, chunk_floor(local, chunk) + loaded)
         return local + loaded

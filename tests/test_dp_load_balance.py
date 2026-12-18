@@ -1595,6 +1595,14 @@ def test_a_store_hit_is_credited_only_up_to_a_restorable_state(resume, queued):
     assert _moved_charge(_store_tier(), resume, 8192, 8448) == queued
 
 
+def test_a_replayed_store_hit_at_the_minimum_load_is_loaded_as_the_scheduler_does():
+    """The scheduler weighs the 512-token hit against the 512 minimum before
+    the replay (`_decide_load_after_alloc`), loads it, and prefills the 600
+    tokens from 512 - 128: the router queues the same 216."""
+    resume = _resume(0, needs=False, replay=128)
+    assert _moved_charge(_store_tier(), resume, 512, 600) == 600 - (512 - 128)
+
+
 @pytest.mark.parametrize(
     "resume,queued",
     [

@@ -46,11 +46,11 @@ from atom.model_engine.collective_rpc import (
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.policies import (
     LoadPolicy,
+    PrefixCredit,
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
 )
-from atom.model_engine.dp_routing.prefix_credit import PrefixCredit
 from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 from atom.model_engine.dp_routing.route import (
@@ -469,7 +469,8 @@ class CoreManager:
         # Last prompt length observed for each sticky session.  A later turn on
         # the same owner normally reuses the old prompt, so only its positive
         # growth is new prefill debt -- plus, for a state resumed only at a
-        # checkpoint, what a resume cannot restore of it (`_resumable_local`).
+        # checkpoint or replayed below the hit, what a resume cannot restore
+        # of it (`_resumable_local`).
         # Keeping this small scalar per session avoids charging the complete
         # cached conversation on every turn.
         self._dp_session_prompt_tokens: dict[str, int] = {}

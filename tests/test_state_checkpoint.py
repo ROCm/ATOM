@@ -5856,7 +5856,8 @@ class TestRouterCreditContract:
         hit = len(prompt) // self.BLOCK * self.BLOCK
         held = profile.resumable_local(resident)
         loaded = profile.loadable_tokens(held, hit, len(prompt) + 80, resident=resident)
-        return profile.resumable_local(hit), profile.credited_tokens(held, loaded)
+        tier = profile.credited_tokens(held, loaded, resident=resident)
+        return profile.resumable_local(hit), tier
 
     @pytest.mark.parametrize("length", range(64, 64 + 2 * 64 + 1, 7))
     @pytest.mark.parametrize("margin", [0, 5, 20])

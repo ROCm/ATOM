@@ -352,15 +352,16 @@ rendezvous hashing only breaks exact ties. With
 instead to the rank whose completed prefills cover the longest prefix of its
 prompt, where that rank holds enough more of it and is not too loaded
 (`docs/environment_variables.md`); for a model whose state resumes only at a
-checkpoint, a prefix counts only up to where a resume can restore it (see the
+checkpoint or replays below the hit, a prefix counts only up to where a resume
+can restore it (see the
 prefix-resume paragraph above). That owner is then immutable for the
 life of the process, so a busy owner never causes a later turn to lose its
 prefix-cache locality. Child correlation IDs are independent sessions and do
 not inherit the parent's rank. For an established session, load accounting
 charges only positive prompt-length growth rather than repeatedly charging the
-complete cached conversation; for a state resumed only at a checkpoint it also
-charges what a resume cannot restore of the previous prompt (the prefix-resume
-paragraph above).
+complete cached conversation; for a state resumed only at a checkpoint, or
+replayed below the hit, it also charges what a resume cannot restore of the
+previous prompt (the prefix-resume paragraph above).
 
 The OpenAI server reads the session ID from `X-Dynamo-Session-ID`, falling back
 to `X-Correlation-ID`; `X-Dynamo-Parent-Session-ID` is retained for routing
