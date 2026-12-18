@@ -170,7 +170,6 @@ from .serving_anthropic import (
 )
 from .serving_chat import (
     MAX_STOP_CHARS,
-    _tool_parser_for_request,
     build_chat_response,
     build_chat_response_multi,
     normalize_chat_tools,
@@ -179,6 +178,7 @@ from .serving_chat import (
     stream_chat_response,
     stream_chat_response_fanout,
     tool_call_openers,
+    tool_parser_for_request,
     validate_chat_request,
     validate_history_tool_calls,
     validate_stream_options,
@@ -313,6 +313,18 @@ def delivered_text(token_ids) -> str:
     return synthetic_token_text * len(token_ids)
 
 
+_special_ids_cache: tuple = (None, frozenset())  # (tokenizer, its special ids)
+
+
+def _special_ids(tok) -> frozenset[int]:
+    """``special_token_ids(tok)``, kept per tokenizer: HF builds
+    ``added_tokens_decoder`` afresh on each read."""
+    global _special_ids_cache
+    if _special_ids_cache[0] is not tok:
+        _special_ids_cache = (tok, special_token_ids(tok))
+    return _special_ids_cache[1]
+
+
 def stops_on_the_answer(channel: ReasoningChannel, sampling_params, parser_cls):
     """``channel`` reading the client's stop strings on the answer's text,
     taken off ``sampling_params`` so the engine does not match them over the
@@ -327,7 +339,7 @@ def stops_on_the_answer(channel: ReasoningChannel, sampling_params, parser_cls):
         raise ValueError(
             f"stop strings are at most {MAX_STOP_CHARS} characters together"
         )
-    skipped = special_token_ids(tokenizer)
+    skipped = _special_ids(tokenizer)
     hidden = [
         s
         for s in stops
@@ -3041,7 +3053,7 @@ async def _chat_completions(
         _reasoning = stops_on_the_answer(
             _reasoning,
             sampling_params,
-            _tool_parser_for_request(tool_call_parser_cls, request.tools),
+            tool_parser_for_request(tool_call_parser_cls, request.tools),
         )
 
         # Streaming

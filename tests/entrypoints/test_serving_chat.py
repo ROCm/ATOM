@@ -1067,7 +1067,13 @@ class TestStopStringsEndTheAnswer:
         from atom.sampling_params import SamplingParams
 
         monkeypatch.setattr(
-            api_server, "tokenizer", SimpleNamespace(encode=lambda *_a, **_k: [1])
+            api_server,
+            "tokenizer",
+            SimpleNamespace(
+                encode=lambda *_a, **_k: [1],
+                all_special_ids=[],
+                added_tokens_decoder={},
+            ),
         )
         stop = ["a" * MAX_STOP_CHARS]
         channel = api_server.stops_on_the_answer(
@@ -1078,6 +1084,40 @@ class TestStopStringsEndTheAnswer:
             api_server.stops_on_the_answer(
                 ReasoningChannel(), SamplingParams(stop_strings=[*stop, "b"]), None
             )
+
+    def test_special_ids_are_read_once_a_tokenizer(self, monkeypatch):
+        """HF builds `added_tokens_decoder` afresh on each read; a request
+        with stops reads the set kept for the server's tokenizer."""
+        from types import SimpleNamespace
+
+        from atom.sampling_params import SamplingParams
+
+        reads = []
+
+        class Tokenizer:
+            all_special_ids = (7,)
+            encode = staticmethod(lambda text, **_k: [7] if text == "<e>" else [1])
+
+            @property
+            def added_tokens_decoder(self):
+                reads.append(1)
+                return {9: SimpleNamespace(special=True)}
+
+        monkeypatch.setattr(api_server, "tokenizer", Tokenizer())
+        for _ in range(3):
+            params = SamplingParams(stop_strings=["x", "<e>"])
+            channel = api_server.stops_on_the_answer(ReasoningChannel(), params, None)
+            assert channel.stops == ("x",) and params.stop_strings == ["<e>"]
+        assert len(reads) == 1
+
+    def test_special_ids_read_the_tokenizer_itself(self):
+        """No default stands in for a tokenizer missing them."""
+        from types import SimpleNamespace
+
+        from atom.entrypoints.openai.logprobs import special_token_ids
+
+        with pytest.raises(AttributeError):
+            special_token_ids(SimpleNamespace(added_tokens_decoder={}))
 
     def test_a_stop_completed_by_the_last_flush_ends_with_stop(self, monkeypatch):
         """The reader holds a marker's first bytes until the output ends; a

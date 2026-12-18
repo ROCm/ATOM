@@ -399,7 +399,12 @@ def server(monkeypatch):
     monkeypatch.setattr(
         api_server,
         "tokenizer",
-        SimpleNamespace(encode=lambda _t, **_kw: [1, 2], decode=lambda *_a, **_kw: ""),
+        SimpleNamespace(
+            encode=lambda _t, **_kw: [1, 2],
+            decode=lambda *_a, **_kw: "",
+            all_special_ids=[],
+            added_tokens_decoder={},
+        ),
     )
     monkeypatch.setattr(api_server, "apply_chat_template", record_template)
     monkeypatch.setattr(
@@ -434,6 +439,7 @@ def test_chat_stop_strings_go_to_the_answer_reader_not_the_engine(server, monkey
         encode=lambda text, **_kw: [7] if text == "<|im_end|>" else [1, 2],
         decode=lambda *_a, **_kw: "",
         all_special_ids=[7],
+        added_tokens_decoder={},
     )
     monkeypatch.setattr(api_server, "tokenizer", special)
     _chat(messages=[USER], stop=["</block>", "<|im_end|>"])
