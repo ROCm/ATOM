@@ -66,7 +66,9 @@ class Hub:
     def __init__(self, members, store, now=0.0):
         self.now = now
         self.store = store
-        self.core = CoordinatorCore(members, now=now, fence_s=0.0)
+        self.core = CoordinatorCore(
+            members, now=now, fence_s=0.0, delete_hold_s=0.0, rewrite_quiet_s=0.0
+        )
         self.inbox: list = []
         self.outbox: dict = {m: [] for m in members}
         self.hold_removes = False
@@ -1712,3 +1714,83 @@ def test_a_write_never_reported_times_out_as_unreported_and_shows_its_age():
     assert hub.core.stats["writes_timed_out"] == 2
     assert hub.core.stats["writes_timed_out_unreported"] == 2
     assert hub.core.stats["writes_timed_out_verifying"] == 0
+
+
+# --- delete hysteresis (v18k: ~100% of deletes rewritten) -----------------------
+
+
+class _CoreDriver:
+    """Two members talking to a CoordinatorCore by message, on a clock; a
+    granted write is put and reported at once."""
+
+    def __init__(self, store, **kwargs):
+        self.store, self.now = store, 0.0
+        self.core = CoordinatorCore(["p0", "p1"], now=0.0, fence_s=0.0, **kwargs)
+        self.seq = {}
+        for member in ("p0", "p1"):
+            hello = {"t": "hello", "m": member, "inc": 1, "layout": _LAYOUT}
+            self.core.on_message(hello, 0.0)
+            snap = {"t": "snap", "m": member, "inc": 1, "seq": 0, "held": []}
+            self.core.on_message(snap, 0.0)
+            self.seq[member] = 1
+
+    def ev(self, member, *events):
+        message = {"t": "ev", "m": member, "inc": 1, "seq": self.seq[member]}
+        self.seq[member] += 1
+        self._route(self.core.on_message({**message, "ev": list(events)}, self.now))
+
+    def _route(self, actions):
+        for action in actions:
+            if action[0] == "probe":
+                found = self.store.probe(action[2])
+                self._route(self.core.probe_done(action[1], found, self.now))
+            elif action[0] == "remove":
+                outcomes = self.store.remove(action[2])
+                self._route(self.core.remove_done(action[1], outcomes, self.now))
+            elif action[0] == "send" and action[2].get("write"):
+                member = action[1]
+                for digest in action[2]["write"]:
+                    self.store.present.add(bytes(digest))
+                    self.ev(member, ("wrote", bytes(digest), True))
+
+    def run_until(self, until, step=1.0):
+        while self.now < until:
+            self.now += step
+            self._route(self.core.tick(self.now))
+
+
+def _churn(driver, digest, *, rounds, held_s, period_s):
+    """Each round both servers compute the chunk and hold it `held_s`, then
+    one reports it cold (a rewrite if it is gone) and both evict it."""
+    for _ in range(rounds):
+        start = driver.now
+        for member in ("p0", "p1"):
+            driver.ev(member, ("add", digest))
+        driver.run_until(start + held_s)
+        driver.ev("p0", ("cold", digest))
+        driver.run_until(start + held_s + 5)
+        for member in ("p0", "p1"):
+            driver.ev(member, ("evict", digest))
+        driver.run_until(start + period_s)
+
+
+@pytest.mark.parametrize("held_s", [60.0, 300.0])
+def test_delete_hysteresis_cuts_delete_rewrite_cycles(held_s):
+    """A chunk both servers hold hot for `held_s`, then cold on one, every
+    400 s for an hour. Without hysteresis every round deletes it and the cold
+    report rewrites it. With the defaults: held 60 s (< the 120 s hold), it is
+    never deleted; held 300 s, the first round deletes it once and the quiet
+    window after each rewrite (600 s) skips the next round: 5 deletes of 9."""
+    digest = b"\x07" * 16
+
+    def cycles(**kwargs):
+        driver = _CoreDriver(FakeStore(), **kwargs)
+        driver.store.present.add(digest)
+        _churn(driver, digest, rounds=9, held_s=held_s, period_s=400.0)
+        stats = driver.core.stats
+        return stats["deletes"], stats["rewrites_after_delete"]
+
+    before = cycles(delete_hold_s=0.0, rewrite_quiet_s=0.0)
+    after = cycles()
+    assert before == (9, 9)
+    assert after == ((0, 0) if held_s < coord_mod._DELETE_HOLD_S else (5, 5))

@@ -26,7 +26,10 @@ Rules (coord_design.md section 6, with the review gates):
   reported it COLD, no member reads it (READ / UNREAD around a Store load), and
   no write or delete of it is in flight -- after a non-leasing probe found it,
   with one unforced remove of every rank's (and draft rank's) object. A remove
-  refused for a lease is retried later.
+  refused for a lease is retried later. Hysteresis: all of that must have held
+  without a break for ``delete_hold_s`` (``--delete-hold-s``, 120 s), and no
+  delete within ``rewrite_quiet_s`` (``--rewrite-quiet-s``, 600 s) of a
+  rewrite a delete of the chunk cost.
 * **Write back before loss.** A member reports COLD when a held chunk enters
   its LRU tail; it pins the chunk's blocks then. COLD stays until that member
   evicts the chunk (or resyncs), so a chunk written back is not deleted again
@@ -83,6 +86,12 @@ _REMOVE_RETRY_MAX_S = 60.0
 _STATS_INTERVAL_S = 60.0
 # Most digests remembered as deleted, or as once found or put in the Store.
 _HISTORY_CAP = 1 << 18
+# Delete hysteresis (both on by default; 0 turns one off). A chunk is deleted
+# only once every member has held it, none of them reporting it cold, for
+# _DELETE_HOLD_S without a break; and not within _REWRITE_QUIET_S of a rewrite
+# its last delete cost (v18k: 110,857 deletes, 110,588 of them rewritten).
+_DELETE_HOLD_S = 120.0
+_REWRITE_QUIET_S = 600.0
 
 
 @dataclass
@@ -103,6 +112,8 @@ class _Chunk:
     remove_attempts: int = 0
     remove_after: float = 0.0
     probing: bool = False
+    # Since when every rule but the hysteresis allows its delete (0: not now).
+    deletable_since: float = 0.0
 
 
 @dataclass
@@ -154,7 +165,14 @@ class CoordinatorCore:
     digest)."""
 
     def __init__(
-        self, members, *, now: float, generation: Any = None, fence_s: float = _FENCE_S
+        self,
+        members,
+        *,
+        now: float,
+        generation: Any = None,
+        fence_s: float = _FENCE_S,
+        delete_hold_s: float = _DELETE_HOLD_S,
+        rewrite_quiet_s: float = _REWRITE_QUIET_S,
     ) -> None:
         self.members = {str(m): _Member() for m in members}
         if not self.members:
@@ -179,6 +197,10 @@ class CoordinatorCore:
         # The `coord_deletes` switch (`switches.Switches`): off, nothing is
         # deleted; every other rule runs as before.
         self.deletes_enabled = True
+        self.delete_hold_s = float(delete_hold_s)
+        self.rewrite_quiet_s = float(rewrite_quiet_s)
+        # Digests rewritten after a delete, and when (`_REWRITE_QUIET_S`).
+        self._rewritten: OrderedDict[bytes, float] = OrderedDict()
         self.stats: Counter = Counter()
 
     # -- messages -------------------------------------------------------------
@@ -244,6 +266,7 @@ class CoordinatorCore:
             chunk = self.chunks.get(digest)
             if chunk is not None:
                 chunk.holders.discard(member)
+                chunk.deletable_since = 0.0
                 chunk.tracked.discard(member)
                 chunk.cold.discard(member)
                 self._dirty.add(digest)
@@ -289,6 +312,7 @@ class CoordinatorCore:
             chunk = self.chunks.get(digest)
             if chunk is not None:
                 chunk.holders.discard(member)
+                chunk.deletable_since = 0.0
                 chunk.tracked.discard(member)
                 chunk.cold.discard(member)  # COLD lasts until the holder goes
                 chunk.waiting.discard(member)
@@ -369,6 +393,7 @@ class CoordinatorCore:
         if not self._tracks(member, chunk):
             return
         chunk.cold.add(member)
+        chunk.deletable_since = 0.0  # cold on one: the hold starts again
         if chunk.writer != member:
             chunk.waiting.add(member)
 
@@ -428,7 +453,7 @@ class CoordinatorCore:
                 else:
                     self._dirty.add(digest)
                 continue
-            verdict = self._deletable(chunk, now)
+            verdict = self._deletable(chunk, now, digest)
             if verdict == "yes":
                 to_probe_delete.append(digest)
             elif verdict == "later":
@@ -453,9 +478,9 @@ class CoordinatorCore:
                 actions.append(("probe", self._request(purpose, digests), digests))
         return actions
 
-    def _deletable(self, chunk: _Chunk, now: float) -> str:
-        """ "yes", "later" (only the start fence or a remove backoff holds it)
-        or "no"."""
+    def _deletable(self, chunk: _Chunk, now: float, digest: bytes | None = None) -> str:
+        """ "yes", "later" (the start fence, a remove backoff or the delete
+        hysteresis holds it) or "no"."""
         if not (
             self.deletes_enabled
             and chunk.holders == set(self.members)
@@ -465,8 +490,16 @@ class CoordinatorCore:
             and not chunk.waiting
             and chunk.store not in (WRITING, DELETING, ABSENT)
         ):
+            chunk.deletable_since = 0.0
             return "no"
+        if not chunk.deletable_since:
+            chunk.deletable_since = now
         if now < self.fence_until or now < chunk.remove_after:
+            return "later"
+        if now - chunk.deletable_since < self.delete_hold_s:
+            return "later"
+        rewritten = self._rewritten.get(digest) if digest is not None else None
+        if rewritten is not None and now - rewritten < self.rewrite_quiet_s:
             return "later"
         return "yes"
 
@@ -524,11 +557,15 @@ class CoordinatorCore:
                     self.stats["grants_write"] += 1
                     if digest in self._deleted:
                         self.stats["rewrites_after_delete"] += 1
+                        self._rewritten[digest] = now
+                        self._rewritten.move_to_end(digest)
+                        while len(self._rewritten) > _HISTORY_CAP:
+                            self._rewritten.popitem(last=False)
                     elif digest in self._was_stored:
                         # Found or put before, absent now: the Store evicted it.
                         self.stats["rewrites_after_store_eviction"] += 1
             else:  # delete
-                if self._deletable(chunk, now) != "yes":
+                if self._deletable(chunk, now, digest) != "yes":
                     self._dirty.add(digest)
                     continue
                 if found is False:
@@ -832,6 +869,19 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--fence-s", type=float, default=_FENCE_S)
     parser.add_argument(
+        "--delete-hold-s",
+        type=float,
+        default=_DELETE_HOLD_S,
+        help="a chunk is deleted only after every member held it, none cold, "
+        "this long (0: at once)",
+    )
+    parser.add_argument(
+        "--rewrite-quiet-s",
+        type=float,
+        default=_REWRITE_QUIET_S,
+        help="no delete within this long of a rewrite a delete cost (0: off)",
+    )
+    parser.add_argument(
         "--control-file",
         default=None,
         help="switch file read while running (coord_deletes=0|1); default "
@@ -844,7 +894,13 @@ def main(argv=None) -> None:
     switches = Switches(args.control_file)
     factory = lookup_store_ops(json.loads(args.pools_json), args.local_hostname)
     members = [m for m in args.members.split(",") if m]
-    core = CoordinatorCore(members, now=time.monotonic(), fence_s=args.fence_s)
+    core = CoordinatorCore(
+        members,
+        now=time.monotonic(),
+        fence_s=args.fence_s,
+        delete_hold_s=args.delete_hold_s,
+        rewrite_quiet_s=args.rewrite_quiet_s,
+    )
     core.set_deletes(switches.coord_deletes)
     CoordinatorServer(args.bind, core, store_factory=factory, switches=switches).run()
 
