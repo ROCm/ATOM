@@ -450,10 +450,15 @@ def _runner(
     monkeypatch.setattr(recapture_mod, "reset_forward_context", lambda: None)
     monkeypatch.setattr(model_runner, "reset_forward_context", lambda: None)
     group = None if world is None else world.group
+    ps = sys.modules.get("aiter.dist.parallel_state")
+    if ps is None:
+        ps = types.ModuleType("aiter.dist.parallel_state")
+        monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps)
     monkeypatch.setattr(
-        recapture_mod,
+        ps,
         "get_world_group",
         lambda: SimpleNamespace(world_size=1 if world is None else 2, cpu_group=group),
+        raising=False,
     )
     if world is not None:
         monkeypatch.setattr(recapture_mod, "group_agree", world.group_agree)
@@ -495,6 +500,8 @@ def _runner(
 
     release = SimpleNamespace(release_cudagraphs=release_cudagraphs)
     monkeypatch.setitem(sys.modules, "atom.rollout.memory_manager", release)
+    dcp_ops = SimpleNamespace(reset_dcp_mailbox_launches=lambda: None)
+    monkeypatch.setitem(sys.modules, "atom.model_ops.dcp_ops", dcp_ops)
 
     def check(_r):
         if runner.not_ready is not None:
@@ -783,10 +790,15 @@ def test_custom_all_reduce_recapture_is_configured_once_before_first_capture_whe
     model_runner, monkeypatch
 ):
     calls = []
-    monkeypatch.setattr(
-        recapture_mod,
-        "set_custom_all_reduce_recapture",
-        lambda: calls.append("set_custom_all_reduce_recapture"),
+    ps = types.ModuleType("aiter.dist.parallel_state")
+    ps.set_custom_all_reduce_recapture = lambda: calls.append(
+        "set_custom_all_reduce_recapture"
+    )
+    monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.dcp_ops",
+        SimpleNamespace(reset_dcp_mailbox_launches=lambda: None),
     )
     monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
 
@@ -812,10 +824,15 @@ def test_boot_capture_leaves_custom_all_reduce_default_and_recapture_refuses_whe
     model_runner, monkeypatch
 ):
     calls = []
-    monkeypatch.setattr(
-        recapture_mod,
-        "set_custom_all_reduce_recapture",
-        lambda: calls.append("set_custom_all_reduce_recapture"),
+    ps = types.ModuleType("aiter.dist.parallel_state")
+    ps.set_custom_all_reduce_recapture = lambda: calls.append(
+        "set_custom_all_reduce_recapture"
+    )
+    monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", ps)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.dcp_ops",
+        SimpleNamespace(reset_dcp_mailbox_launches=lambda: None),
     )
     monkeypatch.delenv("ATOM_ENABLE_RECAPTURE", raising=False)
 

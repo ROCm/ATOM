@@ -20,14 +20,9 @@ from typing import Any
 
 import numpy as np
 import torch
-from aiter.dist.parallel_state import (
-    get_world_group,
-    set_custom_all_reduce_recapture,
-)
 
 from atom.distributed.group_agreement import group_agree, group_max_each
 from atom.model_engine.collective_rpc import RpcPayload, RpcResult
-from atom.model_ops.dcp_ops import reset_dcp_mailbox_launches
 from atom.utils import envs
 from atom.utils.forward_context import reset_forward_context
 
@@ -97,6 +92,8 @@ class RunnerRecapture:
         """Switch custom all-reduce communicators to copy-in once before the
         first capture when ``ATOM_ENABLE_RECAPTURE=1`` (ROCm/aiter#9134)."""
         if envs.ATOM_ENABLE_RECAPTURE and not self.ca_configured:
+            from aiter.dist.parallel_state import set_custom_all_reduce_recapture
+
             set_custom_all_reduce_recapture()
             self.ca_configured = True
 
@@ -131,6 +128,7 @@ class RunnerRecapture:
     def reset_failed_capture(self, runner, error: Exception) -> None:
         """Degrade to eager, clear partial capture state, and re-apply the
         torch reserved-memory cap after a failed recapture."""
+        from atom.model_ops.dcp_ops import reset_dcp_mailbox_launches
         from atom.rollout.memory_manager import release_cudagraphs
 
         self.graphs_failed = repr(error)
@@ -157,6 +155,8 @@ class RunnerRecapture:
         agreement collective).
         """
         started = time.perf_counter()
+        from aiter.dist.parallel_state import get_world_group
+
         from atom.rollout.memory_manager import release_cudagraphs
 
         marker = getattr(runner, "_graphs_released_for_sleep", False)
