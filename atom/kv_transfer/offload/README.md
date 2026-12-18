@@ -116,6 +116,8 @@ Four rules carry the module:
 | `mp/deployment.py` | LMCache MP configuration, topology, model namespace and server adapters. |
 | `mp/worker.py`, `mp/scheduler.py` | LMCache MP connector halves. The worker registers PAGE views, plus checkpoint image groups when the backend publishes them; the vLLM plugin builds it directly. |
 | `page_codec.py` | `pure_page_codec`: complete PAGE-only geometry (one tensor view per region, no SLOT state) and the `DSV4PageSlotCodec` shared by M3 and V4.1. |
+| `hybrid/m3/connector.py` | MiniMax-M3 worker and scheduler: the dense lifecycle over the PAGE-only `pure_page_codec`, with `prehashed.py` mixed in. |
+| `prehashed.py` | Prehashed lookups and saves (`PrehashedSaveSchedulerMixin`, `PrehashedSaveWorkerMixin`, the request type `PrehashedReqMeta`): the scheduler hashes a prompt's LMCache chunks once and ships each save as the hashes of the chunks it adds; the worker stores them through `LMCacheEngine.store(hashes=, offsets=)`. Mixed into the MiniMax-M3 layout. |
 | `capabilities.py` | `publishes_native_state`, `copies_paged_state`, and `replays_state`: lightweight state-transfer capability checks, independent of Torch and byte codecs. |
 | `tier.py` | `OffloadTierProfile`: shared tier loadability and minimum-transfer contract consumed by the connector factory and DP routing. |
 | `load_math.py` | Pure functions for how many tokens a tier moves (`loadable_hit`, `tier_load_tokens`), used by the offload scheduler and by DP routing's `OffloadTierProfile`. |
@@ -1056,6 +1058,23 @@ touches GPU memory.
   (a failed load lowers the save floor so the recomputed chunks get persisted).
   Every emitted save has a scheduler-lifetime `SaveOperationId`; PAGE and SLOT
   completions must match that exact generation across all TP ranks.
+- **Prehashed lookups and saves (MiniMax-M3, `prehashed.py`)** — a token save
+  ships the request's whole prefix to every TP worker, whose save thread
+  re-hashes it chunk by chunk to skip what is already stored: O(context) Python
+  per save, under the GIL the forward thread needs. The M3 scheduler hashes each
+  prompt once with the lookup client's own
+  `ChunkedTokenDatabase.process_tokens(make_key=False)` (what
+  `LMCacheLookupClient.lookup` computes), keeps the chunk hashes on the sequence
+  so they go when the request does, sends the lookup as LMCache's own
+  `[hashes, offsets, lookup_id, request_configs]` message, and emits each save
+  as a `PrehashedReqMeta` (through `_request_meta_type`) carrying the hashes of
+  the chunks it adds and no tokens. A save whose range is not whole chunks of
+  the hashed prompt ships tokens. Prehashing is off, and lookups and saves are
+  the dense layout's, with no in-process lookup client, a client LMCache wraps
+  (hit limit, chunk statistics), blending, `LMCACHE_ENABLE_KV_EVENTS`, or a
+  `PYTHONHASHSEED` that is not fixed; the scheduler logs which at startup.
+  What this relies on in LMCache is listed under
+  [What we override / hook](#2-what-we-override--hook-the-parts-we-had-to-write).
 
 ### Worker side (`LMCacheOffloadConnector`)
 
@@ -1076,7 +1095,10 @@ Runs in each TP-rank worker. It does the actual byte movement.
   encoding, and publication work stays on the executors.
 - **`_do_load_req` / `_do_save_req`** — run on the daemon threads. They call
   `engine.retrieve()` / `engine.store()`, which flow through the ATOM GPU
-  connector. Stateful save performs PAGE before sidecar put. Stateful load
+  connector. A save the M3 scheduler shipped as chunk hashes goes to
+  `engine.store(hashes=, offsets=)` behind the same fence
+  (`DenseOffloadConnector._fenced_store`), with `range_base` saying where those
+  chunks sit in the prompt. Stateful save performs PAGE before sidecar put. Stateful load
   performs PAGE retrieve before sidecar validation/restore. Loads are
   all-or-nothing per shard and across PAGE+SLOT.
 - **`get_finished()`** — polled post-forward; returns completion sets that the
@@ -1162,6 +1184,11 @@ flowchart LR
     end
     F --> G[("CPU DRAM<br/>→ NVMe by LMCache")]
 ```
+
+A prehashed save (MiniMax-M3) differs in the two leftmost boxes only: the
+scheduler ships the hashes of the new chunks instead of the prefix's tokens,
+and the worker calls `engine.store(hashes, offsets, block_ids, range_base,
+producer_event=step fence)`.
 
 **Load (CPU/NVMe → HBM), on the TTFT critical path:**
 
@@ -1657,6 +1684,11 @@ staging. Dense and DSV4 instantiate this shared adapter directly.
 
 - **Range → blocks** — `_range_block_ids` maps a chunk's `[start, end)` tokens to
   `block_ids[start//bs : ceil(end/bs)]`, enforcing block-aligned starts.
+  `batched_from_gpu` first adds its keyword `range_base` to every range:
+  LMCache's hash-keyed `store` numbers the chunks it is handed from 0 wherever
+  they sit in the prompt, so a prehashed save passes their first token, and the
+  block table and the source-safe reports see prompt positions as on a token
+  save (which leaves it 0).
 - **Bounded, pipelined staging** — `_iter_transfer_groups` packs chunks into
   groups capped by `OFFLOAD_GPU_STAGING_CHUNKS`; `_run_staged_pipeline` runs each
   group through a two-stage, event-synced pipeline (pack stream ↔ copy stream) so
@@ -1733,15 +1765,49 @@ LMCache version, these are what to re-check.**
 | `cfg.lookup_server_worker_ids = [0]` | default: every rank answers lookup, client takes `min()` | At TP>1 a non-rank-0 shard returning 0 would zero out a real hit; rank 0 is made authoritative | `config.py` (see [TP > 1 Notes](#tp--1-notes)) |
 | `cfg.use_gds = False` | LMCache may enable cufile GDS | cufile init hangs without NVMe-GDS hardware here | `config.py` |
 | `StateByteCodec.touch` | `LocalCPUBackend.touch_cache()` after `contains(pin=True)` | A pin needs a paired unpin, and `keys_in_request` belongs to the concurrent KV lookup | `cache_policy.update_on_hit(key, hot_cache)` under `cpu_lock`, resolved once at bind; if one is missing it warns and touches only confirm presence |
+| **Prehashed lookups and saves** (`prehashed.py`, MiniMax-M3) | The token-keyed `client.lookup(tokens)` and `engine.store(tokens, mask=)` every other layout calls | Hashing a request's whole prefix again on every save, on each TP worker's save thread, is O(context) Python under the GIL; measured on M3's 512K-token prompts | Nothing of LMCache is replaced or copied, but more of it is relied on; see the list below |
+
+What the prehashed path relies on in LMCache beyond the token path, each to be
+re-checked on a new LMCache:
+
+1. `LMCacheEngine.store(hashes=, offsets=)` stores the chunks it is handed with
+   the token form's body: the same keys (`_make_key_by_hash`), one allocation a
+   chunk that stops at the first refusal, the same statistics and `batched_put`.
+2. That form numbers its chunks from token 0 (the hash branch of
+   `ChunkedTokenDatabase.process_tokens` starts at `start_idx = 0`) and forwards
+   its other keyword arguments to `batched_from_gpu`. The worker passes
+   `range_base`, the chunks' first token, for `BlockGPUConnector` to add.
+3. That form reads `kwargs["slot_mapping"]` (the vLLM connectors' token slots)
+   and makes a tensor of it. ATOM's page table is `block_ids`; the worker passes
+   an empty one.
+4. That form's KV events carry `hashes[start : end + 1]` where the token form's
+   carry the chunk's tokens. Prehashing is off with `LMCACHE_ENABLE_KV_EVENTS`,
+   so events keep coming from token saves.
+5. `LMCacheLookupClient.lookup` has no hash-keyed form. The scheduler sends its
+   message, `[hashes, offsets, lookup_id, request_configs]` (the configs as
+   JSON, `""` for none), through `client.transport.send_and_recv_all`, and reads
+   the answer as `lookup` does: no answer is a hit of 0, each rank's is a
+   big-endian int, there are `transport.world_size` of them, the hit is their
+   minimum, recorded in `client.reqs_status`.
+6. The lookup client exposes `token_database`, whose
+   `process_tokens(tokens, make_key=False)` yields each chunk's
+   `(start, end, hash)`; `transport`; `enable_blending`; `config.enable_kv_events`;
+   and `reqs_status`. A client that hides them (LMCache's hit-limit and
+   chunk-statistics wrappers) keeps token lookups and saves.
+
+[`tests/test_lmcache_prehashed_parity.py`](../../../tests/test_lmcache_prehashed_parity.py)
+runs items 1-3, 5 and 6 against the installed LMCache (item 4 has no test); the
+LMCache wheel workflow (`.github/workflows/lmcache-rocm-wheel.yaml`) runs it on
+every wheel it builds.
 
 ### 3. Fully delegated to LMCache (we never touch the implementation)
 
 Driven only indirectly through `engine.store()` / `engine.retrieve()`:
 
 - **StorageManager** — CPU (L2) / NVMe (L3) put/get and capacity management
-- **ChunkedTokenDatabase** — token → configured `LMCACHE_CHUNK_SIZE` PAGE key generation / hashing
+- **ChunkedTokenDatabase** — token → configured `LMCACHE_CHUNK_SIZE` PAGE key generation / hashing (the M3 scheduler also calls its `process_tokens(make_key=False)` itself, once a prompt)
 - **LocalCPUBackend / LocalDiskBackend** — the two storage tiers
-- **lookup pins + ZMQ LookupServer/Client transport** — cross-process hit query (we call only the factory and client methods, never the implementation)
+- **lookup pins + ZMQ LookupServer/Client transport** — cross-process hit query (we call only the factory and client methods, never the implementation; the M3 scheduler's prehashed lookup hands the client's own message to the client's transport, item 5 above)
 - **eviction** — the cache replacement policy
 
 ## Configuration
@@ -2185,6 +2251,8 @@ python3 multi-round-qa.py \
 | [`tests/test_lmcache_offload_config.py`](../../../tests/test_lmcache_offload_config.py) | Stable PAGE namespace derivation, geometry/version separation, and scheduler/worker metadata parity. |
 | [`tests/test_lmcache_offload_v4_page_slot.py`](../../../tests/test_lmcache_offload_v4_page_slot.py) | PAGE-before-SLOT save, PAGE-then-SLOT load, missing/corrupt SLOT, staging exhaustion, and bounded logs. |
 | [`tests/test_lmcache_offload_connector.py`](../../../tests/test_lmcache_offload_connector.py) | Scheduler cadence, session commits, nonzero-HBM guard, exact save generations, and dense regressions. |
+| [`tests/test_offload_prehashed_save.py`](../../../tests/test_offload_prehashed_save.py) | MiniMax-M3 prehashed lookups and saves with LMCache stood in for, so it runs in the CPU suite: the lookup message and the minimum over ranks, hashes kept on and released with the sequence, each condition that turns prehashing off, ranges that ship tokens, the hash-keyed `store` call and the prompt positions `BlockGPUConnector` reads for it, failed-save terminals. |
+| [`tests/test_lmcache_prehashed_parity.py`](../../../tests/test_lmcache_prehashed_parity.py) | The same scheduler and worker over the installed LMCache's lookup client, token database and engine: the lookup message is `LMCacheLookupClient.lookup`'s, chunks saved as hashes are found and restored by tokens, a save LMCache cuts short ends as its token save does; explicit skip without LMCache, run by the LMCache wheel workflow. |
 | [`tests/test_kv_aggregator.py`](../../../tests/test_kv_aggregator.py) | TP all-rank completion/failure and cross-generation isolation. |
 | [`tests/test_lmcache_offload_disk_integration.py`](../../../tests/test_lmcache_offload_disk_integration.py) | Real-LMCache local-disk PAGE and AOS1 sidecar round trips; explicit skip without LMCache. |
 | [`tests/gpu/test_lmcache_offload_gpu_disk_e2e.py`](../../../tests/gpu/test_lmcache_offload_gpu_disk_e2e.py) | Real PAGE-region + full-SLOT GPU `LocalDiskBackend` round trip; skips without LMCache (the GPU suite provides the rest). |
