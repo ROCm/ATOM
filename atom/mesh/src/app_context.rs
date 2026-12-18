@@ -318,17 +318,6 @@ impl AppContextBuilder {
             &router_config,
             self.rate_limiter.clone(),
         ));
-        let kv_event_monitor = router_config
-            .kv_events
-            .then(|| KvEventMonitor::start().map(Arc::new))
-            .transpose()
-            .map_err(|e| {
-                tracing::error!(error = %e, "Cannot start the KV event monitor's thread");
-                AppContextBuildError("kv_event_monitor")
-            })?;
-        let policy_registry = self
-            .policy_registry
-            .ok_or(AppContextBuildError("policy_registry"))?;
         let client = self.client.ok_or(AppContextBuildError("client"))?;
         let kv_storage = (router_config.kv_events).then(|| {
             let deadline = Duration::from_millis(router_config.kv_storage_deadline_ms);
@@ -339,6 +328,21 @@ impl AppContextBuilder {
             }
             Arc::new(sources)
         });
+        let kv_event_monitor = kv_storage
+            .clone()
+            .map(|storage| {
+                // The declared stores hold their rules to the chains the ranks start.
+                let monitor = KvEventMonitor::start()?;
+                Ok::<_, std::io::Error>(Arc::new(monitor.with_chain_watch(storage)))
+            })
+            .transpose()
+            .map_err(|e| {
+                tracing::error!(error = %e, "Cannot start the KV event monitor's thread");
+                AppContextBuildError("kv_event_monitor")
+            })?;
+        let policy_registry = self
+            .policy_registry
+            .ok_or(AppContextBuildError("policy_registry"))?;
         // The policies read the index and ask the stores themselves, at the tier weights
         // of the config this context is built with: bound here, so a config set after the
         // registry was made, or a registry made without one, routes by the same weights.

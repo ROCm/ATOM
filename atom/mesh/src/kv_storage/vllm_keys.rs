@@ -92,7 +92,7 @@ fn default_seed() -> String {
 /// second frame, where one frame is written here.
 const MAX_HASH_BLOCK_TOKENS: u32 = 8192;
 
-type Hash = [u8; 32];
+pub(super) type Hash = [u8; 32];
 
 impl VllmBlockRule {
     /// Why the rule cannot key anything, if it cannot.
@@ -156,6 +156,12 @@ impl VllmBlockRule {
         hashes
     }
 
+    /// The tokens from a prompt's start the key of its first stored block follows from:
+    /// the block's and its last hash block's lookahead tokens.
+    pub(super) fn first_key_tokens(&self) -> usize {
+        self.block_tokens as usize + self.lookahead_tokens as usize
+    }
+
     /// The key of the block hashed `hash`.
     pub fn key(&self, hash: &Hash) -> String {
         let mut key = String::with_capacity(self.key_prefix.len() + 1 + 2 * hash.len());
@@ -184,8 +190,7 @@ impl VllmBlockRule {
 
 /// A block hash as vLLM's KV events carry it by default
 /// (`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`): its low 64 bits.
-#[cfg(test)]
-fn event_hash(hash: &Hash) -> u64 {
+pub(super) fn event_hash(hash: &Hash) -> u64 {
     u64::from_be_bytes(hash[24..].try_into().expect("8 bytes"))
 }
 
