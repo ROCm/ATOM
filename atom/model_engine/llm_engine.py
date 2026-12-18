@@ -1016,9 +1016,10 @@ class InputOutputProcessor:
             )
         # forced acceptance (``--spec-decode-acceptance-length``) decides each
         # draft by its configured rates: every row is a greedy pick, whatever
-        # the request's sampling
+        # the request's sampling, unless the draft samples
+        # (`SpeculativeConfig.synthetic_forces_greedy`)
         spec = getattr(self.config, "speculative_config", None)
-        if spec is not None and spec.synthetic_acceptance_rates is not None:
+        if spec is not None and spec.synthetic_forces_greedy():
             sampling_params = replace(
                 sampling_params, temperature=0.0, top_k=-1, top_p=1.0
             )

@@ -81,3 +81,39 @@ def test_chain_symbol_spells_every_parameter():
         4, LogitShards(1, 129280, TILE), 1024, True, BF16, True, False, True, 2
     )
     assert symbol == f"_ZN4atom{len(stem)}{stem}E"
+
+
+def _cache_dir_name(symbol):
+    """The compile cache's directory a launch of ``symbol`` names:
+    ``launch_`` and the mangled name's identifier."""
+    stem = symbol.removeprefix("_ZN4atom").removesuffix("E").lstrip("0123456789")
+    return f"launch_{stem}"
+
+
+def test_forced_chain_symbols_stay_one_short_digest_past_the_unforced():
+    """Forced acceptance names its rates by a fixed-length digest: any slot
+    count's symbol (and cache directory) stays under a file name's 255
+    bytes, distinct rates name distinct builds, and no rates name the build
+    as before."""
+    from atom.model_ops.spec_sampling.verify.launch_keys import synthetic_rates_tag
+
+    geometry = LogitShards(1, 163840, TILE)
+    finish = (True, True, True, 2)
+    seen = {}
+    for num_draft_tokens in range(1, 8):
+        slots_per_req = num_draft_tokens + 1
+        unforced = chain_speculative_sampling_symbol(
+            slots_per_req, geometry, 1024, True, BF16, *finish
+        )
+        for rate in (0.25, 0.5, 0.99):
+            rates = (1.0, 1.0) + (rate,) * (slots_per_req - 1)
+            symbol = chain_speculative_sampling_symbol(
+                slots_per_req, geometry, 1024, True, BF16, *finish, rates
+            )
+            tag = synthetic_rates_tag(rates)
+            assert len(tag) == 12
+            assert symbol.removesuffix("E").endswith(f"_sr{tag}")
+            assert len(_cache_dir_name(symbol)) < 255 - 16
+            assert len(symbol) - len(unforced) <= len("_sr") + 12 + 1
+            assert seen.setdefault(symbol, rates) == rates
+        assert "_sr" not in unforced
