@@ -857,16 +857,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # DSA MTP verify decode: skip the step's dense persistent MLA plan when no
     # layer decodes off it (no dense MLA layer in the target, nor in a drafter
-    # that decodes under the target's metadata). 0 always builds it.
+    # that decodes under the target's metadata). Off by default.
     "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN": lambda: _flag_env(
-        "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1"
+        "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "0"
     ),
     # DSA MTP verify decode under DCP: keep the target's native per-token MLA
     # template in its buffers while the step's geometry repeats, instead of
     # planning it again; the layers rewrite only its items' KV ranges.
-    # Bit-identical. 0 plans it every step.
+    # Bit-identical. Off by default: planned every step.
     "ATOM_MLA_SPARSE_MTP_PLAN_REUSE": lambda: _flag_env(
-        "ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "1"
+        "ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "0"
     ),
     # DCP sparse prefill, "q" transport: use the non-persistent fp8 gqa64 MLA
     # kernel, which needs no work metadata; a "kv" step runs the dcp=1 kernel

@@ -93,6 +93,11 @@ python -m atom.entrypoints.openai_server \
   index-key exchange for prefill and the score-only candidate merge
   (`flydsl_dcp_topk_merge`) for decode. KDA keeps the complete token sequence
   on every rank.
+- With a speculative method (DSpark or MTP), set
+  `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1` and, under DCP,
+  `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step skips the dense MLA plan
+  no K3.1 layer reads and reuses its sparse plan template (bit-identical). At
+  DCP8 the step took 0.55 to 1.7% less at 1 to 16 requests.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
