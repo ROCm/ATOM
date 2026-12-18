@@ -181,8 +181,8 @@ RUN ln -s ${ROCM_HOME} /opt/rocm
 # host writes those signals through the BAR, and a tool's host atomics on them
 # are not atomic over PCIe. rocprofiler-register attaches on import of torch, so
 # a torch stack silently loses the optimisation even where DEBUG_CLR_DEV_SIGNALS
-# defaults on -- measured on 10.3.0a20261118: queue signals 0 (profiler tool: 1)
-# by default, 1 once this is 0. docker-release.yaml passes 0 so the image
+# defaults on -- measured on 10.3.0a20261118 and 10.3.0rc0: queue signals 0
+# (profiler tool: 1) by default, 1 once this is 0. docker-release.yaml passes 0 so the image
 # carries the fix. Anything that needs rocprof/kineto sets 1 at runtime: an
 # ATOM server with --torch-profiler-dir does it for its own workers
 # (atom/process_env.py torch_profiler_env); under the vLLM / SGLang plugins the

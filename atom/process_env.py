@@ -132,7 +132,7 @@ def rocm_major_version() -> int | None:
     None where neither source below names one.
 
     First the pip SDK installed with this interpreter (``rocm-sdk-core``,
-    ``10.3.0a20261118``): where one is, HIP loads from it whatever
+    ``10.3.0rc0``): where one is, HIP loads from it whatever
     ``/opt/rocm`` holds. Else ``<ROCM_PATH or /opt/rocm>/.info/version``, an
     apt install's (ROCm 10's pip SDK image also links ``/opt/rocm`` to the
     wheel's ``_rocm_sdk_devel``). Not ``torch.version.hip``: that is HIP's

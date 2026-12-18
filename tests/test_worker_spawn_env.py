@@ -147,12 +147,14 @@ def test_rocm_major_version_is_none_without_the_info_file(monkeypatch, tmp_path)
     assert rocm_major_version() is None
 
 
-def test_rocm_major_version_prefers_the_pip_sdk(monkeypatch, tmp_path):
-    # a venv on ROCm 10's pip SDK over a host whose /opt/rocm is 7.2
+@pytest.mark.parametrize("sdk", ["10.3.0rc0", "10.3.0a20261118", "10.3.0"])
+def test_rocm_major_version_prefers_the_pip_sdk(monkeypatch, tmp_path, sdk):
+    # a venv on ROCm 10's pip SDK (a release candidate, a nightly, a GA) over a
+    # host whose /opt/rocm is 7.2
     monkeypatch.setattr(
         process_env.importlib.metadata,
         "version",
-        lambda dist: "10.3.0a20261118" if dist == "rocm-sdk-core" else "",
+        lambda dist: sdk if dist == "rocm-sdk-core" else "",
     )
     monkeypatch.setenv("ROCM_PATH", _rocm_root(tmp_path, "7.2.4"))
     assert rocm_major_version() == 10
