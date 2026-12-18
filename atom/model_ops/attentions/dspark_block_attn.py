@@ -34,11 +34,13 @@ aiter's answer there is False and q stays bf16.
 from __future__ import annotations
 
 import logging
+import weakref
 
 import torch
 from aiter.ops.triton.attention import unified_attention as ua
 
-from atom.spec_decode.dspark_window_ring import fill_ring_rows, window_table_cols
+from atom.spec_decode.dspark_fused_prep import ring_block_launch, ring_block_meta
+from atom.spec_decode.dspark_window_ring import window_table_cols
 
 logger = logging.getLogger("atom")
 
@@ -253,6 +255,10 @@ class DSparkGQAWindowBlockAttention:
         # stays inside the ring.
         self._row_tables = torch.zeros(rows, cols, dtype=torch.int32, device=device)
         self._row_lens = torch.ones(rows, dtype=torch.int32, device=device)
+        self.block_rows = block_rows
+        # (the tag store, weakly; `ring_block_launch`'s) for the ring this
+        # read met last.
+        self._ring_launch = (lambda: None, None)
 
     def check_cache(self, k_cache, v_cache) -> None:
         """Refuse a ring other than the one this read was built for."""
@@ -261,21 +267,38 @@ class DSparkGQAWindowBlockAttention:
     def prepare_ring(
         self,
         row_slots,  # [bs] each request's state slot, -1 for none
+        anchors,  # [bs] each request's last context position
         block_positions,  # [bs, T]
-        avail,  # [bs] first position each ring holds up to the anchor
+        slots,  # [bs, T] out: the block rows' ring slots
         scheduled_bs: int,
-        pages: int,  # ring pages per slot
+        tags,  # [state slots, R] int32
+        tag_store,  # tags' flat storage, one dump element past them
     ) -> None:
-        fill_ring_rows(
+        """The block rows' ring slots, their tags cleared (a block row is not
+        a context row), and each row's page table and key count, cut to what
+        its request's ring holds (`ring_block_meta`, one launch)."""
+        bound, launch = self._ring_launch
+        if bound() is not tag_store:
+            launch = ring_block_launch(
+                self.block_rows,
+                tags,
+                tag_store,
+                self.window,
+                self.block_size,
+                self._row_tables,
+                self._row_lens,
+            )
+            self._ring_launch = (weakref.ref(tag_store), launch)
+        ring_block_meta(
             row_slots,
+            anchors,
             block_positions,
-            avail,
+            slots,
             scheduled_bs,
-            self.window,
-            self.block_size,
-            pages,
+            tag_store,
             self._row_tables,
             self._row_lens,
+            launch,
         )
 
     def __call__(

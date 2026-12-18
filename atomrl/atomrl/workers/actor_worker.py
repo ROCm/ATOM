@@ -1088,9 +1088,15 @@ class AtomActorWorker(BaseWorker):
         # exp() of a log-ratio: clamp so a pathological sequence cannot turn the
         # whole metric into inf and hide the rest.
         w = torch.exp(delta.clamp(-10.0, 10.0))
-        seq_delta = delta.sum(dim=-1).clamp(-10.0, 10.0)
-        w_seq = torch.exp(seq_delta)
-        n_seq = float(delta.shape[0])
+        # FSDP2 pads uneven microbatch counts with fully masked rows. They
+        # contribute neither a sequence observation nor a squared deviation.
+        valid_seq = mask.bool().any(dim=-1)
+        seq_delta = delta.sum(dim=-1).masked_fill(~valid_seq, 0.0)
+        w_seq = torch.exp(seq_delta.clamp(-10.0, 10.0))
+        # Read the total and count together to keep one device synchronization.
+        seq_sum, n_seq = torch.stack(
+            ((w_seq - 1.0).square().sum(), valid_seq.sum())
+        ).tolist()
         return {
             # mean |delta|: the magnitude that the signed mean cancels away
             "mismatch_abs_sum": float(delta.abs().sum()),
@@ -1099,7 +1105,7 @@ class AtomActorWorker(BaseWorker):
             # second moment of the token-level IS weight: predicts gradient variance
             "mismatch_chi2_tok_sum": float((((w - 1.0) ** 2) * mask).sum()),
             # same at sequence level, where TIS actually clips
-            "mismatch_chi2_seq_sum": float(((w_seq - 1.0) ** 2).sum()),
+            "mismatch_chi2_seq_sum": seq_sum,
             "mismatch_seq_n": n_seq,
             # tail mass: the population driving the divergence (expert flips)
             "mismatch_tail_sum": float(((delta.abs() > 0.1).float() * mask).sum()),

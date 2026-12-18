@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Checkpoint -> parameter loading, with no GPU or AITER dependency.
 
 `load_model` in `loader.py` is a thin wrapper that binds the host-specific
 callables below and then runs post-processing; everything that decides *which*
 checkpoint tensor lands in *which* parameter lives here.  The split exists so
-this logic is unit-testable on a plain CPU runner — the unit-test gate has no
+this logic is unit-testable on a plain CPU runner — the CPU unit suite has no
 AITER build, and `loader.py` imports AITER at module level.
 """
 
@@ -247,13 +248,15 @@ def load_weights_into_model(
     if online_quant_streamer is not None:
         num_threads = online_quant_streamer.resolve_num_threads(num_threads)
         online_quant_streamer.setup_online_quant_pool()
-    # Each loader thread copies one tensor at a time. Left at torch's default,
-    # every one of them gets its own OpenMP team the size of the machine: 16
-    # threads x 8 TP ranks became ~17k OS threads on 256 cores, and the
-    # scheduling cost, not the copies, set the load time. OpenMP's thread count
-    # is the calling thread's own; ``torch.set_num_threads`` here would also
-    # set the default every thread started during the load inherits (the
-    # online-quant pool, the checkpoint prefetch).
+    # Each loader thread copies one tensor at a time. Left at torch's default
+    # (the machine's size; 4 in a multi-worker model runner since
+    # numa_utils.cap_worker_threads), every one of them gets its own OpenMP
+    # team: at the machine's size, 16 threads x 8 TP ranks became ~17k OS
+    # threads on 256 cores, and the scheduling cost, not the copies, set the
+    # load time. OpenMP's thread count is the calling thread's own;
+    # ``torch.set_num_threads`` here would also set the default every thread
+    # started during the load inherits (the online-quant pool, the checkpoint
+    # prefetch).
     if num_threads > 1:
         executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=num_threads, initializer=_one_omp_thread
