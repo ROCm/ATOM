@@ -2932,7 +2932,7 @@ class Expert(nn.Module):
         # other row counts without re-checking guards, so neither forward
         # branches on the row count (the op below does, at run time).
         if self._gate_up_silu_applies():
-            # torch.ops.aiter.v4_shared_gate_up_silu_quant looks the expert
+            # torch.ops.aiter.v4_shared_gate_up_silu_forward looks the expert
             # up by `prefix`; nothing else is stored on other experts.
             self.prefix = prefix
             get_current_atom_config().compilation_config.static_forward_context[
@@ -2971,55 +2971,43 @@ class Expert(nn.Module):
 
         return bool(gate_up_silu_supported(*gate_up.weight.shape))
 
-    def gate_up_silu_quant(
+    def gate_up_silu_forward(
         self,
         x: torch.Tensor,  # [m, dim]
         x_fp8: torch.Tensor | None = None,  # [m, dim]  x's MXFP8 pair,
         x_scale: torch.Tensor | None = None,  # [m, dim / 32]  if made
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Body of `torch.ops.aiter.v4_shared_gate_up_silu_quant` (eager, so
-        it sees the real row count): w2's quantized input, `(act [m, inter]
-        e4m3, act_scale [m, inter / 32] E8M0)`, i.e. `quantize_fp8` of
-        `silu_and_mul(gate_up(x), L)`. Row counts AITER's kernel table covers
-        (`gate_up_silu_kernel_for`) run AITER's functional op
-        `gate_up_silu_mxfp8_32`, the gate_up GEMM with the SwiGLU and the
-        quant in its epilogue; the others (and m = 0) run gate_up,
-        silu_and_mul and quantize_fp8, the values w2 would compute from the
-        bf16 activation itself. Either GEMM reads x's MXFP8 pair where the
-        caller holds it (`reads_mxfp8_input`); x is quantized here only when
-        no pair is given.
+    ) -> torch.Tensor:  # [m, dim]
+        """Body of `torch.ops.aiter.v4_shared_gate_up_silu_forward` (eager, so
+        it sees the real row count): the expert's output. Row counts AITER's
+        kernel table covers (`gate_up_silu_kernel_for`) run AITER's functional
+        op `gate_up_silu_mxfp8_32`, the gate_up GEMM with the SwiGLU and the
+        MXFP8 quant for w2 in its epilogue, and w2 on that pair as it is; the
+        others (and m = 0) run the plain `forward`. The fused GEMM reads x's
+        MXFP8 pair where the caller holds it (`reads_mxfp8_input`), as the
+        plain `forward` does; x is quantized here only when no pair is given.
 
-        The fused epilogue and that chain can round an activation to adjacent
-        bf16 values (AITER's exp / rcp), so the same token's w2 input can
-        differ between a forward whose row count takes the fused kernel and
-        one that does not: the dequantized values stay within one e4m3 step,
-        but a 32-wide group's E8M0 scale (and so every code in it) can differ
-        when its max sits on 448 * 2**k in one chain and on the next bf16
-        value in the other."""
+        The fused epilogue and the plain `forward` can round an activation to
+        adjacent bf16 values (AITER's exp / rcp), so the same token's w2 input
+        can differ between a forward whose row count takes the fused kernel
+        and one that does not: the dequantized values stay within one e4m3
+        step, but a 32-wide group's E8M0 scale (and so every code in it) can
+        differ when its max sits on 448 * 2**k in one chain and on the next
+        bf16 value in the other."""
         from aiter.ops.batched_gemm_op_a8w8 import gate_up_silu_mxfp8_32
         from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import gate_up_silu_kernel_for
 
         from atom.model_ops.blockscale import quantize_fp8
 
         weight = self.gate_up_proj.weight
-        m = x.shape[0]
-        n2, k = weight.shape
-        if gate_up_silu_kernel_for(m, n2, k) is None:
-            if x_fp8 is None:
-                combined = self.gate_up_proj(x)
-            else:
-                combined = self.gate_up_proj(x_fp8, x_scale=x_scale)
-            out = torch.empty(
-                (m, combined.shape[-1] // 2), dtype=x.dtype, device=x.device
-            )
-            aiter_silu_and_mul(out, combined, self.swiglu_limit)
-            return quantize_fp8(out)
+        if gate_up_silu_kernel_for(x.shape[0], *weight.shape) is None:
+            return Expert.forward(self, x, None, x_fp8, x_scale)
         if x_fp8 is None:
             x_fp8, x_scale = quantize_fp8(x)
         # The op picks the same tile from m that gate_up_silu_kernel_for named.
-        return gate_up_silu_mxfp8_32(
+        act, act_scale = gate_up_silu_mxfp8_32(
             x_fp8, weight, x_scale, self.gate_up_proj.weight_scale, self.swiglu_limit
         )
+        return self.w2(act, x_scale=act_scale)
 
     def _forward_gate_up_silu(
         self,
@@ -3030,15 +3018,14 @@ class Expert(nn.Module):
     ) -> torch.Tensor:  # [num_tokens, dim]
         """`forward` of an expert that can take the fused gate_up (chosen in
         `__init__`, so other experts run the plain `forward` unchanged). It
-        goes through a functional custom op that picks fused or unfused from
-        the runtime row count, and takes x's MXFP8 pair along when the caller
-        holds it. A gated expert (`weights`) and rows that are not 2-D BF16
-        take the plain `forward`."""
+        goes through a functional custom op that picks the fused gate_up or
+        the plain `forward` from the runtime row count, and takes x's MXFP8
+        pair along when the caller holds it. A gated expert (`weights`) and
+        rows that are not 2-D BF16 take the plain `forward` here."""
         if weights is None and x.dim() == 2 and x.dtype == torch.bfloat16:
-            act, act_scale = torch.ops.aiter.v4_shared_gate_up_silu_quant(
-                x, x_fp8, x_scale, self.gate_up_proj.weight, self.prefix
+            return torch.ops.aiter.v4_shared_gate_up_silu_forward(
+                x, x_fp8, x_scale, self.prefix
             )
-            return self.w2(act, x_scale=act_scale)
         return Expert.forward(self, x, weights, x_fp8, x_scale)
 
     def reads_mxfp8_input(self) -> bool:
