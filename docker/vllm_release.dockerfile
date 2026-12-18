@@ -165,6 +165,7 @@ RUN echo "========== [OOT 5/7] Install amd-smi ==========" && \
     "${VENV_PYTHON}" -c "import amdsmi; print('amdsmi:', amdsmi.__file__)"
 
 RUN echo "========== [OOT 6/7] Build vLLM wheel ==========" && \
+    SITE_PACKAGES=$("${VENV_PYTHON}" -c "import sysconfig; print(sysconfig.get_path('purelib'))") && \
     cd /app/vllm && \
     VLLM_TARGET_DEVICE=rocm "${VENV_PYTHON}" setup.py clean --all && \
     MAX_JOBS="${MAX_JOBS}" VLLM_TARGET_DEVICE=rocm "${VENV_PYTHON}" setup.py bdist_wheel --dist-dir=/tmp/vllm-wheels && \
