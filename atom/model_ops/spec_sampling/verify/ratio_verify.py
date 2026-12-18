@@ -64,6 +64,14 @@ With ``RatioVerifyInputs.block`` a sampled request with q is verified as one
 block instead (Sun et al. 2024): the first ``tau`` drafts are kept by the
 block rule, and position ``tau`` is resampled from ``relu(w_tau p_f - q)``.
 
+Under forced acceptance (``RatioVerifyInputs.synthetic_rates``) the same
+verify runs and only its decision changes: every request, greedy or sampled,
+with q or without, by the token or the block rule, keeps its drafts while its
+accept uniform at each position is below that position's conditional rate,
+and the first one it does not keep is corrected (greedy: the argmax) or
+resampled (``relu(w p_f - q)``, w the block rule's weight there, else 1) as
+above.
+
 Compiling every build serving can launch, before it does
 (`warmup_ratio_verify`, the statistics at every share): the verify runs
 eagerly and only on a step that scores drafts, which no warmup or capture
@@ -194,6 +202,12 @@ class RatioVerifyInputs(NamedTuple):
     #: Verify each sampled request with q as one block (Sun et al. 2024)
     #: rather than token by token (`DSparkDraftModel.lossless_block_verify`).
     block: bool = False
+    #: Forced acceptance (``--spec-decode-acceptance-length`` / ``-rate``):
+    #: each draft position's conditional rate, fp32-rounded
+    #: (`rejection_sampler.synthetic_cond_rates`), or None. The verify runs
+    #: whole and only its accept decision follows them (module doc). The
+    #: verifier's, not the drafter's: `RejectionSampler` fills it in.
+    synthetic_rates: tuple[float, ...] | None = None
 
 
 def num_vocab_tiles(vocab_size: int, num_vocab_shards: int) -> int:
@@ -290,7 +304,12 @@ def ratio_verify(
     batch = _VerifyBatch(
         output_token_ids, verify_outcome, cu_num_draft_tokens, input_ids, filters, ratio
     )
-    launch = (slots_per_req, filtered_launch.sync_set, ratio.block)
+    launch = (
+        slots_per_req,
+        filtered_launch.sync_set,
+        ratio.block,
+        ratio.synthetic_rates,
+    )
     step_values = _step_arg_values(logits, batch, filtered_launch.launch_tag)
     key = _launch_plan_key(logits, batch, launch)
     plans = ratio.scratch.plans
@@ -380,7 +399,8 @@ def _launch_plan_key(logits: torch.Tensor, batch: _VerifyBatch, launch):
     (`_step_arg_values`): the batch's structure, which filters it has and how
     many of them bound (`active_bound_count`, which with the width picks the
     statistics' share, `slices_per_tile`), ``launch`` (slots_per_req, sync
-    set, block) and the stream. The filters' values are step arguments."""
+    set, block, forced acceptance's rates) and the stream. The filters' values are step arguments.
+    """
     return (
         batch.cu_num_draft_tokens.shape[0],
         (logits.dtype, logits.shape[1:], logits.stride(0)),
@@ -397,8 +417,9 @@ def _launch_verify(
     logits: torch.Tensor, batch: _VerifyBatch, values: StepValues, launch
 ):
     """The verify's FlyDSL launches (module doc), the tile statistics
-    through the chain; ``launch``: slots_per_req, sync set and block."""
-    slots_per_req, sync_set, block = launch
+    through the chain; ``launch``: slots_per_req, sync set, block and forced
+    acceptance's rates."""
+    slots_per_req, sync_set, block, synthetic_rates = launch
     work = batch.ratio.scratch.work
     # Every launch reads the logits as `logits.logit_shards` says.
     layout: LogitLayout = logit_layout(logits, TILE)
@@ -417,7 +438,13 @@ def _launch_verify(
     regions = RenormRegions(work.stats, work.renorm, work.floor, work.sync, sync_set)
     top_k_top_p_renorm_from_tile_stats(layout, values, build, regions, num_slots)
     chain_speculative_sampling_from_renorm(
-        layout, values, build, regions, batch_size, block
+        layout,
+        values,
+        build,
+        regions,
+        batch_size,
+        block,
+        synthetic_rates=synthetic_rates,
     )
 
 
@@ -457,6 +484,7 @@ def warmup_ratio_verify(
     scratch: VerifyScratch,
     block: bool = False,
     vocab_shard_counts: tuple[int, ...] = (1,),
+    synthetic_rates: tuple[float, ...] | None = None,
 ) -> None:
     """Compile every ratio verify build serving can launch, before it does.
 
@@ -468,7 +496,10 @@ def warmup_ratio_verify(
     chain's grid is a launch argument, no build. So this verifies a dummy
     batch of one request once per filter variant (`warmup_forms`) and each
     of ``vocab_shard_counts`` the LM head lays a token's logits in, its
-    statistics launched at every share first (`warmup_every_share`).
+    statistics launched at every share first (`warmup_every_share`). The
+    chain is built with ``synthetic_rates``, the forced acceptance the
+    verifies will take if any (`RatioVerifyInputs.synthetic_rates`), as they
+    are a build constant of it.
 
     It touches no state: the uniforms use step 0, the store is its own and
     never read (the q row base is -1), and ``scratch`` holds nothing across a
@@ -488,6 +519,7 @@ def warmup_ratio_verify(
                 scratch,
                 block,
                 form,
+                synthetic_rates,
             )
 
 
@@ -501,6 +533,7 @@ def _warmup_batch(
     scratch: VerifyScratch,
     block: bool,
     form: tuple,
+    synthetic_rates: tuple[float, ...] | None = None,
 ) -> None:
     """`warmup_ratio_verify`'s verify of ``batch_size`` requests in one
     filter ``form`` (`warmup_forms`), its statistics launched at every share
@@ -531,6 +564,7 @@ def _warmup_batch(
         top_ps=top_ps,
         scratch=scratch,
         block=block,
+        synthetic_rates=synthetic_rates,
     )
     batch = _VerifyBatch(
         torch.empty((batch_size, num_spec_steps + 1), dtype=torch.int32, device=device),
