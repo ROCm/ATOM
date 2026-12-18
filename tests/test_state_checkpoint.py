@@ -5720,6 +5720,16 @@ class TestPrefixResume:
         assert bm.align_anchor_to_tier_chunk(2 * BLOCK)
         assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
 
+    def test_a_state_no_class_can_checkpoint_reports_no_interval(self):
+        """`StateTransfer.none()` keeps no checkpoint (`successor_room` inf):
+        whatever interval is configured, a resume finds none."""
+        bm = make_block_manager(
+            ckpt_config(state_checkpoint_interval_tokens=8), state_runtime=StateRuntime()
+        )
+        resume = bm.prefix_resume
+        assert resume.needs_checkpoint
+        assert (resume.checkpoint_interval, resume.anchor_backoff_tokens) == (0, BLOCK)
+
     def test_a_bounded_replay_needs_no_checkpoint(self):
         """DeepSeek-V4's bounded replay keeps PAGE checkpoints, yet a hit
         without one replays rather than recomputes (`_replay_hit`)."""
