@@ -788,11 +788,12 @@ impl Rank {
         // Seq 0 is an engine's first batch: it started, so its device cache is empty, while
         // the store under the pools of its share group is its server's and keeps what the
         // group wrote. The holder is cleared as for lost batches, which tells that store
-        // nothing, and the startup clear an ATOM publisher sends as seq 0 is left out; a
-        // clear later in the stream is the rank's own, and tells it.
+        // nothing, and the startup clear, which an ATOM publisher's seq 0 is, is left out. A
+        // clear after the batch's first event, as a vLLM publisher's seq 0 can hold, and one
+        // later in the stream are the rank's own, and tell it.
         let (reset, mut events) = (reset || seq == 0, batch.events);
-        if seq == 0 {
-            events.retain(|event| *event != KvEvent::Cleared);
+        if seq == 0 && events.first() == Some(&KvEvent::Cleared) {
+            events.remove(0);
         }
         if let Some(holder) = &self.holder {
             holder.write(reset, events).await;
@@ -2392,6 +2393,42 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(counted(), 0);
+    }
+
+    /// Of seq 0 only the clear it opens with is the engine's startup clear, which clearing
+    /// the holder stands in for. A vLLM publisher's seq 0 holds events, and a clear among
+    /// them is the rank's own: the block stored before it is gone, the one after it held.
+    #[tokio::test]
+    async fn a_clear_within_seq_0_clears_what_the_batch_stored_before_it() {
+        let endpoint = free_endpoint();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            first_batch_holds_events: true,
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let first = r#"[{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "medium": "GPU"},
+            {"type": "AllBlocksCleared"},
+            {"type": "BlockStored", "block_hashes": [12], "token_ids": [5, 6, 7, 8], "block_size": 4, "medium": "GPU"}]"#;
+        let first = payload(first, 1);
+        // Sent until the subscription has arrived, the later copies duplicates.
+        for _ in 0..500 {
+            send(&mut publisher, "kv", 0, first.clone()).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if status(&monitor).batches > 0 {
+                break;
+            }
+        }
+        // The second store's block alone is held: a prompt that starts with the first
+        // store's matches nothing.
+        indexed(&monitor, 1, 0).await;
+        let status = status(&monitor);
+        assert_eq!((status.stored_blocks, status.clears), (2, 1));
+        assert_eq!((status.trust, status.resets), (Trust::Exact, 0));
     }
 
     /// A block removed from `CPU` is read of a rank with a store under the pools of its
