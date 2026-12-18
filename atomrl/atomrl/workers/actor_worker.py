@@ -22,6 +22,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from atomrl.algorithms.advantage_estimators import aligned_response_mask
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
     policy_gradient_loss,
@@ -948,8 +949,8 @@ class AtomActorWorker(BaseWorker):
                 mask = mask[:, 1:]
             mask = mask[..., :L]
         else:
-            am = data.get("attention_mask")
-            mask = am.to(dev)[..., :L].float() if am is not None else None
+            am = aligned_response_mask(data, L)
+            mask = am.to(dev).float() if am is not None else None
 
         old_logp = old_logp.to(dev)[..., :L]
         adv = adv.to(dev)

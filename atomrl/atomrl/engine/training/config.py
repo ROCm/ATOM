@@ -731,6 +731,10 @@ class CriticConfig:
     max_grad_norm: float = 1.0
     value_clip_ratio: float = 0.2
     num_critic_epochs: int = 1
+    # No FSDP2 value model is registered, so the FSDP2 critic has no value
+    # head: its values are the model's token log-probs. The critic refuses
+    # them unless this is set.
+    allow_log_prob_values: bool = False
 
 
 @dataclass
