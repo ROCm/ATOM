@@ -5,11 +5,12 @@
 """The shared device pool a rank reports in `/kv_event_sources`.
 
 The report carries the pool's backend, the UMBP server's address, the share
-group, the `transport`, and the rank's `share_ratio` and `fetch`. With the
-`ipc` transport, the ranks of one node whose pools are in one group of one
-UMBP server copy the prefix they miss from each other's pools before they
-compute it. With `fabric`, the group spans the trays whose L1 services peer:
-their ranks report one group and each tray its own address.
+group, the `transport`, the rank's `share_ratio` and `fetch`, and the backing
+`store` the server keeps under the pools, if the connector names one. With
+the `ipc` transport, the ranks of one node whose pools are in one group of one
+UMBP server copy the prefix they miss from each other's pools, then from that
+store, before they compute it. With `fabric`, the group spans the trays whose
+L1 services peer: their ranks report one group and each tray its own address.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ def _umbp_pool_report(config: Any) -> dict[str, Any]:
     from atom.kv_transfer.pool.umbp.pool import share_group_for
 
     settings = UmbpPoolSettings.from_transfer_config(config.kv_transfer_config)
-    return {
+    report = {
         "backend": "umbp_pool",
         "address": settings.address,
         # As each rank's pool derives it. With `ipc`: the setting itself when
@@ -47,3 +48,6 @@ def _umbp_pool_report(config: Any) -> dict[str, Any]:
         "share_ratio": settings.share_ratio,
         "fetch": settings.fetch,
     }
+    if settings.store:
+        report["store"] = settings.store
+    return report

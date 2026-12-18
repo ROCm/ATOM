@@ -18,6 +18,15 @@ Example::
                  from the model and KV format when empty. Fabric requires an
                  explicit model/revision group and appends a KV-format digest.
 `fetch`          copy prefixes in from other ranks' pools. Default true.
+`store`          the backing store the UMBP server keeps under its L1 pools:
+                 "dram" when it runs with `UMBP_L1_DRAM_STORE=1` and writes
+                 what the pools hold to it (`UMBP_L1_DRAM_WRITE=publish`, or
+                 the write at eviction, on by default). The server's setting,
+                 repeated here because the engine cannot read it: the rank
+                 then reports the store in `/kv_event_sources`, and reports a
+                 block its group and the store could not supply as removed
+                 from the `CPU` medium, so that a router can count what the
+                 store still holds. Empty (default): no store.
 `share_ratio`    fraction of the paged blocks UMBP manages and shares, in
                  [0, 1]. This process always allocates the pool; UMBP adopts
                  that fraction of its blocks and the rest stays private. 1
@@ -27,9 +36,9 @@ Example::
                  from, with the settings `chunk_tokens`, `load_pool_mib`,
                  `save_pool_mib`, `startup_timeout_ms`, `lookup_timeout_ms`
                  and `save_abandon_timeout_s`. A mode refuses the other's
-                 settings: `namespace`, `group`, `fetch`, `placement` and
-                 `session_migrate_margin` are the pool's; the ones above are
-                 the offload's.
+                 settings: `namespace`, `group`, `fetch`, `store`,
+                 `placement` and `session_migrate_margin` are the pool's;
+                 the ones above are the offload's.
 `placement`      below a share ratio of 1, where fresh content goes. "private"
                  (default): the private part first; content it is about to
                  lose moves into UMBP's part, where other ranks can load it.
@@ -62,7 +71,14 @@ CONNECTOR = "umbp_pool"
 # The backend share_ratio=0 runs as (registered with `internal_to`).
 OFFLOAD_CONNECTOR = "umbp_offload"
 # Settings that only the shared pool (share_ratio > 0) has a meaning for.
-_POOL_ONLY = ("namespace", "group", "fetch", "placement", "session_migrate_margin")
+_POOL_ONLY = (
+    "namespace",
+    "group",
+    "fetch",
+    "store",
+    "placement",
+    "session_migrate_margin",
+)
 # The offload's own settings (`atom.kv_transfer.offload.umbp_store.config`);
 # `address` is both modes'. Listed here so that importing this module does not
 # pull in the offload package.
@@ -126,6 +142,7 @@ class UmbpPoolSettings:
     namespace: str = "atom"
     group: str = ""
     fetch: bool = True
+    store: str = ""
     share_ratio: float = 1.0
     placement: str = "private"
     session_migrate_margin: float | None = None
@@ -163,6 +180,11 @@ class UmbpPoolSettings:
         fetch = extra.get("fetch", True)
         if isinstance(fetch, str):
             fetch = fetch.strip().lower() not in ("0", "false", "no", "off")
+        store = str(extra.get("store", "") or "").strip().lower()
+        if store == "none":
+            store = ""
+        if store not in ("", "dram"):
+            raise ValueError(f"umbp_pool store={store!r}: 'dram' or empty")
         transport = str(extra.get("transport", "ipc")).strip().lower()
         if transport not in ("ipc", "fabric"):
             raise ValueError("umbp_pool transport must be 'ipc' or 'fabric'")
@@ -178,6 +200,7 @@ class UmbpPoolSettings:
             namespace=str(extra.get("namespace", "atom") or "atom"),
             group=group,
             fetch=bool(fetch),
+            store=store,
             share_ratio=ratio,
             placement=placement,
             session_migrate_margin=margin,
