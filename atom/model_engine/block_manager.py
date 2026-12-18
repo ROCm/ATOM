@@ -912,6 +912,18 @@ class BlockManager:
             )
         return self._admit_headroom_blocks
 
+    def has_admit_headroom(self) -> bool:
+        """Whether the pool has more than the admission headroom free or cached.
+
+        The early pool copy asks this before each copy it starts: a copy for
+        a waiting request takes free blocks as an admission does, and when the
+        decode side holds finished requests back (their blocks stay here until
+        it takes them), copies started past the headroom evict the newest
+        cached blocks, whose writes may not have landed.
+        """
+        headroom = self._admit_headroom()
+        return headroom == 0 or self._has_page_units(headroom + 1)
+
     def _has_page_units(
         self, count: int, protected_checkpoint_hash: int | None = None
     ) -> bool:

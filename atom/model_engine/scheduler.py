@@ -5434,6 +5434,10 @@ class Scheduler:
                 continue
             if budget and backlog >= budget:
                 break
+            # ATOM_POOL_ADMIT_HEADROOM: a copy takes free blocks as an
+            # admission does, so none is started once the pool is down to it.
+            if not bm.has_admit_headroom():
+                break
             # What the ask adds: one asking again for an image keeps its
             # first copy, which `backlog` counts already.
             before = bm.shared_copy_blocks(seq) if budget else 0

@@ -1478,3 +1478,18 @@ class TestAdmitHeadroom:
         monkeypatch.delenv("ATOM_POOL_ADMIT_HEADROOM", raising=False)
         bm = BlockManager(MockConfig(num_kvcache_blocks=8, kv_cache_block_size=4))
         assert self._admit_all(bm, seq_factory) == bm.kv.num_usable_blocks
+
+    def test_the_early_copy_check_follows_the_headroom(self, seq_factory, monkeypatch):
+        monkeypatch.setenv("ATOM_POOL_ADMIT_HEADROOM", "0.5")
+        bm = BlockManager(MockConfig(num_kvcache_blocks=8, kv_cache_block_size=4))
+        assert bm.has_admit_headroom()
+        self._admit_all(bm, seq_factory)
+        assert not bm.has_admit_headroom()
+
+    def test_without_headroom_the_early_copy_check_always_passes(
+        self, seq_factory, monkeypatch
+    ):
+        monkeypatch.delenv("ATOM_POOL_ADMIT_HEADROOM", raising=False)
+        bm = BlockManager(MockConfig(num_kvcache_blocks=8, kv_cache_block_size=4))
+        self._admit_all(bm, seq_factory)
+        assert bm.has_admit_headroom()
