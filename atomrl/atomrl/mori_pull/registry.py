@@ -53,7 +53,7 @@ def _entry_points(kind: str) -> dict[str, str]:
     try:
         eps = metadata.entry_points(group=f"atomrl.mori_pull.{kind}")
     # A broken installed distribution must not hide the built-ins.
-    except Exception:
+    except Exception:  # noqa: BLE001
         return {}
     return {ep.name: ep.value for ep in eps}
 
