@@ -1679,6 +1679,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # With an interval set and DP=1: the shorter interval armed instead after a
+    # prefill-only forward while at least two requests wait (capped at the
+    # interval), so a queue drains sooner. 0 (default) keeps one interval.
+    "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: int(
+        os.getenv("ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", "0") or "0"
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and
