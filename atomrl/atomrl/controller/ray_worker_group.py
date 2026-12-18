@@ -83,10 +83,23 @@ class RayWorkerGroup:
         method_prefix: str = "",
         role: str = "",
         launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
+        gpus_per_worker: float = 0.0,
+        resources: dict[str, float] | None = None,
+        runtime_env: dict[str, Any] | None = None,
     ) -> None:
         if role_key is not None:
             worker_cls = resolve_worker_class(role_key)
+        if gpus_per_worker > 1 and gpus_per_worker != int(gpus_per_worker):
+            raise ValueError(
+                f"gpus_per_worker={gpus_per_worker}: Ray gives a worker a share "
+                "of one GPU or a whole number of them"
+            )
         self.worker_cls = worker_cls
+        # The role's placement fields (RayWorkerRoleConfig); 0 GPUs per worker
+        # keeps the pool's share.
+        self.gpus_per_worker = float(gpus_per_worker)
+        self.resources = dict(resources or {})
+        self.runtime_env = dict(runtime_env or {})
         # Insight labels the workers by role, and its hook may add launch settings.
         self.role = role or worker_cls.__name__
         self.launch_hook = launch_hook
@@ -130,6 +143,15 @@ class RayWorkerGroup:
             return options
         return {**options, "runtime_env": apply_patch(runtime_env, patch)}
 
+    def _role_options(self) -> dict[str, Any]:
+        """The Ray actor options of the role's custom resources and runtime_env."""
+        options: dict[str, Any] = {}
+        if self.resources:
+            options["resources"] = dict(self.resources)
+        if self.runtime_env:
+            options["runtime_env"] = dict(self.runtime_env)
+        return options
+
     def start(self) -> None:
         """Create and start all workers in this group."""
         if self._actors:
@@ -140,7 +162,9 @@ class RayWorkerGroup:
             self._graceful_exit_s[:] = [0.0] * len(self._actors)
             return
 
-        if self.pool.num_gpus <= 0:
+        if self.gpus_per_worker > 0:
+            gpus_per_worker = self.gpus_per_worker
+        elif self.pool.num_gpus <= 0:
             gpus_per_worker = 0.0
         else:
             base = self.pool.num_gpus / max(1, self.num_workers)
@@ -183,7 +207,9 @@ class RayWorkerGroup:
 
         for rank in range(self.num_workers):
             actor_name = f"{self.pool.name}:{self.worker_cls.__name__}:{rank}"
-            options_kwargs: dict[str, Any] = self._launch_options(rank, {})
+            options_kwargs: dict[str, Any] = self._launch_options(
+                rank, self._role_options()
+            )
             if self.detached:
                 options_kwargs["name"] = actor_name
                 options_kwargs["lifetime"] = "detached"
@@ -229,7 +255,7 @@ class RayWorkerGroup:
             placement_idx += 1
             bundles = []
             for _ in range(count):
-                bundle = {"GPU": 1, "CPU": 1}
+                bundle = {"GPU": max(1.0, gpus_per_worker), "CPU": 1, **self.resources}
                 if pinned_node_ip:
                     # Ray exposes a unique built-in resource for every node.
                     # A fractional request pins all STRICT_PACK bundles without
@@ -260,6 +286,7 @@ class RayWorkerGroup:
                 options_kwargs: dict[str, Any] = self._launch_options(
                     rank,
                     {
+                        **self._role_options(),
                         "num_gpus": gpus_per_worker,
                         "num_cpus": 1,
                         "scheduling_strategy": PlacementGroupSchedulingStrategy(

@@ -16,6 +16,7 @@ from atomrl.architecture.registry.component_registries import (
     training_backend_registry,
     worker_role_registry,
 )
+from atomrl.architecture.registry.entry_points import WORKER_ROLES, resolve
 from atomrl.core.config import AtomRLConfig
 
 
@@ -44,8 +45,8 @@ class RuntimeAssembler:
         trainer_key = self._resolve_trainer_key()
 
         graph = RuntimeGraph(
-            actor_worker_cls=worker_role_registry.get(actor_key),
-            rollout_worker_cls=worker_role_registry.get(rollout_key),
+            actor_worker_cls=resolve(worker_role_registry, WORKER_ROLES, actor_key),
+            rollout_worker_cls=resolve(worker_role_registry, WORKER_ROLES, rollout_key),
             trainer_cls=trainer_registry.get(trainer_key),
             training_backend_cls=training_backend_registry.get(
                 self.config.assembly.training_backend

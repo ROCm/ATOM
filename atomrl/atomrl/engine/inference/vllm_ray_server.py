@@ -482,6 +482,44 @@ class VLLMRayServer:
         await self.engine.reset_prefix_cache()
         return True
 
+    async def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> bool:
+        """Join a generic weight-sync backend's group through vLLM's
+        weight-transfer engine, with this replica's transport config."""
+        from vllm.distributed.weight_transfer.base import WeightTransferInitRequest
+
+        await self.engine.init_weight_transfer_engine(
+            WeightTransferInitRequest(init_info=dict(init_info))
+        )
+        return True
+
+    async def receive_weight_transfer(
+        self, update_info: dict[str, Any], version: int
+    ) -> dict[str, Any]:
+        """Receive one version through vLLM's weight-transfer engine and commit
+        it, then drop the prefix cache built on the last one."""
+        from vllm.distributed.weight_transfer.base import WeightTransferUpdateRequest
+
+        started = time.perf_counter()
+        await self.engine.start_weight_update()
+        await self.engine.update_weights(
+            WeightTransferUpdateRequest(update_info=dict(update_info))
+        )
+        received = time.perf_counter()
+        await self.engine.finish_weight_update(weight_version=str(int(version)))
+        await self.engine.reset_prefix_cache()
+        done = time.perf_counter()
+        return {
+            "replica": self.replica_rank,
+            "version": int(version),
+            "recv_s": received - started,
+            "finish_s": done - received,
+            "total_s": done - started,
+        }
+
+    async def parameter_hashes(self) -> list[dict[str, str]]:
+        """Every TP worker's parameter hashes, by name."""
+        return await self.engine.collective_rpc("parameter_hashes")
+
     def rdma_preflight(self, interface: str, hca: str) -> dict[str, Any]:
         from pathlib import Path
 
@@ -765,6 +803,14 @@ class VLLMReplicaManager(EngineStatsPollMixin):
                 "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
                 "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
                 "NCCL_CUMEM_ENABLE": "0",
+                # Expandable segments, run_grpo.sh's default for the node, break
+                # vLLM's custom all-reduce, which shares its CUDA-graph buffers
+                # through IPC: with TP > 1 and CUDA graphs every worker dies in
+                # custom_all_reduce_hip.cuh. Empty, under each name torch reads,
+                # is PyTorch's default; Ray's env_vars cannot unset a variable.
+                "PYTORCH_ALLOC_CONF": "",
+                "PYTORCH_CUDA_ALLOC_CONF": "",
+                "PYTORCH_HIP_ALLOC_CONF": "",
                 # This is the native vLLM backend.  ATOM's out-of-tree
                 # platform plugin can otherwise override ROCm platform
                 # detection, and a plugin import failure leaves device_type
@@ -884,6 +930,33 @@ class VLLMReplicaManager(EngineStatsPollMixin):
 
         for server in self.servers:
             ray.get(server.reload_weights_from_path.remote(weight_dir))
+
+    def start_init_weight_transfer(self, configs: list[dict[str, Any]]) -> list:
+        """Start every replica's join of a generic weight-sync backend's group,
+        each with its own transport config, in replica order."""
+        if len(configs) != len(self.servers):
+            raise ValueError(
+                f"{len(configs)} transport configs for {len(self.servers)} replicas"
+            )
+        return [
+            server.init_weight_transfer_engine.remote(config)
+            for server, config in zip(self.servers, configs)
+        ]
+
+    def start_receive_weight_transfer(
+        self, update_info: dict[str, Any], version: int
+    ) -> list:
+        """Start every replica's receive of one version."""
+        return [
+            server.receive_weight_transfer.remote(update_info, int(version))
+            for server in self.servers
+        ]
+
+    def parameter_hashes(self) -> list[list[dict[str, str]]]:
+        """Each replica's per-worker parameter hashes, in replica order."""
+        import ray
+
+        return ray.get([server.parameter_hashes.remote() for server in self.servers])
 
     def reload_weights_from_http(self, source_url: str, weight_dir: str) -> None:
         """Transfer once to the rollout node, then reload every local replica."""
