@@ -131,10 +131,10 @@ full-vocabulary logits. Greedy requests draft the same tokens up to numerics.
 Every verify rule involved is lossless, so a sampled request's output follows the target distribution (temperature,
 top-p) with or without the flag; only acceptance differs. A round whose batch holds a sampled request accepts eagerly,
 outside the verify CUDA graph. For a top-p batch with no greedy, top-k or min-p request, the plugin then verifies as
-native ATOM does: each verify row draws a token from the target's top-p distribution (`softmax(logits / T)` in fp32 and
-aiter's `top_p_sampling_from_probs`, native's kernels), and the draft is accepted while the drawn token equals it. For
+native ATOM does: each verify row samples a token from the target's top-p distribution (`softmax(logits / T)` in fp32 and
+aiter's `top_p_sampling_from_probs`, native's kernels), and the draft is accepted while the sampled token equals it. For
 an argmax draft this is the same output distribution as SGLang's rejection sampler given the draft as one-hot (a draft
-token is accepted with its target probability, a rejected row emits a draw from the target without it), without
+token is accepted with its target probability, a rejected row emits a sample from the target without it), without
 SGLang's one-hot `[bs, 5, V]` draft distribution, per-row top-p renormalisation and rejection kernel. Batches with a
 greedy, top-k or min-p request and temperature-only sampling keep SGLang's accept.
 
@@ -157,7 +157,7 @@ counts copied without waiting, what those rows cost with what the exact calls sa
 next 1024 calls when that is cheaper (same probabilities either way; its cost table is MI308X's).
 
 The DeepSeek-V4.1 DSpark draft wrapper installs it only with the sampled draft (with
-`SGLANG_DSPARK_USE_GREEDY_DRAFT=1` a top-p verify takes the draw rule above, and one INFO line says the patch is not
+`SGLANG_DSPARK_USE_GREEDY_DRAFT=1` a top-p verify takes the sample-and-match rule above, and one INFO line says the patch is not
 installed), and only when the source of the five SGLang functions it replaces or relies on matches pinned sha256
 fingerprints, PyTorch is the pinned build whose HIP cumsum it replays, and a GPU self-check at 6, 192 and 258 verify
 rows is bitwise equal to SGLang's; otherwise one WARNING line names the reason and SGLang's path stays. It covers at

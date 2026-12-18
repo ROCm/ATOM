@@ -21,6 +21,10 @@ from atom.quant_spec import LayerQuantConfig, fuses_ptpc_shared_into_online_ptpc
 
 
 class _FakeMoELayer(SimpleNamespace):
+    # EPLB resolves a layer's placement by module identity (`_PLACED_LAYERS`),
+    # as for the nn.Module layers it stands in for; SimpleNamespace's
+    # field-wise __eq__ would leave it unhashable.
+    __hash__ = object.__hash__
     shared_dispatch_base = FusedMoE.shared_dispatch_base
     shared_expert_weight = FusedMoE.shared_expert_weight
 
@@ -145,8 +149,10 @@ def test_eplb_appends_unscaled_shared_weight(monkeypatch):
         )
 
     monkeypatch.setattr(FusedMoE, "select_experts", fake_select_experts)
-    # The CPU twin of the Triton kernel; no EPLB metadata, so no remap.
+    # The CPU twin of the Triton kernel; the layer is not placed
+    # (`_PLACED_LAYERS`), so no remap: only the shared expert is appended.
     monkeypatch.setattr(eplb_module, "_EPLB_HAS_TRITON", False)
+    monkeypatch.setattr(eplb_module, "_PLACED_LAYERS", {})
     monkeypatch.setattr(
         moe_module, "is_rocm_aiter_fuse_routed_scaling_factor", lambda: True
     )

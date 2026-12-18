@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """TEMPORARY plugin patch -- remove this module, ``dspark_topp_pivot`` and
 ``tests/plugin/test_sglang_deepseek_v41_topp_verify.py`` once SGLang's ROCm
 top-p renorm (``renorm_triton.top_p_renorm_probs_triton``) no longer sorts the
@@ -11,32 +13,34 @@ full-vocabulary sort and without a host synchronisation.
 A DSpark round whose batch holds a sampled request accepts eagerly, outside
 the verify CUDA graph (SGLang folds only all-greedy accepts into the graph).
 With top-p and no top-k, ``dspark_accept._accept_sampling_core`` builds the
-target distribution of every verify row with
+target distribution of every verify token with
 ``dflash_utils.build_speculative_verify_target_probs``: ``softmax(logits /
 T)`` then ``top_p_renorm_probs_triton``, which ``torch.sort``s each of the
-``bs * 6`` rows of V = 129280 entries to find the pivot: ~7.0 ms a round at
-32 requests and ~12.0 ms at 64 on MI308X. This patch replaces that one branch:
-the same softmax, each row's pivot from ``dspark_topp_pivot.exact_top_p_pivots``
-(bitwise the pivot SGLang's sort / cumsum / searchsorted finds, ties and flat
-rows included), and SGLang's own ``renorm_triton._renorm_from_pivots``, so the
-accept sees SGLang's target probabilities bit for bit. ~1.4 ms at 32 requests;
-rows the top-1280 head does not settle take a ~5 ms device-side fallback per
-wave, decided on the device.
+``bs * 6`` tokens' vocab_size = 129280 entries to find the pivot: ~7.0 ms a
+round at 32 requests and ~12.0 ms at 64 on MI308X. This patch replaces that one
+branch: the same softmax, each token's pivot from
+``dspark_topp_pivot.exact_top_p_pivots`` (bitwise the pivot SGLang's sort /
+cumsum / searchsorted finds, ties and flat distributions included), and
+SGLang's own ``renorm_triton._renorm_from_pivots``, so the accept sees SGLang's
+target probabilities bit for bit. ~1.4 ms at 32 requests; tokens the top-1280
+head does not settle take a ~5 ms device-side fallback per wave, decided on the
+device.
 
 Guard: every ``GUARD_WINDOW`` calls the device counts are copied to the host
-without waiting. When, over the newest completed window, the fallback rows --
+without waiting. When, over the newest completed window, the fallback tokens --
 each costed as a whole ``GUARD_FALLBACK_WAVE_MS`` wave, an upper bound -- cost
 more than the exact calls saved over SGLang's sort (``GUARD_SAVING_MS``, an
-MI308X table by row count), the next ``GUARD_COOLDOWN`` calls take SGLang's
+MI308X table by token count), the next ``GUARD_COOLDOWN`` calls take SGLang's
 function. Both paths give the same probabilities; the guard only picks the
 cheaper one.
 
 Scope: installed by the DeepSeek-V4.1 DSpark draft wrapper, and only with the
 sampled draft (``SGLANG_DSPARK_USE_GREEDY_DRAFT`` unset: a greedy draft's
-top-p-only verify takes ``dspark_draw_verify_patch``'s draw rule instead);
+top-p-only verify takes ``dspark_sample_and_match_verify_patch``'s
+sample-and-match rule instead);
 only the dense top-p-only branch (``need_top_p_sampling`` and not
-``need_top_k_sampling``) with CUDA ``[bs * draft_token_num, V]`` logits,
-2..512 rows and one top-p per request, never under graph capture. SGLang
+``need_top_k_sampling``) with CUDA ``[bs * draft_token_num, vocab_size]``
+logits, 2..512 tokens and one top-p per request, never under graph capture. SGLang
 encodes a greedy request as top_k = 1, so a batch holding any greedy or top-k
 request takes SGLang's path whole.
 
@@ -54,7 +58,7 @@ of every SGLang function the patch replaces or relies on
 replay is re-validated; the PyTorch build (``PINNED_TORCH_BUILDS``) whose HIP
 cumsum / searchsorted arithmetic is replayed; the Triton top-p renorm in use;
 then a one-time GPU self-check comparing the patched function bitwise with
-SGLang's at 6, 192 and 258 rows (both of torch's scan chunks; see
+SGLang's at 6, 192 and 258 tokens (both of torch's scan chunks; see
 ``_self_check_table``).
 """
 
@@ -101,25 +105,26 @@ _MARK = "_atom_v41_exact_topp"
 
 GUARD_WINDOW = 64
 GUARD_COOLDOWN = 1024
-# What a call saves over SGLang's sort (ms, by verify rows) and what one fallback
-# wave costs, measured on MI308X only (V = 129280). Only the guard's choice
+# What a call saves over SGLang's sort (ms, by verify tokens) and what one
+# fallback wave costs, measured on MI308X only (vocab_size = 129280). Only the guard's choice
 # between two bitwise-identical paths uses them; on other GPUs the choice may be
 # less than optimal, never wrong.
 GUARD_SAVING_MS = ((6, 0.96), (48, 1.36), (192, 5.59), (384, 9.49))
 GUARD_FALLBACK_WAVE_MS = 5.3
 
 
-def saving_ms(rows: int) -> float:
-    """Estimated ms one exact call saves over SGLang's sort at ``rows`` verify
-    rows (piecewise linear through ``GUARD_SAVING_MS``, extended linearly)."""
+def saving_ms(num_tokens: int) -> float:
+    """Estimated ms one exact call saves over SGLang's sort at ``num_tokens``
+    verify tokens (piecewise linear through ``GUARD_SAVING_MS``, extended
+    linearly)."""
     pts = GUARD_SAVING_MS
-    if rows <= pts[0][0]:
-        return pts[0][1] * rows / pts[0][0]
+    if num_tokens <= pts[0][0]:
+        return pts[0][1] * num_tokens / pts[0][0]
     for (r0, s0), (r1, s1) in itertools.pairwise(pts):
-        if rows <= r1:
-            return s0 + (s1 - s0) * (rows - r0) / (r1 - r0)
+        if num_tokens <= r1:
+            return s0 + (s1 - s0) * (num_tokens - r0) / (r1 - r0)
     (r0, s0), (r1, s1) = pts[-2], pts[-1]
-    return s1 + (s1 - s0) * (rows - r1) / (r1 - r0)
+    return s1 + (s1 - s0) * (num_tokens - r1) / (r1 - r0)
 
 
 def source_fingerprint(src: str) -> str:
@@ -214,8 +219,10 @@ def takes_exact_topp(next_token_logits, sampling_info, draft_token_num, bs) -> b
     x = next_token_logits
     if x.device.type != "cuda" or x.dim() != 2:
         return False
-    rows, vocab = int(x.shape[0]), int(x.shape[1])
-    if rows != int(bs) * int(draft_token_num) or not supports(rows, vocab):
+    num_tokens, vocab_size = int(x.shape[0]), int(x.shape[1])
+    if num_tokens != int(bs) * int(draft_token_num) or not supports(
+        num_tokens, vocab_size
+    ):
         return False
     top_ps = sampling_info.top_ps
     return int(top_ps.numel()) == int(bs) and top_ps.device == x.device
@@ -223,10 +230,10 @@ def takes_exact_topp(next_token_logits, sampling_info, draft_token_num, bs) -> b
 
 class _Guard:
     """Picks SGLang's function for ``GUARD_COOLDOWN`` calls when, over a window
-    of at least ``GUARD_WINDOW`` exact calls, the fallback rows (each costed as
-    one ``GUARD_FALLBACK_WAVE_MS`` wave -- an upper bound, rows of one call share
-    a wave) cost more than the exact calls saved over SGLang's sort
-    (``saving_ms`` of their row counts). Reads only completed non-blocking
+    of at least ``GUARD_WINDOW`` exact calls, the fallback tokens (each costed
+    as one ``GUARD_FALLBACK_WAVE_MS`` wave -- an upper bound, tokens of one call
+    share a wave) cost more than the exact calls saved over SGLang's sort
+    (``saving_ms`` of their token counts). Reads only completed non-blocking
     copies of the device counts. Both paths give the same probabilities."""
 
     def __init__(self, counters, enabled: bool):
@@ -236,7 +243,7 @@ class _Guard:
         self.off_until = 0
         self.epoch = 0
         self.prev = (
-            None  # (epoch, exact calls, budget ms, fallback rows) at the window start
+            None  # (epoch, exact calls, budget ms, fallback tokens) at window start
         )
 
     def use_exact(self) -> bool:
@@ -253,8 +260,8 @@ class _Guard:
                 if prev is None or prev[0] != self.epoch or calls < prev[1]:
                     self.prev = (self.epoch, calls, budget, counts[2])
                 elif calls - prev[1] >= GUARD_WINDOW:
-                    rows = counts[2] - prev[3]
-                    cost = rows * GUARD_FALLBACK_WAVE_MS
+                    num_fallback_tokens = counts[2] - prev[3]
+                    cost = num_fallback_tokens * GUARD_FALLBACK_WAVE_MS
                     saved = budget - prev[2]
                     if cost > saved:
                         self.off_until = (
@@ -264,10 +271,10 @@ class _Guard:
                         self.prev = None
                         logger.info(
                             "ATOM DeepSeek-V4.1 DSpark top-p verify: %d fallback "
-                            "rows in %d calls (<= %.0f ms) against %.0f ms saved; "
+                            "tokens in %d calls (<= %.0f ms) against %.0f ms saved; "
                             "SGLang's sort for the next %d calls (same "
                             "probabilities)",
-                            rows,
+                            num_fallback_tokens,
                             calls - prev[1],
                             cost,
                             saved,
@@ -333,46 +340,47 @@ def make_exact_topp_build(original, renorm, counters, guard):
     return build_speculative_verify_target_probs
 
 
-# Install self-check batches: 6 and 192 rows (torch's scan chunk 1024; 192 is
-# the c32 operating point) and 258 rows (chunk 512).
+# Install self-check batches: 6 and 192 tokens (torch's scan chunk 1024; 192 is
+# the c32 operating point) and 258 tokens (chunk 512).
 SELF_CHECK_BATCHES = (1, 32, 43)
 _SELF_CHECK_KINDS = 8
 
 
-def _self_check_table(bs: int, vocab: int, g):
+def _self_check_table(bs: int, vocab_size: int, g):
     """Logits, temperatures and per-request top_p of one self-check batch.
 
     Requests cycle through 8 kinds (``b % 8``):
 
-    * 0: LM-like rows (a few strong tokens) at top_p 0.95 -- settled by the head;
-    * 1: flat rows at 0.95 -- the cut lies far below the head, so the fallback
-      sorts the row and replays torch's whole chunked cumsum;
-    * 2 / 6 / 7: flat / heavy-tailed (zipf) / LM-like rows whose threshold is
+    * 0: LM-like tokens (a few strong ids) at top_p 0.95 -- settled by the head;
+    * 1: flat tokens at 0.95 -- the cut lies far below the head, so the fallback
+      sorts the token's probabilities and replays torch's whole chunked cumsum;
+    * 2 / 6 / 7: flat / heavy-tailed (zipf) / LM-like tokens whose threshold is
       exactly a torch cdf value among the top 40 positions of the request's
-      first row, or one ulp either side -- decided inside the head with a large
-      (flat, zipf) or small (LM) running total, the rounding bracket's case;
-    * 3: top_p = 1 (the row minimum);
-    * 4 / 5: flat rows whose threshold is exactly a torch cdf value below the
+      first token, or one ulp either side -- decided inside the head with a
+      large (flat, zipf) or small (LM) running total, the rounding bracket's
+      case;
+    * 3: top_p = 1 (the token's minimum);
+    * 4 / 5: flat tokens whose threshold is exactly a torch cdf value below the
       head / one ulp from one -- the fallback's replay must hit it bit for bit.
 
     Thresholds are taken where the cdf is >= 0.5, where ``1 - top_p`` gives
     them back exactly in fp32. A single request (bs = 1) mixes LM-like and flat
-    rows under a below-head cdf threshold."""
+    tokens under a below-head cdf threshold."""
     import torch
 
-    rows = 6 * bs
+    num_tokens = 6 * bs
     dev = "cuda"
-    lm = torch.randn(rows, vocab, device=dev, generator=g) * 2.0
+    lm = torch.randn(num_tokens, vocab_size, device=dev, generator=g) * 2.0
     lm[:, :40] += torch.linspace(12.0, 4.0, 40, device=dev)
-    flat = torch.randn(rows, vocab, device=dev, generator=g) * 0.3
-    ranks = torch.arange(1, vocab + 1, device=dev, dtype=torch.float32)
-    expo = 0.6 + 0.8 * torch.rand(rows, 1, device=dev, generator=g)
+    flat = torch.randn(num_tokens, vocab_size, device=dev, generator=g) * 0.3
+    ranks = torch.arange(1, vocab_size + 1, device=dev, dtype=torch.float32)
+    expo = 0.6 + 0.8 * torch.rand(num_tokens, 1, device=dev, generator=g)
     zipf = -expo * torch.log(ranks)[None, :]
-    req = torch.arange(rows, device=dev) // 6
+    req = torch.arange(num_tokens, device=dev) // 6
     kind = req % _SELF_CHECK_KINDS
     if bs == 1:
         kind = torch.full_like(kind, 4)
-        is_flat = torch.arange(rows, device=dev) % 2 == 1
+        is_flat = torch.arange(num_tokens, device=dev) % 2 == 1
         is_zipf = torch.zeros_like(is_flat)
     else:
         is_flat = (kind == 1) | (kind == 2) | (kind == 4) | (kind == 5)
@@ -380,12 +388,12 @@ def _self_check_table(bs: int, vocab: int, g):
     z = torch.where(is_flat[:, None], flat, torch.where(is_zipf[:, None], zipf, lm))
     del lm, flat, zipf
     temps = torch.full((bs, 1), 0.6, device=dev)
-    # torch's own cdf at this row count (its scan chunk depends on it), of the
-    # row of each request whose threshold is placed on it
+    # torch's own cdf at this token count (its scan chunk depends on it), of
+    # the token of each request whose threshold is placed on it
     first = 1 if bs == 1 else 0
     cdf = torch.cumsum(torch.sort(torch.softmax(z / 0.6, -1), -1).values, -1)
     cdf = cdf[first::6].cpu()
-    head = vocab - 1280
+    head = vocab_size - 1280
     kinds = kind[::6].tolist()
     thr = []
     for b in range(bs):
@@ -401,7 +409,7 @@ def _self_check_table(bs: int, vocab: int, g):
         if k in (4, 5):
             lo, hi = p50, head - 1
         else:
-            lo, hi = max(p50, vocab - 40), vocab - 2
+            lo, hi = max(p50, vocab_size - 40), vocab_size - 2
         lo = min(lo, hi)
         t = c[lo + (7919 * (b + 1)) % (hi - lo + 1)].reshape(1)
         # 0: on the cdf value; 1 / 2: one ulp above / below it
@@ -431,19 +439,19 @@ def _self_check(patched, original) -> str | None:
 
     import torch
 
-    vocab = 129280
+    vocab_size = 129280
     g = torch.Generator(device="cuda")
     g.manual_seed(20261119)
     bad = []
     for bs in SELF_CHECK_BATCHES:
-        rows = 6 * bs
-        z, temps, top_ps = _self_check_table(bs, vocab, g)
+        num_tokens = 6 * bs
+        z, temps, top_ps = _self_check_table(bs, vocab_size, g)
         info = SimpleNamespace(
             need_top_k_sampling=False,
             need_top_p_sampling=True,
             temperatures=temps,
             top_ps=top_ps,
-            top_ks=torch.full((bs,), vocab, device="cuda", dtype=torch.int32),
+            top_ks=torch.full((bs,), vocab_size, device="cuda", dtype=torch.int32),
         )
         kw = {
             "next_token_logits": z,
@@ -456,8 +464,10 @@ def _self_check(patched, original) -> str | None:
         if a.shape != b_.shape:
             bad.append(f"shape {tuple(b_.shape)} != {tuple(a.shape)} at bs={bs}")
         elif not torch.equal(a.view(torch.int32), b_.view(torch.int32)):
-            n = (a.view(torch.int32) != b_.view(torch.int32)).reshape(rows, -1)
-            bad.append(f"{int(n.any(-1).sum())} of {rows} rows differ at bs={bs}")
+            n = (a.view(torch.int32) != b_.view(torch.int32)).reshape(num_tokens, -1)
+            bad.append(
+                f"{int(n.any(-1).sum())} of {num_tokens} tokens differ at bs={bs}"
+            )
         del z, a, b_
     if bad:
         return "; ".join(bad) + " (patched vs SGLang's original, bitwise)"
@@ -470,12 +480,12 @@ def install_dspark_topp_verify_probs_patch() -> bool:
     from sglang.srt.environ import envs as sglang_envs
 
     if sglang_envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get():
-        # A greedy draft's top-p-only verify takes the draw rule
-        # (`dspark_draw_verify_patch`); nothing else reaches the exact branch
-        # often enough to carry this patch and its GPU self-check.
+        # A greedy draft's top-p-only verify takes the sample-and-match rule
+        # (`dspark_sample_and_match_verify_patch`); nothing else reaches the
+        # exact branch often enough to carry this patch and its GPU self-check.
         logger.info(
             "ATOM DeepSeek-V4.1 DSpark: top-p verify patch not installed "
-            "(SGLANG_DSPARK_USE_GREEDY_DRAFT=1: the draw rule verifies)"
+            "(SGLANG_DSPARK_USE_GREEDY_DRAFT=1: the sample-and-match rule verifies)"
         )
         return False
     if not deepseek_v41_envs.ATOM_SGLANG_V41_DSPARK_TOPP_VERIFY:

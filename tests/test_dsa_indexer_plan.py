@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DSA ownership, admission, selection and FP4 layout oracles on pure CPU.
 
 No Torch, AITER or FlyDSL imports: planning coverage runs without the GPU stack.
@@ -310,20 +311,17 @@ def test_score_grid_builds_have_distinct_symbol_parameters():
 
 
 @pytest.mark.parametrize(
-    "vgpr,lds,scratch,expected",
+    "ctas_per_cu,scratch,expected",
     [
-        (128, 81920, 0, True),
-        (129, 63840, 0, False),
-        (119, 81921, 0, False),
-        (119, 63840, 4, False),
+        (2, 0, True),
+        (3, 0, True),
+        (1, 0, False),
+        (2, 4, False),
     ],
 )
-def test_dual_cta_resource_limits(vgpr, lds, scratch, expected):
-    assert (
-        dual_score_resources_fit([{"vgpr": vgpr, "lds": lds, "scratch": scratch}])
-        == expected
-    )
-    assert not dual_score_resources_fit([])
+def test_dual_cta_resource_limits(ctas_per_cu, scratch, expected):
+    assert dual_score_resources_fit(ctas_per_cu, [{"scratch": scratch}]) == expected
+    assert not dual_score_resources_fit(2, [])
 
 
 def test_no_silent_reinterpretation_of_legacy_fp4():
