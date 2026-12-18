@@ -43,7 +43,7 @@ python -m atom.entrypoints.openai_server \
 
 Tips on server configuration:
 - Pass `--max-model-len`: the config advertises a 1M-token context.
-- Only the bf16 KV cache is validated so far.
+- On gfx1250, FP8 KV uses 256-token pages. Prefill reads these pages directly by default. Set `ATOM_MUSE_PS11_PREFILL=flydsl` for gather and FlyDSL prefill.
 - There is no speculative decoding yet: the checkpoint has no MTP layers, and the DFlash2 draft (`RadixArk/Muse-Spark-Open-DFlash2`) is not supported in ATOM.
 - There is no Muse reasoning parser, so chat completions return the reasoning text in `content`.
 - The tokenizer does not add `<|begin_of_text|>` to raw completion prompts (the same as other serving stacks with this tokenizer).
