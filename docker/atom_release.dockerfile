@@ -119,11 +119,6 @@ RUN mkdir -p /usr/lib64 && ln -sf /lib/x86_64-linux-gnu/libc.so /usr/lib64/libc.
 # install below refers to /opt/rocm/share/amd_smi.
 RUN ln -s ${ROCM_HOME} /opt/rocm
 
-# rocprofiler-register attaches a tool on torch import, which turns off HIP's
-# device-memory queue signals. Set 1 to profile: at 0 torch.profiler records no
-# GPU kernels.
-ENV ROCPROFILER_REGISTER_ENABLED=0
-
 # amdsmi backs numa_utils' optional NUMA detection. Install the SDK's package
 # where it is pip-installable; never PyPI's wheel, which is ABI-incompatible
 # with the SDK's libamd_smi.so and breaks every import that touches amdsmi.
