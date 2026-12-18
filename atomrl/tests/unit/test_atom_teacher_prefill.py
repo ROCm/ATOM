@@ -189,6 +189,8 @@ def test_teacher_loads_unique_wrapped_weights_among_mtp_weights(tmp_path):
     tensors = {
         f"mtp.0.{name}": torch.zeros_like(value) for name, value in target.items()
     }
+    tensors["wrapper.lm_head.weight_scale"] = torch.ones(1)
+    tensors["wrapper.embed_tokens.weight_scale"] = torch.ones(1)
     save_file({**tensors, **target}, tmp_path / "model.safetensors")
     actual_weights = _read_worker_weights(tmp_path, "qwen3")
     for actual, expected in zip(actual_weights, (head, embed, norm)):
