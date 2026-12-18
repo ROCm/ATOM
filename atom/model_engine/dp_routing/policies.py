@@ -115,21 +115,21 @@ class SessionPolicy(LoadPolicy):
     the old rank's pool (umbp_pool), or a load of the saved chunks a Store
     tier serves, the rest recomputed (mooncake_store).
 
-    A moved session is credited the prefill its new rank skips
-    (`_moved_credit`): the rank's own cached prefix where the policy knows it
-    (`_local_prefix`), and the part of the old prompt the new one still starts
-    with. `moved_credit(local, history, prompt)` is that credit where a tier
-    loads the history past `local` (its load floor and chunk); None credits
-    all of it, an estimate for a copied pool (umbp_pool), whose blocks still
-    in the old owner's private part are recomputed.
-    The history is matched by the prompts' hash chains, kept for the most
-    recent sessions up to `CHAIN_BUDGET` hashes; without one, a prompt shorter
-    than the last was compacted and is credited no history. A session that
-    stays on its owner is charged by length alone, as before.
+    A later turn is credited the history it reuses (`_history`): the part of
+    the previous prompt the new one still starts with, by the prompts' hash
+    chains, kept for the most recent sessions up to `CHAIN_BUDGET` hashes;
+    without one, a prompt shorter than the last was compacted and is credited
+    no history. On its owner that is the credit. A moved session is credited
+    the prefill its new rank skips (`_moved_credit`): the rank's own cached
+    prefix where the policy knows it (`_local_prefix`) and that history;
+    `moved_credit(local, history, prompt)` is that credit where a tier loads
+    the history past `local` (its load floor and chunk); None credits all of
+    it, an estimate for a copied pool (umbp_pool), whose blocks still in the
+    old owner's private part are recomputed.
     """
 
     stateful = True
-    # Hashes of the sessions' last prompt chains kept for a move, ~8 B each.
+    # Hashes of the sessions' last prompt chains, ~8 B each.
     CHAIN_BUDGET = 1 << 22
 
     def __init__(
@@ -153,8 +153,8 @@ class SessionPolicy(LoadPolicy):
         self.rank_reqs = rank_reqs
         self.margin = margin
         self.moved_credit = moved_credit
-        # Each session's last prompt hash chain, kept only where sessions
-        # move; least recently charged first, `chain_hashes` in all.
+        # Each session's last prompt hash chain, least recently charged
+        # first, `chain_hashes` in all.
         self.chains: OrderedDict[str, Any] = OrderedDict()
         self.chain_hashes = 0
 
@@ -174,15 +174,22 @@ class SessionPolicy(LoadPolicy):
         """`seq`'s prompt prefix `rank` already holds; unknown here, so 0."""
         return 0
 
+    def _history(self, session: str, seq: Any, prompt: int) -> int:
+        """The previous prompt's tokens `seq`'s prompt reuses (class docstring)."""
+        history = self.prompts.get(session, 0)
+        old = self.chains.get(session)
+        shared = chain_overlap_tokens(old, seq.prompt_hash_chain)
+        if shared is None:
+            return 0 if prompt < history else history
+        if shared < len(old.hashes) * old.hash_block_size:
+            # Diverged inside the old prompt's full blocks.
+            return min(history, shared)
+        return min(history, prompt)
+
     def _moved_credit(self, session: str, seq: Any, rank: int) -> int:
         """The prefill a session moved to `rank` skips (class docstring)."""
         prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
-        history = self.prompts.get(session, 0)
-        shared = chain_overlap_tokens(self.chains.get(session), seq.prompt_hash_chain)
-        if shared is not None:
-            history = min(history, shared)
-        elif prompt < history:
-            history = 0
+        history = self._history(session, seq, prompt)
         local = self._local_prefix(seq, rank)
         if self.moved_credit is None:
             return max(local, history)
@@ -212,6 +219,9 @@ class SessionPolicy(LoadPolicy):
                 owner = target
                 decision = "affinity_spill_total"
                 credit = self._moved_credit(session, seq, owner)
+            else:
+                prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
+                credit = self._history(session, seq, prompt)
         self.owners[session] = owner
         if credit is None:
             credit = self.prompts.get(session, 0)
@@ -221,12 +231,11 @@ class SessionPolicy(LoadPolicy):
         session = getattr(seq, "dp_session_id", None)
         if session:
             self.prompts[session] = int(getattr(seq, "num_prompt_tokens", 0) or 0)
-            if self.rank_reqs is not None:
-                self._keep_chain(session, seq.prompt_hash_chain)
+            self._keep_chain(session, seq.prompt_hash_chain)
         return credit
 
     def _keep_chain(self, session: str, chain: Any) -> None:
-        """`session`'s chain for its next move (None forgets it), the oldest
+        """`session`'s chain for its next turn (None forgets it), the oldest
         dropped past `CHAIN_BUDGET`."""
         old = self.chains.pop(session, None)
         if old is not None:

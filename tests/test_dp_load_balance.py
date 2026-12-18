@@ -2718,8 +2718,46 @@ def test_a_moved_session_is_credited_the_history_its_prompt_still_starts_with(
     assert mgr._rank_tokens[emptiest] - queued == charged
 
 
+@pytest.mark.parametrize("margin", [None, 0.25])
+@pytest.mark.parametrize(
+    "chained, rewritten, prompt, charged",
+    [
+        # Grown on its owner: only the growth, as by length.
+        (True, False, 2500, 500),
+        (False, False, 2500, 500),
+        # Compacted, keeping the start: 896 tokens (7 blocks) still cached.
+        (True, False, 1000, 1000 - 896),
+        # Compacted, its first block rewritten: nothing is reused.
+        (True, True, 1000, 1000),
+        # Compacted with no chain to show what survived: charged in full.
+        (False, False, 1000, 1000),
+        # Grown, its start rewritten: nothing is reused.
+        (True, True, 2500, 2500),
+    ],
+)
+def test_a_session_on_its_owner_is_credited_the_history_it_reuses(
+    margin, chained, rewritten, prompt, charged
+):
+    """With or without a margin, a later turn that stays on its owner is
+    credited the part of the previous prompt it still starts with."""
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._session_migrate_margin = margin
+
+    def turn(seq_id, tokens, first_block=0):
+        if chained:
+            return _chain_seq(seq_id, tokens, first_block=first_block, session="s")
+        return _FakeSeq(seq_id, tokens, dp_session_id="s")
+
+    (owner,) = _route(mgr, [turn("s-0", 2000)])
+    queued = mgr._rank_tokens[owner]
+    later = turn("s-1", prompt, first_block=10**6 if rewritten else 0)
+    assert _route(mgr, [later]) == [owner]
+    assert mgr._dp_route_counters["affinity_owner_hit_total"] == 1
+    assert mgr._rank_tokens[owner] - queued == charged
+
+
 def test_session_chains_stay_within_their_budget(monkeypatch):
-    """The chains kept for a move are bounded; the oldest session's goes
+    """The sessions' kept chains are bounded; the oldest session's goes
     first, and a session without one is credited as if it had no chain."""
     from atom.model_engine.dp_routing.policies import SessionPolicy
 
