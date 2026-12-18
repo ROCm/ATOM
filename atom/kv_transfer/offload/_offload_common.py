@@ -313,8 +313,9 @@ class OffloadWorkerMixin:
         self.save_workers = n_save
         self.load_workers = n_load
         # A save or a load hashes tokens and moves bytes; its torch CPU ops are
-        # a mask's fill and sum and, in the DeepSeek-V4 layout, one host copy
-        # of a SLOT frame. Left at torch's default, the first of those over
+        # a mask's fill and sum and, in a DeepSeek-V4 save, one host copy of
+        # the SLOT frame (a load borrows the stored frame and copies it to the
+        # device). Left at torch's default, the first of those over
         # more than ATen's grain size (32768 elements: a prompt that long)
         # gives the thread an OpenMP team of torch's intra-op size, whose idle
         # workers busy-wait in every rank at once: a token-keyed save then
