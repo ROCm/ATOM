@@ -97,22 +97,43 @@ def _staging_root(
     return default
 
 
-def _replica_servers() -> list[Any]:
-    """Handles of the named servers launched by ``ATOMRolloutReplica``."""
+def _expected_replicas(config: Any, world_size: int) -> int:
+    """Hybrid replica count verl derives from the rollout config.
+
+    verl gives each replica ``tp * dp * pp`` training workers and ranks the
+    replicas ``0..world_size // that - 1``.
+    """
+    per_replica = (
+        int(config.tensor_model_parallel_size)
+        * int(getattr(config, "data_parallel_size", 1) or 1)
+        * int(getattr(config, "pipeline_model_parallel_size", 1) or 1)
+    )
+    if world_size % per_replica:
+        raise RuntimeError(
+            f"{world_size} training workers do not fill whole ATOM replicas of "
+            f"{per_replica} workers"
+        )
+    return world_size // per_replica
+
+
+def _replica_servers(count: int) -> list[Any]:
+    """Handles of every named server ``ATOMRolloutReplica`` launched."""
     import ray
 
-    from atomrl.plugin.verl.atom_replica import SERVER_NAME_PREFIX, SERVER_NAMESPACE
+    from atomrl.plugin.verl.atom_replica import SERVER_NAMESPACE, server_name
 
-    servers = []
-    while True:
+    servers, missing = [], []
+    for rank in range(count):
         try:
-            servers.append(
-                ray.get_actor(
-                    f"{SERVER_NAME_PREFIX}{len(servers)}", namespace=SERVER_NAMESPACE
-                )
-            )
+            servers.append(ray.get_actor(server_name(rank), namespace=SERVER_NAMESPACE))
         except ValueError:
-            return servers
+            missing.append(rank)
+    if missing:
+        raise RuntimeError(
+            f"ATOM rollout servers for replicas {missing} of {count} not found; "
+            "launch verl with actor_rollout_ref.rollout.name=atom"
+        )
+    return servers
 
 
 # ---------------------------------------------------------------------------
@@ -206,13 +227,9 @@ class ATOMRolloutAdapter:
             await _write_safetensors(weights, None)
             return
 
-        servers = _replica_servers()
-        if not servers:
-            raise RuntimeError(
-                "ATOM rollout servers not found; launch verl with "
-                "actor_rollout_ref.rollout.name=atom"
-            )
         try:
+            world_size = dist.get_world_size() if dist.is_initialized() else 1
+            servers = _replica_servers(_expected_replicas(self.config, world_size))
             root = _staging_root(
                 await asyncio.gather(*[s.node_id.remote() for s in servers]),
                 ray.get_runtime_context().get_node_id(),

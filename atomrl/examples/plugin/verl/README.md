@@ -18,7 +18,9 @@ On `import verl`, verl discovers the AtomRL entry point and runs
   fresh directory under `$ATOMRL_SHARED_WEIGHT_DIR`, every ATOM server reloads,
   and the directory is removed once every reload settles. Other ranks only
   drain the stream. Servers off rank 0's node need `ATOMRL_SHARED_WEIGHT_DIR`
-  on shared storage.
+  on shared storage. Server names carry the Ray job id, and rank 0 looks up
+  exactly the `world_size / (tp * dp * pp)` replicas verl launched, failing the
+  update if any is missing.
 - vLLM rollout uses verl's native support (`rollout.name: vllm`).
 
 ## Configs

@@ -262,8 +262,10 @@ reload hooks as vime. Their rollout wrappers import host-native `Sample` and
 
 With `ATOMRL_PLUGIN_ROLLOUT=atom`, `custom_megatron_init` gathers every
 trainer rank's node and GPU, and rank 0 starts a named Ray actor
-(`atomrl-atom-rollout` in namespace `atomrl`) that launches one ATOM replica
-per trainer GPU. Rank 0 keeps its handle for the life of the trainer: Ray
+(`atomrl-atom-rollout-<ray job id>` in namespace `atomrl`) that launches one
+ATOM replica per trainer GPU. The job id keeps two trainings on one Ray
+cluster from sharing a service, and a second `start` with a different model or
+GPU layout is rejected. Rank 0 keeps its handle for the life of the trainer: Ray
 reclaims a non-detached actor, named or not, once its creator drops the last
 handle. The host's own inference engines are disabled by the launcher, and the
 launcher exports `RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1` before

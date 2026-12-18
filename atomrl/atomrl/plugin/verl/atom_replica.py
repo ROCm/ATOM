@@ -29,6 +29,16 @@ SERVER_NAME_PREFIX = "atomrl-verl-atom-"
 SERVER_NAMESPACE = "atomrl"
 
 
+def server_name(replica_rank: int) -> str:
+    """Name of a replica's server, scoped to the Ray job that runs the trainer.
+
+    The replicas and the training workers are created under the same driver,
+    so both sides see the same job id; another job on the cluster does not.
+    """
+    job_id = ray.get_runtime_context().get_job_id()
+    return f"{SERVER_NAME_PREFIX}{job_id}-{replica_rank}"
+
+
 def _resource_name() -> str:
     from verl.utils.device import get_resource_name
 
@@ -138,7 +148,7 @@ class ATOMRolloutReplica(RolloutReplica):
         handle = server_cls.options(
             num_gpus=0,
             num_cpus=1,
-            name=f"{SERVER_NAME_PREFIX}{self.replica_rank}",
+            name=server_name(self.replica_rank),
             namespace=SERVER_NAMESPACE,
             max_concurrency=int(getattr(cfg, "ray_actor_max_concurrency", 0) or 1024),
             scheduling_strategy=NodeAffinitySchedulingStrategy(

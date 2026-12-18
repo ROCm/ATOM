@@ -22,7 +22,7 @@ bash examples/run.sh slime-plugin-dapo-qwen3moe-a3b-atom-verlref-4k-smoke
 
 The Megatron hosts share one launcher, `megatron_dapo_atom_smoke.sh`. With
 `ATOMRL_PLUGIN_ROLLOUT=atom`, trainer rank 0 starts a named Ray actor
-(`atomrl-atom-rollout`) that colocates one ATOM replica per trainer GPU; the
+(`atomrl-atom-rollout-<ray job id>`) that colocates one ATOM replica per trainer GPU; the
 host's own inference engines are disabled. The rollout function sends one
 request per prompt group and keeps oversampling until the DAPO filter has
 filled the batch.

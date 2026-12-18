@@ -51,6 +51,7 @@ class ATOMRolloutService:
     def __init__(self) -> None:
         self._manager: Any = None
         self._weight_version = 0
+        self._launch: tuple[str, list[tuple[str, tuple[str, ...]]]] | None = None
 
     def start(
         self,
@@ -61,10 +62,20 @@ class ATOMRolloutService:
         max_concurrency: int = 64,
         base_seed: int | None = None,
     ) -> int:
+        launch = (
+            str(model_path),
+            [(str(i["node_id"]), tuple(map(str, i["gpu_ids"]))) for i in colocation],
+        )
         if self._manager is not None:
+            if launch != self._launch:
+                raise RuntimeError(
+                    f"ATOM rollout service already runs {self._launch[0]} on "
+                    f"{self._launch[1]}; refusing {launch[0]} on {launch[1]}"
+                )
             return self._manager.num_replicas
         from atomrl.plugin._lifecycle import create_atom_manager
 
+        self._launch = launch
         self._manager = create_atom_manager(
             ColocationWorkerGroup(colocation),
             model_path,
@@ -121,16 +132,28 @@ class ATOMRolloutService:
             manager.shutdown()
 
 
+def service_name() -> str:
+    """Service name scoped to the Ray job that runs this training.
+
+    The host driver creates both the trainer and the rollout actors, so they
+    share its job id; another training job on the same cluster does not.
+    """
+    import ray
+
+    return f"{SERVICE_NAME}-{ray.get_runtime_context().get_job_id()}"
+
+
 def get_service(*, required: bool = True) -> Any:
     """Return the named service actor handle, or ``None`` when absent."""
     import ray
 
+    name = service_name()
     try:
-        return ray.get_actor(SERVICE_NAME, namespace=SERVICE_NAMESPACE)
+        return ray.get_actor(name, namespace=SERVICE_NAMESPACE)
     except ValueError:
         if required:
             raise RuntimeError(
-                f"ATOM rollout service {SERVICE_NAMESPACE}/{SERVICE_NAME} is not "
+                f"ATOM rollout service {SERVICE_NAMESPACE}/{name} is not "
                 f"running; set {ROLLOUT_ENV}=atom and pass the AtomRL "
                 "custom Megatron init hook"
             ) from None
@@ -191,7 +214,7 @@ def _get_or_create_service() -> Any:
     return (
         ray.remote(ATOMRolloutService)
         .options(
-            name=SERVICE_NAME,
+            name=service_name(),
             namespace=SERVICE_NAMESPACE,
             get_if_exists=True,
             num_cpus=0,

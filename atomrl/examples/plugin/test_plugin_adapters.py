@@ -1422,17 +1422,25 @@ def test_verl_replica_weight_sync_writes_once_and_reloads_every_server(
     def _done(value):
         return _resolved(value)
 
-    monkeypatch.setattr(register, "_replica_servers", lambda: [Server(0), Server(1)])
+    lookups = []
+
+    def replica_servers(count):
+        lookups.append(count)
+        return [Server(0), Server(1)]
+
+    monkeypatch.setattr(register, "_replica_servers", replica_servers)
     monkeypatch.setattr(
         ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "n0")
     )
     monkeypatch.setenv("ATOMRL_SHARED_WEIGHT_DIR", str(tmp_path))
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
 
     def make_adapter():
         adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
         adapter._manager = None
         adapter._weight_version = 0
+        adapter.config = SimpleNamespace(tensor_model_parallel_size=2)
         return adapter
 
     drained = []
@@ -1450,6 +1458,7 @@ def test_verl_replica_weight_sync_writes_once_and_reloads_every_server(
 
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     asyncio.run(make_adapter().update_weights(weights()))
+    assert lookups == [2]
     version_dir = reloaded[0][1]
     assert Path(version_dir).parent == tmp_path
     assert Path(version_dir).name.startswith("weight_v000001-")
@@ -1473,16 +1482,56 @@ def _replica_servers_for(register, monkeypatch, node_ids, reload):
         )
         for i, node in enumerate(node_ids)
     ]
-    monkeypatch.setattr(register, "_replica_servers", lambda: servers)
+    monkeypatch.setattr(register, "_replica_servers", lambda count: servers)
     monkeypatch.setattr(
         ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "n0")
     )
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: len(servers))
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
     adapter._manager = None
     adapter._weight_version = 0
+    adapter.config = SimpleNamespace(tensor_model_parallel_size=1)
     return adapter
+
+
+def test_verl_replica_count_follows_the_rollout_layout(monkeypatch):
+    register = _verl_register(monkeypatch)
+    config = SimpleNamespace(
+        tensor_model_parallel_size=2,
+        data_parallel_size=1,
+        pipeline_model_parallel_size=1,
+    )
+    assert register._expected_replicas(config, 8) == 4
+    with pytest.raises(RuntimeError, match="whole ATOM replicas"):
+        register._expected_replicas(config, 7)
+
+
+def test_verl_replica_lookup_fails_on_a_missing_replica(monkeypatch):
+    register = _verl_register(monkeypatch)
+    replica = types.ModuleType("atomrl.plugin.verl.atom_replica")
+    replica.SERVER_NAMESPACE = "atomrl"
+    replica.server_name = lambda rank: f"job7-{rank}"
+    monkeypatch.setitem(sys.modules, "atomrl.plugin.verl.atom_replica", replica)
+    alive = {"job7-0", "job7-2"}
+    looked_up = []
+
+    def get_actor(name, namespace):
+        looked_up.append((name, namespace))
+        if name not in alive:
+            raise ValueError(name)
+        return name
+
+    ray = types.ModuleType("ray")
+    ray.get_actor = get_actor
+    monkeypatch.setitem(sys.modules, "ray", ray)
+
+    with pytest.raises(RuntimeError, match=r"replicas \[1\] of 3"):
+        register._replica_servers(3)
+    assert [name for name, _ in looked_up] == ["job7-0", "job7-1", "job7-2"]
+    alive.add("job7-1")
+    assert register._replica_servers(3) == ["job7-0", "job7-1", "job7-2"]
 
 
 @pytest.mark.parametrize("node_ids", (["n0", "n1"], ["n1"]))
@@ -2038,6 +2087,38 @@ def test_atom_service_reloads_and_keeps_atom_resident_by_default(monkeypatch, tm
     view.wake_all(tags=["weights"])
     view.sleep_all()
     assert calls == [("wake", ["weights"]), ("sleep", 2)]
+
+
+def test_atom_service_is_scoped_to_the_training_job(monkeypatch):
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    ray = types.ModuleType("ray")
+    ray.get_runtime_context = lambda: SimpleNamespace(get_job_id=lambda: "05000000")
+    monkeypatch.setitem(sys.modules, "ray", ray)
+
+    assert atom_service.service_name() == "atomrl-atom-rollout-05000000"
+
+
+def test_atom_service_rejects_a_second_start_with_another_launch(monkeypatch):
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    lifecycle = importlib.import_module("atomrl.plugin._lifecycle")
+    created = []
+
+    def create(group, model_path, engine_kwargs, **kwargs):
+        created.append(model_path)
+        return SimpleNamespace(num_replicas=group.num_workers)
+
+    monkeypatch.setattr(lifecycle, "create_atom_manager", create)
+    layout = [{"rank": r, "node_id": "n0", "gpu_ids": [str(r)]} for r in range(2)]
+    service = atom_service.ATOMRolloutService()
+
+    assert service.start("/models/a", {}, layout) == 2
+    assert service.start("/models/a", {}, [dict(i) for i in layout]) == 2
+    with pytest.raises(RuntimeError, match="already runs /models/a"):
+        service.start("/models/b", {}, layout)
+    moved = [dict(layout[0], gpu_ids=["4"]), layout[1]]
+    with pytest.raises(RuntimeError, match="refusing /models/a"):
+        service.start("/models/a", {}, moved)
+    assert created == ["/models/a"]
 
 
 def test_colocation_group_serves_the_manager_contract():
