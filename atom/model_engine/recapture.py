@@ -493,6 +493,8 @@ class EngineRecapture:
                 engines = [
                     {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
                 ]
+            except (RuntimeError, ValueError):
+                raise
             except Exception as exc:
                 logger.exception("recapture broadcast_utility_command_sync failed")
                 engines = [

@@ -2140,9 +2140,9 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
         model_runner.ModelRunner.recapture_graphs(r_kb_br)
     assert kb_broken_calls == [True, True, False]
 
-    # Non-TimeoutError broadcast failure keeps drain hold and reports wedged (not 409).
+    # Non-TimeoutError transport failure keeps drain hold and reports wedged (not 409).
     monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
-    mgr_err = _Mgr(fail=RuntimeError("zmq router socket closed"))
+    mgr_err = _Mgr(fail=OSError("zmq router socket closed"))
     eng_err = _llm(mgr_err)
     rep_err = eng_err.recapture()
     assert rep_err["recaptured"] is False and rep_err["restart_required"] is True
