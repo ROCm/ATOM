@@ -2065,11 +2065,11 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     eng_kv.scheduler.release_held_kv = lambda: (_ for _ in ()).throw(
         _Unlisted("kv release boom")
     )
-    kv_runners = _Runners(_rank("refused", error="kv release boom", graphs="unchanged"))
+    kv_runners = _Runners(_rank("ok"))
     h_kv = _handler(eng_kv, kv_runners)
     reply_kv = h_kv._handle_recapture({"args": {}})
     assert reply_kv["result"]["status"] == "refused"
-    assert kv_runners.calls and "kv release boom" in kv_runners.calls[0][1].args[0]
+    assert kv_runners.payloads and kv_runners.payloads[0].args[0] == "kv release boom"
 
     # (d) Utility utility_rpc raising _Unlisted (e.g. ZMQError) returns wedged instead of crashing.
     class _FailingMgr:
