@@ -41,6 +41,12 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         self._drafter = drafter
         # the serving metadata builder: its Engram step inputs name the preparation launch's build at startup
         self._builder = metadata_builder
+        # a persistent step launch cannot share the GPU with a side-stream collective queued behind it (a cross-GPU circular
+        # wait): the Engram rows are reassembled over TP on the compute stream, before any graph is captured
+        if metadata_builder is not None and metadata_builder.engram is not None:
+            staging = metadata_builder.engram.host.overlap
+            if staging is not None:
+                staging.use_main_stream_gather()
 
         def create(cache=None):
             # (imported on first use: the runner needs aiter and FlyDSL, the routing above must import without them)

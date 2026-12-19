@@ -26,8 +26,6 @@ from atom.mono.runtime.collectives import custom_gather_ok
 from atom.utils import envs
 
 logger = logging.getLogger(__name__)
-# Off: reassembly over TP runs on the compute stream.
-PRIVATE_SIDE_STREAM_COLLECTIVE = False
 
 
 def _expandable_segments() -> bool:
@@ -117,7 +115,7 @@ class EngramStaging:
     def _init_collective(self):
         host = self.host
         group = host._tp_group
-        if group is None or not PRIVATE_SIDE_STREAM_COLLECTIVE:
+        if group is None:
             return
         # The last-dimension kernel supports these TP sizes and 16-byte packs;
         # its output is a layer's rows in place only when the ranks' heads
@@ -164,6 +162,15 @@ class EngramStaging:
         logger.info(
             "engram: hash/UVA/TP gather on one side stream with private IPC state"
         )
+
+    def use_main_stream_gather(self):
+        """Reassemble over TP on the compute stream, dropping the private side-stream collective. Before any graph capture."""
+        if self.collective is None:
+            return
+        self.collective = self.gathered = None
+        self.fallback_done = {
+            layer: torch.cuda.Event() for layer in self.host.layer_ids
+        }
 
     def _rows(self, width):
         """Every layer's looked-up rows of a ``width``-row step, [layer, row,
