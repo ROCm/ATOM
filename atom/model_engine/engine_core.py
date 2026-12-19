@@ -214,6 +214,7 @@ class EngineCore:
         # pause_generation .. resume_generation, or a weight cache daemon's
         # weights_stopped .. weights_in_use: nothing new is scheduled.
         self._generation_paused = False
+        self.dp_group = None
         self.input_address = input_address
         self.output_address = output_address
         # Control traffic arrives on its own socket so CoreManager can keep the

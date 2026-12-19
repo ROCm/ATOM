@@ -25,11 +25,11 @@ from atom.model_engine.collective_rpc import (
     RpcPayload,
     checked_timeout,
 )
+from atom.model_engine.recapture import RECAPTURE_CMD, UtilityRecapture
 from atom.model_engine.sequence import BlockTable, SequenceStatus
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
-
 
 # Commands whose senders never wait, so their handlers answer nothing and a
 # synchronous caller could only wait out its timeout on them.
@@ -226,6 +226,7 @@ class EngineUtilityHandler:
         "release_memory": "_handle_release_memory",
         "resume_memory": "_handle_resume_memory",
         "clear_kv_cache": "_handle_clear_kv_cache",
+        RECAPTURE_CMD: "_handle_recapture",
         "configure_hidden_states": "_handle_configure_hidden_states",
         "start_profile": "_handle_start_profile",
         "stop_profile": "_handle_stop_profile",
@@ -256,6 +257,7 @@ class EngineUtilityHandler:
         self.scheduler = scheduler
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
+        self._recapture = UtilityRecapture()
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
@@ -1050,6 +1052,14 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
+    def _handle_recapture(self, args: dict) -> dict:
+        """Record this engine's CUDA graphs again over the KV pool it holds."""
+        reply, push = self._recapture.handle(self, args, _remaining_timeout)
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        if push:
+            self.push_metrics()
+        return reply
+
     def _handle_clear_kv_cache(self, args: dict) -> dict:
         """Handle KV cache clear command."""
         reply = self._utility_on_every_rank(
@@ -1415,6 +1425,7 @@ class EngineUtilityHandler:
                 "mtp": mtp,
                 "cache": cache,
                 "offload": offload,
+                "graphs_fault": self._recapture.fault_name(),
             }
             if kv_pool is not None:
                 reusable = kv_pool.num_reusable_free

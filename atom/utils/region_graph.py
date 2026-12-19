@@ -477,8 +477,8 @@ class TokenGraph:
         # which of its output's tensors that was (`allocated`)
         self._recorded_in: dict[tuple, Any] = {}
         self._allocated: dict[tuple, Any] = {}
-        # The pools this records into, each retired when this goes.
-        self._pools: set = set()
+        # The pools this records into, each retired when released or GC'd.
+        self._pools: dict[Any, weakref.finalize] = {}
         type(self)._live.add(self)
         weakref.finalize(self, TokenGraph._sizes.clear)
         register_graph_holder(self)
@@ -532,6 +532,9 @@ class TokenGraph:
         TokenGraph._sizes.clear()
         TokenGraph._pool = None
         self._buffers.clear()
+        for fin in list(self._pools.values()):
+            fin()
+        self._pools.clear()
         return dropped
 
     def allocated(self, key, value, phase: str | None = None):
@@ -575,8 +578,7 @@ class TokenGraph:
         kw = {k: self._input(k, v) for k, v in kwargs.items()}
         pool = graph_pool()
         if pool not in self._pools:
-            self._pools.add(pool)
-            weakref.finalize(self, _retire_pool, pool)
+            self._pools[pool] = weakref.finalize(self, _retire_pool, pool)
         drain_nccl_works()
         segments, output = self._record(forward, *inputs, pool=pool, **kw)
         self._buckets[(phase, key)] = (segments, inputs, kw)
