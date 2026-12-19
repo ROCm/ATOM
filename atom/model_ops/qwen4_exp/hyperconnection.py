@@ -21,8 +21,10 @@ Parameters are replicated, not TP-sharded: ~13 MB per module.
 
 import functools
 import logging
+from types import SimpleNamespace
 
 import torch
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
@@ -51,8 +53,14 @@ HC_ROWS_MAX = 2
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
 # GEMM quantizes the BF16 output on its own.
 HC_QUANT_ROWS_MAX = 1024
+# Mixes of this many tokens in CUDA-graph forwards take the two FlyDSL MFMA
+# launches of `hc_mfma` (combine + norm + [down | inject] + scaled SiLU, then
+# up + gated mean) instead of five; target model only, see `_use_mfma`.
+HC_MFMA_ROWS = (HC_ROWS_MAX + 1, 36)
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
+from atom.utils import envs
+from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
@@ -95,6 +103,7 @@ class Qwen4ExpHyperConnection(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.prefix = prefix
         self.hidden_size = hidden_size
         self.hc_count = hc_count
         self.hc_dim = hc_count * hidden_size
@@ -174,6 +183,39 @@ class Qwen4ExpHyperConnection(nn.Module):
             self.block_inject_weight.weight.data = fused[rank:]
         self.fused_w_cat = fused
         self.fused_rank = rank
+        self._mfma = None
+        if self._use_mfma():
+            # hc_mfma takes raw pointers: an f32 copy of the norm weight, the
+            # contiguous `[down | inject]` and up weights.
+            norm = self.hc_norm
+            self._mfma = SimpleNamespace(
+                hc_norm=SimpleNamespace(
+                    weight=norm.weight.data.float().contiguous(),
+                    variance_epsilon=norm.variance_epsilon,
+                ),
+                block_inject_weight=self.block_inject_weight,
+                fused_w_cat=fused,
+                input_mix_weight_up=SimpleNamespace(
+                    weight=self.input_mix_weight_up.weight.data.contiguous()
+                ),
+            )
+
+    def _use_mfma(self) -> bool:
+        """`hc_mfma` covers the Qwen3.8-Flash-Next geometry in BF16 on gfx950.
+
+        Target model only: the MTP drafter's mixes (prefix `mtp.`) keep the
+        five-launch path. MI355X, decode micro-benchmark with the drafter on
+        it too: 4-token draft steps gained, 16-token ones lost 3.5% of the
+        decode step."""
+        return (
+            envs.ATOM_QWEN4_EXP_HC_MFMA
+            and not self.prefix.startswith("mtp.")
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and self.fused_rank == 320
+            and self.fused_w_cat.dtype == torch.bfloat16
+            and get_gfx_runtime() == "gfx950"
+        )
 
     def mix_fused(
         self,
@@ -255,6 +297,27 @@ class Qwen4ExpHyperConnection(nn.Module):
                 block_out,
                 raw_prev,
             )
+            return mixed, None, (h, raw)
+        # Only in the cudagraph capture loop (`in_hipgraph`, its warmup forward
+        # included), whose graphs replay without Python: one eager `hc_mfma`
+        # call costs ~50 ms of host time in the FlyDSL launchers (MI355X), so
+        # an eager step (a small prefill extend) keeps the five launches.
+        if (
+            getattr(self, "_mfma", None) is not None
+            and HC_MFMA_ROWS[0] <= hyper_input.shape[0] <= HC_MFMA_ROWS[1]
+            and get_forward_context().in_hipgraph
+            and h_out is None
+            and mixed_out is None
+            and hyper_input.is_contiguous()
+            and (
+                pending is None
+                or (block_out.is_contiguous() and raw_prev.is_contiguous())
+            )
+        ):
+            from atom.model_ops.qwen4_exp.ops import hc_mfma
+
+            # No fused FP8 quant: the consumer GEMM quantizes the BF16 mix.
+            mixed, (h, raw) = hc_mfma.mix_fused(self._mfma, hyper_input, pending)
             return mixed, None, (h, raw)
         h, normed = hc_combine_norm(
             hyper_input,
