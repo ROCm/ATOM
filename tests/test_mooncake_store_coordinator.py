@@ -2281,3 +2281,28 @@ def test_miss_attribution_is_off_by_default_and_reports_a_short_lookup_when_on(
         else:
             assert p0.coordinator_stats["miss_reported_lookup"] == 1
             assert stats[("p0", "lookup", "never_written", "chunks")] == 5
+
+
+@pytest.mark.parametrize("frac", [None, "0.1"])
+def test_the_cold_zone_cap_follows_its_setting(cold_zone, monkeypatch, frac):
+    """ATOM_STORE_COLD_ZONE_MAX_FRAC caps the zone at that share of the free
+    cached blocks (default half), never under the 64-chunk floor."""
+    if frac is not None:
+        monkeypatch.setenv("ATOM_STORE_COLD_ZONE_MAX_FRAC", frac)
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    kv = m0.kv
+    kv.blocks_evicted = 0
+    p0._coord_zone_blocks(100.0)
+    kv.blocks_evicted = 10**6  # far more than any cap
+    kv.num_cached_free = lambda: 10000
+    size = p0._coord_zone_blocks(110.0)
+    assert size == (5000 if frac is None else 1000)
+    kv.num_cached_free = lambda: 100
+    assert p0._coord_zone_blocks(110.5) == 64 * 2  # the floor
+
+
+def test_a_cold_zone_cap_above_one_is_refused(cold_zone, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_COLD_ZONE_MAX_FRAC", "1.5")
+    with pytest.raises(ValueError, match="ATOM_STORE_COLD_ZONE_MAX_FRAC"):
+        _member(Hub(["p0"], FakeStore()), "p0", blocks=64, tail=0.15)

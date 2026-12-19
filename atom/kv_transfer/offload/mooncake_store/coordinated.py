@@ -78,9 +78,6 @@ _ANCESTOR_CHUNKS = 64
 # eviction rate it is sized by, smoothed over about this many seconds.
 _ZONE_MIN_CHUNKS = 64
 _ZONE_RATE_S = 20.0
-# The zone covers at most this share of the free cached blocks: the rest of
-# the LRU is not about to be evicted.
-_ZONE_MAX_FREE = 0.5
 # Cold-zone chunks reported COLD and not yet written, at most: the put rate
 # measured (chunks/s, over `_ZONE_RATE_S`) x ATOM_STORE_COLD_ZONE_S x this,
 # and at least _COLD_BUDGET_FLOOR before the rate is known.
@@ -180,6 +177,11 @@ class CoordinatedStoreMixin:
         # tail-percent zone with pinned write-backs).
         zone_s = float(envs.ATOM_STORE_COLD_ZONE_S)
         self._coord_zone_s = zone_s if zone_s > 0 else None
+        # The zone covers at most this share of the free cached blocks: the
+        # rest of the LRU is not about to be evicted.
+        self._coord_zone_max_free = float(envs.ATOM_STORE_COLD_ZONE_MAX_FRAC)
+        if self._coord_zone_max_free > 1:
+            raise ValueError("ATOM_STORE_COLD_ZONE_MAX_FRAC must be at most 1")
         self._coord_zone_rate = 0.0
         # (time, the pool's blocks_evicted) over the last `_ZONE_RATE_S`.
         self._coord_zone_samples: deque = deque()
@@ -438,7 +440,7 @@ class CoordinatedStoreMixin:
     def _coord_zone_blocks(self, now: float) -> int | None:
         """The cold zone's size in blocks: `ATOM_STORE_COLD_ZONE_S` of HBM
         evictions at the mean rate of the last `_ZONE_RATE_S`, at least
-        `_ZONE_MIN_CHUNKS` chunks, at most `_ZONE_MAX_FREE` of the free cached
+        `_ZONE_MIN_CHUNKS` chunks, at most ``ATOM_STORE_COLD_ZONE_MAX_FRAC`` of the free cached
         blocks. None: the zone is off.
 
         Its chunks are written back unpinned: sized to cover a write's
@@ -469,7 +471,11 @@ class CoordinatedStoreMixin:
         free = getattr(kv, "num_cached_free", None)
         if free is not None:
             size = min(
-                size, max(_ZONE_MIN_CHUNKS * per_chunk, int(free() * _ZONE_MAX_FREE))
+                size,
+                max(
+                    _ZONE_MIN_CHUNKS * per_chunk,
+                    int(free() * self._coord_zone_max_free),
+                ),
             )
         self._coord_zone_size = size
         return size
