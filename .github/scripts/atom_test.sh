@@ -289,9 +289,13 @@ PY
   #   - DP-attention SHM coordination warnings (`shared memory broadcast
   #     block found in 60.0 seconds` is CPU-idle waiting, not a hang)
   # Real GPU hangs / faults still surface within ACCURACY_TIMEOUT_MINUTES.
-  bash scripts/wait_infer_drain.sh 8000 "$ACCURACY_TIMEOUT_MINUTES" 10 "$ATOM_CLIENT_LOG" 18
-  DRAIN_RC=$?
+  DRAIN_RC=0
+  bash scripts/wait_infer_drain.sh 8000 "$ACCURACY_TIMEOUT_MINUTES" 10 "$ATOM_CLIENT_LOG" 18 || DRAIN_RC=$?
   if [ "$DRAIN_RC" -ne 0 ]; then
+    if [ "$DRAIN_RC" -eq 1 ]; then
+      # Engine hang: keep the evidence before anything is killed (uploaded with the diag artifact).
+      bash .github/scripts/atom_stall_capture.sh accuracy_test_results/diag/gpu-stall || true
+    fi
     echo "wait_infer_drain.sh exit=$DRAIN_RC — killing client pgid $CLIENT_PID"
     # `kill -- -PGID` signals the whole group (set -m made CLIENT_PID == pgid).
     # Negative target requires `--` separator so bash doesn't parse it as a flag.
