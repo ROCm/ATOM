@@ -7,6 +7,16 @@ EXTRA_ARGS=("${@:3}")
 ATOM_DOCKER_IMAGE=${ATOM_DOCKER_IMAGE:-}
 ATOM_SERVER_PORT=${ATOM_SERVER_PORT:-8000}
 
+# [Diag] The Kimi DSpark hang cases only mean something on the do pool's MI350X
+# VMs (PCI device 0x75b0); the same runner label also lands on MI355X hosts.
+if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
+  _dids=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ')
+  if ! grep -q 0x75b0 <<< "$_dids"; then
+    echo "K31-DIAG-SKIP ${TYPE}: not an MI350X runner (PCI device ids: ${_dids:-none})"
+    exit 0
+  fi
+fi
+
 print_device_mapping_debug() {
   [ "${ATOM_DEBUG_DEVICE_MAPPING:-0}" = "1" ] || return 0
 

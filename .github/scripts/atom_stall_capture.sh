@@ -33,13 +33,15 @@ if [[ -n "$pyspy" ]]; then
 fi
 rocm-smi --showuse --showmemuse --showpower > "$dir/rocm-smi-2.txt" 2>&1 || true
 
+gdb_py="$(cd "$(dirname "$0")" && pwd)/atom_stall_gdb.py"
 if [[ -x /opt/rocm/bin/rocgdb ]]; then
     for w in "${workers[@]}"; do
         read -r pid rank <<< "$w"
-        (timeout --kill-after=5s 100s /opt/rocm/bin/rocgdb -nx -q -batch -p "$pid" \
+        (timeout --kill-after=5s 180s /opt/rocm/bin/rocgdb -nx -q -batch -p "$pid" \
             -ex 'set pagination off' -ex 'set print frame-arguments none' \
             -ex 'info agents' -ex 'info queues' -ex 'info dispatches' -ex 'info threads' \
-            -ex 'thread apply all -s bt 12' -ex 'detach' -ex 'quit') > "$dir/rocgdb-$rank-$pid.log" 2>&1 &
+            -x "$gdb_py" \
+            -ex 'thread 1' -ex 'thread apply all -s bt 12' -ex 'detach' -ex 'quit') > "$dir/rocgdb-$rank-$pid.log" 2>&1 &
     done
     wait || true
 fi
@@ -52,6 +54,7 @@ for f in "$dir"/rocgdb-*.log; do
     [[ -e $f ]] || continue
     echo "--- $(basename "$f")"
     grep -E 'AMDGPU Dispatch|^\* 1 ' "$f" | cut -c1-300
+    grep -E '^\[stall-gdb\] (waves|pc hist|active|kernarg|flags|through)|^  (self|peer) b=|^  \$[vs][0-9]+ ' "$f" | cut -c1-400
     grep -m3 -iE 'error|cannot|denied|not permitted' "$f" | cut -c1-200
 done
 for f in "$dir"/py-spy-*.log; do
