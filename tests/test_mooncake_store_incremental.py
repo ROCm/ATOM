@@ -2022,6 +2022,54 @@ def test_full_mode_waiter_holds_end_at_load_finish_and_abort(fake_clock, monkeyp
     assert str(aborted.id) not in held and str(finished.id) not in held
 
 
+@pytest.mark.parametrize("hold", ["released", "kept"])
+def test_full_mode_a_stale_waiter_is_cut_before_admission(
+    fake_clock, monkeypatch, hold
+):
+    """F6c: a full-mode waiter answers every step from its one lookup. Past
+    its lease (its hold released, or kept past the keepalive's budget) the
+    master evicts chunk 3: admission leases the hit again and cuts it there,
+    so the load reads what is still stored instead of failing whole (-704)."""
+    store = LeaseStore(fake_clock)
+    p0, m0 = _full_server(store, monkeypatch)
+    seq = _hit_of(p0, store, range(48))  # 40 tokens: chunks 0-4
+    sid = str(seq.id)
+    if hold == "released":
+        p0._store_lookup.release_hit(sid)
+    fake_clock.now = 1030.0  # 30 s on: every lease ran out, none renewed
+    store.objects.difference_update(_keys(p0, seq, 3, 5))
+    assert p0.get_num_new_matched_tokens(seq) == (24, True)
+    assert p0.incremental_stats["full_hit_shortened"] == 1
+    # Leased just now: the next steps answer 24 without asking again.
+    assert p0.get_num_new_matched_tokens(seq) == (24, True)
+    assert p0.incremental_stats["full_revalidations"] == 1
+    load = _dispatch(p0, m0, seq)
+    end = int(load.load_spec.lmcache_cached_tokens) // CHUNK
+    assert end == 3 and store.get(_keys(p0, seq, 0, end)) == 0
+
+
+def test_full_mode_a_renewal_cut_shortens_the_answer(fake_clock, monkeypatch):
+    store = LeaseStore(fake_clock)
+    p0, _m0 = _full_server(store, monkeypatch)
+    seq = _hit_of(p0, store, range(48))
+    _verified_rounds(p0, monkeypatch)
+    fake_clock.now = 1003.0  # lookup lease still young: no revalidation
+    store.objects.difference_update(_keys(p0, seq, 3, 4))
+    p0._incr_renewed(1003.0, [(str(seq.id), seq, 0, 3, 5, "cut")])
+    assert p0.get_num_new_matched_tokens(seq) == (24, True)
+    assert p0.incremental_stats["full_revalidations"] == 0
+
+
+def test_full_mode_a_young_hit_is_not_asked_again(fake_clock, monkeypatch):
+    store = LeaseStore(fake_clock)
+    p0, _m0 = _full_server(store, monkeypatch)
+    seq = _hit_of(p0, store, range(48))
+    fake_clock.now = 1002.0
+    store.objects.difference_update(_keys(p0, seq, 3, 5))
+    assert p0.get_num_new_matched_tokens(seq) == (40, True)  # trusted, young
+    assert p0.incremental_stats["full_revalidations"] == 0
+
+
 def test_full_mode_without_the_switch_holds_nothing(fake_clock, monkeypatch):
     store = LeaseStore(fake_clock)
     p0, _m0 = _full_server(store, monkeypatch, on=False)

@@ -463,6 +463,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if not self._incremental:
             if self._waiter_leases:
                 self._full_lease_tick(time.monotonic())
+                self._incr_admit_leases = 0
             return super().build_connector_meta()
         if self._do_save:
             self._incr_tick(time.monotonic())
@@ -653,9 +654,14 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def _answer_from_tier_hit(self, seq, sid: str, hit: int) -> tuple[int, bool]:
         if not self._incremental:
+            leased = False
+            if self._waiter_leases:
+                hit, leased = self._full_revalidate(seq, sid, hit)
             answer = super()._answer_from_tier_hit(seq, sid, hit)
             if self._waiter_leases:
                 self._hold_answer(seq, sid)
+                if leased:
+                    self._store_lookup.mark_leased([sid], time.monotonic())
             return answer
         vector = self._incr_vector(seq, sid)
         if vector is not None and self._incr_sw.floor_lookup:
@@ -669,6 +675,62 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             self._hit_save_floors[sid] = absent if floor is None else min(floor, absent)
         self._hold_answer(seq, sid)
         return answer
+
+    def _full_revalidate(self, seq, sid: str, hit: int) -> tuple[int, bool]:
+        """ATOM_STORE_SHARED_LEASES in full mode: a hit whose keys were leased
+        `_RENEW_AGE_S` ago or earlier (a waiter past the keepalive's budget,
+        a hold released and taken again, or none) is leased again here, on
+        this thread, and cut where the Store lost a chunk meanwhile: full
+        mode answers every step from its one lookup, and its load always goes
+        ahead, so a prefix the Store evicted while the request waited failed
+        its whole get (-704). Within the step's `_ADMIT_LEASES_PER_STEP`.
+        (hit, whether its keys were just leased)."""
+        chunk = int(self.chunk_size)
+        first = self._chunk_floor(self._incr_hbm_floor(seq)) // chunk
+        end = int(hit) // chunk
+        if end <= first:
+            return hit, False
+        now = time.monotonic()
+        backend = self._store_lookup
+        leased_at = self._lookup_client.query_started(sid) or 0.0
+        for held_sid, held_seq, _hit, _at, held_leased in backend.held_snapshot():
+            if held_sid == sid and held_seq is seq:
+                leased_at = max(leased_at, held_leased)
+                break
+        if now - leased_at < _RENEW_AGE_S:
+            return hit, False
+        if (
+            self._incr_admit_leases >= _ADMIT_LEASES_PER_STEP
+            or now < self._incr_admit_backoff_until
+        ):
+            self.incremental_stats["full_revalidate_deferred"] += 1
+            return hit, False
+        self._incr_admit_leases += 1
+        started = time.perf_counter()
+        run = backend.lease_run(seq, first, end)
+        took = time.perf_counter() - started
+        if took > _ADMIT_LEASE_SLOW_S:
+            self._incr_admit_backoff_until = now + took + _ADMIT_LEASE_BACKOFF_S
+        self.incremental_stats["full_revalidations"] += 1
+        if run is None:
+            return hit, False
+        if run < end:
+            self.incremental_stats["full_hit_shortened"] += 1
+            self.incremental_stats["full_hit_shortened_chunks"] += end - run
+            hit = run * chunk
+            self._full_cut_hit(seq, sid, hit)
+        return hit, True
+
+    def _full_cut_hit(self, seq, sid: str, hit: int) -> None:
+        """Full mode: `seq`'s remembered hit (the lookup's answer every later
+        step reuses, and the memo's) is at most `hit` tokens from now on."""
+        pending = self._lookup_results.get(sid)
+        if pending is not None and pending[0] is seq and pending[1] > hit:
+            self._lookup_results[sid] = (seq, int(hit))
+        memo = self._tier_hit_memo
+        entry = memo.get(sid) if memo else None
+        if entry is not None and entry[0]() is seq and (entry[1] or 0) > hit:
+            memo[sid] = (entry[0], int(hit), entry[2])
 
     def _hold_answer(self, seq, sid: str) -> None:
         """Hold the hit a load of `sid` will read, `[hbm, lmcache)`; none
@@ -1685,6 +1747,9 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             if verdict == "cut":
                 stats["renew_absent"] += 1
                 stats["renew_cut_chunks"] += last - run
+                if not loading and not self._incremental:
+                    # Full mode admits from its remembered hit: cut that too.
+                    self._full_cut_hit(seq, sid, run * chunk)
                 if not loading:
                     for held_sid, held_seq, _h, _a, _l in backend.held_snapshot():
                         if held_sid == sid and held_seq is seq:
