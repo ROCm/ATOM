@@ -483,6 +483,7 @@ class PagedAttentionCache:
         finals=None,
         start_histories=None,
         lean=False,
+        defer_positions=False,
     ):
         """`floors`, `cached_until`, `finals`, `start_histories`: per request,
         on the host, `BatchStep`'s `request_*` and `start_histories`; None for
@@ -537,6 +538,7 @@ class PagedAttentionCache:
             publication_group=publication_group,
             query_prefix_ready=query_prefix_ready,
             planners=() if lean else planners,
+            defer_positions=defer_positions,
         )
         if lean:
             step.plans = {}

@@ -85,9 +85,23 @@ def scatter_packed_rows(arena, destinations, wide, pitches, WORDS: tl.constexpr)
 
 
 def _pad16(nbytes):
-    return -(-nbytes // 16) * 16
+    return (nbytes + 15) & ~15
 
 
+def _single_active(counts):
+    """Index of the sole nonzero entry in `counts`, or -1 if zero or >= 2."""
+    single = -1
+    for i, count in enumerate(counts):
+        if count:
+            if single >= 0:
+                return -1
+            single = i
+    return single
+
+
+# Prefix view cache caps: variable decode/prefill batch sizes span dozens of
+# distinct total DMA sizes, so a 4-entry cap thrashes on every step.
+_PREFIX_CACHE = 64
 # A step that carries a row plan rounds its DMA up to a multiple of this many
 # bytes, capped at the arena (the extra bytes are never scattered), and caches
 # that many prefix view pairs of its own; plan sizes vary from step to step.
@@ -204,11 +218,10 @@ class PackedCopy:
 
     def submit(self, counts):
         """Enqueue copies and return whether the packed arena is borrowed."""
-        active = [i for i, count in enumerate(counts) if count]
-        if len(active) == 1:
+        single = _single_active(counts)
+        if single >= 0:
             # A single live member already takes one DMA; no packing/scatter.
-            i = active[0]
-            self.members[i]._copy(counts[i])
+            self.members[single]._copy(counts[single])
             return False
         offset = self.header_bytes
         largest = 0
@@ -218,12 +231,12 @@ class PackedCopy:
             self.header[2 * i + 1] = length
             if length:
                 self.payload[offset : offset + length] = self.sources[i][:length]
-                offset += -(-length // 16) * 16
+                offset += _pad16(length)
                 largest = max(largest, length)
         prefix = self.prefixes.get(offset)
         if prefix is None:
             prefix = self.host[:offset], self.device[:offset]
-            if len(self.prefixes) == 4:
+            if len(self.prefixes) == _PREFIX_CACHE:
                 del self.prefixes[next(iter(self.prefixes))]
             self.prefixes[offset] = prefix
         # Header and payload share this single asynchronous H2D.
@@ -258,11 +271,10 @@ class PackedCopy:
         plans = self.plans
         self.plans = [None] * len(self.members)
         del self.submit
-        active = [i for i, count in enumerate(counts) if count]
-        if len(active) == 1:
+        single = _single_active(counts)
+        if single >= 0:
             # A single live member already takes one DMA; no packing/scatter.
-            i = active[0]
-            self.members[i]._copy(counts[i])
+            self.members[single]._copy(counts[single])
             return False
         header = self.row_header
         rows_at = 2 * len(self.members)  # (row bytes, row map) after the pairs
