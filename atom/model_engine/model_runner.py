@@ -78,7 +78,7 @@ from atom.model_engine.model_setup import (
     init_model_env,
     load_weights,
 )
-from atom.model_engine.output_transfer import D2HQueue
+from atom.model_engine.output_transfer import D2HQueue, _PinnedD2HSlot
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
@@ -317,45 +317,6 @@ class TokenLocations(NamedTuple):
     new_curr: np.ndarray
 
 
-class _PinnedD2HSlot:
-    """Reusable pinned host staging buffers + CUDA event for async D2H."""
-
-    def __init__(self) -> None:
-        self.buffer: torch.Tensor | None = None
-        self.logprobs_buffer: torch.Tensor | None = None
-        self.copy_done: torch.cuda.Event | None = None
-
-    def get_event(self) -> torch.cuda.Event:
-        if self.copy_done is None:
-            self.copy_done = torch.cuda.Event()
-        return self.copy_done
-
-    @staticmethod
-    def _ensure_buffer(
-        buf: torch.Tensor | None,
-        shape: tuple[int, ...],
-        dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        numel = math.prod(shape)
-        if buf is None or buf.dtype != dtype or buf.numel() < numel:
-            buf = torch.empty(
-                max(numel, 1), dtype=dtype, device="cpu", pin_memory=True
-            )
-        return buf, buf[:numel].view(shape)
-
-    def stage_tokens(self, source: torch.Tensor) -> torch.Tensor:
-        self.buffer, view = self._ensure_buffer(
-            self.buffer, tuple(source.shape), source.dtype
-        )
-        return view
-
-    def stage_logprobs(self, source: torch.Tensor) -> torch.Tensor:
-        self.logprobs_buffer, view = self._ensure_buffer(
-            self.logprobs_buffer, tuple(source.shape), source.dtype
-        )
-        return view
-
-
 class tokenIDProcessor:
     def __init__(
         self,
@@ -440,18 +401,28 @@ class tokenIDProcessor:
             free_slots = self._token_ids_free_slots
         slot = free_slots.pop() if free_slots else _PinnedD2HSlot()
         event = copy_done if copy_done is not None else slot.get_event()
+        staged_tokens = (
+            slot.stage_tokens(gpu_tensor)
+            if isinstance(gpu_tensor, torch.Tensor)
+            else None
+        )
+        staged_logprobs = (
+            slot.stage_logprobs(gpu_logprobs)
+            if isinstance(gpu_logprobs, torch.Tensor)
+            else None
+        )
         with torch.cuda.stream(self.async_copy_stream):
             data_ready.wait(stream=self.async_copy_stream)
-            if isinstance(gpu_tensor, torch.Tensor):
-                cpu_tensor = slot.stage_tokens(gpu_tensor)
-                cpu_tensor.copy_(gpu_tensor, non_blocking=True)
+            if staged_tokens is not None:
+                staged_tokens.copy_(gpu_tensor, non_blocking=True)
+                cpu_tensor = staged_tokens
             else:
                 cpu_tensor = gpu_tensor.to("cpu", non_blocking=True)
             if gpu_logprobs is None:
                 cpu_logprobs = None
-            elif isinstance(gpu_logprobs, torch.Tensor):
-                cpu_logprobs = slot.stage_logprobs(gpu_logprobs)
-                cpu_logprobs.copy_(gpu_logprobs, non_blocking=True)
+            elif staged_logprobs is not None:
+                staged_logprobs.copy_(gpu_logprobs, non_blocking=True)
+                cpu_logprobs = staged_logprobs
             else:
                 cpu_logprobs = gpu_logprobs.to("cpu", non_blocking=True)
             event.record(self.async_copy_stream)
@@ -462,6 +433,15 @@ class tokenIDProcessor:
         self.logprobs_cpu.append(cpu_logprobs)
 
     def recv_async_output(self, cpu_tensor_handle) -> torch.Tensor:
+        """Wait for the oldest async token-ID D2H transfer and return its host view.
+
+        View lifetime: the returned tensor aliases a reusable pinned staging
+        buffer held in ``_token_ids_held_slot``. It remains valid across the
+        immediately following ``send_to_cpu_async`` (which writes into a
+        different slot), and becomes invalid once the next ``recv_async_output``
+        or ``clean`` releases that slot back to the pool. Callers must consume
+        or copy the data before the next receive or clean.
+        """
         if not cpu_tensor_handle:
             return torch.empty(0, dtype=torch.int32, device="cpu")
         cpu_tensor, copy_done, _ = cpu_tensor_handle[0]
@@ -482,8 +462,14 @@ class tokenIDProcessor:
 
     def recv_logprobs(self) -> torch.Tensor | None:
         """Pop and return the earliest logprobs from the async copy queue.
-        Must be called after recv_async_output, which waits for the copy that
-        fills this tensor (the same copy_done covers both).
+
+        Must be called after ``recv_async_output``, which waits for the copy
+        that fills this tensor (the same ``copy_done`` covers both).
+
+        View lifetime: shares the pinned staging slot held by the paired
+        ``recv_async_output`` call; valid across the next ``send_to_cpu_async``,
+        and invalid once the next ``recv_async_output`` or ``clean`` runs.
+        Callers must consume or copy the data before the next receive or clean.
         """
         if not self.logprobs_cpu:
             return None
