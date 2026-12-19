@@ -889,6 +889,8 @@ def _queue_only_consumer():
     conn._transfers_state = False
     conn.tp_size = 1
     conn._staging_slots = mc.SlotPool()
+    # What its first contact names it by (`_verify_producer`).
+    conn.local_ip, conn.rpc_port, conn.ib_device = "10.0.0.2", 42000, "rdma3"
     return mc, conn
 
 
@@ -1183,7 +1185,20 @@ def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):
     assert not conn._post_queued_write_requests()
     assert sent == []
     assert "state slots of [8192] B" in str(conn._write_request_error)
-    sock.send_multipart.assert_called_once_with([mc.MSG_GET_META])
+    # The first contact names this consumer, so the producer can warm its
+    # endpoint before the first write request.
+    sock.send_multipart.assert_called_once_with(
+        [
+            mc.MSG_GET_META,
+            mc.msgpack.dumps(
+                {
+                    "consumer_host": conn.local_ip,
+                    "consumer_rpc_port": conn.rpc_port,
+                    "consumer_ib_device": conn.ib_device,
+                }
+            ),
+        ]
+    )
 
     # Matching sizes pass, and the producer is asked only once.
     _, conn2 = _queue_only_consumer()

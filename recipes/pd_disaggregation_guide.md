@@ -158,6 +158,36 @@ GPU memory and does not need this setting.
   HCAs. It does not fix driver-level GPU memory registration failures.
   `protocol: "tcp"` bypasses RDMA device selection entirely.
 
+## Connecting a consumer to its producers at startup
+
+Mooncake connects a pair of NICs inside the first transfer between them, so
+each prefill rank's first KV write to a decode rank pays the connection
+(about 0.2 s on a DeepSeek-V4-Pro two-node 1P1D, against about 2 ms for later
+writes). A producer connects to a consumer ahead of its transfers, with a
+small RDMA read of the consumer's segment, as soon as the consumer contacts
+it. Without configuration that contact is the consumer's first request.
+
+To connect before any request, name the producers in the **consumer's**
+Mooncake `--kv-transfer-config`:
+
+```json
+"preconnect_producers": [
+  {"host": "<prefill-node-ip>", "handshake_port": 6301, "tp_size": 8}
+]
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `host` | required | The producer's `proxy_ip` / `ATOM_HOST_IP`. |
+| `handshake_port` | `6301` | The producer's `handshake_port`. |
+| `tp_size`, `dp_size`, `pp_size` | this consumer's TP, 1, 1 | The producer's parallel sizes, which place its ranks' listeners. |
+
+Once registered, each consumer rank contacts the ranks of every listed
+producer that write to it, on a background thread. A producer not up yet is
+asked again with a growing pause (up to 30 s) for 30 minutes; one that never
+answers is connected by its first request, as without the key. Startup and
+requests never wait for it.
+
 ## Quick Start
 
 ### Step 1: Start Producer (prefill node)
