@@ -1941,6 +1941,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM_STORE_MODE=incremental: head-first rate-driven leases, the lease
     # at admission's match and the load retry (the -704 fix); 0: as before.
     "ATOM_STORE_INCR_LEASE_FIX": lambda: _flag_env("ATOM_STORE_INCR_LEASE_FIX", "0"),
+    # ATOM_STORE_MODE=incremental: seconds between lease keepalive rounds.
+    "ATOM_STORE_INCR_KEEPALIVE_S": lambda: _finite_float_env(
+        "ATOM_STORE_INCR_KEEPALIVE_S", 4.0, allow_zero=False
+    ),
+    # ATOM_STORE_MODE=incremental: verified lease renewal under one budget for
+    # every member (ATOM_STORE_GLOBAL_LEASE_FRAC of ATOM_STORE_CAPACITY_CHUNKS,
+    # split by the coordinator); renewal calls of at most
+    # ATOM_STORE_LEASE_BATCH_KEYS keys; ATOM_STORE_LEASE_FALLBACK while the
+    # coordinator is silent (existing_grants | half).
+    "ATOM_STORE_SHARED_LEASES": lambda: _flag_env("ATOM_STORE_SHARED_LEASES", "0"),
+    "ATOM_STORE_GLOBAL_LEASE_FRAC": lambda: _finite_float_env(
+        "ATOM_STORE_GLOBAL_LEASE_FRAC", 0.35, allow_zero=False
+    ),
+    "ATOM_STORE_LEASE_BATCH_KEYS": lambda: _nonnegative_int_env(
+        "ATOM_STORE_LEASE_BATCH_KEYS", 4096
+    ),
+    "ATOM_STORE_LEASE_FALLBACK": lambda: os.getenv(
+        "ATOM_STORE_LEASE_FALLBACK", "existing_grants"
+    ).strip(),
     # ATOM_STORE_MODE=incremental: the Store's capacity in prompt chunks (all
     # pools); 0: unknown, the lease keepalive keeps its fixed chunk bound.
     "ATOM_STORE_CAPACITY_CHUNKS": lambda: _nonnegative_int_env(

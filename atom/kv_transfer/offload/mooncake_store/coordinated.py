@@ -317,6 +317,11 @@ class CoordinatedStoreMixin:
                 self._coord_snapshot()
             elif kind == "synced":
                 self._coord_heard_at = now
+            elif kind == "lease_grant":
+                self._coord_heard_at = now
+                granted = getattr(self, "_incr_lease_granted", None)
+                if granted is not None:
+                    granted(message.get("chunks", 0), now)
             elif kind == "grant":
                 self._coord_heard_at = now
                 for digest in message.get("stored", ()):

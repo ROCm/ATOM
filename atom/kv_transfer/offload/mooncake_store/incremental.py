@@ -144,6 +144,12 @@ _ADMIT_LEASE_BACKOFF_S = 10.0
 # at least _LEASE_BUDGET_FLOOR chunks (under the cap).
 _RATE_WINDOW_S = 60.0
 _LEASE_BUDGET_FLOOR = 1024
+# ATOM_STORE_SHARED_LEASES: most waiters one demand report lists; a grant not
+# renewed for this many keepalive periods (at least _GRANT_STALE_MIN_S) is
+# stale (ATOM_STORE_LEASE_FALLBACK).
+_DEMAND_WAITERS = 1024
+_GRANT_STALE_PERIODS = 5
+_GRANT_STALE_MIN_S = 10.0
 
 
 def _arrival(seq) -> int:
@@ -284,6 +290,33 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         # fixed bound, a remembered hit is not leased again before allocation
         # and no failed load is retried (the three above are inert).
         self._incr_lease_fix = bool(envs.ATOM_STORE_INCR_LEASE_FIX)
+        self._incr_keepalive_s = float(envs.ATOM_STORE_INCR_KEEPALIVE_S)
+        # ATOM_STORE_SHARED_LEASES: verified renewal (a hold's lease deadline
+        # moves only on every key's success; an absent chunk cuts the hold,
+        # an unknown one leaves it) under one budget for every member,
+        # ATOM_STORE_GLOBAL_LEASE_FRAC of the capacity, which the coordinator
+        # splits (loads in flight, then queue heads in turn); head first.
+        self._incr_shared = bool(envs.ATOM_STORE_SHARED_LEASES)
+        self._incr_global_budget = int(
+            capacity * float(envs.ATOM_STORE_GLOBAL_LEASE_FRAC)
+        )
+        if self._incr_shared and not capacity:
+            raise ValueError(
+                "ATOM_STORE_SHARED_LEASES needs ATOM_STORE_CAPACITY_CHUNKS"
+            )
+        fallback = str(envs.ATOM_STORE_LEASE_FALLBACK)
+        if fallback not in ("existing_grants", "half"):
+            raise ValueError(
+                "ATOM_STORE_LEASE_FALLBACK must be existing_grants or half, "
+                f"got {fallback!r}"
+            )
+        self._incr_fallback = fallback
+        # (chunks, when) of the coordinator's last grant; the waiters the last
+        # round under a live grant protected (`existing_grants`).
+        self._incr_grant: tuple[int, float] | None = None
+        self._incr_granted_sids: set[str] = set()
+        # Holds whose last renewal covered only the head of their run.
+        self._incr_partial: set[str] = set()
         self._incr_retried: dict[str, Any] = {}
         self._incr_completing = False
         # Loads a step dispatched whose keys are renewed off this thread.
@@ -1334,14 +1367,16 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         The same holds (near and loading) are what this server never removes.
         """
         while self._incr_keepalive_done:
-            rpcs, keys, ms = self._incr_keepalive_done.popleft()
+            rpcs, keys, ms, *verified = self._incr_keepalive_done.popleft()
             self._incr_keepalive_busy = False
             self.incremental_stats["lookup_keepalive_rpcs"] += rpcs
             self.incremental_stats["lookup_keepalive_keys"] += keys
             self._incr_time("keepalive", ms)
+            if verified:
+                self._incr_renewed(*verified)
         if now < self._incr_next_keepalive:
             return
-        self._incr_next_keepalive = now + _KEEPALIVE_S
+        self._incr_next_keepalive = now + self._incr_keepalive_s
         backend = self._store_lookup
         chunk = int(self.chunk_size)
         loading, waiting = [], []
@@ -1360,19 +1395,30 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             waiting.append((sid, seq, start, hit, leased_at))
         # Arrival order stands for queue order: `Sequence.id` counts arrivals.
         waiting.sort(key=lambda entry: _arrival(entry[1]))
-        budget = self._incr_lease_budget(now) - sum(
+        load_chunks = sum(
             max(0, end // chunk - start // chunk) for _s, _q, start, end, _l in loading
         )
+        head_first = self._incr_lease_fix or self._incr_shared
+        if self._incr_shared:
+            budget, granted_only = self._incr_shared_budget(now, load_chunks, waiting)
+        else:
+            budget, granted_only = self._incr_lease_budget(now), None
+        budget -= load_chunks
         protected, unprotected, waiters = list(loading), 0, 0
         for sid, seq, start, end, leased_at in waiting:
             size = max(0, end // chunk - start // chunk)
+            if granted_only is not None and sid not in granted_only:
+                # A silent coordinator: only what it granted before.
+                self.incremental_stats["keepalive_skipped_far"] += 1
+                unprotected += size
+                continue
             if size <= budget:
                 budget -= size
                 protected.append((sid, seq, start, end, leased_at))
                 waiters += 1
                 continue
             self.incremental_stats["keepalive_skipped_far"] += 1
-            if not self._incr_lease_fix:
+            if not head_first:
                 unprotected += size  # first fit: those behind may still fit
                 continue
             if budget > 0:
@@ -1383,8 +1429,11 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             budget = 0
         self.incremental_stats["keepalive_unprotected_chunks"] += unprotected
         self._incr_protected = (waiters, unprotected)
+        if self._incr_shared and granted_only is None:
+            self._incr_granted_sids = {entry[0] for entry in protected}
         held: dict[bytes, str | None] = {}
         ranges, renewed = [], []
+        verified = []
         for sid, seq, start, end, leased_at in protected:
             first, last = start // chunk, end // chunk
             if first >= last:
@@ -1397,16 +1446,107 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 self.incremental_stats["keepalive_skipped_young"] += 1
                 continue
             ranges.append((seq, first * chunk, last * chunk))
+            verified.append((sid, seq, first * chunk, last * chunk))
             if leased_at is not None:
                 renewed.append(sid)
         self._incr_held = held
         if not ranges or self._incr_keepalive_busy:
             return
+        report = self._incr_keepalive_done.append
+        if self._incr_shared:
+            # The deadline moves when the answers come (`_incr_renewed`).
+            self._incr_partial = {entry[0] for entry in protected if entry[4] is None}
+            self._incr_keepalive_busy = backend.keepalive_verified_async(
+                verified, lambda *answer: report(answer)
+            )
+            return
         self._incr_keepalive_busy = backend.keepalive_async(
-            ranges, lambda *report: self._incr_keepalive_done.append(report)
+            ranges, lambda *answer: report(answer)
         )
         if self._incr_keepalive_busy:
             backend.mark_leased(renewed, now)
+
+    def _incr_shared_budget(
+        self, now: float, load_chunks: int, waiting: list
+    ) -> tuple[int, set | None]:
+        """ATOM_STORE_SHARED_LEASES: this member's chunk budget, and the only
+        waiters it may lease (None: any, head first).
+
+        With the coordinator: what it granted of the shared budget for the
+        demand reported last round (this round's goes out now). Before any
+        grant, or without the coordinator, half the shared budget. A grant
+        gone stale (the coordinator silent): ATOM_STORE_LEASE_FALLBACK --
+        `existing_grants` renews only the waiters the last live grant
+        covered, `half` takes half the shared budget."""
+        chunk = int(self.chunk_size)
+        shared = self._incr_global_budget
+        if not self._coord:
+            return shared // 2, None
+        sizes = [
+            max(0, end // chunk - start // chunk)
+            for _s, _q, start, end, _l in waiting[:_DEMAND_WAITERS]
+        ]
+        self._coord_send(
+            {
+                "t": "lease",
+                "gen": self._coord_generation,
+                "loads": int(load_chunks),
+                "waiters": sizes,
+                "budget": shared,
+            }
+        )
+        self.incremental_stats["lease_demands"] += 1
+        grant = self._incr_grant
+        if grant is None:
+            return shared // 2, None
+        stale = max(_GRANT_STALE_MIN_S, _GRANT_STALE_PERIODS * self._incr_keepalive_s)
+        if now - grant[1] <= stale:
+            return grant[0], None
+        self.incremental_stats["lease_grant_stale_rounds"] += 1
+        if self._incr_fallback == "half":
+            return shared // 2, None
+        return 1 << 62, set(self._incr_granted_sids)
+
+    def _incr_lease_granted(self, chunks: int, now: float) -> None:
+        self._incr_grant = (max(0, int(chunks)), now)
+        self.incremental_stats["lease_grants"] += 1
+
+    def _incr_renewed(self, at: float, results: list) -> None:
+        """ATOM_STORE_SHARED_LEASES: a verified renewal answered. Per hold:
+        every key present moves its lease deadline to the renewal's start; a
+        chunk absent cuts its run there (the hold, and the presence vector
+        admission counts from); a chunk no pool answered moves nothing (it
+        is not absent). The head of a run is renewed without the deadline."""
+        backend = self._store_lookup
+        chunk = int(self.chunk_size)
+        stats = self.incremental_stats
+        ok = []
+        for sid, seq, first, run, last, verdict in results:
+            load = self._incr_loads.get(sid)
+            loading = load is not None and load[0] is seq
+            if verdict == "unknown":
+                stats["renew_unknown"] += 1
+                continue
+            if verdict == "cut":
+                stats["renew_absent"] += 1
+                stats["renew_cut_chunks"] += last - run
+                if not loading:
+                    for held_sid, held_seq, _h, _a, _l in backend.held_snapshot():
+                        if held_sid == sid and held_seq is seq:
+                            backend.hold_hit(sid, seq, run * chunk)
+                            break
+                    entry = self._incr_presence.get(sid)
+                    if entry is not None and entry[0] is seq and run < len(entry[1]):
+                        vector = entry[1]
+                        entry[1] = (
+                            bytes(vector[:run])
+                            + bytes([ABSENT])
+                            + bytes(vector[run + 1 :])
+                        )
+            stats["renew_verified"] += 1
+            if sid not in self._incr_partial or loading:
+                ok.append(sid)
+        backend.mark_leased(ok, at)
 
     def _incr_lease_budget(self, now: float) -> int:
         """Chunks the keepalive may hold leased at once.

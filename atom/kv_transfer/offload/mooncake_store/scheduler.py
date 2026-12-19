@@ -747,6 +747,70 @@ class _StoreLookup(StoreLookupBase):
                 )
             return executor
 
+    def keepalive_verified_async(self, ranges: list[tuple], done: Any) -> bool:
+        """`keepalive_async` that says, per ``(sid, seq, start, end)`` range,
+        what each renewal found (ATOM_STORE_SHARED_LEASES): ``done(rpcs,
+        keys, ms, at, results)``, ``at`` the renewal's start (monotonic) and
+        per range ``(sid, seq, first, run, last, verdict)`` in chunks:
+        ``ok`` (every key present: ``run == last``), ``cut`` (chunk ``run``
+        answered absent) or ``unknown`` (chunk ``run`` unanswered, none
+        absent before it). At most ATOM_STORE_LEASE_BATCH_KEYS keys a call."""
+        return (
+            self._renewal_executor("keepalive").submit(
+                self._keepalive_verified, ranges, done
+            )
+            is not None
+        )
+
+    def _keepalive_verified(self, ranges: list[tuple], done: Any) -> None:
+        started = time.perf_counter()
+        at = time.monotonic()
+        chunk_tokens = self._chunk_tokens
+        layout, keys = [], []
+        for sid, seq, start, end in ranges:
+            hashes = prompt_chunk_hashes(seq, chunk_tokens)
+            first = int(start) // chunk_tokens
+            last = min(int(end) // chunk_tokens, len(hashes) // DIGEST_BYTES)
+            if first >= last:
+                continue
+            rank_keys = self._rank_keys(hashes, first, last)
+            window = self._draft_range(seq, last)
+            draft = range(max(first, window.start), max(first, window.stop))
+            layout.append((sid, seq, first, last, len(keys), draft))
+            keys += rank_keys + self._draft_keys(hashes, draft)
+        batch = max(1, int(envs.ATOM_STORE_LEASE_BATCH_KEYS))
+        codes: list = []
+        rpcs = 0
+        for offset in range(0, len(keys), batch):
+            part = keys[offset : offset + batch]
+            try:
+                merged = self._ask(part)
+            except Exception as exc:  # noqa: BLE001  # best effort: unknown
+                logger.debug("Mooncake Store offload: renewal raised %r", exc)
+                merged = None
+            rpcs += 1
+            codes += merged if merged is not None else [None] * len(part)
+        world = self._world
+        results = []
+        for sid, seq, first, last, offset, draft in layout:
+            count = last - first
+            mine = codes[
+                offset : offset + world * count + len(draft) * len(self.draft_ranks)
+            ]
+            draft_codes = mine[world * count :]
+            run, verdict = last, "ok"
+            for index in range(first, last):
+                column = [mine[rank * count + index - first] for rank in range(world)]
+                if index in draft:
+                    column += draft_codes[index - draft.start :: len(draft)]
+                code = self._code(column)
+                if code == PRESENT:
+                    continue
+                run, verdict = index, ("cut" if code == ABSENT else "unknown")
+                break
+            results.append((sid, seq, first, run, last, verdict))
+        done(rpcs, len(keys), (time.perf_counter() - started) * 1000, at, results)
+
     def _keepalive(self, ranges: list[tuple], done: Any) -> None:
         started = time.perf_counter()
         keys = list(

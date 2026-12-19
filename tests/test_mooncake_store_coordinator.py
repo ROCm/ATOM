@@ -2467,3 +2467,59 @@ def test_the_cold_zone_defaults(monkeypatch):
     p0, _m0 = _member(hub, "p0", blocks=16, tail=0.15)
     assert p0._coord_zone_s == 30.0
     assert p0._coord_zone_max_free == 0.25
+
+
+def test_shared_leases_one_budget_split_and_a_silent_coordinator(monkeypatch):
+    """ATOM_STORE_SHARED_LEASES: two members each report two waiters of 5
+    chunks; the shared 14 go to the heads (5 + 5), then 4 to the first
+    member's second waiter (the head of its run). Once its grant is stale a
+    member renews only the waiters its last grant covered."""
+    from types import SimpleNamespace
+
+    from test_mooncake_store_incremental import LeaseStore, _hit_of
+
+    monkeypatch.setenv("ATOM_STORE_SHARED_LEASES", "1")
+    monkeypatch.setenv("ATOM_STORE_CAPACITY_CHUNKS", "40")
+    hub = Hub(["p0", "p1"], FakeStore())
+    p0, _m0 = _member(hub, "p0", blocks=64)
+    p1, _m1 = _member(hub, "p1", blocks=64)
+    clock = SimpleNamespace(now=time.monotonic())
+    store = LeaseStore(clock)
+    for member in (p0, p1):
+        for pool in member._store_lookup._pools:
+            pool.client = store.client()
+        member._min_load_tokens = 0
+    for member, base in ((p0, 0), (p1, 5000)):
+        for i in range(2):
+            _hit_of(member, store, range(base + i * 100, base + i * 100 + 48))
+    now = time.monotonic() + 10.0
+    for round_ in range(2):  # the first round converges in the second
+        for member in (p0, p1):
+            member._incr_next_keepalive = 0.0
+            member._incr_keepalive_busy = False
+            member._incr_keepalive(now + round_)  # demands
+            member._coord_flush()
+            hub.step()
+            member._coord_receive(now + round_)
+            assert p0._incr_grant is None or (
+                p0._incr_grant[0] + (p1._incr_grant or (0,))[0] <= 14
+            )
+    grants = sorted([p0._incr_grant[0], p1._incr_grant[0]])
+    assert grants == [5, 9]
+    rounds = []
+
+    def capture(ranges, done):
+        rounds.append({sid for sid, _seq, _start, _end in ranges})
+        return True
+
+    monkeypatch.setattr(p0._store_lookup, "keepalive_verified_async", capture)
+    p0._incr_next_keepalive = 0.0
+    p0._incr_keepalive(now + 1.0)
+    granted = rounds[-1]
+    assert granted
+    late = _hit_of(p0, store, range(9000, 9048))
+    p0._incr_next_keepalive = 0.0
+    p0._incr_keepalive_busy = False
+    p0._incr_keepalive(now + 100.0)  # no grant for 99 s
+    assert p0.incremental_stats["lease_grant_stale_rounds"] == 1
+    assert rounds[-1] <= granted and str(late.id) not in rounds[-1]

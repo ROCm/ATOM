@@ -104,6 +104,9 @@ _REWRITE_QUIET_S = 600.0
 # _PRESSURE_EVICTIONS of them in the last _PRESSURE_WINDOW_S: under pressure.
 # 0 evictions: always (deletes as before).
 _PRESSURE_EVICTIONS = 64
+# ATOM_STORE_SHARED_LEASES: a member's lease demand older than this is not
+# counted in the split.
+_LEASE_DEMAND_S = 15.0
 # ATOM_STORE_MISS_ATTRIB: digests remembered as confirmed in the Store.
 _CONFIRMED_CAP = 1 << 21
 _MISS_CLASSES = (
@@ -151,6 +154,36 @@ def _remember(history: OrderedDict, digest: bytes) -> None:
     history.move_to_end(digest)
     while len(history) > _HISTORY_CAP:
         history.popitem(last=False)
+
+
+def lease_grants(demands: dict, budget: int) -> dict:
+    """Split one lease budget (chunks) over members' demands, each
+    ``(load chunks, [waiter run chunks, queue head first])``: every load in
+    flight first (always granted, even past the budget), then the waiters
+    of all members in turn -- one each, members in name order -- while the
+    budget lasts; the waiter it ends in gets what is left (the head of its
+    run)."""
+    grants = {name: loads for name, (loads, _w) in demands.items()}
+    left = budget - sum(grants.values())
+    names = sorted(demands)
+    position = dict.fromkeys(names, 0)
+    while left > 0:
+        progressed = False
+        for name in names:
+            waiters = demands[name][1]
+            index = position[name]
+            if index >= len(waiters):
+                continue
+            progressed = True
+            take = min(waiters[index], left)
+            grants[name] += take
+            left -= take
+            position[name] = index + 1
+            if left <= 0:
+                break
+        if not progressed:
+            break
+    return grants
 
 
 def store_layout(value: Any) -> dict | None:
@@ -235,6 +268,10 @@ class CoordinatorCore:
         # the digests confirmed in the Store, from the first report on.
         self.miss_attrib: Counter = Counter()
         self._confirmed: OrderedDict[bytes, None] | None = None
+        # ATOM_STORE_SHARED_LEASES: member -> (when, load chunks, waiter runs,
+        # shared budget) of its last lease demand.
+        self._lease_demand: dict[str, tuple] = {}
+        self._lease_issued: dict[str, int] = {}
 
     # -- messages -------------------------------------------------------------
     def on_message(self, message: dict, now: float) -> list:
@@ -253,6 +290,8 @@ class CoordinatorCore:
             return [("send", member, {"t": "need_hello", "gen": self.generation})]
         if kind == "snap":
             return self._snapshot(member, state, message, now)
+        if kind == "lease":
+            return self._lease(member, message, now)
         if kind == "ev":
             if not state.synced or message.get("seq") != state.next_seq:
                 self.stats["sequence_gaps"] += int(state.synced)
@@ -263,6 +302,44 @@ class CoordinatorCore:
                 self._event(member, state, event, now)
             return []
         return []
+
+    def _lease(self, member: str, message: dict, now: float) -> list:
+        """ATOM_STORE_SHARED_LEASES: `member`'s lease demand (chunks of its
+        loads in flight; its waiters' runs, queue head first, and the shared
+        budget). Answered with its share of the budget over every member
+        whose demand is fresh (`lease_grants`)."""
+        try:
+            loads = max(0, int(message.get("loads", 0)))
+            waiters = [max(0, int(size)) for size in message.get("waiters", ())]
+            budget = max(0, int(message.get("budget", 0)))
+        except (TypeError, ValueError):
+            self.stats["lease_malformed"] += 1
+            return []
+        self._lease_demand[member] = (now, loads, waiters, budget)
+        fresh = {
+            name: demand
+            for name, demand in self._lease_demand.items()
+            if now - demand[0] <= _LEASE_DEMAND_S
+        }
+        budget = min(d[3] for d in fresh.values())
+        fair = lease_grants({name: (d[1], d[2]) for name, d in fresh.items()}, budget)
+        # Never past the budget with what the others hold now: their grants
+        # follow their next demand, one round later.
+        others = sum(
+            granted
+            for name, granted in self._lease_issued.items()
+            if name != member and name in fresh
+        )
+        grant = max(loads, min(fair[member], budget - others))
+        self._lease_issued[member] = grant
+        self.stats["lease_rounds"] += 1
+        return [
+            (
+                "send",
+                member,
+                {"t": "lease_grant", "gen": self.generation, "chunks": grant},
+            )
+        ]
 
     def _hello(self, member: str, state: _Member, message: dict) -> list:
         layout = store_layout(message.get("layout"))

@@ -1866,3 +1866,81 @@ def test_the_interim_first_gap_truncation_is_counted(incremental_env):
     assert stats["gap_truncations"] == 1
     assert stats["gap_stranded_chunks"] == 3
     assert stats["gap_recomputed_tokens"] == 56 - 24
+
+
+# --- ATOM_STORE_SHARED_LEASES: verified renewal, one budget ---------------------
+
+
+def test_lease_grants_take_loads_first_then_waiters_in_turn():
+    from atom.kv_transfer.offload.mooncake_store.coordinator import lease_grants
+
+    demands = {"p0": (10, [5, 5, 5]), "p1": (0, [8, 8])}
+    # 10 loads; then p0 5, p1 8, p0 5, p1 the last 2 (its run's head).
+    assert lease_grants(demands, 30) == {"p0": 20, "p1": 10}
+    assert lease_grants(demands, 5) == {"p0": 10, "p1": 0}  # loads past it
+    assert lease_grants(demands, 1000) == {"p0": 25, "p1": 16}
+
+
+@pytest.fixture
+def shared_leases(monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_SHARED_LEASES", "1")
+    monkeypatch.setenv("ATOM_STORE_CAPACITY_CHUNKS", "40")  # 0.35: 14 chunks
+    monkeypatch.delenv("ATOM_STORE_INCR_LEASE_FIX", raising=False)
+
+
+def _verified_rounds(scheduler, monkeypatch):
+    rounds = []
+    backend = scheduler._store_lookup
+    real = backend._keepalive_verified
+
+    def capture(ranges, done):
+        rounds.append([(sid, start, end) for sid, _seq, start, end in ranges])
+        real(ranges, done)
+        return True
+
+    monkeypatch.setattr(backend, "keepalive_verified_async", capture)
+    return rounds
+
+
+def test_verified_renewal_moves_the_deadline_only_on_success(
+    fake_clock, monkeypatch, shared_leases
+):
+    """Without a coordinator half the shared budget (7 chunks): the first
+    waiter (5 chunks) whole, the next one's head (2). Renewed and all
+    present: its deadline moves to the renewal's start. A chunk answered
+    absent cuts the hold there; one nobody answered moves nothing."""
+    store = LeaseStore(fake_clock)
+    (p0, _m0), _ = _pair(store, monkeypatch=monkeypatch)
+    assert p0._incr_shared and p0._incr_global_budget == 14
+    first = _hit_of(p0, store, range(48))
+    second = _hit_of(p0, store, range(1000, 1048))
+    rounds = _verified_rounds(p0, monkeypatch)
+    fake_clock.now = 1006.0
+    p0._incr_keepalive(1006.0)
+    assert rounds[-1] == [(str(first.id), 0, 40), (str(second.id), 0, 16)]
+    p0._incr_keepalive(1006.0)  # drains the answers
+    held = {
+        sid: (hit, leased)
+        for sid, _q, hit, _h, leased in p0._store_lookup.held_snapshot()
+    }
+    assert held[str(first.id)][1] == 1006.0  # the renewal's start
+    assert held[str(second.id)][1] < 1006.0  # only its head: no deadline
+    # Chunk 2 of the first one is gone: its hold is cut to [0, 16).
+    store.objects.difference_update(_keys(p0, first, 2, 3))
+    fake_clock.now = 1012.0
+    p0._incr_keepalive(1012.0)
+    p0._incr_keepalive(1012.0)
+    held = {sid: hit for sid, _q, hit, _h, _l in p0._store_lookup.held_snapshot()}
+    assert held[str(first.id)] == 16
+    assert p0.incremental_stats["renew_absent"] == 1
+    assert p0.incremental_stats["renew_cut_chunks"] == 3
+    # No pool answers: nothing moves, nothing is cut.
+    before = {s: l for s, _q, _h, _a, l in p0._store_lookup.held_snapshot()}
+    monkeypatch.setattr(p0._store_lookup, "_ask", lambda keys, method="exists": None)
+    fake_clock.now = 1020.0
+    p0._incr_keepalive(1020.0)
+    p0._incr_keepalive(1020.0)
+    after = {s: (h, l) for s, _q, h, _a, l in p0._store_lookup.held_snapshot()}
+    assert {s: l for s, (_h, l) in after.items()} == before
+    assert after[str(first.id)][0] == 16
+    assert p0.incremental_stats["renew_unknown"] >= 1
