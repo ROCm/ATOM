@@ -310,15 +310,17 @@ def calibrate_dp_head_bound(ladder, time_point, dp_max) -> tuple[int, list]:
 
 
 def _time_us(fn, x: torch.Tensor, align, warmup: int, iters: int, rounds: int):
-    """``fn(x)``'s device time in us: the best of ``rounds`` averages over
+    """``fn(x)``'s device time in us per round: ``rounds`` averages over
     ``iters`` back-to-back calls, after ``warmup`` calls. ``align()`` lines
     the DP ranks up before each round, so a peer's late start is not timed as
-    collective wait."""
+    collective wait. Per round, not the best one: the caller reduces each
+    round over DP first (a lockstep round costs its slowest rank), then
+    takes the best reduced round."""
     for _ in range(warmup):
         fn(x)
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
-    best = float("inf")
+    times = []
     for _ in range(rounds):
         align()
         start.record()
@@ -326,8 +328,8 @@ def _time_us(fn, x: torch.Tensor, align, warmup: int, iters: int, rounds: int):
             fn(x)
         end.record()
         end.synchronize()
-        best = min(best, start.elapsed_time(end) * 1000.0 / iters)
-    return best
+        times.append(start.elapsed_time(end) * 1000.0 / iters)
+    return times
 
 
 class ParallelLMHead(VocabParallelEmbedding):
@@ -413,11 +415,15 @@ class ParallelLMHead(VocabParallelEmbedding):
             )
             torch.cuda.synchronize()
 
+        # Each ends where the sampler starts (`Sampler.forward`): every
+        # token's logits contiguous, a copy where all2all leaves the shards
+        # strided, a view otherwise.
         def sharded(x):
-            return self._dp_sharded_logits(x, mode, max_num_tokens=x.shape[0])
+            logits = self._dp_sharded_logits(x, mode, max_num_tokens=x.shape[0])
+            return logits.reshape(x.shape[0], -1)
 
         def replicated(x):
-            return self.gather_logits(self.local_logits(x))
+            return self.gather_logits(self.local_logits(x)).reshape(x.shape[0], -1)
 
         def time_point(tokens):
             x = x_max[:tokens]
@@ -427,11 +433,13 @@ class ParallelLMHead(VocabParallelEmbedding):
             ]
 
         def dp_max(values):
+            # values: per path, its per-round times. Each round's DP max is
+            # what that lockstep round cost; the path's time is the best one.
             t = torch.tensor(values, dtype=torch.float64, device=x_max.device)
             torch.distributed.all_reduce(
                 t, op=torch.distributed.ReduceOp.MAX, group=device_group
             )
-            return t.tolist()
+            return t.amin(dim=-1).tolist()
 
         # One untimed pass over the whole ladder first. Without it the first
         # points timed right after model load ran up to 30% slow on MI355X

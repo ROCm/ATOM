@@ -532,9 +532,12 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
 
     def sharded_path(x, mode, max_num_tokens=None):
         calls.append(("sharded", mode, x.shape[0], max_num_tokens))
+        # all2all's layout: the shards strided, so the sampler's reshape copies
+        return torch.zeros(DP, x.shape[0], VOCAB_SHARD_SIZE).transpose(0, 1)
 
     def local_logits(x, out=None):
         calls.append(("replicated", x.shape[0]))
+        return torch.zeros(x.shape[0], DP * VOCAB_SHARD_SIZE)
 
     head._dp_sharded_logits = sharded_path
     head.local_logits = local_logits
@@ -542,7 +545,7 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     def fake_time(fn, x, align, warmup, iters, rounds):
         fn(x)
         m = x.shape[0]
-        return 10.0 * m if fn.__name__ == "sharded" else 100.0
+        return [10.0 * m if fn.__name__ == "sharded" else 100.0]
 
     reduced = []
     monkeypatch.setattr(eh, "_time_us", fake_time)
@@ -560,13 +563,54 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     assert [row[0] for row in table] == [1, 4, 8, 12, 16]
     # One MAX reduction of (sharded, replicated) per timed point.
     maxes = [t for t, op in reduced if op is not None]
-    assert len(maxes) == len(table) and all(t.shape == (2,) for t in maxes)
+    assert len(maxes) == len(table) and all(t.shape == (2, 1) for t in maxes)
     assert ("sharded", "all2all", 12, 12) in calls and ("replicated", 12) in calls
     # The untimed warm pass covers the whole ladder, both paths, before timing.
     warm = calls[: 2 * 2 * len(ladder)]
     assert [c for c in warm if c[0] == "replicated"] == [
         ("replicated", m) for m in ladder for _ in range(2)
     ]
+
+
+def test_calibration_reduces_each_round_over_dp_before_the_best(monkeypatch):
+    """A lockstep round costs its slowest rank: each round's times are reduced
+    over DP first, then the best reduced round is the path's time. Replicated
+    rounds (100, 200, 200) here and (200, 100, 200) on the peer cost 200 every
+    round, so a sharded head at 150 wins; each rank's own best (100) first
+    would have it lose."""
+    _set_head_envs(monkeypatch, "all2all", None)
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(
+        eh,
+        "get_dp_group",
+        lambda: types.SimpleNamespace(world_size=DP, device_group=None),
+    )
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
+    head.weight = torch.zeros(8, 4, dtype=torch.bfloat16)
+    head.bias = None
+    head._init_dp_head()
+    head._dp_sharded_logits = lambda x, mode, max_num_tokens=None: x
+    head.local_logits = lambda x, out=None: x
+
+    def fake_time(fn, x, align, warmup, iters, rounds):
+        if fn.__name__ == "sharded":
+            return [150.0, 150.0, 150.0]
+        return [100.0, 200.0, 200.0]
+
+    peer = torch.tensor([[150.0, 150.0, 150.0], [200.0, 100.0, 200.0]])
+
+    def all_reduce(t, op=None, group=None):
+        if op is not None:
+            t.copy_(torch.maximum(t, peer.to(t.dtype)))
+
+    monkeypatch.setattr(eh, "_time_us", fake_time)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    bound, table = head.calibrate_dp_head([1, 2], warmup=0)
+    assert table[0] == (1, 150.0, 200.0)
+    assert bound == 2
 
 
 class _ThreadDP:
@@ -655,8 +699,8 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
     def fake_time(fn, x, align, warmup, iters, rounds):
         align()  # the real per-round DP alignment, a collective
         if fn.__name__ == "replicated":
-            return 100.0
-        return _SHARDED_US[dp.group().rank_in_group] * x.shape[0]
+            return [100.0]
+        return [_SHARDED_US[dp.group().rank_in_group] * x.shape[0]]
 
     monkeypatch.setattr(eh, "_time_us", fake_time)
 
