@@ -2170,7 +2170,8 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     assert rep_mfr["recaptured"] is False and rep_mfr["restart_required"] is False
     assert [e["status"] for e in rep_mfr["engines"]] == ["failed", "refused"]
 
-    # Utility aggregation also prioritizes failed over refused when a rank dropped graphs.
+    # Utility aggregation also prioritizes failed over refused when a rank dropped graphs,
+    # and preserves graphs='unchanged' (without clearing prefixes) on a preflight wedge.
     h_mix = _handler(
         _engine(_idle()),
         _Runners(
@@ -2180,6 +2181,56 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     )
     rep_umix = h_mix._handle_recapture({"args": {}})
     assert rep_umix["result"]["status"] == "failed"
+
+    preflight_wedge_prefixes = []
+    h_pw = _handler(
+        _engine(_idle()),
+        _Runners(_rank("wedged", error="h2d failed", graphs="unchanged")),
+    )
+    h_pw._forget_cached_prefixes = lambda: preflight_wedge_prefixes.append("cleared")
+    rep_pw = h_pw._handle_recapture({"args": {}})
+    assert rep_pw["result"]["status"] == "wedged"
+    assert rep_pw["result"]["graphs"] == "unchanged"
+    assert preflight_wedge_prefixes == []
+
+    # Broken group_min inside _skip_token_bucket marks agreement_broken=True so
+    # failure_told() never issues a mismatched group_agree(False) against peers.
+    min_agree_calls = []
+    min_world = SimpleNamespace(
+        group="world",
+        group_agree=lambda ok, g: (min_agree_calls.append(ok), True)[1],
+        group_max_each=lambda vals, g: tuple(vals),
+    )
+    r_min = _runner(model_runner, monkeypatch, world=min_world)
+    monkeypatch.setattr(
+        model_runner,
+        "get_dp_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group="dp"),
+    )
+    monkeypatch.setattr(
+        model_runner,
+        "get_pcp_group",
+        lambda: SimpleNamespace(world_size=1, cpu_group=None),
+    )
+    monkeypatch.setattr(
+        model_runner,
+        "group_min",
+        lambda val, g: (_ for _ in ()).throw(RuntimeError("dp min broken")),
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (40 << 30, 80 << 30))
+    r_min.rank = 0
+    r_min.config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=2),
+        hf_config=SimpleNamespace(hidden_size=6144),
+    )
+    r_min.capture_cudagraph = (
+        lambda profile=False: model_runner.ModelRunner._skip_token_bucket(r_min, 1024)
+    )
+    rep_min = model_runner.ModelRunner.recapture_graphs(r_min)
+    assert rep_min["status"] == "wedged"
+    # Votes: preflight agree (True), post-drop vote (True), _skip_token_bucket vote (True);
+    # NO mismatched False vote after group_min broke!
+    assert min_agree_calls == [True, True, True]
 
     # Unlisted Exception inside _agree / _max_each converts to _AgreementBroken -> wedged.
     unlisted_coll_world = SimpleNamespace(
