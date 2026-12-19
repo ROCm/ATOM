@@ -19,6 +19,11 @@ torch), ``mlock`` (anonymous mmap, locked) or ``anon`` (anonymous mmap, not
 locked: tests). One that fails falls back to the next; a registration that
 fails leaves the worker without staging (`StagingUnavailable`), logged once:
 the save path is then unchanged.
+
+ATOM_STORE_STAGING_L2=1 keeps a staged chunk in its slot after its put, until
+the slot is reused (least recently used first): a load takes the chunks the
+ring holds by a host-to-device copy and gets only the rest from the Store. A
+slot a load reads is held from reuse until it is done (`reserve`).
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ import ctypes
 import logging
 import mmap
 import threading
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
 from typing import Any
 
@@ -76,7 +81,9 @@ class HostStagingRing:
         pending_bytes: int,
         mr_bytes: int = _GIB,
         allocator: str = "hip",
+        l2: bool = False,
     ) -> None:
+        self.l2 = bool(l2)
         self.chunk_bytes = int(chunk_bytes)
         self.slot_stride = -(-self.chunk_bytes // _ALIGN) * _ALIGN
         per_mr = max(1, int(mr_bytes) // self.slot_stride)
@@ -116,9 +123,19 @@ class HostStagingRing:
         except Exception as exc:  # any allocation or registration
             self.close()
             raise StagingUnavailable(f"staging ring: {exc!r}") from exc
-        self._free: deque[Slot] = deque(self._slots)
+        # Idle slots, least recently used first: free, or (L2) still holding
+        # a chunk a load may take (`_key_of`).
+        self._idle: OrderedDict[int, Slot] = OrderedDict(
+            (slot.index, slot) for slot in self._slots
+        )
         self._out = 0
         self._quarantined = 0
+        # ATOM_STORE_STAGING_L2: a slot's Store key, and the slot of a key.
+        self._key_of: dict[int, str] = {}
+        self._slot_of: dict[str, Slot] = {}
+        # Loads reading a slot (`reserve`): it is not reused meanwhile.
+        self._readers: Counter = Counter()
+        self._retired: set[int] = set()
         self._lock = threading.Lock()
         self.stats: Counter = Counter()
         # sid -> [puts outstanding, failure or None, closed, on_done].
@@ -152,12 +169,13 @@ class HostStagingRing:
         """`count` slots now, or None (full, or past the pending bound):
         the caller discards rather than waits."""
         with self._lock:
-            if len(self._free) < count or self._out + count > self.pending_slots:
+            if len(self._idle) < count or self._out + count > self.pending_slots:
                 self.stats["discarded_chunks"] += count
                 return None
-            slots = [self._free.popleft() for _ in range(count)]
+            slots = [self._idle.popitem(last=False)[1] for _ in range(count)]
             for slot in slots:
                 slot.leased = True
+                self._forget(slot)
             self._out += count
             return slots
 
@@ -165,7 +183,8 @@ class HostStagingRing:
         with self._lock:
             for slot in slots:
                 slot.leased = False
-                self._free.append(slot)
+                if not self._readers[slot.index]:
+                    self._idle[slot.index] = slot
             self._out -= len(slots)
 
     def quarantine(self, slots: list[Slot], *, reason: str = "") -> None:
@@ -173,7 +192,51 @@ class HostStagingRing:
         with self._lock:
             self._out -= len(slots)
             self._quarantined += len(slots)
+            for slot in slots:
+                slot.leased = False
+                self._forget(slot)
+                self._retired.add(slot.index)
         logger.warning("Store staging: %d slots quarantined: %s", len(slots), reason)
+
+    # -- L2: the chunks the ring still holds ---------------------------------
+    def bind(self, slots: list[Slot], keys: list[str]) -> None:
+        """`slots` (leased, filled) hold the chunks of `keys` (L2 only)."""
+        if not self.l2:
+            return
+        with self._lock:
+            for slot, key in zip(slots, keys, strict=True):
+                old = self._slot_of.get(key)
+                if old is not None and old is not slot:
+                    self._key_of.pop(old.index, None)
+                self._key_of[slot.index] = key
+                self._slot_of[key] = slot
+
+    def reserve(self, keys: list[str]) -> list[Slot | None]:
+        """Per key the slot holding it, held from reuse until `unreserve`."""
+        found: list[Slot | None] = []
+        with self._lock:
+            for key in keys:
+                slot = self._slot_of.get(key)
+                if slot is not None:
+                    self._readers[slot.index] += 1
+                    self._idle.pop(slot.index, None)
+                found.append(slot)
+        return found
+
+    def unreserve(self, slots: list[Slot]) -> None:
+        with self._lock:
+            for slot in slots:
+                self._readers[slot.index] -= 1
+                if self._readers[slot.index]:
+                    continue
+                del self._readers[slot.index]
+                if not slot.leased and slot.index not in self._retired:
+                    self._idle[slot.index] = slot  # most recently used
+
+    def _forget(self, slot: Slot) -> None:
+        key = self._key_of.pop(slot.index, None)
+        if key is not None and self._slot_of.get(key) is slot:
+            del self._slot_of[key]
 
     # -- puts ------------------------------------------------------------------
     def begin(self, key: Any, on_done: Callable[[str | None], None]) -> None:

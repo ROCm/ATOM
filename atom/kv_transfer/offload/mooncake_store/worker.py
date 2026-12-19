@@ -145,6 +145,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                 pending_bytes=int(envs.ATOM_STORE_STAGING_PENDING_GIB_PER_RANK * gib),
                 mr_bytes=int(envs.ATOM_STORE_STAGING_MR_GIB * gib),
                 allocator=envs.ATOM_STORE_STAGING_ALLOCATOR,
+                l2=envs.ATOM_STORE_STAGING_L2,
             )
         except StagingUnavailable as exc:
             self._staging = None
@@ -158,12 +159,14 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             return
         self._do_save_req = self._do_save_staged
         logger.info(
-            "%s: Store staging ring: %d slots of %d bytes (%s), at most %d pending",
+            "%s: Store staging ring: %d slots of %d bytes (%s), at most %d "
+            "pending, L2=%s",
             self.LABEL,
             self._staging.capacity,
             self._chunk_bytes,
             self._staging.allocator,
             self._staging.pending_slots,
+            self._staging.l2,
         )
 
     def _stage_segment(self, req, segment, keys, slots, pool, client):
@@ -181,6 +184,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         for source, target in zip(slots, host, strict=True):
             target.tensor.copy_(source.tensor)  # D2H; returns once landed
         pool.release(slots)
+        staging.bind(host, keys)
         staging.stats["staged_chunks"] += len(host)
 
         def put() -> str | None:
@@ -481,13 +485,39 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         """Per key the bytes read or Mooncake's code, how long it took, and the
         size each object must have."""
         nbytes = self._draft_chunk_bytes if draft else self._chunk_bytes
+        staging = self._staging
+        held = None
+        if staging is not None and staging.l2 and not draft:
+            held = staging.reserve(keys)
+        if held is None or not any(held):
+            clock = store_client.CallClock()
+            codes = client.get(
+                keys,
+                [slot.ptr for slot in slots],
+                [nbytes] * len(slots),
+                tally="draft_" if draft else "",
+            )
+            return codes, clock.seconds(), nbytes
+        # ATOM_STORE_STAGING_L2: what the ring holds by H2D, the rest from
+        # the Store.
+        codes = [nbytes] * len(keys)
+        try:
+            for slot, ring_slot in zip(slots, held, strict=True):
+                if ring_slot is not None:
+                    slot.tensor.copy_(ring_slot.tensor)  # H2D; returns once landed
+        finally:
+            staging.unreserve([s for s in held if s is not None])
+        staging.stats["l2_hit_chunks"] += sum(s is not None for s in held)
+        missing = [i for i, ring_slot in enumerate(held) if ring_slot is None]
         clock = store_client.CallClock()
-        codes = client.get(
-            keys,
-            [slot.ptr for slot in slots],
-            [nbytes] * len(slots),
-            tally="draft_" if draft else "",
-        )
+        if missing:
+            got = client.get(
+                [keys[i] for i in missing],
+                [slots[i].ptr for i in missing],
+                [nbytes] * len(missing),
+            )
+            for i, code in zip(missing, got, strict=True):
+                codes[i] = code
         return codes, clock.seconds(), nbytes
 
     def _get_failure(

@@ -399,6 +399,9 @@ _SERIAL_SAVE_ONLY = {
     "test_a_full_staging_ring_discards_the_save_counted",
     "test_a_refused_staging_registration_leaves_the_save_path_as_before",
     "test_a_failed_pack_closes_its_staged_save",
+    "test_staging_l2_loads_what_the_ring_holds_without_a_get",
+    "test_staging_l2_reuses_the_least_recently_used_slot",
+    "test_staging_without_l2_keeps_no_index",
 }
 
 
@@ -6709,3 +6712,71 @@ def test_a_failed_pack_closes_its_staged_save(cluster, make_worker, monkeypatch)
         _store(request.save_operation, False)
     }
     assert worker._staging.pending() == 0
+
+
+def test_staging_l2_loads_what_the_ring_holds_without_a_get(
+    cluster, make_worker, monkeypatch
+):
+    # Chunks 0-2 only in the ring (gone from the Store), 3-4 only in the
+    # Store (their ring slots reused): the load takes 0-2 by H2D, gets 3-4.
+    _staging_env(monkeypatch, slots=8)
+    monkeypatch.setenv("ATOM_STORE_STAGING_L2", "1")
+    worker, gpu = make_worker(save_slots=8, load_slots=8)
+    worker._open_staging(worker._client)
+    ring = worker._staging
+    request = _save_req(74, 40)
+    worker._do_save_req(request)
+    _staged_settled(worker)
+    hashes = request.chunk_hashes
+    objects = cluster.objects[MASTER]
+    for index in range(3):
+        del objects[_key(hashes, index)]
+    for index in (3, 4):
+        ring._forget(ring._slot_of[_key(hashes, index)])
+    store = cluster.store_of(MASTER)
+    gets_before = [c for c in store.calls if c[0] == "get"]
+    destination = list(range(100, 110))
+    load = _load_req(74, hbm=0, lmc=40, block_ids=destination)
+    worker._do_load_req(load)
+    assert [gpu.kv[block] for block in destination] == [
+        gpu.pattern(block) for block in range(10)
+    ]
+    assert worker.get_finished().finished_loading == {load.load_operation}
+    gets = [c for c in store.calls if c[0] == "get"][len(gets_before) :]
+    assert sorted(k for c in gets for k in c[1]) == sorted(
+        _key(hashes, i) for i in (3, 4)
+    )
+    assert ring.stats["l2_hit_chunks"] == 3 and not ring._readers
+
+
+def test_staging_l2_reuses_the_least_recently_used_slot(
+    cluster, make_worker, monkeypatch
+):
+    _staging_env(monkeypatch, slots=4)
+    monkeypatch.setenv("ATOM_STORE_STAGING_L2", "1")
+    worker, _ = make_worker(save_slots=8)
+    worker._open_staging(worker._client)
+    ring = worker._staging
+    first = _save_req(75, 32)  # 4 chunks: the whole ring
+    worker._do_save_req(first)
+    _staged_settled(worker)
+    held = [_key(first.chunk_hashes, i) for i in range(4)]
+    assert set(ring._slot_of) == set(held)
+    # A load reads chunk 0's slot: it is reused last.
+    [slot] = ring.reserve([held[0]])
+    second = _save_req(76, 16, offset=100)  # 2 chunks
+    worker._do_save_req(second)
+    _staged_settled(worker)
+    assert held[0] in ring._slot_of
+    ring.unreserve([slot])
+    assert len(ring._slot_of) == 4 and ring.pending() == 0
+
+
+def test_staging_without_l2_keeps_no_index(cluster, make_worker, monkeypatch):
+    _staging_env(monkeypatch, slots=4)
+    monkeypatch.delenv("ATOM_STORE_STAGING_L2", raising=False)
+    worker, _ = make_worker(save_slots=8)
+    worker._open_staging(worker._client)
+    worker._do_save_req(_save_req(77, 16))
+    _staged_settled(worker)
+    assert worker._staging._slot_of == {}

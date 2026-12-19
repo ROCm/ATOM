@@ -587,6 +587,7 @@ derive a bound.
 | **ATOM_STORE_STAGING_PENDING_GIB_PER_RANK** | float | 12 | The most ring bytes whose puts may be outstanding at once; a segment past it (or with no free slot) is discarded, counted (`discarded_chunks`), and its save fails: nothing waits for the ring. |
 | **ATOM_STORE_STAGING_MR_GIB** | float | 1 | The largest single registration of the ring: it is registered as several regions of at most this size (one huge registration fails on some NICs). |
 | **ATOM_STORE_STAGING_ALLOCATOR** | str | hip | Where the ring's memory comes from: `hip` (pinned, hipHostMalloc through torch), `mlock` (anonymous mmap, locked) or `anon` (anonymous mmap, not locked; tests). One that fails falls back to the next in that order. |
+| **ATOM_STORE_STAGING_L2** | bool | 0 | With `ATOM_STORE_STAGING_MODE=registered_host`: a staged chunk stays in its ring slot after its put until the slot is reused (least recently used first), and a load takes the chunks the ring holds by a host-to-device copy, getting only the rest from the Store (`l2_hit_chunks`). A slot a load reads is not reused until the copy is done. |
 | **ATOM_STORE_PRESSURE_POLICY** | str | discard_cache | What a full staging ring does with a segment. Only `discard_cache` (drop it, counted; the save fails) is supported. |
 | **OFFLOAD_LOOKUP_MEMO_STEPS** | int | 32 | Scheduler steps a memoised tier-lookup answer is replayed before the tier is asked again. |
 | **OFFLOAD_LOOKUP_RETRY_STEPS** | int | 32 | Scheduler steps a failed tier lookup suppresses the next attempt. |
