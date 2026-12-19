@@ -1881,6 +1881,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_COORDINATOR_MEMBER": lambda: os.getenv(
         "ATOM_STORE_COORDINATOR_MEMBER", ""
     ).strip(),
+    # ATOM_STORE_MODE=incremental without the coordinator: this is the only
+    # prefill server on the Store, so its own HBM is every server's (the
+    # removals of ATOM_STORE_INCREMENTAL_REMOVALS need it).
+    # The Store coordinator (read by its CLI): a Store block is deleted only
+    # when EVERY P's HBM holds it; 0 deletes nothing.
+    "ATOM_STORE_DELETE_ALL_HBM": lambda: _flag_env("ATOM_STORE_DELETE_ALL_HBM", "1"),
+    "ATOM_STORE_INCR_SOLE_PREFILL": lambda: _flag_env(
+        "ATOM_STORE_INCR_SOLE_PREFILL", "0"
+    ),
     "ATOM_STORE_INCREMENTAL_REMOVALS": lambda: _flag_env(
         "ATOM_STORE_INCREMENTAL_REMOVALS", "1"
     ),

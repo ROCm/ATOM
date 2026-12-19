@@ -229,10 +229,28 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         # ATOM_STORE_INCREMENTAL_REMOVALS=0: nothing is removed from the Store;
         # everything else stays incremental.
         self._incr_removals = bool(envs.ATOM_STORE_INCREMENTAL_REMOVALS)
+        # A Store object is removed only when every prefill server's HBM holds
+        # it. Without the coordinator a server knows only its own HBM: it
+        # removes only when it is the sole prefill server
+        # (ATOM_STORE_INCR_SOLE_PREFILL); otherwise the coordinator decides.
+        self._incr_sole = bool(envs.ATOM_STORE_INCR_SOLE_PREFILL)
+        if envs.ATOM_STORE_STATE_DROP_SUPERSEDED:
+            raise ValueError(
+                "ATOM_STORE_STATE_DROP_SUPERSEDED=1 is refused under "
+                "ATOM_STORE_MODE=incremental: a state image is removed from the "
+                "Store only when every prefill server's HBM holds it, which this "
+                "drop does not check"
+            )
         # Each part switchable for bisection, from its env or a control file
         # read while the server runs (`switches.Switches`).
         self._incr_sw = Switches()
-        self._incr_removals = self._incr_sw.removals
+        self._incr_removals = self._incr_sw.removals and self._incr_sole
+        if self._incr_sw.removals and not self._incr_sole:
+            logger.info(
+                "Mooncake Store offload: incremental removals need every prefill "
+                "server's HBM to hold a chunk: off without the coordinator unless "
+                "ATOM_STORE_INCR_SOLE_PREFILL=1"
+            )
         backend = self._store_lookup
         if backend._coevict:
             # A hole a removal made on purpose must not cascade into removing
@@ -1553,13 +1571,13 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         self.incremental_stats["lease_demands"] += 1
         grant = self._incr_grant
         if grant is None:
-            return shared // 2, None
+            return shared // self._lease_members, None
         stale = max(_GRANT_STALE_MIN_S, _GRANT_STALE_PERIODS * self._incr_keepalive_s)
         if now - grant[1] <= stale:
             return grant[0], None
         self.incremental_stats["lease_grant_stale_rounds"] += 1
         if self._incr_fallback == "half":
-            return shared // 2, None
+            return shared // self._lease_members, None
         return 1 << 62, set(self._incr_granted_sids)
 
     def _incr_lease_granted(self, chunks: int, now: float) -> None:
@@ -1701,7 +1719,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if not sw.poll(now) and getattr(self, "_incr_sw_applied", False):
             return
         self._incr_sw_applied = True
-        self._incr_removals = sw.removals and not self._coord
+        self._incr_removals = sw.removals and not self._coord and self._incr_sole
         kv = getattr(self._block_manager, "kv", None)
         if kv is not None and hasattr(kv, "leases_release_cold"):
             kv.leases_release_cold = sw.cold_release

@@ -22,7 +22,10 @@ Rules (coord_design.md section 6, with the review gates):
   write-back (indexed, but not reachable or without draft rows) is TRACK: it
   may go COLD and be written, but never counts toward a delete. The
   coordinator only counts.
-* **Delete** a chunk only when every member is synced and holds it, no member
+* **Delete** a chunk only when EVERY P's HBM holds it
+  (``ATOM_STORE_DELETE_ALL_HBM``, the only rule; 0 deletes nothing): every
+  configured member is live (synced, heard from within ``_LIVE_S``) and holds
+  it in its HBM (ADD, not TRACK, no EVICT since), no member
   reported it COLD, no member reads it (READ / UNREAD around a Store load), and
   no write or delete of it is in flight -- after a non-leasing probe found it,
   with one unforced remove of every rank's (and draft rank's) object. A remove
@@ -64,6 +67,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import queue
 import threading
 import time
@@ -104,6 +108,8 @@ _REWRITE_QUIET_S = 600.0
 # _PRESSURE_EVICTIONS of them in the last _PRESSURE_WINDOW_S: under pressure.
 # 0 evictions: always (deletes as before).
 _PRESSURE_EVICTIONS = 64
+# A member not heard from for this long is not live: no delete then.
+_LIVE_S = 60.0
 # ATOM_STORE_SHARED_LEASES: a member's lease demand older than this is not
 # counted in the split.
 _LEASE_DEMAND_S = 15.0
@@ -147,6 +153,8 @@ class _Member:
     next_seq: int = 0
     synced: bool = False
     held: set = field(default_factory=set)
+    # When a message of it last came (a delete needs every member live).
+    heard_at: float = float("-inf")
 
 
 def _remember(history: OrderedDict, digest: bytes) -> None:
@@ -230,6 +238,8 @@ class CoordinatorCore:
         rewrite_quiet_s: float = _REWRITE_QUIET_S,
         pressure_evictions: int = _PRESSURE_EVICTIONS,
         pressure_window_s: float = _PRESSURE_WINDOW_S,
+        delete_all_hbm: bool = True,
+        live_s: float = _LIVE_S,
     ) -> None:
         self.members = {str(m): _Member() for m in members}
         if not self.members:
@@ -254,6 +264,10 @@ class CoordinatorCore:
         # The `coord_deletes` switch (`switches.Switches`): off, nothing is
         # deleted; every other rule runs as before.
         self.deletes_enabled = True
+        # ATOM_STORE_DELETE_ALL_HBM: a Store block is deleted only when EVERY
+        # P's HBM holds it; off, nothing is deleted (there is no other rule).
+        self.delete_all_hbm = bool(delete_all_hbm)
+        self.live_s = float(live_s)
         self.delete_hold_s = float(delete_hold_s)
         self.rewrite_quiet_s = float(rewrite_quiet_s)
         # Digests rewritten after a delete, and when (`_REWRITE_QUIET_S`).
@@ -280,6 +294,9 @@ class CoordinatorCore:
         if state is None:
             self.stats["rejected_unknown_member"] += 1
             return [("send", member, {"t": "reject", "gen": self.generation})]
+        if now - state.heard_at > self.live_s:
+            self._dirty.update(self.chunks)  # live again: weigh every chunk
+        state.heard_at = now
         kind = message.get("t")
         if kind == "hello":
             return self._hello(member, state, message)
@@ -661,8 +678,13 @@ class CoordinatorCore:
         hysteresis holds it) or "no"."""
         if not (
             self.deletes_enabled
+            and self.delete_all_hbm
+            # EVERY P's HBM holds it: each configured member, each live.
             and chunk.holders == set(self.members)
-            and all(state.synced for state in self.members.values())
+            and all(
+                state.synced and now - state.heard_at <= self.live_s
+                for state in self.members.values()
+            )
             and not chunk.cold
             and not chunk.readers
             and not chunk.waiting
@@ -1098,6 +1120,13 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--pressure-window-s", type=float, default=_PRESSURE_WINDOW_S)
     parser.add_argument(
+        "--delete-all-hbm",
+        type=int,
+        default=int(os.getenv("ATOM_STORE_DELETE_ALL_HBM", "1") == "1"),
+        help="1: a Store block is deleted only when EVERY P's HBM holds it; "
+        "0: nothing is deleted (default ATOM_STORE_DELETE_ALL_HBM, 1)",
+    )
+    parser.add_argument(
         "--control-file",
         default=None,
         help="switch file read while running (coord_deletes=0|1); default "
@@ -1118,6 +1147,7 @@ def main(argv=None) -> None:
         rewrite_quiet_s=args.rewrite_quiet_s,
         pressure_evictions=args.pressure_evictions,
         pressure_window_s=args.pressure_window_s,
+        delete_all_hbm=bool(args.delete_all_hbm),
     )
     core.set_deletes(switches.coord_deletes)
     CoordinatorServer(args.bind, core, store_factory=factory, switches=switches).run()

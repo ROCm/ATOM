@@ -66,6 +66,9 @@ logger = logging.getLogger("atom")
 # Seconds without any coordinator message after which pinned cold chunks are
 # written without a grant.
 _FALLBACK_S = 10.0
+# A member quiet this long says it is alive (PING): the coordinator deletes
+# only while every member is (`coordinator._LIVE_S`).
+_PING_S = 10.0
 # Most chunks remembered as stored.
 _STORED_CAP = 1 << 18
 # Seconds a chunk known stored is trusted to still be in the Store: well under
@@ -256,6 +259,7 @@ class CoordinatedStoreMixin:
     # -- messages ----------------------------------------------------------------
     def _coord_send(self, message: dict) -> None:
         message.update(m=self._coord_member, inc=self._coord_incarnation)
+        self._coord_sent_at = time.monotonic()
         if not self._coord_client.send(message):
             self.coordinator_stats["send_dropped"] += 1
 
@@ -1022,6 +1026,8 @@ class CoordinatedStoreMixin:
             and now - self._coord_hello_at > _FALLBACK_S
         ):
             self._coord_hello(now)  # its answer never came
+        elif now - getattr(self, "_coord_sent_at", 0.0) > _PING_S:
+            self._coord_send({"t": "ping"})
         self._coord_flush()
 
 

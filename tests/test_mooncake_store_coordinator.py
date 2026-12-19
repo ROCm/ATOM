@@ -1743,11 +1743,12 @@ class _CoreDriver:
     """Two members talking to a CoordinatorCore by message, on a clock; a
     granted write is put and reported at once."""
 
-    def __init__(self, store, **kwargs):
+    def __init__(self, store, members=("p0", "p1"), synced=None, **kwargs):
         self.store, self.now = store, 0.0
-        self.core = CoordinatorCore(["p0", "p1"], now=0.0, fence_s=0.0, **kwargs)
+        self.members = list(members)
+        self.core = CoordinatorCore(self.members, now=0.0, fence_s=0.0, **kwargs)
         self.seq = {}
-        for member in ("p0", "p1"):
+        for member in self.members if synced is None else synced:
             hello = {"t": "hello", "m": member, "inc": 1, "layout": _LAYOUT}
             self.core.on_message(hello, 0.0)
             snap = {"t": "snap", "m": member, "inc": 1, "seq": 0, "held": []}
@@ -1776,6 +1777,8 @@ class _CoreDriver:
     def run_until(self, until, step=1.0):
         while self.now < until:
             self.now += step
+            for member in self.members:  # alive (`_PING_S`)
+                self.core.on_message({"t": "ping", "m": member, "inc": 1}, self.now)
             self._route(self.core.tick(self.now))
 
 
@@ -2582,3 +2585,85 @@ def test_lossless_withholds_at_most_its_bound(lossless, monkeypatch):
     _computed(m0, range(5000, 5000 + 24 * 4))  # 24 blocks
     assert kv.withheld_overflow == 24
     assert kv.num_free == 0 and kv.num_withheld_free == 8
+
+
+# --- a Store block is deleted only when EVERY P's HBM holds it ---------------
+
+
+def _held_by(driver, digest, members):
+    for member in members:
+        driver.ev(member, ("add", digest))
+
+
+def test_three_members_delete_only_what_all_three_hold():
+    digest = b"d" * 16
+    store = FakeStore()
+    store.present.add(digest)
+    driver = _CoreDriver(
+        store, members=("p0", "p1", "p2"), pressure_evictions=0, delete_hold_s=0.0
+    )
+    _held_by(driver, digest, ["p0", "p1"])  # 2 of 3
+    driver.run_until(30.0)
+    assert store.removed == []
+    _held_by(driver, digest, ["p2"])  # every P's HBM
+    driver.run_until(40.0)
+    assert store.removed == [digest]
+
+
+def test_a_member_losing_it_blocks_a_pending_delete():
+    digest = b"e" * 16
+    store = FakeStore()
+    store.present.add(digest)
+    driver = _CoreDriver(
+        store, members=("p0", "p1", "p2"), pressure_evictions=0, delete_hold_s=60.0
+    )
+    _held_by(driver, digest, ["p0", "p1", "p2"])
+    driver.run_until(30.0)  # within the hold
+    driver.ev("p1", ("evict", digest))
+    driver.run_until(200.0)
+    assert store.removed == []
+    assert driver.core.chunks[digest].deletable_since == 0.0
+
+
+def test_an_unsynced_or_silent_member_blocks_deletes():
+    digest = b"f" * 16
+    store = FakeStore()
+    store.present.add(digest)
+    # p2 configured but never joined: nothing is deleted.
+    driver = _CoreDriver(
+        store,
+        members=("p0", "p1", "p2"),
+        synced=("p0", "p1"),
+        pressure_evictions=0,
+        delete_hold_s=0.0,
+    )
+    driver.members = ["p0", "p1"]  # only they ping
+    _held_by(driver, digest, ["p0", "p1"])
+    driver.run_until(30.0)
+    assert store.removed == []
+    # All three synced and holding, but p2 goes silent: once it is not
+    # live (past `_LIVE_S`) the hold that ends then deletes nothing.
+    hold = coord_mod._LIVE_S + 5.0
+    driver = _CoreDriver(
+        store, members=("p0", "p1", "p2"), pressure_evictions=0, delete_hold_s=hold
+    )
+    _held_by(driver, digest, ["p0", "p1", "p2"])
+    driver.members = ["p0", "p1"]
+    driver.run_until(3 * hold)
+    assert store.removed == []
+    driver.members = ["p0", "p1", "p2"]  # back: the hold starts again
+    driver.run_until(5 * hold)
+    assert store.removed == [digest]
+    store.removed.clear()
+    store.present.add(digest)
+    # ATOM_STORE_DELETE_ALL_HBM=0: nothing is deleted at all.
+    driver = _CoreDriver(
+        store,
+        members=("p0", "p1"),
+        pressure_evictions=0,
+        delete_hold_s=0.0,
+        delete_all_hbm=False,
+    )
+    _held_by(driver, digest, ["p0", "p1"])
+    driver.run_until(30.0)
+    assert store.removed == []

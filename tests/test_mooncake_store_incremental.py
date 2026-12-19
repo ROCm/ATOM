@@ -85,6 +85,8 @@ class FakeClient:
 @pytest.fixture
 def incremental_env(monkeypatch):
     monkeypatch.setenv("ATOM_STORE_MODE", "incremental")
+    # The removal mechanics (a sole prefill server's own removals).
+    monkeypatch.setenv("ATOM_STORE_INCR_SOLE_PREFILL", "1")
     monkeypatch.delenv("ATOM_STORE_INCREMENTAL_REMOVALS", raising=False)
     monkeypatch.delenv("ATOM_STORE_COEVICT_ORPHANS", raising=False)
     monkeypatch.setattr(incremental_mod, "_CHECK_INTERVAL_S", 0.0)
@@ -280,7 +282,11 @@ def test_incremental_defaults(monkeypatch):
     scheduler = MooncakeStoreOffloadScheduler(_config())
     assert scheduler._incremental is True
     assert scheduler._incr_tail == 0.15
-    assert scheduler._incr_removals is True
+    # A Store object goes only when every prefill server's HBM holds it:
+    # without the coordinator, only a sole prefill server removes.
+    assert scheduler._incr_removals is False
+    monkeypatch.setenv("ATOM_STORE_INCR_SOLE_PREFILL", "1")
+    assert MooncakeStoreOffloadScheduler(_config())._incr_removals is True
     assert not hasattr(scheduler, "_incr_keep_chunks")  # no kept prefix
     # A decode-only (load) server is unaffected.
     assert MooncakeStoreOffloadScheduler(_config("kv_consumer"))._incremental is False
@@ -1025,6 +1031,8 @@ def _pair(store, *, p1_mode="incremental", monkeypatch):
     """P0 and P1, each with its own HBM pool, on one Store."""
     servers = []
     monkeypatch.delenv("ATOM_STORE_INCREMENTAL_REMOVALS", raising=False)
+    # The per-server removal mechanics, as the sole-server switch allows them.
+    monkeypatch.setenv("ATOM_STORE_INCR_SOLE_PREFILL", "1")
     for mode in ("incremental", p1_mode):
         monkeypatch.setenv("ATOM_STORE_MODE", mode)
         scheduler, manager, _ = _scheduler(blocks=64)
@@ -2022,3 +2030,29 @@ def test_full_mode_without_the_switch_holds_nothing(fake_clock, monkeypatch):
     _hit_of(p0, store, range(48))
     p0.build_connector_meta()
     assert not hasattr(p0, "_incr_loads")
+
+
+def test_incremental_removes_nothing_without_the_coordinator_or_a_sole_server(
+    monkeypatch,
+):
+    """Every-HBM rule: a server that knows only its own HBM never removes a
+    Store object it reuses or loaded, nor drops superseded state images."""
+    monkeypatch.setenv("ATOM_STORE_MODE", "incremental")
+    monkeypatch.delenv("ATOM_STORE_INCR_SOLE_PREFILL", raising=False)
+    monkeypatch.setattr(incremental_mod, "_CHECK_INTERVAL_S", 0.0)
+    monkeypatch.setattr(incremental_mod, "_REMOVE_DELAY_S", 0.0)
+    scheduler, manager, [client] = _scheduler()
+    scheduler._min_load_tokens = 0
+    seq = _computed(manager, range(48))
+    client.objects.update(_keys(scheduler, seq, 0, 5))
+    scheduler._hit_save_floors[str(seq.id)] = 40
+    seq.num_cached_tokens = 40
+    scheduler.update_state_after_alloc(seq)  # an HBM reuse of Store chunks
+    for _ in range(3):
+        scheduler.build_connector_meta()
+    time.sleep(0.05)
+    assert client.removed == []
+    assert scheduler._store_lookup._coevict is False
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    with pytest.raises(ValueError, match="STATE_DROP_SUPERSEDED"):
+        _scheduler()
