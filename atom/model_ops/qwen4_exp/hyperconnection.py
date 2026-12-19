@@ -34,9 +34,9 @@ from atom.model_ops.qwen4_exp.ops.gated import (
 )
 from atom.model_ops.qwen4_exp.ops.hc_fused import (
     hc_combine_norm,
+    hc_down_silu,
     hc_gated_mean,
     hc_gated_mean_quant,
-    hc_down_silu,
     hc_row_chunks,
     hc_rows,
 )
@@ -52,15 +52,17 @@ HC_ROWS_MAX = 2
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
 # GEMM quantizes the BF16 output on its own.
 HC_QUANT_ROWS_MAX = 1024
+from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
+from atom.model_ops.utils import atom_parameter
+from atom.utils import envs
+
+logger = logging.getLogger("atom")
+
 # Rows for which the [down | inject] GEMM runs split-K with the scaled SiLU in
 # its finalize (`hc_down_silu`): hipBLASLt takes ~16 us there on MI355X against
 # ~11 us (M = 136..256); below 128 rows aiter's hgemm is already faster.
 HC_SPLITK_ROWS = (128, 256)
-_HC_SPLITK = __import__('os').environ.get('ATOM_QWEN4_EXP_HC_SPLITK', '1') == '1'
-from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
-from atom.model_ops.utils import atom_parameter
-
-logger = logging.getLogger("atom")
+_HC_SPLITK = envs.ATOM_QWEN4_EXP_HC_SPLITK
 
 
 @functools.cache
@@ -73,10 +75,11 @@ def _log_no_row_kernel(hidden_size: int, hc_count: int) -> None:
     )
 
 
+@functools.cache
 def _is_gfx950() -> bool:
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx() == "gfx950"
+    return get_gfx_runtime() == "gfx950"
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):

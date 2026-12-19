@@ -39,6 +39,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+
+from atom.utils import envs
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .op import exp, zero_pad_output
@@ -57,8 +59,8 @@ __all__ = [
 
 PAD_SLOT_ID = -1
 
-#: Multi-token verify through `_replayssm_mm3_fwd_kernel` on gfx950 (default on).
-_MM_VERIFY = __import__("os").environ.get("ATOM_REPLAYSSM_MM_VERIFY", "1") == "1"
+#: Multi-token verify through `_replayssm_mm3_fwd_kernel` on gfx950.
+_MM_VERIFY = envs.ATOM_REPLAYSSM_MM_VERIFY
 
 #: `route="auto"` switches to the UT-transform kernel at or above this verify
 #: window.  See the measurement table in `replayssm_gated_delta_rule`.
@@ -1412,8 +1414,10 @@ def _replayssm_ut_fwd_kernel(
 # (vector-memory counters retire in order) and the window algebra runs while
 # that tile is in flight.  One program owns a whole (sequence, v-head) state,
 # so no cross-program record ownership is needed.  gfx950, Qwen3.8 H=16 HV=48
-# K=V=128 T=4, fp32 checkpoint, cold cache, us serial -> this: N=16 39.6 -> 29.6,
-# N=34 68.2 -> 49.0 (flush step 87.1 -> 71.1), N=64 100.6 -> 76.8; N=1 is even.
+# K=V=128 T=4, fp32 checkpoint, cold state, a third of the steps flushing, CUDA
+# graph, us serial route (`_serial_launch_config`) -> this: N=2 12.0 -> 11.3,
+# N=4 15.4 -> 11.8, N=16 32.3 -> 23.3, N=34 67.4 -> 41.3, N=80 126.0 -> 83.1;
+# N=1 is even (10.5 / 10.8), so single sequences keep the serial kernel.
 
 
 @triton.jit
@@ -1748,6 +1752,7 @@ def replayssm_gated_delta_rule(
         and not is_kda
         and beta.ndim != v.ndim
         and 1 < max_query_len <= 4
+        and N >= 2
         and K == 128
         and V == 128
         and ckpt.dtype == torch.float32
