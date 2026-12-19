@@ -174,6 +174,10 @@ def test_weight_update_refreshes_the_f32_norm_copy(monkeypatch):
     """A rollout sync writes the parameters in place; the captured MFMA mixes
     read the f32 norm copy by pointer, so the hook must refresh it in place."""
     hc = _hc(monkeypatch)
+    assert hc._mfma.hc_norm.weight is None  # made by the first MFMA mix
+    hc.after_weight_update()  # nothing to refresh yet
+    _in_hipgraph(monkeypatch)
+    hc.mix_fused(*_inputs(4, True))
     copy = hc._mfma.hc_norm.weight
     ptr = copy.data_ptr()
     with torch.no_grad():
@@ -181,6 +185,10 @@ def test_weight_update_refreshes_the_f32_norm_copy(monkeypatch):
     hc.after_weight_update()
     assert hc._mfma.hc_norm.weight.data_ptr() == ptr
     torch.testing.assert_close(copy, hc.hc_norm.weight.float(), rtol=0, atol=0)
+    # A sync also reaches every hyper-connection that built no MFMA weights.
+    drafter = _hc(monkeypatch, prefix="mtp.hyper_connection_mixer")
+    assert drafter._mfma is None
+    drafter.after_weight_update()
 
 
 def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):

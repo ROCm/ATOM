@@ -195,12 +195,13 @@ class Qwen4ExpHyperConnection(nn.Module):
         self._mfma = None
         if self._use_mfma():
             # hc_mfma takes raw pointers: an f32 copy of the norm weight, the
-            # contiguous `[down | inject]` and up weights.
-            norm = self.hc_norm
+            # contiguous `[down | inject]` and up weights. The f32 copy is made
+            # by the first mix that takes the MFMA path (`_mix_fused`), so a
+            # server that never captures graphs (eager, the SGLang / RTP-LLM
+            # plugins) holds none.
             self._mfma = _MfmaWeights(
                 hc_norm=_MfmaWeights(
-                    weight=norm.weight.data.float().contiguous(),
-                    variance_epsilon=norm.variance_epsilon,
+                    weight=None, variance_epsilon=self.hc_norm.variance_epsilon
                 ),
                 block_inject_weight=self.block_inject_weight,
                 fused_w_cat=fused,
@@ -214,7 +215,7 @@ class Qwen4ExpHyperConnection(nn.Module):
         f32 norm-weight copy in place too, since the captured MFMA mixes hold
         its pointer. The `[down | inject]` and up weights they read are the
         parameters' own storage."""
-        if self._mfma is not None:
+        if self._mfma is not None and self._mfma.hc_norm.weight is not None:
             self._mfma.hc_norm.weight.copy_(self.hc_norm.weight.data)
 
     def _use_mfma(self) -> bool:
@@ -338,6 +339,9 @@ class Qwen4ExpHyperConnection(nn.Module):
         ):
             from atom.model_ops.qwen4_exp.ops import hc_mfma
 
+            norm32 = self._mfma.hc_norm
+            if norm32.weight is None:  # the capture loop's first warmup mix
+                norm32.weight = self.hc_norm.weight.data.float().contiguous()
             # No fused FP8 quant: the consumer GEMM quantizes the BF16 mix.
             mixed, (h, raw) = hc_mfma.mix_fused(self._mfma, hyper_input, pending)
             return mixed, None, (h, raw)
