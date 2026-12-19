@@ -41,12 +41,17 @@ def test_the_regions_are_disjoint_whole_cache_lines(
     num_replicated = replicated_entries(max_num_tokens, tp_size)
     # every replicated entry, both halves, within the regions
     small = replicated_tokens(max_num_tokens)
-    assert all(
-        replicated_index(parity, t, r, tp_size) < num_replicated
+    entries = [
+        replicated_index(parity, t, r, tp_size)
         for parity in (0, 1)
         for t in range(small)
         for r in range(tp_size)
-    )
+    ]
+    assert all(0 <= entry < num_replicated for entry in entries)
+    # no two (half, token, source rank) share an entry: a launch's half never
+    # aliases the other's (the kernel indexes a replicated candidate row and
+    # its flag both by `replicated_index`)
+    assert len(set(entries)) == len(entries)
     regions = [
         (0, num_owned * tp_size * PAIR_BYTES),
         (layout.q_row_flags_offset, max_num_tokens * PAIR_BYTES),

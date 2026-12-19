@@ -436,6 +436,156 @@ def test_a_token_stores_and_samples_alike_at_every_width(tp_size, widths):
             )
 
 
+#: Launch widths of the queued-launches test: replicated launches back to back
+#: (both halves of their regions in turn) and owner launches between them,
+#: four rounds of them (a race a round may miss).
+QUEUED_WIDTHS = (1, 3, 16, 8, 2, 16, 8, 1) * 4
+#: Spin cycles (`torch.cuda._sleep`) a rank waits ahead of some launches, so
+#: the ranks run their launches out of step.
+SKEW_CYCLES = 2_000_000
+
+
+def _launch_inputs(launch, max_num_tokens, vocab_size, seed):
+    """Launch ``launch``'s own logits, previous ids and per-token arguments
+    (the Markov tables are every launch's): no two launches' candidates
+    alike."""
+    base, (prev_ids, _, _), per_token = _inputs(
+        max_num_tokens, vocab_size, seed + 1000 * launch
+    )
+    return base, prev_ids, per_token
+
+
+def _queued_worker(tp_rank, tp_size, init_method, out_dir, call, widths):
+    """Rank ``tp_rank`` of ``tp_size``: launches of each of ``widths``, each
+    on its own inputs and into its own store, queued back to back with no
+    synchronization between them, this rank spinning ahead of every launch
+    ``i`` with ``(i + tp_rank) % 3 == 0``; every launch's (out, store) saved
+    to ``out_dir``."""
+    torch.cuda.set_device(tp_rank)
+    dist.init_process_group(
+        "gloo", init_method=init_method, rank=tp_rank, world_size=tp_size
+    )
+    try:
+        launches, (w1, w2), position, noise_offset, store_num_tokens = call
+        w1, w2 = _on_dev((w1, w2))
+        vocab_size = launches[0][0].shape[1]
+        shard_size = vocab_size // tp_size
+        vocab_start = tp_rank * shard_size
+        work = poisoned_work(
+            max(widths), vocab_size, tp_size, dist.group.WORLD, tp_rank
+        )
+        staged = []
+        for num_tokens, (base, prev_ids, per_token) in zip(widths, launches):
+            own_logits = base[:num_tokens, vocab_start : vocab_start + shard_size]
+            *token_args, seed = _on_dev(per_token)
+            staged.append(
+                (
+                    own_logits.contiguous().to(DEV),
+                    prev_ids[:num_tokens].to(DEV),
+                    *(tensor[:num_tokens] for tensor in token_args),
+                    seed,
+                    empty_store(store_num_tokens, NUM_Q_CANDIDATES),
+                    torch.empty(num_tokens, dtype=torch.int64, device=DEV),
+                )
+            )
+        torch.cuda.synchronize()
+        dist.barrier()
+        for launch, staged_launch in enumerate(staged):
+            own_logits, prev_ids, temperatures, top_k, top_p, q_row_base = (
+                staged_launch[:6]
+            )
+            seed, store, out = staged_launch[6:]
+            if (launch + tp_rank) % 3 == 0:
+                torch.cuda._sleep(SKEW_CYCLES)
+            dspark_markov_sample_tp(
+                own_logits,
+                prev_ids,
+                w1,
+                w2,
+                out,
+                *store,
+                q_row_base,
+                position,
+                temperatures,
+                top_k,
+                top_p,
+                seed,
+                noise_offset,
+                *work,
+                vocab_start,
+                tp_rank,
+            )
+        torch.cuda.synchronize()
+        results = [
+            (out.clone(), *(tensor.clone() for tensor in store))
+            for *_, store, out in staged
+        ]
+        torch.save(results, os.path.join(out_dir, f"rank{tp_rank}.pt"))
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(n, marks=pytest.mark.multi_gpu(n)) for n in (2, 8)]
+)
+def test_queued_launches_of_their_own_candidates_store_and_sample_their_own(tp_size):
+    """Launches of `QUEUED_WIDTHS`, each on its own logits and previous ids
+    (so no two launches push alike candidates), queued with no
+    synchronization between them and the ranks skewed (some spinning ahead of
+    some launches): a rank already in a later launch pushes into its peers
+    while a slower peer may still read the one before. Every launch's out
+    and store, on every rank, are its own whole-vocab op's bits (every shard
+    starts on a tile at 32768 ids), a replicated launch's and an owner
+    launch's alike."""
+    vocab_size, position, seed = 4 * 8192, 1, 71 + tp_size
+    max_num_tokens = max(QUEUED_WIDTHS)
+    launches = [
+        _launch_inputs(launch, max_num_tokens, vocab_size, seed)
+        for launch in range(len(QUEUED_WIDTHS))
+    ]
+    _, (_, w1, w2), _ = _inputs(max_num_tokens, vocab_size, seed)
+    noise_offset = position * max_num_tokens * vocab_size
+    store_num_tokens = 2 * max_num_tokens + 2
+    call = (
+        [(base.cpu(), prev.cpu(), _on_cpu(args)) for base, prev, args in launches],
+        _on_cpu((w1, w2)),
+        position,
+        noise_offset,
+        store_num_tokens,
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        mp.spawn(
+            _queued_worker,
+            args=(tp_size, f"file://{tmp_dir}/init", tmp_dir, call, QUEUED_WIDTHS),
+            nprocs=tp_size,
+            join=True,
+        )
+        rank_results = [
+            torch.load(os.path.join(tmp_dir, f"rank{tp_rank}.pt"), map_location=DEV)
+            for tp_rank in range(tp_size)
+        ]
+    for launch, (num_tokens, (base, prev_ids, per_token)) in enumerate(
+        zip(QUEUED_WIDTHS, launches)
+    ):
+        *token_args, seed_tensor = per_token
+        ref_out, ref_store, _ = _whole_vocab(
+            base[:num_tokens],
+            (prev_ids[:num_tokens], w1, w2),
+            (*(tensor[:num_tokens] for tensor in token_args), seed_tensor),
+            position,
+            noise_offset,
+            store_num_tokens,
+        )
+        for tp_rank, results in enumerate(rank_results):
+            out, *store = results[launch]
+            assert _same((out, store), (ref_out, ref_store)), (
+                launch,
+                num_tokens,
+                tp_rank,
+            )
+
+
 #: Replays of a captured TP op (`test_graph_replays_...`).
 REPLAYS = 3
 
