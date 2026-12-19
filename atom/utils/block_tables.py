@@ -12,16 +12,42 @@ from atom.utils.h2d import PublicationError, RowPlan
 class _BoundGroupCallback:
     """Cached per-group zero-closure publish callback without pinning ``group``."""
 
-    __slots__ = ("_fn", "_group_ref")
+    __slots__ = ("_fn", "_group_key")
 
-    def __init__(self, fn, group):
+    def __init__(self, fn, group_key: int):
         self._fn = fn
-        self._group_ref = weakref.ref(group)
+        self._group_key = group_key
 
     def __call__(self):
-        group = self._group_ref()
-        if group is not None:
-            self._fn(group)
+        self._fn(self._group_key)
+
+
+def _drop_group_key(cbs: dict, pending: dict, group_key: int) -> None:
+    cbs.pop(group_key, None)
+    pending.pop(group_key, None)
+
+
+def _get_group_callback(
+    cbs: dict[int, _BoundGroupCallback],
+    pending: dict[int, tuple],
+    fn,
+    group,
+) -> tuple[int, _BoundGroupCallback]:
+    """Return ``(id(group), cached_cb)`` for weakrefable and non-weakrefable groups."""
+    group_key = id(group)
+    cb = cbs.get(group_key)
+    if cb is None:
+        if len(cbs) >= 64:
+            for stale in [k for k in cbs if k not in pending]:
+                del cbs[stale]
+        cb = _BoundGroupCallback(fn, group_key)
+        cbs[group_key] = cb
+        try:
+            weakref.finalize(group, _drop_group_key, cbs, pending, group_key)
+        except TypeError:
+            # Non-weakrefable test doubles (e.g. types.SimpleNamespace).
+            pass
+    return group_key, cb
 
 
 def _int32_row(row):
@@ -67,8 +93,8 @@ class BlockTableState:
         self.page_limit = None
         self.checked = None
         self._plain_stages = 0
-        self._plain_pending: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-        self._plain_cbs: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._plain_pending: dict[int, tuple] = {}
+        self._plain_cbs: dict[int, _BoundGroupCallback] = {}
 
     def _acquire(self):
         self.buffer.acquire_write()
@@ -214,8 +240,8 @@ class BlockTableState:
         )
         return dirty, key
 
-    def _commit_plain_published(self, group):
-        pending = self._plain_pending.pop(group, None)
+    def _commit_plain_published(self, group_key: int):
+        pending = self._plain_pending.pop(group_key, None)
         if pending is None:
             return
         stage, gpu, key = pending
@@ -233,11 +259,13 @@ class BlockTableState:
         group.set_count(self.buffer, count if dirty else None)
         if dirty:
             self._plain_stages += 1
-            self._plain_pending[group] = (self._plain_stages, self.buffer.gpu, key)
-            cb = self._plain_cbs.get(group)
-            if cb is None:
-                cb = _BoundGroupCallback(self._commit_plain_published, group)
-                self._plain_cbs[group] = cb
+            group_key, cb = _get_group_callback(
+                self._plain_cbs,
+                self._plain_pending,
+                self._commit_plain_published,
+                group,
+            )
+            self._plain_pending[group_key] = (self._plain_stages, self.buffer.gpu, key)
             group.after_publish(cb)
         return self.buffer.gpu[:count]
 
@@ -310,8 +338,8 @@ class TrackedBlockTableState(BlockTableState):
         self.busy_steps = 0
         self.small_stages = 0
         self.planned_group = None  # the group holding this table's pending plan
-        self._tracked_pending: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-        self._tracked_cbs: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._tracked_pending: dict[int, tuple] = {}
+        self._tracked_cbs: dict[int, _BoundGroupCallback] = {}
 
     def _counting_copy_changes(self, rows, changes, columns, bulk_clear):
         """`BlockTableState._copy_changes`, counting the rows written."""
@@ -523,7 +551,13 @@ class TrackedBlockTableState(BlockTableState):
                     plan = RowPlan(rows, width * self.cpu.itemsize)
             if dirty:
                 self._sending(gpu, count, bounds)
-            self._tracked_pending[group] = (
+            group_key, cb = _get_group_callback(
+                self._tracked_cbs,
+                self._tracked_pending,
+                self._commit_tracked_published,
+                group,
+            )
+            self._tracked_pending[group_key] = (
                 stage,
                 key,
                 plan is not None or not dirty,
@@ -531,10 +565,6 @@ class TrackedBlockTableState(BlockTableState):
                 count,
                 bounds,
             )
-            cb = self._tracked_cbs.get(group)
-            if cb is None:
-                cb = _BoundGroupCallback(self._commit_tracked_published, group)
-                self._tracked_cbs[group] = cb
             group.after_publish(cb)
         group.set_count(self.buffer, count if dirty else None)
         if plan is not None or self.planned_group is group:
@@ -542,10 +572,10 @@ class TrackedBlockTableState(BlockTableState):
         self.planned_group = group if plan is not None else None
         return self.buffer.gpu[:count]
 
-    def _commit_tracked_published(self, group):
-        if self.planned_group is group:
+    def _commit_tracked_published(self, group_key: int):
+        if self.planned_group is not None and id(self.planned_group) == group_key:
             self.planned_group = None
-        pending = self._tracked_pending.pop(group, None)
+        pending = self._tracked_pending.pop(group_key, None)
         if pending is None:
             return
         stage, key, fixed_rows, gpu, count, bounds = pending

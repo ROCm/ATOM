@@ -928,3 +928,65 @@ def test_block_table_two_group_superseding_does_not_commit_prematurely(monkeypat
     tgb.publish()
     assert tracked_state.published == (tracked_buf.gpu, (tracked_state.revision, 4))
     assert np.array_equal(tracked_state.gpu_writes[:4], tracked_state.row_writes[:4])
+
+
+def test_block_table_stage_supports_non_weakrefable_simple_namespace(monkeypatch):
+    """Non-weakrefable test doubles (types.SimpleNamespace) must work as
+    publication_group for both BlockTableState and TrackedBlockTableState."""
+    from types import SimpleNamespace
+
+    import numpy as np
+    import torch
+
+    from atom.model_engine.sequence import new_block_table
+    from atom.utils import CpuGpuBuffer, block_tables
+    from atom.utils.block_tables import block_table_state
+
+    def _ns_group():
+        callbacks = []
+        counts = {}
+        plans = {}
+        return SimpleNamespace(
+            transport="packed",
+            counts=counts,
+            plans=plans,
+            callbacks=callbacks,
+            set_count=lambda buf, count: counts.__setitem__(buf, count),
+            set_row_plan=lambda buf, plan: plans.__setitem__(buf, plan),
+            after_publish=callbacks.append,
+            publish=lambda: [cb() for cb in (callbacks.copy(), callbacks.clear())[0]],
+        )
+
+    # 1. Plain BlockTableState with two SimpleNamespace groups
+    plain_buf = CpuGpuBuffer(4, 4, dtype=torch.int32, device="cpu", pin_memory=False)
+    plain_state = block_table_state(plain_buf)
+    ga, gb = _ns_group(), _ns_group()
+
+    plain_state.prepare([new_block_table([1, 2])], pad_to=2)
+    plain_state.stage(2, ga)
+    plain_state.prepare([new_block_table([3, 4])], pad_to=2)
+    plain_state.stage(2, gb)
+
+    ga.publish()
+    assert plain_state.published is None
+    gb.publish()
+    assert plain_state.published == (plain_buf.gpu, (plain_state.revision, 2))
+
+    # 2. TrackedBlockTableState with two SimpleNamespace groups
+    monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 0)
+    monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 1.0)
+    tracked_buf = CpuGpuBuffer(8, 8, dtype=torch.int32, device="cpu", pin_memory=False)
+    tracked_state = block_table_state(tracked_buf)
+    tracked_state._count_writes(True)
+    tga, tgb = _ns_group(), _ns_group()
+
+    tracked_state.prepare([new_block_table([10, 11]), new_block_table([12])], pad_to=4)
+    tracked_state.stage(4, tga)
+    tracked_state.prepare([new_block_table([20, 21]), new_block_table([22])], pad_to=4)
+    tracked_state.stage(4, tgb)
+
+    tga.publish()
+    assert tracked_state.published is None
+    tgb.publish()
+    assert tracked_state.published == (tracked_buf.gpu, (tracked_state.revision, 4))
+    assert np.array_equal(tracked_state.gpu_writes[:4], tracked_state.row_writes[:4])
