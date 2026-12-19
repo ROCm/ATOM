@@ -574,6 +574,20 @@ def sync_trace():
         hits = producers.get(x)
         return "@" + ",".join("Q%d#%d%s" % h for h in hits) if hits else "@?"
 
+    # Signals are recycled: once a barrier has consumed its dep, the runtime may
+    # hand the same signal to a newer marker, so "dep still 1, producer pending"
+    # can describe the newer use. On one queue the producers its barriers wait
+    # for advance in program order, so a consumed barrier is only a real early
+    # pass if no later barrier on its queue waits for an older producer.
+    later_min = {}  # (qid, idx) -> {producer qid: lowest producer idx after idx}
+    for qid in {k[0] for k in pkts}:
+        acc = {}
+        for idx in sorted((k[1] for k in pkts if k[0] == qid), reverse=True):
+            later_min[(qid, idx)] = dict(acc)
+            for x in pkts[(qid, idx)][1]["deps"]:
+                for hq, hidx, _st in producers.get(x, []):
+                    acc[hq] = min(acc.get(hq, hidx), hidx)
+
     early = []
     for key, q in sorted(queues.items(), key=lambda kv: kv[1]["qid"]):
         if q["w"] <= 16:
@@ -596,6 +610,13 @@ def sync_trace():
             for x in s["deps"]:
                 v, hits = sig_value(x), producers.get(x, [])
                 if state == "C" and (v or any(h[2] == "P" for h in hits)):
+                    lm = later_min.get((q["qid"], idx), {})
+                    if any(h[2] == "P" and lm.get(h[0], h[1]) < h[1] for h in hits):
+                        early.append(
+                            "Q%d#%d dep 0x%x=%s%s [recycled: a later barrier waits"
+                            " for an older producer]" % (q["qid"], idx, x, v, where(x))
+                        )
+                        continue
                     early.append(
                         "Q%d#%d passed dep 0x%x=%s%s" % (q["qid"], idx, x, v, where(x))
                     )

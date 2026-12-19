@@ -24,6 +24,10 @@ honoured the waiting kernel always finds the post already done. A wait that has
 to spin therefore started before its dependency was met: each one is a direct
 observation of the barrier being passed early. The counts are mirrored to pinned
 host memory and printed by a host thread that makes no HIP calls.
+
+ATOM_DUAL_STREAM_DEVICE_FENCE=3 runs the same fence as HIP kernels that, on an
+early pass, also read back the barrier from their own queue and the value of its
+dependency signal at that moment (see stream_fence_hip).
 """
 
 import logging
@@ -36,11 +40,13 @@ import triton
 import triton.language as tl
 
 MODE = int(os.environ.get("ATOM_DUAL_STREAM_DEVICE_FENCE", "0") or 0)
-ENABLED = MODE in (1, 2)
+ENABLED = MODE in (1, 2, 3)
 DETECT = MODE == 2
+PROBE = MODE == 3
 
 _WORDS = 16  # int64 words per counter: 128 B, its own cache line
-_SLOT_WORDS = 4 * _WORDS  # fork count, fork seen, join count, join seen
+# fork count, fork seen, join count, join seen, fork post info, join post info
+_SLOT_WORDS = 6 * _WORDS
 _MAX_SLOTS = 1 << 15  # 16 MiB
 _NEV = 64  # early events kept with their details
 # log layout (int64): kind k in {0 fork, 1 join} at 8k: waits, early, max spins,
@@ -50,6 +56,8 @@ _LOG_WORDS = 32 + 4 * _NEV
 _buf: torch.Tensor | None = None
 _dlog: torch.Tensor | None = None
 _hlog: torch.Tensor | None = None
+_hip = None  # stream_fence_hip.Kernels when PROBE
+_hlog_dev = 0
 _next_slot = 0
 
 
@@ -123,7 +131,15 @@ def _fence_wait_detect(
 
 
 class _Slot:
-    __slots__ = ("fork_cnt", "fork_seen", "idx", "join_cnt", "join_seen")
+    __slots__ = (
+        "fork_cnt",
+        "fork_info",
+        "fork_seen",
+        "idx",
+        "join_cnt",
+        "join_info",
+        "join_seen",
+    )
 
     def __init__(self, idx: int, base: torch.Tensor):
         self.idx = idx
@@ -131,9 +147,27 @@ class _Slot:
         self.fork_seen = base[_WORDS : _WORDS + 1]
         self.join_cnt = base[2 * _WORDS : 2 * _WORDS + 1]
         self.join_seen = base[3 * _WORDS : 3 * _WORDS + 1]
+        self.fork_info = base[4 * _WORDS : 4 * _WORDS + 2]
+        self.join_info = base[5 * _WORDS : 5 * _WORDS + 2]
+
+    def _post(self, cnt, info, kind):
+        if PROBE:
+            _hip.post(cnt.data_ptr(), info.data_ptr(), _dlog.data_ptr(), kind)
+        else:
+            _fence_post[(1,)](cnt, num_warps=1)
 
     def _wait(self, cnt, seen, kind):
-        if DETECT:
+        if PROBE:
+            info = self.join_info if kind else self.fork_info
+            _hip.wait(
+                cnt.data_ptr(),
+                seen.data_ptr(),
+                info.data_ptr(),
+                _dlog.data_ptr(),
+                _hlog_dev,
+                self.idx * 2 + kind,
+            )
+        elif DETECT:
             _fence_wait_detect[(1,)](
                 cnt,
                 seen,
@@ -149,13 +183,13 @@ class _Slot:
             _fence_wait[(1,)](cnt, seen, LANES=64, num_warps=1)
 
     def post_fork(self):
-        _fence_post[(1,)](self.fork_cnt, num_warps=1)
+        self._post(self.fork_cnt, self.fork_info, 0)
 
     def wait_fork(self):
         self._wait(self.fork_cnt, self.fork_seen, 0)
 
     def post_join(self):
-        _fence_post[(1,)](self.join_cnt, num_warps=1)
+        self._post(self.join_cnt, self.join_info, 1)
 
     def wait_join(self):
         self._wait(self.join_cnt, self.join_seen, 1)
@@ -186,14 +220,59 @@ def _report(device: int, hlog: torch.Tensor) -> None:
         )
 
 
+def _report_probe(device: int, hlog: torch.Tensor) -> None:
+    """Counts when they change, and each early pass once, decoded."""
+    from atom.model_ops import stream_fence_hip as fh
+
+    last, shown = None, 0
+    while True:
+        time.sleep(30)
+        v = hlog.tolist()
+        head = v[:17]
+        if head != last:
+            last = head
+            f, j = v[0:4], v[8:12]
+            print(
+                f"K31-FENCE dev={device} slots={_next_slot} fork: waits={f[0]}"
+                f" early={f[1]} max_spins={f[2]} spins={f[3]} | join: waits={j[0]}"
+                f" early={j[1]} max_spins={j[2]} spins={j[3]} | events={v[16]}",
+                flush=True,
+            )
+        n = min(int(v[16]), fh.NEV)
+        while shown < n:
+            ev = v[fh.EV0 + shown * fh.EVW : fh.EV0 + (shown + 1) * fh.EVW]
+            if not ev[63]:
+                break
+            print(f"K31-FENCE-EV dev={device} #{shown} {fh.describe(ev)}", flush=True)
+            shown += 1
+
+
 def reserve(device: torch.device) -> None:
-    """Allocate the zeroed counters; call outside graph capture."""
-    global _buf, _dlog, _hlog
+    """Allocate the zeroed counters; call outside graph capture.
+
+    Model construction runs with a CUDA default device, so the host log names
+    device="cpu" explicitly.
+    """
+    global _buf, _dlog, _hlog, _hip, _hlog_dev
     if _buf is None:
         _buf = torch.zeros(_MAX_SLOTS * _SLOT_WORDS, dtype=torch.int64, device=device)
-        if DETECT:
+        if PROBE:
+            from atom.model_ops import stream_fence_hip as fh
+
+            _hip = fh.Kernels(device)
+            _dlog = torch.zeros(64, dtype=torch.int64, device=device)
+            _hlog = torch.zeros(
+                fh.LOG_WORDS, dtype=torch.int64, device="cpu"
+            ).pin_memory()
+            _hlog_dev = _hip.device_ptr(_hlog)
+            threading.Thread(
+                target=_report_probe, args=(device.index, _hlog), daemon=True
+            ).start()
+        elif DETECT:
             _dlog = torch.zeros(_LOG_WORDS, dtype=torch.int64, device=device)
-            _hlog = torch.zeros(_LOG_WORDS, dtype=torch.int64).pin_memory()
+            _hlog = torch.zeros(
+                _LOG_WORDS, dtype=torch.int64, device="cpu"
+            ).pin_memory()
             threading.Thread(
                 target=_report, args=(device.index, _hlog), daemon=True
             ).start()
