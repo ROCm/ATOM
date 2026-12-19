@@ -160,10 +160,10 @@ def test_sampler_dispatch_and_graceful_fallback(monkeypatch):
 
     # 1. HIP fastpath succeeds -> bypasses softmax and downstream aiter/native.
     sentinel = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
-    monkeypatch.setattr(sampler_mod, "can_use_fused_v41_sampler", lambda *a, **kw: True)
+    monkeypatch.setattr(sampler_mod, "can_use_zero_mat_sampler", lambda *a, **kw: True)
     monkeypatch.setattr(
         sampler_mod,
-        "zero_mat_online_softmax_sample_v129280",
+        "zero_mat_online_softmax_sample",
         lambda *a, **kw: sentinel,
     )
     monkeypatch.setattr(
@@ -179,7 +179,7 @@ def test_sampler_dispatch_and_graceful_fallback(monkeypatch):
     # 2. HIP fastpath returns None (JIT failure) -> falls back to Triton /T + softmax.
     called = []
     monkeypatch.setattr(
-        sampler_mod, "zero_mat_online_softmax_sample_v129280", lambda *a, **kw: None
+        sampler_mod, "zero_mat_online_softmax_sample", lambda *a, **kw: None
     )
     monkeypatch.setattr(
         sampler_mod, "_can_use_fused_temp_softmax", lambda *a, **kw: True
@@ -214,9 +214,9 @@ def test_hip_kernel_source_retains_splitmix64_and_current_stream():
     assert "at::cuda::getCurrentCUDAStream()" in src
 
 
-def test_hip_kernel_source_float_clamp_neg_inf_and_edge_cap_overflow(monkeypatch):
-    """Verify float-domain gap clamp before static_cast<int>, -HUGE_VALF init
-    for all--inf rows, EDGE_CAP overflow sentinel -1 + host fallback, and
+def test_hip_kernel_on_device_overflow_and_zero_host_sync(monkeypatch):
+    """Verify float-domain gap clamp before static_cast<int>, -HUGE_VALF init,
+    100% on-device radix overflow handling (zero .item() host sync), and
     removal of dead parameters."""
     src = v41_sampler._HIP_SRC
     assert "!(gap < 21.25f)" in src
@@ -225,33 +225,272 @@ def test_hip_kernel_source_float_clamp_neg_inf_and_edge_cap_overflow(monkeypatch
     assert "m_local = -HUGE_VALF" in src
     assert "-FLT_MAX" not in src
     assert "s_edge_len > static_cast<uint32_t>(EDGE_CAP)" in src
-    assert "sampled_ids[row] = -1;" in src
+    assert "__float_as_uint" in src
+    assert "__uint_as_float" in src
+    assert "sampled_ids[row] = -1;" not in src
+    wrapper_src = inspect.getsource(v41_sampler.zero_mat_online_softmax_sample)
+    assert ".item()" not in wrapper_src
     for dead in ("draft_ids", "draft_target_probs", "rows_per_req"):
         assert dead not in src
         assert (
             dead
             not in inspect.signature(
-                v41_sampler.zero_mat_online_softmax_sample_v129280
+                v41_sampler.zero_mat_online_softmax_sample
             ).parameters
         )
 
-    # Verify Python wrapper returns None (triggering exact fallback) when the
-    # kernel marks any row with sentinel -1 on EDGE_CAP overflow.
+    # Verify Python wrapper returns sampled_ids directly without syncing host.
     def _fake_launch(_logits, _temps, _ks, _ps, sampled_ids, *_args):
-        sampled_ids.copy_(torch.tensor([7, -1, 3], dtype=torch.int32))
+        sampled_ids.copy_(torch.tensor([7, 42, 3], dtype=torch.int32))
 
     monkeypatch.setattr(
         v41_sampler,
         "_load_extension",
         lambda: SimpleNamespace(launch_zero_mat_online_softmax_sample=_fake_launch),
     )
-    out = v41_sampler.zero_mat_online_softmax_sample_v129280(
+    out = v41_sampler.zero_mat_online_softmax_sample(
         torch.zeros(3, 129280, dtype=torch.bfloat16),
         torch.ones(3, dtype=torch.float32),
         50,
         0.9,
     )
-    assert out is None
+    assert out is not None and torch.equal(
+        out, torch.tensor([7, 42, 3], dtype=torch.int32)
+    )
+
+
+def test_radix_overflow_refinement_matches_exact_sort_oracle():
+    """Bit-exact CPU simulation of the kernel's 4-pass IEEE-754 float radix +
+    2-pass vid selection on EDGE_CAP-overflowing rows (>2048 items in cut_bin),
+    verified against exact sort/cumsum oracle."""
+    import math
+    import struct
+
+    def _f32_to_u32(val: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", float(val)))[0]
+
+    def _u32_to_f32(bits: int) -> float:
+        return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+    def _radix_select(probs: torch.Tensor, top_k: int, top_p: float):
+        # Mirror the exact 4-pass float-bit radix + 2-pass vid selection.
+        v_len = probs.numel()
+        k_lim = top_k if 0 < top_k < v_len else v_len
+        p_f32 = [max(0.0, float(x)) for x in probs.tolist()]
+        u_arr = [_f32_to_u32(p) for p in p_f32]
+
+        pval = 0
+        pmask = 0
+        rk = k_lim
+        rp = top_p
+        strict_m = 0.0
+        for shift in (24, 16, 8, 0):
+            cnt = [0] * 256
+            mass = [0.0] * 256
+            for p, u in zip(p_f32, u_arr):
+                if (u & pmask) == pval:
+                    sub = 255 - ((u >> shift) & 0xFF)
+                    cnt[sub] += 1
+                    mass[sub] += p
+            cum_c = 0
+            cum_m = 0.0
+            csub = 0
+            found = False
+            last_ne = 0
+            last_cc = 0
+            last_cm = 0.0
+            for sub in range(256):
+                c = cnt[sub]
+                m = mass[sub]
+                if c > 0:
+                    last_ne, last_cc, last_cm = sub, cum_c, cum_m
+                k_cross = c > 0 and (cum_c + c >= rk)
+                p_cross = c > 0 and top_p < 1.0 and (cum_m + m >= rp)
+                if k_cross or p_cross:
+                    csub = sub
+                    found = True
+                    break
+                cum_c += c
+                cum_m += m
+            if not found:
+                csub, cum_c, cum_m = last_ne, last_cc, last_cm
+            pval |= (255 - csub) << shift
+            pmask |= 0xFF << shift
+            rk = max(0, rk - cum_c)
+            rp -= cum_m
+            strict_m += cum_m
+            if shift == 0:
+                n_tie = cnt[csub]
+                tau_prob = _u32_to_f32(pval)
+                k_take = min(rk, n_tie)
+                take_tie = k_take
+                if top_p < 1.0:
+                    p_cnt = 0
+                    if rp > 0.0 and tau_prob > 0.0:
+                        f_cnt = math.ceil(rp / tau_prob)
+                        p_cnt = n_tie if f_cnt >= n_tie else max(1, int(f_cnt))
+                        while p_cnt > 1 and (p_cnt - 1) * tau_prob >= rp:
+                            p_cnt -= 1
+                        while p_cnt < n_tie and p_cnt * tau_prob < rp:
+                            p_cnt += 1
+                    elif strict_m == 0.0 and n_tie > 0:
+                        p_cnt = 1
+                    take_tie = min(k_take, p_cnt)
+                    if strict_m == 0.0 and take_tie == 0 and n_tie > 0:
+                        take_tie = 1
+
+        if take_tie == 0:
+            tie_max_id = -1
+        else:
+            hi_cnt = [0] * 256
+            for vid, u in enumerate(u_arr):
+                if u == pval:
+                    hi_cnt[vid >> 9] += 1
+            cum = 0
+            hi_bin = 0
+            rem_rank = take_tie
+            for b, c in enumerate(hi_cnt):
+                if c > 0 and cum + c >= take_tie:
+                    hi_bin = b
+                    rem_rank = take_tie - cum
+                    break
+                cum += c
+            words = [0] * 16
+            for vid in range(hi_bin << 9, min(v_len, (hi_bin + 1) << 9)):
+                if u_arr[vid] == pval:
+                    lo = vid & 511
+                    words[lo >> 5] |= 1 << (lo & 31)
+            tie_max_id = -1
+            for w, mask in enumerate(words):
+                pop = mask.bit_count()
+                if pop >= rem_rank:
+                    seen = 0
+                    for bit in range(32):
+                        if mask & (1 << bit):
+                            seen += 1
+                            if seen == rem_rank:
+                                tie_max_id = (hi_bin << 9) | (w << 5) | bit
+                                break
+                    break
+                rem_rank -= pop
+        kept = {
+            vid
+            for vid, p in enumerate(p_f32)
+            if p > tau_prob or (p == tau_prob and vid <= tie_max_id)
+        }
+        return kept
+
+    def _oracle_select(probs: torch.Tensor, top_k: int, top_p: float):
+        v_len = probs.numel()
+        k_lim = top_k if 0 < top_k < v_len else v_len
+        # Sort by (-prob, vid) for lowest-id tie-breaking.
+        order = sorted(range(v_len), key=lambda i: (-float(probs[i]), i))[:k_lim]
+        if top_p < 1.0:
+            kept = []
+            acc = 0.0
+            for idx in order:
+                kept.append(idx)
+                acc += float(probs[idx])
+                if acc >= top_p:
+                    break
+            return set(kept)
+        return set(order)
+
+    # Case 1: 4096 completely tied tokens (overflows EDGE_CAP=2048).
+    tied = torch.full((4096,), 1.0 / 4096.0, dtype=torch.float32)
+    assert _radix_select(tied, 50, 1.0) == set(range(50))
+    assert _radix_select(tied, -1, 0.5) == set(range(2048))
+    assert _radix_select(tied, 3000, 0.6) == _oracle_select(tied, 3000, 0.6)
+
+    # Case 2: 4096 distinct probabilities inside one narrow bin (overflows EDGE_CAP).
+    torch.manual_seed(7)
+    dense_logits = torch.linspace(0.0, 0.08, 4096, dtype=torch.float32)
+    dense_logits = dense_logits[torch.randperm(4096)]
+    dense_probs = dense_logits.softmax(dim=-1)
+    assert _radix_select(dense_probs, 2500, 1.0) == _oracle_select(
+        dense_probs, 2500, 1.0
+    )
+    assert _radix_select(dense_probs, -1, 0.75) == _oracle_select(dense_probs, -1, 0.75)
+
+
+def test_fused_temp_softmax_config_and_arch_default(monkeypatch):
+    """_fused_temp_softmax_config scales BLOCK_V/num_warps with vocab size,
+    and ATOM_FUSED_TEMP_SOFTMAX defaults on for gfx1250 and off elsewhere."""
+    assert sampler_mod._fused_temp_softmax_config(1024) == (2048, 4, 2)
+    assert sampler_mod._fused_temp_softmax_config(4096) == (8192, 8, 2)
+    assert sampler_mod._fused_temp_softmax_config(129280) == (16384, 16, 2)
+
+    monkeypatch.delenv("ATOM_FUSED_TEMP_SOFTMAX", raising=False)
+    monkeypatch.setattr(envs, "_runs_on_gfx1250", lambda: True)
+    assert envs.ATOM_FUSED_TEMP_SOFTMAX is True
+    monkeypatch.setattr(envs, "_runs_on_gfx1250", lambda: False)
+    assert envs.ATOM_FUSED_TEMP_SOFTMAX is False
+    monkeypatch.setenv("ATOM_FUSED_TEMP_SOFTMAX", "1")
+    assert envs.ATOM_FUSED_TEMP_SOFTMAX is True
+
+
+def _is_gfx1250_gpu() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    return envs._runs_on_gfx1250()
+
+
+@pytest.mark.skipif(
+    not _is_gfx1250_gpu(), reason="Requires MI455X (gfx1250) GPU for HIP JIT kernel"
+)
+def test_gfx1250_hip_sampler_kernel_e2e():
+    """Compile and execute _HIP_SRC via _load_extension() on gfx1250 covering
+    greedy, tied rows, tiny temp, all--inf, top-k/top-p, EDGE_CAP overflow,
+    and zero host-sync enforcement."""
+    mod = v41_sampler._load_extension()
+    assert mod is not None
+    device = torch.device("cuda")
+    v = v41_sampler.V41_VOCAB_SIZE
+
+    # Build 6 adversarial rows:
+    # 0: greedy with tied max at ids 17 and 500 -> must pick lowest id 17
+    # 1: all-equal flat logits (129280-way tie, overflows EDGE_CAP=2048) with top_k=50
+    # 2: tiny temp (1e-5) with large logit span (exercises float gap clamp)
+    # 3: all -inf row -> must return 0 without NaN
+    # 4: narrow dense top-k/top-p row (>3000 items in bin 0/1, overflows EDGE_CAP)
+    # 5: standard peaked distribution with top_k=10, top_p=0.9
+    logits = torch.full((6, v), -10.0, dtype=torch.bfloat16, device=device)
+    logits[0, 17] = 5.0
+    logits[0, 500] = 5.0
+    logits[1, :] = 1.0
+    logits[2, 1234] = 80.0
+    logits[2, 5678] = -80.0
+    logits[3, :] = -float("inf")
+    logits[4, :3072] = torch.linspace(
+        1.0, 0.99, 3072, dtype=torch.bfloat16, device=device
+    )
+    logits[5, :10] = torch.linspace(6.0, 2.0, 10, dtype=torch.bfloat16, device=device)
+
+    temps = torch.tensor(
+        [1e-6, 1.0, 1e-5, 1.0, 1.0, 0.8], dtype=torch.float32, device=device
+    )
+    top_ks = torch.tensor([50, 50, 50, 50, 2500, 10], dtype=torch.int32, device=device)
+    top_ps = torch.tensor(
+        [1.0, 1.0, 0.9, 0.9, 0.95, 0.9], dtype=torch.float32, device=device
+    )
+
+    # Verify zero host synchronization during kernel launch.
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        out = v41_sampler.zero_mat_online_softmax_sample(
+            logits, temps, top_ks, top_ps, rng_seed=42
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+    assert out is not None
+    ids = out.cpu().tolist()
+    assert ids[0] == 17  # greedy lowest-id tie break
+    assert 0 <= ids[1] < 50  # flat row top_k=50 exact lowest-id prefix
+    assert ids[2] == 1234  # tiny temp sharp peak, no OOB LDS
+    assert ids[3] == 0  # all--inf row safe fallback
+    assert 0 <= ids[4] < 2500  # overflow dense bin top_k=2500 support
+    assert 0 <= ids[5] < 10  # standard peaked top_k=10 support
 
 
 def test_triton_softmax_all_neg_inf_first_tile_no_nan():

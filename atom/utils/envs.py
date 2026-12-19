@@ -1091,9 +1091,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with vocab size 129280; falls back gracefully otherwise. Set to "0" to disable.
     "ATOM_FUSED_V41_SAMPLER": lambda: _flag_env("ATOM_FUSED_V41_SAMPLER", "1"),
     # Enable Triton fused temperature-scaling + FP32 softmax in Sampler's
-    # top-k/top-p path for general vocab sizes / architectures. Set to "0" to
-    # revert to separate PyTorch division + softmax.
-    "ATOM_FUSED_TEMP_SOFTMAX": lambda: _flag_env("ATOM_FUSED_TEMP_SOFTMAX", "1"),
+    # top-k/top-p path. Defaults on for measured gfx1250 targets and off
+    # elsewhere until benchmarked; set to "1" / "0" to override explicitly.
+    "ATOM_FUSED_TEMP_SOFTMAX": lambda: _flag_env(
+        "ATOM_FUSED_TEMP_SOFTMAX", "1" if _runs_on_gfx1250() else "0"
+    ),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft
