@@ -131,6 +131,9 @@ class Runner:
         file only) replaces individual fields.
         """
         image = self.catalog.images[key]
+        # A build with no explicit local tag belongs to the ref at which
+        # it was defined. Only the final selection can invalidate it.
+        implicit_ref = image.ref
         for value in (self.site.images.get(key), self.opts.images.get(key)):
             if isinstance(value, str) and value.startswith("@"):
                 other = self.catalog.images.get(value[1:])
@@ -139,10 +142,19 @@ class Runner:
                         f"--image {key}={value}: no image {value[1:]!r}"
                     )
                 image = dataclasses.replace(other, key=key)
-            elif isinstance(value, str):
-                image = dataclasses.replace(image, ref=value)
-            elif isinstance(value, dict):
+                implicit_ref = image.ref
+                continue
+            if isinstance(value, str):
+                value = {"ref": value}
+            if isinstance(value, dict):
+                # A site's own build need not produce the catalog's local tag.
+                if "build" in value and "build_ref" not in value:
+                    value = {**value, "build_ref": None}
                 image = dataclasses.replace(image, **value)
+                if "build" in value:
+                    implicit_ref = image.ref
+        if image.build and not image.build_ref and image.ref != implicit_ref:
+            image = dataclasses.replace(image, build=None)
         return image
 
     def container(self, image: Image) -> str:
@@ -286,7 +298,25 @@ class Runner:
         name = self.container(image)
         r = self.docker(host, ["image", "inspect", "--format", "{{.Id}}", image.ref])
         if not r.ok:
-            hint = f" or build it: {image.build}" if image.build else ""
+            hint = ""
+            # A plain CLI ref would replace a CLI alias and lose its mounts
+            # and environment. Building the exact tag needs no override.
+            cli_alias = self.opts.images.get(image.key, "").startswith("@")
+            needs_override = image.build_ref and image.build_ref != image.ref
+            if image.build and not (cli_alias and needs_override):
+                where = ""
+                # An alias keeps the destination key, so match the command.
+                if any(
+                    img.build == image.build for img in self.catalog.images.values()
+                ):
+                    where = " from the ATOM repository root on the GPU host"
+                if needs_override:
+                    hint = (
+                        f". For a local alternative, run `{image.build}`{where} and retry "
+                        f"with `--image {image.key}={image.build_ref}`"
+                    )
+                else:
+                    hint = f" or build it{where}: {image.build}"
             raise Skip(
                 f"image {image.ref} is not on {host.name}: `docker pull {image.ref}`{hint}"
             )
