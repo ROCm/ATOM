@@ -16,6 +16,7 @@ from test_lmcache_mp import (  # noqa: F401
     _install_salt_adapters,
     _SaltKey,
     _WorkerAdapter,
+    _WorkerFuture,
     fake_lmcache_modules,
 )
 from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client
@@ -299,7 +300,7 @@ def test_fences_reuse_events_and_retire_them_after_the_record_limit(monkeypatch)
     fresh = fences.record()
     assert _FakeEvent.created == 3 and fresh is not events[0]
     assert fences._retired == [events[0]]
-    fences.release_retired()
+    assert fences.release_retired() == [events[0]]
     assert fences._retired == []
 
 
@@ -598,6 +599,126 @@ def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
         worker.close()
 
 
+# ── ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: no IPC event dies on the step path ──
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("switch", [False, True])
+def test_an_inline_worker_reuses_its_fences_only_with_the_switch(monkeypatch, switch):
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
+    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", switch)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
+    busy = _Stream()
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: busy)
+    _FakeEvent.created = 0
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker.chunk_size = 8
+    worker._start_transfer_thread(0)
+    assert worker._transfer is None
+    if not switch:
+        assert worker._fences is None and worker._held is None
+        return
+    slots = len(worker._fences._events)
+    fences = [worker._producer_fence() for _ in range(slots + 1)]
+    assert _FakeEvent.created == slots
+    assert fences[slots] is fences[0]
+    # A fence replaced after its record limit is held at the step boundary,
+    # not let go (and destroyed) on the step path.
+    first = fences[0]
+    del fences
+    for _ in range(slots * transfer_thread._FENCE_MAX_RECORDS):
+        worker._producer_fence()
+    worker.get_finished()
+    assert any(held is first for held in worker._held)
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_an_adapter_that_records_its_own_events_keeps_fresh_fences(monkeypatch):
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
+    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker._adapter._producer_events = object()
+    worker._start_transfer_thread(0)
+    assert worker._fences is None and worker._held is not None
+
+
+class _Held:
+    """Stands for a finished future or a replaced fence."""
+
+
+class _Stream:
+    idle = False
+
+    def query(self):
+        return self.idle
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
+    monkeypatch,
+):
+    import weakref
+
+    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    stream = _Stream()
+    monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(mp_worker, "_HELD_IDLE_BATCH", 2)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker.chunk_size = 8
+    replaced = [_Held()]
+    worker._fences = SimpleNamespace(release_retired=lambda: replaced[:1])
+
+    # A save that lands is reported as before, and its future is kept.
+    future = _WorkerFuture()
+    worker._pending_saves["save:1"] = mp_worker._PendingSave(
+        completion="1", future=future, start=0, end=8
+    )
+    # A pre-submit drop (no future) settles too, and is not held.
+    worker._pending_saves["save:2"] = mp_worker._PendingSave(
+        completion="2", future=None, start=0, end=8
+    )
+    future.ready = True
+    assert worker.get_finished().finished_saving == {"1", "2"}
+    assert list(worker._held) == [replaced[0], future]
+    lmcache = [future]  # LMCache still holds it until its next submission
+    gone = [weakref.ref(future), weakref.ref(replaced[0])]
+    del future
+    replaced.clear()
+
+    worker.get_finished()  # busy stream: nothing dies
+    assert len(worker._held) == 2
+    stream.idle = True
+    worker.get_finished()  # idle: only what nothing else holds
+    assert gone[1]() is None and gone[0]() is not None
+    lmcache.clear()
+    worker.get_finished()
+    assert gone[0]() is None and not worker._held
+
+    # Past the cap a busy stream drops back to the cap, however many arrive.
+    stream.idle = False
+    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_CAP", 2)
+    for _ in range(3):
+        worker._held.extend(_Held() for _ in range(4))
+        worker.get_finished()
+        assert len(worker._held) == 2
+    # An idle boundary drops _HELD_IDLE_BATCH, or back to the cap past it.
+    stream.idle = True
+    worker._held.extend(_Held() for _ in range(3))
+    worker.get_finished()
+    assert len(worker._held) == 2
+    for _ in range(3):
+        worker._held.extend(_Held() for _ in range(12))
+        worker.get_finished()
+        assert len(worker._held) == 2
+    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_CAP", 8)
+    worker._held.extend(_Held() for _ in range(3))
+    worker.get_finished()
+    assert len(worker._held) == 3
+
+
 # ── scheduler: emit a chunk's save in the step that computes it ─────────
 
 
@@ -669,6 +790,85 @@ def test_idle_build_does_not_reuse_the_previous_steps_note():
     sched.update_state_after_alloc(seq2)
     # An idle-path build (no note, no forward) sees only computed tokens.
     assert _saves(sched.build_connector_meta()) == []
+
+
+def test_deferred_decode_save_leaves_a_same_step_prefill_save_alone():
+    """`OFFLOAD_MP_DEFER_DECODE_SAVE` holds the save of a request whose prompt
+    earlier forwards computed, not the same-step save of its last chunk."""
+    sched = _same_step_scheduler()
+    sched._hold_decode_saves = True  # what `__init__` sets with the switch on
+    seq = _prefill_seq()
+    seq.status = SequenceStatus.RUNNING
+    sched.update_state_after_alloc(seq)
+    sched.note_scheduled_tokens({seq.id: seq}, [16])  # the whole prompt
+    (save,) = _saves(sched.build_connector_meta())
+    assert save.is_last_prefill and save.after_forward
+    assert sched._perf_counters["save_deferred_steps"] == 0
+
+    decoding = _prefill_seq(sid=8)
+    decoding.status = SequenceStatus.RUNNING
+    decoding.num_cached_tokens = 16
+    sched.update_state_after_alloc(decoding)
+    sched.note_scheduled_tokens({decoding.id: decoding}, [1])  # a decode step
+    assert _saves(sched.build_connector_meta()) == []
+    assert sched._perf_counters["save_deferred_steps"] == 1
+
+
+def test_a_held_decode_save_never_blocks_preemption():
+    """A request holding its save (`OFFLOAD_MP_DEFER_DECODE_SAVE`) whose next
+    decode needs a block the pool lacks is preempted, not refused every step
+    (an engine hang); the held save goes with its blocks."""
+    from conftest import MockConfig
+    from test_scheduler import _OffloadMixinStub
+
+    from atom.kv_transfer.offload.mp import connector as mp_connector
+    from atom.model_engine.scheduler import Scheduler
+    from atom.model_engine.sequence import Sequence
+
+    mp = _same_step_scheduler()
+    mp._same_step_save = False
+    mp._hold_decode_saves = True  # what `__init__` sets with the switch on
+    shell = mp_connector.LMCacheMPConnectorScheduler.__new__(
+        mp_connector.LMCacheMPConnectorScheduler
+    )
+    shell._impl = mp
+    sched = Scheduler(MockConfig(num_kvcache_blocks=1, kv_cache_block_size=4))
+    seq = Sequence([11, 12, 13, 14], 4)
+    sched.add(seq)
+    sched.schedule()  # prefill: the prompt fills the pool
+    seq.num_cached_tokens = seq.num_prompt_tokens
+    seq.append_token(15)
+    mp.update_state_after_alloc(seq)
+    assert _saves(mp.build_connector_meta()) == []  # held while it decodes
+
+    class _Connector(_OffloadMixinStub):
+        _do_load = False
+
+        def should_defer_free(self, s):
+            return shell.should_defer_free(s)
+
+        def release_stalled_save(self, s):
+            shell.release_stalled_save(s)
+
+        def build_connector_meta(self):
+            return None
+
+    sched.kv_connector = _Connector()
+    sched.schedule()  # the decode needs a second block
+    assert seq.status == SequenceStatus.WAITING
+    assert str(seq.id) not in mp._save_tracker  # no save reads freed blocks
+
+
+def test_the_vllm_plugin_keeps_the_decode_save_switch_off(monkeypatch):
+    """The plugin's requests (`SeqView`) carry no ATOM status or leave reason:
+    its MP scheduler leaves the switch off rather than read them."""
+    plugin = pytest.importorskip("atom.plugin.vllm.kv_transfer.plugin_schedulers")
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
+    monkeypatch.setattr(
+        mp_scheduler, "_make_scheduler_adapter", lambda *a, **k: _Adapter(_Client(0))
+    )
+    assert mp_scheduler.LMCacheMPConnectorScheduler(_config())._hold_decode_saves
+    assert not plugin.PluginMPScheduler(_config())._hold_decode_saves
 
 
 def test_note_is_ignored_when_same_step_saves_are_off():

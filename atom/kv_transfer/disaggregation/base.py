@@ -131,6 +131,9 @@ class KVConnectorSchedulerBase(ABC):
     chunk_size: int = 0
     lowers_hbm_hit_to_chunk: bool = False
     supports_early_load: bool = False
+    # Whether the tier saves state images on its chunk grid (the anchor floor,
+    # `ATOM_SCHED_ANCHOR_TIER_CHUNK`, reads it after `bind_block_manager`).
+    saves_state_images: bool = False
 
     def lookup_ready(self, seq: Any) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip."""

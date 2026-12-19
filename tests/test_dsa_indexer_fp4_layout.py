@@ -103,7 +103,10 @@ def test_builder_and_staging_preserve_bytes_across_batches(
     allocated_scale.copy_(scale_cache)
     cache, scale_cache = allocated_cache, allocated_scale
     builder = SimpleNamespace(
-        model_runner=SimpleNamespace(block_size=64), device="cpu", block_table_cols=4
+        model_runner=SimpleNamespace(block_size=64),
+        device="cpu",
+        block_table_cols=4,
+        _fp4_stage_rows=False,
     )
     meta = SimpleNamespace()
     previous = None
@@ -281,3 +284,102 @@ def test_mfma_scale_offsets_are_page_local(page):
     offsets = fp4_scale_byte(page * 64 + rows, chunks)
     assert torch.equal(offsets, page * 256 + fp4_scale_byte(rows, chunks))
     assert torch.equal(offsets.flatten().sort().values, torch.arange(256) + page * 256)
+
+
+@pytest.mark.parametrize(
+    "layout, row_of, supported, fused",
+    [
+        ("mfma", torch.zeros(64, dtype=torch.int32), True, True),
+        ("mfma", None, True, False),  # ATOM_DCP_FP4_INDEX_STAGE_FUSED off
+        ("mfma", torch.zeros(64, dtype=torch.int32), False, False),
+        ("preshuffle", torch.zeros(64, dtype=torch.int32), True, False),
+    ],
+)
+def test_prefill_index_cache_takes_the_fused_staging_only_where_it_applies(
+    monkeypatch, layout, row_of, supported, fused
+):
+    """`_index_cache` stages a DCP prefill's FP4 keys through `fp4_stage` when
+    the builder published `dcp_indexer_fp4_stage_row_of` and the planes are
+    the OPUS ones, else through the reference staging."""
+    from aiter_stub import atom_under_stubs
+
+    with atom_under_stubs() as load:
+        forward = load("atom.model_ops.indexer.indexer_forward")
+    calls = []
+    for name, value in {
+        "IndexCache": lambda *a: a,
+        "get_current_atom_config": lambda: SimpleNamespace(kv_cache_block_size=64),
+        "get_dcp_world_size": lambda: 8,
+        "fp4_stage": SimpleNamespace(supports=lambda *a: supported),
+        "_dcp_stage_indexer_fp4_mfma_fused": lambda *a: calls.append("fused")
+        or ("k", "s"),
+        "_dcp_stage_indexer_fp4_prefill": lambda *a: calls.append("reference")
+        or ("k", "s"),
+    }.items():
+        monkeypatch.setattr(forward, name, value)
+    indexer = SimpleNamespace(
+        _indexer_fp4=True,
+        k_cache=SimpleNamespace(kv_cache_scale="scales"),
+        _index_cache_layout=layout,
+    )
+    meta = SimpleNamespace(dcp_indexer_fp4_stage_row_of=row_of)
+    assert forward._index_cache(indexer, "keys", meta, True) == (
+        "k",
+        "s",
+        64,
+        layout,
+    )
+    assert calls == ["fused" if fused else "reference"]
+
+
+@pytest.mark.parametrize(
+    "flag, layout, want",
+    [("1", "mfma", True), ("0", "mfma", False), ("1", "preshuffle", False)],
+)
+def test_fp4_stage_takes_the_switch_and_the_mfma_layout(
+    monkeypatch, flag, layout, want
+):
+    """The builder's gate (`fp4_stage.enabled`), on the CPU job too: the
+    compile-only test of it runs only where the GPU workflow does."""
+    from aiter_stub import atom_under_stubs
+
+    with atom_under_stubs() as load:
+        fp4_stage = load("atom.model_ops.indexer.fp4_stage")
+    monkeypatch.setenv("ATOM_DCP_FP4_INDEX_STAGE_FUSED", flag)
+    assert fp4_stage.enabled(layout) is want
+
+
+@pytest.mark.parametrize(
+    "fp4, dcp, flag, layout, staged",
+    [
+        (True, 8, "1", "mfma", True),
+        (True, 8, "0", "mfma", False),
+        (True, 8, "1", "preshuffle", False),
+        (True, 1, "1", "mfma", False),
+        (False, 8, "1", "mfma", False),
+    ],
+)
+def test_the_builder_stages_a_dcp_fp4_prefill_only_where_the_gate_says(
+    monkeypatch, fp4, dcp, flag, layout, staged
+):
+    """`AiterMLAMetadataBuilder._init_dcp_fp4_staging`: an FP4 index cache
+    under DCP builds the row-swizzle table, and stages through `fp4_stage` (its
+    kernels warmed) only with the switch on and the MFMA layout."""
+    from aiter_stub import atom_under_stubs
+
+    with atom_under_stubs() as load:
+        aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+        fp4_stage = load("atom.model_ops.indexer.fp4_stage")
+    warmed = []
+    monkeypatch.setattr(aiter_mla, "fp4_stage", fp4_stage)
+    monkeypatch.setattr(fp4_stage, "warmup", warmed.append)
+    monkeypatch.setattr(aiter_mla, "decompose_slots_triton", lambda *a: None)
+    monkeypatch.setenv("ATOM_DCP_FP4_INDEX_STAGE_FUSED", flag)
+    builder = SimpleNamespace(_indexer_fp4=fp4, dcp_world_size=dcp, device="cpu")
+    runner = SimpleNamespace(
+        block_size=64, config=SimpleNamespace(index_cache_layout=layout)
+    )
+    aiter_mla.AiterMLAMetadataBuilder._init_dcp_fp4_staging(builder, runner)
+    assert (builder._fp4_scale_row_lut is not None) is (fp4 and dcp > 1)
+    assert builder._fp4_stage_rows is staged
+    assert warmed == (["cpu"] if staged else [])

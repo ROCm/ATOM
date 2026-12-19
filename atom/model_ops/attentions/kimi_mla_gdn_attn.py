@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import math
 
 import numpy as np
@@ -147,6 +148,39 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     def spec_honours_state_fork(self) -> bool:
         # K3's KDA forward reads the fork table; glm5_next's does not.
         return self.model_runner.hf_text_config.model_type == "kimi_linear"
+
+    @functools.cached_property
+    def _kda_off_main(self) -> bool:
+        """Whether Kimi-K3.1's prefill may leave main's path: the tile conv and
+        FlashKDA on the fp32 state pool. Measured on Kimi-K3.1 only (its MLA
+        layers carry a DSA indexer), so Kimi-K3 and GLM-5.3-Flash keep main's
+        path."""
+        runner = self.model_runner
+        return (
+            runner.hf_text_config.model_type == "kimi_linear"
+            and runner.has_mla_indexer
+            and self._state_dtypes()[1] == torch.float32
+        )
+
+    def _kda_route(self, gdn_metadata) -> str:
+        """This step's KDA prefill route (`kimi_k3.model._kda_route`), set on
+        its GDN metadata by `finish_prefill`. A state fork reads one
+        slot and writes another, and interior checkpoints the builder could
+        not cut need the heads' final states: both keep main's path."""
+        if not self._kda_off_main or gdn_metadata.has_state_fork:
+            return "main"
+        ckpt = gdn_metadata.ssm_checkpoints or {}
+        if "kda_tokens" in ckpt:
+            return "split" if "kda_split" in ckpt else "main"
+        return "paged"
+
+    def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
+        super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
+        md = attn_metadata.gdn_metadata
+        if md is not None:
+            # Kimi's own attribute: the shared GDN metadata declares no field
+            # for it, and the model reads it with main's as the default.
+            md.kda_route = self._kda_route(md)
 
     def _module_kinds(self, module) -> tuple:
         """Two row spaces: the MLA pool's rows, and the KDA state slots.
@@ -459,8 +493,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         """Whether a checkpoint inside a prefill forward is written in it.
 
         `chunk_kimi_delta_attn` returns only the final state, so K3's forward
-        re-runs each interior target's head instead (`_checkpoint_targets`);
-        GLM-5.3's linear attention writes none. Without it the scheduler cuts
+        re-runs each interior target's head instead (`_checkpoint_targets`),
+        or, on Kimi-K3.1's fp32 pool, cuts the recurrence at it
+        (`kda_ckpt_split`); GLM-5.3's linear attention writes none. Without it the scheduler cuts
         the prefill at every checkpoint, and a prompt pays a second step for
         its prompt-end anchor. Not under PP: the scratch slot is handed back two
         scheduler passes after its forward, which no midstep path has checked
@@ -487,8 +522,10 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         forward's tokens before the target.
 
         Interior SSM images use the head re-run's final state, converted by
-        the shared checkpoint writer to the pool dtype (`ATOM_GDN_SSM_DTYPE`).
-        End targets copy the settled runtime state. PAGE storage and restore
+        the shared checkpoint writer to the pool dtype (`ATOM_GDN_SSM_DTYPE`),
+        or, where the builder cuts the recurrence at them (Kimi-K3.1 on an fp32
+        pool, `kda_ckpt_split`), the runtime state the block ending there left,
+        copied as an end target. End targets copy the settled runtime state. PAGE storage and restore
         preserve those slot bytes exactly. Both pool dtypes are named in the
         layout id, so a build that changed either cannot read another's images.
         """
@@ -551,6 +588,17 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             self.ring_planner.plan_checkpoints(found)
         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
         head_ranges = rows.pop("head_ranges", ())
+        split = None
+        if (
+            head_ranges
+            and self._kda_off_main
+            and not any(int(src) >= 0 for src in batch.state_fork_srcs)
+        ):
+            from atom.model_ops.kimi_k3.kda_ckpt_split import plan_checkpoint_split
+
+            split = plan_checkpoint_split(found, batch)
+            if split is not None:
+                rows.update(split.values)
         # One small metadata transfer; token-sized ranges are built on the device.
         packed = torch.tensor(
             [value for values in rows.values() for value in values],
@@ -561,6 +609,11 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         for name, values in rows.items():
             result[name] = packed[offset : offset + len(values)]
             offset += len(values)
+        if split is not None:
+            # The heads stay in the transfer; a split step does not read them.
+            result["kda_split"] = split.bind(
+                {name: result.pop(name) for name in split.values}
+            )
         if head_ranges:
             result["kda_tokens"] = torch.cat(
                 [torch.arange(sum(batch.num_scheduled_tokens), device=self.device)]
@@ -923,34 +976,50 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         return built
 
     @property
+    def prefill_token_graph_sizes(self) -> tuple[int, ...] | None:
+        """A sparse model's (Kimi-K3.1): 256, 512, then every 256 rows from
+        1024 to 1536. Past that a graph saves a prefill little (4% to 9% at
+        2049 and 2304 new rows, TP8 + DCP8) for KV it costs: each bucket's
+        graphs, and a pool that grows with the largest
+        (`_prefill_token_graph_overhead`). None for a dense one: the default."""
+        return (256, 512, 1024, 1280, 1536) if self.is_sparse else None
+
+    @property
     def supports_token_graph(self) -> bool:
-        """Every launch outside the model's eager regions -- the KDA recurrence
-        and the MLA prefill core -- is sized by the token count alone, so a
-        prefill may pad to a recorded token-graph bucket. The regions
-        (`_kda_recurrence`, `attention_mla._mla_prefill_core`) run the whole
-        bucket too. A pad row belongs to no request: its batch id and KV slot
-        are -1, it lies past every request's `cu_seqlens` (a padding request
-        there is zero long), and the KDA metadata names the requests' rows and
-        state slots alone. Their kernels skip it.
+        """Every launch outside the model's eager regions -- the KDA recurrence,
+        the MLA prefill core, a sparse layer's DSA indexer and attention -- is
+        sized by the token count alone, so a prefill may pad to a recorded
+        token-graph bucket. The dense regions (`_kda_recurrence`,
+        `attention_mla._mla_prefill_core`) run the whole bucket. A pad row
+        belongs to no request: its batch id and KV slot are -1, it lies past
+        every request's `cu_seqlens` (a padding request there is zero long),
+        and the KDA metadata names the requests' rows and state slots alone.
+        Their kernels skip it. The sparse regions (`sparse_attn_indexer`,
+        `base_attention._attention_live_rows`) run the scheduled rows alone,
+        which is all a sparse step's metadata covers.
 
         Not under DP: a decoding or idle rank would replay the prefill
         recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
-        prefill alone. Only while the model opted every MLA layer of its own
-        into the prefill split (`MLAAttention.split_prefill_recording`, which
-        Kimi-K3 sets) and each can take it
-        (`MLAAttention.prefill_split_supported`: no sparse layer, PCP or
-        ``ATOM_USE_TRITON_GEMM``). Any other layer would run as one region,
-        which cannot serve a padded bucket: `forward_impl` takes no live row
-        count, so its FP8 prefill attention would quantize the bucket's pad
-        rows with the step's. A sparse layer's DSA indexer is besides no
-        eager region and returns on the recording's dummy step, so a replay
-        would attend with a stale top-k. So no model on this builder with a
-        sparse MLA layer records: Kimi-K3.1, whose layers opt in but all carry
-        a DSA indexer, and GLM-5.3-Flash, whose layers are all sparse and opt
-        nothing in. A drafter's layers, numbered past the target's
-        (`layer_offset`), do not count: the recording runs the target alone."""
+        prefill alone. Nor under PCP, whose dummy recording leaves out the live
+        step's query split and merge (`MLAAttention.prefill_split_supported`
+        leaves PCP to this check). Only while the model opted every MLA
+        layer of its own in (`MLAAttention.split_prefill_recording`) and each
+        dense one can take the prefill split
+        (`MLAAttention.prefill_split_supported`: no ``o_proj`` inside it, no
+        ``ATOM_USE_TRITON_GEMM``).
+        Any other dense layer would run as one region, which cannot serve a
+        padded bucket: `forward_impl` takes no live row count, so its FP8
+        prefill attention would quantize the bucket's pad rows with the step's.
+        Kimi-K3 opts every layer in; Kimi-K3.1, whose layers all carry a DSA
+        indexer, every layer whose query is unscaled, the rows its attention
+        cuts; GLM-5.3-Flash, whose layers are all sparse, none. A drafter's
+        layers, numbered past the target's (`layer_offset`), do not count: the
+        recording runs the target alone."""
         config = self.model_runner.config
-        if config.parallel_config.data_parallel_size != 1:
+        if (
+            config.parallel_config.data_parallel_size != 1
+            or config.prefill_context_parallel_size > 1
+        ):
             return False
         target_layers = config.hf_config.num_hidden_layers
         sfc = config.compilation_config.static_forward_context
@@ -961,7 +1030,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             and impl.layer_num < target_layers
         ]
         return bool(target_mla) and all(
-            impl.split_prefill_recording and impl.prefill_split_supported()
+            impl.split_prefill_recording
+            and (impl.is_sparse_mla or impl.prefill_split_supported())
             for impl in target_mla
         )
 

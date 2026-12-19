@@ -47,6 +47,7 @@ def _metadata():
         max_seqlen_q=1,
         causal=True,
         run_sparse=False,
+        dsa_row_parallel=None,
     )
     for name in WORK_PLAN:
         setattr(meta, name, torch.zeros(1, dtype=torch.int32))
