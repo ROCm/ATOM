@@ -20,7 +20,12 @@ One phase per run (argv side_ar):
   shared expert does. An early release then desynchronises the counters, and
   the phase stalls. A stall is reported after `stall` seconds without progress.
 
-usage: k31_barrier_probe_car.py <seconds> <side_ar 0|1> [layers=16] [stall=120]
+usage: k31_barrier_probe_car.py <seconds> <side_ar 0|1> [layers=16] [stall=120] [sync_every=0]
+
+sync_every=N: the host waits for the GPU every N steps, as the server does each
+step (sampling), so every queue drains and the next graph's packets are written
+while its command processor sits idle at the write index. v1/v2 ran 64 batches
+ahead and never let a queue go idle; neither caught an early release.
 """
 
 import multiprocessing as mp
@@ -32,7 +37,7 @@ WORLD = 8
 HIDDEN = 7168
 
 
-def rank_main(rank, seconds, layers, stall, side_ar, port, q):
+def rank_main(rank, seconds, layers, stall, side_ar, port, q, sync_every=0):
     sys.path.insert(0, os.getcwd())
     import torch
 
@@ -123,6 +128,9 @@ def rank_main(rank, seconds, layers, stall, side_ar, port, q):
                 gd.replay()
                 gt.replay()
                 steps += 1
+                if sync_every and steps % sync_every == 0:
+                    torch.cuda.synchronize()
+                    last = time.time()
             e = torch.cuda.Event()
             e.record()
             evs.append(e)
@@ -140,8 +148,8 @@ def rank_main(rank, seconds, layers, stall, side_ar, port, q):
                 break
         if stalled:
             q.put(
-                "K31-PROBE-CAR rank=%d side_ar=%d STALL steps_enqueued=%d after %.0fs"
-                % (rank, side_ar, steps, time.time() - t0)
+                "K31-PROBE-CAR rank=%d side_ar=%d sync=%d STALL steps_enqueued=%d after %.0fs"
+                % (rank, side_ar, sync_every, steps, time.time() - t0)
             )
             os._exit(3)  # the GPU is wedged; nothing more to learn in-process
         torch.cuda.synchronize()
@@ -151,10 +159,11 @@ def rank_main(rank, seconds, layers, stall, side_ar, port, q):
         missing = (s == -1).nonzero().flatten()
         wrong = int(((s != -1) & (s != idx)).sum().item())
         q.put(
-            "K31-PROBE-CAR rank=%d side_ar=%d steps=%d forks=%d missing=%d wrong=%d first_missing=%s"
+            "K31-PROBE-CAR rank=%d side_ar=%d sync=%d steps=%d forks=%d missing=%d wrong=%d first_missing=%s"
             % (
                 rank,
                 side_ar,
+                sync_every,
                 steps,
                 total,
                 missing.numel(),
@@ -171,12 +180,14 @@ def main():
     side_ar = int(sys.argv[2]) if len(sys.argv) > 2 else 0
     layers = int(sys.argv[3]) if len(sys.argv) > 3 else 16
     stall = float(sys.argv[4]) if len(sys.argv) > 4 else 120
+    sync_every = int(sys.argv[5]) if len(sys.argv) > 5 else 0
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     port = 29000 + os.getpid() % 1000
     procs = [
         ctx.Process(
-            target=rank_main, args=(r, seconds, layers, stall, side_ar, port, q)
+            target=rank_main,
+            args=(r, seconds, layers, stall, side_ar, port, q, sync_every),
         )
         for r in range(WORLD)
     ]

@@ -9,7 +9,7 @@ ATOM_SERVER_PORT=${ATOM_SERVER_PORT:-8000}
 
 # [Diag] The Kimi DSpark hang cases only mean something on the do pool's MI350X
 # VMs (PCI device 0x75b0); the same runner label also lands on MI355X hosts.
-if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" = "launch" ]; then
+if [ -n "${ATOM_DIAG_MI350X_ONLY:-}${ATOM_DUAL_STREAM_DEVICE_FENCE:-}${ATOM_DIAG_PROBE:-}" ] && [ "$TYPE" = "launch" ]; then
   # Driver knobs that decide how VRAM is cached (mtype_local etc.): do vs pitt.
   echo "K31-DIAG-ENV amdgpu $(cat /sys/module/amdgpu/version 2>/dev/null || echo '?') kernel $(uname -r)"
   for _p in /sys/module/amdgpu/parameters/*; do
@@ -21,8 +21,18 @@ if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" = "launch" ]; then
   for _c in /sys/class/drm/card*/device; do
     [ -r "$_c/vbios_version" ] || continue
     echo "K31-DIAG-FW vbios=$(cat "$_c/vbios_version" 2>/dev/null) $(for _f in "$_c"/fw_version/*; do printf '%s=%s ' "${_f##*/}" "$(cat "$_f" 2>/dev/null)"; done)"
+    # What the SMU firmware turns on (power features, DPM levels) and the PCIe
+    # link the command processor polls host-memory signals over.
+    echo "K31-DIAG-SMU features: $(head -c 3000 "$_c/pp_features" 2>/dev/null | tr -s ' \n' ' ')"
+    for _f in power_dpm_force_performance_level pp_dpm_sclk pp_dpm_mclk pp_dpm_fclk pp_dpm_socclk pp_dpm_pcie current_link_speed current_link_width max_link_speed max_link_width numa_node; do
+      printf '%s=%s | ' "$_f" "$(head -c 400 "$_c/$_f" 2>/dev/null | tr '\n' ',')"
+    done | sed 's/^/K31-DIAG-SMU /'
+    echo
     break
   done
+  # The host as the VM sees it: a hypervisor or host change would show here.
+  echo "K31-DIAG-HOST dmi: $(for _f in sys_vendor product_name product_version bios_vendor bios_version board_vendor board_name; do printf '%s=%s; ' "$_f" "$(cat /sys/class/dmi/id/$_f 2>/dev/null)"; done)"
+  echo "K31-DIAG-HOST cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2) x$(nproc) hv=$(grep -m1 -o hypervisor /proc/cpuinfo 2>/dev/null) numa=$(ls -d /sys/devices/system/node/node* 2>/dev/null | wc -l) cmdline: $(cat /proc/cmdline 2>/dev/null)"
   # Arm knobs: graph queue count (HIP) and the K3 dual-stream MoE bound.
   env | grep -E '^(DEBUG_HIP_|AMD_DIRECT_DISPATCH|HIP_|ROC_|ATOM_DUAL_STREAM)' | sed 's/^/K31-DIAG-ARM /' || true
 fi
@@ -50,8 +60,9 @@ if [ "${ATOM_DIAG_PROBE:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
   if [ "$TYPE" = "launch" ]; then
     echo "K31-PROBE pool pci=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ') amdgpu=$(cat /sys/module/amdgpu/version 2>/dev/null || echo '?') kernel=$(uname -r)"
     # with the custom all-reduce, as the server runs it: side records only, then side all-reduces too
+    # v3: the host syncs every step, as the server does, so queues go idle between steps
     for _side_ar in 0 1; do
-      timeout 900 python3 .github/scripts/diag/k31_barrier_probe_car.py "${ATOM_DIAG_PROBE_SECONDS:-240}" "$_side_ar" 16 120 2>&1 | grep -a -E 'K31-PROBE|Error|error|Traceback' | head -60 || true
+      timeout 900 python3 .github/scripts/diag/k31_barrier_probe_car.py "${ATOM_DIAG_PROBE_SECONDS:-300}" "$_side_ar" 16 120 1 2>&1 | grep -a -E 'K31-PROBE|Error|error|Traceback' | head -60 || true
     done
   fi
   echo "K31-DIAG-PROBE-ONLY ${TYPE}"

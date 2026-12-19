@@ -17,22 +17,39 @@ one for every call made while a graph is captured, so the pairs of different
 graphs never share a counter. A slot holds two counters and, per counter, how
 many waits the waiting stream has finished (only that stream writes it, and in
 order, so it needs no atomics).
+
+ATOM_DUAL_STREAM_DEVICE_FENCE=2 also counts early passes. The posting kernel
+precedes the barrier's producer marker on its stream, so with the barrier
+honoured the waiting kernel always finds the post already done. A wait that has
+to spin therefore started before its dependency was met: each one is a direct
+observation of the barrier being passed early. The counts are mirrored to pinned
+host memory and printed by a host thread that makes no HIP calls.
 """
 
 import logging
 import os
+import threading
+import time
 
 import torch
 import triton
 import triton.language as tl
 
-ENABLED = os.environ.get("ATOM_DUAL_STREAM_DEVICE_FENCE", "0") == "1"
+MODE = int(os.environ.get("ATOM_DUAL_STREAM_DEVICE_FENCE", "0") or 0)
+ENABLED = MODE in (1, 2)
+DETECT = MODE == 2
 
 _WORDS = 16  # int64 words per counter: 128 B, its own cache line
 _SLOT_WORDS = 4 * _WORDS  # fork count, fork seen, join count, join seen
 _MAX_SLOTS = 1 << 15  # 16 MiB
+_NEV = 64  # early events kept with their details
+# log layout (int64): kind k in {0 fork, 1 join} at 8k: waits, early, max spins,
+# total spins; [16] events logged; [32 + 4i]: slot*2+kind, count seen, target, spins
+_LOG_WORDS = 32 + 4 * _NEV
 
 _buf: torch.Tensor | None = None
+_dlog: torch.Tensor | None = None
+_hlog: torch.Tensor | None = None
 _next_slot = 0
 
 
@@ -59,35 +76,131 @@ def _fence_wait(cnt_ptr, seen_ptr, LANES: tl.constexpr):
     tl.atomic_xchg(seen_ptr, target, sem="release", scope="gpu")
 
 
-class _Slot:
-    __slots__ = ("fork_cnt", "fork_seen", "join_cnt", "join_seen")
+@triton.jit
+def _fence_wait_detect(
+    cnt_ptr,
+    seen_ptr,
+    dlog_ptr,
+    hlog_ptr,
+    slot,
+    KIND: tl.constexpr,
+    LANES: tl.constexpr,
+    NEV: tl.constexpr,
+):
+    lanes = tl.zeros([LANES], dtype=tl.int32)
+    seen = tl.atomic_add(seen_ptr + lanes, 0, sem="acquire", scope="gpu")
+    target = tl.max(seen, axis=0) + 1
+    cur0 = tl.min(tl.atomic_add(cnt_ptr + lanes, 0, sem="acquire", scope="gpu"), axis=0)
+    cur = cur0
+    spins = cur0 * 0
+    while cur < target:
+        cur = tl.min(
+            tl.atomic_add(cnt_ptr + lanes, 0, sem="acquire", scope="gpu"), axis=0
+        )
+        spins += 1
+    # host mirror: write-through (sc0 sc1) plain stores, no atomics over PCIe
+    base = dlog_ptr + KIND * 8
+    waits = tl.atomic_add(base, 1, sem="relaxed", scope="gpu") + 1
+    tl.store(hlog_ptr + KIND * 8, waits, cache_modifier=".wt")
+    if spins > 0:
+        early = tl.atomic_add(base + 1, 1, sem="relaxed", scope="gpu") + 1
+        mx = tl.maximum(
+            tl.atomic_max(base + 2, spins, sem="relaxed", scope="gpu"), spins
+        )
+        tot = tl.atomic_add(base + 3, spins, sem="relaxed", scope="gpu") + spins
+        tl.store(hlog_ptr + KIND * 8 + 1, early, cache_modifier=".wt")
+        tl.store(hlog_ptr + KIND * 8 + 2, mx, cache_modifier=".wt")
+        tl.store(hlog_ptr + KIND * 8 + 3, tot, cache_modifier=".wt")
+        n = tl.atomic_add(dlog_ptr + 16, 1, sem="relaxed", scope="gpu")
+        if n < NEV:
+            ev = hlog_ptr + 32 + n * 4
+            tl.store(ev, slot * 2 + KIND, cache_modifier=".wt")
+            tl.store(ev + 1, cur0, cache_modifier=".wt")
+            tl.store(ev + 2, target, cache_modifier=".wt")
+            tl.store(ev + 3, spins, cache_modifier=".wt")
+            tl.store(hlog_ptr + 16, n + 1, cache_modifier=".wt")
+    tl.atomic_xchg(seen_ptr, target, sem="release", scope="gpu")
 
-    def __init__(self, base: torch.Tensor):
+
+class _Slot:
+    __slots__ = ("fork_cnt", "fork_seen", "idx", "join_cnt", "join_seen")
+
+    def __init__(self, idx: int, base: torch.Tensor):
+        self.idx = idx
         self.fork_cnt = base[0:1]
         self.fork_seen = base[_WORDS : _WORDS + 1]
         self.join_cnt = base[2 * _WORDS : 2 * _WORDS + 1]
         self.join_seen = base[3 * _WORDS : 3 * _WORDS + 1]
 
+    def _wait(self, cnt, seen, kind):
+        if DETECT:
+            _fence_wait_detect[(1,)](
+                cnt,
+                seen,
+                _dlog,
+                _hlog,
+                self.idx,
+                KIND=kind,
+                LANES=64,
+                NEV=_NEV,
+                num_warps=1,
+            )
+        else:
+            _fence_wait[(1,)](cnt, seen, LANES=64, num_warps=1)
+
     def post_fork(self):
         _fence_post[(1,)](self.fork_cnt, num_warps=1)
 
     def wait_fork(self):
-        _fence_wait[(1,)](self.fork_cnt, self.fork_seen, LANES=64, num_warps=1)
+        self._wait(self.fork_cnt, self.fork_seen, 0)
 
     def post_join(self):
         _fence_post[(1,)](self.join_cnt, num_warps=1)
 
     def wait_join(self):
-        _fence_wait[(1,)](self.join_cnt, self.join_seen, LANES=64, num_warps=1)
+        self._wait(self.join_cnt, self.join_seen, 1)
+
+
+def _report(device: int, hlog: torch.Tensor) -> None:
+    """Print the early-pass counts when they change; reads host memory only."""
+    last = None
+    while True:
+        time.sleep(30)
+        v = hlog.tolist()
+        head = v[:17]
+        if head == last:
+            continue
+        last = head
+        n = min(int(v[16]), _NEV)
+        evs = [
+            f"slot{e[0] // 2}/{'join' if e[0] % 2 else 'fork'}"
+            f" seen={e[1]} need={e[2]} spins={e[3]}"
+            for e in (v[32 + 4 * i : 36 + 4 * i] for i in range(n))
+        ]
+        f, j = v[0:4], v[8:12]
+        print(
+            f"K31-FENCE dev={device} slots={_next_slot} fork: waits={f[0]} early={f[1]}"
+            f" max_spins={f[2]} spins={f[3]} | join: waits={j[0]} early={j[1]}"
+            f" max_spins={j[2]} spins={j[3]} | events={evs[:16]}",
+            flush=True,
+        )
 
 
 def reserve(device: torch.device) -> None:
     """Allocate the zeroed counters; call outside graph capture."""
-    global _buf
+    global _buf, _dlog, _hlog
     if _buf is None:
         _buf = torch.zeros(_MAX_SLOTS * _SLOT_WORDS, dtype=torch.int64, device=device)
+        if DETECT:
+            _dlog = torch.zeros(_LOG_WORDS, dtype=torch.int64, device=device)
+            _hlog = torch.zeros(_LOG_WORDS, dtype=torch.int64).pin_memory()
+            threading.Thread(
+                target=_report, args=(device.index, _hlog), daemon=True
+            ).start()
         logging.getLogger("atom").info(
             "stream_fence: device-side fork/join fence on for the dual-stream MoE"
+            " (mode %d)",
+            MODE,
         )
 
 
@@ -98,7 +211,7 @@ def _new_slot() -> _Slot:
         raise RuntimeError("stream_fence: out of fence slots")
     base = _buf[_next_slot * _SLOT_WORDS : (_next_slot + 1) * _SLOT_WORDS]
     _next_slot += 1
-    return _Slot(base)
+    return _Slot(_next_slot - 1, base)
 
 
 def slot_for(owner) -> _Slot:

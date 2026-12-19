@@ -599,6 +599,8 @@ def sync_trace():
                     early.append(
                         "Q%d#%d passed dep 0x%x=%s%s" % (q["qid"], idx, x, v, where(x))
                     )
+                    strong = any(h[2] == "P" for h in hits)
+                    EARLY_DEPS.append((not strong, q["qid"], idx, x))
             out(
                 "  %s %d t%d %s deps=%s%s comp=0x%x=%s"
                 % (
@@ -618,7 +620,85 @@ def sync_trace():
         out("[stall-gdb] EARLY " + line)
 
 
-for _section in (ring_history, sync_trace, signal_counters, dcp_mailbox):
+EARLY_DEPS = []  # (weak, qid, idx, dep) of barriers sync_trace saw passed early
+
+
+def early_detail():
+    # For every early-passed dep signal: every packet in every queue's whole ring
+    # (consumed bodies stay intact) that names it as dep or completion signal, so
+    # a second in-flight user of the signal (runtime reuse bug) would show; the
+    # raw amd_signal_t; and which mapping holds the signal and the rings.
+    if not EARLY_DEPS:
+        out("[stall-gdb] early_detail: no early-passed barrier")
+        return
+    maps = []
+    try:
+        with open("/proc/%d/maps" % getattr(inf, "pid", 0)) as f:
+            for line in f:
+                a, b = line.split()[0].split("-")
+                maps.append((int(a, 16), int(b, 16), line.strip()))
+    except OSError as e:
+        out("[stall-gdb] early_detail: maps unreadable: %s" % e)
+
+    def mapping(addr):
+        for a, b, line in maps:
+            if a <= addr < b:
+                return line
+        return "?"
+
+    rings = {}
+    for key, q in sorted(queues.items(), key=lambda kv: kv[1]["qid"]):
+        raw = rd(q["base"], q["size"])
+        if raw is not None:
+            rings[q["qid"]] = (q, raw)
+        out(
+            "[stall-gdb] ring QID %d base=0x%x size=%d r=%d w=%d map: %s"
+            % (q["qid"], q["base"], q["size"], q["r"], q["w"], mapping(q["base"]))
+        )
+    # producer still pending first; at most 3 signals, 40 references each
+    for _weak, qid, idx, sig in sorted(set(EARLY_DEPS))[:3]:
+        sraw = rd(sig, 64)
+        if sraw:
+            kind, value, mbox, evid = struct.unpack_from("<qqQI", sraw, 0)
+            sts, ets, qptr = struct.unpack_from("<QQQ", sraw, 32)
+            out(
+                "[stall-gdb] EARLYSIG Q%d#%d dep 0x%x: kind=%d value=%d mailbox=0x%x"
+                " event_id=%d start_ts=%d end_ts=%d queue=0x%x raw=%s map: %s"
+                % (qid, idx, sig, kind, value, mbox, evid, sts, ets, qptr,
+                   sraw.hex(), mapping(sig))
+            )  # fmt: skip
+        nref = 0
+        for oqid, (q, raw) in sorted(rings.items()):
+            nslots = q["size"] // 64
+            for slot in range(nslots):
+                b = raw[slot * 64 : slot * 64 + 64]
+                comp = struct.unpack_from("<Q", b, 56)[0]
+                deps = struct.unpack_from("<5Q", b, 8)
+                if comp != sig and sig not in deps:
+                    continue
+                nref += 1
+                if nref > 40:
+                    break
+                # absolute index: the newest lap that this slot holds
+                aidx = q["w"] - 1 - ((q["w"] - 1 - slot) % nslots)
+                state = "C" if aidx < q["r"] else "P"
+                t = struct.unpack_from("<H", b, 0)[0] & 0xFF
+                role = "comp" if comp == sig else "dep"
+                out(
+                    "[stall-gdb] EARLYREF sig 0x%x %s in Q%d#%d %s t%d hdr=%s raw=%s"
+                    % (sig, role, oqid, aidx, state, t, hdr_bits(b), b.hex())
+                )
+    # how many user queues the KFD has: oversubscription would make HWS remap them
+    try:
+        import glob
+
+        qs = glob.glob("/sys/class/kfd/kfd/proc/*/queues/*")
+        out("[stall-gdb] kfd queues visible: %d" % len(qs))
+    except Exception as e:  # noqa: BLE001
+        out("[stall-gdb] kfd queues: %s" % e)
+
+
+for _section in (ring_history, sync_trace, early_detail, signal_counters, dcp_mailbox):
     try:
         _section()
     except Exception:  # noqa: BLE001
