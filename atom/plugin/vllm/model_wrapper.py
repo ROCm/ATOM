@@ -1453,9 +1453,8 @@ def _remap_loaded_weight_names(
     }
     remapped = {name for name in loaded_weights if name not in orig_params}
     for name, param in installed_model.named_parameters():
-        full_name = f"{prefix}{name}"
-        if id(param) in loaded_param_ids or full_name in loaded_weights:
-            remapped.add(full_name)
+        if id(param) in loaded_param_ids:
+            remapped.add(f"{prefix}{name}")
     return remapped
 
 

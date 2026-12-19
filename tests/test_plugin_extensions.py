@@ -965,7 +965,9 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
 
     # 5b. MTP target with nested inner backbone: initial _expose_spec_decode_attrs
     # mirrors inner.embed_tokens onto outer model as a non-module alias; an in-place
-    # installer swapping inner.embed_tokens + lm_head must refresh BOTH aliases.
+    # installer wrapping lm_head (reusing the loaded Parameter) and swapping
+    # inner.embed_tokens must refresh BOTH aliases and keep the loaded weight record,
+    # while a fresh uninitialized parameter at the same name is NOT falsely marked loaded.
     class InnerBackbone(nn.Module):
         def __init__(self):
             super().__init__()
@@ -977,12 +979,19 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.model = InnerBackbone()
             self.lm_head = nn.Linear(2, 2, bias=False)
 
-    new_mtp_head = nn.Linear(2, 2, bias=False)
+    class ReusingHead(nn.Module):
+        def __init__(self, weight_param: nn.Parameter):
+            super().__init__()
+            self.weight = weight_param
+
     new_mtp_embed = nn.Linear(2, 2, bias=False)
+    reused_heads: list[nn.Module] = []
 
     def inplace_mtp_head(m, c, d, *, metadata_builder=None):
         m.model.embed_tokens = new_mtp_embed
-        m.lm_head = new_mtp_head
+        wrapped = ReusingHead(m.lm_head.weight)
+        reused_heads.append(wrapped)
+        m.lm_head = wrapped
         return m
 
     _register_fake_installer(monkeypatch, "FakeVllmMtpTarget", inplace_mtp_head)
@@ -1014,10 +1023,35 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     remapped_mtp = mw.ATOMModelBase._load_and_install_model(
         mtp_t_owner, lambda: {"model.lm_head.weight"}
     )
-    assert mtp_t_owner.lm_head is new_mtp_head
+    assert mtp_t_owner.lm_head is reused_heads[0]
     assert mtp_t_model.embed_tokens is new_mtp_embed
-    # In-place module replacement keeping the same parameter name preserves loaded record.
     assert remapped_mtp == {"model.lm_head.weight"}
+
+    # Strict identity check: replacing lm_head with a fresh uninitialized Parameter
+    # at the same name must NOT falsely mark it loaded.
+    _register_fake_installer(
+        monkeypatch,
+        "FakeVllmMtpFreshUninit",
+        lambda m, c, d, *, metadata_builder=None: (
+            setattr(m, "lm_head", nn.Linear(2, 2, bias=False)),
+            m,
+        )[1],
+    )
+    fresh_owner = types.SimpleNamespace(
+        model=NestedMtpModel(),
+        atom_config=types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(architectures=["FakeVllmMtpFreshUninit"])
+        ),
+        _metadata_builder=None,
+        is_mtp=False,
+        is_eagle3=False,
+    )
+    assert (
+        mw.ATOMModelBase._load_and_install_model(
+            fresh_owner, lambda: {"model.lm_head.weight"}
+        )
+        == set()
+    )
 
     # 5c. DeepSeek-V4 style inner.head -> model.lm_head -> self.lm_head refresh.
     class V4HeadBackbone(nn.Module):
