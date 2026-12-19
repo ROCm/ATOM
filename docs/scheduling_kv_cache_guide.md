@@ -472,7 +472,7 @@ def allocate(self, seq: Sequence):
 1. Claims the hit blocks `can_allocate` found. On the fast walk (`ATOM_PREFIX_FAST_WALK`) it takes the ids of the seq's last walk as one run (`kv.claim_many`), after checking only that their hashes still resolve to them (no check while `kv.index_version` is unchanged). Otherwise, and for a joint tail past that run, it names each block from the prompt chain (`_prompt_hashes`) and claims `kv.lookup(h)`. It compares no tokens: the walk did (the last hit block on the fast walk, every hit block on the per-block walk).
    - `kv.claim(block_id)`: `ref_count += 1` if live, otherwise take it off the free list with its contents intact. Deliberately not `kv.allocate`, whose reset would drop the hash and destroy the entry for everyone else.
    - A hash evicted since the probe stops the claim there and lowers the cached count to what was claimed.
-2. The rest of the block table is fresh blocks (`_fresh_block`: `kv.pop()` then `kv.allocate()`), and `seq.num_cached_tokens` is the cached blocks times the hash block size.
+2. `kv.append_fresh` fills the rest of the table in pop order, checking PAGE capacity before each block. The built-in LRU pool unlinks each free block once. SLRU and custom pools keep the `kv.pop()` and `kv.allocate()` hooks. `seq.num_cached_tokens` is the cached block count times the hash block size.
 3. Full blocks are registered after their forward by `hash_blocks` (`kv.publish(block_id, h, token_ids)`), which also revokes another hash the block was still indexed under: indexed content never changes.
 
 **Per-request cache allocation (if `seq.has_per_req_cache`):**

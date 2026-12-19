@@ -39,8 +39,8 @@ class KVBlockPool(ABC):
 
     A block is free or held. A held block has `ref_count` holders. A free block
     may still carry content reachable by its hash until the pool hands it out
-    again, so `allocate` — not `free` — is the eviction event, and `on_evict`
-    fires there.
+    again. Evicting indexed content in `allocate` or `append_fresh` fires
+    `on_evict`.
 
     Implementations expose these attributes:
 
@@ -138,7 +138,7 @@ class KVBlockPool(ABC):
         """A free block id for fresh content; raises when none is free."""
 
     def prepare(self, count: int) -> None:
-        """`count` calls to `pop` are about to follow.
+        """Expect `count` fresh blocks via `append_fresh` or `pop` and `allocate`.
 
         A hint, for a backend where getting blocks one at a time is a round
         trip each. It changes nothing a caller can observe.

@@ -162,8 +162,8 @@ class BlockPool(KVBlockPool):
 
     Eviction is lazy: a freed block keeps its hash and contents until its slot
     is handed out for something else, so a later request can still claim a
-    freed-but-not-overwritten block. `allocate` — not `free` — is therefore the
-    eviction event, and `on_evict` fires there.
+    freed-but-not-overwritten block. When `allocate` or `append_fresh`
+    evicts indexed content, it fires `on_evict`.
 
     Free blocks sit in one of two containers, by whether they still hold
     reusable content:

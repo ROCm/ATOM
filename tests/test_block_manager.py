@@ -211,6 +211,25 @@ class TestDisownClaimedPrefix:
 
 
 class TestAllocateDeallocate:
+    @pytest.mark.parametrize("policy", ["lru", "slru"])
+    def test_fresh_suffix_uses_scalar_hooks_only_for_slru(
+        self, seq_factory, monkeypatch, policy
+    ):
+        from unittest.mock import patch
+
+        monkeypatch.setenv("ATOM_PREFIX_CACHE_POLICY", policy)
+        bm = BlockManager(MockConfig(num_kvcache_blocks=12, enable_prefix_caching=True))
+        pool = bm.kv
+        seq = seq_factory([44] * 40)
+        with (
+            patch.object(pool, "pop", wraps=pool.pop) as pop,
+            patch.object(pool, "allocate", wraps=pool.allocate) as allocate,
+        ):
+            assert bm.allocate(seq)
+        assert list(seq.block_table) == list(range(10))
+        assert pop.call_count == allocate.call_count == (10 if policy == "slru" else 0)
+        bm.deallocate(seq)
+
     def test_fresh_suffix_preserves_pop_order_and_evictions(self, seq_factory):
         bm = BlockManager(MockConfig(num_kvcache_blocks=12, enable_prefix_caching=True))
         pool = bm.kv

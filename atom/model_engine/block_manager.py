@@ -745,7 +745,8 @@ class BlockManager:
         frees). Under contention the reachable outcome is a refused admission
         or a skipped decode, not this.
         """
-        self._require_page_unit()
+        if not self._ensure_page_units(1):
+            raise AssertionError("No PAGE unit available for a fresh KV block")
         block_id = self.kv.pop()
         self.kv.allocate(block_id)
         return block_id
@@ -1534,7 +1535,7 @@ class BlockManager:
           block there is one more unit. A cached-free tail block is not:
           claiming it and allocating a fresh one cost the same unit.
         * When the boundary image is in HBM, `allocate` pins that image
-          (`begin_restore`) before `_fresh_block`. The hit checkpoint is not
+          (`begin_restore`) before allocating fresh blocks. The hit checkpoint is not
           the one pinned, and a tier load pins nothing in HBM at all.
 
         Demand is the probe's `num_new_blocks` plus the in-use tail, which is
@@ -2426,7 +2427,7 @@ class BlockManager:
             # Neither tier can produce it. Reachable rather than defensive:
             # the tier's index is optimistic (`hashes` means "was stored once"),
             # and an HBM checkpoint can be unindexed between `can_allocate` and
-            # here by another seq's `_fresh_block` in the same pass. Disown the
+            # here by another seq's fresh allocation in the same pass. Disown the
             # boundary -- blocks stay claimed and the forward recomputes.
             self.state_gate_lost_boundary += 1
             return False
