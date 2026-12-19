@@ -136,6 +136,7 @@ from atom.model_ops.decode_input_ids import (
 )
 from atom.model_ops.embed_head import lm_head_vocab_shard_counts
 from atom.model_ops.eplb import (
+    close_eplb_manager,
     initialize_eplb_runtime,
     reset_eplb_placement,
     restore_eplb_placement,
@@ -1535,15 +1536,18 @@ class ModelRunner:
         # and SP MegaMoE's runtime on the SP group; destroy_dist_env() destroys
         # both. A close error propagates once the rest of the teardown has run.
         try:
-            sp_mega_moe = getattr(self, "sp_mega_moe", None)
-            if sp_mega_moe is not None:
-                sp_mega_moe.close()
-            if envs.ATOM_MORI_V2:
-                from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
-                    close_mega_transports,
-                )
+            try:
+                sp_mega_moe = getattr(self, "sp_mega_moe", None)
+                if sp_mega_moe is not None:
+                    sp_mega_moe.close()
+                if envs.ATOM_MORI_V2:
+                    from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
+                        close_mega_transports,
+                    )
 
-                close_mega_transports()
+                    close_mega_transports()
+            finally:
+                close_eplb_manager()
         finally:
             # 1. Destroy distributed env (NCCL + CustomAllreduce + process groups)
             #    Must happen while ops module is still alive for CustomAllreduce

@@ -668,7 +668,7 @@ def test_rocr_is_only_the_copy_already_loaded(monkeypatch):
     not initialized lists no agents), registration goes through HIP."""
     from atom.model_ops.engram import host_memory
 
-    monkeypatch.setattr(host_memory, "_mapped_libraries", lambda prefix: [])
+    monkeypatch.setattr(host_memory.hip_runtime, "mapped_libraries", lambda prefix: [])
 
     def no_load(path):
         raise AssertionError(f"loaded {path}")
@@ -1235,7 +1235,7 @@ class OverlapRefusingCudart:
 
 
 class FakeHip:
-    """`hipGetLastError` over a cudart's sticky error: returns and resets it."""
+    """`hipGetLastError` over a cudart's last error: returns and resets it."""
 
     def __init__(self, cudart=None):
         self.cudart = cudart
@@ -1250,13 +1250,13 @@ class FakeHip:
 
 
 def test_a_refused_registration_clears_the_hip_error(monkeypatch):
-    """The refusal is also HIP's sticky last error; left there, torch raises
+    """The refusal is also HIP's last error; left there, torch raises
     it at the next kernel launch, in the host path the refusal falls back to."""
     from atom.model_ops.engram import host_memory
 
     cudart = OverlapRefusingCudart()
     hip = FakeHip(cudart)
-    monkeypatch.setattr(host_memory, "_hip_runtime", lambda: hip)
+    monkeypatch.setattr(host_memory.hip_runtime, "hip_runtime", lambda: hip)
     _buf, lo = anonymous_pages(4)
     cudart.ranges[lo] = lo + host_memory._PAGE  # held by someone else
     assert (
@@ -1272,7 +1272,7 @@ def test_failed_hip_allocations_and_frees_clear_the_hip_error(monkeypatch):
     from atom.model_ops.engram import host_memory as hm
 
     hip = FakeHip()
-    monkeypatch.setattr(hm, "_hip_runtime", lambda: hip)
+    monkeypatch.setattr(hm.hip_runtime, "hip_runtime", lambda: hip)
     libc = SimpleNamespace(prctl=lambda op, *rest: 0)
     fake = SimpleNamespace(
         hipHostMalloc=lambda ptr, nbytes, flags: 2,  # hipErrorOutOfMemory
@@ -1299,13 +1299,15 @@ def test_the_hip_runtime_is_the_one_torch_loaded(monkeypatch):
     )
     opened = []
     monkeypatch.setattr(hm.torch.version, "hip", "7.0", raising=False)
-    monkeypatch.setattr(hm, "open", lambda path, *a: io.StringIO(maps), raising=False)
+    monkeypatch.setattr(
+        hm.hip_runtime, "open", lambda path, *a: io.StringIO(maps), raising=False
+    )
     monkeypatch.setattr(hm.ctypes, "CDLL", lambda path, *a, **k: opened.append(path))
-    hm._hip_runtime.cache_clear()
+    hm.hip_runtime.hip_runtime.cache_clear()
     try:
-        hm._hip_runtime()
+        hm.hip_runtime.hip_runtime()
     finally:
-        hm._hip_runtime.cache_clear()
+        hm.hip_runtime.hip_runtime.cache_clear()
     assert opened == [loaded]
 
 
@@ -1313,15 +1315,15 @@ def test_without_a_hip_runtime_there_is_no_allocator(monkeypatch):
     from atom.model_ops.engram import host_memory as hm
 
     monkeypatch.setattr(hm.torch.version, "hip", None, raising=False)
-    hm._hip_runtime.cache_clear()
+    hm.hip_runtime.hip_runtime.cache_clear()
     try:
-        assert hm._hip_runtime() is None
+        assert hm.hip_runtime.hip_runtime() is None
     finally:
-        hm._hip_runtime.cache_clear()
+        hm.hip_runtime.hip_runtime.cache_clear()
 
 
 def test_a_device_address_of_page_locked_memory(monkeypatch):
-    """`device_address` asks the runtime that page-locks (`_hip_runtime`): a byte of a range at its offset from the
+    """`device_address` asks the runtime that page-locks (`hip_runtime.hip_runtime`): a byte of a range at its offset from the
     range's device base. Without one it raises, or (`identity_without_hip`: the PLE table's copies,
     ``qwen38.mono.ple``) gives the host address back; a refused range raises."""
     from atom.model_ops.engram import host_memory as hm
