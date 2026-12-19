@@ -3,16 +3,11 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Regression tests for FP16 pre-scale overflow in fla_ops chunk_o kernels."""
 
-import pytest
 import torch
 
 from atom.model_ops.fla_ops.chunk_fused import chunk_gated_delta_rule_fused
 from atom.model_ops.fla_ops.chunk_o import chunk_fwd_o
 from atom.model_ops.fla_ops.chunk_o_vk import chunk_fwd_o_vk
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires GPU"
-)
 
 
 def _make_fp16_overflow_inputs():
