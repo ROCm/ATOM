@@ -1,3 +1,4 @@
+# ruff: noqa: UP031, C408  (runs inside rocgdb's Python; kept close to gdb idiom)
 # rocgdb -batch -p <TP worker pid> -x atom_stall_gdb.py
 #
 # Reads what a custom all-reduce stall leaves on one rank:
@@ -76,8 +77,14 @@ for line in ex("info threads").splitlines():
     if w:
         pc = re.search(r"(0x[0-9a-f]+) in", rest)
         waves.append(
-            dict(gid=gid, q=(int(w.group(1)), int(w.group(2))), disp=int(w.group(3)),
-                 wg=int(w.group(5)), widx=int(w.group(8)), pc=pc.group(1) if pc else "?")
+            dict(
+                gid=gid,
+                q=(int(w.group(1)), int(w.group(2))),
+                disp=int(w.group(3)),
+                wg=int(w.group(5)),
+                widx=int(w.group(8)),
+                pc=pc.group(1) if pc else "?",
+            )
         )
     elif host_gid is None and "Thread" in rest:
         host_gid = gid
@@ -95,14 +102,27 @@ if host_gid is not None:
 queues = {}
 for line in ex("info queues").splitlines():
     m = re.search(
-        r"AMDGPU Queue (\d+):(\d+) \(QID (\d+)\)\s+HSA\s+(\d+)\s+(\d+)\s+(\d+)\s+(0x[0-9a-f]+)", line
+        r"AMDGPU Queue (\d+):(\d+) \(QID (\d+)\)\s+HSA\s+(\d+)\s+(\d+)\s+(\d+)\s+(0x[0-9a-f]+)",
+        line,
     )
     if m:
         key = (int(m.group(1)), int(m.group(2)))
-        queues[key] = dict(qid=int(m.group(3)), r=int(m.group(4)), w=int(m.group(5)),
-                           size=int(m.group(6)), base=int(m.group(7), 16))
+        queues[key] = dict(
+            qid=int(m.group(3)),
+            r=int(m.group(4)),
+            w=int(m.group(5)),
+            size=int(m.group(6)),
+            base=int(m.group(7), 16),
+        )
 
-PKT_TYPES = {0: "vendor", 1: "invalid", 2: "dispatch", 3: "barrier_and", 4: "agent", 5: "barrier_or"}
+PKT_TYPES = {
+    0: "vendor",
+    1: "invalid",
+    2: "dispatch",
+    3: "barrier_and",
+    4: "agent",
+    5: "barrier_or",
+}
 
 
 def packet(q, idx):
@@ -113,12 +133,18 @@ def packet(q, idx):
     hdr = struct.unpack_from("<H", b, 0)[0]
     p = dict(type=PKT_TYPES.get(hdr & 0xFF, hdr & 0xFF), barrier=(hdr >> 8) & 1, raw=b)
     if hdr & 0xFF == 2:
-        p.update(wg=struct.unpack_from("<3H", b, 4), grid=struct.unpack_from("<3I", b, 12),
-                 kobj=struct.unpack_from("<Q", b, 32)[0], kernarg=struct.unpack_from("<Q", b, 40)[0],
-                 comp=struct.unpack_from("<Q", b, 56)[0])
+        p.update(
+            wg=struct.unpack_from("<3H", b, 4),
+            grid=struct.unpack_from("<3I", b, 12),
+            kobj=struct.unpack_from("<Q", b, 32)[0],
+            kernarg=struct.unpack_from("<Q", b, 40)[0],
+            comp=struct.unpack_from("<Q", b, 56)[0],
+        )
     elif hdr & 0xFF in (3, 5):
-        p.update(deps=[d for d in struct.unpack_from("<5Q", b, 8) if d],
-                 comp=struct.unpack_from("<Q", b, 56)[0])
+        p.update(
+            deps=[d for d in struct.unpack_from("<5Q", b, 8) if d],
+            comp=struct.unpack_from("<Q", b, 56)[0],
+        )
     return p
 
 
@@ -132,8 +158,10 @@ for key, q in sorted(queues.items(), key=lambda kv: kv[1]["qid"]):
     if q["w"] <= 16:
         continue
     act = active.get(key)
-    out("[stall-gdb] === queue %d:%d QID %d read=%d write=%d pending=%d active_pkid=%s"
-        % (key[0], key[1], q["qid"], q["r"], q["w"], q["w"] - q["r"], act))
+    out(
+        "[stall-gdb] === queue %d:%d QID %d read=%d write=%d pending=%d active_pkid=%s"
+        % (key[0], key[1], q["qid"], q["r"], q["w"], q["w"] - q["r"], act)
+    )
     lo = max(q["r"] - PKT_BEFORE, q["w"] - q["size"] // 64 + 1, 0)
     hi = min(q["w"], q["r"] + PKT_AFTER)
     invalid = 0
@@ -150,11 +178,23 @@ for key, q in sorted(queues.items(), key=lambda kv: kv[1]["qid"]):
             out("  %s %d unreadable" % (mark, idx))
             continue
         if p["type"] == "dispatch":
-            out("  %s %d dispatch grid=%s wg=%s ka=0x%x comp=0x%x %s"
-                % (mark, idx, p["grid"][0], p["wg"][0], p["kernarg"], p["comp"], sym(p["kobj"])))
+            out(
+                "  %s %d dispatch grid=%s wg=%s ka=0x%x comp=0x%x %s"
+                % (
+                    mark,
+                    idx,
+                    p["grid"][0],
+                    p["wg"][0],
+                    p["kernarg"],
+                    p["comp"],
+                    sym(p["kobj"]),
+                )
+            )
         elif p["type"] in ("barrier_and", "barrier_or"):
-            out("  %s %d %s deps=%s comp=0x%x" % (mark, idx, p["type"],
-                                                   ["0x%x" % d for d in p["deps"]], p["comp"]))
+            out(
+                "  %s %d %s deps=%s comp=0x%x"
+                % (mark, idx, p["type"], ["0x%x" % d for d in p["deps"]], p["comp"])
+            )
         else:
             out("  %s %d %s" % (mark, idx, p["type"]))
 
@@ -169,7 +209,10 @@ for key, pkid in active.items():
         continue
     name = sym(p["kobj"])
     ka = rd(p["kernarg"], 112)
-    out("[stall-gdb] active %d:%d pkid=%d %s kernarg@0x%x" % (key[0], key[1], pkid, name, p["kernarg"]))
+    out(
+        "[stall-gdb] active %d:%d pkid=%d %s kernarg@0x%x"
+        % (key[0], key[1], pkid, name, p["kernarg"])
+    )
     if ka is None:
         out("[stall-gdb] kernarg unreadable")
         continue
@@ -177,25 +220,39 @@ for key, pkid in active.items():
     peers = list(struct.unpack_from("<8Q", ka, 16))
     self_sg, result = struct.unpack_from("<2Q", ka, 80)
     rank, size = struct.unpack_from("<2i", ka, 96)
-    out("[stall-gdb] kernarg rank=%d size=%d (%d bytes bf16) self_sg=0x%x result=0x%x in_dp=0x%x out_dp=0x%x"
-        % (rank, size, size * 2, self_sg, result, in_dp, out_dp))
+    out(
+        "[stall-gdb] kernarg rank=%d size=%d (%d bytes bf16) self_sg=0x%x result=0x%x in_dp=0x%x out_dp=0x%x"
+        % (rank, size, size * 2, self_sg, result, in_dp, out_dp)
+    )
     out("[stall-gdb] kernarg peer_sg=%s" % ["0x%x" % s for s in peers])
     if "cross_device_reduce" in name or "allgather" in name or "reduce_scatter" in name:
-        ar = dict(rank=rank, self_sg=self_sg, peers=peers, grid=p["grid"][0] // max(p["wg"][0], 1))
+        ar = dict(
+            rank=rank,
+            self_sg=self_sg,
+            peers=peers,
+            grid=p["grid"][0] // max(p["wg"][0], 1),
+        )
 
 # ---------------------------------------------------------------- flags (device memory: read from a wave)
 if ar and waves:
     ex("thread %d" % waves[0]["gid"])
     nb = min(ar["grid"], SIGNAL_MAX_BLOCKS)
     blocks = stuck + [b for b in range(nb) if b not in stuck][:4]
-    out("[stall-gdb] flags: rank %d, grid %d blocks; rows = block, own _flag, start[b][0..7], end[b][0..7]"
-        % (ar["rank"], ar["grid"]))
+    out(
+        "[stall-gdb] flags: rank %d, grid %d blocks; rows = block, own _flag, start[b][0..7], end[b][0..7]"
+        % (ar["rank"], ar["grid"])
+    )
     for b in blocks:
         f = rd_u32s(ar["self_sg"] + OFF_FLAG + 4 * b, 1)
         s = rd_u32s(ar["self_sg"] + OFF_START + 32 * b, 8)
         e = rd_u32s(ar["self_sg"] + OFF_END + 32 * b, 8)
-        out("  self b=%-2d %s flag=%s start=%s end=%s" % (b, "STUCK" if b in stuck else "done ", f, s, e))
-    out("[stall-gdb] through peer mappings: peer i's _flag[b], start[b][me], end[b][me]")
+        out(
+            "  self b=%-2d %s flag=%s start=%s end=%s"
+            % (b, "STUCK" if b in stuck else "done ", f, s, e)
+        )
+    out(
+        "[stall-gdb] through peer mappings: peer i's _flag[b], start[b][me], end[b][me]"
+    )
     for b in blocks[:8]:
         row = []
         for i, base in enumerate(ar["peers"]):
@@ -213,7 +270,10 @@ for w in waves:
     shown += 1
     ex("thread %d" % w["gid"])
     dis = ex("x/16i $pc-0x30")
-    out("[stall-gdb] === wave0 of block %d (gdb thread %d) pc=%s" % (w["wg"], w["gid"], w["pc"]))
+    out(
+        "[stall-gdb] === wave0 of block %d (gdb thread %d) pc=%s"
+        % (w["wg"], w["gid"], w["pc"])
+    )
     out(dis.rstrip())
     regs = set()
     for v in re.findall(r"\b([vs])\[(\d+):(\d+)\]|\b([vs])(\d+)\b", dis):

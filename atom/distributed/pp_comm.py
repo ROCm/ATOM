@@ -59,7 +59,10 @@ def _gather_without_custom_comm() -> None:
     but callers still pass ``use_custom=True`` (lm_head's gather,
     dspark_markov_argmax) and AITER's all_gather then asserts on the missing
     ca_comm. Route those gathers to RCCL like every other collective."""
-    from aiter.dist.parallel_state import GroupCoordinator
+    try:
+        from aiter.dist.parallel_state import GroupCoordinator
+    except ImportError:  # CPU tests import pp_comm against aiter stand-ins
+        return
 
     if getattr(GroupCoordinator.all_gather, "_diag_no_custom", False):
         return
