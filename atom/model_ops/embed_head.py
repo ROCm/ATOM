@@ -255,9 +255,8 @@ DP_LM_HEAD_BOUNDED_MODES = ("all2all", "allgather")
 # the crossovers of DeepSeek-V4.1 DEP8 on MI355X lie (allgather 16-24; all2all
 # 48-96, depending on the GEMM build).
 DP_LM_HEAD_CALIBRATION_LADDER = (
-    1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 128, 160, 192,
-    256,
-)  # fmt: skip
+    (1, 2, 4, 8, 12, 16) + tuple(range(24, 97, 8)) + (128, 160, 192, 256)
+)
 
 
 def dp_lm_head_ladder(max_tokens: int) -> list[int]:

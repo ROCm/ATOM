@@ -1454,7 +1454,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the same bound: the last count before the sharded head first loses (0:
     # it loses at 1 token, so no decode shards). Rank 0 logs the table. A set
     # value overrides the measurement for both modes; 0 keeps every unified
-    # decode sharded (the old behaviour). Negative or unparsable warns and
+    # decode sharded (the old behaviour), so a measured 0 is pinned with
+    # ATOM_DP_LM_HEAD_MODE="default" instead. Negative or unparsable warns and
     # measures. "argmax" ignores it: its sampler takes ids, which the
     # replicated path does not produce. Read once at head init.
     "ATOM_DP_LM_HEAD_MAX_TOKENS": lambda: _optional_nonnegative_int_env(

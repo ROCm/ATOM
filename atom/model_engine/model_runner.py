@@ -1407,7 +1407,11 @@ class ModelRunner:
             elif bound:
                 verdict = f"bound {bound}"
             else:
-                verdict = "bound 0: sharded loses at 1 token, never shards"
+                verdict = (
+                    "bound 0: sharded loses at 1 token, never shards (pin it "
+                    "with ATOM_DP_LM_HEAD_MODE=default; "
+                    "ATOM_DP_LM_HEAD_MAX_TOKENS=0 means always shard)"
+                )
             logger.info(
                 f"DP lm_head {head.dp_head_mode} calibration (dp="
                 f"{get_dp_group().world_size}, V={head.num_embeddings}, DP-max us, "
