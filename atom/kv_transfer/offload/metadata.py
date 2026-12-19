@@ -186,6 +186,15 @@ class LMCacheReqMeta:
     # A KV store's draft window: the chunks `[start, end)` whose draft objects
     # this save puts or this load gets, on the draft's ranks.
     draft_chunks: tuple[int, int] | None = None
+    # A KV store save's phase (ATOM_STORE_WRITE_TRIGGER=evict_staged): "stage"
+    # copies its chunks into the worker's staging ring and parks them there,
+    # putting nothing until a `ring_ops` "put"; None puts as it saves.
+    store_phase: str | None = None
+
+
+# A staging ring's "put" (`LMCacheOffloadMetadata.ring_ops`): its verdict, the
+# AND over every rank, keyed by the operation id the scheduler gave it.
+KV_STORE_RING_PUT_CHANNEL = "kv_store.ring_put"
 
 
 class LMCacheOffloadMetadata(ConnectorMetadata):
@@ -209,6 +218,7 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         "state_stores",
         "state_touches",
         "state_removes",
+        "ring_ops",
     )
 
     def __init__(self) -> None:
@@ -237,6 +247,10 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         # Prefix hashes of superseded state images each holding worker removes
         # from the Store (`ATOM_STORE_STATE_DROP_SUPERSEDED`); no report back.
         self.state_removes: list[int] = []
+        # (kind, operation id, chunk digests) for a KV store's staging ring
+        # (ATOM_STORE_WRITE_TRIGGER=evict_staged): "put" puts the parked chunks
+        # and reports on `X1_PUT_CHANNEL`; "drop" releases them.
+        self.ring_ops: list[tuple] = []
 
     def add_request(self, meta: LMCacheReqMeta) -> None:
         self.requests.append(meta)

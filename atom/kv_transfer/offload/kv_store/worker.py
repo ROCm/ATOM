@@ -76,6 +76,7 @@ from atom.distributed.pp_transport import (
     stages_push_load_terminals,
 )
 from atom.kv_transfer.disaggregation.types import (
+    ConnectorCompletion,
     KVConnectorOutput,
     SaveOperationId,
     SaveSourceGroupId,
@@ -86,6 +87,7 @@ from atom.kv_transfer.offload._block_gpu_connector import (
     BlockGPUConnector,
 )
 from atom.kv_transfer.offload._offload_common import pp_aware_rank_and_world
+from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_STORE_CHANNEL
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
 from atom.kv_transfer.offload.kv_store.client import CallRefused, KVStoreClient
 from atom.kv_transfer.offload.kv_store.keys import (
@@ -659,7 +661,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         received_at,
                         f"req={req.req_id}",
                     )
+            ring_ops = getattr(metadata, "ring_ops", None)
+            if ring_ops:
+                self._ring_ops(ring_ops)
         super().start_load_kv(metadata)
+
+    def _ring_ops(self, ops: list[tuple]) -> None:
+        """A backend with a staging ring puts or drops parked chunks here."""
 
     def _dispatch_time(
         self,
@@ -1058,7 +1066,20 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         raise NotImplementedError
 
     def _staged_done(self, req: LMCacheReqMeta, failure: str | None) -> None:
-        """A staged save's puts all settled (on the staging thread)."""
+        """A staged save's puts all settled (on the staging thread).
+
+        Without early block release the store terminal says only that the
+        save ended; the staged puts' verdict also goes out on the store
+        channel, which the incremental scheduler reads (the base ignores it)."""
+        if not getattr(self, "_early_release", False) and isinstance(
+            req.save_operation, SaveOperationId
+        ):
+            with self._lock:
+                self._connector_completions.add(
+                    ConnectorCompletion(
+                        DENSE_PAGE_STORE_CHANNEL, req.save_operation, failure is None
+                    )
+                )
         if failure is None:
             self._record_store_terminal(req, True)
         else:

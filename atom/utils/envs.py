@@ -1870,8 +1870,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     or "full",
     # When a chunk is written to the Store: prompt_chunk_ready (as its prompt
     # chunk is computed: full mode's write-through; incremental mode's cold
-    # zone) or evict (incremental under the coordinator: when the HBM LRU
-    # reaches it, through the staging ring). Read at connector init.
+    # zone), evict (incremental under the coordinator: when the HBM LRU
+    # reaches it, through the staging ring) or evict_staged (staged into the
+    # ring as the LRU reaches it, put on the coordinator's grant). Read at
+    # connector init.
     "ATOM_STORE_WRITE_TRIGGER": lambda: os.getenv("ATOM_STORE_WRITE_TRIGGER", "")
     .strip()
     .lower()

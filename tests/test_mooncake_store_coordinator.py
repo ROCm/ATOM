@@ -28,6 +28,7 @@ from test_mooncake_store_incremental import (  # noqa: F401  # fixtures
 )
 from test_mooncake_store_incremental import incremental_env as _incr_env  # noqa: F401
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
+    MASTER,
     _quiescent,
     _staged_settled,
     _staging_env,
@@ -37,6 +38,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
 
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
+    SaveOperationId,
     SaveSourceGroupId,
 )
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
@@ -3382,3 +3384,171 @@ def test_x1_logs_its_effective_trigger_at_start(on_evict, caplog):
     assert any(
         "Store write trigger: evict (X1)" in r.getMessage() for r in caplog.records
     )
+
+
+# --- X1 v2: stage first (ATOM_STORE_WRITE_TRIGGER=evict_staged) -------------------
+
+
+@pytest.fixture
+def stage_first(on_evict, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_WRITE_TRIGGER", "evict_staged")
+    monkeypatch.setenv("ATOM_STORE_D2H_MAX_HBM_FRAC", "0.25")  # 16 of 64 blocks
+    monkeypatch.delenv("ATOM_STORE_SAVE_BATCH_CHUNKS", raising=False)
+
+
+class _X1Rig:
+    """A member and one worker with the staging ring, stepped by hand: each
+    step the worker runs the step's stage saves and ring ops, its reports go
+    back, the engine frees what became source-safe, the coordinator answers."""
+
+    def __init__(self, hub, p0, m0, worker):
+        self.hub, self.p0, self.m0, self.worker = hub, p0, m0, worker
+        self.metas = []
+
+    def step(self, *, run_worker=True):
+        meta = self.p0.build_connector_meta()
+        self.metas.append(meta)
+        if run_worker:
+            self.run(meta)
+        self.hub.step()
+        return meta
+
+    def run(self, meta):
+        for save in _saves(meta):
+            self.worker._do_save_req(save)
+        _staged_settled(self.worker)
+        if meta.ring_ops:
+            self.worker._ring_ops(meta.ring_ops)
+            _staged_settled(self.worker)
+        for completion in self.worker.get_finished().connector_completions:
+            self.p0.connector_completion(completion)
+        for blocks in self.p0.take_source_safe_releases():
+            self.m0.free_leased_blocks(blocks)
+
+
+def _x1_rig(monkeypatch, build_worker, *, slots=64, blocks=64, store=None):
+    _staging_env(monkeypatch, slots=slots)
+    hub = Hub(["p0"], store or FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=blocks, tail=0.15)
+    worker, _gpu = build_worker(namespace=p0._namespace, save_slots=16)
+    worker._open_staging(worker._client)
+    return _X1Rig(hub, p0, m0, worker)
+
+
+def _in_store(store_cluster, scheduler, digests):
+    prefix = rank_key_prefix(scheduler._namespace, 0, 1)
+    objects = store_cluster.objects.get(MASTER, {})
+    return {digest for digest in digests if prefix + digest.hex() in objects}
+
+
+def test_x1_stage_first_keeps_resident_chunks_out_of_the_store(
+    stage_first, monkeypatch, cluster, make_worker  # noqa: F811
+):
+    """X1 v2 under churn: only the chunks the LRU is about to evict are
+    staged and put; what stays resident is (mostly) HBM only, and what left
+    HBM is in the Store. The staged tail is ATOM_STORE_D2H_MAX_HBM_FRAC of
+    the pool (2% in production; 1/8 here, two requests)."""
+    monkeypatch.setenv("ATOM_STORE_D2H_MAX_HBM_FRAC", "0.125")
+    rig = _x1_rig(monkeypatch, make_worker)
+    p0 = rig.p0
+    assert p0._coord_stage_first
+    seqs = []
+    for i in range(60):  # 2 chunks each through a 64-block pool
+        seqs.append(_finish(p0, rig.m0, list(range(1000 * i, 1000 * i + 16))))
+        for _ in range(3):
+            rig.step()
+    for _ in range(5):
+        rig.step()
+    stats = p0.coordinator_stats
+    resident = set(p0._coord_held)
+    overlap = len(_in_store(cluster, p0, resident)) / max(1, len(resident))
+    assert resident and overlap < 0.2, (overlap, len(resident))
+    evicted = {d for seq in seqs for d in _digests(seq, 0, 2)} - resident
+    assert evicted and _in_store(cluster, p0, evicted) == evicted
+    assert stats["evicted_unwritten"] == 0
+    assert stats["staged_at_evict"] > 0 and stats["ring_puts"] > 0
+    assert rig.hub.core.stats["writes_confirmed"] > 0
+    assert rig.worker._staging.stats["parked_chunks"] > 0
+    assert rig.m0.kv.num_withheld_free <= 8  # transient only
+
+
+def test_x1_stage_first_withholds_until_copied_out(
+    stage_first, monkeypatch, cluster, make_worker  # noqa: F811
+):
+    """Source-safe ordering: a staged chunk's blocks stay withheld until
+    every rank copied it out; then they go back to the LRU, before any put."""
+    rig = _x1_rig(monkeypatch, make_worker, blocks=16)
+    p0, kv = rig.p0, rig.m0.kv
+    seq = _finish(p0, rig.m0, list(range(16)))
+    meta = rig.step(run_worker=False)  # the tail: staged, not yet copied
+    [save] = _saves(meta)
+    assert save.store_phase == "stage"
+    assert all(_withheld(rig.m0, seq, 0, 2))
+    rig.run(meta)  # copied into the ring: released, parked, COLD
+    assert not any(_withheld(rig.m0, seq, 0, 2))
+    assert set(_digests(seq, 0, 2)) <= p0._coord_staged
+    assert _in_store(cluster, p0, _digests(seq, 0, 2)) == set()  # nothing put
+    assert kv.withheld_overflow == 0
+
+
+def test_x1_stage_first_skip_drops_the_ring_slot(
+    stage_first, monkeypatch, cluster, make_worker  # noqa: F811
+):
+    store = FakeStore()
+    rig = _x1_rig(monkeypatch, make_worker, blocks=16, store=store)
+    p0 = rig.p0
+    seq = _finish(p0, rig.m0, list(range(16)))
+    rig.step()  # staged and parked; COLD
+    ring = rig.worker._staging
+    assert len(ring._parked) == 2
+    store.present.update(_digests(seq, 0, 2))  # another P wrote it
+    rig.step()  # SKIP: dropped
+    rig.step()
+    assert p0.coordinator_stats["skip_dropped"] == 2
+    assert ring._parked == {} and ring.pending() == 0
+    assert _in_store(cluster, p0, _digests(seq, 0, 2)) == set()
+
+
+def test_x1_stage_first_a_full_ring_is_a_counted_discard(
+    stage_first, monkeypatch, cluster, make_worker  # noqa: F811
+):
+    rig = _x1_rig(monkeypatch, make_worker, blocks=16, slots=1)
+    p0 = rig.p0
+    seq = _finish(p0, rig.m0, list(range(16)))
+    rig.step()
+    rig.step()
+    assert p0.coordinator_stats["discard_ring"] >= 1
+    assert rig.worker._staging.stats["discarded_chunks"] >= 1
+    assert not any(_withheld(rig.m0, seq, 0, 2))  # released, not held on to
+    assert not p0._coord_staging
+
+
+def test_x1_stage_first_logs_its_trigger(stage_first, caplog):
+    with caplog.at_level(logging.INFO, logger="atom"):
+        _member(Hub(["p0"], FakeStore()), "p0", blocks=64, tail=0.15)
+    assert any(
+        "Store write trigger: evict_staged (X1 v2)" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_a_staged_verdict_marks_chunks_stored_without_early_release(
+    on_evict, monkeypatch
+):
+    """S7: without early block release a late save's terminal says only that
+    it ended (written_unverified). A staged save's verdict comes on the store
+    channel too: the chunks are known stored, and the terminal after it does
+    not undo that."""
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=16, tail=0.15)
+    assert p0._staged_verdicts
+    seq = _finish(p0, m0, list(range(16)))
+    digests = _digests(seq, 0, 2)
+    p0._early_release = False
+    operation = SaveOperationId(-7, 0)
+    p0._incr_writes[operation] = (digests, time.monotonic())
+    p0._coord_writing.update(digests)
+    assert p0.connector_completion(_store(operation)) is None
+    assert all(digest in p0._coord_stored for digest in digests)
+    assert p0.coordinator_stats["written"] == 2
+    assert p0.coordinator_stats["written_unverified"] == 0

@@ -499,6 +499,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             dispatched_at=time.monotonic(),
             dispatch_clock=monotonic_clock_id(),
             draft_chunks=self._save_draft_chunks(seq, saved, aligned, block_ids),
+            store_phase=getattr(seq, "_store_phase", None),
         )
 
     def _save_draft_chunks(

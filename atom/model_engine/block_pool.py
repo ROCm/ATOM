@@ -285,7 +285,7 @@ class BlockPool(KVBlockPool):
         return len(self._cached) + len(self._protected) + len(self._withheld)
 
     def coldest_cached_ids(
-        self, fraction: float, count: int | None = None
+        self, fraction: float, count: int | None = None, *, remember: bool = True
     ) -> dict[int, None]:
         """The coldest `fraction` of the free blocks still reachable by hash,
         coldest first (a dict: ordered, and a set to test against).
@@ -293,7 +293,8 @@ class BlockPool(KVBlockPool):
         In `_take_free` order (cached, then protected), so these are what the
         allocations past the vacant blocks evict first; the withheld blocks it
         passed over (`withhold`) before them. Stale entries are skipped; they
-        count toward the size the fraction is taken of.
+        count toward the size the fraction is taken of. `remember` False: a
+        look that leaves the tail `free` keeps cold as it was.
         """
         want = (
             int(count)
@@ -304,17 +305,17 @@ class BlockPool(KVBlockPool):
             )
         )
         tail: dict[int, None] = {}
-        if want <= 0:
-            self._tail = set()
-            return tail
-        for container in (self._withheld, self._cached, self._protected):
-            for block_id in container:
-                if block_id in self._free and self.blocks[block_id].hash != -1:
-                    tail[block_id] = None
-                    if len(tail) >= want:
-                        self._tail = set(tail)
-                        return tail
-        self._tail = set(tail)
+        if want > 0:
+            for container in (self._withheld, self._cached, self._protected):
+                for block_id in container:
+                    if block_id in self._free and self.blocks[block_id].hash != -1:
+                        tail[block_id] = None
+                        if len(tail) >= want:
+                            break
+                if len(tail) >= want:
+                    break
+        if remember:
+            self._tail = set(tail)
         return tail
 
     # ------------------------------ withholding ---------------------------- #

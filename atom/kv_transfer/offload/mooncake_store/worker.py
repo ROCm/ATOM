@@ -42,16 +42,22 @@ import logging
 import os
 import time
 import uuid
+from functools import partial
 from typing import Any
 
 import torch
 
+from atom.kv_transfer.disaggregation.types import ConnectorCompletion
+from atom.kv_transfer.offload.kv_store.keys import rank_key_prefix
 from atom.kv_transfer.offload.kv_store.save_pipeline import SettlementTransaction
 from atom.kv_transfer.offload.kv_store.worker import (
     KVStoreOffloadConnector,
     _synchronize,
 )
-from atom.kv_transfer.offload.metadata import LMCacheReqMeta
+from atom.kv_transfer.offload.metadata import (
+    KV_STORE_RING_PUT_CHANNEL,
+    LMCacheReqMeta,
+)
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.config import (
     StorePool,
@@ -61,6 +67,7 @@ from atom.kv_transfer.offload.mooncake_store.config import (
 )
 from atom.kv_transfer.offload.mooncake_store.keys import (
     STORE_TAINT_KEY,
+    chunk_group_id,
     chunk_group_ids,
     probe_key,
     store_namespace,
@@ -85,6 +92,10 @@ from atom.spec_decode.draft_window_geometry import DraftReadWindow
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
+
+# ATOM_STORE_WRITE_TRIGGER=evict_staged: a chunk parked in the staging ring
+# that no put or drop asked for this long is released.
+_PARKED_TTL_S = 120.0
 
 
 def _require_rdma_environment() -> None:
@@ -192,6 +203,11 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         pool.release(slots)
         staging.bind(host, keys)
         staging.stats["staged_chunks"] += len(host)
+        if getattr(req, "store_phase", None) == "stage":
+            # ATOM_STORE_WRITE_TRIGGER=evict_staged: kept for the coordinator's
+            # verdict (`_ring_ops`), nothing put yet.
+            staging.park(host, keys, time.monotonic())
+            return None
 
         def put() -> str | None:
             try:
@@ -206,6 +222,68 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
 
         staging.submit(req.save_operation, put)
         return None
+
+    def _ring_ops(self, ops: list[tuple]) -> None:
+        """ATOM_STORE_WRITE_TRIGGER=evict_staged: per (kind, operation id,
+        digests) the parked chunks of this rank: "put" puts them from the
+        ring (its verdict on `KV_STORE_RING_PUT_CHANNEL`, failed when one is
+        not parked -- discarded, expired), "drop" releases them (the Store has
+        them). Parked chunks nothing asks for in `_PARKED_TTL_S` go."""
+        staging = self._staging
+        client = self._client
+        now = time.monotonic()
+        if staging is not None:
+            staging.expire_parked(now, _PARKED_TTL_S)
+        prefix = rank_key_prefix(self._namespace, self._rank, self._world)
+        for kind, operation, digests in ops:
+            keys = [prefix + bytes(digest).hex() for digest in digests]
+            if staging is None:
+                if kind == "put":
+                    self._ring_put_done(operation, False)
+                continue
+            if kind != "put":
+                staging.stats["parked_dropped"] += staging.drop_parked(keys)
+                continue
+            slots = staging.take_parked(keys)
+            if any(slot is None for slot in slots):
+                staging.release([slot for slot in slots if slot is not None])
+                staging.stats["parked_missing"] += sum(s is None for s in slots)
+                self._ring_put_done(operation, False)
+                continue
+            groups = [chunk_group_id(self._namespace, bytes(d)) for d in digests]
+            staging.begin(operation, partial(self._ring_put_verdict, operation))
+            staging.submit(
+                operation,
+                partial(self._ring_put, staging, client, keys, slots, groups),
+            )
+            staging.close_request(operation, None)
+
+    def _ring_put(self, staging, client, keys, slots, groups) -> str | None:
+        """One parked put, on the ring's thread."""
+        clock = store_client.CallClock()
+        try:
+            codes = client.put(
+                keys,
+                [slot.ptr for slot in slots],
+                [self._chunk_bytes] * len(slots),
+                group_ids=groups,
+            )
+        except Exception as exc:  # noqa: BLE001  # its slots may be read still
+            staging.quarantine(slots, reason=f"a ring put raised {exc!r}")
+            return f"put_raised: {exc!r}"
+        staging.stats["ring_puts"] += 1
+        if all(code == 0 for code in codes) and staging.verify_due():
+            staging.verify(client, keys[0], slots[0], self._chunk_bytes)
+        return self._settle_put(staging, slots, (codes, clock.seconds()))
+
+    def _ring_put_verdict(self, operation, failure: str | None) -> None:
+        self._ring_put_done(operation, failure is None)
+
+    def _ring_put_done(self, operation, ok: bool) -> None:
+        with self._lock:
+            self._connector_completions.add(
+                ConnectorCompletion(KV_STORE_RING_PUT_CHANNEL, operation, bool(ok))
+            )
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)

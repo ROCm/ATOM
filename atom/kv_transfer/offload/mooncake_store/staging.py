@@ -154,6 +154,9 @@ class HostStagingRing:
         # Loads reading a slot (`reserve`): it is not reused meanwhile.
         self._readers: Counter = Counter()
         self._retired: set[int] = set()
+        # ATOM_STORE_WRITE_TRIGGER=evict_staged: slots staged and kept for a
+        # later put or drop (`park`), by key, with when they were parked.
+        self._parked: dict[str, tuple[Slot, float]] = {}
         self.scratch: Slot | None = None
         if self.verify_sample and len(self._idle) > 1:
             self.scratch = self._idle.popitem(last=True)[1]
@@ -212,11 +215,7 @@ class HostStagingRing:
 
     def release(self, slots: list[Slot]) -> None:
         with self._lock:
-            for slot in slots:
-                slot.leased = False
-                if not self._readers[slot.index]:
-                    self._idle[slot.index] = slot
-            self._out -= len(slots)
+            self._release_locked(slots)
 
     def quarantine(self, slots: list[Slot], *, reason: str = "") -> None:
         """Out of use for good (a put that may still read them)."""
@@ -329,6 +328,53 @@ class HostStagingRing:
                     entry[1] = failure
                 self.stats["puts"] += 1
             self._maybe_done(key)
+
+    # -- parked (ATOM_STORE_WRITE_TRIGGER=evict_staged) -------------------------
+    def park(self, slots: list[Slot], keys: list[str], now: float) -> None:
+        """`slots` (leased, filled) hold `keys`' chunks until `take_parked`
+        or `drop_parked`; they stay out (counted pending) meanwhile."""
+        with self._lock:
+            for slot, key in zip(slots, keys, strict=True):
+                old = self._parked.pop(key, None)
+                if old is not None:
+                    self._release_locked([old[0]])
+                self._parked[key] = (slot, now)
+                if self.l2:
+                    self._key_of[slot.index] = key
+                    self._slot_of[key] = slot
+            self.stats["parked_chunks"] += len(slots)
+
+    def take_parked(self, keys: list[str]) -> list[Slot | None]:
+        """Per key its parked slot, now the caller's (still leased; it
+        releases it), or None."""
+        with self._lock:
+            return [
+                entry[0] if (entry := self._parked.pop(key, None)) else None
+                for key in keys
+            ]
+
+    def drop_parked(self, keys: list[str]) -> int:
+        """Release `keys`' parked slots (their bytes stay an L2 copy)."""
+        with self._lock:
+            slots = [entry[0] for key in keys if (entry := self._parked.pop(key, None))]
+            self._release_locked(slots)
+            return len(slots)
+
+    def expire_parked(self, now: float, ttl_s: float) -> int:
+        """Release slots parked `ttl_s` ago or earlier (no put or drop came)."""
+        with self._lock:
+            old = [key for key, (_s, at) in self._parked.items() if now - at > ttl_s]
+            slots = [self._parked.pop(key)[0] for key in old]
+            self._release_locked(slots)
+            self.stats["parked_expired"] += len(slots)
+            return len(slots)
+
+    def _release_locked(self, slots: list[Slot]) -> None:
+        for slot in slots:
+            slot.leased = False
+            if not self._readers[slot.index]:
+                self._idle[slot.index] = slot
+        self._out -= len(slots)
 
     # -- ATOM_STORE_STAGING_VERIFY_SAMPLE ----------------------------------------
     def verify_due(self) -> bool:

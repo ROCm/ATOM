@@ -405,6 +405,7 @@ _SERIAL_SAVE_ONLY = {
     "test_staging_without_l2_keeps_no_index",
     "test_the_d2h_cap_bounds_a_staged_saves_window",
     "test_staging_verify_reads_back_what_was_put",
+    "test_a_staged_save_reports_its_verdict_without_early_release",
 }
 
 
@@ -6882,3 +6883,18 @@ def test_staging_verify_reads_back_what_was_put(
     # The read-backs are tallied apart from the loads' gets.
     counts = worker._client.stats()["counts"]
     assert counts.get("verify_get_calls", 0) == puts and counts.get("get_calls", 0) == 0
+
+
+def test_a_staged_save_reports_its_verdict_without_early_release(
+    cluster, make_worker, monkeypatch
+):
+    _staging_env(monkeypatch, slots=8)
+    worker, _gpu = make_worker(save_slots=8)
+    worker._open_staging(worker._client)
+    worker._early_release = False
+    request = _save_req(80, 16)
+    worker._do_save_req(request)
+    _staged_settled(worker)
+    output = worker.get_finished()
+    assert _store(request.save_operation) in output.connector_completions
+    assert output.finished_saving == {request.save_operation}

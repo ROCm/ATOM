@@ -85,9 +85,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
+from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_STORE_CHANNEL
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
-from atom.kv_transfer.offload.metadata import LoadSpec
+from atom.kv_transfer.offload.metadata import KV_STORE_RING_PUT_CHANNEL, LoadSpec
 from atom.kv_transfer.offload.mooncake_store.coordinated import CoordinatedStoreMixin
 from atom.kv_transfer.offload.mooncake_store.switches import Switches
 from atom.utils import envs
@@ -95,7 +96,7 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 STORE_MODES = ("full", "incremental")
-WRITE_TRIGGERS = ("prompt_chunk_ready", "evict")
+WRITE_TRIGGERS = ("prompt_chunk_ready", "evict", "evict_staged")
 
 # A chunk's presence in a lookup's per-chunk vector
 # (`_StoreLookup._presence_of`): every rank (and draft rank in the draft read
@@ -190,6 +191,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     _incremental = False
     _waiter_leases = False
+    _staged_verdicts = False
     # ATOM_STORE_JOURNEY_LOG (`journey.StoreJourney`), set by the scheduler.
     _journey = None
 
@@ -205,13 +207,17 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 f"ATOM_STORE_WRITE_TRIGGER must be one of {'/'.join(WRITE_TRIGGERS)}, "
                 f"got {trigger!r}"
             )
-        if trigger == "evict" and (
+        if trigger != "prompt_chunk_ready" and (
             mode != "incremental" or not envs.ATOM_STORE_COORDINATOR
         ):
             raise ValueError(
-                "ATOM_STORE_WRITE_TRIGGER=evict needs ATOM_STORE_MODE=incremental "
-                "under the coordinator (ATOM_STORE_COORDINATOR)"
+                f"ATOM_STORE_WRITE_TRIGGER={trigger} needs "
+                "ATOM_STORE_MODE=incremental under the coordinator "
+                "(ATOM_STORE_COORDINATOR)"
             )
+        # Staged saves report their puts' verdict on the store channel also
+        # without early block release (`KVStoreOffloadConnector._staged_done`).
+        self._staged_verdicts = envs.ATOM_STORE_STAGING_MODE == "registered_host"
         # One cached check every hook makes; the rest exists only when on.
         self._incremental = mode == "incremental" and bool(self._do_save)
         # Store hits held and their leases kept alive (`_incr_keepalive`):
@@ -480,6 +486,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if self._do_save:
             self._incr_tick(time.monotonic())
         meta = super().build_connector_meta()
+        if self._coord and self._coord_stage_first:
+            ops = self._coord_take_ring_ops()
+            if ops:
+                meta.ring_ops = ops
         self._incr_flush_preload()
         self._incr_admit_leases = 0
         return meta
@@ -1327,9 +1337,27 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if operation is not None and self._incr_claims.get(operation) is not None:
             # This terminal does not say whether the put succeeded: the chunks
             # become unknown, not STORED (a later put of a held key moves
-            # nothing); the coordinator checks the Store itself.
-            self._incr_write_done(operation, None)
+            # nothing); the coordinator checks the Store itself. A staged save
+            # says it on the store channel (`connector_completion`), before or
+            # after this.
+            if not self._staged_verdicts:
+                self._incr_write_done(operation, None)
             self._incr_settle_claim(operation)
+
+    def connector_completion(self, completion):
+        channel = completion.channel
+        if channel == KV_STORE_RING_PUT_CHANNEL:
+            # X1 v2: a staging ring's put of parked chunks (`_coord_ring_ops`).
+            if self._coord:
+                self._coord_ring_put_done(completion.operation_id, completion.succeeded)
+            return None
+        if channel == DENSE_PAGE_STORE_CHANNEL and not self._early_release:
+            # A staged save's verdict without early release; the save's own
+            # terminal is `finished_saving` (`save_finished`).
+            if self._incremental and completion.operation_id in self._incr_writes:
+                self._incr_write_done(completion.operation_id, completion.succeeded)
+            return None
+        return super().connector_completion(completion)
 
     def abandon_save(self, req_id) -> None:
         sid = str(req_id.req_id if isinstance(req_id, SaveOperationId) else req_id)
@@ -2142,8 +2170,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                         "grants_skip=%d staged_released=%d written=%d "
                         "write_failed=%d stored_no_copy=%d d2h_deferred=%d "
                         "withheld=%d/%d skipped_bound=%d overflow=%d "
-                        "evicted_unwritten=%d touches=%d",
-                        c["evict_reported"],
+                        "evicted_unwritten=%d touches=%d staged_at_evict=%d "
+                        "skip_dropped=%d discard_ring=%d stage_deferred=%d "
+                        "evicted_staged=%d",
+                        c["evict_reported"] + c["staged_at_evict"],
                         c["grants_write"],
                         c["grants_skip"],
                         c["evict_staged_released"],
@@ -2157,6 +2187,11 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                         getattr(kv, "withheld_overflow", 0),
                         c["evicted_unwritten"],
                         c["touches_on_evict"],
+                        c["staged_at_evict"],
+                        c["skip_dropped"],
+                        c["discard_ring"],
+                        c["stage_deferred"],
+                        c["evicted_staged"],
                     )
             window = self._incr_window
             timings = " ".join(
