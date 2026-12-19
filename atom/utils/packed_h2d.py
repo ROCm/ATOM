@@ -96,10 +96,10 @@ _PLANNED_PREFIX_CACHE = 64
 
 
 class PackedCopy:
-    """Persistent byte storage; the publication owner fences reuse of the arena."""
+    """Multi-slot pinned host arena + single-stream GPU staging & scatter."""
 
     @classmethod
-    def create(cls, members, device):
+    def create(cls, members, device, *, owner=None):
         if device.type != "cuda" or len(members) < 2:
             return None, "packing requires multiple GPU destinations"
         if any(
@@ -108,6 +108,7 @@ class PackedCopy:
         ):
             return None, "strided regions use checked direct"
         result = cls()
+        result.owner = owner
         result.members = members
         result.header_bytes = 16 * len(members)  # int64 (offset, byte count)
         # A planned step's header: main's int64 (offset, byte count) pairs, then
@@ -130,12 +131,21 @@ class PackedCopy:
             + (_pad16(4 * b.row_capacity) if rows else 0)
             for b, rows in zip(members, result.row_members)
         )
-        result.host = torch.empty(
-            capacity, dtype=torch.uint8, device="cpu", pin_memory=True
+        ring_depth = (
+            owner._ring_depth if (owner is not None and owner._async_ring) else 1
         )
+        result.ring_depth = ring_depth
+        # Multi-slot pinned host arenas; ONE fixed GPU staging buffer ordered
+        # in FIFO program order on `owner._stream` (HIP/CUDA graph safe).
+        result.hosts = [
+            torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=True)
+            for _ in range(ring_depth)
+        ]
         result.device = torch.empty(capacity, dtype=torch.uint8, device=device)
-        result.header = result.host[: result.header_bytes].view(torch.int64).numpy()
-        result.payload = memoryview(result.host.numpy())
+        result.headers = [
+            h[: result.header_bytes].view(torch.int64).numpy() for h in result.hosts
+        ]
+        result.payloads = [memoryview(h.numpy()) for h in result.hosts]
         # Byte views avoid typed copies canonicalizing bool or casting BF16.
         result.sources = tuple(
             memoryview(b.source.reshape(-1).view(torch.uint8).numpy()) for b in members
@@ -151,15 +161,15 @@ class PackedCopy:
             dtype=torch.int32,
             device=device,
         )
-        result.prefixes = {}
+        result.slot_prefixes = [{} for _ in range(ring_depth)]
         result.launch = scatter_packed_words
         result.kernel = None
         # The planned path (`plan_rows`, `_submit_planned`).
         result.capacity = capacity
-        result.row_header = (
-            result.host[: result.row_header_bytes].view(torch.int64).numpy()
-        )
-        result.arena = result.host.numpy()
+        result.row_headers = [
+            h[: result.row_header_bytes].view(torch.int64).numpy() for h in result.hosts
+        ]
+        result.arenas = [h.numpy() for h in result.hosts]
         result.rows = tuple(
             (
                 b.source.view(torch.uint8)
@@ -179,7 +189,7 @@ class PackedCopy:
             device=device,
         )
         result.plans = [None] * len(members)
-        result.planned_prefixes = {}
+        result.slot_planned_prefixes = [{} for _ in range(ring_depth)]
         result.row_launch = scatter_packed_rows
         result.row_kernel = None
         from atom.utils.block_tables import WHOLE_PREFIX_BYTES
@@ -202,6 +212,38 @@ class PackedCopy:
             )
         return result, None
 
+    def _current_slot(self) -> int:
+        owner = self.owner
+        return owner._ring_idx if (owner is not None and owner._async_ring) else 0
+
+    @property
+    def host(self):
+        return self.hosts[self._current_slot()]
+
+    @property
+    def header(self):
+        return self.headers[self._current_slot()]
+
+    @property
+    def payload(self):
+        return self.payloads[self._current_slot()]
+
+    @property
+    def row_header(self):
+        return self.row_headers[self._current_slot()]
+
+    @property
+    def arena(self):
+        return self.arenas[self._current_slot()]
+
+    @property
+    def prefixes(self):
+        return self.slot_prefixes[self._current_slot()]
+
+    @property
+    def planned_prefixes(self):
+        return self.slot_planned_prefixes[self._current_slot()]
+
     def submit(self, counts):
         """Enqueue copies and return whether the packed arena is borrowed."""
         active = [i for i, count in enumerate(counts) if count]
@@ -210,23 +252,29 @@ class PackedCopy:
             i = active[0]
             self.members[i]._copy(counts[i])
             return False
+        slot = self._current_slot()
+        header = self.headers[slot]
+        payload = self.payloads[slot]
         offset = self.header_bytes
         largest = 0
         for i, (binding, count) in enumerate(zip(self.members, counts)):
             length = 0 if count is None else count * binding.bytes_per_count
-            self.header[2 * i] = offset
-            self.header[2 * i + 1] = length
+            header[2 * i] = offset
+            header[2 * i + 1] = length
             if length:
-                self.payload[offset : offset + length] = self.sources[i][:length]
+                payload[offset : offset + length] = self.sources[i][:length]
                 offset += -(-length // 16) * 16
                 largest = max(largest, length)
-        prefix = self.prefixes.get(offset)
+        prefixes = self.slot_prefixes[slot]
+        prefix = prefixes.get(offset)
         if prefix is None:
-            prefix = self.host[:offset], self.device[:offset]
-            if len(self.prefixes) == 4:
-                del self.prefixes[next(iter(self.prefixes))]
-            self.prefixes[offset] = prefix
+            prefix = self.hosts[slot][:offset], self.device[:offset]
+            if len(prefixes) == 4:
+                del prefixes[next(iter(prefixes))]
+            prefixes[offset] = prefix
         # Header and payload share this single asynchronous H2D.
+        if self.owner is not None:
+            self.owner._slot_used_h2d = True
         prefix[1].copy_(prefix[0], non_blocking=True)
         # 1024 words (8 KiB) a program.
         grid = (len(self.members), (largest + 8191) // 8192, 1)
@@ -264,7 +312,10 @@ class PackedCopy:
             i = active[0]
             self.members[i]._copy(counts[i])
             return False
-        header = self.row_header
+        slot = self._current_slot()
+        header = self.row_headers[slot]
+        arena = self.arenas[slot]
+        payload = self.payloads[slot]
         rows_at = 2 * len(self.members)  # (row bytes, row map) after the pairs
         offset = self.row_header_bytes
         largest = 0
@@ -276,12 +327,10 @@ class PackedCopy:
                 # destination row already holds the source's bytes.
                 rows, row_bytes = plan.rows, plan.row_bytes
                 length = len(rows) * row_bytes
-                block = self.arena[offset : offset + length].reshape(
-                    len(rows), row_bytes
-                )
+                block = arena[offset : offset + length].reshape(len(rows), row_bytes)
                 gather_rows(block, self.rows[i][:, :row_bytes], rows)
                 row_map = offset + _pad16(length)
-                self.arena[row_map : row_map + 4 * len(rows)].view(np.int32)[:] = rows
+                arena[row_map : row_map + 4 * len(rows)].view(np.int32)[:] = rows
                 header[2 * i + 1] = length
                 header[rows_at + 2 * i] = row_bytes
                 header[rows_at + 2 * i + 1] = row_map
@@ -292,17 +341,20 @@ class PackedCopy:
             header[2 * i + 1] = length
             header[rows_at + 2 * i] = 0
             if length:
-                self.payload[offset : offset + length] = self.sources[i][:length]
+                payload[offset : offset + length] = self.sources[i][:length]
                 offset += _pad16(length)
                 largest = max(largest, length)
         # Plan sizes vary step to step: round the DMA up to a few cached sizes.
         offset = min(-(-offset // _PLANNED_DMA_STEP) * _PLANNED_DMA_STEP, self.capacity)
-        prefix = self.planned_prefixes.get(offset)
+        planned_prefixes = self.slot_planned_prefixes[slot]
+        prefix = planned_prefixes.get(offset)
         if prefix is None:
-            prefix = self.host[:offset], self.device[:offset]
-            if len(self.planned_prefixes) == _PLANNED_PREFIX_CACHE:
-                del self.planned_prefixes[next(iter(self.planned_prefixes))]
-            self.planned_prefixes[offset] = prefix
+            prefix = self.hosts[slot][:offset], self.device[:offset]
+            if len(planned_prefixes) == _PLANNED_PREFIX_CACHE:
+                del planned_prefixes[next(iter(planned_prefixes))]
+            planned_prefixes[offset] = prefix
+        if self.owner is not None:
+            self.owner._slot_used_h2d = True
         prefix[1].copy_(prefix[0], non_blocking=True)
         grid = (len(self.members), (largest + 8191) // 8192, 1)
         if self.row_kernel is None:

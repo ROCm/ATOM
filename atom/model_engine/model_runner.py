@@ -2026,7 +2026,17 @@ class ModelRunner:
                 )
 
     def build_h2d_slot(self, variables, event, *, partial=False):
-        owner = PublicationOwner(self.device, event, registry=self.publication_registry)
+        # PP > 1 already rotates across `len(_fv_ring)` independent forward_vars
+        # slots; keep each slot at 1 staging ring entry to avoid multiplying
+        # pinned host arenas by `pp_size * ATOM_H2D_STAGING_RING_SLOTS`.
+        fv_ring = getattr(self, "_fv_ring", None)
+        ring_slots = 1 if fv_ring is not None and len(fv_ring) > 1 else None
+        owner = PublicationOwner(
+            self.device,
+            event,
+            registry=self.publication_registry,
+            ring_slots=ring_slots,
+        )
         members = {}
         for name, buffer in variables.items():
             if isinstance(buffer, CpuGpuBuffer) and buffer.publication_group:
