@@ -740,6 +740,16 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         "model.uninit"
     }
 
+    # 3c. ATOMForConditionalGeneration respects _is_standalone_draft=True and skips installer.
+    vlm_draft = OuterChildVLM()
+    vlm_draft._is_standalone_draft = True
+    vlm_draft._load_and_install_model = types.MethodType(
+        mw.ATOMModelBase._load_and_install_model, vlm_draft
+    )
+    orig_proj = vlm_draft.model.proj
+    mw.ATOMForConditionalGeneration.load_weights(vlm_draft, [])
+    assert vlm_draft.model.proj is orig_proj
+
     # 4. V4.1 proxy reads through single handle `proxy.atom_v41_owner.model`:
     # run the real ATOMModelBase.__init__ (so production sets proxy.atom_v41_owner),
     # replace wrapper.model via _load_and_install_model, then run the real
@@ -1196,6 +1206,8 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
             self.inner = inner
             self.model = types.SimpleNamespace(tag="replaced_inner_model")
             self.lm_head = types.SimpleNamespace(tag="replaced_lm_head")
+            self.start_layer = 2
+            self.end_layer = 18
 
         def __call__(self, *args, **kwargs):
             return ("installed_lm_called", args)
@@ -1260,6 +1272,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert isinstance(base_owner.model, ReplacedLM)
     assert base_owner.model("tok") == ("installed_lm_called", ("tok",))
     assert base_owner.logits_head is base_owner.model.lm_head
+    assert base_owner.start_layer == 2 and base_owner.end_layer == 18
     assert base_owner._logits_skip_all_gather is False
     assert rebuilt_processors == [False]
     assert base_owner.logits_processor is created_processors[-1]

@@ -311,11 +311,16 @@ def load_and_install_model_in_plugin_mode(
     drafter=None,
     metadata_builder=None,
     allow_replace: bool = True,
+    install_context=None,
     **load_kwargs,
 ):
     """Load weights through ``load_model_in_plugin_mode`` and, for non-draft
     target models, run any extension-registered ``mono_decode_installers[arch]``
     hook on ``install_target`` (defaults to ``model``).
+
+    When ``install_context`` (a 0-arg context manager factory) is provided and
+    an extension installer resolves, it wraps only the installer call so the
+    flag-off weight-loading path stays unchanged.
 
     Returns ``(loaded_weights_record, installed_target)``.
     """
@@ -323,13 +328,23 @@ def load_and_install_model_in_plugin_mode(
 
     loaded = load_model_in_plugin_mode(model=model, config=atom_config, **load_kwargs)
     target = model if install_target is None else install_target
-    if is_draft:
+    if is_draft or resolve_extension_model_installer(atom_config) is None:
         return loaded, target
-    installed = install_extension_model(
-        target,
-        atom_config,
-        drafter=drafter,
-        metadata_builder=metadata_builder,
-        allow_replace=allow_replace,
-    )
+    if install_context is not None:
+        with install_context():
+            installed = install_extension_model(
+                target,
+                atom_config,
+                drafter=drafter,
+                metadata_builder=metadata_builder,
+                allow_replace=allow_replace,
+            )
+    else:
+        installed = install_extension_model(
+            target,
+            atom_config,
+            drafter=drafter,
+            metadata_builder=metadata_builder,
+            allow_replace=allow_replace,
+        )
     return loaded, installed
