@@ -272,6 +272,22 @@ class CoordinatedStoreMixin:
             "member %s",
             member,
         )
+        logger.info(
+            "Mooncake Store offload: Store write trigger: %s; lossless=%d "
+            "(withhold bound %.2f of the pool) staging=%s touch_on_evict=%d "
+            "lookup_touch=%d",
+            (
+                "evict (X1): written when the HBM LRU reaches a chunk, through the "
+                "staging ring"
+                if self._coord_on_evict
+                else "prompt_chunk_ready (cold zone)"
+            ),
+            int(self._coord_lossless),
+            self._coord_withhold_frac,
+            envs.ATOM_STORE_STAGING_MODE or "off",
+            int(self._coord_touch),
+            int(bool(envs.ATOM_STORE_INCR_LOOKUP_TOUCH)),
+        )
 
     def _coord_bind(self, manager) -> None:
         """Hook the pool: a block leaving the index evicts its chunks."""
@@ -480,12 +496,27 @@ class CoordinatedStoreMixin:
                     or stored_at < 0
                     or now - stored_at >= _STORED_TRUST_S
                 )
+                and not self._coord_withhold_full(kv, len(indexed))
             ):
                 for block_id in indexed:
                     kv.withhold(block_id)
                 if not self._coord_on_evict:
                     self._coord_withheld_queue.append(digest)
             parent = digest
+
+    def _coord_withhold_full(self, kv, blocks: int) -> bool:
+        """X1 (ATOM_STORE_WRITE_TRIGGER=evict): withholding `blocks` more
+        would pass the bound (ATOM_STORE_LOSSLESS_MAX_WITHHELD_FRAC of the
+        usable blocks), free or in use; past it a withheld block leaves by the
+        pool's overflow, evicted unwritten. Such a chunk is not withheld
+        (`withhold_skipped_bound`)."""
+        if not self._coord_on_evict:
+            return False
+        limit = int(self._coord_withhold_frac * kv.num_usable_blocks)
+        if int(getattr(kv, "num_withheld", 0)) + blocks <= limit:
+            return False
+        self.coordinator_stats["withhold_skipped_bound"] += 1
+        return True
 
     def _coord_hit(self, seq, chunks: int) -> None:
         """An admission hit `seq`'s first `chunks` chunks in HBM: a cold one
@@ -846,7 +877,17 @@ class CoordinatedStoreMixin:
             + len(self._coord_unstaged)
         )
         seen: set = set()
-        for block_id in kv.passed_over_withheld():
+        # Past half the bound the coldest withheld are reported too, before
+        # an allocation reaches them: the bound holds by their writes.
+        limit = int(self._coord_withhold_frac * kv.num_usable_blocks)
+        extra = max(0, int(kv.num_withheld_free) - limit // 2)
+        if outstanding >= bound:
+            if extra or kv.withheld_starved_since is not None:
+                self.coordinator_stats["evict_d2h_deferred"] += 1
+            return
+        # At most what the bound can still take past those already reported.
+        extra = min(extra, (bound + len(self._coord_cold)) * per_chunk)
+        for block_id in kv.passed_over_withheld(extra):
             if outstanding >= bound:
                 self.coordinator_stats["evict_d2h_deferred"] += 1
                 return
@@ -1176,8 +1217,7 @@ class CoordinatedStoreMixin:
             kv.withhold_limit = int(self._coord_withhold_frac * kv.num_usable_blocks)
             self._coord_valve(now)
         if self._coord_on_evict:
-            if tail is not None:
-                self._coord_scan_evicting(now)
+            self._coord_scan_evicting(now)
         else:
             self._coord_scan_cold(tail, now)
             if self._coord_lossless and tail is not None:

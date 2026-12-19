@@ -29,6 +29,8 @@ from test_mooncake_store_incremental import (  # noqa: F401  # fixtures
 from test_mooncake_store_incremental import incremental_env as _incr_env  # noqa: F401
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     _quiescent,
+    _staged_settled,
+    _staging_env,
     cluster,
     make_worker,
 )
@@ -2838,10 +2840,13 @@ def test_on_evict_a_fresh_chunk_stays_in_hbm_until_the_lru_reaches_it(on_evict):
     assert hub.core.stats["writes_confirmed"] == 0
 
 
-def test_on_evict_writes_through_the_ring_and_frees_hbm_once_copied_out(on_evict):
+def test_on_evict_writes_through_the_ring_and_frees_hbm_once_copied_out(
+    on_evict, monkeypatch
+):
     """Only withheld blocks are left: the coldest is reported COLD, granted,
     and written; its blocks are released at its source-safe (copied out to
     the ring), before its put's terminal."""
+    monkeypatch.setenv("ATOM_STORE_D2H_MAX_HBM_FRAC", "0.5")  # 2 chunks of 8
     hub = Hub(["p0"], FakeStore())
     p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
     first = _finish(p0, m0, list(range(16)))
@@ -3293,3 +3298,87 @@ def test_touch_on_evict_keeps_an_x1_stored_no_copy_release(on_evict, monkeypatch
     master.put([f"newer-{i}" for i in range(4)])
     assert all(key in master.deadline for key in a_keys)
     assert master.evicted == filler[:2]
+
+
+# --- X1 end to end: the member, a worker with the staging ring, churn -------------
+
+
+def test_x1_end_to_end_writes_through_the_ring_under_churn(
+    on_evict, monkeypatch, cluster, make_worker  # noqa: F811
+):
+    """I6e: X1 + staging wrote nothing -- every fresh chunk was withheld past
+    the bound, the pool spent the excess as overflow (evicted unwritten) and
+    no withheld block was ever passed over, so none was reported COLD. Here a
+    small pool under churn, its late saves run by a worker with the ring:
+    chunks are reported, granted, staged and put; the bound holds."""
+    monkeypatch.setenv("ATOM_STORE_LOSSLESS_MAX_WITHHELD_FRAC", "0.25")
+    monkeypatch.setenv("ATOM_STORE_D2H_MAX_HBM_FRAC", "0.25")
+    _staging_env(monkeypatch, slots=64)
+    monkeypatch.delenv("ATOM_STORE_SAVE_BATCH_CHUNKS", raising=False)
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    worker, _gpu = make_worker(namespace=p0._namespace, save_slots=16)
+    worker._open_staging(worker._client)
+    ring = worker._staging
+    kv = m0.kv
+    limit = int(0.25 * kv.num_usable_blocks)
+    peak = 0
+
+    def step():
+        nonlocal peak
+        meta = p0.build_connector_meta()
+        for save in _saves(meta):
+            worker._do_save_req(save)
+        _staged_settled(worker)
+        for completion in worker.get_finished().connector_completions:
+            p0.connector_completion(completion)
+        for blocks in p0.take_source_safe_releases():
+            m0.free_leased_blocks(blocks)
+        hub.step()
+        peak = max(peak, kv.num_withheld_free)
+
+    for i in range(60):  # 60 requests of 2 chunks through a 64-block pool
+        _finish(p0, m0, list(range(1000 * i, 1000 * i + 16)))
+        for _ in range(3):
+            step()
+    for _ in range(10):
+        step()
+    stats = p0.coordinator_stats
+    assert ring.stats["puts"] > 0 and ring.stats["staged_chunks"] > 0
+    assert len(p0._coord_stored) > 0 and hub.core.stats["writes_confirmed"] > 0
+    assert stats["evict_reported"] > 0 and stats["evict_staged_released"] > 0
+    assert peak <= limit, (peak, limit)
+    assert kv.withheld_overflow == 0
+    # Lost from both tiers only past the bound (not withheld), never withheld.
+    assert stats["evicted_unwritten"] <= stats["withhold_skipped_bound"]
+
+
+def test_x1_reports_withheld_chunks_past_half_the_bound_before_any_eviction(
+    on_evict, monkeypatch
+):
+    """The bound holds by writes, not by the pool's overflow (which evicts
+    unwritten): past half the bound the coldest withheld are reported COLD
+    though no allocation reached them; past the bound nothing more is
+    withheld (counted)."""
+    monkeypatch.setenv("ATOM_STORE_LOSSLESS_MAX_WITHHELD_FRAC", "0.25")
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    kv = m0.kv
+    seqs = [_finish(p0, m0, list(range(1000 * i, 1000 * i + 16))) for i in range(6)]
+    # 16 blocks may be withheld: 4 requests of 4 blocks; the rest are not.
+    assert kv.num_withheld_free == 16
+    assert p0.coordinator_stats["withhold_skipped_bound"] == 4
+    assert kv.has_free(32) and kv.withheld_starved_since is None
+    p0.build_connector_meta()
+    # 8 past half: the coldest 2 requests' chunks, reported before eviction.
+    cold = set().union(*(_digests(seq, 0, 2) for seq in seqs[:2]))
+    assert p0._coord_cold == cold
+    assert kv.withheld_overflow == 0
+
+
+def test_x1_logs_its_effective_trigger_at_start(on_evict, caplog):
+    with caplog.at_level(logging.INFO, logger="atom"):
+        _member(Hub(["p0"], FakeStore()), "p0", blocks=64, tail=0.15)
+    assert any(
+        "Store write trigger: evict (X1)" in r.getMessage() for r in caplog.records
+    )

@@ -2135,6 +2135,29 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                         f"{k}={v}" for k, v in sorted(self.coordinator_stats.items())
                     ),
                 )
+                if self._coord_on_evict:
+                    c = self.coordinator_stats
+                    logger.info(
+                        "[STORE-X1] cold_reported=%d grants_write=%d "
+                        "grants_skip=%d staged_released=%d written=%d "
+                        "write_failed=%d stored_no_copy=%d d2h_deferred=%d "
+                        "withheld=%d/%d skipped_bound=%d overflow=%d "
+                        "evicted_unwritten=%d touches=%d",
+                        c["evict_reported"],
+                        c["grants_write"],
+                        c["grants_skip"],
+                        c["evict_staged_released"],
+                        c["written"],
+                        c["write_failed"],
+                        c["evict_stored_no_copy"],
+                        c["evict_d2h_deferred"],
+                        getattr(kv, "num_withheld_free", 0),
+                        int(self._coord_withhold_frac * kv.num_usable_blocks),
+                        c["withhold_skipped_bound"],
+                        getattr(kv, "withheld_overflow", 0),
+                        c["evicted_unwritten"],
+                        c["touches_on_evict"],
+                    )
             window = self._incr_window
             timings = " ".join(
                 f"{kind}=n:{window[kind + '_n']}"
