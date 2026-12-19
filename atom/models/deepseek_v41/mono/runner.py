@@ -85,7 +85,6 @@ from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.collectives import custom_gather_ok
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.debug import DIAG_BYTES, given_up_waits, raise_if_given_up
-from atom.mono.runtime.hip_fabric import probe_transport
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
 from atom.mono.runtime.numa import scratch_word
@@ -591,11 +590,6 @@ class V41MonoDecodeRunner:
         ):
             return
         try:
-            if probe_transport(self.tp, group) == "fabric":
-                # the vocab shard is the module's own allocation, not a fabric one
-                raise MonoUnsupported(
-                    "the embedding's shards are not fabric allocations (the TP group spans hosts)"
-                )
             peer = shared_peer_embedding(embed, group)
         except MonoUnsupported as why:
             # every rank sees the same refusal (``PeerView`` gathers each

@@ -18,6 +18,7 @@ from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
 from atom.model_engine.capabilities import dp_lockstep
 from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_sample_pack
 from atom.model_ops.utils import atom_parameter
+from atom.mono.runtime.collectives import custom_gather_ok
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
@@ -588,8 +589,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         # Custom, like the logits path above: `graph_capture()` arms only that
         # one, and a draft pass records this. The RCCL path is what made the
         # head un-capturable on HIP at TP > 1.
-        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
-        gathered = get_tp_group().all_gather(packed, dim=0, use_custom=use_custom)
+        group = get_tp_group()
+        gathered = group.all_gather(packed, dim=0, use_custom=custom_gather_ok(group))
         gathered = gathered.view(self.tp_size, -1, 2)
         winner = gathered[:, :, 0].argmax(dim=0)  # [N] winning rank (ties -> lowest)
         return gathered[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0)
@@ -599,8 +600,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         path: one all-gather)."""
         if self.tp_size <= 1:
             return logits
-        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
-        return tensor_model_parallel_all_gather(logits, use_custom=use_custom)
+        return tensor_model_parallel_all_gather(
+            logits, use_custom=custom_gather_ok(get_tp_group())
+        )
 
     def _vocab_shard_logits(
         self, x: torch.Tensor, rank: int, world: int

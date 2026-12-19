@@ -116,9 +116,14 @@ class _Step:
         self._ns = ns
 
     def _plog_extra(self, T):
+        # the table lists the widths the deployment's objects cover; the region is the same at every width
+        # (every exported table is flat), so rows past the widest listed take its entry (a TP8 table of
+        # 6 rows serves the 48-row scratch); an unlisted width inside the range still refuses
+        rows = self._ns.plog_extra_by_rows
         try:
-            return getattr(self._ns.plog_extra_by_rows, str(int(T)))
-        except AttributeError:
+            widest = max(int(k) for k in vars(rows))
+            return getattr(rows, str(min(int(T), widest)))
+        except (AttributeError, ValueError):
             raise MonoUnsupported(
                 f"prebuilt objects: abi constant plog_extra_by_rows has no entry for {int(T)} rows"
             ) from None

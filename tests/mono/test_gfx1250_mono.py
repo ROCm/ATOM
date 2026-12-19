@@ -700,6 +700,15 @@ def test_step_derived_forms(abi):
     assert step.IXR_OFF is None
     with pytest.raises(MonoUnsupported, match="plog_extra_by_rows"):
         step.plog_extra(7)
+    # past the widest listed width (a TP8 table lists only 6 rows): its entry
+    assert step.plog_extra(96) == 5
+
+
+def test_step_plog_extra_single_width(tmp_path, monkeypatch):
+    block = json.loads(json.dumps(ABI_BLOCK))
+    block["kernels"]["step"]["plog_extra_by_rows"] = {"6": 3}
+    step = _load(tmp_path, monkeypatch, block).K["step"]
+    assert step.plog_extra(6) == 3 and step.plog_extra(48) == 3
 
 
 def test_step_ixr_off_present(tmp_path, monkeypatch):
@@ -2054,3 +2063,23 @@ def test_sampling_columns_take_the_runners_greedy_test_and_clamp(host):
     assert (sp[rows:, [0, 1, 4]] == 1).all() and (
         sp.view(np.int32)[rows:, 3] == 1
     ).all()
+
+
+def test_custom_gather_ok_follows_the_communicator():
+    from types import SimpleNamespace as NS
+
+    from atom.mono.runtime.collectives import custom_gather_ok
+
+    def group(ca):
+        return NS(device_communicator=NS(ca_comm=ca))
+
+    kernel = NS(disabled=False, _has_gather_scatter_kernel=lambda: True)
+    assert custom_gather_ok(group(kernel))
+    assert not custom_gather_ok(group(None))
+    assert not custom_gather_ok(NS(device_communicator=None))
+    assert not custom_gather_ok(
+        group(NS(disabled=True, _has_gather_scatter_kernel=lambda: True))
+    )
+    assert not custom_gather_ok(
+        group(NS(disabled=False, _has_gather_scatter_kernel=lambda: False))
+    )

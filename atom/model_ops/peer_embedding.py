@@ -18,6 +18,7 @@ import triton
 import triton.language as tl
 
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.hip_fabric import probe_transport
 from atom.mono.runtime.lifecycle import closed_with
 from atom.mono.runtime.peer_memory import PeerView
 
@@ -68,8 +69,18 @@ class PeerEmbedding:
             )
         self.rows_per_rank, self.dim = weight.shape
         self.ranks = embed.tp_size
+        if probe_transport(self.ranks, group) == "fabric":
+            # the vocab shard is the module's own allocation, not a fabric one
+            raise MonoUnsupported(
+                "the embedding's shards are not fabric allocations (the TP group spans hosts)"
+            )
         self.view = PeerView(
-            weight.data_ptr, embed.tp_rank, self.ranks, group, "peer embedding"
+            weight.data_ptr,
+            embed.tp_rank,
+            self.ranks,
+            group,
+            "peer embedding",
+            transport="ipc",
         )
 
     def __call__(
