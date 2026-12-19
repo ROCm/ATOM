@@ -130,7 +130,7 @@ quantization:
 
 moe:
   r3:
-    # ATOM + R3 is fail-closed; vLLM hard_assignment is the production path.
+    # Off for this recipe; enabling R3 needs ATOM workers with return_routed_experts.
     enabled: false
     record_router_logits: false
     replay_mode: hard_assignment

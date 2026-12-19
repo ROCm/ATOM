@@ -52,3 +52,48 @@ def test_skip_sync_flag_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     assert validate_weight_sync._skip_sync_requested() is False
     monkeypatch.setenv("ATOMRL_SYNC_VALIDATE_SKIP_SYNC", "1")
     assert validate_weight_sync._skip_sync_requested() is True
+
+
+def test_engine_digests_are_named_by_replica_and_rank() -> None:
+    per_replica = [[{"w": "a"}, {"w": "b"}], [{"w": "c"}]]
+
+    flat = validate_weight_sync.flatten_engine_digests(per_replica)
+
+    assert flat == {
+        "replica0/rank0/w": "a",
+        "replica0/rank1/w": "b",
+        "replica1/rank0/w": "c",
+    }
+    assert validate_weight_sync.changed_tensors(
+        flat, {**flat, "replica0/rank1/w": "x"}
+    ) == {"replica0/rank1/w"}
+
+
+@pytest.mark.parametrize(
+    "w",
+    [
+        "r0/l.attn.wq_b.weight",
+        "r0/l.ffn.experts.w13_weight",
+        "r0/l.ffn.experts.w2_weight",
+    ],
+)
+def test_requantization_requires_matching_dequantized_values(w) -> None:
+    check = validate_weight_sync.unexplained_changes
+    s, value = w + "_scale", w + ".dequantized"
+    base = {w: "224", s: "2", value: "448"}
+    sync = {w: "448", s: "1", value: "448"}
+    assert not check(base, sync, set())
+    assert check(base, {**sync, value: "wrong"}, set()) == {w, s, value}
+    assert check(base, {w: "448", s: "1"}, set()) == {w, s, value}
+    assert check(base, {**sync, s: "2"}, set()) == {w}
+    assert check(base, {**sync, w: "224"}, set()) == {s}
+    assert check(base, {**sync, "extra": "0"}, set()) == {"extra"}
+
+
+@pytest.mark.parametrize("suffix", ["w13_weight", "w2_weight", "gate.weight"])
+def test_repeatable_corruption_is_not_evidence_of_requantization(suffix):
+    w = "r0/l.ffn.experts." + suffix
+    s = w + "_scale"
+    before = {w: "a", s: "b"}
+    after = {w: "x", s: "y"}
+    assert validate_weight_sync.unexplained_changes(before, after, set()) == {w, s}

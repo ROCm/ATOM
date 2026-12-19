@@ -37,6 +37,9 @@ DSV4_SMOKE_YAML = (
 DSV4_LONGRUN_YAML = (
     REPO_ROOT / "examples" / "GRPO" / "configs" / "grpo_dsv4_flash_vllm_longrun.yaml"
 )
+DSV4_FP8_ATOM_YAML = (
+    REPO_ROOT / "examples" / "GRPO" / "configs" / "grpo_dsv4_fp8_atom_colocate.yaml"
+)
 KIMI_K25_CONFIG_DIR = (
     REPO_ROOT / "examples" / "SDDD" / "Kimi_K25_SDDD_MI350_ATOM" / "configs"
 )
@@ -235,6 +238,23 @@ def test_weight_sync_fp8_location_requires_a_quantizing_backend_and_fp8_rollout(
             config.validate_fp8_quantization_location(rollout_quantization)
 
 
+def test_weight_sync_fp8_to_a_rollout_loading_an_fp8_checkpoint_is_ipc_only() -> None:
+    WeightSyncConfig(
+        backend="auto",
+        fp8_quantize=True,
+    ).validate_fp8_quantization_location(None, rollout_fp8_checkpoint=True)
+    with pytest.raises(ValueError, match="CUDA IPC only"):
+        WeightSyncConfig(
+            backend="rdma",
+            fp8_quantize=True,
+        ).validate_fp8_quantization_location(None, rollout_fp8_checkpoint=True)
+    with pytest.raises(ValueError, match="block-FP8 checkpoint"):
+        WeightSyncConfig(
+            backend="auto",
+            fp8_quantize=True,
+        ).validate_fp8_quantization_location(None, rollout_fp8_checkpoint=False)
+
+
 def test_weight_sync_fp8_location_accepts_valid_and_legacy_configs() -> None:
     WeightSyncConfig(
         backend="rdma",
@@ -298,6 +318,16 @@ def test_ray_controller_config_overrides() -> None:
     assert cfg.controller.ray.ref.dispatch_mode == "rank_zero"
     assert cfg.controller.ray.fuse_actor_ref is True
     assert cfg.controller.ray.topology_map["actor"] == "actor"
+
+
+def test_dsv4_fp8_atom_colocate_recipe() -> None:
+    cfg = AtomRLConfig.from_yaml(DSV4_FP8_ATOM_YAML)
+
+    assert cfg.reward.scorer == "dapo"
+    assert cfg.policy.generation_backend == "atom"
+    assert cfg.quantization.training.fp8 == "e4m3"
+    assert cfg.weight_sync.resolve_fp8_quantize() is True
+    assert cfg.moe.r3.enabled is False
 
 
 def test_dsv4_smoke_disables_vllm_custom_all_reduce() -> None:

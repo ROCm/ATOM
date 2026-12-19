@@ -114,3 +114,18 @@ def test_require_finite_stream_names_the_bad_stage_and_tensor() -> None:
         match="stage=rdma_recv tensor=bad_scale",
     ):
         next(stream)
+
+
+def test_compare_digests_names_changed_missing_and_added_tensors() -> None:
+    before = {"a": "1", "b": "2", "c": "3", "scratch": "4"}
+    after = {"a": "1", "b": "x", "scratch": "y", "d": "5"}
+
+    report = weight_integrity.compare_digests(before, after, volatile={"scratch"})
+
+    assert report["tensors"] == 3
+    assert report["volatile"] == 1
+    assert report["changed"] == ["b"]
+    assert report["missing"] == ["c"]
+    assert report["added"] == ["d"]
+    assert report["identical"] is False
+    assert weight_integrity.compare_digests(before, dict(before))["identical"] is True

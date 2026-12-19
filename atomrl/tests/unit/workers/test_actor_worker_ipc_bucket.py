@@ -38,6 +38,8 @@ class _Sender:
 class _StreamEngine:
     """A Megatron engine's export: one-shot, and sized by the engine."""
 
+    is_param_offload_enabled = False
+
     def __init__(self, params):
         self.params = params
         self.asked = []
@@ -104,6 +106,23 @@ def test_vllm_needs_no_bucket_floor(worker) -> None:
     worker.update_weights_ipc_send()
     assert _Sender.last_kwargs["min_bucket_bytes"] == 0
     assert worker._engine.asked == []
+
+
+@pytest.mark.parametrize("backend", ["atom", "ATOM", "Atom"])
+def test_atom_ipc_uses_the_rollout_tp_regardless_of_backend_case(worker, backend):
+    worker.rank = 11
+    worker.config = {
+        "policy": {
+            "generation_backend": backend,
+            "generation": {
+                "atom_cfg": {"tensor_parallel_size": 8},
+                "vllm_cfg": {"tensor_parallel_size": 1},
+            },
+        }
+    }
+    worker.update_weights_ipc_send()
+    assert _Sender.last_kwargs["zmq_handle"].endswith("-replica-1-rank-3.sock")
+    assert _Sender.last_kwargs["double_buffer"] is False
 
 
 @pytest.mark.parametrize("engine_cls", [MegatronBaseEngine, MegatronEngine])

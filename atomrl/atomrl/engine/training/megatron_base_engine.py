@@ -647,19 +647,21 @@ class MegatronBaseEngine(BaseEngine):
         rlp = rlp0[..., :Le] if rlp0 is not None else None
         rlp_reported = rlp
         unreported = None
-        if force_on_policy and in_loss_is and rlp is not None and q_head0 is None:
-            rlp, unreported = fill_unreported_log_probs(
-                rlp, old_lp, mask if mask is not None else torch.ones_like(old_lp)
-            )
         if force_on_policy and in_loss_is:
             if rlp is None:
                 raise RuntimeError(
                     "rollout IS in the loss needs the batch's rollout_log_probs, "
                     "which this training batch does not carry"
                 )
+            is_mask = mask if mask is not None else torch.ones_like(old_lp)
+            # Only legacy rollouts can use zero as a missing log-prob sentinel.
+            if q_head0 is None and not in_loss_is.get(
+                "rollout_log_probs_verified", False
+            ):
+                rlp, unreported = fill_unreported_log_probs(rlp, old_lp, is_mask)
             ris, _ = rollout_is_weights(
                 old_lp - rlp,
-                mask if mask is not None else torch.ones_like(old_lp),
+                is_mask,
                 in_loss_is["rollout_is"],
                 in_loss_is["rollout_is_threshold"],
                 in_loss_is.get("rollout_is_seq_reduction", "sum"),

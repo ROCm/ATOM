@@ -4,6 +4,10 @@ This recipe starts from random weights on four ROCm nodes with eight GPUs each.
 The DeepSeek-V4-Flash Hugging Face checkpoint supplies the tokenizer and the
 `tid2eid` hash-routing table, not the initial trainable weights.
 
+**Validation scope:** Only short functional runs have been completed. The latest
+four-node checks ran 3 BF16 steps, 6 FP8 steps and 3 FP8 steps with weight caching.
+Long-run stability and loss convergence have not been evaluated.
+
 Run the commands below from this directory. On each node, export:
 
 - `IMAGE`: a ROCm image with PyTorch, aiter, Megatron-LM's dependencies,

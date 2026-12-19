@@ -14,8 +14,8 @@ from atomrl.engine.training.bridges.dsv4 import DSV4Dims
 from atomrl.engine.training.megatron_engine import MegatronEngine
 from atomrl.engine.training.megatron_lumen_dsv4_engine import (
     MegatronLumenDSV4Engine,
+    _barrier_at_end,
     _dsv4_router_kwargs,
-    _lockstep_stream,
     _named_export_tensors,
     _StreamingGatheredParamMapping,
 )
@@ -34,11 +34,174 @@ def test_resolve_dsv4_topk_backend_uses_canonical_name_with_legacy_alias():
     )
 
 
-def test_dsv4_actor_explicitly_disables_fp8_training():
-    source = inspect.getsource(MegatronLumenDSV4Engine.initialize)
+def test_dsv4_config_keeps_megatron_fp8_off():
+    source = inspect.getsource(dsv4_engine._build_dsv4_transformer_config)
 
     assert "bf16=True" in source
     assert "fp8=None" in source
+
+
+def _tiny_dsv4_hf_config():
+    return {
+        "num_hidden_layers": 4,
+        "hidden_size": 256,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "q_lora_rank": 64,
+        "qk_rope_head_dim": 64,
+        "vocab_size": 1024,
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128,
+        "n_shared_experts": 1,
+        "compress_ratios": [0, 4, 128, 4],
+        "num_hash_layers": 1,
+        "sliding_window": 128,
+        "o_groups": 2,
+        "o_lora_rank": 64,
+        "hc_mult": 4,
+        "index_n_heads": 4,
+        "index_head_dim": 128,
+        "index_topk": 64,
+        "topk_method": "noaux_tc",
+        "scoring_func": "sqrtsoftplus",
+        "norm_topk_prob": True,
+        "routed_scaling_factor": 1.5,
+    }
+
+
+ATOM_FP8 = {"fp8_precision": "e4m3", "generation_backend": "atom"}
+
+
+@pytest.fixture
+def lumen_training_config():
+    pytest.importorskip("megatron.core.transformer.transformer_config")
+    try:
+        return importlib.import_module(
+            "atomrl.lumen.models.dsv4.megatron.training_config"
+        )
+    # Importing Lumen's DSV4 package initializes CUDA and its GPU kernels.
+    except (ImportError, AssertionError, RuntimeError) as exc:
+        pytest.skip(f"Lumen is not importable: {exc!r}")
+
+
+@pytest.mark.parametrize(
+    "engine_config",
+    [{}, {"generation_backend": "vllm"}, ATOM_FP8],
+)
+def test_dsv4_config_takes_the_settings_of_lumen_pretraining(
+    lumen_training_config, engine_config
+):
+    hf = _tiny_dsv4_hf_config()
+    dims, config = dsv4_engine._build_dsv4_transformer_config(
+        hf, engine_config, r3_enabled=False
+    )
+    linear_fp8 = engine_config is ATOM_FP8
+    pretraining = SimpleNamespace()
+    lumen_training_config.apply_dsv4_training_config(
+        pretraining,
+        linear_fp8=linear_fp8,
+        freeze_router_gate=True,
+        freeze_expert_bias=True,
+        vocab_size=hf["vocab_size"],
+    )
+
+    # Every field the shared function wrote for pretraining holds the same value here.
+    items = {name: getattr(config, name) for name in vars(pretraining)}
+    assert items == vars(pretraining)
+    assert items["lumen_dsv4_linear_fp8"] is linear_fp8
+    # RL keeps the routing policy fixed.
+    assert items["moe_router_freeze_gate"] is True
+    assert items["moe_router_bias_update_rate"] == 0.0
+    assert items["moe_router_enable_expert_bias"] is True
+    assert items["activation_func_clamp_value"] == 10.0
+    assert items["activation_func_clamp_shared_expert"] is True
+    assert items["vocab_size"] == hf["vocab_size"]
+    # RL attends to the indexer's top-k and does not train the indexer.
+    assert (items["dsv4_csa_mode"], items["dsa_indexer_loss_coeff"]) == ("sparse", 0.0)
+    assert config.fp8 is None
+    assert config.moe_router_score_function == "sqrtsoftplus"
+    assert config.moe_router_topk_scaling_factor == 1.5
+    assert config.moe_router_dtype == "fp32"
+    assert dims.compress_ratios == hf["compress_ratios"]
+
+
+@pytest.mark.parametrize("backend", [None, "vllm"])
+def test_dsv4_fp8_training_needs_an_atom_rollout(backend):
+    engine_config = {"fp8_precision": "e4m3", "generation_backend": backend}
+    with pytest.raises(ValueError, match="ATOM"):
+        dsv4_engine._dsv4_linear_fp8(engine_config)
+
+
+@pytest.mark.parametrize(
+    ("engine_config", "expected"),
+    [
+        ({}, False),
+        ({"fp8_precision": "bf16"}, False),
+        ({"fp8_precision": "bf16", "generation_backend": "vllm"}, False),
+        ({**ATOM_FP8, "fp8_recipe": "blockwise"}, True),
+        ({"fp8_precision": "fp8", "generation_backend": "atom"}, True),
+    ],
+)
+def test_dsv4_linear_fp8_follows_training_quantization(engine_config, expected):
+    assert dsv4_engine._dsv4_linear_fp8(engine_config) is expected
+
+
+@pytest.mark.parametrize(
+    ("engine_config", "error"),
+    [
+        ({"fp8_precision": "hybrid"}, "e4m3 only"),
+        ({"fp8_precision": "e4m3", "fp8_recipe": "tensorwise"}, "blockwise only"),
+        (
+            {"fp8_precision": "e4m3", "fp8_num_last_layers_in_bf16": 1},
+            "every layer in FP8",
+        ),
+    ],
+)
+def test_dsv4_linear_fp8_rejects_other_recipes(engine_config, error):
+    with pytest.raises(ValueError, match=error):
+        dsv4_engine._dsv4_linear_fp8(engine_config)
+
+
+def test_dsv4_fp8_linears_are_switched_on_the_gpu_model_before_ddp():
+    source = inspect.getsource(MegatronLumenDSV4Engine.initialize)
+    to_gpu = source.index("model = model.cuda()")
+    switch = source.index("enable_dsv4_linear_fp8(self.module)")
+    ddp = source.index("self._ddp = DDP(")
+
+    assert to_gpu < switch < ddp
+
+
+def _pp_config(num_layers, pp, first=None, last=None):
+    transformer_config = pytest.importorskip(
+        "megatron.core.transformer.transformer_config"
+    )
+    return transformer_config.TransformerConfig(
+        num_layers=num_layers,
+        hidden_size=64,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=pp,
+        pipeline_dtype=torch.bfloat16,
+        num_layers_in_first_pipeline_stage=first,
+        num_layers_in_last_pipeline_stage=last,
+    )
+
+
+def test_dsv4_flash_pp4_bridge_offsets_follow_megatron_layer_split():
+    from atomrl.engine.training.bridges.core import pp_layer_range
+
+    layers = dsv4_engine._dsv4_layers_per_pp_rank(_pp_config(43, 4, first=11, last=10))
+
+    assert layers == [11, 11, 11, 10]
+    dims = SimpleNamespace(num_layers=43)
+    assert [pp_layer_range(dims, rank, 4, layers) for rank in range(4)] == [
+        (0, 11),
+        (11, 11),
+        (22, 11),
+        (33, 10),
+    ]
+    assert dsv4_engine._dsv4_layers_per_pp_rank(_pp_config(43, 1)) is None
 
 
 @pytest.mark.parametrize(
@@ -81,7 +244,7 @@ def test_megatron_grpo_applies_rollout_importance_weights():
 
 
 def test_dsv4_pp_uses_ordered_dynamic_shape_exchange():
-    source = inspect.getsource(MegatronLumenDSV4Engine.initialize)
+    source = inspect.getsource(dsv4_engine._build_dsv4_transformer_config)
 
     assert 'pp_kwargs["variable_seq_lengths"] = True' in source
     assert 'pp_kwargs["batch_p2p_comm"] = False' in source
@@ -602,20 +765,29 @@ def test_noaux_tc_router_rejects_unsupported_checkpoint_semantics(
         _dsv4_router_kwargs(checkpoint_config, {})
 
 
-def test_export_tensors_exclude_frozen_router_buffers():
+def test_export_tensors_include_the_router_expert_bias_and_hash_table():
     module = torch.nn.Module()
     module.register_parameter("weight", _parameter([1, 2]))
     router = torch.nn.Module()
     router.register_buffer("expert_bias", torch.tensor([0.25, -0.5]))
     router.register_buffer("local_tokens_per_expert", torch.ones(2), persistent=False)
     module.add_module("router", router)
+    hash_router = torch.nn.Module()
+    hash_router.register_buffer("expert_bias", None)
+    hash_router.register_buffer("tid2eid", torch.zeros(4, 2, dtype=torch.int32))
+    module.add_module("hash_router", hash_router)
 
-    exported = dict(_named_export_tensors(module))
+    exported = dict(_named_export_tensors(module, router_buffers=True))
 
-    assert set(exported) == {"weight"}
+    assert set(exported) == {"weight", "router.expert_bias", "hash_router.tid2eid"}
+    assert exported["router.expert_bias"] is router.expert_bias
+    assert exported["hash_router.tid2eid"] is hash_router.tid2eid
+    assert dict(_named_export_tensors(module, router_buffers=False)).keys() == {
+        "weight"
+    }
 
 
-def test_lockstep_stream_rendezvous_before_requesting_next_item():
+def test_barrier_at_end_synchronizes_once_after_the_stream():
     events = []
 
     def source():
@@ -624,18 +796,18 @@ def test_lockstep_stream_rendezvous_before_requesting_next_item():
         events.append("produce:second")
         yield "second"
 
-    stream = _lockstep_stream(
+    stream = _barrier_at_end(
         source(),
         synchronize=lambda: events.append("barrier"),
     )
 
     assert next(stream) == "first"
-    assert events == ["produce:first"]
     assert next(stream) == "second"
-    assert events == ["produce:first", "barrier", "produce:second"]
+    # No rendezvous between items: a barrier per tensor serialized the export.
+    assert events == ["produce:first", "produce:second"]
     with pytest.raises(StopIteration):
         next(stream)
-    assert events == ["produce:first", "barrier", "produce:second", "barrier"]
+    assert events == ["produce:first", "produce:second", "barrier"]
 
 
 def _install_fake_megatron_parallel_state(monkeypatch, *, pp_size):
@@ -652,6 +824,8 @@ def _install_fake_megatron_parallel_state(monkeypatch, *, pp_size):
     monkeypatch.setitem(sys.modules, "megatron.core", core)
 
     engine = object.__new__(MegatronLumenDSV4Engine)
+    engine.engine_config = {}
+    engine._export_router_buffers = False
     engine.module = torch.nn.Module()
     engine._dims = DSV4Dims(num_layers=0, num_experts=0, compress_ratios=[])
     engine._ep_size = 1
@@ -677,15 +851,15 @@ def test_get_per_tensor_param_pp_wraps_stream_with_default_barrier(monkeypatch):
     def fake_barrier():
         events.append("barrier")
 
-    original_lockstep_stream = dsv4_engine._lockstep_stream
+    original_barrier_at_end = dsv4_engine._barrier_at_end
     lockstep_calls = []
 
-    def record_lockstep_stream(stream, synchronize):
+    def record_barrier_at_end(stream, synchronize):
         lockstep_calls.append((stream, synchronize))
-        return original_lockstep_stream(stream, synchronize)
+        return original_barrier_at_end(stream, synchronize)
 
     monkeypatch.setattr(dsv4_engine.dsv4, "megatron_to_hf", fake_convert)
-    monkeypatch.setattr(dsv4_engine, "_lockstep_stream", record_lockstep_stream)
+    monkeypatch.setattr(dsv4_engine, "_barrier_at_end", record_barrier_at_end)
     monkeypatch.setattr(dsv4_engine.dist, "barrier", fake_barrier)
     monkeypatch.setattr(
         dsv4_engine.dist,
@@ -790,10 +964,10 @@ def test_get_per_tensor_param_pp_waits_for_broadcast_before_yield(monkeypatch):
 
     assert key == "tensor"
     torch.testing.assert_close(tensor, torch.ones(1))
+    # The stream waits on the broadcast before the tensor is used; the host does not.
     assert events == [
         ("broadcast", True),
         "wait",
-        ("synchronize", tensor.device),
     ]
 
 
@@ -806,9 +980,9 @@ def test_get_per_tensor_param_pp1_leaves_stream_unwrapped(monkeypatch):
     monkeypatch.setattr(dsv4_engine.dsv4, "megatron_to_hf", fake_convert)
     monkeypatch.setattr(
         dsv4_engine,
-        "_lockstep_stream",
+        "_barrier_at_end",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("PP=1 must not use the lockstep stream")
+            AssertionError("PP=1 must not wrap the stream")
         ),
     )
 
@@ -819,6 +993,30 @@ def test_get_per_tensor_param_pp1_leaves_stream_unwrapped(monkeypatch):
     assert len(exported) == 1
     assert exported[0][0] == "tensor"
     torch.testing.assert_close(exported[0][1], torch.ones(1))
+
+
+def test_get_per_tensor_param_reloads_offloaded_params_first(monkeypatch):
+    engine = _install_fake_megatron_parallel_state(monkeypatch, pp_size=1)
+    engine.engine_config = {"param_offload": True}
+    events = []
+    monkeypatch.setattr(
+        engine, "to", lambda device, **kwargs: events.append((device, kwargs))
+    )
+
+    def fake_convert(mapping, *args, **kwargs):
+        events.append("convert")
+        yield "tensor", torch.ones(1)
+
+    monkeypatch.setattr(dsv4_engine.dsv4, "megatron_to_hf", fake_convert)
+
+    params, _ = engine.get_per_tensor_param()
+    list(params)
+
+    # Grads stay offloaded, and offloading again is the caller's job.
+    assert events == [
+        ("cuda", {"model": True, "optimizer": False, "grad": False}),
+        "convert",
+    ]
 
 
 def test_streaming_metadata_mapping_expands_tp_shape_without_allocating(monkeypatch):
@@ -870,22 +1068,44 @@ def test_streaming_mapping_prefers_recorded_physical_partition_metadata():
     assert mapping["replicated.weight"].shape == (2, 3)
 
 
-def test_streaming_mapping_gathers_only_requested_global_expert(monkeypatch):
-    local_zero = _parameter([[1, 2], [3, 4]])
-    local_one = _parameter([[10, 20], [30, 40]])
+def _install_fake_ep_broadcast(monkeypatch, *, ep_rank, ep_ranks, sent):
+    """EP ranks ``ep_ranks`` (global ids); this process is ``ep_rank`` of them.
+
+    A receiving rank gets ``sent`` written into its buffer.
+    """
     calls = []
 
-    def fake_all_gather(outputs, tensor, group):
-        calls.append((tensor.clone(), group))
-        for rank, output in enumerate(outputs):
-            output.copy_(tensor + rank * 100)
+    def fake_broadcast(tensor, *, src, group):
+        calls.append((tensor.clone(), src, group))
+        if src != ep_ranks[ep_rank]:
+            tensor.copy_(sent)
 
-    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
-    ep_group = object()
-    mapping = _StreamingGatheredParamMapping(
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: ep_rank)
+    monkeypatch.setattr(
+        torch.distributed, "get_global_rank", lambda group, rank: ep_ranks[rank]
+    )
+    monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("experts must come from their owner alone")
+        ),
+    )
+    return calls
+
+
+def _two_rank_expert_mapping(ep_group, **kwargs):
+    return _StreamingGatheredParamMapping(
         [
-            ("decoder.layers.0.mlp.experts.linear_fc1.weight0", local_zero),
-            ("decoder.layers.0.mlp.experts.linear_fc1.weight1", local_one),
+            (
+                "decoder.layers.0.mlp.experts.linear_fc1.weight0",
+                _parameter([[1, 2], [3, 4]]),
+            ),
+            (
+                "decoder.layers.0.mlp.experts.linear_fc1.weight1",
+                _parameter([[10, 20], [30, 40]]),
+            ),
         ],
         tp_size=1,
         tp_group=None,
@@ -894,26 +1114,55 @@ def test_streaming_mapping_gathers_only_requested_global_expert(monkeypatch):
         etp_size=1,
         etp_group=None,
         num_experts=4,
+        **kwargs,
     )
+
+
+def test_streaming_mapping_owner_broadcasts_its_expert(monkeypatch):
+    ep_group = object()
+    calls = _install_fake_ep_broadcast(
+        monkeypatch,
+        ep_rank=1,
+        ep_ranks=[8, 9],
+        sent=None,
+    )
+    mapping = _two_rank_expert_mapping(ep_group)
 
     result = mapping["decoder.layers.0.mlp.experts.linear_fc1.weight3"]
 
-    torch.testing.assert_close(result, local_one + 100)
+    torch.testing.assert_close(result, torch.tensor([[10.0, 20.0], [30.0, 40.0]]))
     assert len(calls) == 1
-    torch.testing.assert_close(calls[0][0], local_one)
-    assert calls[0][1] is ep_group
+    torch.testing.assert_close(calls[0][0], result)
+    assert calls[0][1:] == (9, ep_group)
 
 
-def test_streaming_mapping_makes_expert_gather_buffers_contiguous(monkeypatch):
+def test_streaming_mapping_receives_another_ranks_expert_without_touching_its_own(
+    monkeypatch,
+):
+    sent = torch.tensor([[7.0, 7.0], [7.0, 7.0]])
+    calls = _install_fake_ep_broadcast(
+        monkeypatch,
+        ep_rank=0,
+        ep_ranks=[8, 9],
+        sent=sent,
+    )
+    mapping = _two_rank_expert_mapping(object())
+
+    result = mapping["decoder.layers.0.mlp.experts.linear_fc1.weight3"]
+
+    torch.testing.assert_close(result, sent)
+    assert [src for _, src, _ in calls] == [9]
+    torch.testing.assert_close(
+        mapping["decoder.layers.0.mlp.experts.linear_fc1.weight1"],
+        torch.tensor([[10.0, 20.0], [30.0, 40.0]]),
+    )
+
+
+def test_streaming_mapping_makes_the_broadcast_expert_contiguous(monkeypatch):
     local = torch.nn.Parameter(torch.tensor([[1.0, 2.0], [3.0, 4.0]]).transpose(0, 1))
-
-    def fake_all_gather(outputs, tensor, group):
-        assert tensor.is_contiguous()
-        assert all(output.is_contiguous() for output in outputs)
-        for rank, output in enumerate(outputs):
-            output.copy_(tensor + rank * 100)
-
-    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    calls = _install_fake_ep_broadcast(
+        monkeypatch, ep_rank=1, ep_ranks=[0, 1], sent=None
+    )
     mapping = _StreamingGatheredParamMapping(
         [("decoder.layers.0.mlp.experts.linear_fc1.weight0", local)],
         tp_size=1,
@@ -927,7 +1176,9 @@ def test_streaming_mapping_makes_expert_gather_buffers_contiguous(monkeypatch):
 
     result = mapping["decoder.layers.0.mlp.experts.linear_fc1.weight1"]
 
-    torch.testing.assert_close(result, local + 100)
+    assert calls[0][0].is_contiguous()
+    assert result.is_contiguous()
+    torch.testing.assert_close(result, local)
 
 
 def test_get_per_tensor_param_defers_tp_gather_until_iteration(monkeypatch):
@@ -948,6 +1199,8 @@ def test_get_per_tensor_param_defers_tp_gather_until_iteration(monkeypatch):
     monkeypatch.setattr(mpu, "get_expert_tensor_parallel_world_size", lambda: 1)
 
     engine = object.__new__(MegatronLumenDSV4Engine)
+    engine.engine_config = {}
+    engine._export_router_buffers = False
     engine.module = type(
         "Module",
         (),
