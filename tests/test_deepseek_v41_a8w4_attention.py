@@ -554,6 +554,9 @@ def test_native_fused_a8w4_consumes_norm_rope_kv_for_selected_queries():
         "_fused_output_buffers",
     ):
         setattr(model, name, MethodType(scope[name], model))
+    # Outside a recording `_prepare_fused_rows` is the class default, the live
+    # region.
+    model._prepare_fused_rows = model._prepare_fused_attention_live
     model._prepare_fused_attention = Mock(
         wraps=MethodType(scope["_prepare_fused_attention"], model)
     )
