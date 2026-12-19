@@ -51,7 +51,8 @@ from atom.model_ops.qwen4_exp.ops.hc_fused import (
 HC_ROWS_MAX = 2
 # Up to this many tokens `mix_fused_quant` emits the FP8 activation from the
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
-# GEMM quantizes the BF16 output on its own.
+# GEMM quantizes the BF16 output on its own, and so it does for the MFMA mixes
+# (`HC_MFMA_ROWS` in CUDA-graph forwards), which return no FP8 activation.
 HC_QUANT_ROWS_MAX = 1024
 # Mixes of this many tokens in CUDA-graph forwards take the two FlyDSL MFMA
 # launches of `hc_mfma` (combine + norm + [down | inject] + scaled SiLU, then
@@ -243,8 +244,8 @@ class Qwen4ExpHyperConnection(nn.Module):
     ]:
         """`mix_fused` that also returns `(fp8, scale)`, the per-token quant of
         the mixed activation, for a per_Token FP8 consumer. None outside
-        (`rows_max`, HC_QUANT_ROWS_MAX], where that consumer quantizes for
-        itself."""
+        (`rows_max`, HC_QUANT_ROWS_MAX] and for the MFMA mixes (`HC_MFMA_ROWS`
+        in CUDA-graph forwards), where that consumer quantizes for itself."""
         if hyper_input.shape[0] > HC_QUANT_ROWS_MAX:
             quant_dtype = None
         return self._mix_fused(hyper_input, pending, quant_dtype)
@@ -300,8 +301,10 @@ class Qwen4ExpHyperConnection(nn.Module):
             return mixed, None, (h, raw)
         # Only in the cudagraph capture loop (`in_hipgraph`, its warmup forward
         # included), whose graphs replay without Python: one eager `hc_mfma`
-        # call costs ~50 ms of host time in the FlyDSL launchers (MI355X), so
-        # an eager step (a small prefill extend) keeps the five launches.
+        # call measured 47-76 ms of host time in FlyDSL's Python launchers
+        # (MI355X, after the first compile), so an eager step (a small prefill
+        # extend) keeps the five launches. The capture loop pays it once per
+        # captured size, plus the first compile of each size.
         if (
             getattr(self, "_mfma", None) is not None
             and HC_MFMA_ROWS[0] <= hyper_input.shape[0] <= HC_MFMA_ROWS[1]

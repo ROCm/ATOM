@@ -13,18 +13,17 @@ HIDDEN, HC, LOWRANK = 2560, 4, 320
 BF16 = torch.bfloat16
 
 
-def _gfx950():
-    if not torch.cuda.is_available():
-        return False
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    return get_gfx_runtime() == "gfx950"
+pytestmark = pytest.mark.arch("gfx950")  # hc_mfma is gfx950 only
 
 
-pytestmark = pytest.mark.skipif(not _gfx950(), reason="hc_mfma is gfx950 only")
-
-
-def _hc(monkeypatch, prefix="model.layers.0.attn_hyper_connection", inject=True):
+def _hc(
+    monkeypatch,
+    prefix="model.layers.0.attn_hyper_connection",
+    inject=True,
+    hidden=HIDDEN,
+    lowrank=LOWRANK,
+    dtype=BF16,
+):
     from atom.model_ops import linear
     from atom.model_ops.qwen4_exp import hyperconnection
 
@@ -32,8 +31,8 @@ def _hc(monkeypatch, prefix="model.layers.0.attn_hyper_connection", inject=True)
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
     torch.manual_seed(0)
     hc = hyperconnection.Qwen4ExpHyperConnection(
-        HIDDEN, HC, LOWRANK, has_block_inject=inject, prefix=prefix
-    ).to(device="cuda", dtype=BF16)
+        hidden, HC, lowrank, has_block_inject=inject, prefix=prefix
+    ).to(device="cuda", dtype=dtype)
     with torch.no_grad():
         hc.hc_norm.weight.normal_(0, 0.1)
         for p in hc.parameters():
@@ -143,6 +142,17 @@ def test_mtp_drafter_and_switch_keep_the_five_launch_path(monkeypatch):
     assert _hc(monkeypatch)._mfma is None
 
 
+def test_other_geometry_dtype_or_arch_builds_no_mfma(monkeypatch):
+    """The kernels are compiled for 4 x 2560 BF16 streams, rank 320, gfx950."""
+    from atom.model_ops.qwen4_exp import hyperconnection
+
+    assert _hc(monkeypatch, hidden=2048, lowrank=256)._mfma is None
+    assert _hc(monkeypatch, lowrank=256)._mfma is None
+    assert _hc(monkeypatch, dtype=torch.float16)._mfma is None
+    monkeypatch.setattr(hyperconnection, "get_gfx_runtime", lambda: "gfx942")
+    assert _hc(monkeypatch)._mfma is None
+
+
 def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):
     hc = _hc(monkeypatch)
     calls = _spy(monkeypatch)
@@ -152,6 +162,9 @@ def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):
     wide = torch.randn(m, LOWRANK + HC, dtype=BF16, device="cuda")
     hc.mix_fused(streams, (block, wide[:, LOWRANK:]))
     hc.mix_fused(torch.randn(m, 2 * HC * HIDDEN, dtype=BF16, device="cuda")[:, ::2])
+    # A strided block output (the pending combine's other operand).
+    wide_block = torch.randn(m, 2 * HIDDEN, dtype=BF16, device="cuda")
+    hc.mix_fused(streams, (wide_block[:, ::2], raw))
     hc.mix_fused_rows(
         streams,
         (block, raw),

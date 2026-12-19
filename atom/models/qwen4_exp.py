@@ -1175,7 +1175,8 @@ class Qwen4ExpModel(nn.Module):
 
     def _sequence_parallel(self, num_tokens: int) -> _SequenceParallel | None:
         """Up to `HC_QUANT_ROWS_MAX` tokens the unsharded attention HC emits
-        the FP8 projection input itself (`mix_fused_quant`); a sharded layer
+        the FP8 projection input itself (`mix_fused_quant`; not the graph
+        steps `HC_MFMA_ROWS` covers, which never shard); a sharded layer
         leaves that quantization to the projection, which the unsharded path
         only does above `HC_QUANT_ROWS_MAX`. Sharding only above it keeps the
         two paths on the same quantization, whatever the env threshold. With
