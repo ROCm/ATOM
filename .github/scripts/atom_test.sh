@@ -25,6 +25,15 @@ if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
   fi
 fi
 
+# [Diag] ATOM_DIAG_PREGEMM=1: serve with aiter's Kimi-K3 BF16 GEMM table minus
+# the 255 rows aiter #9181 added (all M >= 132, i.e. mixed/prefill steps), to
+# test whether they are what raised the do-pool hang rate after 12-14.
+if [ "${ATOM_DIAG_PREGEMM:-0}" = "1" ] && [ "$TYPE" = "launch" ]; then
+  _k3="$(python3 -c 'import importlib.util,os;print(os.path.dirname(importlib.util.find_spec("aiter").origin))')/configs/model_configs/kimik3_bf16_tuned_gemm.csv"
+  cp .github/benchmark/diag/kimik3_bf16_tuned_gemm_pre9181.csv "$_k3"
+  echo "K31-DIAG-PREGEMM $(($(wc -l < "$_k3") - 1)) rows in $_k3"
+fi
+
 print_device_mapping_debug() {
   [ "${ATOM_DEBUG_DEVICE_MAPPING:-0}" = "1" ] || return 0
 
