@@ -1802,7 +1802,7 @@ class TestPagedCopyCheckpoint:
         """The partial chunk is held by a live seq and the pool fits exactly.
 
         `can_allocate` does not count that in-use tail. Treating `num_free >=
-        extra` as room then raises from `_fresh_block`. The joint is skipped
+        extra` as room would fail the fresh-block capacity check. The joint is skipped
         instead, the request keeps the HBM hit, and the live block is claimed
         rather than replaced.
         """
@@ -2076,8 +2076,9 @@ class TestPagedCopyCheckpoint:
         image is the unit `can_allocate` was counting on.
 
         `allocate` pins that image before taking fresh blocks. Free was
-        `demand - units_per_checkpoint`, so the pin makes `_fresh_block`
-        raise. The joint is skipped first and the request keeps the HBM hit.
+        `demand - units_per_checkpoint`, so the pin would leave too few
+        PAGE units for the fresh blocks. The joint is skipped first and
+        the request keeps the HBM hit.
         """
         bm = self._exact_fit_boundary_image_pool()
 
