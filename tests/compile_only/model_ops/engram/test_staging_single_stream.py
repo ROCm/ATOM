@@ -109,3 +109,37 @@ def test_the_lookup_marks_each_layer_on_its_stream():
     s._lookup(4)  # the side stream by default
     for event in s.done.values():
         event.record.assert_called_once_with(s.stream)
+
+
+def test_inline_lookup_skips_redundant_done_events(monkeypatch):
+    compute = Mock(name="compute")
+    monkeypatch.setattr(staging_mod.torch.cuda, "current_stream", lambda *_: compute)
+    s = staging_mod.EngramStaging.__new__(staging_mod.EngramStaging)
+    s.host = SimpleNamespace(
+        device="cpu",
+        layer_ids=[2, 5],
+        _tp_group=None,
+        local_heads=1,
+        head_start=0,
+        total_heads=1,
+        buffers={
+            2: SimpleNamespace(gpu=torch.zeros(4, 3)),
+            5: SimpleNamespace(gpu=torch.zeros(4, 3)),
+        },
+    )
+    s.local_width = 3
+    s.lookup = torch.zeros(2 * 4 * 3)
+    s.uva = SimpleNamespace(row_ids=torch.zeros(2, 4, dtype=torch.int64))
+    s.gather = Mock()
+    s.collective = None
+    s.stream = Mock(name="side")
+    s.done = {2: Mock(), 5: Mock()}
+    s._inline = True
+
+    s._lookup(4, compute)
+    for event in s.done.values():
+        event.record.assert_not_called()
+
+    s.consume(2, 4)
+    s.consume(5, 4)
+    compute.wait_event.assert_not_called()

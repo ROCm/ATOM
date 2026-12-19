@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Unit tests for the gfx1250 >4-queue side-stream guard and inline Engram event pruning."""
 
 from __future__ import annotations
@@ -219,7 +221,9 @@ class TestEngramStagingInlineEvents(unittest.TestCase):
     def setUp(self):
         self.staging_mod, self.fake_torch = _load_staging_module_isolated()
 
-    def _make_staging(self, *, with_collective: bool = False, with_tp_fallback: bool = False):
+    def _make_staging(
+        self, *, with_collective: bool = False, with_tp_fallback: bool = False
+    ):
         layer_ids = [2, 5]
         buffers = {
             layer: SimpleNamespace(gpu=_FakeTensor((4, 3), f"buf{layer}"))
@@ -249,7 +253,9 @@ class TestEngramStagingInlineEvents(unittest.TestCase):
         s.gathered = _FakeTensor((2 * 4 * 3,), "gathered") if with_collective else None
         s.uva = SimpleNamespace(row_ids=_FakeTensor((2, 4), "row_ids"))
         s.gather = Mock()
-        s.collective = SimpleNamespace(all_gather_reg=Mock()) if with_collective else None
+        s.collective = (
+            SimpleNamespace(all_gather_reg=Mock()) if with_collective else None
+        )
         s.stream = Mock(name="side_stream")
         s.done = {layer: Mock(name=f"done_{layer}") for layer in layer_ids}
         s.step = SimpleNamespace(served_by_round=False)

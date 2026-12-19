@@ -114,9 +114,7 @@ def _graph_side_streams_default() -> str:
     raw = os.getenv("GPU_MAX_HW_QUEUES", "").strip()
     return (
         "0"
-        if raw.isdigit()
-        and int(raw) > 4
-        and (_runs_on_gfx950() or _runs_on_gfx1250())
+        if raw.isdigit() and int(raw) > 4 and (_runs_on_gfx950() or _runs_on_gfx1250())
         else "1"
     )
 

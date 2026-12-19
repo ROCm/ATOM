@@ -60,6 +60,9 @@ class EngramStep:
 
 
 class EngramStaging:
+    _served = False
+    _inline = False
+
     def __init__(self, uva):
         # The UVA gather's programs a layer when `start` forks a prefill's
         # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a
@@ -191,11 +194,12 @@ class EngramStaging:
         on the current stream, ``stream`` (default: the side stream; the
         compute stream when `start` does not fork), then reassembled over TP
         by one all-gather where the private collective serves; each layer's
-        `done` recorded once its rows are complete. ``max_programs`` caps the
-        gather's programs a layer (0: one a CU); only `start`'s prefill fork
-        passes one (`side_programs`), the caller that knows the lookup overlaps
-        compute. Inline it is the compute stream's own work and keeps every
-        CU."""
+        `done` recorded once its rows are complete (skipped when running inline
+        on the compute stream, where program order already orders consumers).
+        ``max_programs`` caps the gather's programs a layer (0: one a CU); only
+        `start`'s prefill fork passes one (`side_programs`), the caller that
+        knows the lookup overlaps compute. Inline it is the compute stream's
+        own work and keeps every CU."""
         host = self.host
         stream = self.stream if stream is None else stream
         rows = self._rows(width)
