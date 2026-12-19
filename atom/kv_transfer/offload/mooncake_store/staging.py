@@ -47,6 +47,19 @@ _ALIGN = 4096
 ALLOCATORS = ("hip", "mlock", "anon")
 
 
+def d2h_max_bytes() -> int:
+    """The most HBM a rank holds packed and awaiting its D2H copy:
+    ATOM_STORE_D2H_MAX_GIB_PER_RANK, and at most ATOM_STORE_D2H_MAX_HBM_FRAC
+    of the device's memory where there is one."""
+    from atom.utils import envs
+
+    cap = int(envs.ATOM_STORE_D2H_MAX_GIB_PER_RANK * _GIB)
+    if torch.cuda.is_available():
+        total = torch.cuda.get_device_properties(torch.cuda.current_device())
+        cap = min(cap, int(envs.ATOM_STORE_D2H_MAX_HBM_FRAC * total.total_memory))
+    return cap
+
+
 class StagingUnavailable(RuntimeError):
     """The ring could not be allocated or registered."""
 

@@ -402,6 +402,7 @@ _SERIAL_SAVE_ONLY = {
     "test_staging_l2_loads_what_the_ring_holds_without_a_get",
     "test_staging_l2_reuses_the_least_recently_used_slot",
     "test_staging_without_l2_keeps_no_index",
+    "test_the_d2h_cap_bounds_a_staged_saves_window",
 }
 
 
@@ -6780,3 +6781,19 @@ def test_staging_without_l2_keeps_no_index(cluster, make_worker, monkeypatch):
     worker._do_save_req(_save_req(77, 16))
     _staged_settled(worker)
     assert worker._staging._slot_of == {}
+
+
+def test_the_d2h_cap_bounds_a_staged_saves_window(cluster, make_worker, monkeypatch):
+    # 8 save slots give windows of 2 chunks; a one-chunk D2H cap, of 1.
+    _staging_env(monkeypatch, slots=8)
+    monkeypatch.setenv(
+        "ATOM_STORE_D2H_MAX_GIB_PER_RANK", repr(CHUNK_BYTES / float(1 << 30))
+    )
+    worker, gpu = make_worker(save_slots=8)
+    worker._open_staging(worker._client)
+    assert worker._d2h_window_chunks == 1
+    request = _save_req(78, 24)
+    worker._do_save_req(request)
+    _staged_settled(worker)
+    assert gpu.calls == [("from", [16]), ("from", [8]), ("from", [0])]
+    assert _store(request.save_operation) in worker.get_finished().connector_completions

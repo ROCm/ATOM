@@ -1970,6 +1970,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_STAGING_ALLOCATOR": lambda: os.getenv(
         "ATOM_STORE_STAGING_ALLOCATOR", "hip"
     ).strip(),
+    "ATOM_STORE_D2H_MAX_GIB_PER_RANK": lambda: _finite_float_env(
+        "ATOM_STORE_D2H_MAX_GIB_PER_RANK", 1.0, allow_zero=False
+    ),
+    "ATOM_STORE_D2H_MAX_HBM_FRAC": lambda: _finite_float_env(
+        "ATOM_STORE_D2H_MAX_HBM_FRAC", 0.02, allow_zero=False
+    ),
     "ATOM_STORE_STAGING_L2": lambda: _flag_env("ATOM_STORE_STAGING_L2"),
     "ATOM_STORE_PRESSURE_POLICY": lambda: os.getenv(
         "ATOM_STORE_PRESSURE_POLICY", "discard_cache"

@@ -77,6 +77,7 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
 from atom.kv_transfer.offload.mooncake_store.staging import (
     HostStagingRing,
     StagingUnavailable,
+    d2h_max_bytes,
 )
 from atom.kv_transfer.offload.mooncake_store.taint import TaintMarker
 from atom.observability import req_trace
@@ -158,15 +159,17 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             )
             return
         self._do_save_req = self._do_save_staged
+        self._d2h_window_chunks = max(1, d2h_max_bytes() // self._chunk_bytes)
         logger.info(
             "%s: Store staging ring: %d slots of %d bytes (%s), at most %d "
-            "pending, L2=%s",
+            "pending, L2=%s, D2H window %d chunks",
             self.LABEL,
             self._staging.capacity,
             self._chunk_bytes,
             self._staging.allocator,
             self._staging.pending_slots,
             self._staging.l2,
+            self._d2h_window_chunks,
         )
 
     def _stage_segment(self, req, segment, keys, slots, pool, client):

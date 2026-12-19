@@ -861,9 +861,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         failure, detail = self._save_draft_chunks(
             req, self._draft_chunks_of(req, start, end), deadline, producer_event, draft
         )
-        windows = _tail_first_windows(
-            start, end, pool.window("save", self.save_workers)
-        )
+        window = pool.window("save", self.save_workers)
+        if self._staging is not None:
+            # ATOM_STORE_D2H_MAX_*: the HBM a staged save holds awaiting D2H.
+            window = min(window, self._d2h_window_chunks)
+        windows = _tail_first_windows(start, end, window)
         # The lowest chunk handed to the GPU or found held so far; [start,
         # read_from) is unread.
         read_from = end
@@ -1043,6 +1045,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     # ATOM_STORE_STAGING_MODE (a backend's host ring, `_stage_segment`).
     _staging: Any = None
+    _d2h_window_chunks = 1 << 30
 
     def _open_staging(self, client: Any) -> None:
         """A backend that stages its puts opens its ring here (none: as before)."""

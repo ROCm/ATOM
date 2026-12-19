@@ -588,6 +588,8 @@ derive a bound.
 | **ATOM_STORE_STAGING_MR_GIB** | float | 1 | The largest single registration of the ring: it is registered as several regions of at most this size (one huge registration fails on some NICs). |
 | **ATOM_STORE_STAGING_ALLOCATOR** | str | hip | Where the ring's memory comes from: `hip` (pinned, hipHostMalloc through torch), `mlock` (anonymous mmap, locked) or `anon` (anonymous mmap, not locked; tests). One that fails falls back to the next in that order. |
 | **ATOM_STORE_STAGING_L2** | bool | 0 | With `ATOM_STORE_STAGING_MODE=registered_host`: a staged chunk stays in its ring slot after its put until the slot is reused (least recently used first), and a load takes the chunks the ring holds by a host-to-device copy, getting only the rest from the Store (`l2_hit_chunks`). A slot a load reads is not reused until the copy is done. |
+| **ATOM_STORE_D2H_MAX_GIB_PER_RANK** | float | 1 | With staging (`ATOM_STORE_STAGING_MODE`): the most HBM a rank holds packed in its transfer slots awaiting the device-to-host copy into the ring: a staged save moves windows of at most this many bytes (whole chunks, at least one). |
+| **ATOM_STORE_D2H_MAX_HBM_FRAC** | float | 0.02 | The same bound as a fraction of the device memory; the smaller of the two applies. |
 | **ATOM_STORE_PRESSURE_POLICY** | str | discard_cache | What a full staging ring does with a segment. Only `discard_cache` (drop it, counted; the save fails) is supported. |
 | **OFFLOAD_LOOKUP_MEMO_STEPS** | int | 32 | Scheduler steps a memoised tier-lookup answer is replayed before the tier is asked again. |
 | **OFFLOAD_LOOKUP_RETRY_STEPS** | int | 32 | Scheduler steps a failed tier lookup suppresses the next attempt. |
