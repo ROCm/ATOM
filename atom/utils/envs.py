@@ -1368,6 +1368,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overlapped with the hyper-connections. gfx942 only; needs mori with CCO
     # SDMA, FlyDSL and aiter's SdmaComm (fallback: docs/environment_variables.md).
     "ATOM_QWEN4_EXP_SP_SDMA": lambda: _flag_env("ATOM_QWEN4_EXP_SP_SDMA", "0"),
+    # Qwen3.8-Flash-Next / Qwen4 on MI308X (80-CU gfx942): from 3 up to this many
+    # tokens, the fused hyper-connection mix runs as aiter's FlyDSL gated-residual
+    # op on MFMA-packed weight copies (needs aiter's pack_gr_decode_weights)
+    # instead of norm + GEMMs. 0 disables.
+    "ATOM_QWEN4_EXP_AITER_HC_ROWS": lambda: _nonnegative_int_env(
+        "ATOM_QWEN4_EXP_AITER_HC_ROWS", 0
+    ),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
