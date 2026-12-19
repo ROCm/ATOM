@@ -289,12 +289,14 @@ def calibrate_dp_head_bound(ladder, time_point, dp_max) -> tuple[int, list]:
     """Measure the sharded head against the replicated GEMM along ``ladder``
     and pick the bound -> ``(bound, table)``.
 
-    ``time_point(tokens)`` -> this rank's ``(sharded_us, replicated_us)``;
-    ``dp_max(values)`` -> each value's maximum over the DP group (a collective:
-    every rank calls it at every point). The bound gates a collective, so it
-    must be identical on every DP rank: it is picked only from the reduced
-    timings, never from this rank's own. The maximum is also what a step
-    costs, since DP ranks step in lockstep. The ladder stops one point past
+    ``time_point(tokens)`` -> this rank's timings of the sharded and the
+    replicated path (per round, `_time_us`); ``dp_max(values)`` -> each
+    path's ``(sharded_us, replicated_us)`` over the DP group: each round's
+    maximum, then the best round (a collective: every rank calls it at every
+    point). The bound gates a collective, so it must be identical on every DP
+    rank: it is picked only from the reduced timings, never from this rank's
+    own. The maximum is also what a step costs, since DP ranks step in
+    lockstep. The ladder stops one point past
     the first loss (the bound is fixed by then; that point shows the trend in
     the log), and that stop also reads only reduced timings, so every rank
     runs the same points."""

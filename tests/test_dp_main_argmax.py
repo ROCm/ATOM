@@ -543,8 +543,11 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     head.local_logits = local_logits
 
     def fake_time(fn, x, align, warmup, iters, rounds):
-        fn(x)
+        logits = fn(x)
         m = x.shape[0]
+        # Both paths are timed up to the sampler's input: each token's logits
+        # contiguous (`Sampler.forward`'s reshape, a copy for all2all's shards).
+        assert logits.shape == (m, DP * VOCAB_SHARD_SIZE) and logits.is_contiguous()
         return [10.0 * m if fn.__name__ == "sharded" else 100.0]
 
     reduced = []
