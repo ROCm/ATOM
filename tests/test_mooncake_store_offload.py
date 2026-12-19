@@ -2003,10 +2003,22 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
         seq = _seq(70, num_tokens)
         backend.renew(seq, start, end)
         sync_asked, asked[:] = asked[:], []
-        backend.renew_keys(backend.renew_key_snapshot(seq, start, end))
-        assert asked == sync_asked
+        snapshot = backend.renew_key_snapshot(seq, start, end)
+        # Both paths share the scheduler's encoder. Check the keys against
+        # the worker's independent spelling, including the rank order.
         chunk = backend._chunk_tokens
-        if start // chunk < min(end // chunk, num_tokens // chunk):
+        hashes = keys.chunk_hash_chain(seq.token_ids, chunk)
+        first, last = start // chunk, min(end, num_tokens) // chunk
+        assert snapshot == tuple(
+            key
+            for rank in range(backend._world)
+            for key in keys.chunk_keys(
+                backend._namespace, rank, backend._world, hashes, first, last
+            )
+        )
+        backend.renew_keys(snapshot)
+        assert asked == sync_asked
+        if first < last:
             assert sync_asked  # the comparison is not vacuous
     finally:
         scheduler.close()
