@@ -11,6 +11,7 @@ from atom.model_ops.attentions.deepseek_v41.planes import (
     gather_window_planes,
     gather_windows,
     prefill_window,
+    prefill_window_views,
     reset_windows,
     split_source,
     write_window_planes,
@@ -581,9 +582,15 @@ class PagedAttentionCache:
         if floors is not None:
             step.swa_replay_start = floors
         elif step.request_floors.any() and not step.decode:
+            # One row per batch row, padding included, so every cache and
+            # both window producers read the same shape. A resume whose floors
+            # are all zero keeps the zeros, as on main, fused or not.
+            count = len(step.request_floors)
+            bounds = np.zeros((2, running_bs), dtype=np.int32)
+            bounds[0, :count] = step.request_floors
+            bounds[1, :count] = step.request_cached_until
             step.swa_replay_start, step.swa_cached_until = upload_numpy(
-                np.stack((step.request_floors, step.request_cached_until)),
-                step.positions.device,
+                bounds, step.positions.device
             )
 
     def _replay_start_zeros(self, running_bs):
@@ -1117,12 +1124,10 @@ class PagedAttentionCache:
     ):
         """Rotate the query, quantize the KV row, and store it where it can be.
 
-        A decode stores the row and produces nothing: no query of a decode
-        attends to it, so the window write folds in here. A prefill produces
-        the row and stores nothing, because the queries in this very chunk have
-        yet to read the rows a store would overwrite -- that write stays behind
-        attention, in `write_window`. The cache layout only decides the
-        payload, so both halves of that read the same either way.
+        A decode writes the ring directly. Fused native quantized prefill
+        snapshots the old ring and commits the new rows in the same producer;
+        attention reads staging. Other paths leave the commit behind
+        attention, in `write_window`, to preserve its historical reads.
 
         Returns the attention's second source -- BF16 current KV, or for
         A8W8/A8W4 a contiguous pair with batch-local history and current KV -- and
@@ -1157,6 +1162,20 @@ class PagedAttentionCache:
             )
             return None, None
         quantized_attn = self.kv_fp8 or a8w4
+        if quantized_attn and window_fp8 and step.prefill_window_fusion:
+            source, current = prefill_window_views(step, dim, self.geometry.ring_slots)
+            rope_quant_window(
+                *seam,
+                rope_dim=rope.rope_dim,
+                query_fp8=query_fp8,
+                values=current[0].view(FP8_DTYPE),
+                scales=current[1],
+                ring=self._window_ring(layer, step),
+                prefill_history=source,
+            )
+            # History was snapshotted before the fused producer committed.
+            # Quantized MLA reads this staging source, so no later write is owed.
+            return source, None
         attention_source, window_kv = self._window_prefill(
             layer, kv, step, quantized_attn=quantized_attn
         )
@@ -1200,6 +1219,19 @@ class PagedAttentionCache:
                 *seam, ring=self._window_ring(layer, step), **options
             )
             kv_out, window_kv = None, None
+        elif step.prefill_window_fusion:
+            # As in `rope_quant_window`: the producer snapshots the history and
+            # commits the rows, so attention reads staging and nothing is owed.
+            kv_out, current = prefill_window_views(step, dim, self.geometry.ring_slots)
+            window_kv = None
+            qr, qr_scale = norm_rope_quant_window(
+                *seam,
+                values=current[0].view(FP8_DTYPE),
+                scales=current[1],
+                ring=self._window_ring(layer, step),
+                prefill_history=kv_out,
+                **options,
+            )
         else:
             kv_out, window_kv = self._window_prefill(
                 layer, seam[1], step, quantized_attn=True
