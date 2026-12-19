@@ -247,7 +247,7 @@ Key entry points:
   persistent FlyDSL kernel a rank (`deepseek_v41/mono/gfx1250/`: a target launch
   through sampling and verification, then a draft launch), which ModelRunner
   is offered through `atom/mono/runtime/step_override.py`; it reads the
-  production MoE's experts in place, and `tests/test_deepseek_v41_gfx1250.py`
+  production MoE's experts in place, and `tests/mono/test_gfx1250_mono.py`
   is its CPU test. Kimi-K3 runs K1 (the attention seam through
   the KDA recurrence) and K2 (`o_proj` + the latent MoE) on its KDA layers, on
   a plain decode or a uniform speculative verify of at most 64 rows (16-row
