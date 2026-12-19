@@ -1441,6 +1441,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DRAFT_CUDAGRAPH": lambda: (
         os.getenv("ATOM_DRAFT_CUDAGRAPH", "1").lower() == "1"
     ),
+    # Overlap speculative draft proposal with ZMQ reply + EngineCore scheduling
+    # when deferred output is active on a non-KV-producer worker driven by
+    # AsyncIOProc. Set to "0" to force inline drafting before replying.
+    "ATOM_POST_REPLY_DRAFTER": lambda: _flag_env("ATOM_POST_REPLY_DRAFTER", "1"),
     # --- MoE (DeepSeek-style shared experts) ---
     # 0 records every CUDA graph on one stream: the side-stream forks (dual-
     # stream MoE, DeepSeek-V4's compressors, the Engram lookup, `side_stream`
