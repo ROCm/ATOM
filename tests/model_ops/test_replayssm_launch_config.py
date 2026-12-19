@@ -14,6 +14,10 @@ def replay(monkeypatch):
             module.triton, "next_power_of_2", lambda n: 1 << (n - 1).bit_length()
         )
         yield module
+        # Leaving atom_under_stubs puts back the namespace of a replayssm an
+        # earlier test imported, which drops the `get_gfx` a test set on it,
+        # and monkeypatch's own undo then fails to delete it.
+        monkeypatch.undo()
 
 
 def _config(
