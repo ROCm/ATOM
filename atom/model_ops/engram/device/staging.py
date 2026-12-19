@@ -23,8 +23,11 @@ from atom.model_ops.engram.device.hashing import (
 )
 from atom.model_ops.engram.device.uva import UvaGather
 from atom.utils import envs
+from atom.utils.distributed.utils import custom_gather_ok
 
 logger = logging.getLogger(__name__)
+# Off: reassembly over TP runs on the compute stream.
+PRIVATE_SIDE_STREAM_COLLECTIVE = False
 
 
 def _expandable_segments() -> bool:
@@ -114,7 +117,7 @@ class EngramStaging:
     def _init_collective(self):
         host = self.host
         group = host._tp_group
-        if group is None:
+        if group is None or not PRIVATE_SIDE_STREAM_COLLECTIVE:
             return
         # The last-dimension kernel supports these TP sizes and 16-byte packs;
         # its output is a layer's rows in place only when the ranks' heads
@@ -308,7 +311,9 @@ class EngramStaging:
         torch.cuda.current_stream(host.device).wait_event(self.done[layer])
         if host._tp_group is not None and self.collective is None:
             out = self._rows(width)[host.layer_ids.index(layer)]
-            out = host._tp_group.all_gather(out, use_custom=True, dim=1)
+            out = host._tp_group.all_gather(
+                out, use_custom=custom_gather_ok(host._tp_group), dim=1
+            )
             out = out[:, : host.embed_width]
             host.buffers[layer].gpu[:width].copy_(out)
 

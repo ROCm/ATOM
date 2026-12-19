@@ -20,6 +20,7 @@ from atom.model_ops.engram.device.staging import EngramStaging
 from atom.model_ops.engram.device.uva import UvaGather
 from atom.model_ops.engram.host import EngramHost, EngramPrefetcher, EngramRequest
 from atom.utils import CpuGpuBuffer, envs
+from atom.utils.distributed.utils import custom_gather_ok
 
 
 class EngramUva:
@@ -145,7 +146,9 @@ class EngramUva:
                 # Rank-major concatenation puts head `h` back at column
                 # `h * head_dim`, so the result needs no transpose; the trailing
                 # columns are the padding an indivisible head count leaves.
-                out = host._tp_group.all_gather(out, use_custom=True, dim=1)
+                out = host._tp_group.all_gather(
+                    out, use_custom=custom_gather_ok(host._tp_group), dim=1
+                )
                 out = out[:, : host.embed_width]
             buffer.gpu[:rows].copy_(out)
             if staged > rows:

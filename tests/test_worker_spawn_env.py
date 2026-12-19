@@ -27,6 +27,7 @@ with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
 
 VAR = "HSA_USERPTR_FOR_PAGED_MEM"
+SVM_VAR = "HSA_SVM_FOR_PAGED_MEM"
 SDMA_VAR = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
 # HIP's threshold for copying pageable host memory by registering its pages.
 XFER = "GPU_PINNED_MIN_XFER_SIZE"
@@ -37,7 +38,7 @@ XFER_NEVER = str(4 * 1024 * 1024)
 def _launcher_env(monkeypatch):
     # setenv first: delenv of a variable that is not set records nothing, so
     # a value the code under test writes would outlive the test.
-    for name in (VAR, XFER):
+    for name in (VAR, SVM_VAR, XFER):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
 
@@ -78,12 +79,17 @@ class _Recorder:
 
 
 def test_gpu_worker_env_defaults_to_gtt_backed_host_memory():
-    assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
+    assert gpu_worker_env() == {VAR: "0", SVM_VAR: "0", XFER: XFER_NEVER}
 
 
 def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
     monkeypatch.setenv(VAR, "1")
-    assert gpu_worker_env() == {VAR: "1", XFER: XFER_NEVER}
+    assert gpu_worker_env() == {VAR: "1", SVM_VAR: "0", XFER: XFER_NEVER}
+
+
+def test_gpu_worker_env_keeps_the_launchers_svm_value(monkeypatch):
+    monkeypatch.setenv(SVM_VAR, "1")
+    assert gpu_worker_env()[SVM_VAR] == "1"
 
 
 def test_pageable_copy_env_stages_every_pageable_copy():

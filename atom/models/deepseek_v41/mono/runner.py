@@ -92,6 +92,7 @@ from atom.mono.runtime.step_kernels import StepKernels, StepLaunchers
 from atom.mono.runtime.timeline import LayerTimeline
 from atom.mono.runtime.uncached import hand_off, uncached_bytes
 from atom.utils import envs
+from atom.utils.distributed.utils import custom_gather_ok
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -1057,7 +1058,9 @@ class V41MonoDecodeRunner:
         lo = self.rank * n
         taps = [buf[lo : lo + n] for buf in self.aux.buffers]
         mine = torch.stack([hidden[0, lo : lo + n], *taps], dim=1)
-        every = get_tp_group().all_gather(mine, use_custom=True, dim=0)
+        every = get_tp_group().all_gather(
+            mine, use_custom=custom_gather_ok(get_tp_group()), dim=0
+        )
         for k, buf in enumerate(self.aux.buffers):
             buf[:rows].copy_(every[:, k + 1])
         return self.hidden_out[:rows].copy_(every[:, 0]).unsqueeze(0)

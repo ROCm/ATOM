@@ -29,7 +29,7 @@ def packed_prefill(
     scale,
     *,
     out=None,
-    query_tile=32,
+    query_tile=384,
 ):
     if (
         not isinstance(pool, tuple) and pool.dtype != torch.uint8

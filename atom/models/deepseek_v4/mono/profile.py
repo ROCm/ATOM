@@ -171,7 +171,10 @@ def deployment_refusal(
     ):
         return "only pure TP8 without TBO/context parallel is supported"
     if atom_config.is_multinode_tp:
-        return "TP group spans nodes (HIP IPC peer memory)"
+        from atom.mono.runtime.hip_fabric import fabric_supported
+
+        if not fabric_supported():
+            return "TP group spans nodes and the HIP runtime has no fabric-handle API"
     if atom_config.kv_cache_dtype != "fp8" or atom_config.index_cache_dtype != "fp4":
         return "FP8 KV / FP4 index is required"
     if getattr(atom_config, "enable_prefix_caching", False):

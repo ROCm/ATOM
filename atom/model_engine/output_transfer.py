@@ -2,8 +2,34 @@
 """Runner-owned FIFO transfers with reusable pinned storage."""
 
 from collections import deque
+from typing import Protocol, runtime_checkable
 
 import torch
+
+
+@runtime_checkable
+class HostMirrored(Protocol):
+    """A step output also written to host memory: ``host_view`` is readable once ``host_ready`` completes."""
+
+    host_view: torch.Tensor
+    host_ready: torch.cuda.Event
+
+
+def attach_host_mirror(
+    tensor: torch.Tensor, host_view: torch.Tensor, host_ready: torch.cuda.Event
+) -> torch.Tensor:
+    """Declare ``host_view`` (readable after ``host_ready``) the host copy of ``tensor``."""
+    tensor.host_view = host_view
+    tensor.host_ready = host_ready
+    return tensor
+
+
+def host_mirror(tensor) -> tuple[torch.Tensor, torch.cuda.Event] | None:
+    """``(host_view, host_ready)`` when ``tensor`` carries a host mirror, else None."""
+    view = getattr(tensor, "host_view", None)
+    if view is None:
+        return None
+    return view, tensor.host_ready
 
 
 class _D2HSlot:
@@ -12,6 +38,7 @@ class _D2HSlot:
         self.buffer_array = self.buffer.numpy()
         self.copy_done = torch.cuda.Event()
         self.shape = None
+        self.host = None
         # The tensor being copied, held until copy_done has been waited on.
         self.source: torch.Tensor | None = None
 
@@ -60,6 +87,12 @@ class D2HQueue:
         if slot is None or slot.buffer.dtype != source.dtype:
             slot = _D2HSlot(self.capacity, source.dtype)
         slot.set_shape_from(source)
+        # Host mirror: read in place, no D2H.
+        slot.host = host_mirror(source)
+        if slot.host is not None:
+            slot.source = source
+            self._pending.append(slot)
+            return
         producer = torch.cuda.current_stream() if ready is None else None
         with torch.cuda.stream(self.stream):
             if ready is None:
@@ -77,8 +110,12 @@ class D2HQueue:
         if not self._pending:
             return None
         slot = self._pending[0]
-        slot.copy_done.synchronize()
-        output = self._copy_output(slot.array_view)
+        if slot.host is not None:
+            slot.host[1].synchronize()
+            output = self._copy_output(slot.host[0].numpy())
+        else:
+            slot.copy_done.synchronize()
+            output = self._copy_output(slot.array_view)
         # The copy has completed; only now may the allocator reuse the source.
         slot.source = None
         self._pending.popleft()
@@ -98,7 +135,7 @@ class D2HQueue:
         """Wait for every pending transfer, then drop its output and source."""
         while self._pending:
             slot = self._pending[0]
-            slot.copy_done.synchronize()
+            (slot.copy_done if slot.host is None else slot.host[1]).synchronize()
             slot.source = None
             self._pending.popleft()
             self._free.append(slot)

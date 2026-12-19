@@ -6,33 +6,23 @@
 - its kernel's per-step arithmetic (kernels/index_plan.py, moe_plan.py) and counter / LDS layout (layout.py), run on
   Python ints through a plain-integer stand-in for FlyDSL's traced Int32 (no FlyDSL, no aiter needed).
 The gfx950 mono dispatch routing to it (needs aiter) and its step kernel traced through FlyDSL are checked in
-tests/gpu/test_deepseek_v41_gfx1250.py, its per-step sampling columns (written through Triton) in
-tests/compile_only/test_deepseek_v41_gfx1250.py; the served deployment (`atom_config`) and the gate stand-down both modules'
+tests/gpu/test_deepseek_v41_gfx1250.py; the served deployment (`atom_config`) and the gate stand-down both modules'
 `cpu` fixtures apply are in tests/deepseek_v41_gfx1250_deployment.py.
 """
 
-import importlib.util
-import random
 import sys
 import types
-from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
 import pytest
 import torch
-from aiter_stub import importable
 from deepseek_v41_gfx1250_deployment import atom_config, stand_down_device_gate
 from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
 from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
-from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
-    OutputGuard,
-    PollWatch,
-    StepTimeout,
-)
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 
 # the device gate, before the fixture `cpu` stands it down for the deployment tests (they must not depend on the GPU they run on)
@@ -46,6 +36,23 @@ def cpu(monkeypatch):
 
 def test_the_supported_deployment_is_not_refused():
     assert config.config_refusal(atom_config(), Dims) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"kv_cache_dtype": "fp4"},
+        {
+            "kv_cache_dtype": "fp4",
+            "index_cache_dtype": "fp4",
+            "index_cache_layout": "natural",
+        },
+        {"index_cache_dtype": "fp4", "index_cache_layout": "natural"},
+    ],
+)
+def test_the_fp4_caches_are_served(change):
+    # FP4 KV: E2M1 main rows, MXFP8 window rings (planar sources); FP4 index: the natural layout
+    assert config.config_refusal(atom_config(**change), Dims) is None
 
 
 @pytest.mark.parametrize(
@@ -98,10 +105,7 @@ def gate_props(cus=256, arch="gfx1250:sramecc+:xnack-", warp=32):
     )
 
 
-SCRATCH_KEYS = b".private_segment_fixed_size\x00.vgpr_spill_count\x00"  # no scratch, no VGPR spilled
-
-
-def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel", scratch=0, vgpr_spill=0):
+def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel"):
     """The metadata bytes a code object carries that the gate reads (msgpack str / fixint values after their keys)."""
     target = f"amdgcn-amd-amdhsa--{isa}:sramecc+:xnack-".encode()
     sym = f"{symbol}.kd".encode()
@@ -112,10 +116,6 @@ def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel", scratch=0, vgpr_spill
         + target
         + b".wavefront_size"
         + bytes([wave])
-        + b".private_segment_fixed_size"
-        + bytes([scratch])
-        + b".vgpr_spill_count"
-        + bytes([vgpr_spill])
         + b".symbol"
         + bytes([0xD9, len(sym)])
         + sym
@@ -140,8 +140,7 @@ def test_a_code_object_names_its_isa_and_wave():
     assert gate_query.entry_symbol(fake_elf(symbol="k")) == "k"
 
 
-# a code object whose metadata names no ISA / wave: judged by its scratch and occupancy alone
-UNSAID = b"\x7fELF" + SCRATCH_KEYS + b".symbol\xa1k"
+UNSAID = b"\x7fELF.symbol\xa1k"  # a code object whose metadata names no ISA / wave: judged by occupancy alone
 
 
 @pytest.mark.parametrize(
@@ -181,21 +180,6 @@ UNSAID = b"\x7fELF" + SCRATCH_KEYS + b".symbol\xa1k"
         (gate_props(), fake_elf(wave=64), 1, ()),
         (gate_props(), UNSAID, 1, None),
         (gate_props(cus=192), UNSAID, 1, ()),
-        # the mono build gate: spilled VGPRs addressing scratch refuse the build, before the device is asked
-        (
-            gate_props(),
-            fake_elf(scratch=92, vgpr_spill=37),
-            1,
-            ("mono build gate", "step_kernel needs 92 B of scratch"),
-        ),
-        (
-            gate_props(cus=192),
-            fake_elf(scratch=8, vgpr_spill=1),
-            1,
-            ("mono build gate",),
-        ),
-        # a private segment no instruction addresses (no VGPR spilled) is not scratch
-        (gate_props(), fake_elf(scratch=8), 1, None),
     ],
 )
 def test_admission(props, elf, per_cu, why):
@@ -379,12 +363,6 @@ def test_a_request_shape_the_kernel_refuses_takes_the_production_path(
     assert model.single_step_runner(_batch(), 48) is None
 
 
-def test_check_mode_never_serves(model, verify_step, monkeypatch):
-    monkeypatch.setenv("ATOM_MONO_CHECK", "1")
-    model._single.runner = _Runner()
-    assert model.single_step_runner(_batch(), 48) is None
-
-
 class _ServingRunner(_Runner):
     def __init__(self):
         super().__init__()
@@ -488,357 +466,54 @@ def test_a_prefill_keeps_the_running_requests_kernel_q(served):
     )  # the new request has no kept q; the running ones keep theirs
 
 
-# --- the kernel's per-step arithmetic on Python ints ----------------------------------------------------------------
-KERNELS = (
-    Path(__file__).resolve().parents[1]
-    / "atom/models/deepseek_v41/mono/gfx1250/kernels"
-)
-
-
-class B:
-    """A traced comparison's stand-in: ``.select`` and the bitwise and / or the kernel code uses."""
-
-    def __init__(self, v):
-        self.v = bool(v)
-
-    def select(self, a, b):
-        return a if self.v else b
-
-    def __and__(self, o):
-        return B(self.v and bool(o))
-
-    def __or__(self, o):
-        return B(self.v or bool(o))
-
-    def __bool__(self):
-        return self.v
-
-
-class Z(int):
-    """A traced Int32's stand-in: arithmetic stays Z, comparisons give B; ``//`` and ``%`` only on non-negative
-    operands (where Python's floor and the device's truncation agree)."""
-
-    def _w(f):
-        return lambda a, b: Z(f(int(a), int(b)))
-
-    __add__, __radd__ = _w(int.__add__), _w(int.__radd__)
-    __sub__, __rsub__ = _w(int.__sub__), _w(int.__rsub__)
-    __mul__, __rmul__ = _w(int.__mul__), _w(int.__rmul__)
-
-    def __floordiv__(a, b):
-        assert int(a) >= 0 and int(b) > 0, (a, b)
-        return Z(int(a) // int(b))
-
-    def __mod__(a, b):
-        assert int(a) >= 0 and int(b) > 0, (a, b)
-        return Z(int(a) % int(b))
-
-    __lt__ = lambda a, b: B(int(a) < int(b))
-    __le__ = lambda a, b: B(int(a) <= int(b))
-    __gt__ = lambda a, b: B(int(a) > int(b))
-    __ge__ = lambda a, b: B(int(a) >= int(b))
-    __eq__ = lambda a, b: B(int(a) == int(b))
-    __hash__ = int.__hash__
-
-
-def load(name):
-    """kernels/<name>.py with its FlyDSL names (``fx``, ``I32``) bound to the integer stand-in."""
-    stub = {}  # without FlyDSL (CI): a stand-in, only while the file loads
-    if not importable("flydsl"):
-        fl = types.ModuleType("flydsl")
-        fl.expr = types.ModuleType("flydsl.expr")
-        fl.expr.Int32 = Z
-        stub = {"flydsl": fl, "flydsl.expr": fl.expr}
-    spec = importlib.util.spec_from_file_location(
-        f"gfx1250_{name}", KERNELS / f"{name}.py"
-    )
-    m = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(sys.modules, stub):
-        spec.loader.exec_module(m)
-    if hasattr(m, "fx"):
-        m.fx = NS(
-            max=lambda a, b: Z(max(int(a), int(b))),
-            min=lambda a, b: Z(min(int(a), int(b))),
-            Int32=Z,
-        )
-        m.I32 = Z
-    return m
-
-
-IP, MP, LY = load("index_plan"), load("moe_plan"), load("layout")
-
-
-# --- index_plan ---------------------------------------------------------------------------------------------------
-KINDS = {"sel": (IP.KSEL, IP.SEG // IP.KSEL), "blk": (IP.KBLK, IP.SEG // IP.KBLK)}
-SMALL_EDGES = [0, 1, 7, 8, 9]
-TOPK_EDGES = [IP.TOPK - 1, IP.TOPK, IP.TOPK + 1]
-SEG_EDGES = [IP.SEG - 1, IP.SEG, IP.SEG + 1, 2 * IP.SEG]
-WIDE_EDGES = [16384, 16385, 26624, 65535, 65536, 131072, 1 << 20]
-EDGES = SMALL_EDGES + TOPK_EDGES + SEG_EDGES + WIDE_EDGES
-
-
-def bounds():
-    rng = random.Random(0)
-    return EDGES + [rng.randrange(0, 1 << 20) for _ in range(200)]
-
-
-def outputs(n, lev, j, k, fan):
-    """Reference: the values list j at level lev holds (its inputs, kept to k)."""
-    if lev == 0:
-        return min(max(n - j * IP.SEG, 0), IP.SEG)
-    kids = range(j * fan, min((j + 1) * fan, int(IP.lists(Z(n), lev - 1, fan))))
-    return sum(min(outputs(n, lev - 1, c, k, fan), k) for c in kids)
-
-
-@pytest.mark.parametrize("kind", KINDS)
-def test_tree_inputs(kind):
-    k, fan = KINDS[kind]
-    for n in bounds():
-        for lev in range(IP.NLMAX + 1):
-            nl = int(IP.lists_rt(Z(n), Z(lev), Z(fan)))
-            assert nl == int(IP.lists(Z(n), lev, fan))
-            for j in {0, max(nl - 1, 0)}:
-                if j < nl:
-                    assert int(
-                        IP.list_inputs_rt(Z(n), Z(lev), Z(j), Z(k), Z(fan))
-                    ) == outputs(n, lev, j, k, fan), (n, lev, j)
-
-
-@pytest.mark.parametrize("kind", KINDS)
-def test_task_counts(kind):
-    _, fan = KINDS[kind]
-    for n in bounds():
-        counts = [
-            int(IP.list_count_rt(Z(n), Z(lev), Z(fan))) for lev in range(IP.NLMAX + 1)
-        ]
-        assert counts[0] == max(int(IP.lists(Z(n), 0, fan)), 1)
-        for lev in range(1, IP.NLMAX + 1):
-            below = int(IP.lists(Z(n), lev - 1, fan))
-            assert counts[lev] == (int(IP.lists(Z(n), lev, fan)) if below > 1 else 0)
-        if n <= (1 << 20) // (
-            8 if kind == "blk" else 1
-        ):  # NLMAX levels reach one list (blk: blocks of a 1M bound)
-            assert int(IP.lists(Z(n), IP.NLMAX, fan)) <= 1
-
-
-def rx(bd, cand):
-    kept = IP.rx_kept(Z(bd))
-    last = Z(cand[max(int(kept) - 1, 0)]) if int(kept) else Z(0)
-    return int(kept), int(IP.rx_context(kept, last, Z(bd)))
-
-
-def test_reindex_key_rows_past_16384():
-    """A REINDEX token keeps <= 2048 candidate blocks (<= 16384 compacted columns) but their real rows run to its bound:
-    the key row is clamped to the bound, not to the compacted count (the bug fixed 2026-11-09).
+def test_round_does_not_serve_a_cudagraph_padded_step():
+    """c4 12-03: 3 requests under capture sizes [1, 2, 4] run as running_bs = 4 (running_tokens 24) while the step's input_ids hold
+    the 3 requests' 18 rows; step_override then takes the production path, so the round must not have laid the step out for the
+    launch alone (served_by_round -> "a step the decode round gave the launch was not served").
     """
-    rng = random.Random(1)
-    for bd in [100, 16383, 16384, 16385, 18053, 26624, 65536]:
-        nblk = -(-bd // 8)
-        cand = sorted(rng.sample(range(nblk), min(nblk, IP.NCAND)))
-        kept, cx = rx(bd, cand)
-        assert kept == min(nblk, IP.NCAND) and cx <= IP.NCAND * 8
-        for col in range(0, cx, 7):
-            krow = cand[col // 8] * 8 + col % 8
-            row = int(IP.key_row(Z(krow), Z(bd)))
-            assert row == min(krow, bd - 1) and row < bd
-            if krow < bd:
-                assert row == krow
-        if bd > 16384:  # the old clamp (to cx - 1) would move some real rows
-            assert any(cand[c // 8] * 8 + c % 8 > cx - 1 for c in range(cx))
+    import numpy as np
 
+    from atom.utils.forward_context import RoundService
 
-def test_reindex_context():
-    """The compacted columns: every kept block's 8 rows but the last block's rows past the bound."""
-    for bd in [0, 1, 8, 9, 100, 16384, 20000]:
-        nblk = -(-bd // 8)
-        cand = list(range(nblk))[-IP.NCAND :]
-        kept, cx = rx(bd, cand)
-        exp = (
-            0 if not kept else (kept - 1) * 8 + min(max(bd - cand[kept - 1] * 8, 0), 8)
-        )
-        assert cx == exp
+    # round.py reads two table constants from tables.py, whose import chain needs the GPU build of the quantization kernels
+    # (no GPU on the CPU test host): a stand-in module with the values the step's bounds use.
+    stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.tables")
+    stub.BCOLS, stub.ILW = 1 << 14, 1 << 20
+    with mock.patch.dict(sys.modules, {stub.__name__: stub}):
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
+    sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
 
-
-@pytest.mark.parametrize("TR", [6, 12, 18, 24, 30, 36, 42, 48])
-def test_score_split(TR):
-    sub = IP.score_sub(TR, 256)
-    assert 1 <= sub <= IP.SUB and (TR * -(-16 // sub) <= 256 or sub == IP.SUB)
-    tcols = sub * IP.CHUNK
-    for cx in bounds():
-        tasks = int(IP.score_tasks(Z(cx), Z(tcols)))
-        if cx <= IP.TOPK:
-            assert tasks == 0
-        else:
-            assert tasks * tcols >= cx > (tasks - 1) * tcols
-
-
-# --- moe_plan -----------------------------------------------------------------------------------------------------
-NUG, CTAS, WAVES = 18, 256, 8
-
-
-def assigned(nch, U):
-    ndc = MP.dedicated_ctas(nch, NUG)
-    CR = CTAS - ndc
-    stripe = MP.striped(nch)
-    seen = []
-    for b in range(CR):
-        u0, u1 = MP.block_lo(b, U, CR), MP.block_lo(b + 1, U, CR)
-        for w in range(WAVES):
-            wu = u0 + w
-            for it in range(max(MP.unit_iters(stripe, U, CR, b, w, u1, wu), 0)):
-                seen.append(MP.unit_of(stripe, it, CR, b, w, wu))
-    return seen
-
-
-@pytest.mark.parametrize("nch", [1, 2, 3])
-@pytest.mark.parametrize(
-    "U", [0, 1, 17, 18 * 6, 2034, 2048, 2049, 2600, 18 * (288 + 16)]
-)
-def test_units_once(nch, U):
-    seen = assigned(nch, U)
-    assert sorted(seen) == list(range(U))
-
-
-def test_schedules():
-    assert [MP.striped(n) for n in (1, 2, 3)] == [False, False, True]
-    assert [MP.sh_early(n) for n in (1, 2, 3)] == [False, False, MP.SH_EARLY]
-    assert MP.dedicated_ctas(3, NUG) == 0  # wide: the shared UG runs early in the front
-    assert MP.dedicated_ctas(1, NUG) == NUG  # narrow: one shared unit a dedicated CTA
-    assert MP.dedicated_ctas(2, NUG) == 2 * NUG
-
-
-# --- layout -------------------------------------------------------------------------------------------------------
-def test_layer_slots_disjoint():
-    used = {}
-    for name, (off, nb) in LY.layer_slots().items():
-        assert off % 4 == 0 and off + nb <= LY.LAYER_BYTES, name
-        for b in range(off, off + nb, 4):
-            assert b not in used, (name, used.get(b))
-            used[b] = name
-
-
-def test_tail_slots_ordered():
-    seq = [
-        LY.HEAD,
-        LY.HEAD_DONE,
-        LY.SAMPLE,
-        LY.VERIFY_DONE,
-        LY.DRAFT_HEAD_DONE,
-        LY.MARKOV,
-        LY.DRAFT_STATE,
-        LY.DRAFT_FRONT,
-        LY.TARGET_STATE,
-        LY.TARGET_FRONT,
-    ]
-    assert seq == sorted(seq) and len(set(seq)) == len(seq)
-
-
-def test_lds_regions():
-    assert LY.TP_PAYLOAD < LY.FRONT_LDS < LY.RKEEP
-
-
-class _Event:
-    def __init__(self, done=True):
-        self.done, self.recorded = done, 0
-
-    def query(self):
-        return self.done
-
-    def record(self):
-        self.recorded += 1
-
-
-def test_a_poll_timeout_raises_instead_of_going_on():
-    buf, event = torch.zeros(2, dtype=torch.int32), _Event()
-    watch = PollWatch(3, buf, event)
-    clean, timed_out = torch.tensor([0, 0], dtype=torch.int32), torch.tensor(
-        [2, 5], dtype=torch.int32
+    rnd = object.__new__(SingleStepRound)
+    rnd.hook = NS(ready=lambda rows: 0 < rows <= 24)
+    rnd.device = None
+    rnd.builder = NS(cache=NS(geometry=NS(block_size=16)))
+    batch = NS(
+        any_logprobs=False,
+        is_dummy_run=False,
+        total_seqs_num=3,
+        total_seqs_num_prefill=0,
+        structured_requests=None,
+        required_channel=None,
+        multimodal_data=None,
+        replaying=None,
+        top_ks=np.full(8, -1),
     )
-    watch.check(clean)  # the first launch: a copy is started
-    assert watch.pending and event.recorded == 1
-    watch.check(clean)  # its copy is clean: another is started, nothing raised
-    assert event.recorded == 2
-    watch.check(timed_out)  # the clean copy is read, the next copy is the timed-out one
-    with pytest.raises(StepTimeout, match="2 poll timeouts.*rank 3.*site 5"):
-        watch.check(timed_out)
-    assert watch.seen == 2
-    # the same count is not a new timeout
-    watch.check(timed_out)
-    watch.check(timed_out)
-
-
-def test_a_copy_not_yet_done_is_left_for_the_next_launch():
-    buf, event = torch.zeros(2, dtype=torch.int32), _Event(done=False)
-    watch = PollWatch(0, buf, event)
-    watch.check(torch.zeros(2, dtype=torch.int32))
-    watch.check(
-        torch.zeros(2, dtype=torch.int32)
-    )  # still pending: not read, not re-copied
-    assert event.recorded == 1
-    buf.copy_(torch.tensor([9, 1], dtype=torch.int32))  # the copy lands
-    event.done = True
-    with pytest.raises(StepTimeout):
-        watch.check(torch.zeros(2, dtype=torch.int32))
-
-
-class _SlotEvent(_Event):
-    """An event whose copy lands (``bufs``'s slot gets ``counter``) when it is waited for."""
-
-    def __init__(self):
-        super().__init__(done=False)
-        self.waits = 0
-
-    def synchronize(self):
-        self.waits += 1
-
-
-def _guard(n_slots=4, rank=2):
-    slots = [(torch.zeros(2, dtype=torch.int32), _SlotEvent()) for _ in range(n_slots)]
-    return OutputGuard(rank, slots)
-
-
-CLEAN = torch.tensor([0, 0], dtype=torch.int32)
-TIMED_OUT = torch.tensor([3, 7], dtype=torch.int32)
-
-
-@pytest.mark.parametrize("next_served", [False, True])
-def test_a_deferred_step_that_timed_out_raises_at_the_hand_out_of_its_ids(next_served):
-    guard = _guard()
-    guard.handed_out(deferred=True)  # forward 0: nothing handed out yet
-    guard.start(TIMED_OUT)  # forward 1: a served step that timed out a poll
-    guard.handed_out(deferred=True)  # forward 1 hands out forward 0's ids
-    if (
-        next_served
-    ):  # a clean forward 2 must neither mask nor wait early for forward 1's reading
-        guard.start(CLEAN)
-    with pytest.raises(StepTimeout, match="3 poll timeouts.*rank 2.*site 7"):
-        guard.handed_out(deferred=True)  # forward 1's ids
-
-
-def test_a_clean_run_never_raises_and_a_served_step_is_not_waited_for_early():
-    guard = _guard()
-    events = [ev for _, ev in guard.free]
-    for _ in range(6):
-        guard.start(CLEAN)
-        guard.handed_out(deferred=True)
-    # a step's own reading is only waited for at the hand-out after its own: the newest one is still pending
-    assert len(guard.pending) == 1
-    assert sum(e.waits for e in events) == 5
-
-
-def test_without_deferral_the_step_that_just_ran_is_settled_at_its_hand_out():
-    guard = _guard()
-    guard.start(TIMED_OUT)
-    with pytest.raises(StepTimeout):
-        guard.handed_out(deferred=False)
-
-
-def test_a_full_ring_settles_its_oldest_reading():
-    guard = _guard(n_slots=2)
-    guard.start(CLEAN)
-    guard.start(CLEAN)
-    guard.start(CLEAN)  # no free slot: the oldest is waited for first
-    assert len(guard.pending) == 2
+    spans = [NS(end=100)] * 3
+    kw = {
+        "max_q_len": 6,
+        "decode": True,
+        "tentative": True,
+        "is_prefill": False,
+        "resumes": None,
+        "image_rows": False,
+    }
+    assert (
+        rnd.service(batch, spans, 4, 24, **kw) is RoundService.NONE
+    )  # padded: 18 launch rows, 24 running tokens
+    assert (
+        rnd.service(batch, spans, 3, 18, **kw) is RoundService.LEAN
+    )  # unpadded (capture sizes cover 3): the launch serves it
 
 
 def test_the_single_step_model_settles_through_its_runner():

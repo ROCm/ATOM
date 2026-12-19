@@ -47,6 +47,10 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
 # the GPU (``gpu_worker_env``).
 _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+# The ROCr thunk's other allocation switch for the same host memory (shared
+# virtual memory instead of a userptr registration), read once, as a process
+# opens the GPU (``gpu_worker_env``).
+_HOST_SVM_ENV = "HSA_SVM_FOR_PAGED_MEM"
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
 # copy, read once, as a process opens the GPU (``gpu_worker_env``).
 _SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
@@ -159,6 +163,13 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     reads them, and they count against TTM's limit (half the RAM); a launcher
     that wants userptr memory sets the variable itself.
 
+    ``HSA_SVM_FOR_PAGED_MEM=0`` likewise, next to it: the thunk's SVM path for
+    the same pageable host memory is the other way the driver can come to own
+    migratable pages of it; the two are set together, which is the
+    combination measured to remove the queue-eviction hangs (a 4/4 against
+    1/4 clean split of repeated runs on a host with NUMA balancing on; the
+    SVM switch's own share was not separated out).
+
     Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
     launcher set it: with the driver's per-pair recommended engine, a GPU
     pulling experts from several peers can put two of the pulls on one SDMA
@@ -166,6 +177,7 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     affected."""
     env = {
         _HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0"),
+        _HOST_SVM_ENV: os.environ.get(_HOST_SVM_ENV, "0"),
         **pageable_copy_env(),
     }
     if dwdp:
