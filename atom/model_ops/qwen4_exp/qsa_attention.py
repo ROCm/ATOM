@@ -77,6 +77,7 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import eager_region, on_scheduled_rows
 
 logger = logging.getLogger(__name__)
 
@@ -681,6 +682,42 @@ class Qwen4ExpAttention(nn.Module):
             k.view(num_tokens, self.num_kv_heads, self.head_dim),
         )
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+        if rows is None:
+            attn_out = _qsa_core_region(
+                self, query, key, value, hidden_states, positions
+            )
+        else:
+            attn_out = self._core(query, key, value, hidden_states, positions, rows)
+
+        if is_per_token_fp8_linear(self.o_proj):
+            gated, gated_scale = sigmoid_mul_quant(
+                attn_out.reshape(num_tokens, -1), gate, self.o_proj.params_dtype
+            )
+            return self.o_proj(gated, x_scale=gated_scale)
+        gated = sigmoid_mul(attn_out.reshape(num_tokens, -1), gate)
+        return self.o_proj(gated)
+
+    def _core(self, query, key, value, hidden_states, positions, rows=None):
+        """Cache writes, token selection and sparse attention: the part of the
+        layer whose launches depend on host data, so a token graph's eager
+        region (`_qsa_core_region`).
+
+        A prefill padded to a token-graph bucket runs its scheduled rows,
+        which lead the bucket and are the rows its metadata covers
+        (`on_scheduled_rows`); the pad rows' output is zero."""
+        return on_scheduled_rows(
+            self._core_rows,
+            query,
+            key,
+            value,
+            hidden_states,
+            positions=positions,
+            rows=rows,
+        )
+
+    def _core_rows(self, query, key, value, hidden_states, positions, rows=None):
+        """`_core` over rows its metadata covers, every one of them."""
+        num_tokens = hidden_states.shape[0]
         forward_context = get_forward_context()
         qsa = forward_context.attn_metadata.qsa_metadata
         if qsa is None:
@@ -713,14 +750,7 @@ class Qwen4ExpAttention(nn.Module):
                         else qsa.block_tables.shape[0]
                     ),
                 )
-
-        if is_per_token_fp8_linear(self.o_proj):
-            gated, gated_scale = sigmoid_mul_quant(
-                attn_out.reshape(num_tokens, -1), gate, self.o_proj.params_dtype
-            )
-            return self.o_proj(gated, x_scale=gated_scale)
-        gated = sigmoid_mul(attn_out.reshape(num_tokens, -1), gate)
-        return self.o_proj(gated)
+        return attn_out
 
     def _flydsl_attention(self, query, key, value, plan, qsa):
         """aiter FlyDSL sparse attention for an eager prefill, or None for the
@@ -821,3 +851,22 @@ class Qwen4ExpAttention(nn.Module):
             )
         finally:
             self.bind_caches(*saved, **saved_scales)
+
+
+def live_ple_delta(ple, hidden_states, input_ids):
+    """The stateful PLE contribution, or None for a forward without PLE
+    metadata (a profiling or capture pass). A prefill padded to a
+    token-graph bucket hands ``ple`` its scheduled rows, which lead the
+    bucket (`on_scheduled_rows`); the pad rows' contribution is zero."""
+    ple_metadata = get_forward_context().attn_metadata.ple_metadata
+    if ple_metadata is None:
+        return None
+    return on_scheduled_rows(
+        ple.forward_with_state, hidden_states, input_ids, ple_metadata
+    )
+
+
+@eager_region()
+def _qsa_core_region(layer, query, key, value, hidden_states, positions):
+    """`Qwen4ExpAttention._core` as one break in a recorded forward."""
+    return layer._core(query, key, value, hidden_states, positions)

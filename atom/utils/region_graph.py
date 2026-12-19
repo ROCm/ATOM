@@ -53,9 +53,11 @@ __all__ = [
     "forks",
     "graph_pool",
     "join_stream",
+    "on_scheduled_rows",
     "prefill_token_graph_capture",
     "release_eager_cache",
     "retain_eager_cache",
+    "scheduled_rows",
     "token_graph",
 ]
 
@@ -280,6 +282,8 @@ def eager_region(
 
     Not recording, the method is called directly; a side stream forks exactly
     as `side_stream` does, so a whole-forward graph captures the same fork.
+    On the main stream there is nothing to fork (`side_stream(None)` only
+    yields it), so such a call costs no more than the method's own.
     """
 
     def decorate(fn):
@@ -291,12 +295,60 @@ def eager_region(
             recorder = _recorder()
             if recorder is not None:
                 return recorder.eager(fn, args, kwargs, side, live)
+            if side is None:
+                return fn(*args, **kwargs)
             with forward_context.side_stream(side):
                 return fn(*args, **kwargs)
 
         return wrapper
 
     return decorate
+
+
+def scheduled_rows(rows: int) -> int:
+    """Of a forward's ``rows``, how many carry the step's scheduled tokens.
+    Fewer only on a prefill padded past them, as to a token-graph bucket:
+    `ModelRunner._padded_inputs` pads the step from `scheduled_tokens` up,
+    so the scheduled rows lead. Every row of a decode (its batch spans its
+    own padding) and of a forward off a step."""
+    context = forward_context.get_forward_context().context
+    if context is None or not context.is_prefill:
+        return rows
+    scheduled = context.scheduled_tokens
+    return scheduled if 0 < scheduled < rows else rows
+
+
+# `atom.distributed.tp_rows._pad_rows`, once `on_scheduled_rows` has padded.
+_pad_rows = None
+
+
+def on_scheduled_rows(fn: Callable, *args, positions=None, **kwargs):
+    """``fn(*args, **kwargs)`` -- an eager region's work that reads
+    per-request state by row -- on a padded prefill's scheduled rows
+    (`scheduled_rows`), its result handed back at the forward's height
+    with zeros for the pad rows, which then write no state.
+
+    ``args`` lead with a tensor of the forward's rows on dim 0, and each
+    tensor among them is cut on dim 0; ``positions``, when given, holds the
+    rows on its last dim (a [rows] vector or an MRoPE plane [3, rows]) and
+    reaches ``fn`` by that name; ``kwargs`` pass as they are. When every row
+    is scheduled, ``fn`` takes the arguments themselves, uncut."""
+    if positions is not None:
+        kwargs["positions"] = positions
+    rows = args[0].shape[0]
+    live = scheduled_rows(rows)
+    if live == rows:
+        return fn(*args, **kwargs)
+    global _pad_rows
+    if _pad_rows is None:
+        # Bound on the first padded prefill: `tp_rows` needs AITER, which
+        # this module does not.
+        from atom.distributed.tp_rows import _pad_rows
+
+    args = tuple(a[:live] if isinstance(a, torch.Tensor) else a for a in args)
+    if positions is not None:
+        kwargs["positions"] = positions[..., :live]
+    return _pad_rows(fn(*args, **kwargs), rows - live)
 
 
 def prefill_token_graph_capture() -> bool:
