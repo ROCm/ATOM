@@ -112,6 +112,47 @@ def _passed_delay(self, now: float) -> bool:
 
 A new prefill is scheduled only when the earliest waiting request has waited longer than `delay_factor * last_prompt_latency`, or when there are no running decode requests.
 
+### Short requests first (opt-in)
+
+By default a prefill step goes to a rank's requests in arrival order: the next
+chunks of the long prompts in progress, then the waiting queue. Under a mixed
+load a short request then waits a step for every long prompt ahead of it.
+
+The scheduler asks one object for that order, chosen when it is built
+(`atom/model_engine/prefill_order.py`): `ArrivalOrder`, or with
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks twice a
+step, before it admits from the waiting queue and after. The object orders one
+rank's requests inside a step the group has already agreed on; the delayer's
+decision, the cost target and the long-prefill cap are untouched. The order is:
+
+1. a preemption victim until it is admitted again, and a request that
+   `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation
+   bound, 0 = none) until its prefill is done;
+2. the requests with at most `N` new tokens left after prefix reuse;
+3. the long prompts. With a request of the two groups above waiting,
+   admission runs first, for the requests of those two groups only and inside
+   the step less `ATOM_PREFILL_SHORT_FIRST_LONG_ROWS` tokens and their cost,
+   and the long prompts in progress then take whatever it left of the step:
+   what admission will take is not predicted. A long prompt still waiting is
+   not admitted in such a step, so it gets its first chunk after the ones in
+   progress, as in arrival order. With nobody of the two groups above
+   waiting, the long prompts in progress go first and admission takes every
+   request it can, as in arrival order. The held tokens come out of the
+   step's token budget and cost target, never on top.
+
+Arrival order holds inside each group and nothing overtakes a request that
+cannot be admitted now. A step overtakes a request when it gives prefill to a
+later arrival and none to the request, so a queue of short requests alone
+never reaches the bound, and a long prompt that reaches it goes ahead of the
+short ones until its prefill is done. A server with a KV connector, with
+`--enable-rapidserve`, with `--scheduler-delay-factor` or with
+`--enable-mixed-prefill-decode` does not start with the switch set.
+
+`docs/environment_variables.md` lists these switches and
+`ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank
+whose completed prefills cover the longest prefix of its prompt
+(`atom/model_engine/dp_routing/prefix_owner.py`).
+
 ### Preemption
 
 When a decode step cannot extend a sequence's KV cache, the scheduler scans the running queue from the tail for a preemptable request. Connector-pinned requests are skipped. If no queued victim can release space, the current decode may preempt itself. With mixed scheduling, a settled waiting KV owner is considered before a running victim only when it arrived no earlier than that victim. Waiting owners are ordered by arrival time, with waiting-tail order breaking ties. If there is no running victim, the comparison uses the current decode before it preempts itself. In-flight transfers and protected waiting owners remain excluded. Mixed prefill admission and continuation preserve the decode page reservation; insufficient capacity skips their execution without blocking transfer completion or changing surviving requests' queue order.
@@ -139,7 +180,7 @@ The scheduler fully deallocates the victim's blocks and re-prefills it from `wai
 
 Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting`; `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
 
-**Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, or a P/D producer with recurrent state without `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
+**Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, `--enable-dwdp`, or a P/D producer with recurrent state without `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
 
 **Speculative state reset:** After stripping, the sequence's speculative decoding state is fully cleared: `num_rejected`, `num_bonus_tokens` and `num_placeholder_tokens` are zeroed, and `spec_token_ids` is set to an empty array. This ensures the sequence re-enters the scheduling pipeline with a clean state — no stale draft predictions or acceptance metadata carry over across preemption.
 
@@ -260,12 +301,17 @@ class Block:
         self.block_id = block_id   # Unique integer ID
         self.ref_count = 0         # Number of sequences referencing this block
         self.hash = -1             # xxhash64 digest for prefix caching (-1 = unhashed)
-        self.token_ids = []        # Token IDs stored in this block
+        self.token_bytes = b""     # int32 bytes of the tokens this block holds
 ```
 
+The tokens are kept as `bytes`, not as an `array("i")`: the cyclic GC does not
+track a bytes object, so the per-block token record of a reused pool adds
+nothing to a gen-2 collection.
+
 Methods:
-- `update(hash, token_ids)` — Sets the block's hash and token content.
-- `reset()` — Sets `ref_count = 1`, `hash = -1`, `token_ids = []` (used on fresh allocation).
+- `update(hash, token_ids)` — Sets the block's hash and stores the tokens (an `array("i")` slice or its bytes) as int32 bytes (`pack_tokens`).
+- `reset()` — Sets `ref_count = 1`, `hash = -1`, `token_bytes = b""` (used on fresh allocation).
+- `token_ids` (property) — A fresh `array("i")` decoded from `token_bytes`, for readers that want token ids; hit checks compare `token_bytes` directly.
 
 ### BlockManager initialization
 
@@ -313,7 +359,7 @@ class BlockManager:
         )
 ```
 
-The block pool is pre-allocated at startup. [`BlockPool`](../atom/model_engine/block_pool.py) holds the blocks, their ref counts, a free list (a deque for O(1) pop/push plus a set for membership, since a cache hit can claim an id the queue still lists) and the content-hash index.
+The block pool is pre-allocated at startup. [`BlockPool`](../atom/model_engine/block_pool.py) holds the blocks, their ref counts, a free list (a heap of ids holding no content, a `ReleaseOrder` linked list of cached ids in release order for O(1) append/remove/pop, and a set for membership) and the content-hash index.
 
 `BlockManager` holds one, for the compressed KV. The sliding window used to hold a second — see **Sliding window: a ring, not a pool** below for why it no longer does.
 
@@ -370,11 +416,11 @@ That number, `successor_room`, is mutability quantified. A rolling state (GDN re
 
 **Checkpoint capacity follows the transfer kind.** A fork checkpoint *is* a slot sitting on the free list with its content intact, indexed by the content hash of the last block it covers — the same lazy-eviction model the block pool uses, where hand-out (`StateSlotPool.pop`), not free, is the eviction event. The pool therefore never holds a slot back, and under full concurrency the fork checkpoint set drains on its own. One slot, whatever `state_slots_per_req` is: the rollback slots beside a live request's committed state are scratch a resumed prefix has no use for. A copy checkpoint does not occupy an Active Slot at all: it owns an ordered set of arbitrary PAGE units and is reclaimed only as a whole record. Active Slots remain reserved for resident requests.
 
-**A store takes what its image needs and nothing more.** `begin_store` asks for `units_per_checkpoint`, and `ensure_free_units` takes vacant units first. Past them it spends whichever is colder, the next cached prefix block or the least recently used checkpoint (`_colder_victim`), so a checkpoint goes before the cache only when it was last used before that block was released. A store whose units are not reachable is dropped and counted in `checkpoints_dropped`, and it is dropped *before* evicting anything: eviction gives up only after it has emptied the cache, so an unreachable request would destroy the cache on its way to refusing.
+**A store takes what its image needs and nothing more.** `begin_store` asks for `units_per_checkpoint`, and `ensure_free_units` takes vacant units first. Past them it spends whichever is colder, the next cached prefix block or the least recently used checkpoint (`_colder_victim`), so a checkpoint goes before the cache only when it was last used before that block was released. With `ATOM_SCHED_RETAIN_WAITING_PREFIX` on, claims come first: unclaimed content of either kind goes before claimed content, a later waiting request's before an earlier one's, and release time decides only between equal claims; the blocks a store then takes follow the pool's own order, so a store can still spend claimed blocks while an unclaimed image survives (as on main). A store whose units are not reachable is dropped and counted in `checkpoints_dropped`, and it is dropped *before* evicting anything: eviction gives up only after it has emptied the cache, so an unreachable request would destroy the cache on its way to refusing.
 
 **There is no floor held back for live KV, and there cannot usefully be one.** `_fresh_block` raises when the pool is dry and nothing is evictable, so it is worth stating why the cache cannot take it there. A READY unpinned checkpoint is *already* available to live KV — `has_available_units` counts it and `ensure_free_units` will spend it — so the size of the cache is not the variable. What competes is the unevictable set, a checkpoint that is `COPYING` or held by a restore pin, and that set is confined to one pass: `schedule` publishes the previous batch's stores and releases its pins before it allocates anything, and this batch's stores are taken at batch construction, after every allocation. The one overlap is `allocate`, which pins a restore and then asks for fresh blocks in the same pass — and its own `can_allocate` counted that pin, protecting the checkpoint it is about to take and skipping the pins earlier admissions took. `may_append` follows `_has_page_units(append_blocks_needed(...))`, and the two ask about the same eligible set (`_is_evictable`): pins a mixed step's prefill admissions took earlier in the pass are outside it for both, and nothing is consumed between them -- the decode loop may preempt in between, which only frees. Under contention the reachable outcome is therefore a refused admission or a skipped decode, which the next pass retries, and never the raise. A floor would not improve on that in any case: live KV's demand is unbounded and legitimate — `allocate` takes a whole prompt's blocks, up to `max_model_len` of them — so no reserved quantity can promise it a block. *(The decode half used to rest on prefill and decode never sharing a pass; under mixed batching they do, and the argument above is the one that holds.)*
 
-**Eligibility and eviction policy are separate.** `_is_evictable` says whether a checkpoint may be spent — READY, unpinned, not the one the caller is protecting — and is the single rule `has_available_units` and `ensure_free_units` share. `_next_victim` says which eligible one to spend first: least recently used, which `_lru` orders. Whether it goes before a cached prefix block is `_colder_victim`'s call. `has_available_units` asks whether the eligible set reaches a count, which the order it is walked in cannot change -- only how soon the loop gets there -- so a new policy can change which checkpoint is spent and never what the gate answers. The refusal for an unreachable count sits in `ensure_free_units` itself rather than in a caller, because the bare loop gives up only after it has emptied the cache.
+**Eligibility and eviction policy are separate.** `_is_evictable` says whether a checkpoint may be spent — READY, unpinned, not the one the caller is protecting — and is the single rule `has_available_units` and `ensure_free_units` share. `_next_victim` says which eligible one to spend first: least recently used, which `_lru` orders (with `ATOM_SCHED_RETAIN_WAITING_PREFIX` on, an unclaimed one first, then the one the request served last claims). Whether it goes before a cached prefix block is `_colder_victim`'s call. `has_available_units` asks whether the eligible set reaches a count, which the order it is walked in cannot change -- only how soon the loop gets there -- so a new policy can change which checkpoint is spent and never what the gate answers. The refusal for an unreachable count sits in `ensure_free_units` itself rather than in a caller, because the bare loop gives up only after it has emptied the cache.
 
 The ladder asks a stricter question before it acts. A demand is an instruction to cut a prefill chunk onto a rung, and that cut costs the request a forward, so `_record_checkpoint_demand` records one only while `_checkpoint_has_room` holds — otherwise the forward is bought for a store `begin_store` is about to refuse. It is not "does an image fit": the admission asking takes its own block table first, so the question is `has_available_units(num_new_blocks + units_per_checkpoint)`, and it is asked with the same `protected_hash` `can_allocate` passes to `_has_page_units` on the next line, so the two gates of one pass agree on what eviction could reclaim. A pool with room for an image but not for this request *and* an image answers yes to the weaker question and refuses at `begin_store`, with the cut already bought. It is asked afresh on every attempt, because a demand recorded while the pool had room is not still affordable once it does not; what must not repeat is the counting, so the sequence carries a marker per counter rather than the gate reading a position it is about to overwrite. It remains a sample even so — the store happens many forwards later, at the rung this cut creates, against a pool that has moved — so what this gate removes is the loss knowable at admission and `checkpoints_dropped` counts the rest; the two are meant to be read together. What is *not* suppressed is the attribution: `num_wanted_hit_blocks` and hence `Lost-to-checkpoint` still say the reuse was declined for want of a checkpoint, because it was. `demands_declined_no_room` is where the difference shows, which keeps "the ladder is quiet because there is no demand" distinguishable from "the ladder is quiet because the pool is tight". A demand whose chunk floor equals a nonzero hit is dropped rather than declined and counted in `demands_dropped_at_grid_hit`, which also counts the shape a floored prompt-end anchor leaves the next turn and so bounds from above the real forks dropped under one chunk above a grid rung.
 
@@ -441,8 +487,7 @@ Called when a sequence finishes or is preempted:
 
 ```python
 def deallocate(self, seq: Sequence):
-    for block_id in reversed(seq.block_table):
-        self.kv.free(block_id)
+    self.kv.free_many(reversed(seq.block_table))
     seq.num_cached_tokens = 0
     # ... checkpoint intents that describe this slot's bytes die with it:
     # `forget_pending` for a queued PAGE store, `cancel_midstep` for a
@@ -519,7 +564,8 @@ already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
 
 The probes that run every tick (the delayer's head check and probe, the DP
-chunk-cost estimate) call `can_allocate_memoized`. It reuses a seq's walk until
+chunk-cost estimate, and with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
+order's walk of the waiting queue) call `can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.
@@ -575,7 +621,7 @@ Blocks form a hash chain: each block's hash incorporates the previous block's ha
 1. **Hit:** claims the block ids that walk found (`kv.claim_many`), unless the index changed since. Otherwise it looks each block's hash up again (`kv.lookup(h)`, -1 on a miss).
 2. **Miss (or first miss in chain):** once a block misses, all later blocks miss too (the hash is chained). Fresh blocks come from the free list.
 
-Hash collisions: by default (`ATOM_PREFIX_FAST_WALK=1`) the walk compares tokens only on the last hit block (`kv.block(block_id).token_ids == token_ids`), and every block if that one differs. A collision on an interior block alone is not caught, and the request reuses another prompt's KV. `ATOM_PREFIX_FAST_WALK=0` compares every hit block's tokens.
+Hash collisions: by default (`ATOM_PREFIX_FAST_WALK=1`) the walk compares tokens only on the last hit block (`kv.block(block_id).token_bytes == token_ids.tobytes()`), and every block if that one differs. A collision on an interior block alone is not caught, and the request reuses another prompt's KV. `ATOM_PREFIX_FAST_WALK=0` compares every hit block's tokens.
 
 ### Reference counting
 

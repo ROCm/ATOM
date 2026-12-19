@@ -3,8 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The deployments V4.1 mono serves, and why any other is refused."""
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.runtime.deployment import (
     _takes_weight_updates,
     common_refusals,
@@ -74,10 +74,28 @@ ATTENTION_KEYS_MAX = 640
 INDEXER_SHAPE = (ip.TOPK, ip.TOPK_BLOCKS, ip.BLOCK_ROWS, ip.HEADS, ip.DIM)
 
 
-def config_refusal(atom_config) -> str | None:
+# DP attention ranks the standalone indexer serves (rank-local, world 1): the
+# layers' widths (``SUPPORTED_DPA``) and DP4, whose steps run the native layers
+STANDALONE_DPA = (2, 4, 8)
+
+
+def indexer_enabled(index_fp4, *, dp_ranks=0):
+    """On by default for the FP4 index cache, without DP attention or over
+    ``STANDALONE_DPA`` ranks; ``ATOM_DSV41_MONO_INDEXER=0`` turns it off. The
+    TP sizes are ``config_refusal``'s (``SUPPORTED_TP``)."""
+    return (
+        index_fp4
+        and envs.ATOM_DSV41_MONO_INDEXER
+        and (not dp_ranks or dp_ranks in STANDALONE_DPA)
+    )
+
+
+def config_refusal(atom_config, *, supported_dpa=SUPPORTED_DPA) -> str | None:
     """Why this deployment cannot use V4.1 mono decode at all, or None: the
     premises its two paths share, ATOM's kernels (``atom_refusal``) and the
-    high-interactivity monokernels (``hi_gate``, which checks its own)."""
+    high-interactivity monokernels (``hi_gate``, which checks its own);
+    ``supported_dpa``: the DP attention widths admitted (the standalone
+    indexer's native-layer route takes more than the layers do)."""
     spec = atom_config.speculative_config
     method = None if spec is None else spec.method
     hf = atom_config.hf_config
@@ -87,7 +105,7 @@ def config_refusal(atom_config) -> str | None:
     # audits its weight pointers at bind (``weight_refresh``), so such a runner
     # is refused there, by a path whose audit fails, not here
     checks += common_refusals(
-        atom_config, Dims, SUPPORTED_TP, SUPPORTED_DPA, refuse_weight_updates=False
+        atom_config, Dims, SUPPORTED_TP, supported_dpa, refuse_weight_updates=False
     ) + [
         # the kernels read the native 32x32 FP8 dense weights
         (not hf.fp4ptpc, "an FP4PTPC checkpoint's per-channel FP8 linears"),
@@ -115,6 +133,14 @@ def config_refusal(atom_config) -> str | None:
                 "EPLB decode statistics (ATOM_EPLB_DECODE_STATS: the mono MoE "
                 "records no expert load)"
             ),
+        ),
+        # EPLB on the draft's MoE layers moves the draft's experts between
+        # slots; the mono draft MoE routes to them in load order
+        (
+            not (
+                atom_config.eplb_enable and atom_config.eplb_config.include_draft_layers
+            ),
+            "EPLB on the draft's MoE layers (eplb include_draft_layers)",
         ),
         # a runner that takes weight updates also sleeps: unless the weights
         # and the KV pool stay resident (with graphs), a sleep reallocates
@@ -151,7 +177,7 @@ def atom_refusal(atom_config) -> str | None:
             keys <= ATTENTION_KEYS_MAX,
             f"{keys} attention keys a token > {ATTENTION_KEYS_MAX}",
         ),
-        # the indexer kernels' constants (``index_plan``)
+        # the indexer kernels' constants (``atom/mono/dsa_indexer/plan.py``)
         (
             (
                 hf.index_topk,
@@ -164,7 +190,7 @@ def atom_refusal(atom_config) -> str | None:
             "indexer shape",
         ),
         # the candidate producer ranks its blocks over every column, so its
-        # ratio's FULL rows never split over the ranks (``index_plan.splits``)
+        # ratio's FULL rows never split over the ranks (``dsa_indexer.plan.splits``)
         (
             hf.candidate_source_layer_id < 0
             or not ip.splits(

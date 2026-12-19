@@ -769,11 +769,7 @@ def test_build_cache_views_groups_opaque_layouts():
 
 
 def test_build_cache_views_publishes_float8_pages_as_raw_bytes():
-    fp8 = getattr(torch, "float8_e4m3fn", None)
-    if fp8 is None:
-        pytest.skip("torch build has no float8_e4m3fn")
-
-    page = torch.empty((2, 4, 32), dtype=fp8)
+    page = torch.empty((2, 4, 32), dtype=torch.float8_e4m3fn)
     page.view(torch.uint8).copy_(
         torch.arange(page.numel(), dtype=torch.uint8).reshape(page.shape)
     )

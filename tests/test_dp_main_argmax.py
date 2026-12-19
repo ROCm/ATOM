@@ -4,7 +4,7 @@
 """CPU checks for the DP greedy argmax head, with external kernels stubbed.
 
 The real head exchange runs without AITER or a GPU. The
-exchange's pack boundary uses a CPU reference; test_lm_head_argmax.py covers
+exchange's pack boundary uses a CPU reference; tests/gpu/test_lm_head_argmax.py covers
 the actual Triton kernel separately. Startup and request admission are in
 test_dp_main_argmax_init.py, the sampler bypass in
 test_token_constraint_wiring.py.
@@ -35,14 +35,22 @@ def _modules():
         yield
 
 
-DP, VSHARD = 4, 129280 // 4
+DP, VOCAB_SHARD_SIZE = 4, 129280 // 4
+
+
+@pytest.fixture(autouse=True)
+def _dp_lockstep(monkeypatch):
+    """The heads built here belong to DP engines that step together (not
+    DWDP); `test_dwdp_head_has_no_bound` covers the other case."""
+    monkeypatch.setattr(eh, "get_current_atom_config", lambda: None)
+    monkeypatch.setattr(eh, "dp_lockstep", lambda config: True)
 
 
 # ---------------------------------------------------------------- bitwise ---
-def _rows_with_ties(n_rows, seed=0):
+def _logits_with_ties(num_tokens, seed=0):
     g = torch.Generator().manual_seed(seed)
-    v = DP * VSHARD
-    rows = (torch.randint(-4, 4, (n_rows, v), generator=g).float() * 0.5).to(
+    v = DP * VOCAB_SHARD_SIZE
+    logits = (torch.randint(-4, 4, (num_tokens, v), generator=g).float() * 0.5).to(
         torch.bfloat16
     )
     special = [
@@ -50,26 +58,28 @@ def _rows_with_ties(n_rows, seed=0):
         torch.full((v,), -float("inf")),  # all -inf -> id 0
     ]
     r = torch.full((v,), -3.0)
-    r[[VSHARD + 7, 3 * VSHARD + 1, 2 * VSHARD - 1]] = 9.0  # tie across shards
+    r[[VOCAB_SHARD_SIZE + 7, 3 * VOCAB_SHARD_SIZE + 1, 2 * VOCAB_SHARD_SIZE - 1]] = (
+        9.0  # tie across shards
+    )
     special.append(r)
     r = torch.full((v,), -1.0)
-    r[[5, VSHARD + 2]] = -0.0
-    r[[3, 2 * VSHARD]] = 0.0  # signed-zero tie -> id 3
+    r[[5, VOCAB_SHARD_SIZE + 2]] = -0.0
+    r[[3, 2 * VOCAB_SHARD_SIZE]] = 0.0  # signed-zero tie -> id 3
     special.append(r)
     r = torch.full((v,), -2.0)
     r[v - 1] = 4.0  # last id
     special.append(r)
     r = torch.full((v,), -float("inf"))
-    r[2 * VSHARD + 11] = -7.0
+    r[2 * VOCAB_SHARD_SIZE + 11] = -7.0
     special.append(r)
     for i, s in enumerate(special):
-        if i < n_rows:
-            rows[i] = s.to(torch.bfloat16)
-    return rows
+        if i < num_tokens:
+            logits[i] = s.to(torch.bfloat16)
+    return logits
 
 
-def _lowest_max_id(rows):
-    f = rows.float()
+def _lowest_max_id(logits):
+    f = logits.float()
     hit = f == f.max(dim=1, keepdim=True).values
     return torch.where(hit, torch.arange(f.shape[1]), f.shape[1]).min(dim=1).values
 
@@ -80,16 +90,20 @@ def _cpu_pack(logits, vocab_start):
     return torch.stack((values, (indices + vocab_start).float()), dim=1)
 
 
-@pytest.mark.parametrize("local_rows", [3, 2])
-def test_dp_argmax_matches_lowest_id_of_full_row(monkeypatch, local_rows):
+@pytest.mark.parametrize("num_local_tokens", [3, 2])
+def test_dp_argmax_matches_lowest_id_of_full_vocab(monkeypatch, num_local_tokens):
     """The real exchange chooses the lowest global max id across vocab shards,
     including padding, cross-shard ties, signed zero and all-negative-infinity
-    rows. Only the external GEMM and pack kernels are replaced."""
-    max_rows = 3
-    full = _rows_with_ties(DP * max_rows)  # the Σrows x V logits every path sees
+    tokens. Only the external GEMM and pack kernels are replaced."""
+    max_num_tokens = 3
+    # the (DP * max_num_tokens, vocab_size) logits every path sees
+    full = _logits_with_ties(DP * max_num_tokens)
     ref = _lowest_max_id(full)
-    shards = [full[:, r * VSHARD : (r + 1) * VSHARD].contiguous() for r in range(DP)]
-    packs = [_cpu_pack(shards[r], r * VSHARD) for r in range(DP)]
+    shards = [
+        full[:, r * VOCAB_SHARD_SIZE : (r + 1) * VOCAB_SHARD_SIZE].contiguous()
+        for r in range(DP)
+    ]
+    packs = [_cpu_pack(shards[r], r * VOCAB_SHARD_SIZE) for r in range(DP)]
 
     monkeypatch.setattr(
         eh, "envs", types.SimpleNamespace(ATOM_USE_CUSTOM_ALL_GATHER=False)
@@ -110,19 +124,22 @@ def test_dp_argmax_matches_lowest_id_of_full_row(monkeypatch, local_rows):
             world_size=DP, rank_in_group=rank, all_gather=gather
         )
         monkeypatch.setattr(eh, "get_dp_group", lambda _g=group: _g)
-        ctx = types.SimpleNamespace(running_tokens=max_rows)
+        ctx = types.SimpleNamespace(running_tokens=max_num_tokens)
         monkeypatch.setattr(
             eh, "get_forward_context", lambda _c=ctx: types.SimpleNamespace(context=_c)
         )
         head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
         torch.nn.Module.__init__(head)
-        head.tp_size, head.num_embeddings = 1, DP * VSHARD
-        head.weight = torch.nn.Parameter(torch.empty(DP * VSHARD, 4), False)
+        head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
+        head.weight = torch.nn.Parameter(torch.empty(DP * VOCAB_SHARD_SIZE, 4), False)
         head.bias = None
-        got = head._dp_sharded_logits(torch.zeros(local_rows, 4), "argmax")
-        assert got.dtype == torch.float32 and got.shape == (local_rows,)
-        start = rank * max_rows
-        assert got.to(torch.int32).tolist() == ref[start : start + local_rows].tolist()
+        got = head._dp_sharded_logits(torch.zeros(num_local_tokens, 4), "argmax")
+        assert got.dtype == torch.float32 and got.shape == (num_local_tokens,)
+        start = rank * max_num_tokens
+        assert (
+            got.to(torch.int32).tolist()
+            == ref[start : start + num_local_tokens].tolist()
+        )
 
 
 # ----------------------------------------------------------- head choice ---
@@ -191,7 +208,7 @@ def test_forward_takes_the_modes_exchange(
     )
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
     torch.nn.Module.__init__(head)
-    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
     head.weight, head.bias = None, None
     head._init_dp_head()
     calls = []
@@ -207,7 +224,8 @@ def test_forward_takes_the_modes_exchange(
     if expect == "argmax":
         assert out is ids
     elif expect is None:
-        assert out is replicated
+        # One vocab shard a token, a view of the GEMM's output.
+        assert out.shape == (2, 1, 8) and out.data_ptr() == replicated.data_ptr()
 
 
 def _set_head_envs(monkeypatch, mode, bound):
@@ -241,7 +259,7 @@ def _threshold_head(monkeypatch, mode, bound, running_tokens, measured=None):
         lambda: types.SimpleNamespace(context=c, dp_metadata=object()),
     )
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
-    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
     head._init_dp_head()
     if head.dp_head_calibrate:
         head.dp_head_max_tokens = measured
@@ -312,7 +330,7 @@ def test_head_bound_is_resolved_once_per_mode(
         eh, "get_dp_group", lambda: types.SimpleNamespace(world_size=DP)
     )
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
-    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
     head._init_dp_head()
     assert head.dp_head_mode == mode
     assert head.dp_head_max_tokens == expected
@@ -334,7 +352,24 @@ def test_head_without_dp_shards_has_no_bound(monkeypatch):
         eh, "get_dp_group", lambda: types.SimpleNamespace(world_size=DP)
     )
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
-    head.tp_size, head.num_embeddings = 2, DP * VSHARD
+    head.tp_size, head.num_embeddings = 2, DP * VOCAB_SHARD_SIZE
+    head._init_dp_head()
+    assert not head.dp_shards_vocab
+    assert head.dp_head_max_tokens is None and not head.dp_head_calibrate
+
+
+def test_dwdp_head_has_no_bound(monkeypatch):
+    """A DWDP engine steps alone (`dp_lockstep` False), so its head never
+    shards the vocab: no bound, no warmup calibration (a collective its peers
+    would not join) and no at-bound probe."""
+    _set_head_envs(monkeypatch, "all2all", None)
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(
+        eh, "get_dp_group", lambda: types.SimpleNamespace(world_size=DP)
+    )
+    monkeypatch.setattr(eh, "dp_lockstep", lambda config: False)
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
     head._init_dp_head()
     assert not head.dp_shards_vocab
     assert head.dp_head_max_tokens is None and not head.dp_head_calibrate
@@ -354,7 +389,7 @@ def test_head_that_bypasses_the_dispatch_has_no_bound(monkeypatch, bound):
     )
     assert MuseSparkLMHead.dp_sharded_dispatch is False
     head = MuseSparkLMHead.__new__(MuseSparkLMHead)
-    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
     head._init_dp_head()
     assert head.dp_shards_vocab
     assert head.dp_head_max_tokens is None and not head.dp_head_calibrate
@@ -477,7 +512,7 @@ def test_calibration_stops_one_point_past_the_first_loss():
 
 def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     """`calibrate_dp_head` times this head's own sharded path at the ladder's
-    height on every rank (`max_rows`), against `local_logits`, sets the bound
+    height on every rank (`max_num_tokens`), against `local_logits`, sets the bound
     from the DP-reduced table and stops asking for calibration."""
     _set_head_envs(monkeypatch, "all2all", None)
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
@@ -488,15 +523,15 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     )
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
     torch.nn.Module.__init__(head)
-    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
     head.weight = torch.zeros(8, 4, dtype=torch.bfloat16)
     head.bias = None
     head._init_dp_head()
     assert head.dp_head_calibrate
     calls = []
 
-    def sharded_path(x, mode, max_rows=None):
-        calls.append(("sharded", mode, x.shape[0], max_rows))
+    def sharded_path(x, mode, max_num_tokens=None):
+        calls.append(("sharded", mode, x.shape[0], max_num_tokens))
 
     def local_logits(x, out=None):
         calls.append(("replicated", x.shape[0]))
@@ -631,10 +666,10 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
     def new_head(cls):
         head = cls.__new__(cls)
         torch.nn.Module.__init__(head)
-        head.tp_size, head.num_embeddings = 1, DP * VSHARD
+        head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
         head.weight = torch.nn.Parameter(torch.zeros(8, 4), False)
         head.bias = None
-        head._dp_sharded_logits = lambda x, mode, max_rows=None: x
+        head._dp_sharded_logits = lambda x, mode, max_num_tokens=None: x
         head.local_logits = lambda x, out=None: x
         head._init_dp_head()
         return head
@@ -661,6 +696,7 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
             enable_tbo_decode=False,
             prefill_context_parallel_size=1,
             parallel_config=types.SimpleNamespace(data_parallel_size=2),
+            enable_dwdp=False,
             pipeline_parallel_size=1,
             speculative_config=(
                 types.SimpleNamespace(
@@ -770,6 +806,7 @@ def _probe_runner(mr, *, pp_size, spec_k, head, drafter):
         enable_tbo_decode=False,
         prefill_context_parallel_size=1,
         parallel_config=types.SimpleNamespace(data_parallel_size=_PROBE_DP),
+        enable_dwdp=False,
         pipeline_parallel_size=pp_size,
         speculative_config=(
             types.SimpleNamespace(
