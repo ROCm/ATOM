@@ -780,11 +780,14 @@ def test_the_cli_takes_the_prefill_pools_json(monkeypatch):
     are built from the first layout, over every pool, opening no client."""
     import json
 
-    servers = []
+    servers, fills = [], []
 
     class Server:
-        def __init__(self, bind, core, store=None, store_factory=None, switches=None):
+        def __init__(
+            self, bind, core, store=None, store_factory=None, switches=None, **kw
+        ):
             servers.append((bind, core, store, store_factory))
+            fills.append(kw.get("fill_poller"))
 
         def run(self):
             pass
@@ -807,6 +810,11 @@ def test_the_cli_takes_the_prefill_pools_json(monkeypatch):
     )
     [(bind, core, store, factory)] = servers
     assert bind == "tcp://*:26999" and store is None
+    assert fills[0].urls == [
+        f"http://10.0.0.1:{26090 + 100 * k}/metrics" for k in range(4)
+    ]
+    fills[0].stop()
+    assert core.delete_hold_s == 300.0 and core.delete_chunks_s == 8.0
     assert set(core.members) == {"p0", "p1"}
     ops = factory(_LAYOUT)
     assert sorted(pool.pool.master for pool in ops.lookup._pools) == sorted(
@@ -1801,9 +1809,9 @@ def _churn(driver, digest, *, rounds, held_s, period_s):
 def test_delete_hysteresis_cuts_delete_rewrite_cycles(held_s):
     """A chunk both servers hold hot for `held_s`, then cold on one, every
     400 s for an hour. Without hysteresis every round deletes it and the cold
-    report rewrites it. With the defaults: held 60 s (< the 120 s hold), it is
+    report rewrites it. With a 120 s hold and 600 s quiet: held 60 s, it is
     never deleted; held 300 s, the first round deletes it once and the quiet
-    window after each rewrite (600 s) skips the next round: 5 deletes of 9."""
+    window after each rewrite skips the next round: 5 deletes of 9."""
     digest = b"\x07" * 16
 
     def cycles(**kwargs):
@@ -1814,9 +1822,11 @@ def test_delete_hysteresis_cuts_delete_rewrite_cycles(held_s):
         return stats["deletes"], stats["rewrites_after_delete"]
 
     before = cycles(delete_hold_s=0.0, rewrite_quiet_s=0.0)
-    after = cycles()
+    after = cycles(delete_hold_s=120.0, rewrite_quiet_s=600.0)  # the v18k values
     assert before == (9, 9)
-    assert after == ((0, 0) if held_s < coord_mod._DELETE_HOLD_S else (5, 5))
+    assert after == ((0, 0) if held_s < 120.0 else (5, 5))
+    # The v2 defaults (300 s hold): held 300 s is not past the hold.
+    assert cycles() == (0, 0)
 
 
 def test_deletes_wait_for_store_pressure():
@@ -2667,3 +2677,77 @@ def test_an_unsynced_or_silent_member_blocks_deletes():
     _held_by(driver, digest, ["p0", "p1"])
     driver.run_until(30.0)
     assert store.removed == []
+
+
+# --- v2 P2 delete controls (pacing, breaker, owed write, masters' fill) -------
+
+
+def test_deletes_are_paced_by_rate_and_outstanding():
+    store = FakeStore()
+    digests = [bytes([i]) * 16 for i in range(40)]
+    store.present.update(digests)
+    driver = _CoreDriver(
+        store,
+        pressure_evictions=0,
+        delete_hold_s=0.0,
+        delete_chunks_s=8.0,
+        delete_piece_chunks=16,
+    )
+    for digest in digests:
+        _held_by(driver, digest, ["p0", "p1"])
+    driver.run_until(1.0)
+    assert len(store.removed) == 16  # the bucket's 16
+    driver.run_until(2.0)
+    assert len(store.removed) == 24  # then 8 a second
+    driver.run_until(4.0)
+    assert len(store.removed) == 40
+
+
+def test_the_breaker_pauses_deletes_that_get_rewritten():
+    core = CoordinatorCore(["p0"], now=0.0, delete_pause_s=600.0)
+    for i in range(100):
+        core._delete_settled(bytes([i]) * 16, 0.0)
+    for i in range(49):
+        core._delete_rewritten(bytes([i]) * 16, 10.0)
+    assert core._delete_budget(11.0) > 0
+    core._delete_rewritten(bytes([49]) * 16, 10.0)  # half rewritten
+    assert core.stats["delete_breaker_trips"] == 1
+    assert core._delete_budget(11.0) == 0 and core._delete_budget(611.0) > 0
+
+
+def test_a_deleted_chunk_a_holder_drops_is_written_again_first():
+    digest = b"o" * 16
+    store = FakeStore()
+    store.present.add(digest)
+    driver = _CoreDriver(store, pressure_evictions=0, delete_hold_s=0.0)
+    _held_by(driver, digest, ["p0", "p1"])
+    driver.run_until(2.0)
+    assert store.removed == [digest]
+    assert driver.core.chunks[digest].owed
+    driver.ev("p0", ("evict", digest))  # p1 still holds it: it writes it
+    driver.run_until(4.0)
+    assert digest in store.present
+    assert driver.core.stats["owed_write_reoffers"] == 1
+    assert not driver.core.chunks[digest].owed
+
+
+def test_the_masters_fill_decides_pressure_and_falls_back_to_the_proxy():
+    text = (
+        "# HELP master_allocated_bytes x\n"
+        "master_allocated_bytes 850\n"
+        "master_total_capacity_bytes 1000\n"
+    )
+    assert coord_mod.parse_master_fill(text) == 0.85
+    assert coord_mod.parse_master_fill("nothing 1\n") is None
+    poller = coord_mod.MasterFillPoller(
+        [], fetch=lambda url: {"a": text, "b": text.replace("850", "500")}[url]
+    )
+    poller.urls = ["a", "b"]
+    assert poller.read_once() == 0.85  # the fullest pool
+    core = CoordinatorCore(["p0"], now=0.0, pressure_evictions=64)
+    assert not core.under_pressure(1.0)  # the proxy: no evictions seen
+    core.set_store_fill(0.86, 1.0)
+    assert core.under_pressure(2.0)
+    core.set_store_fill(0.80, 3.0)
+    assert not core.under_pressure(4.0)
+    assert not core.under_pressure(100.0)  # stale: the proxy again

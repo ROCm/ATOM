@@ -100,8 +100,25 @@ _HISTORY_CAP = 1 << 18
 # only once every member has held it, none of them reporting it cold, for
 # _DELETE_HOLD_S without a break; and not within _REWRITE_QUIET_S of a rewrite
 # its last delete cost (v18k: 110,857 deletes, 110,588 of them rewritten).
-_DELETE_HOLD_S = 120.0
-_REWRITE_QUIET_S = 600.0
+_DELETE_HOLD_S = 300.0
+_REWRITE_QUIET_S = 300.0
+# Delete pacing: at most _DELETE_CHUNKS_S chunks a second (a token bucket of
+# _DELETE_PIECE_CHUNKS) and _DELETE_PIECE_CHUNKS outstanding (probing or
+# removing). The breaker: when _DELETE_BREAKER_FRAC of the last
+# _DELETE_BREAKER_COUNT settled deletes were rewritten within
+# _DELETE_BREAKER_WINDOW_S of their delete (at least _DELETE_BREAKER_MIN of
+# them), deletes pause for _DELETE_PAUSE_S.
+_DELETE_CHUNKS_S = 8.0
+_DELETE_PIECE_CHUNKS = 16
+_DELETE_BREAKER_FRAC = 0.5
+_DELETE_BREAKER_COUNT = 1024
+_DELETE_BREAKER_MIN = 64
+_DELETE_BREAKER_WINDOW_S = 600.0
+_DELETE_PAUSE_S = 600.0
+# With the masters' fill known (`set_store_fill`): deletes only at or above
+# this fill; a fill older than _FILL_FRESH_S falls back to the eviction proxy.
+_DELETE_HIGH_WATERMARK = 0.85
+_FILL_FRESH_S = 30.0
 # Deletes only under Store pressure: no master reports its occupancy to us, so
 # the signal is the Store's own evictions as this coordinator sees them -- a
 # chunk it knew stored found gone (a rewrite grant, a delete probe). At least
@@ -145,6 +162,9 @@ class _Chunk:
     probing: bool = False
     # Since when every rule but the hysteresis allows its delete (0: not now).
     deletable_since: float = 0.0
+    # Deleted while members held it: a write is owed once one goes cold or
+    # drops it (re-offered first).
+    owed: bool = False
 
 
 @dataclass
@@ -240,6 +260,11 @@ class CoordinatorCore:
         pressure_window_s: float = _PRESSURE_WINDOW_S,
         delete_all_hbm: bool = True,
         live_s: float = _LIVE_S,
+        delete_chunks_s: float = _DELETE_CHUNKS_S,
+        delete_piece_chunks: int = _DELETE_PIECE_CHUNKS,
+        delete_breaker_frac: float = _DELETE_BREAKER_FRAC,
+        delete_pause_s: float = _DELETE_PAUSE_S,
+        delete_high_watermark: float = _DELETE_HIGH_WATERMARK,
     ) -> None:
         self.members = {str(m): _Member() for m in members}
         if not self.members:
@@ -268,6 +293,20 @@ class CoordinatorCore:
         # P's HBM holds it; off, nothing is deleted (there is no other rule).
         self.delete_all_hbm = bool(delete_all_hbm)
         self.live_s = float(live_s)
+        # Delete pacing (0 chunks/s: unpaced) and the rewrite breaker.
+        self.delete_chunks_s = float(delete_chunks_s)
+        self.delete_piece_chunks = max(1, int(delete_piece_chunks))
+        self._delete_tokens = float(self.delete_piece_chunks)
+        self._delete_tokens_at = now
+        self.delete_breaker_frac = float(delete_breaker_frac)
+        self.delete_pause_s = float(delete_pause_s)
+        self._deletes_paused_until = 0.0
+        # The last settled deletes: digest -> (when, rewritten within the window).
+        self._settled_deletes: OrderedDict[bytes, list] = OrderedDict()
+        # The masters' fill (max over pools, 0-1) and when it was read; None:
+        # unknown, the eviction proxy decides pressure.
+        self.delete_high_watermark = float(delete_high_watermark)
+        self._store_fill: tuple[float, float] | None = None
         self.delete_hold_s = float(delete_hold_s)
         self.rewrite_quiet_s = float(rewrite_quiet_s)
         # Digests rewritten after a delete, and when (`_REWRITE_QUIET_S`).
@@ -445,6 +484,16 @@ class CoordinatorCore:
                 chunk.waiting.discard(member)
                 if chunk.writer == member:
                     self._write_failed(digest, chunk, now)
+                if chunk.owed and chunk.store == ABSENT:
+                    # Deleted while it held it, and now dropped: a holder left
+                    # writes it, first (`tick`), before the last one goes.
+                    keepers = sorted(chunk.holders | chunk.tracked)
+                    if keepers:
+                        chunk.waiting.add(keepers[0])
+                        self.stats["owed_write_reoffers"] += 1
+                    else:
+                        chunk.owed = False
+                        self.stats["owed_write_lost"] += 1
                 self._dirty.add(digest)
         elif kind == "cold":
             self._cold(member, digest, now)
@@ -518,6 +567,7 @@ class CoordinatorCore:
         """Found or put in the Store: its other trackers learn it before it
         goes cold with them (a cold one is answered by its grant)."""
         chunk.store = STORED
+        chunk.owed = False
         self._deleted.pop(digest, None)
         _remember(self._was_stored, digest)
         if self._confirmed is not None:
@@ -618,6 +668,7 @@ class CoordinatorCore:
         if self.layout is None:
             return actions  # no Store calls without the key layout
         self.under_pressure(now)  # its onset weighs every chunk again
+        delete_budget = self._delete_budget(now)
         to_probe_grant, to_probe_delete, to_verify = [], [], []
         dirty, self._dirty = self._dirty, set()
         for digest in list(self.chunks):
@@ -650,7 +701,11 @@ class CoordinatorCore:
                 continue
             verdict = self._deletable(chunk, now, digest)
             if verdict == "yes":
-                to_probe_delete.append(digest)
+                if len(to_probe_delete) < delete_budget:
+                    to_probe_delete.append(digest)
+                else:
+                    self._dirty.add(digest)  # paced: a later tick
+                    self.stats["deletes_paced"] += 1
             elif verdict == "later":
                 self._dirty.add(digest)
             elif (
@@ -662,6 +717,9 @@ class CoordinatorCore:
                 and chunk.store in (UNKNOWN, ABSENT, STORED)
             ):
                 del self.chunks[digest]  # nothing to decide about it
+        # Owed writes first.
+        to_probe_grant.sort(key=lambda digest: not self.chunks[digest].owed)
+        self._delete_tokens -= len(to_probe_delete)
         for purpose, digests in (
             ("grant", to_probe_grant),
             ("delete", to_probe_delete),
@@ -672,6 +730,75 @@ class CoordinatorCore:
                     self.chunks[digest].probing = True
                 actions.append(("probe", self._request(purpose, digests), digests))
         return actions
+
+    def _delete_budget(self, now: float) -> int:
+        """How many deletes may start this tick: none while the breaker
+        pauses them; at most `delete_piece_chunks` outstanding (probing or
+        removing) and, at `delete_chunks_s` a second, the tokens saved up
+        (at most `delete_piece_chunks`)."""
+        if now < self._deletes_paused_until:
+            return 0
+        outstanding = sum(
+            len(digests)
+            for purpose, digests in self._pending.values()
+            if purpose in ("delete", "remove")
+        )
+        budget = self.delete_piece_chunks - outstanding
+        if self.delete_chunks_s > 0:
+            elapsed = max(0.0, now - self._delete_tokens_at)
+            self._delete_tokens = min(
+                float(self.delete_piece_chunks),
+                self._delete_tokens + elapsed * self.delete_chunks_s,
+            )
+            self._delete_tokens_at = now
+            budget = min(budget, int(self._delete_tokens))
+        return max(0, budget)
+
+    def _delete_settled(self, digest: bytes, now: float) -> None:
+        settled = self._settled_deletes
+        settled[digest] = [now, False]
+        settled.move_to_end(digest)
+        while len(settled) > _DELETE_BREAKER_COUNT:
+            settled.popitem(last=False)
+
+    def _delete_rewritten(self, digest: bytes, now: float) -> None:
+        """A write granted for a chunk deleted `_DELETE_BREAKER_WINDOW_S` ago
+        or less: the breaker counts it, and trips past its fraction."""
+        entry = self._settled_deletes.get(digest)
+        if entry is None or entry[1] or now - entry[0] > _DELETE_BREAKER_WINDOW_S:
+            return
+        entry[1] = True
+        settled = self._settled_deletes
+        rewritten = sum(1 for _at, again in settled.values() if again)
+        if (
+            len(settled) >= _DELETE_BREAKER_MIN
+            and rewritten >= self.delete_breaker_frac * len(settled)
+            and now >= self._deletes_paused_until
+        ):
+            self._deletes_paused_until = now + self.delete_pause_s
+            self.stats["delete_breaker_trips"] += 1
+            logger.warning(
+                "store coordinator: %d of the last %d deletes were rewritten "
+                "within %.0f s: deletes pause for %.0f s",
+                rewritten,
+                len(settled),
+                _DELETE_BREAKER_WINDOW_S,
+                self.delete_pause_s,
+            )
+
+    def set_store_fill(self, fill: float | None, now: float) -> None:
+        """The masters' fill (used / capacity, max over pools) as last read;
+        None: unknown (the eviction proxy decides pressure again)."""
+        previous = self._store_fill
+        self._store_fill = None if fill is None else (float(fill), now)
+        if (previous is None) != (self._store_fill is None):
+            self.stats[
+                (
+                    "pressure_source_metrics"
+                    if fill is not None
+                    else "pressure_source_proxy"
+                )
+            ] += 1
 
     def _deletable(self, chunk: _Chunk, now: float, digest: bytes | None = None) -> str:
         """ "yes", "later" (the start fence, a remove backoff or the delete
@@ -715,6 +842,15 @@ class CoordinatorCore:
         `pressure_evictions` chunks we knew stored in the last
         `pressure_window_s` (always, with 0). Turning on, every chunk is
         weighed for a delete again."""
+        fill = self._store_fill
+        if fill is not None and now - fill[1] <= _FILL_FRESH_S:
+            pressured = fill[0] >= self.delete_high_watermark
+            if pressured != self._pressured:
+                self._pressured = pressured
+                self.stats["pressure_on" if pressured else "pressure_off"] += 1
+                if pressured:
+                    self._dirty.update(self.chunks)
+            return pressured
         if self.pressure_evictions <= 0:
             return True
         seen = self._evictions_seen
@@ -781,6 +917,7 @@ class CoordinatorCore:
                     writes.setdefault(writer, []).append(digest)
                     self.stats["grants_write"] += 1
                     if digest in self._deleted:
+                        self._delete_rewritten(digest, now)
                         self.stats["rewrites_after_delete"] += 1
                         self._rewritten[digest] = now
                         self._rewritten.move_to_end(digest)
@@ -820,6 +957,9 @@ class CoordinatorCore:
                 chunk.remove_attempts = 0
                 self.stats["deletes"] += outcome == "removed"
                 _remember(self._deleted, digest)
+                if outcome == "removed":
+                    self._delete_settled(digest, now)
+                    chunk.owed = bool(chunk.holders)
                 self._was_stored.pop(digest, None)
                 for member in self.members:
                     self._notice(member, "absent", digest)
@@ -907,6 +1047,7 @@ class CoordinatorServer:
         store=None,
         store_factory=None,
         switches=None,
+        fill_poller=None,
     ) -> None:
         import zmq
 
@@ -917,6 +1058,9 @@ class CoordinatorServer:
         self.store = store
         self._store_factory = store_factory
         self._switches = switches
+        # The masters' fill (DELETE_HIGH_WATERMARK); None: the eviction proxy.
+        self._fill_poller = fill_poller
+        self._fill_source = None
         self._socket = zmq.Context.instance().socket(zmq.ROUTER)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.bind(bind)
@@ -977,6 +1121,18 @@ class CoordinatorServer:
             if self._switches is not None:
                 self._switches.poll(now)
                 self.core.set_deletes(self._switches.coord_deletes)
+            if self._fill_poller is not None:
+                fill = self._fill_poller.fill()
+                if fill is not None:
+                    self.core.set_store_fill(fill, now)
+                source = "metrics" if fill is not None else "eviction_proxy"
+                if source != self._fill_source:
+                    self._fill_source = source
+                    logger.info(
+                        "store coordinator: Store pressure from %s%s",
+                        source,
+                        "" if fill is None else f" (fill {fill:.3f})",
+                    )
             while True:
                 try:
                     kind, request, result = self._results.get_nowait()
@@ -1042,6 +1198,89 @@ class LookupStoreOps:
         return box
 
 
+def parse_master_fill(text: str) -> float | None:
+    """A Mooncake master's ``/metrics`` (Prometheus text): allocated over total
+    capacity bytes (``master_allocated_bytes`` / ``master_total_capacity_bytes``),
+    None when either is missing or the capacity is 0."""
+    values = {}
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            name = parts[0].split("{", 1)[0]
+            if name in ("master_allocated_bytes", "master_total_capacity_bytes"):
+                try:
+                    values[name] = float(parts[1])
+                except ValueError:
+                    pass
+    total = values.get("master_total_capacity_bytes")
+    used = values.get("master_allocated_bytes")
+    if not total or used is None:
+        return None
+    return used / total
+
+
+def master_metrics_urls(pools: dict, port_offset: int) -> list[str]:
+    """Each master's metrics URL: its RPC port plus `port_offset`
+    (``--metrics_port``; 26090 = 26051 + 39 in the TW launch)."""
+    from atom.kv_transfer.offload.mooncake_store.config import _pools
+
+    urls = []
+    for master in sorted({pool.master for pool in _pools(pools).values()}):
+        host, _, port = str(master).rpartition(":")
+        urls.append(f"http://{host}:{int(port) + int(port_offset)}/metrics")
+    return urls
+
+
+class MasterFillPoller:
+    """Reads every master's fill every `period_s` on its own thread; `fill()`
+    is the max over the masters read, None when none answered lately."""
+
+    def __init__(self, urls: list[str], period_s: float = 5.0, fetch=None) -> None:
+        self.urls = list(urls)
+        self.period_s = float(period_s)
+        self._fetch = fetch or self._http
+        self._latest: float | None = None
+        self._stop = threading.Event()
+        self.failures = 0
+        if self.urls:
+            threading.Thread(
+                target=self._run, daemon=True, name="store-coord-fill"
+            ).start()
+
+    @staticmethod
+    def _http(url: str) -> str:
+        from urllib.request import urlopen
+
+        with urlopen(url, timeout=1.0) as response:  # our masters
+            return response.read().decode("utf-8", "replace")
+
+    def read_once(self) -> float | None:
+        fills = []
+        for url in self.urls:
+            try:
+                fill = parse_master_fill(self._fetch(url))
+            except Exception:  # noqa: BLE001  # unreachable: the proxy decides
+                fill = None
+            if fill is None:
+                self.failures += 1
+            else:
+                fills.append(fill)
+        self._latest = max(fills) if fills else None
+        return self._latest
+
+    def fill(self) -> float | None:
+        return self._latest
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.period_s):
+            self.read_once()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
 def lookup_store_ops(pools: dict, local_hostname: str):
     """A factory of the coordinator's Store calls over `pools` (RDMA device
     -> {"master", "metadata"}, the prefill servers' ``mooncake_store.pools``):
@@ -1101,14 +1340,14 @@ def main(argv=None) -> None:
     parser.add_argument(
         "--delete-hold-s",
         type=float,
-        default=_DELETE_HOLD_S,
+        default=float(os.getenv("ATOM_STORE_DELETE_HOLD_S", _DELETE_HOLD_S)),
         help="a chunk is deleted only after every member held it, none cold, "
         "this long (0: at once)",
     )
     parser.add_argument(
         "--rewrite-quiet-s",
         type=float,
-        default=_REWRITE_QUIET_S,
+        default=float(os.getenv("ATOM_STORE_REWRITE_QUIET_S", _REWRITE_QUIET_S)),
         help="no delete within this long of a rewrite a delete cost (0: off)",
     )
     parser.add_argument(
@@ -1119,6 +1358,45 @@ def main(argv=None) -> None:
         "stored within --pressure-window-s (0: delete without pressure)",
     )
     parser.add_argument("--pressure-window-s", type=float, default=_PRESSURE_WINDOW_S)
+    parser.add_argument(
+        "--delete-chunks-s",
+        type=float,
+        default=float(os.getenv("ATOM_STORE_DELETE_CHUNKS_S", _DELETE_CHUNKS_S)),
+        help="deletes started per second (0: unpaced)",
+    )
+    parser.add_argument(
+        "--delete-piece-chunks",
+        type=int,
+        default=int(os.getenv("ATOM_STORE_DELETE_PIECE_CHUNKS", _DELETE_PIECE_CHUNKS)),
+        help="deletes outstanding at once",
+    )
+    parser.add_argument(
+        "--delete-breaker-frac",
+        type=float,
+        default=float(
+            os.getenv("ATOM_STORE_DELETE_BREAKER_FRAC", _DELETE_BREAKER_FRAC)
+        ),
+    )
+    parser.add_argument(
+        "--delete-pause-s",
+        type=float,
+        default=float(os.getenv("ATOM_STORE_DELETE_PAUSE_S", _DELETE_PAUSE_S)),
+    )
+    parser.add_argument(
+        "--delete-high-watermark",
+        type=float,
+        default=float(
+            os.getenv("ATOM_STORE_DELETE_HIGH_WATERMARK", _DELETE_HIGH_WATERMARK)
+        ),
+        help="with the masters' metrics: delete only at or above this fill",
+    )
+    parser.add_argument(
+        "--metrics-port-offset",
+        type=int,
+        default=int(os.getenv("ATOM_STORE_MASTER_METRICS_PORT_OFFSET", "39")),
+        help="each master's metrics port minus its RPC port (-1: no metrics; "
+        "the eviction proxy decides pressure)",
+    )
     parser.add_argument(
         "--delete-all-hbm",
         type=int,
@@ -1148,9 +1426,21 @@ def main(argv=None) -> None:
         pressure_evictions=args.pressure_evictions,
         pressure_window_s=args.pressure_window_s,
         delete_all_hbm=bool(args.delete_all_hbm),
+        delete_chunks_s=args.delete_chunks_s,
+        delete_piece_chunks=args.delete_piece_chunks,
+        delete_breaker_frac=args.delete_breaker_frac,
+        delete_pause_s=args.delete_pause_s,
+        delete_high_watermark=args.delete_high_watermark,
     )
     core.set_deletes(switches.coord_deletes)
-    CoordinatorServer(args.bind, core, store_factory=factory, switches=switches).run()
+    poller = None
+    if args.metrics_port_offset >= 0:
+        poller = MasterFillPoller(
+            master_metrics_urls(json.loads(args.pools_json), args.metrics_port_offset)
+        )
+    CoordinatorServer(
+        args.bind, core, store_factory=factory, switches=switches, fill_poller=poller
+    ).run()
 
 
 if __name__ == "__main__":
