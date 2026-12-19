@@ -1,4 +1,7 @@
-# Qwen3.6-35B-A3B: the 20261219 image hangs in its startup warmup in 5 of 13 starts (455-CI 2026-12-19)
+# Qwen3.6-35B-A3B: the known DP4 startup warmup hang, 5 of 13 starts of the 20261219 image (455-CI 2026-12-19)
+
+## Known since 2026-12-05
+This is the intermittent hang of `runs/20261205/qwen3.6-35b-a3b/repro.md` ("Three separate problems", 3): DP4 startup hung in warmup on 2026-12-05 (e15-06) and 2026-12-07 (e15-07), every rank waiting in `warmup_model` → `_wait_for_pending_copies` → `Event.synchronize`; three ranks were running `ncclDevKernel_Generic_32` and the fourth had no active dispatch, its main queue stopped at an AMD vendor-specific packet (header `0x1500`) before its NCCL launch. With ROCm/ATOM#3191's DP capture barrier ported, 8 cold starts on e15-07 did not hang, which did not show that it helps; #3191 was closed unmerged (2026-11-11). The BKC reference (§5.8) says to restart the server. What is new on 2026-12-19 is only how often it came.
 
 ## Environment
 - Image: `rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219` (ATOM `main@09f0f52cc`, aiter `main@1c7856f86`, FlyDSL 0.6.0); control `gfx1250-atom-ci455-20261216` (ATOM `cb55b491b`, aiter `a99c3807c`, FlyDSL 0.5.5).
@@ -35,13 +38,14 @@ Two more starts (22:33 on each tray) were stopped for the machine hand-over befo
 ## What we checked
 - Not one machine: e15-06 hangs too (1 of 3), at the same point.
 - Not a GPU fault the driver saw: dmesg has nothing; KFD process count drops to 0 after the kill and the next start on the same tray can succeed (e15-07 18:30, e15-06 22:22).
-- The 20261216 image did not hang in 4 starts on e15-07 with the same holder; that alone does not clear it (the 20261219 image did not hang in its 3 afternoon starts either).
-- Between the images ATOM has 35 commits, 4 of them in the files on these stacks: #4430 (DWDP; off by default, `enable_dwdp: False` in the engine kwargs, but it edits `embed_head.py`, `drafter.py`, `forward_context.py`, `model_runner.py`), #4375, #4554, #4590; aiter moved `a99c3807c` → `1c7856f86` and FlyDSL 0.5.5 → 0.6.0.
+- The 20261216 image did not hang in 4 starts on e15-07 with the same holder; that does not clear it: the hang was seen on older images (2026-12-05, 12-07), and the 20261219 image did not hang in its 3 afternoon starts either. These few starts cannot tell whether this image makes it more frequent.
+- Should the rate turn out to differ between the images, the candidates: between them ATOM has 35 commits, 4 of them in the files on these stacks: #4430 (DWDP; off by default, `enable_dwdp: False` in the engine kwargs, but it edits `embed_head.py`, `drafter.py`, `forward_context.py`, `model_runner.py`), #4375, #4554, #4590; aiter moved `a99c3807c` → `1c7856f86` and FlyDSL 0.5.5 → 0.6.0.
 - On the trays, not committed (too large): the KFD hardware queue dumps `kfd_hqds.txt` / `kfd_mqds.txt` in `runs/20261219/hang_ab4_06_s2_full/` (e15-06) and `hang_ab4_07_s2_full/` (e15-07, hqds only).
 
 ## Next steps
-1. Starts without the GPU 3 holder, to rule it out (`hang_ab5n_1219.sh`).
-2. Starts with `HSA_ENABLE_SDMA=0` (the recipe sets 1): several hung ranks wait on the token-ID device-to-host copies (`hang_ab5s_1219.sh`).
-3. Mixed images (20261216 ATOM with the new aiter / FlyDSL, and the reverse) to tell ATOM from aiter / FlyDSL, then bisect that side.
+1. Decode the saved KFD queue dumps against the 2026-12-07 signature (three ranks in an NCCL kernel, the fourth stopped at a `0x1500` packet before its NCCL launch).
+2. Starts without the GPU 3 holder, to rule it out (`hang_ab5n_1219.sh`).
+3. Starts with `HSA_ENABLE_SDMA=0` (the recipe sets 1): several hung ranks wait on the token-ID device-to-host copies (`hang_ab5s_1219.sh`).
+4. Only if the rate is shown to differ between images: mixed images (20261216 ATOM with the new aiter / FlyDSL, and the reverse) to tell ATOM from aiter / FlyDSL.
 
 Files: `startup_hang/` (stacks per hung start, two full captures, the night logs, `hang_ab4_1219.sh`).
