@@ -390,6 +390,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                     min(probed, len(vector)) - first
                 )
             end = self._run_from(vector, first) * chunk
+            self._incr_count_gap(vector, end // chunk, int(seq.num_prompt_tokens))
             self._incr_floor[sid] = first * chunk
             if end < int(spec.lmcache_cached_tokens):
                 self.incremental_stats["run_shortened_at_admission"] += 1
@@ -538,9 +539,33 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         entry = self._incr_presence.get(sid)
         return entry[1] if entry is not None and entry[0] is seq else None
 
+    def _incr_count_gap(self, vector: bytes, end: int, prompt: int) -> None:
+        """INTERIM no-hole policy (TEMPORARY; strict closure needs Store-side
+        parent retention): a load stops at the first chunk the Store lacks
+        (`_run_from`) and the rest of the prompt is recomputed, even where the
+        Store still holds chunks past the gap. Counted at admission: the
+        truncations, the stranded suffix chunks (present past the gap) and
+        the tokens recomputed up to the end of the last of them."""
+        if end >= len(vector) or vector[end] == PRESENT:
+            return
+        last = max(
+            (i for i in range(end + 1, len(vector)) if vector[i] == PRESENT),
+            default=-1,
+        )
+        if last < 0:
+            return
+        stats = self.incremental_stats
+        stats["gap_truncations"] += 1
+        stats["gap_stranded_chunks"] += sum(
+            1 for code in vector[end + 1 :] if code == PRESENT
+        )
+        chunk = int(self.chunk_size)
+        stats["gap_recomputed_tokens"] += min(prompt, (last + 1) * chunk) - end * chunk
+
     @staticmethod
     def _run_from(vector: bytes, first: int) -> int:
-        """The chunk at which the run of present chunks from `first` ends."""
+        """The chunk at which the run of present chunks from `first` ends:
+        the first gap (INTERIM no-hole policy, TEMPORARY: `_incr_count_gap`)."""
         index = max(0, int(first))
         while index < len(vector) and vector[index] == PRESENT:
             index += 1

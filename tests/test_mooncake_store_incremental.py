@@ -1853,3 +1853,16 @@ def test_a_floor_lowered_below_the_probe_is_counted_and_not_loaded(
     assert scheduler.incremental_stats["floor_below_probe_chunks"] == 2
     spec = scheduler._load_specs.get(str(seq.id))
     assert spec is None or spec.lmcache_cached_tokens == 0
+
+
+def test_the_interim_first_gap_truncation_is_counted(incremental_env):
+    """INTERIM no-hole policy: chunk 3 is missing, chunks 4-6 are stranded
+    past it; the load stops at 3 and [24, 56) is recomputed."""
+    scheduler, manager, _client, seq = _floor_case([0, 1, 2, 4, 5, 6], hbm_tokens=0)
+    assert _completed_match(scheduler, seq)[0] == 24
+    spec = _admit(scheduler, manager, seq)
+    assert spec.lmcache_cached_tokens == 24
+    stats = scheduler.incremental_stats
+    assert stats["gap_truncations"] == 1
+    assert stats["gap_stranded_chunks"] == 3
+    assert stats["gap_recomputed_tokens"] == 56 - 24
