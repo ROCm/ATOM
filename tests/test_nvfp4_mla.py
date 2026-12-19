@@ -651,12 +651,15 @@ def _decode_group(counts):
 
 def test_dp_decode_warmup_before_nvfp4_cache_allocation(monkeypatch):
     """Only pre-KV warmup can skip the tail rows and the step's page CSR."""
+    dp_size = 4
     runner = object.__new__(model_runner.ModelRunner)
     runner.config = SimpleNamespace(
         max_model_len=128,
         max_num_seqs=3,
         max_num_batched_tokens=128,
         enable_dp_attention=True,
+        enable_dwdp=False,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
         prefill_context_parallel_size=1,
         speculative_config=None,
     )
@@ -665,7 +668,7 @@ def test_dp_decode_warmup_before_nvfp4_cache_allocation(monkeypatch):
     batches = []
     runner.forward = batches.append
     monkeypatch.setattr(
-        model_runner, "get_dp_group", lambda: SimpleNamespace(world_size=4)
+        model_runner, "get_dp_group", lambda: SimpleNamespace(world_size=dp_size)
     )
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
