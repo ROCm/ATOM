@@ -2128,3 +2128,46 @@ def test_the_journey_counts_a_recompute_of_the_same_digests(caplog):
     first, second = _journey_fields(caplog, "[STORE-JOURNEY]")
     assert first["computed"] == second["computed"] == "48"
     assert (first["recompute"], second["recompute"]) == ("0", "48")
+
+
+@pytest.mark.parametrize("mode", ["full", "incremental"])
+def test_the_overlap_sample_probes_resident_chunks_without_a_lease(
+    fake_clock, monkeypatch, caplog, mode
+):
+    """[STORE-OVERLAP]: of the complete chunks this server's HBM holds, the
+    share the Store also holds -- probed without a lease."""
+    monkeypatch.setenv("ATOM_STORE_JOURNEY_LOG", "1")
+    monkeypatch.setenv("ATOM_STORE_MODE", mode)
+    monkeypatch.setattr(incremental_mod, "_CHECK_INTERVAL_S", 0.0)
+    store = LeaseStore(fake_clock)
+    scheduler, manager, _ = _scheduler(blocks=128)
+    for pool in scheduler._store_lookup._pools:
+        pool.client = store.client()
+    caplog.set_level("INFO", logger="atom")
+    seqs = []
+    for i in range(4):
+        seq = _computed(manager, range(i * 1000, i * 1000 + 48))
+        scheduler.update_state_after_alloc(seq)
+        seq.num_cached_tokens = 48
+        scheduler.request_finished(seq)
+        manager.deallocate(seq)
+        seqs.append(seq)
+    for seq in seqs[:2]:  # the Store holds half of them
+        store.objects.update(_keys(scheduler, seq, 0, 6))
+    journey = scheduler._journey
+    assert len(journey.resident) == 4 * 6
+    scheduler.build_connector_meta()  # the clock starts
+    fake_clock.now += 61.0
+    scheduler.build_connector_meta()  # probes, off this thread
+    deadline = time.monotonic() + 5
+    while not journey.overlap_done and time.monotonic() < deadline:
+        time.sleep(0.01)
+    scheduler.build_connector_meta()  # logs it
+    [line] = _journey_fields(caplog, "[STORE-OVERLAP]")
+    assert line["hbm_chunks_total"] == "24" and line["sampled"] == "24"
+    assert (line["in_store"], line["absent"], line["unknown"]) == ("12", "12", "0")
+    assert store.lease_until == {}  # probed, not leased
+    # An evicted block takes its chunk out of the resident set.
+    victim = journey.resident[next(iter(journey.resident))][0]
+    journey.block_evicted(victim)
+    assert len(journey.resident) == 23

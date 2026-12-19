@@ -2751,3 +2751,29 @@ def test_the_masters_fill_decides_pressure_and_falls_back_to_the_proxy():
     core.set_store_fill(0.80, 3.0)
     assert not core.under_pressure(4.0)
     assert not core.under_pressure(100.0)  # stale: the proxy again
+
+
+def test_the_coordinator_overlap_line_counts_three_members():
+    store = FakeStore()
+    a, b, c, d = (bytes([i]) * 16 for i in range(4))
+    store.present.update([a, b])
+    driver = _CoreDriver(
+        store, members=("p0", "p1", "p2"), pressure_evictions=64, delete_hold_s=0.0
+    )
+    _held_by(driver, a, ["p0", "p1", "p2"])  # all three, stored
+    _held_by(driver, b, ["p0"])  # one, stored
+    _held_by(driver, c, ["p1", "p2"])  # two, not stored
+    for digest in (a, b):
+        driver.core._now_stored(digest, driver.core.chunks[digest])
+    driver.core._now_stored(d, driver.core._chunk(d))  # stored, held by none
+    line = driver.core.overlap_line(chunk_bytes=1000)
+    fields = dict(part.split("=") for part in line.split()[1:])
+    assert fields == {
+        "members": "3",
+        "held_any": "3",
+        "held_all": "1",
+        "held_and_stored": "2",
+        "stored_not_held": "1",
+        "deletes": "0",
+        "deleted_bytes": "0",
+    }

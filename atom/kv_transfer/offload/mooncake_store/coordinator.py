@@ -96,6 +96,8 @@ _REMOVE_RETRY_MAX_S = 60.0
 _STATS_INTERVAL_S = 60.0
 # Most digests remembered as deleted, or as once found or put in the Store.
 _HISTORY_CAP = 1 << 18
+# Digests known stored (found or put, not seen evicted since), at most.
+_STORED_CAP = 1 << 20
 # Delete hysteresis (both on by default; 0 turns one off). A chunk is deleted
 # only once every member has held it, none of them reporting it cold, for
 # _DELETE_HOLD_S without a break; and not within _REWRITE_QUIET_S of a rewrite
@@ -177,10 +179,10 @@ class _Member:
     heard_at: float = float("-inf")
 
 
-def _remember(history: OrderedDict, digest: bytes) -> None:
+def _remember(history: OrderedDict, digest: bytes, cap: int = _HISTORY_CAP) -> None:
     history[digest] = None
     history.move_to_end(digest)
-    while len(history) > _HISTORY_CAP:
+    while len(history) > cap:
         history.popitem(last=False)
 
 
@@ -569,7 +571,8 @@ class CoordinatorCore:
         chunk.store = STORED
         chunk.owed = False
         self._deleted.pop(digest, None)
-        _remember(self._was_stored, digest)
+        # A Store's worth (`[STORE-COORD-OVERLAP]` counts the unheld ones).
+        _remember(self._was_stored, digest, _STORED_CAP)
         if self._confirmed is not None:
             self._confirmed[digest] = None
             self._confirmed.move_to_end(digest)
@@ -602,6 +605,33 @@ class CoordinatorCore:
         stats = self.miss_attrib
         stats[(member, kind, cls, "req")] += 1
         stats[(member, kind, cls, "chunks")] += count
+
+    def overlap_line(self, chunk_bytes: int = 0) -> str:
+        """``[STORE-COORD-OVERLAP]``: chunks held in at least one member's HBM
+        (``held_any``), in every member's (``held_all``), held and known stored
+        (``held_and_stored``: confirmed or SKIP, not seen evicted since), known
+        stored and held by none (``stored_not_held``, of the last 1M stored),
+        and the deletes so far (``deleted_bytes``: deletes x `chunk_bytes`,
+        every rank's object; -1 unknown)."""
+        members = set(self.members)
+        held_any = held_all = held_and_stored = 0
+        for chunk in self.chunks.values():
+            if chunk.holders:
+                held_any += 1
+                held_all += chunk.holders == members
+                held_and_stored += chunk.store == STORED
+        stored_not_held = 0
+        for digest in self._was_stored:
+            chunk = self.chunks.get(digest)
+            if chunk is None or not chunk.holders:
+                stored_not_held += 1
+        deletes = int(self.stats["deletes"])
+        return (
+            f"[STORE-COORD-OVERLAP] members={len(members)} held_any={held_any} "
+            f"held_all={held_all} held_and_stored={held_and_stored} "
+            f"stored_not_held={stored_not_held} deletes={deletes} "
+            f"deleted_bytes={deletes * chunk_bytes if chunk_bytes else -1}"
+        )
 
     def miss_attrib_lines(self) -> list[str]:
         """The cumulative [STORE-MISS-ATTRIB] lines, one per member and kind
@@ -1061,6 +1091,9 @@ class CoordinatorServer:
         # The masters' fill (DELETE_HIGH_WATERMARK); None: the eviction proxy.
         self._fill_poller = fill_poller
         self._fill_source = None
+        # Bytes of one chunk's every rank object (`--chunk-bytes`), for the
+        # deleted bytes; 0: unknown.
+        self.chunk_bytes = 0
         self._socket = zmq.Context.instance().socket(zmq.ROUTER)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.bind(bind)
@@ -1152,6 +1185,7 @@ class CoordinatorServer:
                 )
                 for line in self.core.miss_attrib_lines():
                     logger.info("%s", line)
+                logger.info("%s", self.core.overlap_line(self.chunk_bytes))
 
     def stop(self) -> None:
         self._stop.set()
@@ -1398,6 +1432,12 @@ def main(argv=None) -> None:
         "the eviction proxy decides pressure)",
     )
     parser.add_argument(
+        "--chunk-bytes",
+        type=int,
+        default=int(os.getenv("ATOM_STORE_CHUNK_BYTES", "0")),
+        help="bytes of one chunk over every rank (deleted_bytes; 0: unknown)",
+    )
+    parser.add_argument(
         "--delete-all-hbm",
         type=int,
         default=int(os.getenv("ATOM_STORE_DELETE_ALL_HBM", "1") == "1"),
@@ -1438,9 +1478,11 @@ def main(argv=None) -> None:
         poller = MasterFillPoller(
             master_metrics_urls(json.loads(args.pools_json), args.metrics_port_offset)
         )
-    CoordinatorServer(
+    server = CoordinatorServer(
         args.bind, core, store_factory=factory, switches=switches, fill_poller=poller
-    ).run()
+    )
+    server.chunk_bytes = args.chunk_bytes
+    server.run()
 
 
 if __name__ == "__main__":

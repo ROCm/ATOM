@@ -406,6 +406,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         pool._journey_hooked = self._journey
         previous = pool._on_evict
         journey = self._journey
+        if getattr(self, "_draft_window", None) is not None:
+            journey.draft_rows_missing = lambda block_id: manager.draft_rows_missing(
+                int(block_id)
+            )
 
         def on_evict(block_hash, previous=previous):
             if previous is not None:
@@ -439,7 +443,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def build_connector_meta(self):
         if self._journey is not None:
-            self._journey.tick(time.monotonic())
+            self._journey.tick(time.monotonic(), self._store_lookup.probe_digests_async)
         if not self._incremental:
             if self._waiter_leases:
                 self._full_lease_tick(time.monotonic())

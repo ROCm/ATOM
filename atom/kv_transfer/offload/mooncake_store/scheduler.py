@@ -24,6 +24,7 @@ from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import validated_kv_role
 from atom.kv_transfer.offload.kv_store import scheduler as _store_scheduler
+from atom.kv_transfer.offload.kv_store.keys import rank_key_prefix
 from atom.kv_transfer.offload.kv_store.scheduler import (  # noqa: F401  # re-exported
     _LOOKUP_STATS_INTERVAL_S,
     KVStoreOffloadScheduler,
@@ -748,6 +749,37 @@ class _StoreLookup(StoreLookupBase):
                     f"mooncake-store-{kind}", limit=1 if kind == "keepalive" else 8
                 )
             return executor
+
+    def probe_digests_async(self, digests: list[bytes], done: Any) -> bool:
+        """Probe every rank's object of each chunk `digests` names, without a
+        lease (``batch_probe_key``: the eviction order is untouched), off this
+        thread: ``done(codes)``, per chunk 1 all present, 0 one absent, None
+        unanswered. False (nothing asked) without probe support."""
+        if not self._pools_can_probe():
+            return False
+
+        def run() -> None:
+            world = self._world
+            prefixes = [
+                rank_key_prefix(self._namespace, r, world) for r in range(world)
+            ]
+            keys = [prefix + digest.hex() for digest in digests for prefix in prefixes]
+            try:
+                merged = self._ask(keys, method="probe")
+            except Exception:  # noqa: BLE001  # log-only
+                merged = None
+            codes = []
+            for index in range(len(digests)):
+                column = (
+                    [None] * world
+                    if merged is None
+                    else merged[index * world : (index + 1) * world]
+                )
+                code = self._code(column)
+                codes.append(1 if code == PRESENT else 0 if code == ABSENT else None)
+            done(codes)
+
+        return self._renewal_executor("overlap").submit(run) is not None
 
     def keepalive_verified_async(self, ranges: list[tuple], done: Any) -> bool:
         """`keepalive_async` that says, per ``(sid, seq, start, end)`` range,

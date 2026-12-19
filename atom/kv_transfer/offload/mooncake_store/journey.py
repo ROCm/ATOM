@@ -31,8 +31,9 @@ chunks whose Store copy is known (``store_yes``), known absent
 from __future__ import annotations
 
 import logging
+import random
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
@@ -44,6 +45,10 @@ _INTERVAL_S = 60.0
 # (for `reloaded`): bounded LRUs.
 _COMPUTED_CAP = 1 << 20
 _LOADED_CAP = 1 << 21
+# [STORE-OVERLAP]: complete chunks this server's HBM index holds (bounded),
+# and how many of them a minute's sample probes.
+_RESIDENT_CAP = 1 << 21
+OVERLAP_SAMPLE = 2048
 
 
 def _remember(history: OrderedDict, key) -> None:
@@ -69,6 +74,14 @@ class StoreJourney:
             "store_no": 0,
             "store_unknown": 0,
         }
+        # Complete chunks resident in HBM: digest -> its blocks' hashes, and
+        # block hash -> the digests it is part of (dropped on its eviction).
+        self.resident: OrderedDict[bytes, tuple] = OrderedDict()
+        self._by_block: dict[int, set] = {}
+        # `BlockManager.draft_rows_missing` where a draft window is kept.
+        self.draft_rows_missing = None
+        # Overlap probes answered (off the scheduler thread), to log.
+        self.overlap_done: deque = deque()
         # The caller's clock, from its first tick.
         self._next_at: float | None = None
         self._window_at = 0.0
@@ -119,6 +132,7 @@ class StoreJourney:
             return
         if block_size > 0 and hash_of is not None:
             table = list(getattr(seq, "block_table", ()))
+            self._record_resident(seq, table, chunk, block_size, hash_of, entry)
             for hbm, end in entry.get("loaded_ranges", ()):
                 for index in range(
                     hbm // block_size, min(len(table), end // block_size)
@@ -165,8 +179,54 @@ class StoreJourney:
             recompute,
         )
 
+    def _record_resident(self, seq, table, chunk, block_size, hash_of, entry) -> None:
+        """The complete chunks of `seq`'s prompt its HBM blocks hold, as
+        resident (`[STORE-OVERLAP]`), until a block of one is evicted."""
+        if chunk <= 0 or chunk % block_size:
+            return
+        per_chunk = chunk // block_size
+        hashes = prompt_chunk_hashes(seq, chunk)
+        frontier = min(int(getattr(seq, "num_cached_tokens", 0)), entry["prompt"])
+        missing = self.draft_rows_missing
+        for index in range(min(len(hashes) // DIGEST_BYTES, frontier // chunk)):
+            blocks = table[index * per_chunk : (index + 1) * per_chunk]
+            if len(blocks) < per_chunk:
+                break
+            if missing is not None and any(missing(b) for b in blocks):
+                break  # without its draft rows: not a complete hit
+            block_hashes = tuple(hash_of(b) for b in blocks)
+            if -1 in block_hashes:
+                break
+            digest = chunk_digest(hashes, index)
+            self.resident[digest] = block_hashes
+            self.resident.move_to_end(digest)
+            for block_hash in block_hashes:
+                self._by_block.setdefault(block_hash, set()).add(digest)
+        while len(self.resident) > _RESIDENT_CAP:
+            digest, block_hashes = self.resident.popitem(last=False)
+            for block_hash in block_hashes:
+                owners = self._by_block.get(block_hash)
+                if owners is not None:
+                    owners.discard(digest)
+                    if not owners:
+                        del self._by_block[block_hash]
+
+    def overlap_sample(self, count: int = OVERLAP_SAMPLE) -> list[bytes]:
+        """Up to `count` random resident complete chunks."""
+        digests = list(self.resident)
+        if len(digests) > count:
+            digests = random.sample(digests, count)
+        return digests
+
+    def overlap_answered(self, total: int, codes: list) -> None:
+        """A sample's probe: per chunk 1 (every rank's object present), 0
+        (one absent) or None (unanswered). Logged at the next tick."""
+        self.overlap_done.append((total, codes))
+
     # -- evictions -------------------------------------------------------------
     def block_evicted(self, block_hash: int) -> None:
+        for digest in self._by_block.pop(block_hash, ()):
+            self.resident.pop(digest, None)
         evict = self.evict
         evict["evicted"] += 1
         if block_hash in self.loaded_blocks:
@@ -178,7 +238,24 @@ class StoreJourney:
     def chunk_evicted(self, verdict: str) -> None:
         self.evict["store_" + verdict] += 1
 
-    def tick(self, now: float) -> None:
+    def _log_overlap(self) -> None:
+        while self.overlap_done:
+            total, codes = self.overlap_done.popleft()
+            logger.info(
+                "[STORE-OVERLAP] p=%s hbm_chunks_total=%d sampled=%d in_store=%d "
+                "absent=%d unknown=%d",
+                self.label,
+                total,
+                len(codes),
+                sum(1 for code in codes if code == 1),
+                sum(1 for code in codes if code == 0),
+                sum(1 for code in codes if code not in (0, 1)),
+            )
+
+    def tick(self, now: float, probe=None) -> None:
+        """Once a minute: the eviction mix, and (`probe(digests, done)`, off
+        the caller's thread) a sample of the resident chunks probed."""
+        self._log_overlap()
         if self._next_at is None:
             self._window_at, self._next_at = now, now + _INTERVAL_S
         if now < self._next_at:
@@ -203,3 +280,8 @@ class StoreJourney:
             evict[key] = 0
         self._window_at = now
         self._next_at = now + _INTERVAL_S
+        if probe is not None:
+            total = len(self.resident)
+            sample = self.overlap_sample()
+            if sample:
+                probe(sample, lambda codes: self.overlap_answered(total, codes))
