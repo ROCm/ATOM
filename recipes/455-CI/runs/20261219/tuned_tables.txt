@@ -1,0 +1,40 @@
+aiter tuned tables a99c3807cd986b2ee6b6d08d4c1fc3032d9d4a7a -> 1c7856f86c54ffc2eabdd85d08d2db130b524799, files: all
+
+== a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm: 1268 rows on gfx1250 / 256 (old 1262)
+  file                                                         added removed changed us-only
+  a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv               6       0       0       0
+  dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv         0       0      32       0
+    changed ('1024', '1152', '5120', '32x32', '256', 'gfx1250') kernelName: flydsl_bmm_mxfp8_32_wmma_t64x128x512_mw2_nw2_nb3_sk1_cm1_cn1 -> flydsl_bmm_mxfp8_32_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1
+    changed ('1024', '1536', '5120', '32x32', '256', 'gfx1250') kernelName: flydsl_bmm_mxfp8_32_wmma_t64x128x512_mw2_nw2_nb3_sk1_cm1_cn1 -> flydsl_bmm_mxfp8_32_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1
+    changed ('1024', '25600', '6144', '32x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn1 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm2_cn2_ps2
+    changed ('1024', '4096', '1280', '32x32', '256', 'gfx1250') kernelName: flydsl_bmm_mxfp8_32_wmma_t128x128x256_mw2_nw2_nb2_sk1_cm1_cn1 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm4_cn4
+    changed ('1024', '5120', '15360', '32x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm2_cn2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn1
+    changed ('1024', '5120', '2048', '32x32', '256', 'gfx1250') kernelName: flydsl_bmm_mxfp8_32_wmma_t128x256x256_mw2_nw2_nb3_sk1_cm1_cn1 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb4_sk1_cm4_cn2
+    changed ('1024', '5120', '2304', '32x32', '256', 'gfx1250') kernelName: flydsl_bmm_mxfp8_32_wmma_t192x128x256_mw2_nw2_nb3_sk1_cm1_cn1 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm2_cn2
+    changed ('1024', '8192', '1280', '32x32', '256', 'gfx1250') kernelName: flydsl_bmm_mxfp8_32_wmma_t128x256x256_mw2_nw2_nb3_sk1_cm1_cn1 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2
+    ... 24 more changed
+  dsv4_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv          0       0       2       0
+    changed ('512', '65536', '1536', '128x128', '256', 'gfx1250') kernelId: 1349 -> 1079, kernelName: flydsl_mxfp8_128_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn4_ps2 -> flydsl_mxfp8_128_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm2_cn4_ps2
+    changed ('512', '7168', '16384', '128x128', '256', 'gfx1250') kernelId: 1452 -> 1692, kernelName: flydsl_mxfp8_128_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk2_cm4_cn2_fsk -> flydsl_mxfp8_128_bpreshuffle_compute_wmma_t128x256x128_mw2_nw2_nb3_sk2_cm2_cn1_fsk
+
+== a8w8_mxfp8_bpreshuffle_tuned_gemm: 36 rows on gfx1250 / 256 (old 36)
+  file                                                         added removed changed us-only
+  dsv4_a8w8_mxfp8_bpreshuffle_tuned_gemm.csv                       0       0       7       0
+    changed ('16384', '65536', '1536', '1x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ps8_mr4_cv
+    changed ('16384', '8192', '1536', '1x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ps4_mr4_xcd4_cv
+    changed ('32768', '65536', '1536', '1x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ps8_mr4_cv
+    changed ('32768', '8192', '1536', '1x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ps4_mr4_xcd4_cv
+    changed ('4096', '8192', '1536', '1x32', '256', 'gfx1250') kernelId: 81 -> -1, kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv
+    changed ('8192', '65536', '1536', '1x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ps8_mr4_cv
+    changed ('8192', '8192', '1536', '1x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn4_ps4_mr4_xcd8_cv
+
+== batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned: 78 rows on gfx1250 / 256 (old 78)
+  file                                                         added removed changed us-only
+  dsv41_batched_gemm_a8w8_blockscale_mxscale_bpreshuffle_tuned.csv       0       0       2       0
+    changed ('8', '16384', '1024', '4096', '32x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn2_ps2 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4
+    changed ('8', '512', '1024', '4096', '32x32', '256', 'gfx1250') kernelName: flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm2_cn4 -> flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm4_cn4
+
+== tuned_grouped_fmoe: 637 rows on gfx1250 / 256 (old 637)
+  grouped-MoE picks: 0 changed, 0 from another file, 0 newly answered
+
+TUNED TABLES CHANGED (see above)
