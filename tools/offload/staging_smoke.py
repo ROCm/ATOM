@@ -31,7 +31,10 @@ must match pass 1.
 from __future__ import annotations
 
 import argparse
+import functools
+import itertools
 import sys
+import threading
 import time
 import uuid
 
@@ -49,6 +52,34 @@ from atom.kv_transfer.offload.mooncake_store.staging import (
 _GIB = 1 << 30
 
 
+def _timed_put(ring, client, host, keys, chunk_bytes, pieces, run):
+    """Put `host` under `keys` in `pieces` on the ring's put threads, as a
+    staged save does; (seconds, failure or None)."""
+    count = len(keys)
+    pieces = max(1, min(pieces, count))
+    bounds = [count * p // pieces for p in range(pieces + 1)]
+    failed: list = []
+    finished = threading.Event()
+
+    def on_done(failure):
+        failed.append(failure)
+        finished.set()
+
+    def piece(lo, hi):
+        codes = client.put(
+            keys[lo:hi], [s.ptr for s in host[lo:hi]], [chunk_bytes] * (hi - lo)
+        )
+        return None if all(c == 0 for c in codes) else "put failed"
+
+    ring.begin(run, on_done)
+    t0 = time.perf_counter()
+    for lo, hi in itertools.pairwise(bounds):
+        ring.submit(run, functools.partial(piece, lo, hi))
+    ring.close_request(run, None)
+    finished.wait()
+    return time.perf_counter() - t0, failed[0]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--master", required=True)
@@ -62,6 +93,21 @@ def main() -> int:
     parser.add_argument("--mr-gib", type=float, default=1.0)
     parser.add_argument("--allocator", default="hip")
     parser.add_argument("--l2", action="store_true")
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=3,
+        help="timed puts of the same ring slots under fresh keys after the "
+        "checked one (the first transfer pays connection setup)",
+    )
+    parser.add_argument(
+        "--pieces",
+        type=int,
+        default=2,
+        help="each timed put split into this many pieces on the ring's put "
+        "threads (--put-threads), as staged saves are",
+    )
+    parser.add_argument("--put-threads", type=int, default=2)
     args = parser.parse_args()
 
     chunk_bytes = int(args.chunk_mib * (1 << 20))
@@ -83,6 +129,7 @@ def main() -> int:
             mr_bytes=int(args.mr_gib * _GIB),
             allocator=args.allocator,
             l2=args.l2,
+            put_threads=args.put_threads,
         )
     except StagingUnavailable as exc:
         print(f"FAIL boot: no staging ring: {exc}")
@@ -154,6 +201,23 @@ def main() -> int:
                     print("FAIL l2: the ring's bytes differ from the source")
                     status = 1
         total = count * chunk_bytes / _GIB
+        extra = []
+        for run in range(max(0, args.repeat)):
+            again = [f"{key}-r{run}" for key in keys]
+            seconds, failure = _timed_put(
+                ring, client, host, again, chunk_bytes, args.pieces, run
+            )
+            extra.append(f"{seconds * 1e3:.1f}")
+            if failure is not None:
+                print(f"FAIL repeat {run}: {failure}")
+                status = 1
+            client.remove_many(again, force=True)
+        if extra:
+            rate = total * (1 << 30) / 1e9 / (float(extra[-1]) / 1e3)
+            print(
+                f"warm puts ({args.pieces} pieces, {args.put_threads} threads): "
+                f"{', '.join(extra)} ms; last {rate:.2f} GB/s"
+            )
         print(
             f"{total:.2f} GiB: D2H {d2h_s * 1e3:.1f} ms, put {put_s * 1e3:.1f} ms, "
             f"get {get_s * 1e3:.1f} ms"

@@ -147,6 +147,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                 mr_bytes=int(envs.ATOM_STORE_STAGING_MR_GIB * gib),
                 allocator=envs.ATOM_STORE_STAGING_ALLOCATOR,
                 l2=envs.ATOM_STORE_STAGING_L2,
+                put_threads=envs.ATOM_STORE_STAGING_PUT_THREADS,
             )
         except StagingUnavailable as exc:
             self._staging = None
@@ -162,12 +163,13 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         self._d2h_window_chunks = max(1, d2h_max_bytes() // self._chunk_bytes)
         logger.info(
             "%s: Store staging ring: %d slots of %d bytes (%s), at most %d "
-            "pending, L2=%s, D2H window %d chunks",
+            "pending, %d put threads, L2=%s, D2H window %d chunks",
             self.LABEL,
             self._staging.capacity,
             self._chunk_bytes,
             self._staging.allocator,
             self._staging.pending_slots,
+            self._staging.put_threads,
             self._staging.l2,
             self._d2h_window_chunks,
         )

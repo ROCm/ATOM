@@ -74,6 +74,7 @@ from atom.kv_transfer.offload.mooncake_store import async_lookup as async_lookup
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import keys, nic
 from atom.kv_transfer.offload.mooncake_store import scheduler as scheduler_mod
+from atom.kv_transfer.offload.mooncake_store import staging as staging_mod
 from atom.kv_transfer.offload.mooncake_store import taint as taint_mod
 from atom.kv_transfer.offload.mooncake_store import worker as worker_mod
 from atom.kv_transfer.offload.mooncake_store.config import (
@@ -6797,3 +6798,47 @@ def test_the_d2h_cap_bounds_a_staged_saves_window(cluster, make_worker, monkeypa
     _staged_settled(worker)
     assert gpu.calls == [("from", [16]), ("from", [8]), ("from", [0])]
     assert _store(request.save_operation) in worker.get_finished().connector_completions
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_the_staging_ring_runs_its_put_threads_at_once(threads):
+    client = SimpleNamespace(register=lambda *_: None, unregister=lambda *_: None)
+    ring = staging_mod.HostStagingRing(
+        client=client,
+        chunk_bytes=CHUNK_BYTES,
+        total_bytes=4 * SLOT,
+        pending_bytes=4 * SLOT,
+        allocator="anon",
+        put_threads=threads,
+    )
+    try:
+        assert ring.put_threads == threads and len(ring._threads) == threads
+        barrier = threading.Barrier(2, timeout=0.5)
+        outcomes = []
+
+        def put():
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                outcomes.append("alone")
+                return "alone"
+            outcomes.append("together")
+            return None
+
+        done = threading.Event()
+        failures = []
+
+        def on_done(failure):
+            failures.append(failure)
+            done.set()
+
+        ring.begin("save", on_done)
+        ring.submit("save", put)
+        ring.submit("save", put)
+        ring.close_request("save", None)
+        assert done.wait(5)
+        expected = "together" if threads == 2 else "alone"
+        assert outcomes and set(outcomes) == {expected}
+        assert failures == [None if threads == 2 else "alone"]
+    finally:
+        ring.close()

@@ -95,6 +95,7 @@ class HostStagingRing:
         mr_bytes: int = _GIB,
         allocator: str = "hip",
         l2: bool = False,
+        put_threads: int = 2,
     ) -> None:
         self.l2 = bool(l2)
         self.chunk_bytes = int(chunk_bytes)
@@ -156,10 +157,17 @@ class HostStagingRing:
         self._work: deque = deque()
         self._wake = threading.Condition(self._lock)
         self._closed = False
-        self._thread = threading.Thread(
-            target=self._run, daemon=True, name="store-staging-put"
-        )
-        self._thread.start()
+        # ATOM_STORE_STAGING_PUT_THREADS puts in flight at once (the pending
+        # bytes bound what they hold, `acquire_nowait`).
+        self.put_threads = max(1, int(put_threads))
+        self._threads = [
+            threading.Thread(
+                target=self._run, daemon=True, name=f"store-staging-put-{index}"
+            )
+            for index in range(self.put_threads)
+        ]
+        for thread in self._threads:
+            thread.start()
 
     def _allocate_one(self, order: list[str], nbytes: int):
         last = None
@@ -317,12 +325,14 @@ class HostStagingRing:
             return self._out
 
     def close(self) -> None:
-        if getattr(self, "_thread", None) is not None:
+        threads = getattr(self, "_threads", None)
+        if threads:
             with self._lock:
                 self._closed = True
                 self._wake.notify_all()
-            self._thread.join(timeout=5)
-            self._thread = None
+            for thread in threads:
+                thread.join(timeout=5)
+            self._threads = []
         for tensor, _keep in getattr(self, "_regions", ()):
             try:
                 self._client.unregister(int(tensor.data_ptr()))
