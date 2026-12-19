@@ -25,6 +25,8 @@ CHUNK = 32 * 1024 * 1024
 _PATTERN_MOD = 251
 BLOCK_BYTES = 1 << 20
 DUMP_BUDGET = 256 << 20
+NONFINITE_INDICES = 64
+MAX_BLOCKS = 64
 _FLOATS = (torch.float16, torch.bfloat16, torch.float32)
 HEADER = "name\tkind\tdtype\tshape\tbytes\tsum\tweighted_sum\tnonfinite\tptr\n"
 
@@ -151,27 +153,131 @@ def _write_rows(path: str, rows: dict) -> tuple[int, str]:
     return summed, digest.hexdigest()[:16]
 
 
+def nonfinite_blocks(tensor: torch.Tensor) -> tuple[list[int], list[int]]:
+    """(first NONFINITE_INDICES flat element indices that are NaN/Inf, sorted
+    BLOCK_BYTES block numbers holding any), found chunk by chunk."""
+    flat = tensor.reshape(-1)
+    first: list[int] = []
+    blocks: set[int] = set()
+    for start in range(0, flat.numel(), CHUNK):
+        idx = (~torch.isfinite(flat[start : start + CHUNK])).nonzero().flatten()
+        if not idx.numel():
+            continue
+        idx += start
+        if len(first) < NONFINITE_INDICES:
+            first += idx[: NONFINITE_INDICES - len(first)].tolist()
+        byte = idx * tensor.element_size()
+        blocks.update(torch.unique(byte // BLOCK_BYTES).tolist())
+    return first, sorted(blocks)
+
+
+def dump_nonfinite(found, rank_name: str, tag: str, out_dir: str, budget: int):
+    """For each (name, tensor, count) in *found* (weights that hold NaN/Inf,
+    which loaded weights never should): write ``nonfinite_<tag>_<rank>.json``
+    (the first indices, as flat and as per-dim positions, and the 1 MiB blocks
+    holding any, with device addresses) and ``dump_nonfinite_<tag>_<rank>.pt``
+    (those blocks' bytes, within *budget*). Returns the budget left."""
+    entries, dump = [], {}
+    for name, t, count in found:
+        first, blocks = nonfinite_blocks(t)
+        nbytes = t.numel() * t.element_size()
+        base = t.data_ptr()
+        raw = t.reshape(-1).view(torch.uint8)
+        spans = []
+        for b in blocks[:MAX_BLOCKS]:
+            lo, hi = b * BLOCK_BYTES, min((b + 1) * BLOCK_BYTES, nbytes)
+            spans.append([lo, hi, f"{base + lo:#x}", f"{base + hi:#x}"])
+            take = min(hi - lo, budget)
+            if take > 0:
+                dump.setdefault(name, []).append((lo, raw[lo : lo + take].cpu()))
+                budget -= take
+        entries.append(
+            {
+                "name": name,
+                "dtype": str(t.dtype),
+                "shape": list(t.shape),
+                "ptr": f"{base:#x}",
+                "bytes": nbytes,
+                "nonfinite": count,
+                "first_indices": first,
+                "first_positions": [
+                    list(torch.unravel_index(torch.tensor(i), t.shape))
+                    for i in first[:8]
+                ],
+                "blocks": len(blocks),
+                "spans": spans,
+            }
+        )
+    stem = f"{tag}_{rank_name}"
+    with open(os.path.join(out_dir, f"nonfinite_{stem}.json"), "w") as f:
+        json.dump(entries, f, indent=1, default=int)
+    if dump:
+        torch.save(dump, os.path.join(out_dir, f"dump_nonfinite_{stem}.pt"))
+    return budget
+
+
+class NonfiniteLog:
+    """The weights a rank has located NaN/Inf in, by name, and the dump bytes
+    it has left (DUMP_BUDGET in all, the changed bytes a `StateWatch` dumps
+    included). One per runner, handed to every point it checksums: a weight
+    is located and dumped at the first point that finds it bad, and only
+    counted in the TSV of the later ones."""
+
+    def __init__(self):
+        self.seen: set[str] = set()
+        self.dump_left = DUMP_BUDGET
+
+    def locate(self, found, rank_name: str, tag: str, out_dir: str) -> int:
+        """`dump_nonfinite` for the (name, tensor, count) of *found* not
+        located before; returns how many those are."""
+        new = [f for f in found if f[0] not in self.seen]
+        if new:
+            self.seen.update(name for name, _, _ in new)
+            self.dump_left = dump_nonfinite(
+                new, rank_name, tag, out_dir, self.dump_left
+            )
+        return len(new)
+
+
 def write_state_checksum(
-    model: nn.Module | None, drafter, rank_name: str, tag: str, out_dir: str
+    model: nn.Module | None,
+    drafter,
+    rank_name: str,
+    tag: str,
+    out_dir: str,
+    nonfinite: NonfiniteLog | None = None,
 ) -> dict:
     """Write ``checksum_<tag>_<rank_name>.tsv`` under *out_dir*; return a
     summary whose ``digest`` covers every parameter (buffers may legitimately
     differ between runs). *rank_name* is the runner's (``rank_3``, or
     ``dp1_tp3`` under DP), so the engines of a DP deployment, which share
-    TP rank numbers, write distinct files."""
+    TP rank numbers, write distinct files. ``nonfinite_tensors`` counts the
+    weights holding NaN/Inf here; those *nonfinite* has not located yet
+    (None: none has been) are located and dumped (``nonfinite_located``)."""
     start = time.perf_counter()
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"checksum_{tag}_{rank_name}.tsv")
-    rows = {n: _row(k, t, True) for n, k, t in runner_tensors(model, drafter)}
+    live = runner_tensors(model, drafter)
+    rows = {n: _row(k, t, True) for n, k, t in live}
     summed, digest = _write_rows(path, rows)
+    found = [(n, t, rows[n][6]) for n, _, t in live if _has_nonfinite(rows[n])]
+    if nonfinite is None:
+        nonfinite = NonfiniteLog()
+    located = nonfinite.locate(found, rank_name, tag, out_dir)
     return {
         "rank_name": rank_name,
         "tag": tag,
         "tensors": summed,
         "param_digest": digest,
+        "nonfinite_tensors": len(found),
+        "nonfinite_located": located,
         "seconds": round(time.perf_counter() - start, 2),
         "path": path,
     }
+
+
+def _has_nonfinite(row: tuple) -> bool:
+    return isinstance(row[6], int) and row[6] > 0
 
 
 class StateWatch:
@@ -182,20 +288,31 @@ class StateWatch:
     and device addresses), ``dump_<tag>_<rank>.pt`` (those bytes as they are
     now, DUMP_BUDGET per rank in all) and ``memmap_<tag>_<rank>.json`` (the
     caching allocator's segments and blocks), so what wrote them can be told
-    from what lies next to them. Reads the tensors only."""
+    from what lies next to them. Reads the tensors only. *nonfinite*: the
+    runner's log of the weights already located (its loading points'), whose
+    dump budget the changed bytes share; None: a new one."""
 
-    def __init__(self, model, drafter, rank_name: str, out_dir: str):
+    def __init__(
+        self,
+        model,
+        drafter,
+        rank_name: str,
+        out_dir: str,
+        nonfinite: NonfiniteLog | None = None,
+    ):
         self.model, self.drafter = model, drafter
         self.rank_name, self.out_dir = rank_name, out_dir
         self.prev: dict | None = None
         self.ref_blocks: dict[str, torch.Tensor] = {}
-        self.dump_left = DUMP_BUDGET
+        self.nonfinite = NonfiniteLog() if nonfinite is None else nonfinite
         os.makedirs(out_dir, exist_ok=True)
 
     def snapshot(self, tag: str, write: bool = True) -> dict:
         """Checksum every tensor at *tag*. With ``write=False`` (a point
         passed many times, e.g. per captured batch size) the TSV is written
-        only if something changed, and NaN/Inf are not counted."""
+        only if something changed, and NaN/Inf are not counted. The summary's
+        ``nonfinite_tensors`` and ``nonfinite_located`` are
+        `write_state_checksum`'s."""
         start = time.perf_counter()
         live = {n: (k, t) for n, k, t in runner_tensors(self.model, self.drafter)}
         rows = {n: _row(k, t, write) for n, (k, t) in live.items()}
@@ -218,12 +335,18 @@ class StateWatch:
             summed, digest = _write_rows(path, rows)
         if changed:
             self._report(tag, changed, live, rows)
+        # Bad already at the reference (no change to report against it), or
+        # NaN/Inf a later point brings: located once per tensor.
+        found = [(n, live[n][1], r[6]) for n, r in rows.items() if _has_nonfinite(r)]
+        located = self.nonfinite.locate(found, self.rank_name, tag, self.out_dir)
         return {
             "rank_name": self.rank_name,
             "tag": tag,
             "tensors": summed,
             "param_digest": digest,
             "changed": len(changed),
+            "nonfinite_tensors": len(found),
+            "nonfinite_located": located,
             "seconds": round(time.perf_counter() - start, 2),
             "path": path,
         }
@@ -252,11 +375,11 @@ class StateWatch:
                 for lo, hi in changed_ranges(ref, block_sums(t), nbytes):
                     span = [lo, hi, f"{base + lo:#x}", f"{base + hi:#x}"]
                     entry["ranges"].append(span)
-                    take = min(hi - lo, self.dump_left)
+                    take = min(hi - lo, self.nonfinite.dump_left)
                     if take > 0:
                         chunk = raw[lo : lo + take].cpu()
                         dump.setdefault(name, []).append((lo, chunk))
-                        self.dump_left -= take
+                        self.nonfinite.dump_left -= take
             entries.append(entry)
         with open(os.path.join(self.out_dir, f"changes_{stem}.json"), "w") as f:
             json.dump(entries, f, indent=1)
