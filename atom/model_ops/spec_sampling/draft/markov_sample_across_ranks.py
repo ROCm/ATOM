@@ -57,7 +57,17 @@ so does the token, and both take n. Every count is an integer and every
 float sum the order of the one-rank sampling: the stored q and the sampled
 id are its, bit for bit. The hand-offs are tagged with the launch
 (`Mailbox.of_launch`, the launch count + 1); the last CTA to finish moves
-the count on."""
+the count on.
+
+A replicated build (``replicated``, a batch of at most
+`sample_peer_buffer.REPLICATED_MAX_TOKENS` tokens) has no owner: phase 1
+pushes a rank's candidates of a token into every rank's buffer (the
+replicated regions' half of the launch count's parity), and phase 2, on
+every rank and for every token, selects and samples them as the owner
+would, storing the q row and the drafted id straight into the rank's own
+store. The same candidates in the same order, so the same bits as the
+owner's q row; what goes is the owner's push of the q row into every rank,
+its flags' round trip and phase 3."""
 
 import functools
 
@@ -103,8 +113,10 @@ from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
     Q_ROW_OUT_WORD,
     Q_ROW_PROBS_WORD,
     Q_ROW_WORDS,
+    REPLICATED_MAX_TOKENS,
     candidate_header_words,
     candidate_row_words,
+    replicated_index,
 )
 from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     MIN_COPIES,
@@ -186,6 +198,9 @@ CANDIDATE_ARGS = (
     "tp_rank",
     "candidates_offset",
 )
+#: A replicated build's `CANDIDATE_ARGS`: its candidates go to the
+#: replicated regions, whose offsets ride the q rows' arguments.
+REPLICATED_CANDIDATE_ARGS = CANDIDATE_ARGS + ("q_row_flags_offset", "q_rows_offset")
 #: An owned token's sampling where a wait claimed it (`sample_claimed`), read
 #: as `CANDIDATE_ARGS`: its wait's arguments, at its start.
 SAMPLE_WAIT_ARGS = ("local_base",)
@@ -292,10 +307,15 @@ def _spin_or_claim(flags, first_words, claims, num_units, launch_tag, cta, lane)
 
 
 @functools.cache
-def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
+def build_across_ranks(
+    int64_out: bool, keys_per_thread: int, tp_size: int, replicated: bool = False
+):
     """The launcher of the sampling over ``tp_size`` ranks, int64 output ids
     where ``int64_out``, ``keys_per_thread`` the keys a thread of a rank's
-    plane row (8 a head block)."""
+    plane row (8 a head block); ``replicated``: every rank samples every
+    token (module doc), its launch's tokens at most
+    `REPLICATED_MAX_TOKENS` and the q rows' offsets the replicated
+    regions'."""
     assert keys_per_thread > 0 and keys_per_thread % 8 == 0, keys_per_thread
     # the owner's candidates, `MAX_NUM_Q_CANDIDATES` a rank: whole words a
     # thread, a thread's within one rank's row
@@ -331,7 +351,17 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
 
     copies = hist_copies(lds_layout, max_copies(), MIN_COPIES)
     LdsLayout = lds_layout(copies)
-    name = across_ranks_symbol(int64_out, keys_per_thread, tp_size)
+    name = across_ranks_symbol(
+        int64_out,
+        keys_per_thread,
+        tp_size,
+        REPLICATED_MAX_TOKENS if replicated else 0,
+    )
+    candidate_args = REPLICATED_CANDIDATE_ARGS if replicated else CANDIDATE_ARGS
+    # the sampling's drafted id: an owner's into the q rows (int32), a
+    # replicated build's straight into the step's out
+    stores_int64 = int64_out if replicated else False
+    num_phases = 2 if replicated else 3
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(
@@ -417,16 +447,46 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
         # candidates at position t, its owned token k's sampling at
         # ``num_tokens + k``
         claims = local_base + Int64(claims_offset)
-        num_owned = (num_tokens - group_rank + (tp_size - 1)) // tp_size
+        # a replicated build: every rank samples every token
+        num_owned = (
+            num_tokens
+            if replicated
+            else (num_tokens - group_rank + (tp_size - 1)) // tp_size
+        )
+        # the launch count's parity: the replicated regions' half (module doc)
+        parity = (launch_tag - Int32(1)) & Int32(1)
         # the histogram copies zero once: every pass zeroes them past its fold
         # (`top_k_radix_select`), the barrier ahead of each token's work
         clear_words(lds.hist.ptr, hist_words(copies), tid)
 
         def candidate_row(owned_index, source_rank, args):
             """The byte offset of ``source_rank``'s candidate row of the
-            owner's ``owned_index``-th token."""
-            row = owned_index * tp_size + source_rank
-            return Int64(args["candidates_offset"]) + Int64(row) * Int64(row_words * 4)
+            owner's ``owned_index``-th token; a replicated build's of token
+            ``owned_index`` in the launch's half of the replicated rows."""
+            if const_expr(replicated):
+                row = replicated_index(parity, owned_index, source_rank, tp_size)
+                first = Int64(args["q_rows_offset"])
+            else:
+                row = owned_index * tp_size + source_rank
+                first = Int64(args["candidates_offset"])
+            return first + Int64(row) * Int64(row_words * 4)
+
+        def candidate_flag(owned_index, source_rank):
+            """The pair of ``source_rank``'s candidate flag of the owner's
+            ``owned_index``-th token (a replicated build's: of token
+            ``owned_index``, in the launch's half)."""
+            if const_expr(replicated):
+                return replicated_index(parity, owned_index, source_rank, tp_size)
+            return owned_index * tp_size + source_rank
+
+        def candidate_flags_region(base, args):
+            """The region of a rank's buffer at ``base`` its candidate flags
+            are put into: the flags' (an owner build's), or the replicated
+            flags' (``q_row_flags_offset`` there)."""
+            flags = preg(base, flags_layout, "flags")
+            if const_expr(replicated):
+                return shift(flags, Int64(args["q_row_flags_offset"]))
+            return flags
 
         def q_row(token_idx, args):
             """The byte offset of the token's q row."""
@@ -509,7 +569,7 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
             read and its thread pinned at its start (`CANDIDATE_ARGS`,
             `pinned_thread_view`; ``slot`` unused: its task does not
             wait)."""
-            view = rank_view(read_stage_args(kernel_context, CANDIDATE_ARGS))
+            view = rank_view(read_stage_args(kernel_context, candidate_args))
             send_candidates(position, view, pinned_thread_view())
 
         def run_claimed_task(position, slot):
@@ -573,12 +633,17 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
                 issue_keys_and_claim,
             )
             wave_reach = lowest_storable_key(wave_block_head[0], temperature)
-            # the owner's base read off the lane table by its traced rank
-            owner_base = group_bases[owner]
-            row = rsrc(
-                owner_base + candidate_row(owned_index, group_rank, args),
-                row_words * 4,
-            )
+            if const_expr(replicated):
+                # every rank's buffer: each samples the token itself
+                destination_bases = list(group_bases)
+                row_offset = candidate_row(token_idx, group_rank, args)
+                flag_index = candidate_flag(token_idx, group_rank)
+            else:
+                # the owner's base read off the lane table by its traced rank
+                destination_bases = [group_bases[owner]]
+                row_offset = candidate_row(owned_index, group_rank, args)
+                flag_index = candidate_flag(owned_index, group_rank)
+            rows = [rsrc(base + row_offset, row_words * 4) for base in destination_bases]
             if const_expr(outcome_slot is not None):
                 # read past the head and ahead of the head stores, so its wait
                 # covers no store: wave 0 waits out what of the swap's round
@@ -589,12 +654,13 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
                 lds_head_out(wave_block_head, lds.heads.ptr, block)
                 max_logit, argmax, z = wave_block_head
                 head_words = [max_logit.bitcast(Int32), argmax, z.bitcast(Int32)]
-                store_hand_off(
-                    ACROSS_RANKS,
-                    fx.Vector.from_elements([*head_words, Int32(0)], fx.Int32),
-                    row,
-                    HEAD_WORDS * (1 + block),
-                )
+                for row in rows:
+                    store_hand_off(
+                        ACROSS_RANKS,
+                        fx.Vector.from_elements([*head_words, Int32(0)], fx.Int32),
+                        row,
+                        HEAD_WORDS * (1 + block),
+                    )
             if sampled:
                 high_pass(words, wave_reach, radix, lane, tid)
             else:
@@ -625,28 +691,36 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
                             tid < num_candidates,
                             (args["low_plane"], token_idx, plane_ids, vocab_start),
                         )
+                        entry_words = fx.Vector.from_elements(
+                            [global_id, (key << 16) | low_half], fx.Int32
+                        )
+                        for row in rows:
+                            store_hand_off(
+                                ACROSS_RANKS,
+                                entry_words,
+                                row,
+                                header_words + 2 * tid,
+                            )
+                if tid == 0:
+                    for row in rows:
                         store_hand_off(
                             ACROSS_RANKS,
                             fx.Vector.from_elements(
-                                [global_id, (key << 16) | low_half], fx.Int32
+                                [num_candidates, Int32(0), Int32(0), Int32(0)],
+                                fx.Int32,
                             ),
                             row,
-                            header_words + 2 * tid,
+                            0,
                         )
-                if tid == 0:
-                    store_hand_off(
-                        ACROSS_RANKS,
-                        fx.Vector.from_elements(
-                            [num_candidates, Int32(0), Int32(0), Int32(0)], fx.Int32
-                        ),
-                        row,
-                        0,
-                    )
-                owner_flags = preg(owner_base, flags_layout, "flags")
+
+                def put_all(flag_regions, pair_index, value):
+                    for flag_region in flag_regions:
+                        mailbox.put(flag_region, pair_index, value)
+
                 publish(
-                    mailbox.put,
-                    owner_flags,
-                    owned_index * tp_size + group_rank,
+                    put_all,
+                    [candidate_flags_region(base, args) for base in destination_bases],
+                    flag_index,
                     Int32(1),
                     tid == 0,
                 )
@@ -747,22 +821,32 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
         def candidate_flags(owned_index, flags_region):
             """The wait on every rank's candidate flag of the owner's
             ``owned_index``-th token in the rank's ``flags_region``, a lane a
-            rank."""
+            rank (a replicated build's: of token ``owned_index``)."""
             return mailbox.each_lane_poll(
                 flags_region,
-                owned_index * tp_size + fx.min(lane, tp_size - 1),
+                candidate_flag(owned_index, fx.min(lane, tp_size - 1)),
                 lane < tp_size,
             )
+
+        def owned_token(owned_index, rank):
+            """The token of ``rank``'s ``owned_index``-th sampling (a
+            replicated build's: token ``owned_index``)."""
+            if const_expr(replicated):
+                return owned_index
+            return owned_index * tp_size + rank
 
         def sample_owned(owned_index, slot):
             """2. The owner's selection and sampling of its token, its q row
             into every rank's buffer, past every rank's candidates
             (`await_flags`, its outcome in LDS ``slot``), by the token's
             owner CTA: claimed with its first poll, run only where it
-            won."""
-            token_idx = owned_index * tp_size + group_rank
+            won. A replicated build's: every token, on every rank, its q row
+            into the rank's own store."""
+            token_idx = owned_token(owned_index, group_rank)
             token_values = token_inputs(token_idx, params)
-            flags = candidate_flags(owned_index, local_flags)
+            flags = candidate_flags(
+                owned_index, candidate_flags_region(local_base, params)
+            )
             own_position = num_tokens + owned_index
             if await_flags(
                 flags, num_tokens, slot, run_claimed_candidates, own_position
@@ -792,13 +876,32 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
             the token's `token_inputs`."""
             args, group_bases, group_rank = view
             tid, lane, wave, lds, radix = thread
-            token_idx = owned_index * tp_size + group_rank
+            token_idx = owned_token(owned_index, group_rank)
             q_base, cap, temperature, sampled = token_values
             rows_rsrc, head_of = candidate_heads(owned_index, args)
             max_logit, argmax, z = merge_heads(
                 head_of, num_token_blocks, temperature, lane
             )
-            q_row_stores = rank_q_rows(token_idx, view)
+            if const_expr(replicated):
+                # straight into the rank's own store and drafted id
+                q_row_stores = (
+                    step_row_stores(
+                        (
+                            args["q_ids"],
+                            args["q_probs"],
+                            args["q_meta"],
+                            args["num_q_candidates"],
+                        ),
+                        args["out"],
+                        args["out_stride"],
+                        q_base,
+                        args["position"],
+                        token_idx,
+                        int64_out,
+                    ),
+                )
+            else:
+                q_row_stores = rank_q_rows(token_idx, view)
             if sampled & is_finite(max_logit):
                 clear_words(lds.mass.ptr, MASS_WORDS, tid)
                 words = candidate_words(rows_rsrc, tid)
@@ -819,11 +922,22 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
                         args["top_p"],
                     ),
                     q_row_stores,
-                    False,
+                    stores_int64,
                     (lane, wave, lds, tid),
                 )
             else:
-                store_point_mass(argmax, q_base, q_row_stores, False, tid)
+                store_point_mass(argmax, q_base, q_row_stores, stores_int64, tid)
+
+            if const_expr(replicated):
+                # no flag: the q row is this rank's alone; the barrier ahead
+                # of the next task's LDS
+                gpu.barrier()
+            else:
+                publish_q_row(token_idx, group_bases, args, tid)
+
+        def publish_q_row(token_idx, group_bases, args, tid):
+            """The owner's q-row flag of the token into every rank's buffer
+            (`publish`, its barrier ahead of the next task's LDS)."""
 
             def put_all(flag_regions, pair_index, value):
                 for flag_region in flag_regions:
@@ -893,7 +1007,7 @@ def build_across_ranks(int64_out: bool, keys_per_thread: int, tp_size: int):
         # the other word
         task_outcomes = lds.task_outcomes.ptr
         outcome_word = Int32(0)
-        for phase in range_constexpr(3):
+        for phase in range_constexpr(num_phases):
             work_index = cta
             work_count = num_owned if const_expr(phase == 1) else num_tokens
             while work_index < work_count:

@@ -18,6 +18,9 @@ from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
     Q_ROW_WORDS,
     candidate_row_words,
     owned_tokens,
+    replicated_entries,
+    replicated_index,
+    replicated_tokens,
     sample_peer_layout,
 )
 
@@ -35,15 +38,32 @@ def test_the_regions_are_disjoint_whole_cache_lines(
     num_owned = owned_tokens(max_num_tokens, tp_size)
     # every token's owner index within its rank's owned tokens
     assert all(t // tp_size < num_owned for t in range(max_num_tokens))
+    num_replicated = replicated_entries(max_num_tokens, tp_size)
+    # every replicated entry, both halves, within the regions
+    small = replicated_tokens(max_num_tokens)
+    assert all(
+        replicated_index(parity, t, r, tp_size) < num_replicated
+        for parity in (0, 1)
+        for t in range(small)
+        for r in range(tp_size)
+    )
     regions = [
         (0, num_owned * tp_size * PAIR_BYTES),
         (layout.q_row_flags_offset, max_num_tokens * PAIR_BYTES),
-        (layout.claims_offset, (max_num_tokens + num_owned) * CLAIM_BYTES),
+        (layout.replicated_flags_offset, num_replicated * PAIR_BYTES),
+        (
+            layout.claims_offset,
+            max(max_num_tokens + num_owned, 2 * small) * CLAIM_BYTES,
+        ),
         (
             layout.candidates_offset,
             num_owned * tp_size * candidate_row_words(num_rank_blocks) * 4,
         ),
         (layout.q_rows_offset, max_num_tokens * Q_ROW_WORDS * 4),
+        (
+            layout.replicated_rows_offset,
+            num_replicated * candidate_row_words(num_rank_blocks) * 4,
+        ),
     ]
     for (offset, size), (next_offset, _) in itertools.pairwise(regions):
         assert offset % CACHE_LINE_BYTES == 0

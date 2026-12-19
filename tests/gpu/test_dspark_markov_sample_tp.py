@@ -14,7 +14,6 @@ group's: the launch's hand-offs between ranks are the real ones. Each case
 needs a GPU a rank in one process (`multi_gpu`).
 """
 
-import itertools
 import os
 import tempfile
 
@@ -380,18 +379,25 @@ def _widths_worker(tp_rank, tp_size, init_method, out_dir, call, widths):
 #: owned tokens uneven, and past the CTAs the GPU holds at once (each CTA
 #: then taking the tokens a grid apart, `across_ranks_args`).
 WIDTHS = (8, 127, 4097)
+#: Small launch widths: up to `sample_peer_buffer.REPLICATED_MAX_TOKENS`
+#: replicated launches (every rank sampling every token), back to back over
+#: both halves of their regions, then an owner launch of the widest, whose
+#: bits the replicated ones must match.
+SMALL_WIDTHS = (1, 3, 8, 8, 2, 16)
 
 
 @pytest.mark.parametrize(
     "tp_size", [pytest.param(n, marks=pytest.mark.multi_gpu(n)) for n in (2, 8)]
 )
-def test_a_token_stores_and_samples_alike_at_every_width(tp_size):
+@pytest.mark.parametrize("widths", [WIDTHS, SMALL_WIDTHS], ids=["wide", "small"])
+def test_a_token_stores_and_samples_alike_at_every_width(tp_size, widths):
     """The same tokens at the same token indices in launches of each of
-    `WIDTHS`, from one work for the widest: every rank stores and drafts
-    each token the same bits at every width. A greedy token, a token without
-    a destination, a top-k and a top-p token among them."""
+    ``widths``, from one work for the widest: every rank stores and drafts
+    each token the same bits at every width (a replicated launch's and an
+    owner launch's alike). A greedy token, a token without a destination, a
+    top-k and a top-p token among them."""
     vocab_size, position = 4 * 8192, 1
-    max_num_tokens = max(WIDTHS)
+    max_num_tokens = max(widths)
     base, tables, per_token = _inputs(max_num_tokens, vocab_size, 53 + tp_size)
     noise_offset = position * max_num_tokens * vocab_size
     store_num_tokens = 2 * max_num_tokens + 2
@@ -400,7 +406,7 @@ def test_a_token_stores_and_samples_alike_at_every_width(tp_size):
     with tempfile.TemporaryDirectory() as tmp_dir:
         mp.spawn(
             _widths_worker,
-            args=(tp_size, f"file://{tmp_dir}/init", tmp_dir, call, WIDTHS),
+            args=(tp_size, f"file://{tmp_dir}/init", tmp_dir, call, widths),
             nprocs=tp_size,
             join=True,
         )
@@ -409,7 +415,7 @@ def test_a_token_stores_and_samples_alike_at_every_width(tp_size):
             for tp_rank in range(tp_size)
         ]
     for tp_rank, results in enumerate(rank_results[1:], 1):
-        for width_index, num_tokens in enumerate(WIDTHS):
+        for width_index, num_tokens in enumerate(widths):
             assert all(
                 torch.equal(tensor, rank_tensor)
                 for tensor, rank_tensor in zip(
@@ -417,9 +423,9 @@ def test_a_token_stores_and_samples_alike_at_every_width(tp_size):
                 )
             ), (tp_rank, num_tokens)
     q_row_base = per_token[3]
-    for (narrow, narrow_run), (wide, wide_run) in itertools.pairwise(
-        zip(WIDTHS, rank_results[0])
-    ):
+    widest = max(range(len(widths)), key=widths.__getitem__)
+    wide, wide_run = widths[widest], rank_results[0][widest]
+    for narrow, narrow_run in zip(widths, rank_results[0]):
         assert torch.equal(narrow_run[0], wide_run[0][:narrow]), (narrow, wide)
         q_rows = q_row_base[:narrow]
         written = (q_rows[q_rows >= 0] + position).long()

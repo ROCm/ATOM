@@ -275,6 +275,18 @@ def _greedy_ids_agree(all_greedy: bool, spec_decode_metadata) -> bool:
     )
 
 
+def _ratio_ids_agree(ratio_verified: bool) -> bool:
+    """Whether a step verified by the probability ratio
+    (`RejectionSampler.verifies_by_ratio`) already has the same ids on every
+    TP rank: each rank reads the logits bit for bit (the head all-gathers its
+    vocab shards) and the q rows every rank stored alike
+    (`dspark_markov_sample_tp`), with the same Philox step and noise streams,
+    and the verify's kernels count in integers and sum floats in a fixed
+    order -- the reason the spec status is never broadcast. Not under PCP /
+    SP, whose ranks' logits can differ by a near-tie ULP."""
+    return bool(ratio_verified) and not (pcp_is_enabled() or sp_is_enabled())
+
+
 def _tp_ids_need_broadcast(
     *,
     world_size: int,
@@ -284,17 +296,20 @@ def _tp_ids_need_broadcast(
     verify_ids_agree: bool,
     all_greedy: bool,
     spec_decode_metadata,
+    ratio_verified: bool = False,
 ) -> bool:
     """Whether postprocess broadcasts rank 0's sampled ids over the TP group:
     the ids feed the next forward (`_needs_id_sync`) and the ranks do not
     already hold the same ids. They do on an overridden step (``served``: its
     broadcast would also wait for the work it queued after them), on a verify
     head's step that says so (``VerifyHead.ids_agree``: picked over every
-    rank's vocab shard alike) and on an all-greedy step (`_greedy_ids_agree`)."""
+    rank's vocab shard alike), on an all-greedy step (`_greedy_ids_agree`) and
+    on a step verified by the probability ratio (`_ratio_ids_agree`)."""
     ids_agree = (
         served
         or verify_ids_agree
         or _greedy_ids_agree(all_greedy, spec_decode_metadata)
+        or _ratio_ids_agree(ratio_verified)
     )
     return world_size > 1 and _needs_id_sync(is_deferred_out, has_drafter, ids_agree)
 
@@ -4207,6 +4222,9 @@ class ModelRunner:
         bs = batch.total_seqs_num
         verified, logits = lm_head_output
         any_greedy = _any_greedy(batch, all_greedy)
+        # Set where the rejection sampler verifies this step by the
+        # probability ratio (`_ratio_ids_agree`).
+        ratio_verified = False
         # Keep probability payloads available on every participating rank.
         need_logprobs = batch.any_logprobs
         logprob_snapshot = None
@@ -4266,6 +4284,9 @@ class ModelRunner:
             spec_counts = spec_status[:2]
         else:
             assert logits is not None
+            ratio_verified = RejectionSampler.verifies_by_ratio(
+                all_greedy, _draft_lossless(self)
+            )
             sampled_tokens, spec_status = self.rejection_sampler.verify(
                 spec_decode_metadata,
                 logits,
@@ -4312,6 +4333,7 @@ class ModelRunner:
             verify_ids_agree=verified is not None and self.verify_head.ids_agree,
             all_greedy=all_greedy,
             spec_decode_metadata=spec_decode_metadata,
+            ratio_verified=ratio_verified,
         ):
             sampled_tokens = get_tp_group().broadcast(sampled_tokens, src=0)
 
