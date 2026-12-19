@@ -383,6 +383,15 @@ class CoordinatedStoreMixin:
         held = self._coord_held.pop(digest, None)
         if held is None:
             return
+        if digest not in self._coord_writing:
+            # Leaving HBM with no copy known in the Store: lost from both tiers
+            # unless another server holds or wrote it. Known only from a belief
+            # older than `_STORED_TRUST_S`, it may be lost too.
+            at = self._coord_stored.get(digest, -1.0)
+            if at is None or at < 0:
+                self.coordinator_stats["evicted_unwritten"] += 1
+            elif time.monotonic() - at >= _STORED_TRUST_S:
+                self.coordinator_stats["evicted_stale_stored"] += 1
         for block_hash in held.hashes:
             owners = self._coord_by_block.get(block_hash)
             if owners is not None:

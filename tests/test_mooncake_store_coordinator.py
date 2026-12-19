@@ -1833,3 +1833,25 @@ def test_deletes_wait_for_store_pressure():
     driver.run_until(800.0)
     assert not driver.core.under_pressure(driver.now)
     assert driver.core.stats["pressure_on"] == 1
+
+
+def test_an_eviction_of_a_chunk_never_written_is_counted():
+    """[STORE-COORD-MEMBER] evicted_unwritten: a held chunk leaves HBM with no
+    copy known in the Store (never written, no SKIP or STORED); one known
+    stored only long ago counts as evicted_stale_stored; one known stored
+    recently, or being written, counts in neither."""
+    import time as time_mod
+
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0")
+    seq = _finish(p0, m0, list(range(32)))
+    unwritten, stale, fresh, writing = _digests(seq, 0, 4)
+    p0._coord_known_stored(stale)
+    p0._coord_stored[stale] = time_mod.monotonic() - 2 * coordinated_mod._STORED_TRUST_S
+    p0._coord_known_stored(fresh)
+    p0._coord_writing.add(writing)
+    for digest in (unwritten, stale, fresh, writing):
+        p0._coord_evict(digest)
+    assert p0.coordinator_stats["evicted_unwritten"] == 1
+    assert p0.coordinator_stats["evicted_stale_stored"] == 1
+    assert p0.coordinator_stats["evicted"] == 4
