@@ -60,6 +60,7 @@ from atom.models.dspark_draft import (
     VocabShard,
     concat_linears,
 )
+from atom.mono.runtime.collectives import custom_gather_ok
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
@@ -258,7 +259,8 @@ def _markov_pick_block(
     Without ``keep_embeds`` (no confidence head reads them) every position
     writes its rows to one scratch column and the second value is None."""
     B, T, _ = base_logits.shape
-    use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+    # aiter's custom gather only where the group has it (it is off across hosts)
+    use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER and custom_gather_ok(group)
     # Position k's id lands in column k and is position k + 1's previous
     # id; position 0 reads the anchors where they are, not a copy of them.
     out_ids = anchor_ids.new_empty(B, T)
