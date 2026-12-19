@@ -101,9 +101,7 @@ class DPSyncResult:
 _SHM_VERIFY_CALLS = [0]
 
 
-def _gloo_all_gather(
-    local: torch.Tensor, dp_size: int, dp_group
-) -> list[torch.Tensor]:
+def _gloo_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> list[torch.Tensor]:
     gathered = [
         torch.empty(local.numel(), dtype=torch.int32, device="cpu")
         for _ in range(dp_size)

@@ -214,6 +214,18 @@ def _dp_sync_interval_env() -> int | None:
         return None
 
 
+def _dp_sync_timeout_s_env() -> int:
+    raw = os.getenv("ATOM_DP_SYNC_TIMEOUT_S", "").strip()
+    if not raw:
+        return 120
+    try:
+        val = int(raw)
+    except ValueError:
+        logger.warning("Invalid ATOM_DP_SYNC_TIMEOUT_S=%r; using default 120s", raw)
+        return 120
+    return max(1, val)
+
+
 environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS", 0
@@ -1389,7 +1401,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SYNC_BACKEND": lambda: os.getenv("ATOM_DP_SYNC_BACKEND", "auto").lower(),
     # Debug: every N shm DP metadata syncs also run a gloo all_gather and raise
     # on any mismatch (0 = off).
-    "ATOM_DP_SYNC_VERIFY": lambda: int(os.getenv("ATOM_DP_SYNC_VERIFY", "0")),
+    "ATOM_DP_SYNC_VERIFY": lambda: _int_env("ATOM_DP_SYNC_VERIFY", 0),
+    # Timeout in seconds for lock-free /dev/shm and hierarchical DP sync
+    # collectives (defensively parsed, clamped to >= 1).
+    "ATOM_DP_SYNC_TIMEOUT_S": _dp_sync_timeout_s_env,
+    # Explicit non-loopback IPv4 address for multi-node hierarchical DP sync
+    # node leaders to bind their TCP_NODELAY mesh listener on.
+    "ATOM_DP_SYNC_LEADER_IP": lambda: os.getenv("ATOM_DP_SYNC_LEADER_IP", "").strip(),
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
     # case — TP>1, DP off, prefill, ragged/draft rows — falls back to the

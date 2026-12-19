@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 // Lock-Free Cache-Line-Aligned /dev/shm + 2-Level Hierarchical DP Consensus
 #define _GNU_SOURCE
 #include <errno.h>

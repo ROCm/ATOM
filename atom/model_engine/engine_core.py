@@ -1650,11 +1650,11 @@ class DPEngineCoreProc(EngineCore):
 
             exp_val = dp_id if slot and time.time() >= slot[2]["deadline"] else 0
             chan = None
-            if (
-                getattr(envs, "ATOM_DP_SYNC_BACKEND", "auto")
-                in ("auto", "shm", "hier")
-                and is_real_process_group(self.dp_group)
-            ):
+            if getattr(envs, "ATOM_DP_SYNC_BACKEND", "auto") in (
+                "auto",
+                "shm",
+                "hier",
+            ) and is_real_process_group(self.dp_group):
                 chan = try_get_shm_dp_channel("engine_state", self.dp_group)
 
             if chan is not None:
