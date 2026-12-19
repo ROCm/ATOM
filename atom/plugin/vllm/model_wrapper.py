@@ -878,7 +878,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                     put(model, attr, getattr(holder, attr))
 
         if refresh or not hasattr(self, "lm_head"):
-            holder = first_holder("lm_head", skip_outer_alias=refresh)
+            holder = first_holder("lm_head")
             if holder is not None:
                 put(self, "lm_head", holder.lm_head)
 
@@ -1453,8 +1453,9 @@ def _remap_loaded_weight_names(
     }
     remapped = {name for name in loaded_weights if name not in orig_params}
     for name, param in installed_model.named_parameters():
-        if id(param) in loaded_param_ids:
-            remapped.add(f"{prefix}{name}")
+        full_name = f"{prefix}{name}"
+        if id(param) in loaded_param_ids or full_name in loaded_weights:
+            remapped.add(full_name)
     return remapped
 
 
@@ -1465,7 +1466,10 @@ class ATOMForConditionalGeneration(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
-        return self._load_and_install_model(lambda: self.model.load_weights(weights))
+        return self._load_and_install_model(
+            lambda: self.model.load_weights(weights),
+            is_draft=self._is_standalone_draft,
+        )
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

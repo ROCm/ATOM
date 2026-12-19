@@ -586,6 +586,10 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             if extensions.loaded_extensions():
                 if installed is not orig_model:
                     self.model = installed
+                    if hasattr(installed, "start_layer"):
+                        self.start_layer = installed.start_layer
+                    if hasattr(installed, "end_layer"):
+                        self.end_layer = installed.end_layer
                     if self.atom_tbo_wrapper is not None:
                         self.atom_tbo_wrapper = SGLangPluginUBatchWrapper(installed)
                 self._rebind_logits_head(self.model)

@@ -670,6 +670,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.model = InnerLM()
             self.atom_config = mod_cfg
             self._metadata_builder = None
+            self._is_standalone_draft = False
             self.is_mtp = False
             self.is_eagle3 = False
 
@@ -723,6 +724,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.model = ChildLM()
             self.atom_config = inplace_cfg
             self._metadata_builder = None
+            self._is_standalone_draft = False
             self.is_mtp = False
             self.is_eagle3 = False
 
@@ -999,11 +1001,64 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     # Initial mirror (as __init__ runs) puts stale non-module aliases on model & owner.
     mtp_t_owner._expose_spec_decode_attrs()
     assert mtp_t_model.embed_tokens is not new_mtp_embed
-    mw.ATOMModelBase._load_and_install_model(
+    remapped_mtp = mw.ATOMModelBase._load_and_install_model(
         mtp_t_owner, lambda: {"model.lm_head.weight"}
     )
     assert mtp_t_owner.lm_head is new_mtp_head
     assert mtp_t_model.embed_tokens is new_mtp_embed
+    # In-place module replacement keeping the same parameter name preserves loaded record.
+    assert remapped_mtp == {"model.lm_head.weight"}
+
+    # 5c. DeepSeek-V4 style inner.head -> model.lm_head -> self.lm_head refresh.
+    class V4HeadBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Linear(2, 2, bias=False)
+            self.head = nn.Linear(2, 2, bias=False)
+
+    class V4HeadModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = V4HeadBackbone()
+
+    new_v4_head = nn.Linear(2, 2, bias=False)
+    _register_fake_installer(
+        monkeypatch,
+        "FakeVllmV4Head",
+        lambda m, c, d, *, metadata_builder=None: (
+            setattr(m.model, "head", new_v4_head),
+            m,
+        )[1],
+    )
+    v4h_model = V4HeadModel()
+    v4h_owner = types.SimpleNamespace(
+        model=v4h_model,
+        atom_config=types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(architectures=["FakeVllmV4Head"])
+        ),
+        _metadata_builder=None,
+        model_arch="FakeVllmV4Head",
+        supports_eagle3=False,
+        is_eagle3=False,
+        is_mtp=True,
+        is_spec_draft_model=False,
+        is_dspark=False,
+        _WEIGHT_SHARED_ATTRS=mw.ATOMModelBase._WEIGHT_SHARED_ATTRS,
+        _INNER_MODEL_ATTRS=mw.ATOMModelBase._INNER_MODEL_ATTRS,
+    )
+    v4h_owner._inner_model_chain = types.MethodType(
+        mw.ATOMModelBase._inner_model_chain, v4h_owner
+    )
+    v4h_owner._expose_spec_decode_attrs = types.MethodType(
+        mw.ATOMModelBase._expose_spec_decode_attrs, v4h_owner
+    )
+    v4h_owner._expose_spec_decode_attrs()
+    assert v4h_owner.lm_head is not new_v4_head
+    mw.ATOMModelBase._load_and_install_model(
+        v4h_owner, lambda: {"model.model.head.weight"}
+    )
+    assert v4h_model.lm_head is new_v4_head
+    assert v4h_owner.lm_head is new_v4_head
 
     # 6. DeepSeek-V4 proxy._atom_v4_bind reads self.model dynamically so
     # post-load model replacement binds the installed model, not the pre-install one.
