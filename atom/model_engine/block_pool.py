@@ -515,6 +515,35 @@ class BlockPool(KVBlockPool):
                 return block_id
         return -1
 
+    def append_fresh(
+        self, table: array.array, count: int, require_unit: Callable[[], None]
+    ) -> None:
+        """Append fresh blocks in pop order, one PAGE decision per block.
+
+        A checkpoint can become the next victim midway through a prefix.
+        Check before each pop and expose each claim to the table immediately,
+        just as the single-block path does.
+        """
+        # Preserve subclass hooks (including queue retention) and SLRU.
+        if type(self) is not BlockPool or self.cache_policy != "lru":
+            return super().append_fresh(table, count, require_unit)
+        take, blocks, use = self._take_free, self.blocks, self._used.add
+        append = table.append
+        for _ in range(count):
+            require_unit()
+            i = take()
+            if i < 0:
+                raise AssertionError("No free blocks available")
+            block = blocks[i]
+            assert block.ref_count == 0
+            # _take_free already unlinked the ID. A vacant LRU block has
+            # neither a hash nor protected membership to clear.
+            if block.hash != -1 and self._unindex(i):
+                self.blocks_evicted += 1
+            block.reset()
+            use(i)
+            append(i)
+
     def pop(self) -> int:
         block_id = self._take_free()
         if block_id < 0:

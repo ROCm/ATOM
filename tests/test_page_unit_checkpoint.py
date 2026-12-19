@@ -886,6 +886,24 @@ class TestOneLruWithCachedBlocks:
         while pool.num_free - pool.num_reusable_free:
             pool.allocate(pool.pop())
 
+    def test_fresh_batch_reconsiders_the_checkpoint_after_each_pop(self):
+        pool, store = make_store(num_units=12)
+        cold = self.cache_block(pool, 7)
+        ready(store, 101)
+        warm = self.cache_block(pool, 8)
+        self.fill_vacant(pool)
+
+        def require_unit():
+            assert store.ensure_free_units(1)
+
+        table = array.array("i")
+        pool.append_fresh(table, 4, require_unit)
+        assert table[0] == cold
+        assert store.lookup(101) == -1
+        assert store.evictions == 1
+        assert pool.lookup(8) == warm
+        assert len(set(table)) == 4
+
     def test_a_colder_checkpoint_goes_before_a_cached_block(self):
         pool, store = make_store(num_units=10)
         ready(store, 101)  # used at t=1..

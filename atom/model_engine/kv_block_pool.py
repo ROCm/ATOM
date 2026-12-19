@@ -148,6 +148,16 @@ class KVBlockPool(ABC):
     def allocate(self, block_id: int) -> Block:
         """Take `block_id` (from `pop`) for fresh content, evicting what it held."""
 
+    def append_fresh(
+        self, table: array.array, count: int, require_unit: Callable[[], None]
+    ) -> None:
+        """Claim and append in order. A failed check leaves prior claims visible."""
+        for _ in range(count):
+            require_unit()
+            block_id = self.pop()
+            self.allocate(block_id)
+            table.append(block_id)
+
     @abstractmethod
     def claim(self, block_id: int) -> Block:
         """Take a share of `block_id` for the content it already holds."""

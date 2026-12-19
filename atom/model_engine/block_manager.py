@@ -745,11 +745,14 @@ class BlockManager:
         frees). Under contention the reachable outcome is a refused admission
         or a skipped decode, not this.
         """
-        if not self._ensure_page_units(1):
-            raise AssertionError("No PAGE unit available for a fresh KV block")
+        self._require_page_unit()
         block_id = self.kv.pop()
         self.kv.allocate(block_id)
         return block_id
+
+    def _require_page_unit(self) -> None:
+        if not self._ensure_page_units(1):
+            raise AssertionError("No PAGE unit available for a fresh KV block")
 
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
         """Make this seq's claimed canonical prefix private, in place.
@@ -2238,9 +2241,10 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
-        for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block())
+        count = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        self.kv.prepare(count)
+        if count:
+            self.kv.append_fresh(seq.block_table, count, self._require_page_unit)
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the
