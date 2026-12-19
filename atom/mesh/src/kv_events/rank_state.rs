@@ -32,6 +32,9 @@ pub enum Admit {
 
 #[derive(Debug, Clone, Default)]
 pub struct RankState {
+    /// The stream's seq 0 holds events, as a vLLM publisher's, and is not only a startup
+    /// `AllBlocksCleared`, as ATOM's.
+    first_batch_holds_events: bool,
     /// The seq after the last batch applied; None before a stream's first, and after a lost
     /// connection or a restart.
     next: Option<u64>,
@@ -43,6 +46,15 @@ pub struct RankState {
 }
 
 impl RankState {
+    /// Of a stream whose seq 0 holds events where `first_batch_holds_events`: joined at seq
+    /// 1, it has missed them.
+    pub fn of_stream(first_batch_holds_events: bool) -> Self {
+        Self {
+            first_batch_holds_events,
+            ..Self::default()
+        }
+    }
+
     pub fn trust(&self) -> Trust {
         self.trust
     }
@@ -73,9 +85,11 @@ impl RankState {
             self.stale = true;
         }
         // seq 0 of an ATOM stream is only the publisher's startup AllBlocksCleared, so a
-        // stream joined at seq 1 has missed nothing.
+        // stream joined at seq 1 has missed nothing. A vLLM publisher sends no such clear:
+        // its seq 0 holds its first events.
+        let joined_whole = seq == 0 || (seq == 1 && !self.first_batch_holds_events);
         let (from, complete) = match self.next {
-            None => (0, seq <= 1),
+            None => (0, joined_whole),
             Some(next) => (next, seq == next),
         };
         if !complete && !clears {
@@ -149,6 +163,22 @@ mod tests {
         connection lost before a batch   | D, 3 missing 0 apply                     | partial
     "#;
 
+    /// The same of a stream whose seq 0 holds events, as a vLLM publisher's: what differs
+    /// is a stream joined, or seen again after a restart or a lost connection, at seq 1.
+    const FIRST_BATCH_HOLDS_EVENTS: &str = r#"
+        joined at seq 0                  | 0 apply                                  | exact
+        joined at seq 1                  | 1 missing 0 apply                        | partial
+        joined at seq 1, replayed        | 1 missing 0, 0 apply, 1 apply, 1 dup     | exact
+        joined at seq 1, seq 0 not kept  | 1 missing 0, 1 missing 0 apply, 1 dup    | partial
+        joined at seq 1, which clears    | 1C apply                                 | exact
+        from seq 0 in order              | 0 apply, 1 apply, 2 apply                | exact
+        restart seen at seq 0            | 0 apply, 1 apply, 0@2 clear              | exact
+        restart seen at seq 1            | 0 apply, 1 apply, 2 apply, 1@3 missing 0 clear | partial
+        restart seen at seq 1, replayed  | 0 apply, 1 apply, 2 apply, 1@4 missing 0, 0@3 clear, 1@4 apply, 1@4 dup | exact
+        connection lost, then seq 0      | 0 apply, 1 apply, D, 0 clear             | exact
+        connection lost, then seq 1      | 0 apply, 1 apply, D, 1 missing 0 clear   | partial
+    "#;
+
     fn name(admit: Admit) -> String {
         match admit {
             Admit::Apply => "apply".into(),
@@ -160,12 +190,19 @@ mod tests {
 
     #[test]
     fn batches_are_admitted_by_sequence() {
-        for row in TABLE.lines().filter(|row| !row.trim().is_empty()) {
+        admitted("seq 0 a startup clear", TABLE, false);
+        admitted("seq 0 holds events", FIRST_BATCH_HOLDS_EVENTS, true);
+    }
+
+    /// Every row of `table`, named `stream` when one fails, holds of a stream whose seq 0
+    /// holds events or not.
+    fn admitted(stream: &str, table: &str, first_batch_holds_events: bool) {
+        for row in table.lines().filter(|row| !row.trim().is_empty()) {
             let [row_name, steps, trust] = row.split('|').map(str::trim).collect::<Vec<_>>()[..]
             else {
                 panic!("bad row {row:?}");
             };
-            let mut state = RankState::default();
+            let mut state = RankState::of_stream(first_batch_holds_events);
             for step in steps.split(", ") {
                 if step == "D" {
                     state.disconnected();
@@ -180,12 +217,12 @@ mod tests {
                 if got.starts_with("missing") && want.split(' ').count() == 3 {
                     got = format!("{got} {}", name(state.lose(seq, ts)));
                 }
-                assert_eq!(got, want, "{row_name}: {step}");
+                assert_eq!(got, want, "{stream}: {row_name}: {step}");
             }
             assert_eq!(
                 format!("{:?}", state.trust()).to_lowercase(),
                 trust,
-                "{row_name}"
+                "{stream}: {row_name}"
             );
         }
     }

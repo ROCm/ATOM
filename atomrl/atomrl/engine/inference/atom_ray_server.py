@@ -298,7 +298,7 @@ class ATOMRayServer:
                     key,
                     params.pop(key),
                 )
-        if params:
+        if params and logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "ATOM rollout dropping unsupported sampling params: %s", sorted(params)
             )
