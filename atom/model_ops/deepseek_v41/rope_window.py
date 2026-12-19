@@ -671,12 +671,52 @@ def rope_quant_window(
     )
     fp8_heads = 1 if query_fp8 is None else _fp8_heads(tokens, heads, query.device)
     query_programs = 1 if head_block else heads // fp8_heads
-    kernel, history = (
-        (_rope_window_kernel, ())
-        if prefill_history is None
-        else (_rope_window_snapshot_kernel, (*prefill_history, step.swa_cached_until))
-    )
-    kernel[(tokens * (query_programs + kv_half),)](
+    if prefill_history is not None:
+        # The fused prefill producer: always a KV half into planar `ring` rows.
+        _rope_window_snapshot_kernel[(tokens * (query_programs + 1),)](
+            query,
+            kv,
+            cos,
+            sin,
+            positions,
+            qat,
+            values,
+            scales.view(torch.uint8),
+            values.stride(-2),
+            scales.stride(-2),
+            query_values,
+            None if query_scales is None else query_scales.view(torch.uint8),
+            pool,
+            pool_scale,
+            *prefill_history,
+            step.swa_cached_until,
+            step.batch_ids,
+            step.cu_seqlens_q,
+            step.slots,
+            window.ring_start,
+            kv.stride(0),
+            tokens,
+            HEADS=heads,
+            D=dim,
+            ROPE=rope_dim,
+            RING_SLOTS=window.ring_slots,
+            SLOT_ROWS=window.slot_rows,
+            RING_STRIDE=window.ring_stride,
+            RUN_ROWS=window.run_rows,
+            PLANAR_RING=planar_ring,
+            EMIT_QAT=qat is not None,
+            EMIT_PACKED=True,
+            EMIT_QUERY_FP8=query_fp8 is not None,
+            WRITE_RING=True,
+            HEAD_BLOCK=head_block,
+            FP8_HEADS=fp8_heads,
+            QUERY_PROGRAMS=query_programs,
+            num_warps=(
+                2 if fp8_heads > 1 else max(1, dim * query.element_size() // (64 * 16))
+            ),
+        )
+        return
+    _rope_window_kernel[(tokens * (query_programs + kv_half),)](
         query,
         kv if kv_half else query,
         cos,
@@ -691,7 +731,6 @@ def rope_quant_window(
         None if query_scales is None else query_scales.view(torch.uint8),
         pool,
         pool_scale,
-        *history,
         None if step is None else step.batch_ids,
         None if step is None else step.cu_seqlens_q,
         None if step is None else step.slots,
@@ -1137,15 +1176,51 @@ def norm_rope_quant_window(
     if split_q:
         block_kq //= 2
     lanes = 2 if tokens < lanes_below else 1
-    kernel, history = (
-        (_norm_rope_window_kernel, ())
-        if prefill_history is None
-        else (
-            _norm_rope_window_snapshot_kernel,
-            (*prefill_history, step.swa_cached_until),
+    if prefill_history is not None:
+        _norm_rope_window_snapshot_kernel[(tokens, lanes)](
+            q,
+            kv,
+            q_norm.weight,
+            kv_norm.weight,
+            q_values,
+            q_scales.view(torch.uint8),
+            cos,
+            sin,
+            positions,
+            values,
+            scales.view(torch.uint8),
+            values.stride(-2),
+            scales.stride(-2),
+            pool,
+            pool_scale,
+            *prefill_history,
+            step.swa_cached_until,
+            step.batch_ids,
+            step.cu_seqlens_q,
+            step.slots,
+            window.ring_start,
+            q.stride(0),
+            kv.stride(0),
+            q_norm.eps,
+            kv_norm.eps,
+            KQ=q_dim,
+            BLOCK_KQ=block_kq,
+            SPLIT_Q=split_q,
+            Q_AMAX_FLOOR=q_amax_floor,
+            D=dim,
+            ROPE=rope_dim,
+            RING_SLOTS=window.ring_slots,
+            SLOT_ROWS=window.slot_rows,
+            RING_STRIDE=window.ring_stride,
+            RUN_ROWS=window.run_rows,
+            EMIT_PACKED=True,
+            WRITE_RING=True,
+            PLANAR_RING=planar_ring,
+            LANES=lanes,
+            num_warps=short_warps if tokens < split_from else 1,
         )
-    )
-    kernel[(tokens, lanes)](
+        return q_values, q_scales
+    _norm_rope_window_kernel[(tokens, lanes)](
         q,
         kv,
         q_norm.weight,
@@ -1161,7 +1236,6 @@ def norm_rope_quant_window(
         0 if scales is None else scales.stride(-2),
         pool,
         pool_scale,
-        *history,
         None if step is None else step.batch_ids,
         None if step is None else step.cu_seqlens_q,
         None if step is None else step.slots,
