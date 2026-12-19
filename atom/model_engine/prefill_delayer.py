@@ -523,6 +523,8 @@ class PrefillDelayer:
         "_prev_running_dec",
         # buffer / episode state
         "_ramp_done",
+        "_rearm_target",
+        "_rearm_reason",
         "_rank",
         "_reduce_buf",
         "_reduce_np",
@@ -753,6 +755,11 @@ class PrefillDelayer:
         self._first = True
         self._decode_interval_remaining = 0
         self._ramp_done = False
+        target = int(os.getenv("ATOM_PREFILL_REARM_TARGET", "0"))
+        self._rearm_target = target * dp_size if (
+            self.prefill_ramp and admit_policy == "interval" and dp_size > 1
+        ) else 0
+        self._rearm_reason = None
         self._prefill_executed_since_last_decision = False
         self._prefill_only_since_last_decision = False
 
@@ -1132,7 +1139,29 @@ class PrefillDelayer:
             self._reset()
             return True
 
-        if self.prefill_ramp:
+        if self._rearm_target > 0:
+            if any_kv_high:
+                reason = "kv_high"
+            elif g_running_dec >= self._rearm_target:
+                reason = "target"
+            elif n_full * 4 < self.dp_size * 3:
+                reason = "low_backlog"
+            else:
+                reason = "active"
+            if reason != self._rearm_reason:
+                self._rearm_reason = reason
+                if self._rank == 0:
+                    logger.info(
+                        "[Rearm] state=%s running=%d target=%d full=%d pending=%d",
+                        reason, g_running_dec, self._rearm_target, n_full, g_pending,
+                    )
+            if reason == "active" and (
+                not g_running_dec
+                or self._decode_interval_remaining < self.prefill_decode_interval
+            ):
+                self._decode_interval_remaining = 0
+                return self._fire("ramp", g_pending)
+        elif self.prefill_ramp:
             # The initial ramp ends once a rank reports no full chunk, or KV
             # runs high; it re-arms once the group has no decode.
             if g_running_dec == 0:

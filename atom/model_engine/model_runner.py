@@ -948,6 +948,15 @@ def _step_timer(method):
                 st[last[1] + "_per_ms"] += per
                 st[last[1] + "_per_n"] += 1
         npf = batch.total_seqs_num_prefill
+        if not npf and batch.total_seqs_num_decode:
+            if not hasattr(self, '_tpr_log'):
+                self._tpr_log = open(
+                    f'tpr_{self.rank_name}.csv', 'w', buffering=1, encoding='ascii'
+                )
+            self._tpr_log.write(
+                f'{time.time():.6f},{batch.total_seqs_num_decode},'
+                f'{batch.total_tokens_num_decode}\n'
+            )
         in_pf[0] = npf > 0
         try:
             out = method(self, *args, **kwargs)

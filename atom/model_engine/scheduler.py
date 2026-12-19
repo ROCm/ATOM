@@ -24,6 +24,7 @@ import functools
 import itertools
 import logging
 import math
+import os
 import struct
 import threading
 import time
@@ -1002,6 +1003,10 @@ class Scheduler:
         # rank has no bucket to yield its decode to.
         self.prefill_token_graphs = prefill_token_graphs
         self.max_num_seqs = config.max_num_seqs
+        seq_cap = int(os.getenv("ATOM_SCHEDULER_SEQ_CAP", "0"))
+        if seq_cap > 0:
+            self.max_num_seqs = min(self.max_num_seqs, seq_cap)
+            logger.info("Scheduler sequence cap: %d", self.max_num_seqs)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self._unreserved_prefill_limits = PrefillLimits(self.max_num_batched_tokens)
         # DP prefill cost balancing, on whenever DP attention runs more than
