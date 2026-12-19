@@ -633,6 +633,8 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
 
     runner.capture_cudagraph()
     assert runner._recapture.graphs_failed is None and runner.graphs_off is False
+    assert runner._recapture.pool_resident is True
+    assert isinstance(runner._recapture.graph_pool_bytes, int)
     runner.warmup_kv_cache.assert_called_once_with()
     # The torch cap, lifted while capturing, then set: the profiled peak, less
     # the primed cache capture left free.

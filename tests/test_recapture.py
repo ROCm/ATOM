@@ -1678,11 +1678,17 @@ def test_failed_recapture_resets_capture_sizes_np_and_mixed_refusal_wedge_keeps_
     assert report["status"] == "failed"
     assert runner.capture_sizes_np.tolist() == [0]
 
-    # A poisoned H2D owner after a dropped capture must surface as wedged (restart required).
-    runner2 = _runner(model_runner, monkeypatch, fail=RuntimeError("h2d boom"))
-    runner2.h2d_owner = SimpleNamespace(_state="failed")
+    # A poisoned H2D owner AFTER a dropped capture (not pre-poisoned before
+    # preflight) must release graphs and surface as wedged (restart required).
+    runner2 = _runner(model_runner, monkeypatch)
+
+    def poison_during_capture(profile=False):
+        runner2.h2d_owner._state = "failed"
+        raise RuntimeError("h2d boom")
+
+    runner2.capture_cudagraph = poison_during_capture
     report2 = model_runner.ModelRunner.recapture_graphs(runner2)
-    assert report2["status"] == "wedged"
+    assert runner2.released >= 1 and report2["status"] == "wedged"
 
     # Mixed DP outcome (one engine refused, peer wedged) keeps the drain hold and
     # returns restart_required=True instead of raising RuntimeError and lifting the hold.
@@ -2054,17 +2060,16 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     rep_pre = model_runner.ModelRunner.recapture_graphs(r_pre)
     assert rep_pre["status"] == "refused" and "_Unlisted" in rep_pre["error"]
 
-    # (c) Utility release_held_kv raising _Unlisted returns refused (passes blocked to ranks).
+    # (c) Utility release_held_kv raising _Unlisted forwards blocked reason and returns refused.
     eng_kv = _engine(_idle())
     eng_kv.scheduler.release_held_kv = lambda: (_ for _ in ()).throw(
         _Unlisted("kv release boom")
     )
-    h_kv = _handler(
-        eng_kv,
-        _Runners(_rank("refused", error="kv release boom", graphs="unchanged")),
-    )
+    kv_runners = _Runners(_rank("refused", error="kv release boom", graphs="unchanged"))
+    h_kv = _handler(eng_kv, kv_runners)
     reply_kv = h_kv._handle_recapture({"args": {}})
     assert reply_kv["result"]["status"] == "refused"
+    assert kv_runners.calls and "kv release boom" in kv_runners.calls[0][1].args[0]
 
     # (d) Utility utility_rpc raising _Unlisted (e.g. ZMQError) returns wedged instead of crashing.
     class _FailingMgr:
@@ -2075,6 +2080,48 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     reply_rpc = h_rpc._handle_recapture({"args": {}})
     assert reply_rpc["result"]["status"] == "wedged"
     assert reply_rpc["result"]["restart_required"] is True
+
+    # (e) BaseException (KeyboardInterrupt) in preflight and capture casts 'no'
+    # vote and propagates (not swallowed); BaseException in collective propagates too.
+    pre_world = _World()
+    r_kb_pre = _runner(model_runner, monkeypatch, world=pre_world)
+    r_kb_pre._recapture.check_can_recapture = lambda _r: (_ for _ in ()).throw(
+        KeyboardInterrupt("ctrl-c preflight")
+    )
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c preflight"):
+        model_runner.ModelRunner.recapture_graphs(r_kb_pre)
+    assert pre_world.agree == [False]
+
+    cap_world = _World()
+    r_kb_cap = _runner(model_runner, monkeypatch, world=cap_world)
+    r_kb_cap.capture_cudagraph = lambda profile=False: (_ for _ in ()).throw(
+        KeyboardInterrupt("ctrl-c capture")
+    )
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c capture"):
+        model_runner.ModelRunner.recapture_graphs(r_kb_cap)
+    assert cap_world.agree == [True, True, False]
+
+    # KeyboardInterrupt inside agreement collective propagates (not swallowed into wedged).
+    kb_coll_world = SimpleNamespace(
+        group="world",
+        group_agree=lambda ok, g: (_ for _ in ()).throw(
+            KeyboardInterrupt("ctrl-c gloo")
+        ),
+        group_max_each=lambda vals, g: tuple(vals),
+    )
+    r_kb_coll = _runner(model_runner, monkeypatch, world=kb_coll_world)
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c gloo"):
+        model_runner.ModelRunner.recapture_graphs(r_kb_coll)
+
+    # Unlisted Exception inside _agree / _max_each converts to _AgreementBroken -> wedged.
+    unlisted_coll_world = SimpleNamespace(
+        group="world",
+        group_agree=lambda ok, g: (_ for _ in ()).throw(_Unlisted("custom transport")),
+        group_max_each=lambda vals, g: tuple(vals),
+    )
+    r_unl_coll = _runner(model_runner, monkeypatch, world=unlisted_coll_world)
+    rep_unl_coll = model_runner.ModelRunner.recapture_graphs(r_unl_coll)
+    assert rep_unl_coll["status"] == "wedged"
 
 
 def test_pool_resident_not_double_counted_after_failed_recapture_and_wake_restores_graphs(
@@ -2107,12 +2154,13 @@ def test_pool_resident_not_double_counted_after_failed_recapture_and_wake_restor
     rep2 = model_runner.ModelRunner.recapture_graphs(runner)
     assert rep2["status"] == "refused" and "needed" in rep2["error"]
 
-    # Rollout sleep/wake (or any successful capture) clears graphs_failed and restores
-    # graphs_off = enforce_eager (False) and pool_resident = True.
-    runner._recapture.mark_capture_succeeded(runner, 4 * gib)
+    # Rollout sleep/wake (or any successful capture) clears graphs_failed,
+    # restores graphs_off = enforce_eager (False), records pool bytes, and sets pool_resident.
+    runner._recapture.mark_capture_succeeded(runner, 6 * gib)
     assert runner._recapture.graphs_failed is None
     assert runner.graphs_off is False
     assert runner._recapture.pool_resident is True
+    assert runner._recapture.graph_pool_bytes == 6 * gib
 
 
 def test_voter_agreement_broken_prevents_revote_on_subsequent_error(monkeypatch):

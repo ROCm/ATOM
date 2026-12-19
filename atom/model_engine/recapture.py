@@ -47,16 +47,22 @@ class CaptureVoter:
     def _agree(self, ok: bool) -> bool:
         try:
             return group_agree(ok, self.group)
-        except BaseException as exc:
+        except Exception as exc:
             self.agreement_broken = True
             raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
+        except BaseException:
+            self.agreement_broken = True
+            raise
 
     def _max_each(self, values: tuple[int, ...]) -> tuple[int, ...]:
         try:
             return group_max_each(values, self.group)
-        except BaseException as exc:
+        except Exception as exc:
             self.agreement_broken = True
             raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
+        except BaseException:
+            self.agreement_broken = True
+            raise
 
     def vote(self) -> None:
         """Cast this rank's vote before a collective; raises on every rank
@@ -220,6 +226,11 @@ class RunnerRecapture:
                         f"[{runner.rank_name}] recapture preflight refused"
                     )
                     voter.failure = exc
+                except BaseException as exc:
+                    voter.failure = exc
+                    if voter.group is not None and not voter.agreement_broken:
+                        voter._agree(False)
+                    raise
                 if not voter._agree(voter.failure is None):
                     preflight_refused = True
                     raise voter.failure or RuntimeError("a peer rank cannot capture")
