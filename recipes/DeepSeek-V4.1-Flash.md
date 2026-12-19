@@ -350,10 +350,16 @@ It replaces the target forward, the sampler, the rejection sampler and the
 DSpark proposer of a served step
 (`atom/models/deepseek_v41/mono/gfx1250/`).
 
-- **Deployment.** TP4, DSpark with 5 speculative tokens, BF16 KV cache, FP8
-  index cache, up to 8 requests (6 verify rows each), no DSpark confidence
-  schedule or ragged verify. Anything else is refused at load
-  (`V4.1 single-launch step off: <why>`).
+- **Deployment.** gfx1250, TP4, DSpark with 5 speculative tokens (6 verify
+  rows each), KV cache FP4 (`--kv_cache_dtype fp4`) or BF16, index cache FP4 in
+  the natural layout (`--index-cache-dtype fp4`), 1 to 16 requests (6 to 96
+  rows a step), no DSpark confidence schedule or ragged verify. The step is a
+  set of prebuilt code objects (`gfx1250/prebuilt/`, FlyDSL 0.5.3 as recorded
+  in its manifest). Anything else, such as FP8 index cache, FP8 KV cache or
+  TP8, is refused at load (`V4.1 single-launch step off: <why>`) and the
+  native path serves. The server commands above (BF16 KV cache, FP8 index
+  cache) therefore run the native path; add `--index-cache-dtype fp4` (with
+  `--kv_cache_dtype fp4` or `bf16`) to use the single-launch step.
 - **Memory.** The kernel reads the routed experts in place, as the
   production MoE keeps them (no second copy). Its own buffers a rank: ~77 MB
   scratch, ~28 MB peer receive and the shared experts' FP8 planes (~0.4 GB).
@@ -362,8 +368,9 @@ DSpark proposer of a served step
   - prefill;
   - steps with structured output, logprobs or top-k;
   - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`).
-- **Build.** Every width (6..48 rows) is built at startup, ~2.5 min cold.
-  The builds go to the FlyDSL disk cache; clear it after editing a kernel.
+- **Objects.** Every width (6..96 rows) is loaded at startup; a KV / index
+  format needs objects for all of them or it is refused as a whole. Nothing is
+  built at run time.
 - **Debug switches** (the mono ones, `atom/utils/envs.py`):
   - `ATOM_MONO_TIMELINE=<prefix>`: per-step time split, averaged over 64
     steps, logged and appended to `<prefix>_r<rank>.jsonl`;

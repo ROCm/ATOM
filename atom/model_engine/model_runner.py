@@ -82,7 +82,11 @@ from atom.model_engine.model_setup import (
     init_model_env,
     load_weights,
 )
-from atom.model_engine.output_transfer import D2HQueue
+from atom.model_engine.output_transfer import (
+    D2HQueue,
+    attach_host_mirror,
+    host_mirror,
+)
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
@@ -394,6 +398,12 @@ class tokenIDProcessor:
         copy_done: torch.cuda.Event | None = None,
         gpu_logprobs: torch.Tensor | None = None,
     ):
+        mirror = host_mirror(gpu_tensor)
+        if mirror is not None and gpu_logprobs is None:
+            # Host mirror: read in place once its event completes, no D2H.
+            cpu_tensor_handle.append((*mirror, (gpu_tensor, None)))
+            self.logprobs_cpu.append(None)
+            return
         copy_done = copy_done or torch.cuda.Event()
         with torch.cuda.stream(self.async_copy_stream):
             data_ready.wait(stream=self.async_copy_stream)
@@ -4310,6 +4320,10 @@ class ModelRunner:
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
             next_token_locs = num_bonus_tokens
             spec_counts = spec_status[:2]
+            mirror = host_mirror(spec_status)
+            if mirror is not None:
+                # Outputs also written to host memory: transfers read them there.
+                attach_host_mirror(spec_counts, mirror[0][:2], mirror[1])
         else:
             assert logits is not None
             sampled_tokens, spec_status = self.rejection_sampler.verify(
@@ -5332,6 +5346,8 @@ class ModelRunner:
             # made by the drafter and ragged bucket builder.
             return self._build_capture(stage_and_build, *args, **kwargs)
 
+        # The first decode capture batch's metadata, for the model's `startup`.
+        startup_batch = None
         with retain_eager_cache(cache_primed):
             with (
                 pause_gc(),
@@ -5372,6 +5388,8 @@ class ModelRunner:
                         if supports_dynamic_q_len:
                             capture_kwargs["max_q_len"] = max_q_len
                         attn_metadata, context = build_capture(**capture_kwargs)
+                        if startup_batch is None:
+                            startup_batch = (attn_metadata, running_tokens)
                         if self.use_mrope:
                             mrope_positions = self._mrope_positions_view(running_tokens)
                             mrope_positions.copy_(
@@ -5502,6 +5520,11 @@ class ModelRunner:
             from atom.model_ops.dcp_ops import check_dcp_mailbox_launches
 
             check_dcp_mailbox_launches()
+
+        # A model serving whole decode steps prepares its launches here, outside any capture.
+        if self._step_override is not None and startup_batch is not None:
+            startup_md, startup_tokens = startup_batch
+            self.model.startup(input_ids[:startup_tokens], startup_md)
 
         # How much GPU memory the CUDA graph capture consumed (pool = reserved
         # delta; the allocated delta is what the graphs pin live).

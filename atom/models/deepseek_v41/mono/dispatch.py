@@ -23,6 +23,7 @@ peer rank, so ranks that disagreed would wait on each other for ever (a
 per-rank flag such as ``is_dummy_run`` must never gate this).
 """
 
+import importlib.util
 import logging
 
 import torch
@@ -379,14 +380,16 @@ def install_mono_decode(
     does not serve. Where the standalone indexer serves the deployment
     (``_standalone_indexer``), it wraps the result for the steps the mono
     layers do not take."""
-    from atom.models.deepseek_v41.mono import gfx1250
+    # The gfx1250 package is optional: without it the paths below serve.
+    if importlib.util.find_spec("atom.models.deepseek_v41.mono.gfx1250") is not None:
+        from atom.models.deepseek_v41.mono import gfx1250
 
-    if gfx1250.enabled():
-        from atom.models.deepseek_v41.mono.gfx1250.dispatch import (
-            install_single_step,
-        )
+        if gfx1250.enabled():
+            from atom.models.deepseek_v41.mono.gfx1250.dispatch import (
+                install_single_step,
+            )
 
-        return install_single_step(model, atom_config, drafter)
+            return install_single_step(model, atom_config, drafter, metadata_builder)
     dp_ranks = dp_attention_ranks(atom_config)
     standalone = _standalone_indexer(atom_config, dp_ranks)
     # DP attention widths the layers do not serve (DP4): native layers with a

@@ -19,6 +19,13 @@ from torch.distributed.rendezvous import rendezvous
 from atom.utils import envs, is_torch_equal_or_newer
 
 
+def custom_gather_ok(group) -> bool:
+    """Whether the group's custom all-gather can run (communicator exists, is enabled, has the gather kernel)."""
+    dc = getattr(group, "device_communicator", None)
+    ca = getattr(dc, "ca_comm", None)
+    return ca is not None and not ca.disabled and ca._has_gather_scatter_kernel()
+
+
 def is_valid_ipv6_address(address: str) -> bool:
     try:
         ipaddress.IPv6Address(address)

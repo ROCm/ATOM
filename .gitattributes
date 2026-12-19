@@ -23,3 +23,4 @@ NOTICE review-depth=data
 .gitignore review-depth=data
 .dockerignore review-depth=data
 .gitkeep review-depth=data
+*.o binary review-depth=data

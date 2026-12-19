@@ -2,10 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The gfx1250 DeepSeek-V4.1 single-launch decode step against the stack: the
-gfx950 mono dispatch (which needs aiter) routing to it. Its step kernel traced
-compile-only through FlyDSL is in
-tests/compile_only/test_deepseek_v41_gfx1250_kernels.py; which deployments and
-steps it takes, and its kernel's per-step arithmetic, are checked on the CPU in
+gfx950 mono dispatch (which needs aiter) routing to it, and its step kernel
+traced compile-only through FlyDSL. Which deployments and steps it takes, and
+its kernel's per-step arithmetic, are checked on the CPU in
 tests/test_deepseek_v41_gfx1250.py; the served deployment (`atom_config`) and
 the gate stand-down both modules' `cpu` fixtures apply are in
 tests/deepseek_v41_gfx1250_deployment.py.
