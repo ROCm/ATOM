@@ -53,13 +53,14 @@ HC_ROWS_MAX = 2
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
 # GEMM quantizes the BF16 output on its own.
 HC_QUANT_ROWS_MAX = 1024
-# Mixes of this many tokens take the two FlyDSL MFMA launches of `hc_mfma`
-# (combine + norm + [down | inject] + scaled SiLU, then up + gated mean)
-# instead of five; target model only, see `_use_mfma`.
+# Mixes of this many tokens in CUDA-graph forwards take the two FlyDSL MFMA
+# launches of `hc_mfma` (combine + norm + [down | inject] + scaled SiLU, then
+# up + gated mean) instead of five; target model only, see `_use_mfma`.
 HC_MFMA_ROWS = (HC_ROWS_MAX + 1, 36)
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
 from atom.utils import envs
+from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
@@ -297,9 +298,14 @@ class Qwen4ExpHyperConnection(nn.Module):
                 raw_prev,
             )
             return mixed, None, (h, raw)
+        # Only in the cudagraph capture loop (`in_hipgraph`, its warmup forward
+        # included), whose graphs replay without Python: one eager `hc_mfma`
+        # call costs ~50 ms of host time in the FlyDSL launchers (MI355X), so
+        # an eager step (a small prefill extend) keeps the five launches.
         if (
             getattr(self, "_mfma", None) is not None
             and HC_MFMA_ROWS[0] <= hyper_input.shape[0] <= HC_MFMA_ROWS[1]
+            and get_forward_context().in_hipgraph
             and h_out is None
             and mixed_out is None
             and hyper_input.is_contiguous()

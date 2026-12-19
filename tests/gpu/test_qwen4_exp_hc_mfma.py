@@ -54,9 +54,18 @@ def _inputs(m, combine):
     return streams, pending
 
 
-def _spy(monkeypatch):
+def _in_hipgraph(monkeypatch, on=True):
+    """The cudagraph capture loop's forward context, the one window where the
+    MFMA mix runs."""
+    from atom.utils.forward_context import get_forward_context
+
+    monkeypatch.setattr(get_forward_context(), "in_hipgraph", on)
+
+
+def _spy(monkeypatch, in_hipgraph=True):
     from atom.model_ops.qwen4_exp.ops import hc_mfma
 
+    _in_hipgraph(monkeypatch, in_hipgraph)
     calls = []
     real = hc_mfma.mix_fused
     monkeypatch.setattr(
@@ -108,11 +117,11 @@ def test_mfma_mix_chains_its_own_pending(monkeypatch):
     a, b = _hc(monkeypatch), _hc(monkeypatch, prefix="model.layers.0.mlp_h")
     streams, _ = _inputs(8, False)
     block = torch.randn(8, HIDDEN, dtype=BF16, device="cuda")
+    calls = _spy(monkeypatch)
     _, (h, raw) = a.mix_fused(streams, None)
     assert raw.is_contiguous()
-    calls = _spy(monkeypatch)
     mixed, (h2, _) = b.mix_fused(h, (block, raw))
-    assert len(calls) == 1
+    assert len(calls) == 2
     b._mfma = None
     ref_mixed, (ref_h2, _) = b.mix_fused(h, (block, raw))
     torch.testing.assert_close(h2, ref_h2, atol=1e-2, rtol=1e-2)
@@ -152,3 +161,36 @@ def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):
         raw_out=None,
     )
     assert not calls
+
+
+def test_eager_forwards_keep_the_five_launch_path(monkeypatch):
+    """Outside the capture loop (an eager prefill extend of a few tokens)."""
+    hc = _hc(monkeypatch)
+    calls = _spy(monkeypatch, in_hipgraph=False)
+    hc.mix_fused(*_inputs(8, True))
+    hc.mix_fused_quant(*_inputs(8, True), torch.float8_e4m3fn)
+    assert not calls
+
+
+@pytest.mark.parametrize("m", [4, 36])
+def test_mfma_mix_replays_in_a_cuda_graph(monkeypatch, m):
+    """Built and recorded inside the capture (as the capture loop does for a
+    token count its warmup did not reach), then replayed on new inputs."""
+    hc = _hc(monkeypatch)
+    calls = _spy(monkeypatch)
+    streams, pending = _inputs(m, True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mixed, (h, raw) = hc.mix_fused(streams, pending)
+    assert len(calls) == 1
+    for seed in (1, 2):
+        torch.manual_seed(seed)
+        new_streams, (new_block, new_raw) = _inputs(m, True)
+        streams.copy_(new_streams)
+        pending[0].copy_(new_block)
+        pending[1].copy_(new_raw)
+        graph.replay()
+        ref_mixed, (ref_h, ref_raw) = hc.mix_fused(streams, pending)
+        torch.testing.assert_close(mixed, ref_mixed, atol=0, rtol=0)
+        torch.testing.assert_close(h, ref_h, atol=0, rtol=0)
+        torch.testing.assert_close(raw, ref_raw, atol=0, rtol=0)
