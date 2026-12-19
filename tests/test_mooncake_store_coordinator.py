@@ -28,6 +28,11 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     make_worker,
 )
 
+from atom.kv_transfer.disaggregation.types import (
+    ConnectorCompletion,
+    SaveSourceGroupId,
+)
+from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
 from atom.kv_transfer.offload.mooncake_store import coordinated as coordinated_mod
 from atom.kv_transfer.offload.mooncake_store import coordinator as coord_mod
@@ -2777,3 +2782,139 @@ def test_the_coordinator_overlap_line_counts_three_members():
         "deletes": "0",
         "deleted_bytes": "0",
     }
+
+
+# --- ATOM_STORE_WRITE_TRIGGER=evict (X1) ---------------------------------------
+
+
+@pytest.fixture
+def on_evict(lossless, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_WRITE_TRIGGER", "evict")
+    monkeypatch.setenv("ATOM_STORE_STAGING_MODE", "registered_host")
+    monkeypatch.setenv("ATOM_STORE_COORDINATOR", "tcp://127.0.0.1:1")
+    monkeypatch.setenv("ATOM_STORE_COORDINATOR_MEMBER", "p0")
+    monkeypatch.setenv("ATOM_STORE_D2H_MAX_HBM_FRAC", "1")  # tiny pools
+
+    class Quiet:
+        lost = False
+
+        def __init__(self, *_args):
+            pass
+
+        def send(self, _message):
+            return True
+
+        def poll(self):
+            return []
+
+    monkeypatch.setattr(coord_mod, "CoordinatorClient", Quiet)
+
+
+def _source_safe(scheduler, operation, index):
+    scheduler.connector_completion(
+        ConnectorCompletion(
+            DENSE_PAGE_SOURCE_SAFE_CHANNEL,
+            SaveSourceGroupId(operation, ((index * CHUNK, (index + 1) * CHUNK),)),
+            True,
+        )
+    )
+
+
+def test_on_evict_a_fresh_chunk_stays_in_hbm_until_the_lru_reaches_it(on_evict):
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=16, tail=0.15)
+    assert p0._coord_on_evict
+    seq = _finish(p0, m0, list(range(16)))
+    for _ in range(3):
+        assert _saves(p0.build_connector_meta()) == []
+        hub.step()
+    # In the zone, but not evicted: no COLD, no write; withheld (lossless).
+    assert p0._coord_cold == set() and all(_withheld(m0, seq, 0, 2))
+    assert hub.core.stats["writes_confirmed"] == 0
+
+
+def test_on_evict_writes_through_the_ring_and_frees_hbm_once_copied_out(on_evict):
+    """Only withheld blocks are left: the coldest is reported COLD, granted,
+    and written; its blocks are released at its source-safe (copied out to
+    the ring), before its put's terminal."""
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    first = _finish(p0, m0, list(range(16)))
+    second = _finish(p0, m0, list(range(100, 116)))
+    kv = m0.kv
+    assert not kv.has_free(4) and kv.withheld_starved_since is not None
+    p0.build_connector_meta()  # the coldest: reported COLD
+    assert p0._coord_cold == set(_digests(first, 0, 2))
+    assert not any(d in p0._coord_cold for d in _digests(second, 0, 2))
+    hub.step()  # grant WRITE
+    [save] = _saves(p0.build_connector_meta())
+    operation = save.save_operation
+    assert p0._coord_unstaged == set(_digests(first, 0, 2))
+    for index in range(2):
+        _source_safe(p0, operation, index)
+    for blocks in p0.take_source_safe_releases():
+        m0.free_leased_blocks(blocks)
+    # Copied out: released before the put's terminal.
+    assert not any(_withheld(m0, first, 0, 2)) and kv.has_free(4)
+    assert p0.coordinator_stats["evict_staged_released"] == 2
+    assert p0._coord_writing == set(_digests(first, 0, 2))
+    _computed(m0, range(200, 216))  # evicts `first` from HBM
+    assert not any(d in p0._coord_held for d in _digests(first, 0, 2))
+    assert p0.coordinator_stats["evicted_unwritten"] == 0
+    # Its put still lands and reaches the coordinator.
+    p0.connector_completion(_store(operation))
+    _cycle(hub, (p0, m0))
+    assert hub.core.stats["writes_confirmed"] == 2
+    assert p0._coord_writing == set()
+    # Then its eviction: no longer a holder.
+    assert all(
+        digest not in hub.core.chunks or "p0" not in hub.core.chunks[digest].holders
+        for digest in _digests(first, 0, 2)
+    )
+
+
+def test_on_evict_a_stored_chunk_is_released_with_no_copy(on_evict):
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    first = _finish(p0, m0, list(range(16)))
+    _finish(p0, m0, list(range(100, 116)))
+    for digest in _digests(first, 0, 2):
+        p0._coord_stored[digest] = time.monotonic()  # known stored, trusted
+    assert not m0.kv.has_free(4)
+    assert _saves(p0.build_connector_meta()) == []
+    assert not any(_withheld(m0, first, 0, 2))
+    assert p0.coordinator_stats["evict_stored_no_copy"] == 2
+
+
+def test_on_evict_reports_within_the_d2h_bound(on_evict, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_D2H_MAX_HBM_FRAC", "0.25")  # one chunk of 8
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    first = _finish(p0, m0, list(range(16)))
+    _finish(p0, m0, list(range(100, 116)))
+    assert not m0.kv.has_free(8)
+    p0.build_connector_meta()
+    # The coldest chunk only: a chunk is evicted from its end.
+    assert p0._coord_cold == set(_digests(first, 1, 2))
+    assert p0.coordinator_stats["evict_d2h_deferred"] >= 1
+
+
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({"ATOM_STORE_STAGING_MODE": ""}, "STAGING_MODE=registered_host"),
+        ({"ATOM_STORE_LOSSLESS_EVICT": "0"}, "LOSSLESS_EVICT=1"),
+        ({"ATOM_STORE_WRITE_TRIGGER": "later"}, "must be one of"),
+    ],
+)
+def test_on_evict_refuses_what_it_cannot_run_on(on_evict, monkeypatch, env, match):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=match):
+        _member(Hub(["p0"], FakeStore()), "p0", blocks=8, tail=0.15)
+
+
+def test_on_evict_needs_incremental_mode(on_evict, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_MODE", "full")
+    with pytest.raises(ValueError, match="ATOM_STORE_MODE=incremental"):
+        _scheduler(blocks=8)

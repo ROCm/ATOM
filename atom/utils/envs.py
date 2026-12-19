@@ -1868,6 +1868,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # value is refused at connector init; the two below are read only then.
     "ATOM_STORE_MODE": lambda: os.getenv("ATOM_STORE_MODE", "").strip().lower()
     or "full",
+    # When a chunk is written to the Store: prompt_chunk_ready (as its prompt
+    # chunk is computed: full mode's write-through; incremental mode's cold
+    # zone) or evict (incremental under the coordinator: when the HBM LRU
+    # reaches it, through the staging ring). Read at connector init.
+    "ATOM_STORE_WRITE_TRIGGER": lambda: os.getenv("ATOM_STORE_WRITE_TRIGGER", "")
+    .strip()
+    .lower()
+    or "prompt_chunk_ready",
     "ATOM_STORE_INCREMENTAL_TAIL_PCT": lambda: _finite_float_env(
         "ATOM_STORE_INCREMENTAL_TAIL_PCT", 15.0, allow_zero=True
     ),

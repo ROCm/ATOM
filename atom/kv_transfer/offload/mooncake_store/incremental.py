@@ -95,6 +95,7 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 STORE_MODES = ("full", "incremental")
+WRITE_TRIGGERS = ("prompt_chunk_ready", "evict")
 
 # A chunk's presence in a lookup's per-chunk vector
 # (`_StoreLookup._presence_of`): every rank (and draft rank in the draft read
@@ -197,6 +198,19 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if mode not in STORE_MODES:
             raise ValueError(
                 f"ATOM_STORE_MODE must be one of {'/'.join(STORE_MODES)}, got {mode!r}"
+            )
+        trigger = envs.ATOM_STORE_WRITE_TRIGGER
+        if trigger not in WRITE_TRIGGERS:
+            raise ValueError(
+                f"ATOM_STORE_WRITE_TRIGGER must be one of {'/'.join(WRITE_TRIGGERS)}, "
+                f"got {trigger!r}"
+            )
+        if trigger == "evict" and (
+            mode != "incremental" or not envs.ATOM_STORE_COORDINATOR
+        ):
+            raise ValueError(
+                "ATOM_STORE_WRITE_TRIGGER=evict needs ATOM_STORE_MODE=incremental "
+                "under the coordinator (ATOM_STORE_COORDINATOR)"
             )
         # One cached check every hook makes; the rest exists only when on.
         self._incremental = mode == "incremental" and bool(self._do_save)

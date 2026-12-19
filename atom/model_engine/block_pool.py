@@ -386,6 +386,24 @@ class BlockPool(KVBlockPool):
             self._withheld_unstarved()
         return given
 
+    def passed_over_withheld(self) -> list[int]:
+        """The withheld free blocks the LRU would evict now, coldest first:
+        those an allocation passed over, then, while an allocation only they
+        could serve waits (`withheld_starved_since`), the coldest still in the
+        LRU, as many as it asked for."""
+        free = self._withheld_free
+        out = [block_id for block_id in self._withheld if block_id in free]
+        if self.withheld_starved_since is None:
+            return out
+        want = len(out) + max(1, self._withheld_starved_n)
+        for container in (self._cached, self._protected):
+            for block_id in container:
+                if len(out) >= want:
+                    return out
+                if block_id in free:
+                    out.append(block_id)
+        return out
+
     def is_withheld(self, block_id: int) -> bool:
         return block_id in self._withhold
 
