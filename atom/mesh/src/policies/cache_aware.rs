@@ -77,6 +77,7 @@ use tracing::debug;
 
 use super::{
     get_healthy_worker_indices, normalize_model_key,
+    service_time::{self, Candidate, Mode, ServiceConfig, ServiceModel},
     tree::{Candidates, Tree},
     utils::PeriodicTask,
     CacheAwareConfig, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
@@ -161,6 +162,7 @@ fn log_route(
     selected: Option<usize>,
     decision: &RouteDecision,
     seen: &RouteView,
+    prediction: Option<&Prediction>,
 ) {
     // The enclosing `http_request` span carries the request_id the router
     // resolved; a client-supplied x-request-id is echoed here too.
@@ -169,9 +171,12 @@ fn log_route(
         .and_then(|headers| headers.get("x-request-id"))
         .and_then(|value| value.to_str().ok())
         .unwrap_or("-");
+    let predicted = prediction.map_or(String::new(), |prediction| {
+        format!(" {}", prediction_fields(workers, prediction))
+    });
     tracing::info!(
         target: "mesh_route",
-        "[MESH-ROUTE] {}",
+        "[MESH-ROUTE] {}{predicted}",
         route_line(header_id, workers, selected, decision, seen)
     );
 }
@@ -204,7 +209,35 @@ pub struct CacheAwarePolicy {
     /// fires once per key instead of once per request.
     missing_tree_warned: Arc<DashSet<String>>,
     kv_events: OnceLock<Arc<dyn PrefixMatchProvider>>,
+    /// MESH_BALANCE_METRIC=predicted_service_time[_log] (`service_time`).
+    service_mode: Mode,
+    service: Arc<ServiceModel>,
     _eviction_task: Option<PeriodicTask>,
+}
+
+/// The predicted choice and each candidate's predicted seconds.
+pub(crate) struct Prediction {
+    chosen: Option<usize>,
+    holder: Option<usize>,
+    costs: Vec<(usize, f64)>,
+    candidates: Vec<Candidate>,
+    tokens: f64,
+}
+
+/// The `[MESH-ROUTE]` fields of a prediction.
+pub(crate) fn prediction_fields(workers: &[Arc<dyn Worker>], prediction: &Prediction) -> String {
+    let name = |index: Option<usize>| index.map_or("none", |index| workers[index].url());
+    let costs = prediction
+        .costs
+        .iter()
+        .map(|&(index, cost)| format!("{}={cost:.3}", workers[index].url()))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "predicted={} holder={} predicted_s=[{costs}]",
+        name(prediction.chosen),
+        name(prediction.holder)
+    )
 }
 
 /// The URLs of the healthy candidates, which a tree match may credit.
@@ -278,8 +311,17 @@ impl CacheAwarePolicy {
             trees,
             missing_tree_warned: Arc::new(DashSet::new()),
             kv_events: OnceLock::new(),
+            service_mode: service_time::mode(),
+            service: Arc::new(ServiceModel::new(ServiceConfig::from_env())),
             _eviction_task: eviction_task,
         }
+    }
+
+    #[cfg(test)]
+    fn with_service(mut self, mode: Mode, config: ServiceConfig) -> Self {
+        self.service_mode = mode;
+        self.service = Arc::new(ServiceModel::new(config));
+        self
     }
 
     /// Places requests the router can tokenize by the KV event index from now on.
@@ -606,6 +648,131 @@ impl CacheAwarePolicy {
         }
     }
 
+    /// MESH_BALANCE_METRIC: what each healthy worker would cost the request
+    /// (`ServiceModel::cost`) and the worker the service-time model places it
+    /// on. Its cache: the KV event index's device and store hits where the
+    /// request has tokens (and no media), else the tree's prefix match rate
+    /// (all of it counted as HBM). The holder -- the session's worker -- is
+    /// the best match above `cache_threshold`. Reads; changes nothing.
+    async fn predict(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        now: f64,
+    ) -> Prediction {
+        let healthy = get_healthy_worker_indices(workers);
+        let text = info.request_text.unwrap_or("");
+        let tokens_of_request = info
+            .tokens
+            .filter(|tokens| !tokens.is_empty() && !info.carries_media);
+        let tokens = match info.tokens {
+            Some(tokens) if !tokens.is_empty() => tokens.len() as f64,
+            _ => (text.chars().count() as f64 / 4.0).max(1.0),
+        };
+        // (index, HBM tokens, store tokens) per healthy worker.
+        let mut cached: Vec<(usize, f64, f64)> = Vec::with_capacity(healthy.len());
+        if let (Some(provider), Some(request)) = (self.kv_events.get(), tokens_of_request) {
+            let hits = provider.match_workers(request, workers);
+            let stored = if provider.store_weight() > 0.0 {
+                Some(provider.cached_tokens(request, workers, &hits).await)
+            } else {
+                None
+            };
+            for &index in &healthy {
+                let device = f64::from(hits[index].unwrap_or(0));
+                let total = stored
+                    .as_ref()
+                    .and_then(|stored| stored[index])
+                    .map_or(device, f64::from);
+                cached.push((index, device, (total - device).max(0.0)));
+            }
+        } else {
+            let tree = healthy.first().and_then(|&first| {
+                let key = tree_key_for_worker(workers[first].as_ref());
+                self.trees.get(&key).map(|entry| entry.value().clone())
+            });
+            let input = text.chars().count().max(1) as f64;
+            for &index in &healthy {
+                let matched = tree.as_ref().map_or(0, |tree| {
+                    tree.prefix_match_among(text, &[workers[index].url()])
+                        .matched_char_count
+                });
+                cached.push((index, tokens * matched as f64 / input, 0.0));
+            }
+        }
+        let holder = cached
+            .iter()
+            .filter(|(_, device, store)| {
+                (device + store) / tokens > f64::from(self.config.cache_threshold)
+            })
+            .max_by(|a, b| (a.1 + a.2).total_cmp(&(b.1 + b.2)))
+            .map(|&(index, _, _)| index);
+        let candidates: Vec<Candidate> = cached
+            .iter()
+            .map(|&(index, device, store)| Candidate {
+                index,
+                compute_tokens: (tokens - device - store).max(0.0),
+                store_tokens: store.min((tokens - device).max(0.0)),
+            })
+            .collect();
+        let costs: Vec<(usize, f64)> = candidates
+            .iter()
+            .map(|candidate| {
+                let worker = &workers[candidate.index];
+                let idle = worker.load() == 0;
+                (
+                    candidate.index,
+                    self.service.cost(worker.url(), idle, candidate, now),
+                )
+            })
+            .collect();
+        let chosen = self.service.choose(&costs, holder);
+        Prediction {
+            chosen,
+            holder,
+            costs,
+            candidates,
+            tokens,
+        }
+    }
+
+    /// MESH_BALANCE_METRIC=predicted_service_time: place on the predicted
+    /// worker; the tree and the KV event index learn the placement as from
+    /// any other branch.
+    fn place_predicted(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        prediction: &Prediction,
+    ) -> (Option<usize>, RouteDecision) {
+        let Some(idx) = prediction.chosen else {
+            return (None, RouteDecision::branch(NO_HEALTHY_WORKERS));
+        };
+        if let Some(text) = info.request_text {
+            let key = tree_key_for_worker(workers[idx].as_ref());
+            if let Some(tree) = self.trees.get(&key).map(|entry| entry.value().clone()) {
+                tree.insert(text, workers[idx].url());
+            }
+        }
+        self.routed(info, workers[idx].as_ref());
+        workers[idx].increment_processed();
+        let candidate = prediction
+            .candidates
+            .iter()
+            .find(|candidate| candidate.index == idx);
+        let hit = candidate.map(|c| 1.0 - c.compute_tokens / prediction.tokens.max(1.0));
+        let decision = RouteDecision {
+            estimated_hit_ratio: hit,
+            prefill_tokens: candidate.map(|c| c.compute_tokens as usize),
+            ..RouteDecision::branch(if prediction.holder == Some(idx) {
+                "service_affinity"
+            } else {
+                "service_time"
+            })
+        };
+        (Some(idx), decision)
+    }
+
     /// MESH_ROUTE_LOG: each healthy worker's prefix match (matched chars,
     /// rate) for this request, and every worker's load, as the choice sees them.
     fn route_view(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo<'_>) -> RouteView {
@@ -643,15 +810,44 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
     ) -> (Option<usize>, RouteDecision) {
         // MESH_ROUTE_LOG (log-only): what the choice saw, before it updates
         // the tree with this request.
-        let seen = route_log_enabled().then(|| self.route_view(workers, info));
-        let (selected, decision) = self.select_inner(workers, info).await;
+        let mode = self.service_mode;
+        let logged = route_log_enabled() || mode == Mode::LogOnly;
+        let seen = logged.then(|| self.route_view(workers, info));
+        let now = self.service.now();
+        let prediction = if mode == Mode::Off {
+            None
+        } else {
+            Some(self.predict(workers, info, now).await)
+        };
+        let (selected, decision) = match (&prediction, mode) {
+            (Some(prediction), Mode::Route) => self.place_predicted(workers, info, prediction),
+            _ => self.select_inner(workers, info).await,
+        };
+        if let (Some(prediction), Some(idx)) = (&prediction, selected) {
+            // The dispatch reserves its predicted service on the worker it went to.
+            if let Some(candidate) = prediction.candidates.iter().find(|c| c.index == idx) {
+                let worker = &workers[idx];
+                self.service
+                    .reserve(worker.url(), worker.load() == 0, candidate, now);
+            }
+        }
         if let Some(seen) = seen {
-            log_route(info, workers, selected, &decision, &seen);
+            log_route(
+                info,
+                workers,
+                selected,
+                &decision,
+                &seen,
+                prediction.as_ref(),
+            );
         }
         (selected, decision)
     }
 
     fn on_request_complete(&self, worker_url: &str, success: bool) {
+        if self.service_mode != Mode::Off {
+            self.service.complete(worker_url, self.service.now());
+        }
         // Could track success rates per worker for more intelligent routing
         if !success {
             // Optionally reduce affinity for failed requests
@@ -769,6 +965,8 @@ mod tests {
         let workers = route_test_workers();
         logged.init_workers(&workers);
         bare.init_workers(&workers);
+        // A relocation breaks load ties at random: no ties here.
+        workers[1].increment_load();
         for text in texts {
             let info = SelectWorkerInfo {
                 request_text: Some(text),
@@ -784,6 +982,89 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    fn service_config() -> ServiceConfig {
+        ServiceConfig {
+            ewma_s: 30.0,
+            affinity_rel: 0.15,
+            affinity_abs_s: 2.0,
+            prefill_tokens_per_s: 100.0,
+            store_tokens_per_s: 1000.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn service_time_log_only_places_as_cache_aware_does() {
+        let texts = [
+            "conversation a turn one",
+            "conversation b turn one",
+            "conversation a turn one and two",
+            "conversation c",
+            "conversation b turn one and two",
+        ];
+        let config = CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        };
+        let logged = CacheAwarePolicy::with_config(config.clone())
+            .with_service(Mode::LogOnly, service_config());
+        let bare = CacheAwarePolicy::with_config(config);
+        assert_eq!(bare.service_mode, Mode::Off); // the default
+        let workers = route_test_workers();
+        logged.init_workers(&workers);
+        bare.init_workers(&workers);
+        // A relocation breaks load ties at random: no ties here.
+        workers[1].increment_load();
+        for text in texts {
+            let info = SelectWorkerInfo {
+                request_text: Some(text),
+                ..Default::default()
+            };
+            let (a, da) = logged.select_with_decision(&workers, &info).await;
+            let (b, db) = bare.select_with_decision(&workers, &info).await;
+            assert_eq!((a, da.branch), (b, db.branch), "{text}");
+            let prediction = logged.predict(&workers, &info, 0.0).await;
+            let fields = prediction_fields(&workers, &prediction);
+            assert!(fields.starts_with("predicted=http://p"), "{fields}");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_time_moves_off_a_busy_holder_only_past_the_margin() {
+        let workers = route_test_workers();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        })
+        .with_service(Mode::Route, service_config());
+        policy.init_workers(&workers);
+        // 400 chars ~ 100 tokens: 1 s of compute on a miss at 100 tokens/s.
+        let text: String = "x".repeat(400);
+        let info = SelectWorkerInfo {
+            request_text: Some(&text),
+            ..Default::default()
+        };
+        let (first, decision) = policy.select_with_decision(&workers, &info).await;
+        let holder = first.unwrap();
+        assert_eq!(decision.branch, "service_time");
+        // The repeat is a full hit on the holder: it stays there.
+        workers[holder].increment_load();
+        let (again, decision) = policy.select_with_decision(&workers, &info).await;
+        assert_eq!((again, decision.branch), (Some(holder), "service_affinity"));
+        // Reserve 10 s of queued work on the holder: the other one (1 s to
+        // compute) is better by more than max(0.15 x 10, 2) s -- move.
+        let other = 1 - holder;
+        let busy = Candidate {
+            index: holder,
+            compute_tokens: 1000.0,
+            store_tokens: 0.0,
+        };
+        policy
+            .service
+            .reserve(workers[holder].url(), false, &busy, policy.service.now());
+        let (moved, decision) = policy.select_with_decision(&workers, &info).await;
+        assert_eq!((moved, decision.branch), (Some(other), "service_time"));
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ mod prefix_hash;
 mod random;
 mod registry;
 mod round_robin;
+mod service_time;
 mod session_affinity;
 pub mod tree;
 pub(crate) mod utils;
