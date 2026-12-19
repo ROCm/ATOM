@@ -1643,6 +1643,156 @@ async fn tokens_cache_aware_wants_carry_the_special_tokens_in_any_pair() {
     }
 }
 
+/// `routing_tokens` gives a tool beside the router the tokens the HTTP and PD routers place
+/// a request by under a policy that wants them: a chat's templated prompt and a completion's
+/// or generate's text with the tokenizer's special tokens, a generate's `input_ids` as sent,
+/// and none where the routers place the request by its text.
+#[tokio::test]
+async fn routing_tokens_are_the_ones_the_routers_place_a_request_by() {
+    use crate::policies::{CacheAwarePolicy, LoadBalancingPolicy};
+    // `<s>`, id 0, before the words, and a template that writes each message's role.
+    let dir = tempfile::tempdir().unwrap();
+    let special = |id: u32, content: &str| {
+        json!({"id": id, "content": content, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true})
+    };
+    let vocab = json!({"<s>": 0, "<unk>": 1, "a": 2, "b": 3, "c": 4, "user": 5, "assistant": 6});
+    let tokenizer = json!({"version": "1.0", "truncation": null, "padding": null,
+        "added_tokens": [special(0, "<s>"), special(1, "<unk>")], "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null, "decoder": null,
+        "model": {"type": "WordLevel", "unk_token": "<unk>", "vocab": vocab}});
+    let source = dir.path().join("tokenizer.json");
+    std::fs::write(&source, tokenizer.to_string()).unwrap();
+    let template = "{% for message in messages %}{{ message['role'] }} {{ message['content'] }} \
+                    {% endfor %}{% if add_generation_prompt %}assistant{% endif %}";
+    let config = json!({"add_bos_token": true, "bos_token": "<s>", "chat_template": template});
+    std::fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+    let source = source.to_str().unwrap();
+
+    let pool = PreparePoolRuntime::new(default_pool()).unwrap();
+    let regular = crate::config::RouterConfig {
+        policy: crate::config::PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 60,
+            max_tree_size: 1000,
+        },
+        kv_events: true,
+        ..Default::default()
+    };
+    let pd = crate::config::RouterConfig {
+        mode: crate::config::RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        },
+        kv_events: true,
+        ..Default::default()
+    };
+    // The app of a tool: none of its policies wants tokens.
+    let tool = crate::config::RouterConfig::default();
+    let mut apps = Vec::new();
+    for config in [regular, pd, tool] {
+        let app = AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap();
+        let tokenizer: Arc<dyn crate::tokenizer::traits::Tokenizer> =
+            Arc::new(crate::tokenizer::HuggingFaceTokenizer::from_file(source).unwrap());
+        // Preparation workers encode with copies they load from the source.
+        app.tokenizer_registry
+            .load("bos-id", "m", source, || async { Ok(tokenizer) })
+            .await
+            .unwrap();
+        apps.push(app);
+    }
+    let prefill: Arc<dyn LoadBalancingPolicy> = Arc::new(CacheAwarePolicy::new());
+    apps[1].policy_registry.set_prefill_policy(prefill);
+
+    let chat = |model: &str| {
+        json!({"model": model, "messages": [
+            {"role": "user", "content": "a b"}, {"role": "assistant", "content": "c"},
+            {"role": "user", "content": "b"}]})
+    };
+    let image = json!({"model": "m", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "https://x/a.png"}},
+        {"type": "text", "text": "a"}]}]});
+    let messages = json!({"model": "m", "messages": [{"role": "user", "content": "a"}]});
+    for (path, body, want) in [
+        (
+            "/v1/chat/completions",
+            chat("m"),
+            Some(vec![0, 5, 2, 3, 6, 4, 5, 3, 6]),
+        ),
+        (
+            "/v1/completions",
+            json!({"model": "m", "prompt": "a b c"}),
+            Some(vec![0, 2, 3, 4]),
+        ),
+        (
+            "/generate",
+            json!({"model": "m", "text": "c b"}),
+            Some(vec![0, 4, 3]),
+        ),
+        (
+            "/generate",
+            json!({"model": "m", "input_ids": [7, 8, 9]}),
+            Some(vec![7, 8, 9]),
+        ),
+        ("/v1/chat/completions", image, None),
+        ("/v1/chat/completions", chat("no-tokenizer"), None),
+        ("/v1/messages", messages, None),
+    ] {
+        let sent = Bytes::from(body.to_string());
+        // The routers' path: a policy of the first two apps wants tokens.
+        for app in &apps[..2] {
+            // PD refuses the Messages API.
+            if app.router_config.mode.is_pd_mode() && path == "/v1/messages" {
+                continue;
+            }
+            let routing = IngressRouting::for_app(app).unwrap();
+            let request = InferenceEnvelope::parse_for_routing(
+                path.parse().unwrap(),
+                json_headers(),
+                sent.clone(),
+                app,
+                Some(routing.clone()),
+            )
+            .await
+            .unwrap();
+            let (_, (_, routed)) = request
+                .prepare_routing(&app.prepare_pool, &routing)
+                .await
+                .unwrap();
+            assert_eq!(routed, want, "{path} {body}");
+        }
+        for app in &apps {
+            let tokens = routing_tokens(app, path, sent.clone()).await.unwrap();
+            assert_eq!(tokens, want, "{path} {body}");
+        }
+    }
+    // The tool's app alone would not tokenize the request for its own policy.
+    let routing = IngressRouting::for_app(&apps[2]).unwrap();
+    let request = InferenceEnvelope::parse_for_routing(
+        "/generate".parse().unwrap(),
+        json_headers(),
+        Bytes::from_static(br#"{"model":"m","text":"c b"}"#),
+        &apps[2],
+        Some(routing.clone()),
+    )
+    .await
+    .unwrap();
+    let (_, (_, routed)) = request
+        .prepare_routing(&apps[2].prepare_pool, &routing)
+        .await
+        .unwrap();
+    assert_eq!(routed, None);
+    let unparsed = routing_tokens(&apps[2], "/v1/chat/completions", Bytes::from_static(b"{")).await;
+    assert_eq!(unparsed.unwrap_err().status, http::StatusCode::BAD_REQUEST);
+}
+
 /// A tokenizer.json in `dir` with Qwen2-VL's chat template, which renders every image as
 /// the same `<|image_pad|>`: its path, the source preparation workers load copies from.
 fn qwen2_vl_tokenizer(dir: &std::path::Path) -> String {
