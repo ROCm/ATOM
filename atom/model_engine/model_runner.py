@@ -12,10 +12,11 @@ import math
 import os
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial, wraps
-from typing import Any, Callable, ClassVar, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import numpy as np
 import torch
@@ -1014,6 +1015,7 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
+    _supports_post_reply_draft: ClassVar[bool] = True
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -4550,22 +4552,36 @@ class ModelRunner:
         """Whether step t's draft proposal may safely run after the ZMQ reply.
 
         Requires:
-        - Worker driven by ``AsyncIOProc.busy_loop`` (which runs ``_post_reply_work``
-          immediately after replying and before dequeuing the next RPC) and
-          ``ATOM_POST_REPLY_DRAFTER`` enabled.
+        - Runner class supports post-reply drafting (``_supports_post_reply_draft``,
+          disabled on ``RapidServeModelRunner`` whose prefill path does not arm
+          the post-reply hook), worker driven by ``AsyncIOProc.busy_loop`` (which
+          runs ``_post_reply_work`` immediately after replying and before dequeuing
+          the next RPC), and ``ATOM_POST_REPLY_DRAFTER`` enabled.
         - Deferred output (``is_deferred_out=True``), so the reply returns step
           (t-1)'s already-queued D2H draft IDs rather than step t's.
         - Non-KV-producer worker (``not is_pd_producer``, ``_final_chunk_ready``
-          is ``None``, no ``kv_queue``, and no prefill KV-connector ready hook),
-          so a PD prefill/KV-producer can never reply before
+          is ``None``, and no prefill KV-connector ready hook), so a PD
+          prefill/KV-producer can never reply before
           ``_record_kv_cache_ready(batch)`` records KV transfer readiness.
+        - EPLB draft-layer monitoring is not active (``eplb_enable`` with
+          ``eplb_config.include_draft_layers`` needs draft layers to run inside
+          ``@with_eplb_forward_monitor``).
         - Standard proposing drafter (``not context_kv_only`` and no
           ``verify_scheduler`` whose ``ell_nonblocking()`` must be packed into
           ``ScheduledBatchOutput``).
         """
+        if not self._supports_post_reply_draft:
+            return False
         if not getattr(self, "_async_io_post_reply_enabled", False):
             return False
         if not envs.ATOM_POST_REPLY_DRAFTER:
+            return False
+        config = getattr(self, "config", None)
+        if (
+            config is not None
+            and config.eplb_enable
+            and config.eplb_config.include_draft_layers
+        ):
             return False
         tp = self.tokenID_processor
         if not tp.is_deferred_out:
@@ -4573,8 +4589,6 @@ class ModelRunner:
         if getattr(tp, "is_pd_producer", False):
             return False
         if getattr(self, "_final_chunk_ready", None) is not None:
-            return False
-        if getattr(self, "kv_queue", None) is not None:
             return False
         if batch.total_seqs_num_prefill > 0:
             connector = get_kvconnector()
@@ -4586,9 +4600,7 @@ class ModelRunner:
         drafter = getattr(self, "drafter", None)
         if drafter is None or drafter.context_kv_only:
             return False
-        if getattr(drafter, "verify_scheduler", None) is not None:
-            return False
-        return True
+        return getattr(drafter, "verify_scheduler", None) is None
 
     @torch.inference_mode()
     def _run_post_reply_draft(self) -> None:
@@ -5882,6 +5894,8 @@ class RapidServeModelRunner(ModelRunner):
     The same class runs in both the prefill and decode processes; behavior that
     differs between them keys off config.disagg_is_decode.
     """
+
+    _supports_post_reply_draft: ClassVar[bool] = False
 
     def __init__(self, rank, config):
         if not config.disagg_is_decode:

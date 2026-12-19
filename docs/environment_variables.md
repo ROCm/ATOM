@@ -709,6 +709,12 @@ not say which.
 | **ATOM_LOG_LEVEL** | str | `INFO` | Standard Python logging level name for ATOM's `atom` logger and its console handler (for example, `DEBUG`, `WARNING`, or `ERROR`). `NOTSET` and invalid names fall back to `INFO`. Each ATOM record is printed once: by the application's handlers on the root logger when it has any (for example after `logging.basicConfig`), in the application's format; otherwise by ATOM's own console handler. The root logger's level does not filter ATOM records; this variable does. The diffusion server's `--log-level` overrides this variable for the server and its workers. This does not control AITER logging; set `AITER_LOG_LEVEL` separately for the AITER library. |
 | **ATOM_LOG_MORE** | bool | 0 (false) | If set to `1`, ATOM's own console handler uses a verbose format (includes process name, PID, path, line number, function name). Records printed by the application's root-logger handlers keep the application's format. |
 
+## Speculative decoding
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_POST_REPLY_DRAFTER** | bool | 1 (true) | Overlap speculative draft proposal (`_draft_or_commit`) with the ZMQ reply and `EngineCore` scheduling when deferred output is active on a non-KV-producer `ModelRunner` driven by `AsyncIOProc`. Automatically disabled on `RapidServeModelRunner`, PD KV-producers, prefill steps with KV-connector ready hooks, `context_kv_only` / `verify_scheduler` drafters, and when EPLB monitors draft layers (`eplb_enable` with `eplb_config.include_draft_layers`). Set to `0` to force inline drafting before replying. |
+
 ## Garbage collection
 
 CPython's generation-2 pass is stop-the-world and walks every tracked

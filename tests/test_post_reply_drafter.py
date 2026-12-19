@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter_stub import stubbed_aiter
+from aiter_stub import atom_without_aiter
 
 from atom.spec_decode.draft_graph import (
     DraftGraph,
@@ -16,31 +16,38 @@ from atom.spec_decode.draft_graph import (
     _alloc_ring_slot,
 )
 
-with stubbed_aiter():
-    from atom.model_engine import model_runner as mr_mod
-    from atom.model_engine.async_proc import AsyncIOProc
-    from atom.model_engine.model_runner import ModelRunner
+
+@pytest.fixture(scope="module")
+def _engine_mods():
+    with atom_without_aiter() as load:
+        mr_mod = load("atom.model_engine.model_runner")
+        ap_mod = load("atom.model_engine.async_proc")
+        yield mr_mod, ap_mod
 
 
 def _make_runner(
+    runner_cls,
     *,
     post_reply_enabled: bool = True,
     is_deferred_out: bool = True,
     is_pd_producer: bool = False,
     final_chunk_ready=None,
-    kv_queue=None,
     context_kv_only: bool = False,
     verify_scheduler=None,
+    eplb_enable: bool = False,
+    include_draft_layers: bool = False,
 ):
-    runner = ModelRunner.__new__(ModelRunner)
+    runner = runner_cls.__new__(runner_cls)
     runner._async_io_post_reply_enabled = post_reply_enabled
     runner._deferred_draft_args = None
     runner._post_reply_work = None
     runner._bound_post_reply_draft = runner._run_post_reply_draft
     runner._final_chunk_ready = final_chunk_ready
     runner.profiler = None
-    if kv_queue is not None:
-        runner.kv_queue = kv_queue
+    runner.config = SimpleNamespace(
+        eplb_enable=eplb_enable,
+        eplb_config=SimpleNamespace(include_draft_layers=include_draft_layers),
+    )
     runner.tokenID_processor = SimpleNamespace(
         is_deferred_out=is_deferred_out,
         is_pd_producer=is_pd_producer,
@@ -53,25 +60,26 @@ def _make_runner(
     return runner
 
 
-def test_post_reply_fires_after_primary_send_and_reuses_bound_method(monkeypatch):
+def test_post_reply_fires_after_primary_send_and_reuses_bound_method(
+    _engine_mods, monkeypatch
+):
     """In AsyncIOProc.busy_loop, _post_reply_work executes strictly after
     primary_output.send(out) and before the next RPC is dequeued, using a
     pre-bound method with no per-step closure allocation."""
+    mr_mod, ap_mod = _engine_mods
     events: list[str] = []
 
     class _FakeSender:
         def send(self, obj):
             events.append(f"send:{obj}")
 
-    runner = _make_runner(post_reply_enabled=False)
+    runner = _make_runner(mr_mod.ModelRunner, post_reply_enabled=False)
     monkeypatch.setattr(mr_mod, "get_kvconnector", lambda: None)
     monkeypatch.setattr(
         mr_mod, "reset_forward_context", lambda: events.append("reset_ctx")
     )
     runner._record_forward_vars_event = lambda: events.append("fv_event")
-    runner._record_kv_cache_ready = lambda batch: events.append(
-        f"kv_ready:{batch.tag}"
-    )
+    runner._record_kv_cache_ready = lambda batch: events.append(f"kv_ready:{batch.tag}")
 
     def _draft_or_commit(*args):
         assert runner.tokenID_processor._skip_next_draft_recv is True
@@ -89,7 +97,7 @@ def test_post_reply_fires_after_primary_send_and_reuses_bound_method(monkeypatch
     runner.forward = _forward
     runner.exit = lambda: events.append("exit")
 
-    worker = AsyncIOProc.__new__(AsyncIOProc)
+    worker = ap_mod.AsyncIOProc.__new__(ap_mod.AsyncIOProc)
     worker.label = "test"
     worker.rank = 0
     worker._side_kv_error = None
@@ -126,10 +134,17 @@ def test_post_reply_fires_after_primary_send_and_reuses_bound_method(monkeypatch
     assert runner._deferred_draft_args is None
 
 
-def test_guard_disables_deferral_for_non_deferred_and_pd_producer(monkeypatch):
-    """Deferral is disabled whenever is_deferred_out=False, on any PD
-    KV-producer, when kv_queue or _final_chunk_ready is present, on prefill
-    steps with a KV-connector ready hook, or when ATOM_POST_REPLY_DRAFTER=0."""
+def test_guard_disables_deferral_for_non_deferred_and_pd_producer(
+    _engine_mods, monkeypatch
+):
+    """Deferral is disabled whenever is_deferred_out=False, on RapidServe, on
+    any PD KV-producer, when _final_chunk_ready is present, on prefill steps
+    with a KV-connector ready hook, when EPLB monitors draft layers, or when
+    ATOM_POST_REPLY_DRAFTER=0."""
+    mr_mod, _ = _engine_mods
+    ModelRunner = mr_mod.ModelRunner
+    RapidServeModelRunner = mr_mod.RapidServeModelRunner
+
     decode_batch = SimpleNamespace(total_seqs_num_prefill=0)
     prefill_batch = SimpleNamespace(total_seqs_num_prefill=2)
 
@@ -137,42 +152,67 @@ def test_guard_disables_deferral_for_non_deferred_and_pd_producer(monkeypatch):
     monkeypatch.setenv("ATOM_POST_REPLY_DRAFTER", "1")
 
     # Happy path: non-producer decode & prefill without KV connector.
-    ok_runner = _make_runner()
+    ok_runner = _make_runner(ModelRunner)
     assert ok_runner._can_defer_post_reply_draft(decode_batch) is True
     assert ok_runner._can_defer_post_reply_draft(prefill_batch) is True
 
+    # RapidServeModelRunner must stay inline.
+    assert RapidServeModelRunner._supports_post_reply_draft is False
+    assert (
+        _make_runner(RapidServeModelRunner)._can_defer_post_reply_draft(decode_batch)
+        is False
+    )
+
+    # EPLB monitoring draft layers must stay inline; EPLB without draft layers defers.
+    assert (
+        _make_runner(
+            ModelRunner, eplb_enable=True, include_draft_layers=True
+        )._can_defer_post_reply_draft(decode_batch)
+        is False
+    )
+    assert (
+        _make_runner(
+            ModelRunner, eplb_enable=True, include_draft_layers=False
+        )._can_defer_post_reply_draft(decode_batch)
+        is True
+    )
+
     # Non-deferred output must run inline.
     assert (
-        _make_runner(is_deferred_out=False)._can_defer_post_reply_draft(decode_batch)
-        is False
-    )
-    # PD KV-producer must run inline (never race _record_kv_cache_ready).
-    assert (
-        _make_runner(is_pd_producer=True)._can_defer_post_reply_draft(decode_batch)
-        is False
-    )
-    assert (
-        _make_runner(final_chunk_ready={})._can_defer_post_reply_draft(decode_batch)
-        is False
-    )
-    assert (
-        _make_runner(kv_queue=object())._can_defer_post_reply_draft(decode_batch)
-        is False
-    )
-    # context_kv_only or verify_scheduler must run inline.
-    assert (
-        _make_runner(context_kv_only=True)._can_defer_post_reply_draft(decode_batch)
-        is False
-    )
-    assert (
-        _make_runner(verify_scheduler=object())._can_defer_post_reply_draft(
+        _make_runner(ModelRunner, is_deferred_out=False)._can_defer_post_reply_draft(
             decode_batch
         )
         is False
     )
+    # PD KV-producer must run inline (never race _record_kv_cache_ready).
+    assert (
+        _make_runner(ModelRunner, is_pd_producer=True)._can_defer_post_reply_draft(
+            decode_batch
+        )
+        is False
+    )
+    assert (
+        _make_runner(ModelRunner, final_chunk_ready={})._can_defer_post_reply_draft(
+            decode_batch
+        )
+        is False
+    )
+    # context_kv_only or verify_scheduler must run inline.
+    assert (
+        _make_runner(ModelRunner, context_kv_only=True)._can_defer_post_reply_draft(
+            decode_batch
+        )
+        is False
+    )
+    assert (
+        _make_runner(
+            ModelRunner, verify_scheduler=object()
+        )._can_defer_post_reply_draft(decode_batch)
+        is False
+    )
     # Runner outside AsyncIOProc must run inline.
     assert (
-        _make_runner(post_reply_enabled=False)._can_defer_post_reply_draft(
+        _make_runner(ModelRunner, post_reply_enabled=False)._can_defer_post_reply_draft(
             decode_batch
         )
         is False
@@ -190,15 +230,16 @@ def test_guard_disables_deferral_for_non_deferred_and_pd_producer(monkeypatch):
     assert ok_runner._can_defer_post_reply_draft(decode_batch) is False
 
 
-def test_post_reply_always_resets_forward_context_on_exception(monkeypatch):
+def test_post_reply_always_resets_forward_context_on_exception(
+    _engine_mods, monkeypatch
+):
     """If _draft_or_commit raises, finally still clears _skip_next_draft_recv
     and calls reset_forward_context() so forward context cannot leak."""
+    mr_mod, _ = _engine_mods
     reset_calls: list[int] = []
-    monkeypatch.setattr(
-        mr_mod, "reset_forward_context", lambda: reset_calls.append(1)
-    )
+    monkeypatch.setattr(mr_mod, "reset_forward_context", lambda: reset_calls.append(1))
 
-    runner = _make_runner()
+    runner = _make_runner(mr_mod.ModelRunner)
     runner._deferred_draft_args = (SimpleNamespace(), None, None, None, None)
 
     def _boom(*args):
@@ -252,7 +293,7 @@ def test_draft_graph_two_slot_output_ring_alternates(req_graph_recordings):
     pool_ids.fill_(22)
     out1_ids, out1_conf = g.run(4, **g.stage(4, src))
     pool_ids.fill_(33)
-    out2_ids, out2_conf = g.run(4, **g.stage(4, src))
+    out2_ids, _ = g.run(4, **g.stage(4, src))
 
     # Slot 0 and Slot 1 are distinct storages; step 2 reuses Slot 0.
     assert out0_ids.data_ptr() != out1_ids.data_ptr()

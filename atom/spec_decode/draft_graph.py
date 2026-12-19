@@ -36,9 +36,7 @@ def _alloc_ring_slot(value: Any, clones: Any) -> Any:
     if isinstance(value, torch.Tensor):
         return torch.empty_like(value) if clones else None
     if isinstance(value, tuple):
-        return tuple(
-            _alloc_ring_slot(v, c) for v, c in zip(value, clones, strict=True)
-        )
+        return tuple(_alloc_ring_slot(v, c) for v, c in zip(value, clones, strict=True))
     return None
 
 
