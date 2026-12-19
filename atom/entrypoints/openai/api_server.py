@@ -1130,9 +1130,14 @@ def _early_handoff_endpoint() -> dict[str, Any] | None:
     return endpoint
 
 
-def _early_answers() -> EarlyAnswerListener:
-    """Where P's scheduler connectors say an early request was scheduled;
-    bound on first use (an early request implies `_early_handoff_endpoint`)."""
+def _early_answers() -> Any:
+    """Where P's scheduler connectors say an early request was scheduled.
+
+    On a frontend worker process (``--api-server-count > 1``), delegates to
+    ``engine.core_mgr.early_answers()`` so ``expect``/``forget`` proxy through
+    the hub's single ``EarlyAnswerListener``. In single-process mode and on
+    the hub process itself, binds ``EarlyAnswerListener`` locally on first use
+    (an early request implies ``_early_handoff_endpoint``)."""
     if hasattr(engine.core_mgr, "early_answers"):
         return engine.core_mgr.early_answers()
     if not _early_answer_listener:

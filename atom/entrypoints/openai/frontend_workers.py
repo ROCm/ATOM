@@ -44,6 +44,7 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 
 import zmq
 
@@ -320,9 +321,7 @@ class FrontendHub:
                         for tid in early_ids:
                             listener.expect(
                                 tid,
-                                lambda wi=worker_index, t=tid: self._forward_early_answer(
-                                    wi, t
-                                ),
+                                partial(self._forward_early_answer, worker_index, tid),
                             )
                     try:
                         self.core_mgr.add_request(seqs)
@@ -623,6 +622,12 @@ class RemoteCoreManager:
         self._closing.set()
         if self._thread.is_alive():
             self._thread.join()
+        for reply in list(self._calls.values()):
+            if not reply.done():
+                reply.set_exception(RuntimeError("Frontend worker closing"))
+        self._calls.clear()
+        with self._early_lock:
+            self._early_waiting.clear()
         with self._send_lock:
             self._send_socket.close(linger=0)
         self._output_socket.close(linger=0)
