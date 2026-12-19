@@ -170,6 +170,25 @@ def test_weight_cache_ships_the_mfma_weights(monkeypatch):
     assert exp["unshippable"] == []
 
 
+def test_mfma_mix_reads_the_module_weights_at_each_call(monkeypatch):
+    """A rollout sleep rebinds the parameters to new storage: the mix reads
+    the module's weights then, as the five-launch path does."""
+    hc = _hc(monkeypatch)
+    calls = _spy(monkeypatch)
+    streams, pending = _inputs(8, True)
+    hc.mix_fused(streams, pending)  # the first mix, before the rebind
+    with torch.no_grad():
+        up = hc.input_mix_weight_up.weight
+        up.data = torch.randn_like(up) * 0.05
+    mixed, _ = hc.mix_fused(streams, pending)
+    assert len(calls) == 2
+    mfma = hc._mfma
+    hc._mfma = None
+    ref, _ = hc.mix_fused(streams, pending)
+    hc._mfma = mfma
+    torch.testing.assert_close(mixed, ref, atol=2e-2, rtol=2e-2)
+
+
 def test_weight_update_refreshes_the_f32_norm_copy(monkeypatch):
     """A rollout sync writes the parameters in place; the captured MFMA mixes
     read the f32 norm copy by pointer, so the hook must refresh it in place."""

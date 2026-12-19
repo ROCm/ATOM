@@ -194,27 +194,24 @@ class Qwen4ExpHyperConnection(nn.Module):
         self.fused_rank = rank
         self._mfma = None
         if self._use_mfma():
-            # hc_mfma takes raw pointers: an f32 copy of the norm weight, the
-            # contiguous `[down | inject]` and up weights. The f32 copy is made
+            # hc_mfma takes raw pointers: an f32 copy of the norm weight, made
             # by the first mix that takes the MFMA path (`_mix_fused`), so a
-            # server that never captures graphs (eager, the SGLang / RTP-LLM
-            # plugins) holds none.
+            # server whose forwards never take it (eager, the SGLang / RTP-LLM
+            # plugins, whose forward contexts do not set `in_hipgraph`) holds
+            # none. The `[down | inject]` and up weights are read from this
+            # module at each call, so they are the ones the five-launch path
+            # reads.
             self._mfma = _MfmaWeights(
                 hc_norm=_MfmaWeights(
                     weight=None, variance_epsilon=self.hc_norm.variance_epsilon
-                ),
-                block_inject_weight=self.block_inject_weight,
-                fused_w_cat=fused,
-                input_mix_weight_up=_MfmaWeights(
-                    weight=self.input_mix_weight_up.weight.data.contiguous()
-                ),
+                )
             )
 
     def after_weight_update(self) -> None:
         """A rollout weight sync rewrote the parameters in place: refresh the
         f32 norm-weight copy in place too, since the captured MFMA mixes hold
-        its pointer. The `[down | inject]` and up weights they read are the
-        parameters' own storage."""
+        its pointer. They read the `[down | inject]` and up weights from this
+        module, as the five-launch path does."""
         if self._mfma is not None and self._mfma.hc_norm.weight is not None:
             self._mfma.hc_norm.weight.copy_(self.hc_norm.weight.data)
 
@@ -332,6 +329,7 @@ class Qwen4ExpHyperConnection(nn.Module):
             and h_out is None
             and mixed_out is None
             and hyper_input.is_contiguous()
+            and self.input_mix_weight_up.weight.is_contiguous()
             and (
                 pending is None
                 or (block_out.is_contiguous() and raw_prev.is_contiguous())
@@ -342,8 +340,14 @@ class Qwen4ExpHyperConnection(nn.Module):
             norm32 = self._mfma.hc_norm
             if norm32.weight is None:  # the capture loop's first warmup mix
                 norm32.weight = self.hc_norm.weight.data.float().contiguous()
+            weights = _MfmaWeights(
+                hc_norm=norm32,
+                block_inject_weight=self.block_inject_weight,
+                fused_w_cat=self.fused_w_cat,
+                input_mix_weight_up=self.input_mix_weight_up,
+            )
             # No fused FP8 quant: the consumer GEMM quantizes the BF16 mix.
-            mixed, (h, raw) = hc_mfma.mix_fused(self._mfma, hyper_input, pending)
+            mixed, (h, raw) = hc_mfma.mix_fused(weights, hyper_input, pending)
             return mixed, None, (h, raw)
         h, normed = hc_combine_norm(
             hyper_input,
