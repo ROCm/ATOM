@@ -12,15 +12,16 @@ requiring a GPU.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import pathlib
 import sys
 import types
 import unittest
 
+import numpy as np
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 
 class _FakeDevice:
@@ -349,12 +350,28 @@ class TestH2DStagingRing(unittest.TestCase):
             else:
                 os.environ[k] = v
 
+    def test_unset_env_defaults_to_enabled_8_slots(self) -> None:
+        os.environ.pop("ATOM_H2D_ASYNC_RING", None)
+        os.environ.pop("ATOM_H2D_STAGING_RING_SLOTS", None)
+        self.assertTrue(self.envs.ATOM_H2D_ASYNC_RING)
+        self.assertEqual(self.envs.ATOM_H2D_STAGING_RING_SLOTS, 8)
+        owner = self.h2d.PublicationOwner("cuda:0", _FakeEvent())
+        self.assertTrue(owner._async_ring)
+        self.assertEqual(owner._ring_depth, 8)
+
     def test_default_8_slot_ring_and_env_disable(self) -> None:
         owner = self.h2d.PublicationOwner("cuda:0", _FakeEvent())
         self.assertTrue(owner._async_ring)
         self.assertEqual(owner._ring_depth, 8)
         self.assertEqual(len(owner._slot_h2d_done), 8)
         self.assertTrue(owner._direct_host.is_pinned())
+
+        # Explicit ring_slots=1 override (used by ModelRunner when pp > 1).
+        owner_pp = self.h2d.PublicationOwner("cuda:0", _FakeEvent(), ring_slots=1)
+        self.assertFalse(owner_pp._async_ring)
+        self.assertEqual(owner_pp._ring_depth, 1)
+        self.assertIsNone(owner_pp._slot_h2d_done)
+        self.assertIsNone(owner_pp._direct_host)
 
         os.environ["ATOM_H2D_ASYNC_RING"] = "0"
         owner_off = self.h2d.PublicationOwner("cuda:0", _FakeEvent())
@@ -436,11 +453,32 @@ class TestH2DStagingRing(unittest.TestCase):
         self.assertEqual(owner._direct_off, 32)
         self.assertEqual(self.stream_holder["stream"].sync_calls, 0)
 
-        # Oversized direct copy falls back to direct DMA + stream sync.
-        bbig.copy_to_gpu(32)
-        self.assertEqual(self.stream_holder["stream"].sync_calls, 1)
+        # Oversized direct copy falls back to direct DMA + stream sync,
+        # increments direct_fallback_count, and logs a one-time warning.
+        with self.assertLogs("atom", level=logging.WARNING) as cm:
+            bbig.copy_to_gpu(32)
+            # Second fallback increments the counter without repeating the warning.
+            bbig.acquire_write(republish_reason="second oversize")
+            bbig.copy_to_gpu(32, republish_reason="second oversize")
+        self.assertEqual(owner.direct_fallback_count, 2)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("oversize", cm.output[0])
+        self.assertEqual(self.stream_holder["stream"].sync_calls, 2)
         self.assertEqual(bytes(big.gpu._buf), b"\x33" * 128)
         owner.finish()
+
+        # Non-contiguous direct copy also falls back and increments the counter.
+        nc = _FakeBuffer((4,), dtype=_INT32, contiguous=False)
+        owner_nc = self.h2d.PublicationOwner("cuda:0", _FakeEvent())
+        bnc = owner_nc.bind(nc, "strided")
+        owner_nc.begin()
+        nc.cpu._buf[:] = b"\x44" * 16
+        with self.assertLogs("atom", level=logging.WARNING) as cm_nc:
+            bnc.copy_to_gpu(4)
+        self.assertEqual(owner_nc.direct_fallback_count, 1)
+        self.assertEqual(len(cm_nc.output), 1)
+        self.assertIn("non-contiguous", cm_nc.output[0])
+        owner_nc.finish()
 
     def test_wait_sources_advances_slot_without_aliasing(self) -> None:
         owner = self.h2d.PublicationOwner("cuda:0", _FakeEvent())
@@ -491,11 +529,222 @@ class TestH2DStagingRing(unittest.TestCase):
         binding.copy_to_gpu(4)
         owner.finish()
 
-    def test_no_delta_plan_in_h2d_or_packed_h2d(self) -> None:
-        """PR-3 strictly scopes to the 8-slot pinned-host staging ring (no DeltaPlan)."""
-        for rel in ("atom/utils/h2d.py", "atom/utils/packed_h2d.py"):
-            src = (ROOT / rel).read_text(encoding="utf-8")
-            self.assertNotIn("DeltaPlan", src, f"{rel} must not contain DeltaPlan")
+    def test_unbound_copy_forces_drain_before_next_epoch_reuse(self) -> None:
+        """An unbound GPU CpuGpuBuffer copy during or after an epoch must force
+        the next begin() to drain before host writes can race its DMA."""
+        completion = _FakeEvent()
+        owner = self.h2d.PublicationOwner("cuda:0", completion)
+        buf = _FakeBuffer((4,), dtype=_INT32)
+        binding = owner.bind(buf, "bound")
+
+        # Epoch 0: all bound -> next begin() does NOT synchronize completion.
+        owner.begin()
+        binding.copy_to_gpu(4)
+        owner.finish()
+        self.assertEqual(completion.sync_calls, 0)
+
+        # Epoch 1: an unbound GPU copy happens on the compute stream mid-epoch.
+        owner.begin()
+        self.assertEqual(completion.sync_calls, 0)
+        binding.copy_to_gpu(4)
+        self.h2d.notify_unbound_h2d(owner.device)
+        owner.finish()
+
+        # Epoch 2 begin() MUST synchronize completion before host writes.
+        owner.begin()
+        self.assertEqual(completion.sync_calls, 1)
+        binding.copy_to_gpu(4)
+        owner.finish()
+
+        # Post-finish unbound copy (e.g. commit_tentative) records an extra event
+        # that epoch 3 begin() must synchronize.
+        self.h2d.notify_unbound_h2d(owner.device)
+        self.assertEqual(len(owner._unbound_h2d_events), 1)
+        extra_ev = owner._unbound_h2d_events[0]
+        self.assertTrue(extra_ev.pending)
+
+        owner.begin()
+        self.assertEqual(extra_ev.sync_calls, 1)
+        self.assertEqual(owner._unbound_h2d_events, [])
+        binding.copy_to_gpu(4)
+        owner.finish()
+
+        # Epoch 4: back to all-bound -> zero extra syncs.
+        owner.begin()
+        self.assertEqual(completion.sync_calls, 2)
+        owner.finish()
+        owner.begin()
+        self.assertEqual(completion.sync_calls, 2)
+        owner.finish()
+
+    def test_packed_copy_multi_slot_rotation_uses_distinct_host_arenas(self) -> None:
+        """PackedCopy allocates one pinned host arena per ring slot and one
+        fixed GPU staging buffer, rotating host slots with owner._ring_idx."""
+        saved_triton = {
+            k: sys.modules.get(k)
+            for k in (
+                "triton",
+                "triton.language",
+                "atom.utils.packed_h2d",
+                "atom.utils.block_tables",
+            )
+        }
+        try:
+            launched = []
+
+            class _FakeKernel:
+                def __getitem__(self, grid):
+                    def _run(*args, **kwargs):
+                        launched.append((grid, args))
+                        return self
+
+                    return _run
+
+            fake_triton = types.ModuleType("triton")
+            fake_triton.jit = lambda fn: _FakeKernel()
+            fake_tl = types.ModuleType("triton.language")
+            fake_tl.constexpr = int
+            sys.modules["triton"] = fake_triton
+            sys.modules["triton.language"] = fake_tl
+            bt_stub = types.ModuleType("atom.utils.block_tables")
+            bt_stub.WHOLE_PREFIX_BYTES = 1 << 30
+            sys.modules["atom.utils.block_tables"] = bt_stub
+
+            # Equip fake torch with tensor() for PackedCopy.create.
+            fake_torch = sys.modules["torch"]
+            fake_torch.tensor = lambda data, dtype=_INT64, device="cpu": _FakeTensor(
+                (len(data),), dtype=dtype, device=device
+            )
+
+            spec = importlib.util.spec_from_file_location(
+                "atom.utils.packed_h2d", ROOT / "atom" / "utils" / "packed_h2d.py"
+            )
+            packed_mod = importlib.util.module_from_spec(spec)
+            sys.modules["atom.utils.packed_h2d"] = packed_mod
+            spec.loader.exec_module(packed_mod)
+
+            # Use real numpy-backed buffers wrapped with _FakeTensor-like attrs
+            # so memoryview / int64 header indexing runs against real bytes.
+            class _NpTensor:
+                def __init__(self, shape, dtype=np.uint8, device="cpu", pin=False):
+                    self._arr = np.zeros(shape, dtype=dtype)
+                    self.device = _FakeDevice(device)
+                    self._pin = pin
+                    self.copy_sources = []
+
+                @property
+                def shape(self):
+                    return self._arr.shape
+
+                @property
+                def ndim(self):
+                    return self._arr.ndim
+
+                @property
+                def dtype(self):
+                    return self._arr.dtype
+
+                def stride(self):
+                    return tuple(s // self._arr.itemsize for s in self._arr.strides)
+
+                def element_size(self):
+                    return self._arr.itemsize
+
+                def numel(self):
+                    return self._arr.size
+
+                def is_contiguous(self):
+                    return self._arr.flags.c_contiguous
+
+                def is_pinned(self):
+                    return self._pin
+
+                def data_ptr(self):
+                    return self._arr.ctypes.data
+
+                def reshape(self, *s):
+                    t = _NpTensor.__new__(_NpTensor)
+                    t._arr = self._arr.reshape(*s)
+                    t.device = self.device
+                    t._pin = self._pin
+                    t.copy_sources = self.copy_sources
+                    return t
+
+                def view(self, dt):
+                    np_dt = np.int64 if dt is _INT64 else np.uint8
+                    t = _NpTensor.__new__(_NpTensor)
+                    t._arr = self._arr.view(np_dt)
+                    t.device = self.device
+                    t._pin = self._pin
+                    t.copy_sources = self.copy_sources
+                    return t
+
+                def numpy(self):
+                    return self._arr
+
+                def __getitem__(self, key):
+                    t = _NpTensor.__new__(_NpTensor)
+                    t._arr = self._arr[key]
+                    t.device = self.device
+                    t._pin = self._pin
+                    t.copy_sources = self.copy_sources
+                    return t
+
+                def copy_(self, src, non_blocking=False):
+                    self.copy_sources.append((src.data_ptr(), non_blocking))
+                    self._arr[:] = src._arr
+                    return self
+
+            fake_torch.empty = (
+                lambda shape, dtype=_UINT8, device="cpu", pin_memory=False: _NpTensor(
+                    shape if isinstance(shape, tuple) else (shape,),
+                    dtype=np.uint8,
+                    device=device,
+                    pin=pin_memory,
+                )
+            )
+
+            class _NpBuffer:
+                def __init__(self, n):
+                    self.cpu = _NpTensor((n,), dtype=np.int32, device="cpu", pin=True)
+                    self.gpu = _NpTensor((n,), dtype=np.int32, device="cuda:0")
+
+            owner = self.h2d.PublicationOwner("cuda:0", _FakeEvent())
+            b0 = owner.bind(_NpBuffer(8), "b0")
+            b1 = owner.bind(_NpBuffer(8), "b1")
+            packed, reason = packed_mod.PackedCopy.create(
+                (b0, b1), owner.device, owner=owner
+            )
+            self.assertIsNone(reason)
+            self.assertEqual(packed.ring_depth, 8)
+            self.assertEqual(len(packed.hosts), 8)
+            self.assertEqual(len({h.data_ptr() for h in packed.hosts}), 8)
+
+            fixed_device_ptr = packed.device.data_ptr()
+            dma_src_ptrs = []
+            for step in range(16):
+                if step == 8:
+                    for ev in owner._slot_h2d_done:
+                        ev.pending = False
+                owner.begin()
+                b0.source.numpy()[:4] = step + 1
+                b1.source.numpy()[:4] = step + 100
+                packed.submit([4, 4])
+                owner.finish()
+                self.assertEqual(packed.device.data_ptr(), fixed_device_ptr)
+                src_ptr, non_blocking = packed.device.copy_sources[-1]
+                self.assertTrue(non_blocking)
+                dma_src_ptrs.append(src_ptr)
+
+            # First 8 steps hit 8 distinct host arenas; next 8 wrap cleanly.
+            self.assertEqual(len(set(dma_src_ptrs[:8])), 8)
+            self.assertEqual(dma_src_ptrs[8:16], dma_src_ptrs[:8])
+        finally:
+            for k, mod in saved_triton.items():
+                if mod is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = mod
 
 
 if __name__ == "__main__":
