@@ -30,7 +30,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
 )
 from test_mooncake_store_offload import cluster as _offload_cluster  # noqa: F401
 
-from atom.kv_transfer.disaggregation.types import SaveOperationId
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput, SaveOperationId
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
 from atom.kv_transfer.offload.mooncake_store import incremental as incremental_mod
 from atom.kv_transfer.offload.mooncake_store import keys
@@ -1513,7 +1513,8 @@ def test_keepalive_covers_every_waiter_that_fits_its_chunk_bound(
 ):
     """Not a fixed count of waiters: all 60 here (5 chunks each, 300 in all)
     fit the default bound and are renewed. Under a bound of 52 chunks the
-    first ten fit, by arrival; the other 50 and their 250 chunks are counted
+    first ten fit, by arrival, and the eleventh has the head of its run (2
+    chunks) leased; the other 50 and their 248 chunks left out are counted
     unprotected."""
     store = LeaseStore(fake_clock)
     (p0, _m0), _ = _pair(store, monkeypatch=monkeypatch)
@@ -1533,13 +1534,205 @@ def test_keepalive_covers_every_waiter_that_fits_its_chunk_bound(
     assert p0.incremental_stats["keepalive_skipped_far"] == 0
     p0._incr_keepalive_chunks = 52
     p0._incr_keepalive(1012.0)
-    assert rounds[-1] == [seq.id for seq in waiters[:10]]
+    assert rounds[-1] == [seq.id for seq in waiters[:11]]
     assert p0.incremental_stats["keepalive_skipped_far"] == 50
-    assert p0.incremental_stats["keepalive_unprotected_chunks"] == 250
-    assert p0._incr_protected == (10, 250)
+    assert p0.incremental_stats["keepalive_unprotected_chunks"] == 248
+    assert p0._incr_protected == (11, 248)
 
 
 def test_the_pin_cap_follows_its_setting(incremental_env, monkeypatch):
     monkeypatch.setenv("ATOM_STORE_INCR_PIN_PCT", "20")
     scheduler, manager, _ = _scheduler(blocks=100)
     assert scheduler._incr_pin_cap() == math.ceil(manager.kv.num_usable_blocks * 0.2)
+
+
+# --- -704: head-first leases, a rate-driven budget, the prefix still there ---
+
+
+def _hit_of(scheduler, store, tokens):
+    """A waiting request whose lookup found its whole prefix in the Store."""
+    seq = Sequence(list(tokens), BLOCK, sampling_params=SamplingParams())
+    hit = (len(tokens) - 1) // CHUNK * CHUNK
+    store.objects.update(_keys(scheduler, seq, 0, hit // CHUNK))
+    assert _completed_match(scheduler, seq) == (hit, True)
+    return seq
+
+
+def test_a_queue_deeper_than_the_bound_keeps_its_head_leased(fake_clock, monkeypatch):
+    """The head waiter's run (15 chunks) is longer than the bound (10): it has
+    the head of its run leased, not nothing while two later, smaller waiters
+    take the bound (first fit). The master then evicts every unleased chunk;
+    admitted, the head loads the 10 chunks its leases kept."""
+    store = LeaseStore(fake_clock)
+    (p0, _m0), _ = _pair(store, monkeypatch=monkeypatch)
+    p0._incr_keepalive_chunks = 10
+    head = _hit_of(p0, store, range(128))
+    for i in (1, 2):
+        _hit_of(p0, store, range(i * 1000, i * 1000 + 48))
+    rounds = []
+
+    def capture(ranges, done):
+        rounds.append([(seq.id, start, end) for seq, start, end in ranges])
+        done(1, 0, 0.0)
+        return True
+
+    monkeypatch.setattr(p0._store_lookup, "keepalive_async", capture)
+    p0._incr_keepalive(1006.0)
+    assert rounds == [[(head.id, 0, 10 * CHUNK)]]
+    assert p0._incr_protected == (1, 5 + 5 + 5)
+    # The leases themselves, through the real keepalive.
+    store2 = LeaseStore(fake_clock)
+    (p1, m1), _ = _pair(store2, monkeypatch=monkeypatch)
+    p1._incr_keepalive_chunks = 10
+    head = _hit_of(p1, store2, range(128))
+    for i in (1, 2):
+        _hit_of(p1, store2, range(i * 1000, i * 1000 + 48))
+    _run_until(fake_clock, fake_clock.now + 30.0, p1)
+    _master_evicts_unleased(store2, list(store2.objects))
+    # Only the head's leased head is left (first fit kept the two behind).
+    assert store2.objects == set(_keys(p1, head, 0, 10))
+    assert manager_admits(m1, head)
+    p1.update_state_after_alloc(head)
+    [load] = [r for r in p1.build_connector_meta().requests if r.load_spec]
+    spec = load.load_spec
+    first, last = spec.hbm_cached_tokens // CHUNK, spec.lmcache_cached_tokens // CHUNK
+    assert (first, last) == (0, 10)
+    assert store2.get(_keys(p1, head, first, last)) == 0
+
+
+def test_the_lease_budget_follows_the_rates_and_its_cap(fake_clock, monkeypatch):
+    """Admission rate x Store turnover (capacity / put rate), within
+    [floor, ATOM_STORE_LEASE_CAP_FRAC x capacity]; without a capacity, the
+    fixed bound. The rates are the chunks loads dispatched and puts confirmed."""
+    monkeypatch.setenv("ATOM_STORE_CAPACITY_CHUNKS", "1000000")
+    monkeypatch.setenv("ATOM_STORE_LEASE_CAP_FRAC", "0.25")
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    assert p0._incr_lease_cap == 250000
+    now = 1000.0
+    assert p0._incr_lease_budget(now) == 250000  # nothing measured: the cap
+    p0._incr_admitted += 100 * 30
+    p0._incr_put += 1000 * 30
+    # 100 chunks/s admitted x (1e6 / 1000 chunks/s put) = 100000.
+    assert p0._incr_lease_budget(now + 30) == 100000
+    p0._incr_admitted += 10000 * 30
+    p0._incr_put += 1000 * 30
+    assert p0._incr_lease_budget(now + 60) == 250000  # capped
+    p0._incr_put += 10**7 * 60
+    p0._incr_admitted += 60
+    assert p0._incr_lease_budget(now + 120) == incremental_mod._LEASE_BUDGET_FLOOR
+    # The keepalive spends it, and the rates come from the real paths.
+    seq = _hit_of(p0, store, range(48))
+    admitted = p0._incr_admitted
+    _admit_and_load(p0, m0, store, seq)
+    assert p0._incr_admitted == admitted + 5
+    put = p0._incr_put
+    p0._incr_writes[SaveOperationId(seq.id, 999)] = ([b"a", b"b"], 0.0)
+    p0._incr_write_done(SaveOperationId(seq.id, 999), True)
+    assert p0._incr_put == put + 2
+    monkeypatch.setenv("ATOM_STORE_CAPACITY_CHUNKS", "0")
+    (p2, _m2), _ = _pair(LeaseStore(fake_clock), monkeypatch=monkeypatch)
+    assert p2._incr_lease_budget(now) == p2._incr_keepalive_chunks == 16384
+    monkeypatch.setenv("ATOM_STORE_LEASE_CAP_FRAC", "1.5")
+    with pytest.raises(ValueError, match="ATOM_STORE_LEASE_CAP_FRAC"):
+        _pair(LeaseStore(fake_clock), monkeypatch=monkeypatch)
+
+
+def test_a_stale_hit_at_admission_keeps_the_prefix_still_there(fake_clock, monkeypatch):
+    """A remembered hit whose leases ran out is leased again when admission
+    asks for it, before the allocation, and cut where the Store lost a chunk:
+    the request is admitted against (and joins any hybrid state at) the run
+    still there, not the stale one (before: 40, then a failed get)."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    p0._incr_keepalive_chunks = 0
+    seq = _hit_of(p0, store, range(48))
+    _run_until(fake_clock, 1030.0, p0)
+    _master_evicts_unleased(store, _keys(p0, seq, 3, 5))
+    p0.build_connector_meta()  # a new step
+    assert p0.get_num_new_matched_tokens(seq) == (24, True)
+    assert p0.incremental_stats["run_shortened_at_match"] == 1
+    assert p0.get_num_new_matched_tokens(seq) == (24, True)  # remembered so
+    _master_evicts_unleased(store, list(store.objects))  # leased: kept
+    assert manager_admits(m0, seq)
+    p0.update_state_after_alloc(seq)
+    [load] = [r for r in p0.build_connector_meta().requests if r.load_spec]
+    assert load.load_spec.lmcache_cached_tokens == 24
+    assert store.get(_keys(p0, seq, 0, 3)) == 0
+
+
+def _dispatch(scheduler, manager, seq):
+    assert manager_admits(manager, seq)
+    scheduler.update_state_after_alloc(seq)
+    [load] = [r for r in scheduler.build_connector_meta().requests if r.load_spec]
+    return load
+
+
+def _failed(scheduler, load):
+    return scheduler.process_completions(
+        KVConnectorOutput(failed_loading={load.load_operation})
+    )
+
+
+def test_a_failed_load_loads_the_prefix_still_there_once(fake_clock, monkeypatch):
+    """The get fails OBJECT_NOT_FOUND (chunks 3-4 evicted after the dispatch):
+    the engine is not told; the run left is leased and loaded with the next
+    step into the same blocks. A second failure, or a load with a hybrid state
+    joint, is reported as before (a full prefill)."""
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    seq = _hit_of(p0, store, range(48))
+    load = _dispatch(p0, m0, seq)
+    assert load.load_spec.lmcache_cached_tokens == 40
+    store.objects.difference_update(_keys(p0, seq, 3, 5))
+    assert store.get(_keys(p0, seq, 0, 5)) == -704
+    assert _failed(p0, load).failed_loading == set()
+    [again] = [r for r in p0.build_connector_meta().requests if r.load_spec]
+    assert again.load_operation != load.load_operation
+    assert (
+        again.load_spec.hbm_cached_tokens,
+        again.load_spec.lmcache_cached_tokens,
+    ) == (
+        0,
+        24,
+    )
+    assert seq.offload_loaded_tokens == 24
+    assert store.get(_keys(p0, seq, 0, 3)) == 0
+    assert p0.incremental_stats["load_retries"] == 1
+    assert p0.incremental_stats["load_retry_chunks"] == 3
+    done = p0.process_completions(
+        KVConnectorOutput(finished_loading={again.load_operation})
+    )
+    assert done.finished_loading == {seq.id}
+    # Once: the retry's own failure goes to the engine.
+    other = _hit_of(p0, store, range(5000, 5048))
+    load = _dispatch(p0, m0, other)
+    store.objects.difference_update(_keys(p0, other, 4, 5))
+    assert _failed(p0, load).failed_loading == set()
+    [again] = [r for r in p0.build_connector_meta().requests if r.load_spec]
+    assert again.load_spec.lmcache_cached_tokens == 32
+    assert _failed(p0, again).failed_loading == {other.id}
+    assert p0._repeat_load_suppressed(other, str(other.id))
+    # A hybrid state joint keeps its end: no retry.
+    joint = _hit_of(p0, store, range(7000, 7048))
+    load = _dispatch(p0, m0, joint)
+    joint.offload_joint.load_hash = 7
+    assert _failed(p0, load).failed_loading == {joint.id}
+    assert p0.incremental_stats["load_retry_skipped_joint"] == 1
+
+
+def test_a_failed_load_is_not_retried_with_the_switch_off_or_outside_completions(
+    fake_clock, monkeypatch
+):
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    seq = _hit_of(p0, store, range(48))
+    load = _dispatch(p0, m0, seq)
+    store.objects.difference_update(_keys(p0, seq, 3, 5))
+    assert p0.load_failed(load.load_operation)  # the vLLM plugin's path
+    monkeypatch.setenv("ATOM_STORE_INCR_LOAD_RETRY", "0")
+    (p1, m1), _ = _pair(store, monkeypatch=monkeypatch)
+    seq = _hit_of(p1, store, range(3000, 3048))
+    load = _dispatch(p1, m1, seq)
+    store.objects.difference_update(_keys(p1, seq, 3, 5))
+    assert _failed(p1, load).failed_loading == {seq.id}

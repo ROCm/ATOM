@@ -1923,6 +1923,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_INCR_KEEPALIVE_CHUNKS": lambda: _nonnegative_int_env(
         "ATOM_STORE_INCR_KEEPALIVE_CHUNKS", 16384
     ),
+    # ATOM_STORE_MODE=incremental: the Store's capacity in prompt chunks (all
+    # pools); 0: unknown, the lease keepalive keeps its fixed chunk bound.
+    "ATOM_STORE_CAPACITY_CHUNKS": lambda: _nonnegative_int_env(
+        "ATOM_STORE_CAPACITY_CHUNKS", 0
+    ),
+    # With ATOM_STORE_CAPACITY_CHUNKS: the most of it one server's leases hold.
+    "ATOM_STORE_LEASE_CAP_FRAC": lambda: _finite_float_env(
+        "ATOM_STORE_LEASE_CAP_FRAC", 0.25, allow_zero=False
+    ),
+    # ATOM_STORE_MODE=incremental: a failed Store load is asked once more for
+    # the run still present, and that is loaded instead of a full prefill.
+    "ATOM_STORE_INCR_LOAD_RETRY": lambda: _flag_env("ATOM_STORE_INCR_LOAD_RETRY", "1"),
     "ATOM_STORE_INCR_CONTROL": lambda: os.getenv("ATOM_STORE_INCR_CONTROL", "").strip(),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier

@@ -87,6 +87,7 @@ from typing import Any
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
+from atom.kv_transfer.offload.metadata import LoadSpec
 from atom.kv_transfer.offload.mooncake_store.coordinated import CoordinatedStoreMixin
 from atom.kv_transfer.offload.mooncake_store.switches import Switches
 from atom.utils import envs
@@ -138,6 +139,11 @@ _RENEW_AGE_S = 5.0
 _ADMIT_LEASES_PER_STEP = 4
 _ADMIT_LEASE_SLOW_S = 0.1
 _ADMIT_LEASE_BACKOFF_S = 10.0
+# With ATOM_STORE_CAPACITY_CHUNKS, the keepalive's chunk budget follows the
+# admission and put rates of the last _RATE_WINDOW_S (`_incr_lease_budget`),
+# at least _LEASE_BUDGET_FLOOR chunks (under the cap).
+_RATE_WINDOW_S = 60.0
+_LEASE_BUDGET_FLOOR = 1024
 
 
 def _arrival(seq) -> int:
@@ -258,6 +264,26 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         # the Store from evicting).
         self._incr_keepalive_chunks = int(envs.ATOM_STORE_INCR_KEEPALIVE_CHUNKS)
         self._incr_protected = (0, 0)
+        # ATOM_STORE_CAPACITY_CHUNKS: the bound follows the measured rates
+        # instead, under ATOM_STORE_LEASE_CAP_FRAC of the capacity.
+        capacity = int(envs.ATOM_STORE_CAPACITY_CHUNKS)
+        cap_frac = float(envs.ATOM_STORE_LEASE_CAP_FRAC)
+        if cap_frac > 1:
+            raise ValueError("ATOM_STORE_LEASE_CAP_FRAC must be at most 1")
+        self._incr_capacity = capacity
+        self._incr_lease_cap = int(capacity * cap_frac)
+        self._incr_lease_chunks = (
+            self._incr_lease_cap if capacity else self._incr_keepalive_chunks
+        )
+        # Chunks loads dispatched and puts confirmed, and their samples.
+        self._incr_admitted = 0
+        self._incr_put = 0
+        self._incr_rate_samples: deque = deque()
+        # ATOM_STORE_INCR_LOAD_RETRY: the request each failed load was asked
+        # again for (`_incr_retry_load`), once per request.
+        self._incr_load_retry = bool(envs.ATOM_STORE_INCR_LOAD_RETRY)
+        self._incr_retried: dict[str, Any] = {}
+        self._incr_completing = False
         # Loads a step dispatched whose keys are renewed off this thread.
         self._incr_preload: list = []
         self._incr_preload_done: deque = deque()
@@ -332,6 +358,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             load = self._incr_loads.get(sid)
             if load is not None and load[0] is seq:
                 del self._incr_loads[sid]
+            if self._incr_retried.get(sid) is seq:
+                del self._incr_retried[sid]
             self._incr_defer(sid, seq)
         super().request_finished(seq)
 
@@ -563,23 +591,74 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         chunks the Store holds from the floor's chunk (every rank, and the
         draft objects in the draft read window), 0 when it holds nothing
         there. Chunks below the floor come from HBM, held or not in the Store.
-        The run is leased now (it was probed without a lease)."""
+        The run is leased now (it was probed without a lease).
+
+        A remembered hit (asked again by a later step; the first answer is
+        the probe's own) whose keys were leased `_RENEW_AGE_S` ago or earlier
+        (a waiter the keepalive leaves out, or leases only the head of) is
+        leased again here, on this thread, and cut where the Store lost a
+        chunk meanwhile (`run_shortened_at_match`): admission then allocates,
+        and joins any hybrid state, against the run still there, so the load
+        reads that prefix rather than failing whole. Within the step's
+        `_ADMIT_LEASES_PER_STEP`; past it, `_incr_admit_lease` after the
+        allocation, as before."""
         chunk = int(self.chunk_size)
         first = min(self._incr_hbm_floor(seq) // chunk, len(vector))
         end = self._run_from(vector, first)
         self._incr_floor[sid] = first * chunk
         entry = self._incr_presence[sid]
-        if not entry[2]:
+        remembered = entry[2]
+        if not remembered:
             entry[2] = True
             stranded = sum(1 for code in vector[end:] if code == PRESENT)
             if stranded:
                 self.incremental_stats["lookup_stranded_chunks"] += stranded
         if end <= first:
             return 0
-        self._incr_lease_run(sid, seq, first * chunk, end * chunk)
+        run = self._incr_lease_stale(sid, seq, first, end) if remembered else None
+        if run is not None and run < end:
+            # Remembered: later steps count the run from the vector.
+            entry[1] = bytes(vector[:run]) + bytes([ABSENT]) + bytes(vector[run + 1 :])
+            self.incremental_stats["run_shortened_at_match"] += 1
+            end = run
+            if end <= first:
+                return 0
+        if run is None:
+            self._incr_lease_run(sid, seq, first * chunk, end * chunk)
         if self._coord:
             self._coord_read(sid, seq, first * chunk, end * chunk)
         return end * chunk
+
+    def _incr_lease_stale(self, sid: str, seq, first: int, end: int) -> int | None:
+        """Lease chunks ``[first, end)`` of the hold `sid` keeps for `seq` now,
+        when its keys were leased `_RENEW_AGE_S` ago or earlier, and return
+        where the run the Store still holds ends. None: no such hold, a young
+        one, past the step's leases, or no pool answered."""
+        now = time.monotonic()
+        backend = self._store_lookup
+        for held_sid, held_seq, _hit, _at, leased_at in backend.held_snapshot():
+            if held_sid == sid and held_seq is seq:
+                if now - leased_at < _RENEW_AGE_S:
+                    return None
+                break
+        else:
+            return None
+        if (
+            self._incr_admit_leases >= _ADMIT_LEASES_PER_STEP
+            or now < self._incr_admit_backoff_until
+        ):
+            return None
+        self._incr_admit_leases += 1
+        started = time.perf_counter()
+        run = backend.lease_run(seq, first, end)
+        took = time.perf_counter() - started
+        self._incr_time("admit_lease", took * 1000)
+        if took > _ADMIT_LEASE_SLOW_S:
+            self._incr_admit_backoff_until = now + took + _ADMIT_LEASE_BACKOFF_S
+        self.incremental_stats["match_leases"] += 1
+        if run is not None:
+            backend.mark_leased([sid], now)
+        return run
 
     def _incr_lease_run(self, sid: str, seq, start: int, end: int) -> None:
         """Lease ``[start, end)`` with the step's pre-load batch, unless the
@@ -625,6 +704,11 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if self._incremental:
             self.incremental_stats["loads_dispatched"] += 1
             self._incr_window["loads_dispatched"] += 1
+            chunk = int(self.chunk_size)
+            self._incr_admitted += max(
+                0,
+                int(transfer_end) // chunk - int(load_spec.hbm_cached_tokens) // chunk,
+            )
             self._incr_loads[str(seq.id)] = (
                 seq,
                 load_operation,
@@ -673,7 +757,84 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                         load[2] // chunk,
                         load[3] // chunk - load[2] // chunk,
                     )
+                if self._incr_retry_load(sid, req_id, load):
+                    return False  # not failed: loads again
         return super().load_failed(req_id)
+
+    def process_completions(self, output):
+        # Only the engine's completions may be retried: a caller that reports
+        # the request's load as ended whatever `load_failed` answers (the
+        # vLLM plugin) must see the failure.
+        self._incr_completing = True
+        try:
+            return super().process_completions(output)
+        finally:
+            self._incr_completing = False
+
+    def _incr_retry_load(self, sid: str, req_id, load) -> bool:
+        """Instead of the failure, load once more the run the Store still
+        holds (``ATOM_STORE_INCR_LOAD_RETRY``).
+
+        A load's get is all-or-nothing: one chunk the Store evicted between
+        admission and the get (``OBJECT_NOT_FOUND``) fails it, and the
+        request then prefills its whole prompt from the HBM floor. Here the
+        run is leased again and, when what is left still makes a load, that
+        load is dispatched into the same blocks with the next step, the
+        request parked as it was (`load_retries`, `load_retry_chunks`). Once
+        per request: a second failure, a run too short, or a load with a
+        hybrid state joint (its state image belongs to the end it was
+        admitted with: `load_retry_skipped_joint`) fails as before.
+        """
+        seq, operation, hbm, end = load
+        if not (self._incr_load_retry and self._incr_completing):
+            return False
+        if (
+            self._incr_retried.get(sid) is seq
+            or self._load_lifecycles.get(sid) is not seq
+            or getattr(seq, "_incr_finished", False)
+            or getattr(seq, "_awaiting_aborted_load_cleanup", False)
+        ):
+            return False  # spent, or ended: its terminal is awaited
+        active = self._active_load_operations.get(sid)
+        if active is None or active[0] is not seq or active[1] != operation:
+            return False
+        joint = getattr(seq, "offload_joint", None)
+        if joint is not None and (
+            getattr(joint, "load_hash", -1) != -1
+            or getattr(joint, "boundary_tokens", 0)
+        ):
+            self.incremental_stats["load_retry_skipped_joint"] += 1
+            return False
+        chunk = int(self.chunk_size)
+        self._incr_retried[sid] = seq
+        run = self._store_lookup.lease_run(seq, hbm // chunk, end // chunk)
+        if run is None:
+            return False
+        claimed = int(getattr(seq, "offload_loaded_tokens", end) or end)
+        spec = LoadSpec(
+            hbm_cached_tokens=hbm,
+            lmcache_cached_tokens=min(run * chunk, claimed),
+            can_load=True,
+        )
+        if run * chunk > spec.lmcache_cached_tokens:
+            spec.transfer_end_tokens = run * chunk
+        if not self._decide_load_after_alloc(seq, spec)[0]:
+            self.incremental_stats["load_retry_too_short"] += 1
+            return False
+        # `load_failed`'s bookkeeping, short of spending the request's attempt.
+        self._active_load_operations.pop(sid, None)
+        self._finish_load_statistics(operation, succeeded=False)
+        self._reopen_saves(sid)
+        self._load_specs[sid] = spec
+        self._reqs_need_recv[sid] = seq
+        self._store_lookup.hold_hit(sid, seq, int(spec.lmcache_cached_tokens))
+        self._store_lookup.mark_leased([sid], time.monotonic())
+        if self._coord:
+            self._coord_read(sid, seq, hbm, run * chunk)
+        self.incremental_stats["load_retries"] += 1
+        self.incremental_stats["load_retry_chunks"] += run - hbm // chunk
+        self._incr_window["load_retries"] += 1
+        return True
 
     def _build_save_request(
         self, seq, saved, aligned, operation, block_ids, is_last_prefill
@@ -1004,6 +1165,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             return
         if self._coord:
             self._coord_write_done(write[0], succeeded)
+        if succeeded:
+            self._incr_put += len(write[0])
         now = time.monotonic()
         waiting: dict = {}
         for digest in write[0]:
@@ -1114,14 +1277,16 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         finds nothing. Bounded, since every key is a master lookup:
         - only holds whose keys were leased `_RENEW_AGE_S` or more ago (a
           fresh lookup's own lease covers the rest);
-        - loads in flight always, they read now; then the waiters, earliest
-          arrival first (the ones likely to load next), each while its chunks
-          still fit the `ATOM_STORE_INCR_KEEPALIVE_CHUNKS` bound with those
-          before it: leased, the Store cannot evict them, so the bound keeps
-          the leases from filling it. ``keepalive_skipped_far`` counts the
-          waiters left out and ``keepalive_unprotected_chunks`` their chunks:
-          the Store may evict or another server remove them meanwhile, and
-          their loads miss;
+        - loads in flight always, they read now; then the waiters in
+          admission order, earliest arrival first, while the chunk budget
+          (`_incr_lease_budget`) lasts: leased, the Store cannot evict them,
+          so the budget keeps the leases from filling it. The waiter the
+          budget ends in has the head of its run leased, which admission
+          loads (`_incr_run_hit` cuts the hit where the Store lost its tail);
+          the ones behind it nothing. ``keepalive_skipped_far`` counts the
+          waiters not wholly leased and ``keepalive_unprotected_chunks``
+          their chunks left out: the Store may evict or another server
+          remove them meanwhile;
         - only ``[hbm, hit)`` of a waiter, ``[hbm, transfer_end)`` of a load.
         Holds end when the load reports, the request finishes or no load
         follows (`_clear_pending_load`), and after `_HOLD_MAX_S`.
@@ -1154,20 +1319,26 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             waiting.append((sid, seq, start, hit, leased_at))
         # Arrival order stands for queue order: `Sequence.id` counts arrivals.
         waiting.sort(key=lambda entry: _arrival(entry[1]))
-        budget = self._incr_keepalive_chunks - sum(
+        budget = self._incr_lease_budget(now) - sum(
             max(0, end // chunk - start // chunk) for _s, _q, start, end, _l in loading
         )
-        protected, unprotected = list(loading), 0
-        for entry in waiting:
-            size = max(0, entry[3] // chunk - entry[2] // chunk)
+        protected, unprotected, waiters = list(loading), 0, 0
+        for sid, seq, start, end, leased_at in waiting:
+            size = max(0, end // chunk - start // chunk)
             if size <= budget:
                 budget -= size
-                protected.append(entry)
-            else:
-                self.incremental_stats["keepalive_skipped_far"] += 1
-                unprotected += size
+                protected.append((sid, seq, start, end, leased_at))
+                waiters += 1
+                continue
+            self.incremental_stats["keepalive_skipped_far"] += 1
+            if budget > 0:
+                # The head of its run; leased now, never counted as renewed.
+                protected.append((sid, seq, start, start + budget * chunk, None))
+                waiters += 1
+            unprotected += size - max(0, budget)
+            budget = 0
         self.incremental_stats["keepalive_unprotected_chunks"] += unprotected
-        self._incr_protected = (len(protected) - len(loading), unprotected)
+        self._incr_protected = (waiters, unprotected)
         held: dict[bytes, str | None] = {}
         ranges, renewed = [], []
         for sid, seq, start, end, leased_at in protected:
@@ -1178,11 +1349,12 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             for index in range(first, last):
                 digest = chunk_digest(hashes, index)
                 held[digest] = sid if held.get(digest, sid) == sid else None
-            if now - leased_at < _RENEW_AGE_S:
+            if leased_at is not None and now - leased_at < _RENEW_AGE_S:
                 self.incremental_stats["keepalive_skipped_young"] += 1
                 continue
             ranges.append((seq, first * chunk, last * chunk))
-            renewed.append(sid)
+            if leased_at is not None:
+                renewed.append(sid)
         self._incr_held = held
         if not ranges or self._incr_keepalive_busy:
             return
@@ -1191,6 +1363,40 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         )
         if self._incr_keepalive_busy:
             backend.mark_leased(renewed, now)
+
+    def _incr_lease_budget(self, now: float) -> int:
+        """Chunks the keepalive may hold leased at once.
+
+        Without ``ATOM_STORE_CAPACITY_CHUNKS``, the fixed
+        ``ATOM_STORE_INCR_KEEPALIVE_CHUNKS``. With it, the chunks admission
+        reads within one Store turnover: the Store-hit chunks loads dispatched
+        per second times the seconds the Store takes to put its capacity
+        (capacity / the chunks put per second), both over the last
+        `_RATE_WINDOW_S`; at least `_LEASE_BUDGET_FLOOR`, at most
+        ``ATOM_STORE_LEASE_CAP_FRAC`` of the capacity. Waiters further back
+        are not admitted before the Store has turned over: leases on them
+        would hold Store space for nothing in that time. No put measured
+        yet: the cap.
+        """
+        if not self._incr_capacity:
+            return self._incr_keepalive_chunks
+        samples = self._incr_rate_samples
+        if samples and now < samples[-1][0]:
+            samples.clear()  # another clock: start over
+        samples.append((now, self._incr_admitted, self._incr_put))
+        while len(samples) > 2 and now - samples[1][0] >= _RATE_WINDOW_S:
+            samples.popleft()
+        then, admitted, put = samples[0]
+        span = now - then
+        cap = self._incr_lease_cap
+        if span < 1.0 or self._incr_put <= put:
+            budget = cap
+        else:
+            admit_rate = (self._incr_admitted - admitted) / span
+            put_rate = (self._incr_put - put) / span
+            budget = int(admit_rate * self._incr_capacity / put_rate)
+        self._incr_lease_chunks = min(cap, max(_LEASE_BUDGET_FLOOR, budget))
+        return self._incr_lease_chunks
 
     def _incr_time(self, kind: str, ms: float) -> None:
         """One timed renewal of `kind` in this stats interval."""
@@ -1352,12 +1558,15 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             )
             logger.info(
                 "[OFFLOAD-INCREMENTAL] interval=%.0fs loads_dispatched=%d %s "
-                "holds=%d protected_waiters=%d unprotected_chunks=%d",
+                "holds=%d protected_waiters=%d unprotected_chunks=%d "
+                "lease_budget=%d load_retries=%d",
                 _STATS_INTERVAL_S,
                 window["loads_dispatched"],
                 timings,
                 len(self._store_lookup.held_snapshot()),
                 *self._incr_protected,
+                self._incr_lease_chunks,
+                window["load_retries"],
             )
             window.clear()
 

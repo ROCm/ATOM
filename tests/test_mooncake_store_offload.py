@@ -6503,3 +6503,52 @@ def test_traced_save_records_each_store_put(
     for r in puts:
         assert r["seq"] == 11 and r["nbytes"] == r["n"] * CHUNK_BYTES
         assert before <= r["t0"] <= r["t"] and r["dur"] >= 0 and not r["draft"]
+
+
+def test_incremental_engine_loads_the_prefix_left_after_a_failed_get(
+    cluster, monkeypatch, request
+):
+    """ATOM_STORE_MODE=incremental through the engine: the Store loses chunk
+    3 after the load is dispatched and the get fails. The request stays
+    parked, the run left (chunks 0-2) is loaded with the next step, and its
+    prefill resumes at 24 tokens rather than at 0."""
+    monkeypatch.setenv("ATOM_STORE_MODE", "incremental")
+    monkeypatch.delenv("ATOM_STORE_COORDINATOR", raising=False)
+    engine = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=40,
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            enable_prefix_caching=True,
+        )
+    )
+    offload = MooncakeStoreOffloadScheduler(_config("offload"))
+    request.addfinalizer(offload.close)
+    assert offload._incremental
+    offload._min_load_tokens = 0
+    offload.bind_block_manager(engine.block_manager)
+    engine.kv_connector = offload
+    hashes = _hashes(40)
+    _store_chunks(cluster, hashes, range(5))
+    seq = Sequence(list(range(41)), BLOCK, sampling_params=SamplingParams())
+    engine.add(seq)
+    _await_store_lookup(offload, seq)
+    batch, _ = engine.schedule()
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    [load] = [r for r in batch.connector_meta_output.requests if r.load_spec]
+    assert load.load_spec.lmcache_cached_tokens == 40
+    del cluster.objects[MASTER][_key(hashes, 3, namespace=offload._namespace)]
+    engine._update_from_kv_xfer_finished(
+        KVConnectorOutput(failed_loading={load.load_operation})
+    )
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    batch, _ = engine.schedule()
+    [again] = [r for r in batch.connector_meta_output.requests if r.load_spec]
+    assert again.load_spec.lmcache_cached_tokens == 24
+    engine._update_from_kv_xfer_finished(
+        KVConnectorOutput(finished_loading={again.load_operation})
+    )
+    batch, _ = engine.schedule()
+    assert seq.status == SequenceStatus.RUNNING
+    assert seq.num_cached_tokens == 24
+    assert offload.incremental_stats["load_retries"] == 1
