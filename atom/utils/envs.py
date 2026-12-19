@@ -1951,6 +1951,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM_STORE_LEASE_BATCH_KEYS keys; ATOM_STORE_LEASE_FALLBACK while the
     # coordinator is silent (existing_grants | half).
     "ATOM_STORE_SHARED_LEASES": lambda: _flag_env("ATOM_STORE_SHARED_LEASES", "0"),
+    # Members that share the budget without a coordinator (each its share).
+    "ATOM_STORE_LEASE_MEMBERS": lambda: _nonnegative_int_env(
+        "ATOM_STORE_LEASE_MEMBERS", 2
+    ),
     "ATOM_STORE_GLOBAL_LEASE_FRAC": lambda: _finite_float_env(
         "ATOM_STORE_GLOBAL_LEASE_FRAC", 0.35, allow_zero=False
     ),

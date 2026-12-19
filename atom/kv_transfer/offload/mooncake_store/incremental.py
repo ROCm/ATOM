@@ -188,6 +188,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
     """The ``ATOM_STORE_MODE=incremental`` hooks of a chunked Store scheduler."""
 
     _incremental = False
+    _waiter_leases = False
 
     def _init_store_incremental(self) -> None:
         mode = envs.ATOM_STORE_MODE
@@ -197,7 +198,23 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             )
         # One cached check every hook makes; the rest exists only when on.
         self._incremental = mode == "incremental" and bool(self._do_save)
+        # Store hits held and their leases kept alive (`_incr_keepalive`):
+        # always in incremental mode; in full mode with ATOM_STORE_SHARED_LEASES.
+        self._waiter_leases = self._incremental
         if not self._incremental:
+            if envs.ATOM_STORE_SHARED_LEASES and self._do_load:
+                self._incr_loads = {}
+                self._incr_presence = {}
+                self._incr_floor = {}
+                self._init_waiter_leases()
+                self._waiter_leases = True
+                logger.info(
+                    "Mooncake Store offload: ATOM_STORE_SHARED_LEASES: full mode "
+                    "holds each Store hit and renews it, verified, until its "
+                    "load (%d chunks of %d members' budget)",
+                    self._incr_global_budget // self._lease_members,
+                    self._lease_members,
+                )
             return
         tail_pct = float(envs.ATOM_STORE_INCREMENTAL_TAIL_PCT)
         if not 1.0 <= tail_pct <= 50.0:
@@ -257,6 +274,23 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         # Most blocks the pre-writes pinned at once this stats interval.
         self._incr_pinned_peak = 0
         self._incr_next_check = 0.0
+        self._init_waiter_leases()
+        logger.info(
+            "Mooncake Store offload: ATOM_STORE_MODE=incremental: no write-through; "
+            "finished prefixes are put from the coldest %.1f%% of the HBM "
+            "prefix-cache LRU, reused chunks are %s",
+            tail_pct,
+            "removed" if self._incr_removals else "kept (removals off)",
+        )
+        if self._block_manager is not None:
+            self._incr_bind_pool(self._block_manager)
+        # ATOM_STORE_COORDINATOR: the coordinator decides every write and
+        # removal instead (`coordinated.CoordinatedStoreMixin`).
+        self._coord_init_from_env()
+
+    def _init_waiter_leases(self) -> None:
+        """The lease keepalive of the Store hits requests hold: incremental
+        mode's, and full mode's under ATOM_STORE_SHARED_LEASES."""
         # Lease keepalive of the Store hits requests hold (`_incr_keepalive`):
         # the backend's lookups record each hit; the digests they will read,
         # by holder (None: several), as of the last keepalive round.
@@ -297,6 +331,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         # ATOM_STORE_GLOBAL_LEASE_FRAC of the capacity, which the coordinator
         # splits (loads in flight, then queue heads in turn); head first.
         self._incr_shared = bool(envs.ATOM_STORE_SHARED_LEASES)
+        # Without a coordinator each member takes its share of the budget.
+        self._lease_members = max(1, int(envs.ATOM_STORE_LEASE_MEMBERS))
         self._incr_global_budget = int(
             capacity * float(envs.ATOM_STORE_GLOBAL_LEASE_FRAC)
         )
@@ -328,18 +364,6 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         self._incr_window: Counter = Counter()
         self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
         self.incremental_stats: Counter = Counter()
-        logger.info(
-            "Mooncake Store offload: ATOM_STORE_MODE=incremental: no write-through; "
-            "finished prefixes are put from the coldest %.1f%% of the HBM "
-            "prefix-cache LRU, reused chunks are %s",
-            tail_pct,
-            "removed" if self._incr_removals else "kept (removals off)",
-        )
-        if self._block_manager is not None:
-            self._incr_bind_pool(self._block_manager)
-        # ATOM_STORE_COORDINATOR: the coordinator decides every write and
-        # removal instead (`coordinated.CoordinatedStoreMixin`).
-        self._coord_init_from_env()
 
     # -- hooks ---------------------------------------------------------------
     def _save_held(self, seq) -> bool:
@@ -352,6 +376,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def build_connector_meta(self):
         if not self._incremental:
+            if self._waiter_leases:
+                self._full_lease_tick(time.monotonic())
             return super().build_connector_meta()
         if self._do_save:
             self._incr_tick(time.monotonic())
@@ -378,6 +404,13 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             pool.leases_release_cold = True
 
     def request_finished(self, seq) -> None:
+        if self._waiter_leases and not self._incremental:
+            seq._incr_finished = True
+            sid = str(seq.id)
+            self._store_lookup.release_hit(sid)
+            load = self._incr_loads.get(sid)
+            if load is not None and load[0] is seq:
+                del self._incr_loads[sid]
         if self._incremental:
             seq._incr_finished = True
             sid = str(seq.id)
@@ -528,7 +561,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def _answer_from_tier_hit(self, seq, sid: str, hit: int) -> tuple[int, bool]:
         if not self._incremental:
-            return super()._answer_from_tier_hit(seq, sid, hit)
+            answer = super()._answer_from_tier_hit(seq, sid, hit)
+            if self._waiter_leases:
+                self._hold_answer(seq, sid)
+            return answer
         vector = self._incr_vector(seq, sid)
         if vector is not None and self._incr_sw.floor_lookup:
             hit = self._incr_run_hit(seq, sid, vector, hit)
@@ -539,19 +575,23 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             absent = self._run_from(vector, 0) * int(self.chunk_size)
             floor = self._hit_save_floors.get(sid)
             self._hit_save_floors[sid] = absent if floor is None else min(floor, absent)
-        if self._incremental:
-            spec = self._load_specs.get(sid)
-            if spec is not None:
-                # Remembered hits too: their lookup's lease may be long gone.
-                self._store_lookup.hold_hit(
-                    sid,
-                    seq,
-                    int(spec.lmcache_cached_tokens),
-                    leased_at=self._lookup_client.query_started(sid),
-                )
-            else:
-                self._store_lookup.release_hit(sid)  # nothing to load
+        self._hold_answer(seq, sid)
         return answer
+
+    def _hold_answer(self, seq, sid: str) -> None:
+        """Hold the hit a load of `sid` will read, `[hbm, lmcache)`; none
+        when no load follows."""
+        spec = self._load_specs.get(sid)
+        if spec is not None:
+            # Remembered hits too: their lookup's lease may be long gone.
+            self._store_lookup.hold_hit(
+                sid,
+                seq,
+                int(spec.lmcache_cached_tokens),
+                leased_at=self._lookup_client.query_started(sid),
+            )
+        else:
+            self._store_lookup.release_hit(sid)  # nothing to load
 
     def _fresh_tier_lookup(self, seq, sid: str):
         hit = super()._fresh_tier_lookup(seq, sid)
@@ -751,14 +791,14 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def _clear_pending_load(self, sid: str) -> None:
         super()._clear_pending_load(sid)
-        if self._incremental and sid not in self._active_load_operations:
+        if self._waiter_leases and sid not in self._active_load_operations:
             self._store_lookup.release_hit(sid)
             if self._coord:
                 self._coord_unread(sid)
 
     def detach_lookup(self, seq, num_hbm_tokens: int) -> bool:
         detached = super().detach_lookup(seq, num_hbm_tokens)
-        if detached and self._incremental:
+        if detached and self._waiter_leases:
             self._store_lookup.release_hit(str(seq.id))  # it loads nothing
             if self._coord:
                 self._coord_unread(str(seq.id))
@@ -773,7 +813,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         request = super()._build_load_request(
             seq, load_spec, load_operation, transfer_end
         )
-        if self._incremental:
+        if self._waiter_leases:
             self.incremental_stats["loads_dispatched"] += 1
             self._incr_window["loads_dispatched"] += 1
             chunk = int(self.chunk_size)
@@ -791,7 +831,14 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def load_finished(self, req_id) -> bool:
         if not self._incremental:
-            return super().load_finished(req_id)
+            finished = super().load_finished(req_id)
+            if finished and self._waiter_leases:
+                sid = str(
+                    req_id.req_id if isinstance(req_id, LoadOperationId) else req_id
+                )
+                self._incr_loads.pop(sid, None)
+                self._store_lookup.release_hit(sid)  # read: no lease to keep
+            return finished
         sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
         load = self._incr_loads.get(sid)
         finished = super().load_finished(req_id)
@@ -813,6 +860,13 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         return finished
 
     def load_failed(self, req_id) -> bool:
+        if self._waiter_leases and not self._incremental:
+            sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
+            load = self._incr_loads.get(sid)
+            if load is not None and (
+                not isinstance(req_id, LoadOperationId) or load[1] == req_id
+            ):
+                del self._incr_loads[sid]
         if self._incremental:
             sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
             load = self._incr_loads.get(sid)
@@ -1474,14 +1528,15 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
         With the coordinator: what it granted of the shared budget for the
         demand reported last round (this round's goes out now). Before any
-        grant, or without the coordinator, half the shared budget. A grant
+        grant half the shared budget; without the coordinator (full mode, or
+        incremental without one) its ATOM_STORE_LEASE_MEMBERS share. A grant
         gone stale (the coordinator silent): ATOM_STORE_LEASE_FALLBACK --
         `existing_grants` renews only the waiters the last live grant
         covered, `half` takes half the shared budget."""
         chunk = int(self.chunk_size)
         shared = self._incr_global_budget
         if not self._coord:
-            return shared // 2, None
+            return shared // self._lease_members, None
         sizes = [
             max(0, end // chunk - start // chunk)
             for _s, _q, start, end, _l in waiting[:_DEMAND_WAITERS]
@@ -1547,6 +1602,22 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             if sid not in self._incr_partial or loading:
                 ok.append(sid)
         backend.mark_leased(ok, at)
+
+    def _full_lease_tick(self, now: float) -> None:
+        """ATOM_STORE_SHARED_LEASES in full mode: the keepalive round, and its
+        counters once a stats interval."""
+        self._incr_keepalive(now)
+        if now < self._incr_next_stats:
+            return
+        self._incr_next_stats = now + _STATS_INTERVAL_S
+        stats = self.incremental_stats
+        logger.info(
+            "[OFFLOAD-WAITER-LEASES] holds=%d protected_waiters=%d "
+            "unprotected_chunks=%d %s",
+            len(self._store_lookup.held_snapshot()),
+            *self._incr_protected,
+            " ".join(f"{k}={v}" for k, v in sorted(stats.items())),
+        )
 
     def _incr_lease_budget(self, now: float) -> int:
         """Chunks the keepalive may hold leased at once.

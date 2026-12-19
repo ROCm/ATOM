@@ -1944,3 +1944,81 @@ def test_verified_renewal_moves_the_deadline_only_on_success(
     assert {s: l for s, (_h, l) in after.items()} == before
     assert after[str(first.id)][0] == 16
     assert p0.incremental_stats["renew_unknown"] >= 1
+
+
+# --- ATOM_STORE_SHARED_LEASES in full mode -------------------------------------
+
+
+def _full_server(store, monkeypatch, *, on=True):
+    monkeypatch.setenv("ATOM_STORE_MODE", "full")
+    if on:
+        monkeypatch.setenv("ATOM_STORE_SHARED_LEASES", "1")
+        monkeypatch.setenv("ATOM_STORE_CAPACITY_CHUNKS", "40")  # 14 shared, 7 a P
+    else:
+        monkeypatch.delenv("ATOM_STORE_SHARED_LEASES", raising=False)
+    scheduler, manager, _ = _scheduler(blocks=64)
+    scheduler._min_load_tokens = 0
+    for pool in scheduler._store_lookup._pools:
+        pool.client = store.client()
+    return scheduler, manager
+
+
+def test_full_mode_waiter_leases_renew_cut_and_respect_the_budget(
+    fake_clock, monkeypatch
+):
+    store = LeaseStore(fake_clock)
+    p0, _m0 = _full_server(store, monkeypatch)
+    assert p0._waiter_leases and not p0._incremental
+    first = _hit_of(p0, store, range(48))
+    second = _hit_of(p0, store, range(1000, 1048))
+    held = {sid for sid, *_ in p0._store_lookup.held_snapshot()}
+    assert held == {str(first.id), str(second.id)}
+    rounds = _verified_rounds(p0, monkeypatch)
+    # Past the lookup's 10 s lease: renewed, head first, within 7 chunks.
+    for now in (1006.0, 1012.0):
+        fake_clock.now = now
+        p0.build_connector_meta()
+        p0.build_connector_meta()  # drains the answers
+    assert rounds[-1] == [(str(first.id), 0, 40), (str(second.id), 0, 16)]
+    _master_evicts_unleased(store, list(store.objects))
+    assert store.get(_keys(p0, first, 0, 5)) == 0  # leased: kept
+    assert store.get(_keys(p0, second, 0, 2)) == 0  # its head
+    assert store.get(_keys(p0, second, 2, 5)) == -704  # past the budget
+    # An absent chunk cuts the hold.
+    store.objects.difference_update(_keys(p0, first, 3, 4))
+    fake_clock.now = 1018.0
+    p0.build_connector_meta()
+    p0.build_connector_meta()
+    hits = {sid: hit for sid, _q, hit, _h, _l in p0._store_lookup.held_snapshot()}
+    assert hits[str(first.id)] == 24
+    assert p0.incremental_stats["renew_cut_chunks"] == 2
+
+
+def test_full_mode_waiter_holds_end_at_load_finish_and_abort(fake_clock, monkeypatch):
+    store = LeaseStore(fake_clock)
+    p0, m0 = _full_server(store, monkeypatch)
+    loaded = _hit_of(p0, store, range(48))
+    load = _dispatch(p0, m0, loaded)
+    assert str(loaded.id) in p0._incr_loads
+    done = p0.process_completions(
+        KVConnectorOutput(finished_loading={load.load_operation})
+    )
+    assert done.finished_loading == {loaded.id}
+    held = {sid for sid, *_ in p0._store_lookup.held_snapshot()}
+    assert str(loaded.id) not in held and str(loaded.id) not in p0._incr_loads
+    aborted = _hit_of(p0, store, range(2000, 2048))
+    finished = _hit_of(p0, store, range(3000, 3048))
+    p0.cancel_pending_load(aborted)
+    p0.request_finished(finished)
+    held = {sid for sid, *_ in p0._store_lookup.held_snapshot()}
+    assert str(aborted.id) not in held and str(finished.id) not in held
+
+
+def test_full_mode_without_the_switch_holds_nothing(fake_clock, monkeypatch):
+    store = LeaseStore(fake_clock)
+    p0, _m0 = _full_server(store, monkeypatch, on=False)
+    assert not p0._waiter_leases
+    assert p0._store_lookup.held_hits is None
+    _hit_of(p0, store, range(48))
+    p0.build_connector_meta()
+    assert not hasattr(p0, "_incr_loads")
