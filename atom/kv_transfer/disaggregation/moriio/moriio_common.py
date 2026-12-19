@@ -71,9 +71,9 @@ class MoRIIOAgentMetadata(
     # Region-mode layout (JSON list of [name, kind, unit_bytes, total_bytes,
     # reverse_indexed, chunk_bytes]), or None for per-layer registration.
     region_layout: str | None = None
-    # PAGE layout (``moriio_backend`` ``fabric``): the packed descriptor of the
-    # one buffer holding every PAGE region (``region_layout`` lists them), and
-    # each region's offset in that buffer.
+    # Fabric pool layout (``moriio_backend`` ``fabric``): the packed descriptor
+    # of the one buffer holding every PAGE and SLOT region (``region_layout``
+    # lists them), and each region's offset in that buffer.
     page_desc: bytes | None = None
     page_offsets: list[int] | None = None
 

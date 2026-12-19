@@ -315,8 +315,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
     # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
-    # moriio_backend fabric: compare a digest of every PAGE region's blocks
-    # between the producer's source and the consumer's destination.
+    # moriio_backend fabric (set on both prefill and decode, write mode only):
+    # compare a digest of every PAGE region's blocks between the producer's
+    # source and the consumer's destination; SLOT regions are not digested.
     "ATOM_MORIIO_VERIFY": lambda: _flag_env("ATOM_MORIIO_VERIFY", "0"),
     # MoRIIO P/D with moriio_backend fabric: one INFO line per request transfer
     # with its size and timings.

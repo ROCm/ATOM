@@ -268,9 +268,12 @@ def test_pd_transfer_publishes_the_state_slot(small_config, dtype, connector):
     geo = replace(geometry(small_config), window_size=32, kv_dtype=dtype)
     cache = PagedAttentionCache(geo, 8, 4, "cpu")
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    kv_cfg = {"kv_connector": connector, "kv_role": "kv_consumer"}
+    if connector == "moriio":
+        kv_cfg.update({"moriio_backend": "fabric", "moriio_mode": "write"})
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(
-            kv_transfer_config={"kv_connector": connector, "kv_role": "kv_consumer"},
+            kv_transfer_config=kv_cfg,
             tensor_parallel_size=2,
         ),
         state_runtime=SimpleNamespace(checkpoint_spec=None),

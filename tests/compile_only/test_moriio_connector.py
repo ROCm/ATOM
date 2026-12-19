@@ -342,10 +342,7 @@ class WritePathTest(unittest.TestCase):
         conn._recving_transfers = {}
         conn._recving_transfers_callback_addr = {}
         conn._held_failures = {}
-        conn._gated_recvs = collections.deque()
-        conn._recv_fences = {}
         conn._built_sessions = {}
-        conn._page_sessions = {}
         conn._regions = None
         conn._region_sessions = {}
         conn._retired_sessions = []

@@ -383,12 +383,27 @@ def validate_runtime_config(config):
     """Gate unimplemented execution modes before weights or pools are loaded."""
     from atom.config import CUDAGraphMode
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-    from atom.utils import envs
 
     # The concrete legs, `multi` expanded; None for a `multi` that lists none.
     leaves = KVConnectorFactory.leaf_connectors(config)
     names = None if leaves is None else sorted(name for name, _ in leaves)
     is_multi = KVConnectorFactory.connector_name(config.kv_transfer_config) == "multi"
+    moriio_non_write_consumer = False
+    if leaves:
+        for leaf_name, leaf in leaves:
+            if (
+                leaf_name == "moriio"
+                and str(leaf.kv_transfer_config.get("moriio_backend", "rdma")).lower()
+                == "fabric"
+                and leaf.kv_transfer_config.get("kv_role") == "kv_consumer"
+            ):
+                from atom.utils import envs
+
+                mode = envs.ATOM_MORIIO_MODE or leaf.kv_transfer_config.get(
+                    "moriio_mode", "read"
+                )
+                if str(mode).lower() != "write":
+                    moriio_non_write_consumer = True
 
     unsupported = []
     graph_mode = getattr(config.compilation_config, "cudagraph_mode", None)
@@ -458,13 +473,8 @@ def validate_runtime_config(config):
             )
             or any(
                 name == "moriio"
-                and (
-                    is_multi
-                    or str(
-                        leaf.kv_transfer_config.get("moriio_backend", "rdma")
-                    ).lower()
-                    != "fabric"
-                )
+                and str(leaf.kv_transfer_config.get("moriio_backend", "rdma")).lower()
+                != "fabric"
                 for name, leaf in leaves or ()
             )
             or (
@@ -474,10 +484,10 @@ def validate_runtime_config(config):
             ),
         ),
         (
-            # Mooncake defaults a missing role to producer, but producer
-            # detection (`kv_config_has_producer`) reads only an explicit one:
-            # an implicit producer would keep deferred output and decode T0
-            # into the slot before handing it over.
+            # Mooncake and MoRIIO default a missing role to producer, but
+            # producer detection (`kv_config_has_producer`) reads only an
+            # explicit one: an implicit producer would keep deferred output and
+            # decode T0 into the slot before handing it over.
             "Mooncake or MoRIIO P/D without an explicit kv_role",
             any(
                 name in ("mooncake", "moriio")
@@ -491,16 +501,7 @@ def validate_runtime_config(config):
             # off and V4.1's PAGE-plus-STATE transfer is unvalidated; only
             # consumer `write` mode is admitted.
             "MoRIIO fabric consumer without moriio_mode write",
-            any(
-                name == "moriio"
-                and leaf.kv_transfer_config.get("kv_role") == "kv_consumer"
-                and str(
-                    envs.ATOM_MORIIO_MODE
-                    or leaf.kv_transfer_config.get("moriio_mode", "read")
-                ).lower()
-                != "write"
-                for name, leaf in leaves or ()
-            ),
+            moriio_non_write_consumer,
         ),
         (
             # The Store moves V4.1's PAGEs and relies on replay to rebuild the

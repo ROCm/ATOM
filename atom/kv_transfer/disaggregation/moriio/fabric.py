@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""MoRIIO over the GPU scale-up fabric (AMD Helios UALoE): ``moriio_backend`` ``fabric``.
+"""MoRIIO over the GPU scale-up fabric (AMD Helios UALoE): ``moriio_backend``
+``fabric``.
 
 - Both ranks back their paged KV pool with fabric-exportable VMM memory from
   mori's allocator (``mori.io.fabric_alloc``), so registering it publishes a
   fabric handle that the peer imports and maps.
 - The connector registers the pool once, as one MoRIIO buffer: mori imports and
   maps a peer's whole allocation per registered descriptor, so registering each
-  of the model's PAGE regions on its own would map the pool once per region.
-- Every PAGE region is then addressed by its offset in the pool, and a request
-  moves as one batch on the single (local pool, remote pool) session; mori
-  copies up to 512 merged segments per launch of its fabric copy kernel.
+  of the model's PAGE and SLOT regions on its own would map the pool once per
+  region.
+- Every PAGE and SLOT region is then addressed by its offset in the pool, and a
+  request moves as one batch on the single (local pool, remote pool) session;
+  mori copies up to 512 merged segments per launch of its fabric copy kernel.
   Blocks of one batch run concurrently, so a batch's destinations must not
   overlap: no block may appear twice on the side being written.
 """
@@ -29,6 +31,7 @@ import numpy as np
 import torch
 
 from atom.kv_transfer.disaggregation.sharded_transfer import coalesce_contiguous
+from atom.model_engine.capabilities import pcp_group_size_of
 from atom.model_engine.kv_block_pool import KVPoolMemory
 
 logger = logging.getLogger("atom")
@@ -39,7 +42,26 @@ _DESC_VPOD_ID = 11
 
 
 def is_fabric_backend(kv_transfer_config: dict) -> bool:
-    return str(kv_transfer_config.get("moriio_backend", "rdma")).lower() == "fabric"
+    raw = kv_transfer_config.get("moriio_backend", "rdma")
+    backend = str(raw).lower()
+    if backend not in ("rdma", "fabric"):
+        raise ValueError(f"moriio_backend must be 'rdma' or 'fabric', got {raw!r}")
+    return backend == "fabric"
+
+
+def validate_fabric_config(config: Any) -> None:
+    """Refuse parallel modes whose KV layout ``moriio_backend`` ``fabric`` does
+    not shard or stripe."""
+    if (
+        config.pipeline_parallel_size != 1
+        or config.decode_context_parallel_size != 1
+        or pcp_group_size_of(config) != 1
+    ):
+        raise ValueError(
+            "moriio_backend fabric requires pipeline_parallel_size=1, "
+            "decode_context_parallel_size=1, prefill_context_parallel_size=1, "
+            "and sequence_parallel_size=1"
+        )
 
 
 class _FabricBuffer:
@@ -113,8 +135,9 @@ class FabricPoolMemory(KVPoolMemory):
 def pool_span(regions: list[tuple[int, int]]) -> tuple[int, int]:
     """``(base, nbytes)`` to register for ``regions`` ((base, nbytes) each).
 
-    The allocated pool when it holds every region, else the regions' hull,
-    which must still lie in one fabric allocation for the export to cover it.
+    The allocated pool when one exists (refusing regions outside it), else the
+    regions' hull, which must lie in one fabric allocation for the export to
+    cover it.
     """
     base = min(b for b, _ in regions)
     end = max(b + n for b, n in regions)
@@ -122,13 +145,9 @@ def pool_span(regions: list[tuple[int, int]]) -> tuple[int, int]:
         pool_base, pool_size = _pool_range
         if pool_base <= base and end <= pool_base + pool_size:
             return pool_base, pool_size
-        logger.warning(
-            "MoRIIO fabric: PAGE regions [%#x, %#x) are not all inside the "
-            "fabric KV pool [%#x, %#x)",
-            base,
-            end,
-            pool_base,
-            pool_base + pool_size,
+        raise RuntimeError(
+            f"MoRIIO fabric: transfer regions [{base:#x}, {end:#x}) are not all "
+            f"inside the fabric KV pool [{pool_base:#x}, {pool_base + pool_size:#x})"
         )
     return base, end - base
 
@@ -239,22 +258,10 @@ def build_page_batch(
             continue
         flush_slots()
         if local.reverse or peer.reverse:
-            flush_pages()
-            if n:
-                l_parts.append(
-                    np.asarray(
-                        [l_base + local.offset(b) for b in local_block_ids[:n]],
-                        dtype=np.int64,
-                    )
-                )
-                r_parts.append(
-                    np.asarray(
-                        [r_base + peer.offset(b) for b in remote_block_ids[:n]],
-                        dtype=np.int64,
-                    )
-                )
-                s_parts.append(np.full(n, local.unit, dtype=np.int64))
-            continue
+            raise ValueError(
+                f"region {local.name}: moriio_backend fabric addresses regions "
+                "forward only"
+            )
         if n:
             local_limit = local.total // local.unit
             if lb_min < 0 or lb_max >= local_limit:

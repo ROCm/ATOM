@@ -25,6 +25,7 @@ from typing import Any
 import msgpack
 import msgspec
 import numpy as np
+import torch
 import zmq
 from aiter.dist.parallel_state import get_dp_group, get_tp_group
 
@@ -39,6 +40,7 @@ from atom.kv_transfer.disaggregation.moriio.fabric import (
     desc_fabric_info,
     is_fabric_backend,
     pool_span,
+    validate_fabric_config,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     _MORIIO_AVAILABLE,
@@ -157,6 +159,9 @@ class MoRIIOConnector(KVConnectorBase):
     use_fabric = False
     _has_fabric_slots = False
     _transfer_stats = False
+    _cuda_device: int | None = None
+    _gated_recvs: tuple | deque = ()
+    _recv_fences: tuple | dict = ()
 
     @property
     def _backend_name(self) -> str:
@@ -169,6 +174,9 @@ class MoRIIOConnector(KVConnectorBase):
         self.dp_size = get_dp_group().world_size
 
         kv_transfer_config = config.kv_transfer_config
+        self.use_fabric = is_fabric_backend(kv_transfer_config)
+        if self.use_fabric:
+            validate_fabric_config(config)
         self.local_ip = get_ip()
 
         self.is_producer = (
@@ -220,27 +228,28 @@ class MoRIIOConnector(KVConnectorBase):
 
         # FABRIC only, never RDMA next to it: mori would pick RDMA for any peer
         # FABRIC cannot reach and the transfer would quietly leave the fabric.
-        self.use_fabric = is_fabric_backend(kv_transfer_config)
         if self.use_fabric:
             self._create_fabric_backend(kv_transfer_config)
+            # Fabric pool layout: the one registered buffer's descriptor, its
+            # PAGE and SLOT regions, and each region's offset in that buffer.
+            self._page_desc: bytes | None = None
+            self._page_regions: list[_Region] = []
+            self._page_offsets: list[int] = []
+            self._page_views: list[Any] | None = None
+            self._has_fabric_slots = False
+            self._page_sessions: dict[
+                EngineId, tuple[Any, list[_Region], list[int]]
+            ] = {}
+            self._transfer_stats = envs.ATOM_MORIIO_TRANSFER_STATS
+            # Read mode: (posted, bytes, blocks, segments, waited_s) in flight.
+            self._page_reads: dict[ReqId, tuple[float, int, int, int, float]] = {}
+            self._read_arrived: dict[ReqId, float] = {}
+            # ATOM_MORIIO_VERIFY on the consumer: each pushed request's
+            # destination blocks, and the producer's source PAGE digests.
+            self._verify_page_dst: dict[ReqId, list[int]] = {}
+            self._write_page_digests: dict[ReqId, list[int]] = {}
         else:
             self._create_rdma_backend(kv_transfer_config)
-
-        # PAGE layout (fabric): the one registered buffer's descriptor, its
-        # PAGE regions, and each region's offset in that buffer.
-        self._page_desc: bytes | None = None
-        self._page_regions: list[_Region] = []
-        self._page_offsets: list[int] = []
-        self._page_views: list[Any] | None = None
-        self._has_fabric_slots = False
-        self._page_sessions: dict[EngineId, tuple[Any, list[_Region], list[int]]] = {}
-        self._transfer_stats = envs.ATOM_MORIIO_TRANSFER_STATS
-        # Read mode: (posted, bytes, blocks, segments) per request in flight.
-        self._page_reads: dict[ReqId, tuple[float, int, int, int]] = {}
-        # ATOM_MORIIO_VERIFY on the consumer: each pushed request's destination
-        # blocks, and the producer's digests of its source blocks.
-        self._verify_page_dst: dict[ReqId, list[int]] = {}
-        self._write_page_digests: dict[ReqId, list[int]] = {}
 
         # Per-layer local metadata (populated in register_kv_caches)
         self.layer_name_to_local_kv_cache_metadata: dict[str, list[bytes]] = {}
@@ -296,8 +305,9 @@ class MoRIIOConnector(KVConnectorBase):
         # Consumer receive fence: each step's receives wait behind an event
         # recorded on the runner's compute stream so an in-flight forward of
         # a freed block or STATE slot finishes before the receive lands.
-        self._gated_recvs: deque[tuple[Any, str, ReqId, ReqMeta, TransferId]] = deque()
-        self._recv_fences: dict[ReqId, tuple[Any, TransferId]] = {}
+        if not self.is_producer:
+            self._gated_recvs = deque()
+            self._recv_fences = {}
 
         # Opt-in correctness probe. A transfer that reports success only says
         # the RDMA verbs retired, not that every layer's KV arrived, and decode
@@ -388,7 +398,9 @@ class MoRIIOConnector(KVConnectorBase):
         # mori only warns when its fabric copy kernel fails to load, and without
         # it every copy of 4 MiB or more fails.
         with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
+            warnings.filterwarnings(
+                "error", message=".*fabric_copy.*", category=RuntimeWarning
+            )
             self.moriio_wrapper.set_backend_type(
                 BackendType.FABRIC, FabricBackendConfig(num_streams, num_events)
             )
@@ -447,11 +459,15 @@ class MoRIIOConnector(KVConnectorBase):
             if self.kv_cache_shape is None:
                 self.kv_cache_shape = cache_tensor.shape
 
-            device_id = (
-                cache_tensor.device.index
-                if cache_tensor.device.index is not None
-                else -1
-            )
+            if cache_tensor.is_cuda:
+                device_id = (
+                    cache_tensor.device.index
+                    if cache_tensor.device.index is not None
+                    else torch.cuda.current_device()
+                )
+                self._cuda_device = device_id
+            else:
+                device_id = -1
 
             # MLA: dim 0 = num_blocks * block_size tokens, so block_size_in_dim0
             # equals the KV cache block_size (typically 16).
@@ -564,12 +580,19 @@ class MoRIIOConnector(KVConnectorBase):
             )
         base, size = pool_span([(r.base_addr, r.total_bytes) for r in regions + slots])
         view = pages[0].view
-        if view is not None and view.device.index is not None:
-            device_id = view.device.index
+        if view is not None:
+            if view.is_cuda:
+                device_id = (
+                    view.device.index
+                    if view.device.index is not None
+                    else torch.cuda.current_device()
+                )
+                self._cuda_device = device_id
+            else:
+                device_id = -1
         else:
-            import torch
-
             device_id = torch.cuda.current_device()
+            self._cuda_device = device_id
         desc = self.moriio_wrapper.register_local_buffer(base, size, device_id)
         has_handle, vpod = desc_fabric_info(desc)
         if not has_handle:
@@ -683,7 +706,12 @@ class MoRIIOConnector(KVConnectorBase):
             _Region.of(f"slot.{i}.{r.semantic_role}", "slot", r)
             for i, r in enumerate(tt.swa_block_regions)
         ]
-        device_id = tt.pages[0].view.device.index
+        view = tt.pages[0].view
+        device_id = view.device.index
+        if view.is_cuda:
+            self._cuda_device = (
+                device_id if device_id is not None else torch.cuda.current_device()
+            )
         local_meta: dict[str, list[bytes]] = {}
         for region in regions:
             local_meta[region.name] = [
@@ -879,25 +907,28 @@ class MoRIIOConnector(KVConnectorBase):
         if metadata is not None and metadata.reqs_to_recv:
             logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
 
-        self.request_id_to_transfer_id = dict(metadata.request_id_to_transfer_id)
+        if metadata.request_id_to_transfer_id:
+            self.request_id_to_transfer_id.update(metadata.request_id_to_transfer_id)
         self._start_gated_recvs()
         if not metadata.reqs_to_recv:
             return
 
+        for req_id, meta in metadata.reqs_to_recv.items():
+            self.request_id_to_transfer_id.setdefault(req_id, meta.transfer_id)
+
         fence = self._record_recv_fence()
         if self.transfer_mode == "write":
             for req_id, meta in metadata.reqs_to_recv.items():
-                transfer_id = self.request_id_to_transfer_id.get(
-                    req_id, meta.transfer_id
-                )
-                self._queue_or_start_recv(fence, "write", req_id, meta, transfer_id)
+                self._queue_or_start_recv(fence, "write", req_id, meta)
             return
 
+        arrived = time.monotonic() if self._transfer_stats else 0.0
         for req_id, meta in metadata.reqs_to_recv.items():
             if self.use_fabric and self._rejects_fabric_transfer(req_id, meta):
                 self._fail_before_transfer(req_id, meta)
                 continue
-            transfer_id = self.request_id_to_transfer_id.get(req_id, meta.transfer_id)
+            if self._transfer_stats:
+                self._read_arrived[req_id] = arrived
             remote_engine_id = f"{meta.remote_host}:{meta.remote_handshake_port}"
             meta.remote_engine_id = remote_engine_id
             # _remote_agents is keyed by the dp-suffixed id.
@@ -907,29 +938,30 @@ class MoRIIOConnector(KVConnectorBase):
             with self._handshake_lock:
                 known = peer in self._remote_agents
             if known:
-                self._queue_or_start_recv(fence, "read", req_id, meta, transfer_id)
+                self._queue_or_start_recv(fence, "read", req_id, meta)
                 continue
             # Not waited for here: this runs on the worker's busy loop.
-            self._recv_fences[req_id] = (fence, transfer_id)
+            if fence is not None:
+                if isinstance(self._recv_fences, tuple):
+                    self._recv_fences = {}
+                self._recv_fences[req_id] = fence
             self._awaiting_handshake[req_id] = (
                 time.monotonic() + self._handshake_timeout_s,
                 meta,
             )
             self._initiate_background_handshake(req_id, remote_engine_id, meta)
 
-    def _record_recv_fence(self) -> Any:
+    def _record_recv_fence(self) -> torch.cuda.Event | None:
         """Record an event on the runner's current stream after in-flight GPU work.
 
         Orders each consumer receive behind any forward still writing blocks or
-        a STATE slot freed with deferred output; ``None`` when CUDA is
-        unavailable (CPU-only tests), which is ready immediately.
+        a STATE slot freed with deferred output; ``None`` before CUDA KV buffers
+        are registered (e.g. CPU-only tests).
         """
-        import torch
-
-        if not torch.cuda.is_available():
+        if self._cuda_device is None:
             return None
         event = torch.cuda.Event()
-        event.record(torch.cuda.current_stream())
+        event.record(torch.cuda.current_stream(self._cuda_device))
         return event
 
     def _queue_or_start_recv(
@@ -938,29 +970,45 @@ class MoRIIOConnector(KVConnectorBase):
         mode: str,
         req_id: ReqId,
         meta: ReqMeta,
-        transfer_id: TransferId,
     ) -> None:
         if not self._gated_recvs and (fence is None or fence.query()):
-            self.request_id_to_transfer_id.setdefault(req_id, transfer_id)
             if mode == "write":
                 self._request_write(req_id, meta)
             else:
-                self._issue_read_for_req(req_id, meta)
+                self._start_read_after_fence(req_id, meta)
             return
-        self._gated_recvs.append((fence, mode, req_id, meta, transfer_id))
+        if isinstance(self._gated_recvs, tuple):
+            self._gated_recvs = deque()
+        self._gated_recvs.append((fence, mode, req_id, meta))
 
     def _start_gated_recvs(self) -> None:
         """Dispatch receives whose preceding decode forwards have completed."""
         while self._gated_recvs:
-            fence, mode, req_id, meta, transfer_id = self._gated_recvs[0]
+            fence, mode, req_id, meta = self._gated_recvs[0]
             if fence is not None and not fence.query():
                 break
             self._gated_recvs.popleft()
-            self.request_id_to_transfer_id.setdefault(req_id, transfer_id)
             if mode == "write":
                 self._request_write(req_id, meta)
             else:
-                self._issue_read_for_req(req_id, meta)
+                self._start_read_after_fence(req_id, meta)
+
+    def _start_read_after_fence(self, req_id: ReqId, meta: ReqMeta) -> None:
+        """Issue a gated read, or re-handshake if its peer was forgotten while
+        waiting on the fence."""
+        peer = self._engine_name_with_dp(
+            meta.remote_engine_id, int(meta.remote_dp_rank or 0)
+        )
+        with self._handshake_lock:
+            known = peer in self._remote_agents
+        if not known:
+            self._awaiting_handshake[req_id] = (
+                time.monotonic() + self._handshake_timeout_s,
+                meta,
+            )
+            self._initiate_background_handshake(req_id, meta.remote_engine_id, meta)
+            return
+        self._issue_read_for_req(req_id, meta)
 
     def _locate_transfer_slots(self) -> None:
         """A producer's transfer slots are the top `state_transfer_slots` of its
@@ -1008,7 +1056,7 @@ class MoRIIOConnector(KVConnectorBase):
                 req_id, meta, error = self._ready_requests.get_nowait()
             except queue.Empty:
                 break
-            fence_info = self._recv_fences.pop(req_id, None)
+            fence = self._recv_fences.pop(req_id, None) if self._recv_fences else None
             # Gone if it already timed out below.
             if self._awaiting_handshake.pop(req_id, None) is None:
                 continue
@@ -1021,9 +1069,8 @@ class MoRIIOConnector(KVConnectorBase):
                 )
                 self._fail_before_transfer(req_id, meta)
                 continue
-            if fence_info is not None:
-                fence, transfer_id = fence_info
-                self._queue_or_start_recv(fence, "read", req_id, meta, transfer_id)
+            if fence is not None:
+                self._queue_or_start_recv(fence, "read", req_id, meta)
             else:
                 self._issue_read_for_req(req_id, meta)
 
@@ -1036,7 +1083,8 @@ class MoRIIOConnector(KVConnectorBase):
                     self._handshake_timeout_s,
                 )
                 del self._awaiting_handshake[req_id]
-                self._recv_fences.pop(req_id, None)
+                if self._recv_fences:
+                    self._recv_fences.pop(req_id, None)
                 self._fail_before_transfer(req_id, meta)
 
     def _issue_read_for_req(self, req_id: str, meta: ReqMeta) -> None:
@@ -1050,16 +1098,11 @@ class MoRIIOConnector(KVConnectorBase):
             self.tp_rank,
             meta.remote_dp_rank,
         )
-        if self._rejects_transfer_subset(req_id, meta) or (
-            self.use_fabric and self._rejects_fabric_transfer(req_id, meta)
-        ):
+        if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
         local_slot, remote_slot = (
-            (
-                int(getattr(meta, "local_slot_index", -1)),
-                int(getattr(meta, "remote_slot_index", -1)),
-            )
+            (int(meta.local_slot_index), int(meta.remote_slot_index))
             if self._has_fabric_slots
             else (-1, -1)
         )
@@ -1116,7 +1159,7 @@ class MoRIIOConnector(KVConnectorBase):
 
     def _rejects_fabric_transfer(self, req_id: ReqId, meta: ReqMeta) -> bool:
         """Refuse fabric transfers with mismatched TP or a missing STATE slot."""
-        remote_tp_size = int(meta.tp_size or 0) or self.tp_size
+        remote_tp_size = int(meta.tp_size or 0)
         if remote_tp_size != self.tp_size:
             logger.error(
                 "req %s: moriio_backend fabric needs equal TP (producer %d, "
@@ -1127,8 +1170,8 @@ class MoRIIOConnector(KVConnectorBase):
             )
             return True
         if self._has_fabric_slots:
-            local_slot = int(getattr(meta, "local_slot_index", -1))
-            remote_slot = int(getattr(meta, "remote_slot_index", -1))
+            local_slot = int(meta.local_slot_index)
+            remote_slot = int(meta.remote_slot_index)
             if local_slot < 0 or remote_slot < 0:
                 logger.error(
                     "req %s: the fabric layout carries a STATE slot, but the "
@@ -1263,9 +1306,10 @@ class MoRIIOConnector(KVConnectorBase):
             logger.exception("req %s: could not ask the producer to push KV", req_id)
             if self.use_fabric:
                 self._verify_page_dst.pop(req_id, None)
-            self._verify_rows.pop(req_id, None)
-            self._verify_before.pop(req_id, None)
-            self._verify_state_before.pop(req_id, None)
+            else:
+                self._verify_rows.pop(req_id, None)
+                self._verify_before.pop(req_id, None)
+                self._verify_state_before.pop(req_id, None)
             self._fail_before_transfer(req_id, meta)
             return
         self._awaiting_write[req_id] = (deadline, meta)
@@ -1476,8 +1520,8 @@ class MoRIIOConnector(KVConnectorBase):
     def _get_or_build_page_session(
         self, engine_id: str
     ) -> tuple[Any, list[_Region], list[int]]:
-        """The (local pool, remote pool) FABRIC session, the peer's PAGE
-        regions (checked against ours) and their offsets in its pool."""
+        """The (local pool, remote pool) FABRIC session, the peer's PAGE and
+        SLOT regions (checked against ours) and their offsets in its pool."""
         cached = self._page_sessions.get(engine_id)
         if cached is not None:
             return cached
@@ -1513,10 +1557,12 @@ class MoRIIOConnector(KVConnectorBase):
             )
         entry = (session, regions, list(remote.page_offsets))
         self._page_sessions[engine_id] = entry
+        num_pages = sum(1 for r in regions if r.kind == "page")
         logger.info(
-            "MoRIIO fabric: session to %s over %d PAGE regions",
+            "MoRIIO fabric: session to %s over %d PAGE and %d SLOT regions",
             engine_id,
-            len(regions),
+            num_pages,
+            len(regions) - num_pages,
         )
         return entry
 
@@ -1548,7 +1594,7 @@ class MoRIIOConnector(KVConnectorBase):
     ) -> list[Any]:
         """Push every PAGE region's source blocks (and every SLOT region's
         source slot) into the consumer's, as one batch."""
-        decode_tp_size = int(request.get("decode_tp_size") or self.tp_size)
+        decode_tp_size = int(request.get("decode_tp_size") or 0)
         if decode_tp_size != self.tp_size:
             raise ValueError(
                 f"transfer {request['transfer_id']}: moriio_backend fabric needs "
@@ -1566,7 +1612,13 @@ class MoRIIOConnector(KVConnectorBase):
         )
         if self._verify_kv:
             request["page_digests"] = self._page_digests(src)
-        request["_page_stats"] = (time.monotonic(), sum(sizes), len(dst), len(sizes))
+        if self._transfer_stats:
+            request["_page_stats"] = (
+                time.monotonic(),
+                sum(sizes),
+                len(dst),
+                len(sizes),
+            )
         return [
             self.moriio_wrapper.write_remote_data_status(sizes, l_offs, r_offs, session)
         ]
@@ -1583,7 +1635,7 @@ class MoRIIOConnector(KVConnectorBase):
         transfer_ms = (time.monotonic() - posted) * 1e3
         logger.info(
             "MoRIIO transfer stats: req=%s protocol=fabric-%s ok=%s blocks=%d "
-            "bytes=%d wait_ms=%.3f transfer_ms=%.3f GBps=%.1f segments=%d tp=%d",
+            "bytes=%d wait_ms=%.3f transfer_ms=%.3f GBps=%.1f segments=%d tp_rank=%d",
             req,
             mode,
             ok,
@@ -1598,8 +1650,6 @@ class MoRIIOConnector(KVConnectorBase):
 
     def _page_digests(self, block_ids: list[int]) -> list[int]:
         """Bounded-memory weighted digest of ``block_ids`` in each PAGE region."""
-        import torch
-
         idx = torch.as_tensor(
             block_ids, dtype=torch.int64, device=self._page_views[0].device
         )
@@ -1634,12 +1684,14 @@ class MoRIIOConnector(KVConnectorBase):
                 source[differ[0]] if differ else 0,
             )
         else:
+            note = " (SLOT regions not digested)" if self._has_fabric_slots else ""
             logger.info(
                 "[moriio-verify] req %s: all %d PAGE regions of %d blocks match "
-                "the producer",
+                "the producer%s",
                 req_id,
                 len(landed),
                 len(dst),
+                note,
             )
 
     def _verify_rows_for(self, local_block_ids: list[int], is_mla: bool) -> Any:
@@ -1661,7 +1713,13 @@ class MoRIIOConnector(KVConnectorBase):
         return (idx[:, None] * self.kv_cache_block_size + offsets[None, :]).reshape(-1)
 
     def _verify_digest(self, rows: Any) -> dict[str, int]:
-        """Bounded-memory weighted digest of each layer's destination rows."""
+        """Position-weighted byte digest of each layer's destination rows.
+
+        Read as uint8 so the digest is dtype-agnostic, and stacked so all
+        layers cost one device sync rather than one each. Weighted because a
+        reused block still holds an earlier request's KV, and under a plain
+        byte sum new KV with the same total looks like KV that never landed.
+        """
         import torch
 
         names = list(self.layer_name_to_local_kv_cache_metadata)
@@ -1703,7 +1761,11 @@ class MoRIIOConnector(KVConnectorBase):
             )
 
     def _state_digest(self, slot: int) -> dict[str, int]:
-        """Bounded-memory weighted digest of one slot in every state tensor."""
+        """Position-weighted byte digest of one slot in every state tensor.
+
+        Weighted like `_verify_digest`, so a slot still holding an earlier
+        request's state with the same byte sum reads as different.
+        """
         import torch
 
         sums = [
@@ -1820,12 +1882,20 @@ class MoRIIOConnector(KVConnectorBase):
                 local_slot=local_slot_index,
                 remote_slot=remote_slot_index,
             )
-            posted = time.monotonic()
             status = self.moriio_wrapper.read_remote_data(
                 sizes, l_offs, r_offs, session
             )
             # Recorded only once the read is posted: its completion pops it.
-            self._page_reads[request_id] = (posted, sum(sizes), len(local), len(sizes))
+            if self._transfer_stats:
+                posted = time.monotonic()
+                arrived = self._read_arrived.pop(request_id, posted)
+                self._page_reads[request_id] = (
+                    posted,
+                    sum(sizes),
+                    len(local),
+                    len(sizes),
+                    posted - arrived,
+                )
             with self.moriio_wrapper.lock:
                 self._recving_transfers[request_id].append(status)
                 self._recving_transfers_callback_addr[request_id] = (
@@ -2254,7 +2324,7 @@ class MoRIIOConnector(KVConnectorBase):
                 "write",
                 ok,
                 stats,
-                stats[0] - request.get("_accepted_at", stats[0]),
+                stats[0] - request["_accepted_at"],
             )
         finished = time.monotonic()
         self._write_ids[transfer_id] = finished
@@ -2296,6 +2366,10 @@ class MoRIIOConnector(KVConnectorBase):
             reports, self._write_reports = self._write_reports, {}
         for req_id, ok in reports.items():
             if self._awaiting_write.pop(req_id, None) is None:
+                with self._write_reports_lock:
+                    if self.use_fabric:
+                        self._write_page_digests.pop(req_id, None)
+                    self._write_state_digests.pop(req_id, None)
                 logger.warning("Write report for req %s, which is not waiting", req_id)
                 continue
             if ok:
@@ -2609,9 +2683,13 @@ class MoRIIOConnector(KVConnectorBase):
                     failed_peers.add(peer)
                 else:
                     done_req_ids.add(req_id)
-                stats = self._page_reads.pop(req_id, None) if self.use_fabric else None
-                if self._transfer_stats and stats is not None:
-                    self._log_transfer_stats(req_id, "read", not failed, stats, 0.0)
+                stats = (
+                    self._page_reads.pop(req_id, None) if self._transfer_stats else None
+                )
+                if stats is not None:
+                    self._log_transfer_stats(
+                        req_id, "read", not failed, stats[:4], stats[4]
+                    )
                 # Notify either way: the producer holds the source blocks until
                 # it hears back, so a dropped notify leaks them for the run.
                 # the Decode req_id(request_id) ,Prefill req_id(transfer_id)
@@ -2640,9 +2718,10 @@ class MoRIIOConnector(KVConnectorBase):
             sessions = self._built_sessions.pop(engine_id, None)
             if sessions is not None:
                 self._retired_sessions.append(sessions)
-            page_session = self._page_sessions.pop(engine_id, None)
-            if page_session is not None:
-                self._retired_sessions.append(page_session[0])
+            if self.use_fabric:
+                page_session = self._page_sessions.pop(engine_id, None)
+                if page_session is not None:
+                    self._retired_sessions.append(page_session[0])
             region_sessions = self._region_sessions.pop(engine_id, None)
             if region_sessions is not None:
                 self._retired_sessions.append(region_sessions)
@@ -2679,6 +2758,13 @@ class MoRIIOConnector(KVConnectorBase):
         if self._failed_before_read:
             failed_recving |= self._failed_before_read
             self._failed_before_read = set()
+        if not self.is_producer:
+            for req_id in done_recving:
+                self.request_id_to_transfer_id.pop(req_id, None)
+            for req_id in failed_recving:
+                self.request_id_to_transfer_id.pop(req_id, None)
+                if self._transfer_stats:
+                    self._read_arrived.pop(req_id, None)
         if self._verify_kv:
             # Outside _pop_done_transfers so the digests stay off the path
             # that holds the wrapper lock.
@@ -2693,6 +2779,7 @@ class MoRIIOConnector(KVConnectorBase):
                     self._verify_page_dst.pop(req_id, None)
                     with self._write_reports_lock:
                         self._write_page_digests.pop(req_id, None)
+                    continue
                 self._verify_rows.pop(req_id, None)
                 self._verify_before.pop(req_id, None)
                 self._verify_state_before.pop(req_id, None)
@@ -2748,6 +2835,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
+        if is_fabric_backend(kv_transfer_config):
+            validate_fabric_config(config)
         self.is_producer = (
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
