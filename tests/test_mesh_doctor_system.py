@@ -1148,7 +1148,7 @@ class MisplacedWaitTest(unittest.TestCase):
         self.assertIn(
             'load.misplaced_wait: needs atom:scheduler_requests{state="running"} of the '
             "units at two or more of the scrapes that have their "
-            'atom:scheduler_requests{state="waiting"}',
+            'atom:scheduler_requests{state=~"waiting|waiting_kv"}',
             card.reasons,
         )
 
@@ -1184,6 +1184,202 @@ class MisplacedWaitTest(unittest.TestCase):
                     "imbalance_p90",
                 )
             ],
+        )
+
+
+class AtomWaitingTest(unittest.TestCase):
+    """An ATOM engine counts a request that waits for its prefill on an engine
+    that shares its cache as `waiting_kv`, and not as `waiting`."""
+
+    def engine(self, ranks: dict) -> rundir.Target:
+        """One engine scraped 120 times, 2 s apart: per DP rank its requests
+        in the states (waiting, waiting_kv, running)."""
+        held = {
+            f'{{dp_rank="{rank}",state="{state}"}}': sample
+            for rank, states in ranks.items()
+            for state, sample in zip(("waiting", "waiting_kv", "running"), states)
+        }
+        text = exposition(gauges={ATOM["waiting"][0]: held})
+        scrapes = [(2 * index, text) for index in range(120)]
+        return target("prefill-0", "prefill", ATOM, scrapes)
+
+    def test_a_request_waiting_for_its_prefill_waits(self):
+        """Rank 0 has nothing in `waiting` and 6 requests in `waiting_kv`,
+        rank 1 has one of each. Read by `waiting` alone, rank 0 would be a
+        unit without a queue beside rank 1's."""
+        engine = self.engine({0: (0, 6, 2), 1: (1, 1, 2)})
+        card = scorecard.Card()
+        scorecard.engine_load(card, {}, ATOM, [engine], "1 prefill scrape targets")
+        load = card.data["load"]
+        self.assertEqual(load["waiting_requests"]["value"], 8.0)
+        self.assertEqual(load["running_requests"]["value"], 4.0)
+        self.assertEqual(load["idle_while_waiting"]["value"], 0.0)
+        self.assertEqual(load["misplaced_wait"]["value"], 0.0)
+        self.assertIn("waiting|waiting_kv", scorecard.named(ATOM["waiting"]))
+
+    def test_the_backlogged_share_counts_both_states(self):
+        engine = self.engine({0: (0, 6, 2), 1: (0, 0, 2)})
+        waiting = scorecard.ticks([engine], ATOM["waiting"], ATOM["unit"], keyed=True)
+        row = next(iter(waiting.values()))
+        self.assertEqual(sorted(row.values()), [0.0, 6.0])
+        # The running requests are their own state, and none of the waiting.
+        running = scorecard.ticks([engine], ATOM["running"], ATOM["unit"], keyed=True)
+        self.assertEqual(sorted(next(iter(running.values())).values()), [2.0, 2.0])
+
+    def test_a_label_matched_by_one_value_is_matched_as_before(self):
+        from doctor import metrics
+
+        labels = {"state": "waiting_kv", "dp_rank": "0"}
+        self.assertTrue(metrics.fits(labels, {"state": ("waiting", "waiting_kv")}))
+        self.assertFalse(metrics.fits(labels, {"state": "waiting"}))
+        self.assertTrue(metrics.fits(labels, {"state": "waiting_kv", "dp_rank": "0"}))
+        self.assertTrue(metrics.fits(labels, {}))
+
+
+class UnitsInStepTest(unittest.TestCase):
+    """The DP ranks of an ATOM engine run their batches in one step: what a
+    scrape shows beside a rank without a queue is a number of that run."""
+
+    def load(self, backend: str | None, engines: list) -> scorecard.Card:
+        card = scorecard.Card()
+        config = {"backend": backend} if backend else {}
+        scorecard.engine_load(card, config, ATOM, engines, "prefill scrape targets")
+        return card
+
+    def ranks(self, name: str, ranks: dict) -> rundir.Target:
+        held = {
+            f'{{dp_rank="{rank}",state="{state}"}}': sample
+            for rank, states in ranks.items()
+            for state, sample in zip(("waiting", "running"), states)
+        }
+        text = exposition(gauges={ATOM["waiting"][0]: held})
+        return target(name, "prefill", ATOM, [(2 * i, text) for i in range(3)])
+
+    def test_ranks_of_one_atom_engine_are_named(self):
+        card = self.load("atom", [self.ranks("prefill-0", {0: (4, 3), 1: (0, 0)})])
+        load = card.data["load"]
+        self.assertEqual(
+            (load["units_in_step"]["value"], load["units_in_step"]["n"]), (2, 1)
+        )
+        # The numbers stay on the card, for the run they are of.
+        self.assertEqual(load["empty_while_waiting"]["value"], 1.0)
+        note = [r for r in card.reasons if r.endswith(scorecard.IN_STEP_NOTE)]
+        self.assertEqual(len(note), 1)
+        for key in scorecard.PLACED:
+            self.assertIn(f"load.{key}", note[0])
+
+    def test_engines_of_one_rank_each_and_other_backends_are_not(self):
+        apart = [
+            self.ranks("prefill-0", {0: (4, 3)}),
+            self.ranks("prefill-1", {0: (0, 0)}),
+        ]
+        together = [self.ranks("prefill-0", {0: (4, 3), 1: (0, 0)})]
+        for backend, engines in (
+            ("atom", apart),
+            ("mocker", together),
+            (None, together),
+        ):
+            card = self.load(backend, engines)
+            self.assertNotIn("units_in_step", card.data["load"], backend)
+            self.assertFalse([r for r in card.reasons if "step" in r], backend)
+            self.assertEqual(card.data["load"]["empty_while_waiting"]["value"], 1.0)
+
+
+class PipelineComputeTest(unittest.TestCase):
+    """The stages of a pipeline each record their time on a request, and
+    work on its chunks at the same time."""
+
+    def engine(self, stages: list, queue: float, ttft: float | None, requests=10):
+        """Two scrapes between which `requests` requests passed: the mean
+        compute time of each stage, the engine's mean queue time and its own
+        mean time to first token (None: it records none)."""
+        means = {
+            (ATOM["compute"], f'{{pp_rank="{i}"}}'): m for i, m in enumerate(stages)
+        }
+        means[(ATOM["queue"], "")] = queue
+        if ttft is not None:
+            means[(ATOM["ttft"], "")] = ttft
+        first, last = {}, {}
+        for (name, labels), mean in means.items():
+            first.setdefault(name, {})[labels] = (1.0, 5)
+            last.setdefault(name, {})[labels] = (1.0 + requests * mean, 5 + requests)
+        scrapes = [(0, exposition(histograms=first)), (2, exposition(histograms=last))]
+        return target("prefill-0", "prefill", ATOM, scrapes)
+
+    def times(self, engine, ttft: float) -> scorecard.Card:
+        card = scorecard.Card()
+        client = (ttft, 10, "bench/requests.jsonl")
+        scorecard.engine_times(card, ATOM, [engine], client, "1 prefill scrape targets")
+        return card
+
+    def test_one_stage_is_its_mean(self):
+        card = self.times(self.engine([0.7], 0.9, 2.0), 2.5)
+        self.assertAlmostEqual(card.get("load.compute_s"), 0.7)
+        self.assertAlmostEqual(card.get("controllable_share"), 0.64)
+        self.assertEqual(card.reasons, [])
+
+    def test_stages_that_overlap_take_the_engines_own_time_to_first_token(self):
+        """Eight stages of 0.9 s each on a request add up to 7.2 s, more than
+        the 4.5 s the engine itself takes to the first token: the compute is
+        4.5 s less the 1.9 s of queue."""
+        card = self.times(self.engine([0.9] * 8, 1.9, 4.5), 5.0)
+        self.assertAlmostEqual(card.get("load.compute_s"), 2.6)
+        self.assertAlmostEqual(card.get("controllable_share"), 0.9)
+        source = card.data["load"]["compute_s"]["source"]
+        self.assertIn("together (7.200 s) is the most", source)
+        self.assertIn("longest stage's (0.900 s) the least", source)
+        self.assertEqual(card.reasons, [])
+
+    def test_the_time_is_kept_between_the_two_ends(self):
+        # The engine's time to first token less its queue is under one stage's mean.
+        low = self.times(self.engine([0.9, 0.5], 1.9, 2.0), 5.0)
+        self.assertAlmostEqual(low.get("load.compute_s"), 0.9)
+        # Stages that follow each other: no more than their means together.
+        high = self.times(self.engine([0.9, 0.5], 0.1, 4.0), 5.0)
+        self.assertAlmostEqual(high.get("load.compute_s"), 1.4)
+
+    def test_without_the_engines_time_to_first_token_the_ends_are_named(self):
+        card = self.times(self.engine([0.9] * 8, 1.9, None), 5.0)
+        self.assertNotIn("compute_s", card.data["load"])
+        self.assertNotIn("controllable_share", card.data)
+        self.assertAlmostEqual(card.get("load.queue_share"), 0.38)
+        self.assertEqual(len(card.reasons), 1)
+        self.assertTrue(
+            card.reasons[0].startswith("load.compute_s, controllable_share: ")
+        )
+        self.assertIn("with the queue that is 56% to 182%", card.reasons[0])
+        self.assertTrue(card.ok)
+
+    def test_a_time_to_first_token_of_other_requests_does_not_stand_in(self):
+        """The engine records its time to first token for 4 of 10 requests."""
+        engine = self.engine([0.9] * 8, 1.9, 4.5)
+        few = self.engine([0.9] * 8, 1.9, 4.5, requests=4)
+        for (metric, text), grown in few.increase.items():
+            if metric.startswith(ATOM["ttft"]):
+                engine.increase[(metric, text)] = grown
+        card = self.times(engine, 5.0)
+        self.assertNotIn("controllable_share", card.data)
+        self.assertIn("4 samples of atom:time_to_first_token_seconds", card.reasons[0])
+
+    def test_a_share_above_the_whole_is_left_out_and_named(self):
+        """One stage: 3 s of queue and 4 s of compute against a time to first
+        token of 5 s are not of the same requests."""
+        card = self.times(self.engine([4.0], 3.0, 8.0), 5.0)
+        self.assertAlmostEqual(card.get("load.compute_s"), 4.0)
+        self.assertNotIn("controllable_share", card.data)
+        self.assertEqual(len(card.reasons), 1)
+        self.assertTrue(card.reasons[0].startswith("controllable_share: "))
+        self.assertIn("are 140% of the mean time to first token", card.reasons[0])
+
+    def test_the_path_of_a_pipeline_has_nothing_left_over(self):
+        card = scorecard.Card()
+        engine = self.engine([0.9] * 8, 1.9, 4.5)
+        client = (5.0, 10, "bench/requests.jsonl")
+        system.path(card, {"backend": "atom"}, ATOM, [engine], [], client)
+        self.assertAlmostEqual(card.get("path.engine_ttft_s"), 4.5)
+        self.assertNotIn("engine_other_s", card.data["path"])
+        self.assertTrue(
+            [r for r in card.reasons if r.startswith("path.engine_other_s: ")]
         )
 
 

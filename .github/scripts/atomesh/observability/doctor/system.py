@@ -15,7 +15,7 @@ from __future__ import annotations
 import itertools
 import statistics
 
-from .metrics import grid, increase, mean_of, series, ticks
+from .metrics import compute_time, grid, increase, mean_of, series, ticks
 from .records import number
 
 # Unit-seconds of scrape intervals with work waiting before their rate is
@@ -261,10 +261,12 @@ def path(
 
     def stage(targets: list, key: str):
         name = names.get(key)
-        staged = names["stage"] if key == "compute" else None
-        return mean_of(targets, name, stage=staged) if name else None
+        if key == "compute":
+            return (compute_time(targets, names) or {}).get("value") if name else None
+        return mean_of(targets, name) if name else None
 
     own = {key: stage(engines, key) for key in ("ttft", "render", "queue", "compute")}
+    piped = (compute_time(engines, names) or {}).get("stages", 1) > 1
     if ttft is None:
         card.leave_out("path", "no time to first token of the client or the router")
         return
@@ -289,7 +291,13 @@ def path(
         card.put(
             "path.render_s", number(*own["render"], f"mean {names['render']}, {of}")
         )
-    if own["queue"] and own["compute"]:
+    if piped:
+        card.leave_out(
+            "path.engine_other_s",
+            f"the compute time of the {names['stage']} stages of a pipeline is taken from "
+            "path.engine_ttft_s, so nothing of it is left over",
+        )
+    elif own["queue"] and own["compute"]:
         rest = own["ttft"][0] - sum(
             own[k][0] for k in ("render", "queue", "compute") if own[k]
         )

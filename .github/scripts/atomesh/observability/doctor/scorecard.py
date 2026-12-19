@@ -16,7 +16,17 @@ import statistics
 from pathlib import Path
 
 from . import page, records, replay, rundir, shadow, system
-from .metrics import at_edges, grid, increase, mean_of, ranges, series, ticks
+from .metrics import (
+    at_edges,
+    compute_time,
+    fits,
+    grid,
+    increase,
+    mean_of,
+    ranges,
+    series,
+    ticks,
+)
 from .records import number, percentile
 
 # The engines' metric names. `unit` are the labels that tell the units of one
@@ -25,12 +35,15 @@ from .records import number, percentile
 # `handover` is the counter of the prompt tokens a decode engine loaded, the
 # KV a prefill engine handed over among them, where the backend has one:
 # ATOM's `lower` counts the reuse from a lower tier and no hand-over.
+# ATOM counts a request that waits for its prefill on an engine that shares
+# its cache, or for KV from elsewhere, as `waiting_kv` and not as `waiting`:
+# a request that waits is either.
 ENGINES = {
     "atom": {
         "queue": "atom:request_queue_time_seconds",
         "compute": "atom:prefill_request_gpu_forward_seconds",
         "forward": "atom:gpu_forward_seconds",
-        "waiting": ("atom:scheduler_requests", {"state": "waiting"}),
+        "waiting": ("atom:scheduler_requests", {"state": ("waiting", "waiting_kv")}),
         "running": ("atom:scheduler_requests", {"state": "running"}),
         "queued_prefill_tokens": ("atom:dp_queued_prefill_tokens", {}),
         "prompt": "atom:prefix_cache_full_tokens_total",
@@ -64,6 +77,10 @@ ENGINES = {
     },
 }
 ENGINES["mocker"] = ENGINES["atom"]
+# The backends whose units inside one scrape target, the DP ranks of an
+# engine, run their batches in one step. The mocker's virtual workers export
+# ATOM's names and each steps on its own.
+IN_STEP = ("atom",)
 GAUGES = ("waiting", "running", "queued_prefill_tokens")
 ROUTER_LOAD = "mesh_worker_prefill_tokens"
 # The branches of `dp_sticky` that place a request of a session.
@@ -779,7 +796,7 @@ def admission(names: dict | None, engines: list, window: list) -> dict | None:
     if not names or not engines:
         return None
     prompt = increase(engines, names["prompt"])
-    compute = mean_of(engines, names["compute"], stage=names["stage"])
+    compute = (compute_time(engines, names) or {}).get("value")
     count = mean_of(engines, names["queue"])
     if not prompt or not compute or not count or compute[0] <= 0:
         return None
@@ -1253,7 +1270,7 @@ def engine_numbers(card, config, names, engines, routers, window) -> None:
 
 def engine_times(card: Card, names: dict, engines: list, ttft, scrapes: str) -> None:
     queue = mean_of(engines, names["queue"])
-    compute = mean_of(engines, names["compute"], stage=names["stage"])
+    compute = compute_time(engines, names)
     if ttft is None or queue is None:
         why = "no time to first token" if ttft is None else f"no {names['queue']}"
         card.leave_out("controllable_share", why)
@@ -1278,11 +1295,30 @@ def engine_times(card: Card, names: dict, engines: list, ttft, scrapes: str) -> 
             f"no {names['compute']}: the prompt's compute time is unknown",
         )
         return
-    card.put("load.compute_s", number(*compute, f"mean {names['compute']}, {scrapes}"))
-    source = f"(mean {names['queue']} + mean {names['compute']}) {over}"
-    card.put(
-        "controllable_share", number((queue[0] + compute[0]) / ttft[0], ttft[1], source)
-    )
+    if compute["value"] is None:
+        low, high = ((queue[0] + compute[end]) / ttft[0] for end in ("low", "high"))
+        card.leave_out(
+            "load.compute_s, controllable_share",
+            f"{compute['how']}; with the queue that is {100 * low:.0f}% to "
+            f"{100 * high:.0f}% of the time to first token",
+        )
+        return
+    took = compute["value"]
+    card.put("load.compute_s", number(*took, f"{compute['how']}, {scrapes}"))
+    share = (queue[0] + took[0]) / ttft[0]
+    if share > 1.0:
+        # The engines' queue and compute time are a part of the time to first
+        # token: more than the whole is no share of it.
+        card.leave_out(
+            "controllable_share",
+            f"mean {names['queue']} ({queue[0]:.3f} s) and load.compute_s ({took[0]:.3f} s) "
+            f"are {100 * share:.0f}% of the mean time to first token ({ttft[0]:.3f} s, "
+            f"{ttft[2]}): the engines' times and the time to first token are not of the "
+            "same requests, or the compute time counts a time more than once",
+        )
+        return
+    source = f"(mean {names['queue']} + load.compute_s) {over}"
+    card.put("controllable_share", number(share, ttft[1], source))
 
 
 def slots(config: dict) -> float | None:
@@ -1321,7 +1357,14 @@ def check_block_tokens(config: dict) -> None:
 def named(gauge: tuple) -> str:
     """A gauge as a scrape writes its series."""
     name, match = gauge
-    labels = ",".join(f'{key}="{value}"' for key, value in match.items())
+    labels = ",".join(
+        (
+            f'{key}=~"{"|".join(value)}"'
+            if isinstance(value, tuple)
+            else f'{key}="{value}"'
+        )
+        for key, value in match.items()
+    )
     return name + (f"{{{labels}}}" if labels else "")
 
 
@@ -1351,7 +1394,7 @@ def rank_of(target, gauge: tuple, unit_labels: tuple, value: str) -> str:
     for scrape in target.gauges:
         for metric, text in scrape:
             parsed = rundir.labels(text)
-            if metric != name or any(parsed.get(k) != v for k, v in match.items()):
+            if metric != name or not fits(parsed, match):
                 continue
             label = next((k for k in unit_labels if k in parsed), None)
             if label and parsed[label] == value:
@@ -1437,6 +1480,13 @@ PLACED = (
     "misplaced_wait_bound",
 )
 SPREAD = ("imbalance_p50", "imbalance_p90")
+IN_STEP_NOTE = (
+    "of one run, not a measure to set two runs against each other by: the units "
+    "inside a scrape target are the DP ranks of an engine, which run their batches "
+    "in one step. A rank with nothing waiting steps when its engine's busiest rank "
+    "does, and a request waits for that step, so what a scrape shows beside a rank "
+    "without a queue is not what another placement gains"
+)
 
 
 def placed_load(
@@ -1568,6 +1618,23 @@ def placed_load(
     )
 
 
+def in_step(card: Card, config: dict, waiting: dict, scrapes: str) -> None:
+    """Names the load numbers that set one unit beside another as numbers of
+    one run where units of the pool step together (IN_STEP): the most units
+    inside one scrape target goes on the card as `load.units_in_step`, by
+    which a comparison knows to rank no configuration by those numbers."""
+    if config.get("backend") not in IN_STEP:
+        return
+    inside: dict = {}
+    for target, _ in next(iter(waiting.values())):
+        inside[target] = inside.get(target, 0) + 1
+    if max(inside.values()) < 2:
+        return
+    source = f"the most units inside one scrape target, which step together; {scrapes}"
+    card.put("load.units_in_step", number(max(inside.values()), len(inside), source))
+    card.leave_out(", ".join(f"load.{key}" for key in PLACED), IN_STEP_NOTE)
+
+
 def engine_load(
     card: Card, config: dict, names: dict, engines: list, scrapes: str
 ) -> None:
@@ -1625,6 +1692,7 @@ def engine_load(
     )
     if paired:
         placed_load(card, config, names, engines, keyed, idle, scrapes)
+        in_step(card, config, keyed["waiting"], scrapes)
     spread = {}
     for key, rows in keyed.items():
         # The spread of work that waits is a finding where a request waits:
@@ -2184,7 +2252,12 @@ def render(card: dict, name: str) -> str:
         row("load    idle-while-waiting share", "", shown("load.idle_while_waiting"))
         + f"   with nothing running on the idle unit {shown('load.empty_while_waiting')}"
         + f"   of all scrapes; a request waits at {shown('load.queued')}"
-        + f"   misplaced wait {spared}",
+        + f"   misplaced wait {spared}"
+        + (
+            "   (units of an engine step together: of this run, not for comparing runs)"
+            if value("load.units_in_step")
+            else ""
+        ),
         row("        imbalance max/mean  P50 / P90", "", both),
         row("        queue share of TTFT", "", shown("load.queue_share"))
         + f"   queue of the slowest / fastest unit {shown('load.queue_slowest_s', '{:.2f}')}"

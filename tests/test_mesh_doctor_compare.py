@@ -328,6 +328,34 @@ class CompareTest(unittest.TestCase):
             *(str(self.root / name) for name in ("b1", "c1", "c2")),
         ]
 
+    def test_units_that_step_together_are_flagged(self):
+        """Cards of a pool whose units inside an engine step together: the
+        numbers that set one unit beside another do not order the runs."""
+        stepped = [
+            self.card("a1", load__empty_while_waiting=0.1, load__units_in_step=4),
+            self.card(
+                "b1", policy="pb", load__empty_while_waiting=0.4, load__units_in_step=4
+            ),
+        ]
+        result = compare.compare(stepped)
+        notes = [flag for flag in result["flags"] if compare.IN_STEP in flag]
+        self.assertEqual(len(notes), 1)
+        for path in compare.STEPPED:
+            self.assertIn(path, notes[0])
+        # It is a note: the runs compare, and the numbers are still shown.
+        self.assertTrue(result["comparable"])
+        self.assertIn("load.empty_while_waiting", result["metrics"])
+        self.assertEqual(
+            compare.STEPPED, tuple(f"load.{key}" for key in scorecard.PLACED)
+        )
+        plain = compare.compare(
+            [
+                self.card("c1", load__empty_while_waiting=0.1),
+                self.card("d1", policy="pd", load__empty_while_waiting=0.4),
+            ]
+        )
+        self.assertFalse([flag for flag in plain["flags"] if compare.IN_STEP in flag])
+
     def test_a_card_of_no_known_form_is_named(self):
         good = self.card("a1", cache__L5=0.6)
         for name, card, why in (
