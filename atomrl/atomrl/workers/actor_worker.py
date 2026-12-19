@@ -331,6 +331,7 @@ class AtomActorWorker(BaseWorker):
             # Compute/all-gather in bf16 via FSDP2 MixedPrecisionPolicy.
             compute_dtype = training_cfg.get("optimizer_dtype", "bf16")
             return {
+                "dcp_path": fsdp_cfg.get("dcp_path"),
                 "param_offload": fsdp_cfg.get("param_offload", False),
                 "optimizer_offload": fsdp_cfg.get("optimizer_offload", False),
                 "grad_offload": fsdp_cfg.get("grad_offload", False),

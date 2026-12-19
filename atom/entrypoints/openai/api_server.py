@@ -64,7 +64,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 from atom.model_engine.arg_utils import EngineArgs, refuse_server_routed_experts
 from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
@@ -111,7 +111,7 @@ from .chat_encoders import (
 )
 from .fim import FimFormat, resolve_fim_format
 from .images import check_chat_images, load_chat_images
-from .logprobs import LogprobCollector, TokenBytes
+from .logprobs import LogprobCollector, TokenBytes, special_token_ids
 from .metrics_setup import create_metrics_exporter
 from .prefix_completion import continue_prompt, take_assistant_prefix
 from .protocol import (
@@ -169,6 +169,7 @@ from .serving_anthropic import (
     tool_event_frames,
 )
 from .serving_chat import (
+    MAX_STOP_CHARS,
     build_chat_response,
     build_chat_response_multi,
     normalize_chat_tools,
@@ -176,6 +177,8 @@ from .serving_chat import (
     resolve_thinking,
     stream_chat_response,
     stream_chat_response_fanout,
+    tool_call_openers,
+    tool_parser_for_request,
     validate_chat_request,
     validate_history_tool_calls,
     validate_stream_options,
@@ -202,6 +205,7 @@ from .sse import event_frame, iter_sse_data
 from .streaming_dispatch import (
     SYNTHETIC_TOKEN_TEXT,
     FrameWait,
+    IncrementalStreamDetokenizer,
     StreamBatchDispatcher,
     StreamOutputCollector,
     call_soon_unless_closed,
@@ -307,6 +311,70 @@ def delivered_text(token_ids) -> str:
     if synthetic_token_text is None:
         return decoded
     return synthetic_token_text * len(token_ids)
+
+
+_special_ids_cache: tuple = (None, frozenset())  # (tokenizer, its special ids)
+
+
+def _special_ids(tok) -> frozenset[int]:
+    """``special_token_ids(tok)``, kept per tokenizer: HF builds
+    ``added_tokens_decoder`` afresh on each read."""
+    global _special_ids_cache
+    if _special_ids_cache[0] is not tok:
+        _special_ids_cache = (tok, special_token_ids(tok))
+    return _special_ids_cache[1]
+
+
+def stops_on_the_answer(channel: ReasoningChannel, sampling_params, parser_cls):
+    """``channel`` reading the client's stop strings on the answer's text,
+    taken off ``sampling_params`` so the engine does not match them over the
+    whole output, reasoning included, up to where ``parser_cls``, the tool
+    parser the route runs, takes the stream. A stop holding a special token
+    stays with the engine: decoding hides that token from the text. After
+    any structured-output check, which refuses a schema with stops."""
+    stops = sampling_params.stop_strings
+    if not stops:
+        return channel
+    if sum(map(len, stops)) > MAX_STOP_CHARS:
+        raise ValueError(
+            f"stop strings are at most {MAX_STOP_CHARS} characters together"
+        )
+    skipped = _special_ids(tokenizer)
+    hidden = [
+        s
+        for s in stops
+        if skipped.intersection(tokenizer.encode(s, add_special_tokens=False))
+    ]
+    sampling_params.stop_strings = hidden or None
+    return replace(
+        channel,
+        stops=tuple(s for s in stops if s not in hidden),
+        tool_openers=tool_call_openers(parser_cls),
+    )
+
+
+def answer_stop_check(channel: ReasoningChannel | None):
+    """None, or a check fed one sequence's new tokens as they arrive, and its
+    finish reason with its last: has its answer reached one of the client's
+    stop strings (`channel.stops`)? The reader its response is built with,
+    so the seq ends where the text is cut."""
+    if channel is None or not channel.stops:
+        return None
+    # The text the response is built from (logprobs refuse synthetic text).
+    detokenizer = IncrementalStreamDetokenizer(
+        tokenizer, synthetic_text=synthetic_token_text
+    )
+    reader = channel.stream()
+
+    def reached(token_ids, finished=False, reason=None) -> bool:
+        if server_abort(reason) is not None:
+            return False  # answered as the server's error, not a stop
+        reader.process(detokenizer.update(token_ids, finished))
+        if finished:  # what the reader still held may complete a stop
+            reader.flush(stopped=ended_by_stop(reason))
+        return reader.hit_stop
+
+    return reached
 
 
 def reasoning_channel(
@@ -1318,9 +1386,12 @@ async def generate_async(
     return_token_ids: bool = False,
     stop_token_sequences: list[list[int]] | None = None,
     decode: bool = True,
+    answer_stops: ReasoningChannel | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Generate non-streaming output, optionally echoing local prompt token IDs.
-    `decode=False` leaves its text empty: a caller answering token ids."""
+    `decode=False` leaves its text empty: a caller answering token ids.
+    `answer_stops`: end the seq once its answer reaches a client stop string
+    (`answer_stop_check`)."""
     token_queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
@@ -1438,6 +1509,7 @@ async def generate_async(
         return
 
     _finished_ok = False
+    reached_stop = answer_stop_check(answer_stops)
     try:
         while True:
             item = await token_queue.get()
@@ -1448,6 +1520,12 @@ async def generate_async(
                 all_token_ids.extend(token_ids)
                 if all_logprobs is not None:
                     all_logprobs.extend(item.get("logprobs") or [])
+            finished = item.get("finished", False)
+            reason = item.get("finish_reason")
+            if reached_stop is not None and reached_stop(token_ids, finished, reason):
+                finish_reason = "stop_sequence"
+                _finished_ok = finished  # else aborted below
+                break
             if item.get("finished", False):
                 finish_reason = item.get("finish_reason")
                 _finished_ok = True
@@ -1508,8 +1586,10 @@ async def generate_async_multimodal(
     dp_session_id: str | None = None,
     dp_parent_session_id: str | None = None,
     return_token_ids: bool = False,
+    answer_stops: ReasoningChannel | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """Generate text asynchronously for one multimodal request."""
+    """Generate text asynchronously for one multimodal request.
+    `answer_stops`: as for `generate_async`."""
     token_queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
@@ -1555,6 +1635,7 @@ async def generate_async_multimodal(
     await _submit_engine_requests([seq])
 
     _finished_ok = False
+    reached_stop = answer_stop_check(answer_stops)
     try:
         while True:
             item = await token_queue.get()
@@ -1562,6 +1643,14 @@ async def generate_async_multimodal(
             if timing.add(len(token_ids_out), item["ts"]):
                 record_nonstream_first_token()
             all_token_ids.extend(token_ids_out)
+            finished = item.get("finished", False)
+            reason = item.get("finish_reason")
+            if reached_stop is not None and reached_stop(
+                token_ids_out, finished, reason
+            ):
+                finish_reason = "stop_sequence"
+                _finished_ok = finished  # else aborted below
+                break
             if item.get("finished", False):
                 finish_reason = item.get("finish_reason")
                 _finished_ok = True
@@ -1609,8 +1698,10 @@ async def generate_async_fanout(
     return_token_ids: bool = False,
     stop_token_sequences: list[list[int]] | None = None,
     decode: bool = True,
+    answer_stops: ReasoningChannel | None = None,
 ) -> list[dict[str, Any]]:
     """Non-streaming n>1 path: fan out N siblings and await all of them.
+    `answer_stops`: as for `generate_async`, per sibling.
 
     Returns a list of per-sibling output dicts in the same shape as
     :func:`generate_async` yields for n==1, so response builders can treat
@@ -1680,6 +1771,7 @@ async def generate_async_fanout(
     num_tokens_input = seqs[0].num_prompt_tokens
 
     _all_finished = False
+    reached_stop = [answer_stop_check(answer_stops) for _ in range(n)]
     try:
         while not all(finished):
             idx, item = await shared_queue.get()
@@ -1692,6 +1784,16 @@ async def generate_async_fanout(
                 per_tokens[idx].extend(tokens)
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
+            finished_now = item.get("finished", False)
+            reason = item.get("finish_reason")
+            if reached_stop[idx] is not None and reached_stop[idx](
+                tokens, finished_now, reason
+            ):
+                if not finished_now:
+                    with contextlib.suppress(Exception):
+                        engine.core_mgr.abort_request(seqs[idx].id)
+                per_finish_reason[idx], finished[idx] = "stop_sequence", True
+                continue
             if item.get("finished", False):
                 # One the server ended: the others are not waited for (one
                 # the engine had not taken in yet goes on), but aborted below.
@@ -2200,12 +2302,13 @@ async def setup_streaming_request_fanout(
             _validate_sequence_context_length(seq, sampling_params)
         # debug for the same reason as its single-sequence counterpart:
         # per-request logging on the event loop stalls it under load.
-        logger.debug(
-            "API: Created fan-out request_id=%s, n=%s, seq_ids=%s",
-            request_id,
-            n,
-            [seq.id for seq in seqs],
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "API: Created fan-out request_id=%s, n=%s, seq_ids=%s",
+                request_id,
+                n,
+                [seq.id for seq in seqs],
+            )
         await _submit_engine_requests(seqs)
     except BaseException:  # a cancel too: no stream reader will clean up
         cleanup_request(request_id)
@@ -2947,6 +3050,12 @@ async def _chat_completions(
         _reasoning = structured_response_channel(
             _reasoning, schema, bool(strict_schemas)
         )
+        # Stop strings end the answer, not the reasoning.
+        _reasoning = stops_on_the_answer(
+            _reasoning,
+            sampling_params,
+            tool_parser_for_request(tool_call_parser_cls, request.tools),
+        )
 
         # Streaming
         if request.stream:
@@ -3010,6 +3119,7 @@ async def _chat_completions(
                     multimodal_data=multimodal_data,
                     kv_transfer_params=kv_transfer_params,
                     return_token_ids=echo_ids,
+                    answer_stops=_reasoning,
                     **dp_routing,
                 ),
                 raw_request,
@@ -3037,6 +3147,7 @@ async def _chat_completions(
                     request_id,
                     kv_transfer_params=kv_transfer_params,
                     return_token_ids=echo_ids,
+                    answer_stops=_reasoning,
                     **dp_routing,
                 ),
                 raw_request,
@@ -3064,6 +3175,7 @@ async def _chat_completions(
                     request_id,
                     kv_transfer_params=kv_transfer_params,
                     return_token_ids=echo_ids,
+                    answer_stops=_reasoning,
                     **dp_routing,
                 ),
                 raw_request,
@@ -3090,6 +3202,7 @@ async def _chat_completions(
                     request_id,
                     kv_transfer_params=kv_transfer_params,
                     return_token_ids=echo_ids,
+                    answer_stops=_reasoning,
                     **dp_routing,
                 ),
                 raw_request,

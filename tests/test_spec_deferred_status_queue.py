@@ -161,7 +161,10 @@ def test_detects_remote_prefill_producer(kv_config, expected):
 def _processor_for(*, kv_config: dict, family: Family) -> tokenIDProcessor:
     runner = SimpleNamespace(
         config=SimpleNamespace(
-            pipeline_parallel_size=1, kv_transfer_config=kv_config, max_num_seqs=8
+            pipeline_parallel_size=1,
+            kv_transfer_config=kv_config,
+            max_num_seqs=8,
+            enable_dwdp=False,
         ),
         attn_family=family,
         device="cuda",
@@ -186,6 +189,7 @@ def test_the_scheduler_resolves_the_runners_deferral(pp_size, monkeypatch):
         pipeline_parallel_size=pp_size,
         kv_transfer_config={"kv_role": "kv_producer"},
         hf_config=object(),
+        enable_dwdp=False,
     )
     with (
         mock.patch("atom.model_engine.scheduler.get_hf_text_config"),

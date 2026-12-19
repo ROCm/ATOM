@@ -37,6 +37,7 @@ def test_hf_broadcast_initialization(tmp_path):
 
 
 def run_distributed():
+    from atomrl.dcp_weights import convert
     from atomrl.engine.training.fsdp_backend import FSDP2Backend
     from atomrl.engine.training.fsdp_engine import _clip_cpu_sharded_grad_norm_
     from atomrl.utils.fsdp_utils import fsdp2_clip_grad_norm_
@@ -47,8 +48,15 @@ def run_distributed():
     device = torch.device("cuda", torch.cuda.current_device())
     root = Path(os.environ["FSDP_TEST_DIR"])
     try:
-        for tied, use_lora in ((False, False), (True, False), (False, True)):
+        for tied, use_lora, use_dcp in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (False, False, True),
+            (True, False, True),
+        ):
             path = root / str(tied)
+            dcp_path = path / "dcp"
             if dist.get_rank() == 0:
                 torch.manual_seed(7)
                 cfg = Qwen3Config(
@@ -63,6 +71,8 @@ def run_distributed():
                     attention_dropout=0.0,
                 )
                 Qwen3ForCausalLM(cfg).save_pretrained(path, max_shard_size="8KB")
+                if use_dcp:
+                    convert(path, dcp_path, chunk_bytes=1024)
             dist.barrier()
             for offload in (False, True):
                 # Different seeds expose unsynchronized random new parameters.
@@ -93,8 +103,13 @@ def run_distributed():
                 model = FSDP2Backend.build_sharded_model(
                     str(path),
                     {"model_dtype": "fp32"},
-                    {"enabled": True, "param_dtype": "fp32", "param_offload": offload},
-                    model_transform=transform,
+                    {
+                        "enabled": True,
+                        "param_dtype": "fp32",
+                        "param_offload": offload,
+                        "dcp_path": str(dcp_path) if use_dcp else None,
+                    },
+                    model_transform=None if use_dcp else transform,
                 )
                 assert (
                     model.get_output_embeddings().weight
@@ -105,8 +120,13 @@ def run_distributed():
                     for p in model.parameters()
                 )
                 assert all(b.device.type == "cuda" for b in model.buffers())
-                torch.testing.assert_close(model.test_small.cpu(), torch.tensor([3.0]))
-                torch.testing.assert_close(model.test_large.cpu(), torch.arange(7.0))
+                if not use_dcp:
+                    torch.testing.assert_close(
+                        model.test_small.cpu(), torch.tensor([3.0])
+                    )
+                    torch.testing.assert_close(
+                        model.test_large.cpu(), torch.arange(7.0)
+                    )
                 reference = AutoModelForCausalLM.from_pretrained(
                     path, torch_dtype=torch.float32, attn_implementation="sdpa"
                 ).to(device)
@@ -160,7 +180,7 @@ def run_distributed():
                 dist.barrier()
                 if dist.get_rank() == 0:
                     print(
-                        f"PASS tied={tied} offload={offload} lora={use_lora}: weights/buffers/logits/clip/step",
+                        f"PASS tied={tied} offload={offload} lora={use_lora} dcp={use_dcp}: weights/buffers/logits/clip/step",
                         flush=True,
                     )
                 del model, reference, opt, ref_opt, actual, expected

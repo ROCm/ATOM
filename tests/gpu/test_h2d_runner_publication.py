@@ -36,6 +36,7 @@ def runner_with_buffers(monkeypatch, pp_size=1, speculative=False, builder_cls=N
         hf_config=SimpleNamespace(hidden_size=8),
         torch_dtype=torch.float32,
         prefill_context_parallel_size=1,
+        enable_dwdp=False,
     )
     runner.attn_family = SimpleNamespace(has_recurrent_state=False)
     runner.model = SimpleNamespace()

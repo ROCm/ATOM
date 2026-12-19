@@ -54,7 +54,9 @@ CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
 
 
 def _cfg(kv, pp=1):
-    return SimpleNamespace(pipeline_parallel_size=pp, kv_transfer_config=kv)
+    return SimpleNamespace(
+        pipeline_parallel_size=pp, kv_transfer_config=kv, enable_dwdp=False
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -101,7 +103,10 @@ def test_default_resolves_the_family_from_the_config(monkeypatch):
     `hf_config`, as the runner reads it."""
     monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
     config = SimpleNamespace(
-        pipeline_parallel_size=1, kv_transfer_config=PRODUCER, hf_config=object()
+        pipeline_parallel_size=1,
+        kv_transfer_config=PRODUCER,
+        hf_config=object(),
+        enable_dwdp=False,
     )
     with (
         mock.patch.object(sched_mod, "get_hf_text_config"),
@@ -160,6 +165,7 @@ def test_default_a_dsv41_flash_producer_does_not_defer(monkeypatch):
             ],
         },
         hf_config=hf,
+        enable_dwdp=False,
     )
     with mock.patch.object(sched_mod, "get_hf_text_config", side_effect=lambda c: c):
         assert sched_mod.attn_family(hf) is Family.CSA2
@@ -194,7 +200,10 @@ def test_default_matches_main_before_4289(monkeypatch, kv, family, pp):
     with the family passed (runner) or resolved from the config (scheduler)."""
     monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
     config = SimpleNamespace(
-        pipeline_parallel_size=pp, kv_transfer_config=kv, hf_config=object()
+        pipeline_parallel_size=pp,
+        kv_transfer_config=kv,
+        hf_config=object(),
+        enable_dwdp=False,
     )
     expected = _pre_4289_defers_output(config, family)
     assert defers_output(config, family) is expected
@@ -1234,7 +1243,10 @@ def test_a_deferred_producer_runner_asks_for_finished_requests(
     runner = object.__new__(runner_mod.ModelRunner)
     runner.attn_metadata_builder = SimpleNamespace(keeps_request_state=lambda: False)
     config = SimpleNamespace(
-        state_transfer_slots=slots, kv_transfer_config=kv, pipeline_parallel_size=pp
+        state_transfer_slots=slots,
+        kv_transfer_config=kv,
+        pipeline_parallel_size=pp,
+        enable_dwdp=False,
     )
     runner._bind_state_transfer_slots(config)
     assert (runner._final_chunk_ready == {}) is keeps

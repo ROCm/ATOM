@@ -433,15 +433,16 @@ def _make_engine_classes():
                     parts.append(padded[i, :slen])
                 result = torch.cat(parts, dim=0)
 
-                logger.debug(
-                    "flattened %s from padded=%s to flat=%s "
-                    "(seq_lens=%s, total_nnz=%d)",
-                    key,
-                    tuple(val.shape),
-                    tuple(result.shape),
-                    seq_lens.tolist(),
-                    total_nnz,
-                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "flattened %s from padded=%s to flat=%s "
+                        "(seq_lens=%s, total_nnz=%d)",
+                        key,
+                        tuple(val.shape),
+                        tuple(result.shape),
+                        seq_lens.tolist(),
+                        total_nnz,
+                    )
                 mo[key] = result
 
             return output
