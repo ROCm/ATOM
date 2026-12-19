@@ -163,6 +163,7 @@ class EngineArgs:
     data_parallel_master_port: int = 29500
     data_parallel_base_port: int | None = None
     enforce_eager: bool = False
+    disable_custom_all_reduce: bool = False
     enable_prefix_caching: bool = True
     enable_mixed_prefill_decode: bool = False
     port: int = 8006
@@ -364,6 +365,11 @@ class EngineArgs:
             "--enforce-eager",
             action="store_true",
             help="Enforce eager mode execution.",
+        )
+        parser.add_argument(
+            "--disable-custom-all-reduce",
+            action="store_true",
+            help="Use RCCL instead of AITER's custom IPC all-reduce.",
         )
         parser.add_argument(
             "--enable_prefix_caching",

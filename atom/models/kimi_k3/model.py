@@ -30,6 +30,7 @@ from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.tp_rows import TpRowShard
+from atom.model_ops import stream_fence
 from atom.model_ops.attention_mla import (
     MLAModules,
     qrep_tp_override,
@@ -634,6 +635,8 @@ class KimiSparseMoeBlock(nn.Module):
             # by prefix from static_forward_context (the op is Dynamo-opaque).
             cc = get_current_atom_config().compilation_config
             cc.static_forward_context[self.prefix] = self
+            if stream_fence.ENABLED:
+                stream_fence.reserve(torch.device("cuda", torch.cuda.current_device()))
 
         # Whether the routed + shared add can be deferred past this module, i.e.
         # whether both branches are already full-rank when they are handed back.
@@ -928,6 +931,10 @@ class KimiSparseMoeBlock(nn.Module):
         # order on the single TP communicator.
         current = torch.cuda.current_stream()
         alt = self.alt_stream
+        # Device-side backing for the fork and join waits (stream_fence.py).
+        fence = stream_fence.slot_for(self) if stream_fence.ENABLED else None
+        if fence is not None:
+            fence.post_fork()
         alt.wait_stream(current)
 
         if self.use_latent_moe:
@@ -938,19 +945,27 @@ class KimiSparseMoeBlock(nn.Module):
             routed_output = self.routed_expert_forward(hidden_states)
 
         with torch.cuda.stream(alt):
+            if fence is not None:
+                fence.wait_fork()
             shared_output = self.shared_experts(hidden_states)
             if self.use_latent_moe and self.tp_size > 1:
                 shared_output = tensor_model_parallel_all_reduce(shared_output)
+            if fence is not None:
+                fence.post_join()
 
         if self.use_latent_moe:
             if self.tp_size > 1:
                 current.wait_stream(alt)
+                if fence is not None:
+                    fence.wait_join()
                 routed_output = tensor_model_parallel_all_reduce(routed_output)
 
             routed_output = self._apply_routed_norm_and_up_proj(routed_output)
 
             if self.tp_size == 1:
                 current.wait_stream(alt)
+                if fence is not None:
+                    fence.wait_join()
             # shared_output was produced on alt but is consumed on `current`
             # (here, or -- when the add is deferred -- by the next layer's
             # attn_res, which also runs on `current`). Either way the allocator
@@ -963,6 +978,8 @@ class KimiSparseMoeBlock(nn.Module):
 
         # Non-latent: shared has no AR yet.
         current.wait_stream(alt)
+        if fence is not None:
+            fence.wait_join()
         shared_output.record_stream(current)
         if self.tp_size == 1:
             # No collective to batch, so the add is free to defer.

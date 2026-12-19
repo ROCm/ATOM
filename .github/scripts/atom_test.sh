@@ -7,6 +7,57 @@ EXTRA_ARGS=("${@:3}")
 ATOM_DOCKER_IMAGE=${ATOM_DOCKER_IMAGE:-}
 ATOM_SERVER_PORT=${ATOM_SERVER_PORT:-8000}
 
+# [Diag] The Kimi DSpark hang cases only mean something on the do pool's MI350X
+# VMs (PCI device 0x75b0); the same runner label also lands on MI355X hosts.
+if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" = "launch" ]; then
+  # Driver knobs that decide how VRAM is cached (mtype_local etc.): do vs pitt.
+  echo "K31-DIAG-ENV amdgpu $(cat /sys/module/amdgpu/version 2>/dev/null || echo '?') kernel $(uname -r)"
+  for _p in /sys/module/amdgpu/parameters/*; do
+    [ -r "$_p" ] && printf '%s=%s ' "${_p##*/}" "$(head -c 200 "$_p" 2>/dev/null | tr '\n' ',')"
+  done | fold -w 4000 | sed 's/^/K31-DIAG-ENV params: /' || true
+  echo
+  # Platform firmware: the do pool's hang rate splits on the IFWI (VBIOS 1K1-030A
+  # vs 1K2-040D), so record what the guest sees of it (card0 = first GPU).
+  for _c in /sys/class/drm/card*/device; do
+    [ -r "$_c/vbios_version" ] || continue
+    echo "K31-DIAG-FW vbios=$(cat "$_c/vbios_version" 2>/dev/null) $(for _f in "$_c"/fw_version/*; do printf '%s=%s ' "${_f##*/}" "$(cat "$_f" 2>/dev/null)"; done)"
+    break
+  done
+  # Arm knobs: graph queue count (HIP) and the K3 dual-stream MoE bound.
+  env | grep -E '^(DEBUG_HIP_|AMD_DIRECT_DISPATCH|HIP_|ROC_|ATOM_DUAL_STREAM)' | sed 's/^/K31-DIAG-ARM /' || true
+fi
+if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
+  _dids=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ')
+  if ! grep -q 0x75b0 <<< "$_dids"; then
+    echo "K31-DIAG-SKIP ${TYPE}: not an MI350X runner (PCI device ids: ${_dids:-none})"
+    exit 0
+  fi
+fi
+
+# [Diag] ATOM_DIAG_PREGEMM=1: serve with aiter's Kimi-K3 BF16 GEMM table minus
+# the 255 rows aiter #9181 added (all M >= 132, i.e. mixed/prefill steps), to
+# test whether they are what raised the do-pool hang rate after 12-14.
+if [ "${ATOM_DIAG_PREGEMM:-0}" = "1" ] && [ "$TYPE" = "launch" ]; then
+  _k3="$(python3 -c 'import importlib.util,os;print(os.path.dirname(importlib.util.find_spec("aiter").origin))')/configs/model_configs/kimik3_bf16_tuned_gemm.csv"
+  cp .github/benchmark/diag/kimik3_bf16_tuned_gemm_pre9181.csv "$_k3"
+  echo "K31-DIAG-PREGEMM $(($(wc -l < "$_k3") - 1)) rows in $_k3"
+fi
+
+# [Diag] ATOM_DIAG_PROBE=1: no server. Launch runs a standalone probe that counts
+# HIP cross-stream waits letting the waiting stream run early (the Kimi DSpark
+# hang's first step), on whichever pool the job lands; every other step is a no-op.
+if [ "${ATOM_DIAG_PROBE:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
+  if [ "$TYPE" = "launch" ]; then
+    echo "K31-PROBE pool pci=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ') amdgpu=$(cat /sys/module/amdgpu/version 2>/dev/null || echo '?') kernel=$(uname -r)"
+    # with the custom all-reduce, as the server runs it: side records only, then side all-reduces too
+    for _side_ar in 0 1; do
+      timeout 900 python3 .github/scripts/diag/k31_barrier_probe_car.py "${ATOM_DIAG_PROBE_SECONDS:-240}" "$_side_ar" 16 120 2>&1 | grep -a -E 'K31-PROBE|Error|error|Traceback' | head -60 || true
+    done
+  fi
+  echo "K31-DIAG-PROBE-ONLY ${TYPE}"
+  exit 0
+fi
+
 print_device_mapping_debug() {
   [ "${ATOM_DEBUG_DEVICE_MAPPING:-0}" = "1" ] || return 0
 
@@ -289,9 +340,13 @@ PY
   #   - DP-attention SHM coordination warnings (`shared memory broadcast
   #     block found in 60.0 seconds` is CPU-idle waiting, not a hang)
   # Real GPU hangs / faults still surface within ACCURACY_TIMEOUT_MINUTES.
-  bash scripts/wait_infer_drain.sh 8000 "$ACCURACY_TIMEOUT_MINUTES" 10 "$ATOM_CLIENT_LOG" 18
-  DRAIN_RC=$?
+  DRAIN_RC=0
+  bash scripts/wait_infer_drain.sh 8000 "$ACCURACY_TIMEOUT_MINUTES" 10 "$ATOM_CLIENT_LOG" 18 || DRAIN_RC=$?
   if [ "$DRAIN_RC" -ne 0 ]; then
+    if [ "$DRAIN_RC" -eq 1 ]; then
+      # Engine hang: keep the evidence before anything is killed (uploaded with the diag artifact).
+      bash .github/scripts/atom_stall_capture.sh accuracy_test_results/diag/gpu-stall || true
+    fi
     echo "wait_infer_drain.sh exit=$DRAIN_RC — killing client pgid $CLIENT_PID"
     # `kill -- -PGID` signals the whole group (set -m made CLIENT_PID == pgid).
     # Negative target requires `--` separator so bash doesn't parse it as a flag.

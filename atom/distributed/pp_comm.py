@@ -54,6 +54,30 @@ class P2PWork:
     payload: torch.Tensor | None
 
 
+def _gather_without_custom_comm() -> None:
+    """[Diag] With the custom all-reduce disabled the groups have no ca_comm,
+    but callers still pass ``use_custom=True`` (lm_head's gather,
+    dspark_markov_argmax) and AITER's all_gather then asserts on the missing
+    ca_comm. Route those gathers to RCCL like every other collective."""
+    try:
+        from aiter.dist.parallel_state import GroupCoordinator
+    except ImportError:  # CPU tests import pp_comm against aiter stand-ins
+        return
+
+    if getattr(GroupCoordinator.all_gather, "_diag_no_custom", False):
+        return
+    orig = GroupCoordinator.all_gather
+
+    def all_gather(self, input_, use_custom=False, dim=-1):
+        dc = self.device_communicator
+        if use_custom and (dc is None or getattr(dc, "ca_comm", None) is None):
+            use_custom = False
+        return orig(self, input_, use_custom, dim)
+
+    all_gather._diag_no_custom = True
+    GroupCoordinator.all_gather = all_gather
+
+
 def init_pp_aware_dist_env(
     tensor_model_parallel_size: int,
     pipeline_model_parallel_size: int,
@@ -70,6 +94,8 @@ def init_pp_aware_dist_env(
 ) -> None:
     """PP-aware distributed init (aiter's init_dist_env pins pp=1)."""
     set_custom_all_reduce(not disable_custom_all_reduce)
+    if disable_custom_all_reduce:
+        _gather_without_custom_comm()
     init_distributed_environment(
         world_size=world_size,
         rank=global_rank,
