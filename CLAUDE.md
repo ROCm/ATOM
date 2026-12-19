@@ -326,6 +326,11 @@ Key entry points:
 - **Name-matches-function**: variable, function, and file names must accurately describe what they do. When behavior changes, rename immediately — stale names mislead future readers
 - **Names follow the repo's vocabulary**: dimensions, parameters, attributes, constants and kernel symbol / build-key fields use the full nouns the repo already uses — `num_tokens`, `vocab_size`, `head_dim`, `batch_size`, `hidden_size`, `tp_size` / `tp_rank`, `shard_size`, `num_embeddings_per_partition`, `num_tokens_per_req`, `wave_size`; a count is `num_<things>`, a per-unit count `<things>_per_<unit>`, a bool `has_<thing>` / `is_<state>`. No single-letter or coined names for anything passed between functions or stored (`rows` / `S` / `W` / `B`, `shard_width`, `k_rows`, `cus`, `g1`, `mb`); shape comments read `(num_tokens, vocab_size)`, not `[rows, S, W]`. A new name needs a precedent in the repo (`grep` it); one with none is the maintainers' call. Short names are fine only for loop indices and register-level hardware terms inside a kernel (`lane`, `wave`, `tile`). Renaming a kernel symbol field must leave the ISA unchanged (compare the `.text` hashes)
 
+> The two rules above are also stated from the reviewer's side in
+> `.github/copilot-instructions.md`, which is what Copilot code review reads.
+> That file is the owner for review wording; change it there too if the policy
+> changes here.
+
 ## Key Development Patterns
 
 - **Adding a model**: see `/add-model` for full guide
