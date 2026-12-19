@@ -655,3 +655,23 @@ def test_a_host_viewed_spec_status_is_received_from_host_memory(cpu_processor):
     # the received arrays are the caller's own, not views of the host pair
     host.fill_(0)
     assert rejected.tolist() == [2, 3]
+
+
+def test_host_mirror_lookup_works_for_multi_element_tensors():
+    """A real multi-element tensor as the key: lookup must not compare tensors
+    (``==`` is elementwise), and an equal-valued other tensor has no mirror."""
+    from atom.model_engine import output_transfer as ot
+
+    out = torch.zeros(4)
+    host = torch.ones(4)
+    ready = object()
+    ot.attach_host_mirror(out, host, ready)
+    got = ot.host_mirror(out)
+    assert got is not None and got[0] is host and got[1] is ready
+    assert ot.host_mirror(torch.zeros(4)) is None
+    key = id(out)
+    del out
+    import gc
+
+    gc.collect()
+    assert key not in ot._HOST_MIRRORS

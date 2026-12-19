@@ -6,25 +6,34 @@ from collections import deque
 
 import torch
 
-# A step output also written to host memory: the tensor -> (host view, readable
-# once the event completes). Tensors are held weakly; an unregistered one is
+# A step output also written to host memory: id(tensor) -> (weak ref to the
+# tensor, host view, event after which the view is readable). Keyed by id, not
+# by the tensor: a tensor's ``==`` is elementwise, so it cannot be a dict key.
+# An entry is dropped when its tensor is collected; an unregistered tensor is
 # copied D2H as usual.
-_HOST_MIRRORS: "weakref.WeakKeyDictionary[torch.Tensor, tuple]" = (
-    weakref.WeakKeyDictionary()
-)
+_HOST_MIRRORS: dict[int, tuple] = {}
+
+
+def _drop_host_mirror(key: int) -> None:
+    _HOST_MIRRORS.pop(key, None)
 
 
 def attach_host_mirror(
     tensor: torch.Tensor, host_view: torch.Tensor, host_ready: torch.cuda.Event
 ) -> torch.Tensor:
     """Declare ``host_view`` (readable after ``host_ready``) the host copy of ``tensor``."""
-    _HOST_MIRRORS[tensor] = (host_view, host_ready)
+    key = id(tensor)
+    _HOST_MIRRORS[key] = (weakref.ref(tensor), host_view, host_ready)
+    weakref.finalize(tensor, _drop_host_mirror, key)
     return tensor
 
 
 def host_mirror(tensor) -> tuple[torch.Tensor, torch.cuda.Event] | None:
     """``(host_view, host_ready)`` when ``tensor`` has a host mirror, else None."""
-    return _HOST_MIRRORS.get(tensor)
+    entry = _HOST_MIRRORS.get(id(tensor))
+    if entry is None or entry[0]() is not tensor:
+        return None
+    return entry[1], entry[2]
 
 
 class _D2HSlot:
