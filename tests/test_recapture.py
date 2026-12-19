@@ -803,7 +803,11 @@ def test_custom_all_reduce_recapture_is_configured_once_before_first_capture_whe
         raise _StopAfterInit("after-init")
 
     monkeypatch.setattr("atom.distributed.indexer_cp.warmup_exchange", _stop)
-    runner = _FakeRunner(device="cpu", config=SimpleNamespace(max_num_seqs=4))
+    runner = _FakeRunner(
+        device="cpu",
+        config=SimpleNamespace(max_num_seqs=4),
+        capture_vote=lambda: None,
+    )
     runner._recapture = recapture_mod.RunnerRecapture()
 
     with pytest.raises(_StopAfterInit, match="after-init"):
@@ -837,7 +841,11 @@ def test_boot_capture_leaves_custom_all_reduce_default_and_recapture_refuses_whe
         raise _StopAfterInit("after-init")
 
     monkeypatch.setattr("atom.distributed.indexer_cp.warmup_exchange", _stop)
-    boot_runner = _FakeRunner(device="cpu", config=SimpleNamespace(max_num_seqs=4))
+    boot_runner = _FakeRunner(
+        device="cpu",
+        config=SimpleNamespace(max_num_seqs=4),
+        capture_vote=lambda: None,
+    )
     boot_runner._recapture = recapture_mod.RunnerRecapture()
     with pytest.raises(_StopAfterInit, match="after-init"):
         model_runner.ModelRunner.capture_cudagraph(boot_runner)
