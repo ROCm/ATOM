@@ -1907,12 +1907,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # covers (its coldest blocks, written back unpinned before eviction);
     # 0: the ATOM_STORE_INCREMENTAL_TAIL_PCT tail with pinned write-backs.
     "ATOM_STORE_COLD_ZONE_S": lambda: _finite_float_env(
-        "ATOM_STORE_COLD_ZONE_S", 10.0, allow_zero=True
+        "ATOM_STORE_COLD_ZONE_S", 30.0, allow_zero=True
     ),
     # ATOM_STORE_COORDINATOR members: the most of the free cached blocks the
     # cold zone covers (0-1).
     "ATOM_STORE_COLD_ZONE_MAX_FRAC": lambda: _finite_float_env(
-        "ATOM_STORE_COLD_ZONE_MAX_FRAC", 0.5, allow_zero=False
+        "ATOM_STORE_COLD_ZONE_MAX_FRAC", 0.25, allow_zero=False
     ),
     # ATOM_STORE_COORDINATOR members with the cold zone: never evict a block
     # whose chunk the Store is not known to hold; an allocation waits instead,

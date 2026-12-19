@@ -1878,6 +1878,7 @@ def test_an_eviction_of_a_chunk_never_written_is_counted():
 @pytest.fixture
 def cold_zone(monkeypatch):
     monkeypatch.setenv("ATOM_STORE_COLD_ZONE_S", "10")
+    monkeypatch.setenv("ATOM_STORE_COLD_ZONE_MAX_FRAC", "0.5")
 
 
 def test_the_cold_zone_writes_back_unpinned_and_eviction_writes_nothing(cold_zone):
@@ -2290,7 +2291,7 @@ def test_miss_attribution_is_off_by_default_and_reports_a_short_lookup_when_on(
 @pytest.mark.parametrize("frac", [None, "0.1"])
 def test_the_cold_zone_cap_follows_its_setting(cold_zone, monkeypatch, frac):
     """ATOM_STORE_COLD_ZONE_MAX_FRAC caps the zone at that share of the free
-    cached blocks (default half), never under the 64-chunk floor."""
+    cached blocks (half, as the fixture sets), never under the 64-chunk floor."""
     if frac is not None:
         monkeypatch.setenv("ATOM_STORE_COLD_ZONE_MAX_FRAC", frac)
     hub = Hub(["p0"], FakeStore())
@@ -2455,3 +2456,14 @@ def test_lossless_off_withholds_nothing(cold_zone):
     assert not p0._coord_lossless
     _finish(p0, m0, list(range(16)))
     assert m0.kv.num_withheld_free == 0 and m0.kv.num_free == 8
+
+
+def test_the_cold_zone_defaults(monkeypatch):
+    """Incremental coordinator members: a 30 s zone over at most a quarter of
+    the free cached blocks unless set."""
+    monkeypatch.delenv("ATOM_STORE_COLD_ZONE_S", raising=False)
+    monkeypatch.delenv("ATOM_STORE_COLD_ZONE_MAX_FRAC", raising=False)
+    hub = Hub(["p0"], FakeStore())
+    p0, _m0 = _member(hub, "p0", blocks=16, tail=0.15)
+    assert p0._coord_zone_s == 30.0
+    assert p0._coord_zone_max_free == 0.25
