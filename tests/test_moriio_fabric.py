@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import collections
 import json
+import queue
 import threading
 import unittest
 from pathlib import Path
@@ -192,9 +193,20 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         conn._failed_before_read = set()
         conn.request_id_to_transfer_id = {}
         conn._page_reads = {}
+        conn._page_sessions = {}
         conn._verify_page_dst = {}
         conn._recving_transfers = collections.defaultdict(list)
         conn._recving_transfers_callback_addr = {}
+        conn._gated_recvs = collections.deque()
+        conn._recv_fences = {}
+        conn._ready_requests = queue.Queue()
+        conn._awaiting_handshake = {}
+        conn._handshake_timeout_s = 300.0
+        conn._held_failures = {}
+        conn._write_reports = {}
+        conn._write_reports_lock = threading.Lock()
+        conn.done_sending = set()
+        conn._done_sending_lock = threading.Lock()
         conn._page_regions = [
             _Region("page.0.k", "page", 0, 128, 16, False, 128),
             _Region("page.1.k_scale", "page", 0, 32, 4, False, 32),
@@ -216,11 +228,11 @@ class FabricBatchAndSlotTest(unittest.TestCase):
 
         def write(szs, local_offsets, remote_offsets_arg, session):
             conn.writes.append((session, local_offsets, remote_offsets_arg, szs))
-            return "write-status"
+            return SimpleNamespace(Succeeded=lambda: True, Failed=lambda: False)
 
         def read(szs, local_offsets, remote_offsets_arg, session):
             conn.reads.append((session, local_offsets, remote_offsets_arg, szs))
-            return "read-status"
+            return SimpleNamespace(Succeeded=lambda: True, Failed=lambda: False)
 
         conn.moriio_wrapper = SimpleNamespace(
             lock=threading.Lock(),
@@ -254,6 +266,8 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             "remote_dp_size": 1,
             "tp_size": 8,
             "transfer_id": 0,
+            "local_slot_index": -1,
+            "remote_slot_index": -1,
         }
         fields.update(extra)
         return SimpleNamespace(**fields)
@@ -421,7 +435,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         )
         del conn._get_or_build_page_session
         conn._page_desc = packed_desc(b"\x01" * 64)
-        conn._built_sessions = {}
+        conn._page_sessions = {}
         conn.remote_moriio_metadata = {
             "peer": MoRIIOAgentMetadata(
                 engine_id="peer",
@@ -498,6 +512,178 @@ class FabricBatchAndSlotTest(unittest.TestCase):
                         raw_s.append(local.unit)
             self.assertEqual(got, (raw_l, raw_r, raw_s))
 
+    def test_page_session_caches_peer_layout_until_forgotten(self):
+        conn, remote_regions, remote_offsets = self.make_conn(
+            producer=True, with_slot=True
+        )
+        del conn._get_or_build_page_session
+        conn._page_desc = packed_desc(b"\x01" * 64)
+        conn._handshake_lock = threading.RLock()
+        conn._remote_agents = {"peer": {"agent"}}
+        conn._built_sessions = {}
+        conn._region_sessions = {}
+        conn._built_state_sessions = {}
+        conn._retired_sessions = []
+        conn.layer_name_to_remote_kv_cache_metadata = {}
+        conn.remote_moriio_metadata = {
+            "peer": MoRIIOAgentMetadata(
+                engine_id="peer",
+                agent_metadata=b"a",
+                page_desc=packed_desc(b"\x02" * 64),
+                region_layout=json.dumps([r.layout() for r in remote_regions]),
+                page_offsets=list(remote_offsets),
+            )
+        }
+        built = []
+        conn.moriio_wrapper.get_unpack_memory_metadata = lambda desc: desc
+        conn.moriio_wrapper.build_session = (
+            lambda local_md, remote_md: built.append((local_md, remote_md))
+            or f"session-{len(built)}"
+        )
+        parsed = []
+        orig_remote_regions = conn._remote_regions
+
+        def counting_remote_regions(engine_id, local):
+            parsed.append(engine_id)
+            return orig_remote_regions(engine_id, local)
+
+        conn._remote_regions = counting_remote_regions
+
+        first = conn._get_or_build_page_session("peer")
+        second = conn._get_or_build_page_session("peer")
+        self.assertEqual(first, second)
+        self.assertEqual(first[0], "session-1")
+        self.assertEqual(len(built), 1)
+        self.assertEqual(parsed, ["peer"])
+
+        conn._forget_peer("peer")
+        self.assertEqual(conn._retired_sessions, ["session-1"])
+        self.assertEqual(conn._page_sessions, {})
+
+        conn._remote_agents["peer"] = {"agent-restarted"}
+        conn.remote_moriio_metadata["peer"] = MoRIIOAgentMetadata(
+            engine_id="peer",
+            agent_metadata=b"a2",
+            page_desc=packed_desc(b"\x03" * 64),
+            region_layout=json.dumps([r.layout() for r in remote_regions]),
+            page_offsets=list(remote_offsets),
+        )
+        rebuilt = conn._get_or_build_page_session("peer")
+        self.assertEqual(rebuilt[0], "session-2")
+        self.assertEqual(len(built), 2)
+        self.assertEqual(parsed, ["peer", "peer"])
+
+    def test_consumer_waits_for_stream_fence_before_transfer(self):
+        class Gate:
+            def __init__(self) -> None:
+                self.ready = False
+
+            def query(self) -> bool:
+                return self.ready
+
+        # 1. Write mode holds WRITE_REQ until the stream fence completes.
+        writer, _, _ = self.make_conn(producer=False, with_slot=True)
+        gate = Gate()
+        writer._record_recv_fence = lambda: gate
+        meta = self.recv_meta([3], [2], local_slot_index=1, remote_slot_index=3)
+        writer.start_load_kv(
+            SimpleNamespace(
+                reqs_to_recv={"w1": meta}, request_id_to_transfer_id={"w1": 91}
+            )
+        )
+        self.assertEqual(writer.sent, [])
+        writer.get_finished()
+        self.assertEqual(writer.sent, [])
+
+        # Even if a later empty step replaces request_id_to_transfer_id, the
+        # gated receive keeps its transfer_id when the fence completes.
+        writer.start_load_kv(
+            SimpleNamespace(reqs_to_recv={}, request_id_to_transfer_id={})
+        )
+        self.assertEqual(writer.sent, [])
+        gate.ready = True
+        writer.get_finished()
+        ((frames, _host, _port),) = writer.sent
+        pushed = msgpack.loads(frames[1])
+        self.assertEqual(pushed["transfer_id"], 91)
+        self.assertEqual((pushed["src_slot_index"], pushed["dst_slot_index"]), (3, 1))
+
+        # 2. Read mode with an unhandshaken peer starts the handshake right away
+        #    but still holds _read_blocks until the fence completes.
+        reader, _, _ = self.make_conn(producer=False, with_slot=True)
+        reader.transfer_mode = "read"
+        reader._handshake_lock = threading.RLock()
+        reader._handshake_timeout_s = 300.0
+        reader._remote_agents = {}
+        reader._awaiting_handshake = {}
+        reader._ready_requests = queue.Queue()
+        read_gate = Gate()
+        reader._record_recv_fence = lambda: read_gate
+        handshakes = []
+        reader._initiate_background_handshake = (
+            lambda req_id, remote_id, m: handshakes.append((req_id, remote_id))
+        )
+        rmeta = self.recv_meta([2], [3], local_slot_index=1, remote_slot_index=3)
+        reader.start_load_kv(
+            SimpleNamespace(
+                reqs_to_recv={"r1": rmeta}, request_id_to_transfer_id={"r1": 92}
+            )
+        )
+        self.assertEqual(handshakes, [("r1", "10.0.0.1:7301")])
+        self.assertEqual(reader.reads, [])
+
+        # Handshake completes before the decode forward fence does.
+        reader._remote_agents["10.0.0.1:7301_dp0"] = {"agent"}
+        reader._ready_requests.put(("r1", rmeta, None))
+        reader.get_finished()
+        self.assertEqual(reader.reads, [])
+
+        read_gate.ready = True
+        out = reader.get_finished()
+        self.assertEqual(len(reader.reads), 1)
+        self.assertEqual(out.finished_recving, {"r1"})
+        self.assertEqual(reader.notified, [(92, "10.0.0.1", "7302")])
+
+    def test_v41_backend_publishes_state_slots_for_moriio(self):
+        from atom.model_ops.attentions.pool_layout.v41_pool_geometry import (
+            V41PoolGeometry,
+        )
+
+        with atom_without_aiter() as load_mod:
+            v41_cache = load_mod("atom.model_ops.attentions.deepseek_v41.cache")
+            v41_backend = load_mod("atom.model_ops.attentions.deepseek_v41.backend")
+        geo = V41PoolGeometry(
+            2, ((0, 1),), 32, 32, 128, 32, layer_ratios=(1,), index_topk=4
+        )
+        cache = v41_cache.PagedAttentionCache(geo, 8, 4, "cpu")
+        builder_cls = v41_backend.DeepseekV41MetadataBuilder
+        builder = builder_cls.__new__(builder_cls)
+        builder.cache = cache
+        builder.model_runner = SimpleNamespace(
+            config=SimpleNamespace(
+                kv_transfer_config={
+                    "kv_connector": "moriio",
+                    "moriio_backend": "fabric",
+                    "kv_role": "kv_consumer",
+                    "moriio_mode": "write",
+                },
+                tensor_parallel_size=2,
+            ),
+            state_runtime=SimpleNamespace(checkpoint_spec=None),
+        )
+        transfer = builder.get_kv_transfer_tensors()
+        self.assertEqual(transfer.num_slots, 4)
+        self.assertEqual(
+            sum(r.unit_bytes for r in transfer.slot_regions), geo.state_bytes
+        )
+        for region, (_, view) in zip(transfer.slot_regions, cache.state_regions):
+            self.assertFalse(region.reverse_indexed)
+            for slot in range(4):
+                self.assertEqual(region.unit_addr(slot), view[slot].data_ptr())
+
+        builder.model_runner.config.kv_transfer_config = {"kv_connector": "lmcache_mp"}
+        self.assertEqual(builder.get_kv_transfer_tensors().slot_regions, [])
+
 
 class ConnectorWiringTest(unittest.TestCase):
     @classmethod
@@ -519,7 +705,26 @@ class ConnectorWiringTest(unittest.TestCase):
 
     def test_a_missing_copy_kernel_is_an_error(self):
         body = self.segment("_create_fabric_backend")
+        self.assertIn("from mori.io import FabricBackendConfig", body)
         self.assertIn('simplefilter("error", RuntimeWarning)', body)
+
+    def test_fabric_backend_config_is_not_imported_at_module_top_level(self):
+        tree = ast.parse(self.source)
+        top_imports = [
+            alias.name
+            for node in tree.body
+            for sub in (
+                [node]
+                if isinstance(node, ast.ImportFrom)
+                else (
+                    [s for s in node.body if isinstance(s, ast.ImportFrom)]
+                    if isinstance(node, ast.If)
+                    else []
+                )
+            )
+            for alias in sub.names
+        ]
+        self.assertNotIn("FabricBackendConfig", top_imports)
 
     def test_the_pool_is_registered_once_and_checked_for_a_handle(self):
         body = self.segment("_register_pages")

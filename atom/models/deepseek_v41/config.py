@@ -383,6 +383,7 @@ def validate_runtime_config(config):
     """Gate unimplemented execution modes before weights or pools are loaded."""
     from atom.config import CUDAGraphMode
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.utils import envs
 
     # The concrete legs, `multi` expanded; None for a `multi` that lists none.
     leaves = KVConnectorFactory.leaf_connectors(config)
@@ -482,6 +483,22 @@ def validate_runtime_config(config):
                 name in ("mooncake", "moriio")
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
+                for name, leaf in leaves or ()
+            ),
+        ),
+        (
+            # A MoRIIO decode defaults to `read`, where `ATOM_MORIIO_VERIFY` is
+            # off and V4.1's PAGE-plus-STATE transfer is unvalidated; only
+            # consumer `write` mode is admitted.
+            "MoRIIO fabric consumer without moriio_mode write",
+            any(
+                name == "moriio"
+                and leaf.kv_transfer_config.get("kv_role") == "kv_consumer"
+                and str(
+                    envs.ATOM_MORIIO_MODE
+                    or leaf.kv_transfer_config.get("moriio_mode", "read")
+                ).lower()
+                != "write"
                 for name, leaf in leaves or ()
             ),
         ),
