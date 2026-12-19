@@ -1721,7 +1721,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         one request with ``num_tokens`` query rows, the CP indexer with four index
         heads on FP4 keys; else None. ``local``: a step that scores its own head
         only (the indexer CP gated by context length), which the launch's local
-        mode takes (ATOM_M3_AQ_LOCAL)."""
+        mode takes (ATOM_M3_AQ_LOCAL), for up to the extension's LOCAL_MAX_REQS
+        requests (2 with plugin_poc#422; one without aq_local_rows_supported)."""
         if (
             not envs.ATOM_M3_AQ
             or self.indexer_cp_group is None
@@ -1729,7 +1730,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         ):
             return None
         try:
-            aq1_supported = ext_kernels.load("minimax_m3.gfx1250.aq").aq1_supported
+            aq_mod = ext_kernels.load("minimax_m3.gfx1250.aq")
         except ImportError:
             return None
         sm = self._sparse_metadata(get_forward_context())
@@ -1747,25 +1748,35 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             # length), the local launch switched off: production's chain runs
             return None
         seq_lens, block_table = decode_md.seq_lens, decode_md.block_table
+        max_query_len = getattr(decode_md, "max_query_len", 1)
+        # the requests and rows the launch takes: a local step asks the extension's
+        # local check where it has one (several requests: aq_local_rows_supported),
+        # else the one-request check
+        rows_ok = getattr(aq_mod, "aq_local_rows_supported", None) if local else None
+        if rows_ok is not None:
+            rows_why = rows_ok(
+                num_tokens, self.num_idx_heads, seq_lens.numel(), max_query_len
+            )
+        else:
+            rows_why = aq_mod.aq1_supported(
+                num_tokens,
+                self.num_idx_heads,
+                seq_lens.numel(),
+                max_query_len,
+                self.num_idx_heads,
+            )
         if (
             seq_lens.dtype != torch.int32
             or block_table.dtype != torch.int32
             or block_table.stride(1) != 1
             or not envs.ATOM_M3_CP_SCORE_FLYDSL
             or self.index_cache.dtype != torch.uint8
-            or aq1_supported(
-                num_tokens,
-                self.num_idx_heads,
-                seq_lens.numel(),
-                getattr(decode_md, "max_query_len", 1),
-                self.num_idx_heads,
-            )
-            is not None
+            or rows_why is not None
         ):
             return None
         return decode_md, int(sm.max_seq_len), local
 
-    def _aq_local(self, num_tokens, device):
+    def _aq_local(self, num_tokens, device, max_query_len):
         """The output buffers of the local AQ (``flydsl_aq1`` with ``local``: this
         rank's own index head over every block, the selection in the launch, no
         mailbox) when it takes this call, else None. Shapes and the config only,
@@ -1793,7 +1804,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 self.num_idx_heads,
                 self.indexer_cp_rank,
                 self.topk,
-                num_tokens,
+                max_query_len,
                 pages,
                 ctx_cap,
             )
@@ -1969,13 +1980,19 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         if aq1 is not None and aq1[2]:
             # a local step: the launch's local mode, or production's chain and
             # local top-k where it does not take the call
-            exchange = self._aq_local(num_tokens, x.device)
+            # a request's rows, from the step's own shape: num_tokens itself at one
+            # request (the value the one-request wiring passes)
+            exchange = self._aq_local(
+                num_tokens, x.device, num_tokens // aq1[0].seq_lens.numel()
+            )
             if exchange is None:
                 aq1 = None
         if aq1 is not None:
-            # One request's decode step under the indexer CP: the chain and this
-            # rank's index scores in one launch (aiter flydsl_aq1, the same bytes);
-            # _cp_index_topk_decode takes the scores instead of launching the scorer.
+            # A decode step under the indexer CP (one request; a local step up to the
+            # extension's LOCAL_MAX_REQS requests): the chain and this rank's index
+            # scores in one launch (the extension's flydsl_aq1, the same bytes); a CP
+            # step's scores or exchange selection go to _cp_index_topk_decode, a local
+            # step's selection to _sparse_decode.
             flydsl_aq1 = ext_kernels.load("minimax_m3.gfx1250.aq").flydsl_aq1
 
             decode_md, max_seq_len, aq_local = aq1
@@ -2022,7 +2039,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 max_seq_len=max_seq_len,
                 rank=self.indexer_cp_rank,
                 world=self.indexer_cp_world,
-                max_query_len=num_tokens,
+                # a request's rows, from the step's own shape: num_tokens itself at one
+                # request (every CP step and a 1-request local step), as before
+                max_query_len=num_tokens // decode_md.seq_lens.numel(),
                 sm_scale=self.scale,
                 scores=scores,
                 exchange=exchange,
