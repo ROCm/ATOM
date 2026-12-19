@@ -62,6 +62,15 @@ HEADLINE = (
     ("decision.regret_p90_ms", "ms"),
     ("overhead.dispatch_wait_ms", "ms"),
 )
+# A card of a pool whose units step together carries IN_STEP: the numbers
+# that set one unit beside another are then of each run alone.
+IN_STEP = "load.units_in_step"
+STEPPED = (
+    "load.idle_while_waiting",
+    "load.empty_while_waiting",
+    "load.misplaced_wait",
+    "load.misplaced_wait_bound",
+)
 # What two runs must share for their difference to be the configuration's.
 SAME = ("backend", "model", "commit", "nodes")
 # Two runs are set side by side on one grid over the window: this many
@@ -370,6 +379,11 @@ def compare(arguments: list, same: dict | None = None) -> dict:
             ):
                 cell["round_diffs"] = [mine - theirs for mine, theirs in pairs]
         metrics[path] = metric
+    if IN_STEP in metrics:
+        flags.append(
+            f"note: units of a pool step together ({IN_STEP}): {', '.join(STEPPED)} are "
+            "numbers of each run and do not order the configurations"
+        )
     buckets = paired(configs, baseline, same)
     for name, found in buckets["ttft_s"].items():
         for index, pair in enumerate(found["rounds"], 1):

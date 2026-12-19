@@ -23,6 +23,24 @@ def labels(text: str) -> dict:
     return rundir.labels(text)
 
 
+# The engines' own time to first token stands in for a pipeline's compute
+# time where it has about as many samples as the stages' histogram.
+MAX_STAGE_COUNT_SPREAD = 0.05
+
+
+def fits(parsed: dict, match: dict) -> bool:
+    """Whether the labels of a series include `match`; a tuple of values of a
+    label is matched by any one of them."""
+    return all(
+        (
+            parsed.get(key) in value
+            if isinstance(value, tuple)
+            else parsed.get(key) == value
+        )
+        for key, value in match.items()
+    )
+
+
 def series(targets: list, name: str, **match):
     """(target, labels, increase) of a counter's series whose labels include
     `match`. An increase that is no finite number (a sample of the series is
@@ -30,7 +48,7 @@ def series(targets: list, name: str, **match):
     for target in targets:
         for (metric, text), value in target.increase.items():
             parsed = labels(text)
-            if metric == name and all(parsed.get(k) == v for k, v in match.items()):
+            if metric == name and fits(parsed, match):
                 if not math.isfinite(value):
                     raise rundir.RunError(
                         f"metrics/{target.name}: {metric}{text} grows by {value} over "
@@ -45,20 +63,73 @@ def increase(targets: list, name: str, **match) -> float | None:
     return sum(found) if found else None
 
 
-def mean_of(targets: list, histogram: str, stage: str | None = None, **match):
-    """(mean, samples) of a histogram over the window; with a `stage` label
-    the means of its values add up."""
+def stage_means(targets: list, histogram: str, stage: str | None = None, **match):
+    """(mean, samples) of a histogram over the window for each value of its
+    `stage` label that has samples; without the label, of the histogram."""
     total: dict = {}
     for suffix in ("_sum", "_count"):
         for _, parsed, value in series(targets, histogram + suffix, **match):
             cell = total.setdefault(parsed.get(stage), {"_sum": 0.0, "_count": 0.0})
             cell[suffix] += value
-    stages = [cell for cell in total.values() if cell["_count"]]
+    return [
+        (cell["_sum"] / cell["_count"], cell["_count"])
+        for cell in total.values()
+        if cell["_count"]
+    ]
+
+
+def mean_of(targets: list, histogram: str, stage: str | None = None, **match):
+    """(mean, samples) of a histogram over the window; with a `stage` label
+    the means of its values add up."""
+    stages = stage_means(targets, histogram, stage, **match)
     if not stages:
         return None
-    return sum(c["_sum"] / c["_count"] for c in stages), max(
-        c["_count"] for c in stages
+    return sum(mean for mean, _ in stages), max(count for _, count in stages)
+
+
+def compute_time(targets: list, names: dict) -> dict | None:
+    """The mean time the engines take to compute a request's prompt.
+
+    An engine without pipeline stages records it as one histogram. The
+    stages of a pipeline each record their own time on a request, and they
+    work at the same time on the chunks of one request: the stages' means
+    together count that time more than once and are the most the compute
+    took, the longest stage's mean is the least. Between the two it is the
+    engines' own time to first token less their rendering and queue time,
+    where they record a time to first token for about as many requests.
+
+    `value` is (seconds, samples), or None where only the two ends are known;
+    `low` and `high` are the ends, `stages` their number, `how` the source."""
+    stages = stage_means(targets, names["compute"], names["stage"])
+    if not stages:
+        return None
+    count = max(samples for _, samples in stages)
+    low, high = max(mean for mean, _ in stages), sum(mean for mean, _ in stages)
+    found = {"low": low, "high": high, "stages": len(stages)}
+    if len(stages) == 1:
+        return found | {"value": (high, count), "how": f"mean {names['compute']}"}
+    ends = (
+        f"the {len(stages)} {names['stage']} stages of a pipeline work on a request at "
+        f"the same time: their mean {names['compute']} together ({high:.3f} s) is the "
+        f"most the compute took, the longest stage's ({low:.3f} s) the least"
     )
+    own = mean_of(targets, names["ttft"]) if names.get("ttft") else None
+    queue = mean_of(targets, names["queue"])
+    if not own or not queue or abs(own[1] - count) > MAX_STAGE_COUNT_SPREAD * count:
+        seen = "none" if not own else f"{own[1]:.0f}"
+        why = (
+            f"{ends}; the engines record {seen} samples of {names.get('ttft')} beside "
+            f"{count:.0f} of the stages, so where it lies between the two is unknown"
+        )
+        return found | {"value": None, "how": why}
+    render = mean_of(targets, names["render"]) if names.get("render") else None
+    elapsed = own[0] - queue[0] - (render[0] if render else 0.0)
+    how = (
+        f"mean {names['ttft']} less mean {names['queue']}"
+        + (f" and {names['render']}" if render else "")
+        + f", kept between the two ends; {ends}"
+    )
+    return found | {"value": (min(max(elapsed, low), high), count), "how": how}
 
 
 def grid(targets: list) -> tuple | None:
@@ -104,7 +175,7 @@ def ticks(
             scrape: dict = {}
             for (metric, text), value in samples.items():
                 parsed = labels(text)
-                if metric != name or any(parsed.get(k) != v for k, v in match.items()):
+                if metric != name or not fits(parsed, match):
                     continue
                 unit = (
                     target.name,
@@ -177,8 +248,6 @@ def at_edges(targets: list, name: str, by: str, **match) -> tuple | None:
             for scrape in scrapes:
                 for (metric, text), value in scrape.items():
                     parsed = labels(text)
-                    if metric == name and all(
-                        parsed.get(k) == v for k, v in match.items()
-                    ):
+                    if metric == name and fits(parsed, match):
                         held[parsed.get(by)] = held.get(parsed.get(by), 0.0) + value
     return (first, last) if last else None
