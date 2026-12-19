@@ -13,7 +13,8 @@ and the reasoning share; the last line is the `note` for perf.csv.
 events.jsonl, as the client writes it: one JSON object a line with `event_type`, `sample_uuid` and `timestamp_ns`;
 a `sample.complete` event's `data` is a `TextModelOutput` (client `core/types.py`, array-like): `data[0]` the type
 tag "TextModelOutput", `data[1]` the content and `data[2]` the reasoning, each a list of streamed text pieces or
-null, `data[3]` structured tool calls. Tool calls are not counted: DeepSeek R1 returned none (0 of the 2,751
+null, `data[3]` structured tool calls; `data` is null for a query that failed after its first chunk
+(client `endpoint_client/worker.py` `_handle_error`), and such samples are left out and counted in the note. Tool calls are not counted: DeepSeek R1 returned none (0 of the 2,751
 samples of the 2026-12-12 and 2026-12-19 sessions).
 """
 
@@ -25,7 +26,7 @@ import sys
 
 def measure(lines, encode, gpus):
     """lines: events.jsonl lines; encode: text -> token ids. Returns a dict of the run's numbers."""
-    issued, first, rows = {}, {}, []
+    issued, first, rows, errored = {}, {}, [], 0
     for line in lines:
         e = json.loads(line)
         kind, key, ts = e["event_type"], e.get("sample_uuid"), e["timestamp_ns"]
@@ -34,7 +35,11 @@ def measure(lines, encode, gpus):
         elif kind == "sample.recv_first":
             first[key] = ts
         elif kind == "sample.complete" and key in issued and key in first:
-            data = e["data"]
+            data = e.get("data")
+            # a query that failed after its first chunk: COMPLETE with null data
+            if not data:
+                errored += 1
+                continue
             answer = len(encode("".join(data[1] or [])))
             reasoning = (
                 len(encode("".join(data[2] or []))) if len(data) > 2 and data[2] else 0
@@ -53,13 +58,15 @@ def measure(lines, encode, gpus):
         "answer_tok_s_per_gpu": sum(a for a, _, _, _ in rows) / span / gpus,
         "tpot_p50_ms": statistics.median(tpot),
         "span_s": span,
+        "errored": errored,
     }
 
 
 def note(m):
+    skipped = f", {m['errored']} failed samples left out" if m["errored"] else ""
     return (
         f"every generated token: {m['tok_s_per_gpu']:.2f} tok/s/GPU, TPOT p50 {m['tpot_p50_ms']:.1f} ms, "
-        f"reasoning {m['reasoning_share']:.1%} (tools/every_token.py)"
+        f"reasoning {m['reasoning_share']:.1%}{skipped} (tools/every_token.py)"
     )
 
 
@@ -74,7 +81,7 @@ def main():
             f, lambda s: tok.encode(s, add_special_tokens=False), int(sys.argv[3])
         )
     print(
-        f"samples {m['samples']}, generated tokens per turn {m['tokens_per_turn']:.1f}, "
+        f"samples {m['samples']} ({m['errored']} failed left out), generated tokens per turn {m['tokens_per_turn']:.1f}, "
         f"reasoning share {m['reasoning_share']:.1%}, over {m['span_s']:.0f} s"
     )
     print(
