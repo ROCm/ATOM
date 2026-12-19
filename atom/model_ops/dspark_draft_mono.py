@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A DSpark draft layer as persistent launches (gfx1250, TP4, decode blocks of <= 8 rows, <= 16 with
-ATOM_DSPARK_DRAFT_ROWS16 where the extension's kernels take 16): two launches around the production paged attention.
+"""A DSpark draft layer as persistent launches (gfx1250, TP4, decode blocks of <= 8 rows, <= 16 or 32 with
+ATOM_DSPARK_DRAFT_ROWS where the extension's kernels take them): two launches around the production paged attention.
 
 * pre (``dspark_draft.pre``): the fused qkv MXFP8 GEMV, the q / k Gemma RMSNorm, the neox RoPE
   of the first 64 lanes and the per-token fp8 K / V cache writes -- production's qkv GEMM and
@@ -102,22 +102,32 @@ def _k5_info():
 
 
 def max_rows() -> int:
-    """The most rows a block takes the launches at: MAX_ROWS, or 16 with ATOM_DSPARK_DRAFT_ROWS16 where the
-    extension's kernels take 16 (the pre launch's ``BLOCK_ROWS``, the post module's counter block for an MLP launch
-    of 16, ``CTL_BLOCK``)."""
+    """The most rows a block takes the launches at: MAX_ROWS, or 16 / 32 up to ATOM_DSPARK_DRAFT_ROWS where the
+    extension's kernels take them (the pre launch's ``BLOCK_ROWS``, the post module's counter block for an MLP launch
+    of that size, ``CTL_BLOCK``; 32 also needs 16)."""
     global _max_rows
     if _max_rows is None:
         _max_rows = MAX_ROWS
-        if envs.ATOM_DSPARK_DRAFT_ROWS16 and ext_kernels.registered(*_KERNELS):
+        want = envs.ATOM_DSPARK_DRAFT_ROWS
+        if want > MAX_ROWS and ext_kernels.registered(*_KERNELS):
             try:
                 pre, post = _kernel("pre"), _kernel("post")
             except ImportError:
                 return _max_rows
-            if 16 in getattr(pre, "BLOCK_ROWS", ()) and (0, 16) in getattr(
-                post, "CTL_BLOCK", {}
-            ):
-                _max_rows = 16
+            for rows in (16, 32):
+                if (
+                    rows > want
+                    or rows not in getattr(pre, "BLOCK_ROWS", ())
+                    or (0, rows) not in getattr(post, "CTL_BLOCK", {})
+                ):
+                    break
+                _max_rows = rows
     return _max_rows
+
+
+def _block_rows(m: int) -> tuple:
+    """The build parameter of a block of m rows: none for 1..8 (the builds as vendored), 16 or 32 past 8."""
+    return () if m <= MAX_ROWS else ((16,) if m <= 16 else (32,))
 
 
 def _mxfp8(lin, n, k) -> bool:
@@ -223,8 +233,7 @@ def pre_launch(attn, x, x_scale, positions, slots, cache):
         int(positions.dtype == torch.int64),
         int(slots.dtype == torch.int64),
     )
-    if m > MAX_ROWS:
-        spec += (16,)  # block_rows: a workgroup's epilogue takes two rows
+    spec += _block_rows(m)  # a workgroup's epilogue takes two / four rows past 8
     _run_compiled(
         k.launch_draft_pre,
         ptr_arg(x), ptr_arg(u8(x_scale)), ptr_arg(w.weight), ptr_arg(u8(w.weight_scale)),
@@ -436,8 +445,7 @@ def mlp_launch(x, x_scale, mlp, residual, next_norm, fp8_out: bool):
         0,
         16,
     )
-    if m > MAX_ROWS:
-        spec += (16,)  # block_rows: 16 receivers, their own counter block
+    spec += _block_rows(m)  # 16 / 32 receivers, their own counter block
     _run_compiled(
         k.launch_draft_post,
         ptr_arg(x), ptr_arg(u8(x_scale)), ptr_arg(w1.weight), ptr_arg(u8(w1.weight_scale)),

@@ -1167,12 +1167,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1..8 rows, the draft's all-reduces folded into its norms; anything else
     # keeps production. Default on; "0" keeps production.
     "ATOM_DSPARK_DRAFT_LAUNCHES": lambda: _flag_env("ATOM_DSPARK_DRAFT_LAUNCHES", "1"),
-    # The DSpark draft launches above up to 16 rows (two requests of a 7- or
-    # 8-row block) where the extension's kernels take them (the pre launch's
-    # BLOCK_ROWS, the MLP launch's counter block for 16): the pre launch's
-    # epilogue takes two rows a workgroup, the MLP launch 16 receivers. Default
-    # off for A/B; off keeps the 1..8-row bound.
-    "ATOM_DSPARK_DRAFT_ROWS16": lambda: _flag_env("ATOM_DSPARK_DRAFT_ROWS16"),
+    # The most rows a block takes the DSpark draft launches above at: 8, 16 or
+    # 32 (two or four requests of a 7- or 8-row block), where the extension's
+    # kernels take them (the pre launch's BLOCK_ROWS, the MLP launch's counter
+    # block for that size). Default 8, the 1..8-row bound, for A/B.
+    "ATOM_DSPARK_DRAFT_ROWS": lambda: _int_env("ATOM_DSPARK_DRAFT_ROWS", 8),
     # MiniMax-M3.1 DSpark draft: sample the block off each rank's vocab shard of
     # the LM head, exchanging (max, id) per position instead of all-gathering the
     # [B * T, V] logits, where `_sharded_markov_sample` allows it. Same ids.

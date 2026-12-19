@@ -821,8 +821,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         """The base block (embed, the layers, ``final_norm``); on a folded
         draft (`agree_draft_fold`: every all-reduce a norm's) each layer as
         two launches where they serve the block (`forward_launches`,
-        `dspark_draft_mono.usable`: gfx1250, TP4, 1..8 rows, 16 with
-        ATOM_DSPARK_DRAFT_ROWS16)."""
+        `dspark_draft_mono.usable`: gfx1250, TP4, 1..8 rows, 16 or 32 with
+        ATOM_DSPARK_DRAFT_ROWS)."""
         if not (
             self.final_norm.fused_allreduce
             and envs.ATOM_DSPARK_DRAFT_LAUNCHES

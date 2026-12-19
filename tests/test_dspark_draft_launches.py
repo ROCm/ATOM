@@ -149,7 +149,7 @@ def _kernels16(monkeypatch, pre_rows=(8, 16), post_blocks=((1, 8), (0, 8), (0, 1
 @pytest.mark.parametrize("rows", [9, 14, 16])
 def test_rows16_serves_two_requests_with_the_flag(env, monkeypatch, rows):
     _kernels16(monkeypatch)
-    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS16", "1")
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS", "16")
     assert mono.max_rows() == 16
     assert mono.usable(_layer(), rows, _cache())
     assert not mono.usable(_layer(), 17, _cache())
@@ -160,7 +160,7 @@ def test_rows16_off_or_older_kernels_keep_eight(env, monkeypatch):
     assert mono.max_rows() == 8  # the flag unset
     assert not mono.usable(_layer(), 9, _cache())
     monkeypatch.setattr(mono, "_max_rows", None)
-    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS16", "1")
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS", "16")
     _kernels16(monkeypatch, pre_rows=(8,))  # a pre kernel with no 16-row build
     assert mono.max_rows() == 8
     monkeypatch.setattr(mono, "_max_rows", None)
@@ -171,10 +171,55 @@ def test_rows16_off_or_older_kernels_keep_eight(env, monkeypatch):
 
 def test_rows_past_the_k5_context_keep_production(env, monkeypatch):
     _kernels16(monkeypatch)
-    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS16", "1")
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS", "16")
     env.k5_rows = 8
     assert mono.usable(_layer(), 8, _cache())
     assert not mono.usable(_layer(), 9, _cache())
+
+
+def _kernels32(monkeypatch):
+    _kernels16(
+        monkeypatch,
+        pre_rows=(8, 16, 32),
+        post_blocks=((1, 8), (0, 8), (0, 16), (0, 32)),
+    )
+
+
+@pytest.mark.parametrize("rows", [17, 21, 28, 32])
+def test_rows32_serves_four_requests(env, monkeypatch, rows):
+    _kernels32(monkeypatch)
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS", "32")
+    assert mono.max_rows() == 32
+    assert mono.usable(_layer(), rows, _cache())
+    assert not mono.usable(_layer(), 33, _cache())
+
+
+def test_rows_bound_is_the_smaller_of_the_env_and_the_kernels(env, monkeypatch):
+    _kernels32(monkeypatch)
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS", "16")
+    assert mono.max_rows() == 16  # the env's bound
+    monkeypatch.setattr(mono, "_max_rows", None)
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS", "32")
+    _kernels16(monkeypatch)  # kernels with no 32-row build
+    assert mono.max_rows() == 16
+    monkeypatch.setattr(mono, "_max_rows", None)
+    # a 32-row build without the 16-row one: 16 first
+    _kernels16(monkeypatch, pre_rows=(8, 32), post_blocks=((1, 8), (0, 8), (0, 32)))
+    assert mono.max_rows() == 8
+
+
+def test_block_rows_follow_the_block(env):
+    assert [mono._block_rows(m) for m in (1, 8, 9, 14, 16, 17, 21, 28, 32)] == [
+        (),
+        (),
+        (16,),
+        (16,),
+        (16,),
+        (32,),
+        (32,),
+        (32,),
+        (32,),
+    ]
 
 
 def test_poll_errors_reads_every_counter_block(env, monkeypatch):
