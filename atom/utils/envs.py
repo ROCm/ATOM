@@ -1951,6 +1951,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Mooncake Store: a lookup asks no key below the request's chunk-aligned
     # HBM floor (full and incremental).
     "ATOM_STORE_FLOOR_PROBE": lambda: _flag_env("ATOM_STORE_FLOOR_PROBE", "0"),
+    # Mooncake Store (full and incremental), log-only: one [STORE-JOURNEY]
+    # line per request and one [STORE-EVICT-MIX] line a minute.
+    "ATOM_STORE_JOURNEY_LOG": lambda: _flag_env("ATOM_STORE_JOURNEY_LOG", "0"),
     # ATOM_STORE_MODE=incremental: head-first rate-driven leases, the lease
     # at admission's match and the load retry (the -704 fix); 0: as before.
     "ATOM_STORE_INCR_LEASE_FIX": lambda: _flag_env("ATOM_STORE_INCR_LEASE_FIX", "0"),

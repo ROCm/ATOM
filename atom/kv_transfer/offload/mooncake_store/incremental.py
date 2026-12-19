@@ -189,6 +189,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     _incremental = False
     _waiter_leases = False
+    # ATOM_STORE_JOURNEY_LOG (`journey.StoreJourney`), set by the scheduler.
+    _journey = None
 
     def _init_store_incremental(self) -> None:
         mode = envs.ATOM_STORE_MODE
@@ -383,6 +385,49 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
         self.incremental_stats: Counter = Counter()
 
+    # -- ATOM_STORE_JOURNEY_LOG (log-only) -----------------------------------
+    def _journey_hbm(self, seq) -> int:
+        manager = self._block_manager
+        if manager is None or not hasattr(manager, "hbm_prefix_tokens"):
+            return 0
+        return int(manager.hbm_prefix_tokens(seq))
+
+    def _journey_arrived(self, seq) -> None:
+        if str(seq.id) not in self._journey.requests:
+            self._journey.arrived(seq, self._journey_hbm(seq))
+
+    def _journey_bind(self, manager) -> None:
+        """Count each HBM block eviction (fresh or reloaded content)."""
+        pool = getattr(manager, "kv", None)
+        if pool is None or not hasattr(pool, "_on_evict"):
+            return
+        if getattr(pool, "_journey_hooked", None) is self._journey:
+            return
+        pool._journey_hooked = self._journey
+        previous = pool._on_evict
+        journey = self._journey
+
+        def on_evict(block_hash, previous=previous):
+            if previous is not None:
+                previous(block_hash)
+            journey.block_evicted(block_hash)
+
+        pool._on_evict = on_evict
+
+    def _journey_load_done(self, req_id, ok: bool) -> None:
+        sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
+        self._journey.load_done(sid, ok)
+
+    def _journey_finished(self, seq) -> None:
+        kv = getattr(self._block_manager, "kv", None)
+        size = int(getattr(self, "virtual_block_size", 0) or 0)
+        self._journey.finished(
+            seq,
+            int(self.chunk_size),
+            size if kv is not None else 0,
+            (lambda block_id: kv.block(int(block_id)).hash) if kv is not None else None,
+        )
+
     # -- hooks ---------------------------------------------------------------
     def _save_held(self, seq) -> bool:
         return (
@@ -393,6 +438,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         )
 
     def build_connector_meta(self):
+        if self._journey is not None:
+            self._journey.tick(time.monotonic())
         if not self._incremental:
             if self._waiter_leases:
                 self._full_lease_tick(time.monotonic())
@@ -406,6 +453,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def bind_block_manager(self, block_manager) -> None:
         super().bind_block_manager(block_manager)
+        if self._journey is not None:
+            self._journey_bind(block_manager)
         if self._incremental:
             self._incr_bind_pool(block_manager)
         if self._coord:
@@ -422,6 +471,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             pool.leases_release_cold = True
 
     def request_finished(self, seq) -> None:
+        if self._journey is not None:
+            self._journey_finished(seq)
         if self._waiter_leases and not self._incremental:
             seq._incr_finished = True
             sid = str(seq.id)
@@ -450,6 +501,9 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         super().request_finished(seq)
 
     def update_state_after_alloc(self, seq) -> None:
+        if self._journey is not None:
+            self._journey_arrived(seq)
+            self._journey.admitted(seq, self._journey_hbm(seq))
         if not self._incremental:
             return super().update_state_after_alloc(seq)
         sid = str(seq.id)
@@ -831,6 +885,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         request = super()._build_load_request(
             seq, load_spec, load_operation, transfer_end
         )
+        if self._journey is not None:
+            self._journey.load_planned(
+                seq, int(load_spec.hbm_cached_tokens), int(transfer_end)
+            )
         if self._waiter_leases:
             self.incremental_stats["loads_dispatched"] += 1
             self._incr_window["loads_dispatched"] += 1
@@ -848,6 +906,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         return request
 
     def load_finished(self, req_id) -> bool:
+        if self._journey is not None:
+            self._journey_load_done(req_id, True)
         if not self._incremental:
             finished = super().load_finished(req_id)
             if finished and self._waiter_leases:
@@ -878,6 +938,8 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         return finished
 
     def load_failed(self, req_id) -> bool:
+        if self._journey is not None:
+            self._journey_load_done(req_id, False)
         if self._waiter_leases and not self._incremental:
             sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
             load = self._incr_loads.get(sid)

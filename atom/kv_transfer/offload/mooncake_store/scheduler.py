@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -50,6 +51,7 @@ from atom.kv_transfer.offload.mooncake_store.incremental import (
     UNKNOWN,
     StoreIncrementalMixin,
 )
+from atom.kv_transfer.offload.mooncake_store.journey import StoreJourney
 from atom.kv_transfer.offload.mooncake_store.keys import (
     DIGEST_BYTES,
     STORE_TAINT_KEY,
@@ -1225,6 +1227,13 @@ class MooncakeStoreOffloadScheduler(StoreIncrementalMixin, KVStoreOffloadSchedul
         # ATOM_STORE_MODE (`incremental.StoreIncrementalMixin`); validated here,
         # inert in `full` mode.
         self._init_store_incremental()
+        # ATOM_STORE_JOURNEY_LOG: log-only request and eviction joins.
+        self._journey = None
+        if envs.ATOM_STORE_JOURNEY_LOG and self._do_load:
+            label = envs.ATOM_STORE_COORDINATOR_MEMBER or f"pid{os.getpid()}"
+            self._journey = StoreJourney(str(label))
+            if self._block_manager is not None:
+                self._journey_bind(self._block_manager)
 
     def offer_lookups(self, seqs):
         # Called on arrival after tokenization, before admission/prefill.
@@ -1232,6 +1241,8 @@ class MooncakeStoreOffloadScheduler(StoreIncrementalMixin, KVStoreOffloadSchedul
             return
         offered = 0
         for seq in seqs:
+            if self._journey is not None:
+                self._journey_arrived(seq)
             # Not a request that left WAITING meanwhile, and a bounded number per
             # arrival batch: the rest reach their lookup through the scheduler's
             # own prefetch (`prefetch_lookups`), as the queue drains.
@@ -1243,6 +1254,8 @@ class MooncakeStoreOffloadScheduler(StoreIncrementalMixin, KVStoreOffloadSchedul
                 offered += 1
 
     def _lookup_wanted(self, seq: Any) -> bool:
+        if self._journey is not None:
+            self._journey_arrived(seq)
         wanted = super()._lookup_wanted(seq)
         if wanted and self._store_lookup.floor_probe:
             # Every lookup path asks this right before it submits or asks.

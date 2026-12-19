@@ -2056,3 +2056,75 @@ def test_incremental_removes_nothing_without_the_coordinator_or_a_sole_server(
     monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
     with pytest.raises(ValueError, match="STATE_DROP_SUPERSEDED"):
         _scheduler()
+
+
+# --- ATOM_STORE_JOURNEY_LOG (log-only) -------------------------------------------
+
+
+def _journey_fields(caplog, tag):
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith(tag)]
+    return [dict(part.split("=", 1) for part in line.split()[1:]) for line in lines]
+
+
+@pytest.mark.parametrize("mode", ["full", "incremental"])
+def test_the_journey_log_joins_a_request_and_its_evictions(
+    fake_clock, monkeypatch, caplog, mode
+):
+    monkeypatch.setenv("ATOM_STORE_JOURNEY_LOG", "1")
+    monkeypatch.setenv("ATOM_STORE_MODE", mode)
+    monkeypatch.setattr(incremental_mod, "_CHECK_INTERVAL_S", 0.0)
+    store = LeaseStore(fake_clock)
+    scheduler, manager, _ = _scheduler(blocks=64)
+    scheduler._min_load_tokens = 0
+    for pool in scheduler._store_lookup._pools:
+        pool.client = store.client()
+    caplog.set_level("INFO", logger="atom")
+    manager.deallocate(_computed(manager, range(16)))  # HBM: chunks 0-1
+    seq = Sequence(list(range(48)), BLOCK, sampling_params=SamplingParams())
+    store.objects.update(_keys(scheduler, seq, 0, 5))
+    scheduler.offer_lookups([seq])
+    assert _completed_match(scheduler, seq)[0] == 40
+    load = _dispatch(scheduler, manager, seq)
+    scheduler.process_completions(
+        KVConnectorOutput(finished_loading={load.load_operation})
+    )
+    seq.num_cached_tokens = 48
+    manager.hash_blocks(seq, 48, start_tokens=0)  # the engine publishes them
+    scheduler.request_finished(seq)
+    [line] = _journey_fields(caplog, "[STORE-JOURNEY]")
+    assert (line["prompt"], line["hbm_arrival"], line["admitted"]) == ("48", "16", "16")
+    assert (line["store_hit"], line["loaded"], line["load_failed"]) == ("24", "24", "0")
+    assert line["computed"] == "8" and line["recompute"] == "0"
+    # The loaded blocks, evicted, count as reloaded; the others as fresh.
+    manager.deallocate(seq)
+    for i in range(8):
+        manager.deallocate(
+            _computed(manager, range(1000 * (i + 1), 1000 * (i + 1) + 48))
+        )
+    fake_clock.now += 61.0
+    scheduler.build_connector_meta()
+    [mix] = _journey_fields(caplog, "[STORE-EVICT-MIX]")
+    assert int(mix["reloaded"]) > 0 and int(mix["fresh"]) > 0
+    assert int(mix["blocks_evicted"]) == int(mix["reloaded"]) + int(mix["fresh"])
+
+
+def test_the_journey_log_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("ATOM_STORE_JOURNEY_LOG", raising=False)
+    scheduler, _manager, _ = _scheduler()
+    assert scheduler._journey is None
+
+
+def test_the_journey_counts_a_recompute_of_the_same_digests(caplog):
+    from atom.kv_transfer.offload.mooncake_store.journey import StoreJourney
+
+    caplog.set_level("INFO", logger="atom")
+    journey = StoreJourney("p0")
+    for _ in range(2):  # the same prompt, computed from scratch twice
+        seq = Sequence(list(range(48)), BLOCK, sampling_params=SamplingParams())
+        journey.arrived(seq, 0)
+        journey.admitted(seq, 0)
+        seq.num_cached_tokens = 48
+        journey.finished(seq, CHUNK, 0, None)
+    first, second = _journey_fields(caplog, "[STORE-JOURNEY]")
+    assert first["computed"] == second["computed"] == "48"
+    assert (first["recompute"], second["recompute"]) == ("0", "48")
