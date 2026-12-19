@@ -77,7 +77,7 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region
+from atom.utils.region_graph import eager_region, on_scheduled_rows
 
 logger = logging.getLogger(__name__)
 
@@ -702,28 +702,24 @@ class Qwen4ExpAttention(nn.Module):
         layer whose launches depend on host data, so a token graph's eager
         region (`_qsa_core_region`).
 
-        A prefill padded to a token-graph bucket runs the rows its metadata
-        covers, which lead the bucket (`live_prefill_rows`); the pad rows'
-        output is zero."""
-        num_tokens = hidden_states.shape[0]
-        live = live_prefill_rows(num_tokens)
-        if live == num_tokens:
-            return self._core_rows(query, key, value, hidden_states, positions, rows)
-        out = self._core_rows(
-            query[:live],
-            key[:live],
-            value[:live],
-            hidden_states[:live],
-            positions[..., :live],
-            rows,
+        A prefill padded to a token-graph bucket runs its scheduled rows,
+        which lead the bucket and are the rows its metadata covers
+        (`on_scheduled_rows`); the pad rows' output is zero."""
+        return on_scheduled_rows(
+            self._core_rows,
+            query,
+            key,
+            value,
+            hidden_states,
+            positions=positions,
+            rows=rows,
         )
-        return pad_rows_to(out, num_tokens)
 
     def _core_rows(self, query, key, value, hidden_states, positions, rows=None):
         """`_core` over rows its metadata covers, every one of them."""
         num_tokens = hidden_states.shape[0]
         forward_context = get_forward_context()
-        qsa = getattr(forward_context.attn_metadata, "qsa_metadata", None)
+        qsa = forward_context.attn_metadata.qsa_metadata
         if qsa is None:
             attn_out = self._profile_attention(
                 query, key, value, hidden_states, positions
@@ -857,58 +853,17 @@ class Qwen4ExpAttention(nn.Module):
             self.bind_caches(*saved, **saved_scales)
 
 
-def live_prefill_rows(num_tokens: int) -> int:
-    """Of a forward's ``num_tokens`` rows, the ones its QSA metadata covers:
-    fewer only on a prefill padded to a token-graph bucket
-    (`Qwen4ExpMetadataBuilder.supports_token_graph`), whose metadata names its
-    scheduled rows, which lead the bucket. A decode's metadata spans its
-    padded batch, and a forward with none (a profiling or capture pass) runs
-    every row."""
-    forward_context = get_forward_context()
-    qsa = getattr(forward_context.attn_metadata, "qsa_metadata", None)
-    if qsa is None or not forward_context.context.is_prefill:
-        return num_tokens
-    live = qsa.slot_mapping.numel()
-    return live if 0 < live < num_tokens else num_tokens
-
-
-def live_prefill_tokens(context, rows: int) -> int:
-    """Of a forward's ``rows``, the ones carrying its scheduled tokens: fewer
-    only on a prefill padded to a token-graph bucket, whose pad rows trail the
-    scheduled ones (`ModelRunner._padded_inputs`). For the layers that read
-    per-request state by row (the PLE), which have no per-row metadata of
-    their own to count."""
-    if context is None or not context.is_prefill:
-        return rows
-    scheduled = context.scheduled_tokens
-    return scheduled if 0 < scheduled < rows else rows
-
-
 def live_ple_delta(ple, hidden_states, input_ids):
-    """The stateful PLE contribution of the forward's live rows, or None for a
-    forward without PLE metadata (a profiling or capture pass). A prefill
-    padded to a token-graph bucket hands ``ple`` its scheduled rows, which
-    lead the bucket (`live_prefill_tokens`); the pad rows' contribution is
-    zero."""
-    forward_context = get_forward_context()
-    ple_metadata = getattr(forward_context.attn_metadata, "ple_metadata", None)
+    """The stateful PLE contribution, or None for a forward without PLE
+    metadata (a profiling or capture pass). A prefill padded to a
+    token-graph bucket hands ``ple`` its scheduled rows, which lead the
+    bucket (`on_scheduled_rows`); the pad rows' contribution is zero."""
+    ple_metadata = get_forward_context().attn_metadata.ple_metadata
     if ple_metadata is None:
         return None
-    rows = hidden_states.shape[0]
-    live = live_prefill_tokens(forward_context.context, rows)
-    out = ple.forward_with_state(
-        hidden_states[:live], input_ids.reshape(-1)[:live], ple_metadata
+    return on_scheduled_rows(
+        ple.forward_with_state, hidden_states, input_ids, ple_metadata
     )
-    return pad_rows_to(out, rows)
-
-
-def pad_rows_to(x: torch.Tensor, rows: int) -> torch.Tensor:
-    """``x`` with zero rows appended on dim 0 up to ``rows``."""
-    if x.shape[0] == rows:
-        return x
-    out = x.new_zeros((rows, *x.shape[1:]))
-    out[: x.shape[0]] = x
-    return out
 
 
 @eager_region()

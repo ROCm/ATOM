@@ -30,6 +30,7 @@ def m():
         yield SimpleNamespace(
             qsa=load("atom.model_ops.qwen4_exp.qsa_attention"),
             attn=load("atom.model_ops.attentions.qwen4_exp_attn"),
+            rg=load("atom.utils.region_graph"),
         )
 
 
@@ -113,34 +114,38 @@ def test_a_bucket_outside_the_token_budget_is_refused(m, tokens):
         _builder(m).build_for_token_graph_capture(tokens)
 
 
-# --------------------------------------------------------------- QSA core --
+# ------------------------------------------------------- scheduled rows --
 
 
-def _step(monkeypatch, m, is_prefill, live=None):
-    """Make the forward context a step whose QSA metadata covers ``live``
-    rows (None: no QSA metadata)."""
-    qsa = None if live is None else SimpleNamespace(slot_mapping=torch.arange(live))
-    step = SimpleNamespace(
-        attn_metadata=SimpleNamespace(qsa_metadata=qsa),
-        context=SimpleNamespace(is_prefill=is_prefill),
-    )
+def _step(monkeypatch, m, context, **metadata):
+    """Make the forward context a step of ``context`` (a namespace or None)
+    with ``metadata`` as its attention metadata, for the QSA module and for
+    the shared scheduled-rows helper alike."""
+    step = SimpleNamespace(attn_metadata=SimpleNamespace(**metadata), context=context)
     monkeypatch.setattr(m.qsa, "get_forward_context", lambda: step)
+    monkeypatch.setattr(m.rg.forward_context, "get_forward_context", lambda: step)
+
+
+def _prefill(scheduled, is_prefill=True):
+    return SimpleNamespace(is_prefill=is_prefill, scheduled_tokens=scheduled)
 
 
 @pytest.mark.parametrize(
-    "is_prefill, live, expected",
+    "context, expected",
     [
-        (True, 5, 5),  # a prefill padded to the 8-row bucket
-        (True, 8, 8),  # an eager prefill: its metadata covers every row
-        (False, 5, 8),  # a decode's metadata spans its own padded batch
-        (True, None, 8),  # a profiling or capture pass
+        (_prefill(5), 5),  # a prefill padded to the 8-row bucket
+        (_prefill(8), 8),  # an eager prefill: every row is scheduled
+        (_prefill(5, is_prefill=False), 8),  # a decode spans its own padding
+        (_prefill(0), 8),  # a capture context counts none
+        (None, 8),  # off a step
     ],
 )
-def test_the_qsa_core_counts_the_rows_its_metadata_covers(
-    monkeypatch, m, is_prefill, live, expected
-):
-    _step(monkeypatch, m, is_prefill, live)
-    assert m.qsa.live_prefill_rows(8) == expected
+def test_a_padded_prefill_counts_its_scheduled_rows(monkeypatch, m, context, expected):
+    _step(monkeypatch, m, context)
+    assert m.rg.scheduled_rows(8) == expected
+
+
+# --------------------------------------------------------------- QSA core --
 
 
 def _core_inputs(rows, mrope):
@@ -174,7 +179,7 @@ def test_a_padded_prefill_runs_its_scheduled_rows_through_the_qsa_core(
     padded = _core_inputs(bucket, mrope)
     unpadded = tuple(t[..., :live] if t is padded[4] else t[:live] for t in padded)
 
-    _step(monkeypatch, m, True, live)
+    _step(monkeypatch, m, _prefill(live))
     layer = _RecordingCore()
     out = m.qsa.Qwen4ExpAttention._core(layer, *padded)
     (call,) = layer.calls
@@ -182,7 +187,6 @@ def test_a_padded_prefill_runs_its_scheduled_rows_through_the_qsa_core(
     assert call[4].shape[-1] == live
 
     eager = _RecordingCore()
-    _step(monkeypatch, m, True, live)
     reference = m.qsa.Qwen4ExpAttention._core(eager, *unpadded)
     assert out.shape == (bucket, H, D)
     torch.testing.assert_close(out[:live], reference)
@@ -190,9 +194,10 @@ def test_a_padded_prefill_runs_its_scheduled_rows_through_the_qsa_core(
 
 
 def test_an_unpadded_forward_hands_the_qsa_core_every_row(monkeypatch, m):
+    """Uncut: the very tensors, as a forward that records nothing calls it."""
     inputs = _core_inputs(8, mrope=False)
-    for is_prefill, live in ((True, 8), (False, 5), (True, None)):
-        _step(monkeypatch, m, is_prefill, live)
+    for context in (_prefill(8), _prefill(5, is_prefill=False), _prefill(0), None):
+        _step(monkeypatch, m, context)
         layer = _RecordingCore()
         out = m.qsa.Qwen4ExpAttention._core(layer, *inputs)
         (call,) = layer.calls
@@ -203,26 +208,12 @@ def test_an_unpadded_forward_hands_the_qsa_core_every_row(monkeypatch, m):
 # -------------------------------------------------------------------- PLE --
 
 
-@pytest.mark.parametrize(
-    "context, expected",
-    [
-        (SimpleNamespace(is_prefill=True, scheduled_tokens=5), 5),
-        (SimpleNamespace(is_prefill=True, scheduled_tokens=8), 8),
-        (SimpleNamespace(is_prefill=False, scheduled_tokens=5), 8),
-        (SimpleNamespace(is_prefill=True, scheduled_tokens=0), 8),
-        (None, 8),
-    ],
-)
-def test_the_ple_counts_the_scheduled_rows_of_a_padded_prefill(m, context, expected):
-    assert m.qsa.live_prefill_tokens(context, 8) == expected
-
-
 _MODEL = Path(__file__).parents[1] / "atom/models/qwen4_exp.py"
 
 
 def _model_source(*names):
-    """Top-level definitions of the model module, which needs the GPU stack
-    to import, parsed from its source."""
+    """The model module's definitions -- functions, classes and methods --
+    by name, parsed from its source, as it needs the GPU stack to import."""
     tree = ast.parse(_MODEL.read_text())
     found = {}
     defs = (ast.FunctionDef, ast.ClassDef)
@@ -233,15 +224,6 @@ def _model_source(*names):
     return [found[n] for n in names]
 
 
-def _ple_step(monkeypatch, m, metadata, is_prefill=True, scheduled=0):
-    """Make the forward context a step with ``metadata`` as its PLE metadata."""
-    step = SimpleNamespace(
-        attn_metadata=SimpleNamespace(ple_metadata=metadata),
-        context=SimpleNamespace(is_prefill=is_prefill, scheduled_tokens=scheduled),
-    )
-    monkeypatch.setattr(m.qsa, "get_forward_context", lambda: step)
-
-
 class _RecordingPle:
     """A PLE whose stateful path is a per-row function of its inputs."""
 
@@ -249,7 +231,7 @@ class _RecordingPle:
         self.calls = []
 
     def forward_with_state(self, hidden_states, input_ids, metadata):
-        self.calls.append((hidden_states, input_ids.reshape(-1), metadata))
+        self.calls.append((hidden_states, input_ids, metadata))
         return hidden_states * 3 + input_ids.reshape(-1, 1)
 
 
@@ -260,7 +242,7 @@ def test_a_padded_prefill_runs_its_scheduled_rows_through_the_ple(monkeypatch, m
     metadata = object()
 
     def run(rows_hidden, rows_ids):
-        _ple_step(monkeypatch, m, metadata, scheduled=live)
+        _step(monkeypatch, m, _prefill(live), ple_metadata=metadata)
         ple = _RecordingPle()
         return m.qsa.live_ple_delta(ple, rows_hidden, rows_ids), ple.calls
 
@@ -271,16 +253,17 @@ def test_a_padded_prefill_runs_its_scheduled_rows_through_the_ple(monkeypatch, m
     torch.testing.assert_close(out[:live], reference)
     assert not out[live:].any()
 
-    # A decode, and an eager prefill, hand it every row.
-    for is_prefill, scheduled in ((False, live), (True, bucket)):
-        _ple_step(monkeypatch, m, metadata, is_prefill, scheduled)
+    # A decode, and an eager prefill, hand it every row: the very tensors.
+    for context in (_prefill(live, is_prefill=False), _prefill(bucket)):
+        _step(monkeypatch, m, context, ple_metadata=metadata)
         ple = _RecordingPle()
         assert m.qsa.live_ple_delta(ple, hidden, ids).shape == hidden.shape
-        assert ple.calls[0][0].shape[0] == bucket
+        ((rows_hidden, rows_ids, _),) = ple.calls
+        assert rows_hidden is hidden and rows_ids is ids
 
 
 def test_a_forward_without_ple_metadata_takes_the_profiling_path(monkeypatch, m):
-    _ple_step(monkeypatch, m, None)
+    _step(monkeypatch, m, _prefill(0), ple_metadata=None)
     ple = _RecordingPle()
     assert m.qsa.live_ple_delta(ple, torch.randn(8, 2 * D), torch.arange(8)) is None
     assert not ple.calls

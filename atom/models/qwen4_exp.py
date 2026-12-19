@@ -1323,9 +1323,11 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         # not a blacklist of untested serving modes in the shared Config.
         if atom_config.pipeline_parallel_size > 1:
             raise ValueError("Qwen3.8-Flash-Next does not support pipeline parallelism")
-        # Its prefills replay token graphs under the default FULL mode; a
-        # decode replays its whole-forward graph. Recording the decode as token
-        # graphs too (TR_HYBRID) is not measured.
+        # At DP, TP, SP and PCP 1 its prefills replay token graphs under the
+        # default FULL mode (`Qwen4ExpMetadataBuilder.supports_token_graph`);
+        # a decode at a captured batch size replays its whole-forward graph.
+        # Recording the decode as token graphs too (TR_HYBRID) is not
+        # measured.
         mode = atom_config.compilation_config.cudagraph_mode
         if not atom_config.enforce_eager and mode is not None and mode.uses_tr_hybrid():
             raise ValueError("Qwen3.8-Flash-Next has no TR_HYBRID graph support")

@@ -54,7 +54,6 @@ from atom.model_ops.qwen4_exp.qsa_kv_transfer import (
     kv_transfer_leaves,
 )
 from atom.utils import CpuGpuBuffer, envs
-from atom.utils.forward_context import AttentionMetaData, Context
 
 from .gdn_attn import (
     LINEAR_STATE_ROWS,
@@ -296,8 +295,8 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         """A prefill may pad to a recorded token-graph bucket: every launch
         outside the model's eager regions is sized by the token count alone,
         and the regions run the live rows only -- the GDN recurrence through
-        `num_actual_tokens`, the QSA core through its prefill `slot_mapping`,
-        the PLE through the step's scheduled tokens. Pad rows run the
+        `num_actual_tokens`, the QSA core and the PLE through the step's
+        scheduled tokens (`on_scheduled_rows`). Pad rows run the
         per-token layers (projections, hyper-connections, MoE) on legal ids
         and zero positions; nothing reads them back.
 
@@ -309,41 +308,30 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         config = self.model_runner.config
         return (
             config.parallel_config.data_parallel_size == 1
-            and getattr(config, "tensor_parallel_size", 1) == 1
-            and getattr(config, "sequence_parallel_size", 1) == 1
-            and getattr(config, "prefill_context_parallel_size", 1) == 1
+            and config.tensor_parallel_size == 1
+            and config.sequence_parallel_size == 1
+            and config.prefill_context_parallel_size == 1
         )
 
     def build_for_token_graph_capture(self, tokens: int):
-        """A request-less prefill of ``tokens`` rows for recording that
-        token-graph bucket. It has no GDN, QSA or PLE metadata, so each region
-        runs its profiling path on scratch state and touches no cache; a
-        replay runs the regions on the live step. The positions are the
-        persistent buffer a live step fills (the MRoPE plane when the model
-        takes one), zeroed, and the ids zeroed, both legal."""
+        """The base's request-less prefill of ``tokens`` rows for recording
+        that token-graph bucket, with this model's own: no GDN, QSA or PLE
+        metadata, so each region runs its profiling path on scratch state and
+        touches no cache (a replay runs the regions on the live step); the
+        MRoPE plane, zeroed, as the positions when the model takes one; and
+        zero ids."""
+        attn_metadata, context = super().build_for_token_graph_capture(tokens)
         runner = self.model_runner
-        budget = runner.config.max_num_batched_tokens
-        if not 0 < tokens <= budget:
-            raise ValueError(
-                f"token-graph bucket {tokens} is outside "
-                f"(0, max_num_batched_tokens={budget}]"
-            )
-        positions = runner.forward_vars["positions"].gpu[:tokens]
-        positions.zero_()
-        if getattr(runner, "use_mrope", False):
-            positions = runner._mrope_positions_view(tokens)
-            positions.zero_()
+        if runner.use_mrope:
+            context.positions = runner._mrope_positions_view(tokens)
+            context.positions.zero_()
+        # The capture's warmup forward runs every layer on these ids, and the
+        # recording runs the regions on them: the embedding, the PLE's n-gram
+        # hash and its convolution window all read them. The buffer holds
+        # whatever the last forward left there (a profiling run's, a live
+        # step's), so zero, a legal id for each table, keeps what the bucket
+        # records on independent of that.
         runner.forward_vars["input_ids"].gpu[:tokens].zero_()
-        context = Context(
-            positions=positions,
-            is_prefill=True,
-            is_dummy_run=True,
-            scheduled_bs=1,
-            scheduled_tokens=tokens,
-            running_bs=1,
-            running_tokens=tokens,
-        )
-        attn_metadata = AttentionMetaData(max_seqlen_q=tokens, max_seqlen_k=tokens)
         attn_metadata.gdn_metadata = None
         attn_metadata.qsa_metadata = None
         attn_metadata.ple_metadata = None
