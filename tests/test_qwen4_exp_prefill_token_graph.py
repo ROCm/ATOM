@@ -346,6 +346,13 @@ def test_the_decoder_layer_adds_the_ple_through_its_eager_region():
     )
     assert "layer._ple_delta" in _calls(region)
     assert "live_ple_delta" in _calls(delta)
+    # The live rows' delta is what it returns; only a forward without PLE
+    # metadata falls through to the profiling path.
+    taken, guard = delta.body[1:3]
+    assert ast.unparse(taken) == (
+        "delta = live_ple_delta(self.ple, hidden_states, input_ids)"
+    )
+    assert ast.unparse(guard) == "if delta is not None:\n    return delta"
 
 
 def test_the_model_records_its_prefill_buckets_apart_from_its_decode_ones():
