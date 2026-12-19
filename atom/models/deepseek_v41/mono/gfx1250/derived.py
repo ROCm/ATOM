@@ -38,9 +38,12 @@ class Derived:
     @torch.no_grad()
     def derive(self, name: str, fn, *sources, out):
         """``fn(*sources, out=out)`` -- it writes every byte of ``out`` (a tensor or a tuple of them) from the sources
-        only -- recorded; returns ``out``. Sources: the module's parameters / buffers themselves (not a copy)."""
+        only -- recorded; returns ``out``. Sources: the module's parameters / buffers themselves (not a copy).
+        """
         fn(*sources, out=out)
-        self.items.append({"name": name, "fn": fn, "sources": list(sources), "out": _outs(out)})
+        self.items.append(
+            {"name": name, "fn": fn, "sources": list(sources), "out": _outs(out)}
+        )
         return out
 
     def const(self, name: str, t: torch.Tensor) -> torch.Tensor:
@@ -64,8 +67,15 @@ class StorageIndex:
         for mod in modules:
             if mod is None or not isinstance(mod, torch.nn.Module):
                 continue
-            for name, t in [*mod.named_parameters(remove_duplicate=False), *mod.named_buffers(remove_duplicate=False)]:
-                if t is None or t.device.type == "meta" or t.untyped_storage().nbytes() == 0:
+            for name, t in [
+                *mod.named_parameters(remove_duplicate=False),
+                *mod.named_buffers(remove_duplicate=False),
+            ]:
+                if (
+                    t is None
+                    or t.device.type == "meta"
+                    or t.untyped_storage().nbytes() == 0
+                ):
                     continue
                 self.by_name.setdefault(name, t)
                 s, e = _span(t)

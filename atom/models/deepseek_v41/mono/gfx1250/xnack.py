@@ -18,7 +18,8 @@ NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
 
 def _amdgpu_noretry() -> int | None:
     """The amdgpu module's ``noretry`` parameter (0: the GPU retries a faulting access, 1: it does not, -1: the driver's
-    own default per platform); None where it cannot be read (no amdgpu module, no sysfs)."""
+    own default per platform); None where it cannot be read (no amdgpu module, no sysfs).
+    """
     try:
         with open(NORETRY_PARAM) as f:
             return int(f.read().strip())
@@ -39,13 +40,17 @@ def xnack_off_codegen() -> bool:
     retries faults (``noretry`` 0) or the parameter cannot be read: the shorter code measured faster on platforms whose
     ``noretry`` is not 0 (-19 us a step on TP4) and slower on one that retries (+30.3 us a step).
     The variable is set only around the step kernels' own builds (``codegen``), never for the process: any other kernel
-    the process compiles (aiter, Triton, ...) may touch memory that relies on a retried fault."""
+    the process compiles (aiter, Triton, ...) may touch memory that relies on a retried fault.
+    """
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
     noretry = _amdgpu_noretry()
     off = "xnack+" not in arch and noretry not in (None, 0)
     logger.info(
         "V4.1 mono: %s code generation for the step kernels' builds (HSA_XNACK=%s, %s, noretry=%s)",
-        "xnack-off" if off else "default xnack", os.environ.get("HSA_XNACK"), arch, noretry,
+        "xnack-off" if off else "default xnack",
+        os.environ.get("HSA_XNACK"),
+        arch,
+        noretry,
     )
     return off
 

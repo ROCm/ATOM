@@ -16,6 +16,10 @@ from aiter_stub import atom_without_aiter
 runner_module = None  # bound by `_runner_module` for the whole file
 
 
+def attach_host_mirror(*args):
+    return runner_module.attach_host_mirror(*args)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _runner_module():
     """The real runner module; AITER and Triton are stood in for on a CPU job."""
@@ -593,12 +597,12 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
 
 
 class _NoCopyTensor:
-    """A served step's output: already in host memory (`host_view`, readable once
+    """A served step's output: already in host memory (its host mirror, readable once
     `host_ready` completes). A D2H of it is a bug."""
 
     def __init__(self, host_values):
-        self.host_view = host_values
         self.host_ready = mock.Mock()
+        attach_host_mirror(self, host_values, self.host_ready)
 
     def to(self, device, non_blocking=False):
         raise AssertionError("a source in host memory must not be copied D2H")
@@ -621,8 +625,10 @@ def test_a_source_in_host_memory_is_read_in_place_without_a_copy(cpu_processor):
 def test_a_logprob_request_keeps_its_d2h_even_from_a_host_source(cpu_processor):
     processor = cpu_processor
     ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
-    ids.host_view = torch.tensor([9, 9], dtype=torch.int32)  # must be ignored
     ids.host_ready = mock.Mock()
+    attach_host_mirror(
+        ids, torch.tensor([9, 9], dtype=torch.int32), ids.host_ready
+    )  # must be ignored
     logprobs = _FakeGpuTensor(torch.tensor([-0.5, -1.5]))
     copy_done = mock.Mock()
     processor.send_to_cpu_async(
@@ -638,8 +644,8 @@ def test_a_host_viewed_spec_status_is_received_from_host_memory(cpu_processor):
     processor = cpu_processor
     host = torch.tensor([[1, 0], [2, 3]], dtype=torch.int32)  # [bonus; reject]
     status = torch.zeros(2, 2, dtype=torch.int32)  # the device tensor: unused
-    status.host_view = host
     status.host_ready = mock.Mock()
+    attach_host_mirror(status, host, status.host_ready)
     processor.spec_status_queue.send(status)
     slot = processor.spec_status_queue._pending[0]
     assert slot.host is not None

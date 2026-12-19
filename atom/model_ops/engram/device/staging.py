@@ -22,8 +22,8 @@ from atom.model_ops.engram.device.hashing import (
     engram_snapshot,
 )
 from atom.model_ops.engram.device.uva import UvaGather
+from atom.mono.runtime.collectives import custom_gather_ok
 from atom.utils import envs
-from atom.utils.distributed.utils import custom_gather_ok
 
 logger = logging.getLogger(__name__)
 # Off: reassembly over TP runs on the compute stream.

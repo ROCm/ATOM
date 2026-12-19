@@ -57,7 +57,8 @@ class OutputGuard:
 
     def handed_out(self, deferred: bool) -> None:
         """``ModelRunner`` is about to hand ids out: wait for the readings of the step they belong to (and any earlier
-        one) and raise ``StepTimeout`` on a STOP. A deferred step's ids are the previous hand-out's step's."""
+        one) and raise ``StepTimeout`` on a STOP. A deferred step's ids are the previous hand-out's step's.
+        """
         through = self.handouts - 1 if deferred else self.handouts
         self.handouts += 1
         while self.pending and self.pending[0][0] <= through:

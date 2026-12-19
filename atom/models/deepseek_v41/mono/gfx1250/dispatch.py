@@ -33,7 +33,9 @@ class SingleStepModel(StepOverrideModel, nn.Module):
     A served step also sampled, verified and drafted: the drafter's ``compute_draft_kv`` and ``propose`` are wrapped
     at install so that on a served step they do nothing / return the kernel's drafts."""
 
-    def __init__(self, model: nn.Module, drafter, atom_config, metadata_builder=None) -> None:
+    def __init__(
+        self, model: nn.Module, drafter, atom_config, metadata_builder=None
+    ) -> None:
         super().__init__()
         self.model = model
         self._drafter = drafter
@@ -134,11 +136,16 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         """Before the first request (``StepOverrideModel.startup``): the runner (every width's two launchers compiled,
         each agreed on by every rank: ``SingleStepRunner.prepare``) and its preparation launch's builds
         (``prepare_startup``), so the first request of a width pays no build, trace or compile -- without this, the
-        process's first decode step built all 16 widths (over 100 s) and each width's first steps traced."""
+        process's first decode step built all 16 widths (over 100 s) and each width's first steps traced.
+        """
         if self._single.start(attn_metadata.cache):
             try:
-                self._single.runner.prepare_startup(input_ids, attn_metadata, self._builder)
-            except MonoUnsupported as why:   # a preparation object the export lacks: mono off, the native path serves
+                self._single.runner.prepare_startup(
+                    input_ids, attn_metadata, self._builder
+                )
+            except (
+                MonoUnsupported
+            ) as why:  # a preparation object the export lacks: mono off, the native path serves
                 logger.warning("%s off: %s", self._single.what, why)
                 self._single.enabled, self._single.runner = False, None
                 return

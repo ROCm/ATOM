@@ -58,7 +58,9 @@ def opt_out_of_numa_balancing(label: str = "") -> bool:
         libc = ctypes.CDLL(None, use_errno=True)
         libc.syscall.restype = ctypes.c_long
         mode = ctypes.c_int(-1)
-        if libc.syscall(nrs[1], ctypes.byref(mode), None, ctypes.c_ulong(0), None, ctypes.c_ulong(0)):
+        if libc.syscall(
+            nrs[1], ctypes.byref(mode), None, ctypes.c_ulong(0), None, ctypes.c_ulong(0)
+        ):
             raise OSError(ctypes.get_errno(), "get_mempolicy")
         if mode.value != _MPOL_DEFAULT:
             return False

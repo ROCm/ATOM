@@ -63,8 +63,8 @@ include-package-data = true
 atom = [
     "mesh/target/release/libmesh.so",
     "benchmarks/results/schemas/*.json",
-    "models/deepseek_v41/mono/gfx1250/prebuilt/*.json",
-    "models/deepseek_v41/mono/gfx1250/prebuilt/*.o",
+    "models/**/prebuilt/*.json",
+    "models/**/prebuilt/*.o",
 ]
 
 [project.entry-points."vllm.platform_plugins"]
@@ -109,19 +109,14 @@ atom_sglang = "atom.plugin.sglang.register:register_plugin"
 #
 # protoc's modules are excluded as the ruff ignores above say:
 # generate_protos.py writes them, and black would rewrite them.
-# DeepSeek-V4.1 gfx1250 mono host modules (and weights/): kept in the form their tables and cross-checked host
-# constants were written in (black would add about 2.5k lines to the PR, all of it one-element-per-line expansion).
-# Only black is exempted; ruff still applies.
 force-exclude = '''
 /(
     atom/models/glm52/mono/kernels
-  | atom/models/deepseek_v41/mono/gfx1250/weights
   | tests/models/glm52/kernels
   | tests/gpu/models/glm52/kernels
 )/
 | atom/entrypoints/grpc/atom_grpc_pb2(_grpc)?\.py$
 | atom/model_engine/zmq_protocol/engine_v1_pb2\.py$
-| atom/models/deepseek_v41/mono/gfx1250/[^/]+\.py$
 '''
 
 [tool.pytest.ini_options]

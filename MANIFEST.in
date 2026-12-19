@@ -4,5 +4,5 @@ include atom/mesh/build.rs
 recursive-include atom/mesh/src *
 include atom/model_engine/zmq_protocol/engine_v1.proto
 include atom/entrypoints/grpc/atom_grpc.proto
-include atom/models/deepseek_v41/mono/gfx1250/prebuilt/*.json
-include atom/models/deepseek_v41/mono/gfx1250/prebuilt/*.o
+recursive-include atom/models *.o
+recursive-include atom/models prebuilt/*.json

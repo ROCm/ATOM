@@ -28,7 +28,10 @@ FN_ROWS = 128  # fnh / fnl: 32 x 4 rows of H (the hc fn's 24 x 4 H, zero padded)
 ATTN_SHAPES = {  # name -> (rows, K): the rank shard the kernel reads
     "wqkv": (1792, 5120),
     "wqb": (D.HEADS * D.KV_DIM, 1280),  # TP4: 8192
-    "woa": (D.GROUPS * D.O_RANK, 8 * D.KV_DIM),  # TP4: 2048 x 4096 (a group: 8 heads x 512)
+    "woa": (
+        D.GROUPS * D.O_RANK,
+        8 * D.KV_DIM,
+    ),  # TP4: 2048 x 4096 (a group: 8 heads x 512)
     "wob": (5120, D.GROUPS * D.O_RANK),  # TP4: 5120 x 2048
 }
 QKV_ROW = ATTN_SHAPES["wqkv"][0]  # q_lora 1280 + kv 512
@@ -60,7 +63,9 @@ def _hi_lo(reg, name, fn):
         name,
         hi_lo,
         fn,
-        out=tuple(torch.empty(FN_ROWS * H, dtype=torch.bfloat16, device=dev) for _ in range(2)),
+        out=tuple(
+            torch.empty(FN_ROWS * H, dtype=torch.bfloat16, device=dev) for _ in range(2)
+        ),
     )
 
 
@@ -74,7 +79,9 @@ def as_dtype(reg, name, t, dtype):
     else a converted copy made through ``reg`` (rebuilt after a weight sync)."""
     if t.dtype == dtype and t.is_contiguous():
         return t.data
-    return reg.derive(name, _cast, t, out=torch.empty(tuple(t.shape), dtype=dtype, device=t.device))
+    return reg.derive(
+        name, _cast, t, out=torch.empty(tuple(t.shape), dtype=dtype, device=t.device)
+    )
 
 
 def _fold_gate(g, nw, out):
@@ -93,7 +100,10 @@ def _pad_f32(t, out):
 def _fp8_rows(linear, name, reg, tag):
     rows, k = ATTN_SHAPES[name]
     s = linear.weight_scale.data.view(torch.uint8)
-    if tuple(linear.weight.shape) != (rows, k) or tuple(s.shape) != (rows // 32, k // 32):
+    if tuple(linear.weight.shape) != (rows, k) or tuple(s.shape) != (
+        rows // 32,
+        k // 32,
+    ):
         raise MonoUnsupported(
             f"{name}: weight {tuple(linear.weight.shape)} scale {tuple(s.shape)}, expected ({rows}, {k}) / ({rows // 32}, {k // 32})"
         )
@@ -110,7 +120,10 @@ def attention(block, reg, tag) -> dict[str, torch.Tensor]:
     # before it selects (a page past 1280 floats may be unmapped -- a memory fault)
     qn = attn.q_norm.weight
     out["qnw"] = reg.derive(
-        f"{tag}.qnw", _pad_f32, qn, out=torch.empty(QKV_ROW, dtype=torch.float32, device=qn.device)
+        f"{tag}.qnw",
+        _pad_f32,
+        qn,
+        out=torch.empty(QKV_ROW, dtype=torch.float32, device=qn.device),
     )
     out["kvnw"] = as_dtype(reg, f"{tag}.kvnw", attn.kv_norm.weight, torch.float32)
     out["sink"] = as_dtype(reg, f"{tag}.sink", attn.attn_sink, torch.float32)
@@ -128,13 +141,22 @@ def ffn_front(block, reg, tag) -> dict[str, torch.Tensor]:
         "hbs": as_dtype(reg, f"{tag}.hbs", block.hc_ffn_base, f32),
         "nw": as_dtype(reg, f"{tag}.nw", block.ffn_norm.weight, bf16),
         "gate": as_dtype(reg, f"{tag}.gate", gate.weight, bf16),
-        "gatef": reg.derive(f"{tag}.gatef", _fold_gate, gate.weight, block.ffn_norm.weight,
-                            out=torch.empty(tuple(gate.weight.shape), dtype=bf16, device=gate.weight.device)),
+        "gatef": reg.derive(
+            f"{tag}.gatef",
+            _fold_gate,
+            gate.weight,
+            block.ffn_norm.weight,
+            out=torch.empty(
+                tuple(gate.weight.shape), dtype=bf16, device=gate.weight.device
+            ),
+        ),
         "gbias": as_dtype(reg, f"{tag}.gbias", gate.e_score_correction_bias, f32),
     }
 
 
-def attention_front(reg, tag, next_block=None, final_norm=None) -> dict[str, torch.Tensor]:
+def attention_front(
+    reg, tag, next_block=None, final_norm=None
+) -> dict[str, torch.Tensor]:
     """The a* of the layer before ``next_block``; with ``final_norm`` (the segment's last layer): the final collapse, of
     which the kernel reads only the norm weight -- the mHC parts are given as zeros of the right size (constants).
     """
@@ -159,7 +181,9 @@ def attention_front(reg, tag, next_block=None, final_norm=None) -> dict[str, tor
     }
 
 
-def layer_row(block, reg, tag, next_block=None, final_norm=None) -> dict[str, torch.Tensor]:
+def layer_row(
+    block, reg, tag, next_block=None, final_norm=None
+) -> dict[str, torch.Tensor]:
     """A layer-table row's weight tensors (the planes, rope tables, KV / indexer / compressor pointers are bound apart);
     every copy made through ``reg`` (``gfx1250.derived.Derived``), named ``tag``.*."""
     return {

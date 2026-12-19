@@ -14,7 +14,9 @@ import os
 
 from atom.models.deepseek_v41.mono.gfx1250 import abi as _abi
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as _query
-from atom.models.deepseek_v41.mono.gfx1250.abi import TP  # noqa: F401  # the one place the TP is set (it follows the serving config)
+
+# the one place the TP is set (it follows the serving config)
+from atom.models.deepseek_v41.mono.gfx1250.abi import TP  # noqa: F401
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.deployment import common_refusals, first_refusal
 
@@ -25,7 +27,7 @@ SUPPORTED_TP = (4, 8)
 SUPPORTED_FORMAT_PAIRS = (("fp4", "fp4"), ("bf16", "fp4"))
 SPEC_TOKENS = 5
 ROWS_PER_REQ = SPEC_TOKENS + 1  # a request's verify rows: the anchor and its 5 drafts
-try:   # the manifest's request capacity (16: 96 rows); no manifest: refused by ``config_refusal``
+try:  # the manifest's request capacity (16: 96 rows); no manifest: refused by ``config_refusal``
     MAX_REQUESTS = _abi.dims.MAX_REQ
 except MonoUnsupported:
     MAX_REQUESTS = 16
@@ -110,18 +112,22 @@ def config_refusal(atom_config, dims) -> str | None:
         getattr(atom_config, "index_cache_layout", None),
     )
     tp_why = _abi.tp_refusal(int(atom_config.tensor_parallel_size))
-    checks = [(tp_why is None, tp_why)] + shared + [
-        (_abi.available(), f"prebuilt step objects: {_abi.unavailable_reason()}"),
-        (pair_why is None, pair_why),
-        (method == "dspark", f"speculative method {method}"),
-        (
-            spec is None or spec.num_speculative_tokens == SPEC_TOKENS,
-            "DSpark block size",
-        ),
-        # a request's verify is all 6 rows: the confidence schedule and ragged verify give it fewer
-        (not atom_config.dspark.confidence_schedule, "DSpark confidence schedule"),
-        (not atom_config.dspark.ragged, "DSpark ragged verify"),
-    ]
+    checks = (
+        [(tp_why is None, tp_why)]
+        + shared
+        + [
+            (_abi.available(), f"prebuilt step objects: {_abi.unavailable_reason()}"),
+            (pair_why is None, pair_why),
+            (method == "dspark", f"speculative method {method}"),
+            (
+                spec is None or spec.num_speculative_tokens == SPEC_TOKENS,
+                "DSpark block size",
+            ),
+            # a request's verify is all 6 rows: the confidence schedule and ragged verify give it fewer
+            (not atom_config.dspark.confidence_schedule, "DSpark confidence schedule"),
+            (not atom_config.dspark.ragged, "DSpark ragged verify"),
+        ]
+    )
     why = first_refusal(checks)
     # the device last: the deployment's own refusals name the configuration, this one the hardware it is asked to run on
     return why if why is not None else device_refusal()

@@ -32,7 +32,11 @@ def _whole(reg, name, shard, rows, group):
     """``shard`` (a parameter) when it holds all ``rows``, else its all-gather, made through ``reg``."""
     if shard.shape[0] == rows:
         return shard.data
-    out = torch.empty((shard.shape[0] * dist.get_world_size(group), *shard.shape[1:]), dtype=shard.dtype, device=shard.device)
+    out = torch.empty(
+        (shard.shape[0] * dist.get_world_size(group), *shard.shape[1:]),
+        dtype=shard.dtype,
+        device=shard.device,
+    )
     # (the module's _gather_rows looked up at each call: a test harness may replace it)
     return reg.derive(name, lambda s, out: _gather_rows(s, group, out), shard, out=out)
 
@@ -49,31 +53,48 @@ def _tile_head(w: torch.Tensor, out=None) -> torch.Tensor:
         out = torch.empty(nt, ns * 2112, dtype=torch.uint8, device=w.device)
     res = out
     out = out.view(nt, ns, 2112)
-    for t0 in range(0, nt, 256):   # (in tile chunks: the fp32 copy of a 331 MB shard at once is 662 MB)
+    for t0 in range(
+        0, nt, 256
+    ):  # (in tile chunks: the fp32 copy of a 331 MB shard at once is 662 MB)
         t1 = min(nt, t0 + 256)
-        x = w[t0 * 16:t1 * 16].float().view(t1 - t0, 16, ns, 4, 32)       # [tile][row][step][block][32]
-        am = x.abs().amax(-1).clamp_min(1e-10) / 448.0                       # [tile][row][step][block]
-        m, e = torch.frexp(am)                                               # am = m 2^e, m in [0.5, 1)
-        code = (e - (m == 0.5).to(e.dtype) + 127).clamp(1, 254)              # ceil(log2 am) + 127
-        q = (x * torch.exp2((127 - code).float()).unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        q = q.view(torch.uint8).view(t1 - t0, 16, ns, 128)                   # [tile][row][step][col]
+        x = (
+            w[t0 * 16 : t1 * 16].float().view(t1 - t0, 16, ns, 4, 32)
+        )  # [tile][row][step][block][32]
+        am = x.abs().amax(-1).clamp_min(1e-10) / 448.0  # [tile][row][step][block]
+        m, e = torch.frexp(am)  # am = m 2^e, m in [0.5, 1)
+        code = (e - (m == 0.5).to(e.dtype) + 127).clamp(1, 254)  # ceil(log2 am) + 127
+        q = (
+            (x * torch.exp2((127 - code).float()).unsqueeze(-1))
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+        )
+        q = q.view(torch.uint8).view(t1 - t0, 16, ns, 128)  # [tile][row][step][col]
         # lane l = hh * 16 + r: cols hh * 16 + c * 32 + (0..15), c = 0..3
-        d = q.view(t1 - t0, 16, ns, 4, 2, 16).permute(0, 2, 4, 1, 3, 5)     # [tile][step][hh][row][c][16]
+        d = q.view(t1 - t0, 16, ns, 4, 2, 16).permute(
+            0, 2, 4, 1, 3, 5
+        )  # [tile][step][hh][row][c][16]
         out[t0:t1, :, :2048] = d.reshape(t1 - t0, ns, 2048)
-        out[t0:t1, :, 2048:] = code.to(torch.uint8).permute(0, 2, 1, 3).reshape(t1 - t0, ns, 64)
+        out[t0:t1, :, 2048:] = (
+            code.to(torch.uint8).permute(0, 2, 1, 3).reshape(t1 - t0, ns, 64)
+        )
     return res
 
 
 def _tile_head_bf16(w: torch.Tensor, out=None) -> torch.Tensor:
     """(dhbf) ``[V/tp][H]`` bf16 -> the BF16 head kernel's ``[V/16][H/32][2][16][16]``: a 16-row vocab tile, its K in 32-col groups of two
-    16-col halves, each 16 rows x 16 cols (lane l = half * 16 + row: 16 contiguous bf16). Into ``out`` when given; every element written."""
+    16-col halves, each 16 rows x 16 cols (lane l = half * 16 + row: 16 contiguous bf16). Into ``out`` when given; every element written.
+    """
     v, h = w.shape
     nt = v // 16
     if out is None:
         out = torch.empty(nt, h // 32, 2, 16, 16, dtype=w.dtype, device=w.device)
-    for t0 in range(0, nt, 256):   # (in tile chunks: no second copy of the whole shard)
+    for t0 in range(0, nt, 256):  # (in tile chunks: no second copy of the whole shard)
         t1 = min(nt, t0 + 256)
-        out[t0:t1] = w[t0 * 16:t1 * 16].view(t1 - t0, 16, h // 32, 2, 16).permute(0, 2, 3, 1, 4)
+        out[t0:t1] = (
+            w[t0 * 16 : t1 * 16]
+            .view(t1 - t0, 16, h // 32, 2, 16)
+            .permute(0, 2, 3, 1, 4)
+        )
     return out
 
 
@@ -101,11 +122,17 @@ def bind(target_base, draft, tp_group, reg) -> dict[str, torch.Tensor]:
     hw = target_base.head.weight
     v, h = hw.shape
     out["hw"] = reg.derive(
-        "hw", _tile_head, hw, out=torch.empty(v // 16, h // 128 * 2112, dtype=torch.uint8, device=hw.device)
+        "hw",
+        _tile_head,
+        hw,
+        out=torch.empty(v // 16, h // 128 * 2112, dtype=torch.uint8, device=hw.device),
     )
     # (dhbf) the draft's head stays at the checkpoint's own precision (BF16); the target head (hw) is the MXFP8 one
     out["hwd"] = reg.derive(
-        "hwd", _tile_head_bf16, hw, out=torch.empty(v // 16, h // 32, 2, 16, 16, dtype=hw.dtype, device=hw.device)
+        "hwd",
+        _tile_head_bf16,
+        hw,
+        out=torch.empty(v // 16, h // 32, 2, 16, 16, dtype=hw.dtype, device=hw.device),
     )
     markov = draft.mtp[-1].markov_head
     out["mw1"] = _whole(reg, "mw1", markov.markov_w1.weight, cfg.vocab_size, tp_group)

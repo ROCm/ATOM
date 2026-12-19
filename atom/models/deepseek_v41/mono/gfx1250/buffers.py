@@ -24,11 +24,20 @@ from them through ``StepTables.reg`` (rebuilt after a weight sync) or registered
 
 from atom.models.deepseek_v41.mono.gfx1250.abi import TP
 
-SCRATCH, PEER, WEIGHT, STEP, STATE, VALUE = "scratch", "peer", "weight", "step", "state", "value"
+SCRATCH, PEER, WEIGHT, STEP, STATE, VALUE = (
+    "scratch",
+    "peer",
+    "weight",
+    "step",
+    "state",
+    "value",
+)
 
 from atom.models.deepseek_v41.mono.gfx1250.abi import dims as _D
 
-T_MAX = _D.T_MAX  # target rows: MAX_REQ requests x (5 drafts + 1) (48 up to a 48-row serve config; 96 for the widest config)
+T_MAX = (
+    _D.T_MAX
+)  # target rows: MAX_REQ requests x (5 drafts + 1) (48 up to a 48-row serve config; 96 for the widest config)
 TD_MAX = _D.MAX_REQ * _D.DSPARK_W  # draft rows: MAX_REQ requests x 5
 
 # fp table (FPTRS), in order
@@ -196,7 +205,9 @@ TPTRS_ROLE = {
 
 from atom.models.deepseek_v41.mono.gfx1250 import abi as _abi
 
-_RKS_ON = bool(_abi.WP.rks_alloc)   # (router-union e: tail.TPTRS gets 'rks' under the same condition)
+_RKS_ON = bool(
+    _abi.WP.rks_alloc
+)  # (router-union e: tail.TPTRS gets 'rks' under the same condition)
 if _RKS_ON:
     TPTRS_ROLE["rks"] = SCRATCH
 
@@ -238,10 +249,93 @@ CTPTRS_ROLE = {
 
 # a layer row (step.LKEYS)
 LKEYS_ROLE = {
-    **{k: WEIGHT for k in ["wqkv", "wqkv_s", "wqb", "wqb_s", "woa", "woa_s", "wob", "wob_s", "qnw", "kvnw", "sink", "fnh", "fnl", "hsc", "hbs", "nw", "gate", "gatef", "gbias", "afnh", "afnl", "ahsc", "ahbs", "anw", "mw13", "ms13", "mw2", "ms2", "shplane", "iqw", "iqws", "iww", "cwkv", "cnw", "cape", "cwk", "cknw", "engw", "engws", "enggw"]},
-    **{k: STEP for k in ["rcos", "rsin", "ksel", "knsel", "cplan", "wplan", "slots", "btab", "ibat", "ibound", "iplane", "iscale", "cplane", "ckv", "cscore", "kwd", "kws", "kmd", "kms"]},
+    **{
+        k: WEIGHT
+        for k in [
+            "wqkv",
+            "wqkv_s",
+            "wqb",
+            "wqb_s",
+            "woa",
+            "woa_s",
+            "wob",
+            "wob_s",
+            "qnw",
+            "kvnw",
+            "sink",
+            "fnh",
+            "fnl",
+            "hsc",
+            "hbs",
+            "nw",
+            "gate",
+            "gatef",
+            "gbias",
+            "afnh",
+            "afnl",
+            "ahsc",
+            "ahbs",
+            "anw",
+            "mw13",
+            "ms13",
+            "mw2",
+            "ms2",
+            "shplane",
+            "iqw",
+            "iqws",
+            "iww",
+            "cwkv",
+            "cnw",
+            "cape",
+            "cwk",
+            "cknw",
+            "engw",
+            "engws",
+            "enggw",
+        ]
+    },
+    **{
+        k: STEP
+        for k in [
+            "rcos",
+            "rsin",
+            "ksel",
+            "knsel",
+            "cplan",
+            "wplan",
+            "slots",
+            "btab",
+            "ibat",
+            "ibound",
+            "iplane",
+            "iscale",
+            "cplane",
+            "ckv",
+            "cscore",
+            "kwd",
+            "kws",
+            "kmd",
+            "kms",
+        ]
+    },
     **{k: SCRATCH for k in ["ilog", "isel", "irow", "ibmax", "icand", "engemb"]},
-    **{k: VALUE for k in ["kring", "lflags", "ccap", "wcap", "cmain", "crpp", "cprow", "cstate", "bstride", "irpp", "ilw", "imain"]},
+    **{
+        k: VALUE
+        for k in [
+            "kring",
+            "lflags",
+            "ccap",
+            "wcap",
+            "cmain",
+            "crpp",
+            "cprow",
+            "cstate",
+            "bstride",
+            "irpp",
+            "ilw",
+            "imain",
+        ]
+    },
 }
 
 # the scorer's row width: the widest index bound a step may have. TP8 (c1): 1M tokens at compression 1 (the AgentX trace's
@@ -263,8 +357,12 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
     S, FS, MS, HF = K["attention"], K["front"], K["moe"], K["head"]
     M = K["step"]
     T, H = T_MAX, FS.H
-    _XH_BYTES = max(T * HF.HID * 2 + HF.HID * 2, 16 * ((T + 15) // 16) * (3 * HF.HID + HF.HID // 32))   # + the MXFP8 rows and their codes past the bf16 rows (front.xh_out: X8O = 16 MTH 2 H, codes at X8O + 16 MTH H): TR 33..48 overran the old size into the neighbours, TR 96 past the allocation
-    QV = S.QV_MAX   # (host allocation: the widest of the plan's LDS layouts at T_MAX, recorded at export)
+    _XH_BYTES = max(
+        T * HF.HID * 2 + HF.HID * 2, 16 * ((T + 15) // 16) * (3 * HF.HID + HF.HID // 32)
+    )  # + the MXFP8 rows and their codes past the bf16 rows (front.xh_out: X8O = 16 MTH 2 H, codes at X8O + 16 MTH H): TR 33..48 overran the old size into the neighbours, TR 96 past the allocation
+    QV = (
+        S.QV_MAX
+    )  # (host allocation: the widest of the plan's LDS layouts at T_MAX, recorded at export)
     G = FS.NG * FS.CL * FS.TG
     IP = M.TK
     level_stride = max(
@@ -281,7 +379,10 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "qrs": T * S.QL // 32,
         "kvn": T * S.KVD * 2,
         "q": T * S.NQ * 2,
-        "apart": max(256, S.NCL_MAX * S.CL) * QV * S.HD * 2,   # a slot a (row cluster, key segment)
+        "apart": max(256, S.NCL_MAX * S.CL)
+        * QV
+        * S.HD
+        * 2,  # a slot a (row cluster, key segment)
         "aml": max(256, S.NCL_MAX * S.CL) * QV * 2 * 4,
         "o8": T * S.NQ,
         "os_": T * S.NQ // 32,
@@ -290,7 +391,10 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "ypart": 256 * T * 32 * 4,
         "out": T * S.HID * 4,
         "opart": 256 * T * 80 * 4,
-        "tpout": 256 * 3 * ((T * 10 + 2) // 3) * 4,   # TPG * 3 words a CTA (attention.tp_allreduce: TPG = (10 TR + 2) // 3): 480 words at T 48 (the old constant), 960 at T 96
+        "tpout": 256
+        * 3
+        * ((T * 10 + 2) // 3)
+        * 4,  # TPG * 3 words a CTA (attention.tp_allreduce: TPG = (10 TR + 2) // 3): 480 words at T 48 (the old constant), 960 at T 96
         "x8": T * S.HID,
         "xs": T * S.HID // 32 * 4,
         # FFN front, MoE
@@ -301,10 +405,11 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "comb": T * 64,
         "Rout": T * 4 * H * 2,
         "xn": T * H * 2,
-        "fx8": T * H * 3 // 2 if TP == 8 else T * H,   # (TP8 a4w4: the x4 face as well)
+        "fx8": T * H * 3 // 2 if TP == 8 else T * H,  # (TP8 a4w4: the x4 face as well)
         "fxs": T * H // 32 * 2 if TP == 8 else T * H // 32,
         "part": G * 32 * 4,
-        "plog": G * FS.NE * 4 + M.plog_extra(T),   # + the plog regions that grow with the rows (step.plog_map)
+        "plog": G * FS.NE * 4
+        + M.plog_extra(T),  # + the plog regions that grow with the rows (step.plog_map)
         "cand": G * FS.TOPK * 8,
         "cands": G * FS.TOPK * 4,
         "npre": T * 16,
@@ -312,7 +417,9 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "ncomb": T * 64,
         "ids": T * FS.TOPK * 4,
         "wts": T * FS.TOPK * 4,
-        "mout": (T * (FS.TOPK + 1) + 1) * H * 4,   # the routed picks (bf16, row * TOPK + k) then the shared expert's rows f32 at NP + row (moe.moe_combine / dn_row): (NP + T) rows of H f32 + 1; was the 48-row literal (337 rows): a step past 48 rows wrote past it into the next scratch buffer
+        "mout": (T * (FS.TOPK + 1) + 1)
+        * H
+        * 4,  # the routed picks (bf16, row * TOPK + k) then the shared expert's rows f32 at NP + row (moe.moe_combine / dn_row): (NP + T) rows of H f32 + 1; was the 48-row literal (337 rows): a step past 48 rows wrote past it into the next scratch buffer
         "mid8": MS.MID8_BYTES,
         "midc": MS.MIDC_BYTES,
         "aRout": T * 4 * H * 2,
@@ -320,7 +427,10 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "anpre": T * 16,
         "anpost": T * 16,
         "ancomb": T * 64,
-        "tp2out": 256 * 3 * ((T * 10 + 2) // 3) * 4,   # TPG * 3 words a CTA (attention.tp_allreduce: TPG = (10 TR + 2) // 3): 480 words at T 48 (the old constant), 960 at T 96
+        "tp2out": 256
+        * 3
+        * ((T * 10 + 2) // 3)
+        * 4,  # TPG * 3 words a CTA (attention.tp_allreduce: TPG = (10 TR + 2) // 3): 480 words at T 48 (the old constant), 960 at T 96
         "cyc": 256 * 32 * 8 * 2,
         "y1": T * H * 2,
         "y2": T * H * 2,
@@ -345,12 +455,14 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "dpre": T * 16,
         "dpost": T * 16,
         "dcomb": T * 64,
-        "eng8": 2 * T * 6144,   # 2 slots x up to T rows (the wide entry A: engram._enga_share, slot stride 16 MT rows); was T * 6144 (MT 1: 2 x 16 rows)
+        "eng8": 2
+        * T
+        * 6144,  # 2 slots x up to T rows (the wide entry A: engram._enga_share, slot stride 16 MT rows); was T * 6144 (MT 1: 2 x 16 rows)
         "engs": 2 * T * 192,
-        "engkv": 2 * T * 25600 * 2,   # (engentry) a slot an Engram layer
+        "engkv": 2 * T * 25600 * 2,  # (engentry) a slot an Engram layer
         "engpart": 768 * 16 * 4,
         "mroute": T * FS.TOPK * 4,
-        "mchist": M.MC_BYTES,   # (c1 layout + the 16-row layout)
+        "mchist": M.MC_BYTES,  # (c1 layout + the 16-row layout)
         "englook": 2 * 64 * 8,
         # step tail
         "xh": _XH_BYTES,
@@ -368,10 +480,17 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "dlog": T * HF.VR * 4,
         "mids": TD_MAX * 4,
         "mids64": TD_MAX * 8,
-        "tcom": (K["sample"].COM_EXIT + K["sample"].COM_NEXIT) * 8,   # 288 words at MAX_REQ 8
-        **({"rks": 6 * 12 * (16384 + 64)} if _RKS_ON else {}),   # (router-union e) front.RKS_BYTES: the widest step's 72 task pairs x (RKS_UNIT + a 64 B ready-flag slot)
+        "tcom": (K["sample"].COM_EXIT + K["sample"].COM_NEXIT)
+        * 8,  # 288 words at MAX_REQ 8
+        **(
+            {"rks": 6 * 12 * (16384 + 64)} if _RKS_ON else {}
+        ),  # (router-union e) front.RKS_BYTES: the widest step's 72 task pairs x (RKS_UNIT + a 64 B ready-flag slot)
         "outsl": 2 * _D.MAX_REQ * 6 * 4 + 2 * 3 * _D.MAX_REQ * 4,
-        "outh": 2 * _D.MAX_REQ * 6 * 4 + 2 * 3 * _D.MAX_REQ * 4,  # (the runner replaces it with pinned host memory)  # sample.COM_*: the commit words, then the target launch's CTA exit stamps
+        "outh": 2 * _D.MAX_REQ * 6 * 4
+        + 2
+        * 3
+        * _D.MAX_REQ
+        * 4,  # (the runner replaces it with pinned host memory)  # sample.COM_*: the commit words, then the target launch's CTA exit stamps
         "memb": TD_MAX * 256 * 2,
         "mbest": TD_MAX * 8,
         # context KV

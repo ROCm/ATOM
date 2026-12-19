@@ -18,8 +18,15 @@ from atom.mono.runtime.consensus import MonoUnsupported
 logger = logging.getLogger("atom")
 
 H, I = D.HID, D.MOE_I  # hidden, the rank's intermediate slice (TP4: 576, TP8: 288)
-PAD = D.MOE_IPAD  # the MoE's intermediate width, padded (the kernel's strides assume it)
-UGU, NUG, DNU, NDN = 160, I // 32, PAD // 128, H // 16   # (the MoE kernel's: UG groups, the down's K units, its output tiles)
+PAD = (
+    D.MOE_IPAD
+)  # the MoE's intermediate width, padded (the kernel's strides assume it)
+UGU, NUG, DNU, NDN = (
+    160,
+    I // 32,
+    PAD // 128,
+    H // 16,
+)  # (the MoE kernel's: UG groups, the down's K units, its output tiles)
 EXPU = NUG * UGU + NDN * DNU
 
 # the routed experts as aiter's gfx1250 FlyDSL fused_moe keeps them (Mxfp4MoEMethod, FP8 activations: gate / up rows
@@ -95,13 +102,22 @@ def checkpoint_weight(linear, reg, name: str):
     if not stored_preshuffled(linear):
         return w.data.view(torch.uint8)
     return reg.derive(
-        name, unshuffle_weight, w, out=torch.empty(tuple(w.shape), dtype=torch.uint8, device=w.device)
+        name,
+        unshuffle_weight,
+        w,
+        out=torch.empty(tuple(w.shape), dtype=torch.uint8, device=w.device),
     )
 
 
-def _pack_shared_from(gate_up, gate_up_scale, w2, w2_scale, out, shuffled=(False, False)):
+def _pack_shared_from(
+    gate_up, gate_up_scale, w2, w2_scale, out, shuffled=(False, False)
+):
     return pack_shared_local(
-        checkpoint_bytes(gate_up, shuffled[0]), gate_up_scale, checkpoint_bytes(w2, shuffled[1]), w2_scale, out=out
+        checkpoint_bytes(gate_up, shuffled[0]),
+        gate_up_scale,
+        checkpoint_bytes(w2, shuffled[1]),
+        w2_scale,
+        out=out,
     )
 
 
@@ -111,7 +127,9 @@ def pack_shared(shared, reg, name: str):
     gu, w2 = shared.gate_up_proj, shared.w2
     return reg.derive(
         name,
-        functools.partial(_pack_shared_from, shuffled=(stored_preshuffled(gu), stored_preshuffled(w2))),
+        functools.partial(
+            _pack_shared_from, shuffled=(stored_preshuffled(gu), stored_preshuffled(w2))
+        ),
         gu.weight,
         gu.weight_scale,
         w2.weight,
@@ -150,7 +168,8 @@ def pack_shared_local(gate_up, gate_up_scale, w2, w2_scale, out=None):
     """The FP8 shared expert's plane ``[EXPU][UNIT8]`` (same unit order as the routed planes; lane l: row l % 16, K
     chunks 16 (l // 16) + 32 c, c < 4) from the rank's loaded parameters, checkpoint layout (``unshuffle_weight``
     first if the loader shuffled them): gate_up ``[2 I][H]`` (gate rows then up rows) with its 32 x 32 block scales
-    ``[2 I / 32][H / 32]``, w2 ``[H][I]`` with ``[H / 32][I / 32]``; into ``out`` when given (every byte written)."""
+    ``[2 I / 32][H / 32]``, w2 ``[H][I]`` with ``[H / 32][I / 32]``; into ``out`` when given (every byte written).
+    """
     dev = gate_up.device
     if tuple(gate_up.shape) != (2 * I, H) or tuple(w2.shape) != (H, I):
         raise MonoUnsupported(
