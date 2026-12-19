@@ -193,6 +193,14 @@ def run_step(plan: dict, step: dict) -> dict:
     return {"status": "done", "ok": card["validity"]["ok"]}
 
 
+def judged(found: dict) -> dict:
+    """The numbers a round is won on in this comparison: where units of a pool
+    step together, not those that set one unit beside another."""
+    if compare.IN_STEP not in found["metrics"]:
+        return BETTER
+    return {path: sign for path, sign in BETTER.items() if path not in compare.STEPPED}
+
+
 def report(plan: dict, steps: list[dict]) -> dict:
     """Every round, the comparison against the noise, the rounds won, and a
     conclusion where the protocol allows one."""
@@ -219,7 +227,7 @@ def report(plan: dict, steps: list[dict]) -> dict:
     result["controllable_share"] = {n: share[n]["values"] for n in names if n in share}
     result["cards"] = {s["run"]: str(out / s["run"] / "scorecard.json") for s in done}
     won, said = {}, {}
-    for path, sign in BETTER.items():
+    for path, sign in judged(found).items():
         metric = found["metrics"].get(path)
         base = metric and metric["configs"].get(names[0])
         for name in names[1:] if base else ():
@@ -263,7 +271,7 @@ def one_sided(found: dict, names: list, pair_of: str, won: dict) -> dict:
     reading = {}
     for name in names[1:]:
         numbers = {}
-        for path, sign in BETTER.items():
+        for path, sign in judged(found).items():
             cells = found["metrics"].get(path, {}).get("configs", {})
             if "round_diffs" not in cells.get(name, {}):
                 continue

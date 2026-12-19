@@ -136,6 +136,19 @@ class AbTest(unittest.TestCase):
             step |= {"status": "done", "ok": True}
         return ab.report(plan, steps)
 
+    def test_no_round_is_judged_by_the_numbers_of_units_that_step_together(self):
+        from doctor import compare
+
+        plain = {"metrics": {"load.misplaced_wait": {}}}
+        self.assertIs(ab.judged(plain), ab.BETTER)
+        stepped = {"metrics": {"load.misplaced_wait": {}, compare.IN_STEP: {}}}
+        judged = ab.judged(stepped)
+        for path in compare.STEPPED:
+            self.assertIn(path, ab.BETTER)
+            self.assertNotIn(path, judged)
+        self.assertEqual(len(judged), len(ab.BETTER) - len(compare.STEPPED))
+        self.assertIn("load.queue_share", judged)
+
     def test_the_schedule_measures_the_noise_then_alternates(self):
         result, text = ab.run(self.plan(), dry=True)
         self.assertIsNone(result)
