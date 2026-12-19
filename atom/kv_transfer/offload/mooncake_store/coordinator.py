@@ -267,6 +267,7 @@ class CoordinatorCore:
         delete_breaker_frac: float = _DELETE_BREAKER_FRAC,
         delete_pause_s: float = _DELETE_PAUSE_S,
         delete_high_watermark: float = _DELETE_HIGH_WATERMARK,
+        delete_pressure_gate: bool = True,
     ) -> None:
         self.members = {str(m): _Member() for m in members}
         if not self.members:
@@ -309,6 +310,10 @@ class CoordinatorCore:
         # unknown, the eviction proxy decides pressure.
         self.delete_high_watermark = float(delete_high_watermark)
         self._store_fill: tuple[float, float] | None = None
+        # ATOM_STORE_DELETE_PRESSURE_GATE: 0, deletes do not wait for Store
+        # pressure (`under_pressure` is always True); the pressure is still
+        # read and counted.
+        self.delete_pressure_gate = bool(delete_pressure_gate)
         self.delete_hold_s = float(delete_hold_s)
         self.rewrite_quiet_s = float(rewrite_quiet_s)
         # Digests rewritten after a delete, and when (`_REWRITE_QUIET_S`).
@@ -868,7 +873,14 @@ class CoordinatorCore:
         self._evictions_seen.append(now)
 
     def under_pressure(self, now: float) -> bool:
-        """Whether the Store is short of space: it evicted at least
+        """Whether deletes may run for want of Store space: always with the
+        pressure gate off (`delete_pressure_gate`), else `store_pressured`."""
+        pressured = self.store_pressured(now)
+        return pressured or not self.delete_pressure_gate
+
+    def store_pressured(self, now: float) -> bool:
+        """Whether the Store is short of space: the masters' fill at or above
+        `delete_high_watermark`, or without a fresh fill it evicted at least
         `pressure_evictions` chunks we knew stored in the last
         `pressure_window_s` (always, with 0). Turning on, every chunk is
         weighed for a delete again."""
@@ -1091,6 +1103,7 @@ class CoordinatorServer:
         # The masters' fill (DELETE_HIGH_WATERMARK); None: the eviction proxy.
         self._fill_poller = fill_poller
         self._fill_source = None
+        self._fill_logged = False
         # Bytes of one chunk's every rank object (`--chunk-bytes`), for the
         # deleted bytes; 0: unknown.
         self.chunk_bytes = 0
@@ -1155,17 +1168,7 @@ class CoordinatorServer:
                 self._switches.poll(now)
                 self.core.set_deletes(self._switches.coord_deletes)
             if self._fill_poller is not None:
-                fill = self._fill_poller.fill()
-                if fill is not None:
-                    self.core.set_store_fill(fill, now)
-                source = "metrics" if fill is not None else "eviction_proxy"
-                if source != self._fill_source:
-                    self._fill_source = source
-                    logger.info(
-                        "store coordinator: Store pressure from %s%s",
-                        source,
-                        "" if fill is None else f" (fill {fill:.3f})",
-                    )
+                self._read_fill(now)
             while True:
                 try:
                     kind, request, result = self._results.get_nowait()
@@ -1179,13 +1182,49 @@ class CoordinatorServer:
             if now >= next_stats:
                 next_stats = now + _STATS_INTERVAL_S
                 logger.info(
-                    "[STORE-COORD] chunks=%d %s",
+                    "[STORE-COORD] chunks=%d %s gate=%d pressured=%d %s",
                     len(self.core.chunks),
+                    self.fill_text(),
+                    int(self.core.delete_pressure_gate),
+                    int(self.core._pressured),
                     " ".join(f"{k}={v}" for k, v in sorted(self.core.stats.items())),
                 )
                 for line in self.core.miss_attrib_lines():
                     logger.info("%s", line)
                 logger.info("%s", self.core.overlap_line(self.chunk_bytes))
+
+    def _read_fill(self, now: float) -> None:
+        """The masters' fill into the core; logged when its source changes,
+        and once at the first nonzero reading (a master that has just started
+        reads 0)."""
+        fill = self._fill_poller.fill()
+        if fill is not None:
+            self.core.set_store_fill(fill, now)
+        source = "metrics" if fill is not None else "eviction_proxy"
+        if source != self._fill_source or (
+            fill is not None and fill > 0 and not self._fill_logged
+        ):
+            self._fill_source = source
+            if fill is not None and fill > 0:
+                self._fill_logged = True
+            logger.info(
+                "store coordinator: Store pressure from %s%s",
+                source,
+                "" if fill is None else f" ({self.fill_text()})",
+            )
+
+    def fill_text(self) -> str:
+        """``fill=<max> fills=<per master>``, the masters' fill as last read
+        (``none``: unread)."""
+        poller = self._fill_poller
+        if poller is None:
+            return "fill=none"
+        fill = poller.fill()
+        per = ",".join(
+            "none" if value is None else f"{value:.3f}"
+            for value in poller.fills.values()
+        )
+        return f"fill={'none' if fill is None else f'{fill:.3f}'} fills={per}"
 
     def stop(self) -> None:
         self._stop.set()
@@ -1276,6 +1315,8 @@ class MasterFillPoller:
         self.period_s = float(period_s)
         self._fetch = fetch or self._http
         self._latest: float | None = None
+        # Each master's fill as last read (None: no reading).
+        self.fills: dict[str, float | None] = dict.fromkeys(self.urls)
         self._stop = threading.Event()
         self.failures = 0
         if self.urls:
@@ -1297,6 +1338,7 @@ class MasterFillPoller:
                 fill = parse_master_fill(self._fetch(url))
             except Exception:  # noqa: BLE001  # unreachable: the proxy decides
                 fill = None
+            self.fills[url] = fill
             if fill is None:
                 self.failures += 1
             else:
@@ -1445,6 +1487,15 @@ def main(argv=None) -> None:
         "0: nothing is deleted (default ATOM_STORE_DELETE_ALL_HBM, 1)",
     )
     parser.add_argument(
+        "--delete-pressure-gate",
+        type=int,
+        default=int(os.getenv("ATOM_STORE_DELETE_PRESSURE_GATE", "1") != "0"),
+        help="1: deletes wait for Store pressure (the masters' fill at the "
+        "watermark, else the eviction proxy); 0: they do not, gated only by "
+        "every P's HBM holding the chunk, the hold, pacing and the breaker "
+        "(default ATOM_STORE_DELETE_PRESSURE_GATE, 1)",
+    )
+    parser.add_argument(
         "--control-file",
         default=None,
         help="switch file read while running (coord_deletes=0|1); default "
@@ -1471,6 +1522,15 @@ def main(argv=None) -> None:
         delete_breaker_frac=args.delete_breaker_frac,
         delete_pause_s=args.delete_pause_s,
         delete_high_watermark=args.delete_high_watermark,
+        delete_pressure_gate=bool(args.delete_pressure_gate),
+    )
+    logger.info(
+        "store coordinator: delete pressure gate %s",
+        (
+            f"on (fill >= {args.delete_high_watermark:g}, else the eviction proxy)"
+            if args.delete_pressure_gate
+            else "off (the pressure is read and logged, not waited for)"
+        ),
     )
     core.set_deletes(switches.coord_deletes)
     poller = None

@@ -8,7 +8,10 @@ coordinator's policy core on an in-memory hub, a chunk-level fake Store."""
 
 from __future__ import annotations
 
+import logging
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_mooncake_store_incremental import (  # noqa: F401  # fixtures
@@ -2918,3 +2921,94 @@ def test_on_evict_needs_incremental_mode(on_evict, monkeypatch):
     monkeypatch.setenv("ATOM_STORE_MODE", "full")
     with pytest.raises(ValueError, match="ATOM_STORE_MODE=incremental"):
         _scheduler(blocks=8)
+
+
+# --- mooncake_master 0.3.14 /metrics, ATOM_STORE_DELETE_PRESSURE_GATE ------------
+
+_DATA = Path(__file__).parent / "data"
+
+
+@pytest.mark.parametrize(
+    ("port", "fill"),
+    [(26090, 0.854), (26390, 0.885)],
+)
+def test_the_fill_of_a_real_0_3_14_metrics_page(port, fill):
+    # Captured verbatim from mooncake_master 0.3.14 (git 206d6340); only the
+    # segment addresses are replaced with documentation addresses.
+    text = (_DATA / f"mooncake_master_0.3.14_metrics_{port}.txt").read_text()
+    assert round(coord_mod.parse_master_fill(text), 3) == fill
+
+
+def test_the_coordinator_line_carries_the_fill_of_every_master():
+    pages = {
+        url: f"master_allocated_bytes {used}\n"
+        f"master_total_capacity_bytes 751619276800\n"
+        for url, used in (
+            ("a", 613604782080),
+            ("b", 613286277120),
+            ("c", 613107118080),
+            ("d", 634438010880),
+        )
+    }
+    poller = coord_mod.MasterFillPoller([], fetch=pages.__getitem__)
+    poller.urls = list(pages)
+    assert round(poller.read_once(), 3) == 0.844
+    server = SimpleNamespace(_fill_poller=poller)
+    text = coord_mod.CoordinatorServer.fill_text(server)
+    assert text == "fill=0.844 fills=0.816,0.816,0.816,0.844"
+
+
+def _deletes_with_gate(gate):
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    hub.core = CoordinatorCore(
+        ["p0"],
+        now=0.0,
+        fence_s=0.0,
+        delete_hold_s=0.0,
+        rewrite_quiet_s=0.0,
+        pressure_evictions=64,  # the proxy: no evictions seen, no pressure
+        delete_pressure_gate=gate,
+    )
+    p0, m0 = _member(hub, "p0")
+    seq = _finish(p0, m0, list(range(32)))
+    store.present.update(_digests(seq, 0, 4))
+    _cycle(hub, (p0, m0))
+    return hub, store, seq
+
+
+def test_delete_pressure_gate_off_deletes_without_fill_or_evictions():
+    hub, store, seq = _deletes_with_gate(False)
+    assert not hub.core.store_pressured(hub.now)
+    assert sorted(store.removed) == sorted(_digests(seq, 0, 4))
+
+
+def test_delete_pressure_gate_on_waits_for_pressure():
+    hub, store, _seq = _deletes_with_gate(True)
+    assert store.removed == []
+    assert hub.core.delete_pressure_gate
+
+
+def test_the_switch_log_shows_the_first_real_reading(caplog):
+    pages = {"a": "master_allocated_bytes 0\nmaster_total_capacity_bytes 100\n"}
+    poller = coord_mod.MasterFillPoller([], fetch=pages.__getitem__)
+    poller.urls = ["a"]
+    core = CoordinatorCore(["p0"], now=0.0)
+    server = SimpleNamespace(
+        _fill_poller=poller, _fill_source=None, _fill_logged=False, core=core
+    )
+    server.fill_text = lambda: coord_mod.CoordinatorServer.fill_text(server)
+    read = coord_mod.CoordinatorServer._read_fill
+    with caplog.at_level(logging.INFO, logger="atom"):
+        poller.read_once()
+        read(server, 1.0)  # a master just started: 0
+        read(server, 2.0)
+        pages["a"] = "master_allocated_bytes 82\nmaster_total_capacity_bytes 100\n"
+        poller.read_once()
+        read(server, 3.0)
+        read(server, 4.0)
+    lines = [r.getMessage() for r in caplog.records if "Store pressure" in r.message]
+    assert lines == [
+        "store coordinator: Store pressure from metrics (fill=0.000 fills=0.000)",
+        "store coordinator: Store pressure from metrics (fill=0.820 fills=0.820)",
+    ]
