@@ -643,7 +643,9 @@ def build_across_ranks(
                 destination_bases = [group_bases[owner]]
                 row_offset = candidate_row(owned_index, group_rank, args)
                 flag_index = candidate_flag(owned_index, group_rank)
-            rows = [rsrc(base + row_offset, row_words * 4) for base in destination_bases]
+            rows = [
+                rsrc(base + row_offset, row_words * 4) for base in destination_bases
+            ]
             if const_expr(outcome_slot is not None):
                 # read past the head and ahead of the head stores, so its wait
                 # covers no store: wave 0 waits out what of the swap's round
