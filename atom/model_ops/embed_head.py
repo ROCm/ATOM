@@ -13,6 +13,7 @@ from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.config import get_current_atom_config
+from atom.distributed.pcp_utils import get_pcp_world_size
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
 from atom.model_engine.capabilities import dp_lockstep
 from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_sample_pack
@@ -398,10 +399,18 @@ class ParallelLMHead(VocabParallelEmbedding):
         each tokens-per-rank count of ``ladder`` (`calibrate_dp_head_bound`).
         -> ``(bound, table)``, ``table`` the DP-max us per count.
 
-        Collective over the DP group: every DP rank calls it with the same
-        ``ladder``, before anything else uses the group's streams."""
+        Collective over the DP group, and the CP group under context
+        parallelism: every rank calls it with the same ``ladder``, before
+        anything else uses the groups' streams."""
         dp_group = get_dp_group()
         device_group = dp_group.device_group
+        # Context parallelism (PCP, or Ulysses SP on its group) puts each CP
+        # peer in its own DP group, yet the peers run the same probe forwards
+        # and broadcast their sampled ids: each round is also MAX-reduced over
+        # the CP group, so every DP group of the peers reads one table.
+        cp_device_group = (
+            get_pcp_group().device_group if get_pcp_world_size() > 1 else None
+        )
         mode = self.dp_head_mode
         x_max = torch.randn(
             ladder[-1],
@@ -441,6 +450,10 @@ class ParallelLMHead(VocabParallelEmbedding):
             torch.distributed.all_reduce(
                 t, op=torch.distributed.ReduceOp.MAX, group=device_group
             )
+            if cp_device_group is not None:
+                torch.distributed.all_reduce(
+                    t, op=torch.distributed.ReduceOp.MAX, group=cp_device_group
+                )
             return t.amin(dim=-1).tolist()
 
         # One untimed pass over the whole ladder first. Without it the first

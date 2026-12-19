@@ -44,6 +44,7 @@ def _dp_lockstep(monkeypatch):
     DWDP); `test_dwdp_head_has_no_bound` covers the other case."""
     monkeypatch.setattr(eh, "get_current_atom_config", lambda: None)
     monkeypatch.setattr(eh, "dp_lockstep", lambda config: True)
+    monkeypatch.setattr(eh, "get_pcp_world_size", lambda: 1)
 
 
 # ---------------------------------------------------------------- bitwise ---
@@ -614,6 +615,63 @@ def test_calibration_reduces_each_round_over_dp_before_the_best(monkeypatch):
     bound, table = head.calibrate_dp_head([1, 2], warmup=0)
     assert table[0] == (1, 150.0, 200.0)
     assert bound == 2
+
+
+def test_calibration_agrees_over_the_cp_group(monkeypatch):
+    """Context parallelism puts each CP peer in its own DP group, yet the
+    peers run the same probes: each round is MAX-reduced over the DP group,
+    then over the CP group, so two DP groups with different crossovers (here
+    this group's sharded head wins through 2 tokens, the peer group's only
+    through 1) read one table and pick one bound."""
+    _set_head_envs(monkeypatch, "all2all", None)
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(eh, "get_pcp_world_size", lambda: 2)
+    monkeypatch.setattr(
+        eh, "get_pcp_group", lambda: types.SimpleNamespace(device_group="cp")
+    )
+    monkeypatch.setattr(
+        eh,
+        "get_dp_group",
+        lambda: types.SimpleNamespace(world_size=DP, device_group="dp"),
+    )
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.tp_size, head.num_embeddings = 1, DP * VOCAB_SHARD_SIZE
+    head.weight = torch.zeros(8, 4, dtype=torch.bfloat16)
+    head.bias = None
+    head._init_dp_head()
+    head._dp_sharded_logits = lambda x, mode, max_num_tokens=None: x
+    head.local_logits = lambda x, out=None: x
+
+    def fake_time(fn, x, align, warmup, iters, rounds):
+        m = x.shape[0]
+        return [40.0 * m] if fn.__name__ == "sharded" else [100.0]
+
+    peer_sharded = {1: 60.0, 2: 120.0, 4: 240.0}  # the peer DP group's max
+    groups = []
+
+    def all_reduce(t, op=None, group=None):
+        if op is None:
+            return
+        groups.append(group)
+        if group == "cp":
+            peer = torch.tensor([[peer_sharded[current[0]]], [100.0]])
+            t.copy_(torch.maximum(t, peer.to(t.dtype)))
+
+    current = [0]
+
+    def timed(fn, x, *args):
+        current[0] = x.shape[0]
+        return fake_time(fn, x, *args)
+
+    monkeypatch.setattr(eh, "_time_us", timed)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    bound, table = head.calibrate_dp_head([1, 2, 4], warmup=0)
+    # Own group alone: 40/80 < 100 -> bound 2; with the peer: 60 wins, 120 loses.
+    assert bound == 1
+    assert table[1] == (2, 120.0, 100.0)
+    assert groups[:2] == ["dp", "cp"]
 
 
 class _ThreadDP:
