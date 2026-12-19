@@ -1444,7 +1444,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
             self.__dict__["_atom_lm"] = atom_lm
             self.hf_to_sglang_mapper = None
 
-    monkeypatch.setattr(extensions, "_loaded", {})
+    _load_fake_extensions(monkeypatch)
     orig_q4_lm = FakeAtomLM("orig_q4")
     q4_flag_off = FakeQ4Wrapper(orig_q4_lm, cfg)
     q4_flag_off._mirror_atom_lm = types.MethodType(
