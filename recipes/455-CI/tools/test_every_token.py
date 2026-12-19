@@ -53,6 +53,21 @@ def test_note_is_one_line():
     assert "\n" not in n
 
 
+def test_skips_a_sample_without_first_token_and_keeps_one_token_outputs_out_of_tpot():
+    lines = [
+        *LINES,
+        # completed without a first-token event: not counted (no KeyError)
+        event("sample.issued", "d", 1.0),
+        event("sample.complete", "d", 1.5, ["TextModelOutput", ["w w w"], None, None]),
+        # one generated token: counted, but has no gap for TPOT (no ZeroDivisionError)
+        *sample("e", 1.0, 1.2, 1.2, "w", ""),
+    ]
+    m = measure(lines, str.split, 2)
+    assert m["samples"] == 3  # a, b, e
+    assert m["tok_s_per_gpu"] == pytest.approx(16 / 1.8 / 2)
+    assert m["tpot_p50_ms"] == pytest.approx(75.0)  # still the median of a and b
+
+
 def test_no_samples():
     with pytest.raises(SystemExit):
         measure([event("session.started", None, 0.0)], str.split, 1)

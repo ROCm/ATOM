@@ -3,11 +3,18 @@
 
     python3 every_token.py <tokenizer dir> <report dir> <gpus>
 
-The client's `tps` leaves out the reasoning (`data[2]` of each `sample.complete` event; `data[1]` is the answer),
-and the share of reasoning moves from run to run, so `tps` moves with it (DeepSeek R1, 455-CI guide §4.1).
-This counts both with the model's tokenizer and prints the generated tok/s per GPU over the
-run (first issue to last completion), TPOT over every generated token and the reasoning share; the last line
-is the `note` for perf.csv.
+The client's `tps` counts each output as the model's chat template renders it
+(mlcommons/endpoints 4b385eb, `metrics_aggregator/tokenization.py` `extract_tokenization_input`), and DeepSeek R1's
+template renders only an assistant turn's content: the reasoning is never counted, so R1's `tps` moves with its
+outputs rather than its speed (455-CI guide §4.1). This counts what the model generated, with its tokenizer, and
+prints the generated tok/s per GPU over the run (first issue to last completion), TPOT over every generated token
+and the reasoning share; the last line is the `note` for perf.csv.
+
+events.jsonl, as the client writes it: one JSON object a line with `event_type`, `sample_uuid` and `timestamp_ns`;
+a `sample.complete` event's `data` is a `TextModelOutput` (client `core/types.py`, array-like): `data[0]` the type
+tag "TextModelOutput", `data[1]` the content and `data[2]` the reasoning, each a list of streamed text pieces or
+null, `data[3]` structured tool calls. Tool calls are not counted: DeepSeek R1 returned none (0 of the 2,751
+samples of the 2026-12-12 and 2026-12-19 sessions).
 """
 
 import json
