@@ -479,10 +479,12 @@ class PlacedTopk:
             return None
         # An eager step past the record cap while EPLB records keeps the
         # separate launches; decided on host state, before any table is built.
+        # EPLB's record state is read before `_capturing()`: once EPLB is
+        # frozen, a step aiter takes never pays the capture query.
         if (
             rows > PLACED_RECORD_MAX_ROWS
-            and not _capturing()
             and eplb_records(self.layer)
+            and not _capturing()
         ):
             return None
         # Only a call that may go to aiter builds the tables: a step declined

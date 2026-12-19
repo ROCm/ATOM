@@ -342,6 +342,31 @@ def test_declined_steps_build_no_tables(fr_modules, fake_aiter, monkeypatch):
     assert len(built) == 1 and len(fake_aiter.asked) == 1
 
 
+def test_frozen_wide_step_skips_the_capture_query(fr_modules, fake_aiter, monkeypatch):
+    """Past PLACED_RECORD_MAX_ROWS with EPLB frozen, aiter takes the step and
+    the record cap reads EPLB's record state first: `_capturing()` (a CUDA
+    query) is not called on that eager step. While EPLB records it is, to let
+    a captured launch past the cap."""
+    module = fr_modules.module
+    asked = []
+
+    def capturing():
+        asked.append(1)
+        return False
+
+    monkeypatch.setattr(module, "_capturing", capturing)
+    rows = module.PLACED_RECORD_MAX_ROWS + 88
+    route, _ = _route(
+        fr_modules, monkeypatch, _tables(fr_modules.eplb, recording=False)
+    )
+    for _ in range(3):
+        assert route(_logits(rows)) is not None
+    assert asked == [] and len(fake_aiter.calls) == 3
+    route, _ = _route(fr_modules, monkeypatch, _tables(fr_modules.eplb))
+    assert route(_logits(rows)) is None
+    assert asked == [1]
+
+
 def test_aiter_gets_contiguous_logits(fr_modules, fake_aiter, monkeypatch):
     """The verdict's key leaves the logits' layout out because aiter is only
     handed contiguous logits: a column-strided view is copied first."""
