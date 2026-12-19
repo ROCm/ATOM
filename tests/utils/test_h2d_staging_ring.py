@@ -739,12 +739,85 @@ class TestH2DStagingRing(unittest.TestCase):
             # First 8 steps hit 8 distinct host arenas; next 8 wrap cleanly.
             self.assertEqual(len(set(dma_src_ptrs[:8])), 8)
             self.assertEqual(dma_src_ptrs[8:16], dma_src_ptrs[:8])
+
+            # Large-capacity group: slot 0 keeps full capacity, secondary slots
+            # 1..7 are capped at _RING_SECONDARY_SLOT_BYTES so pinned RAM stays
+            # bounded; small steps rotate all 8 slots, oversized steps fall back
+            # to slot 0 gated by _slot0_done.
+            orig_cap = packed_mod._RING_SECONDARY_SLOT_BYTES
+            try:
+                packed_mod._RING_SECONDARY_SLOT_BYTES = 128
+                owner_big = self.h2d.PublicationOwner("cuda:0", _FakeEvent())
+                bb0 = owner_big.bind(_NpBuffer(64), "bb0")
+                bb1 = owner_big.bind(_NpBuffer(64), "bb1")
+                packed_big, reason_big = packed_mod.PackedCopy.create(
+                    (bb0, bb1), owner_big.device, owner=owner_big
+                )
+                self.assertIsNone(reason_big)
+                self.assertTrue(packed_big._capped_ring)
+                self.assertEqual(packed_big.slot_capacities[0], packed_big.capacity)
+                self.assertEqual(packed_big.slot_capacities[1:], (128,) * 7)
+                self.assertIsNotNone(packed_big._slot0_done)
+
+                # Small submits (<= 128 bytes) rotate across all 8 distinct slots.
+                small_ptrs = []
+                for step in range(8):
+                    owner_big.begin()
+                    bb0.source.numpy()[:4] = step + 1
+                    bb1.source.numpy()[:4] = step + 20
+                    packed_big.submit([4, 4])
+                    owner_big.finish()
+                    src_ptr, _ = packed_big.device.copy_sources[-1]
+                    small_ptrs.append(src_ptr)
+                self.assertEqual(len(set(small_ptrs)), 8)
+                self.assertEqual(packed_big._slot0_done.sync_calls, 0)
+                self.assertTrue(packed_big._slot0_done.pending)
+
+                # Next step is slot 1 (owner_big._ring_idx == 1), but [64, 64]
+                # needs > 128 bytes -> must borrow slot 0 and sync _slot0_done!
+                owner_big.begin()
+                self.assertEqual(owner_big._ring_idx, 1)
+                bb0.source.numpy()[:64] = 77
+                bb1.source.numpy()[:64] = 88
+                packed_big.submit([64, 64])
+                owner_big.finish()
+                self.assertEqual(packed_big._slot0_done.sync_calls, 1)
+                self.assertTrue(packed_big._slot0_done.pending)
+                oversize_ptr, _ = packed_big.device.copy_sources[-1]
+                self.assertEqual(oversize_ptr, packed_big.hosts[0].data_ptr())
+            finally:
+                packed_mod._RING_SECONDARY_SLOT_BYTES = orig_cap
         finally:
             for k, mod in saved_triton.items():
                 if mod is None:
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = mod
+
+    def test_unbound_copy_on_side_stream_records_own_event(self) -> None:
+        """An unbound GPU copy issued on a non-owner stream mid-epoch records
+        its own event so the next begin() drains it even on a different stream."""
+        completion = _FakeEvent()
+        owner = self.h2d.PublicationOwner("cuda:0", completion)
+        buf = _FakeBuffer((4,), dtype=_INT32)
+        binding = owner.bind(buf, "bound")
+
+        owner.begin()
+        binding.copy_to_gpu(4)
+        side = _FakeStream(999)
+        orig = self.stream_holder["stream"]
+        self.stream_holder["stream"] = side
+        self.h2d.notify_unbound_h2d(owner.device)
+        self.stream_holder["stream"] = orig
+        self.assertEqual(len(owner._unbound_h2d_events), 1)
+        ev = owner._unbound_h2d_events[0]
+        self.assertEqual(ev.record_calls, [side])
+        owner.finish()
+
+        owner.begin()
+        self.assertEqual(ev.sync_calls, 1)
+        self.assertEqual(owner._unbound_h2d_events, [])
+        owner.finish()
 
 
 if __name__ == "__main__":

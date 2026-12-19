@@ -93,6 +93,12 @@ def _pad16(nbytes):
 # that many prefix view pairs of its own; plan sizes vary from step to step.
 _PLANNED_DMA_STEP = 32 << 10
 _PLANNED_PREFIX_CACHE = 64
+# Cap secondary ring slots (1..N-1) so large block-table groups (e.g. 128 MiB
+# at 1M context) do not multiply pinned host RAM by `ring_depth`. Slot 0 keeps
+# full `capacity` (baseline); decode / RowPlan payloads fit in 4 MiB and rotate
+# across all slots stall-free, while rare >4 MiB full-table uploads reuse slot 0
+# gated by `_slot0_done`.
+_RING_SECONDARY_SLOT_BYTES = 4 << 20
 
 
 class PackedCopy:
@@ -137,9 +143,17 @@ class PackedCopy:
         result.ring_depth = ring_depth
         # Multi-slot pinned host arenas; ONE fixed GPU staging buffer ordered
         # in FIFO program order on `owner._stream` (HIP/CUDA graph safe).
+        secondary_cap = min(
+            capacity, max(result.row_header_bytes, _RING_SECONDARY_SLOT_BYTES)
+        )
+        result.slot_capacities = tuple(
+            capacity if idx == 0 else secondary_cap for idx in range(ring_depth)
+        )
+        result._capped_ring = ring_depth > 1 and secondary_cap < capacity
+        result._slot0_done = torch.cuda.Event() if result._capped_ring else None
         result.hosts = [
-            torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=True)
-            for _ in range(ring_depth)
+            torch.empty(slot_cap, dtype=torch.uint8, device="cpu", pin_memory=True)
+            for slot_cap in result.slot_capacities
         ]
         result.device = torch.empty(capacity, dtype=torch.uint8, device=device)
         result.headers = [
@@ -216,6 +230,24 @@ class PackedCopy:
         owner = self.owner
         return owner._ring_idx if (owner is not None and owner._async_ring) else 0
 
+    def _select_slot(self, needed: int) -> int:
+        slot = self._current_slot()
+        if needed > self.slot_capacities[slot]:
+            slot = 0
+        if slot == 0 and self._slot0_done is not None and not self._slot0_done.query():
+            self._slot0_done.synchronize()
+        return slot
+
+    def _mark_slot_used(self, slot: int) -> None:
+        if self.owner is not None:
+            self.owner._slot_used_h2d = True
+            if (
+                slot == 0
+                and self._slot0_done is not None
+                and self.owner._stream is not None
+            ):
+                self._slot0_done.record(self.owner._stream)
+
     @property
     def host(self):
         return self.hosts[self._current_slot()]
@@ -252,7 +284,12 @@ class PackedCopy:
             i = active[0]
             self.members[i]._copy(counts[i])
             return False
-        slot = self._current_slot()
+        needed = self.header_bytes + sum(
+            _pad16(count * binding.bytes_per_count)
+            for binding, count in zip(self.members, counts)
+            if count
+        )
+        slot = self._select_slot(needed)
         header = self.headers[slot]
         payload = self.payloads[slot]
         offset = self.header_bytes
@@ -273,9 +310,8 @@ class PackedCopy:
                 del prefixes[next(iter(prefixes))]
             prefixes[offset] = prefix
         # Header and payload share this single asynchronous H2D.
-        if self.owner is not None:
-            self.owner._slot_used_h2d = True
         prefix[1].copy_(prefix[0], non_blocking=True)
+        self._mark_slot_used(slot)
         # 1024 words (8 KiB) a program.
         grid = (len(self.members), (largest + 8191) // 8192, 1)
         if self.kernel is None:
@@ -312,7 +348,18 @@ class PackedCopy:
             i = active[0]
             self.members[i]._copy(counts[i])
             return False
-        slot = self._current_slot()
+        needed = self.row_header_bytes
+        for i, (binding, count) in enumerate(zip(self.members, counts)):
+            if not count:
+                continue
+            plan = plans[i]
+            if plan is not None:
+                length = len(plan.rows) * plan.row_bytes
+                needed += _pad16(length) + _pad16(4 * len(plan.rows))
+            else:
+                needed += _pad16(count * binding.bytes_per_count)
+        needed = min(-(-needed // _PLANNED_DMA_STEP) * _PLANNED_DMA_STEP, self.capacity)
+        slot = self._select_slot(needed)
         header = self.row_headers[slot]
         arena = self.arenas[slot]
         payload = self.payloads[slot]
@@ -353,9 +400,8 @@ class PackedCopy:
             if len(planned_prefixes) == _PLANNED_PREFIX_CACHE:
                 del planned_prefixes[next(iter(planned_prefixes))]
             planned_prefixes[offset] = prefix
-        if self.owner is not None:
-            self.owner._slot_used_h2d = True
         prefix[1].copy_(prefix[0], non_blocking=True)
+        self._mark_slot_used(slot)
         grid = (len(self.members), (largest + 8191) // 8192, 1)
         if self.row_kernel is None:
             self.row_kernel = self.row_launch[grid](

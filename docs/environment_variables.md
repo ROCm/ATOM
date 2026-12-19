@@ -713,7 +713,7 @@ not say which.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_H2D_ASYNC_RING** | bool | 1 (true) | Enable the multi-slot pinned-host staging ring in `PublicationOwner` / `PackedCopy` so CPU metadata preparation writes into rotating pinned-host slots without stalling on the previous step's completion event, while keeping fixed GPU destinations for HIP/CUDA graph capture. Automatically drains before reuse whenever an unbound `CpuGpuBuffer` copies on GPU, and caps each PP slot to 1 ring entry when `pipeline_parallel_size > 1`. Set to `0` to revert to single-slot synchronous gating. |
+| **ATOM_H2D_ASYNC_RING** | bool | 1 (true) | Enable the multi-slot pinned-host staging ring in `PublicationOwner` / `PackedCopy` so CPU metadata preparation writes into rotating pinned-host slots without stalling on the previous step's completion event, while keeping fixed GPU destinations for HIP/CUDA graph capture. Secondary ring slots in `PackedCopy` are capped at 4 MiB per large group (slot 0 keeps full capacity) so large block-table groups stay memory-bounded while normal decode / `RowPlan` steps rotate stall-free. Automatically drains before reuse whenever an unbound `CpuGpuBuffer` copies on GPU, and caps each PP slot to 1 ring entry when `pipeline_parallel_size > 1`. Set to `0` to revert to single-slot synchronous gating. |
 | **ATOM_H2D_STAGING_RING_SLOTS** | int | 8 | Number of rotating pinned-host staging slots used when `ATOM_H2D_ASYNC_RING=1`. Values `<= 1` disable multi-slot rotation. |
 
 ## Garbage collection

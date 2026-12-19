@@ -2126,11 +2126,14 @@ class ModelRunner:
         `cu_committed_gpu[batch_id_per_q_token]` -- which wedges the queue with
         no fault line and no traceback.
 
-        One buffer admits one forward of lead, so the gate is depth-1. Decode
-        already syncs every step, so it never blocks in steady state; it
-        throttles only runs of middle chunks, where the unbounded lead was
-        buying nothing. A never-recorded event passes, so the first forward is
-        not held.
+        One buffer admits one forward of lead when single-slot gating is active
+        (`ATOM_H2D_ASYNC_RING=0` or per-PP-slot when `pp > 1`). With the
+        default multi-slot pinned-host staging ring (`ATOM_H2D_ASYNC_RING=1`,
+        `ATOM_H2D_STAGING_RING_SLOTS=8`), CPU writes stage into rotating pinned
+        slots while GPU destinations stay fixed and FIFO-ordered on the compute
+        stream, stalling only on slot wrap-around or after an unbound
+        `CpuGpuBuffer.copy_to_gpu`. A never-recorded event passes, so the first
+        forward is not held.
 
         DP-sync dummy forwards use these same buffers and can also return while
         their copies are in flight. They must therefore enter this gate and

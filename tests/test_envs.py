@@ -51,6 +51,8 @@ _ATOM_ENV_VARS = [
     "ATOM_ENABLE_RELAXED_MTP",
     "ATOM_USE_FLYDSL_GATHER_KV_B_PROJ",
     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
+    "ATOM_H2D_ASYNC_RING",
+    "ATOM_H2D_STAGING_RING_SLOTS",
 ]
 
 _PROFILER_DETAIL_VARS = [
@@ -205,6 +207,10 @@ class TestEnvsDefaults:
     def test_use_flydsl_fp8_prefill_attn_default(self):
         assert _get_envs().ATOM_USE_FLYDSL_FP8_PREFILL_ATTN is False
 
+    def test_h2d_staging_ring_defaults(self):
+        assert _get_envs().ATOM_H2D_ASYNC_RING is True
+        assert _get_envs().ATOM_H2D_STAGING_RING_SLOTS == 8
+
     def test_unknown_attr_raises(self):
         with pytest.raises(AttributeError):
             _ = _get_envs().ATOM_NONEXISTENT_VAR
@@ -225,6 +231,14 @@ class TestEnvsOverrides:
     def test_dp_size_override(self, monkeypatch):
         monkeypatch.setenv("ATOM_DP_SIZE", "8")
         assert _get_envs().ATOM_DP_SIZE == 8
+
+    def test_h2d_staging_ring_overrides(self, monkeypatch):
+        monkeypatch.setenv("ATOM_H2D_ASYNC_RING", "0")
+        monkeypatch.setenv("ATOM_H2D_STAGING_RING_SLOTS", "4")
+        assert _get_envs().ATOM_H2D_ASYNC_RING is False
+        assert _get_envs().ATOM_H2D_STAGING_RING_SLOTS == 4
+        monkeypatch.setenv("ATOM_H2D_STAGING_RING_SLOTS", "0")
+        assert _get_envs().ATOM_H2D_STAGING_RING_SLOTS == 1
 
     def test_dp_port_overrides(self, monkeypatch):
         monkeypatch.setenv("ATOM_DP_MASTER_PORT", "29700")
