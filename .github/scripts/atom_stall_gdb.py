@@ -517,7 +517,108 @@ def dcp_mailbox():
             )
 
 
-for _section in (ring_history, signal_counters, dcp_mailbox):
+SYNC_BEFORE, SYNC_AFTER = 80, 160
+INT64_MAX = (1 << 63) - 1
+COND = {0: "EQ", 1: "NE", 2: "LT", 3: "GTE"}
+
+
+def body_sync(t, b):
+    """Decode a barrier-AND or AMD barrier-value body, header consumed or not."""
+    comp = struct.unpack_from("<Q", b, 56)[0]
+    fmt = struct.unpack_from("<H", b, 2)[0]
+    sig, val, mask = struct.unpack_from("<QqQ", b, 8)
+    cond = struct.unpack_from("<I", b, 32)[0]
+    if t == 0 or fmt == 2 or (t == 1 and mask == INT64_MAX and cond in COND):
+        return dict(
+            kind="val", deps=[sig] if sig else [], cond=cond, val=val, comp=comp
+        )
+    if t in (1, 3, 5) and not any(b[2:8]) and not any(b[48:56]):
+        deps = [x for x in struct.unpack_from("<5Q", b, 8) if x]
+        return dict(kind="and" if t != 5 else "or", deps=deps, comp=comp)
+    return None
+
+
+def sync_trace():
+    # Cross-queue ordering: a stream wait is a barrier on the waiting queue whose
+    # dep is the completion signal of a marker on the producer queue. For every
+    # barrier/marker near each read index, consumed or pending, print its deps and
+    # completion signal with their values now and where each dep is produced, so
+    # a barrier that let a queue past an unfinished producer names the producer.
+    pkts = {}  # (qid, idx) -> (state, sync dict)
+    producers = {}  # completion signal -> [(qid, idx, state)]
+    for key, q in sorted(queues.items(), key=lambda kv: kv[1]["qid"]):
+        if q["w"] <= 16:
+            continue
+        nslots = q["size"] // 64
+        lo = max(q["r"] - HIST_BEFORE, q["w"] - nslots + 1, 0)
+        hi = min(q["w"], q["r"] + HIST_AFTER)
+        for idx in range(lo, hi):
+            b = rd(q["base"] + (idx % nslots) * 64, 64)
+            if b is None:
+                continue
+            t = struct.unpack_from("<H", b, 0)[0] & 0xFF
+            state = "C" if idx < q["r"] else "P"
+            if t in (1, 2) and body_dispatch(b) is not None:
+                comp = struct.unpack_from("<Q", b, 56)[0]
+                if comp:
+                    producers.setdefault(comp, []).append((q["qid"], idx, state))
+                continue
+            s = body_sync(t, b)
+            if s is None:
+                continue
+            pkts[(q["qid"], idx)] = (state, s, t)
+            if s["comp"]:
+                producers.setdefault(s["comp"], []).append((q["qid"], idx, state))
+
+    def where(x):
+        hits = producers.get(x)
+        return "@" + ",".join("Q%d#%d%s" % h for h in hits) if hits else "@?"
+
+    early = []
+    for key, q in sorted(queues.items(), key=lambda kv: kv[1]["qid"]):
+        if q["w"] <= 16:
+            continue
+        out(
+            "[stall-gdb] === sync %d:%d QID %d read=%d write=%d"
+            % (key[0], key[1], q["qid"], q["r"], q["w"])
+        )
+        for idx in range(q["r"] - SYNC_BEFORE, q["r"] + SYNC_AFTER):
+            e = pkts.get((q["qid"], idx))
+            if not e:
+                continue
+            state, s, t = e
+            deps = ["0x%x=%s%s" % (x, sig_value(x), where(x)) for x in s["deps"]]
+            extra = (
+                " %s %d" % (COND.get(s["cond"], s["cond"]), s["val"])
+                if s["kind"] == "val"
+                else ""
+            )
+            for x in s["deps"]:
+                v, hits = sig_value(x), producers.get(x, [])
+                if state == "C" and (v or any(h[2] == "P" for h in hits)):
+                    early.append(
+                        "Q%d#%d passed dep 0x%x=%s%s" % (q["qid"], idx, x, v, where(x))
+                    )
+            out(
+                "  %s %d t%d %s deps=%s%s comp=0x%x=%s"
+                % (
+                    state,
+                    idx,
+                    t,
+                    s["kind"],
+                    deps,
+                    extra,
+                    s["comp"],
+                    sig_value(s["comp"]) if s["comp"] else None,
+                )
+            )
+
+    # a consumed barrier whose dep is still set, or produced by a pending packet
+    for line in early:
+        out("[stall-gdb] EARLY " + line)
+
+
+for _section in (ring_history, sync_trace, signal_counters, dcp_mailbox):
     try:
         _section()
     except Exception:  # noqa: BLE001

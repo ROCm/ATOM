@@ -16,6 +16,8 @@ if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" = "launch" ]; then
     [ -r "$_p" ] && printf '%s=%s ' "${_p##*/}" "$(head -c 200 "$_p" 2>/dev/null | tr '\n' ',')"
   done | fold -w 4000 | sed 's/^/K31-DIAG-ENV params: /' || true
   echo
+  # Arm knobs: graph queue count (HIP) and the K3 dual-stream MoE bound.
+  env | grep -E '^(DEBUG_HIP_|AMD_DIRECT_DISPATCH|HIP_|ROC_|ATOM_DUAL_STREAM)' | sed 's/^/K31-DIAG-ARM /' || true
 fi
 if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
   _dids=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ')
