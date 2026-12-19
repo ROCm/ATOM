@@ -1935,6 +1935,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_INCR_KEEPALIVE_CHUNKS": lambda: _nonnegative_int_env(
         "ATOM_STORE_INCR_KEEPALIVE_CHUNKS", 16384
     ),
+    # ATOM_STORE_MODE=incremental: head-first rate-driven leases, the lease
+    # at admission's match and the load retry (the -704 fix); 0: as before.
+    "ATOM_STORE_INCR_LEASE_FIX": lambda: _flag_env("ATOM_STORE_INCR_LEASE_FIX", "0"),
     # ATOM_STORE_MODE=incremental: the Store's capacity in prompt chunks (all
     # pools); 0: unknown, the lease keepalive keeps its fixed chunk bound.
     "ATOM_STORE_CAPACITY_CHUNKS": lambda: _nonnegative_int_env(

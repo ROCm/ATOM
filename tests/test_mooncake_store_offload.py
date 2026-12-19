@@ -6513,6 +6513,7 @@ def test_incremental_engine_loads_the_prefix_left_after_a_failed_get(
     parked, the run left (chunks 0-2) is loaded with the next step, and its
     prefill resumes at 24 tokens rather than at 0."""
     monkeypatch.setenv("ATOM_STORE_MODE", "incremental")
+    monkeypatch.setenv("ATOM_STORE_INCR_LEASE_FIX", "1")
     monkeypatch.delenv("ATOM_STORE_COORDINATOR", raising=False)
     engine = Scheduler(
         MockConfig(

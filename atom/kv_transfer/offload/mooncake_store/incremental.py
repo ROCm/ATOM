@@ -272,9 +272,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             raise ValueError("ATOM_STORE_LEASE_CAP_FRAC must be at most 1")
         self._incr_capacity = capacity
         self._incr_lease_cap = int(capacity * cap_frac)
-        self._incr_lease_chunks = (
-            self._incr_lease_cap if capacity else self._incr_keepalive_chunks
-        )
+        self._incr_lease_chunks = self._incr_keepalive_chunks
         # Chunks loads dispatched and puts confirmed, and their samples.
         self._incr_admitted = 0
         self._incr_put = 0
@@ -282,6 +280,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         # ATOM_STORE_INCR_LOAD_RETRY: the request each failed load was asked
         # again for (`_incr_retry_load`), once per request.
         self._incr_load_retry = bool(envs.ATOM_STORE_INCR_LOAD_RETRY)
+        # ATOM_STORE_INCR_LEASE_FIX: off, the keepalive is first fit under the
+        # fixed bound, a remembered hit is not leased again before allocation
+        # and no failed load is retried (the three above are inert).
+        self._incr_lease_fix = bool(envs.ATOM_STORE_INCR_LEASE_FIX)
         self._incr_retried: dict[str, Any] = {}
         self._incr_completing = False
         # Loads a step dispatched whose keys are renewed off this thread.
@@ -615,7 +617,11 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 self.incremental_stats["lookup_stranded_chunks"] += stranded
         if end <= first:
             return 0
-        run = self._incr_lease_stale(sid, seq, first, end) if remembered else None
+        run = (
+            self._incr_lease_stale(sid, seq, first, end)
+            if remembered and self._incr_lease_fix
+            else None
+        )
         if run is not None and run < end:
             # Remembered: later steps count the run from the vector.
             entry[1] = bytes(vector[:run]) + bytes([ABSENT]) + bytes(vector[run + 1 :])
@@ -786,7 +792,9 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         admitted with: `load_retry_skipped_joint`) fails as before.
         """
         seq, operation, hbm, end = load
-        if not (self._incr_load_retry and self._incr_completing):
+        if not (
+            self._incr_lease_fix and self._incr_load_retry and self._incr_completing
+        ):
             return False
         if (
             self._incr_retried.get(sid) is seq
@@ -1331,6 +1339,9 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 waiters += 1
                 continue
             self.incremental_stats["keepalive_skipped_far"] += 1
+            if not self._incr_lease_fix:
+                unprotected += size  # first fit: those behind may still fit
+                continue
             if budget > 0:
                 # The head of its run; leased now, never counted as renewed.
                 protected.append((sid, seq, start, start + budget * chunk, None))
@@ -1378,7 +1389,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         would hold Store space for nothing in that time. No put measured
         yet: the cap.
         """
-        if not self._incr_capacity:
+        if not (self._incr_capacity and self._incr_lease_fix):
             return self._incr_keepalive_chunks
         samples = self._incr_rate_samples
         if samples and now < samples[-1][0]:

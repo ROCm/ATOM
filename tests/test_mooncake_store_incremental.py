@@ -1508,14 +1508,16 @@ def manager_admits(manager, seq) -> bool:
     return bool(manager.allocate(seq, manager.can_allocate(seq)))
 
 
+@pytest.mark.parametrize("fix", ["0", "1"])
 def test_keepalive_covers_every_waiter_that_fits_its_chunk_bound(
-    fake_clock, monkeypatch
+    fake_clock, monkeypatch, fix
 ):
     """Not a fixed count of waiters: all 60 here (5 chunks each, 300 in all)
     fit the default bound and are renewed. Under a bound of 52 chunks the
-    first ten fit, by arrival, and the eleventh has the head of its run (2
-    chunks) leased; the other 50 and their 248 chunks left out are counted
-    unprotected."""
+    first ten fit, by arrival; the other 50 and their 250 chunks are counted
+    unprotected. With ATOM_STORE_INCR_LEASE_FIX the eleventh has the head of
+    its run (2 chunks) leased, and 248 chunks are left out."""
+    monkeypatch.setenv("ATOM_STORE_INCR_LEASE_FIX", fix)
     store = LeaseStore(fake_clock)
     (p0, _m0), _ = _pair(store, monkeypatch=monkeypatch)
     waiters = [
@@ -1534,10 +1536,11 @@ def test_keepalive_covers_every_waiter_that_fits_its_chunk_bound(
     assert p0.incremental_stats["keepalive_skipped_far"] == 0
     p0._incr_keepalive_chunks = 52
     p0._incr_keepalive(1012.0)
-    assert rounds[-1] == [seq.id for seq in waiters[:11]]
+    near = 10 + int(fix)
+    assert rounds[-1] == [seq.id for seq in waiters[:near]]
     assert p0.incremental_stats["keepalive_skipped_far"] == 50
-    assert p0.incremental_stats["keepalive_unprotected_chunks"] == 248
-    assert p0._incr_protected == (11, 248)
+    assert p0.incremental_stats["keepalive_unprotected_chunks"] == 250 - 2 * int(fix)
+    assert p0._incr_protected == (near, 250 - 2 * int(fix))
 
 
 def test_the_pin_cap_follows_its_setting(incremental_env, monkeypatch):
@@ -1549,6 +1552,11 @@ def test_the_pin_cap_follows_its_setting(incremental_env, monkeypatch):
 # --- -704: head-first leases, a rate-driven budget, the prefix still there ---
 
 
+@pytest.fixture
+def lease_fix(monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_INCR_LEASE_FIX", "1")
+
+
 def _hit_of(scheduler, store, tokens):
     """A waiting request whose lookup found its whole prefix in the Store."""
     seq = Sequence(list(tokens), BLOCK, sampling_params=SamplingParams())
@@ -1558,7 +1566,9 @@ def _hit_of(scheduler, store, tokens):
     return seq
 
 
-def test_a_queue_deeper_than_the_bound_keeps_its_head_leased(fake_clock, monkeypatch):
+def test_a_queue_deeper_than_the_bound_keeps_its_head_leased(
+    fake_clock, monkeypatch, lease_fix
+):
     """The head waiter's run (15 chunks) is longer than the bound (10): it has
     the head of its run leased, not nothing while two later, smaller waiters
     take the bound (first fit). The master then evicts every unleased chunk;
@@ -1600,7 +1610,9 @@ def test_a_queue_deeper_than_the_bound_keeps_its_head_leased(fake_clock, monkeyp
     assert store2.get(_keys(p1, head, first, last)) == 0
 
 
-def test_the_lease_budget_follows_the_rates_and_its_cap(fake_clock, monkeypatch):
+def test_the_lease_budget_follows_the_rates_and_its_cap(
+    fake_clock, monkeypatch, lease_fix
+):
     """Admission rate x Store turnover (capacity / put rate), within
     [floor, ATOM_STORE_LEASE_CAP_FRAC x capacity]; without a capacity, the
     fixed bound. The rates are the chunks loads dispatched and puts confirmed."""
@@ -1638,7 +1650,9 @@ def test_the_lease_budget_follows_the_rates_and_its_cap(fake_clock, monkeypatch)
         _pair(LeaseStore(fake_clock), monkeypatch=monkeypatch)
 
 
-def test_a_stale_hit_at_admission_keeps_the_prefix_still_there(fake_clock, monkeypatch):
+def test_a_stale_hit_at_admission_keeps_the_prefix_still_there(
+    fake_clock, monkeypatch, lease_fix
+):
     """A remembered hit whose leases ran out is leased again when admission
     asks for it, before the allocation, and cut where the Store lost a chunk:
     the request is admitted against (and joins any hybrid state at) the run
@@ -1674,7 +1688,9 @@ def _failed(scheduler, load):
     )
 
 
-def test_a_failed_load_loads_the_prefix_still_there_once(fake_clock, monkeypatch):
+def test_a_failed_load_loads_the_prefix_still_there_once(
+    fake_clock, monkeypatch, lease_fix
+):
     """The get fails OBJECT_NOT_FOUND (chunks 3-4 evicted after the dispatch):
     the engine is not told; the run left is leased and loaded with the next
     step into the same blocks. A second failure, or a load with a hybrid state
@@ -1722,7 +1738,7 @@ def test_a_failed_load_loads_the_prefix_still_there_once(fake_clock, monkeypatch
 
 
 def test_a_failed_load_is_not_retried_with_the_switch_off_or_outside_completions(
-    fake_clock, monkeypatch
+    fake_clock, monkeypatch, lease_fix
 ):
     store = LeaseStore(fake_clock)
     (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
@@ -1736,3 +1752,25 @@ def test_a_failed_load_is_not_retried_with_the_switch_off_or_outside_completions
     load = _dispatch(p1, m1, seq)
     store.objects.difference_update(_keys(p1, seq, 3, 5))
     assert _failed(p1, load).failed_loading == {seq.id}
+
+
+def test_without_the_lease_fix_nothing_of_it_acts(fake_clock, monkeypatch):
+    """ATOM_STORE_INCR_LEASE_FIX=0 (default): no lease at the match, the
+    fixed bound whatever the capacity, and a failed load goes to the engine."""
+    monkeypatch.delenv("ATOM_STORE_INCR_LEASE_FIX", raising=False)
+    monkeypatch.setenv("ATOM_STORE_CAPACITY_CHUNKS", "1000000")
+    store = LeaseStore(fake_clock)
+    (p0, m0), _ = _pair(store, monkeypatch=monkeypatch)
+    assert p0._incr_lease_budget(1000.0) == p0._incr_keepalive_chunks
+    p0._incr_keepalive_chunks = 0
+    seq = _hit_of(p0, store, range(48))
+    _run_until(fake_clock, 1030.0, p0)
+    _master_evicts_unleased(store, _keys(p0, seq, 3, 5))
+    p0.build_connector_meta()
+    assert p0.get_num_new_matched_tokens(seq) == (40, True)
+    assert p0.incremental_stats["match_leases"] == 0
+    other = _hit_of(p0, store, range(3000, 3048))
+    load = _dispatch(p0, m0, other)
+    store.objects.difference_update(_keys(p0, other, 3, 5))
+    assert _failed(p0, load).failed_loading == {other.id}
+    assert p0.incremental_stats["load_retries"] == 0
