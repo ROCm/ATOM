@@ -824,9 +824,15 @@ def test_merge_launches_the_fused_kernel_count(world):
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         merge()
         torch.cuda.synchronize()
+        # ROCm 10.3's profiler can lose a session's last kernel record (pack, in
+        # 5 of 30 runs); a trailing spin kernel, not counted, takes that place.
+        torch.cuda._sleep(1)
+        torch.cuda.synchronize()
     launches = sum(
         e.count
         for e in prof.key_averages()
-        if e.device_type == torch.autograd.DeviceType.CUDA and e.self_device_time_total
+        if e.device_type == torch.autograd.DeviceType.CUDA
+        and e.self_device_time_total
+        and "spin_kernel" not in e.key
     )
     assert launches == 2, f"merge launched {launches} kernels, expected 2"

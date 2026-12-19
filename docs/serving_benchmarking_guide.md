@@ -538,6 +538,10 @@ Server-specific CLI arguments:
 
 All `EngineArgs` arguments are also accepted (see Section 7 for the full list).
 
+On ROCm 10.3, serve or benchmark with `ROCPROFILER_REGISTER_ENABLED=0` for performance
+(8-12% of MI355X decode), and leave it unset when profiling; see
+[Environment variables](environment_variables.md).
+
 ### Example: curl
 
 ```bash
