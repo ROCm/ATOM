@@ -1,66 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797700002279,
+  "lastUpdate": 1797702100735,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "yifehuan-amd",
-            "username": "yifehuan",
-            "email": "Yifeng.Huang@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "f3d0b30fbc076b178293838cf7059a1271258ef7",
-          "message": "[Fix] Initialize V4.1 DSpark noise embedding before graph warmup (#3842)\n\n* fix(dsv41): initialize DSpark noise embedding before graph warmup\n\nSigned-off-by: yifehuan <yifehuan@amd.com>\n\n* fix(dsv41): prepare DSpark noise embedding after drafter load\n\nSigned-off-by: yifehuan <yifehuan@amd.com>\n\n* fix(dsv41): bind the DSpark noise row and anchors outside the custom all-reduce\n\nThe noise row was first embedded inside a draft graph's warmup, where the\ncustom all-reduce returns zeros, and was kept as zeros for every native draft.\n\n- Bind the shared embedding once on the first eager draft step (refused under\n  graph capture): a bf16 vocab-parallel table through the peer embedding mono\n  already maps, else the noise row by masked lookup + one NCCL all-reduce.\n- Read the anchors from their owner shards inside the block-state launch\n  (build_peer_block_state): no lookup and no all-reduce per draft step,\n  10-24 us saved at TP4/TP8, B 16-256, bit-identical.\n- Drop the prepare_for_serving hooks from the runner, drafter and proposer.\n\n* test(dsv41): guard the sharded noise-row tests behind the aiter importorskip\n\nThe two sharded tests imported atom.models.deepseek_v41.dspark directly, so\nthe non-GPU CI job (no aiter) failed at import instead of skipping them as it\nskips the other draft-model tests.\n\n---------\n\nSigned-off-by: yifehuan <yifehuan@amd.com>\nCo-authored-by: Lingpeng Jin <103567126+valarLip@users.noreply.github.com>",
-          "timestamp": "2026-11-25T14:29:02Z",
-          "url": "https://github.com/ROCm/ATOM/commit/f3d0b30fbc076b178293838cf7059a1271258ef7"
-        },
-        "date": 1795630543808,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::MI308 DeepSeek-V4-Flash accuracy (GSM8K)",
-            "value": 0.9507,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/45650917992 | Threshold: 0.94 | BaselineModel: sgl-project/DeepSeek-V4-Flash-FP8 | BaselineNote: MI308 SGLang DeepSeek-V4-Flash uses the FP8 weight checkpoint with a BF16 KV cache because AITER DSV4 FP8 KV decode kernels are unavailable on gfx942; refresh baseline after nightly measurements land. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261125 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9507 | fewshot: 5 | Model: /models/sgl-project/DeepSeek-V4-Flash-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-FP8 TP1 accuracy (GSM8K)",
-            "value": 0.7968,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/45650917992 | Threshold: 0.76 | BaselineModel: Qwen/Qwen3.5-35B-A3B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261125 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.7817 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-35B-A3B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-PTPC-FP8 TP1 accuracy (GSM8K)",
-            "value": 0.8165,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/45650917992 | Threshold: 0.76 | BaselineModel: amd/Qwen3.5-35B-A3B-PTPC-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261125 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8014 | fewshot: 3 | Model: /models/amd/Qwen3.5-35B-A3B-PTPC-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP4 accuracy (GSM8K)",
-            "value": 0.8688,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/45650917992 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261125 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8544 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP8 accuracy (GSM8K)",
-            "value": 0.8552,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/45650917992 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261125 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8431 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.8-Flash-Next-FP8 TP2 accuracy (GSM8K)",
-            "value": 0.9757,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/45650917992 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261125 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9735 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -238695,6 +238637,64 @@ window.BENCHMARK_DATA = {
             "value": 0.8961,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50509014512 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1547 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Fyzyukk-AMD",
+            "username": "Fyzyukk",
+            "email": "131176697+Fyzyukk@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "09f0f52ccf2df4613d0f2b57f520c30ed9b04f08",
+          "message": "[BugFix][Profiling] Preserve GEMM metadata in eager Linear traces with out= (#4636)\n\n## Summary\n\nROCm/ATOM#1852 introduced support for preallocated output buffers in\n`LinearBase.forward()` without updating the corresponding\n`get_trace_prefix()` signature.\n\nAs a result, explicitly passing `out` (including `out=None`) causes\n`get_trace_prefix()` to raise a `TypeError` during eager profiling with\n`--mark-trace` enabled.\n\nThe exception is silently caught by `_resolve_record_span_name()`,\ncausing the trace event name to fall back to the layer prefix and lose\nGEMM dimensions and dtype information.\n\nThis affects existing callers, including the DeepSeek V4 Mono indexer\nprojection and Kimi K3 shared expert down projection.\n\nThis PR restores consistent profiling metadata by aligning the signature\nof `get_trace_prefix()` with `forward()` and adds a regression test to\nprevent recurrence.\n\n## Root Cause\n\n`_resolve_record_span_name()` forwards the original arguments of\n`forward()` to `get_trace_prefix()`.\nSince `get_trace_prefix()` does not accept the `out` argument, a\n`TypeError` is raised and silently caught, causing the trace event name\nto fall back to the layer prefix.\n\n## Changes\n\n- Add an optional `out` argument to `LinearBase.get_trace_prefix()` to\nmatch the signature of `forward()`.\n- Add a regression test to verify that Linear calls with and without\npreallocated output buffers produce identical trace metadata.\n\n## Before and After\n\nFor a BF16 Linear layer with M=8, N=64, K=128:\n\n| Call | Before | After |\n|---|---|---|\n| layer(x) | Full GEMM metadata | Full GEMM metadata |\n| layer(x, out=out) | down_proj | Full GEMM metadata |\n\nBoth calls now produce the same trace event name:\ndown_proj[M=8,N=64,K=128,a=torch.bfloat16,w=torch.bfloat16,o=torch.bfloat16]\n\n## Testing\n\n- Added test_eager_linear_keeps_gemm_metadata_with_out.\n- Verified that the regression test fails before the fix and passes\nafter the fix.\n- All 60 targeted CPU tests passed.\n- Black and Ruff checks passed.\n\nThis change only affects profiling metadata generation. GEMM\ncomputation, kernel dispatch, and output buffer handling remain\nunchanged.",
+          "timestamp": "2026-12-18T14:35:39Z",
+          "url": "https://github.com/ROCm/ATOM/commit/09f0f52ccf2df4613d0f2b57f520c30ed9b04f08"
+        },
+        "date": 1797702099812,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-SGLang::MI308 DeepSeek-V4-Flash accuracy (GSM8K)",
+            "value": 0.9538,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50508564368 | Threshold: 0.94 | BaselineModel: sgl-project/DeepSeek-V4-Flash-FP8 | BaselineNote: MI308 SGLang DeepSeek-V4-Flash uses the FP8 weight checkpoint with a BF16 KV cache because AITER DSV4 FP8 KV decode kernels are unavailable on gfx942; refresh baseline after nightly measurements land. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261218 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9545 | fewshot: 5 | Model: /models/sgl-project/DeepSeek-V4-Flash-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-FP8 TP1 accuracy (GSM8K)",
+            "value": 0.7961,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50508564368 | Threshold: 0.76 | BaselineModel: Qwen/Qwen3.5-35B-A3B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261218 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.7756 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-35B-A3B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-PTPC-FP8 TP1 accuracy (GSM8K)",
+            "value": 0.8332,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50508564368 | Threshold: 0.76 | BaselineModel: amd/Qwen3.5-35B-A3B-PTPC-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261218 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8173 | fewshot: 3 | Model: /models/amd/Qwen3.5-35B-A3B-PTPC-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP4 accuracy (GSM8K)",
+            "value": 0.859,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50508564368 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261218 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8408 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP8 accuracy (GSM8K)",
+            "value": 0.8688,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50508564368 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261218 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8499 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.8-Flash-Next-FP8 TP2 accuracy (GSM8K)",
+            "value": 0.9765,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50508564368 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261218 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9719 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
           }
         ]
       }
