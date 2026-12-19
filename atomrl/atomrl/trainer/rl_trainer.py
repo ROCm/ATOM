@@ -1115,12 +1115,11 @@ class RLTrainer:
 
         Both engines wake into what the driver reports free. ATOM subtracts
         everything occupied on the device (``non_torch``) from
-        ``gpu_memory_utilization x total`` when it sizes its KV cache, so the
-        post-shard allocator cache of a colocated FSDP2 actor -- 113.6 GiB for
-        Qwen3-30B-A3B -- would drive that budget negative; vLLM on ROCm wakes its
-        KV cache into the same free memory, which a Megatron actor's training
-        peak in the cache (198 GiB reserved, 53 GiB live for Qwen3-30B-A3B at
-        EP=8) leaves too small.
+        ``gpu_memory_utilization x total`` when it sizes its KV cache, so any
+        allocator cache a colocated actor holds shrinks that budget; vLLM on
+        ROCm wakes its KV cache into the same free memory, which a Megatron
+        actor's training peak in the cache (198 GiB reserved, 53 GiB live for
+        Qwen3-30B-A3B at EP=8) leaves too small.
         """
         if self._actor_wg is None:
             return

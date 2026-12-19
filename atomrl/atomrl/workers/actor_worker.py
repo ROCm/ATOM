@@ -844,11 +844,11 @@ class AtomActorWorker(BaseWorker):
     def free_cached_memory(self) -> dict[str, float]:
         """Give the allocator's unused cached segments back to the driver.
 
-        FSDP2 sharding frees the pre-shard full-precision weights, but they stay
-        in the caching allocator until the first micro-batch calls
-        ``empty_cache()``. A colocated rollout engine that budgets its KV cache
-        from ``mem_get_info`` sees that cache as occupied, so it has to be
-        returned before the engine is created.
+        A colocated rollout engine that budgets its KV cache from
+        ``mem_get_info`` sees the actor's cached-but-unused memory as occupied,
+        so it has to be returned before the engine allocates. FSDP2
+        initialization leaves little there (about 1.3 GiB per rank on
+        Qwen3-30B-A3B); later calls mostly return a training step's peak.
         """
         if not torch.cuda.is_available():
             return {"reserved_before_bytes": 0.0, "reserved_after_bytes": 0.0}
