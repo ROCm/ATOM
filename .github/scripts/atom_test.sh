@@ -42,7 +42,10 @@ fi
 if [ "${ATOM_DIAG_PROBE:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
   if [ "$TYPE" = "launch" ]; then
     echo "K31-PROBE pool pci=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ') amdgpu=$(cat /sys/module/amdgpu/version 2>/dev/null || echo '?') kernel=$(uname -r)"
-    timeout 1500 python3 .github/scripts/diag/k31_barrier_probe.py "${ATOM_DIAG_PROBE_SECONDS:-240}" 16 2>&1 | grep -a -E 'K31-PROBE|Error|error' | head -100 || true
+    # with the custom all-reduce, as the server runs it: side records only, then side all-reduces too
+    for _side_ar in 0 1; do
+      timeout 900 python3 .github/scripts/diag/k31_barrier_probe_car.py "${ATOM_DIAG_PROBE_SECONDS:-240}" "$_side_ar" 16 120 2>&1 | grep -a -E 'K31-PROBE|Error|error|Traceback' | head -60 || true
+    done
   fi
   echo "K31-DIAG-PROBE-ONLY ${TYPE}"
   exit 0
