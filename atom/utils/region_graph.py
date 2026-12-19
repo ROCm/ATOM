@@ -318,6 +318,10 @@ def scheduled_rows(rows: int) -> int:
     return scheduled if 0 < scheduled < rows else rows
 
 
+# `atom.distributed.tp_rows._pad_rows`, once `on_scheduled_rows` has padded.
+_pad_rows = None
+
+
 def on_scheduled_rows(fn: Callable, *args, positions=None, **kwargs):
     """``fn(*args, **kwargs)`` -- an eager region's work that reads
     per-request state by row -- on a padded prefill's scheduled rows
@@ -335,8 +339,11 @@ def on_scheduled_rows(fn: Callable, *args, positions=None, **kwargs):
     live = scheduled_rows(rows)
     if live == rows:
         return fn(*args, **kwargs)
-    # Imported here: `tp_rows` needs AITER, which this module does not.
-    from atom.distributed.tp_rows import _pad_rows
+    global _pad_rows
+    if _pad_rows is None:
+        # Bound on the first padded prefill: `tp_rows` needs AITER, which
+        # this module does not.
+        from atom.distributed.tp_rows import _pad_rows
 
     args = tuple(a[:live] if isinstance(a, torch.Tensor) else a for a in args)
     if positions is not None:
