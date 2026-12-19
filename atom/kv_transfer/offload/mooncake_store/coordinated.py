@@ -48,6 +48,8 @@ Nothing here waits: sends are non-blocking, grants are polled each step.
 
 from __future__ import annotations
 
+import copy
+import itertools
 import logging
 import math
 import os
@@ -76,6 +78,9 @@ _ANCESTOR_CHUNKS = 64
 # eviction rate it is sized by, smoothed over about this many seconds.
 _ZONE_MIN_CHUNKS = 64
 _ZONE_RATE_S = 30.0
+# Most of the KV pool the write-backs in flight may claim (their late saves
+# hold their blocks until the store terminal).
+_WRITE_CLAIM_FRACTION = 0.25
 
 
 @dataclass(eq=False)
@@ -160,6 +165,8 @@ class CoordinatedStoreMixin:
         # `coordinator._WRITE_DEADLINE_S`).
         self._coord_granted_at: dict[bytes, float] = {}
         self._coord_reads: dict[str, tuple] = {}
+        # Ids of the write-backs' own sources (`_coord_write_source`).
+        self._coord_source_ids = itertools.count(-1, -1)
         # The cold zone: the coldest blocks covering `ATOM_STORE_COLD_ZONE_S`
         # of evictions at the measured rate (blocks/s); None: off (the
         # tail-percent zone with pinned write-backs).
@@ -392,8 +399,9 @@ class CoordinatedStoreMixin:
 
     def _coord_zone_blocks(self, now: float) -> int | None:
         """The cold zone's size in blocks: `ATOM_STORE_COLD_ZONE_S` of HBM
-        evictions at the rate measured (smoothed over `_ZONE_RATE_S`), at
-        least `_ZONE_MIN_CHUNKS` chunks. None: the zone is off.
+        evictions at the rate measured (up at once, down smoothed over
+        `_ZONE_RATE_S`), at least `_ZONE_MIN_CHUNKS` chunks. None: the zone
+        is off.
 
         Its chunks are written back unpinned: sized to cover a write's
         latency, the zone lets a write land before its blocks are evicted.
@@ -405,8 +413,14 @@ class CoordinatedStoreMixin:
         seen = self._coord_zone_seen
         if seen is not None and now > seen[0]:
             rate = (evicted - seen[1]) / (now - seen[0])
-            weight = min(1.0, (now - seen[0]) / _ZONE_RATE_S)
-            self._coord_zone_rate += weight * (rate - self._coord_zone_rate)
+            if rate > self._coord_zone_rate:
+                # Up at once: a zone sized for the past rate lets the first
+                # seconds of a faster eviction take chunks before their write
+                # (v18z: the zone grew from 128 blocks as evictions began).
+                self._coord_zone_rate = rate
+            else:
+                weight = min(1.0, (now - seen[0]) / _ZONE_RATE_S)
+                self._coord_zone_rate += weight * (rate - self._coord_zone_rate)
         self._coord_zone_seen = (now, evicted)
         per_chunk = int(self.chunk_size) // int(self.virtual_block_size)
         size = max(
@@ -585,7 +599,9 @@ class CoordinatedStoreMixin:
 
     def _coord_emit_writes(self, now: float) -> None:
         """Put the granted chunks, one late save per run of a request's
-        contiguous chunks, at most one per request at a time.
+        contiguous chunks, each under its own source (`_coord_write_source`),
+        while the chunks being written claim less than
+        `_WRITE_CLAIM_FRACTION` of the KV pool.
 
         Parent-first: a run also takes the chunks below it this server holds
         and does not know stored, while a running request uses them (at most
@@ -614,38 +630,59 @@ class CoordinatedStoreMixin:
             if held is not None and digest not in self._coord_writing:
                 runs.setdefault(id(held.seq), []).append(held)
         chunk = int(self.chunk_size)
+        per_chunk = max(1, chunk // int(self.virtual_block_size))
+        budget = int(
+            _WRITE_CLAIM_FRACTION * int(self._block_manager.kv.num_usable_blocks)
+        )
         for helds in runs.values():
             seq = helds[0].seq
-            sid = str(seq.id)
-            if sid in self._save_tracker:
-                continue  # its previous run is still being put
             helds.sort(key=lambda held: held.index)
-            first = last = helds[0].index
+            hashes = prompt_chunk_hashes(seq, chunk)
+            # Every contiguous run of granted chunks, each its own late save.
+            segments, first = [], helds[0].index
+            last = first
             for held in helds[1:]:
                 if held.index != last + 1:
-                    break
+                    segments.append((first, last))
+                    first = held.index
                 last = held.index
-            hashes = prompt_chunk_hashes(seq, chunk)
-            floor = max(0, first - _ANCESTOR_CHUNKS)
-            while first > floor:
-                below = chunk_digest(hashes, first - 1)
-                if (
-                    below in self._coord_writing
-                    or below in self._coord_stored
-                    or not self._coord_in_use(below)
-                ):
-                    break
-                first -= 1
-                self.coordinator_stats["ancestors_written"] += 1
-            seq._offload_finished = True
-            seq._offload_released = True
-            seq._offload_finished_cached_tokens = (last + 1) * chunk
-            self._save_tracker[sid] = [seq, first * chunk]
-            for index in range(first, last + 1):
-                digest = chunk_digest(hashes, index)
-                self._coord_to_write.pop(digest, None)
-                self._coord_writing.add(digest)
-            self.coordinator_stats["writes"] += 1
+            segments.append((first, last))
+            for first, last in segments:
+                if len(self._coord_writing) * per_chunk >= budget:
+                    self.coordinator_stats["writes_deferred_claims"] += 1
+                    return  # in-flight write-backs claim enough of the pool
+                floor = max(0, first - _ANCESTOR_CHUNKS)
+                while first > floor:
+                    below = chunk_digest(hashes, first - 1)
+                    if (
+                        below in self._coord_writing
+                        or below in self._coord_stored
+                        or not self._coord_in_use(below)
+                    ):
+                        break
+                    first -= 1
+                    self.coordinator_stats["ancestors_written"] += 1
+                source = self._coord_write_source(seq)
+                source._offload_finished = True
+                source._offload_released = True
+                source._offload_finished_cached_tokens = (last + 1) * chunk
+                self._save_tracker[str(source.id)] = [source, first * chunk]
+                for index in range(first, last + 1):
+                    digest = chunk_digest(hashes, index)
+                    self._coord_to_write.pop(digest, None)
+                    self._coord_writing.add(digest)
+                self.coordinator_stats["writes"] += 1
+
+    def _coord_write_source(self, seq):
+        """A write-back's own source: a shallow copy of the finished request
+        `seq` under an id of its own (negative: no request has one), so its
+        late save is tracked apart. The save path allows one save per request
+        id at a time; under one id, every run of a busy prefix waited for the
+        previous run's store terminal (v18z: 337k chunks granted, 150k
+        written at +11 min) while its unpinned cold-zone blocks were evicted."""
+        source = copy.copy(seq)
+        source.id = next(self._coord_source_ids)
+        return source
 
     def _coord_oldest_grant_s(self, now: float) -> float:
         """Age of the oldest granted write not yet terminated (-1: none)."""

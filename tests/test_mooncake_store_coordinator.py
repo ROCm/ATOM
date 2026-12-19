@@ -2017,3 +2017,57 @@ def test_the_member_stats_line_shows_the_cold_zone(cold_zone, caplog):
         r.getMessage() for r in caplog.records if "STORE-COORD-MEMBER" in r.getMessage()
     ]
     assert "cold_zone_blocks=128 " in line and "evict_rate=" in line
+
+
+def test_every_granted_run_of_a_request_is_written_at_once(cold_zone):
+    """Two runs of one finished request are granted (chunks 0-1 and 4-5):
+    both late saves go out in the same step, each under its own source, not
+    the second after the first's store terminal (v18z: 337k chunks granted,
+    150k written, the cold zone evicted meanwhile)."""
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    seq = _finish(p0, m0, list(range(64)))
+    for digest in _digests(seq, 0, 2) + _digests(seq, 4, 6):
+        p0._coord_to_write[digest] = True
+    saves = _saves(p0.build_connector_meta())
+    assert len(saves) == 2
+    ranges = sorted(
+        (s.save_spec.skip_leading_tokens // CHUNK, len(s.block_ids) * BLOCK // CHUNK)
+        for s in saves
+    )
+    assert ranges == [(0, 2), (4, 6)]
+    assert all(s.req_id < 0 for s in saves) and saves[0].req_id != saves[1].req_id
+    assert str(seq.id) not in p0._save_tracker  # the request's own id is free
+    _complete(p0, m0, _FakeMeta(saves))
+    assert (
+        p0.coordinator_stats["written_unverified"] + p0.coordinator_stats["written"]
+        == 4
+    )
+
+
+def test_the_write_backs_in_flight_claim_at_most_their_share_of_the_pool(
+    cold_zone, monkeypatch
+):
+    monkeypatch.setattr(coordinated_mod, "_WRITE_CLAIM_FRACTION", 4 / 64)
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    first = _finish(p0, m0, list(range(16)))
+    second = _finish(p0, m0, list(range(100, 116)))
+    for digest in _digests(first, 0, 2) + _digests(second, 0, 2):
+        p0._coord_to_write[digest] = True
+    saves = _saves(p0.build_connector_meta())
+    assert len(saves) == 1  # 2 chunks = 4 blocks: the budget
+    assert p0.coordinator_stats["writes_deferred_claims"] == 1
+    _complete(p0, m0, _FakeMeta(saves))
+    assert len(_saves(p0.build_connector_meta())) == 1  # then the other
+
+
+def test_the_cold_zone_follows_a_rising_eviction_rate_at_once(cold_zone):
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    m0.kv.blocks_evicted = 0
+    p0._coord_zone_blocks(100.0)
+    m0.kv.blocks_evicted = 900
+    assert p0._coord_zone_blocks(101.0) == 900 * 10  # 900/s at once, x 10 s
+    m0.kv.blocks_evicted = 900  # nothing more: down slowly
+    assert 0 < p0._coord_zone_blocks(102.0) < 9000
