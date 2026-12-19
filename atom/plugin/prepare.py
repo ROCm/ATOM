@@ -177,12 +177,20 @@ def prepare_model(config: Any, engine: str):
     logger.info(f"Prepare model for plugin mode, the upper engine is {engine}")
 
     _set_framework_backbone(engine)
+    from atom import extensions
+
+    extensions.load_extensions()
 
     if not (is_sglang() or is_rtpllm()):
         raise ValueError(
             f"prepare_model does not support engine {engine!r} "
             f"with config type {type(config)}"
         )
+
+    if is_sglang():
+        from atom.plugin.sglang.register import _scope_sglang_compile_cache
+
+        _scope_sglang_compile_cache()
 
     # import here to avoid partial initialization
     from atom.plugin.config import generate_atom_config_for_plugin_mode
@@ -233,3 +241,110 @@ def prepare_model(config: Any, engine: str):
         )
 
     raise ValueError(f"prepare_model does not support engine {engine!r}")
+
+
+def resolve_extension_model_installer(atom_config) -> str | None:
+    """Return the extension-registered ``mono_decode_installers[arch]`` qualname
+    for ``atom_config``, or ``None`` when no extension installer applies."""
+    from atom import extensions
+
+    if not extensions.loaded_extensions():
+        return None
+    arches = atom_config.hf_config.architectures
+    if not arches:
+        return None
+    from atom.models.registry import (
+        _BUILTIN_MONO_DECODE_INSTALLERS,
+        mono_decode_installers,
+    )
+
+    arch = arches[0]
+    installer = mono_decode_installers.get(arch)
+    if installer is None or installer == _BUILTIN_MONO_DECODE_INSTALLERS.get(arch):
+        return None
+    return installer
+
+
+def install_extension_model(
+    model,
+    atom_config,
+    *,
+    drafter=None,
+    metadata_builder=None,
+    allow_replace: bool = True,
+):
+    """Run an extension-installed ``mono_decode_installers[arch]`` hook after
+    weights load in plugin mode (vLLM / SGLang / RTP-LLM).
+
+    No-op when no extension is loaded or when the architecture still points at
+    ATOM's built-in native installer. When ``allow_replace`` is False (a
+    wrapper whose forward runs directly on an inner module rather than the
+    returned object), refuses at startup if an extension installer returns a
+    replacement instance.
+    """
+    installer = resolve_extension_model_installer(atom_config)
+    if installer is None:
+        return model
+    from atom.utils import resolve_obj_by_qualname
+
+    installed = resolve_obj_by_qualname(installer)(
+        model,
+        atom_config,
+        drafter,
+        metadata_builder=metadata_builder,
+    )
+    if not allow_replace and installed is not model:
+        arch = atom_config.hf_config.architectures[0]
+        raise RuntimeError(
+            f"Plugin wrapper for {arch} cannot replace its model instance "
+            f"with the object returned by extension installer {installer!r}"
+        )
+    return installed
+
+
+def load_and_install_model_in_plugin_mode(
+    model,
+    atom_config,
+    *,
+    install_target=None,
+    is_draft: bool = False,
+    drafter=None,
+    metadata_builder=None,
+    allow_replace: bool = True,
+    install_context=None,
+    **load_kwargs,
+):
+    """Load weights through ``load_model_in_plugin_mode`` and, for non-draft
+    target models, run any extension-registered ``mono_decode_installers[arch]``
+    hook on ``install_target`` (defaults to ``model``).
+
+    When ``install_context`` (a 0-arg context manager factory) is provided and
+    an extension installer resolves, it wraps only the installer call so the
+    flag-off weight-loading path stays unchanged.
+
+    Returns ``(loaded_weights_record, installed_target)``.
+    """
+    from atom.model_loader.loader import load_model_in_plugin_mode
+
+    loaded = load_model_in_plugin_mode(model=model, config=atom_config, **load_kwargs)
+    target = model if install_target is None else install_target
+    if is_draft or resolve_extension_model_installer(atom_config) is None:
+        return loaded, target
+    if install_context is not None:
+        with install_context():
+            installed = install_extension_model(
+                target,
+                atom_config,
+                drafter=drafter,
+                metadata_builder=metadata_builder,
+                allow_replace=allow_replace,
+            )
+    else:
+        installed = install_extension_model(
+            target,
+            atom_config,
+            drafter=drafter,
+            metadata_builder=metadata_builder,
+            allow_replace=allow_replace,
+        )
+    return loaded, installed

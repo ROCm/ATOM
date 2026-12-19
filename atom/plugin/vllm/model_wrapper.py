@@ -716,8 +716,8 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             )
             # The metadata builder reaches the model only through the proxy,
             # and has to bind before the first forward under Model Runner V2.
-            proxy._atom_v4_bind = functools.partial(
-                bind_deepseek_v4_proxy_cache_views,
+            # Read `self.model` dynamically so post-load model replacement stays consistent.
+            proxy._atom_v4_bind = lambda: bind_deepseek_v4_proxy_cache_views(
                 self.model,
                 vllm_config,
                 self._deepseek_v4_proxy_layer_name,
@@ -740,6 +740,9 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                         deepseek_v4_state_checkpoint_copy_funcs
                     )
 
+        # Generic handle passed to extension post-load installers (None outside
+        # models that construct an ATOM metadata builder on the wrapper).
+        self._metadata_builder = None
         # DeepSeek-V4.1 is bridged the same way, with one extra piece: ATOM's
         # own metadata builder owns the fixed-address staging buffers every
         # step writes into, so it is constructed once here (it also loads the
@@ -769,6 +772,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 vllm_config,
                 self.device_config.device,
             )
+            self._metadata_builder = self._deepseek_v41_builder
             # The proxy layer is how the vLLM-facing metadata builder reaches
             # back: it runs inside `ModelState.prepare_attn`, with no handle on
             # the wrapper, and it has to bind the pool and stage the step from
@@ -782,10 +786,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 ATOM_DEEPSEEK_V41_PROXY_LAYER_NAME
             )
             if proxy is not None:
-                proxy._atom_v41_model = self.model
                 proxy._atom_v41_builder = self._deepseek_v41_builder
-                # The KV-transfer connector's handle on this wrapper at
-                # `register_kv_caches`, before any forward has run.
+                # Single handle for both KV-transfer registration and per-step
+                # staging (`proxy.atom_v41_owner.model`), so an extension that
+                # replaces `self.model` stays consistent everywhere.
                 proxy.atom_v41_owner = self
 
     # Attributes whose writes on the outer model must propagate to the
@@ -822,7 +826,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             node = nxt
         return chain
 
-    def _expose_spec_decode_attrs(self) -> None:
+    def _expose_spec_decode_attrs(self, *, refresh: bool = False) -> None:
         """Bridge the extra nesting level between vLLM and ATOM for spec decode.
 
         vLLM reads embed_tokens / embedding / layers at ``wrapper.model.<attr>``
@@ -845,8 +849,17 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         is_draft = self.is_spec_draft_model
         put = setattr if is_draft else object.__setattr__
 
-        def first_holder(attr: str) -> nn.Module | None:
-            for node in chain:
+        def first_holder(
+            attr: str, *, skip_outer_alias: bool = False
+        ) -> nn.Module | None:
+            for idx, node in enumerate(chain):
+                if (
+                    skip_outer_alias
+                    and idx == 0
+                    and attr in node.__dict__
+                    and attr not in node._modules
+                ):
+                    continue
                 if hasattr(node, attr):
                     return node
             return None
@@ -855,19 +868,19 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         # immediate backbone child, while vLLM's generic MTP proposer expects
         # `embedding` / `lm_head` on the outer model.
         if inner is not None:
-            if not hasattr(model, "embedding") and hasattr(inner, "embed"):
+            if (refresh or not hasattr(model, "embedding")) and hasattr(inner, "embed"):
                 put(model, "embedding", inner.embed)
-            if not hasattr(model, "lm_head") and hasattr(inner, "head"):
+            if (refresh or not hasattr(model, "lm_head")) and hasattr(inner, "head"):
                 put(model, "lm_head", inner.head)
 
         # (1) Mirror backbone attrs onto the outer model, and the head onto self.
         for attr in (*self._WEIGHT_SHARED_ATTRS, "layers"):
-            if not hasattr(model, attr):
-                holder = first_holder(attr)
+            if refresh or not hasattr(model, attr):
+                holder = first_holder(attr, skip_outer_alias=refresh)
                 if holder is not None and holder is not model:
                     put(model, attr, getattr(holder, attr))
 
-        if not hasattr(self, "lm_head"):
+        if refresh or not hasattr(self, "lm_head"):
             holder = first_holder("lm_head")
             if holder is not None:
                 put(self, "lm_head", holder.lm_head)
@@ -1274,6 +1287,44 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
 
         return hidden_states
 
+    def _load_and_install_model(
+        self,
+        load_fn,
+        *,
+        is_draft: bool = False,
+    ) -> set[str]:
+        """Run ``load_fn`` then, for non-draft targets with an active extension
+        installer, snapshot post-load parameter identities, invoke the installer,
+        and remap loaded weight names if the module hierarchy changed."""
+        from atom.plugin.prepare import (
+            install_extension_model,
+            resolve_extension_model_installer,
+        )
+
+        orig_model = self.model
+        loaded = load_fn()
+        if is_draft or resolve_extension_model_installer(self.atom_config) is None:
+            return loaded
+        # Snapshot AFTER load_fn() so parameters rebound during loading (e.g.
+        # online quantization replacing weights/scales) are tracked accurately,
+        # holding strong parameter references so object identities stay unique.
+        orig_params = _snapshot_params(orig_model, prefix="model.")
+        installed_model = install_extension_model(
+            orig_model,
+            self.atom_config,
+            metadata_builder=self._metadata_builder,
+        )
+        loaded = _remap_loaded_weight_names(
+            loaded, orig_params, installed_model, prefix="model."
+        )
+        if installed_model is not orig_model:
+            self.model = installed_model
+            if getattr(self, "supports_eagle3", False):
+                self._enable_eagle3_target_interface()
+        if self.is_mtp or self.is_eagle3:
+            self._expose_spec_decode_attrs(refresh=True)
+        return loaded
+
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
@@ -1309,13 +1360,16 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             if not draft_model_path:
                 raise ValueError(f"{self.model_arch} draft model path is missing.")
 
-        loaded_weights_record = load_model_in_plugin_mode(
-            model=self.model,
-            config=self.atom_config,
-            prefix="model.",
-            spec_decode=is_mtp_draft_model,
-            hf_config_override=draft_hf_config,
-            model_name_or_path_override=draft_model_path,
+        loaded_weights_record = self._load_and_install_model(
+            lambda: load_model_in_plugin_mode(
+                model=self.model,
+                config=self.atom_config,
+                prefix="model.",
+                spec_decode=is_mtp_draft_model,
+                hf_config_override=draft_hf_config,
+                model_name_or_path_override=draft_model_path,
+            ),
+            is_draft=is_mtp_draft_model or self._is_standalone_draft,
         )
         if self.is_eagle3_draft_model:
             self.has_own_embed_tokens = any(
@@ -1373,9 +1427,52 @@ class ATOMForCausalLM(ATOMModelBase, VllmModelForTextGeneration): ...
 class ATOMMoEForCausalLM(ATOMModelBase, VllmModelForTextGeneration): ...
 
 
+def _snapshot_params(
+    model: object, *, prefix: str = "model."
+) -> dict[str, nn.Parameter]:
+    """Snapshot ``prefixed_name -> param`` before an extension installer runs,
+    retaining strong parameter references so object identity remains unique if
+    an installer replaces or wraps submodules.
+    """
+    if not isinstance(model, nn.Module):
+        return {}
+    return {f"{prefix}{name}": param for name, param in model.named_parameters()}
+
+
+def _remap_loaded_weight_names(
+    loaded_weights: set[str],
+    orig_params: dict[str, nn.Parameter],
+    installed_model: object,
+    *,
+    prefix: str = "model.",
+) -> set[str]:
+    """Translate ``loaded_weights`` names by parameter identity after an
+    extension installer runs (whether top-level replacement or in-place child
+    wrapping), so vLLM's strict post-load check tracks exact loaded tensors."""
+    if not orig_params or not isinstance(installed_model, nn.Module):
+        return loaded_weights
+    loaded_param_ids = {
+        id(param) for name, param in orig_params.items() if name in loaded_weights
+    }
+    remapped = {name for name in loaded_weights if name not in orig_params}
+    for name, param in installed_model.named_parameters():
+        if id(param) in loaded_param_ids:
+            remapped.add(f"{prefix}{name}")
+    return remapped
+
+
 class ATOMForConditionalGeneration(
     ATOMModelBase, VllmModelForTextGeneration, SupportsMultiModal, SupportsMRoPE
 ):
+    def load_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+    ) -> set[str]:
+        return self._load_and_install_model(
+            lambda: self.model.load_weights(weights),
+            is_draft=self._is_standalone_draft,
+        )
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         """
