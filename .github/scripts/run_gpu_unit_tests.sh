@@ -66,9 +66,22 @@ if [ "${#gpus[@]}" -lt 1 ]; then
   exit 1
 fi
 
+cache_root="${GPU_UNIT_TEST_CACHE_DIR:-${TMPDIR:-/tmp}/atom-gpu-unit-cache}"
+mkdir -p "${cache_root}"
+
 workers=()
+worker_index=0
 for gpu in "${gpus[@]}"; do
-  workers+=(--tx "popen//env:HIP_VISIBLE_DEVICES=${gpu}")
+  worker_cache="${cache_root}/worker-${worker_index}"
+  mkdir -p \
+    "${worker_cache}/aiter" \
+    "${worker_cache}/torchinductor" \
+    "${worker_cache}/triton"
+  workers+=(
+    --tx
+    "popen//env:HIP_VISIBLE_DEVICES=${gpu}//env:AITER_JIT_DIR=${worker_cache}/aiter//env:TORCHINDUCTOR_CACHE_DIR=${worker_cache}/torchinductor//env:TRITON_CACHE_DIR=${worker_cache}/triton"
+  )
+  worker_index=$((worker_index + 1))
 done
 
 # -v: each test's line names its worker ([gwN]), so a failure's predecessors on
