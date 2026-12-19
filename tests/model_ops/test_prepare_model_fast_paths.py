@@ -54,11 +54,10 @@ def _load_workspace_fns():
     wanted = {"ROW_ALIGN", "aligned_spans", "band_offsets"}
     nodes = []
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id in wanted for t in node.targets
-        ):
-            nodes.append(node)
-        elif isinstance(node, ast.FunctionDef) and node.name in wanted:
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id in wanted for t in node.targets)
+        ) or (isinstance(node, ast.FunctionDef) and node.name in wanted):
             nodes.append(node)
     scope = {"np": np}
     exec(  # noqa: S102 - execute only AST nodes from this repository's source.
@@ -83,11 +82,12 @@ def _load_packed_h2d_helpers():
     }
     nodes = []
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id in wanted for t in node.targets
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id in wanted for t in node.targets)
+        ) or (
+            isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted
         ):
-            nodes.append(node)
-        elif isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
             nodes.append(node)
     scope = {
         "np": np,
@@ -188,11 +188,7 @@ def _reference_compress_plans(
         w_arr = np.full((w_slice, 4), -1, dtype=np.int32)
         if n_w:
             w_arr[:n_w] = np.asarray(w_rows, dtype=np.int32)
-        kr = (
-            ((c_arr[:, 2].astype(np.int64) // ratio) * ratio)
-            if key_rope
-            else None
-        )
+        kr = ((c_arr[:, 2].astype(np.int64) // ratio) * ratio) if key_rope else None
         out[ratio] = (c_arr, w_arr, n_c, n_w, kr)
     return out
 
@@ -508,7 +504,9 @@ def _build_backend_harness():
             pos += length
         return out
 
-    def build_query_layout(lengths, running_bs, running_tokens, cu_seqlens_q, batch_ids):
+    def build_query_layout(
+        lengths, running_bs, running_tokens, cu_seqlens_q, batch_ids
+    ):
         cu_seqlens_q[0] = 0
         np.cumsum(lengths, out=cu_seqlens_q[1 : len(lengths) + 1])
         cu_seqlens_q[len(lengths) + 1 : running_bs + 1] = cu_seqlens_q[len(lengths)]
@@ -677,9 +675,13 @@ class TestSinglePassSpeculativeDecode(unittest.TestCase):
             "v41_index_visible_1": _FakeBuf(max_tokens, dtype=torch.int32, fill=-9),
             "v41_index_visible_2": _FakeBuf(max_tokens, dtype=torch.int32, fill=-9),
             "v41_score_offsets_1": _FakeBuf(max_tokens, dtype=torch.int32, fill=-9),
-            "v41_score_block_offsets_1": _FakeBuf(max_tokens, dtype=torch.int32, fill=-9),
+            "v41_score_block_offsets_1": _FakeBuf(
+                max_tokens, dtype=torch.int32, fill=-9
+            ),
             "v41_score_offsets_2": _FakeBuf(max_tokens, dtype=torch.int32, fill=-9),
-            "v41_score_block_offsets_2": _FakeBuf(max_tokens, dtype=torch.int32, fill=-9),
+            "v41_score_block_offsets_2": _FakeBuf(
+                max_tokens, dtype=torch.int32, fill=-9
+            ),
             "v4_compress_plan_1": _FakeBuf(64, 4, dtype=torch.int32, fill=-1),
             "v4_write_plan_1": _FakeBuf(64, 4, dtype=torch.int32, fill=-1),
             "v41_key_rope_positions_1": _FakeBuf(64, dtype=torch.int64, fill=-1),
@@ -824,7 +826,15 @@ class TestSinglePassSpeculativeDecode(unittest.TestCase):
 
         return builder, _FakeCache(), forward_vars, group, planner, counts
 
-    def _run_scenario(self, initial_positions, final_positions, *, service=None, is_dummy=False, use_final_heads=True):
+    def _run_scenario(
+        self,
+        initial_positions,
+        final_positions,
+        *,
+        service=None,
+        is_dummy=False,
+        use_final_heads=True,
+    ):
         RequestSpan = self.meta_scope["RequestSpan"]
         running_bs, max_q_len = 4, 6
         running_tokens = running_bs * max_q_len
@@ -969,7 +979,7 @@ class TestSinglePassSpeculativeDecode(unittest.TestCase):
     def test_lean_step_runs_positions_once_and_skips_plans(self):
         initial = [100, 200]
         final = [98, 200]
-        md, _, fvars, grp, planner, counts, pre_settle, _ = self._run_scenario(
+        md, _, _fvars, grp, planner, counts, pre_settle, _ = self._run_scenario(
             initial, final, service=self.RoundService.LEAN, use_final_heads=True
         )
         self.assertEqual(pre_settle["stage_positions"], 0)
@@ -983,7 +993,7 @@ class TestSinglePassSpeculativeDecode(unittest.TestCase):
 
     def test_dummy_run_does_not_defer_pass1(self):
         heads = [64, 128]
-        md, _, fvars, grp, planner, counts, pre_settle, pre_pub = self._run_scenario(
+        md, _, _fvars, grp, _planner, counts, pre_settle, pre_pub = self._run_scenario(
             heads, [60, 120], is_dummy=True, use_final_heads=True
         )
         # Dummy run stages eagerly in Pass #1 and `_settle_heads` returns False.
@@ -994,6 +1004,22 @@ class TestSinglePassSpeculativeDecode(unittest.TestCase):
         self.assertEqual(counts["compress_plans"], 1)
         self.assertEqual(grp.publish_calls, 1)
         np.testing.assert_array_equal(md.step.request_positions, np.array(heads))
+
+    def test_defer_positions_requires_publication_group(self):
+        RequestSpan = self.meta_scope["RequestSpan"]
+        prepare_batch_step = self.meta_scope["prepare_batch_step"]
+        spans = (RequestSpan(0, 16, 0, 1, 0),)
+        rows = [np.arange(4, dtype=np.int32)]
+        with self.assertRaisesRegex(
+            ValueError, "defer_positions requires a publication_group"
+        ):
+            prepare_batch_step(
+                spans,
+                torch.device("cpu"),
+                block_tables=rows,
+                publication_group=None,
+                defer_positions=True,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1009,7 +1035,7 @@ class TestPackedCopyAndH2DHelpers(unittest.TestCase):
 
     def test_pad16_and_single_active(self):
         pad16 = self.ph["_pad16"]
-        for n in range(0, 257):
+        for n in range(257):
             self.assertEqual(pad16(n), -(-n // 16) * 16)
         single = self.ph["_single_active"]
         self.assertEqual(single([]), -1)
@@ -1040,6 +1066,7 @@ class TestPackedCopyAndH2DHelpers(unittest.TestCase):
         )
         pc.destinations = torch.zeros(2, dtype=torch.int64)
         pc.wide = torch.ones(2, dtype=torch.int32)
+
         class _NoopKernel:
             def __getitem__(self, grid):
                 return lambda *a, **kw: None

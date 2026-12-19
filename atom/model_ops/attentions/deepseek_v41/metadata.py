@@ -286,6 +286,8 @@ def prepare_batch_step(
     With ``publication_group`` the step is only counted into it: the caller
     publishes the group before any GPU use.
     """
+    if defer_positions and publication_group is None:
+        raise ValueError("defer_positions requires a publication_group")
     scheduled_bs = len(requests)
     lengths = np.asarray([span.length for span in requests], dtype=np.int32)
     scheduled_tokens = int(lengths.sum())
