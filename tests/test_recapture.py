@@ -2113,6 +2113,29 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     with pytest.raises(KeyboardInterrupt, match="ctrl-c gloo"):
         model_runner.ModelRunner.recapture_graphs(r_kb_coll)
 
+    # KeyboardInterrupt when the 'no'-vote collective itself breaks must STILL
+    # propagate KeyboardInterrupt (not be replaced by _AgreementBroken -> wedged).
+    kb_broken_calls = []
+
+    def agree_breaks_on_false(ok, g):
+        kb_broken_calls.append(ok)
+        if not ok:
+            raise RuntimeError("gloo broken during interrupt")
+        return True
+
+    kb_broken_world = SimpleNamespace(
+        group="world",
+        group_agree=agree_breaks_on_false,
+        group_max_each=lambda vals, g: tuple(vals),
+    )
+    r_kb_br = _runner(model_runner, monkeypatch, world=kb_broken_world)
+    r_kb_br.capture_cudagraph = lambda profile=False: (_ for _ in ()).throw(
+        KeyboardInterrupt("ctrl-c with broken collective")
+    )
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c with broken collective"):
+        model_runner.ModelRunner.recapture_graphs(r_kb_br)
+    assert kb_broken_calls[-1] is False
+
     # Unlisted Exception inside _agree / _max_each converts to _AgreementBroken -> wedged.
     unlisted_coll_world = SimpleNamespace(
         group="world",

@@ -179,7 +179,7 @@ def test_health_is_unavailable_while_a_recapture_left_an_engine_wedged(
         api_server,
         "engine",
         SimpleNamespace(
-            _recapture=SimpleNamespace(faults=lambda _eng: faults),
+            _recapture=SimpleNamespace(is_wedged=lambda _eng: "wedged" in faults),
             core_mgr=SimpleNamespace(is_healthy=lambda: True),
         ),
     )

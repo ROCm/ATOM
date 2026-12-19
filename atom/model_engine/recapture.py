@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """In-place CUDA graph recapture state and world-agreement orchestration.
 
@@ -92,7 +93,18 @@ class CaptureVoter:
                 and exc is not self.failure
             ):
                 self.failure = exc
-                self._agree(False)
+                if isinstance(exc, Exception):
+                    self._agree(False)
+                else:
+                    # Process-control signal (e.g. KeyboardInterrupt): try to
+                    # notify peers, but never let a broken collective replace
+                    # the signal with _AgreementBroken.
+                    try:
+                        self._agree(False)
+                    except Exception:
+                        logger.exception(
+                            "recapture agreement collective failed while reporting interrupt"
+                        )
             raise
 
 
@@ -229,7 +241,12 @@ class RunnerRecapture:
                 except BaseException as exc:
                     voter.failure = exc
                     if voter.group is not None and not voter.agreement_broken:
-                        voter._agree(False)
+                        try:
+                            voter._agree(False)
+                        except Exception:
+                            logger.exception(
+                                f"[{runner.rank_name}] preflight agreement failed while reporting interrupt"
+                            )
                     raise
                 if not voter._agree(voter.failure is None):
                     preflight_refused = True
@@ -368,8 +385,16 @@ class UtilityRecapture:
                 },
             }
             return reply, False
-        graphs = values[0]["graphs"] if status == "ok" else "failed"
-        if graphs != "eager":
+        graphs = (
+            values[0]["graphs"]
+            if status == "ok"
+            else (
+                "unchanged"
+                if values and all(v["graphs"] == "unchanged" for v in values)
+                else "failed"
+            )
+        )
+        if graphs not in ("eager", "unchanged"):
             handler._forget_cached_prefixes()
         self.fault = None if status == "ok" else (status, error)
         logger.info(
@@ -398,6 +423,17 @@ class EngineRecapture:
     def _engine_count(engine) -> int:
         sockets = engine.core_mgr.control_sockets
         return len(sockets) if sockets else engine.data_parallel_size
+
+    def is_wedged(self, engine) -> bool:
+        """Fast-path `/health` check: zero work when recapture is off."""
+        if not envs.ATOM_ENABLE_RECAPTURE:
+            return False
+        if self.wedged_scope is not None:
+            return True
+        return any(
+            s.get("graphs_fault") == "wedged"
+            for s in engine.core_mgr.latest_metrics.copy().values()
+        )
 
     def faults(self, engine) -> list[str]:
         if self.wedged_scope is not None:

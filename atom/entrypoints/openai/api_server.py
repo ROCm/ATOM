@@ -4377,7 +4377,7 @@ def health_problem() -> str | None:
         return None
     if engine is None or not engine.core_mgr.is_healthy():
         return "Engine workers unavailable"
-    if "wedged" in engine._recapture.faults(engine):
+    if engine._recapture.is_wedged(engine):
         return "Engines wedged by a recapture, restart required"
     if (lost := weight_session.lost()) is not None:
         return lost
