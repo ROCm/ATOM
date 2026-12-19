@@ -16,6 +16,13 @@ if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" = "launch" ]; then
     [ -r "$_p" ] && printf '%s=%s ' "${_p##*/}" "$(head -c 200 "$_p" 2>/dev/null | tr '\n' ',')"
   done | fold -w 4000 | sed 's/^/K31-DIAG-ENV params: /' || true
   echo
+  # Platform firmware: the do pool's hang rate splits on the IFWI (VBIOS 1K1-030A
+  # vs 1K2-040D), so record what the guest sees of it (card0 = first GPU).
+  for _c in /sys/class/drm/card*/device; do
+    [ -r "$_c/vbios_version" ] || continue
+    echo "K31-DIAG-FW vbios=$(cat "$_c/vbios_version" 2>/dev/null) $(for _f in "$_c"/fw_version/*; do printf '%s=%s ' "${_f##*/}" "$(cat "$_f" 2>/dev/null)"; done)"
+    break
+  done
   # Arm knobs: graph queue count (HIP) and the K3 dual-stream MoE bound.
   env | grep -E '^(DEBUG_HIP_|AMD_DIRECT_DISPATCH|HIP_|ROC_|ATOM_DUAL_STREAM)' | sed 's/^/K31-DIAG-ARM /' || true
 fi

@@ -114,7 +114,8 @@ def rank_main(rank, seconds, layers, stall, side_ar, port, q):
         torch.distributed.barrier()
 
         steps, t0, last = 0, time.time(), time.time()
-        max_steps = (cap - 1) // layers - 1
+        # whole batches of 32 must stay inside `seen` (an overrun faults the GPU)
+        max_steps = (cap - 1) // layers - 64
         stalled = False
         evs = []
         while time.time() - t0 < seconds and steps < max_steps:
