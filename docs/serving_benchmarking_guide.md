@@ -104,9 +104,12 @@ engine cannot drain, DWDP is enabled, a rank is not ready to capture, a restart 
 already; a held request whose KV was already loaded has given it back by then and recomputes);
 504 the drain missed its deadline (nothing changed); 422 malformed body. **500 with the report
 above** when a capture did not end well: `recaptured` is false and each engine's `status` is
-`"failed"` (the graphs are gone on every rank of every engine, which serve eagerly together;
-`enforce_eager` is not touched), `"wedged"`, or (in a mixed DP wedge) `"refused"`. The service continues after a `"failed"`: call
-`POST /recapture` again to record them again; success clears the state.
+`"failed"` (the graphs are gone on every rank of that engine, which serves eagerly;
+`enforce_eager` is not touched), `"wedged"`, or—in a mixed DP outcome—`"refused"` or `"ok"` for
+unaffected peers. Check the top-level `restart_required` field to know whether service resumed:
+when `restart_required` is `false` (no engine is `"wedged"`), admission reopens and calling
+`POST /recapture` again retries capture (success clears the state); when `restart_required` is
+`true`, the drain hold stays even if another engine reported `"ok"` or `"failed"`.
 `atom:cudagraph_degraded_engines` counts the engines that serve eagerly because of it. Sleep /
 wake keeps its own graph handling, as before: a wake whose capture fails sets `enforce_eager` on
 that runner, which this state does not show and a recapture does not undo (ranks that all run
@@ -115,10 +118,11 @@ eager answer `"eager"`; ranks that disagree refuse, 409).
 One outcome cannot be recovered in process, and the report says `restart_required: true`:
 
 - `wedged` (`/health` 503): a rank or peer did not answer within `capture_timeout` (stuck in a
-  collective its peer left, or an unanswered RPC error), the agreement collective broke, or the
-  H2D publication owner is poisoned (`active` or `failed`, which is `wedged` even at preflight).
-  The drain scope is not left, so the hold stays (the engines cannot exit it cleanly while a rank
-  is stuck); every later call is a 409; restart the process.
+  collective its peer left, or an unanswered RPC error), the agreement collective broke, the
+  H2D publication owner is poisoned (`active` or `failed`, which is `wedged` even at preflight),
+  or post-capture prefix-cache invalidation failed. The drain scope is not left, so the hold
+  stays (the engines cannot exit it cleanly while an engine is wedged); every later call is a
+  409; restart the process.
 
 ### Request models
 
