@@ -5109,7 +5109,7 @@ class ModelRunner:
         self._recapture.voter.vote()
         for group in (get_dp_group(), get_pcp_group()):
             if group.world_size > 1:
-                free = group_min(free, group.cpu_group)
+                free = self._recapture.min_free_bytes(free, group.cpu_group, group_min)
         need = slope * running_tokens * 1.25 + (4 << 30)
         skip = self._recapture.agree_skip_bucket((free >> 30) < (int(need) >> 30))
         if skip:

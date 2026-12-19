@@ -175,12 +175,18 @@ def test_health_is_unavailable_while_a_recapture_left_an_engine_wedged(
     """Wedged engines are held and need a restart; ones that serve eagerly still serve."""
     from fastapi.testclient import TestClient
 
+    from atom.model_engine.recapture import EngineRecapture
+
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     monkeypatch.setattr(
         api_server,
         "engine",
         SimpleNamespace(
-            _recapture=SimpleNamespace(is_wedged=lambda _eng: "wedged" in faults),
-            core_mgr=SimpleNamespace(is_healthy=lambda: True),
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(
+                is_healthy=lambda: True,
+                latest_metrics={i: {"graphs_fault": f} for i, f in enumerate(faults)},
+            ),
         ),
     )
     response = TestClient(api_server.app).get("/health")

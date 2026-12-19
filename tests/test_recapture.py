@@ -1321,8 +1321,12 @@ def test_an_engine_that_serves_eagerly_is_tried_again(monkeypatch):
 # -- what the front end shows ----------------------------------------------------------
 
 
-def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_ones():
+def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_ones(
+    monkeypatch,
+):
     from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
+
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
 
     snapshots = {}
     faults = (None, ("failed", "x"), ("failed", "y"), ("wedged", "z"))
@@ -2134,7 +2138,48 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     )
     with pytest.raises(KeyboardInterrupt, match="ctrl-c with broken collective"):
         model_runner.ModelRunner.recapture_graphs(r_kb_br)
-    assert kb_broken_calls[-1] is False
+    assert kb_broken_calls == [True, True, False]
+
+    # Non-TimeoutError broadcast failure keeps drain hold and reports wedged (not 409).
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
+    mgr_err = _Mgr(fail=RuntimeError("zmq router socket closed"))
+    eng_err = _llm(mgr_err)
+    rep_err = eng_err.recapture()
+    assert rep_err["recaptured"] is False and rep_err["restart_required"] is True
+    assert all(e["status"] == "wedged" for e in rep_err["engines"])
+    assert eng_err._recapture.wedged_scope is not None
+    assert ("reopen",) not in mgr_err.log
+
+    # Mixed failed + refused must NOT downgrade dropped graphs to 409 refusal.
+    mixed_fail_ref = _Mgr(
+        replies=[
+            _ok(0, status="failed", graphs="failed", error="oom"),
+            {
+                "cmd": RECAPTURE_CMD,
+                "result": {
+                    "status": "refused",
+                    "graphs": "unchanged",
+                    "capture_s": 0.0,
+                    "error": "low vram",
+                    "restart_required": False,
+                },
+            },
+        ]
+    )
+    rep_mfr = _llm(mixed_fail_ref).recapture()
+    assert rep_mfr["recaptured"] is False and rep_mfr["restart_required"] is False
+    assert [e["status"] for e in rep_mfr["engines"]] == ["failed", "refused"]
+
+    # Utility aggregation also prioritizes failed over refused when a rank dropped graphs.
+    h_mix = _handler(
+        _engine(_idle()),
+        _Runners(
+            _rank("failed", error="oom"),
+            _rank("refused", error="low", graphs="unchanged"),
+        ),
+    )
+    rep_umix = h_mix._handle_recapture({"args": {}})
+    assert rep_umix["result"]["status"] == "failed"
 
     # Unlisted Exception inside _agree / _max_each converts to _AgreementBroken -> wedged.
     unlisted_coll_world = SimpleNamespace(

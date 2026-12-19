@@ -20,7 +20,7 @@ import uuid
 import numpy as np
 import torch
 
-from atom.distributed.group_agreement import group_agree, group_max_each
+from atom.distributed.group_agreement import group_agree, group_max_each, group_min
 from atom.model_engine.collective_rpc import RpcPayload, RpcResult
 from atom.utils import envs
 from atom.utils.forward_context import reset_forward_context
@@ -58,6 +58,16 @@ class CaptureVoter:
     def _max_each(self, values: tuple[int, ...]) -> tuple[int, ...]:
         try:
             return group_max_each(values, self.group)
+        except Exception as exc:
+            self.agreement_broken = True
+            raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
+        except BaseException:
+            self.agreement_broken = True
+            raise
+
+    def _min(self, value: int, group, min_fn=group_min) -> int:
+        try:
+            return min_fn(value, group)
         except Exception as exc:
             self.agreement_broken = True
             raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
@@ -142,6 +152,14 @@ class RunnerRecapture:
         if self.voter.group is None:
             return skip
         return bool(self.voter._max_each((int(skip),))[0])
+
+    def min_free_bytes(self, free: int, group, min_fn=group_min) -> int:
+        """Minimum free bytes across *group*; during recapture, mark the
+        agreement group broken on failure so `failure_told()` does not issue a
+        mismatched `group_agree` against peers advancing to `agree_skip_bucket`."""
+        if self.voter.group is None:
+            return min_fn(free, group)
+        return self.voter._min(free, group, min_fn)
 
     def check_can_recapture(self, runner) -> None:
         """Preflight device responsiveness, lifecycle residency, and VRAM
@@ -365,7 +383,7 @@ class UtilityRecapture:
                 if r.unanswered or not (r.ok or r.refused_before_writing)
             }
         )
-        status = next(s for s in ("wedged", "refused", "failed", "ok") if s in statuses)
+        status = next(s for s in ("wedged", "failed", "refused", "ok") if s in statuses)
         error = (
             "; ".join(
                 sorted({v["error"] for v in values if v["error"]})
@@ -436,6 +454,8 @@ class EngineRecapture:
         )
 
     def faults(self, engine) -> list[str]:
+        if not envs.ATOM_ENABLE_RECAPTURE:
+            return []
         if self.wedged_scope is not None:
             return ["wedged"] * self._engine_count(engine)
         return [
@@ -473,7 +493,8 @@ class EngineRecapture:
                 engines = [
                     {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
                 ]
-            except TimeoutError as exc:
+            except Exception as exc:
+                logger.exception("recapture broadcast_utility_command_sync failed")
                 engines = [
                     {
                         "engine": i,
@@ -487,7 +508,9 @@ class EngineRecapture:
                 ]
             if any(e["status"] == "wedged" or e["restart_required"] for e in engines):
                 self.wedged_scope = scope.pop_all()
-            elif any(e["status"] == "refused" for e in engines):
+            elif not any(e["status"] == "failed" for e in engines) and any(
+                e["status"] == "refused" for e in engines
+            ):
                 reasons = "; ".join(
                     sorted(
                         {
