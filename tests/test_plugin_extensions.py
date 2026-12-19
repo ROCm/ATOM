@@ -35,20 +35,15 @@ def clean_extension_state(monkeypatch):
     monkeypatch.setattr(
         plugin_prepare, "_CURRENT_FRAMEWORK", plugin_prepare._CURRENT_FRAMEWORK
     )
-    saved_env = {
-        name: os.environ.get(name)
-        for name in ("ATOM_EXTENSIONS", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR")
-    }
-    for name in saved_env:
-        os.environ.pop(name, None)
-    try:
-        yield
-    finally:
-        for name, val in saved_env.items():
-            if val is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = val
+    # Record original presence/values inside pytest's monkeypatch so teardown
+    # restores both initially present AND initially absent env vars (even when
+    # production code mutates os.environ directly during a test).
+    for name in ("ATOM_EXTENSIONS", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"):
+        if name in os.environ:
+            monkeypatch.delenv(name)
+        else:
+            monkeypatch.setenv(name, "")
+            os.environ.pop(name, None)
 
 
 def _point(name, fn, version="1.0"):
@@ -569,6 +564,8 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         model_arch="FakeVllmArch",
         _is_standalone_draft=False,
         is_eagle3_draft_model=False,
+        is_mtp=False,
+        is_eagle3=False,
         _metadata_builder=builder,
     )
     owner._load_and_install_model = types.MethodType(
@@ -673,6 +670,8 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.model = InnerLM()
             self.atom_config = mod_cfg
             self._metadata_builder = None
+            self.is_mtp = False
+            self.is_eagle3 = False
 
     vlm_owner = OuterVLM()
     vlm_owner._load_and_install_model = types.MethodType(
@@ -724,6 +723,8 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.model = ChildLM()
             self.atom_config = inplace_cfg
             self._metadata_builder = None
+            self.is_mtp = False
+            self.is_eagle3 = False
 
     child_owner = OuterChildVLM()
     child_owner._load_and_install_model = types.MethodType(
@@ -794,10 +795,15 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     v41_orig_model = nn.Linear(2, 2, bias=False)
     v41_orig_model.atom_config = v41_atom_cfg
     v41_installed_model = nn.Linear(2, 2, bias=False)
+    v41_builder_sentinel = object()
+    v41_installer_builders = []
     _register_fake_installer(
         monkeypatch,
         "DeepseekV41ForCausalLM",
-        lambda m, c, d, *, metadata_builder=None: v41_installed_model,
+        lambda m, c, d, *, metadata_builder=None: (
+            v41_installer_builders.append(metadata_builder),
+            v41_installed_model,
+        )[1],
     )
     v41_overrides_mod = types.ModuleType("atom.plugin.vllm.v41_core_overrides")
     v41_overrides_mod.apply_v41_eager_break = lambda *a, **kw: None
@@ -815,7 +821,9 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         v41_bridge, "register_deepseek_v41_proxy_layer", lambda *a, **kw: None
     )
     monkeypatch.setattr(
-        v41_bridge, "make_deepseek_v41_metadata_builder", lambda *a, **kw: object()
+        v41_bridge,
+        "make_deepseek_v41_metadata_builder",
+        lambda *a, **kw: v41_builder_sentinel,
     )
     monkeypatch.setattr(
         mw, "_maybe_register_v41_state_checkpoints", lambda *a, **kw: None
@@ -857,13 +865,14 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     assert v41_proxy.atom_v41_owner is v41_wrapper
     v41_wrapper._load_and_install_model(lambda: {"model.weight"})
     assert v41_wrapper.model is v41_installed_model
+    assert v41_installer_builders == [v41_builder_sentinel]
     monkeypatch.setattr(
         v41_bridge, "snapshot_v41_batch", lambda _, page_group=None: object()
     )
     monkeypatch.setattr(
         v41_bridge,
         "bind_deepseek_v41_proxy_cache",
-        lambda m, *_a: (bound_models.append(m), True)[1],
+        lambda m, b, *_a: (bound_models.append((b, m)), True)[1],
     )
     monkeypatch.setattr(
         v41_bridge, "_v41_store_last_steps_decode_keeps", lambda *_: None
@@ -871,7 +880,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     monkeypatch.setattr(
         v41_bridge,
         "_v41_stage_outside_forward",
-        lambda _builder, m, *_a, **_kw: (staged_models.append(m), object())[1],
+        lambda b, m, *_a, **_kw: (staged_models.append((b, m)), object())[1],
     )
     monkeypatch.setattr(
         v41_bridge, "_v41_state_checkpoints_around_forward", lambda *_: None
@@ -881,17 +890,19 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         types.SimpleNamespace(),
         capturing=False,
     )
-    assert bound_models == [v41_installed_model]
-    assert staged_models == [v41_installed_model]
-    assert staged_models[0] is not v41_orig_model
+    assert bound_models == [(v41_builder_sentinel, v41_installed_model)]
+    assert staged_models == [(v41_builder_sentinel, v41_installed_model)]
+    assert staged_models[0][1] is not v41_orig_model
 
-    # 5. EAGLE3 target re-runs _enable_eagle3_target_interface when an installer
-    # replaces self.model so set_aux_hidden_state_layers binds to the installed model.
+    # 5. EAGLE3 target re-runs _enable_eagle3_target_interface and refreshes
+    # real _expose_spec_decode_attrs(refresh=True) on replacement (updating lm_head),
+    # and MTP target refreshes lm_head even on in-place head swap.
     class EagleModel(nn.Module):
         def __init__(self, tag):
             super().__init__()
             self.tag = tag
             self.w = nn.Parameter(torch.zeros(2))
+            self.lm_head = nn.Linear(2, 2, bias=False)
 
         def set_aux_hidden_state_layers(self, layers):
             return (self.tag, layers)
@@ -917,12 +928,18 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         supports_eagle3=True,
         is_eagle3=True,
         is_mtp=False,
+        is_spec_draft_model=False,
         is_dspark=False,
+        lm_head=orig_eagle.lm_head,
+        _WEIGHT_SHARED_ATTRS=mw.ATOMModelBase._WEIGHT_SHARED_ATTRS,
+        _INNER_MODEL_ATTRS=mw.ATOMModelBase._INNER_MODEL_ATTRS,
         set_aux_hidden_state_layers=orig_eagle.set_aux_hidden_state_layers,
     )
-    spec_exposed = []
-    eagle_owner._expose_spec_decode_attrs = lambda: spec_exposed.append(
-        eagle_owner.model
+    eagle_owner._inner_model_chain = types.MethodType(
+        mw.ATOMModelBase._inner_model_chain, eagle_owner
+    )
+    eagle_owner._expose_spec_decode_attrs = types.MethodType(
+        mw.ATOMModelBase._expose_spec_decode_attrs, eagle_owner
     )
     eagle_owner._enable_eagle3_target_interface = types.MethodType(
         mw.ATOMModelBase._enable_eagle3_target_interface, eagle_owner
@@ -931,7 +948,42 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     mw.ATOMModelBase._load_and_install_model(eagle_owner, lambda: {"model.w"})
     assert eagle_owner.model is installed_eagle
     assert eagle_owner.set_aux_hidden_state_layers.__self__ is installed_eagle
-    assert spec_exposed == [installed_eagle]
+    assert eagle_owner.lm_head is installed_eagle.lm_head
+    assert eagle_owner.lm_head is not orig_eagle.lm_head
+
+    # 5b. MTP target with in-place lm_head replacement also refreshes wrapper.lm_head.
+    new_mtp_head = nn.Linear(2, 2, bias=False)
+
+    def inplace_mtp_head(m, c, d, *, metadata_builder=None):
+        m.lm_head = new_mtp_head
+        return m
+
+    _register_fake_installer(monkeypatch, "FakeVllmMtpTarget", inplace_mtp_head)
+    mtp_t_model = EagleModel("mtp_orig")
+    mtp_t_owner = types.SimpleNamespace(
+        model=mtp_t_model,
+        atom_config=types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(architectures=["FakeVllmMtpTarget"])
+        ),
+        _metadata_builder=None,
+        model_arch="FakeVllmMtpTarget",
+        supports_eagle3=False,
+        is_eagle3=False,
+        is_mtp=True,
+        is_spec_draft_model=False,
+        is_dspark=False,
+        lm_head=mtp_t_model.lm_head,
+        _WEIGHT_SHARED_ATTRS=mw.ATOMModelBase._WEIGHT_SHARED_ATTRS,
+        _INNER_MODEL_ATTRS=mw.ATOMModelBase._INNER_MODEL_ATTRS,
+    )
+    mtp_t_owner._inner_model_chain = types.MethodType(
+        mw.ATOMModelBase._inner_model_chain, mtp_t_owner
+    )
+    mtp_t_owner._expose_spec_decode_attrs = types.MethodType(
+        mw.ATOMModelBase._expose_spec_decode_attrs, mtp_t_owner
+    )
+    mw.ATOMModelBase._load_and_install_model(mtp_t_owner, lambda: {"model.w"})
+    assert mtp_t_owner.lm_head is new_mtp_head
 
     # 6. DeepSeek-V4 proxy._atom_v4_bind reads self.model dynamically so
     # post-load model replacement binds the installed model, not the pre-install one.
@@ -1101,19 +1153,21 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
         lambda m: (tbo_rebuilt.append(m), types.SimpleNamespace(model=m))[1],
     )
     rebuilt_processors = []
-    monkeypatch.setattr(
-        base_mod,
-        "LogitsProcessor",
-        lambda config, skip_all_gather=False: (
-            rebuilt_processors.append(skip_all_gather),
-            object(),
-        )[1],
-    )
+    created_processors = []
+
+    def make_logits_proc(config, *, skip_all_gather):
+        rebuilt_processors.append(skip_all_gather)
+        proc = object()
+        created_processors.append(proc)
+        return proc
+
+    monkeypatch.setattr(base_mod, "LogitsProcessor", make_logits_proc)
+    orig_proc = object()
     base_owner = types.SimpleNamespace(
         config=types.SimpleNamespace(),
         model=orig_base,
         logits_head=orig_base.lm_head,
-        logits_processor=object(),
+        logits_processor=orig_proc,
         _logits_skip_all_gather=True,
         atom_tbo_wrapper=types.SimpleNamespace(model=orig_base),
         atom_config=cfg,
@@ -1133,6 +1187,8 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert base_owner.logits_head is base_owner.model.lm_head
     assert base_owner._logits_skip_all_gather is False
     assert rebuilt_processors == [False]
+    assert base_owner.logits_processor is created_processors[-1]
+    assert base_owner.logits_processor is not orig_proc
     assert base_owner.atom_tbo_wrapper.model is base_owner.model
     assert tbo_rebuilt == [base_owner.model]
     assert sglang_seen == [True]
@@ -1162,6 +1218,44 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert rebuilt_processors == []
     assert same_kind_owner.logits_processor is same_kind_proc
     assert same_kind_owner.logits_head is same_kind_owner.model.lm_head
+
+    # 1c. When the installed model switches to compute_logits (skip_all_gather
+    # flips False -> True), LogitsProcessor IS rebuilt with skip_all_gather=True.
+    rebuilt_processors.clear()
+    created_processors.clear()
+    compute_logits_model = types.SimpleNamespace(compute_logits=lambda h: h)
+    _register_fake_installer(
+        monkeypatch,
+        "FakeSglComputeLogits",
+        lambda m, c, d, *, metadata_builder=None: compute_logits_model,
+    )
+    cl_cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["FakeSglComputeLogits"]),
+        enable_dp_attention=False,
+    )
+    cl_orig_proc = object()
+    cl_owner = types.SimpleNamespace(
+        config=types.SimpleNamespace(),
+        model=orig_base,
+        logits_head=orig_base.lm_head,
+        logits_processor=cl_orig_proc,
+        _logits_skip_all_gather=False,
+        atom_tbo_wrapper=None,
+        atom_config=cl_cfg,
+        model_arch="FakeSglComputeLogits",
+        _is_mtp_draft=False,
+    )
+    cl_owner._resolve_logits_head = types.MethodType(
+        base_mod._AtomCausalLMBaseForSglang._resolve_logits_head, cl_owner
+    )
+    cl_owner._rebind_logits_head = types.MethodType(
+        base_mod._AtomCausalLMBaseForSglang._rebind_logits_head, cl_owner
+    )
+    base_mod._AtomCausalLMBaseForSglang.load_weights(cl_owner, [])
+    assert cl_owner._logits_skip_all_gather is True
+    assert rebuilt_processors == [True]
+    assert cl_owner.logits_processor is created_processors[-1]
+    assert cl_owner.logits_processor is not cl_orig_proc
 
     # 2. Qwen4ExpForConditionalGeneration.load_weights with real nn.Module:
     # (a) Flag-off keeps _atom_lm as a non-registering __dict__ alias (no duplicate _modules/state_dict).
@@ -1204,11 +1298,13 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     # returning a different instance refuses loudly at startup (allow_replace=False).
     extensions._loaded["plugin_poc"] = "0.0.0"
     sglang_seen.clear()
+    new_model = nn.Linear(2, 2, bias=False)
     new_head = nn.Linear(2, 2, bias=False)
     new_visual = nn.Linear(2, 2, bias=False)
 
     def inplace_q4_installer(m, c, d, *, metadata_builder=None):
         sglang_seen.append(plugin_prepare.is_sglang())
+        m.model = new_model
         m.lm_head = new_head
         m.visual = new_visual
         return m
@@ -1226,6 +1322,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert loaded == {"loaded.weight"}
     assert "_atom_lm" not in q4_owner._modules
     assert q4_owner._atom_lm is q4_orig
+    assert q4_owner.model is new_model
     assert q4_owner.lm_head is new_head
     assert q4_owner.visual is new_visual
     assert sglang_seen == [True]

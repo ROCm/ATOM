@@ -823,7 +823,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             node = nxt
         return chain
 
-    def _expose_spec_decode_attrs(self) -> None:
+    def _expose_spec_decode_attrs(self, *, refresh: bool = False) -> None:
         """Bridge the extra nesting level between vLLM and ATOM for spec decode.
 
         vLLM reads embed_tokens / embedding / layers at ``wrapper.model.<attr>``
@@ -856,19 +856,19 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         # immediate backbone child, while vLLM's generic MTP proposer expects
         # `embedding` / `lm_head` on the outer model.
         if inner is not None:
-            if not hasattr(model, "embedding") and hasattr(inner, "embed"):
+            if (refresh or not hasattr(model, "embedding")) and hasattr(inner, "embed"):
                 put(model, "embedding", inner.embed)
-            if not hasattr(model, "lm_head") and hasattr(inner, "head"):
+            if (refresh or not hasattr(model, "lm_head")) and hasattr(inner, "head"):
                 put(model, "lm_head", inner.head)
 
         # (1) Mirror backbone attrs onto the outer model, and the head onto self.
         for attr in (*self._WEIGHT_SHARED_ATTRS, "layers"):
-            if not hasattr(model, attr):
+            if refresh or not hasattr(model, attr):
                 holder = first_holder(attr)
                 if holder is not None and holder is not model:
                     put(model, attr, getattr(holder, attr))
 
-        if not hasattr(self, "lm_head"):
+        if refresh or not hasattr(self, "lm_head"):
             holder = first_holder("lm_head")
             if holder is not None:
                 put(self, "lm_head", holder.lm_head)
@@ -1309,8 +1309,8 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             self.model = installed_model
             if getattr(self, "supports_eagle3", False):
                 self._enable_eagle3_target_interface()
-            if getattr(self, "is_mtp", False) or getattr(self, "is_eagle3", False):
-                self._expose_spec_decode_attrs()
+        if self.is_mtp or self.is_eagle3:
+            self._expose_spec_decode_attrs(refresh=True)
         return loaded
 
     def load_weights(
