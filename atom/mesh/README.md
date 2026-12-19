@@ -369,7 +369,7 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
   --tool-call-parser json
 ```
 
-Supported reasoning parsers: `deepseek-r1`, `qwen3`, `qwen3-thinking`, `kimi`, `glm45`, `glm47`, `step3`, `minimax`.  
+Supported reasoning parsers: `deepseek-r1`, `qwen3`, `qwen3-thinking`, `kimi`, `kimi_k3`, `glm45`, `glm47`, `step3`, `minimax` (MiniMax-M2's `<think>`), `minimax_m3` (MiniMax-M3's `<mm:think>`; a MiniMax-M3 model name picks it when none is set).  
 Supported tool parsers: `json`, `python`, `xml`.
 
 #### ATOM gRPC workers

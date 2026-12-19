@@ -128,7 +128,8 @@ pub fn ends_with_partial_token(buffer: &str, token: &str) -> Option<usize> {
         .char_indices()
         .skip(1)
         .map(|(index, _)| index)
-        .find(|&index| buffer.ends_with(&token[..index]))
+        .filter(|&index| buffer.ends_with(&token[..index]))
+        .last()
 }
 
 /// Reset state for the current tool being parsed (used when skipping invalid tools).
@@ -428,6 +429,8 @@ mod tests {
         assert!(ends_with_partial_token("hello <|python_tag|>", "<|python_tag|>").is_none());
         assert!(ends_with_partial_token("", "<|python_tag|>").is_none());
         assert!(ends_with_partial_token("hello world", "<|python_tag|>").is_none());
+        // The longest partial: "]" alone would release "]<".
+        assert_eq!(ends_with_partial_token("a ]<]", "]<]minimax[>["), Some(3));
     }
 
     #[test]
