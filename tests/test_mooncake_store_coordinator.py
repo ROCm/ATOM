@@ -8,6 +8,8 @@ coordinator's policy core on an in-memory hub, a chunk-level fake Store."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from test_mooncake_store_incremental import (  # noqa: F401  # fixtures
     BLOCK,
@@ -31,6 +33,8 @@ from atom.kv_transfer.offload.mooncake_store import coordinated as coordinated_m
 from atom.kv_transfer.offload.mooncake_store import coordinator as coord_mod
 from atom.kv_transfer.offload.mooncake_store.coordinator import CoordinatorCore
 from atom.kv_transfer.offload.mooncake_store.scheduler import prompt_chunk_hashes
+from atom.model_engine.sequence import Sequence
+from atom.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.usefixtures("_offload_cluster", "_incr_env")
 
@@ -2306,3 +2310,148 @@ def test_a_cold_zone_cap_above_one_is_refused(cold_zone, monkeypatch):
     monkeypatch.setenv("ATOM_STORE_COLD_ZONE_MAX_FRAC", "1.5")
     with pytest.raises(ValueError, match="ATOM_STORE_COLD_ZONE_MAX_FRAC"):
         _member(Hub(["p0"], FakeStore()), "p0", blocks=64, tail=0.15)
+
+
+# --- ATOM_STORE_LOSSLESS_EVICT ------------------------------------------------------
+
+
+@pytest.fixture
+def lossless(cold_zone, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_LOSSLESS_EVICT", "1")
+
+
+def _withheld(manager, seq, first, last):
+    kv = manager.kv
+    return [
+        kv.is_withheld(block_id)
+        for block_id in seq.block_table[first * 2 : last * 2]
+        if kv.block(block_id).hash != -1
+    ]
+
+
+def test_lossless_eviction_spends_stored_blocks_and_never_unwritten_ones(lossless):
+    """A held chunk the Store is not known to hold is withheld: the LRU spends
+    the blocks of a stored chunk instead, though they are hotter."""
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=16, tail=0.15)
+    assert p0._coord_lossless
+    unwritten = _finish(p0, m0, list(range(16)))
+    stored = _finish(p0, m0, list(range(100, 116)))
+    assert all(_withheld(m0, unwritten, 0, 2)) and all(_withheld(m0, stored, 0, 2))
+    for digest in _digests(stored, 0, 2):
+        p0._coord_known_stored(digest)  # a SKIP, say
+    assert not any(_withheld(m0, stored, 0, 2))
+    assert m0.kv.num_free == 12
+    _computed(m0, range(200, 248))  # 12 blocks: the vacant 8, then the stored
+    assert all(d in p0._coord_held for d in _digests(unwritten, 0, 2))
+    assert not any(d in p0._coord_held for d in _digests(stored, 0, 2))
+    assert p0.coordinator_stats["evicted_unwritten"] == 0
+    assert (
+        m0.kv.num_free == 0
+        and not m0.can_allocate(
+            Sequence(list(range(300, 308)), BLOCK, sampling_params=SamplingParams())
+        )
+        > 0
+    )
+
+
+def test_lossless_allocation_waits_for_the_write_then_proceeds(lossless):
+    """Only withheld blocks are left: the allocation waits; the zone reports
+    the coldest COLD, the grant writes it, its blocks are released, and the
+    allocation proceeds -- nothing evicted unwritten."""
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    first = _finish(p0, m0, list(range(16)))
+    _finish(p0, m0, list(range(100, 116)))
+    kv = m0.kv
+    assert kv.num_free == 0 and kv.num_withheld_free == 8
+    assert not kv.has_free(4)
+    assert kv.withheld_starved_since is not None
+    for _ in range(4):
+        meta = p0.build_connector_meta()
+        _complete(p0, m0, meta)
+        hub.step()
+        if kv.has_free(4):
+            break
+    assert kv.has_free(4)
+    assert p0.coordinator_stats["written"] >= 2
+    assert not any(_withheld(m0, first, 0, 2))  # the coldest went first
+    assert kv.withheld_waits == 1 and kv.withheld_starved_since is None
+    _computed(m0, range(200, 216))
+    assert p0.coordinator_stats["evicted_unwritten"] == 0
+    assert p0.coordinator_stats["lossless_fallbacks"] == 0
+
+
+def test_lossless_valve_falls_back_to_lru_after_its_wait(lossless, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S", "5")
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    _finish(p0, m0, list(range(16)))
+    _finish(p0, m0, list(range(100, 116)))
+    kv = m0.kv
+    assert not kv.has_free(4)
+    since = kv.withheld_starved_since
+    p0._coord_valve(since + 4.0)
+    assert p0.coordinator_stats["lossless_fallbacks"] == 0
+    kv.withheld_starved_seen = since + 5.5
+    p0._coord_valve(since + 6.0)
+    assert p0.coordinator_stats["lossless_fallbacks"] == 1
+    assert p0.coordinator_stats["lossless_fallback_blocks"] == 8
+    assert kv.has_free(8) and kv.num_withheld_free == 0
+    # A wait nobody asks about any more (seen long ago) fires nothing.
+    _finish(p0, m0, list(range(300, 316)))
+    _finish(p0, m0, list(range(400, 416)))
+    assert not kv.has_free(4)
+    kv.withheld_starved_seen = kv.withheld_starved_since
+    p0._coord_valve(kv.withheld_starved_since + 60.0)
+    assert p0.coordinator_stats["lossless_fallbacks"] == 1
+
+
+def test_lossless_two_servers_write_a_chunk_once(lossless):
+    """Both hold the same unwritten chunks withheld; the coordinator grants
+    one write, answers the other SKIP, and both release them."""
+    hub = Hub(["p0", "p1"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    p1, m1 = _member(hub, "p1", blocks=8, tail=0.15)
+    seqs = [_finish(p, m, list(range(16))) for p, m in ((p0, m0), (p1, m1))]
+    for _ in range(6):
+        for p, m in ((p0, m0), (p1, m1)):
+            _complete(p, m, p.build_connector_meta())
+        hub.step()
+    assert hub.core.stats["writes_confirmed"] == 2  # two chunks, once each
+    for (_p, m), seq in zip(((p0, m0), (p1, m1)), seqs):
+        assert not any(_withheld(m, seq, 0, 2))
+
+
+def test_lossless_reverifies_a_stale_stored_chunk_before_eviction(lossless):
+    """A chunk known stored over `_STORED_TRUST_S` ago may have left the
+    Store since: when it reaches the zone it is withheld and asked of the
+    coordinator again, which probes the Store (SKIP: released; WRITE: put
+    again)."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0", blocks=16, tail=0.15)
+    seq = _finish(p0, m0, list(range(16)))
+    for _ in range(4):
+        _complete(p0, m0, p0.build_connector_meta())
+        hub.step()
+    assert hub.core.stats["writes_confirmed"] == 2
+    assert not any(_withheld(m0, seq, 0, 2))
+    digests = _digests(seq, 0, 2)
+    for digest in digests:
+        p0._coord_stored[digest] = time.monotonic() - coordinated_mod._STORED_TRUST_S
+    p0.build_connector_meta()
+    assert all(_withheld(m0, seq, 0, 2))
+    assert p0.coordinator_stats["stale_stored_reverified"] == 2
+    for _ in range(3):
+        hub.step()
+        _complete(p0, m0, p0.build_connector_meta())
+    assert not any(_withheld(m0, seq, 0, 2))
+
+
+def test_lossless_off_withholds_nothing(cold_zone):
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    assert not p0._coord_lossless
+    _finish(p0, m0, list(range(16)))
+    assert m0.kv.num_withheld_free == 0 and m0.kv.num_free == 8

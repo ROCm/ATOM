@@ -165,6 +165,22 @@ class BlockPool(KVBlockPool):
         # hash moves to the block that adopted it.
         self.blocks_evicted: int = 0
         self.blocks_retired: int = 0
+        # Withheld content (`withhold`): blocks whose content may not be
+        # evicted yet (an external tier holds no copy of it). Such a block
+        # keeps its place in the LRU and stays claimable by hash; `_take_free`
+        # passes over it into `_withheld` (coldest first) instead of taking
+        # it, and it is not counted free. `_withheld_free`: the free ones.
+        # Empty unless an owner withholds.
+        self._withhold: set[int] = set()
+        self._withheld_free: set[int] = set()
+        self._withheld: OrderedDict[int, float] = OrderedDict()
+        # An allocation `has_free` refused that the withheld blocks would have
+        # served: since when, and when last seen (the owner's valve reads
+        # them); and the waits so far.
+        self.withheld_starved_since: float | None = None
+        self.withheld_starved_seen = 0.0
+        self.withheld_waits = 0
+        self.withheld_wait_s = 0.0
 
     # ------------------------------- counts -------------------------------- #
     @property
@@ -174,7 +190,8 @@ class BlockPool(KVBlockPool):
 
     @property
     def num_free(self) -> int:
-        return len(self._free)
+        """Free blocks an allocation may take (withheld ones are not)."""
+        return len(self._free) - len(self._withheld_free)
 
     @property
     def num_used(self) -> int:
@@ -186,7 +203,19 @@ class BlockPool(KVBlockPool):
         return len(self._hash_to_block_id)
 
     def has_free(self, n: int) -> bool:
-        return len(self._free) >= n
+        if not self._withheld_free:
+            return len(self._free) >= n
+        if len(self._free) - len(self._withheld_free) >= n:
+            self._withheld_unstarved()
+            return True
+        if len(self._free) >= n:
+            # The withheld blocks would serve it: a wait on their release.
+            now = monotonic()
+            if self.withheld_starved_since is None:
+                self.withheld_starved_since = now
+                self.withheld_waits += 1
+            self.withheld_starved_seen = now
+        return False
 
     def is_used(self, block_id: int) -> bool:
         return block_id in self._used
@@ -225,8 +254,9 @@ class BlockPool(KVBlockPool):
         return None
 
     def num_cached_free(self) -> int:
-        """Free blocks still holding indexed content (stale entries count)."""
-        return len(self._cached) + len(self._protected)
+        """Free blocks still holding indexed content (stale entries count),
+        withheld ones too."""
+        return len(self._cached) + len(self._protected) + len(self._withheld)
 
     def coldest_cached_ids(
         self, fraction: float, count: int | None = None
@@ -235,19 +265,23 @@ class BlockPool(KVBlockPool):
         coldest first (a dict: ordered, and a set to test against).
 
         In `_take_free` order (cached, then protected), so these are what the
-        allocations past the vacant blocks evict first. Stale entries are
-        skipped; they count toward the size the fraction is taken of.
+        allocations past the vacant blocks evict first; the withheld blocks it
+        passed over (`withhold`) before them. Stale entries are skipped; they
+        count toward the size the fraction is taken of.
         """
         want = (
             int(count)
             if count is not None
-            else math.ceil((len(self._cached) + len(self._protected)) * fraction)
+            else math.ceil(
+                (len(self._cached) + len(self._protected) + len(self._withheld))
+                * fraction
+            )
         )
         tail: dict[int, None] = {}
         if want <= 0:
             self._tail = set()
             return tail
-        for container in (self._cached, self._protected):
+        for container in (self._withheld, self._cached, self._protected):
             for block_id in container:
                 if block_id in self._free and self.blocks[block_id].hash != -1:
                     tail[block_id] = None
@@ -256,6 +290,63 @@ class BlockPool(KVBlockPool):
                         return tail
         self._tail = set(tail)
         return tail
+
+    # ------------------------------ withholding ---------------------------- #
+    def withhold(self, block_id: int) -> None:
+        """Keep `block_id`'s content from eviction until `release_withheld`.
+        Free, it keeps its LRU place and stays claimable by hash, but is
+        neither counted free nor taken for fresh content. Fresh content, or
+        the content leaving the index, ends it."""
+        if self.blocks[block_id].hash == -1:
+            return
+        self._withhold.add(block_id)
+        if block_id in self._free:
+            self._withheld_free.add(block_id)
+
+    def release_withheld(self, block_id: int) -> None:
+        """End `withhold`. One `_take_free` passed over goes to the cold end
+        of the LRU, where it was."""
+        if block_id not in self._withhold:
+            return
+        self._withhold.discard(block_id)
+        self._withheld_free.discard(block_id)
+        released = self._withheld.pop(block_id, None)
+        if released is not None:
+            self._cached[block_id] = released
+            self._cached.move_to_end(block_id, last=False)
+        if not self._withheld_free:
+            self._withheld_unstarved()
+
+    def release_all_withheld(self) -> int:
+        """End every `withhold` (an owner's valve), the coldest first.
+        Returns how many free blocks that gave back."""
+        given = len(self._withheld_free)
+        withheld, self._withheld = self._withheld, OrderedDict()
+        self._withhold.clear()
+        self._withheld_free.clear()
+        for block_id, released in reversed(withheld.items()):
+            self._cached[block_id] = released
+            self._cached.move_to_end(block_id, last=False)
+        self._withheld_unstarved()
+        return given
+
+    def is_withheld(self, block_id: int) -> bool:
+        return block_id in self._withhold
+
+    @property
+    def num_withheld_free(self) -> int:
+        return len(self._withheld_free)
+
+    def _withheld_unstarved(self) -> None:
+        since = self.withheld_starved_since
+        if since is not None:
+            self.withheld_wait_s += max(0.0, self.withheld_starved_seen - since)
+            self.withheld_starved_since = None
+
+    def _drop_withhold(self, block_id: int) -> None:
+        self._withhold.discard(block_id)
+        self._withheld_free.discard(block_id)
+        self._withheld.pop(block_id, None)
 
     def set_evict_journal(self, on: bool) -> None:
         if on and self.evict_journal is None:
@@ -368,6 +459,10 @@ class BlockPool(KVBlockPool):
         self._protected.clear()
         self._reused.clear()
         self._tail.clear()
+        self._withhold.clear()
+        self._withheld_free.clear()
+        self._withheld.clear()
+        self._withheld_unstarved()
         self._vacant = sorted(self._free)
         heapify(self._vacant)
 
@@ -382,6 +477,8 @@ class BlockPool(KVBlockPool):
         block = self.blocks[block_id]
         self._protected.pop(block_id, None)
         self._reused.discard(block_id)
+        if self._withhold:
+            self._drop_withhold(block_id)
         dropped = False
         if block.hash != -1 and self._hash_to_block_id.get(block.hash) == block_id:
             del self._hash_to_block_id[block.hash]
@@ -409,16 +506,16 @@ class BlockPool(KVBlockPool):
             if block_id in self._free and self.blocks[block_id].hash == -1:
                 self._free.discard(block_id)
                 return block_id
-        while self._cached:
-            block_id, _ = self._cached.popitem(last=False)
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                self._free.discard(block_id)
-                return block_id
-        while self._protected:
-            block_id, _ = self._protected.popitem(last=False)
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                self._free.discard(block_id)
-                return block_id
+        withhold = self._withhold
+        for container in (self._cached, self._protected):
+            while container:
+                block_id, released = container.popitem(last=False)
+                if block_id in self._free and self.blocks[block_id].hash != -1:
+                    if block_id in withhold:
+                        self._withheld[block_id] = released  # passed over
+                        continue
+                    self._free.discard(block_id)
+                    return block_id
         return -1
 
     def pop(self) -> int:
@@ -438,6 +535,9 @@ class BlockPool(KVBlockPool):
         self._free.discard(block_id)
         self._cached.pop(block_id, None)
         self._protected.pop(block_id, None)
+        if self._withhold:
+            self._withheld_free.discard(block_id)
+            self._withheld.pop(block_id, None)
         if self._tail:
             self._tail.discard(block_id)  # no longer where it was seen
 
@@ -515,6 +615,8 @@ class BlockPool(KVBlockPool):
             return
         self._used.remove(block_id)
         self._free.add(block_id)
+        if block_id in self._withhold and block.hash != -1:
+            self._withheld_free.add(block_id)
         cold = None
         if self._lease_only:
             # Asked to go cold, and never used since it was taken: the
@@ -692,6 +794,9 @@ class BlockPool(KVBlockPool):
         if source in self._lease_only:
             self._lease_only[destination] = self._lease_only.pop(source)
         self._cold_release.discard(destination)
+        if source in self._withhold:  # used: never in the free sets
+            self._withhold.discard(source)
+            self._withhold.add(destination)
         if source in self._cold_release:
             self._cold_release.discard(source)
             self._cold_release.add(destination)

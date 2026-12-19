@@ -1914,6 +1914,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_COLD_ZONE_MAX_FRAC": lambda: _finite_float_env(
         "ATOM_STORE_COLD_ZONE_MAX_FRAC", 0.5, allow_zero=False
     ),
+    # ATOM_STORE_COORDINATOR members with the cold zone: never evict a block
+    # whose chunk the Store is not known to hold; an allocation waits instead,
+    # at most ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S seconds.
+    "ATOM_STORE_LOSSLESS_EVICT": lambda: _flag_env("ATOM_STORE_LOSSLESS_EVICT", "0"),
+    "ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S": lambda: _finite_float_env(
+        "ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S", 5.0, allow_zero=False
+    ),
     # ATOM_STORE_COORDINATOR members: report each Store lookup that stops short
     # of the prompt, and each failed load, to the coordinator, which logs why
     # the Store missed ([STORE-MISS-ATTRIB]). Log-only; default off.

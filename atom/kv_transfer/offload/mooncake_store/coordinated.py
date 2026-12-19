@@ -182,6 +182,19 @@ class CoordinatedStoreMixin:
         self._coord_zone_max_free = float(envs.ATOM_STORE_COLD_ZONE_MAX_FRAC)
         if self._coord_zone_max_free > 1:
             raise ValueError("ATOM_STORE_COLD_ZONE_MAX_FRAC must be at most 1")
+        # ATOM_STORE_LOSSLESS_EVICT (the cold zone only): the blocks of a held
+        # chunk the Store is not known to hold are withheld from eviction
+        # (`BlockPool.withhold`) until it is; an allocation that only they
+        # could serve waits, at most ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S.
+        self._coord_lossless = (
+            bool(envs.ATOM_STORE_LOSSLESS_EVICT) and self._coord_zone_s is not None
+        )
+        if envs.ATOM_STORE_LOSSLESS_EVICT and not self._coord_lossless:
+            logger.warning(
+                "ATOM_STORE_LOSSLESS_EVICT needs the cold zone "
+                "(ATOM_STORE_COLD_ZONE_S > 0): off"
+            )
+        self._coord_valve_s = float(envs.ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S)
         self._coord_zone_rate = 0.0
         # (time, the pool's blocks_evicted) over the last `_ZONE_RATE_S`.
         self._coord_zone_samples: deque = deque()
@@ -354,6 +367,7 @@ class CoordinatedStoreMixin:
         kv = manager.kv
         parent = None
         counted = True
+        now = time.monotonic()
         for index in range(frontier // chunk):
             blocks = table[index * per_chunk : (index + 1) * per_chunk]
             if len(blocks) < per_chunk:
@@ -396,6 +410,12 @@ class CoordinatedStoreMixin:
                 if parent is not None:
                     self._coord_children.setdefault(parent, set()).add(digest)
                 self._coord_event("add" if counted else "track", digest)
+            stored_at = self._coord_stored.get(digest, -1.0)
+            if self._coord_lossless and (
+                stored_at is None or stored_at < 0 or now - stored_at >= _STORED_TRUST_S
+            ):
+                for block_id in indexed:
+                    kv.withhold(block_id)
             parent = digest
 
     def _coord_hit(self, seq, chunks: int) -> None:
@@ -553,17 +573,32 @@ class CoordinatedStoreMixin:
             for digest, at in list(self._coord_unanswered.items()):
                 if at < expiry:
                     del self._coord_unanswered[digest]
+                    if self._coord_lossless:
+                        # Withheld: reported again, or it waits for the valve.
+                        self._coord_cold.discard(digest)
         outstanding = (
             len(self._coord_unanswered)
             + len(self._coord_to_write)
             + len(self._coord_writing)
         )
+        lossless = self._coord_lossless
         for block_id in tail:
             for digest in list(self._coord_by_block.get(kv.block(block_id).hash, ())):
-                if digest in self._coord_cold or digest not in self._coord_held:
+                if digest not in self._coord_held:
                     continue
+                if digest in self._coord_cold:
+                    if not (lossless and self._coord_stale_stored(digest, now)):
+                        continue
+                    # Its Store copy may have been evicted since it was known
+                    # stored: withheld, and asked of the coordinator again.
+                    self._coord_withhold(digest, True)
+                    self.coordinator_stats["stale_stored_reverified"] += 1
                 if zone:
-                    if outstanding >= budget:
+                    if outstanding >= budget and not (
+                        lossless
+                        and kv.withheld_starved_since is not None
+                        and kv.is_withheld(block_id)
+                    ):
                         # The coldest are reported; the rest stay unreported
                         # (and unclaimed) until the writes catch up.
                         self.coordinator_stats["cold_budget_deferred"] += 1
@@ -628,6 +663,55 @@ class CoordinatedStoreMixin:
     def _coord_known_stored(self, digest: bytes) -> None:
         self._coord_deleted.pop(digest, None)
         self._coord_remember(self._coord_stored, digest, time.monotonic())
+        if self._coord_lossless:
+            self._coord_withhold(digest, False)
+
+    def _coord_withhold(self, digest: bytes, on: bool) -> bool:
+        """ATOM_STORE_LOSSLESS_EVICT: withhold (or release) the blocks of a
+        held chunk. False if it is not held."""
+        held = self._coord_held.get(digest)
+        if held is None:
+            return False
+        kv = self._block_manager.kv
+        for block_hash in held.hashes:
+            block_id = kv.lookup(block_hash)
+            if block_id >= 0:
+                if on:
+                    kv.withhold(block_id)
+                else:
+                    kv.release_withheld(block_id)
+        return True
+
+    def _coord_valve(self, now: float) -> None:
+        """ATOM_STORE_LOSSLESS_EVICT's liveness valve: an allocation the
+        withheld blocks alone could serve has waited
+        ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S: every withhold ends, the LRU
+        evicts as without the switch (`lossless_fallbacks`; their chunks are
+        withheld again when next added)."""
+        kv = self._block_manager.kv
+        since = kv.withheld_starved_since
+        if (
+            since is not None
+            and now - since >= self._coord_valve_s
+            and now - kv.withheld_starved_seen < max(1.0, self._coord_valve_s)
+        ):
+            self.coordinator_stats["lossless_fallbacks"] += 1
+            self.coordinator_stats[
+                "lossless_fallback_blocks"
+            ] += kv.release_all_withheld()
+
+    def _coord_stale_stored(self, digest: bytes, now: float) -> bool:
+        """Answered, known stored only `_STORED_TRUST_S` ago or earlier, and
+        nothing pending for it."""
+        at = self._coord_stored.get(digest, -1.0)
+        return (
+            at is not None
+            and at >= 0
+            and now - at >= _STORED_TRUST_S
+            and digest not in self._coord_unanswered
+            and digest not in self._coord_to_write
+            and digest not in self._coord_writing
+        )
 
     def _coord_trusted(self, digest: bytes, now: float) -> bool:
         """Known stored recently enough to leave unpinned when it turns cold.
@@ -865,6 +949,8 @@ class CoordinatedStoreMixin:
             released, self._coord_release = self._coord_release, []
             self._block_manager.free_leased_blocks(released)
         self._coord_receive(now)
+        if self._coord_lossless:
+            self._coord_valve(now)
         self._coord_scan_cold(tail, now)
         self._coord_emit_writes(now)
         if getattr(self._coord_client, "lost", False):

@@ -411,7 +411,7 @@ class PageUnitCheckpointStore:
         Which checkpoints those are does not change the answer, only how soon
         the loop reaches it, so a future `_next_victim` cannot move this gate.
         """
-        if count <= self.pool.num_free:
+        if self.pool.has_free(count):  # (and a wait on withheld blocks noted)
             return True
         protected = self.lookup(protected_hash) if protected_hash is not None else -1
         shortfall = count - self.pool.num_free

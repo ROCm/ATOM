@@ -376,3 +376,77 @@ class TestEvictionAccounting:
         assert stats["blocks_free_reusable"] == 1
         assert stats["blocks_free"] - stats["blocks_free_reusable"] == 2
         assert stats["blocks_indexed"] == 1
+
+
+class TestWithhold:
+    """`withhold`: content an external tier holds no copy of yet is never
+    spent for fresh content; an allocation it alone could serve waits."""
+
+    def _pool(self):
+        pool = BlockPool(num_blocks=4)
+        for block_id, h in zip(range(4), (10, 11, 12, 13)):
+            published(pool, block_id, h)
+        return pool  # cached, coldest first: 0, 1, 2, 3
+
+    def test_a_withheld_block_is_passed_over_while_another_can_go(self):
+        pool = self._pool()
+        pool.withhold(0)
+        pool.withhold(1)
+        assert pool.num_free == 2 and pool.num_withheld_free == 2
+        assert pool.has_free(2) and not pool.has_free(3)
+        assert pool.pop() == 2  # the coldest it may spend
+        assert pool.lookup(10) == 0 and pool.lookup(11) == 1  # still hits
+        assert list(pool.coldest_cached_ids(0.0, count=3)) == [0, 1, 3]
+        pool.release_withheld(1)  # its content is safe now: it goes next
+        assert pool.pop() == 1
+        assert pool.pop() == 3
+        with pytest.raises(AssertionError):
+            pool.pop()  # only the withheld one is left
+
+    def test_a_withheld_block_is_still_claimed_and_comes_back_withheld(self):
+        pool = self._pool()
+        pool.withhold(0)
+        pool.claim(0)
+        assert pool.num_free == 3 and pool.num_withheld_free == 0
+        pool.free(0)
+        assert pool.num_withheld_free == 1 and pool.num_free == 3
+        pool.allocate(pool.pop())  # 1, not 0
+        assert pool.lookup(10) == 0
+
+    def test_a_wait_on_withheld_blocks_is_timed_and_ends_on_release(self):
+        pool = self._pool()
+        for block_id in range(4):
+            pool.withhold(block_id)
+        assert not pool.has_free(1)
+        assert pool.withheld_starved_since is not None
+        assert pool.withheld_waits == 1
+        assert not pool.has_free(1)
+        assert pool.withheld_waits == 1  # one wait, asked twice
+        pool.release_withheld(2)
+        assert pool.has_free(1)
+        assert pool.withheld_starved_since is None
+        assert pool.pop() == 2
+        assert not pool.has_free(5)  # more than is free at all: no wait
+        assert pool.withheld_starved_since is None
+
+    def test_release_all_ends_every_withhold_coldest_first(self):
+        pool = self._pool()
+        for block_id in range(4):
+            pool.withhold(block_id)
+        assert not pool.has_free(1)
+        assert [pool._take_free()] == [-1]  # passes all four over
+        assert pool.release_all_withheld() == 4
+        assert pool.num_free == 4 and pool.withheld_starved_since is None
+        assert [pool.pop() for _ in range(4)] == [0, 1, 2, 3]
+
+    def test_fresh_content_or_a_lost_index_entry_ends_it(self):
+        pool = self._pool()
+        pool.withhold(0)
+        pool.clear_index()
+        assert not pool.is_withheld(0) and pool.num_free == 4
+        pool = self._pool()
+        pool.withhold(3)
+        pool.allocate(3)  # named: its content goes
+        assert not pool.is_withheld(3)
+        pool.free(3)
+        assert pool.num_withheld_free == 0
