@@ -36,6 +36,18 @@ if [ "${ATOM_DIAG_PREGEMM:-0}" = "1" ] && [ "$TYPE" = "launch" ]; then
   echo "K31-DIAG-PREGEMM $(($(wc -l < "$_k3") - 1)) rows in $_k3"
 fi
 
+# [Diag] ATOM_DIAG_PROBE=1: no server. Launch runs a standalone probe that counts
+# HIP cross-stream waits letting the waiting stream run early (the Kimi DSpark
+# hang's first step), on whichever pool the job lands; every other step is a no-op.
+if [ "${ATOM_DIAG_PROBE:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
+  if [ "$TYPE" = "launch" ]; then
+    echo "K31-PROBE pool pci=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ') amdgpu=$(cat /sys/module/amdgpu/version 2>/dev/null || echo '?') kernel=$(uname -r)"
+    timeout 1500 python3 .github/scripts/diag/k31_barrier_probe.py "${ATOM_DIAG_PROBE_SECONDS:-240}" 16 2>&1 | grep -a -E 'K31-PROBE|Error|error' | head -100 || true
+  fi
+  echo "K31-DIAG-PROBE-ONLY ${TYPE}"
+  exit 0
+fi
+
 print_device_mapping_debug() {
   [ "${ATOM_DEBUG_DEVICE_MAPPING:-0}" = "1" ] || return 0
 
