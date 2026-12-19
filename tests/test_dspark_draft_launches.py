@@ -27,15 +27,14 @@ def _fake_module(monkeypatch, name, **attrs):
 @pytest.fixture
 def env(monkeypatch):
     """gfx1250 TP4 with a k5 context laid out as aiter lays it out."""
-    e = SimpleNamespace(tp=4, gfx="gfx1250", rank=2, ctr_off=0)
+    e = SimpleNamespace(tp=4, gfx="gfx1250", rank=2, ctr_off=0, k5_rows=256)
     hidden = mono.HIDDEN
-    max_rows = 256
-    slot = max_rows * (hidden // 8)
     inbox = [0x10000000 * (i + 1) for i in range(4)]
 
     def group():
+        slot = e.k5_rows * (hidden // 8)
         ctr = inbox[e.rank] + 3 * 4 * slot * 16 + e.ctr_off
-        e.raw = (ctypes.c_uint64 * 8)(e.rank, max_rows, slot, *inbox, ctr)
+        e.raw = (ctypes.c_uint64 * 8)(e.rank, e.k5_rows, slot, *inbox, ctr)
         ca = SimpleNamespace(_k5_ctx=ctypes.addressof(e.raw))
         return SimpleNamespace(
             device_communicator=SimpleNamespace(ca_comm=ca), rank_in_group=e.rank
@@ -51,6 +50,7 @@ def env(monkeypatch):
         monkeypatch, "aiter.jit.utils.chip_info", get_gfx_runtime=lambda: e.gfx
     )
     monkeypatch.setattr(mono, "_info", None)
+    monkeypatch.setattr(mono, "_max_rows", None)
     # an extension provides the three kernel modules
     monkeypatch.setattr(ext_kernels, "_MODULES", {name: name for name in mono._KERNELS})
     monkeypatch.setenv("ATOM_DSPARK_DRAFT_LAUNCHES", "1")
@@ -136,6 +136,45 @@ def test_the_k5_context_is_read_once(env):
     assert (rank, max_rows, slot) == (2, 256, 256 * (mono.HIDDEN // 8))
     env.rank = 1  # a later change of the context is not re-read
     assert mono._k5_info()[3] == 2
+
+
+def _kernels16(monkeypatch, pre_rows=(8, 16), post_blocks=((1, 8), (0, 8), (0, 16))):
+    """The extension's pre / post modules, declaring the row bounds their builds take."""
+    _fake_module(monkeypatch, "dspark_draft.pre", BLOCK_ROWS=pre_rows)
+    _fake_module(
+        monkeypatch, "dspark_draft.post", CTL_BLOCK=dict.fromkeys(post_blocks, 0)
+    )
+
+
+@pytest.mark.parametrize("rows", [9, 14, 16])
+def test_rows16_serves_two_requests_with_the_flag(env, monkeypatch, rows):
+    _kernels16(monkeypatch)
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS16", "1")
+    assert mono.max_rows() == 16
+    assert mono.usable(_layer(), rows, _cache())
+    assert not mono.usable(_layer(), 17, _cache())
+
+
+def test_rows16_off_or_older_kernels_keep_eight(env, monkeypatch):
+    _kernels16(monkeypatch)
+    assert mono.max_rows() == 8  # the flag unset
+    assert not mono.usable(_layer(), 9, _cache())
+    monkeypatch.setattr(mono, "_max_rows", None)
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS16", "1")
+    _kernels16(monkeypatch, pre_rows=(8,))  # a pre kernel with no 16-row build
+    assert mono.max_rows() == 8
+    monkeypatch.setattr(mono, "_max_rows", None)
+    # an MLP launch with no 16-row counter block
+    _kernels16(monkeypatch, post_blocks=((1, 8), (0, 8)))
+    assert mono.max_rows() == 8
+
+
+def test_rows_past_the_k5_context_keep_production(env, monkeypatch):
+    _kernels16(monkeypatch)
+    monkeypatch.setenv("ATOM_DSPARK_DRAFT_ROWS16", "1")
+    env.k5_rows = 8
+    assert mono.usable(_layer(), 8, _cache())
+    assert not mono.usable(_layer(), 9, _cache())
 
 
 def test_poll_errors_reads_every_counter_block(env, monkeypatch):

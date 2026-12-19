@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A DSpark draft layer as persistent launches (gfx1250, TP4, decode blocks of <= 8 rows): two launches around
-the production paged attention.
+"""A DSpark draft layer as persistent launches (gfx1250, TP4, decode blocks of <= 8 rows, <= 16 with
+ATOM_DSPARK_DRAFT_ROWS16 where the extension's kernels take 16): two launches around the production paged attention.
 
 * pre (``dspark_draft.pre``): the fused qkv MXFP8 GEMV, the q / k Gemma RMSNorm, the neox RoPE
   of the first 64 lanes and the per-token fp8 K / V cache writes -- production's qkv GEMM and
@@ -22,7 +22,7 @@ chains (qkv, gate_up: its K quarters, summed in split order); o_proj and down su
 The three kernel modules are an extension's (``ext_kernels``: ``dspark_draft.pre`` / ``post`` / ``pa``).
 
 Served when (``usable``): an extension provides the kernels, gfx1250, TP4 with the k5 one-shot all-reduce
-context, rows 1..8, preshuffled MXFP8
+context, rows 1..``max_rows()``, preshuffled MXFP8
 1x32 linears at the draft's shapes, the fp8 KV cache, the draft's all-reduces folded into its norms
 (``MiniMaxM3DSpark.block_backbone``). Anything else keeps the production path; ATOM_DSPARK_DRAFT_LAUNCHES=0
 keeps it everywhere. Bounded waits count in an error word; ``poll_errors`` reports it.
@@ -55,6 +55,7 @@ _state: dict = (
     {}
 )  # device index -> (post scratch, counters, pre partials, PA scratch, PA counters)
 _info = None
+_max_rows = None
 _calls = 0
 _err_reported = 0
 
@@ -100,6 +101,25 @@ def _k5_info():
     return _info
 
 
+def max_rows() -> int:
+    """The most rows a block takes the launches at: MAX_ROWS, or 16 with ATOM_DSPARK_DRAFT_ROWS16 where the
+    extension's kernels take 16 (the pre launch's ``BLOCK_ROWS``, the post module's counter block for an MLP launch
+    of 16, ``CTL_BLOCK``)."""
+    global _max_rows
+    if _max_rows is None:
+        _max_rows = MAX_ROWS
+        if envs.ATOM_DSPARK_DRAFT_ROWS16 and ext_kernels.registered(*_KERNELS):
+            try:
+                pre, post = _kernel("pre"), _kernel("post")
+            except ImportError:
+                return _max_rows
+            if 16 in getattr(pre, "BLOCK_ROWS", ()) and (0, 16) in getattr(
+                post, "CTL_BLOCK", {}
+            ):
+                _max_rows = 16
+    return _max_rows
+
+
 def _mxfp8(lin, n, k) -> bool:
     return (
         getattr(lin, "native_a8_group_rows", None) == 1
@@ -121,7 +141,7 @@ def usable(layer, rows: int, cache) -> bool:
         not envs.ATOM_DSPARK_DRAFT_LAUNCHES
         or not ext_kernels.registered(*_KERNELS)
         or cache is None
-        or not 0 < rows <= MAX_ROWS
+        or not 0 < rows <= max_rows()
     ):
         return False
     k16, v16, ks16, _vs16 = cache
@@ -144,6 +164,7 @@ def usable(layer, rows: int, cache) -> bool:
         and _mxfp8(mlp.down_proj, HIDDEN, INTER)
         and mlp.swiglu_limit is not None
         and _k5_info() is not None
+        and rows <= _k5_info()[4]  # k5's inbox slots and counters cover the rows
     )
 
 
@@ -202,6 +223,8 @@ def pre_launch(attn, x, x_scale, positions, slots, cache):
         int(positions.dtype == torch.int64),
         int(slots.dtype == torch.int64),
     )
+    if m > MAX_ROWS:
+        spec += (16,)  # block_rows: a workgroup's epilogue takes two rows
     _run_compiled(
         k.launch_draft_pre,
         ptr_arg(x), ptr_arg(u8(x_scale)), ptr_arg(w.weight), ptr_arg(u8(w.weight_scale)),
@@ -413,6 +436,8 @@ def mlp_launch(x, x_scale, mlp, residual, next_norm, fp8_out: bool):
         0,
         16,
     )
+    if m > MAX_ROWS:
+        spec += (16,)  # block_rows: 16 receivers, their own counter block
     _run_compiled(
         k.launch_draft_post,
         ptr_arg(x), ptr_arg(u8(x_scale)), ptr_arg(w1.weight), ptr_arg(u8(w1.weight_scale)),

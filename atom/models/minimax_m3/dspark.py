@@ -821,11 +821,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         """The base block (embed, the layers, ``final_norm``); on a folded
         draft (`agree_draft_fold`: every all-reduce a norm's) each layer as
         two launches where they serve the block (`forward_launches`,
-        `dspark_draft_mono.usable`: gfx1250, TP4, 1..8 rows)."""
+        `dspark_draft_mono.usable`: gfx1250, TP4, 1..8 rows, 16 with
+        ATOM_DSPARK_DRAFT_ROWS16)."""
         if not (
             self.final_norm.fused_allreduce
             and envs.ATOM_DSPARK_DRAFT_LAUNCHES
-            and 0 < input_ids.shape[0] * num_draft <= dspark_draft_mono.MAX_ROWS
+            and 0 < input_ids.shape[0] * num_draft <= dspark_draft_mono.max_rows()
         ):
             return super().block_backbone(input_ids, positions, num_draft)
         hidden = self.embed_block(input_ids, num_draft)
