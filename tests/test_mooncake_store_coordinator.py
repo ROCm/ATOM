@@ -9,6 +9,7 @@ coordinator's policy core on an in-memory hub, a chunk-level fake Store."""
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -3126,3 +3127,169 @@ def test_incr_lookup_touch_leases_on_lookup(monkeypatch, flag, method):
     scheduler._store_lookup.lookup(seq, "l0")
     [client] = clients
     assert {call[0] for call in client.calls} == {method}
+
+
+# --- eviction order: a master that evicts by lease deadline ---------------------
+
+
+class LeaseMaster:
+    """A Mooncake master's eviction order, as lease_eviction_index.h keeps it:
+    a put, a leasing exists or a get sets a key's lease deadline to now + TTL;
+    a probe (batch_probe_key) leaves it. Over capacity, a put evicts expired
+    keys, earliest deadline first; hard-pinned keys and live leases are
+    skipped. Its clock is set by hand (`now`)."""
+
+    can_probe = True
+
+    def __init__(self, capacity, ttl=10.0):
+        self.capacity = int(capacity)
+        self.ttl = float(ttl)
+        self.now = 0.0
+        self.deadline: dict[str, float] = {}
+        self.pinned: set[str] = set()
+        self.evicted: list[str] = []
+        self.calls: list = []
+        self._lock = threading.Lock()
+
+    def put(self, keys):
+        with self._lock:
+            for key in keys:
+                self.deadline[key] = self.now + self.ttl
+            while len(self.deadline) > self.capacity:
+                expired = [
+                    (at, key)
+                    for key, at in self.deadline.items()
+                    if key not in self.pinned and at <= self.now
+                ]
+                if not expired:
+                    break
+                _at, key = min(expired)
+                del self.deadline[key]
+                self.evicted.append(key)
+
+    def exists(self, asked):
+        with self._lock:
+            self.calls.append(("exists", list(asked)))
+            for key in asked:
+                if key in self.deadline:
+                    self.deadline[key] = max(self.deadline[key], self.now + self.ttl)
+            return [int(key in self.deadline) for key in asked]
+
+    def probe(self, asked):
+        with self._lock:
+            self.calls.append(("probe", list(asked)))
+            return [int(key in self.deadline) for key in asked]
+
+    def remove_many(self, keys_, *, force=False):
+        with self._lock:
+            codes = []
+            for key in keys_:
+                codes.append(0 if self.deadline.pop(key, None) is not None else -704)
+            return codes
+
+
+def _keys_of(scheduler, seq):
+    return sorted(_chunk_keys(scheduler, _digests(seq, 0, 2)))
+
+
+def _on_master(scheduler, master):
+    for pool in scheduler._store_lookup._pools:
+        pool.client = master
+
+
+def _wait_exists(master, keys, timeout=5.0):
+    """Until a leasing exists asked every one of `keys` (a touch is async)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with master._lock:
+            asked = {k for m, ks in master.calls if m == "exists" for k in ks}
+        if set(keys) <= asked:
+            return
+        time.sleep(0.005)
+    raise AssertionError("no touch reached the master")
+
+
+def _j5a(monkeypatch, *, touch="0", lookup_touch="0"):
+    """Chunk A is put first, then filler; A is held in HBM and hit (looked up)
+    while every lease runs out, then evicted from HBM on its Store copy (a
+    SKIP). Then newer puts fill the Store past its capacity."""
+    monkeypatch.setenv("ATOM_STORE_TOUCH_ON_EVICT", touch)
+    monkeypatch.setenv("ATOM_STORE_INCR_LOOKUP_TOUCH", lookup_touch)
+    master = LeaseMaster(capacity=8)
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=16)
+    _on_master(p0, master)
+    a = _finish(p0, m0, list(range(16)))
+    a_keys = _keys_of(p0, a)
+    master.put(a_keys)  # t=0: A's write
+    filler = [f"filler-{i}" for i in range(4)]
+    master.now = 1.0
+    master.put(filler)  # t=1: older than anything touched later
+    for step in range(5):  # A hit from HBM and the Store, every lease expiring
+        master.now = 20.0 + 10.0 * step
+        p0._store_lookup.lookup(a, f"hit-{step}")
+    master.now = 80.0
+    for digest in _digests(a, 0, 2):
+        p0._coord_known_stored(digest)  # SKIP: the Store holds it
+    _computed(m0, range(200, 264))  # A leaves HBM on its Store copy
+    assert not any(d in p0._coord_held for d in _digests(a, 0, 2))
+    p0.build_connector_meta()  # (touch on evict: here)
+    if touch == "1":
+        _wait_exists(master, a_keys)
+    master.now = 85.0
+    newer = [f"newer-{i}" for i in range(4)]
+    master.put(newer)  # 10 keys in a Store of 8: two go
+    return p0, master, a, a_keys, filler
+
+
+def test_eviction_order_without_touches_drops_the_reused_prefix_first(monkeypatch):
+    """J5a: probes never move A's rank, so the Store evicts it -- the prefix
+    this server just relied on -- before the older filler."""
+    p0, master, a, a_keys, filler = _j5a(monkeypatch)
+    assert master.evicted == a_keys
+    assert all(key in master.deadline for key in filler)
+    assert {m for m, _ in master.calls} == {"probe"}
+    assert p0._store_lookup.lookup(a, "after") == 0  # a miss now
+
+
+def test_touch_on_evict_keeps_the_released_prefix_and_drops_the_oldest(monkeypatch):
+    p0, master, a, a_keys, filler = _j5a(monkeypatch, touch="1")
+    assert all(key in master.deadline for key in a_keys)
+    assert master.evicted == filler[:2]  # the oldest untouched go first
+    assert p0.coordinator_stats["touches_on_evict"] == 2
+    assert p0._store_lookup.lookup(a, "after") > 0
+
+
+def test_lookup_touch_refreshes_the_rank_of_a_store_hit(monkeypatch):
+    p0, master, a, a_keys, filler = _j5a(monkeypatch, lookup_touch="1")
+    assert "probe" not in {m for m, _ in master.calls}
+    assert all(key in master.deadline for key in a_keys)
+    assert master.evicted == filler[:2]
+    assert p0._store_lookup.lookup(a, "after") > 0
+
+
+def test_touch_on_evict_keeps_an_x1_stored_no_copy_release(on_evict, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_TOUCH_ON_EVICT", "1")
+    master = LeaseMaster(capacity=8)
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    _on_master(p0, master)
+    first = _finish(p0, m0, list(range(16)))
+    _finish(p0, m0, list(range(100, 116)))
+    a_keys = _keys_of(p0, first)
+    master.put(a_keys)  # t=0
+    master.now = 1.0
+    filler = [f"filler-{i}" for i in range(4)]
+    master.put(filler)
+    master.now = 80.0
+    for digest in _digests(first, 0, 2):
+        p0._coord_stored[digest] = time.monotonic()  # known stored, trusted
+    assert not m0.kv.has_free(4)
+    p0.build_connector_meta()  # released with no copy
+    assert p0.coordinator_stats["evict_stored_no_copy"] == 2
+    p0.build_connector_meta()  # touched
+    _wait_exists(master, a_keys)
+    master.now = 85.0
+    master.put([f"newer-{i}" for i in range(4)])
+    assert all(key in master.deadline for key in a_keys)
+    assert master.evicted == filler[:2]
