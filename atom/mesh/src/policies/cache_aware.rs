@@ -86,6 +86,96 @@ use crate::{
     kv_index::PrefixMatchProvider,
 };
 
+/// MESH_ROUTE_LOG=1 (default off): one `mesh_route` INFO line per request
+/// this policy places -- inside the request's `http_request` span, which
+/// carries its `request_id`. Log-only: the choice is the same either way.
+pub(crate) const ROUTE_LOG_ENV: &str = "MESH_ROUTE_LOG";
+
+fn route_log_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var(ROUTE_LOG_ENV).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    });
+    *ON
+}
+
+pub(crate) struct RouteView {
+    /// Characters of the request text.
+    input: usize,
+    /// (worker index, matched chars) of each healthy worker.
+    matches: Vec<(usize, usize)>,
+    /// Every worker's load (in-flight requests), in order.
+    loads: Vec<usize>,
+}
+
+/// The `mesh_route` line's fields (also what the tests read).
+pub(crate) fn route_line(
+    request_id: &str,
+    workers: &[Arc<dyn Worker>],
+    selected: Option<usize>,
+    decision: &RouteDecision,
+    seen: &RouteView,
+) -> String {
+    let rate = |matched: usize| {
+        if seen.input == 0 {
+            0.0
+        } else {
+            matched as f64 / seen.input as f64
+        }
+    };
+    let best = seen.matches.iter().max_by_key(|(_, matched)| *matched);
+    let reason = match decision.branch {
+        "affinity" => "cache_match",
+        "imbalanced" => "balance",
+        "relocate" => "smallest_tree",
+        other => other,
+    };
+    let chosen = selected.map_or("none", |index| workers[index].url());
+    let (best_url, best_matched) = best.map_or(("none", 0), |&(index, matched)| {
+        (workers[index].url(), matched)
+    });
+    let rates = seen
+        .matches
+        .iter()
+        .map(|&(index, matched)| format!("{}={:.3}", workers[index].url(), rate(matched)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let loads = workers
+        .iter()
+        .zip(&seen.loads)
+        .map(|(worker, load)| format!("{}={}", worker.url(), load))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "request_id={request_id} chosen={chosen} reason={reason} branch={} \
+         best={best_url} best_rate={:.3} best_matched_chars={best_matched} \
+         input_chars={} rates=[{rates}] loads=[{loads}]",
+        decision.branch,
+        rate(best_matched),
+        seen.input,
+    )
+}
+
+fn log_route(
+    info: &SelectWorkerInfo<'_>,
+    workers: &[Arc<dyn Worker>],
+    selected: Option<usize>,
+    decision: &RouteDecision,
+    seen: &RouteView,
+) {
+    // The enclosing `http_request` span carries the request_id the router
+    // resolved; a client-supplied x-request-id is echoed here too.
+    let header_id = info
+        .headers
+        .and_then(|headers| headers.get("x-request-id"))
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-");
+    tracing::info!(
+        target: "mesh_route",
+        "[MESH-ROUTE] {}",
+        route_line(header_id, workers, selected, decision, seen)
+    );
+}
+
 fn make_tree_key(pool: &str, model: &str) -> String {
     format!("{}::{}", pool, model)
 }
@@ -396,11 +486,7 @@ impl CacheAwarePolicy {
             provider.on_routed(tokens, worker);
         }
     }
-}
-
-#[async_trait]
-impl LoadBalancingPolicy for CacheAwarePolicy {
-    async fn select_with_decision(
+    async fn select_inner(
         &self,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
@@ -520,6 +606,51 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         }
     }
 
+    /// MESH_ROUTE_LOG: each healthy worker's prefix match (matched chars,
+    /// rate) for this request, and every worker's load, as the choice sees them.
+    fn route_view(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo<'_>) -> RouteView {
+        let text = info.request_text.unwrap_or("");
+        let healthy = get_healthy_worker_indices(workers);
+        let tree = healthy.first().and_then(|&first| {
+            let key = tree_key_for_worker(workers[first].as_ref());
+            self.trees.get(&key).map(|entry| entry.value().clone())
+        });
+        let input = text.chars().count();
+        let matches = healthy
+            .iter()
+            .map(|&index| {
+                let url = workers[index].url();
+                let matched = tree.as_ref().map_or(0, |tree| {
+                    tree.prefix_match_among(text, &[url]).matched_char_count
+                });
+                (index, matched)
+            })
+            .collect();
+        RouteView {
+            input,
+            matches,
+            loads: workers.iter().map(|w| w.load()).collect(),
+        }
+    }
+}
+
+#[async_trait]
+impl LoadBalancingPolicy for CacheAwarePolicy {
+    async fn select_with_decision(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, RouteDecision) {
+        // MESH_ROUTE_LOG (log-only): what the choice saw, before it updates
+        // the tree with this request.
+        let seen = route_log_enabled().then(|| self.route_view(workers, info));
+        let (selected, decision) = self.select_inner(workers, info).await;
+        if let Some(seen) = seen {
+            log_route(info, workers, selected, &decision, &seen);
+        }
+        (selected, decision)
+    }
+
     fn on_request_complete(&self, worker_url: &str, success: bool) {
         // Could track success rates per worker for more intelligent routing
         if !success {
@@ -598,6 +729,102 @@ mod tests {
                 "a repeated prefix must keep landing on its cached worker"
             );
         }
+    }
+
+    fn route_test_workers() -> Vec<Arc<dyn Worker>> {
+        (0..2)
+            .map(|i| {
+                Arc::new(
+                    BasicWorkerBuilder::new(format!("http://p{i}:8000"))
+                        .worker_type(WorkerType::Prefill {
+                            bootstrap_port: None,
+                        })
+                        .model_id("m")
+                        .build(),
+                ) as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_route_log_does_not_change_routing() {
+        // `select_with_decision` (which logs under MESH_ROUTE_LOG) and the
+        // bare choice place the same request stream alike.
+        let texts = [
+            "conversation a turn one",
+            "conversation b turn one",
+            "conversation a turn one and two",
+            "conversation c",
+            "conversation b turn one and two",
+            "conversation a turn one and two and three",
+        ];
+        let config = CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        };
+        let (logged, bare) = (
+            CacheAwarePolicy::with_config(config.clone()),
+            CacheAwarePolicy::with_config(config),
+        );
+        let workers = route_test_workers();
+        logged.init_workers(&workers);
+        bare.init_workers(&workers);
+        for text in texts {
+            let info = SelectWorkerInfo {
+                request_text: Some(text),
+                ..Default::default()
+            };
+            let seen = logged.route_view(&workers, &info);
+            let (a, da) = logged.select_with_decision(&workers, &info).await;
+            let (b, db) = bare.select_inner(&workers, &info).await;
+            assert_eq!((a, da.branch), (b, db.branch), "{text}");
+            let line = route_line("rid-1", &workers, a, &da, &seen);
+            assert!(
+                line.starts_with("request_id=rid-1 chosen=http://p"),
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_route_line_names_the_choice_the_best_match_and_the_loads() {
+        let workers = route_test_workers();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        policy.init_workers(&workers);
+        let text = "a long shared prefix of one conversation";
+        let info = SelectWorkerInfo {
+            request_text: Some(text),
+            ..Default::default()
+        };
+        let first = policy.select_worker(&workers, &info).await.unwrap();
+        workers[1 - first].increment_load();
+        let seen = policy.route_view(&workers, &info);
+        let (selected, decision) = policy.select_inner(&workers, &info).await;
+        let line = route_line("rid-7", &workers, selected, &decision, &seen);
+        let holder = workers[first].url();
+        let other = workers[1 - first].url();
+        assert!(
+            line.contains(&format!("chosen={holder} reason=cache_match")),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("best={holder} best_rate=1.000")),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("best_matched_chars={}", text.len())),
+            "{line}"
+        );
+        assert!(line.contains(&format!("{holder}=1.000")), "{line}");
+        assert!(line.contains(&format!("{other}=0.000")), "{line}");
+        assert!(line.contains(&format!("{other}=1")), "{line}"); // its load
+        assert!(
+            line.contains(&format!("input_chars={}", text.len())),
+            "{line}"
+        );
     }
 
     #[test]
