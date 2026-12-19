@@ -13,7 +13,15 @@ and a running Store is named by
 * ``ATOM_TEST_MOONCAKE_STORE_RDMA_DEVICE`` (optional) -- an RDMA device to use
   instead of TCP; the test then sets ``MC_NUM_QP_PER_EP=1`` for itself;
 * ``ATOM_TEST_MOONCAKE_STORE_LOCAL_HOSTNAME`` (optional) -- this host's
-  reachable address, when ``ATOM_HOST_IP`` does not give it.
+  reachable address, when ``ATOM_HOST_IP`` does not give it;
+* the P/D tiers (optional, ``protocol`` ``hip``):
+  ``ATOM_TEST_MOONCAKE_STORE_LOCAL_SEGMENT_GIB`` (the worker's own DRAM),
+  ``ATOM_TEST_MOONCAKE_STORE_PAIRED_SEGMENTS`` (comma-separated HBM owners,
+  all paired with this GPU), ``ATOM_TEST_MOONCAKE_STORE_SPILL_SEGMENTS``
+  (comma-separated DRAM owners on another tray, through the device relay of
+  ``ATOM_TEST_MOONCAKE_STORE_RELAY_MIB`` MiB, default 64). The master needs
+  ``MC_MASTER_STRICT_PREFERRED_SEGMENTS=1``; every chunk must land on the
+  first of those tiers, in that order, that has room, and nowhere else.
 
 The worker is the real one -- dense or M3 PAGE codec, block GPU connector, a transfer
 pool registered in HBM, the startup probe -- with only the TP group faked.
@@ -61,6 +69,19 @@ _MASTER = os.environ.get("ATOM_TEST_MOONCAKE_STORE_MASTER", "")
 _METADATA = os.environ.get("ATOM_TEST_MOONCAKE_STORE_METADATA", "")
 _RDMA_DEVICE = os.environ.get("ATOM_TEST_MOONCAKE_STORE_RDMA_DEVICE", "")
 _LOCAL_HOSTNAME = os.environ.get("ATOM_TEST_MOONCAKE_STORE_LOCAL_HOSTNAME", "")
+
+
+def _names(variable: str) -> list[str]:
+    return [n.strip() for n in os.environ.get(variable, "").split(",") if n.strip()]
+
+
+_LOCAL_SEGMENT_GIB = int(
+    os.environ.get("ATOM_TEST_MOONCAKE_STORE_LOCAL_SEGMENT_GIB", "") or "0"
+)
+_PAIRED = _names("ATOM_TEST_MOONCAKE_STORE_PAIRED_SEGMENTS")
+_SPILL = _names("ATOM_TEST_MOONCAKE_STORE_SPILL_SEGMENTS")
+_RELAY_MIB = int(os.environ.get("ATOM_TEST_MOONCAKE_STORE_RELAY_MIB", "") or "64")
+_TIERED = bool(_LOCAL_SEGMENT_GIB or _PAIRED or _SPILL)
 
 
 def _skip_reason() -> str:
@@ -111,6 +132,15 @@ def _config():
     }
     if _LOCAL_HOSTNAME:
         extra["mooncake_store.local_hostname"] = _LOCAL_HOSTNAME
+    if _TIERED:
+        extra["mooncake_store.protocol"] = "hip"
+        extra["mooncake_store.rdma_devices"] = ""
+        extra["mooncake_store.local_segment_gib"] = _LOCAL_SEGMENT_GIB
+        if _PAIRED:
+            extra["mooncake_store.paired_segments"] = [list(_PAIRED)]
+        if _SPILL:
+            extra["mooncake_store.spill_segments"] = list(_SPILL)
+            extra["mooncake_store.relay_mib"] = _RELAY_MIB
     return SimpleNamespace(
         kv_transfer_config={
             "kv_connector": "mooncake_store",
@@ -308,6 +338,18 @@ def test_kv_round_trip_through_the_store(monkeypatch, layout):
                     ), f"{name}.{field} differs after the Store round trip"
         assert worker._pool.quarantined("save") == 0
         assert worker._pool.quarantined("load") == 0
+        if _TIERED:
+            # Only on the segments the puts named, the first with room
+            # first: never a segment reached over the NIC.
+            tiers = worker._client.preferred_segments()
+            desc = worker._client._store.batch_get_replica_desc(stored_keys)
+            landed = [
+                replica.get_memory_descriptor().buffer_descriptor.transport_endpoint
+                for key in stored_keys
+                for replica in desc[key]
+            ]
+            assert set(landed) <= set(tiers), f"chunks on {landed}, tiers {tiers}"
+            assert landed[0] == tiers[0], f"chunks on {landed}, tiers {tiers}"
     finally:
         client = worker._client
         if client is not None:

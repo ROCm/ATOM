@@ -137,6 +137,7 @@ Four rules carry the module:
 | `mooncake_store/pool.py` | `TransferSlotPool` named for the Mooncake Store. |
 | `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake gave up on, which every client of the Store checks before it loads. |
 | `mooncake_store/scheduler.py`, `mooncake_store/worker.py` | `mooncake_store` scheduler (lookups across the Store pools, the taint marker, read-lease renewal) and worker (NIC selection, Mooncake groups, RDMA-aware slot settlement, the taint marker, startup probe). |
+| `mooncake_store/store_owner.py` | A Store owner, one DRAM (per NUMA node) or HBM (per GPU) segment under a fixed `host:port` name, strict device relay; see "P/D tiers" below. |
 
 The engine-side counterpart of the state tier lives outside this directory:
 `atom/model_engine/state_offload.py` holds `StateOffloadIndex`, which applies the
@@ -719,12 +720,18 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.pools` | -- | Per-NIC pools instead, as a JSON object: `{"rdma0": {"master": "h:p", "metadata": "<url>"}, ...}`. A worker uses its NIC's pool; needs the `rdma` protocol. |
 | `mooncake_store.owner_rdma_devices` | `""` | Without pools, a worker whose NIC is listed here is refused. |
 | `mooncake_store.rdma_devices` | `""` | NIC override: one for every GPU, or one per local GPU ordinal. Default: the GPU's NIC in the PCI tree. |
-| `mooncake_store.protocol` | `rdma` | Worker transfer protocol (`rdma` or `tcp`). Lookups always use tcp. |
+| `mooncake_store.protocol` | `rdma` | Worker transfer protocol (`rdma`, `tcp` or `hip`; `hip` installs Mooncake's tcp and HIP transports, the latter over UALink between trays). Lookups always use tcp. |
 | `mooncake_store.local_hostname` | `ATOM_HOST_IP` / route IP | This host's reachable address for the Store clients. |
 | `mooncake_store.chunk_tokens` | 256 | Tokens per Store object; a multiple of the KV block size. |
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
+| `mooncake_store.local_segment_gib` | 0 | GiB of the worker's own pinned DRAM it mounts as a Store segment and puts its keys on first: a copy inside the process (GPU DMA), no NIC. |
+| `mooncake_store.spill_segments` | `[]` | Segments (`host:port`, a JSON list) a put falls back to, in this order, after the worker's local segment: the decode tray's DRAM owners (see "P/D tiers" below). Off rdma they need `relay_mib`, else the bytes would cross the NIC. |
+| `mooncake_store.paired_segments` | `[]` | Device segments paired with the worker's GPU: entry i (a `host:port` or a list of them) for the worker on local GPU ordinal i (mod the entries). HBM slices on the decode instance's GPUs, reached over UALink directly. Tried before the local segment; `hip` only. |
+| `mooncake_store.paired_first` | true | With paired segments: false tries the worker's local segment first, then its paired ones. |
+| `mooncake_store.relay_mib` | 0 | MiB of HBM on the worker's GPU for Mooncake's device relay (`hip` only), which moves a key between this GPU and another tray's DRAM over UALink, strictly: never the NIC. At least two slots; held back from the KV budget. |
+| `mooncake_store.relay_slot_mib` | 16 | The relay's slot size, MiB: the largest piece one relay request moves. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
@@ -754,6 +761,67 @@ python -m atom.entrypoints.openai_server --model <model> --kv-cache-dtype fp8 ..
 The atomesh launcher (`MOONCAKE_STORE=1`, `.github/scripts/atomesh/pd_server_atom.sh`)
 starts the masters and owners, sizes and binds them to NUMA nodes, and builds
 this worker config.
+
+### P/D tiers: local DRAM, decode DRAM and decode HBM (MI455X)
+
+In a 1P1D deployment (MiniMax-M3.1: P = PP2 x TP1, D = DP4 x EP4, on two trays
+of one UALink vPOD) the prefill workers' Store can span three tiers, and no
+byte crosses a NIC. Each put names its segments in order
+(`ReplicateConfig.preferred_segments`); a get reads a key wherever it lives,
+over that segment's path:
+
+```
+paired  P HBM <-> UALink <-> D HBM slice                          HIP transport
+local   P HBM <-> P DRAM, inside the worker (local_segment_gib)   GPU DMA
+spill   P HBM <-> P GPU <-> UALink <-> D GPU <-> D DRAM           device relay
+```
+
+Only the instances' own GPUs may serve: under the agentic rules the prefill
+tray's GPUs that PP2 leaves out stay idle, their HBM included.
+
+- **Owners.** `python -m atom.kv_transfer.offload.mooncake_store.store_owner`
+  in the decode container, after the decode server, with the prefill's master
+  and metadata server and a fixed `--port` (a segment's name is its
+  `host:port`):
+  - a DRAM owner per NUMA node (`--numa`; on MI455X trays the GPUs hang off
+    node 1, so list that owner first): it pins its segment
+    (`MC_STORE_PIN_MEMORY_MAX_BYTES`) and serves the relay on
+    `--relay-devices` (default: every GPU, in turn) with `--relay-mib` each;
+  - an HBM owner per lending decode GPU (`--hbm-device`): its segment is
+    fabric-exportable memory of that GPU (`MC_STORE_SEGMENT_DEVICE`), taken
+    from the decode's own KV capacity.
+
+  Each prints `STORE_OWNER_READY segment=... memory=dram|hbm:<gpu>` once
+  mounted and closes on SIGTERM. Lower the decode server's
+  `gpu_memory_utilization` by any HBM it lends and by the relay's staging.
+- **Prefill.** `mooncake_store.protocol` `hip`, `local_segment_gib`, the HBM
+  slices in `paired_segments` (e.g. `[["d:17820", "d:17822"], ["d:17821",
+  "d:17823"]]` gives the PP2 worker on GPU 0 D GPUs 0 and 2), `relay_mib` and
+  the DRAM owners in `spill_segments`. The worker sets
+  `MC_STORE_DEVICE_RELAY_*`: staging on its own GPU only, its HBM transfer
+  pool as the relay's device source (`DEVICE_SOURCE`), and `STRICT`, under
+  which a transfer to another host's DRAM goes through the relay or fails
+  with `UNAVAILABLE_IN_CURRENT_MODE` (-1011); it refuses either switch off.
+- **Master.** `--strict_preferred_segments` (or
+  `MC_MASTER_STRICT_PREFERRED_SEGMENTS=1` in the master's environment): the
+  first named segment that is mounted and has room takes the key; one not mounted (an owner not up
+  yet, restarted or gone) is passed over; a key no named segment fits fails
+  rather than land elsewhere. First fit, with no migration between tiers.
+- **Order.** Start the owners before prefill traffic: a client keeps what it
+  learned of a peer for 30 s.
+- **Copy workers.** With a local segment, the worker's own replicas are GPU
+  copies inside the process (Mooncake's LOCAL_MEMCPY). Mooncake runs one copy
+  worker unless `MC_STORE_MEMCPY_WORKERS` is set, which keeps copy tasks in
+  submission order; 2 lets a save's put and a load's get copy at once.
+- **Mooncake build.** The tiers need ordered strict placement, the strict
+  relay, device segments and tiered batches on top of the device relay this
+  image builds (see the PR that added this section for the commit). Without
+  them only the local segment and a single spill segment work, non-strictly.
+- **Status.** CPU: `tests/test_mooncake_store_spill_master.py` runs the
+  placement against a real master and, with `ATOM_TEST_MOONCAKE_RELAY=1`, the
+  spill path through the relay's CPU test mode, strict and from device
+  buffers. GPU: see `tests/test_mooncake_store_offload_gpu_e2e.py`'s tier
+  mode.
 
 ### Deployment notes
 

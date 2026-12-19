@@ -1180,3 +1180,31 @@ def test_a_segment_gather_is_built_on_the_stream_that_reads_it(monkeypatch):
     transfer.pack_segments([1, 2], sizes, None)
     transfer.pack_segments([3, 4], sizes, None)  # cached: built once
     assert events == [("enter", "pack"), ("prepare",), ("exit", "pack")]
+
+
+def test_a_checkpoint_image_takes_the_workers_tiers(k3_worker, monkeypatch):
+    # A state image (K3's KDA state, M3's draft window ring) is a put like a KV
+    # chunk: with P/D tiers it names the same segments, in the same order, and
+    # stays in its checkpoint's group.
+    monkeypatch.setattr(
+        store_client,
+        "_new_tiered_config",
+        lambda group_ids, segments: SimpleNamespace(
+            group_ids=None if group_ids is None else list(group_ids),
+            preferred_segments=list(segments),
+        ),
+    )
+    worker, backend, store = k3_worker()
+    worker._client.lead_segments = ("10.0.0.3:17820",)
+    worker._client.spill_segments = ("10.0.0.3:17811", "10.0.0.3:17810")
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [5, 2], on_source_released=lambda: None)
+    assert store.put_preferred[-1] == [
+        "10.0.0.3:17820",
+        "10.0.0.3:17811",
+        "10.0.0.3:17810",
+    ]
+    assert store.put_group_ids[-1] == [codec._group(0xABC)]
+    assert codec.get(0xABC, 3)
+    assert torch.equal(backend.slots[3, 0], backend.units[5])
+    assert torch.equal(backend.slots[3, 1], backend.units[2])

@@ -16,6 +16,8 @@ dense offload's; this package adds the transport:
 * ``client`` -- a pure zero-copy Store client;
 * ``pool`` -- the registered transfer slots, in HBM;
 * ``scheduler`` -- Store lookups and the requests the workers receive;
+* ``store_owner`` -- a Store owner on another tray (DRAM or one GPU's HBM),
+  for the P/D tiers;
 * ``worker`` -- windowed put/get through the pool, and the startup probe.
 
 Registered with the KV connector factory in ``atom.kv_transfer.offload``.
