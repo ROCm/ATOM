@@ -240,6 +240,13 @@ WHOLE_PREFIX_BYTES = 1 << 20
 # whole-prefix copy while still admitting high row-change fractions (60%-100%)
 # whenever active context width is well below `columns`.
 PLAN_MAX_CHANGED_FRACTION = 0.5
+# Empirical E2E per-byte cost slope of a planned upload (`gather_rows` +
+# `scatter_packed_rows`) relative to a contiguous whole-prefix copy, measured
+# on MI355X. Although non-contiguous `gather_rows` touches ~2x the planned
+# bytes on the host (read + write), PCIe H2D and GPU scatter overlap give an
+# effective ~1.6x end-to-end slope, so a plan beats whole-prefix iff
+# `whole_bytes - PLAN_BYTE_COST_FACTOR * planned_bytes >= min_saved`.
+PLAN_BYTE_COST_FACTOR = 1.6
 # Minimum PCIe H2D byte savings required to emit a `RowPlan` (amortizes fixed
 # `RowPlan` CPU/kernel overhead). Capped at `WHOLE_PREFIX_BYTES // 2` so tests
 # that lower `WHOLE_PREFIX_BYTES` (e.g. to 0) scale the floor automatically.
@@ -433,10 +440,11 @@ class TrackedBlockTableState(BlockTableState):
         transfer byte budget (`PLAN_MAX_CHANGED_FRACTION`) and yields enough
         net H2D savings (`MIN_PLAN_SAVED_BYTES`) over the whole prefix.
 
-        Because non-contiguous `gather_rows` + `scatter_packed_rows` costs
-        ~1.6x per byte of a contiguous whole-prefix copy plus ~20 us fixed
-        overhead, a plan beats whole-prefix iff
-        ``whole_bytes - 1.6 * planned_bytes >= min_saved``."""
+        Because non-contiguous `gather_rows` + `scatter_packed_rows` has an
+        effective per-byte slope of `PLAN_BYTE_COST_FACTOR` (~1.6x on MI355X)
+        over a contiguous whole-prefix copy plus ~20 us fixed overhead, a plan
+        beats whole-prefix iff
+        ``whole_bytes - PLAN_BYTE_COST_FACTOR * planned_bytes >= min_saved``."""
         itemsize = self.cpu.itemsize
         whole_bytes = count * self.cpu.shape[1] * itemsize
         planned_bytes = rows * width * itemsize
@@ -445,7 +453,7 @@ class TrackedBlockTableState(BlockTableState):
         min_saved = min(MIN_PLAN_SAVED_BYTES, WHOLE_PREFIX_BYTES // 2)
         if not min_saved:
             return True
-        return whole_bytes - 1.6 * planned_bytes >= min_saved
+        return whole_bytes - PLAN_BYTE_COST_FACTOR * planned_bytes >= min_saved
 
     def _changed_within_budget(self, count, changed):
         """Fast O(1) byte-budget check for ``changed`` rows written by `prepare`."""

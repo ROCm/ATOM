@@ -18,9 +18,16 @@ import torch
 
 from atom.model_engine.sequence import new_block_table
 from atom.utils import CpuGpuBuffer
+from atom.utils import block_tables as _block_tables
 from atom.utils.block_tables import block_table_state
 from atom.utils.h2d import PublicationError, PublicationOwner, RowPlan, gather_rows
 from tests.block_table_churn import decode_churn, ids
+
+# Capture the unmodified production defaults before the autouse fixture runs.
+_DEFAULT_WHOLE_PREFIX_BYTES = _block_tables.WHOLE_PREFIX_BYTES
+_DEFAULT_PLAN_MAX_CHANGED_FRACTION = _block_tables.PLAN_MAX_CHANGED_FRACTION
+_DEFAULT_MIN_PLAN_SAVED_BYTES = _block_tables.MIN_PLAN_SAVED_BYTES
+_DEFAULT_PLAN_BYTE_COST_FACTOR = _block_tables.PLAN_BYTE_COST_FACTOR
 
 
 @pytest.fixture(autouse=True)
@@ -901,6 +908,57 @@ def test_savings_floor_falls_back_to_whole_prefix(monkeypatch):
 
     # 15 of 40 full-width rows: 37.5% <= 80% budget and net savings
     # (1280 - 1.6 * 480 = 512 KiB) >= 512 KiB -> emits RowPlan.
+    for i in range(15):
+        rows[i][0] = 300 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is not None and len(group.plan.rows) == 15
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+
+def test_default_row_plan_thresholds_and_byte_budget(monkeypatch):
+    """Pin the real production defaults (1 MiB, 512 KiB, 0.5, 1.6) and verify
+    the byte-budget boundaries without overriding `PLAN_MAX_CHANGED_FRACTION`."""
+    assert _DEFAULT_WHOLE_PREFIX_BYTES == 1 << 20
+    assert _DEFAULT_MIN_PLAN_SAVED_BYTES == 512 << 10
+    assert _DEFAULT_PLAN_MAX_CHANGED_FRACTION == 0.5
+    assert _DEFAULT_PLAN_BYTE_COST_FACTOR == 1.6
+
+    # Undo only the autouse fixture so the real module defaults govern staging.
+    monkeypatch.setattr(
+        _block_tables, "WHOLE_PREFIX_BYTES", _DEFAULT_WHOLE_PREFIX_BYTES
+    )
+    monkeypatch.setattr(
+        _block_tables,
+        "PLAN_MAX_CHANGED_FRACTION",
+        _DEFAULT_PLAN_MAX_CHANGED_FRACTION,
+    )
+
+    # 128K-context / 16-token-page rows (8192 int32 = 32 KiB/row).
+    columns, count = 8192, 40
+    table, device, group, state = _setup(count, columns)
+    assert state.plain_rows == 32  # 32 * 32 KiB == 1 MiB == WHOLE_PREFIX_BYTES
+    rows = [new_block_table(list(range(1, columns + 1))) for _ in range(count)]
+
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.publish()
+    # Quiet step (4 rows) enters tracking under the real defaults.
+    for i in range(4):
+        rows[i][0] = 100 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert state.gpu_tracked is table.gpu and group.publish()
+
+    # 16 of 40 full-width rows: 40% <= 50%, but net savings
+    # 1280 - 1.6 * 512 = 460.8 KiB < 512 KiB -> falls back to whole prefix.
+    for i in range(16):
+        rows[i][0] = 200 + i
+    state.prepare(rows, pad_to=count).stage(count, group)
+    assert group.plan is None
+    assert group.publish()
+    np.testing.assert_array_equal(device[:count], table.np[:count])
+
+    # 15 of 40 full-width rows: 37.5% <= 50% and net savings
+    # 1280 - 1.6 * 480 = 512 KiB >= 512 KiB -> emits RowPlan.
     for i in range(15):
         rows[i][0] = 300 + i
     state.prepare(rows, pad_to=count).stage(count, group)
