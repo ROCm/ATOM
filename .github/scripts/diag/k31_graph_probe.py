@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""[Diag] Minimal repro attempt (v4): early-passed fork barriers in a replayed graph.
+"""[Diag] Minimal repro attempt (v5): early-passed fork barriers in a replayed graph.
 
 In the Kimi DSpark server the side stream's barrier has been passed early at the
 first fork of a captured graph: the side queue is idle, the host has just
 written the main stream's fork marker and the side barrier, and the main stream
 is still ~100 packets (4-5 ms) behind. This probe builds that shape without
-ATOM: a graph whose main stream starts with a few milliseconds of work, then
-LAYERS fork/join pairs (main matmul + post, side waits for it, side matmul),
-replayed with a host sync after every replay. The fork/join waits are the HIP
-fence of atom/model_ops/stream_fence.py in mode 3, so an early pass is counted
-and its barrier is read back (dep value, posting queue position) instead of
-hanging. One process per GPU, no collectives.
+ATOM: a graph whose main stream starts with PROLOGUE_MS of chained matmuls, then
+LAYERS MoE-like forks: main posts, the side stream waits for it and runs a
+"shared expert" matmul while main runs a "routed" matmul, then main joins and
+adds the side result. Replayed with a host sync after every replay. The fork/join
+waits are the HIP fence of atom/model_ops/stream_fence.py in mode 3, so an early
+pass is counted and its barrier is read back (dep value, posting queue position)
+instead of hanging. One process per GPU, no collectives.
+
+v4 had no main-stream work in parallel with the side chain. hipGraph replay
+assigns queues by DAG shape, not by capture stream, so the whole v4 graph ran on
+one queue with no cross-queue barrier to pass early.
 
 usage: k31_graph_probe.py SECONDS [LAYERS] [PROLOGUE_MS] [GAP_US]
 """
@@ -59,37 +64,40 @@ def run(rank: int, seconds: float, layers: int, prologue_ms: float, gap_us: int)
     alt = torch.cuda.Stream()
     a = torch.randn(4096, 4096, device=dev, dtype=torch.bfloat16)
     b = torch.randn(4096, 4096, device=dev, dtype=torch.bfloat16)
-    big = torch.randn(8192, 8192, device=dev, dtype=torch.bfloat16)
+    b2 = torch.randn(4096, 4096, device=dev, dtype=torch.bfloat16)
     side_in = torch.randn(512, 4096, device=dev, dtype=torch.bfloat16)
 
-    # size the prologue: how many big matmuls make PROLOGUE_MS
+    # size the prologue: how many chained a@b matmuls make PROLOGUE_MS
     for _ in range(3):
-        big @ big  # library init and tuning out of the timing
+        a @ b  # library init and tuning out of the timing
     torch.cuda.synchronize()
     t = time.time()
     for _ in range(20):
-        big @ big
+        a @ b
     torch.cuda.synchronize()
     per = (time.time() - t) / 20 * 1e3
     n_pro = max(1, round(prologue_ms / per))
 
     def body():
-        x = big
-        for _ in range(n_pro):
-            x = big @ big  # main runs ahead of nothing: side has to wait for it
+        cur = torch.cuda.current_stream()  # the capture stream inside torch.cuda.graph
         y = a
+        for _ in range(n_pro):
+            y = y @ b  # main runs ahead of nothing: the side has to wait for it
         for _ in range(layers):
             y = (y @ b).clamp_(-1, 1)
             slot = sf._new_slot()
             slot.post_fork()
-            alt.wait_stream(torch.cuda.current_stream())
+            alt.wait_stream(cur)
             with torch.cuda.stream(alt):
                 slot.wait_fork()
-                side_in @ b
+                s = side_in @ b  # shared expert
                 slot.post_join()
-            torch.cuda.current_stream().wait_stream(alt)
+            r = (y @ b2).clamp_(-1, 1)  # routed experts, in parallel with the side
+            cur.wait_stream(alt)
             slot.wait_join()
-        return x, y
+            r[: s.shape[0]] += s
+            y = r
+        return y
 
     body()  # warm up kernels outside capture
     torch.cuda.synchronize()
@@ -116,7 +124,7 @@ def run(rank: int, seconds: float, layers: int, prologue_ms: float, gap_us: int)
     torch.cuda.synchronize()
     v = sf._hlog.tolist()
     print(
-        f"K31-PROBE-CAR rank={rank} v4 graph layers={layers} prologue_ms={prologue_ms}"
+        f"K31-PROBE-CAR rank={rank} v5 graph layers={layers} prologue_ms={prologue_ms}"
         f" (x{n_pro} of {per:.2f} ms) gap_us={gap_us} replays={replays}"
         f" forks={v[0]} missing={v[1]} joins={v[8]} join_early={v[9]} wrong=0",
         flush=True,

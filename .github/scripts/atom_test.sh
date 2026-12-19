@@ -34,7 +34,7 @@ if [ -n "${ATOM_DIAG_MI350X_ONLY:-}${ATOM_DUAL_STREAM_DEVICE_FENCE:-}${ATOM_DIAG
   echo "K31-DIAG-HOST dmi: $(for _f in sys_vendor product_name product_version bios_vendor bios_version board_vendor board_name; do printf '%s=%s; ' "$_f" "$(cat /sys/class/dmi/id/$_f 2>/dev/null)"; done)"
   echo "K31-DIAG-HOST cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2) x$(nproc) hv=$(grep -m1 -o hypervisor /proc/cpuinfo 2>/dev/null) numa=$(ls -d /sys/devices/system/node/node* 2>/dev/null | wc -l) cmdline: $(cat /proc/cmdline 2>/dev/null)"
   # Arm knobs: graph queue count (HIP) and the K3 dual-stream MoE bound.
-  env | grep -E '^(DEBUG_HIP_|AMD_DIRECT_DISPATCH|HIP_|ROC_|ATOM_DUAL_STREAM)' | sed 's/^/K31-DIAG-ARM /' || true
+  env | grep -E '^(DEBUG_HIP_|AMD_DIRECT_DISPATCH|HIP_|ROC_|ATOM_DUAL_STREAM|ATOM_DIAG_COH)' | sed 's/^/K31-DIAG-ARM /' || true
 fi
 if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
   _dids=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ')
@@ -152,6 +152,21 @@ if [ "$TYPE" == "launch" ]; then
   fi
   SERVER_PORT_ARGS=("--server-port" "$ATOM_SERVER_PORT")
   print_device_mapping_debug
+  # [Diag] ATOM_DIAG_COH_SHIM=flush|dummy: LD_PRELOAD k31_coh_shim into the server. flush
+  # writes every host signal reset and every new AQL packet back to DRAM (clflush) before
+  # the doorbell; dummy does the same calls and fences on a private line (timing control).
+  if [ -n "${ATOM_DIAG_COH_SHIM:-}" ]; then
+    _shim_cc=$(command -v /opt/rocm/llvm/bin/clang gcc cc 2>/dev/null | head -1)
+    if "$_shim_cc" -O2 -shared -fPIC -o /tmp/k31_coh_shim.so .github/scripts/diag/k31_coh_shim.c \
+        -Wl,--version-script=.github/scripts/diag/k31_coh_shim.map -ldl -lpthread; then
+      export K31_SHIM_MODE="$ATOM_DIAG_COH_SHIM"
+      export LD_PRELOAD="/tmp/k31_coh_shim.so${LD_PRELOAD:+:$LD_PRELOAD}"
+      echo "K31-DIAG-SHIM built with $_shim_cc mode=$K31_SHIM_MODE: $(nm -D --defined-only /tmp/k31_coh_shim.so 2>/dev/null | grep -c hsa_) hsa symbols"
+    else
+      echo "K31-DIAG-SHIM build failed with ${_shim_cc:-no compiler}"
+      exit 1
+    fi
+  fi
   echo ""
   echo "========== ATOM server command =========="
   echo "PYTHONUNBUFFERED=1 $RTL_CMD python -m atom.entrypoints.openai_server --model $MODEL_PATH ${SERVER_PORT_ARGS[@]} $PROFILER_ARGS ${EXTRA_ARGS[@]}"

@@ -1,0 +1,8 @@
+ROCR_1 {
+  global:
+    hsa_queue_create;
+    hsa_signal_store_relaxed;
+    hsa_signal_silent_store_relaxed;
+    hsa_signal_store_screlease;
+  local: *;
+};
