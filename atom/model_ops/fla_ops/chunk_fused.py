@@ -328,7 +328,7 @@ def chunk_fused_fwd_kernel_vk(
         )
 
         # Compose o_c: inter-chunk + intra-chunk causal, both scaled by 1/sqrt(K).
-        b_o = b_o * scale + tl.dot(b_A.to(b_u.dtype), b_u) * scale
+        b_o = b_o * scale + tl.dot((b_A * scale).to(b_u.dtype), b_u)
 
         # Write the chunk's output to HBM.
         _p_o_0 = (i_t * BT) + tl.arange(0, BT)
