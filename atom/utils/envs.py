@@ -1921,6 +1921,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S": lambda: _finite_float_env(
         "ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S", 5.0, allow_zero=False
     ),
+    # With ATOM_STORE_LOSSLESS_EVICT: the most of the usable blocks withheld.
+    "ATOM_STORE_LOSSLESS_MAX_WITHHELD_FRAC": lambda: _finite_float_env(
+        "ATOM_STORE_LOSSLESS_MAX_WITHHELD_FRAC", 0.25, allow_zero=False
+    ),
     # ATOM_STORE_COORDINATOR members: report each Store lookup that stops short
     # of the prompt, and each failed load, to the coordinator, which logs why
     # the Store missed ([STORE-MISS-ATTRIB]). Log-only; default off.

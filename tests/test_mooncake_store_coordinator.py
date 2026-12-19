@@ -2319,6 +2319,7 @@ def test_a_cold_zone_cap_above_one_is_refused(cold_zone, monkeypatch):
 @pytest.fixture
 def lossless(cold_zone, monkeypatch):
     monkeypatch.setenv("ATOM_STORE_LOSSLESS_EVICT", "1")
+    monkeypatch.setenv("ATOM_STORE_LOSSLESS_MAX_WITHHELD_FRAC", "1")  # tiny pools
 
 
 def _withheld(manager, seq, first, last):
@@ -2383,28 +2384,40 @@ def test_lossless_allocation_waits_for_the_write_then_proceeds(lossless):
     assert p0.coordinator_stats["lossless_fallbacks"] == 0
 
 
-def test_lossless_valve_falls_back_to_lru_after_its_wait(lossless, monkeypatch):
+def test_lossless_valve_releases_the_coldest_half_and_does_not_flap(
+    lossless, monkeypatch
+):
+    """A wait of ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S releases the coldest
+    half of the withheld blocks, and nothing new is withheld for twice the
+    wait: the valve cannot release and re-withhold at once. A smaller
+    allocation served meanwhile does not end the wait; a stale wait (nobody
+    asks any more) fires nothing."""
     monkeypatch.setenv("ATOM_STORE_LOSSLESS_EVICT_MAX_WAIT_S", "5")
     hub = Hub(["p0"], FakeStore())
     p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
-    _finish(p0, m0, list(range(16)))
+    first = _finish(p0, m0, list(range(16)))
     _finish(p0, m0, list(range(100, 116)))
     kv = m0.kv
     assert not kv.has_free(4)
     since = kv.withheld_starved_since
+    assert not kv.has_free(1) and kv.withheld_starved_since == since
     p0._coord_valve(since + 4.0)
     assert p0.coordinator_stats["lossless_fallbacks"] == 0
     kv.withheld_starved_seen = since + 5.5
     p0._coord_valve(since + 6.0)
     assert p0.coordinator_stats["lossless_fallbacks"] == 1
-    assert p0.coordinator_stats["lossless_fallback_blocks"] == 8
-    assert kv.has_free(8) and kv.num_withheld_free == 0
-    # A wait nobody asks about any more (seen long ago) fires nothing.
-    _finish(p0, m0, list(range(300, 316)))
-    _finish(p0, m0, list(range(400, 416)))
-    assert not kv.has_free(4)
-    kv.withheld_starved_seen = kv.withheld_starved_since
-    p0._coord_valve(kv.withheld_starved_since + 60.0)
+    assert p0.coordinator_stats["lossless_fallback_blocks"] == 4
+    assert kv.has_free(4) and kv.num_withheld_free == 4
+    assert not any(_withheld(m0, first, 0, 2))  # the coldest went
+    # Paused: what finishes now is not withheld (no flap).
+    p0._coord_withhold_paused_until = time.monotonic() + 10.0
+    paused = _finish(p0, m0, list(range(300, 316)))
+    assert not any(_withheld(m0, paused, 0, 2))
+    # A wait nobody asks about any more fires nothing.
+    p0._coord_withhold_paused_until = 0.0
+    kv.withheld_starved_since = 0.0
+    kv.withheld_starved_seen = 0.0
+    p0._coord_valve(60.0)
     assert p0.coordinator_stats["lossless_fallbacks"] == 1
 
 
@@ -2523,3 +2536,49 @@ def test_shared_leases_one_budget_split_and_a_silent_coordinator(monkeypatch):
     p0._incr_keepalive(now + 100.0)  # no grant for 99 s
     assert p0.incremental_stats["lease_grant_stale_rounds"] == 1
     assert rounds[-1] <= granted and str(late.id) not in rounds[-1]
+
+
+def test_lossless_writes_every_withheld_chunk_beyond_the_zone(lossless, monkeypatch):
+    """A3a: the zone covers 2 blocks of 32 withheld. Every withheld chunk
+    still gets its COLD (in withhold order, within the put budget), its
+    write lands, its blocks are released, and an allocation needing all of
+    them proceeds within a few steps."""
+    monkeypatch.setattr(coordinated_mod, "_ZONE_MIN_CHUNKS", 1)
+    monkeypatch.setenv("ATOM_STORE_COLD_ZONE_MAX_FRAC", "0.05")
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=32, tail=0.15)
+    seqs = [_finish(p0, m0, list(range(i * 100, i * 100 + 16))) for i in range(8)]
+    kv = m0.kv
+    assert kv.num_withheld_free == 32 and kv.num_free == 0
+    assert kv.num_free - kv.num_reusable_free >= 0  # no negative vacancy
+    assert not kv.has_free(16)
+    for step in range(8):
+        meta = p0.build_connector_meta()
+        _complete(p0, m0, meta)
+        hub.step()
+        if kv.has_free(16):
+            break
+    assert kv.has_free(16), (step, kv.num_withheld_free)
+    assert p0.coordinator_stats["cold_beyond_zone"] > 0
+    assert p0.coordinator_stats["evicted_unwritten"] == 0
+    assert p0.coordinator_stats["lossless_fallbacks"] == 0
+    assert any(not any(_withheld(m0, seq, 0, 2)) for seq in seqs[2:])
+
+
+def test_lossless_withholds_at_most_its_bound(lossless, monkeypatch):
+    """ATOM_STORE_LOSSLESS_MAX_WITHHELD_FRAC: past the bound the coldest
+    withheld blocks are spent as without the switch (lossless_overflow), so
+    the free blocks past it are always allocatable."""
+    monkeypatch.setenv("ATOM_STORE_LOSSLESS_MAX_WITHHELD_FRAC", "0.25")
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=32, tail=0.15)
+    for i in range(8):
+        _finish(p0, m0, list(range(i * 100, i * 100 + 16)))
+    kv = m0.kv
+    p0._coord_tick(time.monotonic(), None)  # sets the bound
+    assert kv.withhold_limit == 8
+    assert kv.num_withheld_free == 32 and kv.num_free == 32 - 8
+    assert kv.num_free - kv.num_reusable_free >= 0
+    _computed(m0, range(5000, 5000 + 24 * 4))  # 24 blocks
+    assert kv.withheld_overflow == 24
+    assert kv.num_free == 0 and kv.num_withheld_free == 8

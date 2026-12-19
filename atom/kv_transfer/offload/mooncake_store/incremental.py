@@ -1791,7 +1791,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                     "[STORE-COORD-MEMBER] held=%d cold=%d pins=%d to_write=%d "
                     "writing=%d known_stored=%d oldest_grant_s=%.0f "
                     "cold_zone_blocks=%d evict_rate=%.0f/s withheld_free=%d "
-                    "evict_waits=%d evict_wait_s=%.1f %s",
+                    "evict_waits=%d evict_wait_s=%.1f lossless_overflow=%d %s",
                     len(self._coord_held),
                     len(self._coord_cold),
                     len(self._coord_pins),
@@ -1804,6 +1804,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                     getattr(kv, "num_withheld_free", 0),
                     getattr(kv, "withheld_waits", 0),
                     getattr(kv, "withheld_wait_s", 0.0),
+                    getattr(kv, "withheld_overflow", 0),
                     " ".join(
                         f"{k}={v}" for k, v in sorted(self.coordinator_stats.items())
                     ),

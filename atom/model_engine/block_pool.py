@@ -179,8 +179,17 @@ class BlockPool(KVBlockPool):
         # them); and the waits so far.
         self.withheld_starved_since: float | None = None
         self.withheld_starved_seen = 0.0
+        # The smallest allocation the wait refused: one at least that large
+        # served ends it (a small one served meanwhile does not).
+        self._withheld_starved_n = 0
         self.withheld_waits = 0
         self.withheld_wait_s = 0.0
+        # At most this many free blocks are withheld (None: no bound): past
+        # it the coldest withheld ones are spent as without withholding
+        # (`withheld_overflow`), so free blocks past the bound are always
+        # allocatable.
+        self.withhold_limit: int | None = None
+        self.withheld_overflow = 0
 
     # ------------------------------- counts -------------------------------- #
     @property
@@ -190,8 +199,15 @@ class BlockPool(KVBlockPool):
 
     @property
     def num_free(self) -> int:
-        """Free blocks an allocation may take (withheld ones are not)."""
-        return len(self._free) - len(self._withheld_free)
+        """Free blocks an allocation may take (withheld ones, up to
+        `withhold_limit`, are not)."""
+        return len(self._free) - self._withheld_count()
+
+    def _withheld_count(self) -> int:
+        """Free blocks withheld from allocation now: `withhold_limit` bounds it."""
+        count = len(self._withheld_free)
+        limit = self.withhold_limit
+        return count if limit is None else min(count, limit)
 
     @property
     def num_used(self) -> int:
@@ -204,16 +220,22 @@ class BlockPool(KVBlockPool):
 
     def has_free(self, n: int) -> bool:
         if not self._withheld_free:
+            if self.withheld_starved_since is not None and len(self._free) >= n:
+                self._withheld_unstarved()
             return len(self._free) >= n
-        if len(self._free) - len(self._withheld_free) >= n:
-            self._withheld_unstarved()
+        if len(self._free) - self._withheld_count() >= n:
+            if n >= self._withheld_starved_n:
+                self._withheld_unstarved()
             return True
         if len(self._free) >= n:
-            # The withheld blocks would serve it: a wait on their release.
+            # The withheld blocks would serve it: a wait on their writes.
             now = monotonic()
             if self.withheld_starved_since is None:
                 self.withheld_starved_since = now
+                self._withheld_starved_n = n
                 self.withheld_waits += 1
+            else:
+                self._withheld_starved_n = min(self._withheld_starved_n, n)
             self.withheld_starved_seen = now
         return False
 
@@ -231,9 +253,13 @@ class BlockPool(KVBlockPool):
         vacant blocks remain this is slack, and once they are gone every
         allocation spends one of these. `num_free - num_reusable_free` is the
         vacant count, which is the number that actually has to reach zero
-        before `blocks_evicted` can start moving.
+        before `blocks_evicted` can start moving. Withheld blocks are neither
+        (`withhold`): they are content no allocation may take yet.
         """
-        return len(self._cached) + len(self._protected)
+        if not self._withheld_free:
+            return len(self._cached) + len(self._protected)
+        cached = len(self._cached) + len(self._protected) + len(self._withheld)
+        return max(0, min(self.num_free, cached - self._withheld_count()))
 
     def next_reusable_release(self) -> float | None:
         """Release time of the cached block `_take_free` spends next, or None.
@@ -328,6 +354,36 @@ class BlockPool(KVBlockPool):
             self._cached[block_id] = released
             self._cached.move_to_end(block_id, last=False)
         self._withheld_unstarved()
+        return given
+
+    def release_coldest_withheld(self, count: int) -> int:
+        """End the `withhold` of the `count` coldest withheld free blocks (an
+        owner's valve): those `_take_free` passed over first, back at the cold
+        end, then the coldest still in the LRU. Returns how many."""
+        given, taken = 0, []
+        while self._withheld and given < count:
+            block_id, released = self._withheld.popitem(last=False)
+            self._withhold.discard(block_id)
+            if block_id in self._withheld_free:
+                self._withheld_free.discard(block_id)
+                given += 1
+            taken.append((block_id, released))
+        for block_id, released in reversed(taken):
+            self._cached[block_id] = released
+            self._cached.move_to_end(block_id, last=False)
+        if given < count and self._withheld_free:
+            # Not passed over yet: the coldest still in the LRU (one walk;
+            # a valve's, not an allocation's).
+            for container in (self._cached, self._protected):
+                for block_id in container:
+                    if given >= count:
+                        break
+                    if block_id in self._withheld_free:
+                        self._withheld_free.discard(block_id)
+                        self._withhold.discard(block_id)
+                        given += 1
+        if given:
+            self._withheld_unstarved()
         return given
 
     def is_withheld(self, block_id: int) -> bool:
@@ -507,13 +563,24 @@ class BlockPool(KVBlockPool):
                 self._free.discard(block_id)
                 return block_id
         withhold = self._withhold
+        limit = self.withhold_limit
+        if limit is not None:
+            # Past the bound: the coldest withheld goes first, as it would have.
+            while self._withheld and len(self._withheld_free) > limit:
+                block_id, _ = self._withheld.popitem(last=False)
+                if block_id in self._free and self.blocks[block_id].hash != -1:
+                    self.withheld_overflow += 1
+                    self._free.discard(block_id)
+                    return block_id
         for container in (self._cached, self._protected):
             while container:
                 block_id, released = container.popitem(last=False)
                 if block_id in self._free and self.blocks[block_id].hash != -1:
                     if block_id in withhold:
-                        self._withheld[block_id] = released  # passed over
-                        continue
+                        if limit is None or len(self._withheld_free) <= limit:
+                            self._withheld[block_id] = released  # passed over
+                            continue
+                        self.withheld_overflow += 1
                     self._free.discard(block_id)
                     return block_id
         return -1
