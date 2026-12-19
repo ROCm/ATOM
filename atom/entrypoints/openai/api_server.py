@@ -1110,14 +1110,16 @@ def _mooncake_producer_endpoint(cfg, sub: dict[str, Any]) -> dict[str, Any]:
 def _early_handoff_endpoint() -> dict[str, Any] | None:
     """This P's chunked-transfer endpoint when it can answer early, else None:
     flag off, no Mooncake producer, multi-node DP, or a core manager that does
-    not learn the DP rank at dispatch (front-end workers, DisaggCoreManager)."""
+    not learn the DP rank at dispatch (e.g. DisaggCoreManager)."""
     if _early_handoff_endpoint_cache:
         return _early_handoff_endpoint_cache[0]
+    cfg = getattr(engine, "config", None)
+    if cfg is None:
+        return None
     endpoint = None
-    cfg = engine.config
     if (
         envs.ATOM_PD_EARLY_HANDOFF
-        and engine.core_mgr.reports_dp_rank
+        and getattr(engine.core_mgr, "reports_dp_rank", False)
         and not cfg.parallel_config.is_multinode_dp
     ):
         sub = _mooncake_connector(cfg, "kv_producer")

@@ -314,9 +314,7 @@ class FrontendHub:
                     for seq in seqs:
                         seq.stream_callback = callback
                     call_id = bytes(parts[3].buffer) if len(parts) >= 4 else None
-                    early_ids = (
-                        pickle.loads(parts[4].buffer) if len(parts) >= 5 else ()
-                    )
+                    early_ids = pickle.loads(parts[4].buffer) if len(parts) >= 5 else ()
                     listener = self._get_early_listener() if early_ids else None
                     if listener is not None:
                         for tid in early_ids:
@@ -342,7 +340,7 @@ class FrontendHub:
                                 rep = pickle.dumps(
                                     (exc, None), protocol=pickle.HIGHEST_PROTOCOL
                                 )
-                            except Exception:
+                            except Exception:  # noqa: BLE001
                                 rep = pickle.dumps(
                                     (ValueError(str(exc)), None),
                                     protocol=pickle.HIGHEST_PROTOCOL,

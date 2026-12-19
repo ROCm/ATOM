@@ -499,6 +499,7 @@ def test_pd_early_handoff_across_four_frontend_workers():
         }
         workers[2].add_request([s_cancel])
         workers[2].early_answers().forget("xfer-cancelled")
+        assert "xfer-cancelled" not in workers[2]._early_waiting
         wait_until(
             lambda: "xfer-cancelled" not in listener._waiting,
             "hub listener to drop forgotten transfer_id",
@@ -517,6 +518,6 @@ def test_pd_early_handoff_across_four_frontend_workers():
         for w in workers:
             w.close()
         hub.close()
-        listener._socket.close(linger=0)
+        listener.close()
         if sender._socket is not None:
             sender._socket.close(linger=0)
