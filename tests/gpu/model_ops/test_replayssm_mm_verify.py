@@ -21,7 +21,6 @@ H, HV, D, CAP = 16, 48, 128, 16  # Qwen3.8-Flash-Next GDN, TP1
 
 def _step(n, window, cursors, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    bf16 = {"dtype": torch.bfloat16, "device": "cuda"}
     slots = n + 2
     lens = [window - (i % 2) if window > 2 else window for i in range(n)]
     t = sum(lens)
@@ -29,16 +28,24 @@ def _step(n, window, cursors, seed=0):
     write_pos[1 : n + 1] = torch.tensor(cursors, dtype=torch.int32, device="cuda")
     state = {
         "ckpt": torch.randn(slots, HV, D, D, device="cuda", generator=g) * 0.05,
-        "buf_k": (torch.randn(slots, HV, CAP, D, device="cuda", generator=g) * 0.1).to(torch.bfloat16),
-        "buf_u": (torch.randn(slots, HV, CAP, D, device="cuda", generator=g) * 0.1).to(torch.bfloat16),
+        "buf_k": (torch.randn(slots, HV, CAP, D, device="cuda", generator=g) * 0.1).to(
+            torch.bfloat16
+        ),
+        "buf_u": (torch.randn(slots, HV, CAP, D, device="cuda", generator=g) * 0.1).to(
+            torch.bfloat16
+        ),
         "buf_g": -torch.rand(slots, HV, CAP, device="cuda", generator=g) * 0.1,
     }
     inputs = {
         "q": torch.randn(1, t, H, D, device="cuda", generator=g).to(torch.bfloat16),
         "k": torch.randn(1, t, H, D, device="cuda", generator=g).to(torch.bfloat16),
-        "v": (torch.randn(1, t, HV, D, device="cuda", generator=g) * 0.1).to(torch.bfloat16),
+        "v": (torch.randn(1, t, HV, D, device="cuda", generator=g) * 0.1).to(
+            torch.bfloat16
+        ),
         "g": -torch.rand(1, t, HV, device="cuda", generator=g) * 0.1,
-        "beta": (torch.rand(1, t, HV, device="cuda", generator=g) * 0.5).to(torch.bfloat16),
+        "beta": (torch.rand(1, t, HV, device="cuda", generator=g) * 0.5).to(
+            torch.bfloat16
+        ),
         "write_pos": write_pos,
         "slot_idx": torch.arange(1, n + 1, dtype=torch.int32, device="cuda"),
         "cu_seqlens": torch.tensor([0] + lens, device="cuda").cumsum(0).int(),
@@ -84,8 +91,15 @@ def test_mm_verify_matches_serial(n, window, cursors, monkeypatch):
 def test_mm_verify_single_sequence_keeps_serial(monkeypatch):
     calls = []
     kernel = replay._replayssm_mm3_fwd_kernel
-    monkeypatch.setattr(replay, "_replayssm_mm3_fwd_kernel", type(
-        "Spy", (), {"__getitem__": lambda self, grid: (calls.append(grid), kernel[grid])[1]})())
+    monkeypatch.setattr(
+        replay,
+        "_replayssm_mm3_fwd_kernel",
+        type(
+            "Spy",
+            (),
+            {"__getitem__": lambda self, grid: (calls.append(grid), kernel[grid])[1]},
+        )(),
+    )
     state, inputs = _step(1, 4, [3])
     _run(state, inputs, True, monkeypatch)
     assert not calls
@@ -104,7 +118,9 @@ def test_hc_down_silu_matches_gemm_and_silu(rows):
     torch.manual_seed(rows)
     hc, hidden, rank = 4, 2560, 320
     normed = torch.randn(rows, hc * hidden, device="cuda").to(torch.bfloat16)
-    w_cat = (torch.randn(rank + hc, hc * hidden, device="cuda") * 0.01).to(torch.bfloat16)
+    w_cat = (torch.randn(rank + hc, hc * hidden, device="cuda") * 0.01).to(
+        torch.bfloat16
+    )
     d_ref = tgemm.mm(normed, w_cat, otype=torch.bfloat16)
     gate_ref = scaled_silu(d_ref[:, :rank], hc)
     d, gate = hc_down_silu(normed, w_cat, rank, hc)

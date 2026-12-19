@@ -422,8 +422,19 @@ def hc_gated_mean_quant(
 
 
 @triton.jit
-def _hc_dgemm_splitk_kernel(a_ptr, w_ptr, part_ptr, M, stride_a, K: tl.constexpr, NOUT: tl.constexpr,
-                            BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, KCH: tl.constexpr):
+def _hc_dgemm_splitk_kernel(
+    a_ptr,
+    w_ptr,
+    part_ptr,
+    M,
+    stride_a,
+    K: tl.constexpr,
+    NOUT: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    KCH: tl.constexpr,
+):
     pid_n = tl.program_id(0)
     kc = tl.program_id(1)
     rows = tl.program_id(2) * BM + tl.arange(0, BM)
@@ -435,15 +446,36 @@ def _hc_dgemm_splitk_kernel(a_ptr, w_ptr, part_ptr, M, stride_a, K: tl.constexpr
     k0 = kc * KCH
     for kk in range(KCH // BK):
         ks = k0 + kk * BK + tl.arange(0, BK)
-        a = tl.load(a_ptr + r64[:, None] * stride_a + ks[None, :], mask=rmask[:, None], other=0.0)
-        w = tl.load(w_ptr + ns[None, :].to(tl.int64) * K + ks[:, None], mask=nmask[None, :], other=0.0)
+        a = tl.load(
+            a_ptr + r64[:, None] * stride_a + ks[None, :],
+            mask=rmask[:, None],
+            other=0.0,
+        )
+        w = tl.load(
+            w_ptr + ns[None, :].to(tl.int64) * K + ks[:, None],
+            mask=nmask[None, :],
+            other=0.0,
+        )
         acc += tl.dot(a, w)
-    tl.store(part_ptr + (kc * M + r64)[:, None] * NOUT + ns[None, :], acc, mask=rmask[:, None] & nmask[None, :])
+    tl.store(
+        part_ptr + (kc * M + r64)[:, None] * NOUT + ns[None, :],
+        acc,
+        mask=rmask[:, None] & nmask[None, :],
+    )
 
 
 @triton.jit
-def _hc_dgemm_finalize_kernel(part_ptr, d_ptr, gate_ptr, M, NOUT: tl.constexpr, R: tl.constexpr,
-                              KS: tl.constexpr, SCALE: tl.constexpr, BLOCK: tl.constexpr):
+def _hc_dgemm_finalize_kernel(
+    part_ptr,
+    d_ptr,
+    gate_ptr,
+    M,
+    NOUT: tl.constexpr,
+    R: tl.constexpr,
+    KS: tl.constexpr,
+    SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     m = cols < NOUT
@@ -461,16 +493,42 @@ def hc_down_silu(normed, w_cat, rank, hc, ks=16, bm=64, bn=128, bk=128, num_warp
     """Returns (d [M, NOUT] bf16, gate = scaled_silu(d[:, :rank], hc) [M, rank] bf16)."""
     m, k = normed.shape
     nout = w_cat.shape[0]
-    assert k % ks == 0 and (k // ks) % bk == 0 and normed.stride(1) == 1 and w_cat.is_contiguous()
+    assert (
+        k % ks == 0
+        and (k // ks) % bk == 0
+        and normed.stride(1) == 1
+        and w_cat.is_contiguous()
+    )
     part = torch.empty((ks, m, nout), dtype=torch.float32, device=normed.device)
     _hc_dgemm_splitk_kernel[(triton.cdiv(nout, bn), ks, triton.cdiv(m, bm))](
-        normed, w_cat, part, m, normed.stride(0), K=k, NOUT=nout, BM=bm, BN=bn, BK=bk, KCH=k // ks,
-        num_warps=num_warps)
+        normed,
+        w_cat,
+        part,
+        m,
+        normed.stride(0),
+        K=k,
+        NOUT=nout,
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        KCH=k // ks,
+        num_warps=num_warps,
+    )
     d = torch.empty((m, nout), dtype=normed.dtype, device=normed.device)
     gate = torch.empty((m, rank), dtype=normed.dtype, device=normed.device)
-    _hc_dgemm_finalize_kernel[(m,)](part, d, gate, m, NOUT=nout, R=rank, KS=ks, SCALE=hc,
-                                    BLOCK=triton.next_power_of_2(nout), num_warps=4,
-                                    enable_fp_fusion=False)
+    _hc_dgemm_finalize_kernel[(m,)](
+        part,
+        d,
+        gate,
+        m,
+        NOUT=nout,
+        R=rank,
+        KS=ks,
+        SCALE=hc,
+        BLOCK=triton.next_power_of_2(nout),
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
     return d, gate
 
 

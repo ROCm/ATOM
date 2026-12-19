@@ -39,9 +39,9 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.utils import envs
-from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .op import exp, zero_pad_output
 
@@ -1389,7 +1389,6 @@ def _replayssm_ut_fwd_kernel(
         tl.store(p_bg, b_gt.to(p_bg.dtype.element_ty), mask=m_t)
 
 
-
 # --------------------------------------------------------------------------- #
 # Multi-token verify as matrix products (gfx950)                               #
 # --------------------------------------------------------------------------- #
@@ -1429,14 +1428,40 @@ def _dot_split(a, b):
 
 @triton.jit(do_not_specialize=["N", "T_TOT", "T_MAX", "CAP"])
 def _replayssm_mm3_fwd_kernel(
-    q, k, v, g, beta, o, ckpt, buf_k, buf_u, buf_g,
-    write_pos, slot_idx, cu_seqlens, scale, N, T_TOT, T_MAX, CAP,
-    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
-    BH: tl.constexpr, NT: tl.constexpr,
+    q,
+    k,
+    v,
+    g,
+    beta,
+    o,
+    ckpt,
+    buf_k,
+    buf_u,
+    buf_g,
+    write_pos,
+    slot_idx,
+    cu_seqlens,
+    scale,
+    N,
+    T_TOT,
+    T_MAX,
+    CAP,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BH: tl.constexpr,
+    NT: tl.constexpr,
     stride_ckpt_slot: tl.constexpr,
-    stride_bufk_slot: tl.constexpr, stride_bufk_pos: tl.constexpr, stride_bufk_hv: tl.constexpr,
-    stride_bufu_slot: tl.constexpr, stride_bufu_pos: tl.constexpr, stride_bufu_hv: tl.constexpr,
-    stride_bufg_slot: tl.constexpr, stride_bufg_pos: tl.constexpr, stride_bufg_hv: tl.constexpr,
+    stride_bufk_slot: tl.constexpr,
+    stride_bufk_pos: tl.constexpr,
+    stride_bufk_hv: tl.constexpr,
+    stride_bufu_slot: tl.constexpr,
+    stride_bufu_pos: tl.constexpr,
+    stride_bufu_hv: tl.constexpr,
+    stride_bufg_slot: tl.constexpr,
+    stride_bufg_pos: tl.constexpr,
+    stride_bufg_hv: tl.constexpr,
     stride_beta_tok: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
 ):
@@ -1461,12 +1486,29 @@ def _replayssm_mm3_fwd_kernel(
 
     o_h = tl.arange(0, BH)
     m_h = o_h < h
-    b_g1 = tl.load(buf_g + slot * stride_bufg_slot + o_h * stride_bufg_pos + i_hv * stride_bufg_hv,
-                   mask=m_h, other=0.0).to(tl.float32)
-    b_rk = tl.load(buf_k + slot * stride_bufk_slot + o_h[:, None] * stride_bufk_pos + i_hv * stride_bufk_hv
-                   + o_k[None, :], mask=m_h[:, None], other=0.0)
-    b_ru = tl.load(buf_u + slot * stride_bufu_slot + o_h[:, None] * stride_bufu_pos + i_hv * stride_bufu_hv
-                   + o_v[None, :], mask=m_h[:, None], other=0.0)
+    b_g1 = tl.load(
+        buf_g + slot * stride_bufg_slot + o_h * stride_bufg_pos + i_hv * stride_bufg_hv,
+        mask=m_h,
+        other=0.0,
+    ).to(tl.float32)
+    b_rk = tl.load(
+        buf_k
+        + slot * stride_bufk_slot
+        + o_h[:, None] * stride_bufk_pos
+        + i_hv * stride_bufk_hv
+        + o_k[None, :],
+        mask=m_h[:, None],
+        other=0.0,
+    )
+    b_ru = tl.load(
+        buf_u
+        + slot * stride_bufu_slot
+        + o_h[:, None] * stride_bufu_pos
+        + i_hv * stride_bufu_hv
+        + o_v[None, :],
+        mask=m_h[:, None],
+        other=0.0,
+    )
 
     # ---- the window's tokens as 16 rows: [k_0..k_{NT-1} | q_0..q_{NT-1} | 0]
     rows = tl.arange(0, 16)
@@ -1475,15 +1517,26 @@ def _replayssm_mm3_fwd_kernel(
     live = (rows < 2 * NT) & (tok < T)
     is_k = (~is_q) & live
     off = ((bos + tok) * H + i_h) * K
-    xk = tl.load(k + off[:, None] + o_k[None, :], mask=is_k[:, None], other=0.0).to(tl.float32)
-    xq = tl.load(q + off[:, None] + o_k[None, :], mask=(is_q & live)[:, None], other=0.0).to(tl.float32)
+    xk = tl.load(k + off[:, None] + o_k[None, :], mask=is_k[:, None], other=0.0).to(
+        tl.float32
+    )
+    xq = tl.load(
+        q + off[:, None] + o_k[None, :], mask=(is_q & live)[:, None], other=0.0
+    ).to(tl.float32)
     o_t = tl.arange(0, NT)
     g_t = tl.load(g + (bos + o_t) * HV + i_hv, mask=o_t < T, other=0.0).to(tl.float32)
-    b_beta = tl.load(beta + (bos + tok) * stride_beta_tok + i_hv, mask=is_k, other=0.0).to(tl.float32)
-    b_vt = tl.load(v + ((bos + tok) * HV + i_hv)[:, None] * V + o_v[None, :],
-                   mask=is_k[:, None], other=0.0).to(tl.float32)
+    b_beta = tl.load(
+        beta + (bos + tok) * stride_beta_tok + i_hv, mask=is_k, other=0.0
+    ).to(tl.float32)
+    b_vt = tl.load(
+        v + ((bos + tok) * HV + i_hv)[:, None] * V + o_v[None, :],
+        mask=is_k[:, None],
+        other=0.0,
+    ).to(tl.float32)
     # ---- the big load goes out last (vmcnt retires in order: the small loads above must not wait on it)
-    p_ckpt = ckpt + slot * stride_ckpt_slot + i_hv * K * V + o_k[:, None] * V + o_v[None, :]
+    p_ckpt = (
+        ckpt + slot * stride_ckpt_slot + i_hv * K * V + o_k[:, None] * V + o_v[None, :]
+    )
     b_s0 = tl.load(p_ckpt)
 
     xn = xk + xq
@@ -1506,11 +1559,19 @@ def _replayssm_mm3_fwd_kernel(
     k_c = cols < NT
     dec = exp(G_row[:, None] - G_row[None, :])
     gd = gram * dec
-    a_m = tl.where(is_k[:, None] & k_c[None, :] & (cols[None, :] < rows[:, None]), gd * b_beta[:, None], 0.0)
+    a_m = tl.where(
+        is_k[:, None] & k_c[None, :] & (cols[None, :] < rows[:, None]),
+        gd * b_beta[:, None],
+        0.0,
+    )
     eye = tl.where(rows[:, None] == cols[None, :], 1.0, 0.0)
     a2 = tl.dot(a_m, a_m, input_precision="ieee")
     inv = tl.dot(eye - a_m, eye + a2, input_precision="ieee")
-    m_q = tl.where((is_q & live)[:, None] & k_c[None, :] & (tok_c[None, :] <= tok[:, None]), gd, 0.0)
+    m_q = tl.where(
+        (is_q & live)[:, None] & k_c[None, :] & (tok_c[None, :] <= tok[:, None]),
+        gd,
+        0.0,
+    )
     c_m = tl.where(is_q[:, None], tl.dot(m_q, inv, input_precision="ieee"), inv)
     xr = _dot_split(x, tl.trans(b_rk)) * b_w[None, :]
     p_r = _dot_split(xr, b_ru)
@@ -1518,20 +1579,43 @@ def _replayssm_mm3_fwd_kernel(
     # ---- P = X S_h = e^C X S_0 + ((X K^T) * w) U
     p = tl.dot(x, b_s0, input_precision="ieee") * e_c + p_r
     if do_flush:
-        kw = (b_rk.to(tl.float32) * b_w[:, None])
+        kw = b_rk.to(tl.float32) * b_w[:, None]
         b_h = b_s0 * e_c + _dot_split(tl.trans(kw), b_ru)
         tl.store(p_ckpt, b_h.to(p_ckpt.dtype.element_ty))
 
     b_b = tl.where(is_k[:, None], b_beta[:, None] * (b_vt - p), 0.0)
     r_m = tl.dot(c_m, b_b, input_precision="ieee")
-    tl.store(o + ((bos + tok) * HV + i_hv)[:, None] * V + o_v[None, :], (p + r_m).to(o.dtype.element_ty),
-             mask=(is_q & live)[:, None])
-    tl.store(buf_u + slot * stride_bufu_slot + (base + tok)[:, None] * stride_bufu_pos + i_hv * stride_bufu_hv
-             + o_v[None, :], r_m.to(buf_u.dtype.element_ty), mask=is_k[:, None])
-    tl.store(buf_k + slot * stride_bufk_slot + (base + tok)[:, None] * stride_bufk_pos
-             + i_hv * stride_bufk_hv + o_k[None, :], xn.to(buf_k.dtype.element_ty), mask=is_k[:, None])
-    tl.store(buf_g + slot * stride_bufg_slot + (base + o_t) * stride_bufg_pos + i_hv * stride_bufg_hv,
-             g_t.to(buf_g.dtype.element_ty), mask=o_t < T)
+    tl.store(
+        o + ((bos + tok) * HV + i_hv)[:, None] * V + o_v[None, :],
+        (p + r_m).to(o.dtype.element_ty),
+        mask=(is_q & live)[:, None],
+    )
+    tl.store(
+        buf_u
+        + slot * stride_bufu_slot
+        + (base + tok)[:, None] * stride_bufu_pos
+        + i_hv * stride_bufu_hv
+        + o_v[None, :],
+        r_m.to(buf_u.dtype.element_ty),
+        mask=is_k[:, None],
+    )
+    tl.store(
+        buf_k
+        + slot * stride_bufk_slot
+        + (base + tok)[:, None] * stride_bufk_pos
+        + i_hv * stride_bufk_hv
+        + o_k[None, :],
+        xn.to(buf_k.dtype.element_ty),
+        mask=is_k[:, None],
+    )
+    tl.store(
+        buf_g
+        + slot * stride_bufg_slot
+        + (base + o_t) * stride_bufg_pos
+        + i_hv * stride_bufg_hv,
+        g_t.to(buf_g.dtype.element_ty),
+        mask=o_t < T,
+    )
 
 
 def _serial_launch_config(
@@ -1759,16 +1843,44 @@ def replayssm_gated_delta_rule(
         and get_gfx_runtime() == "gfx950"
     ):
         _replayssm_mm3_fwd_kernel[(N * HV,)](
-            q, k, v, g, beta, o, ckpt, buf_k, buf_u, buf_g,
-            write_pos, slot_idx, cu_seqlens, scale, N, T_tot, max_query_len, cap,
-            H=H, HV=HV, K=K, V=V, BH=max(16, triton.next_power_of_2(cap - max_query_len)),
+            q,
+            k,
+            v,
+            g,
+            beta,
+            o,
+            ckpt,
+            buf_k,
+            buf_u,
+            buf_g,
+            write_pos,
+            slot_idx,
+            cu_seqlens,
+            scale,
+            N,
+            T_tot,
+            max_query_len,
+            cap,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BH=max(16, triton.next_power_of_2(cap - max_query_len)),
             NT=triton.next_power_of_2(max_query_len),
             stride_ckpt_slot=ckpt.stride(0),
-            stride_bufk_slot=buf_k.stride(0), stride_bufk_pos=buf_k.stride(2), stride_bufk_hv=buf_k.stride(1),
-            stride_bufu_slot=buf_u.stride(0), stride_bufu_pos=buf_u.stride(2), stride_bufu_hv=buf_u.stride(1),
-            stride_bufg_slot=buf_g.stride(0), stride_bufg_pos=buf_g.stride(2), stride_bufg_hv=buf_g.stride(1),
-            stride_beta_tok=beta.stride(1), USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
-            num_warps=4, num_stages=1,
+            stride_bufk_slot=buf_k.stride(0),
+            stride_bufk_pos=buf_k.stride(2),
+            stride_bufk_hv=buf_k.stride(1),
+            stride_bufu_slot=buf_u.stride(0),
+            stride_bufu_pos=buf_u.stride(2),
+            stride_bufu_hv=buf_u.stride(1),
+            stride_bufg_slot=buf_g.stride(0),
+            stride_bufg_pos=buf_g.stride(2),
+            stride_bufg_hv=buf_g.stride(1),
+            stride_beta_tok=beta.stride(1),
+            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+            num_warps=4,
+            num_stages=1,
         )
         return o
 
