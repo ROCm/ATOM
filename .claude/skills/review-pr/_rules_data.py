@@ -462,7 +462,12 @@ Real example (ATOM#2607, valarLip, `COMMENTED`): "Incomplete fix (same allocatio
         "body": """\
 PR labeled "[MI308]" or "DSv4-only" but touches a backbone file shared with Kimi/DSv3/gfx950:
 - Special: `deepseek_v2.py` is the base class for DSv2, DSv3, DSv3-0324, and Kimi — a "Kimi-only fix" here affects all four.
-- If benchmark only shows one GPU arch, ask about the other.
+- Hardware evidence follows the code, not the arch list. Code that runs the same way on
+  every arch (no arch, dtype or kernel choice of its own) needs no run on another GPU: a
+  run on one arch is not a gap to ask about. Where the change does take an arch-specific
+  path (a different kernel, cache layout or dtype, or a refusal it lifts for an arch),
+  name that path at its line; the ask there is to keep the change off, or keep the
+  refusal, on the arch it was not run on, not a run on that GPU.
 Real example (ATOM#1498): "[MI308]" backbone change still affects gfx950 (MI355X).
 → `⚠️ [change] labeled [scope] but shared backbone [file] also affects [other models/archs]`
 
