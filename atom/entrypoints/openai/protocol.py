@@ -12,6 +12,7 @@ import sys
 import time
 from typing import Annotated, Any
 
+import msgspec
 import numpy as np
 from fastapi import HTTPException
 from pydantic import (
@@ -151,9 +152,13 @@ def decode_prompt_token_ids_b64(text: str) -> array.array:
             f"{PROMPT_TOKEN_IDS_B64} must be a base64 string"
         )
     try:
-        raw = base64.b64decode(text, validate=True)
-    except (binascii.Error, ValueError) as e:
-        raise ValueError(f"{PROMPT_TOKEN_IDS_B64} is not valid base64: {e}") from e
+        raw = msgspec.convert(text, bytes)
+    except (msgspec.ValidationError, UnicodeEncodeError):
+        # Keep the stdlib's padding compatibility and precise 422 diagnostics.
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except (binascii.Error, ValueError) as e:
+            raise ValueError(f"{PROMPT_TOKEN_IDS_B64} is not valid base64: {e}") from e
     if not raw or len(raw) % 4:
         raise ValueError(
             f"{PROMPT_TOKEN_IDS_B64} must encode a non-empty whole number of "
