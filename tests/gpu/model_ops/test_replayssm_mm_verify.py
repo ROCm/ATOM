@@ -122,6 +122,22 @@ def test_mm_verify_only_on_the_auto_route(monkeypatch):
     assert calls
 
 
+def test_mm_verify_keeps_serial_outside_its_shapes(monkeypatch):
+    calls = _spy_mm3(monkeypatch)
+    # a 5-token window: (I + A)^-1 = (I - A)(I + A^2) is exact only up to 4 tokens
+    state, inputs = _step(4, 5, [0, 1, 2, 3])
+    _run(state, inputs, True, monkeypatch)
+    # head-wise beta [1, T, HV, V]
+    state, inputs = _step(4, 4, [0, 3, 8, 9])
+    inputs["beta"] = inputs["beta"][..., None].expand(-1, -1, -1, D).contiguous()
+    _run(state, inputs, True, monkeypatch)
+    # a BF16 checkpoint
+    state, inputs = _step(4, 4, [0, 3, 8, 9])
+    state["ckpt"] = state["ckpt"].to(torch.bfloat16)
+    _run(state, inputs, True, monkeypatch)
+    assert not calls
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_mm_verify_keeps_serial_for_other_record_dtypes(dtype, monkeypatch):
     calls = _spy_mm3(monkeypatch)
