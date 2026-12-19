@@ -46,10 +46,21 @@ def _stub_config(monkeypatch, tp):
     )
 
 
+# tests that import the real stack (aiter, the gfx1250 modules) take one of these: aiter probes flydsl, so it must not be a stand-in
+REAL_STACK = ("host", "xnack", "real_stack")
+
+
+@pytest.fixture
+def real_stack():
+    pytest.importorskip("torch")
+
+
 @pytest.fixture(autouse=True)
-def fake_flydsl(monkeypatch):
+def fake_flydsl(request, monkeypatch):
     prebuilt_co._CACHE.clear()
     loaded = []
+    if any(name in request.fixturenames for name in REAL_STACK):
+        return loaded
     compiler = types.SimpleNamespace(
         load_module=lambda p: loaded.append(p) or ("module", p)
     )
@@ -1133,7 +1144,7 @@ CONFIG_PY = os.path.join(
 PKG = "atom.models.deepseek_v41.mono.gfx1250"
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def cfg():
     saved = {}
     try:
@@ -1168,14 +1179,21 @@ def cfg():
         first_refusal=lambda checks: next((w for ok, w in checks if not ok), None),
     )
     # ``from pkg import name`` reads the attribute of the parent package first
-    for name in ("device_query", "abi"):
-        setattr(sys.modules[PKG], name, sys.modules[f"{PKG}.{name}"])
+    pkg = sys.modules[PKG]
+    attrs = {name: getattr(pkg, name, None) for name in ("device_query", "abi")}
+    for name in attrs:
+        setattr(pkg, name, sys.modules[f"{PKG}.{name}"])
     spec = importlib.util.spec_from_file_location(
         "_gfx1250_config_under_test", CONFIG_PY
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     yield mod
+    for name, old in attrs.items():
+        if old is None:
+            delattr(pkg, name)
+        else:
+            setattr(pkg, name, old)
     for name, old in saved.items():
         if old is None:
             sys.modules.pop(name, None)
@@ -1405,10 +1423,7 @@ def test_xnack_off_follows_the_noretry_parameter(
     monkeypatch, tmp_path, device, xnack, text, off
 ):
     _param(monkeypatch, tmp_path, text, xnack)
-    xnack.xnack_off_codegen()
-    assert (os.environ.get(ENV) == "0") is off
-    if not off:
-        assert ENV not in os.environ
+    assert xnack.xnack_off_codegen() is off
 
 
 def test_an_xnack_plus_device_keeps_the_default_codegen(
@@ -1416,18 +1431,25 @@ def test_an_xnack_plus_device_keeps_the_default_codegen(
 ):
     device("gfx1250:xnack+")
     _param(monkeypatch, tmp_path, "-1\n", xnack)
-    monkeypatch.setenv(ENV, "0")  # a stale setting is cleared
-    xnack.xnack_off_codegen()
-    assert ENV not in os.environ
+    assert xnack.xnack_off_codegen() is False
 
 
 def test_a_stale_setting_is_cleared_where_the_driver_retries(
     monkeypatch, tmp_path, device, xnack
 ):
     _param(monkeypatch, tmp_path, "0\n", xnack)
-    monkeypatch.setenv(ENV, "0")
-    xnack.xnack_off_codegen()
+    assert xnack.xnack_off_codegen() is False
+
+
+def test_codegen_sets_the_variable_only_around_the_builds(monkeypatch, xnack):
+    monkeypatch.delenv(ENV, raising=False)
+    with xnack.codegen(True):
+        assert os.environ[ENV] == "0"
     assert ENV not in os.environ
+    monkeypatch.setenv(ENV, "0")  # a stale setting is cleared inside, restored after
+    with xnack.codegen(False):
+        assert ENV not in os.environ
+    assert os.environ[ENV] == "0"
 
 
 def test_noretry_parameter_reader(monkeypatch, tmp_path, xnack):
@@ -1437,8 +1459,7 @@ def test_noretry_parameter_reader(monkeypatch, tmp_path, xnack):
     assert xnack._amdgpu_noretry() is None
 
 
-def test_tp_follows_the_serving_config_set_in_atom(monkeypatch):
-    pytest.importorskip("torch")
+def test_tp_follows_the_serving_config_set_in_atom(real_stack):
     import atom.config as atom_config_mod
 
     abi_name = "atom.models.deepseek_v41.mono.gfx1250.abi"
@@ -1456,7 +1477,7 @@ def test_tp_follows_the_serving_config_set_in_atom(monkeypatch):
         importlib.reload(importlib.import_module(abi_name))
 
 
-def test_group32_unaligned_n_is_zero_padded_and_sliced(monkeypatch):
+def test_group32_unaligned_n_is_zero_padded_and_sliced(monkeypatch, real_stack):
     """A preshuffled 32x32 group32 FP8 weight whose N the GEMM cannot tile (gfx1250: N % 128, V4.1-Flash's shared gate_up at
     TP8: 576) runs padded with zero rows and returns the real N columns; a weight the GEMM tiles is passed as it is.
     """
@@ -1885,12 +1906,14 @@ def test_a_served_step_drafts_from_the_kernel_and_a_production_step_from_the_dra
     assert m.step_override(torch.zeros(6), 1, batch) is None
     drafter.compute_draft_kv()
     assert drafter.kv == 1
+    assert drafter.propose(next_token_ids=torch.zeros(1)) == "production"
     assert runner.forgot == ["a"]
     # a constrained replay declines the drafts served before it
     batch = _batch(
         structured_requests=[1], total_seqs_num=1, req_ids=["current", "other"]
     )
     assert m.step_override(torch.zeros(48), 8, batch) is None
+    assert drafter.propose(next_token_ids=torch.zeros(1)) == "production"
     assert runner.forgot == ["a", "current"]
 
 
@@ -1994,7 +2017,7 @@ def test_sampling_columns_take_the_runners_greedy_test_and_clamp(host):
     both sides of ``SAMPLER_EPS``; greedy requests and rows past the batch read 1."""
     import numpy as np
 
-    from atom.models.deepseek_v41.mono.gfx1250 import inputs
+    inputs = pytest.importorskip("atom.models.deepseek_v41.mono.gfx1250.inputs")
     from atom.sampling_params import SAMPLER_EPS, is_greedy
 
     eps = np.float32(SAMPLER_EPS)
