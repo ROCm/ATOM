@@ -381,6 +381,14 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             # Admission's HBM hit is final (gates and chunk lowering applied):
             # count the run again from it, and never load past a hole.
             first = min(hbm // chunk, len(vector))
+            probed = int(getattr(seq, "_store_probe_floor", 0) or 0) // chunk
+            if self._store_lookup.floor_probe and first < min(probed, len(vector)):
+                # HBM lost part of the prefix after the lookup (or admission
+                # lowered it): those chunks were not asked, so not loaded.
+                self.incremental_stats["floor_below_probe"] += 1
+                self.incremental_stats["floor_below_probe_chunks"] += (
+                    min(probed, len(vector)) - first
+                )
             end = self._run_from(vector, first) * chunk
             self._incr_floor[sid] = first * chunk
             if end < int(spec.lmcache_cached_tokens):

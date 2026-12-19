@@ -1774,3 +1774,82 @@ def test_without_the_lease_fix_nothing_of_it_acts(fake_clock, monkeypatch):
     store.objects.difference_update(_keys(p0, other, 3, 5))
     assert _failed(p0, load).failed_loading == {other.id}
     assert p0.incremental_stats["load_retries"] == 0
+
+
+# --- ATOM_STORE_FLOOR_PROBE: no key below the HBM floor ------------------------
+
+
+class RecordingClient(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.asked: list[str] = []
+
+    def exists(self, asked):
+        self.asked += list(asked)
+        return super().exists(asked)
+
+    probe = exists
+
+
+@pytest.mark.parametrize("mode", ["incremental", "full"])
+def test_the_floor_probe_asks_no_key_below_the_hbm_floor(monkeypatch, mode):
+    """HBM holds the first 16 tokens (chunks 0-1): the lookup asks chunks
+    2-6 only, the hit is the floor plus the run from it, and the load reads
+    from the floor."""
+    monkeypatch.setenv("ATOM_STORE_MODE", mode)
+    monkeypatch.setenv("ATOM_STORE_FLOOR_PROBE", "1")
+    monkeypatch.setattr(incremental_mod, "_CHECK_INTERVAL_S", 0.0)
+    scheduler, manager, [_] = _scheduler(blocks=128)
+    client = RecordingClient()
+    scheduler._store_lookup._pools[0].client = client
+    scheduler._min_load_tokens = 0
+    manager.deallocate(_computed(manager, range(16)))
+    seq = Sequence(list(range(64)), BLOCK, sampling_params=SamplingParams())
+    client.objects.update(_keys(scheduler, seq, 2, 7))  # nothing below the floor
+    assert _completed_match(scheduler, seq) == (56, True)
+    below = set(_keys(scheduler, seq, 0, 2))
+    assert client.asked and not below & set(client.asked)
+    spec = _admit(scheduler, manager, seq)
+    assert seq.num_cached_tokens == 16 and spec.lmcache_cached_tokens == 56
+    [load] = [r for r in scheduler.build_connector_meta().requests if r.load_spec]
+    assert load.load_spec.hbm_cached_tokens == 16
+    assert not below & set(client.asked)
+    assert scheduler._store_lookup.floor_probe_skipped_chunks == 2
+
+
+def test_without_the_floor_probe_the_lookup_asks_from_chunk_0(monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_MODE", "full")
+    monkeypatch.delenv("ATOM_STORE_FLOOR_PROBE", raising=False)
+    scheduler, manager, [_] = _scheduler(blocks=128)
+    client = RecordingClient()
+    scheduler._store_lookup._pools[0].client = client
+    scheduler._min_load_tokens = 0
+    manager.deallocate(_computed(manager, range(16)))
+    seq = Sequence(list(range(64)), BLOCK, sampling_params=SamplingParams())
+    client.objects.update(_keys(scheduler, seq, 0, 7))
+    assert _completed_match(scheduler, seq) == (56, True)
+    assert set(_keys(scheduler, seq, 0, 2)) <= set(client.asked)
+
+
+def test_a_floor_lowered_below_the_probe_is_counted_and_not_loaded(
+    incremental_env, monkeypatch
+):
+    """HBM loses the prefix between the lookup and admission: the chunks
+    below the probed floor were never asked, so nothing is loaded there."""
+    monkeypatch.setenv("ATOM_STORE_FLOOR_PROBE", "1")
+    scheduler, manager, [_] = _scheduler(blocks=128)
+    client = RecordingClient()
+    scheduler._store_lookup._pools[0].client = client
+    scheduler._min_load_tokens = 0
+    cached = _computed(manager, range(16))
+    manager.deallocate(cached)
+    seq = Sequence(list(range(64)), BLOCK, sampling_params=SamplingParams())
+    client.objects.update(_keys(scheduler, seq, 0, 7))
+    assert _completed_match(scheduler, seq) == (56, True)
+    seq._store_probe_floor = 16
+    assert manager.allocate(seq, 0)  # admission without the HBM hit
+    scheduler.update_state_after_alloc(seq)
+    assert scheduler.incremental_stats["floor_below_probe"] == 1
+    assert scheduler.incremental_stats["floor_below_probe_chunks"] == 2
+    spec = scheduler._load_specs.get(str(seq.id))
+    assert spec is None or spec.lmcache_cached_tokens == 0

@@ -221,6 +221,10 @@ class _StoreLookup(StoreLookupBase):
         # and whether lookups probe without a lease; both incremental only.
         self._presence: OrderedDict[str, bytes] = OrderedDict()
         self._probed_lookups = False
+        # ATOM_STORE_FLOOR_PROBE: a lookup asks no key below the chunk-aligned
+        # HBM floor the scheduler stamped on the request (`probe_floor`).
+        self.floor_probe = bool(envs.ATOM_STORE_FLOOR_PROBE) and not self._coevict
+        self.floor_probe_skipped_chunks = 0
         # Whether the last lookup probed (one backend call runs at a time).
         self._probe_ok = False
         self.held_version = 0
@@ -268,8 +272,18 @@ class _StoreLookup(StoreLookupBase):
         chunks = len(hashes) // DIGEST_BYTES
         if not chunks:
             return 0
-        keys = self._rank_keys(hashes, 0, chunks)
+        # ATOM_STORE_FLOOR_PROBE: from the HBM floor, nothing below (UNKNOWN in
+        # the presence vector; the hit is the floor plus the run from it).
+        first = 0
+        if self.floor_probe:
+            floor = int(getattr(seq, "_store_probe_floor", 0) or 0)
+            first = min(chunks, floor // self._chunk_tokens)
+            self.floor_probe_skipped_chunks += first
+        asked = chunks - first
+        keys = self._rank_keys(hashes, first, chunks)
         draft = self._draft_range(seq, chunks)
+        if first:
+            draft = range(max(first, draft.start), max(first, draft.stop))
         keys += self._draft_keys(hashes, draft)
         probe = self.image_probe
         images, image_keys = probe.keys(seq) if probe is not None else ([], [])
@@ -292,11 +306,17 @@ class _StoreLookup(StoreLookupBase):
             return None
         merged, image_codes = merged[: len(keys)], merged[len(keys) :]
         if self.held_hits is not None and lookup_id is not None:
-            self._keep_presence(lookup_id, self._presence_of(merged, chunks, draft))
-        # Per rank, the run of chunks from chunk 0 some pool holds: at least
-        # `held` (an unanswered key counts as absent), at most `bound` (as
-        # present).
-        held, bound = self._rank_prefixes(merged, chunks)
+            shifted = range(draft.start - first, draft.stop - first)
+            self._keep_presence(
+                lookup_id,
+                bytes([UNKNOWN]) * first + self._presence_of(merged, asked, shifted),
+            )
+        # Per rank, the run of chunks from chunk `first` (0, or the floor) some
+        # pool holds: at least `held` (an unanswered key counts as absent), at
+        # most `bound` (as present).
+        held, bound = self._rank_prefixes(merged, asked)
+        held = [first + run for run in held]
+        bound = [first + run for run in bound]
         hit_chunks = min(held)
         if min(bound) != hit_chunks:
             logger.debug(
@@ -310,7 +330,7 @@ class _StoreLookup(StoreLookupBase):
             return None
         stranded = sum(present - hit_chunks for present in held)
         hit_chunks = self._gate_draft_rows(
-            lookup_id, draft, hit_chunks, merged[self._world * chunks :]
+            lookup_id, draft, hit_chunks, merged[self._world * asked :]
         )
         if hit_chunks is None:
             return None
@@ -1157,6 +1177,24 @@ class MooncakeStoreOffloadScheduler(StoreIncrementalMixin, KVStoreOffloadSchedul
                 seq, str(seq.id), lambda seq=seq: seq.status == SequenceStatus.WAITING
             ):
                 offered += 1
+
+    def _lookup_wanted(self, seq: Any) -> bool:
+        wanted = super()._lookup_wanted(seq)
+        if wanted and self._store_lookup.floor_probe:
+            # Every lookup path asks this right before it submits or asks.
+            seq._store_probe_floor = self._probe_floor_tokens(seq)
+        return wanted
+
+    def _probe_floor_tokens(self, seq: Any) -> int:
+        """ATOM_STORE_FLOOR_PROBE: `seq`'s HBM prefix as the admission walk
+        finds it now, floored to a chunk; the lookup asks nothing below it.
+        Admission's own floor is at most this (gates, chunk lowering), or
+        lower when HBM evicts meanwhile: chunks between are then unknown, and
+        neither loaded nor counted (`floor_below_probe`)."""
+        manager = self._block_manager
+        if manager is None or not hasattr(manager, "hbm_prefix_tokens"):
+            return 0
+        return self._chunk_floor(int(manager.hbm_prefix_tokens(seq)))
 
     def _lookup_starting(self, sid: str) -> None:
         # Stamped before asking: the lease runs from the master's answer.
