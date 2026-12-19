@@ -90,6 +90,7 @@ from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
     MAX_NUM_Q_CANDIDATES,
     SamplePeerLayout,
     open_sample_peers,
+    replicated_tokens,
     sample_peer_layout,
 )
 from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
@@ -282,7 +283,7 @@ def sample_layout(
     `across_ranks_args`); on one rank every region empty. The one layout its
     allocation and every launch take."""
     if tp_size == 1:
-        return SamplePeerLayout(0, 0, 0, 0, 0)
+        return SamplePeerLayout(0, 0, 0, 0, 0, 0, 0)
     num_rank_blocks = keys_per_thread(plane_ids) // 8
     return sample_peer_layout(max_num_tokens, num_rank_blocks, tp_size)
 
@@ -352,12 +353,20 @@ def one_gpu_sample_args(inputs: QSampleInputs, work: QSampleWork):
     return "fused", stage_args("fused", inputs)
 
 
-def across_ranks_args(inputs: QSampleInputs, work: QSampleWork, tp_rank: int):
+def across_ranks_args(
+    inputs: QSampleInputs,
+    work: QSampleWork,
+    tp_rank: int,
+    replicated: bool | None = None,
+):
     """`markov_sample_across_ranks`' launcher and its arguments but the
     stream: the tokens on this ``tp_rank`` of the sample peer buffer's ranks
     (more than one), a rank's plane row of a token one CTA's keys, handing
     off through ``work``'s buffer; its CTAs a token each, at most what the GPU
-    holds at once (`resident_ctas`, for speed alone)."""
+    holds at once (`resident_ctas`, for speed alone). ``replicated`` (None:
+    where the batch holds at most `replicated_tokens` tokens): every rank
+    samples every token itself, no q row handed back (its build's doc); the
+    same q rows and ids either way."""
     tp_size = work.sample_peer_bases.numel()
     assert tp_size > 1, tp_size
     num_plane_ids = inputs.keys.shape[1]
@@ -366,9 +375,22 @@ def across_ranks_args(inputs: QSampleInputs, work: QSampleWork, tp_rank: int):
     num_tokens = inputs.out.shape[0]
     max_num_tokens = work.staging.shape[0]
     assert num_tokens <= max_num_tokens, num_tokens
+    fits_replicated = num_tokens <= replicated_tokens(max_num_tokens)
+    if replicated is None:
+        replicated = fits_replicated
+    assert fits_replicated or not replicated, num_tokens
     layout = sample_layout(max_num_tokens, num_plane_ids, tp_size)
+    if replicated:
+        # the build reads its replicated regions through the q rows' offsets
+        q_row_flags_offset = layout.replicated_flags_offset
+        q_rows_offset = layout.replicated_rows_offset
+    else:
+        q_row_flags_offset, q_rows_offset = (
+            layout.q_row_flags_offset,
+            layout.q_rows_offset,
+        )
     args = (
-        build_across_ranks(inputs.out.dtype == torch.int64, keys, tp_size),
+        build_across_ranks(inputs.out.dtype == torch.int64, keys, tp_size, replicated),
         *_plane_args(inputs),
         num_tokens,
         *_token_args(inputs),
@@ -376,9 +398,9 @@ def across_ranks_args(inputs: QSampleInputs, work: QSampleWork, tp_rank: int):
         work.sample_peer_bases.data_ptr(),
         tp_rank,
         work.sample_launch_counts.data_ptr(),
-        layout.q_row_flags_offset,
+        q_row_flags_offset,
         layout.candidates_offset,
-        layout.q_rows_offset,
+        q_rows_offset,
         layout.claims_offset,
     )
     held = resident_ctas((*args, num_tokens), inputs.keys.device.index)
@@ -395,7 +417,9 @@ def sample_args(
     (``inputs`` this rank's planes and statistics): the same q and sampled
     ids on every rank. On one GPU one `q_select_and_sample` launch
     (`one_gpu_sample_args`); over TP ranks, ``across_ranks``
-    (`across_ranks_args`), each token sampled on its owner rank."""
+    (`across_ranks_args`): a batch of at most `replicated_tokens` tokens
+    sampled on every rank, each rank every token; a larger one each token
+    on its owner rank."""
     if work.sample_peer_bases.numel() == 1:
         return one_gpu_sample_args(inputs, work)
     return "across_ranks", across_ranks_args(inputs, work, tp_rank)

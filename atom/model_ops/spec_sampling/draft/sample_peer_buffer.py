@@ -13,10 +13,13 @@ it (``launch_counts``). A token t is its owner rank's, ``t % tp_size``, the
   r's candidates of an owned token are in;
 * the q-row flags (pairs, ``[max_num_tokens]``): the owner's q row of the
   token is in;
-* the task claims (Int64, ``[max_num_tokens + owned_tokens]``, `task_claims`
-  words: `queue.claim_unit`, tagged by launch), each read and swapped by
-  the rank's own CTAs alone: a token's candidates, then an owned token's
-  sampling;
+* a replicated launch's candidate flags (pairs, `replicated_entries`, laid
+  out as its candidate rows below);
+* the task claims (Int64, `task_claims` words: ``max_num_tokens +
+  owned_tokens``, or a replicated launch's twice its tokens where more;
+  `queue.claim_unit`, tagged by launch), each read and swapped by the
+  rank's own CTAs alone: a token's candidates, then an owned token's
+  sampling (a replicated launch's: every token's);
 * the candidate rows (``[owned_tokens, tp_size, candidate_row_words]``
   words, pushed by every rank into the owner's buffer): the row's header
   (`candidate_header_words`: the candidates' count, then each of the rank's
@@ -25,7 +28,12 @@ it (``launch_counts``). A token t is its owner rank's, ``t % tp_size``, the
   order;
 * the q rows (``[max_num_tokens, Q_ROW_WORDS]`` words, pushed by the owner
   into every rank's buffer): the stored ids (`MAX_NUM_Q_CANDIDATES` words),
-  the probs (as many), the meta (n, sampled slot) and the drafted id.
+  the probs (as many), the meta (n, sampled slot) and the drafted id;
+* a replicated launch's (`replicated_tokens`) candidate rows (as the
+  owner's), ``[2, REPLICATED_MAX_TOKENS, tp_size]`` rows but the
+  second half cut to the tokens a batch holds (`replicated_index`): every
+  rank pushes its candidates of every token into every rank's buffer, half
+  ``launch parity`` of them.
 
 Plain words, read once their pair carries the launch's tag. One copy of
 each: a rank starts its next launch past its last one's every q row, each
@@ -34,6 +42,15 @@ candidates (an owner CTA that lost the task reads none), so every owner is
 past its reads of the candidates the next launch overwrites, and an owner
 pushes the next launch's q rows past that launch's candidates of every
 rank, so every rank is past its reads of the last launch's q rows.
+
+A replicated launch has no q rows: each rank samples every token itself from
+the same candidates, so no rank waits on another past them. The previous
+launch may then still be reading its own buffer when a peer's next launch
+pushes into it, hence the two halves, a launch's the one its count's parity
+picks: a rank pushes launch L + 2's candidates only past its launch L + 1's
+sampling, which waits on every rank's launch L + 1 candidates, each pushed
+past that rank's launch L. Its regions are apart from the owner launch's, so
+a batch that changes form between launches overwrites nothing still read.
 
 ``launch_counts`` (``[2]`` int32, ordinary device memory): the launch count,
 then the arrival count of the launch's CTAs; the last CTA to arrive moves
@@ -94,11 +111,40 @@ def owned_tokens(max_num_tokens: int, tp_size: int) -> int:
     return -(-max_num_tokens // tp_size)
 
 
+#: The most tokens a replicated launch (`markov_sample_across_ranks`) takes:
+#: every rank samples each of them itself, a CTA a token, so a batch past a
+#: few would only repeat the owner launch's work on every rank. At 8 the
+#: replicated launch is still the faster (MI355X, TP8: ~1-2 us a launch).
+REPLICATED_MAX_TOKENS = 8
+
+
+def replicated_tokens(max_num_tokens: int) -> int:
+    """The most tokens of a batch of up to ``max_num_tokens`` a replicated
+    launch takes."""
+    return min(max_num_tokens, REPLICATED_MAX_TOKENS)
+
+
+def replicated_entries(max_num_tokens: int, tp_size: int) -> int:
+    """A replicated region's entries (flags, rows): half 0 holds
+    `REPLICATED_MAX_TOKENS` tokens' worth, half 1 the batch's
+    (`replicated_index`), ``tp_size`` ranks a token."""
+    return (REPLICATED_MAX_TOKENS + replicated_tokens(max_num_tokens)) * tp_size
+
+
+def replicated_index(parity: int, token_idx: int, source_rank: int, tp_size: int):
+    """The entry of ``source_rank``'s candidates of token ``token_idx`` in a
+    replicated region, half ``parity`` (the launch count's)."""
+    return (parity * REPLICATED_MAX_TOKENS + token_idx) * tp_size + source_rank
+
+
 def task_claims(max_num_tokens: int, tp_size: int) -> int:
     """The claim words of a rank's tasks of a batch of up to
     ``max_num_tokens`` tokens: each token's candidates, then each owned
-    token's sampling."""
-    return max_num_tokens + owned_tokens(max_num_tokens, tp_size)
+    token's sampling (a replicated launch: each token's)."""
+    return max(
+        max_num_tokens + owned_tokens(max_num_tokens, tp_size),
+        2 * replicated_tokens(max_num_tokens),
+    )
 
 
 class SamplePeerLayout(NamedTuple):
@@ -109,6 +155,8 @@ class SamplePeerLayout(NamedTuple):
     claims_offset: int
     candidates_offset: int
     q_rows_offset: int
+    replicated_flags_offset: int
+    replicated_rows_offset: int
     nbytes: int
 
     @property
@@ -125,9 +173,13 @@ def sample_peer_layout(
     ``tp_size`` ranks, each rank's plane row ``num_rank_blocks`` head blocks;
     the candidate flags from byte 0."""
     num_owned = owned_tokens(max_num_tokens, tp_size)
+    num_replicated = replicated_entries(max_num_tokens, tp_size)
     q_row_flags_offset = _cache_line_aligned(num_owned * tp_size * PAIR_BYTES)
-    claims_offset = q_row_flags_offset + _cache_line_aligned(
+    replicated_flags_offset = q_row_flags_offset + _cache_line_aligned(
         max_num_tokens * PAIR_BYTES
+    )
+    claims_offset = replicated_flags_offset + _cache_line_aligned(
+        num_replicated * PAIR_BYTES
     )
     candidates_offset = claims_offset + _cache_line_aligned(
         task_claims(max_num_tokens, tp_size) * CLAIM_BYTES
@@ -135,9 +187,20 @@ def sample_peer_layout(
     q_rows_offset = candidates_offset + _cache_line_aligned(
         num_owned * tp_size * candidate_row_words(num_rank_blocks) * 4
     )
-    nbytes = q_rows_offset + _cache_line_aligned(max_num_tokens * Q_ROW_WORDS * 4)
+    replicated_rows_offset = q_rows_offset + _cache_line_aligned(
+        max_num_tokens * Q_ROW_WORDS * 4
+    )
+    nbytes = replicated_rows_offset + _cache_line_aligned(
+        num_replicated * candidate_row_words(num_rank_blocks) * 4
+    )
     return SamplePeerLayout(
-        q_row_flags_offset, claims_offset, candidates_offset, q_rows_offset, nbytes
+        q_row_flags_offset,
+        claims_offset,
+        candidates_offset,
+        q_rows_offset,
+        replicated_flags_offset,
+        replicated_rows_offset,
+        nbytes,
     )
 
 
