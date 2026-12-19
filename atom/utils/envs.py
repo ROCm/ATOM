@@ -1176,6 +1176,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stop scanning it.  On by default; set 0 to keep the old behaviour.
     # See freeze_gc_heap in atom/utils/gc_utils.py.
     "ATOM_GC_FREEZE": lambda: os.getenv("ATOM_GC_FREEZE", "1") == "1",
+    # Disable CPython's asynchronous automatic cyclic GC in serving workers
+    # (EngineCore and ModelRunner) after startup freeze so individual DP/EP
+    # ranks never trigger uncorrelated stop-the-world pauses. Frontend HTTP
+    # processes (APIServer / atomesh) are never affected and keep automatic GC.
+    # Deterministic periodic + idle sweeps remain active as a safety valve.
+    "ATOM_DISABLE_WORKER_GC": lambda: _flag_env("ATOM_DISABLE_WORKER_GC", "1"),
+    # Synchronized periodic gen-0 GC cadence (in lockstep engine/runner steps)
+    # when ATOM_DISABLE_WORKER_GC is enabled. Every N steps all DP/EP ranks run
+    # a tiny bounded sweep simultaneously; set 0 to disable periodic step sweeps
+    # (idle-window sweeps still run).
+    "ATOM_GC_SYNC_INTERVAL_STEPS": lambda: int(
+        os.getenv("ATOM_GC_SYNC_INTERVAL_STEPS", "2000") or "2000"
+    ),
+    # Minimum seconds between idle-window GC sweeps in worker processes when
+    # ATOM_DISABLE_WORKER_GC is enabled (<= 0 disables idle sweeps).
+    "ATOM_GC_IDLE_INTERVAL_S": lambda: float(
+        os.getenv("ATOM_GC_IDLE_INTERVAL_S", "15.0") or "15.0"
+    ),
     # Log every garbage collection: generation, duration, objects reclaimed.
     "ATOM_GC_DEBUG": lambda: os.getenv("ATOM_GC_DEBUG", "0") == "1",
     # "t0,t1,t2" for gc.set_threshold(); empty keeps CPython's default.

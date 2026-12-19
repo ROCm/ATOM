@@ -1,10 +1,53 @@
 # SPDX-License-Identifier: MIT
 """A forward slot's CPU page-table snapshot and its published GPU revision."""
 
+import weakref
+
 import numpy as np
 
 from atom.model_engine.sequence import BlockTable
 from atom.utils.h2d import PublicationError, RowPlan
+
+
+class _BoundGroupCallback:
+    """Cached per-group zero-closure publish callback without pinning ``group``."""
+
+    __slots__ = ("_fn", "_group_key")
+
+    def __init__(self, fn, group_key: int):
+        self._fn = fn
+        self._group_key = group_key
+
+    def __call__(self):
+        self._fn(self._group_key)
+
+
+def _drop_group_key(cbs: dict, pending: dict, group_key: int) -> None:
+    cbs.pop(group_key, None)
+    pending.pop(group_key, None)
+
+
+def _get_group_callback(
+    cbs: dict[int, _BoundGroupCallback],
+    pending: dict[int, tuple],
+    fn,
+    group,
+) -> tuple[int, _BoundGroupCallback]:
+    """Return ``(id(group), cached_cb)`` for weakrefable and non-weakrefable groups."""
+    group_key = id(group)
+    cb = cbs.get(group_key)
+    if cb is None:
+        if len(cbs) >= 64:
+            for stale in [k for k in cbs if k not in pending]:
+                del cbs[stale]
+        cb = _BoundGroupCallback(fn, group_key)
+        cbs[group_key] = cb
+        try:
+            weakref.finalize(group, _drop_group_key, cbs, pending, group_key)
+        except TypeError:
+            # Non-weakrefable test doubles (e.g. types.SimpleNamespace).
+            pass
+    return group_key, cb
 
 
 def _int32_row(row):
@@ -49,6 +92,9 @@ class BlockTableState:
         self.published = None
         self.page_limit = None
         self.checked = None
+        self._plain_stages = 0
+        self._plain_pending: dict[int, tuple] = {}
+        self._plain_cbs: dict[int, _BoundGroupCallback] = {}
 
     def _acquire(self):
         self.buffer.acquire_write()
@@ -194,6 +240,15 @@ class BlockTableState:
         )
         return dirty, key
 
+    def _commit_plain_published(self, group_key: int):
+        pending = self._plain_pending.pop(group_key, None)
+        if pending is None:
+            return
+        stage, gpu, key = pending
+        if self._plain_stages != stage or self.revision != key[0]:
+            return
+        self.published = (gpu, key)
+
     def stage(self, count, group):
         """Count a changed table into ``group``, whose owner publishes it.
 
@@ -203,14 +258,22 @@ class BlockTableState:
         dirty, key = self._dirty(count)
         group.set_count(self.buffer, count if dirty else None)
         if dirty:
-            gpu = self.buffer.gpu
-            group.after_publish(lambda: setattr(self, "published", (gpu, key)))
+            self._plain_stages += 1
+            group_key, cb = _get_group_callback(
+                self._plain_cbs,
+                self._plain_pending,
+                self._commit_plain_published,
+                group,
+            )
+            self._plain_pending[group_key] = (self._plain_stages, self.buffer.gpu, key)
+            group.after_publish(cb)
         return self.buffer.gpu[:count]
 
     def publish(self, count):
         """Upload a changed table on its own."""
         dirty, key = self._dirty(count)
         if dirty:
+            self._plain_stages += 1
             self.buffer.copy_to_gpu(count)
             self.published = (self.buffer.gpu, key)
         return self.buffer.gpu[:count]
@@ -275,6 +338,8 @@ class TrackedBlockTableState(BlockTableState):
         self.busy_steps = 0
         self.small_stages = 0
         self.planned_group = None  # the group holding this table's pending plan
+        self._tracked_pending: dict[int, tuple] = {}
+        self._tracked_cbs: dict[int, _BoundGroupCallback] = {}
 
     def _counting_copy_changes(self, rows, changes, columns, bulk_clear):
         """`BlockTableState._copy_changes`, counting the rows written."""
@@ -486,37 +551,53 @@ class TrackedBlockTableState(BlockTableState):
                     plan = RowPlan(rows, width * self.cpu.itemsize)
             if dirty:
                 self._sending(gpu, count, bounds)
-
-            def published():
-                self.planned_group = None
-                if self.stages != stage:
-                    # Staged or published again after this stage, which
-                    # superseded it: the rows stay unknown (`_sending`) and are
-                    # sent again.
-                    return
-                if self.revision != key[0]:
-                    if plan is not None or not dirty:
-                        # The rows and width sent were fixed at stage time (a
-                        # plan, or none found): rows changed since are
-                        # missing or cut short on the destination, which no
-                        # later step would notice.
-                        raise PublicationError(
-                            "block table prepared again between a stage that "
-                            "fixed its rows and its group's publish"
-                        )
-                    # A whole-prefix upload reads the host at publish time: the
-                    # rows stay unknown (`_sending`) and are sent again.
-                    # `prepare` already widened their destination bound.
-                    return
-                self._published_rows(gpu, count, bounds)
-                self.published = (gpu, key)
-
-            group.after_publish(published)
+            group_key, cb = _get_group_callback(
+                self._tracked_cbs,
+                self._tracked_pending,
+                self._commit_tracked_published,
+                group,
+            )
+            self._tracked_pending[group_key] = (
+                stage,
+                key,
+                plan is not None or not dirty,
+                gpu,
+                count,
+                bounds,
+            )
+            group.after_publish(cb)
         group.set_count(self.buffer, count if dirty else None)
         if plan is not None or self.planned_group is group:
             group.set_row_plan(self.buffer, plan)
         self.planned_group = group if plan is not None else None
         return self.buffer.gpu[:count]
+
+    def _commit_tracked_published(self, group_key: int):
+        if self.planned_group is not None and id(self.planned_group) == group_key:
+            self.planned_group = None
+        pending = self._tracked_pending.pop(group_key, None)
+        if pending is None:
+            return
+        stage, key, fixed_rows, gpu, count, bounds = pending
+        if self.stages != stage:
+            # Staged or published again after this stage, which superseded it:
+            # the rows stay unknown (`_sending`) and are sent again.
+            return
+        if self.revision != key[0]:
+            if fixed_rows:
+                # The rows and width sent were fixed at stage time (a plan, or
+                # none found): rows changed since are missing or cut short on
+                # the destination, which no later step would notice.
+                raise PublicationError(
+                    "block table prepared again between a stage that "
+                    "fixed its rows and its group's publish"
+                )
+            # A whole-prefix upload reads the host at publish time: the rows
+            # stay unknown (`_sending`) and are sent again. `prepare` already
+            # widened their destination bound.
+            return
+        self._published_rows(gpu, count, bounds)
+        self.published = (gpu, key)
 
 
 def block_table_state(buffer):

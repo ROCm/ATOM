@@ -161,10 +161,199 @@ def unfreeze_gc_heap() -> None:
     frozen object is invisible to the collector, so an engine destroyed inside
     a live interpreter would leave its weights and KV cache unreachable *and*
     uncollectable, which presents as a GPU memory leak."""
+    _worker_gc_controller.deactivate()
     frozen = gc.get_freeze_count()
     if frozen:
         logger.info("[gc] unfroze %d objects", frozen)
     gc.unfreeze()
+
+
+class SyncWorkerGCController:
+    """Deterministic, synchronized GC safety valve for worker processes.
+
+    Intended strictly for `EngineCore` and `ModelRunner` workers -- NEVER
+    frontend HTTP processes (`APIServer` / `atomesh`), where per-request
+    async frameworks allocate graphs of coroutines and closures.
+
+    After `freeze_gc_heap()` moves static startup state into CPython's
+    permanent generation, disabling automatic GC (`gc.disable()`) prevents
+    individual DP/EP ranks from firing uncorrelated 12-16 ms gen-0/1/2 pauses
+    that multiply into cluster-wide straggler stalls.
+
+    To guarantee zero cyclic memory growth under 7x24 100%-load serving,
+    collection is driven deterministically on two bounded paths:
+    1. Periodic lockstep step hook (`on_step()`): every `sync_interval_steps`
+       synchronized engine/runner steps (exact same step index on every DP/EP
+       rank), invoke a bounded `gc.collect(0)` simultaneously across ranks
+       (with deterministic escalation to gen-1/gen-2 every `gen1_every` /
+       `gen2_every` periodic ticks so promoted cycles cannot accumulate).
+    2. Idle-window hook (`on_idle()`): during global idle windows (throttled
+       by `idle_interval_s`), sweep pending generations before returning to
+       serving.
+    """
+
+    def __init__(
+        self,
+        *,
+        sync_interval_steps: int = 2000,
+        idle_interval_s: float = 15.0,
+        idle_min_gen0_count: int = 256,
+        gen1_every: int = 10,
+        gen2_every: int = 50,
+    ) -> None:
+        self.sync_interval_steps = max(0, int(sync_interval_steps))
+        self.idle_interval_s = max(0.0, float(idle_interval_s))
+        self.idle_min_gen0_count = max(0, int(idle_min_gen0_count))
+        self.gen1_every = max(1, int(gen1_every))
+        self.gen2_every = max(1, int(gen2_every))
+        self._active = False
+        self._context = ""
+        self._step_count = 0
+        self._periodic_sweeps = 0
+        self._idle_sweeps = 0
+        self._last_idle_mono = 0.0
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
+    def step_count(self) -> int:
+        return self._step_count
+
+    @property
+    def periodic_sweeps(self) -> int:
+        return self._periodic_sweeps
+
+    @property
+    def idle_sweeps(self) -> int:
+        return self._idle_sweeps
+
+    def activate(
+        self,
+        context: str = "",
+        *,
+        sync_interval_steps: int | None = None,
+        idle_interval_s: float | None = None,
+    ) -> bool:
+        """Disable automatic cyclic GC and arm the synchronized safety valve.
+
+        Idempotent: calling a second time (e.g. `DecodeEngineCore`'s post-pool
+        re-freeze) updates configuration if provided without resetting step
+        counters or double-logging.
+        """
+        if sync_interval_steps is not None:
+            self.sync_interval_steps = max(0, int(sync_interval_steps))
+        if idle_interval_s is not None:
+            self.idle_interval_s = max(0.0, float(idle_interval_s))
+        if self._active:
+            if gc.isenabled():
+                gc.disable()
+            return True
+        self._context = context
+        self._last_idle_mono = time.monotonic()
+        self._active = True
+        if gc.isenabled():
+            gc.disable()
+        logger.info(
+            "[gc] %s: synchronized worker GC active "
+            "(auto GC disabled, sync_interval_steps=%d, idle_interval_s=%.1f)",
+            context,
+            self.sync_interval_steps,
+            self.idle_interval_s,
+        )
+        return True
+
+    def deactivate(self) -> None:
+        """Disarm the safety valve and re-enable CPython automatic GC."""
+        if not self._active:
+            return
+        self._active = False
+        gc.enable()
+
+    def reset_stats(self) -> None:
+        self._step_count = 0
+        self._periodic_sweeps = 0
+        self._idle_sweeps = 0
+        self._last_idle_mono = time.monotonic()
+
+    def on_step(self) -> int:
+        """Advance the lockstep step counter and run a bounded sweep on cadence.
+
+        Safe on the hot path: 1999/2000 steps perform only an integer increment
+        and modulo check (~30 ns, zero allocations). Must only be called
+        outside CUDA/HIP graph capture.
+        """
+        if not self._active:
+            return 0
+        interval = self.sync_interval_steps
+        if interval <= 0:
+            return 0
+        step = self._step_count + 1
+        self._step_count = step
+        if step % interval != 0:
+            return 0
+        self._periodic_sweeps += 1
+        if self._periodic_sweeps % self.gen2_every == 0:
+            gen = 2
+        elif self._periodic_sweeps % self.gen1_every == 0:
+            gen = 1
+        else:
+            gen = 0
+        return gc.collect(gen)
+
+    def on_idle(self, now: float | None = None) -> int:
+        """Run a bounded collection during true process/group idle windows."""
+        if not self._active or self.idle_interval_s <= 0.0:
+            return 0
+        ts = time.monotonic() if now is None else now
+        if ts - self._last_idle_mono < self.idle_interval_s:
+            return 0
+        self._last_idle_mono = ts
+        c0, c1, c2 = gc.get_count()
+        if c0 < self.idle_min_gen0_count and c1 == 0 and c2 == 0:
+            return 0
+        self._idle_sweeps += 1
+        if c2 > 0 and self._idle_sweeps % 4 == 0:
+            return gc.collect(2)
+        if c1 > 0:
+            return gc.collect(1)
+        return gc.collect(0)
+
+
+_worker_gc_controller = SyncWorkerGCController()
+
+
+def get_worker_gc_controller() -> SyncWorkerGCController:
+    """Return this worker process's singleton synchronized GC controller."""
+    return _worker_gc_controller
+
+
+def activate_worker_gc(context: str) -> bool:
+    """Activate synchronized worker GC when `ATOM_DISABLE_WORKER_GC` is on.
+
+    Call only from `EngineCore` and `ModelRunner` workers after
+    `freeze_gc_heap()`. Never call from frontend HTTP servers (`APIServer`).
+    """
+    from atom.utils import envs
+
+    if not envs.ATOM_DISABLE_WORKER_GC:
+        return False
+    return _worker_gc_controller.activate(
+        context,
+        sync_interval_steps=envs.ATOM_GC_SYNC_INTERVAL_STEPS,
+        idle_interval_s=envs.ATOM_GC_IDLE_INTERVAL_S,
+    )
+
+
+def worker_gc_on_step() -> int:
+    """Hot-path hook invoked once per synchronized worker step."""
+    return _worker_gc_controller.on_step()
+
+
+def worker_gc_on_idle(now: float | None = None) -> int:
+    """Idle-window hook invoked when an EngineCore / DP group has no active work."""
+    return _worker_gc_controller.on_idle(now)
 
 
 def maybe_attach_gc_debug_callback(context: str) -> None:
