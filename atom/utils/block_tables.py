@@ -44,6 +44,7 @@ class BlockTableState:
         self.flat = memoryview(self.cpu).cast("B").cast("i") if self.cpu.size else ()
         self.versions = []
         self.lengths = []
+        self.max_length = 0
         self.zero_to = 0
         self.revision = 0
         self.published = None
@@ -60,6 +61,7 @@ class BlockTableState:
         # A failed host write must not leave reusable CPU keys or padding.
         self.versions = []
         self.lengths = []
+        self.max_length = 0
         self.zero_to = 0
 
     def _normalize(self, rows, versions, lengths):
@@ -116,7 +118,8 @@ class BlockTableState:
             and page_limit == self.page_limit
         ):
             return self
-        if max(lengths, default=0) > columns:
+        max_length = max(lengths, default=0)
+        if max_length > columns:
             raise ValueError("Block-table row exceeds the destination columns")
         if None in versions:
             rows = self._normalize(rows, versions, lengths)
@@ -156,6 +159,7 @@ class BlockTableState:
             if clear_tail:
                 self.bytes[n:end] = 0
         self.versions, self.lengths = versions, lengths
+        self.max_length = max_length
         self.zero_to = zero_to
         self.page_limit = page_limit
         self.checked = checked
@@ -219,22 +223,38 @@ class BlockTableState:
 # A table whose pinned buffer is at most this many bytes (or whose rows are not
 # whole 16-byte words) is a plain `BlockTableState`: the whole-prefix copy,
 # unchanged. A larger buffer gets a `TrackedBlockTableState`, which runs that
-# same code while it is not tracked. The bound is a chosen hysteresis constant,
-# not a measured break-even point: it keeps the row bookkeeping off the tables
-# whose whole-prefix copy is already small, and together with
-# `SMALL_STAGES_TO_LEAVE` it keeps a table whose count moves around it from
-# entering and leaving the tracking every step. With columns = max_model_len /
-# page size, a long-context model's decode table passes it at a modest batch
-# (128K context, 16-token pages: above 128 rows).
-WHOLE_PREFIX_BYTES = 4 << 20
-# A step whose `prepare` changed more than this fraction of the published rows
-# is busy: a tracked table goes up whole on it (the rows stay recorded), an
-# untracked one does not enter the tracking.
+# same code while it is not tracked. Derived from the physical break-even point
+# of `RowPlan`: its fixed CPU/kernel overhead (~18-20 us) amortizes once a plan
+# saves at least `MIN_PLAN_SAVED_BYTES` (512 KiB) of PCIe H2D bytes, which at
+# `PLAN_MAX_CHANGED_FRACTION = 0.5` requires a prefix above 1 MiB. Together
+# with `SMALL_STAGES_TO_LEAVE` it keeps a table whose count moves around the
+# bound from entering and leaving tracking every step. With columns =
+# max_model_len / page size, a 128K-context / 16-token-page decode table passes
+# it above 32 rows.
+WHOLE_PREFIX_BYTES = 1 << 20
+# A step whose planned transfer bytes (`rows * width * itemsize`) exceed this
+# fraction of the whole prefix (`count * columns * itemsize`) is busy: a
+# tracked table goes up whole on it (the rows stay recorded), an untracked one
+# does not enter the tracking. Because non-contiguous `gather_rows` touches
+# ~2x the planned bytes on CPU, 0.5 ensures host copy traffic never exceeds the
+# whole-prefix copy while still admitting high row-change fractions (60%-100%)
+# whenever active context width is well below `columns`.
 PLAN_MAX_CHANGED_FRACTION = 0.5
-# A tracked table leaves the tracking after this many busy steps in a row (more
-# than half its rows change every step) or this many stages in a row at a count
-# within `WHOLE_PREFIX_BYTES` (a batch that shrank for good). Fewer of them,
-# such as a prefill staging the same buffer between decode steps, stay
+# Empirical E2E per-byte cost slope of a planned upload (`gather_rows` +
+# `scatter_packed_rows`) relative to a contiguous whole-prefix copy, measured
+# on MI355X. Although non-contiguous `gather_rows` touches ~2x the planned
+# bytes on the host (read + write), PCIe H2D and GPU scatter overlap give an
+# effective ~1.6x end-to-end slope, so a plan beats whole-prefix iff
+# `whole_bytes - PLAN_BYTE_COST_FACTOR * planned_bytes >= min_saved`.
+PLAN_BYTE_COST_FACTOR = 1.6
+# Minimum PCIe H2D byte savings required to emit a `RowPlan` (amortizes fixed
+# `RowPlan` CPU/kernel overhead). Capped at `WHOLE_PREFIX_BYTES // 2` so tests
+# that lower `WHOLE_PREFIX_BYTES` (e.g. to 0) scale the floor automatically.
+MIN_PLAN_SAVED_BYTES = 512 << 10
+# A tracked table leaves the tracking after this many busy steps in a row
+# (exceeding the byte budget every step) or this many stages in a row at a
+# count within `WHOLE_PREFIX_BYTES` (a batch that shrank for good). Fewer of
+# them, such as a prefill staging the same buffer between decode steps, stay
 # recorded.
 BUSY_STEPS_TO_LEAVE = 8
 SMALL_STAGES_TO_LEAVE = 8
@@ -284,9 +304,13 @@ class TrackedBlockTableState(BlockTableState):
     def _tracked_copy_changes(self, rows, changes, columns, bulk_clear):
         """`BlockTableState._copy_changes`, counting the rows written and
         marking them before the write, so a failed write stays dirty."""
-        self.changed_rows = len(changes)
+        n_changed = len(changes)
+        self.changed_rows = n_changed
         self.writes += 1
-        self.row_writes[[i for i, _, _, _ in changes]] = self.writes
+        if n_changed == len(rows):
+            self.row_writes[:n_changed] = self.writes
+        elif n_changed:
+            self.row_writes[[i for i, _, _, _ in changes]] = self.writes
         BlockTableState._copy_changes(self, rows, changes, columns, bulk_clear)
 
     def _tracked_prepare(self, rows, *, pad_to=None, page_limit=None, _keys=None):
@@ -359,6 +383,7 @@ class TrackedBlockTableState(BlockTableState):
         self.gpu_tracked = None
         del self.prepare, self.publish, self._copy_changes
         self.counting = False
+        self.changed_rows = 0
         self.busy_steps = self.small_stages = 0
         self.stages += 1
         if self.planned_group is not None:
@@ -402,15 +427,48 @@ class TrackedBlockTableState(BlockTableState):
         self.gpu_writes[:count] = self.row_writes[:count]
         self.gpu_bound[:count] = bounds
 
+    def _active_width(self, count):
+        """O(1) estimated row width (16-byte-aligned int32 columns) of the
+        active prefix below ``count``."""
+        columns = self.cpu.shape[1]
+        if count > len(self.lengths) and count > self.zero_to:
+            return columns
+        return min(-(-self.max_length // 4) * 4, columns)
+
+    def _plan_within_budget(self, count, rows, width):
+        """Whether sending ``rows`` rows of ``width`` columns fits the
+        transfer byte budget (`PLAN_MAX_CHANGED_FRACTION`) and yields enough
+        net H2D savings (`MIN_PLAN_SAVED_BYTES`) over the whole prefix.
+
+        Because non-contiguous `gather_rows` + `scatter_packed_rows` has an
+        effective per-byte slope of `PLAN_BYTE_COST_FACTOR` (~1.6x on MI355X)
+        over a contiguous whole-prefix copy plus ~20 us fixed overhead, a plan
+        beats whole-prefix iff
+        ``whole_bytes - PLAN_BYTE_COST_FACTOR * planned_bytes >= min_saved``."""
+        itemsize = self.cpu.itemsize
+        whole_bytes = count * self.cpu.shape[1] * itemsize
+        planned_bytes = rows * width * itemsize
+        if planned_bytes > PLAN_MAX_CHANGED_FRACTION * whole_bytes:
+            return False
+        min_saved = min(MIN_PLAN_SAVED_BYTES, WHOLE_PREFIX_BYTES // 2)
+        if not min_saved:
+            return True
+        return whole_bytes - PLAN_BYTE_COST_FACTOR * planned_bytes >= min_saved
+
+    def _changed_within_budget(self, count, changed):
+        """Fast O(1) byte-budget check for ``changed`` rows written by `prepare`."""
+        return self._plan_within_budget(count, changed, self._active_width(count))
+
     def stage(self, count, group):
         """`BlockTableState.stage`, tracked where that pays.
 
         Untracked, a count within `WHOLE_PREFIX_BYTES` runs the plain stage
         straight away (and stops counting written rows). Above it the table
         counts the rows each `prepare` writes; a step with no count yet or
-        none written, a busy step (`PLAN_MAX_CHANGED_FRACTION`) and a group
-        that is not packed stay plain, any other step enters the tracking
-        (from unknown: every row at full width once).
+        none written, a busy step (exceeding the transfer byte budget
+        `PLAN_MAX_CHANGED_FRACTION` or saving less than `MIN_PLAN_SAVED_BYTES`)
+        and a group that is not packed stay plain, any other step enters the
+        tracking (from unknown: every row at full width once).
 
         Tracked, a step plans unless it is busy or at a small count; those go
         up whole and stay recorded, and `BUSY_STEPS_TO_LEAVE` busy steps or
@@ -442,7 +500,7 @@ class TrackedBlockTableState(BlockTableState):
                 return BlockTableState.stage(self, count, group)
             if (
                 not changed
-                or changed > PLAN_MAX_CHANGED_FRACTION * count
+                or not self._changed_within_budget(count, changed)
                 or group.transport != "packed"
             ):
                 return BlockTableState.stage(self, count, group)
@@ -457,7 +515,7 @@ class TrackedBlockTableState(BlockTableState):
                 return BlockTableState.stage(self, count, group)
             return self._stage_tracked(count, group, whole=True)
         self.small_stages = 0
-        if changed > PLAN_MAX_CHANGED_FRACTION * count:
+        if changed and not self._changed_within_budget(count, changed):
             self.busy_steps += 1
             if self.busy_steps >= BUSY_STEPS_TO_LEAVE:
                 self._untrack()
@@ -468,9 +526,10 @@ class TrackedBlockTableState(BlockTableState):
 
     def _stage_tracked(self, count, group, *, whole):
         """A tracked stage into a packed group: a plan unless ``whole`` (entering
-        the tracking, a busy or small step) or the plan would cover more than
-        `PLAN_MAX_CHANGED_FRACTION` of the rows, else the whole prefix; either
-        way the rows sent are recorded as received once the publish succeeds."""
+        the tracking, a busy or small step) or the plan would exceed the byte
+        budget (`PLAN_MAX_CHANGED_FRACTION` / `MIN_PLAN_SAVED_BYTES`), else the
+        whole prefix; either way the rows sent are recorded as received once the
+        publish succeeds."""
         dirty, key = self._dirty(count)
         self.stages += 1
         stage = self.stages
@@ -482,7 +541,7 @@ class TrackedBlockTableState(BlockTableState):
                 rows, width = self._row_plan(count, bounds)
                 if not len(rows):
                     dirty = False  # the destination already holds every row
-                elif len(rows) <= PLAN_MAX_CHANGED_FRACTION * count:
+                elif self._plan_within_budget(count, len(rows), width):
                     plan = RowPlan(rows, width * self.cpu.itemsize)
             if dirty:
                 self._sending(gpu, count, bounds)
