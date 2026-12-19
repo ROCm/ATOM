@@ -21,7 +21,6 @@ Parameters are replicated, not TP-sharded: ~13 MB per module.
 
 import functools
 import logging
-from types import SimpleNamespace
 
 import torch
 from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -91,6 +90,15 @@ class Qwen4ExpGroupedRMSNorm(nn.Module):
         return gemma_rmsnorm_triton(
             x, self.weight, self.variance_epsilon, None, self.group_size
         )
+
+
+class _MfmaWeights:
+    """What `hc_mfma` reads, as plain attributes. An ATOM class, not a
+    `SimpleNamespace`: the weight cache ships the objects loading creates only
+    when their class is one of ATOM's."""
+
+    def __init__(self, **attrs):
+        self.__dict__.update(attrs)
 
 
 class Qwen4ExpHyperConnection(nn.Module):
@@ -189,17 +197,25 @@ class Qwen4ExpHyperConnection(nn.Module):
             # hc_mfma takes raw pointers: an f32 copy of the norm weight, the
             # contiguous `[down | inject]` and up weights.
             norm = self.hc_norm
-            self._mfma = SimpleNamespace(
-                hc_norm=SimpleNamespace(
+            self._mfma = _MfmaWeights(
+                hc_norm=_MfmaWeights(
                     weight=norm.weight.data.float().contiguous(),
                     variance_epsilon=norm.variance_epsilon,
                 ),
                 block_inject_weight=self.block_inject_weight,
                 fused_w_cat=fused,
-                input_mix_weight_up=SimpleNamespace(
+                input_mix_weight_up=_MfmaWeights(
                     weight=self.input_mix_weight_up.weight.data.contiguous()
                 ),
             )
+
+    def after_weight_update(self) -> None:
+        """A rollout weight sync rewrote the parameters in place: refresh the
+        f32 norm-weight copy in place too, since the captured MFMA mixes hold
+        its pointer. The `[down | inject]` and up weights they read are the
+        parameters' own storage."""
+        if self._mfma is not None:
+            self._mfma.hc_norm.weight.copy_(self.hc_norm.weight.data)
 
     def _use_mfma(self) -> bool:
         """`hc_mfma` covers the Qwen3.8-Flash-Next geometry in BF16 on gfx950.
@@ -301,10 +317,13 @@ class Qwen4ExpHyperConnection(nn.Module):
             return mixed, None, (h, raw)
         # Only in the cudagraph capture loop (`in_hipgraph`, its warmup forward
         # included), whose graphs replay without Python: one eager `hc_mfma`
-        # call measured 47-76 ms of host time in FlyDSL's Python launchers
-        # (MI355X, after the first compile), so an eager step (a small prefill
-        # extend) keeps the five launches. The capture loop pays it once per
-        # captured size, plus the first compile of each size.
+        # call measured 47-76 ms of host time (MI355X, after the first
+        # compile). FlyDSL's JIT re-traces each launcher's Python kernel body
+        # into IR on every call, even when the compiled binary is cached
+        # (cProfile: `jit_function._trace` -> `kernel_function._emit_kernel`,
+        # ~40 of the ~50 ms). So an eager step (a small prefill extend) keeps
+        # the five launches; the capture loop pays it once per captured size,
+        # plus the first compile of each size.
         if (
             getattr(self, "_mfma", None) is not None
             and HC_MFMA_ROWS[0] <= hyper_input.shape[0] <= HC_MFMA_ROWS[1]

@@ -23,6 +23,8 @@ def _hc(
     hidden=HIDDEN,
     lowrank=LOWRANK,
     dtype=BF16,
+    hc=HC,
+    load=True,
 ):
     from atom.model_ops import linear
     from atom.model_ops.qwen4_exp import hyperconnection
@@ -31,14 +33,15 @@ def _hc(
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
     torch.manual_seed(0)
     hc = hyperconnection.Qwen4ExpHyperConnection(
-        hidden, HC, lowrank, has_block_inject=inject, prefix=prefix
+        hidden, hc, lowrank, has_block_inject=inject, prefix=prefix
     ).to(device="cuda", dtype=dtype)
     with torch.no_grad():
         hc.hc_norm.weight.normal_(0, 0.1)
         for p in hc.parameters():
             if p.dim() == 2:
                 p.normal_(0, 0.02)
-    hc.process_weights_after_loading()
+    if load:
+        hc.process_weights_after_loading()
     return hc
 
 
@@ -147,10 +150,37 @@ def test_other_geometry_dtype_or_arch_builds_no_mfma(monkeypatch):
     from atom.model_ops.qwen4_exp import hyperconnection
 
     assert _hc(monkeypatch, hidden=2048, lowrank=256)._mfma is None
+    assert _hc(monkeypatch, hidden=2048)._mfma is None
+    assert _hc(monkeypatch, hc=2)._mfma is None
     assert _hc(monkeypatch, lowrank=256)._mfma is None
     assert _hc(monkeypatch, dtype=torch.float16)._mfma is None
     monkeypatch.setattr(hyperconnection, "get_gfx_runtime", lambda: "gfx942")
     assert _hc(monkeypatch)._mfma is None
+
+
+def test_weight_cache_ships_the_mfma_weights(monkeypatch):
+    """With ATOM_PRELOAD a client takes `_mfma` from the daemon's export."""
+    from atom.model_loader.weight_cache import export
+
+    hc = _hc(monkeypatch, load=False)
+    before = export.snapshot(hc)
+    hc.process_weights_after_loading()
+    assert hc._mfma is not None
+    exp = export.build_export(hc, before, export.snapshot(hc))
+    assert exp["unshippable"] == []
+
+
+def test_weight_update_refreshes_the_f32_norm_copy(monkeypatch):
+    """A rollout sync writes the parameters in place; the captured MFMA mixes
+    read the f32 norm copy by pointer, so the hook must refresh it in place."""
+    hc = _hc(monkeypatch)
+    copy = hc._mfma.hc_norm.weight
+    ptr = copy.data_ptr()
+    with torch.no_grad():
+        hc.hc_norm.weight.normal_(0, 0.1)
+    hc.after_weight_update()
+    assert hc._mfma.hc_norm.weight.data_ptr() == ptr
+    torch.testing.assert_close(copy, hc.hc_norm.weight.float(), rtol=0, atol=0)
 
 
 def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):

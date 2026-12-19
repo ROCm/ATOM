@@ -1370,8 +1370,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_QWEN4_EXP_SP_SDMA": lambda: _flag_env("ATOM_QWEN4_EXP_SP_SDMA", "0"),
     # Qwen3.8-Flash-Next on gfx950: target-model hyper-connection mixes of
     # 3..36 tokens in CUDA-graph forwards (MTP verify at batch 1..9) take two
-    # FlyDSL MFMA launches (`hc_mfma`) instead of five; eager forwards keep
-    # the five. 0 keeps the five-launch path everywhere.
+    # FlyDSL MFMA launches (`hc_mfma`) instead of five; eager forwards and the
+    # SGLang plugin's graphs (no `in_hipgraph`) keep the five. 0 keeps the
+    # five-launch path everywhere.
     "ATOM_QWEN4_EXP_HC_MFMA": lambda: _flag_env("ATOM_QWEN4_EXP_HC_MFMA", "1"),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (

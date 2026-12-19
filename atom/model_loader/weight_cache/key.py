@@ -94,6 +94,8 @@ _ENV_VARS = (
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
     # Read by the MoE method online quantization swaps in while loading.
     "AITER_FLYDSL_USE_HERD",
+    # Whether a Qwen3.8 hyper-connection builds the MFMA mix's weight copies.
+    "ATOM_QWEN4_EXP_HC_MFMA",
     "ATOM_MORI_FP4_DISPATCH",
     "ATOM_MORI_V2",
     "ATOM_USE_TRITON_MOE_A4W4",
