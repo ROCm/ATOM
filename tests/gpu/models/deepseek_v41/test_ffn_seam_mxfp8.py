@@ -618,7 +618,7 @@ def test_silu_and_mul_mxfp8_gfx1250_fallback_on_older_aiter(monkeypatch, arch):
     """On gfx1250, an older AITER exposes silu_and_mul_mxfp8 but rejects it at
     runtime; the probe falls back cleanly to False instead of crashing."""
     import aiter
-    import aiter.jit.utils.chip_info as chip_info
+    from aiter.jit.utils import chip_info
 
     from atom.model_ops import activation
 
@@ -649,7 +649,8 @@ def test_silu_and_mul_mxfp8_gfx1250_fallback_on_older_aiter(monkeypatch, arch):
         activation._silu_and_mul_mxfp8_available.cache_clear()
 
 
-@pytest.mark.arch("gfx950", "gfx1250")  # AITER builds silu_and_mul_mxfp8 for gfx950/gfx1250
+# Add "gfx1250" once ROCm/aiter#9936 rolls into the pinned wheel.
+@pytest.mark.arch("gfx950")
 @pytest.mark.parametrize("limit", [10.0, 0.0])
 @pytest.mark.parametrize("width", [2304, 320, 576, 32])
 def test_silu_and_mul_mxfp8_is_silu_and_mul_then_quantize_fp8(width, limit):

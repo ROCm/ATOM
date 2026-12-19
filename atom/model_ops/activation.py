@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import logging
 
 import torch
 import torch.nn.functional as F
@@ -15,6 +16,8 @@ from torch import nn
 
 from atom.config import QuantizationConfig
 from atom.quant_spec import LayerQuantConfig
+
+logger = logging.getLogger(__name__)
 
 
 def mxfp4_act_mul_quant_fuse_fake(
@@ -92,7 +95,12 @@ def _silu_and_mul_mxfp8_available() -> bool:
         empty_scale = torch.empty((0, 1), dtype=torch.uint8, device="cuda")
         aiter.silu_and_mul_mxfp8(empty_out, empty_in, empty_scale, 0.0)
         return True
-    except (RuntimeError, AttributeError):
+    except (RuntimeError, AttributeError) as exc:
+        logger.warning(
+            "silu_and_mul_mxfp8 unavailable on %s (%s); falling back to unfused path",
+            arch,
+            exc,
+        )
         return False
 
 
