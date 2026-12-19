@@ -2418,7 +2418,11 @@ class TestPagedCopyCheckpoint:
         assert bm.checkpoint_funnel()["state_gate_lost_boundary"] == 1
 
     def test_copy_transfer_can_checkpoint_a_speculative_decode_boundary(self):
-        spec = SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: False)
+        spec = SimpleNamespace(
+            num_speculative_tokens=3,
+            use_dspark=lambda: False,
+            block_drafter_profile=None,
+        )
         seq = stateful_seq(list(range(40)))
         seq.type = SequenceType.DECODE
         forking = make_scheduler(
@@ -2662,7 +2666,9 @@ class TestDecodePublishGate:
         """
         sched = self._sched(
             speculative_config=SimpleNamespace(
-                num_speculative_tokens=3, use_dspark=lambda: False
+                num_speculative_tokens=3,
+                use_dspark=lambda: False,
+                block_drafter_profile=None,
             )
         )
         assert sched._checkpoint_room(self._decoding_seq(), False) == 0

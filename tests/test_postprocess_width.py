@@ -79,6 +79,7 @@ def _runner(seen):
     """A ModelRunner carrying only what the no-spec branch of postprocess reads."""
     runner = object.__new__(mod.ModelRunner)
     runner.rank = 0
+    runner.dcp_verdict_sync = False
     runner._served = None
     runner._settle_outputs = None
     runner.structured_output = None

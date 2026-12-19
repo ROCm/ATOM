@@ -23,6 +23,7 @@ from atom.models.qwen38.mono.kernels.weights.source import (
 )
 from atom.mono.runtime import deployment
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.spec_decode.block_drafter import DFLASH2_BLOCK_DRAFTER
 
 _HF = {
     "num_hidden_layers": 48,
@@ -85,7 +86,9 @@ def _atom_config(**overrides):
         "kv_cache_dtype": "fp8",
         "index_cache_dtype": "bf16",
         "kv_cache_block_size": 64,
-        "speculative_config": SimpleNamespace(method="mtp", num_speculative_tokens=3),
+        "speculative_config": SimpleNamespace(
+            method="mtp", num_speculative_tokens=3, block_drafter_profile=None
+        ),
         "quant_config": SimpleNamespace(quant_method="quark", hf_quant_config=_QUANT),
         "torch_dtype": torch.bfloat16,
         "hf_config": SimpleNamespace(**_HF),
@@ -156,6 +159,16 @@ def test_other_deployments_are_refused(native, overrides, reason):
     config = _atom_config(**overrides)
     assert reason in mono_config.config_refusal(config)
     assert not mono_config.refused_by_switch_only(config)
+
+
+def test_dflash2_is_refused_by_qwen38_mono_with_specific_reason(native):
+    config = _atom_config(
+        speculative_config=SimpleNamespace(method="dflash", num_speculative_tokens=7)
+    )
+    config.speculative_config.block_drafter_profile = DFLASH2_BLOCK_DRAFTER
+    reason = mono_config.config_refusal(config)
+    assert "DFlash2" in reason
+    assert "production Qwen3.5" in reason
 
 
 def test_a_compute_partition_is_refused(native, monkeypatch):

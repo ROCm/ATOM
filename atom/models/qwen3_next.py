@@ -1,3 +1,4 @@
+from itertools import islice
 from typing import ClassVar
 
 import torch
@@ -43,10 +44,13 @@ from atom.model_ops.utils import atom_parameter
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
+    default_aux_hidden_state_layers,
     extract_layer_index,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
+    validate_aux_hidden_state_count,
+    validate_aux_hidden_state_layers,
 )
 from atom.plugin.prepare import is_vllm
 from atom.utils import envs
@@ -830,6 +834,13 @@ class Qwen3NextDecoderLayer(nn.Module):
                 )
             )
 
+    def aux_hidden_state(
+        self, output: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        """Materialize this layer's completed post-FFN residual stream."""
+        mlp_output, residual = output
+        return residual + mlp_output
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -939,6 +950,7 @@ class Qwen3NextModel(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -946,6 +958,16 @@ class Qwen3NextModel(nn.Module):
     # For vllm compatibility
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.aux_hidden_state_layers = validate_aux_hidden_state_layers(
+            layers, len(self.layers)
+        )
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.aux_hidden_state_layers:
+            return self.aux_hidden_state_layers
+        return default_aux_hidden_state_layers(len(self.layers))
 
     def forward(
         self,
@@ -965,8 +987,18 @@ class Qwen3NextModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
-        for layer in self.layers[self.start_layer : self.end_layer]:
-            hidden_states, residual = layer(positions, hidden_states, residual)
+        aux_layers = self.aux_hidden_state_layers
+        active_layers = islice(self.layers, self.start_layer, self.end_layer)
+        if not aux_layers:
+            for layer in active_layers:
+                hidden_states, residual = layer(positions, hidden_states, residual)
+        else:
+            aux_hidden_states: list[torch.Tensor] = []
+            for idx, layer in enumerate(active_layers, self.start_layer):
+                output = layer(positions, hidden_states, residual)
+                hidden_states, residual = output
+                if idx + 1 in aux_layers:
+                    aux_hidden_states.append(layer.aux_hidden_state(output))
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
@@ -974,6 +1006,9 @@ class Qwen3NextModel(nn.Module):
             )
         hidden_states, _ = self.norm(hidden_states, residual)
 
+        if aux_layers:
+            validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
+            return hidden_states, aux_hidden_states
         return hidden_states
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

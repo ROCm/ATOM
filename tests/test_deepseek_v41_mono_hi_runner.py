@@ -78,6 +78,7 @@ def _runner(runner_module, model):
     """A runner with ``model`` installed, its verify head bound as ``ModelRunner.__init__`` binds it."""
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.model = model
+    runner.dcp_verdict_sync = False
     runner.rejection_sampler = SimpleNamespace(synthetic_acceptance_rates=None)
     runner._bind_verify_head()
     return runner
@@ -219,6 +220,7 @@ def _processor(runner_module):
     processor.runner = SimpleNamespace(h2d_groups=None)  # (no publication registry)
     processor.batch_info = SimpleNamespace(np=np.zeros(3, dtype=np.int32))
     processor.draft_tokens_per_seq = 0
+    processor.draft_query_rows_per_seq = 0
     processor._stage_input_ids = lambda batch, q, group: ("ids", None)
     processor.recv_spec_status = mock.Mock(
         return_value=(np.array([2, 1], np.int32), np.array([1, 0], np.int32))

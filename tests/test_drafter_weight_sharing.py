@@ -147,3 +147,28 @@ def test_minimax_sharing_only_requires_embedding_when_proposing(
 
     assert draft_model.embed_tokens is (None if producer else embed)
     assert draft_model.lm_head is (None if producer else head)
+
+
+def test_dflash2_shares_qwen38_embedding_and_head_but_refuses_missing_pp_owner(
+    spec_decode,
+):
+    from torch import nn
+
+    from atom.models.dflash2.model import DFlash2Model
+    from atom.models.utils import PPMissingLayer
+
+    draft = DFlash2Model.__new__(DFlash2Model)
+    nn.Module.__init__(draft)
+    draft.vocab_size = 17
+    embed = nn.Embedding(17, 4)
+    head = nn.Linear(4, 17, bias=False)
+    head.num_embeddings = 17
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=embed), lm_head=head)
+
+    draft.share_with_target(target, set())
+    assert draft.embed_tokens is embed
+    assert draft.lm_head is head
+
+    draft.embed_tokens = PPMissingLayer()
+    with pytest.raises(TypeError, match="pipeline|PP|embedding"):
+        spec_decode.drafter.check_shared_embedding(draft)

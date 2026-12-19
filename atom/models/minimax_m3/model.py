@@ -74,10 +74,13 @@ from atom.models.minimax_m3.mono.dispatch import MonoDecode
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
+    default_aux_hidden_state_layers,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
     pp_holds_embedding,
+    validate_aux_hidden_state_count,
+    validate_aux_hidden_state_layers,
 )
 from atom.quant_spec import effective_layer_quant
 from atom.utils import envs
@@ -340,7 +343,15 @@ def _minimax_m3_cos_sin_cache(
 def make_minimax_m3_expert_params_mapping(
     num_experts: int,
 ) -> list[tuple[str, str, int, str]]:
-    """Return loader mapping for MiniMax-M3 split expert checkpoint weights."""
+    """Return loader mappings for MiniMax-M3's published split experts.
+
+    The published MiniMax-M3.1 NVFP4 checkpoint stores
+    ``weight_global_scale`` as the FP32 *dequantization multiplier*: a decoded
+    value is ``E2M1(code) * E4M3(block_scale) * weight_global_scale``. It is
+    therefore copied unchanged into ``weight_scale_2`` (never inverted).
+    Leading ``.experts.`` boundaries are deliberate: routed w1/w3/w2 tensors
+    match, while shared-expert and dense MLP names cannot match accidentally.
+    """
     mapping: list[tuple[str, str, int, str]] = []
     for expert_id in range(num_experts):
         for shard_id, weight_names in (
@@ -348,19 +359,26 @@ def make_minimax_m3_expert_params_mapping(
             ("w2", ("w2", "down_proj")),
             ("w3", ("w3", "up_proj")),
         ):
-            # weight_scale_2 can be easily replaced using the mapping provided here.
             if shard_id in ("w1", "w3"):
-                param_prefix = "experts.w13_"
-                scale_param = "experts.w13_weight_scale"
+                param_prefix = ".experts.w13_"
+                scale_param = ".experts.w13_weight_scale"
             else:
-                param_prefix = "experts.w2_"
-                scale_param = "experts.w2_weight_scale"
+                param_prefix = ".experts.w2_"
+                scale_param = ".experts.w2_weight_scale"
             for weight_name in weight_names:
+                mapping.append(
+                    (
+                        f"{param_prefix}weight_scale_2",
+                        f".experts.{expert_id}.{weight_name}.weight_global_scale",
+                        expert_id,
+                        shard_id,
+                    )
+                )
                 for scale_name in ("scale", "weight_scale"):
                     mapping.append(
                         (
                             scale_param,
-                            f"experts.{expert_id}.{weight_name}.{scale_name}",
+                            f".experts.{expert_id}.{weight_name}.{scale_name}",
                             expert_id,
                             shard_id,
                         )
@@ -368,7 +386,7 @@ def make_minimax_m3_expert_params_mapping(
                 mapping.append(
                     (
                         param_prefix,
-                        f"experts.{expert_id}.{weight_name}.",
+                        f".experts.{expert_id}.{weight_name}.",
                         expert_id,
                         shard_id,
                     )
@@ -1620,9 +1638,13 @@ class MiniMaxM3Model(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
+        aux_layers = self.aux_hidden_state_layers
         aux_hidden_states: list[torch.Tensor] = []
         for idx in range(self.start_layer, self.end_layer):
-            if idx in self.aux_hidden_state_layers:
+            # Boundary L is the completed output of layer L - 1. M3 can
+            # materialize that TP-complete stream without another all-reduce
+            # when the successor layer folds it into its input residual.
+            if idx in aux_layers:
                 hidden_states, residual, aux_hidden_state = self.layers[idx](
                     positions, hidden_states, residual, capture_aux=True
                 )
@@ -1644,10 +1666,16 @@ class MiniMaxM3Model(nn.Module):
             )
             _fire_paired_tap(block, positions, residual)
         else:
-            hidden_states, _ = fused_allreduce_gemma_rms_norm(
+            hidden_states, residual = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.norm, reduced=self.norm_input_reduced
             )
-        if aux_hidden_states:
+        # Boundary n has no successor layer. The final norm's residual output
+        # is exactly layer n - 1's completed, pre-final-norm stream, including
+        # the TP-Mega fold when the last layer is paired with this norm.
+        if self.end_layer in aux_layers:
+            aux_hidden_states.append(residual.clone())
+        if aux_layers:
+            validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
             return hidden_states, aux_hidden_states
         return hidden_states
 
@@ -1659,6 +1687,7 @@ class MiniMaxM3Model(nn.Module):
 
 
 class MiniMaxM3SparseForCausalLM(nn.Module):
+    routed_expert_quant_pattern = "*block_sparse_moe.experts"
     packed_modules_mapping: ClassVar[dict[str, tuple[str, str | int]]] = {
         ".index_q_proj": (".qkv_proj", "index_q"),
         ".index_k_proj": (".qkv_proj", "index_k"),
@@ -1717,7 +1746,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         return self.get_input_embeddings(input_ids)
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        self.model.aux_hidden_state_layers = layers
+        self.model.aux_hidden_state_layers = validate_aux_hidden_state_layers(
+            layers, len(self.model.layers)
+        )
 
     def bind_mono_drafter(self, drafter) -> None:
         self._mono.bind_drafter(drafter)
@@ -1726,8 +1757,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         """Default Eagle3 aux hidden-state layer ids: early / middle / late of
         the target model (early=2, mid=n//2, late=n-3), matching vLLM's default.
         """
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
+        return default_aux_hidden_state_layers(len(self.model.layers))
 
     def forward(
         self,
@@ -1782,6 +1812,7 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
     """Native ATOM text-only view of a MiniMax-M3 VL checkpoint."""
 
     packed_modules_mapping = MiniMaxM3SparseForCausalLM.packed_modules_mapping
+    routed_expert_quant_pattern = MiniMaxM3SparseForCausalLM.routed_expert_quant_pattern
     quant_exclude_name_mapping: ClassVar[dict[str, str]] = {
         "language_model.model.": "model.",
         "language_model.lm_head": "lm_head",

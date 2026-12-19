@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import patch
+import sys
+from types import ModuleType, SimpleNamespace
 
-from atom.plugin.vllm.qwen35_plugin_scope import (
-    is_qwen35_35b_a3b_vllm_plugin_model,
-    is_qwen35_vllm_plugin_model,
-)
+from aiter_stub import atom_under_stubs
+
+from atom.plugin.vllm.qwen35_plugin_scope import use_qwen35_vllm_attention_patch
 
 
 def _atom_config(*, hidden: int, layers: int, experts: int):
@@ -29,17 +28,63 @@ def _atom_config(*, hidden: int, layers: int, experts: int):
 
 def test_scope_matches_35b_a3b():
     cfg = _atom_config(hidden=2048, layers=40, experts=256)
-    with patch(
-        "atom.plugin.vllm.qwen35_plugin_scope.get_current_atom_config", return_value=cfg
-    ):
-        assert is_qwen35_vllm_plugin_model()
-        assert is_qwen35_35b_a3b_vllm_plugin_model()
+    assert use_qwen35_vllm_attention_patch(cfg)
 
 
 def test_scope_excludes_397b():
     cfg = _atom_config(hidden=4096, layers=60, experts=512)
-    with patch(
-        "atom.plugin.vllm.qwen35_plugin_scope.get_current_atom_config", return_value=cfg
-    ):
-        assert is_qwen35_vllm_plugin_model()
-        assert not is_qwen35_35b_a3b_vllm_plugin_model()
+    assert not use_qwen35_vllm_attention_patch(cfg)
+
+
+def test_scope_excludes_non_qwen():
+    llama = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            architectures=["LlamaForCausalLM"],
+            model_type="llama",
+        ),
+        plugin_config=SimpleNamespace(is_vllm=True),
+    )
+
+    assert not use_qwen35_vllm_attention_patch(llama)
+
+
+def test_attention_new_patch_routes_only_supported_qwen35(monkeypatch):
+    from atom.plugin import prepare
+
+    with atom_under_stubs() as load:
+        patch = load("atom.plugin.vllm.qwen35_attention_patch")
+
+    class Attention:
+        def __new__(cls, *args, **kwargs):
+            return ("original", args, kwargs)
+
+    base_attention = ModuleType("atom.model_ops.base_attention")
+    base_attention.Attention = Attention
+    monkeypatch.setitem(sys.modules, base_attention.__name__, base_attention)
+    monkeypatch.setattr(prepare, "is_vllm", lambda: True)
+    monkeypatch.setattr(patch, "_QWEN35_ATTENTION_PATCH_APPLIED", False)
+    monkeypatch.setattr(
+        patch,
+        "Qwen35VllmPagedAttention",
+        lambda *args, **kwargs: ("qwen35", args, kwargs),
+    )
+
+    enabled = True
+    monkeypatch.setattr(
+        patch,
+        "use_qwen35_vllm_attention_patch",
+        lambda: enabled,
+    )
+    patch.apply_qwen35_vllm_attention_patch()
+
+    assert Attention(1, prefix="layer.0") == (
+        "qwen35",
+        (1,),
+        {"prefix": "layer.0"},
+    )
+    enabled = False
+    assert Attention(2, prefix="layer.1") == (
+        "original",
+        (2,),
+        {"prefix": "layer.1"},
+    )

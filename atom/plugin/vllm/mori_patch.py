@@ -98,9 +98,11 @@ def trim_vllm_mori_dispatch_tensors(
     ep_world_size: int,
     dispatch_recv_token_num: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
-    from atom.plugin.vllm.qwen35_plugin_scope import is_qwen35_35b_a3b_vllm_plugin_model
+    from atom.plugin.vllm.qwen35_plugin_scope import (
+        use_qwen35_vllm_attention_patch,
+    )
 
-    if is_qwen35_35b_a3b_vllm_plugin_model() and _is_uniform_full_graph_batch():
+    if use_qwen35_vllm_attention_patch() and _is_uniform_full_graph_batch():
         return _trim_qwen35_uniform_full_graph(
             dispatch_a1,
             dispatch_scale,
