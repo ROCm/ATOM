@@ -184,11 +184,9 @@ def _warmup_all_sizes(warmup_draft_graphs, capture_sizes=(4, 2, 1)):
         "batch_info": _Buf(torch.zeros(3, dtype=torch.int32)),
     }
     pass_ = _AdvancingPass(var)
-    from atom.model_engine.recapture import RunnerRecapture
-
     proposer = object.__new__(EagleProposer)
     proposer.runner = types.SimpleNamespace(
-        _recapture=RunnerRecapture(),
+        capture_vote=lambda: None,
         forward_vars=var,
         capture_sizes=list(capture_sizes),
         rank=0,

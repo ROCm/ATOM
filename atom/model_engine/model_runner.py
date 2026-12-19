@@ -5143,7 +5143,9 @@ class ModelRunner:
         # leave the last one's for the cap (a failed recapture sets it).
         self.primed_cache_bytes = 0
         full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
-        warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
+        warmup_exchange(
+            self.device, self.config.max_num_seqs * full_q_len, self.capture_vote
+        )
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
         if sp_mega_moe is not None:
             # SP-prefill warmups below run before_step; their timeouts wait

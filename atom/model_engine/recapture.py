@@ -413,7 +413,16 @@ class UtilityRecapture:
             )
         )
         if graphs not in ("eager", "unchanged"):
-            handler._forget_cached_prefixes()
+            try:
+                handler._forget_cached_prefixes()
+            except Exception as exc:
+                logger.exception(f"{handler.label}: _forget_cached_prefixes failed")
+                status = "wedged"
+                error = (
+                    f"{error}; _forget_cached_prefixes: {exc!r}"
+                    if error
+                    else f"_forget_cached_prefixes: {exc!r}"
+                )
         self.fault = None if status == "ok" else (status, error)
         logger.info(
             f"{handler.label}: recapture {status}" + (f": {error}" if error else "")

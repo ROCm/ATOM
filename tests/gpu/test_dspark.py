@@ -944,10 +944,8 @@ def _proposer_with_graph_bs(
     p.model = types.SimpleNamespace(
         vocab_size=1024, window_size=window, supports_block_graph=True
     )
-    from atom.model_engine.recapture import RunnerRecapture
-
     p.runner = types.SimpleNamespace(
-        _recapture=RunnerRecapture(),
+        capture_vote=lambda: None,
         capture_sizes=list(_GRAPH_BS),
         attn_metadata_builder=types.SimpleNamespace(
             row_ids=torch.arange(p.config.max_num_seqs + 1, dtype=torch.int32)

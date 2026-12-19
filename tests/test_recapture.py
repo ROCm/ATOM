@@ -2232,6 +2232,98 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     # NO mismatched False vote after group_min broke!
     assert min_agree_calls == [True, True, True]
 
+    # Post-capture prefix-invalidation error in UtilityRecapture.handle() must
+    # return a structured 'wedged' reply (never escape as a bare RuntimeError -> 409).
+    h_pf = _handler(_engine(_idle()), _Runners(_rank("ok")))
+    h_pf._forget_cached_prefixes = lambda: (_ for _ in ()).throw(
+        RuntimeError("prefix index corrupted")
+    )
+    rep_pf = h_pf._handle_recapture({"args": {}})
+    assert rep_pf["result"]["status"] == "wedged"
+    assert rep_pf["result"]["restart_required"] is True
+    assert "prefix index corrupted" in rep_pf["result"]["error"]
+
+    # 2-rank indexer_cp.warmup_exchange fault: if rank 0 fails allocating its probe
+    # tensor, rank 1 stops at before_collective (= capture_vote) before all_to_all_single.
+    from atom.distributed import indexer_cp
+
+    icp_lock = threading.Lock()
+    icp_state = threading.local()
+    icp_agree: dict[int, tuple[list[bool], threading.Barrier]] = {}
+    icp_max: dict[int, tuple[list[tuple[int, ...]], threading.Barrier]] = {}
+    all_to_all_calls: list[int] = []
+
+    def icp_sync_agree(ok, group):
+        step = getattr(icp_state, "a", 0)
+        icp_state.a = step + 1
+        with icp_lock:
+            if step not in icp_agree:
+                icp_agree[step] = ([], threading.Barrier(2, timeout=5.0))
+            votes, bar = icp_agree[step]
+            votes.append(bool(ok))
+        bar.wait()
+        return all(votes)
+
+    def icp_sync_max(values, group):
+        step = getattr(icp_state, "m", 0)
+        icp_state.m = step + 1
+        with icp_lock:
+            if step not in icp_max:
+                icp_max[step] = ([], threading.Barrier(2, timeout=5.0))
+            rows, bar = icp_max[step]
+            rows.append(tuple(values))
+        bar.wait()
+        return tuple(max(col) for col in zip(*rows))
+
+    icp_world = SimpleNamespace(
+        group="world", group_agree=icp_sync_agree, group_max_each=icp_sync_max
+    )
+    ri0 = _runner(model_runner, monkeypatch, world=icp_world)
+    ri1 = _runner(model_runner, monkeypatch, world=icp_world)
+    monkeypatch.setattr(indexer_cp, "indexer_cp_enabled", lambda: True)
+    monkeypatch.setattr(indexer_cp, "get_indexer_cp_world_size", lambda: 2)
+    monkeypatch.setattr(
+        indexer_cp,
+        "get_indexer_cp_group",
+        lambda: SimpleNamespace(device_group="icp_dev"),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_to_all_single",
+        lambda *a, **k: all_to_all_calls.append(1),
+    )
+
+    real_zeros = torch.zeros
+
+    def rank0_oom_zeros(shape, **kwargs):
+        if getattr(icp_state, "rank", None) == 0:
+            raise RuntimeError("probe OOM on rank 0")
+        return real_zeros(shape, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", rank0_oom_zeros)
+    ri0.capture_cudagraph = lambda profile=False: indexer_cp.warmup_exchange(
+        "cpu", 8, ri0.capture_vote
+    )
+    ri1.capture_cudagraph = lambda profile=False: indexer_cp.warmup_exchange(
+        "cpu", 8, ri1.capture_vote
+    )
+    icp_out: list[dict | None] = [None, None]
+
+    def run_icp(i, r):
+        icp_state.rank = i
+        icp_out[i] = model_runner.ModelRunner.recapture_graphs(r)
+
+    icp_threads = [
+        threading.Thread(target=run_icp, args=(i, r)) for i, r in enumerate((ri0, ri1))
+    ]
+    for t in icp_threads:
+        t.start()
+    for t in icp_threads:
+        t.join(timeout=5)
+    assert all(not t.is_alive() for t in icp_threads)
+    assert icp_out[0]["status"] == "failed" and icp_out[1]["status"] == "failed"
+    assert all_to_all_calls == [], "neither rank may enter all_to_all_single"
+
     # Unlisted Exception inside _agree / _max_each converts to _AgreementBroken -> wedged.
     unlisted_coll_world = SimpleNamespace(
         group="world",
