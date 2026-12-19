@@ -78,6 +78,7 @@ _MSG_ADD = b"A"
 _MSG_ABORT = b"X"
 _MSG_HELLO = b"H"
 _MSG_STRUCTURED = b"S"
+_MSG_EARLY_FORGET = b"F"
 # A hub send to a worker that stopped reading is dropped after this, so no
 # hub thread (engine output, structured replies, close) can block on it.
 _SEND_TIMEOUT_MS = 5000
@@ -89,6 +90,7 @@ _SEND_HWM = 20000
 # hub -> worker (first frame)
 _OUT_STEP = b"O"
 _OUT_REPLY = b"R"
+_OUT_EARLY = b"E"
 
 
 def worker_seq_id_base(index: int) -> int:
@@ -133,13 +135,21 @@ class FrontendHub:
     """Takes requests from the workers into ``core_mgr`` and returns each
     step's outputs to the worker that sent the request."""
 
-    def __init__(self, core_mgr, num_workers: int, prepare_structured=None):
+    def __init__(
+        self,
+        core_mgr,
+        num_workers: int,
+        prepare_structured=None,
+        early_answers=None,
+    ):
         self.core_mgr = core_mgr
         self.num_workers = num_workers
         # ``LLMEngine.prepare_structured_request``: structured-output admission
         # (option checks, grammar preflight) needs the engine, so workers ask
         # the hub. Off the request thread, which every worker's traffic uses.
         self._prepare_structured = prepare_structured
+        self._early_answers_factory = early_answers
+        self._early_listener = None
         self._structured_pool = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="FrontendHubStructured"
         )
@@ -186,8 +196,17 @@ class FrontendHub:
             "output_address": self.output_addresses[worker_index],
             "admin_uds": self.admin_uds,
             "max_pool_tokens": getattr(self.core_mgr, "max_pool_tokens", None),
+            "reports_dp_rank": bool(getattr(self.core_mgr, "reports_dp_rank", False)),
             "stats": self.stats,
         }
+
+    def _get_early_listener(self):
+        if self._early_listener is None and self._early_answers_factory is not None:
+            self._early_listener = self._early_answers_factory()
+        return self._early_listener
+
+    def _forward_early_answer(self, worker_index: int, transfer_id: str) -> None:
+        self._send_to_worker(worker_index, _OUT_EARLY, transfer_id.encode("utf-8"))
 
     # worker lifecycle ------------------------------------------------------
     def wait_for_workers(
@@ -294,12 +313,56 @@ class FrontendHub:
                     callback = self._callbacks[worker_index]
                     for seq in seqs:
                         seq.stream_callback = callback
+                    call_id = bytes(parts[3].buffer) if len(parts) >= 4 else None
+                    early_ids = pickle.loads(parts[4].buffer) if len(parts) >= 5 else ()
+                    listener = self._get_early_listener() if early_ids else None
+                    if listener is not None:
+                        for tid in early_ids:
+                            listener.expect(
+                                tid,
+                                lambda wi=worker_index, t=tid: self._forward_early_answer(
+                                    wi, t
+                                ),
+                            )
                     try:
                         self.core_mgr.add_request(seqs)
-                    except Exception:
-                        # The worker's client is waiting on these ids: end them.
-                        logger.exception("Frontend hub: request rejected")
-                        self._reject(worker_index, seqs)
+                    except Exception as exc:
+                        if listener is not None:
+                            for tid in early_ids:
+                                listener.forget(tid)
+                        if call_id is not None:
+                            registered = getattr(
+                                self.core_mgr, "_seq_id_to_callback", {}
+                            )
+                            for seq in seqs:
+                                registered.pop(seq.id, None)
+                            try:
+                                rep = pickle.dumps(
+                                    (exc, None), protocol=pickle.HIGHEST_PROTOCOL
+                                )
+                            except Exception:  # noqa: BLE001
+                                rep = pickle.dumps(
+                                    (ValueError(str(exc)), None),
+                                    protocol=pickle.HIGHEST_PROTOCOL,
+                                )
+                            self._send_to_worker(worker_index, _OUT_REPLY, call_id, rep)
+                        else:
+                            # The worker's client is waiting on these ids: end them.
+                            logger.exception("Frontend hub: request rejected")
+                            self._reject(worker_index, seqs)
+                    else:
+                        if call_id is not None:
+                            ranks = [
+                                getattr(seq, "pd_routed_dp_rank", None) for seq in seqs
+                            ]
+                            rep = pickle.dumps(
+                                (None, ranks), protocol=pickle.HIGHEST_PROTOCOL
+                            )
+                            self._send_to_worker(worker_index, _OUT_REPLY, call_id, rep)
+                elif kind == _MSG_EARLY_FORGET:
+                    listener = self._early_listener
+                    if listener is not None:
+                        listener.forget(bytes(parts[1].buffer).decode("utf-8"))
                 elif kind == _MSG_ABORT:
                     self.core_mgr.abort_request(int(bytes(parts[1].buffer)))
                 elif kind == _MSG_STRUCTURED:
@@ -375,12 +438,17 @@ class RemoteCoreManager:
     """Stands in for ``CoreManager`` in a worker: requests go to the hub, and
     the hub's outputs reach the same per-request callbacks."""
 
-    # The hub dispatches, so a worker never learns its requests' DP ranks.
+    # Unconfigured class default stays False (e.g. DisaggCoreManager); instances
+    # connected to a CoreManager hub inherit reports_dp_rank=True via info.
     reports_dp_rank = False
+    is_remote = True
 
     def __init__(self, info: dict):
         self.index = info["index"]
         self.max_pool_tokens = info.get("max_pool_tokens")
+        self.reports_dp_rank = bool(info.get("reports_dp_rank", False))
+        self._early_waiting: dict = {}
+        self._early_lock = threading.Lock()
         self.ctx = zmq.Context.instance()
         self._send_socket = make_zmq_socket(
             self.ctx, info["request_address"], zmq.PUSH, bind=False
@@ -410,12 +478,63 @@ class RemoteCoreManager:
         with self._send_lock:
             self._send_socket.send_multipart(parts, copy=False)
 
+    def early_answers(self):
+        return self
+
+    def expect(self, transfer_id: str, callback) -> None:
+        with self._early_lock:
+            self._early_waiting[transfer_id] = callback
+
+    def forget(self, transfer_id: str) -> None:
+        with self._early_lock:
+            had = self._early_waiting.pop(transfer_id, None) is not None
+        if had and not self._closing.is_set():
+            self._send(_MSG_EARLY_FORGET, transfer_id.encode("utf-8"))
+
     def add_request(self, seqs: list[Sequence]) -> None:
+        sync_dp_rank = self.reports_dp_rank and any(
+            getattr(seq, "kv_transfer_params", None) is not None for seq in seqs
+        )
+        early_ids = []
+        if sync_dp_rank:
+            with self._early_lock:
+                for seq in seqs:
+                    kvp = getattr(seq, "kv_transfer_params", None)
+                    if isinstance(kvp, dict):
+                        tid = kvp.get("transfer_id")
+                        if tid and tid in self._early_waiting:
+                            early_ids.append(tid)
         for seq in seqs:
             if seq.stream_callback is not None:
                 self._seq_id_to_callback[seq.id] = seq.stream_callback
                 seq.stream_callback = None
-        self._send(_MSG_ADD, self._index_bytes, _add_frame(seqs))
+        if not sync_dp_rank:
+            self._send(_MSG_ADD, self._index_bytes, _add_frame(seqs))
+            return
+        call_id = str(next(self._call_ids)).encode()
+        reply: Future = Future()
+        self._calls[call_id] = reply
+        try:
+            self._send(
+                _MSG_ADD,
+                self._index_bytes,
+                _add_frame(seqs),
+                call_id,
+                pickle.dumps(early_ids, protocol=pickle.HIGHEST_PROTOCOL),
+            )
+            error, ranks = reply.result(timeout=_STRUCTURED_TIMEOUT_S)
+        except BaseException:
+            for seq in seqs:
+                self._seq_id_to_callback.pop(seq.id, None)
+            raise
+        finally:
+            self._calls.pop(call_id, None)
+        if error is not None:
+            for seq in seqs:
+                self._seq_id_to_callback.pop(seq.id, None)
+            raise error
+        for seq, rank in zip(seqs, ranks):
+            seq.pd_routed_dp_rank = rank
 
     def abort_request(self, req_id) -> None:
         self._seq_id_to_callback.pop(req_id, None)
@@ -455,10 +574,25 @@ class RemoteCoreManager:
                 continue
             parts = sock.recv_multipart(copy=False)
             try:
-                if bytes(parts[0].buffer) == _OUT_REPLY:
+                kind = bytes(parts[0].buffer)
+                if kind == _OUT_REPLY:
                     reply = self._calls.get(bytes(parts[1].buffer))
                     if reply is not None:
                         reply.set_result(pickle.loads(parts[2].buffer))
+                    continue
+                if kind == _OUT_EARLY:
+                    tid = bytes(parts[1].buffer).decode("utf-8")
+                    with self._early_lock:
+                        cb = self._early_waiting.pop(tid, None)
+                    if cb is not None:
+                        try:
+                            cb()
+                        except Exception:
+                            logger.exception(
+                                "Frontend worker %d: early answer callback for %s failed",
+                                self.index,
+                                tid,
+                            )
                     continue
                 outputs = pickle.loads(parts[1].buffer)
             except Exception:

@@ -64,10 +64,14 @@ class EarlyAnswerListener:
         self.address = address
         self._waiting: dict[str, Callable[[], None]] = {}
         self._lock = threading.Lock()
+        self._closing = threading.Event()
         self._socket = zmq.Context.instance().socket(zmq.PULL)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.bind(address)
-        threading.Thread(target=self._run, name="pd-early-answer", daemon=True).start()
+        self._thread = threading.Thread(
+            target=self._run, name="pd-early-answer", daemon=True
+        )
+        self._thread.start()
 
     def expect(self, transfer_id: str, callback: Callable[[], None]) -> None:
         with self._lock:
@@ -77,17 +81,27 @@ class EarlyAnswerListener:
         with self._lock:
             self._waiting.pop(transfer_id, None)
 
+    def close(self) -> None:
+        self._closing.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
     def _run(self) -> None:
-        while True:
-            try:
-                transfer_id = self._socket.recv_string()
-            except zmq.ContextTerminated:
-                return
-            with self._lock:
-                callback = self._waiting.pop(transfer_id, None)
-            if callback is None:
-                continue  # the request already ended or its router left
-            try:
-                callback()
-            except Exception:
-                logger.exception("P/D early answer for %s failed", transfer_id)
+        try:
+            while not self._closing.is_set():
+                try:
+                    if not self._socket.poll(50):
+                        continue
+                    transfer_id = self._socket.recv_string()
+                except zmq.ContextTerminated:
+                    return
+                with self._lock:
+                    callback = self._waiting.pop(transfer_id, None)
+                if callback is None:
+                    continue  # the request already ended or its router left
+                try:
+                    callback()
+                except Exception:
+                    logger.exception("P/D early answer for %s failed", transfer_id)
+        finally:
+            self._socket.close(linger=0)

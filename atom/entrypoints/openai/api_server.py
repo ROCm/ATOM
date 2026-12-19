@@ -1067,7 +1067,12 @@ def _abort_submitted(seqs) -> None:
 
 
 async def _submit_engine_requests(seqs):
-    if not any(is_structured(seq) for seq in seqs):
+    needs_sync_rpc = any(is_structured(seq) for seq in seqs) or (
+        getattr(engine.core_mgr, "is_remote", False)
+        and getattr(engine.core_mgr, "reports_dp_rank", False)
+        and any(getattr(seq, "kv_transfer_params", None) is not None for seq in seqs)
+    )
+    if not needs_sync_rpc:
         try:
             engine.core_mgr.add_request(seqs)
         except BaseException:
@@ -1173,14 +1178,16 @@ def _mooncake_producer_endpoint(cfg, sub: dict[str, Any]) -> dict[str, Any]:
 def _early_handoff_endpoint() -> dict[str, Any] | None:
     """This P's chunked-transfer endpoint when it can answer early, else None:
     flag off, no Mooncake producer, multi-node DP, or a core manager that does
-    not learn the DP rank at dispatch (front-end workers, DisaggCoreManager)."""
+    not learn the DP rank at dispatch (e.g. DisaggCoreManager)."""
     if _early_handoff_endpoint_cache:
         return _early_handoff_endpoint_cache[0]
+    cfg = getattr(engine, "config", None)
+    if cfg is None:
+        return None
     endpoint = None
-    cfg = engine.config
     if (
         envs.ATOM_PD_EARLY_HANDOFF
-        and engine.core_mgr.reports_dp_rank
+        and getattr(engine.core_mgr, "reports_dp_rank", False)
         and not cfg.parallel_config.is_multinode_dp
     ):
         sub = _mooncake_connector(cfg, "kv_producer")
@@ -1194,6 +1201,8 @@ def _early_handoff_endpoint() -> dict[str, Any] | None:
 def _early_answers() -> EarlyAnswerListener:
     """Where P's scheduler connectors say an early request was scheduled;
     bound on first use (an early request implies `_early_handoff_endpoint`)."""
+    if hasattr(engine.core_mgr, "early_answers"):
+        return engine.core_mgr.early_answers()
     if not _early_answer_listener:
         # The HTTP routes' loop and the gRPC server's thread both get here: bound once.
         with _early_answer_listener_lock:
@@ -5100,6 +5109,7 @@ def _start_frontend_workers(args) -> None:
         engine.core_mgr,
         args.api_server_count,
         prepare_structured=engine.prepare_structured_request,
+        early_answers=_early_answers if _early_handoff_endpoint() is not None else None,
     )
     hub.start()
     _frontend_hub = hub
