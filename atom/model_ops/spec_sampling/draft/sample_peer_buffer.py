@@ -15,10 +15,11 @@ it (``launch_counts``). A token t is its owner rank's, ``t % tp_size``, the
   token is in;
 * a replicated launch's candidate flags (pairs, `replicated_entries`, laid
   out as its candidate rows below);
-* the task claims (Int64, ``[max_num_tokens + owned_tokens]``, `task_claims`
-  words: `queue.claim_unit`, tagged by launch), each read and swapped by
-  the rank's own CTAs alone: a token's candidates, then an owned token's
-  sampling;
+* the task claims (Int64, `task_claims` words: ``max_num_tokens +
+  owned_tokens``, or a replicated launch's twice its tokens where more;
+  `queue.claim_unit`, tagged by launch), each read and swapped by the
+  rank's own CTAs alone: a token's candidates, then an owned token's
+  sampling (a replicated launch's: every token's);
 * the candidate rows (``[owned_tokens, tp_size, candidate_row_words]``
   words, pushed by every rank into the owner's buffer): the row's header
   (`candidate_header_words`: the candidates' count, then each of the rank's

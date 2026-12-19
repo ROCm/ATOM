@@ -380,10 +380,10 @@ def _widths_worker(tp_rank, tp_size, init_method, out_dir, call, widths):
 #: then taking the tokens a grid apart, `across_ranks_args`).
 WIDTHS = (8, 127, 4097)
 #: Small launch widths: up to `sample_peer_buffer.REPLICATED_MAX_TOKENS`
-#: replicated launches (every rank sampling every token), back to back over
-#: both halves of their regions, then an owner launch of the widest, whose
-#: bits the replicated ones must match.
-SMALL_WIDTHS = (1, 3, 8, 8, 2, 16)
+#: replicated launches (every rank sampling every token) over both halves of
+#: their regions, an owner launch of the widest between them (each form
+#: following the other), whose bits the replicated ones must match.
+SMALL_WIDTHS = (1, 3, 8, 16, 8, 2)
 
 
 @pytest.mark.parametrize(

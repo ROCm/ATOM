@@ -866,7 +866,7 @@ def build_across_ranks(
             )
             await_flags(flags, num_tokens, slot, run_claimed_candidates)
             view = rank_view(read_stage_args(kernel_context, SAMPLE_ARGS))
-            token_idx = owned_index * tp_size + view[2]
+            token_idx = owned_token(owned_index, view[2])
             token_values = token_inputs(token_idx, view[0])
             sample_and_push(owned_index, token_values, view, pinned_thread_view())
 
