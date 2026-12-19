@@ -56,6 +56,7 @@ def window(monkeypatch):
     return place
 
 
+@pytest.mark.parametrize("arch_pred", ["_runs_on_gfx950", "_runs_on_gfx1250"])
 @pytest.mark.parametrize(
     ("queues", "value", "side_streams"),
     [
@@ -70,12 +71,15 @@ def window(monkeypatch):
     ],
 )
 def test_unset_the_switch_follows_the_queue_pool(
-    monkeypatch, queues, value, side_streams
+    monkeypatch, arch_pred, queues, value, side_streams
 ):
-    """On MI355X HIP's pool holds four queues by default; a fifth is the first
-    to share the launch queue's command processor pipe. An explicit value
-    wins."""
-    monkeypatch.setattr(envs, "_runs_on_gfx950", lambda: True)
+    """On MI355X/MI455X HIP's pool holds four queues by default; a fifth is
+    the first to share the launch queue's command processor pipe. An explicit
+    value wins."""
+    monkeypatch.setattr(envs, "_runs_on_gfx950", lambda: arch_pred == "_runs_on_gfx950")
+    monkeypatch.setattr(
+        envs, "_runs_on_gfx1250", lambda: arch_pred == "_runs_on_gfx1250"
+    )
     for name, v in (("GPU_MAX_HW_QUEUES", queues), ("ATOM_GRAPH_SIDE_STREAMS", value)):
         if v is None:
             monkeypatch.delenv(name, raising=False)
@@ -88,9 +92,10 @@ def test_unset_the_switch_follows_the_queue_pool(
 def test_another_generation_keeps_its_side_streams_unless_told(
     monkeypatch, value, side_streams
 ):
-    """The slow pipe-sharing branch was measured on gfx950 alone: elsewhere a
-    fifth queue changes nothing unless the switch is set."""
+    """The slow pipe-sharing branch is guarded on gfx950 and gfx1250: elsewhere
+    a fifth queue changes nothing unless the switch is set."""
     monkeypatch.setattr(envs, "_runs_on_gfx950", lambda: False)
+    monkeypatch.setattr(envs, "_runs_on_gfx1250", lambda: False)
     monkeypatch.setenv("GPU_MAX_HW_QUEUES", "5")
     if value is None:
         monkeypatch.delenv("ATOM_GRAPH_SIDE_STREAMS", raising=False)

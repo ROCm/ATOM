@@ -60,6 +60,9 @@ class EngramStep:
 
 
 class EngramStaging:
+    _served = False
+    _inline = False
+
     def __init__(self, uva):
         # The UVA gather's programs a layer when `start` forks a prefill's
         # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a
@@ -191,11 +194,12 @@ class EngramStaging:
         on the current stream, ``stream`` (default: the side stream; the
         compute stream when `start` does not fork), then reassembled over TP
         by one all-gather where the private collective serves; each layer's
-        `done` recorded once its rows are complete. ``max_programs`` caps the
-        gather's programs a layer (0: one a CU); only `start`'s prefill fork
-        passes one (`side_programs`), the caller that knows the lookup overlaps
-        compute. Inline it is the compute stream's own work and keeps every
-        CU."""
+        `done` recorded once its rows are complete (skipped when running inline
+        on the compute stream, where program order already orders consumers).
+        ``max_programs`` caps the gather's programs a layer (0: one a CU); only
+        `start`'s prefill fork passes one (`side_programs`), the caller that
+        knows the lookup overlaps compute. Inline it is the compute stream's
+        own work and keeps every CU."""
         host = self.host
         stream = self.stream if stream is None else stream
         rows = self._rows(width)
@@ -211,13 +215,15 @@ class EngramStaging:
             for i, layer in enumerate(host.layer_ids):
                 if host._tp_group is None:
                     host.buffers[layer].gpu[:width].copy_(rows[i])
-                self.done[layer].record(stream)
+                if not self._inline:
+                    self.done[layer].record(stream)
         if self.collective is not None:
             self.collective.all_gather_reg(
                 rows, out=self._gathered(width), dim=rows.dim() - 1
             )
-            for layer in host.layer_ids:
-                self.done[layer].record(stream)
+            if not self._inline:
+                for layer in host.layer_ids:
+                    self.done[layer].record(stream)
 
     def prepare(self, step, width):
         """Name the forward's inputs (`EngramStep`); `start` launches on them."""
@@ -305,7 +311,8 @@ class EngramStaging:
 
     def consume(self, layer, width):
         host = self.host
-        torch.cuda.current_stream(host.device).wait_event(self.done[layer])
+        if not self._inline:
+            torch.cuda.current_stream(host.device).wait_event(self.done[layer])
         if host._tp_group is not None and self.collective is None:
             out = self._rows(width)[host.layer_ids.index(layer)]
             out = host._tp_group.all_gather(out, use_custom=True, dim=1)
