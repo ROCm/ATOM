@@ -1,0 +1,45 @@
+Sat Dec 19 02:18:41 PM UTC 2026
+WARNING: AMD GPU device(s) is/are in a low-power state. Check power control/runtime_status
+
+
+
+============================ ROCm System Management Interface ============================
+=================================== % time GPU is busy ===================================
+GPU[0]		: GPU use (%): 100
+GPU[1]		: GPU use (%): 100
+GPU[2]		: GPU use (%): 100
+GPU[3]		: GPU use (%): 100
+==========================================================================================
+=================================== Current Memory Use ===================================
+GPU[0]		: GPU Memory Allocated (VRAM%): 9
+GPU[0]		: GPU Memory Read/Write Activity (%): 0
+GPU[0]		: Memory Activity: N/A
+GPU[0]		: Not supported on the given system
+GPU[1]		: GPU Memory Allocated (VRAM%): 9
+GPU[1]		: GPU Memory Read/Write Activity (%): 0
+GPU[1]		: Memory Activity: N/A
+GPU[1]		: Not supported on the given system
+GPU[2]		: GPU Memory Allocated (VRAM%): 9
+GPU[2]		: GPU Memory Read/Write Activity (%): 0
+GPU[2]		: Memory Activity: N/A
+GPU[2]		: Not supported on the given system
+GPU[3]		: GPU Memory Allocated (VRAM%): 9
+GPU[3]		: GPU Memory Read/Write Activity (%): 0
+GPU[3]		: Memory Activity: N/A
+GPU[3]		: Not supported on the given system
+==========================================================================================
+===================================== KFD Processes ======================================
+KFD process information:
+PID    	PROCESS NAME   	GPU(s)	VRAM USED  	SDMA USED	CU OCCUPANCY	
+3269700	python3        	1     	631205888  	0        	0           	
+3354571	python3        	0     	0          	0        	0           	
+3356963	ATOM::DP2TP0   	1     	42781880320	0        	1           	
+3354881	ATOM::EngineCor	0     	0          	0        	0           	
+3354936	ATOM::EngineCor	0     	0          	0        	0           	
+3356966	ATOM::DP0TP0   	1     	43452968960	0        	1           	
+3356964	ATOM::DP3TP0   	1     	43460177920	0        	0           	
+3356962	ATOM::DP1TP0   	1     	42781880320	0        	1           	
+3354993	ATOM::EngineCor	0     	0          	0        	0           	
+3355062	ATOM::EngineCor	0     	0          	0        	0           	
+==========================================================================================
+================================== End of ROCm SMI Log ===================================

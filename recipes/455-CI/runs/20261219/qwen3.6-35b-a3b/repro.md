@@ -38,4 +38,18 @@ Two runs per image, each value is run 1 / run 2; the change is of the means.
 - `tuned_tables.txt` (aiter `a99c3807c` → `1c7856f86`): no grouped-MoE pick changes; the changed GEMM rows are DeepSeek-V4 / V4.1 tables.
 - c64: the 20261219 image is faster at fixed load (the two runs of each image do not overlap), with the same ITL p50, so the Endpoint c64 −4.1% is not a regression of the image.
 - c4: decode steps are as fast (ITL p50 within the runs' range), but the new image's TTFT p50 is 20.7% higher and its mean ITL 15.3% higher in both runs, which costs 5.9% of c4 throughput at fixed load. The CI's agentic c4 does not show it (+2.3%). `raw.json` keeps no per-request lists, so the TTFT cannot be split into first-wave and later prefills from these runs.
-- Next step if the c4 TTFT is to be chased: a c1 8K-prefill TTFT A/B of the two images on one tray, which tells a slower prefill from a scheduling change.
+
+## Follow-up: what the c4 TTFT is (2026-12-19 evening, e15-07)
+Each server ran the 8K/1K bench with `--save-detailed` and a seed per run (`ttft_ab/bench_8k1k_seeded.sh`, run label `c4s1` = c4, seed 1), so repeats on one server use fresh prompts and miss the prefix cache: c4s0 (seed 0, as in CI), c1s1000 (one 8K prefill alone), c4s1, c4s2, c1s1001. Servers in the order 20261216, 20261219, 20261219, 20261216, then two more 20261219 (`ttft_ab/ttft_ab2_1219.sh`, `ttft_ab3_1219.sh`); three of the four 20261219 servers hung in startup (`startup_hang.md`), so the new image has one server here. Per run (`ttft_ab/summary.txt`, from each run's `raw.json` by `ttft_analyze_1219.py`):
+
+| Measure | 20261216 (2 servers) | 20261219 (1 server) | Change |
+|---|---|---|---|
+| c4s0 total tok/s | 4,245 / 4,078 | 4,249 | +2.1% |
+| c4s0 requests with TTFT over 3 s (of 40) | 13 / 12 | 13 | — |
+| c1s1000 TTFT p50, one 8K prefill (ms) | 243.7 / 239.4 | 255.9 | +5.9% |
+| c1s1001 TTFT p50 (ms) | 144.3 / 145.7 | 154.3 | +6.4% |
+| decode gaps over 100 ms, p50 (ms), c4s0 / c4s1 / c4s2 | 109.4 / 108.2 / 109.0; 112.0 / 109.3 / 110.3 | 119.4 / 118.1 / 117.3 | +7.9% / +8.6% / +7.0% |
+| ITL p50 (ms), every run | 12.92–13.16 | 12.91–13.14 | 0% |
+
+- The first c4 run on a fresh server holds stalls of up to 15.6 s (three or four requests at 15.1–15.6 s on every server, `ttft_ab/summary.txt` and the per-request lists), shorter on the next runs of the same server with fresh prompts (c4 total tok/s 4,245 → 6,482 → 7,489 on the first server) while ITL p50 stays at 13.1 ms; the server log is silent through them after prefill chunks of new lengths, which looks like first-use compilation. Both images have them alike, and they set the c4 TTFT and throughput: the afternoon's c4 −5.9% / TTFT +20.7% came from them, not from the image.
+- What the image does change: one 8K prefill is about 6% slower (c1 TTFT p50 +5.9% and +6.4%), and the decode steps a prefill chunk holds up take about 8% longer; decode itself is unchanged. One new-image server, so a second one should confirm it.

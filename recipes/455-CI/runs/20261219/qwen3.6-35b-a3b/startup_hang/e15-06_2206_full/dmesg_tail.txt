@@ -1,0 +1,60 @@
+[Sat Dec 19 14:13:14 2026] mce: [Hardware Error]: Machine check events logged
+[Sat Dec 19 14:13:14 2026] [Hardware Error]: Corrected error, no action required.
+[Sat Dec 19 14:13:14 2026] [Hardware Error]: CPU:66 (1a:c0:0) MC57_STATUS[Over|CE|-|AddrV|-|-|SyndV|CECC|-|-|-]: 0xd4604000003e0119
+[Sat Dec 19 14:13:14 2026] [Hardware Error]: Error Addr: 0x00000000000000b1
+[Sat Dec 19 14:13:14 2026] [Hardware Error]: PPIN: 0x00831e2230108004
+[Sat Dec 19 14:13:14 2026] [Hardware Error]: IPID: 0x0002100136430406, Syndrome: 0x0000000002010018
+
+[Sat Dec 19 14:13:14 2026] [Hardware Error]: Microprocessor 5 Unit Ext. Error Code: 62
+[Sat Dec 19 14:13:14 2026] [Hardware Error]: cache level: L1, tx: GEN, mem-tx: RD
+[Sat Dec 19 14:13:14 2026] kauditd_printk_skb: 11 callbacks suppressed
+[Sat Dec 19 14:13:14 2026] audit: type=1400 audit(1797689590.776:70107): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:15 2026] audit: type=1400 audit(1797689591.072:70108): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:15 2026] audit: type=1400 audit(1797689591.228:70109): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:15 2026] audit: type=1400 audit(1797689591.375:70110): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:15 2026] audit: type=1400 audit(1797689591.526:70111): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:15 2026] audit: type=1400 audit(1797689591.669:70112): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:15 2026] audit: type=1400 audit(1797689591.816:70113): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:16 2026] audit: type=1400 audit(1797689592.297:70114): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:16 2026] audit: type=1400 audit(1797689592.443:70115): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:16 2026] audit: type=1400 audit(1797689592.653:70116): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:19 2026] kauditd_printk_skb: 5 callbacks suppressed
+[Sat Dec 19 14:13:19 2026] audit: type=1400 audit(1797689595.806:70122): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:20 2026] audit: type=1400 audit(1797689595.954:70123): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:20 2026] audit: type=1400 audit(1797689596.100:70124): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:20 2026] audit: type=1400 audit(1797689596.327:70125): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:20 2026] audit: type=1400 audit(1797689596.506:70126): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:20 2026] audit: type=1400 audit(1797689596.713:70127): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:55 2026] mce: [Hardware Error]: Machine check events logged
+[Sat Dec 19 14:13:55 2026] [Hardware Error]: Corrected error, no action required.
+[Sat Dec 19 14:13:55 2026] [Hardware Error]: CPU:66 (1a:c0:0) MC57_STATUS[Over|CE|-|AddrV|-|-|SyndV|CECC|-|-|-]: 0xd4604000003e0119
+[Sat Dec 19 14:13:55 2026] [Hardware Error]: Error Addr: 0x00000000000000b0
+[Sat Dec 19 14:13:55 2026] [Hardware Error]: PPIN: 0x00831e2230108004
+[Sat Dec 19 14:13:55 2026] [Hardware Error]: IPID: 0x0002100136430406, Syndrome: 0x0000000002010018
+
+[Sat Dec 19 14:13:55 2026] [Hardware Error]: Microprocessor 5 Unit Ext. Error Code: 62
+[Sat Dec 19 14:13:55 2026] [Hardware Error]: cache level: L1, tx: GEN, mem-tx: RD
+[Sat Dec 19 14:13:55 2026] audit: type=1400 audit(1797689631.736:70128): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:56 2026] audit: type=1400 audit(1797689631.883:70129): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:56 2026] audit: type=1400 audit(1797689632.110:70130): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:56 2026] audit: type=1400 audit(1797689632.256:70131): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:56 2026] audit: type=1400 audit(1797689632.404:70132): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:56 2026] audit: type=1400 audit(1797689632.566:70133): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:56 2026] audit: type=1400 audit(1797689632.715:70134): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:57 2026] audit: type=1400 audit(1797689632.909:70135): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:57 2026] audit: type=1400 audit(1797689633.056:70136): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:13:57 2026] audit: type=1400 audit(1797689633.200:70137): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:01 2026] kauditd_printk_skb: 3 callbacks suppressed
+[Sat Dec 19 14:14:01 2026] audit: type=1400 audit(1797689637.778:70141): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:02 2026] audit: type=1400 audit(1797689637.926:70142): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:02 2026] audit: type=1400 audit(1797689638.073:70143): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:02 2026] audit: type=1400 audit(1797689638.218:70144): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:05 2026] audit: type=1400 audit(1797689641.374:70145): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:05 2026] audit: type=1400 audit(1797689641.548:70146): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:05 2026] audit: type=1400 audit(1797689641.705:70147): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:05 2026] audit: type=1400 audit(1797689641.852:70148): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:06 2026] audit: type=1400 audit(1797689641.999:70149): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:06 2026] audit: type=1400 audit(1797689642.156:70150): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:09 2026] kauditd_printk_skb: 3 callbacks suppressed
+[Sat Dec 19 14:14:09 2026] audit: type=1400 audit(1797689645.013:70154): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
+[Sat Dec 19 14:14:09 2026] audit: type=1400 audit(1797689645.514:70155): apparmor="DENIED" operation="open" class="file" profile="rsyslogd" name="/etc/oslogin_passwd.cache" pid=6325 comm=72733A6D61696E20513A526567 requested_mask="r" denied_mask="r" fsuid=101 ouid=0
