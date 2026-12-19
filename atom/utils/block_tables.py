@@ -1,10 +1,27 @@
 # SPDX-License-Identifier: MIT
 """A forward slot's CPU page-table snapshot and its published GPU revision."""
 
+import weakref
+
 import numpy as np
 
 from atom.model_engine.sequence import BlockTable
 from atom.utils.h2d import PublicationError, RowPlan
+
+
+class _BoundGroupCallback:
+    """Cached per-group zero-closure publish callback without pinning ``group``."""
+
+    __slots__ = ("_fn", "_group_ref")
+
+    def __init__(self, fn, group):
+        self._fn = fn
+        self._group_ref = weakref.ref(group)
+
+    def __call__(self):
+        group = self._group_ref()
+        if group is not None:
+            self._fn(group)
 
 
 def _int32_row(row):
@@ -49,8 +66,9 @@ class BlockTableState:
         self.published = None
         self.page_limit = None
         self.checked = None
-        self._pending_plain_pub = None
-        self._commit_plain_cb = self._commit_plain_published
+        self._plain_stages = 0
+        self._plain_pending: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._plain_cbs: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
     def _acquire(self):
         self.buffer.acquire_write()
@@ -196,11 +214,14 @@ class BlockTableState:
         )
         return dirty, key
 
-    def _commit_plain_published(self):
-        pub = self._pending_plain_pub
-        if pub is not None:
-            self.published = pub
-            self._pending_plain_pub = None
+    def _commit_plain_published(self, group):
+        pending = self._plain_pending.pop(group, None)
+        if pending is None:
+            return
+        stage, gpu, key = pending
+        if self._plain_stages != stage or self.revision != key[0]:
+            return
+        self.published = (gpu, key)
 
     def stage(self, count, group):
         """Count a changed table into ``group``, whose owner publishes it.
@@ -211,14 +232,20 @@ class BlockTableState:
         dirty, key = self._dirty(count)
         group.set_count(self.buffer, count if dirty else None)
         if dirty:
-            self._pending_plain_pub = (self.buffer.gpu, key)
-            group.after_publish(self._commit_plain_cb)
+            self._plain_stages += 1
+            self._plain_pending[group] = (self._plain_stages, self.buffer.gpu, key)
+            cb = self._plain_cbs.get(group)
+            if cb is None:
+                cb = _BoundGroupCallback(self._commit_plain_published, group)
+                self._plain_cbs[group] = cb
+            group.after_publish(cb)
         return self.buffer.gpu[:count]
 
     def publish(self, count):
         """Upload a changed table on its own."""
         dirty, key = self._dirty(count)
         if dirty:
+            self._plain_stages += 1
             self.buffer.copy_to_gpu(count)
             self.published = (self.buffer.gpu, key)
         return self.buffer.gpu[:count]
@@ -283,8 +310,8 @@ class TrackedBlockTableState(BlockTableState):
         self.busy_steps = 0
         self.small_stages = 0
         self.planned_group = None  # the group holding this table's pending plan
-        self._pending_tracked_pub = None
-        self._commit_tracked_cb = self._commit_tracked_published
+        self._tracked_pending: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._tracked_cbs: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
     def _counting_copy_changes(self, rows, changes, columns, bulk_clear):
         """`BlockTableState._copy_changes`, counting the rows written."""
@@ -496,7 +523,7 @@ class TrackedBlockTableState(BlockTableState):
                     plan = RowPlan(rows, width * self.cpu.itemsize)
             if dirty:
                 self._sending(gpu, count, bounds)
-            self._pending_tracked_pub = (
+            self._tracked_pending[group] = (
                 stage,
                 key,
                 plan is not None or not dirty,
@@ -504,16 +531,21 @@ class TrackedBlockTableState(BlockTableState):
                 count,
                 bounds,
             )
-            group.after_publish(self._commit_tracked_cb)
+            cb = self._tracked_cbs.get(group)
+            if cb is None:
+                cb = _BoundGroupCallback(self._commit_tracked_published, group)
+                self._tracked_cbs[group] = cb
+            group.after_publish(cb)
         group.set_count(self.buffer, count if dirty else None)
         if plan is not None or self.planned_group is group:
             group.set_row_plan(self.buffer, plan)
         self.planned_group = group if plan is not None else None
         return self.buffer.gpu[:count]
 
-    def _commit_tracked_published(self):
-        self.planned_group = None
-        pending = self._pending_tracked_pub
+    def _commit_tracked_published(self, group):
+        if self.planned_group is group:
+            self.planned_group = None
+        pending = self._tracked_pending.pop(group, None)
         if pending is None:
             return
         stage, key, fixed_rows, gpu, count, bounds = pending
@@ -521,7 +553,6 @@ class TrackedBlockTableState(BlockTableState):
             # Staged or published again after this stage, which superseded it:
             # the rows stay unknown (`_sending`) and are sent again.
             return
-        self._pending_tracked_pub = None
         if self.revision != key[0]:
             if fixed_rows:
                 # The rows and width sent were fixed at stage time (a plan, or

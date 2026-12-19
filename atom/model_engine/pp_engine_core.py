@@ -30,6 +30,7 @@ from atom.model_engine.engine_core import (
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.observability import tracing
 from atom.utils import envs
+from atom.utils.gc_utils import worker_gc_on_idle, worker_gc_on_step
 
 logger = logging.getLogger("atom")
 
@@ -115,12 +116,15 @@ class PPEngineCoreProc(EngineCore):
                 if shutdown:
                     break
                 if self._is_engine_held():
+                    worker_gc_on_idle(now)
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
                 if self._in_flight or not self.scheduler.is_finished():
                     self._run_then_publish_kv_events(self._pp_head_step)
+                    worker_gc_on_step()
                 else:
+                    worker_gc_on_idle(now)
                     if self.has_pending_kv_work():
                         self._run_then_publish_kv_events(self._advance_idle_kv_transfer)
                     else:
@@ -519,6 +523,7 @@ class PPEngineCoreProc(EngineCore):
                 if shutdown:
                     break
                 if self._is_engine_held():
+                    worker_gc_on_idle(now)
                     if unreported:
                         self._report_last_stage(unreported)
                     # The head waits for every stage's report before a KV
@@ -535,6 +540,7 @@ class PPEngineCoreProc(EngineCore):
                     self._report_last_stage(unreported)
                     continue
                 if batch is None:
+                    worker_gc_on_idle(now)
                     if self.kv_transfer_enabled:
                         self._poll_and_send_kv_status()
                     self.runner_mgr.call_func("flush_pp_send", wait_out=True)
@@ -570,6 +576,7 @@ class PPEngineCoreProc(EngineCore):
                         self.pp_transport.send_completion(batch.req_ids, fwd_out)
                     elif batch.pp_completion_ack:
                         self.pp_transport.send_completion(batch.req_ids)
+                worker_gc_on_step()
         finally:
             try:
                 if unreported:

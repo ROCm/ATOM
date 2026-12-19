@@ -13,19 +13,27 @@ would pass against a `freeze_gc_heap` that did nothing at all.
 
 from __future__ import annotations
 
+import ast
 import gc
 import json
+import pathlib
+import weakref
 
 import pytest
 
 from atom.utils.gc_utils import (
+    SyncWorkerGCController,
     _owner,
+    activate_worker_gc,
     arm_reclaim_watch,
     freeze_gc_heap,
     gc_census,
+    get_worker_gc_controller,
     reclaim_watch,
     tune_gc,
     unfreeze_gc_heap,
+    worker_gc_on_idle,
+    worker_gc_on_step,
 )
 
 
@@ -49,13 +57,20 @@ def _leave_gc_as_found():
     was_enabled = gc.isenabled()
     thresholds = gc.get_threshold()
     baseline, warned = gc_utils._reclaim_baseline, gc_utils._reclaim_warned
+    ctrl = get_worker_gc_controller()
+    ctrl.deactivate()
+    ctrl.reset_stats()
     yield
+    ctrl.deactivate()
+    ctrl.reset_stats()
     gc.unfreeze()
     gc.collect()
     gc.set_threshold(*thresholds)
     gc_utils._reclaim_baseline, gc_utils._reclaim_warned = baseline, warned
     if was_enabled:
         gc.enable()
+    else:
+        gc.disable()
 
 
 def test_freezing_takes_the_live_heap_out_of_the_collectors_reach():
@@ -610,3 +625,306 @@ def test_the_free_counters_ride_along():
     assert all("collected" in s for s in census["stats"])
     assert set(census["generations"]) == {"0", "1", "2"}
     assert len(census["thresholds"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# Synchronized worker GC safety valve & hot-path closure removal
+# ---------------------------------------------------------------------------
+
+
+def test_freeze_gc_heap_preserves_auto_gc_for_api_server(monkeypatch):
+    """`freeze_gc_heap` alone must NOT disable CPython automatic GC so
+    frontend HTTP servers (`APIServer` / `atomesh`) keep automatic GC."""
+    monkeypatch.setenv("ATOM_GC_FREEZE", "1")
+    live = [object() for _ in range(32)]
+    freeze_gc_heap("api_server_test")
+    assert gc.isenabled()
+    assert gc.get_freeze_count() > 0
+    assert len(live) == 32
+    unfreeze_gc_heap()
+    assert gc.get_freeze_count() == 0
+
+
+def test_worker_gc_activate_and_unfreeze_lifecycle(monkeypatch):
+    monkeypatch.setenv("ATOM_GC_FREEZE", "1")
+    monkeypatch.setenv("ATOM_DISABLE_WORKER_GC", "1")
+    monkeypatch.setenv("ATOM_GC_SYNC_INTERVAL_STEPS", "500")
+    monkeypatch.setenv("ATOM_GC_IDLE_INTERVAL_S", "10.0")
+
+    freeze_gc_heap("worker_test")
+    assert gc.isenabled()
+
+    assert activate_worker_gc("worker_test") is True
+    assert not gc.isenabled()
+    ctrl = get_worker_gc_controller()
+    assert ctrl.active is True
+    assert ctrl.sync_interval_steps == 500
+    assert ctrl.idle_interval_s == 10.0
+
+    # Idempotent second activation keeps controller active without resetting steps.
+    worker_gc_on_step()
+    assert ctrl.step_count == 1
+    assert activate_worker_gc("worker_test") is True
+    assert ctrl.step_count == 1
+    assert not gc.isenabled()
+
+    # Shutdown unfreeze restores automatic GC.
+    unfreeze_gc_heap()
+    assert ctrl.active is False
+    assert gc.isenabled()
+
+
+def test_worker_gc_env_flag_zero_keeps_auto_gc_enabled(monkeypatch):
+    monkeypatch.setenv("ATOM_DISABLE_WORKER_GC", "0")
+    assert activate_worker_gc("worker_disabled_test") is False
+    assert get_worker_gc_controller().active is False
+    assert gc.isenabled()
+
+
+def test_worker_gc_periodic_deterministic_step_trigger():
+    """Under 100%-load serving (no idle windows), periodic lockstep sweeps
+    fire strictly on `step % interval == 0` and reclaim cyclic garbage."""
+    ctrl = SyncWorkerGCController(
+        sync_interval_steps=10,
+        idle_interval_s=60.0,
+        gen1_every=2,
+        gen2_every=4,
+    )
+    ctrl.activate("dp_rank_0")
+    assert not gc.isenabled()
+
+    obj = _Cycle()
+    ref = weakref.ref(obj)
+    del obj
+
+    for s in range(1, 10):
+        assert ctrl.on_step() == 0
+        assert ctrl.step_count == s
+        assert ctrl.periodic_sweeps == 0
+        assert ref() is not None
+
+    assert ctrl.on_step() > 0
+    assert ctrl.step_count == 10
+    assert ctrl.periodic_sweeps == 1
+    assert ref() is None
+
+    # A long-lived cycle promoted to gen-1 is reclaimed on the gen-1 escalation tick.
+    promoted = _Cycle()
+    pref = weakref.ref(promoted)
+    gc.collect(0)
+    del promoted
+    for _ in range(9):
+        ctrl.on_step()
+    assert pref() is not None
+    ctrl.on_step()  # step 20 -> sweep #2 -> gen-1 escalation
+    assert ctrl.periodic_sweeps == 2
+    assert pref() is None
+
+    ctrl.deactivate()
+    assert gc.isenabled()
+
+
+def test_worker_gc_zero_interval_disables_periodic_sweeps_only():
+    ctrl = SyncWorkerGCController(
+        sync_interval_steps=0,
+        idle_interval_s=1.0,
+        idle_min_gen0_count=1,
+    )
+    ctrl.activate("idle_only_test")
+    obj = _Cycle()
+    ref = weakref.ref(obj)
+    del obj
+
+    for _ in range(100):
+        assert ctrl.on_step() == 0
+    assert ctrl.periodic_sweeps == 0
+    assert ref() is not None
+
+    now = ctrl._last_idle_mono
+    assert ctrl.on_idle(now + 0.5) == 0
+    assert ref() is not None
+    assert ctrl.on_idle(now + 1.5) > 0
+    assert ctrl.idle_sweeps == 1
+    assert ref() is None
+
+    ctrl.deactivate()
+
+
+def test_worker_gc_idle_window_respects_interval(monkeypatch):
+    monkeypatch.setenv("ATOM_DISABLE_WORKER_GC", "1")
+    monkeypatch.setenv("ATOM_GC_SYNC_INTERVAL_STEPS", "0")
+    monkeypatch.setenv("ATOM_GC_IDLE_INTERVAL_S", "5.0")
+
+    activate_worker_gc("idle_singleton_test")
+    ctrl = get_worker_gc_controller()
+    ctrl.idle_min_gen0_count = 1
+    t0 = ctrl._last_idle_mono
+
+    c = _Cycle()
+    ref = weakref.ref(c)
+    del c
+
+    assert worker_gc_on_idle(t0 + 2.0) == 0
+    assert ref() is not None
+    assert worker_gc_on_idle(t0 + 6.0) > 0
+    assert ref() is None
+
+
+def test_worker_gc_process_boundary_and_wiring():
+    """Frontend HTTP servers never disable GC; EngineCore, PPEngineCore, and
+    ModelRunner (including RapidServe prefill_forward) wire the safety valve,
+    and `pause_gc()` preserves disabled GC state."""
+    root = pathlib.Path(__file__).resolve().parent.parent
+    for rel in (
+        "atom/entrypoints/openai/api_server.py",
+        "atom/entrypoints/atomesh/server.py",
+    ):
+        src = (root / rel).read_text(encoding="utf-8")
+        assert "activate_worker_gc" not in src, f"{rel} must not disable GC"
+        assert "gc.disable(" not in src, f"{rel} must not call gc.disable()"
+
+    engine_src = (root / "atom/model_engine/engine_core.py").read_text(encoding="utf-8")
+    assert "activate_worker_gc(" in engine_src
+    assert "worker_gc_on_step()" in engine_src
+    assert "worker_gc_on_idle(" in engine_src
+
+    pp_src = (root / "atom/model_engine/pp_engine_core.py").read_text(encoding="utf-8")
+    assert "worker_gc_on_step()" in pp_src
+    assert "worker_gc_on_idle(" in pp_src
+
+    runner_src = (root / "atom/model_engine/model_runner.py").read_text(
+        encoding="utf-8"
+    )
+    assert "activate_worker_gc(" in runner_src
+    assert "worker_gc_on_step()" in runner_src
+    assert "was_enabled = gc.isenabled()" in runner_src
+
+    # Verify RapidServeModelRunner.prefill_forward calls worker_gc_on_step().
+    tree = ast.parse(runner_src)
+    rs_prefill = next(
+        (
+            node
+            for cls in tree.body
+            if isinstance(cls, ast.ClassDef) and cls.name == "RapidServeModelRunner"
+            for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "prefill_forward"
+        ),
+        None,
+    )
+    assert rs_prefill is not None
+    assert any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "worker_gc_on_step"
+        for n in ast.walk(rs_prefill)
+    )
+
+
+def test_block_tables_have_zero_hot_path_closures_and_env_defaults():
+    """AST check: `BlockTableState.stage` and `TrackedBlockTableState._stage_tracked`
+    must not create per-step lambdas or nested functions for `after_publish`."""
+    from atom.utils import envs
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    bt_src = (root / "atom/utils/block_tables.py").read_text(encoding="utf-8")
+    tree = ast.parse(bt_src)
+    checked = set()
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for node in cls.body:
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            if (cls.name, node.name) in {
+                ("BlockTableState", "stage"),
+                ("TrackedBlockTableState", "_stage_tracked"),
+            }:
+                checked.add((cls.name, node.name))
+                inner = [
+                    n
+                    for n in ast.walk(node)
+                    if n is not node and isinstance(n, (ast.Lambda, ast.FunctionDef))
+                ]
+                assert (
+                    inner == []
+                ), f"{cls.name}.{node.name} must not allocate per-step closures"
+    assert checked == {
+        ("BlockTableState", "stage"),
+        ("TrackedBlockTableState", "_stage_tracked"),
+    }
+    assert isinstance(envs.ATOM_DISABLE_WORKER_GC, bool)
+    assert envs.ATOM_GC_SYNC_INTERVAL_STEPS == 2000
+    assert envs.ATOM_GC_IDLE_INTERVAL_S == 15.0
+
+
+def test_block_table_two_group_superseding_does_not_commit_prematurely(monkeypatch):
+    """Staging into group_A then group_B before group_A publishes must never
+    commit group_B prematurely when group_A publishes (both plain and tracked)."""
+    import numpy as np
+    import torch
+
+    from atom.model_engine.sequence import new_block_table
+    from atom.utils import CpuGpuBuffer, block_tables
+    from atom.utils.block_tables import block_table_state
+
+    class _FakeGroup:
+        transport = "packed"
+
+        def __init__(self):
+            self.counts = {}
+            self.plans = {}
+            self.callbacks = []
+
+        def set_count(self, buf, count):
+            self.counts[buf] = count
+
+        def set_row_plan(self, buf, plan):
+            self.plans[buf] = plan
+
+        def after_publish(self, cb):
+            self.callbacks.append(cb)
+
+        def publish(self):
+            cbs, self.callbacks = self.callbacks, []
+            for cb in cbs:
+                cb()
+
+    # 1. Plain BlockTableState
+    plain_buf = CpuGpuBuffer(4, 4, dtype=torch.int32, device="cpu", pin_memory=False)
+    plain_state = block_table_state(plain_buf)
+    ga, gb = _FakeGroup(), _FakeGroup()
+
+    plain_state.prepare([new_block_table([1, 2])], pad_to=2)
+    plain_state.stage(2, ga)
+    plain_state.prepare([new_block_table([3, 4])], pad_to=2)
+    plain_state.stage(2, gb)
+
+    # Publishing superseded group_A must NOT commit group_B.
+    ga.publish()
+    assert plain_state.published is None
+    # Publishing group_B commits group_B's revision.
+    gb.publish()
+    assert plain_state.published == (plain_buf.gpu, (plain_state.revision, 2))
+
+    # 2. TrackedBlockTableState
+    monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 0)
+    monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 1.0)
+    tracked_buf = CpuGpuBuffer(8, 8, dtype=torch.int32, device="cpu", pin_memory=False)
+    tracked_state = block_table_state(tracked_buf)
+    tracked_state._count_writes(True)
+    tga, tgb = _FakeGroup(), _FakeGroup()
+
+    tracked_state.prepare([new_block_table([10, 11]), new_block_table([12])], pad_to=4)
+    tracked_state.stage(4, tga)
+    tracked_state.prepare([new_block_table([20, 21]), new_block_table([22])], pad_to=4)
+    tracked_state.stage(4, tgb)
+
+    # Superseded tga publishing must NOT commit tgb's rows or clear tgb's pending state.
+    tga.publish()
+    assert tracked_state.published is None
+    assert (tracked_state.gpu_writes[:4] == -1).all()
+
+    # Now tgb publishes and commits its rows cleanly.
+    tgb.publish()
+    assert tracked_state.published == (tracked_buf.gpu, (tracked_state.revision, 4))
+    assert np.array_equal(tracked_state.gpu_writes[:4], tracked_state.row_writes[:4])

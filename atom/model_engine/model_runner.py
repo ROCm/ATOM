@@ -5222,12 +5222,14 @@ class ModelRunner:
         @contextmanager
         def pause_gc():
             # No GC during capture: a finalizer's hipModuleUnload aborts it (HIP 900).
+            was_enabled = gc.isenabled()
             gc.collect()
             gc.disable()
             try:
                 yield
             finally:
-                gc.enable()
+                if was_enabled:
+                    gc.enable()
                 gc.collect()
 
         # Serving KV is already allocated. Prime before capture so request
@@ -6236,4 +6238,5 @@ class RapidServeModelRunner(ModelRunner):
         stream.synchronize()
         self._record_kv_cache_ready(batch)
         reset_forward_context()
+        worker_gc_on_step()
         return sampled_cpu

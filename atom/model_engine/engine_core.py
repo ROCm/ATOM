@@ -721,6 +721,7 @@ class EngineCore:
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
                     self.scheduler.engine_stats.note_idle(now)
+                    worker_gc_on_idle(now)
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
@@ -736,6 +737,7 @@ class EngineCore:
                         worker_gc_on_step()
                     else:
                         self.scheduler.engine_stats.note_idle(now)
+                        worker_gc_on_idle(now)
                         yield_gil()
                 else:
                     self.scheduler.engine_stats.note_idle(now)
@@ -1518,6 +1520,7 @@ class DPEngineCoreProc(EngineCore):
                 if global_held:
                     # Already engine-wide, which is what `note_idle` wants.
                     self.scheduler.engine_stats.note_idle(now)
+                    worker_gc_on_idle(now)
                     self._report_held_kv_work()
                     time.sleep(0.01)
                     continue
@@ -1526,8 +1529,7 @@ class DPEngineCoreProc(EngineCore):
                     # Global, not local: a locally idle rank reaching the pair
                     # below is running a dummy for its peers, which is work.
                     self.scheduler.engine_stats.note_idle(now)
-                    if self.scheduler.is_finished():
-                        worker_gc_on_idle(now)
+                    worker_gc_on_idle(now)
                     if self.scheduler.prefill_delayer is not None:
                         self.scheduler.prefill_delayer.notify_idle()
                     # The PAGE checkpoint copies the last batch issued complete
