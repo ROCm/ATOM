@@ -224,7 +224,9 @@ class BlockPool(KVBlockPool):
                     return released
         return None
 
-    def coldest_cached_ids(self, fraction: float) -> dict[int, None]:
+    def coldest_cached_ids(
+        self, fraction: float, count: int | None = None
+    ) -> dict[int, None]:
         """The coldest `fraction` of the free blocks still reachable by hash,
         coldest first (a dict: ordered, and a set to test against).
 
@@ -232,7 +234,11 @@ class BlockPool(KVBlockPool):
         allocations past the vacant blocks evict first. Stale entries are
         skipped; they count toward the size the fraction is taken of.
         """
-        want = math.ceil((len(self._cached) + len(self._protected)) * fraction)
+        want = (
+            int(count)
+            if count is not None
+            else math.ceil((len(self._cached) + len(self._protected)) * fraction)
+        )
         tail: dict[int, None] = {}
         if want <= 0:
             self._tail = set()

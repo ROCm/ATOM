@@ -31,6 +31,13 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import prompt_chunk_hashe
 pytestmark = pytest.mark.usefixtures("_offload_cluster", "_incr_env")
 
 
+@pytest.fixture(autouse=True)
+def _tail_zone(monkeypatch):
+    """The tests below were written for the tail-percent zone with pinned
+    write-backs; the cold-zone tests turn `ATOM_STORE_COLD_ZONE_S` on."""
+    monkeypatch.setenv("ATOM_STORE_COLD_ZONE_S", "0")
+
+
 class FakeStore:
     """Chunks the Store holds, by digest; a removal of a leased chunk is
     refused."""
@@ -1855,3 +1862,143 @@ def test_an_eviction_of_a_chunk_never_written_is_counted():
     assert p0.coordinator_stats["evicted_unwritten"] == 1
     assert p0.coordinator_stats["evicted_stale_stored"] == 1
     assert p0.coordinator_stats["evicted"] == 4
+
+
+# --- the cold zone (ATOM_STORE_COLD_ZONE_S) ---------------------------------------
+
+
+@pytest.fixture
+def cold_zone(monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_COLD_ZONE_S", "10")
+
+
+def test_the_cold_zone_writes_back_unpinned_and_eviction_writes_nothing(cold_zone):
+    """A chunk in the cold zone is reported COLD without a pin (no cap), its
+    grant writes it from the resident blocks, and its eviction afterwards
+    writes nothing: the eviction path only drops."""
+    store = FakeStore()
+    hub = Hub(["p0"], store)
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    assert p0._coord_zone_s == 10.0
+    seq = _finish(p0, m0, list(range(16)))
+    p0.build_connector_meta()  # in the zone: COLD, unpinned
+    assert p0._coord_cold == set(_digests(seq, 0, 2))
+    assert p0._coord_pins == {} and m0.kv.num_used == 0
+    hub.step()  # grant WRITE
+    meta = p0.build_connector_meta()
+    [save] = _saves(meta)
+    _complete(p0, m0, meta)
+    _cycle(hub, (p0, m0))
+    assert hub.core.stats["writes_confirmed"] == 2
+    for other in range(20):  # HBM churn evicts the written chunks
+        _finish(p0, m0, list(range(1000 * (other + 1), 1000 * (other + 1) + 16)))
+    written = _digests(seq, 0, 2)
+    assert all(d not in p0._coord_held for d in written)  # evicted from HBM
+    for _ in range(3):
+        for request in _saves(p0.build_connector_meta()):
+            assert request.req_id != save.req_id  # nothing of it written again
+        hub.step()
+    for digest in written:  # forgotten once no member holds it, or STORED
+        chunk = hub.core.chunks.get(digest)
+        assert chunk is None or chunk.store == coord_mod.STORED
+    assert not set(written) & p0._coord_writing
+
+
+def test_a_cold_zone_chunk_evicted_before_its_write_is_counted_lost(cold_zone):
+    """No pin holds a cold-zone chunk: one evicted before its grant lands is
+    lost from both tiers, and counted (evicted_unwritten)."""
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=16, tail=0.15)
+    seq = _finish(p0, m0, list(range(16)))
+    p0.build_connector_meta()  # COLD, unpinned; the grant has not come
+    assert set(_digests(seq, 0, 2)) <= p0._coord_cold
+    for other in range(8):
+        _finish(p0, m0, list(range(1000 * (other + 1), 1000 * (other + 1) + 16)))
+    assert p0.coordinator_stats["evicted_unwritten"] >= 2
+
+
+def test_a_chunk_in_a_cold_zone_is_never_deleted():
+    """Both servers hold it, but in one's cold zone it is about to leave that
+    HBM: kept, even with every other delete gate open."""
+    digest = b"\x05" * 16
+    driver = _CoreDriver(
+        FakeStore(), delete_hold_s=0.0, rewrite_quiet_s=0.0, pressure_evictions=0
+    )
+    driver.store.present.add(digest)
+    for member in ("p0", "p1"):
+        driver.ev(member, ("add", digest))
+    driver.ev("p1", ("cold", digest))
+    driver.run_until(3600.0)
+    assert driver.core.stats["deletes"] == 0 and digest in driver.store.present
+
+
+def test_a_chunk_hit_back_to_hot_is_deleted_only_under_pressure():
+    """WARM: a hit took the chunk out of p1's cold zone, so both hold it hot
+    again. Its Store copy is redundant but stays while the Store has room;
+    under pressure, after the hold, it goes."""
+    digest = b"\x06" * 16
+    store = FakeStore()
+    driver = _CoreDriver(store)  # the defaults: pressure gate and hysteresis
+    store.present.add(digest)
+    for member in ("p0", "p1"):
+        driver.ev(member, ("add", digest))
+    driver.ev("p1", ("cold", digest))
+    driver.run_until(10.0)
+    driver.ev("p1", ("warm", digest))
+    assert driver.core.stats["warm"] == 1
+    driver.run_until(1200.0)
+    assert driver.core.stats["deletes"] == 0  # room: no delete
+    # Store pressure: 64 chunks known stored found evicted.
+    others = [bytes([9, i]) * 8 for i in range(64)]
+    for other in others:
+        driver.ev("p0", ("add", other), ("cold", other))
+    driver.run_until(1205.0)
+    store.present.difference_update(others)
+    for other in others:
+        driver.ev("p0", ("evict", other))
+        driver.ev("p0", ("add", other), ("cold", other))
+    driver.run_until(1210.0)
+    assert driver.core.under_pressure(driver.now)
+    driver.run_until(1215.0)
+    assert driver.core.stats["deletes"] == 1 and digest not in store.present
+
+
+def test_the_same_chunk_cold_on_both_servers_is_written_once(cold_zone):
+    store = FakeStore()
+    hub = Hub(["p0", "p1"], store)
+    p0, m0 = _member(hub, "p0", tail=0.15)
+    p1, m1 = _member(hub, "p1", tail=0.15)
+    tokens = list(range(16))
+    seq = _finish(p0, m0, tokens)
+    _finish(p1, m1, tokens)
+    p0.build_connector_meta()
+    p1.build_connector_meta()  # both report COLD
+    hub.step()
+    saves = _saves(p0.build_connector_meta()) + _saves(p1.build_connector_meta())
+    assert len(saves) == 1  # one writer
+    writer = (p0, m0) if p0._coord_writing else (p1, m1)
+    _complete(writer[0], writer[1], _FakeMeta(saves))
+    _cycle(hub, (p0, m0), (p1, m1))
+    assert hub.core.stats["grants_write"] == 2  # 2 chunks, once each
+    assert hub.core.stats["writes_confirmed"] == 2
+    assert all(
+        hub.core.chunks[d].store == coord_mod.STORED for d in _digests(seq, 0, 2)
+    )
+
+
+class _FakeMeta:
+    def __init__(self, saves):
+        self.requests = list(saves)
+
+
+def test_two_servers_under_the_cold_zone_keep_the_hits_of_the_tail_zone(monkeypatch):
+    """The shared-head replay of two servers, with the cold zone instead of
+    the pinned tail-percent zone: no fewer HBM or Store hits, the head
+    never lost."""
+    full = _replay_shared("full", monkeypatch)
+    tail = _replay_shared("coordinated", monkeypatch)
+    monkeypatch.setenv("ATOM_STORE_COLD_ZONE_S", "10")
+    zone = _replay_shared("coordinated", monkeypatch)
+    assert zone[0] >= 0.95 * full[0], (full, zone)
+    assert zone[0] + zone[1] >= tail[0] + tail[1], (tail, zone)
+    assert zone[2] == 0

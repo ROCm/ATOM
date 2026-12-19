@@ -34,7 +34,10 @@ Rules (coord_design.md section 6, with the review gates):
   coordinator sees them (a chunk known stored found gone), at least
   ``--pressure-evictions`` (64) in ``--pressure-window-s`` (120 s).
 * **Write back before loss.** A member reports COLD when a held chunk enters
-  its LRU tail; it pins the chunk's blocks then. COLD stays until that member
+  its LRU tail (with ``ATOM_STORE_COLD_ZONE_S``, its cold zone: the coldest
+  blocks covering that many seconds of evictions, written back unpinned, and
+  WARM when a hit takes it out again); it pins the chunk's blocks then
+  (not in a cold zone). COLD stays until that member
   evicts the chunk (or resyncs), so a chunk written back is not deleted again
   while the old holders still count. The coordinator answers each COLD with a
   grant: SKIP if a fresh non-leasing probe finds the chunk in the Store, WRITE
@@ -338,6 +341,16 @@ class CoordinatorCore:
                 self._dirty.add(digest)
         elif kind == "cold":
             self._cold(member, digest, now)
+        elif kind == "warm":
+            # Back from the member's cold zone (a hit): it no longer leaves
+            # that HBM soon. A pending grant answer stays; a delete may come,
+            # under pressure and after the hysteresis.
+            chunk = self.chunks.get(digest)
+            if chunk is not None and member in chunk.cold:
+                chunk.cold.discard(member)
+                chunk.deletable_since = 0.0
+                self.stats["warm"] += 1
+                self._dirty.add(digest)
         elif kind == "read":
             self._chunk(digest).readers[member] += 1
             if digest in self._deleted:

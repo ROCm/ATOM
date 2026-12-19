@@ -1903,6 +1903,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # once (loads in flight, then waiters by arrival while they fit).
     # ATOM_STORE_MODE=incremental: percent (1-50) of the KV pool the
     # write-backs may pin at once.
+    # ATOM_STORE_COORDINATOR members: seconds of HBM evictions the cold zone
+    # covers (its coldest blocks, written back unpinned before eviction);
+    # 0: the ATOM_STORE_INCREMENTAL_TAIL_PCT tail with pinned write-backs.
+    "ATOM_STORE_COLD_ZONE_S": lambda: _finite_float_env(
+        "ATOM_STORE_COLD_ZONE_S", 10.0, allow_zero=True
+    ),
     "ATOM_STORE_INCR_PIN_PCT": lambda: _finite_float_env(
         "ATOM_STORE_INCR_PIN_PCT", 5.0, allow_zero=False
     ),

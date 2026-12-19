@@ -1260,7 +1260,14 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         prewrite = self._incr_sw.prewrite
         if self._coord:
             coldest = getattr(self._block_manager.kv, "coldest_cached_ids", None)
-            tail = coldest(self._incr_tail) if coldest and prewrite else None
+            tail = None
+            if coldest and prewrite:
+                zone = self._coord_zone_blocks(now)
+                tail = (
+                    coldest(0.0, count=zone)
+                    if zone is not None
+                    else coldest(self._incr_tail)
+                )
             self._coord_tick(now, tail)
         if self._incr_records and prewrite:
             kv = self._block_manager.kv

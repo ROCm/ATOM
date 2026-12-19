@@ -49,6 +49,7 @@ Nothing here waits: sends are non-blocking, grants are polled each step.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections import Counter, OrderedDict
@@ -71,6 +72,10 @@ _STORED_CAP = 1 << 18
 _STORED_TRUST_S = 60.0
 # Most held ancestors a write-back run takes with it (`_coord_emit_writes`).
 _ANCESTOR_CHUNKS = 64
+# The cold zone (`ATOM_STORE_COLD_ZONE_S`): at least this many chunks, and the
+# eviction rate it is sized by, smoothed over about this many seconds.
+_ZONE_MIN_CHUNKS = 64
+_ZONE_RATE_S = 30.0
 
 
 @dataclass(eq=False)
@@ -155,6 +160,14 @@ class CoordinatedStoreMixin:
         # `coordinator._WRITE_DEADLINE_S`).
         self._coord_granted_at: dict[bytes, float] = {}
         self._coord_reads: dict[str, tuple] = {}
+        # The cold zone: the coldest blocks covering `ATOM_STORE_COLD_ZONE_S`
+        # of evictions at the measured rate (blocks/s); None: off (the
+        # tail-percent zone with pinned write-backs).
+        zone_s = float(envs.ATOM_STORE_COLD_ZONE_S)
+        self._coord_zone_s = zone_s if zone_s > 0 else None
+        self._coord_zone_rate = 0.0
+        self._coord_zone_seen: tuple[float, int] | None = None
+        self._coord_zone_size = 0
         self.coordinator_stats: Counter = Counter()
         if self._block_manager is not None:
             self._coord_bind(self._block_manager)
@@ -361,7 +374,9 @@ class CoordinatedStoreMixin:
         among them is in use again, and is reported COLD again when it next
         reaches the tail -- by then the Store may have evicted it, and only a
         new COLD gets it a rewrite grant. One with a pin, a grant or a write
-        pending keeps its state."""
+        pending keeps its state. With the cold zone the coordinator is told
+        (WARM): it has left the zone, and its Store copy, if any, may go --
+        under Store pressure and after the delete hysteresis, not at once."""
         cold = self._coord_cold
         if not cold or chunks <= 0:
             return
@@ -372,6 +387,34 @@ class CoordinatedStoreMixin:
             if digest in cold and not any(digest in pending for pending in busy):
                 cold.discard(digest)
                 self.coordinator_stats["cold_rearmed"] += 1
+                if self._coord_zone_s is not None:
+                    self._coord_event("warm", digest)
+
+    def _coord_zone_blocks(self, now: float) -> int | None:
+        """The cold zone's size in blocks: `ATOM_STORE_COLD_ZONE_S` of HBM
+        evictions at the rate measured (smoothed over `_ZONE_RATE_S`), at
+        least `_ZONE_MIN_CHUNKS` chunks. None: the zone is off.
+
+        Its chunks are written back unpinned: sized to cover a write's
+        latency, the zone lets a write land before its blocks are evicted.
+        One that does not is counted (`evicted_unwritten`)."""
+        if self._coord_zone_s is None:
+            return None
+        kv = self._block_manager.kv
+        evicted = int(getattr(kv, "blocks_evicted", 0))
+        seen = self._coord_zone_seen
+        if seen is not None and now > seen[0]:
+            rate = (evicted - seen[1]) / (now - seen[0])
+            weight = min(1.0, (now - seen[0]) / _ZONE_RATE_S)
+            self._coord_zone_rate += weight * (rate - self._coord_zone_rate)
+        self._coord_zone_seen = (now, evicted)
+        per_chunk = int(self.chunk_size) // int(self.virtual_block_size)
+        size = max(
+            _ZONE_MIN_CHUNKS * per_chunk,
+            math.ceil(self._coord_zone_rate * self._coord_zone_s),
+        )
+        self._coord_zone_size = size
+        return size
 
     def _coord_block_gone(self, block_hash: int) -> None:
         for digest in list(self._coord_by_block.get(block_hash, ())):
@@ -440,7 +483,11 @@ class CoordinatedStoreMixin:
             for digest in list(self._coord_by_block.get(kv.block(block_id).hash, ())):
                 if digest in self._coord_cold or digest not in self._coord_held:
                     continue
-                if not self._coord_trusted(digest, now) and self._incr_sw.coord_pins:
+                if (
+                    self._coord_zone_s is None
+                    and not self._coord_trusted(digest, now)
+                    and self._incr_sw.coord_pins
+                ):
                     if pinned >= cap:
                         self.coordinator_stats["cold_unpinned"] += 1
                         continue  # asked again next scan; stored ones go on
