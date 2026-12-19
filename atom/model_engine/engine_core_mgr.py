@@ -7,6 +7,7 @@ import copy
 import hashlib
 import logging
 import multiprocessing
+import multiprocessing.connection
 import multiprocessing.shared_memory
 import os
 import pickle
@@ -17,7 +18,7 @@ import weakref
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import Event, Lock, RLock, Thread, local
+from threading import TIMEOUT_MAX, Event, Lock, RLock, Thread, local
 from typing import Any
 
 import zmq
@@ -27,7 +28,11 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
-from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
+from atom.model_engine.capabilities import (
+    WEIGHT_RELOAD_FEATURE,
+    pcp_group_size_of,
+    peers_share_memory,
+)
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
     DISCARD_WEIGHT_SYNC_CMD,
@@ -44,6 +49,7 @@ from atom.model_engine.dp_routing.policies import (
     SessionPolicy,
     ShareCachePolicy,
 )
+from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 from atom.model_engine.dp_routing.route import (
     PREFIX_LABELS,
@@ -194,18 +200,20 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
     """Where each engine on this node publishes KV events (`/kv_event_sources`),
     keyed by the global DP rank its publisher binds for: the endpoint after the
     per-rank offset (a wildcard host stays a wildcard), the topic, the tokens
-    per hashed block, the replay endpoint, offset alike, when replay is on, and
-    the Mooncake Store the ranks offload to, if any. Empty with events off or
-    the null publisher."""
+    per hashed block, the replay endpoint, offset alike, when replay is on, the
+    Mooncake Store the ranks offload to, if any, and the shared UMBP pool their
+    blocks live in, if any. Empty with events off or the null publisher."""
     events = config.kv_events_config
     if not events.enable or events.publisher == "null":
         return {}
     from atom.kv_transfer.offload.report import offload_report
+    from atom.kv_transfer.pool.umbp.report import kv_pool_report
 
     block_size = hash_block_size_for(
         config.kv_cache_block_size, config.decode_context_parallel_size
     )
     offload = offload_report(config)
+    kv_pool = kv_pool_report(config)
     sources = {}
     for rank, _ in iter_dp_rank_assignments(config):
         source = {
@@ -217,6 +225,8 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
             source["replay_endpoint"] = offset_endpoint(events.replay_endpoint, rank)
         if offload is not None:
             source["offload"] = offload
+        if kv_pool is not None:
+            source["kv_pool"] = kv_pool
         sources[str(rank)] = source
     return sources
 
@@ -328,6 +338,9 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # What `_get_dp_policy` builds its session policy with; chosen at startup
+    # (`dp_routing/prefix_owner.py`).
+    _session_policy = SessionPolicy
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
@@ -372,6 +385,7 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
+        self._stop_all_on_rank_death = peers_share_memory(config)
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
@@ -387,6 +401,9 @@ class CoreManager:
         self._rpc_router = RpcResponseRouter()
         # One drain at a time (`drained()`): held across close, poll, body, and resume.
         self._drain_lock = Lock()
+        # One `dp_sync` command at a time (`broadcast_utility_command_sync`): each DP
+        # engine holds one, and every engine must hold the same.
+        self._dp_sync_lock = Lock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -469,6 +486,13 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
+        self._session_policy = session_policy(
+            config,
+            session_affinity=self._dp_session_affinity_enabled,
+            routable_engines=self._routable_engine_count,
+            load_reqs=lambda: self._rank_reqs,
+            label=label,
+        )
         sharing = KVConnectorFactory.pool_sharing(config)
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
@@ -795,6 +819,7 @@ class CoreManager:
                     )
                     output_thread.start()
                     self.output_threads.append(output_thread)
+                self._start_rank_death_watch()
 
             finally:
                 # A worker node reaches this `finally` via its normal early
@@ -913,17 +938,13 @@ class CoreManager:
                         )
                         continue
                     if request_type == EngineCoreRequestType.SHUTDOWN:
-                        self._engine_failed.set()
                         logger.debug(
                             f"{self.label} (DP {dp_rank}): output thread receive SHUTDOWN request"
                         )
-                        self._shutdown_engine_core_rank(dp_rank)
+                        self._on_engine_rank_dead(dp_rank)
                         break
                     elif request_type == EngineCoreRequestType.STREAM:
                         stream_outputs = data  # List of (seq_id, RequestOutput) tuples
-                        logger.debug(
-                            f"{self.label}: Received STREAM message with {len(stream_outputs)} outputs"
-                        )
                         # Delivered only through the per-seq callbacks below.
                         # These also used to go onto stream_outputs_queue,
                         # which nothing ever read, so every RequestOutput
@@ -934,6 +955,12 @@ class CoreManager:
                         # logger.debug() can drop them, so check the level
                         # once per step rather than twice per chunk.
                         dbg = logger.isEnabledFor(logging.DEBUG)
+                        if dbg:
+                            logger.debug(
+                                "%s: Received STREAM message with %d outputs",
+                                self.label,
+                                len(stream_outputs),
+                            )
                         for seq_id, request_output in stream_outputs:
                             # A sampled token means this sequence's prompt
                             # prefill has completed. Keep the request count
@@ -1224,9 +1251,12 @@ class CoreManager:
 
     def _add_prepared_requests(self, seqs: list[Sequence]):
         tracing.bind_sequences(seqs)
-        logger.debug(
-            f"{self.label}: Add request, sequence ids: {[seq.id for seq in seqs]}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s: Add request, sequence ids: %s",
+                self.label,
+                [seq.id for seq in seqs],
+            )
         hints = None
         if self.pp_size == 1 and self._routable_engine_count > 1:
             # A bad rank hint refuses the batch before a callback is registered.
@@ -1239,7 +1269,7 @@ class CoreManager:
         if self.pp_size > 1 or self._routable_engine_count == 1:
             # Pipeline parallel (dp=1): requests enter only at stage 0, which
             # drives the pipeline downstream. Else the single routable engine.
-            logger.debug(f"{self.label}: Add {len(seqs)} requests to engine 0")
+            logger.debug("%s: Add %d requests to engine 0", self.label, len(seqs))
             try:
                 self._send_request(0, _add_frame(seqs))
             except Exception:
@@ -1542,7 +1572,7 @@ class CoreManager:
             sends = self._drain_pending_locked()
         if not sends:
             return
-        added = []
+        added = [] if logger.isEnabledFor(logging.DEBUG) else None
         failed: list[tuple[int, list]] = []
         send_error: Exception | None = None
         for dp_rank, rank_seqs in sends:
@@ -1550,7 +1580,8 @@ class CoreManager:
                 self._send_request(
                     dp_rank, pickle.dumps((EngineCoreRequestType.ADD, rank_seqs))
                 )
-                added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
+                if added is not None:
+                    added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
             except Exception as exc:
                 logger.exception(
                     "%s: backpressure send to rank%d failed; re-queued %d seq(s)",
@@ -1820,7 +1851,7 @@ class CoreManager:
                 # along: the ranks share their pools, and a margin was set.
                 margin = self._session_migrate_margin
                 migrate = margin is not None
-                policy = SessionPolicy(
+                policy = self._session_policy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
                     self._dp_session_owners,
@@ -2320,6 +2351,14 @@ class CoreManager:
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
         self._refuse_unowned_drain_cmd(cmd, kwargs, _dispatch_token)
+        if (
+            kwargs.get("dp_sync")
+            and _dispatch_token is not self._weight_sync_dispatch_token
+        ):
+            raise ValueError(
+                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
+                "(it names the command and bounds it, one at a time)"
+            )
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
@@ -2392,6 +2431,10 @@ class CoreManager:
         """Run *cmd* on every engine and return their replies in DP order.
 
         Raises if an engine reports an error or does not answer in time.
+
+        ``dp_sync=True``: every DP engine holds the command until all do and then runs
+        it in the same round of its loop, for a command that runs collectives across
+        the DP engines. Not for weight updates or KV changes.
         """
         owns_sync = getattr(self._weight_sync_context, "active", False)
         if cmd == FINISH_WEIGHT_SYNC_CMD:
@@ -2428,6 +2471,38 @@ class CoreManager:
             raise ValueError(f"{self.label}: {cmd!r} goes to every engine")
         if self._drain_lock.locked() and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS:
             raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
+        if kwargs.get("dp_sync"):
+            if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True is not supported for weight update {cmd!r}"
+                )
+            if kv_change(cmd, kwargs) is not None:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True is not supported for KV-changing {cmd!r}"
+                )
+            timeout = checked_timeout(timeout)
+            if timeout <= 0:
+                raise ValueError(f"{self.label}: dp_sync needs a timeout above 0")
+            # The next dp_sync command waits for this one to end or time out, within
+            # its own timeout. A wait that uses it up raises RuntimeError, before
+            # anything is sent: only an engine that was sent the command and did not
+            # answer is a TimeoutError.
+            wait_start = time.monotonic()
+            acquire_timeout = min(max(timeout, 0.0), TIMEOUT_MAX)
+            if not self._dp_sync_lock.acquire(timeout=acquire_timeout):
+                raise RuntimeError(
+                    f"{self.label}: timed out waiting for previous dp_sync command"
+                )
+            try:
+                remaining = timeout - (time.monotonic() - wait_start)
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"{self.label}: no timeout budget left after waiting for "
+                        f"previous dp_sync command"
+                    )
+                return self._broadcast_and_wait(cmd, remaining, **kwargs)
+            finally:
+                self._dp_sync_lock.release()
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
@@ -2716,6 +2791,44 @@ class CoreManager:
                 logger.debug(
                     f"{self.label}: Error sending shutdown to DP rank {dp_rank}: {e}"
                 )
+
+    def _on_engine_rank_dead(self, dp_rank: int) -> None:
+        """Mark the manager unhealthy, then stop the dead rank -- or, where the
+        engines read each other's memory (`peers_share_memory`), every rank."""
+        self._engine_failed.set()
+        if not self._stop_all_on_rank_death:
+            self._shutdown_engine_core_rank(dp_rank)
+            return
+        logger.error(
+            f"{self.label}: DP rank {dp_rank} died; stopping every engine, as "
+            f"each reads the others' memory"
+        )
+        for rank in range(len(self.input_sockets)):
+            self._shutdown_engine_core_rank(rank)
+
+    def _start_rank_death_watch(self) -> None:
+        """Where one death stops every engine, also catch an EngineCore that
+        dies without sending SHUTDOWN (e.g. SIGKILL) by waiting on the
+        processes themselves."""
+        if not self._stop_all_on_rank_death:
+            return
+        sentinels = {
+            proc.sentinel: rank
+            for rank, proc in enumerate(self.engine_core_processes)
+            if proc is not None
+        }
+        if not sentinels:
+            return
+
+        def watch():
+            try:
+                ready = multiprocessing.connection.wait(list(sentinels))
+            except (OSError, ValueError):  # handles closed by close()
+                return
+            if not self._closed:
+                self._on_engine_rank_dead(sentinels[ready[0]])
+
+        Thread(target=watch, name=f"{self.label}-rank-death", daemon=True).start()
 
     def get_output(self) -> list[Sequence]:
         seqs = self.outputs_queue.get()
@@ -3019,7 +3132,7 @@ class DisaggCoreManager(CoreManager):
     def add_request(self, seqs: list[Sequence]):
         """Fan-out: send every new sequence to BOTH prefill and decode."""
         tracing.bind_sequences(seqs, unsupported="pd")
-        logger.debug(f"{self.label}: fan-out {len(seqs)} seqs to prefill and decode")
+        logger.debug("%s: fan-out %d seqs to prefill and decode", self.label, len(seqs))
         # Register stream callbacks before sending (decode will produce output).
         for seq in seqs:
             if seq.stream_callback is not None:

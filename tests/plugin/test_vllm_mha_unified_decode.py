@@ -41,10 +41,10 @@ def _mock_arch(monkeypatch):
             ba.torch.cuda,
             "get_device_properties",
             lambda _d=None: SimpleNamespace(
-                shared_memory_per_block=327680,
                 multi_processor_count=256 if arch == "gfx1250" else 32,
             ),
         )
+        monkeypatch.setattr(ba, "_lds_bytes", lambda: 327680)
         ba._flydsl_arch_supported.cache_clear()
         ba._flydsl_plan_max_batch.cache_clear()
 

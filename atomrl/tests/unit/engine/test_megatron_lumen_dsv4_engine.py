@@ -49,13 +49,35 @@ def test_dsv4_actor_explicitly_disables_fp8_training():
         "_engine_update_policy_pp",
     ],
 )
-def test_megatron_grpo_applies_rollout_importance_weights(method_name):
-    source = inspect.getsource(getattr(MegatronEngine, method_name))
-    grpo_branch = source.split("elif algo_name == AlgorithmName.GRPO.value:", 1)[
-        1
-    ].split("\n            else:", 1)[0]
+def test_each_megatron_update_hands_its_row_loss_the_rollout_is_weights(
+    method_name,
+):
+    source = " ".join(inspect.getsource(getattr(MegatronEngine, method_name)).split())
+    assert "self._row_policy_loss(" in source
+    assert "rollout_is_weights=ris," in source
 
-    assert "rollout_is_weights=ris" in grpo_branch
+
+def test_megatron_grpo_applies_rollout_importance_weights():
+    """GRPO's row loss weights each token by the rollout IS weights."""
+    lp = torch.tensor([[-1.0, -0.5, -2.0]])
+
+    def loss(weights):
+        return MegatronEngine._row_policy_loss(
+            "grpo",
+            lambda _name, default: default,
+            lp,
+            lp.clone(),
+            torch.ones_like(lp),
+            mask=torch.ones_like(lp),
+            rollout_is_weights=weights,
+            ref_lp=None,
+            batch_num_tokens=None,
+            dp_size=1,
+            loss_agg_mode="token-mean",
+            global_batch_size=None,
+        )
+
+    assert torch.allclose(loss(torch.full_like(lp, 2.0)), 2 * loss(None))
 
 
 def test_dsv4_pp_uses_ordered_dynamic_shape_exchange():

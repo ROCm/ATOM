@@ -46,8 +46,9 @@ def take_assistant_prefix(
     joined by ``get_content_text``, as every message is before a chat
     template sees it, and then through ``encoder``'s own message processing
     when it has one, as the rendered messages are. DeepSeek-V4.1's joins a
-    content list's text blocks a blank line apart and refuses image
-    placeholder tokens (``ValueError``, a 400, as in the history).
+    content list's text blocks a blank line apart; an image placeholder token
+    in the prefix is respelled first, as in the history, since the encoder
+    refuses it (``ValueError``, a 400).
     """
     flagged = [i for i, m in enumerate(messages) if _prefix_flag(m)]
     if not flagged:
@@ -81,6 +82,10 @@ def take_assistant_prefix(
             "content": last.content if encoder.preserve_content else text,
             "reasoning_content": reasoning,
         }
+        # The prefix is text the model is to continue, not an image slot.
+        neutralize = getattr(encoder, "neutralize_image_placeholder", None)
+        if neutralize is not None:
+            (message,) = neutralize([message])
         (message,), _images = process([message])
         text = message.get("content") or ""
         reasoning = message.get("reasoning_content")

@@ -105,7 +105,11 @@ MXFP8 Q latents, eight-head output groups and a quantized `wo_a`; AITER's
 public `is_fused_norm_rope_attn_rope_cast_supported` query owns kernel
 eligibility. Its result is cached per layer for the device and RoPE metadata,
 while cache layout is checked each forward. Other FP8 layers use
-`mla_sparse_prefill_v41` with separate preparation and output quantization.
+`mla_sparse_prefill_v41` with separate preparation and output quantization,
+or, where AITER's MXFP8 sparse attention does not serve the device (gfx942
+today), a BF16 query over the MXFP8 planes
+(`sparse_attn_v41_paged_2src_bf16`). The SGLang bridge still refuses FP8 KV
+there.
 Under FP4, main rows use their own format and SWA uses FP8; supported
 configurations use A8W4 as described in the
 [performance guide](deepseek_v41_performance.md#cache-format-and-attention-boundary).

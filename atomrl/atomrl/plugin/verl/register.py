@@ -27,6 +27,8 @@ _rollout_registered = False
 _replica_registered = False
 _fsdp_engines_registered = False
 _megatron_engine_registered = False
+# update_weights writes a shard to disk and drops it once it reaches this size, so
+# peak host memory is about one shard plus the largest single tensor, not the model.
 _WEIGHT_SHARD_MAX_BYTES = 1 << 30
 _packed_forward_warning_emitted = False
 
@@ -431,15 +433,16 @@ def _make_engine_classes():
                     parts.append(padded[i, :slen])
                 result = torch.cat(parts, dim=0)
 
-                logger.debug(
-                    "flattened %s from padded=%s to flat=%s "
-                    "(seq_lens=%s, total_nnz=%d)",
-                    key,
-                    tuple(val.shape),
-                    tuple(result.shape),
-                    seq_lens.tolist(),
-                    total_nnz,
-                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "flattened %s from padded=%s to flat=%s "
+                        "(seq_lens=%s, total_nnz=%d)",
+                        key,
+                        tuple(val.shape),
+                        tuple(result.shape),
+                        seq_lens.tolist(),
+                        total_nnz,
+                    )
                 mo[key] = result
 
             return output

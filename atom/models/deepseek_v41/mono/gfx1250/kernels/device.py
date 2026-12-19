@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """Low-level helpers of the step kernel: raw 64-bit global addresses and LDS byte offsets, scoped loads / stores /
@@ -19,6 +20,8 @@ from flydsl._mlir.dialects import arith, llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter as _ASTR
 from flydsl.expr import gpu, rocdl
 from flydsl.expr.typing import T, as_ir_value
+
+from atom.mono.device.ops import dpp_i32
 
 # ---------------------------------------------------------------- types
 def i32():
@@ -190,12 +193,47 @@ def opaque_s(x):
     return fx.Int32(llvm.inline_asm(i32(), [_v(fx.Int32(x))], "", "=s,0", has_side_effects=True))
 
 
+def wave_of(t):
+    """The wave's index in its CTA from thread index t, readfirstlane(t) >> 5 held opaque: a scalar no use re-derives from
+    t, so the kernel reads its thread index (v0) once, at entry."""
+    return opaque_s(fx.Int32(intrin(i32(), "llvm.amdgcn.readfirstlane.i32", [fx.Int32(t)])) >> 5)
+
+
+def thread_id(wv):
+    """A stage's thread index from the kernel's wave index wv (wave_of at entry): mbcnt_lo(~0, wv * 32), one
+    v_mbcnt_lo with the wave's base as its addend. The base goes through opaque_s here, so each call is its own value
+    (never merged with another stage's into one held between them), and the addend is not the constant 0
+    (AMDGPUCodeGenPrepare rewrites mbcnt_lo(~0, 0) under a known block size to workitem.id.x & 31: v0, held from
+    entry). The result is a plain VGPR the register allocator may rematerialize, not an inline asm "v" output
+    (VGPR_32_Lo256 on gfx1250: one held across stages took a low VGPR for its whole range and spilled)."""
+    return fx.Int32(intrin(i32(), "llvm.amdgcn.mbcnt.lo", [fx.Int32(-1), opaque_s(wv * 32)]))
+
+
 # ---------------------------------------------------------------- matrix
+SCALE_COPY = 0xE4   # DPP quad_perm [0, 1, 2, 3]: every lane its own value
+
+
+def scale_copy(on):
+    """Whether the trace's WMMA scale operands go through the identity DPP copy (``scale_operand``), a build's choice:
+    set at the start of its trace, None at its end (per thread, as ``timeout_counter``)."""
+    _TRACE.scale_copy = on
+
+
+def scale_operand(s):
+    """A wmma_scale scale operand from the i32 s. The operand is a v0..v255 register (VCSrc_b32_Lo256). With the trace's
+    ``scale_copy``, s reaches it through an identity DPP move made here, at the WMMA, so only that copy is held there and
+    s -- a scale loaded steps ahead in a ring -- takes any of the wave's VGPRs; without, s itself is the operand."""
+    on = getattr(_TRACE, "scale_copy", None)
+    if on is None:
+        raise RuntimeError("a WMMA scale operand in a trace that did not choose its scale copy (hx.scale_copy)")
+    return dpp_i32(s, SCALE_COPY) if on else s
+
+
 def wmma_mx(a, sa, b, sb, c):
     """__builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(0, a, 0, b, 0, c, 0, 0, sa, 0, 0, sb, false, false):
-    a, b vector<16xi32> (fp8 e4m3), c vector<8xf32>, sa/sb i32 E8M0 x4."""
-    r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(vty(8, T.f32), _v(a), _v(b), _v(c), _v(fx.Int32(sa)), _v(fx.Int32(sb)),
-                                              fmtA=0, fmtB=0)
+    a, b vector<16xi32> (fp8 e4m3), c vector<8xf32>, sa/sb i32 E8M0 x4 (each a ``scale_operand``)."""
+    r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(vty(8, T.f32), _v(a), _v(b), _v(c), _v(scale_operand(sa)),
+                                              _v(scale_operand(sb)), fmtA=0, fmtB=0)
     return fx.Vector(r, (8,), fx.Float32)
 
 
@@ -243,6 +281,35 @@ def sload64(addr):
     return fx.Int64(llvm.LoadOp(fx.Int64.ir_type, p, alignment=8, invariant=SLOAD_INV).result)
 
 
+TABLE_LOAD_WIDTHS = (8, 4, 2, 1)   # 8-byte entries a scalar load: s_load_b512 / b256 / b128 / b64
+
+
+def table_run(base, offset: int, n: int):
+    """The n 8-byte entries at byte ``offset`` of a pointer table the host fills before the launch (``base``), read
+    here as the fewest volatile vector loads (``TABLE_LOAD_WIDTHS``), one s_load and one wait each (the register
+    allocator spills each load's result right after it, so a load an entry would wait once an entry). Volatile: neither
+    moved to an entry's use nor rematerialized there (a non-volatile constant-space load is invariant, so the
+    allocator re-issues it at a use instead of spilling it)."""
+    out = []
+    for w in TABLE_LOAD_WIDTHS:
+        while n - len(out) >= w:
+            addr = llvm.inttoptr(ir.Type.parse("!llvm.ptr<4>"), (base + fx.Int64(offset + 8 * len(out))).ir_value())
+            if w == 1:
+                out.append(fx.Int64(llvm.load(i64(), addr, alignment=8, volatile_=True)))
+                continue
+            run = fx.Vector(llvm.load(vty(w, i64()), addr, alignment=8, volatile_=True), (w,), fx.Int64)
+            out += [run[j] for j in range(w)]
+    return out
+
+
+def table_group(base, table, names):
+    """(plain python) Pointers ``names`` of a host-filled pointer table in ``table``'s order (its ABI, 8 B an entry),
+    read at once (``table_run``): ``names`` must be one contiguous run of ``table``."""
+    first = table.index(names[0])
+    assert tuple(table[first:first + len(names)]) == tuple(names), (names, table)
+    return dict(zip(names, table_run(base, 8 * first, len(names))))
+
+
 def llvm_wait_loads():
     """s_wait_loadcnt 0 (diagnostic)."""
     llvm.inline_asm(None, [], "s_wait_loadcnt 0x0", "", has_side_effects=True)
@@ -270,8 +337,9 @@ def lane_gather(v, src_lane):
 
 
 def fresh(v):
-    """v (per-lane Int32) through an opaque move: computed at its use, not hoisted / CSE'd across stages."""
-    return fx.Int32(llvm.inline_asm(i32(), [_v(fx.Int32(v))], "v_mov_b32 $0, $1", "=v,v", has_side_effects=True))
+    """v (per-lane Int32) plus an opaque scalar zero: a value of its own at each call, not hoisted / CSE'd across
+    stages, in a plain VGPR (an inline asm "v" output would be VGPR_32_Lo256 for its whole range, ``thread_id``)."""
+    return fx.Int32(v) + opaque_s(0)
 
 
 def fp8x2_to_f32(word, hi):

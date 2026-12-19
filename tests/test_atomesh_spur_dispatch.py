@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Exercise the batch/worker entry points without a scheduler or Docker."""
 
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import yaml
 from atomesh_workflow_helpers import github_expressions
+from wait_helpers import WAIT_S
 
 ROOT = Path(__file__).resolve().parents[1]
 JOB_SCRIPT = ROOT / ".github/scripts/atomesh/pd_slurm_job.sh"
@@ -132,6 +134,13 @@ class SpurDispatchTest(unittest.TestCase):
                 sys.exit(8)
             """,
         )
+        # Idle GPUs: a worker waits up to ATOMESH_GPU_IDLE_WAIT_SECONDS while
+        # one holds memory, and the host's own amd-smi reports whatever else
+        # runs on its GPUs. A test that needs a busy GPU writes its own stub.
+        self.write_tool(
+            "amd-smi", 'print("GPU  XCP  VRAM_USED   VRAM_FREE  VRAM_TOTAL    VRAM%")'
+        )
+        self.write_tool("rocm-smi", "")
         self.env = {
             "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
             "TEST_ROOT": str(self.root),
@@ -168,7 +177,7 @@ class SpurDispatchTest(unittest.TestCase):
             env={**self.env, **env},
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=WAIT_S,
             check=False,
         )
         self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
@@ -324,9 +333,6 @@ class SpurDispatchTest(unittest.TestCase):
             print(os.environ["SQUEUE_JOBS"])
             """,
         )
-        self.write_tool(
-            "amd-smi", 'print("GPU  XCP  VRAM_USED   VRAM_FREE  VRAM_TOTAL    VRAM%")'
-        )
         result = self.run_job(
             "--spur-preflight",
             ATOMESH_KILL_GPU_HOLDERS=kill,
@@ -338,7 +344,7 @@ class SpurDispatchTest(unittest.TestCase):
         return holder, result
 
     def assert_killed(self, holder, result):
-        self.assertEqual(holder.wait(timeout=5), -9, result.stdout + result.stderr)
+        self.assertEqual(holder.wait(timeout=WAIT_S), -9, result.stdout + result.stderr)
         self.assertIn(f"killed pid {holder.pid}", result.stdout)
 
     def test_manual_preflight_kills_gpu_holders_beside_another_users_job(self):

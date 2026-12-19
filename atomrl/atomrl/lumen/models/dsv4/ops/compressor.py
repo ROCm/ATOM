@@ -10,14 +10,13 @@ from torch.nn import Linear
 
 from atomrl.lumen.kernels.dsv4.quant.precision_aligned_ops import linear_bf16_fp32
 from atomrl.lumen.ops.dsv4.cp_utils import all_gather_cp, get_freqs_cis_for_cp
+from atomrl.lumen.ops.dsv4.fp8_fake_quant import (
+    INDEXER_KEY_AMAX_FLOOR,
+    fake_quant_kv_latent,
+    fake_quant_per_vector,
+)
 from atomrl.lumen.ops.dsv4.rope import apply_rotary_emb, wrapped_precompute_freqs_cis
 from atomrl.lumen.ops.dsv4.utils import rotate_activation
-
-
-def _fp8_simulate_qat(x: torch.Tensor, block_size: int) -> torch.Tensor:
-    from atomrl.lumen.ops.dsv4.qat import fp8_simulate_qat
-
-    return fp8_simulate_qat(x, block_size)
 
 
 class RMSNorm(nn.Module):
@@ -82,12 +81,11 @@ class DeepSeekV4Compressor(nn.Module):
         self.dim = dim
         self.head_dim = head_dim
         self.rope_head_dim = rope_head_dim
-        self.nope_head_dim = head_dim - rope_head_dim
         self.compress_ratio = compress_ratio
         self.overlap = compress_ratio == 4
         self.rotate = rotate
         coff = 1 + self.overlap
-        self.use_fp8_qat = config.fp8 is not None
+        self.use_fp8_qat = getattr(config, "lumen_dsv4_linear_fp8", False)
 
         self.cp_group = cp_group
         self.cp_size = cp_group.size() if cp_group is not None else 1
@@ -166,46 +164,84 @@ class DeepSeekV4Compressor(nn.Module):
             kv = self.overlap_transform_with_cp(kv, 0)
             score = self.overlap_transform_with_cp(score, float("-inf"))
 
+        freqs_cis = self._freqs_cis(seqlen_local * self.cp_size, x.device)
+        freqs_cis = get_freqs_cis_for_cp(
+            freqs_cis, seqlen_local, self.cp_size, self.cp_group, stride=ratio
+        )
+        return self._pool(kv, score, freqs_cis, dtype)
+
+    def forward_packed(self, x: torch.Tensor, layout) -> torch.Tensor:
+        """``x [1, s, dim]`` holding the samples of ``layout``; returns their rows ``[1, R, d]``."""
+        rows = layout.rows(self.compress_ratio)
+        if rows.num_rows == 0:
+            return x.new_zeros((1, 0, self.head_dim))
+        ape = self.ape if self.ape.dtype == torch.float32 else self.ape.float()
+        x = x[:, rows.keep]
+        kv = linear_bf16_fp32(x, self.wkv.weight).unflatten(
+            1, (-1, self.compress_ratio)
+        )
+        score = (
+            linear_bf16_fp32(x, self.wgate.weight).unflatten(
+                1, (-1, self.compress_ratio)
+            )
+            + ape
+        )
+        if self.overlap:
+            kv = self.overlap_transform_raw(kv, 0)
+            score = self.overlap_transform_raw(score, float("-inf"))
+            # A sample's first block has no previous block of its own.
+            kv[:, rows.first, : self.compress_ratio] = 0
+            score[:, rows.first, : self.compress_ratio] = float("-inf")
+        freqs_cis = self._freqs_cis(layout.seqlen, x.device)[rows.positions]
+        return self._pool(kv, score, freqs_cis, x.dtype)
+
+    def _freqs_cis(self, seqlen: int, device):
+        return wrapped_precompute_freqs_cis(
+            self.config,
+            self.rope_head_dim,
+            self.config.dsv4_compress_rope_theta,
+            False,
+            seqlen,
+            device,
+        )
+
+    def _pool(self, kv, score, freqs_cis, dtype):
         score_softmax = score.softmax(dim=2)
         kv = (kv * score_softmax).sum(dim=2)
 
         kv = self.norm(kv.to(dtype))
 
-        freqs_cis = wrapped_precompute_freqs_cis(
-            self.config,
-            self.rope_head_dim,
-            self.config.dsv4_compress_rope_theta,
-            False,
-            seqlen_local * self.cp_size,
-            x.device,
-        )
-        freqs_cis = get_freqs_cis_for_cp(
-            freqs_cis, seqlen_local, self.cp_size, self.cp_group, stride=ratio
-        )
-
         apply_rotary_emb(kv[..., -self.rope_head_dim :], freqs_cis)
 
         if self.rotate:
-            kv = rotate_activation(kv)
+            # Indexer keys: rounded per vector before the rotation.
             if self.use_fp8_qat:
-                kv = _fp8_simulate_qat(kv, 128)
-        else:
-            if self.use_fp8_qat:
-                kv = kv.clone()
-                kv[..., : self.nope_head_dim] = _fp8_simulate_qat(
-                    kv[..., : self.nope_head_dim], 64
+                kv = fake_quant_per_vector(
+                    kv, amax_floor=INDEXER_KEY_AMAX_FLOOR, flush_negative=True
                 )
+            kv = rotate_activation(kv)
+        elif self.use_fp8_qat:
+            # Only the NoPE channels are rounded, so this commutes with the RoPE above.
+            kv = fake_quant_kv_latent(
+                kv, self.rope_head_dim, amax_floor=None, flush_negative=True
+            )
 
         return kv
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, layout=None) -> torch.Tensor:
         """
         Args:
             x: [seqlen, batch, dim] SBHD layout (Megatron standard)
+            layout: ``DSV4PackedLayout`` of packed samples (batch 1), compressed one by one
         Returns:
-            k: [seqlen // compress_ratio, batch, head_dim] SBHD layout
+            k: [seqlen // compress_ratio, batch, head_dim] SBHD layout; with ``layout``,
+            the rows of all samples
         """
         x_bshd = einops.rearrange(x, "s b d -> b s d")
-        k_bshd = self.forward_raw(x_bshd)
+        k_bshd = (
+            self.forward_raw(x_bshd)
+            if layout is None
+            else self.forward_packed(x_bshd, layout)
+        )
         k = einops.rearrange(k_bshd, "b sc d -> sc b d")
         return k
