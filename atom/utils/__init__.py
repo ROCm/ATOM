@@ -577,6 +577,19 @@ def make_zmq_socket(
     return socket
 
 
+# Whether a signal has told this process to exit: set by the SIGTERM handler
+# `init_exit_handler` installs, before it runs the teardown.
+_received_exit_signal = False
+
+
+def received_exit_signal() -> bool:
+    """Whether this process was told to exit by a signal: SIGTERM, through the
+    handler `init_exit_handler` installs. That handler runs the teardown
+    inside whatever the signal interrupted, so what the interrupted code
+    raises afterwards is the shutdown's and not a failure of its own."""
+    return _received_exit_signal
+
+
 def init_exit_handler(self: Any):
     import weakref
 
@@ -584,6 +597,8 @@ def init_exit_handler(self: Any):
     self._finalizer = weakref.finalize(self, self.exit)
 
     def signal_handler(signum, frame):
+        global _received_exit_signal
+        _received_exit_signal = True
         sig_str = signal.Signals(signum).name
         msg = f"{self.label}: received signal {signum} ({sig_str}), exiting..."
         logger.info(msg)
