@@ -57,6 +57,9 @@ __all__ = [
 
 PAD_SLOT_ID = -1
 
+#: Multi-token verify through `_replayssm_mm3_fwd_kernel` on gfx950 (default on).
+_MM_VERIFY = __import__("os").environ.get("ATOM_REPLAYSSM_MM_VERIFY", "1") == "1"
+
 #: `route="auto"` switches to the UT-transform kernel at or above this verify
 #: window.  See the measurement table in `replayssm_gated_delta_rule`.
 UT_MIN_QUERY_LEN = 12
@@ -1384,6 +1387,149 @@ def _replayssm_ut_fwd_kernel(
         tl.store(p_bg, b_gt.to(p_bg.dtype.element_ty), mask=m_t)
 
 
+
+# --------------------------------------------------------------------------- #
+# Multi-token verify as matrix products (gfx950)                               #
+# --------------------------------------------------------------------------- #
+#
+# The serial kernel rebuilds S_h over a [K, BV] tile and walks the T verify
+# tokens through it, a chain of cross-lane reductions per token.  Here nothing
+# is rebuilt: the 2T vectors the window needs (e^{G_t} k_t, e^{G_t} q_t) are
+# rows of one [16, K] tile X, so
+#
+#   X S_h = e^C (X S_0) + ((X K_rec^T) * w) U_rec
+#
+# and the window's own coupling is a 16x16 problem,
+#
+#   (I + A) U = B,  A[t,s] = beta_t e^{G_t-G_s} (k_s.k_t)  (s < t),  B_t = beta_t (v_t - (X S_h)_k[t])
+#   O = (X S_h)_q + M U,  M[t,s] = e^{G_t-G_s} (k_s.q_t)  (s <= t),
+#
+# with (I + A)^-1 = (I - A)(I + A^2) exactly (A strictly lower, T <= 4); U and
+# O - P come out of one [16, 16] x [16, V] product (k rows: (I + A)^-1, q rows:
+# M (I + A)^-1).  The record products split the fp32 side bf16 hi/lo (k_j and
+# u_j are bf16 and exact); the fp32 checkpoint and the 16x16 products run as
+# fp32 dots.  The small loads are issued before the [K, V] checkpoint tile
+# (vector-memory counters retire in order) and the window algebra runs while
+# that tile is in flight.  One program owns a whole (sequence, v-head) state,
+# so no cross-program record ownership is needed.  gfx950, Qwen3.8 H=16 HV=48
+# K=V=128 T=4, fp32 checkpoint, cold cache, us serial -> this: N=16 39.6 -> 29.6,
+# N=34 68.2 -> 49.0 (flush step 87.1 -> 71.1), N=64 100.6 -> 76.8; N=1 is even.
+
+
+@triton.jit
+def _dot_split(a, b):
+    a_hi = a.to(tl.bfloat16)
+    a_lo = (a - a_hi.to(tl.float32)).to(tl.bfloat16)
+    return tl.dot(a_hi, b) + tl.dot(a_lo, b)
+
+
+@triton.jit(do_not_specialize=["N", "T_TOT", "T_MAX", "CAP"])
+def _replayssm_mm3_fwd_kernel(
+    q, k, v, g, beta, o, ckpt, buf_k, buf_u, buf_g,
+    write_pos, slot_idx, cu_seqlens, scale, N, T_TOT, T_MAX, CAP,
+    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BH: tl.constexpr, NT: tl.constexpr,
+    stride_ckpt_slot: tl.constexpr,
+    stride_bufk_slot: tl.constexpr, stride_bufk_pos: tl.constexpr, stride_bufk_hv: tl.constexpr,
+    stride_bufu_slot: tl.constexpr, stride_bufu_pos: tl.constexpr, stride_bufu_hv: tl.constexpr,
+    stride_bufg_slot: tl.constexpr, stride_bufg_pos: tl.constexpr, stride_bufg_hv: tl.constexpr,
+    stride_beta_tok: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+):
+    i_nh = tl.program_id(0)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+
+    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+    T = eos - bos
+    if T == 0:
+        return
+    slot = tl.load(slot_idx + i_n).to(tl.int64)
+    if slot < 0:
+        return
+    o_k = tl.arange(0, K)
+    o_v = tl.arange(0, V)
+
+    h = tl.maximum(tl.load(write_pos + slot).to(tl.int32), 0)
+    do_flush = h + 2 * T_MAX > CAP
+    base = tl.where(do_flush, 0, h).to(tl.int64)
+
+    o_h = tl.arange(0, BH)
+    m_h = o_h < h
+    b_g1 = tl.load(buf_g + slot * stride_bufg_slot + o_h * stride_bufg_pos + i_hv * stride_bufg_hv,
+                   mask=m_h, other=0.0).to(tl.float32)
+    b_rk = tl.load(buf_k + slot * stride_bufk_slot + o_h[:, None] * stride_bufk_pos + i_hv * stride_bufk_hv
+                   + o_k[None, :], mask=m_h[:, None], other=0.0)
+    b_ru = tl.load(buf_u + slot * stride_bufu_slot + o_h[:, None] * stride_bufu_pos + i_hv * stride_bufu_hv
+                   + o_v[None, :], mask=m_h[:, None], other=0.0)
+
+    # ---- the window's tokens as 16 rows: [k_0..k_{NT-1} | q_0..q_{NT-1} | 0]
+    rows = tl.arange(0, 16)
+    tok = rows % NT
+    is_q = (rows // NT) == 1
+    live = (rows < 2 * NT) & (tok < T)
+    is_k = (~is_q) & live
+    off = ((bos + tok) * H + i_h) * K
+    xk = tl.load(k + off[:, None] + o_k[None, :], mask=is_k[:, None], other=0.0).to(tl.float32)
+    xq = tl.load(q + off[:, None] + o_k[None, :], mask=(is_q & live)[:, None], other=0.0).to(tl.float32)
+    o_t = tl.arange(0, NT)
+    g_t = tl.load(g + (bos + o_t) * HV + i_hv, mask=o_t < T, other=0.0).to(tl.float32)
+    b_beta = tl.load(beta + (bos + tok) * stride_beta_tok + i_hv, mask=is_k, other=0.0).to(tl.float32)
+    b_vt = tl.load(v + ((bos + tok) * HV + i_hv)[:, None] * V + o_v[None, :],
+                   mask=is_k[:, None], other=0.0).to(tl.float32)
+    # ---- the big load goes out last (vmcnt retires in order: the small loads above must not wait on it)
+    p_ckpt = ckpt + slot * stride_ckpt_slot + i_hv * K * V + o_k[:, None] * V + o_v[None, :]
+    b_s0 = tl.load(p_ckpt)
+
+    xn = xk + xq
+    if USE_QK_L2NORM_IN_KERNEL:
+        xn = xn / tl.sqrt(tl.sum(xn * xn, axis=1) + 1e-6)[:, None]
+    xn = tl.where(is_q[:, None], xn * scale, xn)
+    G_row = tl.sum(tl.where(o_t[None, :] <= tok[:, None], g_t[None, :], 0.0), axis=1)
+    x = xn * exp(G_row)[:, None]
+
+    c_tot = tl.sum(b_g1, axis=0)
+    b_w = tl.where(m_h, exp(c_tot - tl.cumsum(b_g1, axis=0)), 0.0)
+    e_c = exp(c_tot)
+
+    # ---- window-only matrices (independent of the checkpoint)
+    #   (I + A) U = B,  A[t,s] = beta_t e^{G_t-G_s} (k_s.k_t)  (s < t),  B_t = beta_t (v_t - P_k[t])
+    #   O = P_q + M U,  M[t,s] = e^{G_t-G_s} (k_s.q_t)  (s <= t);  A strictly lower, NT <= 4.
+    gram = tl.dot(xn, tl.trans(xn), input_precision="ieee")
+    cols = tl.arange(0, 16)
+    tok_c = cols % NT
+    k_c = cols < NT
+    dec = exp(G_row[:, None] - G_row[None, :])
+    gd = gram * dec
+    a_m = tl.where(is_k[:, None] & k_c[None, :] & (cols[None, :] < rows[:, None]), gd * b_beta[:, None], 0.0)
+    eye = tl.where(rows[:, None] == cols[None, :], 1.0, 0.0)
+    a2 = tl.dot(a_m, a_m, input_precision="ieee")
+    inv = tl.dot(eye - a_m, eye + a2, input_precision="ieee")
+    m_q = tl.where((is_q & live)[:, None] & k_c[None, :] & (tok_c[None, :] <= tok[:, None]), gd, 0.0)
+    c_m = tl.where(is_q[:, None], tl.dot(m_q, inv, input_precision="ieee"), inv)
+    xr = _dot_split(x, tl.trans(b_rk)) * b_w[None, :]
+    p_r = _dot_split(xr, b_ru)
+
+    # ---- P = X S_h = e^C X S_0 + ((X K^T) * w) U
+    p = tl.dot(x, b_s0, input_precision="ieee") * e_c + p_r
+    if do_flush:
+        kw = (b_rk.to(tl.float32) * b_w[:, None])
+        b_h = b_s0 * e_c + _dot_split(tl.trans(kw), b_ru)
+        tl.store(p_ckpt, b_h.to(p_ckpt.dtype.element_ty))
+
+    b_b = tl.where(is_k[:, None], b_beta[:, None] * (b_vt - p), 0.0)
+    r_m = tl.dot(c_m, b_b, input_precision="ieee")
+    tl.store(o + ((bos + tok) * HV + i_hv)[:, None] * V + o_v[None, :], (p + r_m).to(o.dtype.element_ty),
+             mask=(is_q & live)[:, None])
+    tl.store(buf_u + slot * stride_bufu_slot + (base + tok)[:, None] * stride_bufu_pos + i_hv * stride_bufu_hv
+             + o_v[None, :], r_m.to(buf_u.dtype.element_ty), mask=is_k[:, None])
+    tl.store(buf_k + slot * stride_bufk_slot + (base + tok)[:, None] * stride_bufk_pos
+             + i_hv * stride_bufk_hv + o_k[None, :], xn.to(buf_k.dtype.element_ty), mask=is_k[:, None])
+    tl.store(buf_g + slot * stride_bufg_slot + (base + o_t) * stride_bufg_pos + i_hv * stride_bufg_hv,
+             g_t.to(buf_g.dtype.element_ty), mask=o_t < T)
+
+
 def _serial_launch_config(
     N: int,
     HV: int,
@@ -1525,6 +1671,7 @@ def replayssm_gated_delta_rule(
 
     if route not in ("auto", "serial", "ut"):
         raise ValueError(f"unknown replayssm route {route!r}; expected auto|serial|ut")
+    requested_route = route
     ut_eligible = (not is_kda) and beta.ndim != v.ndim and max_query_len > 1
     if route == "auto":
         # Measured crossover on gfx950 (MI355X), Qwen3.5-like shape
@@ -1591,6 +1738,32 @@ def replayssm_gated_delta_rule(
             DOT_MODE=_replay_dot_mode(buf_u.dtype),
             num_warps=4 if BT >= 16 else 2,
             num_stages=2,
+        )
+        return o
+
+    if (
+        route == "serial"
+        and requested_route == "auto"
+        and _MM_VERIFY
+        and not is_kda
+        and beta.ndim != v.ndim
+        and 1 < max_query_len <= 4
+        and K == 128
+        and V == 128
+        and ckpt.dtype == torch.float32
+        and get_gfx_runtime() == "gfx950"
+    ):
+        _replayssm_mm3_fwd_kernel[(N * HV,)](
+            q, k, v, g, beta, o, ckpt, buf_k, buf_u, buf_g,
+            write_pos, slot_idx, cu_seqlens, scale, N, T_tot, max_query_len, cap,
+            H=H, HV=HV, K=K, V=V, BH=max(16, triton.next_power_of_2(cap - max_query_len)),
+            NT=triton.next_power_of_2(max_query_len),
+            stride_ckpt_slot=ckpt.stride(0),
+            stride_bufk_slot=buf_k.stride(0), stride_bufk_pos=buf_k.stride(2), stride_bufk_hv=buf_k.stride(1),
+            stride_bufu_slot=buf_u.stride(0), stride_bufu_pos=buf_u.stride(2), stride_bufu_hv=buf_u.stride(1),
+            stride_bufg_slot=buf_g.stride(0), stride_bufg_pos=buf_g.stride(2), stride_bufg_hv=buf_g.stride(1),
+            stride_beta_tok=beta.stride(1), USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+            num_warps=4, num_stages=1,
         )
         return o
 

@@ -36,6 +36,7 @@ from atom.model_ops.qwen4_exp.ops.hc_fused import (
     hc_combine_norm,
     hc_gated_mean,
     hc_gated_mean_quant,
+    hc_down_silu,
     hc_row_chunks,
     hc_rows,
 )
@@ -51,6 +52,11 @@ HC_ROWS_MAX = 2
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
 # GEMM quantizes the BF16 output on its own.
 HC_QUANT_ROWS_MAX = 1024
+# Rows for which the [down | inject] GEMM runs split-K with the scaled SiLU in
+# its finalize (`hc_down_silu`): hipBLASLt takes ~16 us there on MI355X against
+# ~11 us (M = 136..256); below 128 rows aiter's hgemm is already faster.
+HC_SPLITK_ROWS = (128, 256)
+_HC_SPLITK = __import__('os').environ.get('ATOM_QWEN4_EXP_HC_SPLITK', '1') == '1'
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
 
@@ -65,6 +71,12 @@ def _log_no_row_kernel(hidden_size: int, hc_count: int) -> None:
         hc_count,
         hidden_size,
     )
+
+
+def _is_gfx950() -> bool:
+    from aiter.jit.utils.chip_info import get_gfx
+
+    return get_gfx() == "gfx950"
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):
@@ -266,8 +278,15 @@ class Qwen4ExpHyperConnection(nn.Module):
             h_out=h_out,
         )
         rank = self.fused_rank
-        d = tgemm.mm(normed, self.fused_w_cat, otype=normed.dtype)
-        gate = scaled_silu(d[:, :rank], self.hc_count)
+        if (
+            _HC_SPLITK
+            and HC_SPLITK_ROWS[0] <= hyper_input.shape[0] <= HC_SPLITK_ROWS[1]
+            and _is_gfx950()
+        ):
+            d, gate = hc_down_silu(normed, self.fused_w_cat, rank, self.hc_count)
+        else:
+            d = tgemm.mm(normed, self.fused_w_cat, otype=normed.dtype)
+            gate = scaled_silu(d[:, :rank], self.hc_count)
         up = tgemm.mm(gate, w_up, otype=gate.dtype)
         quantized = None
         if quant_dtype is None:
