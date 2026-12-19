@@ -174,7 +174,6 @@ def test_every_aiter_install_keeps_the_base_triton():
         "docker/Dockerfile.release",
         "docker/Dockerfile.dev",
         "docker/Dockerfile.lumen",
-        "docker/Dockerfile.lumenrelease",
         "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
     ],
 )
@@ -203,7 +202,6 @@ def test_atomrl_install_keeps_the_base_pytorch(recipe):
     [
         "docker/Dockerfile.release",
         "docker/Dockerfile.lumen",
-        "docker/Dockerfile.lumenrelease",
         "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
     ],
 )

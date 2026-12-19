@@ -216,7 +216,10 @@ Accelerate and AtomRL without their dependencies, was built without GPUs on its
 default base `rocm/atom-dev:latest` (image ID `ea74fa0b05d8`) in 3 minutes
 (image `ff16af7cb748`). PyTorch stayed `2.10.0+rocm7.2.4.git3d3aa833` across the
 AtomRL step and the image's ROCm check passed; Accelerate is 1.16.0.
-`docker/Dockerfile.lumenrelease` has the same change and was not built.
+This change leaves `docker/Dockerfile.lumenrelease` as it is on main. Built
+without GPUs on its Python 3.10 base, its MORI step, the same as on main,
+fails in pip's isolated build, and Accelerate 1.16, which AtomRL requires,
+does not install on Python 3.10.
 
 Every t0, t1 and t2 example on the release image has a run at `9afd8548` above.
 The four plugin examples of tier t1, which use their own images, and the long-tier
