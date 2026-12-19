@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import page, records, replay, rundir, shadow, system
 from .metrics import (
+    MAX_STAGE_COUNT_SPREAD,
     at_edges,
     compute_time,
     fits,
@@ -1967,6 +1968,7 @@ def thresholds() -> dict:
         "min_fit_buckets": system.MIN_FIT_BUCKETS,
         "min_fit_batch_spread": system.MIN_FIT_SPREAD,
         "max_stage_overlap": system.MAX_OVERLAP,
+        "max_stage_count_spread": MAX_STAGE_COUNT_SPREAD,
         "said": (
             f"routing is not the bottleneck below a controllable share of {MIN_CONTROLLABLE_SHARE:.0%}; "
             f"a loss is large above {LARGE_LOSS:.0%} of the tokens the lower level computes; the replay "

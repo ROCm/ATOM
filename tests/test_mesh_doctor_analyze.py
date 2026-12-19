@@ -1123,7 +1123,7 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual(
             card["thresholds"]["large_loss_of_computed"], scorecard.LARGE_LOSS
         )
-        self.assertEqual(len(card["thresholds"]), 15)
+        self.assertEqual(len(card["thresholds"]), 16)
         self.assertEqual(card["thresholds"]["high_misplaced_wait"], 0.1)
         # The limits that decide what a card shows are on it too.
         shown = {
@@ -1134,6 +1134,7 @@ class AnalyzeTest(unittest.TestCase):
             "min_fit_buckets": 10,
             "min_fit_batch_spread": 0.2,
             "max_stage_overlap": 0.05,
+            "max_stage_count_spread": 0.05,
         }
         self.assertEqual({k: card["thresholds"][k] for k in shown}, shown)
         # The load over the window, a bucket per scrape of the six: a rank

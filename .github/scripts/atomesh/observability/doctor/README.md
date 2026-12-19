@@ -495,7 +495,7 @@ are not mapped, that is `controllable_share` and the sections `load`,
 | `series` | For the page's charts, the three load numbers over the window in at most 60 buckets of whole scrape intervals: `seconds` (the buckets' middles, from the window's start), `idle_while_waiting` (share of the bucket's scrapes), `imbalance` (median of max / mean), `queue_share` (mean prefill queue time over the mean time to first token of the requests whose first token fell in the bucket), `ttft_s` (that mean time to first token), each null where a bucket has no value; `requests` (how many they are); `bucket_s`; `source`. The buckets are cut on the grid of the scrape interval, not at the scrapes' own stamps: a scrape has its tick (see metrics/), a whole number of median scrape intervals after the engines' first scrape of the window, and a bucket runs from the tick of its first scrape to the tick of the next bucket's first scrape, `bucket_s` seconds. A first token that falls between a scrape's stamp and its tick is counted by the tick. The last bucket holds the scrapes that are left over and runs from the tick of its first scrape to the window's end: it is `last_bucket_s` long, which may be 0 with a scrape to a bucket, and its `requests` are those of that length, not of a whole bucket. |
 | `validity.ok`, `validity.reasons` | See below. |
 | `verdict` | One sentence, see below. |
-| `thresholds` | What the verdict calls small or large: `min_controllable_share`, `large_loss_of_computed`, `model_gap_points`, `model_gap_of_computed`, `high_misplaced_wait`, `queue_floor_requests`, `saturated_backlogged_share` as plain numbers, and `said`, the same in a sentence, which the text form and the page print under the verdict. And the limits that decide whether a number is on the card: `min_load_scrapes`, `min_backlogged_unit_seconds`, `min_unit_queue_samples`, `fit_buckets`, `min_fit_buckets`, `min_fit_batch_spread`, `max_stage_overlap` (see below). |
+| `thresholds` | What the verdict calls small or large: `min_controllable_share`, `large_loss_of_computed`, `model_gap_points`, `model_gap_of_computed`, `high_misplaced_wait`, `queue_floor_requests`, `saturated_backlogged_share` as plain numbers, and `said`, the same in a sentence, which the text form and the page print under the verdict. And the limits that decide whether a number is on the card: `min_load_scrapes`, `min_backlogged_unit_seconds`, `min_unit_queue_samples`, `fit_buckets`, `min_fit_buckets`, `min_fit_batch_spread`, `max_stage_overlap`, `max_stage_count_spread` (see below). |
 
 The numbers marked "decision records" are left out, and named, for a run
 without them. The regret by the true state of the caches and queues, and
@@ -510,7 +510,9 @@ of one unit and asks the same of a rank server scraped every 2 s as of an
 engine of four ranks scraped once a minute; 30 requests of a unit for
 `load.queue_slowest_s`; 10 of at most 60 buckets, and a batch that varies
 by 20% of its mean, for `decode.step_fit`; an overlap of the stages of 5%
-of the time to first token for `path.handover_s`. So is the 0.9 of
+of the time to first token for `path.handover_s`; 5% between the samples of
+the engines' time to first token and those of their pipeline stages, for the
+compute time of a pipeline. So is the 0.9 of
 `capacity.backlogged_share` from which the verdict calls a pool saturated.
 
 A scrape of an engine is an instant, and the load numbers read it as one.
