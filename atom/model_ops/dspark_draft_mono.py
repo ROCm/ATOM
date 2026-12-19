@@ -288,8 +288,11 @@ def poll_errors(every: int = 512) -> None:
     k = _kernel("post")
 
     for st in _state.values():
-        for ctl, word in ((st[1], k.ERR), (st[4], pa.ERR)):
-            _report(ctl[4 * word : 4 * word + 4].view(torch.int32))
+        # the post module's counters: a block of CTL_WORDS a grid size, each with its ERR word
+        post_ctl = st[1].view(torch.int32).view(-1, k.CTL_WORDS)
+        for blk in range(post_ctl.shape[0]):
+            _report(post_ctl[blk, k.ERR : k.ERR + 1])
+        _report(st[4][4 * pa.ERR : 4 * pa.ERR + 4].view(torch.int32))
 
 
 def _report(err) -> None:

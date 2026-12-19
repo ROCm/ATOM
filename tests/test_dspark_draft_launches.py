@@ -136,3 +136,23 @@ def test_the_k5_context_is_read_once(env):
     assert (rank, max_rows, slot) == (2, 256, 256 * (mono.HIDDEN // 8))
     env.rank = 1  # a later change of the context is not re-read
     assert mono._k5_info()[3] == 2
+
+
+def test_poll_errors_reads_every_counter_block(env, monkeypatch):
+    words, err = 256, 96
+    _fake_module(monkeypatch, "dspark_draft.post", CTL_WORDS=words, ERR=err)
+    _fake_module(monkeypatch, "dspark_draft.pa", ERR=4)
+    ctl = torch.zeros(2 * words, dtype=torch.int32)
+    ctl[words + err] = 3  # block 1: the MLP launch's (with_op 0)
+    pa_ctl = torch.zeros(64, dtype=torch.uint8)
+    monkeypatch.setattr(
+        mono, "_state", {0: (None, ctl.view(torch.uint8), None, None, pa_ctl)}
+    )
+    monkeypatch.setattr(mono, "_calls", 0)
+    counts = []
+    monkeypatch.setattr(
+        mono, "logger", SimpleNamespace(error=lambda _fmt, n, *_: counts.append(n))
+    )
+    mono.poll_errors(every=1)
+    assert counts == [3]
+    assert int(ctl[words + err]) == 0
