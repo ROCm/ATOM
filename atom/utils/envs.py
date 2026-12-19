@@ -1909,6 +1909,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_COLD_ZONE_S": lambda: _finite_float_env(
         "ATOM_STORE_COLD_ZONE_S", 10.0, allow_zero=True
     ),
+    # ATOM_STORE_COORDINATOR members: report each Store lookup that stops short
+    # of the prompt, and each failed load, to the coordinator, which logs why
+    # the Store missed ([STORE-MISS-ATTRIB]). Log-only; default off.
+    "ATOM_STORE_MISS_ATTRIB": lambda: _flag_env("ATOM_STORE_MISS_ATTRIB", "0"),
     # ATOM_STORE_COORDINATOR members: most chunks in one write-back late save.
     "ATOM_STORE_WRITE_PIECE_CHUNKS": lambda: _nonnegative_int_env(
         "ATOM_STORE_WRITE_PIECE_CHUNKS", 64

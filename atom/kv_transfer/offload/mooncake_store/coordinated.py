@@ -188,6 +188,8 @@ class CoordinatedStoreMixin:
         # Chunks written (any terminal) and when, for the put rate.
         self._coord_put_samples: deque = deque()
         self._coord_puts = 0
+        # ATOM_STORE_MISS_ATTRIB: Store misses reported to the coordinator.
+        self._coord_miss_attrib = bool(envs.ATOM_STORE_MISS_ATTRIB)
         # Most chunks in one write-back piece (ATOM_STORE_WRITE_PIECE_CHUNKS).
         self._coord_piece_chunks = max(1, int(envs.ATOM_STORE_WRITE_PIECE_CHUNKS))
         self._coord_zone_size = 0
@@ -643,6 +645,17 @@ class CoordinatedStoreMixin:
         history.move_to_end(digest)
         while len(history) > _STORED_CAP:
             history.popitem(last=False)
+
+    def _coord_miss(self, kind: str, seq, first: int, count: int) -> None:
+        """ATOM_STORE_MISS_ATTRIB (log-only): a Store miss of `count` chunks
+        from chunk `first` of `seq` -- ``lookup``, a lookup that stopped short
+        of the prompt there, or ``load_fail``, a load whose get failed. One
+        event; the coordinator says why the Store lacks that chunk."""
+        if not self._coord_miss_attrib or count <= 0:
+            return
+        digest = chunk_digest(prompt_chunk_hashes(seq, int(self.chunk_size)), first)
+        self._coord_event("miss", digest, kind, int(count))
+        self.coordinator_stats[f"miss_reported_{kind}"] += 1
 
     def _coord_load_failed(self, seq, first: int, end: int) -> None:
         """A Store load of chunks `[first, end)` failed: whether the

@@ -2189,3 +2189,95 @@ def test_a_zone_that_fills_at_once_reports_cold_only_within_the_put_budget(
     assert not p0._coord_unanswered and not p0._coord_writing
     _cold_by_hand(p0, m0, held)
     assert len(p0._coord_cold) == 20
+
+
+# --- ATOM_STORE_MISS_ATTRIB (log-only) ---------------------------------------------
+
+
+def _miss(driver, member, digest, kind="lookup", count=5):
+    driver.ev(member, ("miss", digest, kind, count))
+
+
+def test_a_miss_held_in_another_members_hbm_is_attributed_to_it():
+    driver = _CoreDriver(FakeStore())
+    hot, cold = b"\x11" * 16, b"\x12" * 16
+    driver.ev("p1", ("add", hot), ("add", cold), ("cold", cold))
+    _miss(driver, "p0", hot, count=5)
+    _miss(driver, "p0", cold, kind="load_fail", count=3)
+    stats = driver.core.miss_attrib
+    assert stats[("p0", "lookup", "held_other_hbm", "req")] == 1
+    assert stats[("p0", "lookup", "held_other_hbm", "chunks")] == 5
+    assert stats[("p0", "load_fail", "held_other_hbm_cold", "chunks")] == 3
+
+
+def test_a_miss_of_a_chunk_the_coordinator_deleted_is_attributed_to_the_delete():
+    driver = _CoreDriver(
+        FakeStore(), delete_hold_s=0.0, rewrite_quiet_s=0.0, pressure_evictions=0
+    )
+    digest = b"\x13" * 16
+    driver.store.present.add(digest)
+    for member in ("p0", "p1"):
+        driver.ev(member, ("add", digest))
+    driver.run_until(5.0)
+    assert driver.core.stats["deletes"] == 1
+    for member in ("p0", "p1"):
+        driver.ev(member, ("evict", digest))
+    _miss(driver, "p0", digest)
+    assert driver.core.miss_attrib[("p0", "lookup", "deleted_by_coord", "req")] == 1
+
+
+def test_a_miss_of_a_chunk_written_then_evicted_by_the_store_is_attributed_so():
+    driver = _CoreDriver(FakeStore())
+    _miss(driver, "p0", b"\x00" * 16)  # attribution on from the first report
+    digest = b"\x14" * 16
+    driver.ev("p1", ("add", digest), ("cold", digest))
+    driver.run_until(2.0)  # granted, written, confirmed
+    assert driver.core.stats["writes_confirmed"] == 1
+    driver.ev("p1", ("evict", digest))
+    driver.store.present.discard(digest)  # the Store evicts it
+    _miss(driver, "p0", digest, count=7)
+    stats = driver.core.miss_attrib
+    assert stats[("p0", "lookup", "written_then_store_evicted", "chunks")] == 7
+
+
+def test_a_miss_of_a_chunk_nobody_wrote_is_never_written():
+    driver = _CoreDriver(FakeStore())
+    _miss(driver, "p1", b"\x15" * 16, kind="load_fail", count=2)
+    stats = driver.core.miss_attrib
+    assert stats[("p1", "load_fail", "never_written", "req")] == 1
+    [line] = driver.core.miss_attrib_lines()
+    assert line.startswith("[STORE-MISS-ATTRIB] member=p1 kind=load_fail req: ")
+    assert (
+        "never_written=1" in line and "chunks: " in line and "never_written=2" in line
+    )
+
+
+def test_miss_attribution_is_off_by_default_and_reports_a_short_lookup_when_on(
+    monkeypatch,
+):
+    """Off (the default): a lookup that stops short sends no miss event and
+    the coordinator logs no line. On: one event, the first missing chunk."""
+    from test_mooncake_store_incremental import _keys
+    from test_mooncake_store_offload import _completed_match
+
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    for on in (False, True):
+        if on:
+            monkeypatch.setenv("ATOM_STORE_MISS_ATTRIB", "1")
+        hub = Hub(["p0"], FakeStore())
+        p0, _m0 = _member(hub, "p0")
+        p0._min_load_tokens = 0
+        seq = Sequence(list(range(5000, 5064)), BLOCK, sampling_params=SamplingParams())
+        [client] = [pool.client for pool in p0._store_lookup._pools]
+        client.objects.update(_keys(p0, seq, 0, 3))  # 3 of 8 chunks
+        _completed_match(p0, seq)
+        _cycle(hub, (p0, _m0), rounds=1)
+        stats = hub.core.miss_attrib
+        if not on:
+            assert not stats and hub.core.miss_attrib_lines() == []
+            assert p0.coordinator_stats["miss_reported_lookup"] == 0
+        else:
+            assert p0.coordinator_stats["miss_reported_lookup"] == 1
+            assert stats[("p0", "lookup", "never_written", "chunks")] == 5

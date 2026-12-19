@@ -104,6 +104,15 @@ _REWRITE_QUIET_S = 600.0
 # _PRESSURE_EVICTIONS of them in the last _PRESSURE_WINDOW_S: under pressure.
 # 0 evictions: always (deletes as before).
 _PRESSURE_EVICTIONS = 64
+# ATOM_STORE_MISS_ATTRIB: digests remembered as confirmed in the Store.
+_CONFIRMED_CAP = 1 << 21
+_MISS_CLASSES = (
+    "held_other_hbm",
+    "held_other_hbm_cold",
+    "deleted_by_coord",
+    "written_then_store_evicted",
+    "never_written",
+)
 _PRESSURE_WINDOW_S = 120.0
 
 
@@ -222,6 +231,10 @@ class CoordinatorCore:
         self._evictions_seen: deque[float] = deque()
         self._pressured = False
         self.stats: Counter = Counter()
+        # ATOM_STORE_MISS_ATTRIB: misses by (member, kind, class, weight), and
+        # the digests confirmed in the Store, from the first report on.
+        self.miss_attrib: Counter = Counter()
+        self._confirmed: OrderedDict[bytes, None] | None = None
 
     # -- messages -------------------------------------------------------------
     def on_message(self, message: dict, now: float) -> list:
@@ -341,6 +354,8 @@ class CoordinatorCore:
                 self._dirty.add(digest)
         elif kind == "cold":
             self._cold(member, digest, now)
+        elif kind == "miss":
+            self._attribute_miss(member, digest, str(event[2]), int(event[3]))
         elif kind == "warm":
             # Back from the member's cold zone (a hit): it no longer leaves
             # that HBM soon. A pending grant answer stays; a delete may come,
@@ -411,8 +426,63 @@ class CoordinatorCore:
         chunk.store = STORED
         self._deleted.pop(digest, None)
         _remember(self._was_stored, digest)
+        if self._confirmed is not None:
+            self._confirmed[digest] = None
+            self._confirmed.move_to_end(digest)
+            if len(self._confirmed) > _CONFIRMED_CAP:
+                self._confirmed.popitem(last=False)
+                self.miss_attrib["confirmed_lru_overflow"] += 1
         for member in (chunk.holders | chunk.tracked) - chunk.cold:
             self._notice(member, "stored", digest)
+
+    def _attribute_miss(self, member: str, digest: bytes, kind: str, count: int):
+        """ATOM_STORE_MISS_ATTRIB (log-only): why the Store lacked `digest`,
+        the first chunk of a miss of `count` chunks `member` reported:
+        held_other_hbm(_cold) -- another member holds it (cold there or
+        not); deleted_by_coord -- this coordinator deleted it;
+        written_then_store_evicted -- it was in the Store (found or put),
+        gone now; never_written -- none of these."""
+        if self._confirmed is None:
+            self._confirmed = OrderedDict()  # from the first report on
+        chunk = self.chunks.get(digest)
+        others = (chunk.holders | chunk.tracked) - {member} if chunk is not None else ()
+        if others:
+            hot = [m for m in others if m not in chunk.cold]
+            cls = "held_other_hbm" if hot else "held_other_hbm_cold"
+        elif digest in self._deleted:
+            cls = "deleted_by_coord"
+        elif digest in self._confirmed or digest in self._was_stored:
+            cls = "written_then_store_evicted"
+        else:
+            cls = "never_written"
+        stats = self.miss_attrib
+        stats[(member, kind, cls, "req")] += 1
+        stats[(member, kind, cls, "chunks")] += count
+
+    def miss_attrib_lines(self) -> list[str]:
+        """The cumulative [STORE-MISS-ATTRIB] lines, one per member and kind
+        (lookup / load_fail); none before a member reported a miss."""
+        stats = self.miss_attrib
+        keys = sorted({k[:2] for k in stats if isinstance(k, tuple)})
+        lines = []
+        for member, kind in keys:
+            parts = []
+            for weight in ("req", "chunks"):
+                parts.append(
+                    weight
+                    + ": "
+                    + " ".join(
+                        f"{cls}={stats[(member, kind, cls, weight)]}"
+                        for cls in _MISS_CLASSES
+                    )
+                )
+            lines.append(
+                f"[STORE-MISS-ATTRIB] member={member} kind={kind} "
+                + " | ".join(parts)
+                + f" | confirmed_lru={len(self._confirmed or ())}"
+                f" confirmed_lru_overflow={stats['confirmed_lru_overflow']}"
+            )
+        return lines
 
     @staticmethod
     def _tracks(member: str, chunk: _Chunk) -> bool:
@@ -825,6 +895,8 @@ class CoordinatorServer:
                     len(self.core.chunks),
                     " ".join(f"{k}={v}" for k, v in sorted(self.core.stats.items())),
                 )
+                for line in self.core.miss_attrib_lines():
+                    logger.info("%s", line)
 
     def stop(self) -> None:
         self._stop.set()

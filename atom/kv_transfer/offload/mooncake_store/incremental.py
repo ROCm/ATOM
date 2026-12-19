@@ -487,6 +487,13 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             vector = self._store_lookup.presence(sid)
             if vector is not None:
                 self._incr_presence[sid] = [seq, vector, False]
+                if self._coord and self._coord_miss_attrib:
+                    # Where the run the load would read, from the HBM floor,
+                    # stops short of the prompt's last full chunk.
+                    chunk = int(self.chunk_size)
+                    first = min(self._incr_hbm_floor(seq) // chunk, len(vector))
+                    end = self._run_from(vector, first)
+                    self._coord_miss("lookup", seq, end, len(vector) - end)
         return hit
 
     def _incr_vector(self, seq, sid: str) -> bytes | None:
@@ -660,6 +667,12 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                 if self._coord:
                     chunk = int(self.chunk_size)
                     self._coord_load_failed(load[0], load[2] // chunk, load[3] // chunk)
+                    self._coord_miss(
+                        "load_fail",
+                        load[0],
+                        load[2] // chunk,
+                        load[3] // chunk - load[2] // chunk,
+                    )
         return super().load_failed(req_id)
 
     def _build_save_request(
