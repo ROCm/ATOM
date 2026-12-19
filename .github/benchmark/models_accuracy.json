@@ -309,10 +309,10 @@
     "_baseline_note": "Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot."
   },
   {
-    "model_name": "Kimi-K3.1-Pro DSpark dummy",
+    "model_name": "Kimi-K3.1-Pro DSpark fence3-pool-delay",
     "model_path": "moonshotai/Kimi-K3.1-Pro",
     "extraArgs": "-tp 8 --trust-remote-code --decode-context-parallel-size 8 --kv_cache_dtype bf16 --index-cache-dtype fp8 --max-num-seqs 16 --gpu-memory-utilization 0.9 --block-size 128 --method dspark --draft-model Inferact/Kimi-K3.1-DSpark --num-speculative-tokens 7",
-    "env_vars": "ATOM_DIAG_MI350X_ONLY=1\nATOM_DIAG_COH_SHIM=dummy",
+    "env_vars": "ATOM_DIAG_MI350X_ONLY=1\nATOM_DUAL_STREAM_DEVICE_FENCE=3\nROC_SIGNAL_POOL_SIZE=512\nATOM_DUAL_STREAM_SIDE_DELAY_US=20",
     "runner": "linux-atom-do-mi350x-8",
     "test_level": "pr",
     "accuracy_threshold": 0.96,
@@ -324,10 +324,10 @@
     "_baseline_note": "Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot."
   },
   {
-    "model_name": "Kimi-K3.1-Pro DSpark fence3-pool-flush",
+    "model_name": "Kimi-K3.1-Pro DSpark fence3-pool-delay1",
     "model_path": "moonshotai/Kimi-K3.1-Pro",
     "extraArgs": "-tp 8 --trust-remote-code --decode-context-parallel-size 8 --kv_cache_dtype bf16 --index-cache-dtype fp8 --max-num-seqs 16 --gpu-memory-utilization 0.9 --block-size 128 --method dspark --draft-model Inferact/Kimi-K3.1-DSpark --num-speculative-tokens 7",
-    "env_vars": "ATOM_DIAG_MI350X_ONLY=1\nATOM_DUAL_STREAM_DEVICE_FENCE=3\nROC_SIGNAL_POOL_SIZE=512\nATOM_DIAG_COH_SHIM=flush",
+    "env_vars": "ATOM_DIAG_MI350X_ONLY=1\nATOM_DUAL_STREAM_DEVICE_FENCE=3\nROC_SIGNAL_POOL_SIZE=512\nATOM_DUAL_STREAM_SIDE_DELAY_US=1",
     "runner": "linux-atom-do-mi350x-8",
     "test_level": "pr",
     "accuracy_threshold": 0.96,
@@ -339,10 +339,10 @@
     "_baseline_note": "Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot."
   },
   {
-    "model_name": "Kimi-K3.1-Pro DSpark fence3-delay",
+    "model_name": "Kimi-K3.1-Pro DSpark fence3-pool-B",
     "model_path": "moonshotai/Kimi-K3.1-Pro",
     "extraArgs": "-tp 8 --trust-remote-code --decode-context-parallel-size 8 --kv_cache_dtype bf16 --index-cache-dtype fp8 --max-num-seqs 16 --gpu-memory-utilization 0.9 --block-size 128 --method dspark --draft-model Inferact/Kimi-K3.1-DSpark --num-speculative-tokens 7",
-    "env_vars": "ATOM_DIAG_MI350X_ONLY=1\nATOM_DUAL_STREAM_DEVICE_FENCE=3\nATOM_DUAL_STREAM_SIDE_DELAY_US=20",
+    "env_vars": "ATOM_DIAG_MI350X_ONLY=1\nATOM_DUAL_STREAM_DEVICE_FENCE=3\nROC_SIGNAL_POOL_SIZE=512",
     "runner": "linux-atom-do-mi350x-8",
     "test_level": "pr",
     "accuracy_threshold": 0.96,
@@ -387,7 +387,7 @@
     "model_name": "Kimi-K3.1-Pro DSpark probe3",
     "model_path": "moonshotai/Kimi-K3.1-Pro",
     "extraArgs": "-tp 8 --trust-remote-code --decode-context-parallel-size 8 --kv_cache_dtype bf16 --index-cache-dtype fp8 --max-num-seqs 16 --gpu-memory-utilization 0.9 --block-size 128 --method dspark --draft-model Inferact/Kimi-K3.1-DSpark --num-speculative-tokens 7",
-    "env_vars": "ATOM_DIAG_PROBE=1",
+    "env_vars": "ATOM_DIAG_PROBE=1\nROC_SIGNAL_POOL_SIZE=512",
     "runner": "linux-atom-do-mi350x-8",
     "test_level": "pr",
     "accuracy_threshold": 0.96,
