@@ -622,6 +622,44 @@ class TestBlockManagerHooks:
         (event,) = bm.take_events()
         assert event.block_hashes == hashes
 
+    def test_completion_block_never_looks_up_the_prompt_chain(
+        self, seq_factory, monkeypatch
+    ):
+        # A completion block lies past the prompt chain (which ends at the
+        # last full prompt block), so publishing it never reads the chain:
+        # `_known_chain` runs only on the `_hash_run` branch, not per step.
+        bm = _bm_with_events(num_kvcache_blocks=16)
+        tokens = list(range(2 * 4 + 1))
+        seq = seq_factory(tokens)
+        assert bm.allocate(seq)
+        hashes = _chain_hashes(bm, seq, 2)
+        assert bm.full_prompt_chain(seq) == hashes
+        looked_up = []
+        known_chain = bm._known_chain
+
+        def spy(s, start, parent):
+            looked_up.append(start)
+            return known_chain(s, start, parent)
+
+        monkeypatch.setattr(bm, "_known_chain", spy)
+        bm.hash_blocks(seq, len(tokens))
+        assert looked_up == [0]  # the prompt run reads the chain
+        assert [bm.kv.block(b).hash for b in seq.block_table[:2]] == hashes
+        bm.take_events()
+        looked_up.clear()
+
+        for t in range(3):
+            seq.append_token(100 + t)
+        assert len(seq.block_table) == 3
+        bm.hash_decode_blocks(seq, 12, snapshot_step=0)
+        assert looked_up == []
+        (h2,) = _chain_hashes(bm, seq, 3)[2:]
+        assert bm.kv.block(seq.block_table[2]).hash == h2
+        (event,) = bm.take_events()
+        assert event.block_hashes == [h2]
+        assert event.parent_block_hash == hashes[1]
+        assert _token_ids(event) == [8, 100, 101, 102]
+
     def test_packed_token_ids_decode_as_the_list(self):
         # The array header changes form at 16 and at 65536 tokens.
         for n in (0, 1, 15, 16, 127, 128, 4096, 65535, 65536, 70000):

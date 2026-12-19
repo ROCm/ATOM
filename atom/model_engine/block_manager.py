@@ -1012,7 +1012,7 @@ class BlockManager:
         Adopted only if it was minted for this block size and seed from these
         prompt tokens (`prompt_fingerprint`), and its first, middle and last
         links rehash equal here (the same hash function). Then trusted whole:
-        walks, `allocate` and `hash_blocks` read it."""
+        walks, `allocate`, `hash_blocks` and `publish_loaded_prefix` read it."""
         shipped = getattr(seq, "prompt_hash_chain", None)
         if shipped is None:
             return []
@@ -2851,16 +2851,18 @@ class BlockManager:
         record = self._event_log is not None
         store_run_parent: int | None = h if h != -1 else None
         store_run_hashes: list[int] = []
-        # Prompt blocks the seq's chain covers (`_prompt_hashes`) are named
-        # from it; only the rest are hashed here.
-        known = self._known_chain(seq, start, h)
-        if end - start == 1 and start >= len(known):
+        # A completion block: never in the prompt chain (it ends at
+        # `full_prompt_blocks`), so no chain lookup on the per-step path.
+        if end - start == 1 and start >= seq.num_prompt_tokens // hbs:
             # A decode step's block, inline: one slice hashed and kept.
             block = seq.token_ids[start * hbs : end * hbs]
             h = self.compute_hash(block, h)
             self.kv.publish(seq.block_table[start], h, block.tobytes())
             store_run_hashes.append(h)
         elif end > start:
+            # Prompt blocks the seq's chain covers (`_prompt_hashes`) are
+            # named from it; only the rest are hashed here.
+            known = self._known_chain(seq, start, h)
             hashes, tokens = self._hash_run(seq, start, end, h, known)
             table, publish = seq.block_table, self.kv.publish
             for i, run_hash, token_bytes in zip(range(start, end), hashes, tokens):
