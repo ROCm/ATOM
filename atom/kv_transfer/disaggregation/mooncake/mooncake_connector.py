@@ -543,6 +543,17 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
+    def recapture_pending(self) -> bool:
+        """Include scheduler reservations not yet visible to the transfer worker."""
+        return bool(
+            self._awaiting_send
+            or self._reqs_need_recv
+            or self._reqs_need_save
+            or self._pending_chunked_admissions
+            or self._chunked_waiting
+            or self._pending_early_answers
+        )
+
     @property
     def supports_pd_admission(self) -> bool:
         return not self.is_producer
@@ -2870,6 +2881,23 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
     # KVConnectorBase: get_finished
     # -----------------------------------------------------------------
+
+    def recapture_pending(self) -> bool:
+        """Final rank-local check after scheduler drain, before touching registered pages."""
+        with self._completed_prefills_lock:
+            if (
+                self._completed_prefills
+                or self._chunked_prefills
+                or self._pending_chunked_requests
+            ):
+                return True
+        with self._transfer_refcount_lock:
+            if self._transfer_refcount:
+                return True
+        with self._completion_lock:
+            return bool(
+                self._pending_recv or self._pending_handoffs or self._held_failures
+            )
 
     def get_finished(self) -> KVConnectorOutput:
         """Return send/recv completion status and clear internal sets."""
