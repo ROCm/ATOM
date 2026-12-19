@@ -1879,6 +1879,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Incremental mode under the coordinator: a chunk released from HBM on its
     # Store copy is touched (a leasing exists) so the master's lease-ordered
     # eviction sees it reused.
+    # ATOM_STORE_SHARED_LEASES in full mode: queue heads whose hits are leased
+    # again off the scheduler thread, and the admissions a stale hit is passed
+    # over before it loads what the last renewal confirmed.
+    "ATOM_STORE_FULL_REVALIDATE_AHEAD": lambda: int(
+        os.getenv("ATOM_STORE_FULL_REVALIDATE_AHEAD", "16")
+    ),
+    "ATOM_STORE_FULL_REVALIDATE_MAX_SKIPS": lambda: int(
+        os.getenv("ATOM_STORE_FULL_REVALIDATE_MAX_SKIPS", "8")
+    ),
     "ATOM_STORE_TOUCH_ON_EVICT": lambda: _flag_env("ATOM_STORE_TOUCH_ON_EVICT"),
     # Incremental mode: lookups lease (exists) as in full mode instead of
     # probing, so a Store hit's eviction rank is refreshed.

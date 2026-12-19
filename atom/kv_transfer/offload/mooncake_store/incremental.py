@@ -396,6 +396,18 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         self._incr_preload_done: deque = deque()
         self._incr_admit_leases = 0
         self._incr_admit_backoff_until = 0.0
+        # Full mode's waiter revalidation (`_full_reval_blocks`): in flight
+        # (sid -> seq), answered (filled off this thread), when each sid's
+        # keys were last leased by one, and admissions passed over.
+        self._full_reval_inflight: dict[str, Any] = {}
+        self._full_reval_done: deque = deque()
+        self._full_reval_leased: OrderedDict[str, tuple] = OrderedDict()
+        self._full_reval_skips: dict[str, int] = {}
+        self._full_reval_ahead = max(0, int(envs.ATOM_STORE_FULL_REVALIDATE_AHEAD))
+        self._full_reval_max_skips = max(
+            0, int(envs.ATOM_STORE_FULL_REVALIDATE_MAX_SKIPS)
+        )
+        self._full_reval_sync_max_ms = 0.0
         # Per stats interval: loads dispatched, renewal latencies.
         self._incr_window: Counter = Counter()
         self._incr_next_stats = time.monotonic() + _STATS_INTERVAL_S
@@ -497,6 +509,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         if self._waiter_leases and not self._incremental:
             seq._incr_finished = True
             sid = str(seq.id)
+            self._full_reval_forget(sid)
             self._store_lookup.release_hit(sid)
             load = self._incr_loads.get(sid)
             if load is not None and load[0] is seq:
@@ -654,14 +667,13 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
 
     def _answer_from_tier_hit(self, seq, sid: str, hit: int) -> tuple[int, bool]:
         if not self._incremental:
-            leased = False
             if self._waiter_leases:
-                hit, leased = self._full_revalidate(seq, sid, hit)
+                # A revalidation answered may have cut the remembered hit.
+                self._full_reval_drain()
+                hit = min(int(hit), self._full_known_hit(seq, sid) or int(hit))
             answer = super()._answer_from_tier_hit(seq, sid, hit)
             if self._waiter_leases:
                 self._hold_answer(seq, sid)
-                if leased:
-                    self._store_lookup.mark_leased([sid], time.monotonic())
             return answer
         vector = self._incr_vector(seq, sid)
         if vector is not None and self._incr_sw.floor_lookup:
@@ -676,50 +688,195 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         self._hold_answer(seq, sid)
         return answer
 
-    def _full_revalidate(self, seq, sid: str, hit: int) -> tuple[int, bool]:
-        """ATOM_STORE_SHARED_LEASES in full mode: a hit whose keys were leased
-        `_RENEW_AGE_S` ago or earlier (a waiter past the keepalive's budget,
-        a hold released and taken again, or none) is leased again here, on
-        this thread, and cut where the Store lost a chunk meanwhile: full
-        mode answers every step from its one lookup, and its load always goes
-        ahead, so a prefix the Store evicted while the request waited failed
-        its whole get (-704). Within the step's `_ADMIT_LEASES_PER_STEP`.
-        (hit, whether its keys were just leased)."""
-        chunk = int(self.chunk_size)
-        first = self._chunk_floor(self._incr_hbm_floor(seq)) // chunk
-        end = int(hit) // chunk
-        if end <= first:
-            return hit, False
-        now = time.monotonic()
-        backend = self._store_lookup
+    # -- ATOM_STORE_SHARED_LEASES in full mode: waiter hits revalidated ------
+    # Full mode answers every step from its one lookup, and its load always
+    # goes ahead: a hit the Store evicted while its request waited fails the
+    # whole get (-704). A hit whose keys were leased `_RENEW_AGE_S` ago or
+    # earlier is leased again (`lease_run`) and cut where a chunk is gone:
+    # off the scheduler thread for the next ATOM_STORE_FULL_REVALIDATE_AHEAD
+    # queue heads (`prefetch_lookups`), and an admission that finds its hit
+    # stale is passed over (`lookup_pending`) until that answers, at most
+    # ATOM_STORE_FULL_REVALIDATE_MAX_SKIPS times; then it loads what the last
+    # renewal confirmed. Only when the async worker refuses does admission
+    # lease on this thread (within `_ADMIT_LEASES_PER_STEP`).
+    def _full_reval_on(self) -> bool:
+        return self._waiter_leases and not self._incremental
+
+    def _full_known_hit(self, seq, sid: str) -> int | None:
+        """The hit full mode answers `seq` from (its pending lookup result,
+        else the memo's), None if none."""
+        pending = self._lookup_results.get(sid)
+        if pending is not None and pending[0] is seq:
+            return int(pending[1])
+        memo = self._tier_hit_memo
+        entry = memo.get(sid) if memo else None
+        if entry is not None and entry[0]() is seq and entry[1] is not None:
+            return int(entry[1])
+        return None
+
+    def _full_leased_at(self, seq, sid: str) -> float:
         leased_at = self._lookup_client.query_started(sid) or 0.0
-        for held_sid, held_seq, _hit, _at, held_leased in backend.held_snapshot():
+        own = self._full_reval_leased.get(sid)
+        if own is not None and own[0] is seq:
+            leased_at = max(leased_at, own[1])
+        for (
+            held_sid,
+            held_seq,
+            _hit,
+            _at,
+            held_leased,
+        ) in self._store_lookup.held_snapshot():
             if held_sid == sid and held_seq is seq:
                 leased_at = max(leased_at, held_leased)
                 break
-        if now - leased_at < _RENEW_AGE_S:
-            return hit, False
+        return leased_at
+
+    def _full_reval_range(self, seq, sid: str, age_s: float):
+        """(first, end) chunks of `seq`'s hit to lease again when its keys were
+        leased `age_s` ago or earlier; None otherwise."""
+        hit = self._full_known_hit(seq, sid)
+        if not hit:
+            return None
+        if time.monotonic() - self._full_leased_at(seq, sid) < age_s:
+            return None
+        chunk = int(self.chunk_size)
+        first = self._incr_hbm_floor(seq) // chunk
+        end = int(hit) // chunk
+        return (first, end) if end > first else None
+
+    def _full_reval_submit(self, seq, sid: str, first: int, end: int) -> bool:
+        """Lease `[first, end)` off this thread; False if refused."""
+        if sid in self._full_reval_inflight:
+            return True
+        backend = self._store_lookup
+        done = self._full_reval_done
+
+        def run() -> None:
+            at = time.monotonic()
+            try:
+                run_end = backend.lease_run(seq, first, end)
+            except Exception:  # noqa: BLE001  # unknown: nothing moves
+                run_end = None
+            done.append((sid, seq, end, run_end, at))
+
+        if backend._renewal_executor("revalidate").submit(run) is None:
+            return False
+        self._full_reval_inflight[sid] = seq
+        self.incremental_stats["full_reval_async"] += 1
+        return True
+
+    def _full_reval_apply(self, sid: str, seq, end: int, run, at: float) -> None:
+        """A revalidation answered: its keys leased at `at`, the hit cut at
+        `run` if a chunk is gone; unknown (None) moves nothing."""
+        self._full_reval_skips.pop(sid, None)
+        if run is None:
+            self.incremental_stats["full_reval_unknown"] += 1
+            return
+        self._full_reval_leased[sid] = (seq, at)
+        self._full_reval_leased.move_to_end(sid)
+        while len(self._full_reval_leased) > 4096:
+            self._full_reval_leased.popitem(last=False)
+        self._store_lookup.mark_leased([sid], at)
+        if run < end:
+            chunk = int(self.chunk_size)
+            self.incremental_stats["full_hit_shortened"] += 1
+            self.incremental_stats["full_hit_shortened_chunks"] += end - run
+            self._full_cut_hit(seq, sid, run * chunk)
+            for (
+                held_sid,
+                held_seq,
+                held_hit,
+                _at,
+                _l,
+            ) in self._store_lookup.held_snapshot():
+                if held_sid == sid and held_seq is seq and held_hit > run * chunk:
+                    self._store_lookup.hold_hit(sid, seq, run * chunk)
+                    break
+
+    def _full_reval_drain(self) -> None:
+        done = self._full_reval_done
+        while done:
+            sid, seq, end, run, at = done.popleft()
+            if self._full_reval_inflight.get(sid) is seq:
+                del self._full_reval_inflight[sid]
+            self._full_reval_apply(sid, seq, end, run, at)
+
+    def prefetch_lookups(self, seqs) -> None:
+        if not self._full_reval_on():
+            return super().prefetch_lookups(seqs)
+        seqs = list(seqs)
+        super().prefetch_lookups(seqs)
+        self._full_reval_drain()
+        # Ahead of admission: leased again before they go stale, so an
+        # admission usually finds a young lease and asks nothing.
+        for seq in seqs[: self._full_reval_ahead]:
+            sid = str(seq.id)
+            if sid in self._full_reval_inflight:
+                continue
+            span = self._full_reval_range(seq, sid, _RENEW_AGE_S / 2)
+            if span is not None:
+                self._full_reval_submit(seq, sid, *span)
+
+    def _full_reval_blocks(self, seq, *, count: bool) -> bool:
+        """Whether admission passes `seq` over: its hit is stale and its
+        revalidation has not answered, within the skip bound. With `count`
+        (`lookup_pending`), a skip is counted, and an admission whose
+        revalidation the async worker refuses leases on this thread."""
+        sid = str(seq.id)
+        self._full_reval_drain()
+        span = self._full_reval_range(seq, sid, _RENEW_AGE_S)
+        if span is None:
+            self._full_reval_skips.pop(sid, None)
+            return False
+        skips = self._full_reval_skips.get(sid, 0)
+        if skips >= self._full_reval_max_skips:
+            if count:
+                self.incremental_stats["full_reval_skip_limit"] += 1
+            return False  # loads what the last renewal confirmed
+        if not self._full_reval_submit(seq, sid, *span):
+            if not count:
+                return True  # a probe (early load): passed over, nothing asked
+            return self._full_reval_sync(seq, sid, *span)
+        if count:
+            self._full_reval_skips[sid] = skips + 1
+            self.incremental_stats["full_reval_skips"] += 1
+        return True
+
+    def _full_reval_sync(self, seq, sid: str, first: int, end: int) -> bool:
+        """Lease `[first, end)` on this thread (the async worker refused);
+        False: admitted now, with the hit cut where the Store lost a chunk."""
+        now = time.monotonic()
         if (
             self._incr_admit_leases >= _ADMIT_LEASES_PER_STEP
             or now < self._incr_admit_backoff_until
         ):
-            self.incremental_stats["full_revalidate_deferred"] += 1
-            return hit, False
+            self.incremental_stats["full_reval_sync_deferred"] += 1
+            return False
         self._incr_admit_leases += 1
         started = time.perf_counter()
-        run = backend.lease_run(seq, first, end)
+        run = self._store_lookup.lease_run(seq, first, end)
         took = time.perf_counter() - started
         if took > _ADMIT_LEASE_SLOW_S:
             self._incr_admit_backoff_until = now + took + _ADMIT_LEASE_BACKOFF_S
-        self.incremental_stats["full_revalidations"] += 1
-        if run is None:
-            return hit, False
-        if run < end:
-            self.incremental_stats["full_hit_shortened"] += 1
-            self.incremental_stats["full_hit_shortened_chunks"] += end - run
-            hit = run * chunk
-            self._full_cut_hit(seq, sid, hit)
-        return hit, True
+        self.incremental_stats["full_reval_sync"] += 1
+        self.incremental_stats["full_reval_sync_ms"] += int(took * 1000)
+        self._full_reval_sync_max_ms = max(self._full_reval_sync_max_ms, took * 1000)
+        self._full_reval_apply(sid, seq, end, run, now)
+        return False
+
+    def lookup_pending(self, seq) -> bool:
+        if super().lookup_pending(seq):
+            return True
+        return self._full_reval_on() and self._full_reval_blocks(seq, count=True)
+
+    def lookup_would_defer(self, seq) -> bool:
+        if super().lookup_would_defer(seq):
+            return True
+        return self._full_reval_on() and self._full_reval_blocks(seq, count=False)
+
+    def _full_reval_forget(self, sid: str) -> None:
+        self._full_reval_skips.pop(sid, None)
+        self._full_reval_leased.pop(sid, None)
 
     def _full_cut_hit(self, seq, sid: str, hit: int) -> None:
         """Full mode: `seq`'s remembered hit (the lookup's answer every later
@@ -1778,11 +1935,15 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         stats = self.incremental_stats
         logger.info(
             "[OFFLOAD-WAITER-LEASES] holds=%d protected_waiters=%d "
-            "unprotected_chunks=%d %s",
+            "unprotected_chunks=%d full_reval_inflight=%d "
+            "full_reval_sync_max_ms=%.1f %s",
             len(self._store_lookup.held_snapshot()),
             *self._incr_protected,
+            len(self._full_reval_inflight),
+            self._full_reval_sync_max_ms,
             " ".join(f"{k}={v}" for k, v in sorted(stats.items())),
         )
+        self._full_reval_sync_max_ms = 0.0
 
     def _incr_lease_budget(self, now: float) -> int:
         """Chunks the keepalive may hold leased at once.
