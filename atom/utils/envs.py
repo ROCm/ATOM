@@ -861,9 +861,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # mode, which reads the band's logits about once where the one-block
     # kernel reads a long row twice. The same ids bit for bit (ties to the
     # smaller column, ascending, -1 past a short row; index logits are
-    # finite). Off by default.
+    # finite). On by default; "0" keeps the one-block kernel.
     "ATOM_DSA_PREFILL_TOPK_SAMPLED": lambda: (
-        os.getenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "0") == "1"
+        os.getenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "1") == "1"
     ),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
