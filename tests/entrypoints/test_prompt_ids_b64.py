@@ -50,6 +50,17 @@ class TestDecode:
         assert isinstance(ids, array.array) and ids.typecode == "i"
         assert ids.tolist() == PROMPT_IDS
 
+    def test_canonical_prompt_skips_stdlib_decoder(self, monkeypatch):
+        text = encode(PROMPT_IDS)
+
+        def unexpected_fallback(*args, **kwargs):
+            pytest.fail("canonical prompt reached the stdlib decoder")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(base64, "b64decode", unexpected_fallback)
+            ids = decode_prompt_token_ids_b64(text)
+        assert ids.tolist() == PROMPT_IDS
+
     @pytest.mark.parametrize(
         "text",
         [
