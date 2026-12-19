@@ -199,6 +199,36 @@ def _fp4_split_k(m: int, n: int, k: int, device) -> int:
     return max(1, min(16, k // 1024, -(-units // blocks)))
 
 
+# Architectures whose preshuffled 32x32 group32 FP8 GEMM needs N in multiples of this; a narrower N is zero-padded.
+_PRESHUFFLED_32X32_N_ALIGN = {"gfx1250": 128}
+
+
+@functools.lru_cache(maxsize=1)
+def _preshuffled_n_align() -> int:
+    from aiter.jit.utils.chip_info import get_gfx
+
+    return _PRESHUFFLED_32X32_N_ALIGN.get(get_gfx().removesuffix("-strict"), 1)
+
+
+def _pad_preshuffled_rows(weight, weight_scale, align: int):
+    """A (16, 16)-preshuffled 32x32 group32 FP8 weight and scale with N zero-padded to a multiple of ``align``."""
+    n, k = weight.shape
+    n_pad = -(-n // align) * align
+    w = torch.cat(
+        [weight.view(torch.uint8), weight.new_zeros((n_pad - n, k), dtype=torch.uint8)]
+    )
+    s = torch.cat(
+        [
+            weight_scale.view(torch.uint8),
+            weight_scale.new_zeros(
+                (n_pad // 32 - weight_scale.shape[0], weight_scale.shape[1]),
+                dtype=torch.uint8,
+            ),
+        ]
+    )
+    return w.view(weight.dtype), s.view(weight_scale.dtype)
+
+
 def native_quant_linear(
     x,
     weight,
@@ -259,6 +289,14 @@ def native_quant_linear(
         )
     if not fp4 and _aiter_fp8_gemm is not None:
         batched = x.ndim > 2
+        n_gemm = n
+        if weight_preshuffled and weight_group_rows == 32 and n % 32 == 0:
+            align = _preshuffled_n_align()
+            if n % align:
+                weight, weight_scale = _pad_preshuffled_rows(
+                    weight, weight_scale, align
+                )
+                n_gemm = weight.shape[0]
         output = _aiter_fp8_gemm(
             x.view(m, k) if batched else x,
             weight,
@@ -268,6 +306,8 @@ def native_quant_linear(
             isBpreshuffled=weight_preshuffled,
             split_k=split_k,
         )
+        if n_gemm != n:
+            output = output[:, :n].contiguous()
         return output.view(*x.shape[:-1], n) if batched else output
 
     if (
