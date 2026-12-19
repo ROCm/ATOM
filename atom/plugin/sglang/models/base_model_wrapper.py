@@ -583,7 +583,7 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             loaded, installed = load_and_install_model_in_plugin_mode(
                 orig_model, self.atom_config, prefix="model."
             )
-            if installed is not orig_model or extensions.loaded_extensions():
+            if extensions.loaded_extensions():
                 if installed is not orig_model:
                     self.model = installed
                     if self.atom_tbo_wrapper is not None:

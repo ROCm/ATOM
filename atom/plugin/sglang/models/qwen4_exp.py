@@ -392,20 +392,20 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         del weights
         from atom import extensions
-        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
+        from atom.model_loader.loader import load_model_in_plugin_mode
+        from atom.plugin.prepare import install_extension_model
 
         orig_lm = self._atom_lm
-        with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            loaded, _ = load_and_install_model_in_plugin_mode(
-                self,
-                self.atom_config,
-                install_target=orig_lm,
-                allow_replace=False,
-                prefix="",
-                weights_mapper=self.hf_to_sglang_mapper,
-            )
-            if extensions.loaded_extensions():
-                self._mirror_atom_lm(orig_lm)
+        loaded = load_model_in_plugin_mode(
+            model=self,
+            config=self.atom_config,
+            prefix="",
+            weights_mapper=self.hf_to_sglang_mapper,
+        )
+        if extensions.loaded_extensions():
+            with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
+                install_extension_model(orig_lm, self.atom_config, allow_replace=False)
+            self._mirror_atom_lm(orig_lm)
         return loaded
 
     @torch.no_grad()

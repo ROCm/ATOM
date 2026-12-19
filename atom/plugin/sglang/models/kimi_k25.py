@@ -254,7 +254,7 @@ class KimiK25ForConditionalGeneration(_SglangKimiK25ForConditionalGeneration):
                 # Preserve non-registering alias (see __init__) so state_dict()
                 # never gains duplicate parameter subtrees.
                 self.language_model.__dict__["_atom_lm"] = installed
-            if installed is not orig_lm or extensions.loaded_extensions():
+            if extensions.loaded_extensions():
                 text_lm = installed.language_model
                 self.language_model.model = text_lm.model
                 self.language_model.lm_head = text_lm.lm_head

@@ -846,8 +846,17 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         is_draft = self.is_spec_draft_model
         put = setattr if is_draft else object.__setattr__
 
-        def first_holder(attr: str) -> nn.Module | None:
-            for node in chain:
+        def first_holder(
+            attr: str, *, skip_outer_alias: bool = False
+        ) -> nn.Module | None:
+            for idx, node in enumerate(chain):
+                if (
+                    skip_outer_alias
+                    and idx == 0
+                    and attr in node.__dict__
+                    and attr not in node._modules
+                ):
+                    continue
                 if hasattr(node, attr):
                     return node
             return None
@@ -864,12 +873,12 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         # (1) Mirror backbone attrs onto the outer model, and the head onto self.
         for attr in (*self._WEIGHT_SHARED_ATTRS, "layers"):
             if refresh or not hasattr(model, attr):
-                holder = first_holder(attr)
+                holder = first_holder(attr, skip_outer_alias=refresh)
                 if holder is not None and holder is not model:
                     put(model, attr, getattr(holder, attr))
 
         if refresh or not hasattr(self, "lm_head"):
-            holder = first_holder("lm_head")
+            holder = first_holder("lm_head", skip_outer_alias=refresh)
             if holder is not None:
                 put(self, "lm_head", holder.lm_head)
 

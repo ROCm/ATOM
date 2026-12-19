@@ -951,15 +951,30 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     assert eagle_owner.lm_head is installed_eagle.lm_head
     assert eagle_owner.lm_head is not orig_eagle.lm_head
 
-    # 5b. MTP target with in-place lm_head replacement also refreshes wrapper.lm_head.
+    # 5b. MTP target with nested inner backbone: initial _expose_spec_decode_attrs
+    # mirrors inner.embed_tokens onto outer model as a non-module alias; an in-place
+    # installer swapping inner.embed_tokens + lm_head must refresh BOTH aliases.
+    class InnerBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Linear(2, 2, bias=False)
+
+    class NestedMtpModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = InnerBackbone()
+            self.lm_head = nn.Linear(2, 2, bias=False)
+
     new_mtp_head = nn.Linear(2, 2, bias=False)
+    new_mtp_embed = nn.Linear(2, 2, bias=False)
 
     def inplace_mtp_head(m, c, d, *, metadata_builder=None):
+        m.model.embed_tokens = new_mtp_embed
         m.lm_head = new_mtp_head
         return m
 
     _register_fake_installer(monkeypatch, "FakeVllmMtpTarget", inplace_mtp_head)
-    mtp_t_model = EagleModel("mtp_orig")
+    mtp_t_model = NestedMtpModel()
     mtp_t_owner = types.SimpleNamespace(
         model=mtp_t_model,
         atom_config=types.SimpleNamespace(
@@ -972,7 +987,6 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         is_mtp=True,
         is_spec_draft_model=False,
         is_dspark=False,
-        lm_head=mtp_t_model.lm_head,
         _WEIGHT_SHARED_ATTRS=mw.ATOMModelBase._WEIGHT_SHARED_ATTRS,
         _INNER_MODEL_ATTRS=mw.ATOMModelBase._INNER_MODEL_ATTRS,
     )
@@ -982,8 +996,14 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
     mtp_t_owner._expose_spec_decode_attrs = types.MethodType(
         mw.ATOMModelBase._expose_spec_decode_attrs, mtp_t_owner
     )
-    mw.ATOMModelBase._load_and_install_model(mtp_t_owner, lambda: {"model.w"})
+    # Initial mirror (as __init__ runs) puts stale non-module aliases on model & owner.
+    mtp_t_owner._expose_spec_decode_attrs()
+    assert mtp_t_model.embed_tokens is not new_mtp_embed
+    mw.ATOMModelBase._load_and_install_model(
+        mtp_t_owner, lambda: {"model.lm_head.weight"}
+    )
     assert mtp_t_owner.lm_head is new_mtp_head
+    assert mtp_t_model.embed_tokens is new_mtp_embed
 
     # 6. DeepSeek-V4 proxy._atom_v4_bind reads self.model dynamically so
     # post-load model replacement binds the installed model, not the pre-install one.
@@ -1256,6 +1276,16 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     assert rebuilt_processors == [True]
     assert cl_owner.logits_processor is created_processors[-1]
     assert cl_owner.logits_processor is not cl_orig_proc
+
+    # 1d. enable_dp_attention=True forces skip_all_gather=True even with plain lm_head.
+    dp_owner = types.SimpleNamespace(
+        model_arch="FakeSglArch",
+        atom_config=types.SimpleNamespace(enable_dp_attention=True),
+    )
+    head_dp, skip_dp = base_mod._AtomCausalLMBaseForSglang._resolve_logits_head(
+        dp_owner, orig_base
+    )
+    assert head_dp is orig_base.lm_head and skip_dp is True
 
     # 2. Qwen4ExpForConditionalGeneration.load_weights with real nn.Module:
     # (a) Flag-off keeps _atom_lm as a non-registering __dict__ alias (no duplicate _modules/state_dict).
