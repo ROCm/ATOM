@@ -29,6 +29,18 @@ from atom.mono.runtime import hip_fabric as hf
 from atom.mono.runtime import prebuilt_co
 from atom.mono.runtime.consensus import MonoUnsupported
 
+
+def _has_gpu() -> bool:
+    """A GPU the stack can open (these tests import kernels that need a device driver)."""
+    try:
+        import torch
+    except ImportError:
+        return False
+    return torch.cuda.is_available()
+
+
+needs_gpu = pytest.mark.skipif(not _has_gpu(), reason="needs a GPU (Triton/aiter kernels)")
+
 ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
 
 
@@ -1477,6 +1489,7 @@ def test_tp_follows_the_serving_config_set_in_atom(real_stack):
         importlib.reload(importlib.import_module(abi_name))
 
 
+@needs_gpu
 def test_group32_unaligned_n_is_zero_padded_and_sliced(monkeypatch, real_stack):
     """A preshuffled 32x32 group32 FP8 weight whose N the GEMM cannot tile (gfx1250: N % 128, V4.1-Flash's shared gate_up at
     TP8: 576) runs padded with zero rows and returns the real N columns; a weight the GEMM tiles is passed as it is.
@@ -1935,6 +1948,7 @@ def test_install_keeps_the_model_where_the_step_is_off_or_refused(host, monkeypa
     )
 
 
+@needs_gpu
 def test_mono_dispatch_routes_to_the_single_launch_when_enabled(host, monkeypatch):
     pytest.importorskip("aiter")
     from atom.models.deepseek_v41.mono import dispatch as mono_dispatch
@@ -2012,6 +2026,7 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
     assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.LEAN
 
 
+@needs_gpu
 def test_sampling_columns_take_the_runners_greedy_test_and_clamp(host):
     """A request's greedy flag is ``is_greedy``, a sampled one's inverse temperature the fp32 reciprocal of ModelRunner's clamp on
     both sides of ``SAMPLER_EPS``; greedy requests and rows past the batch read 1."""
