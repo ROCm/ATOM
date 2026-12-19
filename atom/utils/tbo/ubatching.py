@@ -98,6 +98,18 @@ class DPSyncResult:
         return any(self.prefill_across_dp)
 
 
+_SHM_VERIFY_CALLS = [0]
+
+
+def _gloo_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> list[torch.Tensor]:
+    gathered = [
+        torch.empty(local.numel(), dtype=torch.int32, device="cpu")
+        for _ in range(dp_size)
+    ]
+    torch.distributed.all_gather(gathered, local, group=dp_group)
+    return gathered
+
+
 def sync_dp_metadata(
     *,
     dp_group,
@@ -169,29 +181,70 @@ def sync_dp_metadata(
     tbo_fields = 9 if tbo_on else 5
     dspark_on = max_seqlen_q is not None
     n_fields = tbo_fields + (1 if dspark_on else 0)
-    local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
-    local[0] = scheduled_tokens
-    local[1] = scheduled_bs
-    local[2] = 1 if is_prefill else 0
-    local[3] = 1 if needs_eager else 0
-    local[4] = final_requests
-    if tbo_on:
-        local[5] = 1 if local_meets_min_tokens else 0
-        local[6] = 1 if local_can_split else 0
-        local[7] = local_ub_tokens[0]
-        local[8] = local_ub_tokens[1]
-    if dspark_on:
-        local[tbo_fields + 0] = max_seqlen_q
 
-    # A group of one is its own row, with nothing to exchange.
-    gathered = [local]
-    if dp_size > 1:
-        gathered = [
-            torch.empty(n_fields, dtype=torch.int32, device="cpu")
-            for _ in range(dp_size)
-        ]
-        torch.distributed.all_gather(gathered, local, group=dp_group)
-    sync = torch.stack(gathered, dim=1).numpy()  # [n_fields, dp_size]
+    from atom.distributed.shm_dp_sync import (
+        MAX_I32_FIELDS,
+        is_real_process_group,
+        try_get_shm_dp_channel,
+    )
+
+    chan = None
+    if (
+        dp_size > 1
+        and n_fields <= MAX_I32_FIELDS
+        and getattr(envs, "ATOM_DP_SYNC_BACKEND", "auto") in ("auto", "shm", "hier")
+        and is_real_process_group(dp_group)
+    ):
+        chan = try_get_shm_dp_channel("ubatch_meta", dp_group)
+
+    use_shm = chan is not None
+    if use_shm:
+        loc_np = chan._gather_in
+        loc_np[0] = scheduled_tokens
+        loc_np[1] = scheduled_bs
+        loc_np[2] = 1 if is_prefill else 0
+        loc_np[3] = 1 if needs_eager else 0
+        loc_np[4] = final_requests
+        if tbo_on:
+            loc_np[5] = 1 if local_meets_min_tokens else 0
+            loc_np[6] = 1 if local_can_split else 0
+            loc_np[7] = local_ub_tokens[0]
+            loc_np[8] = local_ub_tokens[1]
+        if dspark_on:
+            loc_np[tbo_fields + 0] = max_seqlen_q
+        sync = chan.all_gather_i32_colmajor(loc_np, n_fields)
+        verify = envs.ATOM_DP_SYNC_VERIFY
+        if verify > 0:
+            _SHM_VERIFY_CALLS[0] += 1
+            if _SHM_VERIFY_CALLS[0] % verify == 0:
+                ref_loc = torch.from_numpy(loc_np[:n_fields].copy())
+                ref = torch.stack(
+                    _gloo_all_gather(ref_loc, dp_size, dp_group), dim=1
+                ).numpy()
+                if not np.array_equal(ref, sync):
+                    raise RuntimeError(
+                        f"DP shm sync mismatch: {sync.tolist()} vs {ref.tolist()}"
+                    )
+    else:
+        local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
+        local[0] = scheduled_tokens
+        local[1] = scheduled_bs
+        local[2] = 1 if is_prefill else 0
+        local[3] = 1 if needs_eager else 0
+        local[4] = final_requests
+        if tbo_on:
+            local[5] = 1 if local_meets_min_tokens else 0
+            local[6] = 1 if local_can_split else 0
+            local[7] = local_ub_tokens[0]
+            local[8] = local_ub_tokens[1]
+        if dspark_on:
+            local[tbo_fields + 0] = max_seqlen_q
+
+        # A group of one is its own row, with nothing to exchange.
+        gathered = [local]
+        if dp_size > 1:
+            gathered = _gloo_all_gather(local, dp_size, dp_group)
+        sync = torch.stack(gathered, dim=1).numpy()  # [n_fields, dp_size]
 
     scheduled_tokens_per_dp_rank = sync[0]
     np.copyto(running_tokens_per_dp_rank, scheduled_tokens_per_dp_rank)
@@ -233,7 +286,11 @@ def sync_dp_metadata(
         max_seqlen_q_across_dp = int(sync[tbo_fields + 0].max())
 
     return DPSyncResult(
-        scheduled_tokens_per_dp_rank=scheduled_tokens_per_dp_rank,
+        scheduled_tokens_per_dp_rank=(
+            scheduled_tokens_per_dp_rank.copy()
+            if use_shm
+            else scheduled_tokens_per_dp_rank
+        ),
         max_bs_across_dp=max_bs_across_dp,
         prefill_across_dp=tuple(bool(p) for p in sync[2].tolist()),
         any_rank_needs_eager=any_rank_needs_eager,

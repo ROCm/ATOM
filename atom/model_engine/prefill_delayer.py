@@ -1056,11 +1056,30 @@ class PrefillDelayer:
             self._adapt_last_tokens = 0
         if self.cpu_group is not None:
             try:
-                torch.distributed.all_reduce(
-                    self._reduce_buf,
-                    op=torch.distributed.ReduceOp.SUM,
-                    group=self.cpu_group,
+                from atom.distributed.shm_dp_sync import (
+                    MAX_I64_ELEMS,
+                    is_real_process_group,
+                    try_get_shm_dp_channel,
                 )
+                from atom.utils import envs as _envs
+
+                chan = None
+                if (
+                    self._reduce_buf.numel() <= MAX_I64_ELEMS
+                    and getattr(_envs, "ATOM_DP_SYNC_BACKEND", "auto")
+                    in ("auto", "shm", "hier")
+                    and is_real_process_group(self.cpu_group)
+                ):
+                    chan = try_get_shm_dp_channel("prefill_delayer", self.cpu_group)
+
+                if chan is not None:
+                    chan.all_reduce_sum_i64_inplace(self._reduce_buf)
+                else:
+                    torch.distributed.all_reduce(
+                        self._reduce_buf,
+                        op=torch.distributed.ReduceOp.SUM,
+                        group=self.cpu_group,
+                    )
             except RuntimeError:
                 logger.warning(
                     "PrefillDelayer all_reduce failed (peer down?); admitting "

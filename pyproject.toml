@@ -61,6 +61,7 @@ include-package-data = true
 
 [tool.setuptools.package-data]
 atom = [
+    "distributed/_shm_dp_sync.c",
     "mesh/target/release/libmesh.so",
     "benchmarks/results/schemas/*.json",
 ]
