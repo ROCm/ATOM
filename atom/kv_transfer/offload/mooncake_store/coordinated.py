@@ -260,6 +260,11 @@ class CoordinatedStoreMixin:
         self._coord_pending_puts: list = []
         self._coord_ring_puts: dict = {}
         self._coord_ring_seq = itertools.count()
+        # Granted WRITE while still resident: put once evicted.
+        self._coord_await_evict: set = set()
+        # Window chunks the stage budget passed over (their eviction unwritten
+        # is `stage_deferred_chunks_evicted`).
+        self._coord_stage_deferred: OrderedDict[bytes, None] = OrderedDict()
         # The write-backs' sources by id: their chunk digests (X1's release).
         self._coord_write_hashes: OrderedDict[int, bytes] = OrderedDict()
         # Granted chunks being written whose blocks are not copied out yet.
@@ -444,12 +449,22 @@ class CoordinatedStoreMixin:
                     self._coord_unanswered.pop(digest, None)
                     self._coord_stored.pop(digest, None)
                     if digest in self._coord_staged:
-                        # X1 v2: put from the ring slot it is parked in.
+                        # X1 v2: put from the ring slot it is parked in, once
+                        # it left HBM.
                         self._coord_staged.discard(digest)
-                        self._coord_pending_puts.append(digest)
+                        if digest in self._coord_held:
+                            self._coord_await_evict.add(digest)
+                        else:
+                            self._coord_pending_puts.append(digest)
                         self._coord_writing.add(digest)
                         self._coord_granted_at.setdefault(digest, now)
                         self.coordinator_stats["grants_write"] += 1
+                    elif self._coord_stage_first:
+                        # X1 v2 writes only what it staged at the eviction
+                        # tail: never a resident chunk from HBM (an owed
+                        # write, a regrant). Refused; staged when it gets there.
+                        self._coord_event("wrote", digest, False)
+                        self.coordinator_stats["grants_write_refused"] += 1
                     elif digest in self._coord_held:
                         # One cold unpinned as stored (gone from the Store
                         # since) is written unpinned, from what is resident:
@@ -650,7 +665,15 @@ class CoordinatedStoreMixin:
         if held is None:
             return
         at = self._coord_stored.get(digest, -1.0)
-        in_ring = digest in self._coord_staging or digest in self._coord_staged
+        if digest in self._coord_await_evict:
+            # X1 v2: granted while resident; it left HBM now -- put it.
+            self._coord_await_evict.discard(digest)
+            self._coord_pending_puts.append(digest)
+        in_ring = (
+            digest in self._coord_staging
+            or digest in self._coord_staged
+            or (self._coord_stage_first and digest in self._coord_writing)
+        )
         if in_ring:
             self.coordinator_stats["evicted_staged"] += 1
         elif digest not in self._coord_writing:
@@ -659,6 +682,8 @@ class CoordinatedStoreMixin:
             # older than `_STORED_TRUST_S`, it may be lost too.
             if at is None or at < 0:
                 self.coordinator_stats["evicted_unwritten"] += 1
+                if self._coord_stage_deferred.pop(digest, None) is not None:
+                    self.coordinator_stats["stage_deferred_chunks_evicted"] += 1
             elif time.monotonic() - at >= _STORED_TRUST_S:
                 self.coordinator_stats["evicted_stale_stored"] += 1
         if self._coord_touch and at is not None and at >= 0:
@@ -976,28 +1001,45 @@ class CoordinatedStoreMixin:
 
     # -- X1 v2: stage first (ATOM_STORE_WRITE_TRIGGER=evict_staged) ------------
     def _coord_stage_tail(self, now: float) -> None:
-        """The chunks the next allocations evict -- the coldest free cached
-        blocks, ATOM_STORE_D2H_MAX_HBM_FRAC of the usable blocks -- that the
-        Store is not known to hold are staged now: withheld only until every
-        rank copied them into its ring (a late save in the "stage" phase),
-        then released to the LRU, and reported COLD once parked; the grant
-        puts them from the ring (WRITE) or drops them (SKIP). Nothing above
-        that tail is written: a resident chunk stays in HBM only. Past the
-        window's chunks in flight, the rest are evicted unwritten
-        (`stage_deferred`)."""
+        """X1 v2. The window is positional: the coldest K free cached blocks,
+        K = ATOM_STORE_D2H_MAX_HBM_FRAC x the usable blocks, stored chunks and
+        not alike -- what the next allocations evict, never deeper. It is
+        staged only while an eviction is near (fewer vacant free blocks than
+        K); then each chunk in it the Store is not known to hold (any age:
+        the coordinator says when one is gone) is staged: withheld only until
+        every rank copied it into its ring (a late save in the "stage"
+        phase), then released to the LRU, and reported COLD once parked.
+        A WRITE grant puts it from the ring only once it left HBM
+        (`_coord_await_evict`); one used again meanwhile -- out of the window
+        still resident -- has its ring copy dropped, so nothing resident is
+        put. Past the window's chunks in flight the rest wait
+        (`stage_deferred_events`; `stage_deferred_chunks_evicted` those then
+        evicted unwritten)."""
         kv = self._block_manager.kv
         chunk = int(self.chunk_size)
         per_chunk = max(1, chunk // int(self.virtual_block_size))
         window = max(
             per_chunk, int(envs.ATOM_STORE_D2H_MAX_HBM_FRAC * kv.num_usable_blocks)
         )
+        tail = kv.coldest_cached_ids(0.0, count=window, remember=False)
+        in_window: set = set()
+        for block_id in tail:
+            in_window.update(self._coord_by_block.get(kv.block(block_id).hash, ()))
+        # Granted and waiting for eviction, but used again: drop the copy.
+        for digest in list(self._coord_await_evict):
+            if digest in self._coord_held and digest not in in_window:
+                self._coord_await_evict.discard(digest)
+                self._coord_ring_ops.append(("drop", None, [digest]))
+                self.coordinator_stats["stage_rehit_dropped"] += 1
+                self._coord_write_done([digest], False, now)
+        vacant = int(kv.num_free) - int(getattr(kv, "num_reusable_free", 0))
+        if vacant >= window:
+            return  # no eviction near: nothing staged
         room = window // per_chunk - len(self._coord_staging)
-        if room <= 0:
-            self.coordinator_stats["stage_deferred"] += 1
-            return
         picked: dict[int, list] = {}
         seen: set = set()
-        for block_id in kv.coldest_cached_ids(0.0, count=window, remember=False):
+        deferred = False
+        for block_id in tail:
             for digest in self._coord_by_block.get(kv.block(block_id).hash, ()):
                 if digest in seen:
                     continue
@@ -1008,14 +1050,20 @@ class CoordinatedStoreMixin:
                     or digest in self._coord_staging
                     or digest in self._coord_staged
                     or digest in self._coord_writing
-                    or self._coord_trusted(digest, now)
+                    or digest in self._coord_stored
                 ):
                     continue  # in hand, or the Store holds it: evicted as is
                 if room <= 0:
-                    self.coordinator_stats["stage_deferred"] += 1
-                    break
+                    deferred = True
+                    self._coord_stage_deferred[digest] = None
+                    continue
                 room -= 1
+                self._coord_stage_deferred.pop(digest, None)
                 picked.setdefault(id(held.seq), []).append(held)
+        if deferred:
+            self.coordinator_stats["stage_deferred_events"] += 1
+        while len(self._coord_stage_deferred) > _STORED_CAP:
+            self._coord_stage_deferred.popitem(last=False)
         for helds in picked.values():
             seq = helds[0].seq
             helds.sort(key=lambda held: held.index)
@@ -1031,6 +1079,7 @@ class CoordinatedStoreMixin:
             for first, last in runs:
                 source = self._coord_write_source(seq)
                 source._store_phase = "stage"
+                source._put_path = "x1_stage"
                 source._offload_finished = True
                 source._offload_released = True
                 source._offload_finished_cached_tokens = (last + 1) * chunk
@@ -1227,6 +1276,7 @@ class CoordinatedStoreMixin:
                     first -= 1
                     self.coordinator_stats["ancestors_written"] += 1
                 source = self._coord_write_source(seq)
+                source._put_path = "late_save"
                 if self._coord_on_evict:
                     self._coord_write_hashes[source.id] = hashes
                     while len(self._coord_write_hashes) > _STORED_CAP:

@@ -178,6 +178,7 @@ class MooncakeStoreClient:
         self.rdma_devices = rdma_devices
         self._stats_lock = threading.Lock()
         self._counts: Counter[str] = Counter()
+        self._paths: Counter[str] = Counter()
         self._failures: Counter[str] = Counter()
         store = _new_distributed_store()
         # Positional: pybind requires all seven. global_segment_size=0 mounts
@@ -283,8 +284,12 @@ class MooncakeStoreClient:
         *,
         group_ids: list[str] | None = None,
         tally: str = "",
+        path: str = "other",
     ) -> list[int]:
         """Store each buffer under its key; per key 0 or a negative code.
+
+        ``path`` names what the put is for in `put_paths` (`[STORE-PUT-PATHS]`):
+        the keys stored and their bytes, per path.
 
         ``group_ids`` puts each key in that Mooncake group, which the master
         evicts whole. A key that already exists keeps the group it was put in.
@@ -309,7 +314,16 @@ class MooncakeStoreClient:
         self._check_length("batch_put_from", codes, keys)
         stored = sum(int(s) for s, code in zip(sizes, codes) if code == 0)
         self._count(f"{tally}put", keys, stored, codes, failed=lambda code: code != 0)
+        with self._stats_lock:
+            self._paths[f"{path}_chunks"] += sum(1 for code in codes if code == 0)
+            self._paths[f"{path}_bytes"] += stored
         return codes
+
+    def put_paths(self) -> dict[str, int]:
+        """Cumulative keys stored and bytes, per put path (`put`'s ``path``;
+        ``marker`` for `put_marker`)."""
+        with self._stats_lock:
+            return dict(self._paths)
 
     def get(
         self, keys: list[str], ptrs: list[int], sizes: list[int], *, tally: str = ""
@@ -346,6 +360,8 @@ class MooncakeStoreClient:
         replica of it. A key that exists returns OBJECT_ALREADY_EXISTS.
         """
         config = _new_marker_config(replicas)
+        with self._stats_lock:
+            self._paths["marker_chunks"] += 1
         [code] = self._store.batch_put_session_start([key], [int(nbytes)], config)
         if code == 0:
             [code] = self._store.batch_put_session_end([key])

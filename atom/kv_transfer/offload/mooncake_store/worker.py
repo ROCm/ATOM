@@ -267,6 +267,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                 [slot.ptr for slot in slots],
                 [self._chunk_bytes] * len(slots),
                 group_ids=groups,
+                path="x1_ring_put",
             )
         except Exception as exc:  # noqa: BLE001  # its slots may be read still
             staging.quarantine(slots, reason=f"a ring put raised {exc!r}")
@@ -412,7 +413,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                 pool,
                 leased,
                 source,
-                lambda: client.put([key], [source.ptr], [nbytes]),
+                lambda: client.put([key], [source.ptr], [nbytes], path="probe"),
                 # A put that may still write marks the Store before startup
                 # gives up.
                 on_unsettled=self._distrust_store,
@@ -524,6 +525,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             [self._draft_chunk_bytes if draft else self._chunk_bytes] * len(slots),
             group_ids=group_ids,
             tally="draft_" if draft else "",
+            path="draft" if draft else (getattr(req, "put_path", None) or "save"),
         )
         seconds = clock.seconds()
         if rt_t:

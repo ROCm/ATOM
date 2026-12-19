@@ -1521,6 +1521,7 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
         seq._offload_released = True
         # The late save's frontier: this piece's end.
         seq._offload_finished_cached_tokens = stop * chunk
+        seq._put_path = "deferred"
         self._save_tracker[sid] = [seq, start * chunk]
         blocks = -(-((stop - start) * chunk) // per_block)
         self._incr_pins[sid] = (seq, blocks)
@@ -2171,8 +2172,10 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                         "write_failed=%d stored_no_copy=%d d2h_deferred=%d "
                         "withheld=%d/%d skipped_bound=%d overflow=%d "
                         "evicted_unwritten=%d touches=%d staged_at_evict=%d "
-                        "skip_dropped=%d discard_ring=%d stage_deferred=%d "
-                        "evicted_staged=%d",
+                        "skip_dropped=%d discard_ring=%d "
+                        "stage_deferred_events=%d stage_deferred_chunks_evicted=%d "
+                        "evicted_staged=%d stage_rehit_dropped=%d "
+                        "grants_write_refused=%d x1_lost=%d",
                         c["evict_reported"] + c["staged_at_evict"],
                         c["grants_write"],
                         c["grants_skip"],
@@ -2190,8 +2193,12 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
                         c["staged_at_evict"],
                         c["skip_dropped"],
                         c["discard_ring"],
-                        c["stage_deferred"],
+                        c["stage_deferred_events"],
+                        c["stage_deferred_chunks_evicted"],
                         c["evicted_staged"],
+                        c["stage_rehit_dropped"],
+                        c["grants_write_refused"],
+                        c["discard_ring"] + c["evicted_unwritten"],
                     )
             window = self._incr_window
             timings = " ".join(

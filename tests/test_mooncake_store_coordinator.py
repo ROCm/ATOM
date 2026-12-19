@@ -3480,6 +3480,8 @@ def test_x1_stage_first_withholds_until_copied_out(
     rig = _x1_rig(monkeypatch, make_worker, blocks=16)
     p0, kv = rig.p0, rig.m0.kv
     seq = _finish(p0, rig.m0, list(range(16)))
+    for i in range(1, 4):  # the pool full: an eviction is near
+        _finish(p0, rig.m0, list(range(1000 * i, 1000 * i + 16)))
     meta = rig.step(run_worker=False)  # the tail: staged, not yet copied
     [save] = _saves(meta)
     assert save.store_phase == "stage"
@@ -3498,6 +3500,8 @@ def test_x1_stage_first_skip_drops_the_ring_slot(
     rig = _x1_rig(monkeypatch, make_worker, blocks=16, store=store)
     p0 = rig.p0
     seq = _finish(p0, rig.m0, list(range(16)))
+    for i in range(1, 4):  # the pool full: an eviction is near
+        _finish(p0, rig.m0, list(range(1000 * i, 1000 * i + 16)))
     rig.step()  # staged and parked; COLD
     ring = rig.worker._staging
     assert len(ring._parked) == 2
@@ -3515,6 +3519,8 @@ def test_x1_stage_first_a_full_ring_is_a_counted_discard(
     rig = _x1_rig(monkeypatch, make_worker, blocks=16, slots=1)
     p0 = rig.p0
     seq = _finish(p0, rig.m0, list(range(16)))
+    for i in range(1, 4):  # the pool full: an eviction is near
+        _finish(p0, rig.m0, list(range(1000 * i, 1000 * i + 16)))
     rig.step()
     rig.step()
     assert p0.coordinator_stats["discard_ring"] >= 1
@@ -3552,3 +3558,82 @@ def test_a_staged_verdict_marks_chunks_stored_without_early_release(
     assert all(digest in p0._coord_stored for digest in digests)
     assert p0.coordinator_stats["written"] == 2
     assert p0.coordinator_stats["written_unverified"] == 0
+
+
+def test_x1_stage_first_puts_only_what_leaves_hbm_under_reuse(
+    stage_first, monkeypatch, cluster, make_worker  # noqa: F811
+):
+    """S8: a deep LRU (512 blocks, a 2% tail) under churn with prefix reuse.
+    Every Store put of a chunk is of one that left HBM, or one in the
+    positional tail at that moment; staging tracks evictions (staged at most
+    evicted + the tail), and the resident chunks the Store also holds stay
+    within the tail's share."""
+    monkeypatch.setenv("ATOM_STORE_D2H_MAX_HBM_FRAC", "0.02")  # 10 blocks
+    rig = _x1_rig(monkeypatch, make_worker, blocks=512, slots=256)
+    p0, kv = rig.p0, rig.m0.kv
+    window = int(0.02 * kv.num_usable_blocks)
+    prefix = rank_key_prefix(p0._namespace, 0, 1)
+    store = cluster.store_of(MASTER)
+    real_put = store.batch_put_from
+    bad = []
+
+    def checked_put(keys_, ptrs, sizes, config=None):
+        tail = kv.coldest_cached_ids(0.0, count=window, remember=False)
+        in_tail = set()
+        for block_id in tail:
+            in_tail.update(p0._coord_by_block.get(kv.block(block_id).hash, ()))
+        for key in keys_:
+            if key.startswith(prefix):
+                digest = bytes.fromhex(key[len(prefix) :])
+                resident = digest in p0._coord_held
+                if resident and digest not in in_tail and digest not in left:
+                    bad.append(key)
+        return real_put(keys_, ptrs, sizes, config)
+
+    monkeypatch.setattr(store, "batch_put_from", checked_put)
+    left: set = set()  # chunks that left HBM at some point
+    real_evict = p0._coord_evict
+
+    def evict(digest):
+        left.add(digest)
+        real_evict(digest)
+
+    monkeypatch.setattr(p0, "_coord_evict", evict)
+    reqs = []
+    for i in range(300):
+        tail = list(kv.coldest_cached_ids(0.0, count=window, remember=False))
+        owners = p0._coord_by_block.get(kv.block(tail[-1]).hash, ()) if tail else ()
+        held = next((p0._coord_held[d] for d in owners if d in p0._coord_held), None)
+        if i % 2 == 0 and held is not None:
+            # Agentic reuse: a session's prefix back after a long while -- in
+            # the cold tail by now -- and a new turn.
+            tokens = list(held.seq.token_ids[: (held.index + 1) * 8]) + list(
+                range(100000 + 8 * i, 100008 + 8 * i)
+            )
+        else:
+            tokens = list(range(1000 * i, 1000 * i + 16))
+        reqs.append(_finish(p0, rig.m0, tokens))
+        for _ in range(3):  # quiet steps: no allocation
+            rig.step()
+    for _ in range(5):
+        rig.step()
+    stats = p0.coordinator_stats
+    assert bad == [], len(bad)
+    evicted = stats["evicted"]
+    assert evicted > 0 and stats["staged_at_evict"] > 0
+    # Staged once per eviction, plus the tail; a chunk used again before its
+    # eviction has its copy dropped, and is staged again when it comes back.
+    staged = stats["staged_at_evict"] - stats["stage_rehit_dropped"]
+    assert staged <= evicted + window // 2 + 2, (staged, evicted)
+    # Resident and in the Store: only the tail's, past what came back after
+    # it left (a reload, in production).
+    resident = set(p0._coord_held)
+    both = _in_store(cluster, p0, resident) - left
+    assert len(both) <= window // 2 + 2, (len(both), len(resident))
+    assert stats["evicted_unwritten"] <= 2
+    # Every chunk the Store got came by the ring's put ([STORE-PUT-PATHS]).
+    paths = rig.worker._client.put_paths()
+    assert paths["x1_ring_put_chunks"] > 0
+    assert not any(
+        paths.get(f"{path}_chunks") for path in ("on_compute", "late_save", "deferred")
+    ), paths

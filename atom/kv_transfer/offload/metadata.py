@@ -190,6 +190,10 @@ class LMCacheReqMeta:
     # copies its chunks into the worker's staging ring and parks them there,
     # putting nothing until a `ring_ops` "put"; None puts as it saves.
     store_phase: str | None = None
+    # What a save puts for (`[STORE-PUT-PATHS]`): "on_compute" (the request's
+    # own write-through), "late_save" (a coordinator's write-back from HBM),
+    # "deferred" (an incremental record), "x1_stage" (X1 v2's stage copy).
+    put_path: str | None = None
 
 
 # A staging ring's "put" (`LMCacheOffloadMetadata.ring_ops`): its verdict, the

@@ -1642,6 +1642,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 f" draft_get_keys={counts.get('draft_get_keys', 0)}"
                 f" draft_get_bytes={counts.get('draft_get_bytes', 0)}"
             )
+        put_paths = getattr(client, "put_paths", None)
+        if put_paths is not None:
+            paths = put_paths()
+            logger.info(
+                "[STORE-PUT-PATHS] rank=%s %s",
+                self._rank,
+                " ".join(f"{k}={v}" for k, v in sorted(paths.items())) or "-",
+            )
         staging = self._staging
         if staging is not None:
             ring = staging.stats

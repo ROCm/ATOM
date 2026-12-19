@@ -254,6 +254,7 @@ class StoreStateCodec:
                 [self._lanes[lane].data_ptr()],
                 [self.entry_bytes],
                 group_ids=[self._group(h)],
+                path="state",
             )
         except store_client.CallRefused:
             self._free.put(lane)
