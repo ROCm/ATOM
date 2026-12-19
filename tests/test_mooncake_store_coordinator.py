@@ -2002,3 +2002,18 @@ def test_two_servers_under_the_cold_zone_keep_the_hits_of_the_tail_zone(monkeypa
     assert zone[0] >= 0.95 * full[0], (full, zone)
     assert zone[0] + zone[1] >= tail[0] + tail[1], (tail, zone)
     assert zone[2] == 0
+
+
+def test_the_member_stats_line_shows_the_cold_zone(cold_zone, caplog):
+    import logging
+
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", tail=0.15)
+    _finish(p0, m0, list(range(16)))
+    p0._incr_next_stats = 0.0
+    with caplog.at_level(logging.INFO, logger="atom"):
+        p0.build_connector_meta()
+    [line] = [
+        r.getMessage() for r in caplog.records if "STORE-COORD-MEMBER" in r.getMessage()
+    ]
+    assert "cold_zone_blocks=128 " in line and "evict_rate=" in line
