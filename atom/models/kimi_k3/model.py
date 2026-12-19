@@ -935,6 +935,9 @@ class KimiSparseMoeBlock(nn.Module):
         fence = stream_fence.slot_for(self) if stream_fence.ENABLED else None
         if fence is not None:
             fence.post_fork()
+        if stream_fence.PROBE and stream_fence.SIDE_DELAY_US:
+            with torch.cuda.stream(alt):
+                stream_fence.side_delay()
         alt.wait_stream(current)
 
         if self.use_latent_moe:

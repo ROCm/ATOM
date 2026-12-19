@@ -59,11 +59,11 @@ fi
 if [ "${ATOM_DIAG_PROBE:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
   if [ "$TYPE" = "launch" ]; then
     echo "K31-PROBE pool pci=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ') amdgpu=$(cat /sys/module/amdgpu/version 2>/dev/null || echo '?') kernel=$(uname -r)"
-    # with the custom all-reduce, as the server runs it: side records only, then side all-reduces too
-    # v3: the host syncs every step, as the server does, so queues go idle between steps
-    for _side_ar in 0 1; do
-      timeout 900 python3 .github/scripts/diag/k31_barrier_probe_car.py "${ATOM_DIAG_PROBE_SECONDS:-300}" "$_side_ar" 16 120 1 2>&1 | grep -a -E 'K31-PROBE|Error|error|Traceback' | head -60 || true
-    done
+    # v4: the server's early passes come at a graph's first fork (side queue idle,
+    # main stream a few ms behind), so replay a dual-stream graph that starts with
+    # main-stream work, host sync after each replay; the HIP fence counts early passes.
+    # (v1-v3, eager fork/join with and without the custom all-reduce: no hit in 50M+ forks.)
+    timeout 1200 python3 .github/scripts/diag/k31_graph_probe.py "${ATOM_DIAG_PROBE_SECONDS:-600}" 60 4 500 2>&1 | grep -a -E 'K31-PROBE|Error|error|Traceback' | head -60 || true
   fi
   echo "K31-DIAG-PROBE-ONLY ${TYPE}"
   exit 0

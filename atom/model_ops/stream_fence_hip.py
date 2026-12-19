@@ -96,6 +96,13 @@ extern "C" __global__ void k31_post(uint64_t* cnt, uint64_t* info, uint64_t* dlo
   __hip_atomic_fetch_add(cnt, (uint64_t)1, __ATOMIC_RELEASE, AGT);
 }
 
+// Keep a queue busy for `ticks` of the 100 MHz realtime clock.
+extern "C" __global__ void k31_delay(uint64_t ticks) {
+  if (threadIdx.x != 0) return;
+  const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
+  while (__builtin_amdgcn_s_memrealtime() - t0 < ticks) __builtin_amdgcn_s_sleep(1);
+}
+
 extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* info,
                                     uint64_t* dlog, uint64_t* hlog, uint64_t tag) {
   if (threadIdx.x != 0) return;
@@ -271,6 +278,7 @@ class Kernels:
             )
             self._post = self._func(b"k31_post")
             self._wait = self._func(b"k31_wait")
+            self._delay = self._func(b"k31_delay")
 
     def _check(self, err: int, what: str) -> None:
         if err != 0:
@@ -317,6 +325,10 @@ class Kernels:
                 ctypes.c_uint64(kind),
             ],
         )
+
+    def delay(self, us: int) -> None:
+        """Busy the current stream for `us` microseconds."""
+        self._launch(self._delay, [ctypes.c_uint64(us * 100)])
 
     def wait(self, cnt: int, seen: int, info: int, dlog: int, hlog: int, tag: int):
         self._launch(

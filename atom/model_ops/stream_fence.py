@@ -43,6 +43,10 @@ MODE = int(os.environ.get("ATOM_DUAL_STREAM_DEVICE_FENCE", "0") or 0)
 ENABLED = MODE in (1, 2, 3)
 DETECT = MODE == 2
 PROBE = MODE == 3
+# Busy the waiting stream this long before each fork barrier (needs MODE 3), so
+# the barrier reaches the packet processor on a queue that is not idle and well
+# after the host wrote its dependency signal.
+SIDE_DELAY_US = int(os.environ.get("ATOM_DUAL_STREAM_SIDE_DELAY_US", "0") or 0)
 
 _WORDS = 16  # int64 words per counter: 128 B, its own cache line
 # fork count, fork seen, join count, join seen, fork post info, join post info
@@ -281,6 +285,11 @@ def reserve(device: torch.device) -> None:
             " (mode %d)",
             MODE,
         )
+
+
+def side_delay() -> None:
+    """Launch the SIDE_DELAY_US busy kernel on the current stream."""
+    _hip.delay(SIDE_DELAY_US)
 
 
 def _new_slot() -> _Slot:
