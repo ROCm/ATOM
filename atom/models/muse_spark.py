@@ -35,6 +35,7 @@ from aiter.dist.communication_op import (
 )
 from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_world_size
 from aiter.rotary_embedding import get_rope
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.config import Config
@@ -450,13 +451,18 @@ class MuseSparkLMHead(ParallelLMHead):
     """fp32 logits (the reference accumulates and softcaps in fp32), laid out
     as `ParallelLMHead.forward`'s: ``(num_tokens, 1, vocab_size)``."""
 
+    # Sampling and verification must both apply Muse's output scale and softcap.
+    logits_are_head = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
         context = forward_context.context
         if context.is_prefill and not context.is_draft:
             last_indices = forward_context.attn_metadata.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+        # AITER's tuned BF16 GEMM, fp32 out (fp32 accumulate either way); a shape
+        # without a tuned row falls back to torch, i.e. the hipBLASLt GEMM.
+        logits = tgemm.mm(x, self.weight, otype=torch.float32)
         if self.tp_size > 1:
             logits = tensor_model_parallel_all_gather(
                 logits, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
@@ -506,6 +512,9 @@ class MuseSparkForConditionalGeneration(nn.Module):
     @property
     def language_model(self) -> MuseSparkTextModel:
         return self.model.language_model
+
+    def draft_embedding_and_head(self):
+        return self.language_model.embed_tokens, self.lm_head
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_input_embeddings(input_ids)
