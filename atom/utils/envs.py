@@ -1450,8 +1450,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the memory profile and graph capture (`ParallelLMHead.calibrate_dp_head`):
     # the configured mode's sharded head against the replicated GEMM on the
     # loaded weight, at a ladder of tokens per rank up to the largest decode;
-    # each point's time is the maximum over the DP ranks, so every rank picks
-    # the same bound: the last count before the sharded head first loses (0:
+    # each point's time is the best round of the per-round maximum over the
+    # DP ranks and, under context parallelism, the CP group, so every rank
+    # picks the same bound: the last count before the sharded head first loses (0:
     # it loses at 1 token, so no decode shards). Rank 0 logs the table. A set
     # value overrides the measurement for both modes; 0 keeps every unified
     # decode sharded (the old behaviour), so a measured 0 is pinned with
