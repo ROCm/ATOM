@@ -36,9 +36,10 @@ from .records import number, percentile
 # `handover` is the counter of the prompt tokens a decode engine loaded, the
 # KV a prefill engine handed over among them, where the backend has one:
 # ATOM's `lower` counts the reuse from a lower tier and no hand-over.
-# ATOM counts a request that waits for its prefill on an engine that shares
-# its cache, or for KV from elsewhere, as `waiting_kv` and not as `waiting`:
-# a request that waits is either.
+# ATOM counts a request that waits for KV from elsewhere as `waiting_kv` and
+# not as `waiting`: on a prefill engine the load from a store its ranks share,
+# on a decode engine the prefill's hand-over. Such a request has its unit and
+# goes into one of its next batches, so a request that waits is either.
 ENGINES = {
     "atom": {
         "queue": "atom:request_queue_time_seconds",

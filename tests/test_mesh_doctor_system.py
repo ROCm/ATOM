@@ -1188,8 +1188,9 @@ class MisplacedWaitTest(unittest.TestCase):
 
 
 class AtomWaitingTest(unittest.TestCase):
-    """An ATOM engine counts a request that waits for its prefill on an engine
-    that shares its cache as `waiting_kv`, and not as `waiting`."""
+    """An ATOM engine counts a request that waits for KV from elsewhere (a
+    load from a shared store, a prefill's hand-over) as `waiting_kv`, and not
+    as `waiting`."""
 
     def engine(self, ranks: dict) -> rundir.Target:
         """One engine scraped 120 times, 2 s apart: per DP rank its requests
@@ -1203,7 +1204,7 @@ class AtomWaitingTest(unittest.TestCase):
         scrapes = [(2 * index, text) for index in range(120)]
         return target("prefill-0", "prefill", ATOM, scrapes)
 
-    def test_a_request_waiting_for_its_prefill_waits(self):
+    def test_a_request_waiting_for_its_kv_waits(self):
         """Rank 0 has nothing in `waiting` and 6 requests in `waiting_kv`,
         rank 1 has one of each. Read by `waiting` alone, rank 0 would be a
         unit without a queue beside rank 1's."""
