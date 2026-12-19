@@ -166,8 +166,10 @@ touch, and from run to run. Its band in the catalog is 0.92 ±36% (0.589 to
 `dc4ab7ae`, `cb2ebb33`, `b7065c48`, `ef1818e2`, `3381c7e0`, `10fb33f8d` and
 `ba306b728`. With main's ATOM at `9b009e92` it failed in its first run (0.567)
 and passed in the next two; with the image's own ATOM, `cb55b491`, it failed
-in both runs above (0.569 and 0.551). On image `746db4f70e99`, whose ATOM
-is `05d76146e`, it passed twice (0.693 and 0.682). Revisions near the band's
+in both runs above (0.569 and 0.551) and passed in the next three (0.681, 0.772
+and 0.796), and with the same commit through `--atom-src` it passed three times
+(0.832, 0.591 and 1.072). On image `746db4f70e99`, whose ATOM is `05d76146e`, it
+passed twice (0.693 and 0.682). Revisions near the band's
 floor were run again on 2026-12-18, interleaved:
 
 | ATOM | Runs | Step-1 entropy | Verdict |
@@ -179,16 +181,19 @@ floor were run again on 2026-12-18, interleaved:
 | `10fb33f8d` | 2 | 0.613, 0.666 | 2 PASS |
 | `ba306b728` | 2 | 0.641, 0.637 | 2 PASS |
 | `9b009e92` | 3 | 0.567, 0.681, 0.676 | 1 FAIL, 2 PASS |
+| `cb55b491`, the image's own ATOM | 5 | 0.569, 0.551, 0.681, 0.772, 0.796 | 2 FAIL, 3 PASS |
+| `cb55b491` through `--atom-src` | 3 | 0.832, 0.591, 1.072 | 3 PASS |
 
 `e8f2357d2`, `69cdc3e1` and `dc4ab7ae` ran once each (0.753, 0.768 and 0.844).
 The revisions with ROCm/ATOM#4457 and ROCm/ATOM#4201 pass in every run, two
 runs at `3381c7e0` within 0.011 of the floor, and so do `10fb33f8d` and
-`ba306b728`, the two changes to `atom/` between `3381c7e0` and `9b009e92`. No revision up to
-`9b009e92` fails in every run; `9b009e92` failed once in three runs. The
-image's ATOM, `cb55b491`, which main reached 17 `atom/` commits after
-`9b009e92`, failed both of its runs and passed in none, which these runs do not
-explain. Run-to-run spread near the floor might account for it; that is not
-confirmed. `k3_kl` stayed inside its band in every run.
+`ba306b728`, the two changes to `atom/` between `3381c7e0` and `9b009e92`. No
+revision fails in every run: `9b009e92` failed once in three runs, and
+`cb55b491`, which main reached 17 `atom/` commits after `9b009e92`, failed its
+first two runs as the image's own ATOM and passed the next three, and all three
+through `--atom-src`. Across all these runs the step-1 entropy spans 0.551 to
+1.072, so a single run near the band's floor can fail on run-to-run spread
+alone. `k3_kl` stayed inside its band in every run.
 
 On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
 AITER step with its own pin `c813348a`, was built without GPUs. Its default base,
@@ -203,13 +208,19 @@ in that layer. The next step then stopped the build as intended:
 `pip install -e ./atomrl` replaced the ROCm build of PyTorch 2.10.0 with
 `2.16.0+cu132` from PyPI, which the Dockerfile's PyTorch check refused. That
 step now installs AtomRL without its dependencies, as the release recipe now
-does; it has not been built since, so that layer is unverified. On
-`rocm/atom-dev:vllm-latest` (`de0921825d3e`), the AITER step fails with the
-Dockerfile from main as with this one: `pip install -r requirements.txt`
-replaces the base's FlyDSL 0.5.3 with 0.5.0 and leaves an installation pip
-cannot uninstall, and AITER `c813348a`'s `setup.py` then fails to reinstall
-FlyDSL 0.5.0 for the editable install. The example's image did not build on
-either base, with this change or without it.
+does. On 2026-12-18 the Dockerfile as of `1b6177661`, which differs from this
+change's only in running `apt-get install` when one of its four packages is
+missing, built on the same base in 4 minutes (image `523e1e15ef70`): apt did
+not run, PyTorch stayed `2.10.0+rocm7.2.4.git3d3aa833` across the AtomRL step,
+Accelerate is 1.16.0, and the image's own checks passed (ROCm PyTorch; ATOM and
+AtomRL from the checkout; Ray, OmegaConf, ZeroMQ and Mooncake import;
+`selfcheck/preflight.py`). On `rocm/atom-dev:vllm-latest` (`de0921825d3e`), the
+AITER step fails with the Dockerfile from main as with this one:
+`pip install -r requirements.txt` replaces the base's FlyDSL 0.5.3 with 0.5.0
+and leaves an installation pip cannot uninstall, and AITER `c813348a`'s
+`setup.py` then fails to reinstall FlyDSL 0.5.0 for the editable install. On
+its default base the example builds only with the `apt-get install` step
+skipped, as above.
 
 On 2026-12-18, `docker/Dockerfile.lumen` as of `4ecfb4afe`, which installs
 Accelerate and AtomRL without their dependencies, was built without GPUs on its
