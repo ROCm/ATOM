@@ -25,6 +25,8 @@ def _dispatch(kind, kernel, gfx="gfx1250", **overrides):
         "torch": torch,
         "envs": SimpleNamespace(ATOM_FORCE_ATTN_TRITON=False),
         "get_gfx": lambda: gfx,
+        "is_gfx1250_family": lambda arch: arch.removesuffix("-strict") == "gfx1250",
+        "is_gfx1250_asm_supported": lambda: True,
         "_HAS_OPUS": False,
         "pa_prefill_sparse": kernel,
         "pa_sparse_prefill_opus": kernel,
