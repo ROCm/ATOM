@@ -4,14 +4,23 @@
 //! A worker's predicted service time for a request is the work already queued
 //! on it, plus the request's tokens it has to compute (not in its HBM cache,
 //! not loaded from its store) at its measured compute rate, plus the tokens it
-//! loads from its store at the load rate. The queued work is reserved on
-//! dispatch (each placement pushes the worker's predicted finish out by the
-//! request's service time) and decays with the clock. The compute rate is an
-//! EWMA, over MESH_SERVICE_EWMA_S, of what completions show.
+//! loads from its store at the load rate. The queued work is the predicted
+//! service of every request placed there and not yet completed, at the
+//! worker's current rate, less what the oldest one has run since it could
+//! start: it shrinks with completions, not with the clock (a placement older
+//! than MESH_SERVICE_STALE_S, whose completion never came, is dropped). The
+//! compute rate is an EWMA, over MESH_SERVICE_EWMA_S, of what completions show.
 //!
 //! Affinity: a request stays on the worker holding its prefix (the session's
 //! worker) unless another is predicted faster by more than
-//! max(MESH_AFFINITY_REL x its time, MESH_AFFINITY_ABS_S).
+//! max(MESH_AFFINITY_REL x its time, MESH_AFFINITY_ABS_S) -- and only while the
+//! holder's queued work is under MESH_AFFINITY_MAX_WAIT_S.
+//!
+//! Balance (`balance`): until every worker has MESH_SERVICE_MIN_SAMPLES
+//! completions, or while a worker has nothing in flight and another has more
+//! than MESH_IDLE_QUEUE requests, the request goes to the least loaded worker
+//! (the cheapest among them): a cold burst sharing one prefix is spread, and
+//! no worker idles while another queues.
 //!
 //! Default off (`cache_aware` places as before). `predicted_service_time_log`
 //! places as before and logs the predicted choice next to the real one.
@@ -67,6 +76,18 @@ pub(crate) struct ServiceConfig {
     /// MESH_STORE_TOKENS_PER_S.
     pub prefill_tokens_per_s: f64,
     pub store_tokens_per_s: f64,
+    /// MESH_AFFINITY_MAX_WAIT_S: affinity holds only while the holder's
+    /// queued work is under this.
+    pub affinity_max_wait_s: f64,
+    /// MESH_SERVICE_MIN_SAMPLES: completions every worker needs before the
+    /// model places (least load until then).
+    pub min_samples: u32,
+    /// MESH_IDLE_QUEUE: in flight on some worker past which an idle one
+    /// takes the request.
+    pub idle_queue: usize,
+    /// MESH_SERVICE_STALE_S: a placement with no completion after this is
+    /// dropped from the queued work.
+    pub stale_s: f64,
 }
 
 impl ServiceConfig {
@@ -77,6 +98,10 @@ impl ServiceConfig {
             affinity_abs_s: env_f64("MESH_AFFINITY_ABS_S", 2.0),
             prefill_tokens_per_s: env_f64("MESH_PREFILL_TOKENS_PER_S", 20000.0).max(1.0),
             store_tokens_per_s: env_f64("MESH_STORE_TOKENS_PER_S", 200000.0).max(1.0),
+            affinity_max_wait_s: env_f64("MESH_AFFINITY_MAX_WAIT_S", 30.0),
+            min_samples: env_f64("MESH_SERVICE_MIN_SAMPLES", 8.0) as u32,
+            idle_queue: env_f64("MESH_IDLE_QUEUE", 2.0) as usize,
+            stale_s: env_f64("MESH_SERVICE_STALE_S", 600.0).max(1.0),
         }
     }
 }
@@ -100,13 +125,38 @@ struct Placed {
 
 #[derive(Debug)]
 struct WorkerState {
-    /// When the work reserved on it is predicted done (model clock, s).
-    busy_until: f64,
     /// Seconds per computed token (EWMA).
     sec_per_token: f64,
     last_update: f64,
     last_done: f64,
+    /// Completions that gave a rate sample.
+    samples: u32,
+    /// Placed and not yet completed, oldest first.
     placed: VecDeque<Placed>,
+}
+
+impl WorkerState {
+    fn service(&self, placed: &Placed, store_rate: f64) -> f64 {
+        placed.compute_tokens * self.sec_per_token + placed.store_tokens / store_rate
+    }
+
+    /// Queued work (s): every placement's service at the current rate, less
+    /// what the oldest has run since it could start; stale ones dropped.
+    fn queued(&mut self, now: f64, store_rate: f64, stale_s: f64) -> f64 {
+        while self.placed.front().is_some_and(|p| now - p.at > stale_s) {
+            self.placed.pop_front();
+        }
+        let total: f64 = self
+            .placed
+            .iter()
+            .map(|placed| self.service(placed, store_rate))
+            .sum();
+        let Some(head) = self.placed.front() else {
+            return 0.0;
+        };
+        let ran = (now - head.at.max(self.last_done)).max(0.0);
+        (total - ran.min(self.service(head, store_rate))).max(0.0)
+    }
 }
 
 #[derive(Debug)]
@@ -139,23 +189,69 @@ impl ServiceModel {
         workers
             .entry(url.to_string())
             .or_insert_with(|| WorkerState {
-                busy_until: now,
                 sec_per_token: 1.0 / self.config.prefill_tokens_per_s,
                 last_update: now,
                 last_done: now,
+                samples: 0,
                 placed: VecDeque::new(),
             })
+    }
+
+    /// Predicted seconds of work queued on `url` (0 when idle).
+    pub fn queue_wait(&self, url: &str, idle: bool, now: f64) -> f64 {
+        if idle {
+            return 0.0;
+        }
+        let (store_rate, stale_s) = (self.config.store_tokens_per_s, self.config.stale_s);
+        let mut workers = self.workers.lock();
+        self.state(&mut workers, url, now)
+            .queued(now, store_rate, stale_s)
+    }
+
+    /// The least loaded worker (the cheapest among them) while some worker
+    /// has fewer than `min_samples` completions, or one is idle while another
+    /// has more than `idle_queue` in flight; None: the model places.
+    /// `workers`: (index, url, in flight); `costs` as `choose` takes them.
+    pub fn balance(
+        &self,
+        workers: &[(usize, &str, usize)],
+        costs: &[(usize, f64)],
+    ) -> Option<usize> {
+        let cold = {
+            let states = self.workers.lock();
+            workers.iter().any(|(_, url, _)| {
+                states.get(*url).map_or(0, |state| state.samples) < self.config.min_samples
+            })
+        };
+        let busiest = workers.iter().map(|w| w.2).max()?;
+        let least = workers.iter().map(|w| w.2).min()?;
+        let starved = least == 0 && busiest > self.config.idle_queue;
+        if !cold && !starved {
+            return None;
+        }
+        let cost_of = |index: usize| {
+            costs
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map_or(f64::INFINITY, |(_, cost)| *cost)
+        };
+        workers
+            .iter()
+            .filter(|w| w.2 == least)
+            .map(|w| w.0)
+            .min_by(|a, b| cost_of(*a).total_cmp(&cost_of(*b)))
     }
 
     /// Predicted seconds until `candidate` would be done on worker `url`:
     /// queued work (none on an idle worker), compute and store load.
     pub fn cost(&self, url: &str, idle: bool, candidate: &Candidate, now: f64) -> f64 {
+        let (store_rate, stale_s) = (self.config.store_tokens_per_s, self.config.stale_s);
         let mut workers = self.workers.lock();
         let state = self.state(&mut workers, url, now);
         let queued = if idle {
             0.0
         } else {
-            (state.busy_until - now).max(0.0)
+            state.queued(now, store_rate, stale_s)
         };
         queued
             + candidate.compute_tokens * state.sec_per_token
@@ -163,9 +259,16 @@ impl ServiceModel {
     }
 
     /// The worker to place on: the cheapest, unless `holder` (the worker
-    /// holding the prefix) is within the affinity margin of it.
-    pub fn choose(&self, costs: &[(usize, f64)], holder: Option<usize>) -> Option<usize> {
+    /// holding the prefix, `holder_wait` s of work queued on it) is within
+    /// the affinity margin of it and queues under MESH_AFFINITY_MAX_WAIT_S.
+    pub fn choose(
+        &self,
+        costs: &[(usize, f64)],
+        holder: Option<usize>,
+        holder_wait: f64,
+    ) -> Option<usize> {
         let &(best, best_cost) = costs.iter().min_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        let holder = holder.filter(|_| holder_wait < self.config.affinity_max_wait_s);
         if let Some(holder) = holder {
             if let Some(&(_, held)) = costs.iter().find(|(index, _)| *index == holder) {
                 let margin = (self.config.affinity_rel * held).max(self.config.affinity_abs_s);
@@ -177,14 +280,15 @@ impl ServiceModel {
         Some(best)
     }
 
-    /// A placement on `url`: its predicted finish moves out by the request's
-    /// service time.
+    /// A placement on `url`: queued there until its completion. On an idle
+    /// worker nothing placed earlier is still running.
     pub fn reserve(&self, url: &str, idle: bool, candidate: &Candidate, now: f64) {
-        let service = self.cost(url, true, candidate, now);
         let mut workers = self.workers.lock();
         let state = self.state(&mut workers, url, now);
-        let start = if idle { now } else { state.busy_until.max(now) };
-        state.busy_until = start + service;
+        if idle {
+            state.placed.clear();
+            state.last_done = now;
+        }
         state.placed.push_back(Placed {
             at: now,
             compute_tokens: candidate.compute_tokens,
@@ -218,6 +322,7 @@ impl ServiceModel {
         let alpha = 1.0 - (-(now - state.last_update).max(0.0) / ewma_s).exp();
         state.sec_per_token += alpha * (sample - state.sec_per_token);
         state.last_update = now;
+        state.samples = state.samples.saturating_add(1);
     }
 
     #[cfg(test)]
@@ -240,6 +345,10 @@ mod tests {
             affinity_abs_s: 2.0,
             prefill_tokens_per_s: 1000.0,
             store_tokens_per_s: 10000.0,
+            affinity_max_wait_s: 30.0,
+            min_samples: 0,
+            idle_queue: 2,
+            stale_s: 600.0,
         })
     }
 
@@ -271,7 +380,7 @@ mod tests {
         m.reserve("a", false, &candidate(0, 5000.0, 0.0), 0.0);
         let a = m.cost("a", false, &candidate(0, 0.0, 10000.0), 0.0);
         assert!((a - 6.0).abs() < 1e-9);
-        assert_eq!(m.choose(&[(0, a), (1, b)], None), Some(1));
+        assert_eq!(m.choose(&[(0, a), (1, b)], None, 0.0), Some(1));
         // The queue drains with the clock; an idle worker queues nothing.
         let later = m.cost("a", false, &candidate(0, 0.0, 10000.0), 4.0);
         assert!((later - 2.0).abs() < 1e-9);
@@ -282,14 +391,62 @@ mod tests {
     fn affinity_damps_a_small_gain() {
         let m = model();
         // Holder 10 s, other 8.6 s: 1.4 s better, under max(1.5, 2) -> stay.
-        assert_eq!(m.choose(&[(0, 10.0), (1, 8.6)], Some(0)), Some(0));
+        assert_eq!(m.choose(&[(0, 10.0), (1, 8.6)], Some(0), 0.0), Some(0));
         // Other 7.9 s: 2.1 s better, past the 2 s floor -> move.
-        assert_eq!(m.choose(&[(0, 10.0), (1, 7.9)], Some(0)), Some(1));
+        assert_eq!(m.choose(&[(0, 10.0), (1, 7.9)], Some(0), 0.0), Some(1));
         // Holder 40 s: the relative margin (6 s) rules.
-        assert_eq!(m.choose(&[(0, 40.0), (1, 35.0)], Some(0)), Some(0));
-        assert_eq!(m.choose(&[(0, 40.0), (1, 33.0)], Some(0)), Some(1));
+        assert_eq!(m.choose(&[(0, 40.0), (1, 35.0)], Some(0), 0.0), Some(0));
+        assert_eq!(m.choose(&[(0, 40.0), (1, 33.0)], Some(0), 0.0), Some(1));
         // No holder: the cheapest.
-        assert_eq!(m.choose(&[(0, 10.0), (1, 9.9)], None), Some(1));
+        assert_eq!(m.choose(&[(0, 10.0), (1, 9.9)], None, 0.0), Some(1));
+        // A holder queueing past MESH_AFFINITY_MAX_WAIT_S: no affinity.
+        assert_eq!(m.choose(&[(0, 40.0), (1, 35.0)], Some(0), 30.0), Some(1));
+    }
+
+    #[test]
+    fn queued_work_shrinks_with_completions_not_the_clock() {
+        let m = model();
+        for _ in 0..3 {
+            // 1 s each at 1000 tokens/s, queued behind one another.
+            m.reserve("a", false, &candidate(0, 1000.0, 0.0), 0.0);
+        }
+        // Half a second in: the head half run.
+        assert!((m.queue_wait("a", false, 0.5) - 2.5).abs() < 1e-9);
+        // At 100 s with no completion: still the two behind the head (the
+        // head counts as run), not drained by the clock.
+        assert!((m.queue_wait("a", false, 100.0) - 2.0).abs() < 1e-9);
+        // Completions at the predicted pace (the rate stays 1 ms/token).
+        m.complete("a", 1.0);
+        assert!((m.queue_wait("a", false, 1.0) - 2.0).abs() < 1e-9);
+        m.complete("a", 2.0);
+        assert!((m.queue_wait("a", false, 2.5) - 0.5).abs() < 1e-9);
+        // A placement with no completion past MESH_SERVICE_STALE_S is dropped.
+        assert_eq!(m.queue_wait("a", false, 700.0), 0.0);
+        // An idle worker queues nothing; a placement on it starts afresh.
+        m.reserve("b", false, &candidate(0, 5000.0, 0.0), 0.0);
+        m.reserve("b", true, &candidate(0, 1000.0, 0.0), 1.0);
+        assert!((m.queue_wait("b", false, 1.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn balance_spreads_a_cold_start_and_feeds_an_idle_worker() {
+        let mut m = model();
+        m.config.min_samples = 2;
+        let costs = [(0, 1.0), (1, 5.0)];
+        // Cold: least load, the cheapest among the least loaded.
+        assert_eq!(m.balance(&[(0, "a", 3), (1, "b", 2)], &costs), Some(1));
+        assert_eq!(m.balance(&[(0, "a", 2), (1, "b", 2)], &costs), Some(0));
+        for url in ["a", "b"] {
+            for at in [1.0, 2.0] {
+                m.reserve(url, false, &candidate(0, 100.0, 0.0), 0.0);
+                m.complete(url, at);
+            }
+        }
+        // Warm: the model places...
+        assert_eq!(m.balance(&[(0, "a", 2), (1, "b", 1)], &costs), None);
+        // ...unless one idles while another queues past MESH_IDLE_QUEUE.
+        assert_eq!(m.balance(&[(0, "a", 3), (1, "b", 0)], &costs), Some(1));
+        assert_eq!(m.balance(&[(0, "a", 2), (1, "b", 0)], &costs), None);
     }
 
     #[test]

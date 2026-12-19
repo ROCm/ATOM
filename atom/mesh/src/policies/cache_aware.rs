@@ -218,6 +218,8 @@ pub struct CacheAwarePolicy {
 /// The predicted choice and each candidate's predicted seconds.
 pub(crate) struct Prediction {
     chosen: Option<usize>,
+    /// Placed by `ServiceModel::balance` (least load), not the model.
+    balanced: bool,
     holder: Option<usize>,
     costs: Vec<(usize, f64)>,
     candidates: Vec<Candidate>,
@@ -726,8 +728,21 @@ impl CacheAwarePolicy {
                 )
             })
             .collect();
-        let chosen = self.service.choose(&costs, holder);
+        let loads: Vec<(usize, &str, usize)> = candidates
+            .iter()
+            .map(|c| (c.index, workers[c.index].url(), workers[c.index].load()))
+            .collect();
+        let balanced = self.service.balance(&loads, &costs);
+        let chosen = balanced.or_else(|| {
+            let wait = holder.map_or(0.0, |index| {
+                let worker = &workers[index];
+                self.service
+                    .queue_wait(worker.url(), worker.load() == 0, now)
+            });
+            self.service.choose(&costs, holder, wait)
+        });
         Prediction {
+            balanced: balanced.is_some(),
             chosen,
             holder,
             costs,
@@ -764,7 +779,9 @@ impl CacheAwarePolicy {
         let decision = RouteDecision {
             estimated_hit_ratio: hit,
             prefill_tokens: candidate.map(|c| c.compute_tokens as usize),
-            ..RouteDecision::branch(if prediction.holder == Some(idx) {
+            ..RouteDecision::branch(if prediction.balanced {
+                "service_balance"
+            } else if prediction.holder == Some(idx) {
                 "service_affinity"
             } else {
                 "service_time"
@@ -991,6 +1008,10 @@ mod tests {
             affinity_abs_s: 2.0,
             prefill_tokens_per_s: 100.0,
             store_tokens_per_s: 1000.0,
+            affinity_max_wait_s: 30.0,
+            min_samples: 0,
+            idle_queue: 2,
+            stale_s: 600.0,
         }
     }
 
@@ -1065,6 +1086,75 @@ mod tests {
             .reserve(workers[holder].url(), false, &busy, policy.service.now());
         let (moved, decision) = policy.select_with_decision(&workers, &info).await;
         assert_eq!((moved, decision.branch), (Some(other), "service_time"));
+    }
+
+    #[tokio::test]
+    async fn a_cold_burst_sharing_a_prefix_is_spread_across_the_workers() {
+        // F6b: 400 agentic prompts sharing a long system prefix at cold start
+        // (no completion yet, nothing drains): not all on the prefix holder.
+        let workers = route_test_workers();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        })
+        .with_service(
+            Mode::Route,
+            ServiceConfig {
+                min_samples: 8,
+                ..service_config()
+            },
+        );
+        policy.init_workers(&workers);
+        let prefix = "tool and system prompt ".repeat(200);
+        let mut placed = [0usize; 2];
+        for i in 0..400 {
+            let text = format!("{prefix} user turn {i}");
+            let info = SelectWorkerInfo {
+                request_text: Some(&text),
+                ..Default::default()
+            };
+            let (idx, decision) = policy.select_with_decision(&workers, &info).await;
+            let idx = idx.unwrap();
+            assert_eq!(decision.branch, "service_balance");
+            workers[idx].increment_load();
+            placed[idx] += 1;
+        }
+        assert!(placed[0].abs_diff(placed[1]) <= 2, "{placed:?}");
+    }
+
+    #[tokio::test]
+    async fn an_idle_worker_takes_the_request_while_the_holder_queues() {
+        let workers = route_test_workers();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        })
+        .with_service(Mode::Route, service_config());
+        policy.init_workers(&workers);
+        let text: String = "y".repeat(400);
+        let info = SelectWorkerInfo {
+            request_text: Some(&text),
+            ..Default::default()
+        };
+        let (first, _) = policy.select_with_decision(&workers, &info).await;
+        let holder = first.unwrap();
+        let other = 1 - holder;
+        // Full hits stay on the holder while its queue is short...
+        for _ in 0..2 {
+            workers[holder].increment_load();
+            let (again, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!((again, decision.branch), (Some(holder), "service_affinity"));
+        }
+        // ...but with 3 in flight on it and none on the other, the idle one
+        // takes the next, whatever the cache says; and it keeps taking them
+        // while it is the one with nothing in flight.
+        workers[holder].increment_load();
+        for _ in 0..3 {
+            let (moved, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!((moved, decision.branch), (Some(other), "service_balance"));
+            workers[other].increment_load();
+            workers[other].decrement_load(); // done at once
+        }
     }
 
     #[tokio::test]
