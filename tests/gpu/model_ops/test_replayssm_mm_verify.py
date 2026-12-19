@@ -88,7 +88,7 @@ def test_mm_verify_matches_serial(n, window, cursors, monkeypatch):
     assert (u_mm - u_ref).abs().max() <= 1e-2 * u_ref.abs().max()
 
 
-def test_mm_verify_single_sequence_keeps_serial(monkeypatch):
+def _spy_mm3(monkeypatch):
     calls = []
     kernel = replay._replayssm_mm3_fwd_kernel
     monkeypatch.setattr(
@@ -100,12 +100,68 @@ def test_mm_verify_single_sequence_keeps_serial(monkeypatch):
             {"__getitem__": lambda self, grid: (calls.append(grid), kernel[grid])[1]},
         )(),
     )
+    return calls
+
+
+def test_mm_verify_single_sequence_keeps_serial(monkeypatch):
+    calls = _spy_mm3(monkeypatch)
     state, inputs = _step(1, 4, [3])
     _run(state, inputs, True, monkeypatch)
     assert not calls
     state, inputs = _step(2, 4, [3, 4])
     _run(state, inputs, True, monkeypatch)
     assert calls
+
+
+def test_mm_verify_only_on_the_auto_route(monkeypatch):
+    calls = _spy_mm3(monkeypatch)
+    state, inputs = _step(4, 4, [0, 3, 8, 9])
+    _run(state, {**inputs, "route": "serial"}, True, monkeypatch)
+    assert not calls
+    _run(state, {**inputs, "route": "auto"}, True, monkeypatch)
+    assert calls
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_mm_verify_keeps_serial_for_other_record_dtypes(dtype, monkeypatch):
+    calls = _spy_mm3(monkeypatch)
+    state, inputs = _step(4, 4, [0, 3, 8, 9])
+    state["buf_k"], state["buf_u"] = state["buf_k"].to(dtype), state["buf_u"].to(dtype)
+    _run(state, inputs, True, monkeypatch)
+    assert not calls
+
+
+@pytest.mark.parametrize("mm", [False, True])
+def test_mm_verify_zeroes_padded_rows(mm, monkeypatch):
+    # a padded CUDA-graph batch: entry 1 is idle (PAD_SLOT_ID) and its rows must
+    # come out zero whatever the destination held, as the serial kernel writes them
+    state, inputs = _step(4, 4, [0, 3, 8, 9])
+    inputs["slot_idx"][1] = -1
+    t = inputs["q"].shape[1]
+    inputs["o"] = torch.full((t, HV, D), float("nan"), device="cuda").to(torch.bfloat16)
+    o, _ = _run(state, inputs, mm, monkeypatch)
+    o = o.reshape(t, HV, D)
+    bos, eos = inputs["cu_seqlens"][1].item(), inputs["cu_seqlens"][2].item()
+    assert torch.equal(o[bos:eos], torch.zeros_like(o[bos:eos]))
+    assert not o.isnan().any()
+
+
+def test_hc_splitk_dispatch_rows(monkeypatch):
+    from atom.model_ops.qwen4_exp import hyperconnection as hcm
+
+    monkeypatch.setattr(hcm, "_HC_SPLITK", True)
+    lo, hi = hcm.HC_SPLITK_ROWS
+    k = 4 * 2560  # Qwen3.8-Flash-Next: hc 4, hidden 2560
+    assert [hcm.use_hc_splitk(r, k) for r in (lo - 1, lo, hi, hi + 1)] == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    # hidden 2304 with hc 4: K = 9216 is no whole number of split-K tiles
+    assert not hcm.use_hc_splitk(136, 4 * 2304)
+    monkeypatch.setattr(hcm, "_HC_SPLITK", False)
+    assert not hcm.use_hc_splitk(lo, k)
 
 
 @pytest.mark.parametrize("rows", [128, 136, 160, 256])

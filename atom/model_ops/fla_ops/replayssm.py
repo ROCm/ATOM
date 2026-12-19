@@ -1475,10 +1475,11 @@ def _replayssm_mm3_fwd_kernel(
     if T == 0:
         return
     slot = tl.load(slot_idx + i_n).to(tl.int64)
-    if slot < 0:
+    o_v = tl.arange(0, V)
+    if slot < 0:  # padded / idle batch entry: zero its rows, as the serial kernel does
+        zero_pad_output(o + (bos * HV + i_hv) * V + o_v, T, o_v < V, HV * V)
         return
     o_k = tl.arange(0, K)
-    o_v = tl.arange(0, V)
 
     h = tl.maximum(tl.load(write_pos + slot).to(tl.int32), 0)
     do_flush = h + 2 * T_MAX > CAP
@@ -1719,6 +1720,9 @@ def replayssm_gated_delta_rule(
         route: ``"serial"`` walks tokens one at a time; ``"ut"`` uses the
             chunked delta-rule UT transform (scalar gate, non-headwise beta,
             multi-token steps only); ``"auto"`` picks ``"ut"`` when eligible.
+            On gfx950 an ``"auto"`` pick of ``"serial"`` runs the matrix-product
+            kernel instead where ``ATOM_REPLAYSSM_MM_VERIFY`` applies; an
+            explicit ``"serial"`` always runs the serial kernel.
         o: optional contiguous ``[T_tot, HV, V]`` destination (e.g. a slice of
             the layer's output buffer); the kernel writes into it directly
             instead of a fresh tensor, saving the caller a device copy.
@@ -1829,6 +1833,10 @@ def replayssm_gated_delta_rule(
         )
         return o
 
+    # Only where it was measured: the auto route's serial pick, BF16 records (the
+    # record products split the fp32 side into a bf16 hi/lo pair), and the TP1
+    # head count (HV 48). With fewer v-heads per rank the grid N * HV is small and
+    # the serial kernel's V split fills the GPU better (N = 1 at HV 48 is even).
     if (
         route == "serial"
         and requested_route == "auto"
@@ -1837,9 +1845,12 @@ def replayssm_gated_delta_rule(
         and beta.ndim != v.ndim
         and 1 < max_query_len <= 4
         and N >= 2
+        and HV >= 48
         and K == 128
         and V == 128
         and ckpt.dtype == torch.float32
+        and buf_k.dtype == torch.bfloat16
+        and buf_u.dtype == torch.bfloat16
         and get_gfx_runtime() == "gfx950"
     ):
         _replayssm_mm3_fwd_kernel[(N * HV,)](

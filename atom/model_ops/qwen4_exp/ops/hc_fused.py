@@ -489,15 +489,17 @@ def _hc_dgemm_finalize_kernel(
     tl.store(gate_ptr + row * R + cols, (x * tl.sigmoid(x)).to(dt), mask=cols < R)
 
 
+def hc_down_silu_fits(k, ks=16, bk=128):
+    """Whether `hc_down_silu` takes a K of ``k`` (``hc * hidden``): ``ks`` chunks of whole ``bk`` tiles."""
+    return k % ks == 0 and (k // ks) % bk == 0
+
+
 def hc_down_silu(normed, w_cat, rank, hc, ks=16, bm=64, bn=128, bk=128, num_warps=8):
     """Returns (d [M, NOUT] bf16, gate = scaled_silu(d[:, :rank], hc) [M, rank] bf16)."""
     m, k = normed.shape
     nout = w_cat.shape[0]
     assert (
-        k % ks == 0
-        and (k // ks) % bk == 0
-        and normed.stride(1) == 1
-        and w_cat.is_contiguous()
+        hc_down_silu_fits(k, ks, bk) and normed.stride(1) == 1 and w_cat.is_contiguous()
     )
     part = torch.empty((ks, m, nout), dtype=torch.float32, device=normed.device)
     _hc_dgemm_splitk_kernel[(triton.cdiv(nout, bn), ks, triton.cdiv(m, bm))](

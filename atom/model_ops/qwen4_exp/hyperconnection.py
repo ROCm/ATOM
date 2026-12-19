@@ -35,6 +35,7 @@ from atom.model_ops.qwen4_exp.ops.gated import (
 from atom.model_ops.qwen4_exp.ops.hc_fused import (
     hc_combine_norm,
     hc_down_silu,
+    hc_down_silu_fits,
     hc_gated_mean,
     hc_gated_mean_quant,
     hc_row_chunks,
@@ -80,6 +81,17 @@ def _is_gfx950() -> bool:
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     return get_gfx_runtime() == "gfx950"
+
+
+def use_hc_splitk(rows: int, k: int) -> bool:
+    """Whether a hyper-connection of ``rows`` rows over ``k`` = hc * hidden inputs takes
+    `hc_down_silu` (a K it cannot tile, e.g. hidden 2304 with hc 4, keeps the GEMM)."""
+    return (
+        _HC_SPLITK
+        and HC_SPLITK_ROWS[0] <= rows <= HC_SPLITK_ROWS[1]
+        and hc_down_silu_fits(k)
+        and _is_gfx950()
+    )
 
 
 class Qwen4ExpGroupedRMSNorm(nn.Module):
@@ -281,11 +293,7 @@ class Qwen4ExpHyperConnection(nn.Module):
             h_out=h_out,
         )
         rank = self.fused_rank
-        if (
-            _HC_SPLITK
-            and HC_SPLITK_ROWS[0] <= hyper_input.shape[0] <= HC_SPLITK_ROWS[1]
-            and _is_gfx950()
-        ):
+        if use_hc_splitk(hyper_input.shape[0], normed.shape[1]):
             d, gate = hc_down_silu(normed, self.fused_w_cat, rank, self.hc_count)
         else:
             d = tgemm.mm(normed, self.fused_w_cat, otype=normed.dtype)
