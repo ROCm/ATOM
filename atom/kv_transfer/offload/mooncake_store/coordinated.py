@@ -54,7 +54,7 @@ import logging
 import math
 import os
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
@@ -77,7 +77,10 @@ _ANCESTOR_CHUNKS = 64
 # The cold zone (`ATOM_STORE_COLD_ZONE_S`): at least this many chunks, and the
 # eviction rate it is sized by, smoothed over about this many seconds.
 _ZONE_MIN_CHUNKS = 64
-_ZONE_RATE_S = 30.0
+_ZONE_RATE_S = 20.0
+# The zone covers at most this share of the free cached blocks: the rest of
+# the LRU is not about to be evicted.
+_ZONE_MAX_FREE = 0.5
 # Most of the KV pool the write-backs in flight may claim (their late saves
 # hold their blocks until the store terminal).
 _WRITE_CLAIM_FRACTION = 0.25
@@ -173,7 +176,8 @@ class CoordinatedStoreMixin:
         zone_s = float(envs.ATOM_STORE_COLD_ZONE_S)
         self._coord_zone_s = zone_s if zone_s > 0 else None
         self._coord_zone_rate = 0.0
-        self._coord_zone_seen: tuple[float, int] | None = None
+        # (time, the pool's blocks_evicted) over the last `_ZONE_RATE_S`.
+        self._coord_zone_samples: deque = deque()
         self._coord_zone_size = 0
         self.coordinator_stats: Counter = Counter()
         if self._block_manager is not None:
@@ -399,34 +403,40 @@ class CoordinatedStoreMixin:
 
     def _coord_zone_blocks(self, now: float) -> int | None:
         """The cold zone's size in blocks: `ATOM_STORE_COLD_ZONE_S` of HBM
-        evictions at the rate measured (up at once, down smoothed over
-        `_ZONE_RATE_S`), at least `_ZONE_MIN_CHUNKS` chunks. None: the zone
-        is off.
+        evictions at the mean rate of the last `_ZONE_RATE_S`, at least
+        `_ZONE_MIN_CHUNKS` chunks, at most `_ZONE_MAX_FREE` of the free cached
+        blocks. None: the zone is off.
 
         Its chunks are written back unpinned: sized to cover a write's
         latency, the zone lets a write land before its blocks are evicted.
-        One that does not is counted (`evicted_unwritten`)."""
+        One that does not is counted (`evicted_unwritten`). A mean, not a
+        peak: one admission allocates hundreds of blocks in a step, and a
+        zone that followed such bursts (v18y: 4.5-5.8k blocks/s read, ~800
+        real) outgrew the pool, turned every held chunk cold and granted
+        writes for all of them."""
         if self._coord_zone_s is None:
             return None
         kv = self._block_manager.kv
         evicted = int(getattr(kv, "blocks_evicted", 0))
-        seen = self._coord_zone_seen
-        if seen is not None and now > seen[0]:
-            rate = (evicted - seen[1]) / (now - seen[0])
-            if rate > self._coord_zone_rate:
-                # Up at once: a zone sized for the past rate lets the first
-                # seconds of a faster eviction take chunks before their write
-                # (v18z: the zone grew from 128 blocks as evictions began).
-                self._coord_zone_rate = rate
-            else:
-                weight = min(1.0, (now - seen[0]) / _ZONE_RATE_S)
-                self._coord_zone_rate += weight * (rate - self._coord_zone_rate)
-        self._coord_zone_seen = (now, evicted)
+        samples = self._coord_zone_samples
+        if samples and (now < samples[-1][0] or evicted < samples[-1][1]):
+            samples.clear()  # another clock, or a reset counter: start over
+        samples.append((now, evicted))
+        while len(samples) > 2 and now - samples[1][0] >= _ZONE_RATE_S:
+            samples.popleft()
+        span = now - samples[0][0]
+        if span > 0:
+            self._coord_zone_rate = (evicted - samples[0][1]) / span
         per_chunk = int(self.chunk_size) // int(self.virtual_block_size)
         size = max(
             _ZONE_MIN_CHUNKS * per_chunk,
             math.ceil(self._coord_zone_rate * self._coord_zone_s),
         )
+        free = getattr(kv, "num_cached_free", None)
+        if free is not None:
+            size = min(
+                size, max(_ZONE_MIN_CHUNKS * per_chunk, int(free() * _ZONE_MAX_FREE))
+            )
         self._coord_zone_size = size
         return size
 

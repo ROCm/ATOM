@@ -224,6 +224,10 @@ class BlockPool(KVBlockPool):
                     return released
         return None
 
+    def num_cached_free(self) -> int:
+        """Free blocks still holding indexed content (stale entries count)."""
+        return len(self._cached) + len(self._protected)
+
     def coldest_cached_ids(
         self, fraction: float, count: int | None = None
     ) -> dict[int, None]:

@@ -20,7 +20,11 @@ from test_mooncake_store_incremental import (  # noqa: F401  # fixtures
     aiter_arch,
 )
 from test_mooncake_store_incremental import incremental_env as _incr_env  # noqa: F401
-from test_mooncake_store_offload import _quiescent
+from test_mooncake_store_offload import (  # noqa: F401  # fixtures
+    _quiescent,
+    cluster,
+    make_worker,
+)
 
 from atom.kv_transfer.offload.kv_store.keys import chunk_digest
 from atom.kv_transfer.offload.mooncake_store import coordinated as coordinated_mod
@@ -2062,12 +2066,63 @@ def test_the_write_backs_in_flight_claim_at_most_their_share_of_the_pool(
     assert len(_saves(p0.build_connector_meta())) == 1  # then the other
 
 
-def test_the_cold_zone_follows_a_rising_eviction_rate_at_once(cold_zone):
+def test_the_cold_zone_is_a_windowed_mean_under_its_free_lru_cap(cold_zone):
+    """Admission evicts in bursts (one admission: hundreds of blocks in a
+    step). The zone follows the mean over the last 20 s, not a burst (v18y:
+    a burst-held rate grew the zone past the pool), and never covers more
+    than half the free cached blocks."""
     hub = Hub(["p0"], FakeStore())
     p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
-    m0.kv.blocks_evicted = 0
-    p0._coord_zone_blocks(100.0)
-    m0.kv.blocks_evicted = 900
-    assert p0._coord_zone_blocks(101.0) == 900 * 10  # 900/s at once, x 10 s
-    m0.kv.blocks_evicted = 900  # nothing more: down slowly
-    assert 0 < p0._coord_zone_blocks(102.0) < 9000
+    kv = m0.kv
+    kv.blocks_evicted = 0
+    sizes = []
+    now = 100.0
+    for burst in range(8):  # 800 blocks every 10 s, nothing between
+        for _ in range(20):
+            now += 0.5
+            sizes.append(p0._coord_zone_blocks(now))
+        kv.blocks_evicted += 800
+    real = 80.0  # blocks/s
+    kv.num_cached_free = lambda: 10**6
+    now += 0.5
+    size = p0._coord_zone_blocks(now)
+    assert abs(p0._coord_zone_rate - real) < 0.25 * real
+    assert size < 2 * real * 10  # never a burst's 1600/s x 10 s
+    assert max(sizes) == 64 * 2  # the floor: this pool's free LRU is tiny
+    kv.num_cached_free = lambda: 1000
+    assert p0._coord_zone_blocks(now + 0.5) == 500  # half the free LRU
+
+
+def test_parallel_write_back_runs_complete_on_the_offload_worker(
+    cold_zone, make_worker, cluster  # noqa: F811
+):
+    """Two runs of one request, each under its own (negative-id) source,
+    through the real save path of the Store worker: both put their chunks,
+    both report, and the member counts all four written."""
+    from test_mooncake_store_offload import MASTER
+
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    worker, _gpu = make_worker(namespace=p0._namespace, save_slots=32)
+    seq = _finish(p0, m0, list(range(64)))
+    for digest in _digests(seq, 0, 2) + _digests(seq, 4, 6):
+        p0._coord_to_write[digest] = True
+    saves = _saves(p0.build_connector_meta())
+    assert len(saves) == 2 and all(s.req_id < 0 for s in saves)
+    for request in saves:
+        worker._do_save_req(request, producer_event="fence")
+    output = worker.get_finished()
+    assert output.finished_saving == {s.save_operation for s in saves}
+    for completion in output.connector_completions:
+        p0.connector_completion(completion)
+    for blocks in p0.take_source_safe_releases():
+        m0.free_leased_blocks(blocks)
+    written = (
+        p0.coordinator_stats["written"] + p0.coordinator_stats["written_unverified"]
+    )
+    assert written == 4 and not p0._coord_writing
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    stored = cluster.objects[MASTER]
+    for index in (0, 1, 4, 5):
+        digest = chunk_digest(hashes, index).hex()
+        assert any(key.endswith(digest) for key in stored)
