@@ -18,7 +18,6 @@ back gracefully if compilation is unavailable.
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from typing import Any
 
@@ -33,8 +32,6 @@ V41_VOCAB_SIZE = 129280
 
 _EXT_LOCK = threading.Lock()
 _EXT_MOD: Any = None  # None = uninitialized, False = failed/unavailable, module = ready
-_SEED_LOCK = threading.Lock()
-_SEED_STATE = int.from_bytes(os.urandom(4), "little") | 1
 
 _HIP_SRC = r"""
 #include <hip/hip_runtime.h>
@@ -107,6 +104,15 @@ __device__ __forceinline__ float gfx1250_uniform01(uint32_t seed, uint64_t count
     return (static_cast<float>(rbits >> 8) + 0.5f) * (1.0f / 16777216.0f);
 }
 
+// Map log-gap to [0, NUM_BINS - 1] safely in float BEFORE static_cast<int>.
+// Prevents UB / negative wrap on +inf, NaN, or huge gaps (-inf logits / tiny temp).
+__device__ __forceinline__ int gap_to_bin(float gap) {
+    constexpr int NUM_BINS = 256;
+    return (gap <= 0.0f)
+        ? 0
+        : ((!(gap < 21.25f)) ? (NUM_BINS - 1) : (1 + static_cast<int>(gap * 12.0f)));
+}
+
 // ============================================================================
 // Zero-Materialization 1-Pass Online-Softmax + Exact Top-K/Top-P Sampler
 // (gfx1250, V=129280, L2-streaming 0-spill / 20B-scratch revision).
@@ -117,14 +123,11 @@ __device__ __forceinline__ float gfx1250_uniform01(uint32_t seed, uint64_t count
 __global__ __launch_bounds__(1024, 1)
 void c3_zero_mat_online_softmax_sample_v129280_kernel(
     const bf16* __restrict__ logits,          // [M_rows, 129280] BF16
-    const float* __restrict__ temperatures,   // [B] or [M_rows]
-    const int32_t* __restrict__ top_ks,       // optional [B] / [M_rows] / [1] (<=0 disabled)
-    const float* __restrict__ top_ps,         // optional [B] / [M_rows] / [1] (>=1.0 disabled)
-    const int32_t* __restrict__ draft_ids,    // optional [M_rows] (-1 if bonus)
-    int32_t* __restrict__ sampled_ids,        // [M_rows] sampled token id
-    float* __restrict__ draft_target_probs,   // optional [M_rows] filtered p_target(draft_id)
+    const float* __restrict__ temperatures,   // [M_rows]
+    const int32_t* __restrict__ top_ks,       // optional [M_rows] / [1] (<=0 disabled)
+    const float* __restrict__ top_ps,         // optional [M_rows] / [1] (>=1.0 disabled)
+    int32_t* __restrict__ sampled_ids,        // [M_rows] sampled token id (-1 on EDGE_CAP overflow)
     int M_rows,
-    int rows_per_req,
     int32_t top_k_scalar,
     float top_p_scalar,
     int top_k_stride,
@@ -149,28 +152,28 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
     __shared__ float s_edge_prob[EDGE_CAP];
     __shared__ int32_t s_edge_id[EDGE_CAP];
     __shared__ uint32_t s_edge_len;
-    __shared__ float s_scalars[8];   // row_max, inv_Z, tau_prob, draft_p, rem_p, strict_mass, kept_norm_inv
+    __shared__ float s_scalars[8];   // row_max, inv_Z, tau_prob, rem_p, strict_mass, kept_norm_inv
     __shared__ int32_t s_ints[8];    // raw_argmax, cut_bin, rem_k, tie_max_id
 
     const int row = blockIdx.x;
     if (row >= M_rows) return;
 
-    const int req_idx = (rows_per_req > 1) ? (row / rows_per_req) : row;
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    const float temp = temperatures[req_idx];
+    const float temp = temperatures[row];
     const bool is_greedy = (temp <= greedy_eps);
     const float inv_temp = 1.0f / fmaxf(temp, greedy_eps);
-    const int32_t req_topk = (top_ks != nullptr) ? top_ks[req_idx * top_k_stride] : top_k_scalar;
-    const float req_topp   = (top_ps != nullptr) ? top_ps[req_idx * top_p_stride] : top_p_scalar;
-    const int32_t draft_id = (draft_ids != nullptr) ? draft_ids[row] : -1;
+    const int32_t req_topk = (top_ks != nullptr) ? top_ks[row * top_k_stride] : top_k_scalar;
+    const float req_topp   = (top_ps != nullptr) ? top_ps[row * top_p_stride] : top_p_scalar;
 
     // 1. Vectorized 128-bit HBM read of 129,280 BF16 logits (online softmax + raw argmax).
-    float m_local = -FLT_MAX;
+    //    Initialize with -HUGE_VALF (-INFINITY) so an all--inf row yields token 0,
+    //    not 2147483647, and guard (-inf) - (-inf) in online softmax updates.
+    float m_local = -HUGE_VALF;
     float d_local = 0.0f;
-    float raw_max = -FLT_MAX;
+    float raw_max = -HUGE_VALF;
     int32_t raw_id = 2147483647;
 
     const bf16* row_ptr = logits + static_cast<int64_t>(row) * V;
@@ -189,9 +192,12 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
                     raw_id = vid;
                 }
                 float sc = raw * inv_temp;
-                float m_new = fmaxf(m_local, sc);
-                d_local = d_local * __expf(m_local - m_new) + __expf(sc - m_new);
-                m_local = m_new;
+                if (sc > -HUGE_VALF) {
+                    float m_new = fmaxf(m_local, sc);
+                    float scale = (m_local == m_new) ? 1.0f : __expf(m_local - m_new);
+                    d_local = d_local * scale + __expf(sc - m_new);
+                    m_local = m_new;
+                }
             }
         }
     }
@@ -208,7 +214,9 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
         float other_m = __shfl_xor(m_local, offset, 32);
         float other_d = __shfl_xor(d_local, offset, 32);
         float m_comb = fmaxf(m_local, other_m);
-        d_local = d_local * __expf(m_local - m_comb) + other_d * __expf(other_m - m_comb);
+        float s1 = (m_local == m_comb) ? 1.0f : __expf(m_local - m_comb);
+        float s2 = (other_m == m_comb) ? 1.0f : __expf(other_m - m_comb);
+        d_local = d_local * s1 + other_d * s2;
         m_local = m_comb;
     }
 
@@ -224,14 +232,13 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
     }
     if (tid == 0) {
         s_edge_len = 0u;
-        s_scalars[3] = 0.0f; // draft_p
     }
     __syncthreads();
 
     if (tid < 32) {
-        float r_val = (tid < NUM_WARPS) ? s_warp_raw_val[tid] : -FLT_MAX;
+        float r_val = (tid < NUM_WARPS) ? s_warp_raw_val[tid] : -HUGE_VALF;
         int32_t r_id = (tid < NUM_WARPS) ? s_warp_raw_id[tid] : 2147483647;
-        float m_w = (tid < NUM_WARPS) ? s_warp_max[tid] : -FLT_MAX;
+        float m_w = (tid < NUM_WARPS) ? s_warp_max[tid] : -HUGE_VALF;
         float d_w = (tid < NUM_WARPS) ? s_warp_sum[tid] : 0.0f;
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -244,13 +251,15 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
             float om = __shfl_xor(m_w, offset, 32);
             float od = __shfl_xor(d_w, offset, 32);
             float mc = fmaxf(m_w, om);
-            d_w = d_w * __expf(m_w - mc) + od * __expf(om - mc);
+            float s1 = (m_w == mc) ? 1.0f : __expf(m_w - mc);
+            float s2 = (om == mc) ? 1.0f : __expf(om - mc);
+            d_w = d_w * s1 + od * s2;
             m_w = mc;
         }
         if (tid == 0) {
-            s_ints[0]    = r_id;
+            s_ints[0]    = (r_id < V) ? r_id : 0;
             s_scalars[0] = m_w;
-            s_scalars[1] = 1.0f / d_w;
+            s_scalars[1] = (d_w > 0.0f) ? (1.0f / d_w) : 0.0f;
         }
     }
     __syncthreads();
@@ -258,11 +267,7 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
     // Greedy fastpath: lowest-id argmax tie-break.
     if (is_greedy) {
         if (tid == 0) {
-            int32_t win = s_ints[0];
-            sampled_ids[row] = win;
-            if (draft_target_probs != nullptr) {
-                draft_target_probs[row] = (draft_id == win) ? 1.0f : 0.0f;
-            }
+            sampled_ids[row] = s_ints[0];
         }
         return;
     }
@@ -287,8 +292,8 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
                 for (int j = 0; j < 8; ++j) {
                     float sc = __bfloat162float(v_cur.v[j]) * inv_temp;
                     float gap = row_max - sc;
-                    float p = __expf(-gap) * inv_Z;
-                    int bin = (gap <= 0.0f) ? 0 : (1 + static_cast<int>(gap * 12.0f));
+                    float p = (sc > -HUGE_VALF) ? (__expf(-gap) * inv_Z) : 0.0f;
+                    int bin = gap_to_bin(gap);
                     if (bin < NUM_BINS - 1) {
                         atomicAdd(&s_hist_cnt[bin], 1u);
                         atomicAdd(&s_hist_mass[bin], p);
@@ -329,8 +334,8 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
             }
             s_ints[1]    = cut_bin;
             s_ints[2]    = static_cast<int32_t>(rem_k);
-            s_scalars[4] = rem_p;
-            s_scalars[5] = cum_m; // strict mass above cut_bin
+            s_scalars[3] = rem_p;
+            s_scalars[4] = cum_m; // strict mass above cut_bin
         }
         __syncthreads();
 
@@ -345,12 +350,11 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
                 for (int j = 0; j < 8; ++j) {
                     float sc = __bfloat162float(v_cur.v[j]) * inv_temp;
                     float gap = row_max - sc;
-                    int bin = (gap <= 0.0f) ? 0 : (1 + static_cast<int>(gap * 12.0f));
-                    if (bin >= NUM_BINS) bin = NUM_BINS - 1;
+                    int bin = gap_to_bin(gap);
                     if (bin == cut_bin) {
                         uint32_t pos = atomicAdd(&s_edge_len, 1u);
                         if (pos < EDGE_CAP) {
-                            s_edge_prob[pos] = __expf(-gap) * inv_Z;
+                            s_edge_prob[pos] = (sc > -HUGE_VALF) ? (__expf(-gap) * inv_Z) : 0.0f;
                             s_edge_id[pos]   = col_base + j;
                         }
                     }
@@ -359,8 +363,17 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
         }
         __syncthreads();
 
+        // Never silently drop excess boundary items when s_edge_len > EDGE_CAP:
+        // emit sentinel -1 so the caller falls back to the exact sampler path.
+        if (s_edge_len > static_cast<uint32_t>(EDGE_CAP)) {
+            if (tid == 0) {
+                sampled_ids[row] = -1;
+            }
+            return;
+        }
+
         // Parallel bitonic sort of boundary items in LDS (n_edge <= EDGE_CAP).
-        const int n_edge = static_cast<int>(min(s_edge_len, static_cast<uint32_t>(EDGE_CAP)));
+        const int n_edge = static_cast<int>(s_edge_len);
         int pow2 = 1;
         while (pow2 < n_edge) pow2 <<= 1;
         for (int i = tid; i < pow2; i += BLOCK_THREADS) {
@@ -392,8 +405,8 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
 
         if (tid == 0) {
             int rem_k = s_ints[2];
-            float rem_p = s_scalars[4];
-            float strict_mass = s_scalars[5];
+            float rem_p = s_scalars[3];
+            float strict_mass = s_scalars[4];
             int take_edge = min(rem_k, n_edge);
             float edge_mass = 0.0f;
             if (req_topp < 1.0f) {
@@ -419,17 +432,16 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
                 s_ints[3]    = -1;
             }
             float total_kept_mass = strict_mass + edge_mass;
-            s_scalars[6] = (total_kept_mass > 0.0f) ? (1.0f / total_kept_mass) : 1.0f;
+            s_scalars[5] = (total_kept_mass > 0.0f) ? (1.0f / total_kept_mass) : 1.0f;
         }
         __syncthreads();
 
         tau_prob      = s_scalars[2];
         tie_max_id    = s_ints[3];
-        kept_norm_inv = s_scalars[6];
+        kept_norm_inv = s_scalars[5];
     }
 
-    // 3. Final L2-streaming pass: exponential race over filtered target distribution
-    //    and optional extraction of filtered p_target(draft_id).
+    // 3. Final L2-streaming pass: exponential race over filtered target distribution.
     const int cut_bin_final = need_filter ? s_ints[1] : NUM_BINS;
     float best_key = -1.0f;
     int32_t best_id = s_ints[0];
@@ -444,11 +456,10 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
                 int32_t vid = col_base + j;
                 float sc = __bfloat162float(v_cur.v[j]) * inv_temp;
                 float gap = row_max - sc;
-                float p = __expf(-gap) * inv_Z;
+                float p = (sc > -HUGE_VALF) ? (__expf(-gap) * inv_Z) : 0.0f;
                 bool keep = true;
                 if (need_filter) {
-                    int bin = (gap <= 0.0f) ? 0 : (1 + static_cast<int>(gap * 12.0f));
-                    if (bin >= NUM_BINS) bin = NUM_BINS - 1;
+                    int bin = gap_to_bin(gap);
                     if (bin < cut_bin_final) {
                         keep = true;
                     } else if (bin > cut_bin_final) {
@@ -458,9 +469,6 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
                     }
                 }
                 float p_filt = keep ? (p * kept_norm_inv) : 0.0f;
-                if (vid == draft_id && draft_target_probs != nullptr) {
-                    s_scalars[3] = p_filt;
-                }
                 if (p_filt > 0.0f) {
                     uint64_t ctr = static_cast<uint64_t>(row) * V + static_cast<uint64_t>(vid);
                     float u = gfx1250_uniform01(rng_seed, ctr, use_hw_prng);
@@ -504,9 +512,6 @@ void c3_zero_mat_online_softmax_sample_v129280_kernel(
         }
         if (tid == 0) {
             sampled_ids[row] = (bk > 0.0f) ? bi : s_ints[0];
-            if (draft_target_probs != nullptr) {
-                draft_target_probs[row] = s_scalars[3];
-            }
         }
     }
 }
@@ -518,10 +523,7 @@ void launch_zero_mat_online_softmax_sample(
     torch::Tensor temperatures,
     c10::optional<torch::Tensor> top_ks,
     c10::optional<torch::Tensor> top_ps,
-    c10::optional<torch::Tensor> draft_ids,
     torch::Tensor sampled_ids,
-    c10::optional<torch::Tensor> draft_target_probs,
-    int rows_per_req,
     int64_t top_k_scalar,
     double top_p_scalar,
     int top_k_stride,
@@ -539,11 +541,8 @@ void launch_zero_mat_online_softmax_sample(
         temperatures.data_ptr<float>(),
         top_ks.has_value() ? top_ks.value().data_ptr<int32_t>() : nullptr,
         top_ps.has_value() ? top_ps.value().data_ptr<float>() : nullptr,
-        draft_ids.has_value() ? draft_ids.value().data_ptr<int32_t>() : nullptr,
         sampled_ids.data_ptr<int32_t>(),
-        draft_target_probs.has_value() ? draft_target_probs.value().data_ptr<float>() : nullptr,
         M_rows,
-        rows_per_req,
         static_cast<int32_t>(top_k_scalar),
         static_cast<float>(top_p_scalar),
         top_k_stride,
@@ -561,10 +560,7 @@ void launch_zero_mat_online_softmax_sample(
     torch::Tensor temperatures,
     c10::optional<torch::Tensor> top_ks,
     c10::optional<torch::Tensor> top_ps,
-    c10::optional<torch::Tensor> draft_ids,
     torch::Tensor sampled_ids,
-    c10::optional<torch::Tensor> draft_target_probs,
-    int rows_per_req,
     int64_t top_k_scalar,
     double top_p_scalar,
     int top_k_stride,
@@ -576,14 +572,14 @@ void launch_zero_mat_online_softmax_sample(
 """
 
 
-def _next_rng_seed() -> int:
-    global _SEED_STATE
-    with _SEED_LOCK:
-        _SEED_STATE = (_SEED_STATE + 0x9E3779B9) & 0xFFFFFFFF
-        z = _SEED_STATE
-        z = ((z ^ (z >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
-        z = ((z ^ (z >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
-        return (z ^ (z >> 16)) & 0xFFFFFFFF
+def _next_rng_seed(device: torch.device | None = None) -> int:
+    """Derive a 32-bit seed from PyTorch's RNG state so `torch.manual_seed`
+    (and `torch.cuda.manual_seed`) control reproducibility without a private
+    `os.urandom` state or GPU synchronization."""
+    seed = int(torch.randint(0, 1 << 32, (1,), dtype=torch.int64).item())
+    if device is not None and device.type == "cuda" and torch.cuda.is_available():
+        seed ^= int(torch.cuda.initial_seed()) & 0xFFFFFFFF
+    return seed & 0xFFFFFFFF
 
 
 def _load_extension() -> Any:
@@ -668,6 +664,8 @@ def can_use_fused_v41_sampler(
         return False
     if not envs._runs_on_gfx1250():
         return False
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return False
     if (
         not logits.is_cuda
         or logits.dim() != 2
@@ -695,9 +693,6 @@ def zero_mat_online_softmax_sample_v129280(
     top_ks: int | torch.Tensor | None = None,
     top_ps: float | torch.Tensor | None = None,
     *,
-    draft_ids: torch.Tensor | None = None,
-    draft_target_probs: torch.Tensor | None = None,
-    rows_per_req: int = 1,
     rng_seed: int | None = None,
     greedy_eps: float = SAMPLER_EPS,
     use_hw_prng: bool = True,
@@ -725,17 +720,18 @@ def zero_mat_online_softmax_sample_v129280(
         top_p_scalar = 1.0 if top_ps is None else float(top_ps)
         top_p_stride = 1
 
-    seed = _next_rng_seed() if rng_seed is None else (int(rng_seed) & 0xFFFFFFFF)
+    seed = (
+        _next_rng_seed(logits.device)
+        if rng_seed is None
+        else (int(rng_seed) & 0xFFFFFFFF)
+    )
     sampled_ids = torch.empty(logits.shape[0], dtype=torch.int32, device=logits.device)
     mod.launch_zero_mat_online_softmax_sample(
         logits,
         temperatures,
         top_k_tensor,
         top_p_tensor,
-        draft_ids,
         sampled_ids,
-        draft_target_probs,
-        rows_per_req,
         top_k_scalar,
         top_p_scalar,
         top_k_stride,
@@ -744,4 +740,6 @@ def zero_mat_online_softmax_sample_v129280(
         float(greedy_eps),
         bool(use_hw_prng),
     )
+    if bool((sampled_ids < 0).any().item()):
+        return None
     return sampled_ids

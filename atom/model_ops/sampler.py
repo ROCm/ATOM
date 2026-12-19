@@ -55,11 +55,11 @@ if _TRITON_AVAILABLE:
                 * inv_t
             )
             m_new = tl.maximum(m, tl.max(x, axis=0))
-            d = d * tl.exp(m - m_new) + tl.sum(
-                tl.where(mask, tl.exp(x - m_new), 0.0), axis=0
-            )
+            scale = tl.where(m == m_new, 1.0, tl.exp(m - m_new))
+            p_tile = tl.where(mask & (x > -float("inf")), tl.exp(x - m_new), 0.0)
+            d = d * scale + tl.sum(p_tile, axis=0)
             m = m_new
-        inv_d = 1.0 / d
+        inv_d = tl.where(d > 0.0, 1.0 / d, 0.0)
         for start in range(0, V, BLOCK_V):
             cols = start + tl.arange(0, BLOCK_V)
             mask = cols < V
@@ -71,7 +71,7 @@ if _TRITON_AVAILABLE:
                 ).to(tl.float32)
                 * inv_t
             )
-            p = tl.exp(x - m) * inv_d
+            p = tl.where(mask & (x > -float("inf")), tl.exp(x - m) * inv_d, 0.0)
             tl.store(probs_ptr + row * stride_p + cols, p, mask=mask)
 
 
@@ -110,6 +110,7 @@ def _fused_temp_softmax_fp32(
         num_stages=2,
     )
     return probs
+
 
 # Try to import aiter top-k/top-p sampling ops
 try:

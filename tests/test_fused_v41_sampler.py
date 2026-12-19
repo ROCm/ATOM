@@ -3,18 +3,20 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Unit tests for V4.1 zero-mat HIP sampler guards, Triton fallback, and DSpark confidence_head skip."""
 
+import inspect
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter_stub import stubbed_aiter
+from aiter_stub import atom_without_aiter
 
-from atom.model_ops.v4_kernels import fused_sampler_gfx1250 as v41_sampler
 from atom.utils import envs
 
-with stubbed_aiter():
-    from atom.model_ops import sampler as sampler_mod
-    from atom.models.deepseek_v41 import dspark as v41_dspark
+with atom_without_aiter() as load:
+    v41_sampler = load("atom.model_ops.v4_kernels.fused_sampler_gfx1250")
+    sampler_mod = load("atom.model_ops.sampler")
+    v41_dspark = load("atom.models.deepseek_v41.dspark")
 
 
 class _FakeCudaTensor:
@@ -61,7 +63,8 @@ class _FakeCudaTensor:
 
 def test_fused_v41_sampler_guards(monkeypatch):
     """Strict runtime guards enforce gfx1250, V=129280, BF16 contiguous logits,
-    float32 contiguous temperatures, valid filter shapes/dtypes, and keep_top_k_ties=False."""
+    float32 contiguous temperatures, valid filter shapes/dtypes, and keep_top_k_ties=False.
+    """
     monkeypatch.setattr(envs, "_runs_on_gfx1250", lambda: True)
     monkeypatch.setenv("ATOM_FUSED_V41_SAMPLER", "1")
     # Make isinstance(..., torch.Tensor) accept our lightweight CUDA stub for guard checks.
@@ -157,9 +160,7 @@ def test_sampler_dispatch_and_graceful_fallback(monkeypatch):
 
     # 1. HIP fastpath succeeds -> bypasses softmax and downstream aiter/native.
     sentinel = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
-    monkeypatch.setattr(
-        sampler_mod, "can_use_fused_v41_sampler", lambda *a, **kw: True
-    )
+    monkeypatch.setattr(sampler_mod, "can_use_fused_v41_sampler", lambda *a, **kw: True)
     monkeypatch.setattr(
         sampler_mod,
         "zero_mat_online_softmax_sample_v129280",
@@ -168,7 +169,9 @@ def test_sampler_dispatch_and_graceful_fallback(monkeypatch):
     monkeypatch.setattr(
         sampler_mod,
         "_fused_temp_softmax_fp32",
-        lambda *a, **kw: pytest.fail("should not run Triton fallback when HIP succeeds"),
+        lambda *a, **kw: pytest.fail(
+            "should not run Triton fallback when HIP succeeds"
+        ),
     )
     out = instance._topk_topp_sample(logits, temps, 5, 0.9)
     assert out is sentinel
@@ -191,7 +194,10 @@ def test_sampler_dispatch_and_graceful_fallback(monkeypatch):
     monkeypatch.setattr(
         instance,
         "_native_sample",
-        lambda probs, *a, **kw: (called.append("native"), torch.zeros(4, dtype=torch.int32))[1],
+        lambda probs, *a, **kw: (
+            called.append("native"),
+            torch.zeros(4, dtype=torch.int32),
+        )[1],
     )
     out2 = instance._topk_topp_sample(logits, temps, 5, 0.9)
     assert called == ["triton_softmax", "native"]
@@ -206,6 +212,132 @@ def test_hip_kernel_source_retains_splitmix64_and_current_stream():
     assert "0x9E3779B97F4A7C15ULL" in src
     assert "0xBF58476D1CE4E5B9ULL" in src
     assert "at::cuda::getCurrentCUDAStream()" in src
+
+
+def test_hip_kernel_source_float_clamp_neg_inf_and_edge_cap_overflow(monkeypatch):
+    """Verify float-domain gap clamp before static_cast<int>, -HUGE_VALF init
+    for all--inf rows, EDGE_CAP overflow sentinel -1 + host fallback, and
+    removal of dead parameters."""
+    src = v41_sampler._HIP_SRC
+    assert "!(gap < 21.25f)" in src
+    assert "gap_to_bin(gap)" in src
+    assert "raw_max = -HUGE_VALF" in src
+    assert "m_local = -HUGE_VALF" in src
+    assert "-FLT_MAX" not in src
+    assert "s_edge_len > static_cast<uint32_t>(EDGE_CAP)" in src
+    assert "sampled_ids[row] = -1;" in src
+    for dead in ("draft_ids", "draft_target_probs", "rows_per_req"):
+        assert dead not in src
+        assert (
+            dead
+            not in inspect.signature(
+                v41_sampler.zero_mat_online_softmax_sample_v129280
+            ).parameters
+        )
+
+    # Verify Python wrapper returns None (triggering exact fallback) when the
+    # kernel marks any row with sentinel -1 on EDGE_CAP overflow.
+    def _fake_launch(_logits, _temps, _ks, _ps, sampled_ids, *_args):
+        sampled_ids.copy_(torch.tensor([7, -1, 3], dtype=torch.int32))
+
+    monkeypatch.setattr(
+        v41_sampler,
+        "_load_extension",
+        lambda: SimpleNamespace(launch_zero_mat_online_softmax_sample=_fake_launch),
+    )
+    out = v41_sampler.zero_mat_online_softmax_sample_v129280(
+        torch.zeros(3, 129280, dtype=torch.bfloat16),
+        torch.ones(3, dtype=torch.float32),
+        50,
+        0.9,
+    )
+    assert out is None
+
+
+def test_triton_softmax_all_neg_inf_first_tile_no_nan():
+    """Verify Triton online-softmax guards (-inf) - (-inf) when the first tile
+    (0..BLOCK_V-1) is entirely -inf, matching PyTorch softmax with zero NaNs."""
+    sampler_src = Path(sampler_mod.__file__).read_text(encoding="utf-8")
+    assert "tl.where(m == m_new, 1.0, tl.exp(m - m_new))" in sampler_src
+    assert 'tl.where(mask & (x > -float("inf")), tl.exp(x - m_new), 0.0)' in sampler_src
+
+    # Execute the exact guarded tiled online-softmax recurrence on CPU tensors
+    # with an all--inf first tile (e.g. grammar-constrained masking) and an
+    # all--inf row.
+    block_v = 16
+    logits = torch.full((2, 32), -float("inf"), dtype=torch.float32)
+    logits[0, 18] = 2.0
+    logits[0, 25] = 1.0
+    temps = torch.tensor([0.5, 1.0], dtype=torch.float32)
+
+    out = torch.zeros_like(logits)
+    for row in range(logits.shape[0]):
+        inv_t = 1.0 / float(temps[row])
+        m = torch.tensor(-float("inf"))
+        d = torch.tensor(0.0)
+        for start in range(0, logits.shape[1], block_v):
+            x = logits[row, start : start + block_v] * inv_t
+            m_new = torch.maximum(m, x.max())
+            scale = torch.where(m == m_new, torch.tensor(1.0), torch.exp(m - m_new))
+            p_tile = torch.where(
+                x > -float("inf"), torch.exp(x - m_new), torch.tensor(0.0)
+            )
+            d = d * scale + p_tile.sum()
+            m = m_new
+        inv_d = torch.where(d > 0.0, 1.0 / d, torch.tensor(0.0))
+        for start in range(0, logits.shape[1], block_v):
+            x = logits[row, start : start + block_v] * inv_t
+            out[row, start : start + block_v] = torch.where(
+                x > -float("inf"), torch.exp(x - m) * inv_d, torch.tensor(0.0)
+            )
+
+    assert not torch.isnan(out).any()
+    expected_row0 = (logits[0] / temps[0]).softmax(dim=-1)
+    torch.testing.assert_close(out[0], expected_row0)
+    assert torch.equal(out[1], torch.zeros(32))
+
+
+def test_rng_seed_respects_torch_manual_seed():
+    """_next_rng_seed derives from PyTorch's generator instead of os.urandom."""
+    torch.manual_seed(12345)
+    seq1 = [v41_sampler._next_rng_seed() for _ in range(3)]
+    torch.manual_seed(12345)
+    seq2 = [v41_sampler._next_rng_seed() for _ in range(3)]
+    assert seq1 == seq2
+    assert len(set(seq1)) == 3
+
+
+def test_runs_on_gfx1250_matches_family_prefix(monkeypatch):
+    """_runs_on_gfx1250 matches gfx1250 family prefixes consistently with #4635."""
+    import sys
+    import types
+
+    fake_chip = types.ModuleType("aiter.jit.utils.chip_info")
+    fake_aiter = types.ModuleType("aiter")
+    fake_jit = types.ModuleType("aiter.jit")
+    fake_utils = types.ModuleType("aiter.jit.utils")
+    fake_aiter.jit = fake_jit
+    fake_jit.utils = fake_utils
+    fake_utils.chip_info = fake_chip
+
+    for mod_name, mod_obj in (
+        ("aiter", fake_aiter),
+        ("aiter.jit", fake_jit),
+        ("aiter.jit.utils", fake_utils),
+        ("aiter.jit.utils.chip_info", fake_chip),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    for arch, expected in (
+        ("gfx1250", True),
+        ("gfx1250a0", True),
+        ("gfx1250-strict", True),
+        ("gfx950", False),
+    ):
+        envs._runs_on_gfx1250.cache_clear()
+        fake_chip.get_gfx_runtime = lambda a=arch: a
+        assert envs._runs_on_gfx1250() is expected
+    envs._runs_on_gfx1250.cache_clear()
 
 
 @pytest.mark.parametrize("reads_confidence", [False, True])
@@ -262,14 +394,18 @@ def test_dspark_head_and_sample_sharded_skips_unused_confidence_head(
     seen = {}
     conf_calls = []
 
-    def _fake_pick(markov, base_logits, anchor_ids, vocab_start, group, *, keep_embeds=True):
+    def _fake_pick(
+        markov, base_logits, anchor_ids, vocab_start, group, *, keep_embeds=True
+    ):
         seen["keep_embeds"] = keep_embeds
         return expected_ids, (torch.zeros(B, T, 4) if keep_embeds else None)
 
     monkeypatch.setattr(v41_dspark, "_markov_pick_block", _fake_pick)
     monkeypatch.setattr(v41_dspark, "get_tp_group", lambda: object())
     monkeypatch.setattr(
-        v41_dspark, "tgemm", SimpleNamespace(mm=lambda x, w: torch.zeros(x.shape[0], V_SHARD))
+        v41_dspark,
+        "tgemm",
+        SimpleNamespace(mm=lambda x, w: torch.zeros(x.shape[0], V_SHARD)),
     )
 
     model = SimpleNamespace(
@@ -278,7 +414,10 @@ def test_dspark_head_and_sample_sharded_skips_unused_confidence_head(
         mtp=[
             SimpleNamespace(
                 markov_head=object(),
-                confidence_head=lambda hc, emb: (conf_calls.append(1), torch.ones(B, T))[1],
+                confidence_head=lambda hc, emb: (
+                    conf_calls.append(1),
+                    torch.ones(B, T),
+                )[1],
             )
         ],
     )

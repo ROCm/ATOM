@@ -93,12 +93,12 @@ def _runs_on_gfx950() -> bool:
 
 @functools.lru_cache(maxsize=1)
 def _runs_on_gfx1250() -> bool:
-    """The GPU this process runs on is MI455X (gfx1250); False where it cannot
-    tell (no aiter, no GPU)."""
+    """The GPU this process runs on is MI455X (gfx1250 family, including
+    gfx1250-strict); False where it cannot tell (no aiter, no GPU)."""
     try:
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        return get_gfx_runtime() == "gfx1250"
+        return str(get_gfx_runtime()).startswith("gfx1250")
     except Exception:  # noqa: BLE001
         return False
 
