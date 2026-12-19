@@ -1025,6 +1025,217 @@ class TestACallStillArrivingWhenTheStreamEnds:
         ).calls, "announced a call from a prefix that has not finished arriving"
 
 
+class TestMiniMaxNestedParameters:
+    """A parameter holding child elements is a tree, not a cut-off value.
+
+    `to_xml` in M3's chat template renders a dict as one element per key and a
+    list as `<item>` elements. Reading parameters flat cut a container to ""
+    and lifted every element inside it to a top-level argument, later ones
+    overwriting earlier ones.
+    """
+
+    NS = "]<]minimax[>["
+    TOOLS: ClassVar[list] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "create_tasks",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project": {"type": "string"},
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "priority": {"type": "integer"},
+                                    "tags": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    ]
+
+    def _call(self, *tags, close=True):
+        ns = self.NS
+        body = "".join(f"{ns}{t}" for t in tags)
+        end = f"{ns}</invoke>\n{ns}</tool_call>" if close else ""
+        return f'{ns}<tool_call>\n{ns}<invoke name="create_tasks">{body}{end}'
+
+    def _args(self, text, tools=None):
+        _, calls = parse_tool_calls(text, tools, MiniMaxParser)
+        assert len(calls) == 1
+        return json.loads(calls[0].function["arguments"])
+
+    # MiniMax-M3.1-Flash, /v1/completions at temperature 0.
+    CAPTURED = (
+        "<project>atlas",
+        "</project>",
+        "<tasks>",
+        "<item>",
+        "<title>fix login",
+        "</title>",
+        "<priority>1",
+        "</priority>",
+        "<tags>",
+        "<item>auth",
+        "</item>",
+        "<item>bug",
+        "</item>",
+        "</tags>",
+        "</item>",
+        "<item>",
+        "<title>write docs",
+        "</title>",
+        "<priority>3",
+        "</priority>",
+        "<tags>",
+        "<item>docs",
+        "</item>",
+        "</tags>",
+        "</item>",
+        "</tasks>",
+    )
+    EXPECTED: ClassVar[dict] = {
+        "project": "atlas",
+        "tasks": [
+            {"title": "fix login", "priority": 1, "tags": ["auth", "bug"]},
+            {"title": "write docs", "priority": 3, "tags": ["docs"]},
+        ],
+    }
+
+    def test_a_captured_m3_call_parses_by_schema(self):
+        assert self._args(self._call(*self.CAPTURED), self.TOOLS) == self.EXPECTED
+
+    @pytest.mark.parametrize("size", [1, 7, 4096])
+    def test_streaming_gives_the_same_arguments(self, size):
+        text = self._call(*self.CAPTURED)
+        parser = ToolCallStreamParser(tools=self.TOOLS, parser_cls=MiniMaxParser)
+        events = []
+        for i in range(0, len(text), size):
+            events += parser.process(text[i : i + size])
+        events += parser.flush()
+        args = "".join(
+            d["function"]["arguments"] for k, d in events if k == "tool_call_args"
+        )
+        assert json.loads(args) == self.EXPECTED
+
+    def test_a_nested_object_without_schema_keeps_leaves_as_text(self):
+        text = self._call(
+            "<where>", "<city>Paris", "</city>", "<zip>75001", "</zip>", "</where>"
+        )
+        assert self._args(text) == {"where": {"city": "Paris", "zip": "75001"}}
+
+    def test_a_repeated_name_collects_into_a_list(self):
+        text = self._call(
+            "<filters>", "<tag>a", "</tag>", "<tag>b", "</tag>", "<tag>c", "</tag>",
+            "</filters>",
+        )  # fmt: skip
+        assert self._args(text) == {"filters": {"tag": ["a", "b", "c"]}}
+
+    def test_mixed_text_goes_under_a_reserved_field(self):
+        text = self._call("<note>hello ", "<b>world", "</b>", "</note>")
+        assert self._args(text) == {"note": {"b": "world", "$text": "hello "}}
+        text = self._call("<note>hi", "<$text>x", "</$text>", "</note>")
+        assert self._args(text) == {"note": {"$text": "x", "$$text": "hi"}}
+
+    def test_an_empty_array_element_is_an_empty_list(self):
+        text = self._call("<project>atlas", "</project>", "<tasks>", "</tasks>")
+        assert self._args(text, self.TOOLS) == {"project": "atlas", "tasks": []}
+
+    def test_a_call_cut_inside_a_nested_parameter_keeps_what_arrived(self):
+        text = self._call(*self.CAPTURED, close=False)
+        text = text[: text.index("write docs") + len("write")]
+        assert self._args(text, self.TOOLS) == {
+            "project": "atlas",
+            "tasks": [
+                {"title": "fix login", "priority": 1, "tags": ["auth", "bug"]},
+                {"title": "write"},
+            ],
+        }
+
+    def test_a_too_deep_parameter_is_dropped(self):
+        deep = ["<a>"] * 128 + ["<a>x"] + ["</a>"] * 129
+        text = self._call("<project>atlas", "</project>", *deep)
+        assert self._args(text) == {"project": "atlas"}
+
+    def test_a_flat_call_is_unchanged(self):
+        text = self._call(
+            "<project>atlas", "</project>", "<count>3", "</count>", "<q>a < b", "</q>"
+        )
+        assert self._args(text) == {"project": "atlas", "count": 3, "q": "a < b"}
+
+
+class TestMiniMaxLeafTypesAgreeOnBothPaths:
+    """A leaf's types are resolved one way at the top level and nested inside
+    an object: `type` as a name or a list, `enum` values, `anyOf`/`oneOf`/
+    `allOf` alternatives, `string` when none -- as vLLM and atomesh read them.
+    A list `type` used to keep the top-level value a string while the nested
+    one was JSON-inferred, and an `anyOf` [string, null] turned "02139" into
+    2139."""
+
+    NS = "]<]minimax[>["
+
+    def _both(self, leaf: dict, value: str) -> tuple:
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "v": leaf,
+                            "o": {"type": "object", "properties": {"v": leaf}},
+                        },
+                    },
+                },
+            }
+        ]
+        ns = self.NS
+        text = (
+            f'{ns}<tool_call>{ns}<invoke name="f">'
+            f"{ns}<v>{value}{ns}</v>{ns}<o>{ns}<v>{value}{ns}</v>{ns}</o>"
+            f"{ns}</invoke>{ns}</tool_call>"
+        )
+        _, calls = parse_tool_calls(text, tools, MiniMaxParser)
+        args = json.loads(calls[0].function["arguments"])
+        return args["v"], args["o"]["v"]
+
+    def test_a_type_list(self):
+        assert self._both({"type": ["integer", "null"]}, "5") == (5, 5)
+        assert self._both({"type": ["integer", "null"]}, "null") == (None, None)
+
+    def test_an_enum_gives_its_values_type(self):
+        assert self._both({"enum": [1, 2, 3]}, "2") == (2, 2)
+        assert self._both({"enum": ["1", "2"]}, "2") == ("2", "2")
+
+    def test_an_any_of_string_or_null_keeps_a_zip_a_string(self):
+        leaf = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        assert self._both(leaf, "02139") == ("02139", "02139")
+        assert self._both(leaf, "12345") == ("12345", "12345")
+        assert self._both(leaf, "null") == (None, None)
+
+    def test_an_any_of_array_or_null(self):
+        leaf = {
+            "anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]
+        }
+        assert self._both(leaf, "[1, 2]") == ([1, 2], [1, 2])
+        # Read as an array, as a declared `type: array` is, not inferred.
+        assert self._both(leaf, "['a', 'b']") == (["a", "b"], ["a", "b"])
+        ns = self.NS
+        items = f"{ns}<item>1{ns}</item>{ns}<item>2{ns}</item>"
+        assert self._both(leaf, items) == ([1, 2], [1, 2])
+
+
 class TestTheAnswerAheadOfACallThatWasCutOff:
     """DSML anchored a truncated `<invoke>` at the region's start.
 

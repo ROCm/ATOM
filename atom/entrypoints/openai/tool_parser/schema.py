@@ -26,7 +26,12 @@ class ParamTypes(dict):
     difference between a 0.12 ms and a 1.28 ms streamed call. Carrying the
     built mapping in place of the list it came from makes the rebuild a type
     check. The subclass is the tag -- a plain dict could be a caller's tools.
+
+    ``schemas`` keeps each tool's whole ``parameters`` schema, for a format
+    whose values nest (MiniMax-M3) and so needs more than the top-level types.
     """
+
+    schemas: dict[str, dict]
 
 
 def build_param_types(tools: list | None) -> dict[str, dict[str, Any]]:
@@ -39,6 +44,7 @@ def build_param_types(tools: list | None) -> dict[str, dict[str, Any]]:
     if isinstance(tools, ParamTypes):
         return tools
     out: dict[str, dict[str, Any]] = {}
+    schemas: dict[str, dict] = {}
     for tool in tools or []:
         if not isinstance(tool, dict):
             continue
@@ -51,11 +57,15 @@ def build_param_types(tools: list | None) -> dict[str, dict[str, Any]]:
             continue
         schema = fn.get("parameters") or fn.get("input_schema") or {}
         props = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(schema, dict):
+            schemas[name] = schema
         out[name] = {
             k: (v.get("type") if isinstance(v, dict) else None)
             for k, v in (props or {}).items()
         }
-    return ParamTypes(out)
+    built = ParamTypes(out)
+    built.schemas = schemas
+    return built
 
 
 def coerce_param_value(value: str, ptype: Any) -> Any:
@@ -104,3 +114,51 @@ def coerce_json_or_raw(value: str, ptype: Any) -> Any:
         return json.loads(s)
     except (ValueError, TypeError):
         return v
+
+
+_JSON_TYPES = {type(None): "null", bool: "boolean", int: "integer", float: "number"}
+_JSON_TYPES.update({str: "string", list: "array", dict: "object"})
+# vLLM's order for a value whose schema admits several types.
+_TYPE_ORDER = {"integer": int, "number": (int, float), "boolean": bool}
+_TYPE_ORDER.update({"object": dict, "array": list})
+
+
+def schema_types(schema: Any) -> list[str]:
+    """The JSON types `schema` admits, as vLLM's `extract_types_from_schema`
+    reads them: its `type` (a name or a list), its `enum` values' and its
+    `anyOf`/`oneOf`/`allOf` alternatives'; ``["string"]`` when none."""
+    types: list[str] = []
+
+    def collect(s: Any) -> None:
+        if not isinstance(s, dict):
+            return
+        t = s.get("type")
+        types.extend([t] if isinstance(t, str) else t if isinstance(t, list) else ())
+        for v in s.get("enum") or ():
+            types.append(_JSON_TYPES.get(type(v), "string"))
+        for field in ("anyOf", "oneOf", "allOf"):
+            for alt in s.get(field) or ():
+                collect(alt)
+
+    collect(schema)
+    return list(dict.fromkeys(t for t in types if isinstance(t, str))) or ["string"]
+
+
+def coerce_by_types(value: str, types: list[str]) -> Any:
+    """`value` as the first of `types` it reads as, in vLLM's order (null,
+    integer, number, boolean, object, array, string); inferred when none fits.
+    One type is :func:`coerce_json_or_raw` with that type, unchanged."""
+    if len(types) == 1:
+        return coerce_json_or_raw(value, types[0])
+    v = value.strip("\n")
+    if "null" in types and v.strip().lower() == "null":
+        return None
+    for t, py in _TYPE_ORDER.items():
+        if t in types:
+            got = coerce_param_value(v, t)
+            # coerce_param_value reads any text as a boolean; only true/false is one.
+            if isinstance(got, py) and (
+                t != "boolean" or v.strip().lower() in ("true", "false")
+            ):
+                return got
+    return v if "string" in types else coerce_json_or_raw(v, None)
