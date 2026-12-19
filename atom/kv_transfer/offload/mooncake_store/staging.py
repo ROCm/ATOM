@@ -96,8 +96,12 @@ class HostStagingRing:
         allocator: str = "hip",
         l2: bool = False,
         put_threads: int = 2,
+        verify_sample: int = 0,
     ) -> None:
         self.l2 = bool(l2)
+        # ATOM_STORE_STAGING_VERIFY_SAMPLE: every Nth settled put is read back
+        # into `scratch` (a slot kept out of use) and compared (0: off).
+        self.verify_sample = max(0, int(verify_sample))
         self.chunk_bytes = int(chunk_bytes)
         self.slot_stride = -(-self.chunk_bytes // _ALIGN) * _ALIGN
         per_mr = max(1, int(mr_bytes) // self.slot_stride)
@@ -150,6 +154,12 @@ class HostStagingRing:
         # Loads reading a slot (`reserve`): it is not reused meanwhile.
         self._readers: Counter = Counter()
         self._retired: set[int] = set()
+        self.scratch: Slot | None = None
+        if self.verify_sample and len(self._idle) > 1:
+            self.scratch = self._idle.popitem(last=True)[1]
+        self._scratch_lock = threading.Lock()
+        self._settled_puts = 0
+        self._verify_warned: set[str] = set()
         self._lock = threading.Lock()
         self.stats: Counter = Counter()
         # sid -> [puts outstanding, failure or None, closed, on_done].
@@ -319,6 +329,46 @@ class HostStagingRing:
                     entry[1] = failure
                 self.stats["puts"] += 1
             self._maybe_done(key)
+
+    # -- ATOM_STORE_STAGING_VERIFY_SAMPLE ----------------------------------------
+    def verify_due(self) -> bool:
+        """A put settled: whether it is one to read back."""
+        if not self.verify_sample or self.scratch is None:
+            return False
+        with self._lock:
+            self._settled_puts += 1
+            return self._settled_puts % self.verify_sample == 0
+
+    def verify(self, client: Any, key: str, slot: Slot, nbytes: int) -> None:
+        """Read `key` back from the Store into `scratch` and compare it with
+        `slot`, which still holds what was put (its put has not settled):
+        verify_ok, verify_mismatch (logged once a key), verify_skipped (the
+        scratch busy, or the get failed)."""
+        if not self._scratch_lock.acquire(timeout=1.0):  # another thread's
+            self.stats["verify_skipped"] += 1
+            return
+        try:
+            scratch = self.scratch
+            scratch.tensor.zero_()
+            try:
+                [code] = client.get([key], [scratch.ptr], [nbytes], tally="verify_")
+            except Exception:  # noqa: BLE001  # counted, not raised
+                code = -1
+            if code != nbytes:
+                self.stats["verify_skipped"] += 1
+                return
+            if torch.equal(scratch.tensor[:nbytes], slot.tensor[:nbytes]):
+                self.stats["verify_ok"] += 1
+                return
+            self.stats["verify_mismatch"] += 1
+            if key not in self._verify_warned and len(self._verify_warned) < 64:
+                self._verify_warned.add(key)
+                logger.warning(
+                    "Store staging verify: %s read back differs from what was put",
+                    key,
+                )
+        finally:
+            self._scratch_lock.release()
 
     def pending(self) -> int:
         with self._lock:

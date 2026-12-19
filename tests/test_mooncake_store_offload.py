@@ -404,6 +404,7 @@ _SERIAL_SAVE_ONLY = {
     "test_staging_l2_reuses_the_least_recently_used_slot",
     "test_staging_without_l2_keeps_no_index",
     "test_the_d2h_cap_bounds_a_staged_saves_window",
+    "test_staging_verify_reads_back_what_was_put",
 }
 
 
@@ -6842,3 +6843,42 @@ def test_the_staging_ring_runs_its_put_threads_at_once(threads):
         assert failures == [None if threads == 2 else "alone"]
     finally:
         ring.close()
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_staging_verify_reads_back_what_was_put(
+    cluster, make_worker, monkeypatch, caplog, corrupt
+):
+    _staging_env(monkeypatch, slots=8)
+    monkeypatch.setenv("ATOM_STORE_STAGING_VERIFY_SAMPLE", "1")
+    worker, _gpu = make_worker(save_slots=8)
+    worker._open_staging(worker._client)
+    ring = worker._staging
+    assert ring.scratch is not None and ring.capacity == 8
+    store = cluster.store_of(MASTER)
+    if corrupt:
+        real = store.batch_put_from
+
+        def put_then_flip(keys_, ptrs, sizes, config=None):
+            codes = real(keys_, ptrs, sizes, config)
+            for key in keys_:
+                data = bytearray(store.objects[key])
+                data[3] ^= 0xFF
+                store.objects[key] = bytes(data)
+            return codes
+
+        monkeypatch.setattr(store, "batch_put_from", put_then_flip)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        worker._do_save_req(_save_req(79, 40))
+        _staged_settled(worker)
+    puts = ring.stats["puts"]
+    assert puts > 0
+    if corrupt:
+        assert ring.stats["verify_mismatch"] == puts and ring.stats["verify_ok"] == 0
+        assert "read back differs" in caplog.text
+    else:
+        assert ring.stats["verify_ok"] == puts and ring.stats["verify_mismatch"] == 0
+    assert ring.stats["verify_skipped"] == 0
+    # The read-backs are tallied apart from the loads' gets.
+    counts = worker._client.stats()["counts"]
+    assert counts.get("verify_get_calls", 0) == puts and counts.get("get_calls", 0) == 0

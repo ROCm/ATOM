@@ -148,6 +148,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                 allocator=envs.ATOM_STORE_STAGING_ALLOCATOR,
                 l2=envs.ATOM_STORE_STAGING_L2,
                 put_threads=envs.ATOM_STORE_STAGING_PUT_THREADS,
+                verify_sample=envs.ATOM_STORE_STAGING_VERIFY_SAMPLE,
             )
         except StagingUnavailable as exc:
             self._staging = None
@@ -198,6 +199,9 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             except Exception as exc:  # noqa: BLE001  # its slots may be read still
                 staging.quarantine(host, reason=f"a staged put raised {exc!r}")
                 return f"put_raised: {exc!r}"
+            if all(code == 0 for code in answer[0]) and staging.verify_due():
+                # Before the settle: the ring slot still holds what was put.
+                staging.verify(client, keys[0], host[0], self._chunk_bytes)
             return self._settle_put(staging, host, answer)
 
         staging.submit(req.save_operation, put)

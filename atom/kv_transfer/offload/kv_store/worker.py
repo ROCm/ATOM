@@ -1621,6 +1621,19 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 f" draft_get_keys={counts.get('draft_get_keys', 0)}"
                 f" draft_get_bytes={counts.get('draft_get_bytes', 0)}"
             )
+        staging = self._staging
+        if staging is not None:
+            ring = staging.stats
+            draft += (
+                f" staging_staged={ring['staged_chunks']}"
+                f" staging_puts={ring['puts']}"
+                f" staging_discarded={ring['discarded_chunks']}"
+                f" staging_l2_hits={ring['l2_hit_chunks']}"
+                f" staging_pending={staging.pending()}"
+                f" verify_ok={ring['verify_ok']}"
+                f" verify_mismatch={ring['verify_mismatch']}"
+                f" verify_skipped={ring['verify_skipped']}"
+            )
         logger.info(
             "[OFFLOAD-STORE-STATS] rank=%s puts=%d put_keys=%d put_bytes=%d "
             "save_exists=%d save_put_chunks=%d save_held_chunks=%d "

@@ -2003,6 +2003,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_STAGING_PUT_THREADS": lambda: int(
         os.getenv("ATOM_STORE_STAGING_PUT_THREADS", "2")
     ),
+    "ATOM_STORE_STAGING_VERIFY_SAMPLE": lambda: int(
+        os.getenv("ATOM_STORE_STAGING_VERIFY_SAMPLE", "0")
+    ),
     "ATOM_STORE_STAGING_L2": lambda: _flag_env("ATOM_STORE_STAGING_L2"),
     "ATOM_STORE_PRESSURE_POLICY": lambda: os.getenv(
         "ATOM_STORE_PRESSURE_POLICY", "discard_cache"
