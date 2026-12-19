@@ -2022,7 +2022,7 @@ class EPLBConfig:
         )
         if not isinstance(self.use_async, bool):
             raise TypeError(
-                "eplb.use_async must be true or false, got " f"{self.use_async!r}"
+                f"eplb.use_async must be true or false, got {self.use_async!r}"
             )
         assert not (self.use_async and self.communicator == "rccl"), (
             "eplb.use_async=True cannot run with communicator='rccl' "

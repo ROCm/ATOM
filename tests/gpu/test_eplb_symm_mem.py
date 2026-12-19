@@ -87,7 +87,7 @@ def test_cco_p2p_copy_kernel_gpu_launch(monkeypatch):
     world_size = 2
     group = _FakeCpuGroup(world_size)
     rank_tls = threading.local()
-    _install_fake_dist(monkeypatch, group, rank_tls)
+    _install_fake_dist(monkeypatch, rank_tls)
 
     w_template = [
         torch.zeros((2, 16), dtype=torch.float32, device=device),
@@ -152,10 +152,11 @@ def test_cco_p2p_copy_kernel_gpu_launch(monkeypatch):
         ]
 
         comm = eplb_comm.MoriCcoSymmMemEplbCommunicator(
-            cpu_group=group,
+            groups=eplb_comm.EplbGroups(main=group, runtime=group),
             rank=rank,
             world_size=world_size,
             template_layer=w_template,
+            expert_weights_of_layer={0: w_template},
             num_buffers=2,
             cco_comm=_make_gpu_lsa_comm(rank),
         )
@@ -164,12 +165,16 @@ def test_cco_p2p_copy_kernel_gpu_launch(monkeypatch):
             slots = comm.owned_expert_buffers
 
             comm.set_buffer_slot(0)
-            comm.set_transfer_context(recv_rows_by_rank=[{2: 0}, {0: 0}])
+            comm.set_transfer_context(
+                num_logical_experts=4, recv_rows_by_rank=[{2: 0}, {0: 0}]
+            )
             comm.add_send([w0[0][0], w0[1][0]], peer, rank * 2, 0)
             comm.execute()
 
             comm.set_buffer_slot(1)
-            comm.set_transfer_context(recv_rows_by_rank=[{2: 1}, {0: 1}])
+            comm.set_transfer_context(
+                num_logical_experts=4, recv_rows_by_rank=[{2: 1}, {0: 1}]
+            )
             comm.add_send([w1[0][1], w1[1][1]], peer, rank * 2, 1)
             comm.execute()
 
