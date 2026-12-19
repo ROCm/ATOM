@@ -345,14 +345,17 @@ class Qwen4ExpIndexer(nn.Module):
         self.q_layernorm = GemmaRMSNorm(self.index_head_dim, eps=eps)
         self.k_layernorm = GemmaRMSNorm(self.index_head_dim, eps=eps)
 
+    def project(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The index Q/K projection, `[tokens, (heads + 1) * head_dim]`."""
+        return self.index_qk_proj(hidden_states, otype=hidden_states.dtype)
+
     def project_qk(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Normalized+rotated index Q, and RAW index K for later pooling."""
-        otype = hidden_states.dtype
-        qk = self.index_qk_proj(hidden_states, otype=otype)
+        qk = self.project(hidden_states)
         q_raw, token_k = qk.split(
             (
                 self.index_n_heads * self.index_head_dim,
@@ -392,6 +395,9 @@ class Qwen4ExpAttention(nn.Module):
     # layer does not go through ATOM's `Attention` wrapper, so the binder
     # cannot recognize it by `base_attention`.
     is_qsa_attention = True
+    # The gfx1250 QSA preprocessing and fused-tail kernels, when installed
+    # (atom.models.qwen38.mono.gfx1250_qsa.serve).
+    _mono_prep = None
 
     def __init__(
         self,
@@ -565,17 +571,12 @@ class Qwen4ExpAttention(nn.Module):
         rows=None,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Update both index caches, then return the per-token selection.
+        """Update both index caches, then return the per-token selection."""
+        index_q = self._index_caches(hidden_states, positions, qsa)
+        return self._select(index_q, qsa, rows, out)
 
-        The indexer is replicated, so with `rows` (the caller's token sharding:
-        `start`, `chunk`, `num_tokens` and a row `gather`) each rank scores and
-        selects only its own query rows and the selected groups are
-        all-gathered before the (cheap) expansion. Every row's selection
-        depends only on its own query, so the result is the same.
-
-        `out`, a `[tokens, >= width]` int32 buffer, receives the selection in
-        its leading columns; the returned selection is then a view of it.
-        """
+    def _index_caches(self, hidden_states, positions, qsa) -> torch.Tensor:
+        """Write the raw index keys and the groups they close; the index Q."""
         index_q, raw_key = self.indexer.project_qk(hidden_states, positions)
         qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
         if self.rope_position_cache is not None:
@@ -608,7 +609,20 @@ class Qwen4ExpAttention(nn.Module):
                 qsa.compressed_slot_mapping,
                 normalized,
             )
+        return index_q
 
+    def _select(self, index_q, qsa, rows=None, out=None) -> torch.Tensor:
+        """The per-token selection from the index Q.
+
+        The indexer is replicated, so with `rows` (the caller's token sharding:
+        `start`, `chunk`, `num_tokens` and a row `gather`) each rank scores and
+        selects only its own query rows and the selected groups are
+        all-gathered before the (cheap) expansion. Every row's selection
+        depends only on its own query, so the result is the same.
+
+        `out`, a `[tokens, >= width]` int32 buffer, receives the selection in
+        its leading columns; the returned selection is then a view of it.
+        """
         allow_flydsl = get_forward_context().context.is_prefill
         if rows is None:
             return qsa_select_paged_tokens(
@@ -669,6 +683,11 @@ class Qwen4ExpAttention(nn.Module):
             if quantized is None
             else self.qkv_proj(quantized[0], x_scale=quantized[1])
         )
+        prep = self._mono_prep
+        if prep is not None and rows is None:
+            out = prep.run(self, qkv, hidden_states, positions)
+            if out is not None:
+                return out
         gate, q, k, v = qkv.split(
             [self.q_size, self.q_size, self.kv_size, self.kv_size], -1
         )
@@ -714,6 +733,10 @@ class Qwen4ExpAttention(nn.Module):
                     ),
                 )
 
+        return self._gate_out(attn_out, gate, num_tokens)
+
+    def _gate_out(self, attn_out, gate, num_tokens):
+        """The sigmoid output gate and o_proj."""
         if is_per_token_fp8_linear(self.o_proj):
             gated, gated_scale = sigmoid_mul_quant(
                 attn_out.reshape(num_tokens, -1), gate, self.o_proj.params_dtype

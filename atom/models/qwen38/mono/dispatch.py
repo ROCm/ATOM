@@ -56,6 +56,9 @@ def install_mono_decode(
     model: nn.Module, atom_config, drafter, *, metadata_builder=None
 ) -> nn.Module:
     """``model`` wrapped for Qwen Mono decode, or ``model`` itself when Mono does not serve this deployment."""
+    from atom.models.qwen38.mono.gfx1250_qsa.serve import install as install_gfx1250_qsa
+
+    install_gfx1250_qsa(model, atom_config)
     why = config_refusal(atom_config)
     if why is not None:
         if refused_by_switch_only(atom_config):
