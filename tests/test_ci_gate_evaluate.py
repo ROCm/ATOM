@@ -255,16 +255,17 @@ def test_same_named_workflow_that_is_not_a_suite_is_ignored():
 # ---- the scheduled pass -----------------------------------------------------------
 
 
-def page_entry(number, suites, draft=False):
+def page_entry(number, suites, draft=False, review_decision=None):
     contexts = [{"context": s.status_context} for s in suites]
     return {
         "number": number,
         "isDraft": draft,
+        "reviewDecision": review_decision,
         "commits": {"nodes": [{"commit": {"status": {"contexts": contexts}}}]},
     }
 
 
-def test_scheduled_pass_takes_prs_missing_a_status_first_then_every_other():
+def test_scheduled_pass_takes_approved_then_missing_then_every_other():
     pages = [
         {
             "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
@@ -273,48 +274,76 @@ def test_scheduled_pass_takes_prs_missing_a_status_first_then_every_other():
                 page_entry(5, SUITES),
                 page_entry(3, SUITES),
                 page_entry(9, SUITES[:1]),  # missing the others
+                page_entry(2, SUITES, review_decision="APPROVED"),
             ],
         },
         {
             "pageInfo": {"hasNextPage": False, "endCursor": None},
-            "nodes": [page_entry(8, ()), page_entry(4, (), draft=True)],
+            "nodes": [
+                page_entry(8, ()),
+                page_entry(4, (), draft=True),
+                page_entry(7, (), review_decision="CHANGES_REQUESTED"),
+                page_entry(6, (), draft=True, review_decision="APPROVED"),
+            ],
         },
     ]
     assert ev.reconcile_targets(FakeGitHub(pages=pages), limit=10, pass_index=0) == [
+        2,
         9,
         8,
+        7,
         3,
         5,
     ]
 
 
-def test_prs_missing_a_status_come_first_newest_first():
-    assert ev.select_for_pass([30, 10, 20], [], limit=2, pass_index=0) == [30, 20]
-    picked = ev.select_for_pass([30, 10, 20], [5, 6], limit=4, pass_index=0)
+def test_prs_missing_a_status_come_newest_first_after_the_approved():
+    assert ev.select_for_pass([], [30, 10, 20], [], limit=2, pass_index=0) == [30, 20]
+    picked = ev.select_for_pass([], [30, 10, 20], [5, 6], limit=4, pass_index=0)
     assert picked[:2] == [30, 20] and len(picked) == 4
+    picked = ev.select_for_pass([40, 50], [30, 10, 20], [5, 6], limit=6, pass_index=0)
+    assert picked[:4] == [40, 50, 30, 20] and len(picked) == 6
 
 
-@pytest.mark.parametrize("limit", [2, 3, 4, 20])
-def test_a_pass_of_any_size_takes_both_kinds_and_no_more(limit):
-    picked = ev.select_for_pass(list(range(100, 130)), [1, 2, 3], limit, 5)
+def test_approved_prs_take_the_slots_no_pr_missing_a_status_takes():
+    approved = [41, 42, 43, 44]
+    assert ev.select_for_pass(approved, [], [5, 6], limit=6, pass_index=0) == [
+        41,
+        42,
+        43,
+        44,
+        5,
+        6,
+    ]
+    picked = ev.select_for_pass(approved, [30], [5, 6], limit=6, pass_index=1)
+    assert picked == [43, 44, 30, 41, 5, 6]
+
+
+@pytest.mark.parametrize("limit", [3, 4, 20])
+def test_a_pass_of_any_size_takes_every_kind_and_no_more(limit):
+    picked = ev.select_for_pass(
+        list(range(200, 230)), list(range(1, 40)), list(range(100, 130)), limit, 5
+    )
     assert len(picked) <= limit
-    assert any(p >= 100 for p in picked) and any(p < 100 for p in picked)
+    assert any(p >= 200 for p in picked)
+    assert any(100 <= p < 130 for p in picked)
+    assert any(p < 100 for p in picked)
 
 
-@pytest.mark.parametrize("text, size", [("", 20), ("2", 2), (" 30 ", 30), ("256", 256)])
-def test_the_pass_size_is_a_number_of_two_or_more(text, size):
+@pytest.mark.parametrize("text, size", [("", 20), ("3", 3), (" 30 ", 30), ("256", 256)])
+def test_the_pass_size_is_a_number_of_three_or_more(text, size):
     assert ev.parse_pass_size(text) == size
 
 
 @pytest.mark.parametrize(
-    "text", ["0", "1", "-1", "ten", "01", "２", "257"]  # 257: past a matrix's jobs
+    "text", ["0", "1", "2", "-1", "ten", "01", "２", "257"]  # 257: past a matrix's jobs
 )
 def test_a_pass_size_too_small_or_not_a_number_is_refused(text):
     with pytest.raises(ev.InputError):
         ev.parse_pass_size(text)
 
 
-@pytest.mark.parametrize(
+MISSING_PER_PASS = pytest.mark.parametrize(
     "missing_per_pass",
     [
         lambda p: 0,
@@ -324,19 +353,42 @@ def test_a_pass_size_too_small_or_not_a_number_is_refused(text):
     ],
     ids=["none", "alternating", "flooded", "varying"],
 )
+
+
+@MISSING_PER_PASS
+@pytest.mark.parametrize("num_approved", [0, 3, 30])
 def test_every_other_pr_is_reached_within_a_bounded_number_of_passes(
-    missing_per_pass,
+    missing_per_pass, num_approved
 ):
     others = list(range(1, 23))
+    approved = list(range(2000, 2000 + num_approved))
     limit = 20
     window = limit // 2
     seen: set[int] = set()
     for pass_index in range(-(-len(others) // window)):
         missing = list(range(1000, 1000 + missing_per_pass(pass_index)))
-        picked = ev.select_for_pass(missing, others, limit, pass_index)
+        picked = ev.select_for_pass(approved, missing, others, limit, pass_index)
         assert len(picked) <= limit
         seen.update(p for p in picked if p < 1000)
     assert seen == set(others)
+
+
+@MISSING_PER_PASS
+def test_every_approved_pr_is_reached_within_a_bounded_number_of_passes(
+    missing_per_pass,
+):
+    approved = list(range(2000, 2023))
+    others = list(range(1, 100))
+    limit = 20
+    # The others take half the pass; the approved window half the rest.
+    approved_window = (limit - limit // 2) // 2
+    seen: set[int] = set()
+    for pass_index in range(-(-len(approved) // approved_window)):
+        missing = list(range(1000, 1000 + missing_per_pass(pass_index)))
+        picked = ev.select_for_pass(approved, missing, others, limit, pass_index)
+        assert len(picked) <= limit
+        seen.update(p for p in picked if p >= 2000)
+    assert seen == set(approved)
 
 
 # ---- what it writes for one PR ---------------------------------------------------

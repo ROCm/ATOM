@@ -104,16 +104,19 @@ Defined once and used everywhere:
   Relay** (`ci-review-relay.yaml`, which forwards reviews) finished.
 - every 10 minutes: the open non-draft PRs, whatever their base (one moved off
   `main` has a Status to correct), at most 20 a pass, with no state kept
-  between passes: a window of 10 moves through the PRs that have their
-  Statuses, by 10 for each 10-minute slot of the clock, so over ceil(n / 10)
-  slots each is taken however many others miss a Status; those missing one
-  take the remaining slots, newest first. GitHub may start a scheduled run
-  late or skip it: a slot with no pass leaves its window to a later round,
-  and PRs opening or closing shift the order, so the bound holds over the
-  slots that run, not over wall-clock time. Events can be lost, and a
-  Status depends on what the PR list does not show (the PR's text, its runs,
-  its dependencies), so any Status may be out of date: this pass is what
-  makes it catch up. A pass's API calls (about 15 a PR) are a small part of
+  between passes: a window of 10 moves through the PRs that are not approved
+  and have their Statuses, by 10 for each 10-minute slot of the clock, so
+  over ceil(n / 10) slots each is taken however many others are approved or
+  miss a Status. The approved PRs come first in the remaining slots, a window
+  of 5 that moves the same way (their Statuses decide merges, and one a lost
+  event left out of date would hold an approved PR); those missing a Status
+  take the rest, newest first, and slots they leave go to more approved PRs.
+  GitHub may start a scheduled run late or skip it: a slot with no pass
+  leaves its window to a later round, and PRs opening or closing shift the
+  order, so the bound holds over the slots that run, not over wall-clock
+  time. Events can be lost, and a Status depends on what the PR list does
+  not show (the PR's text, its runs, its dependencies), so any Status may be
+  out of date: this pass is what makes it catch up. A pass's API calls (about 15 a PR) are a small part of
   the `GITHUB_TOKEN` hourly limit.
 - by hand: **Run workflow** with a PR number (`3862`, or a reference by number
   as above: `#3862`, `PR#3862`, `GH-3862`; ASCII digits, no leading zero).

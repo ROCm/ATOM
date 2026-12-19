@@ -43,7 +43,9 @@ def _run_gate(
     live_labels=None,
     labels_query_fails=False,
     review_decision="",
+    later_review_decisions=(),
     review_query_fails=False,
+    review_query_ok_reads=None,
     allowed="ci:full,ci:vllm",
     event_name="pull_request",
     action="synchronize",
@@ -134,10 +136,17 @@ elif [[ " $* " == *"/actions/runs/"*"/jobs?filter=all"* ]]; then
   run_id="${run_id%%/*}"
   jq -c --arg id "$run_id" '.[$id] // [{"jobs": []}]' <<< "${FAKE_JOBS}"
 elif [[ "${2:-}" == "graphql" ]]; then
-  if [[ "${FAKE_REVIEW_QUERY_FAIL:-0}" == "1" ]]; then
+  # The reads so far, this one included (each is logged above).
+  reads="$(grep -c '^api graphql' "${FAKE_API_LOG}")"
+  if (( reads > FAKE_REVIEW_QUERY_OK_READS )); then
     exit 1
   fi
-  printf '%s\\n' "${FAKE_REVIEW_DECISION:-}"
+  # One decision a read, in order; past the last, the last again.
+  mapfile -t decisions <<< "${FAKE_REVIEW_DECISIONS}"
+  if (( reads > ${#decisions[@]} )); then
+    reads="${#decisions[@]}"
+  fi
+  printf '%s\\n' "${decisions[reads - 1]}"
 elif [[ " $* " == *"/issues/"*"/labels"* ]]; then
   if [[ "${FAKE_LABELS_QUERY_FAIL:-0}" == "1" ]]; then
     exit 1
@@ -153,6 +162,15 @@ fi
         encoding="utf-8",
     )
     fake_gh.chmod(0o755)
+    # The gate's waits, logged instead of slept.
+    fake_sleep = fake_bin / "sleep"
+    fake_sleep.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$1" >> "${FAKE_SLEEP_LOG}"\n',
+        encoding="utf-8",
+    )
+    fake_sleep.chmod(0o755)
+    if review_query_ok_reads is None:
+        review_query_ok_reads = 0 if review_query_fails else 1_000
 
     env = os.environ.copy()
     env.update(
@@ -171,8 +189,12 @@ fi
             "CI_GATE_LABELS": allowed,
             "CI_GATE_PATHS_IGNORE": paths_ignore,
             "CI_GATE_PATHS_INCLUDE": paths_include,
-            "FAKE_REVIEW_DECISION": review_decision,
-            "FAKE_REVIEW_QUERY_FAIL": "1" if review_query_fails else "0",
+            # The decision the first read gets, then each later read's.
+            "FAKE_REVIEW_DECISIONS": "\n".join(
+                (review_decision, *later_review_decisions)
+            ),
+            "FAKE_REVIEW_QUERY_OK_READS": str(review_query_ok_reads),
+            "FAKE_SLEEP_LOG": str(tmp_path / "sleeps.log"),
             "FAKE_PR_QUERY_FAIL": "1" if pr_query_fails else "0",
             "FAKE_CURRENT_PR": json.dumps(
                 current_pr
@@ -593,6 +615,73 @@ def _approve(tmp_path, **kwargs):
             **kwargs,
         },
     )
+
+
+def _sleeps(tmp_path):
+    log = tmp_path / "sleeps.log"
+    return log.read_text().split() if log.exists() else []
+
+
+def _review_reads(tmp_path):
+    return (tmp_path / "api.log").read_text().count("api graphql")
+
+
+@pytest.mark.parametrize(
+    "later_decisions, sleeps",
+    [
+        ((), []),
+        (("APPROVED",), ["10"]),
+        (("REVIEW_REQUIRED", "REVIEW_REQUIRED", "APPROVED"), ["10", "20", "30"]),
+    ],
+)
+def test_approval_reads_a_stale_review_decision_again(
+    tmp_path, later_decisions, sleeps
+):
+    # Right after an approval GitHub can still report the decision from before.
+    result = _approve(
+        tmp_path,
+        review_decision="APPROVED" if not later_decisions else "REVIEW_REQUIRED",
+        later_review_decisions=later_decisions,
+    )
+    assert result["should_run"] == "true"
+    assert result["reason"] == "current-approval"
+    assert _sleeps(tmp_path) == sleeps
+    assert _review_reads(tmp_path) == len(sleeps) + 1
+
+
+@pytest.mark.parametrize(
+    "decision, reason",
+    [("REVIEW_REQUIRED", "not-approved"), ("CHANGES_REQUESTED", "changes-requested")],
+)
+def test_approval_that_leaves_pr_unapproved_waits_out_the_delays(
+    tmp_path, decision, reason
+):
+    result = _approve(tmp_path, review_decision=decision)
+    assert result["should_run"] == "false"
+    assert result["reason"] == reason
+    assert _sleeps(tmp_path) == ["10", "20", "30", "60"]
+    assert _review_reads(tmp_path) == 5
+
+
+def test_only_an_approval_reads_the_review_decision_again(tmp_path):
+    result = _run_gate(
+        tmp_path,
+        review_decision="REVIEW_REQUIRED",
+        later_review_decisions=("APPROVED",),
+    )
+    assert result["reason"] == "not-approved"
+    assert _sleeps(tmp_path) == []
+    assert _review_reads(tmp_path) == 1
+
+
+def test_failed_review_decision_reread_fails_closed(tmp_path):
+    result = _approve(
+        tmp_path, review_decision="REVIEW_REQUIRED", review_query_ok_reads=2
+    )
+    assert result["should_run"] == "false"
+    assert result["reason"] == "review-query-failed"
+    assert result["decidable"] == "false"
+    assert _review_reads(tmp_path) == 3
 
 
 def test_first_approval_releases_previously_skipped_heavy_jobs(tmp_path):
