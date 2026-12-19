@@ -17,6 +17,7 @@ import pytest
 from test_mooncake_store_incremental import (  # noqa: F401  # fixtures
     BLOCK,
     CHUNK,
+    FakeClient,
     _computed,
     _offload_cluster,
     _saves,
@@ -36,7 +37,7 @@ from atom.kv_transfer.disaggregation.types import (
     SaveSourceGroupId,
 )
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
-from atom.kv_transfer.offload.kv_store.keys import chunk_digest
+from atom.kv_transfer.offload.kv_store.keys import chunk_digest, rank_key_prefix
 from atom.kv_transfer.offload.mooncake_store import coordinated as coordinated_mod
 from atom.kv_transfer.offload.mooncake_store import coordinator as coord_mod
 from atom.kv_transfer.offload.mooncake_store.coordinator import CoordinatorCore
@@ -3012,3 +3013,116 @@ def test_the_switch_log_shows_the_first_real_reading(caplog):
         "store coordinator: Store pressure from metrics (fill=0.000 fills=0.000)",
         "store coordinator: Store pressure from metrics (fill=0.820 fills=0.820)",
     ]
+
+
+# --- ATOM_STORE_TOUCH_ON_EVICT / ATOM_STORE_INCR_LOOKUP_TOUCH ---------------------
+
+
+class _Recording(FakeClient):
+    """A pool client that tells a leasing exists from a probe."""
+
+    can_probe = True
+
+    def __init__(self):
+        super().__init__()
+        self.calls: list = []
+
+    def exists(self, asked):
+        self.calls.append(("exists", list(asked)))
+        return [int(key in self.objects) for key in asked]
+
+    def probe(self, asked):
+        self.calls.append(("probe", list(asked)))
+        return [int(key in self.objects) for key in asked]
+
+
+def _recording(scheduler):
+    clients = []
+    for pool in scheduler._store_lookup._pools:
+        pool.client = _Recording()
+        clients.append(pool.client)
+    return clients
+
+
+def _chunk_keys(scheduler, digests):
+    prefix = rank_key_prefix(scheduler._store_lookup._namespace, 0, 1)
+    return {prefix + digest.hex() for digest in digests}
+
+
+def _exists_keys(clients, timeout=5.0, want=None):
+    deadline = time.monotonic() + timeout
+    while True:
+        asked = {
+            key
+            for client in clients
+            for method, keys in client.calls
+            if method == "exists"
+            for key in keys
+        }
+        if want is None or want <= asked or time.monotonic() > deadline:
+            return asked
+        time.sleep(0.005)
+
+
+def _evicted_known_stored(monkeypatch, flag):
+    monkeypatch.setenv("ATOM_STORE_TOUCH_ON_EVICT", flag)
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=16)
+    clients = _recording(p0)
+    seq = _finish(p0, m0, list(range(16)))
+    digests = _digests(seq, 0, 2)
+    for digest in digests:
+        p0._coord_known_stored(digest)  # a SKIP, say
+    _computed(m0, range(200, 264))  # 16 blocks: evicts it from HBM
+    assert not any(digest in p0._coord_held for digest in digests)
+    p0.build_connector_meta()
+    return p0, clients, digests
+
+
+def test_touch_on_evict_leases_a_chunk_released_on_its_store_copy(monkeypatch):
+    p0, clients, digests = _evicted_known_stored(monkeypatch, "1")
+    want = _chunk_keys(p0, digests)
+    assert want <= _exists_keys(clients, want=want)
+    assert p0.coordinator_stats["touches_on_evict"] == 2
+    p0.build_connector_meta()
+    assert p0.coordinator_stats["touch_keys"] >= 2
+    assert p0.coordinator_stats["touch_rpcs"] >= 1
+
+
+def test_touch_on_evict_off_touches_nothing(monkeypatch):
+    p0, clients, digests = _evicted_known_stored(monkeypatch, "0")
+    time.sleep(0.05)
+    assert not _chunk_keys(p0, digests) & _exists_keys(clients)
+    assert p0.coordinator_stats["touches_on_evict"] == 0
+
+
+def test_touch_on_evict_fires_for_x1_stored_no_copy(on_evict, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_TOUCH_ON_EVICT", "1")
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=8, tail=0.15)
+    clients = _recording(p0)
+    first = _finish(p0, m0, list(range(16)))
+    _finish(p0, m0, list(range(100, 116)))
+    digests = _digests(first, 0, 2)
+    for digest in digests:
+        p0._coord_stored[digest] = time.monotonic()  # known stored, trusted
+    assert not m0.kv.has_free(4)
+    p0.build_connector_meta()  # released with no copy
+    assert p0.coordinator_stats["evict_stored_no_copy"] == 2
+    p0.build_connector_meta()  # touched
+    want = _chunk_keys(p0, digests)
+    assert want <= _exists_keys(clients, want=want)
+    _computed(m0, range(200, 216))  # evicted now: not touched again
+    p0.build_connector_meta()
+    assert p0.coordinator_stats["touches_on_evict"] == 2
+
+
+@pytest.mark.parametrize(("flag", "method"), [("1", "exists"), ("0", "probe")])
+def test_incr_lookup_touch_leases_on_lookup(monkeypatch, flag, method):
+    monkeypatch.setenv("ATOM_STORE_INCR_LOOKUP_TOUCH", flag)
+    scheduler, _manager, _ = _scheduler(blocks=16)
+    clients = _recording(scheduler)
+    seq = Sequence(list(range(16)), BLOCK, sampling_params=SamplingParams())
+    scheduler._store_lookup.lookup(seq, "l0")
+    [client] = clients
+    assert {call[0] for call in client.calls} == {method}

@@ -24,7 +24,7 @@ from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import validated_kv_role
 from atom.kv_transfer.offload.kv_store import scheduler as _store_scheduler
-from atom.kv_transfer.offload.kv_store.keys import rank_key_prefix
+from atom.kv_transfer.offload.kv_store.keys import draft_namespace, rank_key_prefix
 from atom.kv_transfer.offload.kv_store.scheduler import (  # noqa: F401  # re-exported
     _LOOKUP_STATS_INTERVAL_S,
     KVStoreOffloadScheduler,
@@ -780,6 +780,33 @@ class _StoreLookup(StoreLookupBase):
             done(codes)
 
         return self._renewal_executor("overlap").submit(run) is not None
+
+    def touch_digests_async(self, digests: list[bytes], done: Any) -> bool:
+        """ATOM_STORE_TOUCH_ON_EVICT: a leasing ``batch_is_exist`` on every
+        rank's and draft rank's object of each chunk `digests` names, on every
+        pool, off this thread, at most ATOM_STORE_LEASE_BATCH_KEYS keys a
+        call: the master's eviction rank of each is "now", as a full-mode
+        lookup's reuse leaves it. ``done(keys, rpcs)``. False: not submitted."""
+
+        def run() -> None:
+            world = self._world
+            prefixes = [
+                rank_key_prefix(self._namespace, r, world) for r in range(world)
+            ]
+            draft = draft_namespace(self._namespace)
+            prefixes += [rank_key_prefix(draft, r, world) for r in self.draft_ranks]
+            keys = [prefix + digest.hex() for digest in digests for prefix in prefixes]
+            batch = max(1, int(envs.ATOM_STORE_LEASE_BATCH_KEYS))
+            rpcs = 0
+            for start in range(0, len(keys), batch):
+                try:
+                    self._ask(keys[start : start + batch])
+                except Exception:  # a touch is best effort
+                    logger.debug("Store touch failed", exc_info=True)
+                rpcs += 1
+            done(len(keys), rpcs)
+
+        return self._renewal_executor("touch").submit(run) is not None
 
     def keepalive_verified_async(self, ranges: list[tuple], done: Any) -> bool:
         """`keepalive_async` that says, per ``(sid, seq, start, end)`` range,

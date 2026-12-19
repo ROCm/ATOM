@@ -49,6 +49,13 @@ reuse or after a load, no deferred-record pre-write. Instead:
   through the workers' staging ring, and its blocks are released as soon as
   every rank has copied it out (source-safe), the put going on from DDR. A
   full ring discards it (the workers count it; the write fails).
+* **Touch on evict** (``ATOM_STORE_TOUCH_ON_EVICT``): the master evicts in
+  lease-deadline order and only a leasing access (put, exists, get) moves a
+  key's rank; a probe does not. A chunk this server releases from HBM on its
+  Store copy (evicted known stored; X1's release with no copy) is touched
+  with a leasing exists on every rank's and draft rank's object, every pool,
+  off the scheduler thread: its Store rank becomes now, as a full-mode
+  lookup's reuse leaves it.
 * **One member per server**: only the PP head stage's scheduler (the one
   that schedules and owns the block pool in use) joins.
 
@@ -216,6 +223,13 @@ class CoordinatedStoreMixin:
         # first): each gets its COLD -- its write or SKIP -- from here, past
         # the zone, within the put budget (`_coord_scan_withheld`).
         self._coord_withheld_queue: deque = deque()
+        # ATOM_STORE_TOUCH_ON_EVICT: chunks released from HBM on their Store
+        # copy, to touch (a leasing exists: their eviction rank becomes now);
+        # and those touched at X1's release, not again at their eviction.
+        self._coord_touch = bool(envs.ATOM_STORE_TOUCH_ON_EVICT)
+        self._coord_to_touch: list = []
+        self._coord_touched: set = set()
+        self._coord_touch_done: deque = deque()
         # ATOM_STORE_WRITE_TRIGGER=evict (X1).
         self._coord_on_evict = envs.ATOM_STORE_WRITE_TRIGGER == "evict"
         if self._coord_on_evict and not self._coord_lossless:
@@ -574,6 +588,12 @@ class CoordinatedStoreMixin:
                 self.coordinator_stats["evicted_unwritten"] += 1
             elif time.monotonic() - at >= _STORED_TRUST_S:
                 self.coordinator_stats["evicted_stale_stored"] += 1
+        if self._coord_touch and at is not None and at >= 0:
+            # Released on its Store copy: touched, unless X1 did at release.
+            if digest in self._coord_touched:
+                self._coord_touched.discard(digest)
+            else:
+                self._coord_to_touch.append(digest)
         journey = getattr(self, "_journey", None)
         if journey is not None:
             if at is None or at < 0:
@@ -843,6 +863,9 @@ class CoordinatedStoreMixin:
                     # Known stored: released with no copy.
                     self._coord_withhold(digest, False)
                     self.coordinator_stats["evict_stored_no_copy"] += 1
+                    if self._coord_touch:
+                        self._coord_to_touch.append(digest)
+                        self._coord_touched.add(digest)
                     continue
                 outstanding += 1
                 self._coord_unanswered[digest] = now
@@ -1121,11 +1144,32 @@ class CoordinatedStoreMixin:
             for digest in previous[1]:
                 self._coord_event("unread", digest)
 
+    def _coord_flush_touches(self) -> None:
+        """ATOM_STORE_TOUCH_ON_EVICT: touch the chunks released on their Store
+        copy since the last step, off this thread (`touch_digests_async`)."""
+        done = self._coord_touch_done
+        while done:
+            keys, rpcs = done.popleft()
+            self.coordinator_stats["touch_keys"] += keys
+            self.coordinator_stats["touch_rpcs"] += rpcs
+        if not self._coord_to_touch:
+            return
+        digests, self._coord_to_touch = self._coord_to_touch, []
+        if len(self._coord_touched) > _STORED_CAP:
+            self._coord_touched.clear()
+        submitted = self._store_lookup.touch_digests_async(
+            digests, lambda keys, rpcs: done.append((keys, rpcs))
+        )
+        key = "touches_on_evict" if submitted else "touches_dropped"
+        self.coordinator_stats[key] += len(digests)
+
     # -- the step ------------------------------------------------------------------
     def _coord_tick(self, now: float, tail) -> None:
         if self._coord_release:
             released, self._coord_release = self._coord_release, []
             self._block_manager.free_leased_blocks(released)
+        if self._coord_touch:
+            self._coord_flush_touches()
         self._coord_receive(now)
         if self._coord_lossless:
             kv = self._block_manager.kv

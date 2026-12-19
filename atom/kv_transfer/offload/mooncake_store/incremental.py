@@ -278,7 +278,9 @@ class StoreIncrementalMixin(CoordinatedStoreMixin):
             )
         # Lookups probe without a lease and keep a per-chunk presence vector;
         # the hit is the run from the request's HBM floor (`_incr_run_hit`).
-        backend._probed_lookups = True
+        # ATOM_STORE_INCR_LOOKUP_TOUCH: they lease (exists) as in full mode,
+        # so a Store hit's eviction rank becomes now.
+        backend._probed_lookups = not envs.ATOM_STORE_INCR_LOOKUP_TOUCH
         # sid -> [seq, presence vector, stranded counted] of its last lookup,
         # and the chunk-aligned HBM floor its run was counted from.
         self._incr_presence: dict[str, list] = {}

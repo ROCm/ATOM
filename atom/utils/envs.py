@@ -1876,6 +1876,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     .strip()
     .lower()
     or "prompt_chunk_ready",
+    # Incremental mode under the coordinator: a chunk released from HBM on its
+    # Store copy is touched (a leasing exists) so the master's lease-ordered
+    # eviction sees it reused.
+    "ATOM_STORE_TOUCH_ON_EVICT": lambda: _flag_env("ATOM_STORE_TOUCH_ON_EVICT"),
+    # Incremental mode: lookups lease (exists) as in full mode instead of
+    # probing, so a Store hit's eviction rank is refreshed.
+    "ATOM_STORE_INCR_LOOKUP_TOUCH": lambda: _flag_env("ATOM_STORE_INCR_LOOKUP_TOUCH"),
     "ATOM_STORE_INCREMENTAL_TAIL_PCT": lambda: _finite_float_env(
         "ATOM_STORE_INCREMENTAL_TAIL_PCT", 15.0, allow_zero=True
     ),
