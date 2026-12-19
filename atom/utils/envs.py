@@ -1954,6 +1954,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Mooncake Store (full and incremental), log-only: one [STORE-JOURNEY]
     # line per request and one [STORE-EVICT-MIX] line a minute.
     "ATOM_STORE_JOURNEY_LOG": lambda: _flag_env("ATOM_STORE_JOURNEY_LOG", "0"),
+    # Mooncake Store puts through a registered host (DDR) ring: off unless
+    # registered_host; its size, unconfirmed-bytes bound, registration size,
+    # allocator (hip | mlock | anon), and what a full ring does (discard_cache).
+    "ATOM_STORE_STAGING_MODE": lambda: os.getenv("ATOM_STORE_STAGING_MODE", "").strip(),
+    "ATOM_STORE_STAGING_GIB_PER_RANK": lambda: _finite_float_env(
+        "ATOM_STORE_STAGING_GIB_PER_RANK", 16.0, allow_zero=False
+    ),
+    "ATOM_STORE_STAGING_PENDING_GIB_PER_RANK": lambda: _finite_float_env(
+        "ATOM_STORE_STAGING_PENDING_GIB_PER_RANK", 12.0, allow_zero=False
+    ),
+    "ATOM_STORE_STAGING_MR_GIB": lambda: _finite_float_env(
+        "ATOM_STORE_STAGING_MR_GIB", 1.0, allow_zero=False
+    ),
+    "ATOM_STORE_STAGING_ALLOCATOR": lambda: os.getenv(
+        "ATOM_STORE_STAGING_ALLOCATOR", "hip"
+    ).strip(),
+    "ATOM_STORE_PRESSURE_POLICY": lambda: os.getenv(
+        "ATOM_STORE_PRESSURE_POLICY", "discard_cache"
+    ).strip(),
     # ATOM_STORE_MODE=incremental: head-first rate-driven leases, the lease
     # at admission's match and the load retry (the -704 fix); 0: as before.
     "ATOM_STORE_INCR_LEASE_FIX": lambda: _flag_env("ATOM_STORE_INCR_LEASE_FIX", "0"),

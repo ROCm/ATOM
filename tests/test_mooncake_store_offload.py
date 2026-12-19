@@ -394,6 +394,11 @@ _SERIAL_SAVE_ONLY = {
     "test_put_failure_is_quiescent_and_reports_every_chunk",
     "test_gpu_copy_failure_claims_nothing",
     "test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread",
+    # The staging ring takes the serial save's puts.
+    "test_staged_save_round_trips_byte_exact",
+    "test_a_full_staging_ring_discards_the_save_counted",
+    "test_a_refused_staging_registration_leaves_the_save_path_as_before",
+    "test_a_failed_pack_closes_its_staged_save",
 }
 
 
@@ -6553,3 +6558,154 @@ def test_incremental_engine_loads_the_prefix_left_after_a_failed_get(
     assert seq.status == SequenceStatus.RUNNING
     assert seq.num_cached_tokens == 24
     assert offload.incremental_stats["load_retries"] == 1
+
+
+# --- ATOM_STORE_STAGING_MODE=registered_host (P2 3a) ----------------------------
+
+
+def _staging_env(monkeypatch, *, slots, pending=None, mr_slots=None):
+    """A registered-host ring of `slots` 4 KiB slots on anonymous memory."""
+    gib = float(1 << 30)
+    monkeypatch.setenv("ATOM_STORE_STAGING_MODE", "registered_host")
+    monkeypatch.setenv("ATOM_STORE_STAGING_ALLOCATOR", "anon")
+    monkeypatch.setenv("ATOM_STORE_STAGING_GIB_PER_RANK", repr(slots * SLOT / gib))
+    monkeypatch.setenv(
+        "ATOM_STORE_STAGING_PENDING_GIB_PER_RANK",
+        repr((pending or slots) * SLOT / gib),
+    )
+    monkeypatch.setenv(
+        "ATOM_STORE_STAGING_MR_GIB", repr((mr_slots or slots) * SLOT / gib)
+    )
+
+
+def _staged_settled(worker, timeout=5.0):
+    """Wait until every staged save's puts settled (its terminal recorded)."""
+    deadline = time.monotonic() + timeout
+    while worker._staging._requests:
+        assert time.monotonic() < deadline, "staged puts never settled"
+        time.sleep(0.001)
+
+
+def test_staging_is_off_by_default(cluster, make_worker, monkeypatch):
+    monkeypatch.delenv("ATOM_STORE_STAGING_MODE", raising=False)
+    worker, _ = make_worker()
+    worker._open_staging(worker._client)
+    assert worker._staging is None
+
+
+def test_staged_save_round_trips_byte_exact(cluster, make_worker, monkeypatch):
+    # pack (HBM slots) -> D2H into ring slots -> put from the ring -> get ->
+    # H2D into other blocks: the bytes the GPU held.
+    _staging_env(monkeypatch, slots=8, mr_slots=4)
+    worker, gpu = make_worker(save_slots=8, load_slots=8)
+    worker._open_staging(worker._client)
+    ring = worker._staging
+    assert ring.capacity == 8 and len(ring._regions) == 2
+    store = cluster.store_of(MASTER)
+    assert all(int(t.data_ptr()) in store.registered for t, _ in ring._regions)
+
+    put_ptrs = []
+    real_put = store.batch_put_from
+
+    def put_from(keys, ptrs, sizes, config=None):
+        put_ptrs.extend(ptrs)
+        return real_put(keys, ptrs, sizes, config)
+
+    monkeypatch.setattr(store, "batch_put_from", put_from)
+    request = _save_req(70, 40)
+    operation = request.save_operation
+    worker._do_save_req(request)
+    _staged_settled(worker)
+    objects = cluster.objects[MASTER]
+    for index in range(5):
+        expected = gpu.pattern(2 * index) + gpu.pattern(2 * index + 1)
+        assert objects[_key(request.chunk_hashes, index)] == expected
+    # Every put went out from the ring, none from the HBM slots.
+    assert len(put_ptrs) == 5 and set(put_ptrs) <= {s.ptr for s in ring._slots}
+    output = worker.get_finished()
+    assert output.finished_saving == {operation}
+    assert output.connector_completions == {
+        _store(operation),
+        _quiescent(operation),
+        *(_safe(operation, index) for index in range(5)),
+    }
+    assert ring.pending() == 0 and ring.stats["staged_chunks"] == 5
+    assert worker._pool.quarantined("save") == 0
+
+    destination = list(range(100, 110))
+    load = _load_req(70, hbm=0, lmc=40, block_ids=destination)
+    worker._do_load_req(load)
+    assert [gpu.kv[block] for block in destination] == [
+        gpu.pattern(block) for block in range(10)
+    ]
+    assert worker.get_finished().finished_loading == {load.load_operation}
+
+    regions = [int(t.data_ptr()) for t, _ in ring._regions]
+    worker.close()
+    assert not set(regions) & set(store.registered)
+
+
+def test_a_full_staging_ring_discards_the_save_counted(
+    cluster, make_worker, monkeypatch
+):
+    # One slot pending at most: every two-chunk window is discarded, nothing
+    # waits for the ring, and the save fails with each chunk reported once.
+    _staging_env(monkeypatch, slots=4, pending=1)
+    worker, _ = make_worker(save_slots=8)
+    worker._open_staging(worker._client)
+    request = _save_req(71, 40)
+    operation = request.save_operation
+    worker._do_save_req(request)
+    _staged_settled(worker)
+    assert worker._staging.stats["discarded_chunks"] == 2
+    assert not [c for c in cluster.store_of(MASTER).calls if c[0] == "put"]
+    assert worker.get_finished().connector_completions == {
+        _store(operation, False),
+        _quiescent(operation),
+        *(_safe(operation, index) for index in range(5)),
+    }
+    assert worker._pool.quarantined("save") == 0
+    assert len(worker._pool.acquire("save", 8)) == 8
+
+
+def test_a_refused_staging_registration_leaves_the_save_path_as_before(
+    cluster, make_worker, monkeypatch, caplog
+):
+    _staging_env(monkeypatch, slots=4)
+    worker, gpu = make_worker(save_slots=8)
+    store = cluster.store_of(MASTER)
+    store.register_rc = -600
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        worker._open_staging(worker._client)
+    assert worker._staging is None and "-600" in worker.staging_unavailable
+    assert "no Store staging ring" in caplog.text
+    store.register_rc = 0
+    request = _save_req(72, 16)
+    worker._do_save_req(request)
+    assert cluster.objects[MASTER][_key(request.chunk_hashes, 0)] == (
+        gpu.pattern(0) + gpu.pattern(1)
+    )
+    assert _store(request.save_operation) in worker.get_finished().connector_completions
+
+
+def test_staging_needs_the_serial_save_path(cluster, make_worker, monkeypatch):
+    _staging_env(monkeypatch, slots=4)
+    monkeypatch.setenv("ATOM_STORE_SAVE_BATCH_CHUNKS", "64")
+    worker, _ = make_worker()
+    with pytest.raises(ValueError, match="SAVE_BATCH_CHUNKS=0"):
+        worker._open_staging(worker._client)
+
+
+def test_a_failed_pack_closes_its_staged_save(cluster, make_worker, monkeypatch):
+    _staging_env(monkeypatch, slots=4)
+    worker, gpu = make_worker(save_slots=8)
+    worker._open_staging(worker._client)
+    gpu.fail_from = True
+    request = _save_req(73, 16)
+    # The raise's terminal is `_guard`'s; the ring closes the save without one.
+    worker._guard("save", worker._do_save_req, request, producer_event=None)
+    _staged_settled(worker)
+    assert worker.get_finished().connector_completions == {
+        _store(request.save_operation, False)
+    }
+    assert worker._staging.pending() == 0

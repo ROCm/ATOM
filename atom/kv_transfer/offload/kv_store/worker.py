@@ -486,6 +486,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 self.LABEL,
             )
             return
+        staging, self._staging = self._staging, None
+        if staging is not None:
+            staging.close()  # its puts drained, its regions unregistered
         # A backend's own call still inside the client keeps it open: closing
         # it would pull it from under the call.
         client_idle = self._stop_client_users()
@@ -574,6 +577,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._pool = pool
         self._namespace = namespace
         self._chunk_bytes = gpu_connector.gpu_staging_chunk_bytes
+        self._open_staging(client)
         # A window whose slots are one run of the pool is a chunk-major buffer
         # the codec fills or drains with one kernel; the block GPU connector
         # instead stages it 48 MB at a time, with a copy per chunk and a
@@ -793,6 +797,17 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 yield run, run_held, keys[offset : offset + len(run)], lookup_ms
                 lookup_ms = None
 
+    def _do_save_staged(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
+        """`_do_save_req` with a staging ring: a save that raises (its terminal
+        `_guard`'s) gets no second one when its staged puts settle."""
+        try:
+            KVStoreOffloadConnector._do_save_req(
+                self, req, producer_event=producer_event
+            )
+        except BaseException:
+            self._staging.abandon(req.save_operation)
+            raise
+
     def _do_save_pipelined(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
         """`_do_save_req` with the sender: on a failure, drain its native work first."""
         sender = self._sender
@@ -853,7 +868,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # read_from) is unread.
         read_from = end
         sender = self._sender
-        segments_run = put_bytes = in_place_segments = 0
+        segments_run = put_bytes = in_place_segments = staged_chunks = 0
+        staging = self._staging
+        if staging is not None:
+            # Its terminal comes when its staged puts settle (`_staged_done`).
+            staging.begin(req.save_operation, partial(self._staged_done, req))
         windows_reached = put_chunks = held_chunks = 0
         pack_ms = put_ms = exists_ms = 0.0
         t_store0 = time.perf_counter()
@@ -925,6 +944,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     self._chunks_source_safe(req.save_operation, reversed(segment))
                 if sender is not None:
                     sender.submit(req, segment, keys, slots)
+                    continue
+                if staging is not None:
+                    problem = self._stage_segment(
+                        req, segment, keys, slots, pool, client
+                    )
+                    if problem is not None:
+                        failure, detail = problem
+                        break
+                    staged_chunks += len(segment)
                     continue
                 t_put0 = time.perf_counter()
                 try:
@@ -1003,10 +1031,42 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # The terminal goes last: anything raising before it leaves one report
         # of the failure (`_guard` serially, `_do_save_pipelined` with the pipeline),
         # never a second terminal after a first.
+        if staging is not None:
+            if failure is not None:
+                self._chunks_source_safe(req.save_operation, range(start, read_from))
+            staging.close_request(req.save_operation, failure)
+            return
         if failure is None:
             self._record_store_terminal(req, True)
         else:
             self._abort_save(req, range(start, read_from))
+
+    # ATOM_STORE_STAGING_MODE (a backend's host ring, `_stage_segment`).
+    _staging: Any = None
+
+    def _open_staging(self, client: Any) -> None:
+        """A backend that stages its puts opens its ring here (none: as before)."""
+
+    def _stage_segment(
+        self, req, segment: range, keys: list[str], slots: list, pool, client
+    ) -> tuple[str, str] | None:
+        """Hand a packed segment to the backend's staging; (kind, detail) of a
+        failure that ends the save, None when staged (or discarded, counted)."""
+        raise NotImplementedError
+
+    def _staged_done(self, req: LMCacheReqMeta, failure: str | None) -> None:
+        """A staged save's puts all settled (on the staging thread)."""
+        if failure is None:
+            self._record_store_terminal(req, True)
+        else:
+            self._warn_rate_limited(
+                "save:staged",
+                "%s: a staged save failed (%s), req=%s",
+                self.LABEL,
+                failure,
+                req.req_id,
+            )
+            self._record_save_failure(req, source_quiescent=True)
 
     def _abort_save(self, req: LMCacheReqMeta, unread: range) -> None:
         """End a save whose GPU reads have all finished, as a failure.

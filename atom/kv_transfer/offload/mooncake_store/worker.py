@@ -74,9 +74,14 @@ from atom.kv_transfer.offload.mooncake_store.pool import Slot, TransferSlotPool
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     require_monotonic_clock_id,
 )
+from atom.kv_transfer.offload.mooncake_store.staging import (
+    HostStagingRing,
+    StagingUnavailable,
+)
 from atom.kv_transfer.offload.mooncake_store.taint import TaintMarker
 from atom.observability import req_trace
 from atom.spec_decode.draft_window_geometry import DraftReadWindow
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -115,6 +120,79 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
 
     LABEL = "Mooncake Store offload"
     POOL_CLASS = TransferSlotPool
+
+    # -- ATOM_STORE_STAGING_MODE=registered_host (`staging.HostStagingRing`) --
+    def _open_staging(self, client) -> None:
+        mode = envs.ATOM_STORE_STAGING_MODE
+        if not mode:
+            return
+        if mode != "registered_host":
+            raise ValueError(
+                f"ATOM_STORE_STAGING_MODE must be registered_host, got {mode!r}"
+            )
+        if self._sender is not None:
+            raise ValueError(
+                "ATOM_STORE_STAGING_MODE needs ATOM_STORE_SAVE_BATCH_CHUNKS=0"
+            )
+        if envs.ATOM_STORE_PRESSURE_POLICY != "discard_cache":
+            raise ValueError("ATOM_STORE_PRESSURE_POLICY must be discard_cache")
+        gib = 1 << 30
+        try:
+            self._staging = HostStagingRing(
+                client=client,
+                chunk_bytes=self._chunk_bytes,
+                total_bytes=int(envs.ATOM_STORE_STAGING_GIB_PER_RANK * gib),
+                pending_bytes=int(envs.ATOM_STORE_STAGING_PENDING_GIB_PER_RANK * gib),
+                mr_bytes=int(envs.ATOM_STORE_STAGING_MR_GIB * gib),
+                allocator=envs.ATOM_STORE_STAGING_ALLOCATOR,
+            )
+        except StagingUnavailable as exc:
+            self._staging = None
+            self.staging_unavailable = str(exc)
+            logger.warning(
+                "%s: no Store staging ring (%s): puts go from the HBM transfer "
+                "slots, as without ATOM_STORE_STAGING_MODE",
+                self.LABEL,
+                exc,
+            )
+            return
+        self._do_save_req = self._do_save_staged
+        logger.info(
+            "%s: Store staging ring: %d slots of %d bytes (%s), at most %d pending",
+            self.LABEL,
+            self._staging.capacity,
+            self._chunk_bytes,
+            self._staging.allocator,
+            self._staging.pending_slots,
+        )
+
+    def _stage_segment(self, req, segment, keys, slots, pool, client):
+        """D2H the packed segment into ring slots, give the HBM slots back,
+        and put from the ring on its thread. A full ring discards it (the
+        save fails, counted; nothing waits)."""
+        staging = self._staging
+        host = staging.acquire_nowait(len(slots))
+        if host is None:
+            pool.release(slots)
+            return (
+                "staging_discard",
+                f"the staging ring is full ({staging.pending()} slots pending)",
+            )
+        for source, target in zip(slots, host, strict=True):
+            target.tensor.copy_(source.tensor)  # D2H; returns once landed
+        pool.release(slots)
+        staging.stats["staged_chunks"] += len(host)
+
+        def put() -> str | None:
+            try:
+                answer = self._put_chunks(client, req, segment, keys, host)
+            except Exception as exc:  # noqa: BLE001  # its slots may be read still
+                staging.quarantine(host, reason=f"a staged put raised {exc!r}")
+                return f"put_raised: {exc!r}"
+            return self._settle_put(staging, host, answer)
+
+        staging.submit(req.save_operation, put)
+        return None
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
