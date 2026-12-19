@@ -494,7 +494,7 @@ def hc_down_silu_fits(k, ks=16, bk=128):
     return k % ks == 0 and (k // ks) % bk == 0
 
 
-def hc_down_silu(normed, w_cat, rank, hc, ks=16, bm=64, bn=128, bk=128, num_warps=8):
+def hc_down_silu(normed, w_cat, rank, hc, ks=16, bm=64, bn=64, bk=128, num_warps=4):
     """Returns (d [M, NOUT] bf16, gate = scaled_silu(d[:, :rank], hc) [M, rank] bf16)."""
     m, k = normed.shape
     nout = w_cat.shape[0]
