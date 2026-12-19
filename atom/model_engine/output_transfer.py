@@ -1,35 +1,30 @@
 # SPDX-License-Identifier: MIT
 """Runner-owned FIFO transfers with reusable pinned storage."""
 
+import weakref
 from collections import deque
-from typing import Protocol, runtime_checkable
 
 import torch
 
-
-@runtime_checkable
-class HostMirrored(Protocol):
-    """A step output also written to host memory: ``host_view`` is readable once ``host_ready`` completes."""
-
-    host_view: torch.Tensor
-    host_ready: torch.cuda.Event
+# A step output also written to host memory: the tensor -> (host view, readable
+# once the event completes). Tensors are held weakly; an unregistered one is
+# copied D2H as usual.
+_HOST_MIRRORS: "weakref.WeakKeyDictionary[torch.Tensor, tuple]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def attach_host_mirror(
     tensor: torch.Tensor, host_view: torch.Tensor, host_ready: torch.cuda.Event
 ) -> torch.Tensor:
     """Declare ``host_view`` (readable after ``host_ready``) the host copy of ``tensor``."""
-    tensor.host_view = host_view
-    tensor.host_ready = host_ready
+    _HOST_MIRRORS[tensor] = (host_view, host_ready)
     return tensor
 
 
 def host_mirror(tensor) -> tuple[torch.Tensor, torch.cuda.Event] | None:
-    """``(host_view, host_ready)`` when ``tensor`` carries a host mirror, else None."""
-    view = getattr(tensor, "host_view", None)
-    if view is None:
-        return None
-    return view, tensor.host_ready
+    """``(host_view, host_ready)`` when ``tensor`` has a host mirror, else None."""
+    return _HOST_MIRRORS.get(tensor)
 
 
 class _D2HSlot:

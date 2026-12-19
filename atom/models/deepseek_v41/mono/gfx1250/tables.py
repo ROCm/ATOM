@@ -27,7 +27,9 @@ from atom.models.deepseek_v41.mono.gfx1250.weights import layer as layer_weights
 from atom.models.deepseek_v41.mono.gfx1250.weights import planes
 from atom.mono.runtime.consensus import MonoUnsupported
 
-_LL = 4 if _TP == 8 else 1   # 32-bit words per selection slot: TP8 (LL1x) 16 B {real, tag, prow, tag}; other TP: one 4 B word
+_LL = (
+    4 if _TP == 8 else 1
+)  # 32-bit words per selection slot: TP8 (LL1x) 16 B {real, tag, prow, tag}; other TP: one 4 B word
 
 logger = logging.getLogger("atom")
 
@@ -57,13 +59,15 @@ class StepTables:
         self.target_blocks, self.draft_blocks = target, stages
         self._geom_key = None
         dmodel = drafter.model
-        self.dummy = reg.const("dummy", torch.zeros(1 << 20, dtype=torch.uint8, device=dev))
+        self.dummy = reg.const(
+            "dummy", torch.zeros(1 << 20, dtype=torch.uint8, device=dev)
+        )
         # STEP buffers (filled a step): sized for the widest step
         z32 = lambda n, fill=0: torch.full((n,), fill, dtype=torch.int32, device=dev)
         self.step = {
             "kmeta": z32(T * 4),
             "knsel": z32(T),
-            "ksel": z32(T * 512 * _LL),   # (ll1) 16 B a slot {real, tag, prow, tag}
+            "ksel": z32(T * 512 * _LL),  # (ll1) 16 B a slot {real, tag, prow, tag}
             "kvw": z32(T, -1),
             "rpos": torch.zeros(T, dtype=torch.int64, device=dev),
             "kmeta_d": z32(T * 4),
@@ -124,7 +128,10 @@ class StepTables:
         }
         if self.idx:
             self.step.update(
-                ibat=z32(T, -1), ibound1=z32(T), ibound2=z32(T), btab=z32(MAX_REQUESTS * BCOLS)
+                ibat=z32(T, -1),
+                ibound1=z32(T),
+                ibound2=z32(T),
+                btab=z32(MAX_REQUESTS * BCOLS),
             )
             # the selecting layers: FULL (their own top-512) and REINDEX (24..36: they score layer 20's top-2048
             # candidate blocks, icand)
@@ -133,13 +140,23 @@ class StepTables:
                 i for i in range(NL) if target[i].attn.indexer is not None
             ]
             # (select_mf) the FULL layers' anchored-selection slots: Ly // 6, distinct and < topk.MF_SLOTS
-            full = [i for i in self.selecting if target[i].attn.spec.candidate_source is None
-                    and not target[i].attn.spec.produces_candidates]
-            cand = [i for i in self.selecting if target[i].attn.spec.produces_candidates]
-            assert sorted(i // 6 for i in full + cand) == list(range(len(full) + len(cand))), (full, cand)
+            full = [
+                i
+                for i in self.selecting
+                if target[i].attn.spec.candidate_source is None
+                and not target[i].attn.spec.produces_candidates
+            ]
+            cand = [
+                i for i in self.selecting if target[i].attn.spec.produces_candidates
+            ]
+            assert sorted(i // 6 for i in full + cand) == list(
+                range(len(full) + len(cand))
+            ), (full, cand)
             assert len(full) + len(cand) <= M.TK.MF_SLOTS, (full, cand)
             self.isel = {i: z32((T + 1) * 512, -1) for i in self.selecting}
-            self.irow = {i: z32((T + 1) * 512 * _LL) for i in self.selecting}   # (ll1) 16 B a slot
+            self.irow = {
+                i: z32((T + 1) * 512 * _LL) for i in self.selecting
+            }  # (ll1) 16 B a slot
             self.ilog = torch.zeros((T + 1) * ILW, dtype=torch.float32, device=dev)
             self.ibmax = torch.zeros(
                 (T + 1) * (ILW // 8), dtype=torch.float32, device=dev
@@ -158,7 +175,9 @@ class StepTables:
                 self.idx_w[i] = {
                     "iqw": w.contiguous(),
                     "iqws": ix.wq_b.weight_scale.data.view(torch.uint8).contiguous(),
-                    "iww": layer_weights.as_dtype(reg, f"L{i}.iww", ix.weights_proj.weight, torch.bfloat16),
+                    "iww": layer_weights.as_dtype(
+                        reg, f"L{i}.iww", ix.weights_proj.weight, torch.bfloat16
+                    ),
                 }
             self.keep.append(self.idx_w)
             # the same layers' compressor -- this step's compressed main KV row, index row and ring entries, which the
@@ -170,7 +189,9 @@ class StepTables:
                     cplan2=z32(T * 4, -1),
                     wplan1=z32(T * 4, -1),
                     wplan2=z32(T * 4, -1),
-                    slots=z32(MAX_REQUESTS),   # one state slot a request (8 up to a 48-row serve config; prep writes slotsd[t] for t < nbt)
+                    slots=z32(
+                        MAX_REQUESTS
+                    ),  # one state slot a request (8 up to a 48-row serve config; prep writes slotsd[t] for t < nbt)
                 )
                 self.comp_w = {}
                 for i in self.selecting:
@@ -195,10 +216,16 @@ class StepTables:
                     bf16 = torch.bfloat16
                     self.comp_w[i] = {
                         "cwkv": cw.contiguous(),
-                        "cnw": layer_weights.as_dtype(reg, f"L{i}.cnw", cmp_.norm.weight, bf16),
+                        "cnw": layer_weights.as_dtype(
+                            reg, f"L{i}.cnw", cmp_.norm.weight, bf16
+                        ),
                         "cape": ape,
-                        "cwk": layer_weights.as_dtype(reg, f"L{i}.cwk", ix.wk.weight, bf16),
-                        "cknw": layer_weights.as_dtype(reg, f"L{i}.cknw", ix.k_norm.weight, bf16),
+                        "cwk": layer_weights.as_dtype(
+                            reg, f"L{i}.cwk", ix.wk.weight, bf16
+                        ),
+                        "cknw": layer_weights.as_dtype(
+                            reg, f"L{i}.cknw", ix.k_norm.weight, bf16
+                        ),
                     }
                 self.keep.append(self.comp_w)
         self.specs = [target[i].attn.spec for i in range(NL)]
@@ -221,28 +248,42 @@ class StepTables:
                     f"layer {k} engram wkv {tuple(op.wkv.weight.shape)} / {tuple(ws.shape)}"
                 )
             self.engram[k] = {
-                "engw": planes.checkpoint_weight(op.wkv, reg, f"L{k}.engw").contiguous(),
+                "engw": planes.checkpoint_weight(
+                    op.wkv, reg, f"L{k}.engw"
+                ).contiguous(),
                 "engws": ws.contiguous(),
-                "enggw": layer_weights.as_dtype(reg, f"L{k}.enggw", op.gate_weight, torch.float32),
+                "enggw": layer_weights.as_dtype(
+                    reg, f"L{k}.enggw", op.gate_weight, torch.float32
+                ),
             }
         self.keep.append(self.engram)
         if self.engram and sorted(self.engram) != [1, 14]:
             # the kernel's Engram kv runs in the target entry for the rows before layers 1 and 14 (step.ENG_ROWS)
-            raise MonoUnsupported(f"Engram layers {sorted(self.engram)} (the step kernel's: [1, 14])")
+            raise MonoUnsupported(
+                f"Engram layers {sorted(self.engram)} (the step kernel's: [1, 14])"
+            )
         # the layer rows' weights
         rows = []
         for i in range(NL):
             nxt = target[i + 1] if i + 1 < NL else None
             rows.append(
                 layer_weights.layer_row(
-                    target[i], reg, f"L{i}", nxt, None if nxt is not None else target_base.norm
+                    target[i],
+                    reg,
+                    f"L{i}",
+                    nxt,
+                    None if nxt is not None else target_base.norm,
                 )
             )
         for j in range(NDR):
             nxt = stages[j + 1] if j + 1 < NDR else None
             rows.append(
                 layer_weights.layer_row(
-                    stages[j], reg, f"D{j}", nxt, None if nxt is not None else dmodel.mtp[-1].norm
+                    stages[j],
+                    reg,
+                    f"D{j}",
+                    nxt,
+                    None if nxt is not None else dmodel.mtp[-1].norm,
                 )
             )
         entry = layer_weights.attention_front(
@@ -263,8 +304,12 @@ class StepTables:
         mpl = [planes.routed_experts(target[i].ffn.experts) for i in range(NL)] + [
             planes.routed_experts(stages[j].ffn.experts) for j in range(NDR)
         ]
-        shp = [planes.pack_shared(target[i].ffn.shared_experts, reg, f"L{i}.shplane") for i in range(NL)] + [
-            planes.pack_shared(stages[j].ffn.shared_experts, reg, f"D{j}.shplane") for j in range(NDR)
+        shp = [
+            planes.pack_shared(target[i].ffn.shared_experts, reg, f"L{i}.shplane")
+            for i in range(NL)
+        ] + [
+            planes.pack_shared(stages[j].ffn.shared_experts, reg, f"D{j}.shplane")
+            for j in range(NDR)
         ]
         self.keep += shp
         dw = draft_weights.bind(target_base, dmodel, tp_group, reg)
@@ -288,7 +333,7 @@ class StepTables:
             R=scratch["aRout"],
         )
         self.recv = recv
-        self.rank = rank   # the fp table's recv%d are ROTATED: recv%d = rank (rank + d) % TP's buffer, recv0 this rank's; ATAB "rank" holds the rank itself (the step kernel is one build for every rank)
+        self.rank = rank  # the fp table's recv%d are ROTATED: recv%d = rank (rank + d) % TP's buffer, recv0 this rank's; ATAB "rank" holds the rank itself (the step kernel is one build for every rank)
         ctx = {
             "aux8": scratch["aux8"],
             "auxs": scratch["auxs"],
@@ -332,11 +377,21 @@ class StepTables:
             k for k in ST.TPTRS if k not in tsrc
         ]
         miss += [
-            k for k in M.ATAB if k not in src and not k.startswith("recv") and k not in ("kv", "rank")
+            k
+            for k in M.ATAB
+            if k not in src and not k.startswith("recv") and k not in ("kv", "rank")
         ]
-        miss += [k for k in CX.CTPTRS if k not in ctx and k != "ring" and k not in self.ctx_ring]
-        if "rank" not in M.ATAB:   # a set built before the rank went into the fp table passes it as a kernel argument: not this host's layout
-            raise MonoUnsupported("step tables: the prebuilt set has no ATAB rank entry (built for another host layout)")
+        miss += [
+            k
+            for k in CX.CTPTRS
+            if k not in ctx and k != "ring" and k not in self.ctx_ring
+        ]
+        if (
+            "rank" not in M.ATAB
+        ):  # a set built before the rank went into the fp table passes it as a kernel argument: not this host's layout
+            raise MonoUnsupported(
+                "step tables: the prebuilt set has no ATAB rank entry (built for another host layout)"
+            )
         if miss:
             raise MonoUnsupported(f"step tables: no buffer for {miss[:6]}")
         self.src, self.tsrc = src, tsrc
@@ -375,17 +430,24 @@ class StepTables:
             ("tsrc", ST.TPTRS, buffers.TPTRS_ROLE, self.tsrc),
             ("ctx_src", CX.CTPTRS, buffers.CTPTRS_ROLE, self.ctx_src),
         ):
-            out += [((tab, k), src[k].data_ptr()) for k in names if role[k] == buffers.WEIGHT]
+            out += [
+                ((tab, k), src[k].data_ptr())
+                for k in names
+                if role[k] == buffers.WEIGHT
+            ]
         for Ly, row in enumerate(self.rows):
             for ix, k in enumerate(M.LKEYS):
-                if buffers.LKEYS_ROLE[k] == buffers.WEIGHT and not (row[ix] == 0 and k in self.zero_keys):
+                if buffers.LKEYS_ROLE[k] == buffers.WEIGHT and not (
+                    row[ix] == 0 and k in self.zero_keys
+                ):
                     out.append((("row", Ly, k), int(row[ix])))
         return out
 
     def _check_weights(self):
         """Every WEIGHT pointer of the tables lies in a parameter / buffer of the models (read in place), a ``reg``
         product or a ``reg`` constant; every product's sources are parameters / buffers -- else the binding is refused
-        (a copy made outside ``reg`` is refused). Returns the pointers' ``(where, (kind, who, byte offset))``."""
+        (a copy made outside ``reg`` is refused). Returns the pointers' ``(where, (kind, who, byte offset))``.
+        """
         idx = StorageIndex(self._modules, self.reg)
         slots, bad = [], []
         for where, p in self._weight_ptrs():
@@ -398,7 +460,9 @@ class StepTables:
             for t in it["sources"]:
                 c = idx.classify(t.data_ptr())
                 if c is None or c[0] != "param":
-                    bad.append(f"derived {it['name']}: a source not a parameter / buffer")
+                    bad.append(
+                        f"derived {it['name']}: a source not a parameter / buffer"
+                    )
         if bad:
             raise MonoUnsupported(
                 f"single-launch step: {len(bad)} weight pointer(s) neither a parameter / buffer nor a registered "
@@ -549,10 +613,13 @@ class StepTables:
             for Ly in self.idx_w:
                 spec = self.specs[Ly]
                 units = cache.index_units[spec.kv_owner]
-                if units.fp4 and (   # natural FP4: values [units, 8, 64], scales [units, 8, 4]
-                    units.layout != "natural"
-                    or units.values.stride() != (512, 64, 1)
-                    or units.scales.stride() != (32, 4, 1)
+                if (
+                    units.fp4
+                    and (  # natural FP4: values [units, 8, 64], scales [units, 8, 4]
+                        units.layout != "natural"
+                        or units.values.stride() != (512, 64, 1)
+                        or units.scales.stride() != (32, 4, 1)
+                    )
                 ):
                     raise MonoUnsupported(
                         f"FP4 index plane {units.layout} {units.values.stride()} {units.scales.stride()}"
@@ -564,7 +631,11 @@ class StepTables:
                     # a selected row: page * cprow + imain + id % irpp -- the pool row (BF16), or (FP4 KV) the row in
                     # the owner's own main source (imain 0)
                     "imain": 0 if planar else g.main_offset(spec.kv_owner),
-                    "cprow": g.rows_per_page(spec.ratio) if planar else g.page_bytes // g.row_bytes,
+                    "cprow": (
+                        g.rows_per_page(spec.ratio)
+                        if planar
+                        else g.page_bytes // g.row_bytes
+                    ),
                 }
                 if (
                     self.comp and Ly in self.comp_w
@@ -608,8 +679,12 @@ class StepTables:
     def _fill(self):
         M, CX = self.M, self.CX
         n_ = len(self.recv)
-        rv = {f"recv{d}": self.recv[(self.rank + d) % n_] for d in range(n_)}   # rotated: the kernel reads recv0 as its own
-        rv["rank"] = self.rank   # ATAB "rank": this rank's index as a table VALUE (the kernel loads it where it is used; not a kernel argument)
+        rv = {
+            f"recv{d}": self.recv[(self.rank + d) % n_] for d in range(n_)
+        }  # rotated: the kernel reads recv0 as its own
+        rv["rank"] = (
+            self.rank
+        )  # ATAB "rank": this rank's index as a table VALUE (the kernel loads it where it is used; not a kernel argument)
         head = [self.src[k].data_ptr() for k in M.FPTRS]
         head += [
             rv[k] if k in rv else (self.pool if k == "kv" else self.src[k]).data_ptr()
@@ -620,9 +695,11 @@ class StepTables:
         self.ctxtab.copy_(
             torch.tensor(
                 [
-                    self.ctx_ring[k]
-                    if k in self.ctx_ring
-                    else (self.pool if k == "ring" else self.ctx_src[k]).data_ptr()
+                    (
+                        self.ctx_ring[k]
+                        if k in self.ctx_ring
+                        else (self.pool if k == "ring" else self.ctx_src[k]).data_ptr()
+                    )
                     for k in CX.CTPTRS
                 ],
                 dtype=torch.int64,

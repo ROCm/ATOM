@@ -26,10 +26,12 @@ PREBUILT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prebuil
 
 def _deployment_tp() -> int:
     """The serving config's ``tensor_parallel_size``; 4 where no config is set (offline tools, tests)."""
-    from atom.config import peek_current_atom_config
+    from atom.config import get_current_atom_config
 
-    cfg = peek_current_atom_config()
-    return 4 if cfg is None else int(cfg.tensor_parallel_size)
+    try:
+        return int(get_current_atom_config().tensor_parallel_size)
+    except AssertionError:  # no config set
+        return 4
 
 
 TP = _deployment_tp()
@@ -57,7 +59,8 @@ def _no_tp_objects(man, tp: int) -> str:
 
 def tp_refusal(tp: int | None = None) -> str | None:
     """Why the manifest has nothing for ``tp`` (default: this process's TP): ``no prebuilt objects for TP 8 ...``, or None. An
-    unreadable manifest is not this check's: ``available`` / ``unavailable_reason`` report it."""
+    unreadable manifest is not this check's: ``available`` / ``unavailable_reason`` report it.
+    """
     tp = TP if tp is None else tp
     try:
         man = prebuilt_co.load_manifest(PREBUILT_DIR)
@@ -116,7 +119,9 @@ class _Step:
         try:
             return getattr(self._ns.plog_extra_by_rows, str(int(T)))
         except AttributeError:
-            raise MonoUnsupported(f"prebuilt objects: abi constant plog_extra_by_rows has no entry for {int(T)} rows") from None
+            raise MonoUnsupported(
+                f"prebuilt objects: abi constant plog_extra_by_rows has no entry for {int(T)} rows"
+            ) from None
 
     def __getattr__(self, name):
         if name == "stop_off":
@@ -152,7 +157,8 @@ def lflags_switches(layer: int, nl: int, ndr: int) -> int:
 
 def rs_rows(tr: int, owner: int, tp: int, rows_per_request: int = 6) -> tuple[int, int]:
     """(idx-dedup rank split) rank ``owner``'s rows of the indexer chain: (first row, row count). Requests go to the ranks
-    in contiguous runs, the lower ranks taking the extra ones; every row is on exactly one rank."""
+    in contiguous runs, the lower ranks taking the extra ones; every row is on exactly one rank.
+    """
     nreq = tr // rows_per_request
     cnt = [-(-(nreq - p) // tp) for p in range(tp)]
     return rows_per_request * sum(cnt[:owner]), rows_per_request * cnt[owner]
@@ -160,7 +166,8 @@ def rs_rows(tr: int, owner: int, tp: int, rows_per_request: int = 6) -> tuple[in
 
 def rs_shape_of(tr: int, rank: int, tp: int, rows_per_request: int = 6) -> int:
     """(idx-dedup rank split) which of the two row-count shapes rank ``rank`` has at ``tr`` rows: 1 when ``nreq % tp`` is not 0 and
-    the rank is past the ones taking the extra request (its ``rs_rows`` count is the smaller), else 0."""
+    the rank is past the ones taking the extra request (its ``rs_rows`` count is the smaller), else 0.
+    """
     rem = (tr // rows_per_request) % tp
     return 1 if rem and rank >= rem else 0
 
@@ -169,21 +176,31 @@ def rs_shape(tr: int, rank: int, part: str, rows_per_request: int = 6) -> int:
     """The ``rs_shape`` of the prebuilt step object rank ``rank`` runs at ``tr`` rows, a build-key field in place of the rank: the one
     object a width serves every rank, or two (``plan.rs_split``: the widths of a part the manifest has both shapes for, where the
     indexer split gives ranks different row counts). Any other width is shape 0. A set without ``plan.rs_split`` (objects built
-    one a rank) is refused: the host puts the rank in the fp table (ATAB "rank"), those objects are not built for it."""
+    one a rank) is refused: the host puts the rank in the fp table (ATAB "rank"), those objects are not built for it.
+    """
     return _rs_shape(constants()["plan"], tr, rank, part, TP, rows_per_request)
 
 
-def _rs_shape(plan: dict, tr: int, rank: int, part: str, tp: int, rows_per_request: int = 6) -> int:
+def _rs_shape(
+    plan: dict, tr: int, rank: int, part: str, tp: int, rows_per_request: int = 6
+) -> int:
     split = plan.get("rs_split")
     if not isinstance(split, dict):
-        raise MonoUnsupported("prebuilt objects: the manifest has no plan.rs_split (objects built one a rank, not rank-runtime)")
-    return rs_shape_of(tr, rank, tp, rows_per_request) if tr in (split.get(part) or ()) else 0
+        raise MonoUnsupported(
+            "prebuilt objects: the manifest has no plan.rs_split (objects built one a rank, not rank-runtime)"
+        )
+    return (
+        rs_shape_of(tr, rank, tp, rows_per_request)
+        if tr in (split.get(part) or ())
+        else 0
+    )
 
 
 def format_widths(kv_fp4: bool) -> frozenset | None:
     """The step widths (rows) the manifest has objects for in this KV format, from the abi block's ``widths_by_format`` (``{"bf16": [6], "fp4": [6, 12,
     ...]}``, written by the exporter); None when the manifest declares no table (every width). A width outside the set is declined by the
-    runner (the native path serves that step); a format the table names no widths for is refused."""
+    runner (the native path serves that step); a format the table names no widths for is refused.
+    """
     return _format_widths(constants(), kv_fp4)
 
 
@@ -194,7 +211,9 @@ def _format_widths(block: dict, kv_fp4: bool) -> frozenset | None:
     fmt = "fp4" if kv_fp4 else "bf16"
     widths = frozenset(int(w) for w in (table.get(fmt) or ()))
     if not widths:
-        raise MonoUnsupported(f"prebuilt objects: the manifest has no step widths for KV {fmt}")
+        raise MonoUnsupported(
+            f"prebuilt objects: the manifest has no step widths for KV {fmt}"
+        )
     return widths
 
 

@@ -35,7 +35,8 @@ def static_sampling_columns(temps, top_ps, rows=T_MAX, draft_tscale=1.0):
     """The sampling columns that hold while a step's request set and their parameters do (``_sampling_prep``), each
     request's over its ``ROWS_PER_REQ`` verify tokens: the inverse temperature (column 0, and 4 for the drafts), the
     top-p (1) and the greedy flag (3); tokens past the batch greedy. Greedy is ``is_greedy``; a sampled token's inverse
-    temperature is ``1 / max(T, SAMPLER_EPS)`` in fp32, on the clamp ``ModelRunner`` makes."""
+    temperature is ``1 / max(T, SAMPLER_EPS)`` in fp32, on the clamp ``ModelRunner`` makes.
+    """
     greedy = is_greedy(temps)
     sp = np.zeros((rows, 8), dtype=np.float32)
     sp[:, 0], sp[:, 1], sp[:, 4] = 1.0, 1.0, 1.0
@@ -57,12 +58,15 @@ def sim_acc_words(rates, drafts=ROWS_PER_REQ - 1):
     """ATOM's forced acceptance (``SpeculativeConfig.synthetic_acceptance_rates``: per-position *unconditional* rates,
     ``rejection_sampler.acceptance_length_to_rates``) -> the kernel's ``(nf, fr)``: the conditional rate of draft p is 1
     for p < nf, fr at p = nf, 0 past it -- what ``rejection_synthetic_sample_kernel`` walks (``_get_synthetic_cond_rates``).
-    None -> None (real verification). Any other curve shape is refused (the kernel holds two words, not a curve)."""
+    None -> None (real verification). Any other curve shape is refused (the kernel holds two words, not a curve).
+    """
     if rates is None:
         return None
     rates = [float(r) for r in rates]
     if len(rates) != drafts:
-        raise MonoUnsupported(f"forced acceptance over {len(rates)} positions (the step verifies {drafts} drafts)")
+        raise MonoUnsupported(
+            f"forced acceptance over {len(rates)} positions (the step verifies {drafts} drafts)"
+        )
     cond, prev = [], 1.0
     for r in rates:
         cond.append(r / prev if prev > 0.0 else 0.0)
@@ -72,7 +76,9 @@ def sim_acc_words(rates, drafts=ROWS_PER_REQ - 1):
         nf += 1
     fr = cond[nf] if nf < drafts else 0.0
     if not 0.0 <= fr < 1.0 or any(c != 0.0 for c in cond[nf + 1 :]):
-        raise MonoUnsupported(f"forced acceptance curve {rates} (only 1 .. 1, f, 0 .. 0)")
+        raise MonoUnsupported(
+            f"forced acceptance curve {rates} (only 1 .. 1, f, 0 .. 0)"
+        )
     return nf, np.float32(fr)
 
 
@@ -193,7 +199,9 @@ class StepInputs:
         er = self._eng_rows
         if self.tables.engram and getattr(self, "_eng_staged", None) is None:
             # (englook) the entry hashes the staging's snapshot and looks the rows up itself
-            raise MonoUnsupported("engram: no staged rows (the step kernel reads their snapshot)")
+            raise MonoUnsupported(
+                "engram: no staged rows (the step kernel reads their snapshot)"
+            )
         if (
             er is not None
         ):  # the staged Engram inputs the graph captures (fixed addresses: EngramStep)
@@ -305,20 +313,40 @@ class StepInputs:
     def _sp_pin_rows(self):
         """The pinned staging of each target row's sampling words (``_sampling`` fills it, ``_device_inputs`` copies it)."""
         if getattr(self, "_sp_pin", None) is None:
-            self._sp_pin = torch.empty((self.K["sample"].SP_ROWS, 8), dtype=torch.float32, pin_memory=True)
+            self._sp_pin = torch.empty(
+                (self.K["sample"].SP_ROWS, 8), dtype=torch.float32, pin_memory=True
+            )
         return self._sp_pin
 
     def _prep_takes_engram(self, est, stg) -> bool:
         """Whether the prep kernel's launch runs the Engram stage's compress and snapshot (``EngramStaging._snapshot``):
         a verify step (cursor candidates staged) on the one-launch preparation, integer rows of 4 / 8 bytes. ``est``: the
-        step's Engram inputs (``EngramStep``), ``stg``: the staging (``EngramStaging``)."""
+        step's Engram inputs (``EngramStep``), ``stg``: the staging (``EngramStaging``).
+        """
         st = est
-        if not (self.tables.idx and self.tables.comp) or st is None or st.candidates is None or st.dead is None:
+        if (
+            not (self.tables.idx and self.tables.comp)
+            or st is None
+            or st.candidates is None
+            or st.dead is None
+        ):
             return False
-        ts = (st.input_ids, st.live, st.dead, st.batch_ids, st.cu_seqlens, st.positions, st.cursor, st.history_index,
-              st.candidates)
-        return all(t.element_size() in (4, 8) and not t.dtype.is_floating_point for t in ts) and (
-            stg.compressed.dtype == torch.int32 and stg.snapshot.dtype == torch.int64)
+        ts = (
+            st.input_ids,
+            st.live,
+            st.dead,
+            st.batch_ids,
+            st.cu_seqlens,
+            st.positions,
+            st.cursor,
+            st.history_index,
+            st.candidates,
+        )
+        return all(
+            t.element_size() in (4, 8) and not t.dtype.is_floating_point for t in ts
+        ) and (
+            stg.compressed.dtype == torch.int32 and stg.snapshot.dtype == torch.int64
+        )
 
     def _prep_one(self, input_ids, step, geom, window, rows, req) -> None:
         """the prep kernel's launch (idx and comp tables): its build keyed by the integer widths of its buffers."""
@@ -327,7 +355,9 @@ class StepInputs:
         # the device round's advance in this launch (``round.SingleStepRound.laid_out``: this step's positions are the
         # previous verdict's, the host laid them out as if no draft had been rejected)
         adv = bool(getattr(self, "_adv", False))
-        pkey, args, ncom = self._prep_call(input_ids, step, geom, window, rows, req, src, adv)
+        pkey, args, ncom = self._prep_call(
+            input_ids, step, geom, window, rows, req, src, adv
+        )
         self._com = ncom > 0
         self._prep_launcher(pkey, geom, args)(*args)
 
@@ -341,7 +371,10 @@ class StepInputs:
             logger.warning(
                 "V4.1 single-launch step: the preparation launch (engram %s, adv %d) compiled while serving, not at startup "
                 "(rank %d, %d serve-time compiles)",
-                pkey[1], pkey[2], self.rank, self.serve_compiles,
+                pkey[1],
+                pkey[2],
+                self.rank,
+                self.serve_compiles,
             )
             fn = self._prep_compile(pkey, geom, args)
         return fn
@@ -365,14 +398,28 @@ class StepInputs:
         """the prep kernel's launch for a step: ``(build key, arguments, requests whose Engram commit the target's
         verify makes)``. ``src``: the Engram stage's inputs ``(EngramStep, EngramStaging, width)`` when this launch runs
         it (``_prep_takes_engram``), else None; ``adv``: the device round's advance in this launch. The one computation of
-        the key, for a served step (``_prep_one``) and for startup (``prepare_startup``)."""
+        the key, for a served step (``_prep_one``) and for startup (``prepare_startup``).
+        """
         S = self.tables.step
         ids = input_ids.view(-1)
         bt = step.block_tables
         nbt, cc = bt.shape[0], min(bt.shape[1], BCOLS)
-        bufs = {"pos": step.positions, "ids": ids, "bids": step.batch_ids, "slots": step.slots, "bt": bt, "rpos": S["rpos"],
-                    "firstp": self.first_positions, "tids": S["tids"], "dids": S["dids"], "ctxkvw": S["ctx_kvw"], "ibat": S["ibat"],
-                    "btab": S["btab"], "slotsd": S["slots"], "vis": S["ibound1"]}
+        bufs = {
+            "pos": step.positions,
+            "ids": ids,
+            "bids": step.batch_ids,
+            "slots": step.slots,
+            "bt": bt,
+            "rpos": S["rpos"],
+            "firstp": self.first_positions,
+            "tids": S["tids"],
+            "dids": S["dids"],
+            "ctxkvw": S["ctx_kvw"],
+            "ibat": S["ibat"],
+            "btab": S["btab"],
+            "slotsd": S["slots"],
+            "vis": S["ibound1"],
+        }
         eng, ex = None, (0,) * 10 + (0, 0, 0, 0)
         # the target's verify commits the accepted prefix's Engram cursor (sample.commit: ATOM's _commit_cursors) when
         # this launch stages the candidates of every request of the step, int64 rows (``committed_in_kernel``)
@@ -382,27 +429,65 @@ class StepInputs:
             est, stg, w_ = src
             tabs = stg.uva.hash_tables
             hist = est.cursor[:, 1:]
-            bufs.update(eids=est.input_ids, elive=est.live, edead=est.dead, ecu=est.cu_seqlens, ehist=hist,
-                        ehidx=est.history_index, ecand=est.candidates)
-            if est.batch_ids.data_ptr() != step.batch_ids.data_ptr() or est.positions.data_ptr() != step.positions.data_ptr():
-                raise MonoUnsupported("engram: the staging's batch ids / positions are not the step's")
+            bufs.update(
+                eids=est.input_ids,
+                elive=est.live,
+                edead=est.dead,
+                ecu=est.cu_seqlens,
+                ehist=hist,
+                ehidx=est.history_index,
+                ecand=est.candidates,
+            )
+            if (
+                est.batch_ids.data_ptr() != step.batch_ids.data_ptr()
+                or est.positions.data_ptr() != step.positions.data_ptr()
+            ):
+                raise MonoUnsupported(
+                    "engram: the staging's batch ids / positions are not the step's"
+                )
             eng = (int(tabs.ngram), True, True)
             cand, cur = est.candidates, est.cursor
-            if (cand.dtype == torch.int64 and cur.dtype == torch.int64 and cur.stride(1) == 1 and cand.stride(2) == 1
-                    and cur.shape[1] <= self.K["sample"].COM_WMAX and cand.shape[2] == cur.shape[1]
-                    and step.scheduled_bs == req):
+            if (
+                cand.dtype == torch.int64
+                and cur.dtype == torch.int64
+                and cur.stride(1) == 1
+                and cand.stride(2) == 1
+                and cur.shape[1] <= self.K["sample"].COM_WMAX
+                and cand.shape[2] == cur.shape[1]
+                and step.scheduled_bs == req
+            ):
                 ccur, ncom, cw = cur.data_ptr(), req, int(cur.shape[1])
-            ex = (tabs.lookup.data_ptr(), est.input_ids.data_ptr(), est.live.data_ptr(), est.dead.data_ptr(),
-                  stg.compressed.data_ptr(), est.cu_seqlens.data_ptr(), hist.data_ptr(), est.history_index.data_ptr(),
-                  stg.snapshot.data_ptr(), est.candidates.data_ptr(), hist.stride(0), w_,
-                  est.candidates.stride(0), est.candidates.stride(1))
+            ex = (
+                tabs.lookup.data_ptr(),
+                est.input_ids.data_ptr(),
+                est.live.data_ptr(),
+                est.dead.data_ptr(),
+                stg.compressed.data_ptr(),
+                est.cu_seqlens.data_ptr(),
+                hist.data_ptr(),
+                est.history_index.data_ptr(),
+                stg.snapshot.data_ptr(),
+                est.candidates.data_ptr(),
+                hist.stride(0),
+                w_,
+                est.candidates.stride(0),
+                est.candidates.stride(1),
+            )
         widths = tuple(sorted((k, v.element_size()) for k, v in bufs.items()))
         for k, v in bufs.items():
             if v.element_size() not in (4, 8) or v.dtype.is_floating_point:
                 raise MonoUnsupported(f"step preparation: {k} {v.dtype}")
         sp_pin = self._sp_pin_rows()
-        assert S["kvw"].element_size() == 4 and S["kmeta"].element_size() == 4 and S["dgeom"].element_size() == 4
-        assert all(S[f"{p}{r}"].dtype == torch.int32 for p in ("cplan", "wplan") for r in (1, 2))
+        assert (
+            S["kvw"].element_size() == 4
+            and S["kmeta"].element_size() == 4
+            and S["dgeom"].element_size() == 4
+        )
+        assert all(
+            S[f"{p}{r}"].dtype == torch.int32
+            for p in ("cplan", "wplan")
+            for r in (1, 2)
+        )
         assert S["ibound2"].dtype == S["ibound1"].dtype and sp_pin.is_pinned()
         cnt = self.scratch["cnt"].view(torch.int32)
         ss = self.scratch["ss"].view(torch.int32)
@@ -410,14 +495,55 @@ class StepInputs:
         cos, sin = self._ctx_rope_rows()
         P = lambda x: x.data_ptr()
         args = (
-            P(step.positions), P(ids), P(step.batch_ids), P(step.slots), P(cos), P(sin), P(bt), P(S["kvw"]),
-            P(S["kmeta"]), P(S["ibound1"]), P(S["ibound2"]), P(S["cplan1"]), P(S["wplan1"]), P(S["cplan2"]),
-            P(S["wplan2"]), P(sp_pin), P(S["sparam"]), P(S["rpos"]), P(self.first_positions), P(S["tids"]),
-            P(S["dids"]), P(S["dgeom"]), P(S["ctx_kvw"]), P(S["ctx_rcos"]), P(S["ctx_rsin"]), P(S["ibat"]),
-            P(S["btab"]), P(S["slots"]), P(cnt), P(ss), P(mbest),
-            rows, req, nbt, cc, bt.stride(0), int(window.slot_rows), int(window.ring_slots), int(geom.window_size),
-            cnt.numel(), ss.numel(), mbest.numel(), sp_pin.numel(), *ex,
-            P(self.scratch["tcom"]), ccur, ncom, cw, P(self.scratch["verdict"]),
+            P(step.positions),
+            P(ids),
+            P(step.batch_ids),
+            P(step.slots),
+            P(cos),
+            P(sin),
+            P(bt),
+            P(S["kvw"]),
+            P(S["kmeta"]),
+            P(S["ibound1"]),
+            P(S["ibound2"]),
+            P(S["cplan1"]),
+            P(S["wplan1"]),
+            P(S["cplan2"]),
+            P(S["wplan2"]),
+            P(sp_pin),
+            P(S["sparam"]),
+            P(S["rpos"]),
+            P(self.first_positions),
+            P(S["tids"]),
+            P(S["dids"]),
+            P(S["dgeom"]),
+            P(S["ctx_kvw"]),
+            P(S["ctx_rcos"]),
+            P(S["ctx_rsin"]),
+            P(S["ibat"]),
+            P(S["btab"]),
+            P(S["slots"]),
+            P(cnt),
+            P(ss),
+            P(mbest),
+            rows,
+            req,
+            nbt,
+            cc,
+            bt.stride(0),
+            int(window.slot_rows),
+            int(window.ring_slots),
+            int(geom.window_size),
+            cnt.numel(),
+            ss.numel(),
+            mbest.numel(),
+            sp_pin.numel(),
+            *ex,
+            P(self.scratch["tcom"]),
+            ccur,
+            ncom,
+            cw,
+            P(self.scratch["verdict"]),
             torch.cuda.current_stream(),
         )
         return (widths, eng, adv), args, ncom
@@ -461,7 +587,9 @@ class StepInputs:
             rr = np.repeat(np.arange(req, dtype=np.int64), ROWS_PER_REQ)
             sc = self._sp_static = (
                 skey,
-                static_sampling_columns(temps, top_ps, self.K["sample"].SP_ROWS, DRAFT_TSCALE),
+                static_sampling_columns(
+                    temps, top_ps, self.K["sample"].SP_ROWS, DRAFT_TSCALE
+                ),
                 rr * 0x85EBCA77,
                 rr * 0x27D4EB2F + 0x165667B1,
             )

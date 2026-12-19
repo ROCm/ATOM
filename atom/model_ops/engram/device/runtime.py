@@ -19,8 +19,8 @@ from atom.model_ops.engram.device.hashing import EngramHashTables, engram_row_in
 from atom.model_ops.engram.device.staging import EngramStaging
 from atom.model_ops.engram.device.uva import UvaGather
 from atom.model_ops.engram.host import EngramHost, EngramPrefetcher, EngramRequest
+from atom.mono.runtime.collectives import custom_gather_ok
 from atom.utils import CpuGpuBuffer, envs
-from atom.utils.distributed.utils import custom_gather_ok
 
 
 class EngramUva:
