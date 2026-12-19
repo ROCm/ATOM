@@ -417,7 +417,9 @@ def sample_args(
     (``inputs`` this rank's planes and statistics): the same q and sampled
     ids on every rank. On one GPU one `q_select_and_sample` launch
     (`one_gpu_sample_args`); over TP ranks, ``across_ranks``
-    (`across_ranks_args`), each token sampled on its owner rank."""
+    (`across_ranks_args`): a batch of at most `replicated_tokens` tokens
+    sampled on every rank, each rank every token; a larger one each token
+    on its owner rank."""
     if work.sample_peer_bases.numel() == 1:
         return one_gpu_sample_args(inputs, work)
     return "across_ranks", across_ranks_args(inputs, work, tp_rank)

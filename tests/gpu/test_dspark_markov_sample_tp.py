@@ -29,6 +29,8 @@ from spec_lossless_reference import (
     markov_q_reference_rows,
     poisoned_work,
     sample,
+    verify,
+    verify_batch,
 )
 
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
@@ -607,3 +609,84 @@ def test_graph_replays_draft_alike_and_move_every_ranks_launch_count_alike(tp_si
     for tp_rank, run in enumerate(runs[1:], 1):
         assert _same(run, runs[0]), f"rank {tp_rank} differs from rank 0"
     assert launch_counts == [1 + REPLAYS] * tp_size
+
+
+def _draft_and_verify_worker(tp_rank, tp_size, init_method, out_dir, call):
+    """Rank ``tp_rank`` of ``tp_size`` (a process, its own GPU) through a
+    step as the drafter and the sampler run it: the TP draft over its shard
+    (position 0, its q rows into its own store), then the ratio verify of
+    those drafts against the target's logits as the TP head hands them out,
+    every rank's shard gathered (`ParallelLMHead.gather_logits`); its drafts,
+    output ids and verdict saved to ``out_dir``."""
+    torch.cuda.set_device(tp_rank)
+    dist.init_process_group(
+        "gloo", init_method=init_method, rank=tp_rank, world_size=tp_size
+    )
+    try:
+        base, tables, per_token, target, step = call
+        num_tokens, vocab_size = base.shape
+        shard_size = vocab_size // tp_size
+        vocab_start = tp_rank * shard_size
+        shard = slice(vocab_start, vocab_start + shard_size)
+        temperatures, top_k, top_p, q_row_base, seed = _on_dev(per_token)
+        store = empty_store(2 * num_tokens + 2, NUM_Q_CANDIDATES)
+        drafts = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
+        work = poisoned_work(num_tokens, vocab_size, tp_size, dist.group.WORLD, tp_rank)
+        args = (base[:, shard].contiguous().to(DEV), *_on_dev(tables), drafts)
+        args += (*store, q_row_base, 0, temperatures, top_k, top_p, seed, 0)
+        dspark_markov_sample_tp(*args, *work, vocab_start, tp_rank)
+        # bf16 through fp32 exactly: the gather of every rank's own shard
+        own_target = target[:, shard].float().contiguous()
+        shards = [torch.empty_like(own_target) for _ in range(tp_size)]
+        dist.all_gather(shards, own_target)
+        target_logits = torch.cat(shards, 1).to(DEV, torch.bfloat16)
+        batch = verify_batch(drafts, 1, target_logits, temperatures, q_row_base)
+        out, verify_outcome = verify(
+            SparseQStore(*store), step=step, top_ks=top_k, top_ps=top_p, **batch
+        )
+        torch.cuda.synchronize()
+        torch.save(
+            (drafts.cpu(), out.cpu(), verify_outcome.cpu()),
+            os.path.join(out_dir, f"rank{tp_rank}.pt"),
+        )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(n, marks=pytest.mark.multi_gpu(n)) for n in (2, 8)]
+)
+@pytest.mark.parametrize("num_tokens", [8, 32], ids=["replicated", "owner"])
+def test_every_rank_verifies_its_own_drafts_to_the_same_ids(num_tokens, tp_size):
+    """A step's ids need no broadcast past a ratio verify
+    (`ModelRunner._tp_ids_need_broadcast`): each rank drafts over its shard
+    (a replicated launch at 8 tokens, an owner launch at 32), gathers the
+    target's logits and verifies its own drafts against them, and every rank
+    ends on the same drafts, output ids and verdict, bit for bit. Sampled,
+    greedy, top-k, top-p and q-less requests among them, some drafts
+    accepted and some rejected."""
+    vocab_size = 129280
+    base, tables, per_token = _inputs(num_tokens, vocab_size, 53 + tp_size)
+    torch.manual_seed(59)
+    # the target near the draft, so some drafts are accepted
+    target = (base.float() + torch.randn(base.shape, device=DEV)).to(torch.bfloat16)
+    call = (base.cpu(), _on_cpu(tables), _on_cpu(per_token), target.cpu(), 7)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        mp.spawn(
+            _draft_and_verify_worker,
+            args=(tp_size, f"file://{tmp_dir}/init", tmp_dir, call),
+            nprocs=tp_size,
+            join=True,
+        )
+        rank_results = [
+            torch.load(os.path.join(tmp_dir, f"rank{tp_rank}.pt"))
+            for tp_rank in range(tp_size)
+        ]
+    for tp_rank, result in enumerate(rank_results[1:], 1):
+        for name, mine, rank_0s in zip(
+            ("drafts", "out", "verify_outcome"), result, rank_results[0]
+        ):
+            assert torch.equal(mine, rank_0s), f"rank {tp_rank}: {name} differs"
+    accepted = rank_results[0][2][0]
+    assert (accepted > 0).any() and (accepted < 1).any(), accepted

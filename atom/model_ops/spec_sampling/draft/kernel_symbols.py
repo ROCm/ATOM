@@ -74,9 +74,10 @@ def across_ranks_symbol(
     """`markov_sample_across_ranks`' build: ``int64_out`` int64 output ids,
     ``keys_per_thread`` the keys a thread of a rank's plane row, ``tp_size``
     the TP ranks it hands off over (the key ``tp``,
-    `build_key.parallel_tag`'s), ``replicated`` the tokens a half of a
-    replicated launch's regions holds (every rank samples every token;
-    0: the owner launch, whose symbol has no such key)."""
+    `build_key.parallel_tag`'s). ``replicated``: a replicated build's most
+    tokens a launch, always `REPLICATED_MAX_TOKENS` (every rank samples
+    every token of a batch of at most that many; the key names the build
+    replicated); 0: the owner build, whose symbol has no such key."""
     keys = {"int64_out": int64_out, "keys_per_thread": keys_per_thread}
     if replicated:
         keys["replicated"] = replicated
