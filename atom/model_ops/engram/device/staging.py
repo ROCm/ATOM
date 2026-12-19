@@ -22,6 +22,7 @@ from atom.model_ops.engram.device.hashing import (
     engram_snapshot,
 )
 from atom.model_ops.engram.device.uva import UvaGather
+from atom.mono.runtime.collectives import custom_gather_ok
 from atom.utils import envs
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,15 @@ class EngramStaging:
         logger.info(
             "engram: hash/UVA/TP gather on one side stream with private IPC state"
         )
+
+    def use_main_stream_gather(self):
+        """Reassemble over TP on the compute stream, dropping the private side-stream collective. Before any graph capture."""
+        if self.collective is None:
+            return
+        self.collective = self.gathered = None
+        self.fallback_done = {
+            layer: torch.cuda.Event() for layer in self.host.layer_ids
+        }
 
     def _rows(self, width):
         """Every layer's looked-up rows of a ``width``-row step, [layer, row,
@@ -308,7 +318,9 @@ class EngramStaging:
         torch.cuda.current_stream(host.device).wait_event(self.done[layer])
         if host._tp_group is not None and self.collective is None:
             out = self._rows(width)[host.layer_ids.index(layer)]
-            out = host._tp_group.all_gather(out, use_custom=True, dim=1)
+            out = host._tp_group.all_gather(
+                out, use_custom=custom_gather_ok(host._tp_group), dim=1
+            )
             out = out[:, : host.embed_width]
             host.buffers[layer].gpu[:width].copy_(out)
 

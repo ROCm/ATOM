@@ -11,46 +11,56 @@ call sites ask it). Until the runner binds a width, every step keeps the product
 
 import logging
 
+import torch
 from torch import nn
 
 from atom.model_engine.token_constraints import has_constraints
 from atom.models.deepseek_v41.mono.gfx1250 import refusal
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_ROWS, ROWS_PER_REQ
-from atom.models.deepseek_v41.mono.gfx1250.debug import CheckModel
+from atom.models.deepseek_v41.mono.gfx1250.numa_opt_out import opt_out_of_numa_balancing
+from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.route import LazyRunner
 from atom.mono.runtime.step_override import StepOverrideModel
-from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
 
-class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
+class SingleStepModel(StepOverrideModel, nn.Module):
     """The loaded V4.1 runtime model. ``ModelRunner`` offers it each decode step (``step_override``): it runs the
     step as the single launch, or declines and the production path runs (its forward, unchanged).
 
     A served step also sampled, verified and drafted: the drafter's ``compute_draft_kv`` and ``propose`` are wrapped
     at install so that on a served step they do nothing / return the kernel's drafts."""
 
-    def __init__(self, model: nn.Module, drafter, atom_config) -> None:
+    def __init__(
+        self, model: nn.Module, drafter, atom_config, metadata_builder=None
+    ) -> None:
         super().__init__()
         self.model = model
         self._drafter = drafter
+        # the serving metadata builder: its Engram step inputs name the preparation launch's build at startup
+        self._builder = metadata_builder
+        # a persistent step launch cannot share the GPU with a side-stream collective queued behind it (a cross-GPU circular
+        # wait): the Engram rows are reassembled over TP on the compute stream, before any graph is captured
+        if metadata_builder is not None and metadata_builder.engram is not None:
+            staging = metadata_builder.engram.host.overlap
+            if staging is not None:
+                staging.use_main_stream_gather()
 
-        def create():
+        def create(cache=None):
             # (imported on first use: the runner needs aiter and FlyDSL, the routing above must import without them)
             from atom.models.deepseek_v41.mono.gfx1250.runner import (
                 SingleStepRunner,
             )
 
-            return SingleStepRunner(model, drafter, atom_config)
+            return SingleStepRunner(model, drafter, atom_config, cache)
 
         self._single = LazyRunner(create, "V4.1 single-launch step")
         self._served = None  # this step's runner when the single launch served it
         self._decode_batch = (
             None  # this step's batch when it is a decode step (``step_override``)
         )
-        self._step_batch = None
         if drafter is not None:
             self._wrap_drafter(drafter)
 
@@ -99,7 +109,14 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
             if n == running_bs * ROWS_PER_REQ
             else None
         )
-        if runner is not None:
+        if runner is None:
+            md = getattr(get_forward_context(), "attn_metadata", None)
+            if md is not None and md.served_by_round:
+                # laid out for the launch alone (``round.SingleStepRound``): no plans for the production path
+                raise RuntimeError(
+                    "V4.1 single-launch step: a step the decode round gave the launch was not served"
+                )
+        else:
             runner.run_step(input_ids, running_bs, get_forward_context(), batch)
         self._served, self._decode_batch = runner, batch
         return runner
@@ -109,16 +126,37 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
         DSpark verify with nothing the kernel does not produce: no structured output, no logprobs, no required
         channel (it returns ids and the verdict, not logits), and request shapes the kernel takes (``precheck``).
         """
-        self._step_batch = batch  # (the ATOM_MONO_CHECK launch's sampling parameters)
-        if envs.ATOM_MONO_CHECK:  # the production path serves, the launch only compares
-            return None
-        if batch is not None and (has_constraints(batch) or batch.any_logprobs):
+        if batch is not None and (
+            has_constraints(batch)
+            or batch.any_logprobs
+            or getattr(batch, "required_channel", None) is not None
+        ):
             return None
         fc = get_forward_context()
         if fc.spec_decode_metadata is None or not self.step_ready(rows):
             return None
         runner = self._single.runner
         return runner if runner.precheck(batch, fc) else None
+
+    def startup(self, input_ids, attn_metadata) -> None:
+        """Before the first request (``StepOverrideModel.startup``): the runner (every width's two launchers compiled,
+        each agreed on by every rank: ``SingleStepRunner.prepare``) and its preparation launch's builds
+        (``prepare_startup``), so the first request of a width pays no build, trace or compile -- without this, the
+        process's first decode step built all 16 widths (over 100 s) and each width's first steps traced.
+        """
+        if self._single.start(attn_metadata.cache):
+            try:
+                self._single.runner.prepare_startup(
+                    input_ids, attn_metadata, self._builder
+                )
+            except (
+                MonoUnsupported
+            ) as why:  # a preparation object the export lacks: mono off, the native path serves
+                logger.warning("%s off: %s", self._single.what, why)
+                self._single.enabled, self._single.runner = False, None
+                return
+            # the runner's buffers were made and zeroed on this stream, outside any forward: settled before any step
+            torch.cuda.current_stream().synchronize()
 
     def settle_outputs(self, deferred: bool) -> None:
         runner = self._single.runner
@@ -132,8 +170,6 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
     def forward(self, input_ids, positions, inputs_embeds=None):
         # a production forward (prefill, or an eager decode): not the single launch's step
         self._served = self._decode_batch = None
-        if inputs_embeds is None and envs.ATOM_MONO_CHECK:
-            return self.check_forward(input_ids, positions)
         return self.model(input_ids, positions, inputs_embeds=inputs_embeds)
 
     def compute_logits(self, hidden_states):
@@ -146,7 +182,9 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
             return getattr(self.model, name)
 
 
-def install_single_step(model: nn.Module, atom_config, drafter) -> nn.Module:
+def install_single_step(
+    model: nn.Module, atom_config, drafter, metadata_builder=None
+) -> nn.Module:
     why = refusal(atom_config)
     if why is None and drafter is not None and drafter.lossless is not None:
         # The step drafts and verifies inside the kernel, without the q the
@@ -155,4 +193,13 @@ def install_single_step(model: nn.Module, atom_config, drafter) -> nn.Module:
     if why is not None:
         logger.info("V4.1 single-launch step off: %s", why)
         return model
-    return SingleStepModel(model, drafter, atom_config)
+    # this worker process owns the step's GPU-mapped host memory (see numa_opt_out)
+    opt_out_of_numa_balancing("gfx1250 single step")
+    wrapped = SingleStepModel(model, drafter, atom_config, metadata_builder)
+    if metadata_builder is not None and hasattr(metadata_builder, "use_decode_round"):
+        # (imported here: it imports Triton)
+        from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
+
+        # the builder's decode round on the launch's steps: lean host prep, the device-side round advance
+        metadata_builder.use_decode_round(SingleStepRound(wrapped, metadata_builder))
+    return wrapped

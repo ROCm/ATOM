@@ -4,3 +4,5 @@ include atom/mesh/build.rs
 recursive-include atom/mesh/src *
 include atom/model_engine/zmq_protocol/engine_v1.proto
 include atom/entrypoints/grpc/atom_grpc.proto
+recursive-include atom/models *.o
+recursive-include atom/models prebuilt/*.json

@@ -14,6 +14,11 @@ class StepOverrideModel:
     def step_override(self, input_ids, running_bs: int, batch):
         raise NotImplementedError
 
+    def startup(self, input_ids, attn_metadata) -> None:
+        """``ModelRunner.capture_cudagraph`` hook, run after the captures: prepare the steps this model serves.
+        ``attn_metadata``: a decode capture batch's metadata; ``input_ids``: the input-id buffer. Default: nothing.
+        """
+
     def settle_outputs(self, deferred: bool) -> None:
         """``ModelRunner.postprocess``, just before it hands token ids out (every forward, served by this model or
         not): raise if the step those ids belong to is known to be invalid -- the previous forward's when ``deferred``

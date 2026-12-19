@@ -63,6 +63,8 @@ include-package-data = true
 atom = [
     "mesh/target/release/libmesh.so",
     "benchmarks/results/schemas/*.json",
+    "models/**/prebuilt/*.json",
+    "models/**/prebuilt/*.o",
 ]
 
 [project.entry-points."vllm.platform_plugins"]
