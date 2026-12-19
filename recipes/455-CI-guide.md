@@ -470,6 +470,7 @@ awk -F, -v d=<YYYY-MM-DD> '$2 == d {print $4}' perf.csv accuracy.csv | sort -u
 
    性能回退先确认是真的，下面两种情况容易误判：
    - **MLPerf Endpoint**：client 按 temperature 1.0 采样、不固定 seed，每次生成的长度都不一样。prompt 的计算量不变，输出短了，每卡吞吐就低、按 token 算的 TPOT 就高；同一个镜像重跑也能差 6%（2026-12-13 Kimi-K3）。先对比两场 `report.txt` 的 OSL per-turn mean，吞吐和输出长度一起降，就做固定负载 A/B：两个镜像在同一对机器上各起 server，用同样的随机 prompt、固定输出长度（`--ignore-eos`），比 ITL P50 和 TTFT，差别在重复测量的范围内就不是回退。做法见 `runs/20261212/kimi-k3/repro.md`。
+   - **DeepSeek R1**：client 的 `tps` 不数 reasoning，reasoning 占比每场都不一样，`tps` 跟着变。先看 §4.1 记在 `note` 里的全部生成 token 的速度：它和上一场持平，吞吐的变化就不是回退（2026-12-19：c4 `tps` −26.2%，全部 token +1.7%；2026-12-05 同一个镜像重跑，c4 在 7.83–12.47 tok/s/GPU 之间）。
    - **投机解码的接受率**（例如 MiniMax-M3 的 EAGLE3）：看 c64 或 GSM8K 阶段的，`server.log` 的 `[MTP Stats Interval]` 行里就有，不要只看 8K/1K 的 c4。c4 只有 40 条合成 prompt，又是 greedy，一点数值变化就能让整批输出换一条路径，接受率能差十几个点（2026-12-13 MiniMax-M3：去掉 ROCm/ATOM#3619 的一处 FP32 改动，seed 0 从 56% 变成 74%，seed 0–7 合并只是 65.5% 对 66.0%）。c64 或 GSM8K 的接受率也降了才排查，排查时 c4 用 seed 0–7 合并计算。做法见 `runs/20261212/minimax-m3/repro.md`。
 
    确认是真回退，再做两项检查，看回退是不是出在 GEMM 上：
@@ -562,6 +563,13 @@ awk -F, -v d=<YYYY-MM-DD> '$2 == d {print $4}' perf.csv accuracy.csv | sort -u
 
 - 四个模型都用这两个口径，和 MLPerf Endpoints 官网 agentic 图、我们已有的 MI455 图一致。
 - `n_samples_failed` 不为 0 时照常记数字，在 `note` 列写明失败数。
+- **DeepSeek R1 另记全部生成 token 的速度**：client 的 `tps` 不数 reasoning（`events.jsonl` 里 `sample.complete` 的 `data[2]`），reasoning 占比每场都不一样（2026-12-19 c4：上一场 58.8%，这一场 72.3%），只看 `tps` 会把输出的变化当成速度的变化。每个并发跑完，趁 `events.jsonl` 还在，用 R1 的 tokenizer 数一遍：
+
+  ```bash
+  python3 recipes/455-CI/tools/every_token.py <R1 tokenizer 目录> <report_dir> 4 > runs/<YYYYMMDD>/deepseek-r1/c<N>/every_token.txt
+  ```
+
+  最后一行写进 `perf.csv` 这一行的 `note`，例如 `every generated token: 284.31 tok/s/GPU, TPOT p50 40.4 ms, reasoning 66.7% (tools/every_token.py)`。`tok_s_per_gpu` 照旧记 `tps ÷ GPU 数`，和历史数据可比；判断 R1 有没有回退（§3.7）看 `note` 里的数。需要 `transformers`，在测试镜像里跑就行。
 
 **8K/1K**：读 ATOM `benchmark_serving` 的结果 JSON，口径和 ATOM benchmark dashboard 一致。bench 命令要带 `--save-result`；默认的 `--percentile-metrics` 已经包含 itl。
 
@@ -669,7 +677,7 @@ recipes/
 结果文件提交这些：
 
 - **GSM8K**：lm_eval 输出目录里的 `results_*.json`。不加 `--log_samples`，文件很小。
-- **endpoint**：`performance/result_summary.json`、`report.txt`、`accuracy/accuracy_results.json`。不提交 `events.jsonl`（K3 每跑一轮数据集约 6 GB）。
+- **endpoint**：`performance/result_summary.json`、`report.txt`、`accuracy/accuracy_results.json`；DeepSeek R1 再加 `every_token.txt`（§4.1）。不提交 `events.jsonl`（K3 每跑一轮数据集约 6 GB）。
 - **8k1k**：结果 JSON 只留标量字段。原文件带每个请求的 itl 和生成文本，一个点就可能有几 MB：
 
   ```bash

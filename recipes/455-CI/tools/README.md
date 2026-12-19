@@ -13,6 +13,7 @@
 | `make_examples.py` | 用编出来的数据生成 `examples/` 和 `../../result/example.md` |
 | `tuned_table_diff.py` | 调优表检查（guide §2.6）：按 aiter 合并和查表的规则重建两个 aiter commit 的调优表，按文件列出调优行的增删改、重复 key 和 grouped MoE 的查表结果；不用 GPU |
 | `bootbatch.sh` | 节点核对（guide §2.5）：各节点的开机、amdgpu 加载次数和时间、驱动模式、UALink vPOD、perf setup 报告里的 GPU 电压。开机、加载、驱动模式或 vPOD 不一致判 FAIL；电压不一致只提示（SKIPPED 或没有报告都算原生电压） |
+| `every_token.py` | DeepSeek R1 的全部生成 token 速度（guide §4.1）：从 MLPerf Endpoint 的 `events.jsonl` 数 reasoning 加 answer，输出每卡吞吐、TPOT P50 和 reasoning 占比，最后一行是 `perf.csv` 的 `note`；要 `transformers` |
 | `kernel_ab.sh`、`kernel_ab.py` | 回退定位（guide §3.7）：一个模型的 GEMM 形状在两个镜像上用生产算子各跑一遍（一张卡），再跑一遍旧镜像当噪声，输出每个形状的新/旧比 |
 | `test_*.py` | 测试 |
 
