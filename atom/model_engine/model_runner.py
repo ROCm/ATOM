@@ -11,7 +11,7 @@ import logging
 import math
 import os
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial, wraps
@@ -78,7 +78,7 @@ from atom.model_engine.model_setup import (
     init_model_env,
     load_weights,
 )
-from atom.model_engine.output_transfer import D2HQueue
+from atom.model_engine.output_transfer import D2HQueue, _PinnedD2HSlot
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
@@ -382,6 +382,11 @@ class tokenIDProcessor:
         )
         self.clean()
 
+    def _reset_token_id_slots(self) -> None:
+        self._token_ids_free_slots: list[_PinnedD2HSlot] = []
+        self._token_ids_inflight_slots: deque[_PinnedD2HSlot] = deque()
+        self._token_ids_held_slot: _PinnedD2HSlot | None = None
+
     def send_to_cpu_async(
         self,
         gpu_tensor: torch.Tensor,
@@ -390,22 +395,53 @@ class tokenIDProcessor:
         copy_done: torch.cuda.Event | None = None,
         gpu_logprobs: torch.Tensor | None = None,
     ):
-        copy_done = copy_done or torch.cuda.Event()
+        free_slots = getattr(self, "_token_ids_free_slots", None)
+        if free_slots is None:
+            self._reset_token_id_slots()
+            free_slots = self._token_ids_free_slots
+        slot = free_slots.pop() if free_slots else _PinnedD2HSlot()
+        event = copy_done if copy_done is not None else slot.get_event()
+        staged_tokens = (
+            slot.stage_tokens(gpu_tensor)
+            if isinstance(gpu_tensor, torch.Tensor)
+            else None
+        )
+        staged_logprobs = (
+            slot.stage_logprobs(gpu_logprobs)
+            if isinstance(gpu_logprobs, torch.Tensor)
+            else None
+        )
         with torch.cuda.stream(self.async_copy_stream):
             data_ready.wait(stream=self.async_copy_stream)
-            cpu_tensor = gpu_tensor.to("cpu", non_blocking=True)
-            cpu_logprobs = (
-                gpu_logprobs.to("cpu", non_blocking=True)
-                if gpu_logprobs is not None
-                else None
-            )
-            copy_done.record(self.async_copy_stream)
+            if staged_tokens is not None:
+                staged_tokens.copy_(gpu_tensor, non_blocking=True)
+                cpu_tensor = staged_tokens
+            else:
+                cpu_tensor = gpu_tensor.to("cpu", non_blocking=True)
+            if gpu_logprobs is None:
+                cpu_logprobs = None
+            elif staged_logprobs is not None:
+                staged_logprobs.copy_(gpu_logprobs, non_blocking=True)
+                cpu_logprobs = staged_logprobs
+            else:
+                cpu_logprobs = gpu_logprobs.to("cpu", non_blocking=True)
+            event.record(self.async_copy_stream)
         # The sampled ids and logprobs are fresh every step; the entry holds
         # them until recv_async_output has waited on copy_done.
-        cpu_tensor_handle.append((cpu_tensor, copy_done, (gpu_tensor, gpu_logprobs)))
+        cpu_tensor_handle.append((cpu_tensor, event, (gpu_tensor, gpu_logprobs)))
+        self._token_ids_inflight_slots.append(slot)
         self.logprobs_cpu.append(cpu_logprobs)
 
     def recv_async_output(self, cpu_tensor_handle) -> torch.Tensor:
+        """Wait for the oldest async token-ID D2H transfer and return its host view.
+
+        View lifetime: the returned tensor aliases a reusable pinned staging
+        buffer held in ``_token_ids_held_slot``. It remains valid across the
+        immediately following ``send_to_cpu_async`` (which writes into a
+        different slot), and becomes invalid once the next ``recv_async_output``
+        or ``clean`` releases that slot back to the pool. Callers must consume
+        or copy the data before the next receive or clean.
+        """
         if not cpu_tensor_handle:
             return torch.empty(0, dtype=torch.int32, device="cpu")
         cpu_tensor, copy_done, _ = cpu_tensor_handle[0]
@@ -413,12 +449,27 @@ class tokenIDProcessor:
         # Pop only after the wait: the pop drops the GPU sources, and the
         # allocator may reuse them once the copy has completed.
         cpu_tensor_handle.pop(0)
+        inflight = getattr(self, "_token_ids_inflight_slots", None)
+        if inflight:
+            # Keep the most recently received slot out of the free pool until
+            # the next recv_async_output so the immediately following
+            # send_to_cpu_async (issued in prepare_sampled_ids before the host
+            # parses this step's output) writes into a distinct slot.
+            if self._token_ids_held_slot is not None:
+                self._token_ids_free_slots.append(self._token_ids_held_slot)
+            self._token_ids_held_slot = inflight.popleft()
         return cpu_tensor
 
     def recv_logprobs(self) -> torch.Tensor | None:
         """Pop and return the earliest logprobs from the async copy queue.
-        Must be called after recv_async_output, which waits for the copy that
-        fills this tensor (the same copy_done covers both).
+
+        Must be called after ``recv_async_output``, which waits for the copy
+        that fills this tensor (the same ``copy_done`` covers both).
+
+        View lifetime: shares the pinned staging slot held by the paired
+        ``recv_async_output`` call; valid across the next ``send_to_cpu_async``,
+        and invalid once the next ``recv_async_output`` or ``clean`` runs.
+        Callers must consume or copy the data before the next receive or clean.
         """
         if not self.logprobs_cpu:
             return None
@@ -483,6 +534,7 @@ class tokenIDProcessor:
         self._wait_for_pending_copies()
         self.token_ids_cpu: list[tuple] = []
         self.logprobs_cpu: list[torch.Tensor | None] = []
+        self._reset_token_id_slots()
 
         self.prev_batch: ScheduledBatch | None = None
         self.prev_token_ids: torch.Tensor | None = None
@@ -533,25 +585,47 @@ class tokenIDProcessor:
         return context_lens - np.asarray(shift, dtype=context_lens.dtype)
 
     @staticmethod
-    def _batch_process_token_ids(token_ids: list) -> list[tuple[int, ...]]:
-        """Batch process token_ids: vectorized -1 truncation using numpy."""
-        arr = np.array(token_ids, dtype=np.int64)
+    def _batch_process_token_ids(token_ids) -> list[tuple[int, ...]]:
+        """Convert sampled token IDs to per-request tuples, truncating at -1.
+
+        Accepts a CPU (or GPU) ``torch.Tensor``, ``np.ndarray``, or nested Python
+        list without intermediate ``tolist() -> np.array() -> tolist()`` copies.
+        """
+        if isinstance(token_ids, torch.Tensor):
+            if token_ids.device.type != "cpu":
+                token_ids = token_ids.to("cpu")
+            arr = token_ids.numpy()
+        elif isinstance(token_ids, np.ndarray):
+            arr = token_ids
+        else:
+            if hasattr(token_ids, "tolist"):
+                token_ids = token_ids.tolist()
+            if not token_ids:
+                return []
+            if not isinstance(token_ids[0], list):
+                return [(tid,) for tid in token_ids]
+            arr = np.asarray(token_ids, dtype=np.int64)
+
+        if arr.shape[0] == 0:
+            return []
+        if arr.ndim == 1:
+            return [(tid,) for tid in arr.tolist()]
+        if arr.shape[1] == 0:
+            return [() for _ in range(arr.shape[0])]
         mask = arr == -1
         if not mask.any():
-            # No -1 sentinel in any row, convert each row to tuple directly
+            # No -1 sentinel in any row, convert each row to tuple directly.
             return [tuple(row) for row in arr.tolist()]
-        # Per-row: find first -1, truncate
-        # Use argmax on mask; rows without -1 get 0, disambiguate with ~mask.any(axis=1)
+        # Per-row: find first -1, truncate.
+        # Use argmax on mask; rows without -1 get 0, disambiguate with has_sentinel.
         has_sentinel = mask.any(axis=1)
         first_neg = mask.argmax(axis=1)
-        result = []
-        rows = arr.tolist()
-        for i, row in enumerate(rows):
-            if has_sentinel[i]:
-                result.append(tuple(row[: first_neg[i]]))
-            else:
-                result.append(tuple(row))
-        return result
+        return [
+            tuple(row[:end]) if has_neg else tuple(row)
+            for row, has_neg, end in zip(
+                arr.tolist(), has_sentinel.tolist(), first_neg.tolist()
+            )
+        ]
 
     def prepare_sampled_ids(
         self,
@@ -562,12 +636,8 @@ class tokenIDProcessor:
         channel_states: torch.Tensor | None = None,
     ) -> tuple[dict[int, tuple[int, ...]], dict[int, list[TokenLogprob]] | None]:
         if not self.is_deferred_out:
-            token_ids = sampled_token_ids.tolist()
             req_ids = batch.req_ids
-            if token_ids and isinstance(token_ids[0], list):
-                processed = self._batch_process_token_ids(token_ids)
-            else:
-                processed = [(tid,) for tid in token_ids]
+            processed = self._batch_process_token_ids(sampled_token_ids)
             ret = dict(zip(req_ids, processed))
             payload = (
                 sampled_logprobs.to("cpu") if sampled_logprobs is not None else None
@@ -590,13 +660,7 @@ class tokenIDProcessor:
         self.prev_req_ids = None
         if self.prev_batch is not None:
             self.prev_req_ids = self.prev_batch.req_ids
-            token_ids_list = (
-                token_ids.tolist() if hasattr(token_ids, "tolist") else token_ids
-            )
-            if token_ids_list and isinstance(token_ids_list[0], list):
-                processed = self._batch_process_token_ids(token_ids_list)
-            else:
-                processed = [(tid,) for tid in token_ids_list]
+            processed = self._batch_process_token_ids(token_ids)
             token_id_dict = dict(zip(self.prev_req_ids, processed))
             if logprobs is not None:
                 logprobs_map = unpack_token_logprobs(
@@ -607,7 +671,6 @@ class tokenIDProcessor:
                 )
         else:
             # first time, no previous tokens
-            token_ids = {}
             logprobs_map = None
 
         self.prev_batch = batch
@@ -641,12 +704,9 @@ class tokenIDProcessor:
         if not self.owes_prev_output():
             return None
         prev = self.prev_batch
-        token_ids = self.recv_async_output(self.token_ids_cpu).tolist()
+        token_ids = self.recv_async_output(self.token_ids_cpu)
         logprobs = self.recv_logprobs()
-        if token_ids and isinstance(token_ids[0], list):
-            processed = self._batch_process_token_ids(token_ids)
-        else:
-            processed = [(tid,) for tid in token_ids]
+        processed = self._batch_process_token_ids(token_ids)
         req_ids = list(prev.req_ids)
         token_id_dict = dict(zip(req_ids, processed))
         logprobs_map = None

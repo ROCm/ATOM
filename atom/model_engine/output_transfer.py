@@ -1,9 +1,47 @@
 # SPDX-License-Identifier: MIT
 """Runner-owned FIFO transfers with reusable pinned storage."""
 
+import math
 from collections import deque
 
 import torch
+
+
+class _PinnedD2HSlot:
+    """Reusable pinned host staging buffers + CUDA event for async D2H."""
+
+    def __init__(self) -> None:
+        self.buffer: torch.Tensor | None = None
+        self.logprobs_buffer: torch.Tensor | None = None
+        self.copy_done: torch.cuda.Event | None = None
+
+    def get_event(self) -> torch.cuda.Event:
+        if self.copy_done is None:
+            self.copy_done = torch.cuda.Event()
+        return self.copy_done
+
+    @staticmethod
+    def _ensure_buffer(
+        buf: torch.Tensor | None,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        numel = math.prod(shape)
+        if buf is None or buf.dtype != dtype or buf.numel() < numel:
+            buf = torch.empty(max(numel, 1), dtype=dtype, device="cpu", pin_memory=True)
+        return buf, buf[:numel].view(shape)
+
+    def stage_tokens(self, source: torch.Tensor) -> torch.Tensor:
+        self.buffer, view = self._ensure_buffer(
+            self.buffer, tuple(source.shape), source.dtype
+        )
+        return view
+
+    def stage_logprobs(self, source: torch.Tensor) -> torch.Tensor:
+        self.logprobs_buffer, view = self._ensure_buffer(
+            self.logprobs_buffer, tuple(source.shape), source.dtype
+        )
+        return view
 
 
 class _D2HSlot:
