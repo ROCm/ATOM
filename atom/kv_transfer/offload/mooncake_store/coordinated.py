@@ -81,6 +81,11 @@ _ZONE_RATE_S = 20.0
 # The zone covers at most this share of the free cached blocks: the rest of
 # the LRU is not about to be evicted.
 _ZONE_MAX_FREE = 0.5
+# Cold-zone chunks reported COLD and not yet written, at most: the put rate
+# measured (chunks/s, over `_ZONE_RATE_S`) x ATOM_STORE_COLD_ZONE_S x this,
+# and at least _COLD_BUDGET_FLOOR before the rate is known.
+_COLD_BUDGET_SHARE = 0.8
+_COLD_BUDGET_FLOOR = 2048
 # Most of the KV pool the write-backs in flight may claim (their late saves
 # hold their blocks until the store terminal).
 _WRITE_CLAIM_FRACTION = 0.25
@@ -178,6 +183,13 @@ class CoordinatedStoreMixin:
         self._coord_zone_rate = 0.0
         # (time, the pool's blocks_evicted) over the last `_ZONE_RATE_S`.
         self._coord_zone_samples: deque = deque()
+        # Cold-zone chunks reported COLD, not yet answered (SKIP or WRITE).
+        self._coord_unanswered: dict[bytes, float] = {}
+        # Chunks written (any terminal) and when, for the put rate.
+        self._coord_put_samples: deque = deque()
+        self._coord_puts = 0
+        # Most chunks in one write-back piece (ATOM_STORE_WRITE_PIECE_CHUNKS).
+        self._coord_piece_chunks = max(1, int(envs.ATOM_STORE_WRITE_PIECE_CHUNKS))
         self._coord_zone_size = 0
         self.coordinator_stats: Counter = Counter()
         if self._block_manager is not None:
@@ -297,12 +309,14 @@ class CoordinatedStoreMixin:
                     self._coord_remember(self._coord_deleted, bytes(digest))
                 for digest in message.get("skip", ()):
                     digest = bytes(digest)
+                    self._coord_unanswered.pop(digest, None)
                     self._coord_to_write.pop(digest, None)
                     self._coord_known_stored(digest)
                     self._coord_unpin(digest)
                     self.coordinator_stats["grants_skip"] += 1
                 for digest in message.get("write", ()):
                     digest = bytes(digest)
+                    self._coord_unanswered.pop(digest, None)
                     self._coord_stored.pop(digest, None)
                     if digest in self._coord_held:
                         # One cold unpinned as stored (gone from the Store
@@ -397,9 +411,27 @@ class CoordinatedStoreMixin:
             digest = chunk_digest(hashes, index)
             if digest in cold and not any(digest in pending for pending in busy):
                 cold.discard(digest)
+                self._coord_unanswered.pop(digest, None)
                 self.coordinator_stats["cold_rearmed"] += 1
                 if self._coord_zone_s is not None:
                     self._coord_event("warm", digest)
+
+    def _coord_cold_budget(self, now: float) -> int:
+        """How many cold-zone chunks may await their write at once: what the
+        measured put rate writes within `_COLD_BUDGET_SHARE` of the zone's
+        seconds. More would be evicted before their put (v18x: the zone filled
+        at once, 40.9k chunks were granted at ~500 puts/s against a 60 s zone),
+        and their claims crowd the pool."""
+        samples = self._coord_put_samples
+        if samples and now < samples[-1][0]:
+            samples.clear()
+        samples.append((now, self._coord_puts))
+        while len(samples) > 2 and now - samples[1][0] >= _ZONE_RATE_S:
+            samples.popleft()
+        span = now - samples[0][0]
+        rate = (self._coord_puts - samples[0][1]) / span if span >= 1.0 else 0.0
+        budget = int(rate * self._coord_zone_s * _COLD_BUDGET_SHARE)
+        return max(_COLD_BUDGET_FLOOR, budget)
 
     def _coord_zone_blocks(self, now: float) -> int | None:
         """The cold zone's size in blocks: `ATOM_STORE_COLD_ZONE_S` of HBM
@@ -485,6 +517,7 @@ class CoordinatedStoreMixin:
                 self.coordinator_stats["unreachable"] += 1
         self._coord_cold.discard(digest)
         self._coord_asked.pop(digest, None)
+        self._coord_unanswered.pop(digest, None)
         self._coord_granted_at.pop(digest, None)
         self._coord_to_write.pop(digest, None)
         self._coord_writing.discard(digest)
@@ -503,10 +536,32 @@ class CoordinatedStoreMixin:
         kv = self._block_manager.kv
         cap = self._incr_pin_cap()
         pinned = self._incr_pinned_blocks()
+        zone = self._coord_zone_s is not None
+        budget = self._coord_cold_budget(now) if zone else 0
+        if zone and self._coord_unanswered:
+            # A COLD the coordinator never answers (it no longer tracks the
+            # chunk for us) stops counting after a zone's worth of time.
+            expiry = now - max(_ZONE_RATE_S, self._coord_zone_s)
+            for digest, at in list(self._coord_unanswered.items()):
+                if at < expiry:
+                    del self._coord_unanswered[digest]
+        outstanding = (
+            len(self._coord_unanswered)
+            + len(self._coord_to_write)
+            + len(self._coord_writing)
+        )
         for block_id in tail:
             for digest in list(self._coord_by_block.get(kv.block(block_id).hash, ())):
                 if digest in self._coord_cold or digest not in self._coord_held:
                     continue
+                if zone:
+                    if outstanding >= budget:
+                        # The coldest are reported; the rest stay unreported
+                        # (and unclaimed) until the writes catch up.
+                        self.coordinator_stats["cold_budget_deferred"] += 1
+                        return
+                    outstanding += 1
+                    self._coord_unanswered[digest] = now
                 if (
                     self._coord_zone_s is None
                     and not self._coord_trusted(digest, now)
@@ -657,6 +712,16 @@ class CoordinatedStoreMixin:
                     first = held.index
                 last = held.index
             segments.append((first, last))
+            # Pieces of at most `_coord_piece_chunks`, head (coldest) first: a
+            # late save stops at the first evicted block of its range, so a
+            # piece loses only itself (v18x: whole-request runs found their
+            # head evicted and stored nothing of 12k-280k resident tokens).
+            size = self._coord_piece_chunks
+            segments = [
+                (start, min(start + size - 1, end))
+                for begin, end in segments
+                for start in range(begin, end + 1, size)
+            ]
             for first, last in segments:
                 if len(self._coord_writing) * per_chunk >= budget:
                     self.coordinator_stats["writes_deferred_claims"] += 1
@@ -741,6 +806,7 @@ class CoordinatedStoreMixin:
                 continue
             self._coord_writing.discard(digest)
             self._coord_granted_at.pop(digest, None)
+            self._coord_puts += 1
             self._coord_event("wrote", digest, succeeded)
             if succeeded:
                 self._coord_known_stored(digest)

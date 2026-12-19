@@ -2126,3 +2126,66 @@ def test_parallel_write_back_runs_complete_on_the_offload_worker(
     for index in (0, 1, 4, 5):
         digest = chunk_digest(hashes, index).hex()
         assert any(key.endswith(digest) for key in stored)
+
+
+def test_a_write_back_whose_head_is_evicted_still_stores_its_later_pieces(
+    cold_zone, make_worker, cluster  # noqa: F811
+):
+    """A granted run of 8 chunks; before its late save is built the block of
+    its head chunk is evicted. In pieces of 2 chunks, only the head piece is
+    lost: the other 6 chunks go through the Store worker's real save path
+    and are stored (v18x: whole-request runs found their head evicted and
+    stored nothing, 'found 128 of 164864 computed tokens')."""
+    from test_mooncake_store_offload import MASTER
+
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=64, tail=0.15)
+    p0._coord_piece_chunks = 2
+    worker, _gpu = make_worker(namespace=p0._namespace, save_slots=32)
+    seq = _finish(p0, m0, list(range(64)))
+    digests = _digests(seq, 0, 8)
+    for digest in digests:
+        p0._coord_to_write[digest] = True
+    p0._coord_emit_writes(p0._coord_heard_at)
+    head = m0.kv.lookup(p0._coord_held[digests[0]].hashes[0])
+    m0.kv.allocate(head)  # evicted before the late saves are built
+    saves = _saves(p0.build_connector_meta())
+    for request in saves:
+        worker._do_save_req(request, producer_event="fence")
+    output = worker.get_finished()
+    for completion in output.connector_completions:
+        p0.connector_completion(completion)
+    stored = cluster.objects[MASTER]
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    kept = [
+        index
+        for index in range(8)
+        if any(key.endswith(chunk_digest(hashes, index).hex()) for key in stored)
+    ]
+    assert kept == [2, 3, 4, 5, 6, 7]
+    # The head piece only: chunk 0 left the write with its eviction, chunk 1
+    # is cut with its piece.
+    assert p0.coordinator_stats["writes_cut"] == 1
+
+
+def test_a_zone_that_fills_at_once_reports_cold_only_within_the_put_budget(
+    cold_zone, monkeypatch
+):
+    """The zone jumps to cover 30 held chunks at once; the measured put rate
+    allows 10 awaiting their write. The 10 coldest are reported COLD, the
+    rest wait unreported (and unclaimed) until writes land (v18x: 40.9k
+    chunks granted in one go at ~500 puts/s)."""
+    monkeypatch.setattr(coordinated_mod, "_COLD_BUDGET_FLOOR", 10, raising=False)
+    hub = Hub(["p0"], FakeStore())
+    p0, m0 = _member(hub, "p0", blocks=128, tail=0.15)
+    seqs = [_finish(p0, m0, list(range(i * 1000, i * 1000 + 24))) for i in range(10)]
+    held = [d for seq in seqs for d in _digests(seq, 0, 3)]
+    _cold_by_hand(p0, m0, held)
+    assert len(p0._coord_cold) == 10
+    assert p0.coordinator_stats["cold_budget_deferred"] >= 1
+    p0.build_connector_meta()  # COLD sent
+    hub.step()  # granted
+    _complete(p0, m0, p0.build_connector_meta())  # written: room again
+    assert not p0._coord_unanswered and not p0._coord_writing
+    _cold_by_hand(p0, m0, held)
+    assert len(p0._coord_cold) == 20
