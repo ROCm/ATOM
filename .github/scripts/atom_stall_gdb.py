@@ -13,6 +13,7 @@
 # Stuck blocks = workgroups of the active dispatch that still have waves.
 import re
 import struct
+import traceback
 
 import gdb
 
@@ -35,11 +36,25 @@ def ex(cmd):
         return "ERR[%s]: %s\n" % (cmd, e)
 
 
-def rd(addr, n):
+_ctx = []  # gdb thread ids to retry a failed read from: host thread, a wave
+
+
+def _read(addr, n):
     try:
         return bytes(inf.read_memory(addr, n))
     except Exception:  # noqa: BLE001
         return None
+
+
+def rd(addr, n):
+    # host and device memory read from different thread contexts in rocgdb
+    b = _read(addr, n)
+    for gid in _ctx:
+        if b is not None:
+            break
+        ex("thread %d" % gid)
+        b = _read(addr, n)
+    return b
 
 
 def rd_u32s(addr, n):
@@ -89,6 +104,7 @@ for line in ex("info threads").splitlines():
     elif host_gid is None and "Thread" in rest:
         host_gid = gid
 stuck = sorted({w["wg"] for w in waves})
+_ctx[:] = [g for g in (host_gid, waves[0]["gid"] if waves else None) if g is not None]
 out("[stall-gdb] waves=%d stuck_blocks(%d)=%s" % (len(waves), len(stuck), stuck))
 pcs = {}
 for w in waves:
@@ -292,4 +308,218 @@ for w in waves:
         except Exception as e:  # noqa: BLE001
             out("  $%s%d: %s" % (kind, n, e))
     out("  " + ex("p/x $exec").strip())
+# ---------------------------------------------------------------- ring history
+# A consumed packet only has its header rewritten to INVALID; its body (kernel
+# object, kernarg pointer, grid) stays until the slot is reused. Read the ring
+# back from the read index to see which collectives ran last on each queue and
+# which Signal each used: the 2stage protocol is a per-block counter shared by
+# every kernel on one Signal, so two ranks that ran a different number of them
+# since the last common point show up here.
+HIST_BEFORE, HIST_AFTER = 400, 300
+COLL_RE = re.compile(
+    r"cross_device_reduce|allgather|all_gather|allreduce|all_reduce|lamport|reduce_scatter|dcp_lse_combine|dcp_query|mailbox|ncclDevKernel|rccl"
+)
+signals = {}  # self_sg -> (rank, peers) seen in a cross_device_reduce kernarg
+
+
+def body_dispatch(b):
+    """Decode a packet body as a dispatch, header or not; None if it is not one."""
+    wg = struct.unpack_from("<3H", b, 4)
+    grid = struct.unpack_from("<3I", b, 12)
+    kobj, ka = struct.unpack_from("<2Q", b, 32)
+    if not (0 < wg[0] <= 1024 and grid[0] and kobj and ka):
+        return None
+    return dict(wg=wg, grid=grid, kobj=kobj, kernarg=ka)
+
+
+def short(name):
+    name = re.sub(r"^void ", "", name)
+    name = re.sub(r"\(.*$", "", name)
+    name = re.sub(r"\s*\[clone .kd\]|\.kd$|\[kd\]$", "", name)
+    return name[:70]
+
+
+def hdr_bits(b):
+    h = struct.unpack_from("<H", b, 0)[0]
+    return "b%da%dr%d" % ((h >> 8) & 1, (h >> 9) & 3, (h >> 11) & 3)
+
+
+def sig_value(handle):
+    v = rd(handle + 8, 8)
+    return struct.unpack("<q", v)[0] if v else None
+
+
+def ring_history():
+    for key, q in sorted(queues.items(), key=lambda kv: kv[1]["qid"]):
+        if q["w"] <= 16:
+            continue
+        nslots = q["size"] // 64
+        lo = max(q["r"] - HIST_BEFORE, q["w"] - nslots + 1, 0)
+        hi = min(q["w"], q["r"] + HIST_AFTER)
+        out(
+            "[stall-gdb] === history %d:%d QID %d [%d, %d) read=%d (C=consumed P=pending)"
+            % (key[0], key[1], q["qid"], lo, hi, q["r"])
+        )
+        run, run_name = 0, None
+        for idx in range(lo, hi):
+            b = rd(q["base"] + (idx % nslots) * 64, 64)
+            if b is None:
+                continue
+            t = struct.unpack_from("<H", b, 0)[0] & 0xFF
+            state = "C" if idx < q["r"] else "P"
+            d = body_dispatch(b) if t in (1, 2) else None
+            line = None
+            if d is not None:
+                name = short(sym(d["kobj"]))
+                if COLL_RE.search(name):
+                    ka = rd(d["kernarg"], 128)
+                    extra = ""
+                    if ka is not None and "cross_device_reduce" in name:
+                        self_sg, _res = struct.unpack_from("<2Q", ka, 80)
+                        rank, size = struct.unpack_from("<2i", ka, 96)
+                        peers = list(struct.unpack_from("<8Q", ka, 16))
+                        if self_sg in peers:
+                            signals.setdefault(self_sg, (rank, peers))
+                        extra = " sg=0x%x rank=%d packs=%d" % (self_sg, rank, size)
+                    elif ka is not None:
+                        qw = struct.unpack_from("<16Q", ka, 0)
+                        hits = [i * 8 for i, v in enumerate(qw) if v in signals]
+                        extra = " sg@%s" % hits if hits else ""
+                    line = "  %s %d %s %s grid=%d/%d ka=0x%x%s" % (
+                        state,
+                        idx,
+                        hdr_bits(b) if t == 2 else "----",
+                        name,
+                        d["grid"][0],
+                        d["wg"][0],
+                        d["kernarg"],
+                        extra,
+                    )
+                else:
+                    tag = name[:28]
+            elif t in (3, 5):
+                deps = [x for x in struct.unpack_from("<5Q", b, 8) if x]
+                comp = struct.unpack_from("<Q", b, 56)[0]
+                if state == "P" and idx < q["r"] + 40:
+                    line = "  %s %d %s barrier deps=%s comp=0x%x=%s" % (
+                        state,
+                        idx,
+                        hdr_bits(b),
+                        ["0x%x=%s" % (x, sig_value(x)) for x in deps],
+                        comp,
+                        sig_value(comp) if comp else None,
+                    )
+                else:
+                    tag = "barrier(%d)" % len(deps)
+            else:
+                tag = PKT_TYPES.get(t, t)
+            if line is None:
+                if tag == run_name:
+                    run += 1
+                    continue
+                if run:
+                    out("    .. %dx %s" % (run, run_name))
+                run, run_name = 1, tag
+                continue
+            if run:
+                out("    .. %dx %s" % (run, run_name))
+                run, run_name = 0, None
+            out(line)
+        if run:
+            out("    .. %dx %s" % (run, run_name))
+
+
+def signal_counters():
+    # every Signal this rank's ring used: the own counters, compressed into runs of
+    # equal values, so the eight ranks' logs compare without reading peer memory.
+    # Device memory reads go through a wave's context, as for the flags below.
+    if waves:
+        ex("thread %d" % waves[0]["gid"])
+    for sg, (rank, peers) in signals.items():
+        flags = rd_u32s(sg + OFF_FLAG, SIGNAL_MAX_BLOCKS)
+        starts = rd_u32s(sg + OFF_START, SIGNAL_MAX_BLOCKS * 8)
+        ends = rd_u32s(sg + OFF_END, SIGNAL_MAX_BLOCKS * 8)
+        if not flags:
+            out("[stall-gdb] signal 0x%x unreadable" % sg)
+            continue
+        runs, s0 = [], 0
+        for i in range(1, SIGNAL_MAX_BLOCKS + 1):
+            if i == SIGNAL_MAX_BLOCKS or flags[i] != flags[s0]:
+                runs.append("b%d-%d=%d" % (s0, i - 1, flags[s0]))
+                s0 = i
+        out(
+            "[stall-gdb] signal 0x%x rank %d own _flag: %s" % (sg, rank, " ".join(runs))
+        )
+        if starts and ends:
+            odd = []
+            for b in range(SIGNAL_MAX_BLOCKS):
+                st, en = starts[8 * b : 8 * b + 8], ends[8 * b : 8 * b + 8]
+                if len(set(st)) > 1 or len(set(en)) > 1 or en[0] != flags[b]:
+                    odd.append("b%d start=%s end=%s" % (b, st, en))
+            out(
+                "[stall-gdb] signal 0x%x blocks whose start/end slots disagree: %d"
+                % (sg, len(odd))
+            )
+            for line in odd[:12]:
+                out("  " + line)
+
+
+def dcp_mailbox():
+    # ---------------------------------------------------------------- DCP mailbox combine
+    # aiter.ops.flydsl.dcp_mailbox: kernarg out,sb,sh, lse,sb,sh, res,sb,sh, res_lse,
+    # gate,sb,sh, seq_lens, qsl, row_counts, peers, rank, state, tokens, nblk.
+    for key, pkid in active.items():
+        q = queues.get(key)
+        p = packet(q, pkid) if q else None
+        if not p or p["type"] != "dispatch":
+            continue
+        name = sym(p["kobj"])
+        m = re.search(r"dcp_lse_combine_n(\d+)_h(\d+)_d(\d+)_m(\d+).*_bt(\d+)", name)
+        if not m:
+            continue
+        n, h, dim, mt, tile = (int(x) for x in m.groups())
+        ka = rd(p["kernarg"], 128)
+        if ka is None:
+            out("[stall-gdb] dcp kernarg unreadable")
+            continue
+        peers_ptr = struct.unpack_from("<Q", ka, 96)[0]
+        rank = struct.unpack_from("<i", ka, 104)[0]
+        state_ptr = struct.unpack_from("<Q", ka, 112)[0]
+        tokens, nblk = struct.unpack_from("<2i", ka, 120)
+        state = rd_u32s(state_ptr, 3)
+        bases = rd(peers_ptr, 8 * n)
+        bases = list(struct.unpack("<%dQ" % n, bases)) if bases else []
+        out(
+            "[stall-gdb] dcp n=%d h=%d d=%d m=%d tile=%d rank=%d tokens=%d nblk=%d state(epoch,count,diag)=%s"
+            % (n, h, dim, mt, tile, rank, tokens, nblk, state)
+        )
+        out("[stall-gdb] dcp mailbox bases=%s" % ["0x%x" % x for x in bases])
+        if not state or len(bases) != n or not 0 <= rank < n:
+            continue
+        slots = n * mt * h
+        lse_off = (slots * dim // 2 * 4 + 15) // 16 * 16
+        half = lse_off + slots * 4
+        own = bases[rank] + (state[0] & 1) * half
+        for blk in stuck[:6]:
+            row0, head = (blk // h) * tile, blk % h
+            missing = []
+            for r in range(row0, min(row0 + tile, tokens)):
+                got = []
+                for s in range(n):
+                    v = rd_u32s(own + lse_off + ((s * mt + r) * h + head) * 4, 1)
+                    got.append(
+                        "-" if v and v[0] == 0xFFFFFFFF else ("?" if not v else "+")
+                    )
+                missing.append("row%d:%s" % (r, "".join(got)))
+            out(
+                "  dcp block %d head %d lse arrived by source: %s"
+                % (blk, head, " ".join(missing))
+            )
+
+
+for _section in (ring_history, signal_counters, dcp_mailbox):
+    try:
+        _section()
+    except Exception:  # noqa: BLE001
+        out("[stall-gdb] %s failed:\n%s" % (_section.__name__, traceback.format_exc()))
 out("[stall-gdb] done")
