@@ -57,6 +57,18 @@ def _installed(monkeypatch, *points):
     monkeypatch.setattr(extensions, "_entry_points", lambda: list(points))
 
 
+def _load_fake_extensions(monkeypatch, *points, order: str | None = None):
+    """Reset process extension state and load *points* through the real
+    ``extensions.load_extensions()`` path."""
+    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_factors", {})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    _installed(monkeypatch, *points)
+    names = order if order is not None else ",".join(p.name for p in points)
+    monkeypatch.setenv("ATOM_EXTENSIONS", names)
+    extensions.load_extensions()
+
+
 def _register_fake_installer(monkeypatch, arch: str, fn):
     from atom.models import registry
 
@@ -170,27 +182,41 @@ def test_vllm_compile_hash_patch_keys_extensions_and_forwards_args(monkeypatch):
     assert seen_args[-1] is False
 
     # Reversed load order produces a distinct cache key and hash.
-    monkeypatch.setattr(extensions, "_loaded", {})
-    monkeypatch.setattr(extensions, "_keyed", False)
-    monkeypatch.setenv("ATOM_EXTENSIONS", "b,a")
-    extensions.load_extensions()
+    _load_fake_extensions(
+        monkeypatch, _point("a", lambda: None), _point("b", lambda: None), order="b,a"
+    )
     h_ba = cfg.compute_hash()
     assert h_ba != h_ab
 
     # Pure version bump (same extension set & order) produces a distinct hash.
-    monkeypatch.setattr(extensions, "_loaded", {})
-    monkeypatch.setattr(extensions, "_keyed", False)
-    _installed(
-        monkeypatch, _point("a", lambda: None, version="2.0"), _point("b", lambda: None)
+    _load_fake_extensions(
+        monkeypatch,
+        _point("a", lambda: None, version="2.0"),
+        _point("b", lambda: None),
     )
-    monkeypatch.setenv("ATOM_EXTENSIONS", "a,b")
-    extensions.load_extensions()
     h_ver = cfg.compute_hash()
-    monkeypatch.setattr(extensions, "_factors", {"a": "recipe-a"})
-    monkeypatch.setattr(extensions, "_keyed", False)
+
+    # Different compile-cache factors published via set_compile_cache_factor()
+    # produce distinct hashes.
+    _load_fake_extensions(
+        monkeypatch,
+        _point(
+            "a",
+            lambda: extensions.set_compile_cache_factor("a", "recipe-a"),
+            version="2.0",
+        ),
+        _point("b", lambda: None),
+    )
     h_fa = cfg.compute_hash()
-    monkeypatch.setattr(extensions, "_factors", {"a": "recipe-b"})
-    monkeypatch.setattr(extensions, "_keyed", False)
+    _load_fake_extensions(
+        monkeypatch,
+        _point(
+            "a",
+            lambda: extensions.set_compile_cache_factor("a", "recipe-b"),
+            version="2.0",
+        ),
+        _point("b", lambda: None),
+    )
     h_fb = cfg.compute_hash()
     assert len({h_ab, h_ba, h_ver, h_fa, h_fb}) == 5
 
@@ -232,10 +258,12 @@ def test_sglang_scope_compile_cache_uses_torch_default_dir_and_is_idempotent(
     sgl_reg._scope_sglang_compile_cache()
     assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == scoped
 
-    # Different factor produces a distinct cache tag.
+    # Different factor published via load_extensions() produces a distinct cache tag.
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", default_dir)
-    monkeypatch.setattr(extensions, "_keyed", False)
-    monkeypatch.setattr(extensions, "_factors", {"a": "r2"})
+    _load_fake_extensions(
+        monkeypatch,
+        _point("a", lambda: extensions.set_compile_cache_factor("a", "r2")),
+    )
     sgl_reg._scope_sglang_compile_cache()
     tag2 = os.path.basename(os.environ["TORCHINDUCTOR_CACHE_DIR"])
     assert tag2.startswith("ext_") and tag2 != tag1
@@ -282,8 +310,10 @@ def test_sglang_compile_hash_patch_isolates_inductor_and_triton_caches(
     inductor_1 = os.environ["TORCHINDUCTOR_CACHE_DIR"]
     triton_1 = os.environ["TRITON_CACHE_DIR"]
 
-    monkeypatch.setattr(extensions, "_keyed", False)
-    monkeypatch.setattr(extensions, "_factors", {"a": "r2"})
+    _load_fake_extensions(
+        monkeypatch,
+        _point("a", lambda: extensions.set_compile_cache_factor("a", "r2")),
+    )
     h2 = adaptor.compute_hash()
     assert len(h2) == 10 and h2 not in ("abcdef0123", h1)
     adaptor.initialize_cache(str(tmp_path / h2))
@@ -449,7 +479,7 @@ def test_load_and_install_model_in_plugin_mode_contract(monkeypatch):
     assert loaded == {"loaded.weight"} and out is model and installed_calls == []
 
     # Draft model -> skips installer even when extension is loaded.
-    extensions._loaded["plugin_poc"] = "0.0.0"
+    _load_fake_extensions(monkeypatch, _point("plugin_poc", lambda: None))
     loaded, out = load_and_install_model_in_plugin_mode(
         model, cfg, prefix="model.", is_draft=True, metadata_builder=builder
     )
@@ -487,7 +517,9 @@ def test_install_extension_model_skips_builtin_native_installer(monkeypatch):
         raise AssertionError("built-in native mono installer must not run")
 
     monkeypatch.setattr("atom.utils.resolve_obj_by_qualname", lambda q: _boom)
-    extensions._loaded["unrelated_ext"] = "0.1.0"
+    _load_fake_extensions(
+        monkeypatch, _point("unrelated_ext", lambda: None, version="0.1.0")
+    )
     model = object()
     cfg = types.SimpleNamespace(hf_config=types.SimpleNamespace(architectures=[arch]))
 
@@ -516,7 +548,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         return WrappedModel(model)
 
     _register_fake_installer(monkeypatch, "FakeVllmArch", fake_installer)
-    extensions._loaded["plugin_poc"] = "0.0.0"
+    _load_fake_extensions(monkeypatch, _point("plugin_poc", lambda: None))
 
     def _stub_getattr(attr):
         if attr.startswith("__") and attr.endswith("__"):
@@ -1231,7 +1263,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     loads = []
     _stub_loader(monkeypatch, loads)
     _stub_sglang_modules(monkeypatch)
-    extensions._loaded["plugin_poc"] = "0.0.0"
+    _load_fake_extensions(monkeypatch, _point("plugin_poc", lambda: None))
 
     sglang_seen = []
 
@@ -1428,7 +1460,7 @@ def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
     # (b) With extension loaded: in-place installer runs inside plugin_runtime_scope
     # keeping _atom_lm as a non-registering alias and syncing model, lm_head, and visual;
     # returning a different instance refuses loudly at startup (allow_replace=False).
-    extensions._loaded["plugin_poc"] = "0.0.0"
+    _load_fake_extensions(monkeypatch, _point("plugin_poc", lambda: None))
     sglang_seen.clear()
     new_model = nn.Linear(2, 2, bias=False)
     new_head = nn.Linear(2, 2, bias=False)
@@ -1602,7 +1634,7 @@ def test_rtpllm_target_wrapper_installs_before_weight_injection_and_refuses_repl
     monkeypatch.setattr(sys, "meta_path", [_RtpStubFinder(), *sys.meta_path])
     loads = []
     _stub_loader(monkeypatch, loads)
-    extensions._loaded["plugin_poc"] = "0.0.0"
+    _load_fake_extensions(monkeypatch, _point("plugin_poc", lambda: None))
 
     events = []
     arch_inplace = f"FakeRtp_{target}_InPlace"
