@@ -1126,6 +1126,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # serial one at verify windows >= ~12 tokens (measured on gfx950), so
     # "auto" keeps practical MTP windows on the serial route.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
+    # gfx950, fp32 checkpoint, BF16 records, K=V=128, HV >= 48 per rank, 2-4
+    # token verify windows of 2+ sequences: where the "auto" route picks the
+    # serial kernel, run one matrix-product kernel per (sequence, head) instead
+    # (`_replayssm_mm3_fwd_kernel`); an explicit "serial" route keeps the serial
+    # kernel. Read at import.
+    "ATOM_REPLAYSSM_MM_VERIFY": lambda: _flag_env("ATOM_REPLAYSSM_MM_VERIFY", "1"),
     # Set to 1 to run the SGLang plugin's GDN verify under ReplaySSM (MTP
     # target-verify) conv, SiLU, q/k/v split and gating in one Triton launch
     # instead of two: causal_conv1d_update computes the gates in the conv
@@ -1368,6 +1374,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overlapped with the hyper-connections. gfx942 only; needs mori with CCO
     # SDMA, FlyDSL and aiter's SdmaComm (fallback: docs/environment_variables.md).
     "ATOM_QWEN4_EXP_SP_SDMA": lambda: _flag_env("ATOM_QWEN4_EXP_SP_SDMA", "0"),
+    # gfx950: the hyper-connection [down | inject] GEMM of 128-256 rows runs
+    # split-K with the scaled SiLU in its finalize (`hc_down_silu`). Read at import.
+    "ATOM_QWEN4_EXP_HC_SPLITK": lambda: _flag_env("ATOM_QWEN4_EXP_HC_SPLITK", "1"),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
