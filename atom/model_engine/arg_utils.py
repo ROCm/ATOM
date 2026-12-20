@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import argparse
 import json
@@ -128,13 +129,17 @@ def _is_offload_connector(cfg: object) -> bool:
 
     Resolved by name or alias, in any case, as the factory resolves it when it
     builds the connector; a name it does not know is not an offload tier here
-    (building it fails later, with the factory's error).
+    (building it fails later, with the factory's error). A config whose backend
+    resolves differently by setting (`umbp_pool` at `share_ratio` 0) is read
+    through that resolution, and its error, a setting the resolved backend
+    refuses, is raised here rather than taken for "no offload tier".
     """
     name = cfg.get("kv_connector") if isinstance(cfg, dict) else None
     try:
         canonical = KVConnectorFactory.canonical_name(name)
     except ValueError:
         return False
+    canonical = KVConnectorFactory.resolve_backend(canonical, cfg)
     return KVConnectorFactory.is_offload_backend(canonical)
 
 
@@ -197,6 +202,7 @@ class EngineArgs:
     fake_eplb: bool = False
     torch_profiler_dir: str | None = None
     enable_dp_attention: bool = False
+    enable_dwdp: bool = False
     dp_load_balance: str = DP_LB_DEFAULT
     dp_share_cache_lockstep: bool = False
     enable_tbo: str | None = None
@@ -474,6 +480,14 @@ class EngineArgs:
             help="Enable DP attention.",
         )
         parser.add_argument(
+            "--enable-dwdp",
+            action="store_true",
+            help="Distributed Weight Data Parallelism: run the "
+            "--data-parallel-size engines (TP 1, pure DP) with no cross-rank "
+            "collective in the forward, each stepping on its own. "
+            "gfx950 with MXFP4 experts only.",
+        )
+        parser.add_argument(
             "--dp-load-balance",
             type=str,
             default=DP_LB_DEFAULT,
@@ -486,8 +500,9 @@ class EngineArgs:
             "the lowest combined in-flight token load (prompt tokens + "
             "per-request token-equivalent, tunable via ATOM_DP_LB_REQ_EQUIV). "
             "'share_cache': with an offload tier every rank shares "
-            "(mooncake_store, lmcache_mp) or a pool the ranks share "
-            "(umbp_pool), route by what the request will compute on each rank "
+            "(mooncake_store, lmcache_mp, umbp_pool with share_ratio=0 on one "
+            "node) or a pool the ranks share (umbp_pool with share_ratio "
+            "above 0), route by what the request will compute on each rank "
             "(prompt minus the prefix any rank already put in the tier): the "
             "least reported prefill backlog plus that work plus "
             "ATOM_DP_LB_REQ_EQUIV per in-flight request "
@@ -719,17 +734,20 @@ class EngineArgs:
             "--sampler-independent-noise",
             action=argparse.BooleanOptionalAction,
             default=False,
-            help="Draw fresh per-row exponential noise for unfiltered "
-            "temperature sampling instead of broadcasting one row across the "
+            help="Sample fresh per-token exponential noise for unfiltered "
+            "temperature sampling instead of broadcasting one noise row across the "
             "batch, so ordinary n=1 stochastic requests are sampled "
             "independently, not only fan-out siblings (n>1) and speculative "
             "verification. Off by default; enabling it allocates a "
             "(num_tokens, vocab_size) float32 noise tensor per sampler call "
             "and changes the RNG stream, so identical seeds no longer "
             "reproduce the default tokens. The top-k/top-p path already "
-            "draws per-row noise, so the option is inert there by design; "
-            "greedy rows never draw noise. Native ATOM "
-            "engine only (vLLM/SGLang plugin paths are unaffected). "
+            "samples per-token noise, so the option is inert there by design; "
+            "greedy tokens never sample noise. The lossless verify "
+            "(ATOM_SPEC_LOSSLESS_SAMPLING) samples every request on its own "
+            "noise stream, keyed by its request id, whether this is on or "
+            "off. Native ATOM engine only (vLLM/SGLang plugin paths are "
+            "unaffected). "
             "Use --no-sampler-independent-noise to state the default "
             "explicitly.",
         )
@@ -1007,6 +1025,10 @@ class EngineArgs:
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
                 "gains).\n"
+                '  - "include_draft_layers": bool (default false), also '
+                "place the drafter's MoE layers (DSpark / MTP) on their own "
+                "load, by the same schedule: a permutation of the draft's "
+                "experts over its slots, no redundant ones.\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""

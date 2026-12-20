@@ -353,6 +353,19 @@ def normalize_hf_config(raw: dict) -> DeepseekV41TextConfig:
     return config
 
 
+def projection_compile_factors(config) -> tuple[str, ...]:
+    """Separate opt-in V4.1 TP4 projection graphs without changing other models' keys."""
+    from atom.utils import envs
+
+    if (
+        config.tensor_parallel_size == 4
+        and getattr(config.hf_config, "model_type", None) == "deepseek_v41_text"
+        and envs.ATOM_DSV41_DECODE_WOA_FP8
+    ):
+        return ("dsv41_decode_woa_fp8",)
+    return ()
+
+
 def validate_speculative_config(config):
     """Supported DSpark deployment; model math and shared scheduling stay separate."""
     speculative = config.speculative_config
@@ -431,14 +444,23 @@ def validate_runtime_config(config):
             # in-process offload read SLOT codecs this runtime does not publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
-            # like the Store; it provides the pool, so it stands alone.
+            # like the Store; it provides the pool, so it stands alone. The UMBP
+            # offload tier (`umbp_offload`, which `umbp_pool` at share_ratio 0
+            # resolves to) stores PAGEs like the Store and likewise stands alone.
             (
-                "KV transfer other than lmcache_mp, mooncake_store, mooncake or "
+                "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
                 "umbp_pool (multi: mooncake plus one offload tier)"
             ),
             names is None
             or any(
-                name not in ("lmcache_mp", "mooncake", "mooncake_store", "umbp_pool")
+                name
+                not in (
+                    "lmcache_mp",
+                    "mooncake",
+                    "mooncake_store",
+                    "umbp_offload",
+                    "umbp_pool",
+                )
                 for name in names
             )
             or (
@@ -466,6 +488,16 @@ def validate_runtime_config(config):
             # copies state instead and the Store's PAGE-only load is unsound.
             "Mooncake Store without encoder SWA bounded replay",
             "mooncake_store" in (names or ())
+            and not config.enable_encoder_swa_bounded_replay,
+        ),
+        (
+            # The UMBP offload tier stores PAGEs like the Store, so the same
+            # holds; `names` already names the tier a share_ratio of 0 resolves to.
+            (
+                "the UMBP offload (umbp_pool with share_ratio=0) "
+                "without encoder SWA bounded replay"
+            ),
+            "umbp_offload" in (names or ())
             and not config.enable_encoder_swa_bounded_replay,
         ),
         (

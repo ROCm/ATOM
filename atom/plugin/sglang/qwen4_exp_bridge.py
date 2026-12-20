@@ -107,6 +107,7 @@ class _Qwen4ExpDecodeGraphBuffers:
         self.last_qsa: Qwen4ExpQSAMetadata | None = None
         self.last_ple: Qwen4ExpPLEMetadata | None = None
         self.num_accepted_tokens: torch.Tensor | None = None
+        self.spec_scratch_indices: torch.Tensor | None = None
 
     def reset(self) -> None:
         """Drop persistent buffers. Tests only; never call after CUDA-graph capture."""
@@ -173,8 +174,14 @@ class _Qwen4ExpDecodeGraphBuffers:
         self.has_initial_state = torch.ones(
             (self.max_bs,), dtype=torch.bool, device=device
         )
-        self.num_accepted_tokens = torch.ones(
+        # 0 = deferred post-verify commit: keep pre-verify window in [0, width)
+        # so full reject (step == -1) preserves history without losing column 0.
+        self.num_accepted_tokens = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
+        )
+        # Row-indexed speculative PLE scratch slots (0..max_bs-1), fixed for graph replay.
+        self.spec_scratch_indices = torch.arange(
+            self.max_bs, dtype=torch.int32, device=device
         )
         self.active = True
 
@@ -212,24 +219,34 @@ class _Qwen4ExpDecodeGraphBuffers:
         conv_state: torch.Tensor,
         batch_size: int,
         num_accepted_tokens: torch.Tensor | None = None,
+        conv_state_out: torch.Tensor | None = None,
+        ngram_state_out: torch.Tensor | None = None,
+        state_indices_out: torch.Tensor | None = None,
     ) -> Qwen4ExpPLEMetadata:
         """Point PLE metadata at GDN static slot tensors (Native aliasing).
 
-        ``state_indices_*`` and ``query_start_loc`` must be views of Hybrid
+        ``state_indices_in`` and ``query_start_loc`` must be views of Hybrid
         GDN's cuda-graph buffers. Do not copy or clone them: the captured
         graph bakes these addresses, and linear ``out_graph`` fills them.
+        When speculative scratch is active, ``state_indices_out`` binds a
+        persistent batch-row index buffer instead of the full Mamba pool slots.
         """
         bs = int(batch_size)
         if self.has_initial_state is None:
             raise RuntimeError("Flash PLE graph buffers must be allocated before bind")
+        out_indices = (
+            state_indices[:bs] if state_indices_out is None else state_indices_out[:bs]
+        )
         self.last_ple = Qwen4ExpPLEMetadata(
             query_start_loc=query_start_loc[: bs + 1],
             ngram_state=ngram_state,
             state_indices_in=state_indices[:bs],
-            state_indices_out=state_indices[:bs],
+            state_indices_out=out_indices,
             has_initial_state=self.has_initial_state[:bs],
             conv_state=conv_state,
             num_accepted_tokens=num_accepted_tokens,
+            conv_state_out=conv_state_out,
+            ngram_state_out=ngram_state_out,
         )
         return self.last_ple
 
@@ -352,24 +369,23 @@ def _get_qsa_tokens_per_req(forward_batch: Any) -> int:
 
 
 def _resolved_spec_draft_tokens() -> int:
-    """Draft width after SGLang 0.5.20 resolution, or 0 if unpublished."""
+    """Adaptive maximum where available; fixed-width versions use CLI fields."""
     try:
-        from sglang.srt.runtime_context import get_spec
+        from sglang.srt.runtime_context import max_speculative_num_draft_tokens
 
-        spec = get_spec()
-    except Exception:  # noqa: BLE001 - unpublished context or older SGLang
+        width = max_speculative_num_draft_tokens()
+    except (ImportError, ValueError):
         return 0
-    return int(getattr(spec, "speculative_num_draft_tokens", 0) or 0)
+    return int(width or 0)
 
 
 def _get_qsa_graph_max_tokens_per_req() -> int:
-    """Launch-time tokens/req for persistent QSA CUDA-graph buffers.
+    """Serving high-water tokens/req for persistent QSA and PLE buffers.
 
-    TARGET_VERIFY width is ``speculative_num_draft_tokens`` (Flash chain:
-    ``steps+1``). 0.5.20 stores that on ``get_spec()``; the raw server-args
-    record stays unset when the CLI only passes ``--speculative-num-steps``.
-    Sizing the captured buffers from the raw record (width 1) then faults
-    verify capture, 8 vs 24. Fill still uses ``_get_qsa_tokens_per_req``.
+    SGLang's maximum includes all adaptive candidate widths, not only the
+    initial runtime state's ``steps+1``. Reserve it before the first capture;
+    later states may widen at the same batch size. Fill still uses the current
+    batch's ``draft_token_num`` through ``_get_qsa_tokens_per_req``.
     """
     width = _resolved_spec_draft_tokens()
     if width > 0:
@@ -387,6 +403,24 @@ def _get_qsa_graph_max_tokens_per_req() -> int:
     if algo and steps and topk in (None, 1):
         return int(steps) + 1
     return 1
+
+
+def _is_speculative_decoding_enabled() -> bool:
+    """True when SGLang was launched with speculative decoding (including width 1)."""
+    try:
+        from sglang.srt.runtime_context import get_spec
+
+        spec = get_spec()
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and getattr(spec, "speculative_algorithm", None):
+        return True
+    args = _server_args()
+    return (
+        bool(getattr(args, "speculative_algorithm", None))
+        if args is not None
+        else False
+    )
 
 
 def bind_qsa_replay_batch(forward_batch: Any, backend: Any) -> Any:
@@ -728,6 +762,19 @@ def _fill_block_tables_into(
     mask the unallocated tail using the request's context length.
     """
     req_to_token = pool.req_to_token
+    if out.is_cuda:
+        from atom.plugin.sglang.qsa_page_metadata import try_fill_qsa_block_tables
+
+        if try_fill_qsa_block_tables(
+            out,
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            table_tokens=table_tokens,
+            block_size=block_size,
+            live_bs=live_bs,
+            seq_lens=seq_lens,
+        ):
+            return
     bs = int(req_pool_indices.shape[0])
     live = max(min(int(live_bs), bs), 0)
     max_blocks = max(1, (int(table_tokens) + block_size - 1) // block_size)
@@ -1339,6 +1386,34 @@ def _mamba_physical_slots(pool: Any) -> int:
     return slots
 
 
+def _resolve_ple_req_pool(forward_batch: Any) -> Any:
+    backend = resolve_attn_backend(forward_batch)
+    linear = getattr(backend, "linear_attn_backend", None) or backend
+    pool = resolve_mamba_req_pool(forward_batch, linear)
+    if pool is None:
+        pool = getattr(linear, "req_to_token_pool", None)
+    if pool is None:
+        pool = getattr(forward_batch, "req_to_token_pool", None)
+    return pool
+
+
+def _register_ple_slot_state(
+    forward_batch: Any,
+    atom_config: Any,
+    conv_state: torch.Tensor,
+    ngram_state: torch.Tensor,
+) -> None:
+    pool = _resolve_ple_req_pool(forward_batch)
+    if pool is None:
+        return
+    from atom.plugin.sglang.qwen4_exp_pd import register_ple_slot_state
+
+    hf = _hf_text_config(atom_config)
+    eos = getattr(hf, "eos_token_id", 0)
+    eos = eos[0] if isinstance(eos, (list, tuple)) else eos
+    register_ple_slot_state(pool, conv_state, ngram_state, int(eos))
+
+
 def _ple_state_pool_slots(forward_batch: Any, idx: torch.Tensor | None) -> int:
     """PLE state rows: one per physical mamba slot, like Native's whole-pool state.
 
@@ -1352,11 +1427,7 @@ def _ple_state_pool_slots(forward_batch: Any, idx: torch.Tensor | None) -> int:
     does a conservative estimate apply, which may overallocate but never
     undersizes a configured pool.
     """
-    backend = resolve_attn_backend(forward_batch)
-    linear = getattr(backend, "linear_attn_backend", None) or backend
-    pool = resolve_mamba_req_pool(forward_batch, linear)
-    if pool is None:
-        pool = getattr(linear, "req_to_token_pool", None)
+    pool = _resolve_ple_req_pool(forward_batch)
     slots = _mamba_physical_slots(pool)
     if not slots:
         try:
@@ -1455,43 +1526,325 @@ def _grow_once_tensor(
     return tensor
 
 
+def _pp_spec_stable_rows_enabled() -> bool:
+    try:
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            pp_spec_stable_rows_enabled,
+        )
+    except ImportError:
+        return False
+    return bool(pp_spec_stable_rows_enabled())
+
+
+def _ple_spec_scratch_rows(forward_batch: Any, batch_size: int) -> int:
+    """In-flight verify batch ceiling for speculative PLE scratch rows.
+
+    Committed PLE pools cover the entire physical Mamba pool (including
+    retained radix-cache slots), whereas speculative scratch only holds the
+    active TARGET_VERIFY batch between forward and post-verify commit.
+    """
+    rows = max(
+        int(batch_size),
+        int(_DECODE_GRAPH.max_bs),
+        _get_cuda_graph_max_bs(),
+        1,
+    )
+    args = _server_args()
+    if args is not None:
+        running = int(getattr(args, "max_running_requests", 0) or 0)
+        if running > 0:
+            rows = max(rows, running)
+    req_pool = (
+        _resolve_ple_req_pool(forward_batch) if forward_batch is not None else None
+    )
+    mamba_pool = getattr(req_pool, "mamba_pool", None)
+    stable_pad = 1 if _pp_spec_stable_rows_enabled() else 0
+    spec_size = int(getattr(mamba_pool, "spec_state_size", 0) or 0)
+    if spec_size > 0:
+        rows = max(rows, spec_size + stable_pad)
+    elif req_pool is not None:
+        req_size = int(getattr(req_pool, "size", 0) or 0)
+        if req_size > 0:
+            rows = max(rows, req_size + stable_pad)
+    return rows
+
+
+def _ple_spec_scratch_indices(
+    forward_batch: Any,
+    idx: torch.Tensor,
+    *,
+    bs: int,
+    graph: bool,
+) -> torch.Tensor:
+    """Row indices into the batch-sized speculative PLE scratch pool."""
+    req_rows = getattr(forward_batch, "req_pool_indices", None)
+    if _pp_spec_stable_rows_enabled() and torch.is_tensor(req_rows):
+        if graph:
+            return req_rows[:bs]
+        rows = req_rows[:bs].to(device=idx.device, dtype=torch.int32)
+        return torch.where(idx < 0, idx, rows)
+    if graph:
+        if _DECODE_GRAPH.spec_scratch_indices is None:
+            raise RuntimeError(
+                "Flash PLE graph buffers must be allocated before TARGET_VERIFY"
+            )
+        return _DECODE_GRAPH.spec_scratch_indices[:bs]
+    rows = torch.arange(bs, dtype=torch.int32, device=idx.device)
+    return torch.where(idx < 0, idx, rows)
+
+
 def _ensure_ple_states(
-    model: Any, atom_config: Any, num_slots: int
+    model: Any,
+    atom_config: Any,
+    num_slots: int,
+    for_verify: bool = False,
+    spec_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate fixed-width committed PLE pools (plus batch-sized MTP scratch).
+
+    The persistent ``_atom_ple_conv_state`` / ``_atom_ple_ngram_state`` pools
+    always use exact committed history widths (`conv_history`, `ngram_width`)
+    so ``NativePLESlotState`` exports contiguous, identical slot sizes across
+    heterogeneous PD peers regardless of local speculative width. When MTP /
+    speculative verify is active (including width-1 zero-step EAGLE verify),
+    deferred-commit verify writes its expanded `[0, width + draft_token_num)`
+    windows into dedicated batch-sized scratch buffers
+    (`_atom_ple_conv_spec_state`, `_atom_ple_ngram_spec_state`), bounded by the
+    in-flight verify batch rather than the full physical Mamba radix pool,
+    while ordinary non-speculative decode allocates no scratch.
+    """
     hf = _hf_text_config(atom_config)
     ngram = max(int(getattr(hf, "ngram_size", 3)), 1)
+    state_len = (int(getattr(hf, "ple_conv_kernel_size", 4)) - 1) * ngram
+    ngram_width = max(ngram - 1, 1)
+    max_tokens_per_req = _get_qsa_graph_max_tokens_per_req()
+    needs_spec_scratch = (
+        max_tokens_per_req > 1 or for_verify or _is_speculative_decoding_enabled()
+    )
+    extra_cols = max(max_tokens_per_req, 1) if needs_spec_scratch else 0
     rows = max(num_slots, 1)
+    channels = int(hf.hidden_size) * int(getattr(hf, "hc_count", 4))
+    conv_dtype = getattr(atom_config, "torch_dtype", None) or torch.bfloat16
+    eos = getattr(hf, "eos_token_id", 0)
+    eos_id = int(eos[0] if isinstance(eos, (list, tuple)) else eos)
     existing = getattr(model, "_atom_ple_conv_state", None)
     conv_state = _grow_once_tensor(
         model,
         "_atom_ple_conv_state",
-        shape=(
-            rows,
-            int(hf.hidden_size) * int(getattr(hf, "hc_count", 4)),
-            (int(getattr(hf, "ple_conv_kernel_size", 4)) - 1) * ngram,
-        ),
-        dtype=getattr(atom_config, "torch_dtype", None) or torch.bfloat16,
+        shape=(rows, channels, state_len),
+        dtype=conv_dtype,
     )
-    eos = getattr(hf, "eos_token_id", 0)
     ngram_state = _grow_once_tensor(
         model,
         "_atom_ple_ngram_state",
-        shape=(rows, max(ngram - 1, 1)),
+        shape=(rows, ngram_width),
         dtype=torch.int64,
-        fill=int(eos[0] if isinstance(eos, (list, tuple)) else eos),
+        fill=eos_id,
     )
+    scratch_rows = 0
+    if extra_cols > 0:
+        scratch_rows = (
+            max(int(spec_rows), 1)
+            if spec_rows is not None
+            else _ple_spec_scratch_rows(None, 1)
+        )
+        spec_conv = _grow_once_tensor(
+            model,
+            "_atom_ple_conv_spec_state",
+            shape=(scratch_rows, channels, state_len + extra_cols),
+            dtype=conv_dtype,
+        )
+        _grow_once_tensor(
+            model,
+            "_atom_ple_ngram_spec_state",
+            shape=(scratch_rows, ngram_width + extra_cols),
+            dtype=torch.int64,
+            fill=eos_id,
+        )
+        scratch_rows = int(spec_conv.shape[0])
+    model._atom_ple_conv_history = state_len
+    model._atom_ple_ngram_width = ngram_width
     if not getattr(_ensure_ple_states, "_logged", False) or (
         existing is not None and int(existing.shape[0]) < int(conv_state.shape[0])
     ):
         logger.info(
-            "Flash PLE state pool rows=%s (requested=%s active=%s capturing=%s)",
+            "Flash PLE state pool rows=%s conv=%s(spec=%sx+%s) ngram=%s(spec=%sx+%s) "
+            "(requested=%s active=%s capturing=%s)",
             int(conv_state.shape[0]),
+            int(conv_state.shape[2]),
+            scratch_rows,
+            extra_cols,
+            int(ngram_state.shape[1]),
+            scratch_rows,
+            extra_cols,
             rows,
             bool(_DECODE_GRAPH.active),
             bool(_is_capturing()),
         )
         _ensure_ple_states._logged = True  # type: ignore[attr-defined]
     return conv_state, ngram_state
+
+
+def _ple_spec_scratch(model: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    target = getattr(model, "_atom_lm", model)
+    return (
+        getattr(target, "_atom_ple_conv_spec_state", None),
+        getattr(target, "_atom_ple_ngram_spec_state", None),
+    )
+
+
+def _ple_scratch_row_arange(
+    target: Any, n: int, *, device: torch.device
+) -> torch.Tensor:
+    """Reuse a persistent high-water `0..n-1` int32 buffer for MTP commits."""
+    graph_buf = _DECODE_GRAPH.spec_scratch_indices
+    if (
+        graph_buf is not None
+        and graph_buf.device == device
+        and int(graph_buf.shape[0]) >= n
+    ):
+        return graph_buf[:n]
+    buf = getattr(target, "_atom_ple_commit_src_indices", None)
+    if buf is None or buf.device != device or int(buf.shape[0]) < n:
+        buf = torch.arange(n, dtype=torch.int32, device=device)
+        target._atom_ple_commit_src_indices = buf
+    return buf[:n]
+
+
+def _resolve_ple_verify_scratch(
+    model: Any,
+    hf: Any,
+    needed_rows: int,
+    needed_tokens: int,
+    *,
+    allow_overflow: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return speculative PLE scratch pools, routing undersized non-capture
+    bindings to a transient overflow buffer without touching captured storage."""
+    conv_state_out, ngram_state_out = _ple_spec_scratch(model)
+    if conv_state_out is None or ngram_state_out is None:
+        return None, None
+    target = getattr(model, "_atom_lm", model)
+    conv_cols = int(target._atom_ple_conv_history) + needed_tokens
+    ngram_cols = int(target._atom_ple_ngram_width) + needed_tokens
+    if (
+        int(conv_state_out.shape[0]) < needed_rows
+        or int(ngram_state_out.shape[0]) < needed_rows
+        or int(conv_state_out.shape[2]) < conv_cols
+        or int(ngram_state_out.shape[1]) < ngram_cols
+    ):
+        if not allow_overflow:
+            raise RuntimeError(
+                "Flash PLE speculative scratch too small for CUDA-graph capture: "
+                f"allocated conv={tuple(conv_state_out.shape)} "
+                f"ngram={tuple(ngram_state_out.shape)}, "
+                f"needed rows={needed_rows} conv_cols={conv_cols} "
+                f"ngram_cols={ngram_cols}."
+            )
+        eos = getattr(hf, "eos_token_id", 0)
+        eos_id = int(eos[0] if isinstance(eos, (list, tuple)) else eos)
+        conv_state_out = torch.zeros(
+            (
+                needed_rows,
+                conv_state_out.shape[1],
+                max(conv_cols, conv_state_out.shape[2]),
+            ),
+            dtype=conv_state_out.dtype,
+            device=conv_state_out.device,
+        )
+        ngram_state_out = torch.full(
+            (needed_rows, max(ngram_cols, ngram_state_out.shape[1])),
+            eos_id,
+            dtype=ngram_state_out.dtype,
+            device=ngram_state_out.device,
+        )
+        target._atom_ple_eager_spec_scratch = (conv_state_out, ngram_state_out)
+    elif getattr(target, "_atom_ple_eager_spec_scratch", None) is not None:
+        target._atom_ple_eager_spec_scratch = None
+    return conv_state_out, ngram_state_out
+
+
+def commit_ple_state_after_mtp_verify(
+    model: Any,
+    slot_idx: torch.Tensor,
+    last_correct_step_indices: torch.Tensor,
+    track_idx: torch.Tensor | None = None,
+    steps_to_track: torch.Tensor | None = None,
+    spec_src_idx: torch.Tensor | None = None,
+) -> None:
+    """Commit accepted speculative PLE windows (and radix track snapshots).
+
+    During deferred-commit TARGET_VERIFY (`num_accepted_tokens=zeros`), PLE
+    reads the committed window from physical Mamba slot `slot_idx[r]` at
+    `[0, width)` and writes `width + draft_token_num` columns into batch-row
+    scratch slot `src_slots[r]` (row `r`, or `spec_src_idx[r]` under PP stable
+    rows). After verify resolves `last_correct_step_indices` (`-1` for full
+    reject, `0..T-1` for accepts), copy `[step + 1 : step + 1 + width)` from
+    scratch into `[0 : width)` of the committed physical pools (for tracked
+    prefix slots and live slots).
+    """
+    if model is None or slot_idx.numel() == 0:
+        return
+    target = getattr(model, "_atom_lm", model)
+    conv_state = getattr(target, "_atom_ple_conv_state", None)
+    ngram_state = getattr(target, "_atom_ple_ngram_state", None)
+    if conv_state is None or ngram_state is None:
+        return
+    conv_hist = int(getattr(target, "_atom_ple_conv_history", conv_state.shape[2]))
+    ngram_width = int(getattr(target, "_atom_ple_ngram_width", ngram_state.shape[1]))
+    eager_scratch = getattr(target, "_atom_ple_eager_spec_scratch", None)
+    if eager_scratch is not None:
+        target._atom_ple_eager_spec_scratch = None
+        spec_conv, spec_ngram = eager_scratch
+    else:
+        spec_conv = getattr(target, "_atom_ple_conv_spec_state", None)
+        spec_ngram = getattr(target, "_atom_ple_ngram_spec_state", None)
+    use_scratch = spec_conv is not None and spec_ngram is not None
+    src_conv = spec_conv if use_scratch else conv_state
+    src_ngram = spec_ngram if use_scratch else ngram_state
+    if src_conv.shape[2] <= conv_hist and src_ngram.shape[1] <= ngram_width:
+        return
+    from atom.model_ops.qwen4_exp.ops.ple import commit_ple_spec_state
+
+    n = int(last_correct_step_indices.shape[0])
+    if n == 0:
+        return
+    live = slot_idx[:n]
+    steps = last_correct_step_indices[:n]
+    if use_scratch:
+        src_slots = (
+            spec_src_idx[:n]
+            if spec_src_idx is not None
+            else _ple_scratch_row_arange(target, n, device=slot_idx.device)
+        )
+    else:
+        src_slots = live
+    if track_idx is not None and steps_to_track is not None:
+        # Snapshot tracked prefix step before updating the live slot.
+        commit_ple_spec_state(
+            src_ngram,
+            src_conv,
+            src_slots,
+            track_idx[:n],
+            steps_to_track[:n],
+            history_width=ngram_width,
+            conv_state_len=conv_hist,
+            allow_full_reject=False,
+            dst_ngram_state=ngram_state,
+            dst_conv_state=conv_state,
+        )
+    commit_ple_spec_state(
+        src_ngram,
+        src_conv,
+        src_slots,
+        live,
+        steps,
+        history_width=ngram_width,
+        conv_state_len=conv_hist,
+        allow_full_reject=True,
+        dst_ngram_state=ngram_state,
+        dst_conv_state=conv_state,
+    )
 
 
 def _build_decode_graph_ple_metadata(
@@ -1507,17 +1860,43 @@ def _build_decode_graph_ple_metadata(
         return None
     query_start_loc, idx = slots
     bs = int(forward_batch.batch_size)
-    num_slots = _ple_state_pool_slots(forward_batch, idx)
-    conv_state, ngram_state = _ensure_ple_states(model, atom_config, num_slots)
+    is_verify = _is_target_verify(forward_batch)
     accepted = getattr(gdn_metadata, "num_accepted_tokens", None)
-    if accepted is None and _is_target_verify(forward_batch):
-        # Eager verify used ones; reuse the persistent ones-buffer so capture
-        # does not allocate a fresh tensor whose address dies on replay.
+    num_slots = _ple_state_pool_slots(forward_batch, idx)
+    spec_rows = _ple_spec_scratch_rows(forward_batch, bs)
+    conv_state, ngram_state = _ensure_ple_states(
+        model,
+        atom_config,
+        num_slots,
+        is_verify or accepted is not None,
+        spec_rows,
+    )
+    _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
+    target = getattr(model, "_atom_lm", model)
+    if accepted is None and is_verify:
+        # capture does not allocate a fresh tensor whose address dies on replay.
         if _DECODE_GRAPH.num_accepted_tokens is None:
             raise RuntimeError(
                 "Flash PLE graph buffers must be allocated before TARGET_VERIFY"
             )
         accepted = _DECODE_GRAPH.num_accepted_tokens[:bs]
+    if accepted is not None:
+        conv_state_out, ngram_state_out = _resolve_ple_verify_scratch(
+            model,
+            _hf_text_config(atom_config),
+            max(spec_rows, bs),
+            _get_qsa_tokens_per_req(forward_batch),
+            allow_overflow=not _is_capturing(),
+        )
+    else:
+        if getattr(target, "_atom_ple_eager_spec_scratch", None) is not None:
+            target._atom_ple_eager_spec_scratch = None
+        conv_state_out, ngram_state_out = (None, None)
+    state_indices_out = (
+        _ple_spec_scratch_indices(forward_batch, idx, bs=bs, graph=True)
+        if (conv_state_out is not None or ngram_state_out is not None)
+        else None
+    )
     ple = _DECODE_GRAPH.bind_graph_ple(
         query_start_loc=query_start_loc,
         ngram_state=ngram_state,
@@ -1525,6 +1904,9 @@ def _build_decode_graph_ple_metadata(
         conv_state=conv_state,
         batch_size=bs,
         num_accepted_tokens=accepted,
+        conv_state_out=conv_state_out,
+        ngram_state_out=ngram_state_out,
+        state_indices_out=state_indices_out,
     )
     if not getattr(_build_decode_graph_ple_metadata, "_logged", False):
         logger.info(
@@ -1536,6 +1918,61 @@ def _build_decode_graph_ple_metadata(
         )
         _build_decode_graph_ple_metadata._logged = True  # type: ignore[attr-defined]
     return ple
+
+
+def _prefill_ple_checkpoint_targets(
+    forward_batch: Any,
+    *,
+    live_bs: int,
+    conv_hist: int,
+    ngram_width: int,
+    last_slot: int,
+    device: torch.device,
+) -> dict[str, torch.Tensor] | None:
+    """Build PLE checkpoint targets matching SGLang's prefill GDN radix track."""
+    if live_bs <= 0 or _is_capturing():
+        return None
+    track_mask = getattr(forward_batch, "mamba_track_mask", None)
+    track_indices = getattr(forward_batch, "mamba_track_indices", None)
+    aligned_fn = getattr(forward_batch, "mamba_track_aligned_lens", None)
+    if track_mask is None or track_indices is None or not callable(aligned_fn):
+        return None
+    aligned = aligned_fn()
+    if aligned is None:
+        return None
+    # SGLang's HybridLinearAttnBackend.init_forward_metadata already resolves
+    # `forward_batch.mamba_track_indices` to physical slots before the model
+    # forward runs; do not translate them a second time.
+    mask_raw = track_mask[:live_bs]
+    slots_raw = track_indices[:live_bs]
+    offs_raw = aligned[:live_bs]
+    min_window = max(int(conv_hist), int(ngram_width))
+    if not (mask_raw.is_cuda or slots_raw.is_cuda or offs_raw.is_cuda):
+        mask = mask_raw.to(dtype=torch.bool)
+        slots = slots_raw.to(dtype=torch.int64)
+        offs = offs_raw.to(dtype=torch.int64)
+        valid = mask & (slots >= 0) & (slots <= last_slot) & (offs >= min_window)
+        rows = valid.nonzero(as_tuple=False).reshape(-1)
+        if rows.numel() == 0:
+            return None
+        return {
+            "rows": rows.to(device=device, dtype=torch.int32),
+            "slots": slots.index_select(0, rows).to(device=device, dtype=torch.int32),
+            "offs": offs.index_select(0, rows).to(device=device, dtype=torch.int32),
+        }
+    # CUDA inputs: launch fixed-size masked targets without `valid.nonzero()`
+    # GPU-to-host sync; `_write_ple_checkpoints_kernel` skips `slot < 0`.
+    mask = mask_raw.to(device=device, dtype=torch.bool)
+    slots = slots_raw.to(device=device, dtype=torch.int64)
+    offs = offs_raw.to(device=device, dtype=torch.int64)
+    valid = mask & (slots >= 0) & (slots <= last_slot) & (offs >= min_window)
+    rows = torch.arange(live_bs, dtype=torch.int32, device=device)
+    neg_one = torch.full_like(rows, -1)
+    return {
+        "rows": torch.where(valid, rows, neg_one),
+        "slots": torch.where(valid, slots.to(dtype=torch.int32), neg_one),
+        "offs": torch.where(valid, offs.to(dtype=torch.int32), torch.zeros_like(rows)),
+    }
 
 
 def build_ple_metadata(
@@ -1564,7 +2001,7 @@ def build_ple_metadata(
             return None
         _, idx = slots
         idx_in = idx
-        accepted = torch.ones(
+        accepted = torch.zeros(
             (int(forward_batch.batch_size),), dtype=torch.int32, device=idx.device
         )
     if idx is None:
@@ -1594,7 +2031,15 @@ def build_ple_metadata(
             idx_in[live_bs:] = -1
 
     num_slots = _ple_state_pool_slots(forward_batch, idx)
-    conv_state, ngram_state = _ensure_ple_states(model, atom_config, num_slots)
+    spec_rows = _ple_spec_scratch_rows(forward_batch, bs)
+    conv_state, ngram_state = _ensure_ple_states(
+        model,
+        atom_config,
+        num_slots,
+        _is_target_verify(forward_batch) or accepted is not None,
+        spec_rows,
+    )
+    _register_ple_slot_state(forward_batch, atom_config, conv_state, ngram_state)
     last_slot = max(int(conv_state.shape[0]) - 1, 0)
     if last_slot >= 0:
         idx = torch.where(idx < 0, idx, idx.clamp(max=last_slot))
@@ -1608,14 +2053,49 @@ def build_ple_metadata(
         has_initial = has_initial.clone()
         has_initial[live_bs:] = False
 
+    if accepted is not None:
+        conv_state_out, ngram_state_out = _resolve_ple_verify_scratch(
+            model,
+            hf,
+            max(spec_rows, bs),
+            _get_qsa_tokens_per_req(forward_batch),
+            allow_overflow=True,
+        )
+    else:
+        conv_state_out, ngram_state_out = (None, None)
+    if conv_state_out is not None and ngram_state_out is not None:
+        state_indices_out = _ple_spec_scratch_indices(
+            forward_batch, idx, bs=bs, graph=False
+        )
+    else:
+        state_indices_out = idx
+    checkpoint_targets = (
+        _prefill_ple_checkpoint_targets(
+            forward_batch,
+            live_bs=min(live_bs, bs),
+            conv_hist=int(
+                getattr(model, "_atom_ple_conv_history", conv_state.shape[2])
+            ),
+            ngram_width=int(
+                getattr(model, "_atom_ple_ngram_width", ngram_state.shape[1])
+            ),
+            last_slot=last_slot,
+            device=device,
+        )
+        if is_prefill and accepted is None
+        else None
+    )
     return Qwen4ExpPLEMetadata(
         query_start_loc=query_start_loc,
         ngram_state=ngram_state,
         state_indices_in=idx_in,
-        state_indices_out=idx,
+        state_indices_out=state_indices_out,
         has_initial_state=has_initial,
         conv_state=conv_state,
         num_accepted_tokens=accepted,
+        checkpoint_targets=checkpoint_targets,
+        conv_state_out=conv_state_out,
+        ngram_state_out=ngram_state_out,
     )
 
 
@@ -1902,6 +2382,24 @@ def qwen4_exp_metadata_from_forward_batch(
         if ple is None:
             ple = _build_decode_graph_ple_metadata(
                 atom_config, forward_batch, model=model, gdn_metadata=gdn_metadata
+            )
+        elif ple.conv_state_out is not None or ple.ngram_state_out is not None:
+            persistent_conv, persistent_ngram = _ple_spec_scratch(model)
+            if (
+                ple.conv_state_out is not persistent_conv
+                or ple.ngram_state_out is not persistent_ngram
+            ):
+                raise RuntimeError(
+                    "Flash PLE capture cannot reuse eager overflow scratch from "
+                    "warmup; reserve persistent serving capacity before warmup."
+                )
+            bs = int(forward_batch.batch_size)
+            _resolve_ple_verify_scratch(
+                model,
+                _hf_text_config(atom_config),
+                max(_ple_spec_scratch_rows(forward_batch, bs), bs),
+                _get_qsa_tokens_per_req(forward_batch),
+                allow_overflow=False,
             )
         return SimpleNamespace(
             qsa_metadata=_DECODE_GRAPH.last_qsa,

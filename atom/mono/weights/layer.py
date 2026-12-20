@@ -81,6 +81,44 @@ def _unshuffle_linear_scale(
     )
 
 
+_E4M3_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+
+
+def _fp8_linear_weight(
+    linear,
+    *,
+    name: str,
+    quant: str,
+    what: str,
+    logical_rows: int,
+    logical_cols: int,
+) -> torch.Tensor:
+    """The checks every FP8 attention linear shares, read from what
+    ``LinearBase`` sets: its quantization, E4M3 params, a 2-D weight holding at
+    least ``logical_rows`` rows of ``logical_cols``, and output padding that
+    keeps the logical rows. Returns the weight Parameter."""
+
+    weight = linear.weight
+    _need(linear.quant_type.name == quant, f"{name} must use {what}")
+    _need(
+        linear.params_dtype in _E4M3_DTYPES and weight.dtype == linear.params_dtype,
+        f"{name} must use E4M3 FP8 weights",
+    )
+    _need(
+        weight.ndim == 2
+        and weight.shape[0] >= logical_rows
+        and weight.shape[1] == logical_cols,
+        f"{name} weight shape {tuple(weight.shape)} for {(logical_rows, logical_cols)}",
+    )
+    # `_output_size_before_padding` is set only when the output was padded
+    _need(
+        not linear.is_output_padded
+        or linear._output_size_before_padding == logical_rows,
+        f"{name} output padding does not preserve {logical_rows} logical rows",
+    )
+    return weight
+
+
 def linear_ptpc_fp8(
     linear,
     *,
@@ -90,40 +128,19 @@ def linear_ptpc_fp8(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return a preshuffled PTPC FP8 weight and its per-output-channel scales."""
 
-    weight = linear.weight
-    scale = getattr(linear, "weight_scale", None)
-    fp8_dtypes = tuple(
-        dtype
-        for dtype in (
-            getattr(torch, "float8_e4m3fn", None),
-            getattr(torch, "float8_e4m3fnuz", None),
-        )
-        if dtype is not None
-    )
-    _need(
-        getattr(getattr(linear, "quant_type", None), "name", None) == "per_Token",
-        f"{name} must use per-token FP8",
-    )
-    _need(
-        getattr(linear, "params_dtype", None) in fp8_dtypes
-        and weight.dtype == getattr(linear, "params_dtype", None),
-        f"{name} must use E4M3 FP8 weights",
+    weight = _fp8_linear_weight(
+        linear,
+        name=name,
+        quant="per_Token",
+        what="per-token FP8",
+        logical_rows=logical_rows,
+        logical_cols=logical_cols,
     )
     _need(
         bool(getattr(weight, "is_shuffled", False)),
         f"{name} FP8 weight must use the AITER preshuffle",
     )
-    _need(
-        weight.ndim == 2
-        and weight.shape[0] >= logical_rows
-        and weight.shape[1] == logical_cols,
-        f"{name} weight shape {tuple(weight.shape)}",
-    )
-    _need(
-        not getattr(linear, "is_output_padded", False)
-        or getattr(linear, "_output_size_before_padding", None) == logical_rows,
-        f"{name} output padding does not preserve {logical_rows} logical rows",
-    )
+    scale = linear.weight_scale
     _need(
         scale is not None
         and scale.dtype == torch.float32
@@ -131,6 +148,51 @@ def linear_ptpc_fp8(
         f"{name} per-output-channel scale",
     )
     return weight.data, scale.data.view(-1)
+
+
+def linear_block128_fp8(
+    linear,
+    *,
+    name: str,
+    logical_rows: int,
+    logical_cols: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a 128x128 block-scaled FP8 linear as the checkpoint stores it:
+    its own FP8 codes, row-major (AITER's preshuffle undone), and its own fp32
+    ``[ceil(rows / 128), cols / 128]`` block scales, both cut to the logical
+    rows. Nothing is re-quantized: the kernel's ``unit_fp8x2`` reads exactly
+    these codes and scales (scale row = weight row // 128)."""
+
+    weight = _fp8_linear_weight(
+        linear,
+        name=name,
+        quant="per_1x128",
+        what="128x128 block FP8",
+        logical_rows=logical_rows,
+        logical_cols=logical_cols,
+    )
+    _need(
+        logical_cols % 128 == 0,
+        f"{name} K={logical_cols} does not tile into 128-column scale blocks",
+    )
+    storage_rows = weight.shape[0]
+    scale = linear.weight_scale
+    _need(
+        scale is not None
+        and scale.dtype == torch.float32
+        and tuple(scale.shape) == ((storage_rows + 127) // 128, logical_cols // 128),
+        f"{name} block scale {None if scale is None else (scale.dtype, tuple(scale.shape))}",
+    )
+    if getattr(weight, "is_shuffled", False):
+        _need(
+            storage_rows % 16 == 0 and logical_cols % 32 == 0,
+            f"{name} preshuffled FP8 shape must align to (16, 32), got {(storage_rows, logical_cols)}",
+        )
+    # the Parameter, not ``.data``: ``is_shuffled`` lives on the Parameter
+    rows = _unshuffle_linear_weight(weight)
+    rows = rows.detach().narrow(0, 0, logical_rows).contiguous()
+    scale_rows = (logical_rows + 127) // 128
+    return rows, scale.data.narrow(0, 0, scale_rows).contiguous()
 
 
 def linear_bf16(
@@ -177,17 +239,9 @@ def linear_bf16(
             return weight
         return weight.narrow(0, row_start, row_count).contiguous()
 
-    fp8_dtypes = tuple(
-        dtype
-        for dtype in (
-            getattr(torch, "float8_e4m3fn", None),
-            getattr(torch, "float8_e4m3fnuz", None),
-        )
-        if dtype is not None
-    )
     if quant_name == "per_Token":
         _need(
-            params_dtype in fp8_dtypes,
+            params_dtype in _E4M3_DTYPES,
             f"{name} per_Token params must be E4M3 FP8, got {params_dtype}",
         )
         _need(

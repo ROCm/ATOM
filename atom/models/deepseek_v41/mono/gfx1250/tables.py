@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The step kernel's pointer tables (``fptab`` / ``tp`` / ``ctxtab``), from the loaded model:
 
 - ``fp``: FPTRS, then ATAB, then one LKEYS row a layer: the 40 target layers, the 3 draft stages, the draft entry's row
@@ -27,6 +28,8 @@ CTX_TAP_AT = (
 T = buffers.T_MAX
 ILW = buffers.ILW  # the scorer's row width: the widest bound a step may have
 BCOLS = buffers.BCOLS  # block-table columns a request (16-token pages)
+# the pointer tables the kernel reads in wide runs (tail.TPTRS, draft_ctx.CTPTRS) start on a 64-byte boundary
+TABLE_ALIGN = 64
 ENG_W, ENG_N = (
     6144,
     25600,
@@ -325,6 +328,10 @@ class StepTables:
         self.tp = torch.tensor(
             [tsrc[k].data_ptr() for k in ST.TPTRS], dtype=torch.int64, device=dev
         )
+        if any(tab.data_ptr() % TABLE_ALIGN for tab in (self.tp, self.ctxtab)):
+            raise MonoUnsupported(
+                f"step tables: a pointer table not {TABLE_ALIGN}-byte aligned"
+            )
         self._fill()
 
     def _row(self, M, w, mpl, shp, Ly):

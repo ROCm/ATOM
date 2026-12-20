@@ -18,6 +18,7 @@ So these tests assert that the generic path *always answers*, and that the
 pre-existing non-payload path is left bit-for-bit alone.
 """
 
+import logging
 import pickle
 import queue
 import sys
@@ -36,6 +37,7 @@ from atom.model_engine.collective_rpc import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiter_stub import stubbed_aiter
+from wait_helpers import WAIT_S, wait_until
 
 with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
@@ -48,6 +50,32 @@ with stubbed_aiter():
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_rpc_args_are_formatted_only_for_debug(monkeypatch, caplog, debug):
+    rendered = []
+
+    class Payload:
+        def __repr__(self):
+            rendered.append(True)
+            return "large payload"
+
+    payload = Payload()
+    log = logging.getLogger("atom.test.rpc_args")
+    caplog.set_level(logging.DEBUG if debug else logging.INFO, logger=log.name)
+    monkeypatch.setattr(async_proc_module, "logger", log)
+    sent = []
+    mgr = object.__new__(AsyncIOProcManager)
+    mgr.label = "test"
+    mgr._block_table_encoder = SimpleNamespace(encode_rpc=lambda name, args: args)
+    mgr.rpc_broadcast_mq = SimpleNamespace(enqueue=sent.append)
+    mgr.call_func("process_kvconnector_output", payload)
+    assert sent == [("process_kvconnector_output", payload)]
+    assert rendered == ([True] if debug else [])
+    expected = "test: call_func process_kvconnector_output (large payload,)"
+    messages = [r.getMessage() for r in caplog.records if r.name == log.name]
+    assert messages == ([expected] if debug else [])
 
 
 def test_worker_death_reports_failure_before_blocking_cleanup(monkeypatch):
@@ -250,9 +278,9 @@ def test_aborting_the_real_barrier_releases_a_blocked_party():
 
     waiter = threading.Thread(target=party, daemon=True)
     waiter.start()
-    time.sleep(0.2)  # let it block; an abort before the wait also raises
+    wait_until(lambda: barrier.n_waiting == 1, "the party blocked in the barrier")
     barrier.abort()
-    waiter.join(timeout=5)
+    waiter.join(timeout=WAIT_S)
 
     assert raised == [True]
     assert barrier.broken
@@ -697,7 +725,9 @@ def test_concurrent_callers_each_get_their_own_replies():
     results = {}
 
     def call(tag):
-        results[tag] = mgr.collective_rpc("m", RpcPayload(request_id=tag), timeout=5)
+        results[tag] = mgr.collective_rpc(
+            "m", RpcPayload(request_id=tag), timeout=WAIT_S
+        )
 
     callers = [threading.Thread(target=call, args=(tag,)) for tag in "abc"]
     for caller in callers:

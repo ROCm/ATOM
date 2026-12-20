@@ -41,6 +41,19 @@ def test_hash_is_stable():
     assert _hash() == _hash()
 
 
+def test_decode_woa_fp8_keys_the_compile_cache(monkeypatch):
+    model = SimpleNamespace(model_type="deepseek_v41_text")
+    monkeypatch.delenv("ATOM_DSV41_DECODE_WOA_FP8", raising=False)
+    default, other = _hash(hf_config=model), _hash()
+    tp8 = _hash(hf_config=model, tensor_parallel_size=8)
+    monkeypatch.setenv("ATOM_DSV41_DECODE_WOA_FP8", "1")
+    assert _hash(hf_config=model) != default
+    assert _hash(hf_config=model, tensor_parallel_size=8) == tp8
+    assert _hash() == other
+    monkeypatch.setenv("ATOM_DSV41_DECODE_WOA_FP8", "0")
+    assert _hash(hf_config=model) == default
+
+
 def test_hash_changes_with_max_model_len():
     # The sparse-attention indexer bakes max_model_len into the graph.
     assert _hash(max_model_len=12288) != _hash()

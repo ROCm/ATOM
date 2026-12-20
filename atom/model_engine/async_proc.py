@@ -64,7 +64,7 @@ from atom.utils import (
     worker_process_name,
 )
 from atom.utils.gc_utils import maybe_attach_gc_debug_callback, tune_gc
-from atom.utils.numa_utils import numa_bind_to_node
+from atom.utils.numa_utils import cap_worker_threads, numa_bind_to_node
 from atom.utils.zmq_push import PushSender
 
 logger = logging.getLogger("atom")
@@ -181,6 +181,9 @@ class AsyncIOProc:
         # memory locally. A failure warns and leaves the worker unbound
         # (numa_bind_to_node's own handling).
         numa_bind_to_node(local_device_index(args[0], rank), label)
+        config = args[0]
+        # Before the worker's first ATen call (cap_worker_threads' docstring).
+        cap_worker_threads(config)
         self.label = f"AsyncIOProc({label})"
         self.rank = rank
 
@@ -208,7 +211,6 @@ class AsyncIOProc:
         self.all_ranks_barrier = all_ranks_barrier
         self._block_table_decoder = BlockTableDeltaDecoder()
 
-        config = args[0]
         setup_model_runner_process(
             master_addr=config.master_addr,
             master_port=str(config.port),
@@ -513,7 +515,7 @@ class AsyncIOProcManager:
         # Register atexit to clean up shared memory even if exit() doesn't complete
         import atexit
 
-        atexit.register(self._cleanup_shared_memory)
+        atexit.register(self._close_broadcast_queue)
         # A multiprocessing barrier cannot reach another node; barrier RPCs are
         # refused instead (see _collective_rpc).
         self.all_ranks_barrier = None if n_remote else ctx.Barrier(proc_num)
@@ -544,6 +546,7 @@ class AsyncIOProcManager:
         if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD and not n_remote:
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
+        worker_env = gpu_worker_env(dwdp=args[0].enable_dwdp)
         for i in range(self.local_proc_num):
             label = f"ModelRunner{i}/{proc_num}"
             process = ctx.Process(
@@ -567,7 +570,7 @@ class AsyncIOProcManager:
                     "side_kv_addr": side_kv_addrs[i],
                 },
             )
-            with scoped_env(**gpu_worker_env()):
+            with scoped_env(**worker_env):
                 process.start()
             self.procs.append(process)
 
@@ -685,6 +688,24 @@ class AsyncIOProcManager:
                     # the common case and is harmless. Log rather than pass so
                     # a real leak is visible to whoever goes looking.
                     logger.debug(f"{self.label}: shm unlink/close failed: {e}")
+
+    def _close_broadcast_queue(self):
+        """Close the broadcast queue's zmq context at interpreter exit.
+
+        Left to GC, the queue's ``__del__`` calls ``ctx.destroy()`` after GC has
+        already cleared the weakrefs pyzmq tracks the context's sockets with, so
+        the still-open socket is skipped and ``zmq_ctx_term`` blocks forever --
+        the EngineCore then never exits. atexit runs on the main thread before
+        that GC pass and after the busy loop, so nothing is enqueueing.
+        """
+        self._cleanup_shared_memory()
+        close = getattr(getattr(self, "rpc_broadcast_mq", None), "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception as e:  # noqa: BLE001 - teardown must not raise
+            logger.debug(f"{self.label}: broadcast queue close failed: {e}")
 
     def process_output_sockets(self, output_address: str):
         """Receive results from rank 0's primary output channel."""
@@ -848,7 +869,7 @@ class AsyncIOProcManager:
             ]
 
         logger.debug(
-            f"{self.label}: collective_rpc {func_name} id={payload.request_id}"
+            "%s: collective_rpc %s id=%s", self.label, func_name, payload.request_id
         )
         with self._rpc_lock:
             barrier = getattr(self, "all_ranks_barrier", None)
@@ -988,7 +1009,8 @@ class AsyncIOProcManager:
 
     def call_func(self, func_name: str, *args, wait_out: bool = False):
         """Standard RPC call for non-KV operations."""
-        logger.debug(f"{self.label}: call_func {func_name} {args}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"{self.label}: call_func {func_name} {args}")
         args = self._block_table_encoder.encode_rpc(func_name, args)
         msg = (func_name, *args)
         self.rpc_broadcast_mq.enqueue(msg)
@@ -1057,7 +1079,8 @@ class AsyncIOProcManager:
         if self.kv_output_aggregator is None:
             self.kv_output_aggregator = KVOutputAggregator(world_size=self.proc_num)
 
-        logger.debug(f"{self.label}: call_func_with_aggregation {func_name} {args}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"{self.label}: call_func_with_aggregation {func_name} {args}")
         pending = self._pending_kv_aggregation
         if pending is None:
             pending = self._start_kv_aggregation(func_name, args)
@@ -1097,7 +1120,8 @@ class AsyncIOProcManager:
         # snapshot while EngineCore processes the completed one and executes
         # the following forward. This still leaves exactly one outstanding RPC.
         self._start_kv_aggregation(func_name, args)
-        logger.debug(f"Aggregated KV output: {kv_output}")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f"Aggregated KV output: {kv_output}")
         return kv_output
 
     def monitor_procs(self):

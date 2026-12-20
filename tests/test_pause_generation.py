@@ -401,7 +401,7 @@ def test_a_dp_engine_syncs_its_state_while_its_runners_work_with_other_engines()
     engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)), DPEngineCoreProc)
     synced, twice = [], threading.Event()
 
-    def sync(*flags):
+    def sync(*flags, **_):
         synced.append(flags)
         if len(synced) == 2:
             twice.set()
@@ -589,7 +589,7 @@ def test_one_held_dp_rank_holds_every_rank():
 
     def sync_dp_state(local_unfinished, shutdown, held, hidden=False):
         reported.append((local_unfinished, held))
-        return False, True, held  # everyone agrees to stop
+        return False, True, held, False  # everyone agrees to stop
 
     proc = SimpleNamespace(
         label="test",
