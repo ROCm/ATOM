@@ -1,27 +1,38 @@
-# Qwen3.6-35B-A3B DP4 startup hang: one XCC misses an AQL packet; ROCr's per-NCCL scratch reclaim is involved (455-CI follow-up, 2026-12-20)
+# Qwen3.6-35B-A3B DP4 startup hang: one XCC misses an AQL packet; ROCr's per-NCCL scratch reclaim is involved (455-CI follow-up, 2026-12-20/21)
 
-Status: in progress. Starts 30-31 of the A/B ran but were not read back (the trays' DNS zone stopped answering at 17:31), and GSM8K with the setting is not run yet.
+Status: cause located below ATOM; `HSA_NO_SCRATCH_RECLAIM=1` set for the 455-CI Qwen3.6 server (2026-12-21). Hand-over to ROCr / CP firmware pending.
 
 ## Verdict
-The intermittent DP4 startup hang (known since 2026-12-05) is below ATOM and RCCL. On the stuck rank's GPU, one of the 8 XCCs never reads one AQL packet of the main queue: when that XCC gets to the slot, its header is already INVALID. The other XCCs wait forever at the next barrier packet, the rank's NCCL kernel never launches, and the other three ranks spin in NCCL. It happens only in the first run of a forward shape, one or two packets before an NCCL launch. On gfx1250, ROCr releases the NCCL kernel's scratch after a launch and acquires it again for the next one (a queue stop, a host allocation and a resume each time). With `HSA_NO_SCRATCH_RECLAIM=1` those round trips stop: no start hung in 8 (default: 5 of 11), and decode ITL fell by 28 %.
+The intermittent DP4 startup hang (known since 2026-12-05) is below ATOM and RCCL. On the stuck rank's GPU, one of the 8 XCCs never reads one AQL packet of the main queue: when that XCC gets to the slot, its header is already INVALID. The other XCCs wait forever at the next barrier packet, the rank's NCCL kernel never launches, and the other three ranks spin in NCCL. It happens only in the first run of a forward shape, one or two packets before an NCCL launch. On gfx1250, ROCr releases the NCCL kernel's scratch after a launch and acquires it again for the next one (a queue stop, a host allocation and a resume each time). With `HSA_NO_SCRATCH_RECLAIM=1` those round trips stop: no start hung in 12 (default: 6 of 13; Fisher one-sided p ≈ 0.01), decode ITL fell by 28 %, and GSM8K is unchanged.
 
 The table compares the two configurations on e15-06 (image 20261219, the 455-CI Qwen3.6 server command unchanged, 8K/1K bench, seeded prompts); measured. Throughput and latency are means over the starts that reached the bench, with the change against the default in parentheses.
 
 | Configuration | Cold starts | Hung | c4 total tok/s | c4 ITL p50 (ms) | c1 total tok/s | c1 ITL p50 (ms) | c1 TPOT mean (ms) |
 |---|---|---|---|---|---|---|---|
-| Default (recipe env) | 11 | 5 | 4465.7 | 13.13 | 2416.1 | 12.93 | 3.59 |
-| + `HSA_NO_SCRATCH_RECLAIM=1` | 8 | 0 | 5112.4 (+14.5 %) | 9.44 (−28.1 %) | 3296.0 (+36.4 %) | 9.27 (−28.3 %) | 2.58 (−28.2 %) |
+| Default (recipe env) | 13 | 6 | 4465.7 | 13.13 | 2416.1 | 12.93 | 3.59 |
+| + `HSA_NO_SCRATCH_RECLAIM=1` | 12 | 0 | 5043.0 (+12.9 %) | 9.44 (−28.1 %) | 3297.1 (+36.5 %) | 9.26 (−28.4 %) | 2.58 (−28.2 %) |
 
-With a 5-in-11 rate, 8 clean starts in a row happen by chance with probability (6/11)^8 ≈ 0.8 %. The c4 throughput spreads widely in both groups (setting: 4630.7-5636.4) because the first bench of a fresh server holds compile stalls (`repro.md`); ITL p50 is steady (setting: 9.32-9.57 ms). Cost of the setting: about 2 GB more device memory held a GPU (`non_torch` 19.2-19.8 GB → 20.9-21.8 GB in the server's memory budget), so the KV pool shrinks by 0.65 % (338.1-338.7 GB → 336.1-336.3 GB); warmup takes the same time (221.4-221.6 s vs 221.6-221.7 s).
+Cold starts count the GSM8K starts too (default 13 = 11 bench starts + 2 GSM8K starts; setting 12 = 10 + 2); the bench columns average the starts that reached the bench (default 5, setting 10). If the setting did nothing, all 6 hangs would fall in the default group with probability C(13,6) / C(25,6) = 1716 / 177100 ≈ 1 % (Fisher's exact test, one-sided). The c4 throughput spreads widely in both groups (setting: 4630.7-5636.4) because the first bench of a fresh server holds compile stalls (`repro.md`); ITL p50 is steady (setting: 9.32-9.57 ms). Cost of the setting: about 2 GB more device memory held a GPU (`non_torch` 19.2-19.8 GB → 20.9-21.8 GB in the server's memory budget), so the KV pool shrinks by 0.65 % (338.1-338.7 GB → 336.1-336.3 GB); warmup takes the same time (221.4-221.6 s vs 221.6-221.7 s).
+
+GSM8K does not move beyond its run-to-run spread; measured on e15-06 with the same image and command (`startup_hang/20261220/gsm8k_1221.txt`; the 2026-12-19 row from `accuracy.csv`):
+
+| Run | Configuration | flexible-extract | strict-match |
+|---|---|---|---|
+| 2026-12-19 CI | default | 0.8734 | 0.9340 |
+| 2026-12-21 03:59 start | default | 0.8688 | 0.9356 |
+| 2026-12-21 03:35 start | + `HSA_NO_SCRATCH_RECLAIM=1` | 0.8506 | 0.9333 |
+| 2026-12-21 04:10 start | + `HSA_NO_SCRATCH_RECLAIM=1` | 0.8704 | 0.9431 |
+
+The two runs with the setting differ by 1.98 points of flexible-extract on one machine within 35 min, so one run's 0.8506 is within the spread; the four CI sessions before (2026-12-09 to 12-19, default) range 0.8590-0.8741 flexible and 0.9340-0.9447 strict.
 
 Next steps:
-1. GSM8K with `HSA_NO_SCRATCH_RECLAIM=1`; if it passes, set it in the 455-CI Qwen3.6 server. Measure the other models with it at the next CI before setting it for them.
-2. Hand over to ROCr and the CP / MES firmware owners: a multi-XCC queue loses a packet on one XCC around ROCr's scratch reclaim and re-acquire. The reproducer is the 455-CI Qwen3.6 server cold start (5 of 11); a hung server can be held for live inspection.
+1. The 455-CI recipe sets `HSA_NO_SCRATCH_RECLAIM=1` for the Qwen3.6 server (this follow-up). Measure the other models with it at the next CI before setting it for them: any model whose NCCL kernels need scratch may pay the same round trip.
+2. Hand over to ROCr and the CP / MES firmware owners: a multi-XCC queue loses a packet on one XCC around ROCr's scratch reclaim and re-acquire. The reproducer is the 455-CI Qwen3.6 server cold start with the recipe's earlier env (6 of 13); a hung server can be held for live inspection.
 3. No standalone UT reproduces it yet (below).
 
 <details><summary>Starts and data</summary>
 
-Every cold start of 2026-12-20 on e15-06 (`startup_hang/20261220/hang_rocgdb_06.log`; results from each start's `driver.log`). Start 11 ran the warmup-repeat debug patch; its first forward is the one the others run. Starts 8-10, 12-15 and 18-20 were not run (each batch stopped at the hung start it kept).
+Every cold start of 2026-12-20/21 on e15-06 (`startup_hang/20261220/hang_rocgdb_06.txt`; results from each start's `driver.log`). Start 11 ran the warmup-repeat debug patch; its first forward is the one the others run. Starts 8-10, 12-15 and 18-20 were not run (each batch stopped at the hung start it kept).
 
 | Start | Configuration | Result | c4 total tok/s | c4 ITL p50 (ms) | c1 total tok/s | c1 ITL p50 (ms) |
 |---|---|---|---|---|---|---|
@@ -44,7 +55,12 @@ Every cold start of 2026-12-20 on e15-06 (`startup_hang/20261220/hang_rocgdb_06.
 | 27 | same | ready | 5602.0 | 9.49 | 3278.1 | 9.31 |
 | 28 | same | ready | 4878.3 | 9.48 | 3287.1 | 9.28 |
 | 29 | same | ready | 5636.4 | 9.36 | 3279.4 | 9.31 |
-| 30, 31 | same | ran, not read back | | | | |
+| 30 | same | ready | 4640.8 | 9.49 | 3296.5 | 9.26 |
+| 31 | same | ready | 4889.5 | 9.40 | 3307.0 | 9.22 |
+| GSM8K 03:35 | `HSA_NO_SCRATCH_RECLAIM=1` | ready | — | — | — | — |
+| GSM8K 03:49 | default | hung | — | — | — | — |
+| GSM8K 03:59 | default | ready | — | — | — | — |
+| GSM8K 04:10 | `HSA_NO_SCRATCH_RECLAIM=1` | ready | — | — | — | — |
 
 </details>
 
@@ -75,7 +91,7 @@ One row per hung cold start, measured from KFD debugfs `hqds` (per XCC, packets 
 Only the NCCL kernel requests scratch: packet dword 6 is 3600 B a lane, 0 on every other kernel in the rings. Linux uprobes on ROCr's scratch handlers (`AqlQueue::HandleInsufficientScratch`, `GpuAgent::AcquireQueueMainScratch` / `ReleaseQueueMainScratch` and the alternate-scratch pair, static symbols of the image's `libhsa-runtime64.so.1`) record every call without changing anything.
 
 - **Server, default (start 21).** From load to the stall each rank did 88-89 rounds of "the queue reports too little scratch → acquire → release". In the last rounds all four ranks released at the same moment; about 1 ms later three of them requested scratch for the next NCCL launch; the fourth, the rank whose queue is stuck, never did (`captures/s21_scratch_last_events.txt`; its thread maps to `ATOM::DP1TP0`, the owner of the stuck ring).
-- **Server, `HSA_NO_SCRATCH_RECLAIM=1` (starts 22-29).** About 6 requests a start, at load, then none.
+- **Server, `HSA_NO_SCRATCH_RECLAIM=1` (starts 22-31).** About 6 requests a start, at load, then none.
 - **UT A/B** (ATOM's own norm → router GEMM → top-k → DP all_gatherv, 80 tokens a rank, 2 min each): default 3881 round trips a second a process and 3900 iterations a second; with the setting no round trips and 5075 iterations a second (+30.1 %). One round trip therefore costs about 1/3900 − 1/5075 ≈ 59 µs (derived).
 
 The timing alone does not prove cause: the release follows the previous NCCL launch, while the missed packet sits one or two packets before the next one, about 1 ms later. The A/B is the evidence that the reclaim path is involved.
@@ -99,7 +115,7 @@ The timing alone does not prove cause: the release follows the previous NCCL lau
 
 <details><summary>Reproducer attempts (none stalled)</summary>
 
-The ATOM-op UT launches the same kernels with the same grids as the hung rings (rocprofv3 kernel trace: norm 16384 workgroups, router GEMM 384, top-k 1024, NCCL 256). No run stalled (`startup_hang/20261220/ut_06.log`).
+The ATOM-op UT launches the same kernels with the same grids as the hung rings (rocprofv3 kernel trace: norm 16384 workgroups, router GEMM 384, top-k 1024, NCCL 256). No run stalled (`startup_hang/20261220/ut_06.txt`).
 
 | UT | Condition | Run | Stalls |
 |---|---|---|---|

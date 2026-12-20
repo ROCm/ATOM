@@ -1,0 +1,19 @@
+# GSM8K (3-shot, lm_eval local-completions, num_concurrent 65) of the 455-CI Qwen3.6 server on e15-06, image 20261219,
+# 2026-12-21 (Beijing). Each block: the server's HSA env line (server_cmd.sh), then driver.log. The default config's
+# try 1 (03:49) hung at startup and was stopped at 03:58 (warmup from 03:51:18, no DP decode warmup line). The 2026-12-19 CI
+# (default config): flexible-extract 0.8734, strict-match 0.9340 (accuracy.csv).
+== gsm8k-qwen3.6-noreclaim_201002
+export HIP_FORCE_DEV_KERNARG=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1 HSA_NO_SCRATCH_RECLAIM=1
+2026-12-21 03:42:18 [gsm8k-qwen3.6-noreclaim] server ready after 441s
+2026-12-21 03:45:18 [gsm8k-qwen3.6-noreclaim] gsm8k rc=0 flexible-extract: 0.8506444275966641  strict-match: 0.9332827899924185
+== gsm8k-qwen3.6-default
+export HIP_FORCE_DEV_KERNARG=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1
+2026-12-21 04:06:29 [gsm8k-qwen3.6-default] server ready after 441s
+2026-12-21 04:09:59 [gsm8k-qwen3.6-default] gsm8k rc=0 flexible-extract: 0.8688400303260045  strict-match: 0.935557240333586
+== gsm8k-qwen3.6-noreclaim
+export HIP_FORCE_DEV_KERNARG=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1 HSA_NO_SCRATCH_RECLAIM=1
+2026-12-21 04:17:03 [gsm8k-qwen3.6-noreclaim] server ready after 421s
+2026-12-21 04:19:53 [gsm8k-qwen3.6-noreclaim] gsm8k rc=0 flexible-extract: 0.8703563305534496  strict-match: 0.9431387414708112
+gsm8k-qwen3.6-default_195908
+== gsm8k-qwen3.6-default_195908 (try 1)
+2026-12-21 03:49:09 [gsm8k-qwen3.6-default] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx

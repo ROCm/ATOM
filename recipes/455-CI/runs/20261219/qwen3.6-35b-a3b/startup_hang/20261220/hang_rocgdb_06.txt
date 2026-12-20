@@ -1,0 +1,369 @@
+2026-12-20 12:01:31 [hang-gdb 06] no GPU 3 holder; kfd=0
+2026-12-20 12:01:31 [hang-gdb 06] start 1 img1219
+2026-12-20 12:01:31 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 12:08:52 [hang20-qwen3.6-img1219] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 12:08:52 [hang20-qwen3.6-img1219] c4s0 warmup+run start
+2026-12-20 12:11:21 [hang20-qwen3.6-img1219] c4s0 rc=0 completed 40 total_tok_s 4623.8 itl_p50 13.18 tpot_mean 5.4
+2026-12-20 12:11:21 [hang20-qwen3.6-img1219] c1s1000 warmup+run start
+2026-12-20 12:12:04 [hang20-qwen3.6-img1219] c1s1000 rc=0 completed 10 total_tok_s 2413.8 itl_p50 12.95 tpot_mean 3.6
+2026-12-20 12:12:07 [hang20-qwen3.6-img1219] server stopped; kfd procs=0
+2026-12-20 12:12:07 [hang20-qwen3.6-img1219] DONE
+2026-12-20 12:12:07 [hang-gdb 06] start 1 rc=0 ready=1 -> hang20-qwen3.6-img1219_s1
+2026-12-20 12:12:07 [hang-gdb 06] start 2 img1219
+2026-12-20 12:12:07 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 12:19:28 [hang20-qwen3.6-img1219] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 12:19:28 [hang20-qwen3.6-img1219] c4s0 warmup+run start
+2026-12-20 12:22:00 [hang20-qwen3.6-img1219] c4s0 rc=0 completed 40 total_tok_s 4425.6 itl_p50 13.14 tpot_mean 5.03
+2026-12-20 12:22:00 [hang20-qwen3.6-img1219] c1s1000 warmup+run start
+2026-12-20 12:22:44 [hang20-qwen3.6-img1219] c1s1000 rc=0 completed 10 total_tok_s 2417.4 itl_p50 12.91 tpot_mean 3.59
+2026-12-20 12:22:46 [hang20-qwen3.6-img1219] server stopped; kfd procs=0
+2026-12-20 12:22:46 [hang20-qwen3.6-img1219] DONE
+2026-12-20 12:22:46 [hang-gdb 06] start 2 rc=0 ready=1 -> hang20-qwen3.6-img1219_s2
+2026-12-20 12:22:46 [hang-gdb 06] start 3 img1219
+2026-12-20 12:22:46 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 12:34:12 [hang-gdb 06] start 3: guard stopped by hand at 12:34 to keep the hung server for packet reads
+2026-12-20 12:53:16 [hang-gdb 06] start 3 ended by hand after its capture (v1 script and driver killed, server removed) -> hang20-qwen3.6-img1219_s3; switching to v2
+2026-12-20 12:53:16 [hang-gdb 06] v2 starts 4-8, no GPU 3 holder; kfd=0
+2026-12-20 12:53:16 [hang-gdb 06] start 4 img1219
+2026-12-20 12:53:17 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 13:00:37 [hang20-qwen3.6-img1219] server ready after 440s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 13:00:37 [hang20-qwen3.6-img1219] c4s0 warmup+run start
+2026-12-20 13:03:10 [hang20-qwen3.6-img1219] c4s0 rc=0 completed 40 total_tok_s 4368.5 itl_p50 13.1 tpot_mean 5.15
+2026-12-20 13:03:10 [hang20-qwen3.6-img1219] c1s1000 warmup+run start
+2026-12-20 13:03:54 [hang20-qwen3.6-img1219] c1s1000 rc=0 completed 10 total_tok_s 2419.4 itl_p50 12.92 tpot_mean 3.59
+2026-12-20 13:03:56 [hang20-qwen3.6-img1219] server stopped; kfd procs=0
+2026-12-20 13:03:56 [hang20-qwen3.6-img1219] DONE
+2026-12-20 13:03:56 [hang-gdb 06] start 4 rc=0 ready=1 -> hang20-qwen3.6-img1219_s4
+2026-12-20 13:03:56 [hang-gdb 06] start 5 img1219
+2026-12-20 13:03:56 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 13:19:57 [hang-gdb 06] start 5 not ready 16 min after its start: capturing into hang_s5/
+2026-12-20 13:21:47 [hang-gdb 06] start 5 captured: 180 wave lines; XCC disagreement: 1 queue(s), 6 slot(s) decoded; holding the server
+2026-12-20 13:21:47 [hang-gdb 06] start 5 HELD: hung server ci455-hang20-qwen3.6-img1219 kept for inspection (driver killed, rc=137); no more starts
+2026-12-20 13:21:47 [hang-gdb 06] GDBDONE
+2026-12-20 13:27:54 [hang-gdb 06] start 5 held server removed after the ring dump -> hang20-qwen3.6-img1219_s5
+2026-12-20 13:27:57 [hang-gdb 06] v2 starts 6-10, no GPU 3 holder; kfd=0
+2026-12-20 13:27:57 [hang-gdb 06] start 6 img1219
+2026-12-20 13:27:57 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 13:35:18 [hang20-qwen3.6-img1219] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 13:35:18 [hang20-qwen3.6-img1219] c4s0 warmup+run start
+2026-12-20 13:37:51 [hang20-qwen3.6-img1219] c4s0 rc=0 completed 40 total_tok_s 4362.5 itl_p50 13.14 tpot_mean 5.17
+2026-12-20 13:37:51 [hang20-qwen3.6-img1219] c1s1000 warmup+run start
+2026-12-20 13:38:35 [hang20-qwen3.6-img1219] c1s1000 rc=0 completed 10 total_tok_s 2409.3 itl_p50 12.96 tpot_mean 3.6
+2026-12-20 13:38:37 [hang20-qwen3.6-img1219] server stopped; kfd procs=0
+2026-12-20 13:38:37 [hang20-qwen3.6-img1219] DONE
+2026-12-20 13:38:37 [hang-gdb 06] start 6 rc=0 ready=1 -> hang20-qwen3.6-img1219_s6
+2026-12-20 13:38:37 [hang-gdb 06] start 7 img1219
+2026-12-20 13:38:37 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 13:54:57 [hang-gdb 06] start 7 not ready 16 min after its start: capturing into hang_s7/
+2026-12-20 13:56:48 [hang-gdb 06] start 7 captured: 180 wave lines; XCC disagreement: 1 queue(s), 6 slot(s) decoded; holding the server
+2026-12-20 13:56:48 [hang-gdb 06] start 7 HELD: hung server ci455-hang20-qwen3.6-img1219 kept for inspection (driver killed, rc=137); no more starts
+2026-12-20 13:56:48 [hang-gdb 06] GDBDONE
+2026-12-20 13:59:34 [hang-gdb 06] start 7 held server removed after the ring dump -> hang20-qwen3.6-img1219_s7
+2026-12-20 13:59:34 [hang-gdb 06] v3 (hang21-qwen3.6-rep20) starts 11-15, no GPU 3 holder; kfd=0
+2026-12-20 13:59:34 [hang-gdb 06] start 11 img1219
+2026-12-20 13:59:35 [hang21-qwen3.6-rep20] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 14:06:55 [hang21-qwen3.6-rep20] server ready after 440s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 14:06:55 [hang21-qwen3.6-rep20] c4s0 warmup+run start
+2026-12-20 14:09:05 [hang-gdb 06] v3 stopped by hand during start 12 (start 11 passed all 20 warmup forwards); GPUs to the map-storm UT
+2026-12-20 14:09:18 [hang-gdb 06] correction: the run stopped at 14:09 was start 11 itself (benchmark phase, after its 20 warmup forwards passed), not start 12 -> hang21-qwen3.6-rep20_s11_stopped
+2026-12-20 14:50:08 [hang-gdb 06] v3 (hang20-qwen3.6-img1219) starts 16-20, no GPU 3 holder; kfd=0
+2026-12-20 14:50:08 [hang-gdb 06] start 16 img1219
+2026-12-20 14:50:08 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 14:57:29 [hang20-qwen3.6-img1219] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 14:57:29 [hang20-qwen3.6-img1219] c4s0 warmup+run start
+2026-12-20 14:59:59 [hang20-qwen3.6-img1219] c4s0 rc=0 completed 40 total_tok_s 4548.1 itl_p50 13.09 tpot_mean 4.84
+2026-12-20 14:59:59 [hang20-qwen3.6-img1219] c1s1000 warmup+run start
+2026-12-20 15:00:42 [hang20-qwen3.6-img1219] c1s1000 rc=0 completed 10 total_tok_s 2420.7 itl_p50 12.91 tpot_mean 3.58
+2026-12-20 15:00:45 [hang20-qwen3.6-img1219] server stopped; kfd procs=0
+2026-12-20 15:00:45 [hang20-qwen3.6-img1219] DONE
+2026-12-20 15:00:45 [hang-gdb 06] start 16 rc=0 ready=1 -> hang20-qwen3.6-img1219_s16
+2026-12-20 15:00:45 [hang-gdb 06] start 17 img1219
+2026-12-20 15:00:45 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 15:17:05 [hang-gdb 06] start 17 not ready 16 min after its start: capturing into hang_s17/
+2026-12-20 15:18:57 [hang-gdb 06] start 17 captured: 180 wave lines; XCC disagreement: 1 queue(s), 5 slot(s) decoded; holding the server
+2026-12-20 15:18:57 [hang-gdb 06] start 17 HELD: hung server ci455-hang20-qwen3.6-img1219 kept for inspection (driver killed, rc=137); no more starts
+2026-12-20 15:18:57 [hang-gdb 06] GDBDONE
+2026-12-20 15:21:36 [hang-gdb 06] start 17 held server removed after the all-queue and ring dumps -> hang20-qwen3.6-img1219_s17
+2026-12-20 15:45:47 [hang-gdb 06] v3 (hang20-qwen3.6-img1219) starts 21-21, no GPU 3 holder; kfd=0
+2026-12-20 15:45:47 [hang-gdb 06] start 21 img1219
+2026-12-20 15:45:48 [hang20-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 16:01:48 [hang-gdb 06] start 21 not ready 16 min after its start: capturing into hang_s21/
+2026-12-20 16:03:38 [hang-gdb 06] start 21 captured: 180 wave lines; XCC disagreement: 1 queue(s), 6 slot(s) decoded; holding the server
+2026-12-20 16:03:38 [hang-gdb 06] start 21 HELD: hung server ci455-hang20-qwen3.6-img1219 kept for inspection (driver killed, rc=137); no more starts
+2026-12-20 16:03:38 [hang-gdb 06] GDBDONE
+2026-12-20 16:04:42 [hang-gdb 06] start 21 held server removed after the ring dump (stuck DP1 = the rank whose scratch events stopped after a release) -> hang20-qwen3.6-img1219_s21; now starts 22-31 with HSA_NO_SCRATCH_RECLAIM=1
+2026-12-20 16:04:42 [hang-gdb 06] v3 (hang22-qwen3.6-noreclaim) starts 22-31, no GPU 3 holder; kfd=0
+2026-12-20 16:04:42 [hang-gdb 06] start 22 img1219
+2026-12-20 16:04:42 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 16:12:03 [hang22-qwen3.6-noreclaim] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 16:12:03 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 16:14:25 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 4893.1 itl_p50 9.41 tpot_mean 4.07
+2026-12-20 16:14:25 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 16:14:58 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3319.0 itl_p50 9.21 tpot_mean 2.56
+2026-12-20 16:15:00 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 16:15:00 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 16:15:00 [hang-gdb 06] start 22 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s22
+2026-12-20 16:15:00 [hang-gdb 06] start 23 img1219
+2026-12-20 16:15:00 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 16:22:21 [hang22-qwen3.6-noreclaim] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 16:22:21 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 16:24:45 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 4843.9 itl_p50 9.57 tpot_mean 4.11
+2026-12-20 16:24:45 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 16:25:17 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3309.5 itl_p50 9.26 tpot_mean 2.57
+2026-12-20 16:25:20 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 16:25:20 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 16:25:20 [hang-gdb 06] start 23 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s23
+2026-12-20 16:25:20 [hang-gdb 06] start 24 img1219
+2026-12-20 16:25:20 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 16:32:41 [hang22-qwen3.6-noreclaim] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 16:32:41 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 16:35:07 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 4630.7 itl_p50 9.42 tpot_mean 4.91
+2026-12-20 16:35:07 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 16:35:40 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3311.9 itl_p50 9.23 tpot_mean 2.57
+2026-12-20 16:35:42 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 16:35:42 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 16:35:42 [hang-gdb 06] start 24 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s24
+2026-12-20 16:35:42 [hang-gdb 06] start 25 img1219
+2026-12-20 16:35:43 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 16:43:03 [hang22-qwen3.6-noreclaim] server ready after 440s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 16:43:04 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 16:45:26 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 4819.0 itl_p50 9.32 tpot_mean 4.58
+2026-12-20 16:45:26 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 16:45:59 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3303.1 itl_p50 9.24 tpot_mean 2.57
+2026-12-20 16:46:01 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 16:46:01 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 16:46:02 [hang-gdb 06] start 25 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s25
+2026-12-20 16:46:02 [hang-gdb 06] start 26 img1219
+2026-12-20 16:46:02 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 16:53:03 [hang22-qwen3.6-noreclaim] server ready after 421s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 16:53:03 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 16:55:17 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 5596.0 itl_p50 9.45 tpot_mean 3.74
+2026-12-20 16:55:17 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 16:55:50 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3279.6 itl_p50 9.3 tpot_mean 2.59
+2026-12-20 16:55:52 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 16:55:52 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 16:55:52 [hang-gdb 06] start 26 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s26
+2026-12-20 16:55:52 [hang-gdb 06] start 27 img1219
+2026-12-20 16:55:53 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 17:03:13 [hang22-qwen3.6-noreclaim] server ready after 440s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 17:03:14 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 17:05:28 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 5602.0 itl_p50 9.49 tpot_mean 3.73
+2026-12-20 17:05:28 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 17:06:01 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3278.1 itl_p50 9.31 tpot_mean 2.59
+2026-12-20 17:06:03 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 17:06:03 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 17:06:03 [hang-gdb 06] start 27 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s27
+2026-12-20 17:06:03 [hang-gdb 06] start 28 img1219
+2026-12-20 17:06:04 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 17:13:24 [hang22-qwen3.6-noreclaim] server ready after 440s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 17:13:24 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 17:15:47 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 4878.3 itl_p50 9.48 tpot_mean 4.06
+2026-12-20 17:15:47 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 17:16:20 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3287.1 itl_p50 9.28 tpot_mean 2.59
+2026-12-20 17:16:22 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 17:16:22 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 17:16:22 [hang-gdb 06] start 28 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s28
+2026-12-20 17:16:22 [hang-gdb 06] start 29 img1219
+2026-12-20 17:16:22 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 17:23:43 [hang22-qwen3.6-noreclaim] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 17:23:43 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 17:25:57 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 5636.4 itl_p50 9.36 tpot_mean 3.7
+2026-12-20 17:25:57 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 17:26:30 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3279.4 itl_p50 9.31 tpot_mean 2.59
+2026-12-20 17:26:33 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 17:26:33 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 17:26:33 [hang-gdb 06] start 29 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s29
+2026-12-20 17:26:33 [hang-gdb 06] start 30 img1219
+2026-12-20 17:26:33 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 17:33:34 [hang22-qwen3.6-noreclaim] server ready after 421s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 17:33:34 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 17:36:00 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 4640.8 itl_p50 9.49 tpot_mean 4.92
+2026-12-20 17:36:00 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 17:36:33 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3296.5 itl_p50 9.26 tpot_mean 2.58
+2026-12-20 17:36:35 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 17:36:35 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 17:36:35 [hang-gdb 06] start 30 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s30
+2026-12-20 17:36:35 [hang-gdb 06] start 31 img1219
+2026-12-20 17:36:35 [hang22-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-20 17:43:56 [hang22-qwen3.6-noreclaim] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-20 17:43:56 [hang22-qwen3.6-noreclaim] c4s0 warmup+run start
+2026-12-20 17:46:19 [hang22-qwen3.6-noreclaim] c4s0 rc=0 completed 40 total_tok_s 4889.5 itl_p50 9.4 tpot_mean 4.05
+2026-12-20 17:46:19 [hang22-qwen3.6-noreclaim] c1s1000 warmup+run start
+2026-12-20 17:46:52 [hang22-qwen3.6-noreclaim] c1s1000 rc=0 completed 10 total_tok_s 3307.0 itl_p50 9.22 tpot_mean 2.57
+2026-12-20 17:46:54 [hang22-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-20 17:46:54 [hang22-qwen3.6-noreclaim] DONE
+2026-12-20 17:46:54 [hang-gdb 06] start 31 rc=0 ready=1 -> hang22-qwen3.6-noreclaim_s31
+2026-12-20 17:46:54 [hang-gdb 06] gpu_hold back on
+2026-12-20 17:46:54 [hang-gdb 06] GDBDONE
+2026-12-21 03:34:57 [gsm8k-noreclaim 06] start, kfd=0
+2026-12-21 03:34:57 [gsm8k-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-21 03:42:18 [gsm8k-qwen3.6-noreclaim] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-21 03:42:18 [gsm8k-qwen3.6-noreclaim] gsm8k start
+[t=10s] server log auto-discovered: /results/gsm8k-qwen3.6-noreclaim/server.log
+[t=10s] outputs=0 (+0) mtime+1797795738s srv+4842ln clients=1 stuck=0/18
+[t=20s] outputs=0 (+0) mtime+0s srv+135ln clients=1 stuck=0/18
+[t=30s] outputs=0 (+0) mtime+0s srv+0ln clients=1 stuck=0/18
+[t=40s] outputs=0 (+0) mtime+0s srv+0ln clients=1 stuck=1/18
+[t=50s] outputs=0 (+0) mtime+0s srv+10ln clients=1 stuck=2/18
+[t=60s] outputs=6 (+6) mtime+0s srv+31ln clients=1 stuck=0/18
+[t=70s] outputs=32 (+26) mtime+0s srv+124ln clients=1 stuck=0/18
+[t=80s] outputs=105 (+73) mtime+0s srv+323ln clients=1 stuck=0/18
+[t=90s] outputs=186 (+81) mtime+0s srv+382ln clients=1 stuck=0/18
+[t=100s] outputs=323 (+137) mtime+0s srv+622ln clients=1 stuck=0/18
+[t=110s] outputs=521 (+198) mtime+0s srv+883ln clients=1 stuck=0/18
+[t=120s] outputs=705 (+184) mtime+0s srv+848ln clients=1 stuck=0/18
+[t=130s] outputs=826 (+121) mtime+0s srv+569ln clients=1 stuck=0/18
+[t=140s] outputs=1015 (+189) mtime+0s srv+869ln clients=1 stuck=0/18
+[t=150s] outputs=1177 (+162) mtime+0s srv+736ln clients=1 stuck=0/18
+[t=160s] outputs=1268 (+91) mtime+0s srv+257ln clients=0 stuck=0/18
+[t=170s] outputs=1268 (+0) mtime+0s srv+3ln clients=0 stuck=0/18
+[t=180s] outputs=1268 (+0) mtime+0s srv+0ln clients=0 stuck=0/18
+Engine DRAINED (client gone + no pending output)
+flexible-extract: 0.8506444275966641  strict-match: 0.9332827899924185
+2026-12-21 03:45:18 [gsm8k-qwen3.6-noreclaim] gsm8k rc=0 flexible-extract: 0.8506444275966641  strict-match: 0.9332827899924185
+2026-12-21 03:45:21 [gsm8k-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-21 03:45:21 [gsm8k-qwen3.6-noreclaim] DONE
+2026-12-21 03:45:21 [gsm8k-noreclaim 06] driver rc=0
+2026-12-21 03:45:21 [gsm8k-noreclaim 06] gpu_hold back on
+2026-12-21 03:45:21 [gsm8k-noreclaim 06] GSM8KDONE
+2026-12-21 03:49:09 [gsm8k-ab 06] gsm8k-qwen3.6-default start, kfd=0
+2026-12-21 03:49:09 [gsm8k-qwen3.6-default] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-21 03:59:08 [gsm8k-ab 06] default try 1 hung at startup (warmup from 03:51:18, not done by 03:58:38); stopped by hand
+2026-12-21 03:59:08 [gsm8k-ab 06] gsm8k-qwen3.6-default try 2 start, kfd=0
+2026-12-21 03:59:08 [gsm8k-qwen3.6-default] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-21 04:06:29 [gsm8k-qwen3.6-default] server ready after 441s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-21 04:06:29 [gsm8k-qwen3.6-default] gsm8k start
+[t=10s] server log auto-discovered: /results/gsm8k-qwen3.6-default/server.log
+[t=10s] outputs=0 (+0) mtime+1797797189s srv+4842ln clients=1 stuck=0/18
+[t=20s] outputs=0 (+0) mtime+0s srv+136ln clients=1 stuck=0/18
+[t=30s] outputs=0 (+0) mtime+0s srv+0ln clients=1 stuck=0/18
+[t=40s] outputs=0 (+0) mtime+0s srv+0ln clients=1 stuck=1/18
+[t=50s] outputs=0 (+0) mtime+0s srv+6ln clients=1 stuck=2/18
+[t=60s] outputs=0 (+0) mtime+0s srv+8ln clients=1 stuck=0/18
+[t=70s] outputs=0 (+0) mtime+0s srv+0ln clients=1 stuck=0/18
+[t=80s] outputs=10 (+10) mtime+0s srv+50ln clients=1 stuck=1/18
+[t=90s] outputs=36 (+26) mtime+0s srv+127ln clients=1 stuck=0/18
+[t=100s] outputs=156 (+120) mtime+0s srv+553ln clients=1 stuck=0/18
+[t=110s] outputs=251 (+95) mtime+0s srv+409ln clients=1 stuck=0/18
+[t=120s] outputs=397 (+146) mtime+0s srv+674ln clients=1 stuck=0/18
+[t=130s] outputs=558 (+161) mtime+0s srv+715ln clients=1 stuck=0/18
+[t=140s] outputs=725 (+167) mtime+0s srv+750ln clients=1 stuck=0/18
+[t=150s] outputs=878 (+153) mtime+0s srv+703ln clients=1 stuck=0/18
+[t=160s] outputs=1021 (+143) mtime+0s srv+644ln clients=1 stuck=0/18
+[t=170s] outputs=1139 (+118) mtime+0s srv+577ln clients=1 stuck=0/18
+[t=180s] outputs=1249 (+110) mtime+0s srv+392ln clients=1 stuck=0/18
+[t=190s] outputs=1265 (+16) mtime+0s srv+48ln clients=0 stuck=0/18
+[t=200s] outputs=1265 (+0) mtime+0s srv+4ln clients=0 stuck=0/18
+[t=210s] outputs=1265 (+0) mtime+0s srv+0ln clients=0 stuck=0/18
+Engine DRAINED (client gone + no pending output)
+flexible-extract: 0.8688400303260045  strict-match: 0.935557240333586
+2026-12-21 04:09:59 [gsm8k-qwen3.6-default] gsm8k rc=0 flexible-extract: 0.8688400303260045  strict-match: 0.935557240333586
+2026-12-21 04:10:02 [gsm8k-qwen3.6-default] server stopped; kfd procs=0
+2026-12-21 04:10:02 [gsm8k-qwen3.6-default] DONE
+2026-12-21 04:10:02 [gsm8k-ab 06] gsm8k-qwen3.6-default try 2 driver rc=0
+2026-12-21 04:10:02 [gsm8k-ab 06] gsm8k-qwen3.6-noreclaim run 2 start, kfd=0
+2026-12-21 04:10:02 [gsm8k-qwen3.6-noreclaim] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-21 04:17:03 [gsm8k-qwen3.6-noreclaim] server ready after 421s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-21 04:17:03 [gsm8k-qwen3.6-noreclaim] gsm8k start
+[t=10s] server log auto-discovered: /results/gsm8k-qwen3.6-noreclaim/server.log
+[t=10s] outputs=0 (+0) mtime+1797797823s srv+4841ln clients=1 stuck=0/18
+[t=20s] outputs=0 (+0) mtime+0s srv+135ln clients=1 stuck=0/18
+[t=30s] outputs=0 (+0) mtime+0s srv+0ln clients=1 stuck=0/18
+[t=40s] outputs=0 (+0) mtime+0s srv+0ln clients=1 stuck=1/18
+[t=50s] outputs=0 (+0) mtime+0s srv+5ln clients=1 stuck=2/18
+[t=60s] outputs=15 (+15) mtime+0s srv+71ln clients=1 stuck=0/18
+[t=70s] outputs=67 (+52) mtime+0s srv+212ln clients=1 stuck=0/18
+[t=80s] outputs=217 (+150) mtime+0s srv+720ln clients=1 stuck=0/18
+[t=90s] outputs=428 (+211) mtime+0s srv+954ln clients=1 stuck=0/18
+[t=100s] outputs=523 (+95) mtime+0s srv+419ln clients=1 stuck=0/18
+[t=110s] outputs=718 (+195) mtime+0s srv+898ln clients=1 stuck=0/18
+[t=120s] outputs=868 (+150) mtime+0s srv+679ln clients=1 stuck=0/18
+[t=130s] outputs=1027 (+159) mtime+0s srv+690ln clients=1 stuck=0/18
+[t=140s] outputs=1230 (+203) mtime+0s srv+859ln clients=1 stuck=0/18
+[t=150s] outputs=1269 (+39) mtime+0s srv+102ln clients=0 stuck=0/18
+[t=160s] outputs=1269 (+0) mtime+0s srv+2ln clients=0 stuck=0/18
+[t=170s] outputs=1269 (+0) mtime+0s srv+0ln clients=0 stuck=0/18
+Engine DRAINED (client gone + no pending output)
+flexible-extract: 0.8703563305534496  strict-match: 0.9431387414708112
+2026-12-21 04:19:53 [gsm8k-qwen3.6-noreclaim] gsm8k rc=0 flexible-extract: 0.8703563305534496  strict-match: 0.9431387414708112
+2026-12-21 04:19:56 [gsm8k-qwen3.6-noreclaim] server stopped; kfd procs=0
+2026-12-21 04:19:56 [gsm8k-qwen3.6-noreclaim] DONE
+2026-12-21 04:19:56 [gsm8k-ab 06] gsm8k-qwen3.6-noreclaim run 2 driver rc=0
+2026-12-21 04:19:56 [gsm8k-ab 06] gpu_hold back on
+2026-12-21 04:19:56 [gsm8k-ab 06] GSM8KABDONE

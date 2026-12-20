@@ -1,0 +1,80 @@
+Loading safetensors shards[/models/Qwen3.6-35B-A3B-MXFP4]: 100%|██████████| 3/3 [00:00<00:00, 24.89it/s]Loading safetensors shards[/models/Qwen3.6-35B-A3B-MXFP4]: 100%|██████████| 3/3 [00:00<00:00, 24.85it/s]
+[atom 14:08:18] Checkpoint prefetch finished: 1/3 shards in 0.1s
+[atom 14:08:18] [rank_3] Post-load online quantization and weight processing done: 0.03 seconds, 0 layers online-quantized
+[atom 14:08:18] Online quantization info saved to /online_quant_info_20261219_140818_927473227.json
+[atom 14:08:18] [rank_3] Peak GPU memory during weight loading and post-load online quantization: 15.70 GB
+[atom 14:08:18] [dp3_tp0] Model load done: /models/Qwen3.6-35B-A3B-MXFP4 (weights loaded in 6.25s)
+[atom 14:08:18] Staging buffers: 2 allocated (0.4 GiB, 0.12s pinning)
+[atom 14:08:19] [rank_0] weight load phases: read+queue 0.20s (787 tensors) | drain 0.07s | staging flush 0.00s | threads 16
+[atom 14:08:19] load_model: 1/15 model parameters were NOT loaded from checkpoint and keep the values they had (their init values, or those of the weights it was loaded into). This is almost always a bug (typically a `weights_mapping` substring rule that accidentally renames a param to something the model doesn't have). Fix the mapping or the on-disk → param name translation. First 1 unloaded names: ['model.embed_tokens.weight']
+[atom 14:08:19] load_model: 1 checkpoint tensors were silently dropped because the rewritten name has no matching model parameter. This is a `weights_mapping` / `WeightsMapper` bug — real ckpt data is being thrown away. Fix the rewrite rule. First 1 (orig_ckpt_name → rewritten_name): [('model.language_model.embed_tokens.weight', 'model.language_model.embed_tokens.weight')]
+[atom 14:08:19] [rank_0] Post-load online quantization and weight processing started
+[atom 14:08:19] Loading drafter model...
+[atom 14:08:19] disable_mmap: False
+[atom 14:08:19] Staging buffers: 160 allocated (8.0 GiB, 0.44s pinning)
+[atom 14:08:19] [rank_2] weight load phases: read+queue 6.68s (62386 tensors) | drain 0.15s | staging flush 0.00s | threads 16
+[atom 14:08:19] [rank_2] Post-load online quantization and weight processing started
+[atom 14:08:19] [rank_2] Post-load online quantization and weight processing done: 0.02 seconds, 0 layers online-quantized
+[atom 14:08:19] Online quantization info saved to /online_quant_info_20261219_140819_574827538.json
+[atom 14:08:19] [rank_2] Peak GPU memory during weight loading and post-load online quantization: 15.70 GB
+[atom 14:08:19] [dp2_tp0] Model load done: /models/Qwen3.6-35B-A3B-MXFP4 (weights loaded in 6.90s)
+[atom 14:08:19] Staging buffers: 2 allocated (0.4 GiB, 0.12s pinning)
+[atom 14:08:19] [rank_3] weight load phases: read+queue 0.19s (787 tensors) | drain 0.08s | staging flush 0.00s | threads 16
+[atom 14:08:19] [rank_3] Post-load online quantization and weight processing started
+[atom 14:08:19] Loading drafter model...
+[atom 14:08:19] disable_mmap: False
+[atom 14:08:20] Prefetching 1/3 shards into page cache in the background (node-local rank 2 of 4, 4 threads, 16 MiB blocks)
+[atom 14:08:20] Checkpoint prefetch finished: 1/3 shards in 0.2s
+[atom 14:08:20] Staging buffers: 2 allocated (0.4 GiB, 0.12s pinning)
+[atom 14:08:20] [rank_2] weight load phases: read+queue 0.21s (787 tensors) | drain 0.06s | staging flush 0.00s | threads 16
+[atom 14:08:20] [rank_2] Post-load online quantization and weight processing started
+[aiter] Current hipcc not support: -mllvm -amdgpu-coerce-illegal-types=1, skip it.
+[atom 14:08:45] [rank_1] Post-load online quantization and weight processing done: 26.64 seconds, 1 layers online-quantized
+[atom 14:08:45] Online quantization info saved to /online_quant_info_20261219_140845_195906135.json
+[atom 14:08:45] [rank_1] Peak GPU memory during weight loading and post-load online quantization: 17.99 GB
+[atom 14:08:45] Assuming the EAGLE head shares the same vocab embedding with the target model.
+[atom 14:08:45] [dp1_tp0] Drafter load done: mtp (weights loaded in 26.97s)
+[atom 14:08:45] ReplaySSM enabled for linear attention (default, speculative decoding is on): cache_len=16, route=auto, verify window=4 (1 state slot per request instead of 4).
+[atom 14:08:45] forward_vars ring: 1 slot (staging reuse gated on its H2D)
+[atom 14:08:45] H2D group token_inputs: packed
+[atom 14:08:45] H2D group prefill_metadata: packed
+[atom 14:08:45] H2D group decode_metadata: packed
+[atom 14:08:45] Model Runner0/1: dp_size=4, dp_attn=True, warmup_max_tokens=16384 < max_model_len=262144. Using 1 seq(s) with length 16384 for warmup.
+[atom 14:08:45] [rank_0] Post-load online quantization and weight processing done: 26.23 seconds, 1 layers online-quantized
+[atom 14:08:45] Online quantization info saved to /online_quant_info_20261219_140845_243672072.json
+[atom 14:08:45] [rank_0] Peak GPU memory during weight loading and post-load online quantization: 17.99 GB
+[atom 14:08:45] Assuming the EAGLE head shares the same vocab embedding with the target model.
+[atom 14:08:45] [dp0_tp0] Drafter load done: mtp (weights loaded in 26.55s)
+[atom 14:08:45] ReplaySSM enabled for linear attention (default, speculative decoding is on): cache_len=16, route=auto, verify window=4 (1 state slot per request instead of 4).
+[atom 14:08:45] forward_vars ring: 1 slot (staging reuse gated on its H2D)
+[atom 14:08:45] H2D group token_inputs: packed
+[atom 14:08:45] H2D group prefill_metadata: packed
+[atom 14:08:45] H2D group decode_metadata: packed
+[atom 14:08:45] Model Runner0/1: dp_size=4, dp_attn=True, warmup_max_tokens=16384 < max_model_len=262144. Using 1 seq(s) with length 16384 for warmup.
+[atom 14:08:45] [rank_2] Post-load online quantization and weight processing done: 25.03 seconds, 1 layers online-quantized
+[atom 14:08:45] Online quantization info saved to /online_quant_info_20261219_140845_308763864.json
+[atom 14:08:45] [rank_2] Peak GPU memory during weight loading and post-load online quantization: 17.99 GB
+[atom 14:08:45] Assuming the EAGLE head shares the same vocab embedding with the target model.
+[atom 14:08:45] [dp2_tp0] Drafter load done: mtp (weights loaded in 25.35s)
+[atom 14:08:45] ReplaySSM enabled for linear attention (default, speculative decoding is on): cache_len=16, route=auto, verify window=4 (1 state slot per request instead of 4).
+[atom 14:08:45] forward_vars ring: 1 slot (staging reuse gated on its H2D)
+[atom 14:08:45] H2D group token_inputs: packed
+[atom 14:08:45] H2D group prefill_metadata: packed
+[atom 14:08:45] H2D group decode_metadata: packed
+[atom 14:08:45] Model Runner0/1: dp_size=4, dp_attn=True, warmup_max_tokens=16384 < max_model_len=262144. Using 1 seq(s) with length 16384 for warmup.
+[atom 14:08:45] [rank_3] Post-load online quantization and weight processing done: 25.63 seconds, 1 layers online-quantized
+[atom 14:08:45] Online quantization info saved to /online_quant_info_20261219_140845_334459932.json
+[atom 14:08:45] [rank_3] Peak GPU memory during weight loading and post-load online quantization: 17.99 GB
+[atom 14:08:45] Assuming the EAGLE head shares the same vocab embedding with the target model.
+[atom 14:08:45] [dp3_tp0] Drafter load done: mtp (weights loaded in 25.95s)
+[atom 14:08:45] ReplaySSM enabled for linear attention (default, speculative decoding is on): cache_len=16, route=auto, verify window=4 (1 state slot per request instead of 4).
+[atom 14:08:45] forward_vars ring: 1 slot (staging reuse gated on its H2D)
+[atom 14:08:45] H2D group token_inputs: packed
+[atom 14:08:45] H2D group prefill_metadata: packed
+[atom 14:08:45] H2D group decode_metadata: packed
+[atom 14:08:45] Model Runner0/1: dp_size=4, dp_attn=True, warmup_max_tokens=16384 < max_model_len=262144. Using 1 seq(s) with length 16384 for warmup.
+[aiter] type hints mismatch, override to --> fused_qk_rmsnorm_group_quant(q_out_quantized: Optional[aiter_tensor_t] = None, q_out_scale: Optional[aiter_tensor_t] = None, q: Optional[aiter_tensor_t] = None, q_weight: Optional[aiter_tensor_t] = None, q_epsilon: Optional[float] = None, q_out_unquantized: Optional[aiter_tensor_t] = None, k_out: Optional[aiter_tensor_t] = None, q_res_out: Optional[aiter_tensor_t] = None, k: Optional[aiter_tensor_t] = None, k_weight: Optional[aiter_tensor_t] = None, k_epsilon: Optional[float] = None, q_residual: Optional[aiter_tensor_t] = None, group_size: int = 128, transpose_scale: bool = False, gemma_norm: bool = False) -> None
+[aiter] type hints mismatch, override to --> fused_qk_rmsnorm_group_quant(q_out_quantized: Optional[aiter_tensor_t] = None, q_out_scale: Optional[aiter_tensor_t] = None, q: Optional[aiter_tensor_t] = None, q_weight: Optional[aiter_tensor_t] = None, q_epsilon: Optional[float] = None, q_out_unquantized: Optional[aiter_tensor_t] = None, k_out: Optional[aiter_tensor_t] = None, q_res_out: Optional[aiter_tensor_t] = None, k: Optional[aiter_tensor_t] = None, k_weight: Optional[aiter_tensor_t] = None, k_epsilon: Optional[float] = None, q_residual: Optional[aiter_tensor_t] = None, group_size: int = 128, transpose_scale: bool = False, gemma_norm: bool = False) -> None
+[aiter] type hints mismatch, override to --> fused_qk_rmsnorm_group_quant(q_out_quantized: Optional[aiter_tensor_t] = None, q_out_scale: Optional[aiter_tensor_t] = None, q: Optional[aiter_tensor_t] = None, q_weight: Optional[aiter_tensor_t] = None, q_epsilon: Optional[float] = None, q_out_unquantized: Optional[aiter_tensor_t] = None, k_out: Optional[aiter_tensor_t] = None, q_res_out: Optional[aiter_tensor_t] = None, k: Optional[aiter_tensor_t] = None, k_weight: Optional[aiter_tensor_t] = None, k_epsilon: Optional[float] = None, q_residual: Optional[aiter_tensor_t] = None, group_size: int = 128, transpose_scale: bool = False, gemma_norm: bool = False) -> None
+[aiter] type hints mismatch, override to --> fused_qk_rmsnorm_group_quant(q_out_quantized: Optional[aiter_tensor_t] = None, q_out_scale: Optional[aiter_tensor_t] = None, q: Optional[aiter_tensor_t] = None, q_weight: Optional[aiter_tensor_t] = None, q_epsilon: Optional[float] = None, q_out_unquantized: Optional[aiter_tensor_t] = None, k_out: Optional[aiter_tensor_t] = None, q_res_out: Optional[aiter_tensor_t] = None, k: Optional[aiter_tensor_t] = None, k_weight: Optional[aiter_tensor_t] = None, k_epsilon: Optional[float] = None, q_residual: Optional[aiter_tensor_t] = None, group_size: int = 128, transpose_scale: bool = False, gemma_norm: bool = False) -> None
+[opus gen_instances] targets=[('gfx1250', 96), ('gfx1250', 256)], routes=509, symbols=277

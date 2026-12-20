@@ -1,0 +1,36 @@
+2026-12-19 21:55:56 [hang-ab4 07] holder: Up 30 seconds
+2026-12-19 21:55:56 [hang-ab4 07] start 1 img1219
+2026-12-19 21:55:56 [hang19-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-19 22:04:17 [hang19-qwen3.6-img1219] server ready after 501s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-19 22:04:17 [hang19-qwen3.6-img1219] c4s0 warmup+run start
+2026-12-19 22:07:08 [hang19-qwen3.6-img1219] c4s0 rc=0 completed 40 total_tok_s 3922.7 itl_p50 13.12 tpot_mean 5.32
+2026-12-19 22:07:08 [hang19-qwen3.6-img1219] c1s1000 warmup+run start
+2026-12-19 22:07:52 [hang19-qwen3.6-img1219] c1s1000 rc=0 completed 10 total_tok_s 2397.9 itl_p50 12.9 tpot_mean 3.58
+2026-12-19 22:07:55 [hang19-qwen3.6-img1219] server stopped; kfd procs=0
+2026-12-19 22:07:55 [hang19-qwen3.6-img1219] DONE
+2026-12-19 22:07:55 [hang-ab4 07] start 1 rc=0 ready=1 -> hang19-qwen3.6-img1219_07_s1
+2026-12-19 22:07:55 [hang-ab4 07] start 2 img1219
+2026-12-19 22:07:55 [hang19-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-19 22:24:16 [hang-ab4 07] start 2 not ready 16 min after its start: stacks in hang_ab4_07_s2_pyspy.txt; killing it
+2026-12-19 22:24:17 [hang19-qwen3.6-img1219] server process exited
+2026-12-19 22:24:17 [hang19-qwen3.6-img1219] SERVER_FAIL after 982s
+2026-12-19 22:24:19 [hang19-qwen3.6-img1219] server stopped; kfd procs=0
+2026-12-19 22:24:19 [hang-ab4 07] start 2 rc=1 ready=0 -> hang19-qwen3.6-img1219_07_s2
+2026-12-19 22:24:19 [hang-ab4 07] start 3 img1219
+2026-12-19 22:24:19 [hang19-qwen3.6-img1219] container up (server rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261121); starting server
+2026-12-19 22:32:40 [hang19-qwen3.6-img1219] server ready after 501s
+GPU[0]		: GPU Memory Allocated (VRAM%): 88
+GPU[1]		: GPU Memory Allocated (VRAM%): 88
+GPU[2]		: GPU Memory Allocated (VRAM%): 88
+GPU[3]		: GPU Memory Allocated (VRAM%): 88
+2026-12-19 22:32:40 [hang19-qwen3.6-img1219] c4s0 warmup+run start
+2026-12-19 22:33:16 [hang-ab4 07] start 3 rc=143 ready=1 -> hang19-qwen3.6-img1219_07_s3
+2026-12-19 22:33:16 [hang-ab4 07] start 4 img1219
+2026-12-19 22:33:16 [hang19-qwen3.6-img1219] ABORT: GPU busy (9 kfd procs)
+2026-12-19 22:33:36 [hang-ab4 07] start 4 rc=3 ready=0 -> hang19-qwen3.6-img1219_07_s4
+2026-12-19 22:33:36 [hang-ab4 07] gpu_hold back on
+2026-12-19 22:33:36 [hang-ab4 07] HANGDONE
