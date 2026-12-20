@@ -1,0 +1,19 @@
+# Start 3 (2026-12-20 12:22, e15-06, DP3 = GPU 3 = KFD node 5): the only queue of the tray's 128 whose XCCs disagree,
+# from three KFD debugfs hqds snapshots (hqds_sig_1220.py; fetched = CP_HQD_PQ_RPTR / 16 dwords). Ring 0x7df008200000
+# (rocgdb info queues: QID 4, read 2347, write 2738). quantum / mqd_ctl bits are also set on healthy queues and change
+# between snapshots; they are not part of the signature.
+== 12:32:15
+ inst 0 fetched=2348 iq_active=1 eop_events=5 aql_ctl=0x1
+ inst 1-6 fetched=2348 iq_active=1 eop_events=0 aql_ctl=0x21
+ inst 7 fetched=2346 iq_active=0 eop_events=0 aql_ctl=0x1
+== 12:35:29
+ inst 0 fetched=2348 iq_active=1 eop_events=9 aql_ctl=0x1
+ inst 1-6 fetched=2348 iq_active=1 eop_events=0 aql_ctl=0x21
+ inst 7 fetched=2346 iq_active=0 eop_events=0 aql_ctl=0x1
+== 12:41:19
+ inst 0 fetched=2348 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=11 aql_ctl=0x1
+ inst 1-6 fetched=2348 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x21
+ inst 7 fetched=2346 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=0 aql_ctl=0x1
+# Slots (s3_aql_dp3_decoded.txt, s3_dp3_kernels.txt): 2338-2346 consumed (INVALID); 2346 = router GEMM
+# _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_128_BLOCK_N_128_BLOCK_K_64; head 2347 = topkGatingSoftmax
+# (header 0x0b00, barrier); 2348 = ncclDevKernel_Generic_32 (header 0x1500, completion signal).

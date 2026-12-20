@@ -42,10 +42,13 @@ Two more starts (22:33 on each tray) were stopped for the machine hand-over befo
 - Should the rate turn out to differ between the images, the candidates: between them ATOM has 35 commits, 4 of them in the files on these stacks: #4430 (DWDP; off by default, `enable_dwdp: False` in the engine kwargs, but it edits `embed_head.py`, `drafter.py`, `forward_context.py`, `model_runner.py`), #4375, #4554, #4590; aiter moved `a99c3807c` → `1c7856f86` and FlyDSL 0.5.5 → 0.6.0.
 - On the trays, not committed (too large): the KFD hardware queue dumps `kfd_hqds.txt` / `kfd_mqds.txt` in `runs/20261219/hang_ab4_06_s2_full/` (e15-06) and `hang_ab4_07_s2_full/` (e15-07, hqds only).
 
-## Next steps
-1. Decode the saved KFD queue dumps against the 2026-12-07 signature (three ranks in an NCCL kernel, the fourth stopped at a `0x1500` packet before its NCCL launch).
-2. Starts without the GPU 3 holder, to rule it out (`hang_ab5n_1219.sh`).
-3. Starts with `HSA_ENABLE_SDMA=0` (the recipe sets 1): several hung ranks wait on the token-ID device-to-host copies (`hang_ab5s_1219.sh`).
-4. Only if the rate is shown to differ between images: mixed images (20261216 ATOM with the new aiter / FlyDSL, and the reverse) to tell ATOM from aiter / FlyDSL.
+## 2026-12-20 follow-up
+Located below ATOM and RCCL; details in `startup_hang_20261220.md`. On the stuck GPU one of the 8 XCCs never reads one AQL packet of the main queue (its header is already INVALID when that XCC gets to it); the other XCCs wait at the next barrier packet, so the rank's NCCL launch never starts. It comes only in the first run of a forward shape, one or two packets before an NCCL launch, and ROCr releases and re-acquires the NCCL kernel's scratch around every such launch. On e15-06 with the 20261219 image: 5 of 11 default cold starts hung; with `HSA_NO_SCRATCH_RECLAIM=1`, 0 of 8, and decode ITL p50 13.13 → 9.44 ms at c4 (−28.1 %). GSM8K with the setting is pending.
 
-Files: `startup_hang/` (stacks per hung start, two full captures, the night logs, `hang_ab4_1219.sh`).
+## Next steps (2026-12-19), outcome on 2026-12-20
+1. Decode the saved KFD queue dumps: done. Both (e15-06 22:06, e15-07 22:08) show one queue whose XCCs disagree on packets fetched, the same signature as the 2026-12-20 captures.
+2. Starts without the GPU 3 holder: done. Five starts hung without it; the holder is not needed.
+3. Starts with `HSA_ENABLE_SDMA=0`: dropped. The stuck queue is the compute queue; the other queues hold only copies waiting on the main stream's event.
+4. Mixed images: not needed while the cause sits below ATOM and aiter.
+
+Files: `startup_hang/` (stacks per hung start, two full captures, the night logs, `hang_ab4_1219.sh`); `startup_hang/20261220/` (the 2026-12-20 captures, logs and tools).

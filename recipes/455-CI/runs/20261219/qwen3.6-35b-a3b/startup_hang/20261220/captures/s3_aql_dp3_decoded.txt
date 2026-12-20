@@ -1,0 +1,30 @@
+0x7df008224880 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0082248c0 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df008224900 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df008224940 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df008224980 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0082249c0 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df008224a00 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df008224a40 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df008224a80 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df008224ac0 hdr=0x0b00 type=VENDOR barrier=1 acq=1 rel=1 amdfmt=3 kobj?=0x7a64aeb273c0 karg?=0x7ddde6b79a00 compl=0x0 w1=0x00080020 w3=0x400
+0x7df008224b00 hdr=0x1500 type=VENDOR barrier=1 acq=2 rel=2 amdfmt=3 kobj?=0x7defa141ab40 karg?=0x7ddde6b79b00 compl=0x7e30833cdf00 w1=0x00010100 w3=0x100
+0x7df008224b40 hdr=0x0b00 type=VENDOR barrier=1 acq=1 rel=1 amdfmt=3 kobj?=0x7df009230180 karg?=0x7ddde6b7b000 compl=0x0 w1=0x00010100 w3=0x1
+0x7df008224b80 hdr=0x0b00 type=VENDOR barrier=1 acq=1 rel=1 amdfmt=3 kobj?=0x7df00a5c85c0 karg?=0x7ddde6b7b100 compl=0x0 w1=0x00010100 w3=0x800
+0x7df008224bc0 hdr=0x0b00 type=VENDOR barrier=1 acq=1 rel=1 amdfmt=3 kobj?=0x7df00a5687c0 karg?=0x7ddde6b7b200 compl=0x0 w1=0x00010200 w3=0x100
+0x7df008224c00 hdr=0x0b00 type=VENDOR barrier=1 acq=1 rel=1 amdfmt=3 kobj?=0x7df009230180 karg?=0x7ddde6b7b300 compl=0x0 w1=0x00010100 w3=0x210
+0x7df0102d0f00 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0102d0f40 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0102d0f80 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0102d0fc0 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0102d1000 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0102d1040 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0102d1080 hdr=0x0001 type=INVALID barrier=0 acq=0 rel=0
+0x7df0102d10c0 hdr=0x0003 type=BARRIER_AND barrier=0 acq=0 rel=0 deps=['0x7e30833cf580'] compl=0x7e30833d2c00
+0x7df0102d1100 hdr=0x0b00 type=VENDOR barrier=1 acq=1 rel=1 amdfmt=3 kobj?=0x7df024014380 karg?=0x7a648fa00000 compl=0x0 w1=0x00010200 w3=0x1
+0x7df0102d1140 hdr=0x1503 type=BARRIER_AND barrier=1 acq=2 rel=2 deps=[] compl=0x7e30833d0400
+0x7df0102d1180 hdr=0x0103 type=BARRIER_AND barrier=1 acq=0 rel=0 deps=['0x7e30833cf580'] compl=0x7e30833d2b80
+0x7df0102d11c0 hdr=0x0b00 type=VENDOR barrier=1 acq=1 rel=1 amdfmt=3 kobj?=0x7df024014380 karg?=0x7a648fa00100 compl=0x0 w1=0x00010200 w3=0x1
+0x7df0102d1200 hdr=0x1503 type=BARRIER_AND barrier=1 acq=2 rel=2 deps=[] compl=0x7e30833d0500
+0x7df0102d1240 hdr=0x0103 type=BARRIER_AND barrier=1 acq=0 rel=0 deps=['0x7e30833d3800'] compl=0x7e30833d4e80
+0x7df0102d1280 hdr=0x0b00 type=VENDOR barrier=1 acq=1 rel=1 amdfmt=3 kobj?=0x7df024014380 karg?=0x7a648fa00200 compl=0x0 w1=0x00010200 w3=0x1
