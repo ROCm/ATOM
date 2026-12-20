@@ -35,7 +35,7 @@ from atom.models.deepseek_v4 import (
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
-from .attention import Attention
+from .attention import Attention, bind_prefill_indexer_tp
 from .config import build_attention_topology
 from .layers import converted_linear_config, converted_linear_spec
 from .moe import MoE
@@ -330,6 +330,7 @@ class DeepseekV41ForCausalLM(nn.Module):
             )
             for spec in self.topology
         )
+        bind_prefill_indexer_tp(self.layers)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.head = ParallelHead(config.vocab_size, config.hidden_size)
         self.window_rope = RotaryEmbedding(

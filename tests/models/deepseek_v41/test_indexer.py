@@ -258,11 +258,11 @@ def test_indexer_project_fuses_only_the_natural_plane(
 
 @pytest.fixture(scope="module")
 def prefill_indexer_modules():
-    from aiter_stub import atom_without_aiter
+    from aiter_stub import atom_under_stubs
 
     # These host dispatch checks use CPU metadata. Load the real ATOM code
     # with the repository's AITER/Triton stubs on the plain CPU CI runner.
-    with atom_without_aiter() as load:
+    with atom_under_stubs() as load:
         yield (
             load("atom.model_ops.deepseek_v41.paged_scoring"),
             load("atom.models.deepseek_v41.attention"),
@@ -425,6 +425,8 @@ def test_prefill_tp_keeps_candidate_rows_replicated(
         ("pd_producer", 0),
         ("offload_consumer", 0),
         ("off", None),
+        ("unset", None),
+        ("fp4", None),
         ("decode", None),
         ("tentative", None),
         ("batched", None),
@@ -456,7 +458,12 @@ def test_indexer_score_forwards_rank_only_for_single_prefill(
     from atom.models.deepseek_v41.config import AttentionMode, LayerAttentionSpec
 
     _, attention = prefill_indexer_modules
-    monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "0" if mode == "off" else "1")
+    if mode == "unset":
+        monkeypatch.delenv("ATOM_DSV41_PREFILL_INDEXER_TP", raising=False)
+    else:
+        monkeypatch.setenv(
+            "ATOM_DSV41_PREFILL_INDEXER_TP", "0" if mode == "off" else "1"
+        )
     consumer = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
     transfers = {
         "pd_consumer": consumer,
@@ -465,6 +472,7 @@ def test_indexer_score_forwards_rank_only_for_single_prefill(
         "offload_consumer": dict(consumer, kv_connector="lmcache_mp"),
     }
     config = SimpleNamespace(
+        index_cache_dtype="fp4" if mode == "fp4" else "fp8",
         kv_transfer_config=transfers.get(mode),
         enable_dp_attention=mode == "dp",
         enable_tbo=mode == "tbo",
@@ -475,7 +483,7 @@ def test_indexer_score_forwards_rank_only_for_single_prefill(
     tp = SimpleNamespace(
         world_size=8 if mode == "tp8" else 4,
         rank_in_group=3 if mode == "last_rank" else 0,
-        device_group=None,
+        device_group=object(),
     )
     props = SimpleNamespace(
         gcnArchName="gfx950" if mode == "other_arch" else "gfx942:sramecc+",
@@ -488,7 +496,7 @@ def test_indexer_score_forwards_rank_only_for_single_prefill(
         "get_world_size",
         lambda _: 1 if mode == "simulated" else tp.world_size,
     )
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
 
     # Exercise the production constructor and its cached rank through score().
@@ -505,6 +513,27 @@ def test_indexer_score_forwards_rank_only_for_single_prefill(
         candidate_owner=2 if mode == "candidate" else None,
     )
     indexer = attention.Indexer(small_config, spec)
+    gather = Mock()
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    attention.bind_prefill_indexer_tp(
+        [SimpleNamespace(attn=SimpleNamespace(indexer=indexer))]
+    )
+    if mode in {
+        "off",
+        "unset",
+        "tp8",
+        "dp",
+        "pcp",
+        "dcp",
+        "sp",
+        "tbo",
+        "simulated",
+        "pd_consumer",
+        "multi_pd_consumer",
+    }:
+        gather.assert_not_called()
+    else:
+        gather.assert_called_once()
     cache = SimpleNamespace(
         geometry=SimpleNamespace(index_fp4=False),
         index_units={2: None},
@@ -529,3 +558,89 @@ def test_indexer_score_forwards_rank_only_for_single_prefill(
     indexer.score(None, None, cache, step)
     scorer.assert_called_once()
     assert scorer.call_args.kwargs.get("prefill_tp_rank") == expected_rank
+
+
+@pytest.mark.parametrize("cus", [(80, 80, 80, 80), (80, 304, 80, 80), (304,) * 4])
+def test_model_votes_once_before_binding_prefill_indexers(
+    prefill_indexer_modules, monkeypatch, cus
+):
+    from types import SimpleNamespace
+
+    from atom.config import get_hf_config
+    from atom.models.deepseek_v41 import model
+    from atom.models.deepseek_v41.config import AttentionMode
+
+    from .reference import FIXTURES
+
+    _, attention = prefill_indexer_modules
+    hf = get_hf_config(str(FIXTURES))
+    config = SimpleNamespace(
+        index_cache_dtype="fp8",
+        sequence_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_dp_attention=False,
+        enable_tbo=False,
+        kv_transfer_config=None,
+    )
+    tp = SimpleNamespace(world_size=4, device_group=object())
+    monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "1")
+    monkeypatch.setenv("ATOM_DSV41_FUSE_WEIGHTS_PROJ", "0")
+    monkeypatch.setattr(attention, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(attention, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(model, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _: 4)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(
+            gcnArchName="gfx942", multi_processor_count=cus[tp.rank_in_group]
+        ),
+    )
+
+    # Keep the real model constructor, topology and indexers, without weights.
+    class Block(torch.nn.Module):
+        def __init__(self, config, spec, **kwargs):
+            super().__init__()
+            builds_indexer = spec.mode in (AttentionMode.FULL, AttentionMode.REINDEX)
+            self.attn = SimpleNamespace(
+                indexer=attention.Indexer(config, spec) if builds_indexer else None
+            )
+
+    monkeypatch.setattr(model.DeepseekV41ForCausalLM, "block_cls", Block)
+    for name in (
+        "VocabParallelEmbedding",
+        "RMSNorm",
+        "ParallelHead",
+        "RotaryEmbedding",
+    ):
+        monkeypatch.setattr(model, name, torch.nn.Identity)
+    monkeypatch.setattr(model, "make_v4_quant_config", lambda *a, **kw: None)
+    monkeypatch.setattr(attention, "ReplicatedLinear", torch.nn.Identity)
+    monkeypatch.setattr(attention, "RMSNorm", torch.nn.Identity)
+
+    votes = [int(cu == 80) for cu in cus]
+    submitted = []
+
+    def gather(out, slot, *, group):
+        rank = tp.rank_in_group
+        assert group is tp.device_group
+        assert out.shape == (4,) and out.dtype == torch.int32
+        assert slot.shape == (1,) and slot.data_ptr() == out[rank].data_ptr()
+        submitted.append((rank, slot.item()))
+        out.copy_(torch.tensor(votes))
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    for rank in range(4):
+        tp.rank_in_group = rank
+        backbone = model.DeepseekV41ForCausalLM(hf, max_length=32)
+        assert submitted == list(enumerate(votes[: rank + 1]))
+        bound = {
+            i: block.attn.indexer.prefill_tp_rank
+            for i, block in enumerate(backbone.layers)
+            if block.attn.indexer is not None
+            and block.attn.indexer.prefill_tp_rank is not None
+        }
+        assert bound == ({2: rank, 8: rank, 14: rank} if all(votes) else {})

@@ -104,6 +104,57 @@ def _log_woa_quant_path(fused: bool, why: str, *, final: bool = True) -> None:
     logger.info("dsv41 wo_a quant: %s (%s)", "fused" if fused else "unfused", why)
 
 
+def bind_prefill_indexer_tp(layers):
+    """Decide once for the whole TP group, before the KV memory profile."""
+    if not envs.ATOM_DSV41_PREFILL_INDEXER_TP:
+        return
+    tp = get_tp_group()
+    config = get_current_atom_config()
+    if tp.world_size != 4 or config.sequence_parallel_size != 1:
+        return
+    world = indexer_qsplit_world(
+        tp.world_size,
+        physical_tp=torch.distributed.get_world_size(tp.device_group),
+        enabled=True,
+        gfx1250_opus=False,
+        dp_attention=config.enable_dp_attention,
+        tbo=config.enable_tbo,
+        pcp=config.prefill_context_parallel_size,
+        dcp=config.decode_context_parallel_size,
+        kv_consumer=indexer_pd_consumer(config.kv_transfer_config),
+    )
+    if world == 1:
+        return
+
+    # Device properties and the resolved index dtype can differ across peers.
+    # Every rank votes, including unsupported devices. The in-place gather
+    # also warms RCCL on the exact group used by the per-layer ID gathers.
+    device = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
+    supported = (
+        config.index_cache_dtype == "fp8"
+        and getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
+        and props.multi_processor_count == 80
+    )
+    rank = tp.rank_in_group
+    votes = torch.full((world,), int(supported), dtype=torch.int32, device=device)
+    torch.distributed.all_gather_into_tensor(
+        votes, votes[rank : rank + 1], group=tp.device_group
+    )
+    if not all(votes.tolist()):
+        return
+
+    for layer in layers:
+        indexer = layer.attn.indexer
+        if (
+            indexer is not None
+            and indexer.spec.ratio == 2
+            and indexer.spec.candidate_owner is None
+            and (indexer.heads, indexer.head_dim, indexer.topk) == (32, 128, 512)
+        ):
+            indexer.prefill_tp_rank = rank
+
+
 class Indexer(nn.Module):
     def __init__(self, config, spec):
         super().__init__()
@@ -123,44 +174,10 @@ class Indexer(nn.Module):
         # Read the fuse flag once: `project` runs it under `@eager_region`, so
         # an `os.getenv` there would cost ~1.5us every step.
         self.fuse_weights_proj = envs.ATOM_DSV41_FUSE_WEIGHTS_PROJ
-        self.prefill_tp_rank = self._prefill_tp_rank()
+        self.prefill_tp_rank = None
         if spec.mode == AttentionMode.FULL:
             self.wk = ReplicatedLinear(config.head_dim, self.head_dim, bias=False)
             self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
-
-    def _prefill_tp_rank(self):
-        """Rank in a plain TP4 group with replicated index queries and keys."""
-        if not (
-            envs.ATOM_DSV41_PREFILL_INDEXER_TP
-            and self.spec.ratio == 2
-            and self.spec.candidate_owner is None
-            and (self.heads, self.head_dim, self.topk) == (32, 128, 512)
-        ):
-            return None
-        config = get_current_atom_config()
-        tp = get_tp_group()
-        if tp.world_size != 4 or config.sequence_parallel_size != 1:
-            return None
-        world = indexer_qsplit_world(
-            tp.world_size,
-            physical_tp=torch.distributed.get_world_size(tp.device_group),
-            enabled=True,
-            gfx1250_opus=False,
-            dp_attention=config.enable_dp_attention,
-            tbo=config.enable_tbo,
-            pcp=config.prefill_context_parallel_size,
-            dcp=config.decode_context_parallel_size,
-            kv_consumer=indexer_pd_consumer(config.kv_transfer_config),
-        )
-        if world == 1:
-            return None
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
-        if (
-            getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
-            and props.multi_processor_count == 80
-        ):
-            return tp.rank_in_group
-        return None
 
     def project_keys(self, latent, rope, positions):
         """The BF16 index key. Whatever the plane stores it as is the cache's."""
