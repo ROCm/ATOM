@@ -216,6 +216,7 @@ def mla_builder_cls():
             IndexRows=object,
             concat_rows=noop,
             fp4_rows=noop,
+            fp4_stage=noop,
             fp8_rows=noop,
             packed_concat_rows=noop,
         ),
@@ -234,6 +235,7 @@ def mla_builder_cls():
         "atom.model_ops.attentions.sparse_mla_head_groups": _module(
             "atom.model_ops.attentions.sparse_mla_head_groups",
             HEADS=128,
+            DecodeHeadSplit=noop,
             SparsePrefillHeadGroups=noop,
             sparse_prefill_kv_granularity=noop,
         ),

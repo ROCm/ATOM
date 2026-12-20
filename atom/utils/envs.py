@@ -346,6 +346,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
         "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
     ),
+    # Release an earlier turn's PAGE prompt-end anchor once a deeper image on
+    # the same prompt chain is READY, instead of keeping it until the LRU
+    # reaches it. Rungs and decode images are kept. Off by default.
+    "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
+    ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)
@@ -792,6 +798,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(
         os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
     ),
+    # The barrier after the KV cache is built waits on the world CPU (gloo)
+    # group behind a device sync, not on the default device group. Where that
+    # barrier is the default group's only device collective (no mixed
+    # prefill-decode profile, no PP, TP on one node), RCCL built a whole
+    # communicator for it (about 2-3 GB a rank, outside the KV budget);
+    # elsewhere the default group has one anyway. Off by default. Pair with AITER_REUSE_IDENTICAL_COMM_GROUPS=1, which
+    # drops the DCP / EP groups' duplicate communicators when they span the
+    # TP group's ranks.
+    "ATOM_KV_RECLAIM": lambda: _flag_env("ATOM_KV_RECLAIM"),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
     # [rows, topk] results are all-gathered back over TP. The indexer is
@@ -824,6 +839,38 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole gathered q back to token-major; this removes both. Costs a
     # group-wide q GEMM + W_K bmm per prefill token. Off by default.
     "ATOM_DCP_PREFILL_QREP": lambda: os.getenv("ATOM_DCP_PREFILL_QREP", "0") == "1",
+    # DCP prefill, FP4 index cache in the MFMA layout: stage the gathered index
+    # keys in two kernels (pack this rank's rows; write every staged byte from
+    # its gathered row, zero for a page's tail) instead of the gather + cat,
+    # index_select, zero fills and index_put. Bit-identical. Off by default.
+    "ATOM_DCP_FP4_INDEX_STAGE_FUSED": lambda: _flag_env(
+        "ATOM_DCP_FP4_INDEX_STAGE_FUSED", "0"
+    ),
+    # Row-parallel DSA prefill under DCP (atom/model_ops/dsa_row_parallel.py):
+    # a sparse prefill step of at least 4096 new tokens splits its rows across
+    # the DCP group: each rank scores and attends its rows with all the
+    # group's heads over the step's gathered KV (the "kv" transport's, within
+    # ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS), and one all-to-all hands each
+    # rank its heads back. Off by default. Changes numerics against the "q"
+    # transport: one softmax a row, as the "kv" transport.
+    "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: (
+        os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "0") == "1"
+    ),
+    # With ATOM_DSA_ROW_PARALLEL_PREFILL, a row-parallel step's front
+    # (fused_qkv_a, the q/kv norms, the indexer's wq_b) on the rank's rows
+    # only; 0 runs it on every row. Off by default: the GEMMs see other shapes.
+    "ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT": lambda: (
+        os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", "0") == "1"
+    ),
+    # Stable DSA prefill top-k of a wide band (paged rows, eager: at least
+    # 384 rows x 80K columns) through AITER's sampled selector in its stable
+    # mode, which reads the band's logits about once where the one-block
+    # kernel reads a long row twice. The same ids bit for bit (ties to the
+    # smaller column, ascending, -1 past a short row; index logits are
+    # finite). Off by default; the Kimi-K3.1 recipe sets it.
+    "ATOM_DSA_PREFILL_TOPK_SAMPLED": lambda: (
+        os.getenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "0") == "1"
+    ),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
@@ -835,11 +882,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
+    # DSA MTP verify decode: skip the step's dense persistent MLA plan when no
+    # layer decodes off it (no dense MLA layer in the target, nor in a drafter
+    # that decodes under the target's metadata). Off by default.
+    "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN": lambda: _flag_env(
+        "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "0"
+    ),
+    # DSA MTP verify decode under DCP: keep the target's native per-token MLA
+    # template in its buffers while the step's geometry repeats, instead of
+    # planning it again; the layers rewrite only its items' KV ranges.
+    # Bit-identical. Off by default: planned every step.
+    "ATOM_MLA_SPARSE_MTP_PLAN_REUSE": lambda: _flag_env(
+        "ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "0"
+    ),
     # DCP sparse prefill, "q" transport: use the non-persistent fp8 gqa64 MLA
     # kernel, which needs no work metadata; a "kv" step runs the dcp=1 kernel
     # and its plan regardless. On by default; needs an aiter with ROCm/aiter#6132.
     "ATOM_DCP_SPARSE_PREFILL_NONPS": lambda: (
         os.getenv("ATOM_DCP_SPARSE_PREFILL_NONPS", "1") == "1"
+    ),
+    # DSA models under DCP: a decode step on the whole-row sparse template plans
+    # each query row as heads // 16 rows of 16 heads, so a small batch spreads
+    # over that many times the CUs. Changes accumulation order. Off by default.
+    "ATOM_MLA_DCP_DECODE_HEAD_SPLIT": lambda: _flag_env(
+        "ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "0"
     ),
     # GLM-5.2 (glm_moe_dsa): enable the fused indexer qk-rope + fp8-quant + kv-cache
     # kernel (indexer_qk_rope_quant_and_cache), same path DeepSeek-V3.2 uses. GLM's
@@ -978,7 +1044,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_MONO_INDEXER": lambda: os.getenv("ATOM_DSV41_MONO_INDEXER", "1") == "1",
     # Token-bucket TR graphs for prefill (`atom/utils/region_graph.py`): the
     # comma-separated token counts to record. A prefill longer than the largest
-    # runs eagerly; empty records none. The default tops out at 3072 because
+    # runs eagerly; empty records none. Unset, a backend may record its own
+    # (`prefill_token_graph_sizes`) instead. The default tops out at 3072 because
     # the pool grows with the largest bucket (16384 costs ~10 GB per GPU on
     # V4.1 TP4) while prefills that long are GPU-bound and gain little. Only
     # an attention backend with `supports_token_graph` takes them.
@@ -1703,6 +1770,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # Shortest-first admission: order the head of `waiting` by the prefill
+    # tokens each request would compute; requests that own blocks, preemption
+    # victims and requests waiting at least this many seconds keep their order
+    # ahead of the rest.
+    # 0 (default) keeps FIFO.
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S": lambda: max(
+        0.0, float(os.getenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "0") or "0")
+    ),
+    # While a chunked prefill is in progress, leave up to this many tokens of
+    # the step's prefill budget to waiting requests whose whole prefill fits
+    # in it, so short requests are admitted beside the long prefill instead of
+    # queueing until its last chunk. 0 (default) disables.
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
+        0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
+    ),
+    # With an interval set and DP=1: the shorter interval armed instead after a
+    # prefill-only forward while at least two requests wait (capped at the
+    # interval), so a queue drains sooner. 0 (default) keeps one interval.
+    "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: int(
+        os.getenv("ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", "0") or "0"
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and
@@ -1713,7 +1801,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # batching) arms no interval, as no mixed forward does: intended.
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
-    # delayer, the DP chunk-cost estimate, the short-first prefill order;
+    # delayer, the DP chunk-cost estimate, the short-first prefill order, the
+    # shortest-first sort and the partial-reserve count;
     # `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
@@ -1953,6 +2042,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it and submitted once that step's forward has finished, instead of at the
     # next step.
     "OFFLOAD_MP_SAVE_SAME_STEP": lambda: _flag_env("OFFLOAD_MP_SAVE_SAME_STEP"),
+    # lmcache_mp: hold a decoding request's prompt save until it finishes
+    # (emitted then as a late save), off the decode steps. For low load (C1).
+    "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),
+    # lmcache_mp worker: keep each request's LMCache key tuple and extend it by
+    # the new tokens, instead of building the whole prefix again for every
+    # transfer. Costs host memory (Python ints). Off by default.
+    "OFFLOAD_MP_KEY_TUPLE_REUSE": lambda: _flag_env("OFFLOAD_MP_KEY_TUPLE_REUSE"),
+    # lmcache_mp worker: take the destruction of interprocess events (which
+    # waits for the GPU) off the step path a save is submitted on. A worker
+    # without a transfer thread reuses producer fences too (unless its adapter
+    # records its own events); finished transfers' futures (the server's
+    # imported completion event, the fence) and replaced fences are dropped at
+    # step boundaries where the GPU is idle (up to 8 a boundary), and at any
+    # boundary once more than 8192 are held. The vLLM plugin's off-step worker
+    # holds only replaced fences; its finished futures go back to its transfer
+    # thread as without the switch.
+    "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE": lambda: _flag_env(
+        "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE"
+    ),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.
@@ -2005,9 +2113,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
 
 
 def is_set(name: str) -> bool:
-    """Return True if the env var *name* is explicitly set (even if empty)."""
+    """Return True if the env var *name* is set to a non-empty value."""
     val = os.getenv(name)
     return val is not None and val != ""
+
+
+def is_present(name: str) -> bool:
+    """Whether *name* is in the environment at all, an empty value included."""
+    return name in os.environ
 
 
 def __getattr__(name: str):

@@ -50,10 +50,13 @@ def require_chunk_matches_server(adapter: Any, config: Any) -> None:
     (`offcfg.lmcache_chunk_tokens`) must be the one the MP server runs on.
 
     The router reads the configured chunk before any server is asked; a
-    different server chunk would skew its load estimates. Nothing else reads
-    the configured value -- the connector itself runs on the server's chunk --
-    so other strategies and runs with only one routable engine are not
-    checked. Called by both worker registrations (PAGE-only and native-state).
+    different server chunk would skew its load estimates. The connector
+    itself runs on the server's chunk; the only other reader of the
+    configured value is the anchor floor (`ATOM_SCHED_ANCHOR_TIER_CHUNK`),
+    which acts only with native state, where `require_native_state_server`
+    already holds the two equal. So other strategies and runs with only one
+    routable engine are not checked. Called by both worker registrations
+    (PAGE-only and native-state).
     """
     if not shared_prefix_routing_enabled(config):
         return

@@ -49,6 +49,7 @@ from atom.model_engine.state_runtime import (
     snap_midstep_position,
     snapped_checkpoint_interval,
 )
+from atom.model_engine.supersede import SupersedePolicy
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -444,6 +445,16 @@ class BlockManager:
                 readable_midstep=state_runtime.transfer.readable_midstep,
                 decode_keep=state_runtime.transfer.decode_keep,
             )
+            if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
+                store = self.paged_state_checkpoints.store
+                store.policy = SupersedePolicy(
+                    store,
+                    self.full_prompt_chain,
+                    self.prompt_anchor_hash,
+                    # No interval grid and no demand rung: the tier holds no rung.
+                    restored_are_anchors=self.state_checkpoint_interval_tokens <= 0
+                    and not self.state_checkpoint_demand,
+                )
         # The rolling state class: per-request slots plus a content index over
         # the free ones. A checkpoint IS a free slot whose content is still
         # valid, so it holds no capacity of its own and never blocks admission.
@@ -1006,6 +1017,15 @@ class BlockManager:
             for i in range(len(chain), n):
                 h = self._block_hash(seq, chain, i, h)
         return chain
+
+    def prompt_anchor_hash(self, seq: Sequence) -> int:
+        """The hash `seq`'s prompt-end anchor is filed under at
+        `checkpoint_end_pos`, -1 without one. A midstep anchor the forward's
+        grid snapped back is filed under its own hash
+        (`SupersedePolicy`, recorded when that store is queued)."""
+        n = seq.checkpoint_end_pos // self.hash_block_size
+        chain = self.full_prompt_chain(seq)
+        return chain[n - 1] if 0 < n <= len(chain) else -1
 
     def _adopt_shipped_chain(self, seq: Sequence) -> list[int]:
         """The frontend's chain for `seq` (consumed), or `[]` to hash here.

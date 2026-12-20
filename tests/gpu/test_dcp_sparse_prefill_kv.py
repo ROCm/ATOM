@@ -194,6 +194,80 @@ def test_a_position_past_the_request_reads_row_zero():
     assert int(rows[0]) == 0
 
 
+@pytest.mark.parametrize(
+    "world,page,interleave,context_lens,q_lens",
+    [
+        (8, 16, 1, [300, 37, 129], [40, 37, 9]),  # a fresh request among cached
+        (4, 16, 4, [300, 37, 129], [40, 37, 9]),
+        (8, 1, 1, [77, 50], [77, 50]),  # every row new: no shard rows
+    ],
+)
+def test_a_front_step_moves_each_new_row_from_its_own_rank(
+    world, page, interleave, context_lens, q_lens
+):
+    """Row-parallel front (`dsa_row_parallel.with_new_rows`): a rank's cache
+    holds the cached prefix only, its rows' new KV goes after its shard of the
+    gathered KV, `write_new_kv` copies each rank's owned new slots out of the
+    gathered rows, and the index kernel maps a new position to its row. The
+    caches end as the replicated path writes them, byte for byte, and every
+    candidate reads the KV of its position."""
+    from atom.model_ops import dsa_row_parallel as rp
+
+    c = _case(context_lens, q_lens, world, page, interleave)
+    cached = [n - q for n, q in zip(context_lens, q_lens)]
+    tokens = sum(q_lens)
+    stride = -(-tokens // world)
+    new_kv = torch.cat([kv[n:] for kv, n in zip(c.kv, cached)])
+    slots, caches, plans = [], [], []
+    for r in range(world):
+        s = dcp_ops.dcp_prefill_slot_mapping(
+            c.tables, cached, context_lens, page, world, r, interleave
+        )
+        s = torch.tensor(s, dtype=torch.int64, device=DEV)
+        cache = c.caches[r].clone()
+        cache.view(torch.uint8)[s[s >= 0]] = 0  # the step's new KV is not written yet
+        plan = _plan(cached, c.tables, world, page, allow_empty=True)
+        plans.append(rp.with_new_rows(plan, cached, q_lens, stride, DEV))
+        slots.append(s)
+        caches.append(cache)
+    plan = plans[0]
+    assert all(p.rows_pad == plan.rows_pad for p in plans)
+    # Each rank's block: its shard, then its rows' new KV (the q tail's write).
+    blocks = []
+    for r in range(world):
+        local = rp.local_kv(caches[r], plans[r])
+        first, end = min(r * stride, tokens), min((r + 1) * stride, tokens)
+        local[plan.rows_pad : plan.rows_pad + end - first] = new_kv[first:end]
+        blocks.append(local)
+    gathered = torch.cat(blocks).unsqueeze(1)
+    assert gathered.shape[0] == world * plan.block_rows
+    for r in range(world):
+        rp.write_new_kv(gathered, caches[r], slots[r], plans[r])
+        assert torch.equal(caches[r].view(torch.uint8), c.caches[r].view(torch.uint8))
+    rows = _index(c, plan, world, interleave).long()
+    got = gathered[rows, 0].view(torch.uint8)
+    starts = c.indptr.tolist()
+    for t, n in enumerate(c.counts):
+        req = int(c.batch_id[t])
+        want = c.kv[req][c.topk[t, :n].long()].view(torch.uint8)
+        assert torch.equal(got[starts[t] : starts[t] + n], want), f"token {t}"
+
+
+def test_the_front_warmup_compiles_what_a_front_step_runs():
+    from atom.model_ops import dsa_row_parallel as rp
+
+    kernel = dcp_ops._dcp_sparse_prefill_kv_index_kernel
+    dcp_ops.warm_dcp_sparse_prefill_kv_index(
+        8, 1, TOPK, torch.device(DEV), new_rows=True
+    )
+    rp.warm_write_new_kv(D, torch.device(DEV))
+    warmed = _compiled(kernel), _compiled(rp._write_new_kv_kernel)
+    test_a_front_step_moves_each_new_row_from_its_own_rank(
+        8, 16, 1, [300, 37, 129], [40, 37, 9]
+    )
+    assert (_compiled(kernel), _compiled(rp._write_new_kv_kernel)) == warmed
+
+
 def _profiled_peak(a, num_tokens):
     """Peak allocation a dummy forward adds, as the memory profile sees it."""
     q = torch.zeros(num_tokens, 16, 576, device=DEV)

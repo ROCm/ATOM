@@ -107,6 +107,19 @@ def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
 
 
+def test_the_row_parallel_prefill_front_keys_the_compile_cache(monkeypatch):
+    # It moves Kimi-K3's front into the `kimi_k3_dsa_front` op; it runs only
+    # under ATOM_DSA_ROW_PARALLEL_PREFILL, so alone it keeps the key.
+    hashes = {}
+    for rpa in ("0", "1"):
+        for front in ("0", "1"):
+            monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL", rpa)
+            monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", front)
+            hashes[rpa, front] = _hash()
+    assert hashes["0", "0"] == hashes["0", "1"] == hashes["1", "0"]
+    assert hashes["1", "1"] != hashes["1", "0"]
+
+
 def test_hash_changes_with_the_m3_mxfp8_hand_offs(monkeypatch):
     # The attention's o_proj input (TP4 where aiter's decode attention writes
     # it) and the AR + norm's QKV input (aiter's pull MXFP8 kernels, off under

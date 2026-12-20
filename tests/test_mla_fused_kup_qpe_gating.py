@@ -309,6 +309,7 @@ def test_fallback_reasons_distinguish_failures():
 
 def _layer(**over):
     layer = SimpleNamespace(
+        qrep_enabled=False,
         num_heads=H,
         num_kv_heads=1,
         kv_lora_rank=L,

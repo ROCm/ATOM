@@ -23,7 +23,7 @@ which all-gathers the step's KV rows instead and needs no merge.
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -2016,12 +2016,23 @@ def dcp_sparse_prefill_kv_scratch_bytes(
 @dataclass(frozen=True)
 class DcpSparsePrefillKV:
     """This step's "kv" sparse prefill layout: rank ``r``'s rows of request
-    ``i`` land at ``r * rows_pad + shard_base[i] + local_index`` of the
-    gathered KV."""
+    ``i`` land at ``r * block_rows + shard_base[i] + local_index`` of the
+    gathered KV. With new rows (``new_stride > 0``, a row-parallel front step,
+    `dsa_row_parallel.with_new_rows`), the step's token ``j`` follows its
+    rank's shard, at ``(j // new_stride) * block_rows + rows_pad + j %
+    new_stride``, and the shard holds each request's positions before
+    ``new_meta[0]``."""
 
     slot_ids: torch.Tensor  # int32 [rows_pad], this rank's rows, padded per request
     shard_base: torch.Tensor  # int32 [num_requests + 1], exclusive cumsum
     rows_pad: int
+    new_stride: int = 0
+    # int32 [3, num_requests]: cached lens, first token, new tokens.
+    new_meta: torch.Tensor | None = None
+
+    @property
+    def block_rows(self) -> int:
+        return self.rows_pad + self.new_stride
 
 
 def dcp_padded_local_lens(
@@ -2046,6 +2057,7 @@ def dcp_sparse_prefill_kv_plan(
     block_size: int,
     max_tokens: int,
     device: torch.device,
+    allow_empty: bool = False,
 ) -> DcpSparsePrefillKV | None:
     """The "kv" layout for a prefill step, or None to keep the "q" path.
 
@@ -2054,14 +2066,15 @@ def dcp_sparse_prefill_kv_plan(
     ``cdiv(context_len, block_size * dcp)`` local blocks on every rank, so its
     padded local length is the same everywhere; padding rows read allocated
     slots and are never selected. Raises if a block table is shorter than its
-    context: those blocks already hold the step's KV.
+    context: those blocks already hold the step's KV. ``allow_empty``: a plan
+    of no shard rows (every row a new row, `dsa_row_parallel.with_new_rows`).
     """
     context_lens = np.asarray(context_lens, dtype=np.int64)
     if len(context_lens) == 0 or len(block_tables) < len(context_lens):
         return None
     padded = dcp_padded_local_lens(context_lens, dcp_world_size, block_size)
     rows_pad = int(padded.sum())
-    if rows_pad == 0 or rows_pad * dcp_world_size > max_tokens:
+    if (rows_pad == 0 and not allow_empty) or rows_pad * dcp_world_size > max_tokens:
         return None
     # Upload each request's local blocks, not its slots, and expand on GPU: 4 B
     # a local block, so a plan at the default cap (2^20 rows) stays under the
@@ -2092,26 +2105,39 @@ def dcp_gather_sparse_prefill_kv(
     return dcp_all_gather(cp_group, local, 0).unsqueeze(1)
 
 
-@triton.jit(do_not_specialize=["rows_pad", "out_numel"])
+@triton.jit(
+    do_not_specialize=[
+        "block_rows",
+        "rows_pad",
+        "new_stride",
+        "num_requests",
+        "out_numel",
+    ]
+)
 def _dcp_sparse_prefill_kv_index_kernel(
     dsa_kv_indptr,  # int32 [num_tokens + 1], GLOBAL per-token candidate counts
     batch_id_per_q_token,  # int32 [num_tokens]
     topk_indices,  # int32 [num_tokens, NUM_TOPK_TOKENS], positions in the request
     shard_base,  # int32 [num_requests + 1]
+    new_meta,  # int32 [3, num_requests] (NEW_ROWS)
     out_kv_indices,  # int32
+    block_rows,
     rows_pad,
+    new_stride,
+    num_requests,
     out_numel,
     DCP_WORLD: tl.constexpr,
     INTERLEAVE: tl.constexpr,
     NUM_TOPK_TOKENS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    NEW_ROWS: tl.constexpr,
     ti_stride0: tl.int64,
     ti_stride1: tl.constexpr,
 ):
     """Each candidate's row in the gathered KV, written where the dcp=1 prefill
     writes its cache slot: the same positions and the same zero for an invalid
-    one (negative, or past the request's padded rows), so the attention reads
-    the same rows in the same order."""
+    one (negative, or past the request's padded rows -- with new rows, past its
+    new tokens), so the attention reads the same rows in the same order."""
     token_id = tl.program_id(0)
     col_id = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     req_id = tl.load(batch_id_per_q_token + token_id)
@@ -2123,10 +2149,20 @@ def _dcp_sparse_prefill_kv_index_kernel(
     end = tl.load(shard_base + req_id + 1, mask=valid_req, other=0)
     owner = (indice // INTERLEAVE) % DCP_WORLD
     local = (indice // (INTERLEAVE * DCP_WORLD)) * INTERLEAVE + indice % INTERLEAVE
-    row = owner * rows_pad + base + local
+    row = owner * block_rows + base + local
+    in_range = base + local < end
+    if NEW_ROWS:
+        cached = tl.load(new_meta + req_id, mask=valid_req, other=0)
+        first = tl.load(new_meta + num_requests + req_id, mask=valid_req, other=0)
+        count = tl.load(new_meta + 2 * num_requests + req_id, mask=valid_req, other=0)
+        new = indice >= cached
+        token = first + indice - cached
+        new_row = (token // new_stride) * block_rows + rows_pad + token % new_stride
+        row = tl.where(new, new_row, row)
+        in_range = tl.where(new, indice - cached < count, in_range)
     out_offset = kv_start + col_id
     store_mask = (col_id < kv_len) & (out_offset < out_numel)
-    valid = valid_req & store_mask & (indice >= 0) & (base + local < end)
+    valid = valid_req & store_mask & (indice >= 0) & in_range
     tl.store(out_kv_indices + out_offset, tl.where(valid, row, 0), mask=store_mask)
 
 
@@ -2155,18 +2191,24 @@ def triton_dcp_sparse_prefill_kv_index(
     if num_tokens == 0:
         return out
     ti_stride0, ti_stride1 = topk_indices.stride()
+    new_rows = plan.new_meta is not None
     _dcp_sparse_prefill_kv_index_kernel[(num_tokens, NUM_TOPK_TOKENS // BLOCK_N)](
         dsa_kv_indptr,
         batch_id_per_q_token,
         topk_indices,
         plan.shard_base,
+        plan.new_meta if new_rows else plan.shard_base,
         out,
+        plan.block_rows,
         plan.rows_pad,
+        plan.new_stride,
+        plan.shard_base.numel() - 1,
         out.numel(),
         dcp_world_size,
         cp_kv_cache_interleave_size,
         NUM_TOPK_TOKENS,
         BLOCK_N,
+        new_rows,
         ti_stride0,
         ti_stride1,
     )
@@ -2174,16 +2216,24 @@ def triton_dcp_sparse_prefill_kv_index(
 
 
 def warm_dcp_sparse_prefill_kv_index(
-    dcp_world_size: int, interleave: int, num_topk_tokens: int, device
+    dcp_world_size: int,
+    interleave: int,
+    num_topk_tokens: int,
+    device,
+    new_rows: bool = False,
 ) -> None:
     """Compile the "kv" index kernel with one candidate-free token: dummy runs
-    build no plan, so the first live "kv" step would JIT it."""
-    zeros = torch.zeros(2, dtype=torch.int32, device=device)
+    build no plan, so the first live "kv" step would JIT it. ``new_rows``: its
+    row-parallel front variant instead."""
+    zeros = torch.zeros(3, dtype=torch.int32, device=device)
+    plan = DcpSparsePrefillKV(slot_ids=zeros[:0], shard_base=zeros[:2], rows_pad=0)
+    if new_rows:
+        plan = replace(plan, new_stride=1, new_meta=zeros)
     triton_dcp_sparse_prefill_kv_index(
-        zeros,
+        zeros[:2],
         zeros[:1],
         torch.zeros(1, num_topk_tokens, dtype=torch.int32, device=device),
-        DcpSparsePrefillKV(slot_ids=zeros[:0], shard_base=zeros, rows_pad=0),
+        plan,
         dcp_world_size,
         zeros[:0],
         NUM_TOPK_TOKENS=num_topk_tokens,

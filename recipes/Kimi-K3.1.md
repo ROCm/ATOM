@@ -10,11 +10,14 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
   and the latent MoE down/up matrices keep their BF16 weights; KDA recurrence
   controls, convolutions and output norms keep their FP32 storage.
 - MLA KV is BF16 (`--kv_cache_dtype bf16`; FP8 in the validated P/D topology
-  below). MLA K/V projections and the absorbed BMM weights stay BF16.
-- The DSA index cache must be FP8: pass `--index-cache-dtype fp8`. Left unset it
-  follows the KV cache dtype (BF16), which the NoPE index writer does not
-  support; `fp4` is rejected while the model is built. FP8 applies to the
-  indexer's Q/K activations for MQA scoring, not to weights.
+  below). MLA K/V projections stay BF16; the absorbed BMM weights are FP8
+  unless `ATOM_MLA_ABSORB_BF16=1` keeps them BF16.
+- Pass `--index-cache-dtype fp8` for the DSA index cache. Left unset it follows
+  the KV cache dtype (BF16), which the NoPE index writer does not support.
+  `fp4` needs `--index-cache-layout mfma` and `--block-size 64` (the launch
+  below uses 128); otherwise it is rejected while the model is built. It then
+  works only without a cache transfer connector or with `lmcache_mp`. FP8
+  applies to the indexer's Q/K activations for MQA scoring, not to weights.
 
 ## Model wiring
 
@@ -34,9 +37,15 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
 
 ## AITER requirements
 
-Validated with AITER `main` at `dbaffe23ed` plus
+Needs AITER `main` with [ROCm/aiter#7171](https://github.com/ROCm/aiter/pull/7171)
+(the MLA absorb op ATOM imports) and, for the FP8-KV DCP decode switches under
+Launch, [ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458); those
+switches were measured at `4891e69e1`. The results under Validated scope
+before them were taken at `dbaffe23ed` plus
 [ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067). K3.1 relies on:
 
+- With FP8 KV under DCP (see Launch), the fused BF16 BMM, RoPE and KV-cache
+  MLA decode op of ROCm/aiter#7458.
 - Custom all-reduce summing ranks in a fixed order on every reduce path
   (#6954), so a token's sum does not depend on its row offset or the receiving
   rank.
@@ -49,6 +58,10 @@ Validated with AITER `main` at `dbaffe23ed` plus
   mode (bit-reproducible routed-expert output). Use AITER's normal merged
   tuning tables; pointing `AITER_CONFIG_FMOE` at a single CSV drops required
   shared entries.
+- The KDA prefill: the token x channel tile conv
+  (`causal_conv1d_split_qkv_triton_tile_fn`, ROCm/aiter#3803) and FlashKDA on a
+  paged `state_cache`/`out` (`chunk_kimi_delta_attn`,
+  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)).
 - Any stage at TP <= 2, such as the P/D prefill below:
   [ROCm/aiter#8297](https://github.com/ROCm/aiter/pull/8297). It re-bases
   each expert of a stacked MXFP4 MoE weight larger than 4 GiB; K3.1's w1 is
@@ -93,9 +106,36 @@ python -m atom.entrypoints.openai_server \
   index-key exchange for prefill and the score-only candidate merge
   (`flydsl_dcp_topk_merge`) for decode. KDA keeps the complete token sequence
   on every rank.
+- With DCP and an FP8 KV cache (`--kv_cache_dtype fp8`), set
+  `ATOM_MLA_ABSORB_BF16=1` (BF16 W_K/W_V absorb weights): the MLA layers'
+  decode query absorb, quantization and K write then run as one AITER kernel
+  (bit-identical). Also set `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: their decode
+  attention plans small batches as 16-head rows (changes rounding). On MI355X
+  at DCP8 with 4 draft tokens the split saved a further 0.12 to 0.46 ms a step
+  at 4 to 8 requests and nothing measurable elsewhere. Neither variable has
+  been run in the P/D topology below.
+- With a speculative method (DSpark or MTP), set
+  `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1` and, under DCP,
+  `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step skips the dense MLA plan
+  no K3.1 layer reads and reuses its sparse plan template (bit-identical). At
+  DCP8 the step took 0.55 to 1.7% less at 1 to 16 requests.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
+- With DCP and an FP4 index cache in the MFMA layout (`--index-cache-dtype fp4
+  --index-cache-layout mfma`, which needs `--block-size 64`), set
+  `ATOM_DCP_FP4_INDEX_STAGE_FUSED=1`: each
+  indexer layer stages a prefill's gathered index keys in two kernels
+  (bit-identical). On MI355X at TP8/DCP8 it cut 1.9 ms of GPU kernel time from
+  a 128K + 2K-token prefill step, and 0.6 ms from a step without a cached
+  prefix.
+- With an FP4 index cache at TP > 1, set `ATOM_DSA_PREFILL_TOPK_SAMPLED=1`:
+  a wide stable prefill band (at least 384 rows over at least 81920 columns)
+  selects its top-k through AITER's sampled selector, with the one-block
+  kernel's ids. On MI355X (FP4 MFMA index cache, whole-context prefill + 16K
+  new tokens) it cut 74 ms at 384K context and 392 ms at 576K, and changed
+  nothing at 0K. An FP8 index cache scores prefill rows packed and never
+  takes it.
 
 ## Validated scope
 
@@ -118,7 +158,11 @@ With DSpark (pinned acceptance length 4.59) and ReplaySSM, concurrency 1 / 4 /
 Only that configuration has been validated: TP8 with DCP8,
 `--kv_cache_dtype bf16`, `--index-cache-dtype fp8`, CUDA graphs on, with mono
 on or off, and with the DSpark drafter and ReplaySSM above, plus the P/D
-topology in the next section.
+topology in the next section. Also run: TP8 with DCP8, `--kv_cache_dtype fp8`,
+`--index-cache-dtype fp4 --index-cache-layout mfma`, mono on, the released DSpark drafter at 4 draft tokens, with
+`ATOM_MLA_ABSORB_BF16=1` and `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: GSM8K 5-shot
+strict-match 97.12% (1319 questions, 8 concurrent), against 97.88% and 97.04%
+on two runs of main.
 PCP is rejected while the model is built (the indexer's projections live in
 the fused q_a projection, and the PCP indexer projects k itself). At startup,
 TBO is rejected, PP rejects any speculative method but DSpark, and P/D rejects

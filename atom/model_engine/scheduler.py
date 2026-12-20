@@ -35,7 +35,11 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from atom.config import Config
-from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
+from atom.kv_transfer.disaggregation import (
+    KVConnectorFactory,
+    KVConnectorOutput,
+    kv_config_has_producer,
+)
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
@@ -1301,6 +1305,35 @@ class Scheduler:
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
+        if (
+            envs.ATOM_SCHED_ANCHOR_TIER_CHUNK
+            # A joint KV load already floors anchors to its own chunk.
+            and not self.block_manager._joint_chunk_tokens
+            # Only a tier that stores state images keeps them on its grid; a
+            # PAGE-only one would cost up to a chunk of recompute for nothing.
+            and self._connector_flag("saves_state_images")
+        ):
+            # The tier's chunk from config, as DP routing reads it.
+            tier_chunk = KVConnectorFactory.offload_chunk_tokens(self.config)
+            if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
+                logger.info(
+                    "prompt-end checkpoints floored to the CPU tier's %d-token "
+                    "chunk (ATOM_SCHED_ANCHOR_TIER_CHUNK)",
+                    tier_chunk,
+                )
+            elif tier_chunk <= 0:
+                logger.warning(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk could "
+                    "not be read (no offload connector in kv_transfer_config "
+                    "registers one); anchors stay where they are"
+                )
+            else:
+                logger.warning(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk (%d "
+                    "tokens) is not a coarser multiple of the hash block; "
+                    "anchors stay where they are",
+                    tier_chunk,
+                )
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,
@@ -2973,6 +3006,9 @@ class Scheduler:
         )
         if self.enable_mixed_prefill_decode:
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
+        # The prefill order's arrangement of `waiting`: before the remote-KV
+        # pass, so a settled resume still moves ahead.
+        self.prefill_order.arrange_waiting(self)
         self._prioritize_ready_remote_kv_requests()
         self._park_ready_offload_partial_prefills()
         # Reclaim aborted heads even when decode protection vetoes Phase 2.
@@ -3090,6 +3126,9 @@ class Scheduler:
                 # the partials in waiting_requests: the backlog flag counts
                 # only the fresh requests beyond them
                 partial_requests=self._partial_prefill_count,
+                # the busy decode interval's queue (partials and requests a
+                # drain holds back not counted)
+                queued_requests=admittable_waiting,
                 # read by the delayer's initial ramp only
                 free_slots=free_slots,
                 probe=functools.partial(self._prefill_probe, limits, found),
@@ -5312,10 +5351,13 @@ class Scheduler:
         or FIRE), wherever the request waits; its load leaves with this tick's
         batch (`build_connector_meta`) or the idle-dispatch path. Nothing else
         moves earlier:
-          - the request stays where it is in `waiting`, and Phase 2 reaches it
-            in arrival order (`_prioritize_ready_remote_kv_requests` moves a
+          - the request stays where it is in `waiting`, and Phase 2 reaches
+            it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
-            does not push it to the tail);
+            does not push it to the tail) -- unless
+            `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
+            which puts a load in flight behind the rest of the first 64 and a
+            settled one in front;
           - it is not prefillable while its load is in flight (`_still_loading`),
             and once loaded it prefills only when a FIRE admits it;
           - no collective runs and no step type changes, so DP lockstep holds.
@@ -6839,7 +6881,10 @@ class Scheduler:
 
         With neither trigger the method returns without copying `waiting`: a
         settled early load behind a head that can run keeps its arrival
-        position, and nothing is re-sorted on those ticks. The other ways a
+        position, and nothing is re-sorted on those ticks (save by
+        `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass:
+        it keeps a load in flight behind and moves a settled one, which owns
+        its blocks, to the front). The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
         A P/D-only receive is only reordered here; admission resolves it before
@@ -6968,8 +7013,9 @@ class Scheduler:
 
         self.running = keep_running
         if parked:
-            # Not in front of a settled resume: event-free ticks never re-rank,
-            # so four parked loads there would hide it from admission probes.
+            # Not in front of a settled resume: event-free ticks never re-rank
+            # (shortest-first keeps parked loads behind too), so four parked
+            # loads there would hide it from admission probes.
             pos = self._behind_settled_resumes()
             for offset, seq in enumerate(parked):
                 self.waiting.insert(pos + offset, seq)
