@@ -50,8 +50,8 @@ def is_fabric_backend(kv_transfer_config: dict) -> bool:
 
 
 def validate_fabric_config(config: Any) -> None:
-    """Refuse parallel modes whose KV layout ``moriio_backend`` ``fabric`` does
-    not shard or stripe."""
+    """Refuse parallel and transfer modes ``moriio_backend`` ``fabric`` does not
+    serve."""
     if (
         config.pipeline_parallel_size != 1
         or config.decode_context_parallel_size != 1
@@ -62,6 +62,16 @@ def validate_fabric_config(config: Any) -> None:
             "decode_context_parallel_size=1, prefill_context_parallel_size=1, "
             "and sequence_parallel_size=1"
         )
+    kv_cfg = config.kv_transfer_config
+    if kv_cfg.get("kv_role", "kv_producer") != "kv_producer":
+        from atom.utils import envs
+
+        mode = envs.ATOM_MORIIO_MODE or kv_cfg.get("moriio_mode", "read")
+        if str(mode).lower() != "write":
+            raise ValueError(
+                "moriio_backend fabric consumer requires moriio_mode='write' "
+                "(or ATOM_MORIIO_MODE=write)"
+            )
 
 
 class _FabricBuffer:
@@ -173,27 +183,24 @@ def build_page_batch(
     local_block_ids: list[int],
     remote_block_ids: list[int],
     *,
-    into_remote: bool,
     local_slot: int = -1,
     remote_slot: int = -1,
 ) -> tuple[list[int], list[int], list[int]]:
     """Pool-relative ``(local_offsets, remote_offsets, sizes)`` for one fabric
-    request, read into local blocks or written into remote ones, with adjacent
+    push from ``local_block_ids`` into ``remote_block_ids``, with adjacent
     segments contiguous on both ends merged.
 
     Block runs are coalesced once and broadcast across forward PAGE regions in
     NumPy so per-request host work stays O(regions + blocks) rather than a
     Python O(regions * blocks) loop. A ``slot`` region moves its one unit from
-    ``local_slot`` to ``remote_slot`` (or back for a read); ``_Region.offset``
-    refuses ``-1``.
+    ``local_slot`` to ``remote_slot``; ``_Region.offset`` refuses ``-1``.
     """
-    written = remote_block_ids if into_remote else local_block_ids
-    repeated = repeated_blocks(written)
+    repeated = repeated_blocks(remote_block_ids)
     if repeated:
         raise ValueError(
-            f"{'remote' if into_remote else 'local'} blocks {repeated[:8]} "
-            f"appear more than once among the {len(written)} a fabric batch "
-            "writes; its copies run concurrently, so they must not overlap"
+            f"remote blocks {repeated[:8]} appear more than once among the "
+            f"{len(remote_block_ids)} a fabric batch writes; its copies run "
+            "concurrently, so they must not overlap"
         )
     n = min(len(local_block_ids), len(remote_block_ids))
     if n:

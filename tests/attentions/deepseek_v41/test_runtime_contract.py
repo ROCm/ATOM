@@ -379,89 +379,39 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
     # `read` mode, and `multi` with MoRIIO stay refused.
     from atom.utils import envs
 
+    fab = {"kv_connector": "moriio", "moriio_backend": "fabric"}
+    cons = {**fab, "kv_role": "kv_consumer"}
     validate_runtime_config(
-        runtime_config(
-            kv_transfer_config={
-                "kv_connector": "moriio",
-                "moriio_backend": "fabric",
-                "kv_role": "kv_producer",
-            }
-        )
+        runtime_config(kv_transfer_config={**fab, "kv_role": "kv_producer"})
     )
     validate_runtime_config(
-        runtime_config(
-            kv_transfer_config={
-                "kv_connector": "moriio",
-                "moriio_backend": "fabric",
-                "kv_role": "kv_consumer",
-                "moriio_mode": "write",
-            }
-        )
+        runtime_config(kv_transfer_config={**cons, "moriio_mode": "write"})
     )
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(envs, "ATOM_MORIIO_MODE", "write")
-        validate_runtime_config(
-            runtime_config(
-                kv_transfer_config={
-                    "kv_connector": "moriio",
-                    "moriio_backend": "fabric",
-                    "kv_role": "kv_consumer",
-                }
-            )
-        )
-    for consumer_cfg in (
-        {
-            "kv_connector": "moriio",
-            "moriio_backend": "fabric",
-            "kv_role": "kv_consumer",
-        },
-        {
-            "kv_connector": "moriio",
-            "moriio_backend": "fabric",
-            "kv_role": "kv_consumer",
-            "moriio_mode": "read",
-        },
-    ):
-        with pytest.raises(ValueError, match="without moriio_mode write"):
-            validate_runtime_config(runtime_config(kv_transfer_config=consumer_cfg))
-    with pytest.MonkeyPatch.context() as mp:
+        validate_runtime_config(runtime_config(kv_transfer_config=cons))
         mp.setattr(envs, "ATOM_MORIIO_MODE", "read")
         with pytest.raises(ValueError, match="without moriio_mode write"):
             validate_runtime_config(
-                runtime_config(
-                    kv_transfer_config={
-                        "kv_connector": "moriio",
-                        "moriio_backend": "fabric",
-                        "kv_role": "kv_consumer",
-                        "moriio_mode": "write",
-                    }
-                )
+                runtime_config(kv_transfer_config={**cons, "moriio_mode": "write"})
             )
-    with pytest.raises(ValueError, match="without an explicit kv_role"):
-        validate_runtime_config(
-            runtime_config(
-                kv_transfer_config={
-                    "kv_connector": "moriio",
-                    "moriio_backend": "fabric",
-                }
-            )
-        )
-    with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
-        validate_runtime_config(
-            runtime_config(
-                kv_transfer_config={
-                    "kv_connector": "multi",
-                    "connectors": [
-                        {
-                            "kv_connector": "moriio",
-                            "moriio_backend": "fabric",
-                            "kv_role": "kv_producer",
-                        },
-                        {"kv_connector": "lmcache_mp"},
-                    ],
-                }
-            )
-        )
+    for bad_cfg, pattern in (
+        (cons, "without moriio_mode write"),
+        ({**cons, "moriio_mode": "read"}, "without moriio_mode write"),
+        (fab, "without an explicit kv_role"),
+        (
+            {
+                "kv_connector": "multi",
+                "connectors": [
+                    {**fab, "kv_role": "kv_producer"},
+                    {"kv_connector": "lmcache_mp"},
+                ],
+            },
+            "multi: mooncake plus one offload tier",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            validate_runtime_config(runtime_config(kv_transfer_config=bad_cfg))
     # `multi` is admitted only as mooncake plus one offload tier.
     with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
         validate_runtime_config(

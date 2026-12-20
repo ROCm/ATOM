@@ -497,9 +497,9 @@ def validate_runtime_config(config):
             ),
         ),
         (
-            # A MoRIIO decode defaults to `read`, where `ATOM_MORIIO_VERIFY` is
-            # off and V4.1's PAGE-plus-STATE transfer is unvalidated; only
-            # consumer `write` mode is admitted.
+            # MoRIIO defaults a missing `moriio_mode` to `read`, whereas
+            # `moriio_backend` `fabric` serves consumer `write` mode only
+            # (`validate_fabric_config`), checked here before loading weights.
             "MoRIIO fabric consumer without moriio_mode write",
             moriio_non_write_consumer,
         ),
