@@ -2105,7 +2105,15 @@ def dcp_gather_sparse_prefill_kv(
     return dcp_all_gather(cp_group, local, 0).unsqueeze(1)
 
 
-@triton.jit(do_not_specialize=["block_rows", "rows_pad", "new_stride", "out_numel"])
+@triton.jit(
+    do_not_specialize=[
+        "block_rows",
+        "rows_pad",
+        "new_stride",
+        "num_requests",
+        "out_numel",
+    ]
+)
 def _dcp_sparse_prefill_kv_index_kernel(
     dsa_kv_indptr,  # int32 [num_tokens + 1], GLOBAL per-token candidate counts
     batch_id_per_q_token,  # int32 [num_tokens]
