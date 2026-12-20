@@ -101,9 +101,8 @@ weight_sync:
   backend: auto
 
 reward:
-  type: function
-  function: math_reward
   dataset: nvidia/OpenMathInstruct-2
+  scorer: dapo
 
 eval:
   enabled: false

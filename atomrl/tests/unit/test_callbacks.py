@@ -15,6 +15,7 @@ except ModuleNotFoundError:
     )
 
 import torch
+import pytest
 from atomrl.trainer.callbacks import CheckpointCallback, WandbCallback
 from atomrl.utils.checkpoint import CheckpointManager
 

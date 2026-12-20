@@ -534,6 +534,11 @@ def _sleeping_controller(
             )
             return [_Ref(name, lambda: {"total_s": 0.0})]
 
+        @staticmethod
+        def execute_all_sync(method, **_kwargs):
+            assert method == "free_cached_memory"
+            return [{}]
+
     manager = _MemoryManager(events, fail_tag="kv_cache" if fail == "kv" else None)
     manager.servers = [server]
     manager.num_replicas = 1

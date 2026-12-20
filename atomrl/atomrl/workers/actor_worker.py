@@ -2108,6 +2108,14 @@ class AtomActorWorker(BaseWorker):
                 )
         return global_step
 
+    @staticmethod
+    def _sent_nbytes(param: torch.Tensor, keep_fp32: bool) -> int:
+        """Bytes sent for one parameter after the optional FP32-to-BF16 cast."""
+        itemsize = param.element_size()
+        if param.dtype == torch.float32 and not keep_fp32:
+            itemsize = torch.bfloat16.itemsize
+        return int(param.numel()) * itemsize
+
     @stage_marker(STAGE_UPDATE_WEIGHTS)
     def update_weights_ipc_send(
         self,

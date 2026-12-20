@@ -1531,13 +1531,6 @@ class AtomRLConfig:
                         "synchronous online draft co-training requires "
                         "enable_sleep_mode=true and sleep_level=2"
                     )
-        if (
-            self.quantization.training.mxfp4
-            and self.algorithm.name.lower() != AlgorithmName.SPEC_DISTILL.value
-        ):
-            raise ValueError(
-                "quantization.training.mxfp4 requires algorithm.name=spec_distill"
-            )
         # Fail-close unsupported R3 combinations at construction. Reuses the
         # single source of truth in ``r3_scope`` (imported directly, not via
         # ``atomrl.moe``, to avoid cycling through ``R3Manager``). Runs on

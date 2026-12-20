@@ -252,8 +252,9 @@ def test_atom_sender_uses_atom_tp1_endpoints_when_vllm_tp_is_larger(monkeypatch)
 
     class PolicyEngine:
         @staticmethod
-        def get_per_tensor_param(*, stack_experts):
+        def get_per_tensor_param(*, stack_experts, stage_on_gpu=False):
             assert stack_experts is True
+            assert stage_on_gpu is False
             return iter([("a", tensor)]), None
 
     worker = object.__new__(AtomActorWorker)
@@ -961,6 +962,10 @@ def _controller(
                 )
                 for _ in range(self.num_workers)
             ]
+
+        def execute_all_sync(self, method, **_kwargs):
+            assert method == "free_cached_memory"
+            return [{} for _ in range(self.num_workers)]
 
     topology = topology or {}
     trainer = object.__new__(RLTrainer)

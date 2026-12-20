@@ -231,6 +231,10 @@ class _Actors:
 
         return [_Ref(name, send)]
 
+    def execute_all_sync(self, method, **_kwargs):
+        assert method == "free_cached_memory"
+        return [{}]
+
 
 def _draft_trainer(policy: nn.Module) -> DraftTrainer:
     model = Qwen3DSparkModel(
@@ -287,6 +291,8 @@ def _training_stack(monkeypatch):
     )
     engine.draft_trainer = draft_trainer
     engine.last_optimizer_step_applied = True
+    engine.optimizer_grad_norm = lambda: torch.tensor(1.0)
+    draft_trainer.compute_grad_norm = lambda: torch.tensor(1.0)
 
     actor = object.__new__(AtomActorWorker)
     actor._draft_trainer = draft_trainer
