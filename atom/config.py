@@ -4499,6 +4499,15 @@ class Config:
         # shared_experts() and how many experts it routes over (129 / top-5 vs
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
+        # The row-parallel prefill front moves Kimi-K3's fused_qkv_a, q/kv norms
+        # and the indexer's wq_b into the opaque `kimi_k3_dsa_front` op: another
+        # graph. Keyed only when it may run, so every other configuration keeps
+        # its artifacts.
+        if (
+            envs.ATOM_DSA_ROW_PARALLEL_PREFILL
+            and envs.ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT
+        ):
+            factors.append("dsa_row_parallel_front")
         # MiniMax-M3's MXFP8 hand-offs change the graph too: the attention's
         # o_proj input (TP4 where aiter's decode attention writes it: an
         # oproj_input op, x_scale into o_proj) and the AR + norm's for QKV

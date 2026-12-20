@@ -1953,9 +1953,16 @@ class MLAAttention(nn.Module):
         """A row-parallel DSA prefill step (atom/model_ops/dsa_row_parallel.py):
         this rank's rows, all the group's heads, over each row's whole top-k
         of the gathered KV; then each rank's heads of every row, by one
-        all-to-all. Returns what the "q" sparse prefill does."""
-        from atom.model_ops.dcp_ops import dcp_gather_sparse_prefill_kv
-        from atom.model_ops.dsa_row_parallel import rows_to_heads
+        all-to-all. Returns what the "q" sparse prefill does.
+
+        On a front step (`plan.front`) only this rank's rows of ``k_nope`` and
+        ``k_rope`` are read: they are all the front computed."""
+        from atom.model_ops.dcp_ops import dcp_all_gather, dcp_gather_sparse_prefill_kv
+        from atom.model_ops.dsa_row_parallel import (
+            local_kv,
+            rows_to_heads,
+            write_new_kv,
+        )
 
         if (
             q_scale is not None
@@ -1972,29 +1979,36 @@ class MLAAttention(nn.Module):
         width = self.kv_lora_rank + self.qk_rope_head_dim
         # Every new token's KV at the slots this rank owns, by the writer and
         # with the codes the "q" transport's QREP step writes it with. Its
-        # query side is a one-head stand-in.
+        # query side is a one-head stand-in. A front step writes this rank's
+        # rows' codes after its shard of the gathered KV instead (the q tail).
         tokens = k_nope.shape[0]
-        fused_qk_rope_concat_and_cache_mla(
-            k_rope.new_empty(self.kv_lora_rank).expand(tokens, 1, -1),
-            k_rope.new_zeros((tokens, 1, self.qk_rope_head_dim)),
-            k_nope,
-            k_rope,
-            kv_cache.view(kv_cache.shape[0], -1, width),
-            torch.empty(
-                (tokens, 1, width), dtype=attn_metadata.dtype_q, device=q.device
-            ),
-            attn_metadata.slot_mapping,
-            self._k_scale,
-            self._q_scale,
-            positions,
-            self.rotary_emb.cos_cache,
-            self.rotary_emb.sin_cache,
-            is_neox=self.rotary_emb.is_neox_style,
-            is_nope_first=True,
-            compute_all_q_rope=False,
-        )
+        if plan.front:
+            local = local_kv(kv_cache, plan.kv)
+            tail_cache, tail_slots = local, plan.new_slots
+        else:
+            tail_cache, tail_slots = kv_cache, plan.no_slots
+            fused_qk_rope_concat_and_cache_mla(
+                k_rope.new_empty(self.kv_lora_rank).expand(tokens, 1, -1),
+                k_rope.new_zeros((tokens, 1, self.qk_rope_head_dim)),
+                k_nope,
+                k_rope,
+                kv_cache.view(kv_cache.shape[0], -1, width),
+                torch.empty(
+                    (tokens, 1, width), dtype=attn_metadata.dtype_q, device=q.device
+                ),
+                attn_metadata.slot_mapping,
+                self._k_scale,
+                self._q_scale,
+                positions,
+                self.rotary_emb.cos_cache,
+                self.rotary_emb.sin_cache,
+                is_neox=self.rotary_emb.is_neox_style,
+                is_nope_first=True,
+                compute_all_q_rope=False,
+            )
         # This rank's rows' query for all the group's heads, as QREP projects
-        # it; the rows write no KV (their slots are -1 here).
+        # it; the rows write no KV (their slots are -1 here), or on a front
+        # step their KV into `local`.
         absorb = self._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
         q_nope, q_rope = self._q_proj_and_k_up_proj(
             q[own], group=True, k_up_proj=not absorb
@@ -2005,13 +2019,17 @@ class MLAAttention(nn.Module):
             k_nope[own],
             k_rope[own],
             positions[own],
-            kv_cache,
+            tail_cache,
             attn_metadata,
             True,
-            plan.no_slots,
+            tail_slots,
             absorb_into_q_out=absorb,
         )
-        kv = dcp_gather_sparse_prefill_kv(self.dcp_group, kv_cache, plan.kv)
+        if plan.front:
+            kv = dcp_all_gather(self.dcp_group, local, 0).unsqueeze(1)
+            write_new_kv(kv, kv_cache, attn_metadata.slot_mapping, plan.kv)
+        else:
+            kv = dcp_gather_sparse_prefill_kv(self.dcp_group, kv_cache, plan.kv)
         kernel_q = self._pad_sparse_prefill_query_heads(q_out)
         o = torch.empty(
             (plan.rows, kernel_q.shape[1], self.kv_lora_rank),

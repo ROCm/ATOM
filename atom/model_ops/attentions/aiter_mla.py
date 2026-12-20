@@ -504,6 +504,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     kv_format = None
     _dsa_row_parallel = False
     _dsa_row_parallel_logged = False
+    _dsa_row_parallel_front = False
 
     def _global_num_draft_layers(self) -> int:
         """Return draft layers in the target MLA pool across all PP stages."""
@@ -2919,19 +2920,27 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         self._dsa_row_parallel_max_kv_rows = dcp_sparse_prefill_kv_max_tokens_env()
         self._dsa_row_parallel_layers = None
+        self._dsa_row_parallel_front = envs.ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT
         # The "kv" transport warms the same index kernel unless it is off.
-        if self._dcp_sparse_prefill_mode == "q":
+        if self._dcp_sparse_prefill_mode == "q" or self._dsa_row_parallel_front:
             warm_dcp_sparse_prefill_kv_index(
                 self.dcp_world_size,
                 self.cp_kv_cache_interleave_size,
                 self.index_topk,
                 self.device,
+                new_rows=self._dsa_row_parallel_front,
+            )
+        if self._dsa_row_parallel_front:
+            # fp8 KV rows: one byte an entry.
+            dsa_row_parallel.warm_write_new_kv(
+                mla_kv_entry_dim(config.hf_config), self.device
             )
         logger.info(
             "Row-parallel DSA prefill: steps of >= %d new tokens and <= %d "
-            "gathered KV rows",
+            "gathered KV rows, front on the rank's rows: %d",
             dsa_row_parallel.MIN_TOKENS,
             self._dsa_row_parallel_max_kv_rows,
+            self._dsa_row_parallel_front,
         )
         return True
 
@@ -2992,18 +3001,30 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         from atom.model_ops.dcp_ops import dcp_sparse_prefill_kv_plan
 
         world = self.dcp_world_size
+        split = RowSplit.of(tokens, self.dcp_rank, world)
+        front = self._dsa_row_parallel_front
+        # The front's new rows travel after each rank's shard of the cache.
+        new_rows = world * split.stride if front else 0
         # None over the cap.
         kv = dcp_sparse_prefill_kv_plan(
-            batch.context_lens[:bs],
+            (batch.cached_lens if front else batch.context_lens)[:bs],
             batch.block_tables[:bs],
             world,
             self.model_runner.block_size,
-            self._dsa_row_parallel_max_kv_rows,
+            self._dsa_row_parallel_max_kv_rows - new_rows,
             self.device,
+            allow_empty=front,
         )
         if kv is None:
             return None
-        split = RowSplit.of(tokens, self.dcp_rank, world)
+        if front:
+            kv = dsa_row_parallel.with_new_rows(
+                kv,
+                batch.cached_lens[:bs],
+                batch.seqlens_q[:bs],
+                split.stride,
+                self.device,
+            )
         host = self.model_runner.forward_vars["sparse_kv_indptr"].np[: tokens + 1]
         own, kv_base = dsa_row_parallel.own_kv_indptr(host, split.first, split.end)
         n = split.end - split.first
@@ -3025,7 +3046,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 tokens,
                 split.first,
                 split.end,
-                world * kv.rows_pad,
+                world * kv.block_rows,
             )
         return dsa_row_parallel.DsaRowParallel(
             num_tokens=tokens,
@@ -3042,6 +3063,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 name: getattr(plan_rows, f"sparse_prefill_{name}")
                 for name in PERSISTENT_WORK_BUFFERS
             },
+            new_slots=(
+                torch.arange(
+                    kv.rows_pad, kv.rows_pad + n, dtype=torch.int64, device=self.device
+                )
+                if front
+                else None
+            ),
         )
 
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):

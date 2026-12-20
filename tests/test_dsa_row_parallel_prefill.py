@@ -172,7 +172,9 @@ def test_the_switch_is_off_by_default(monkeypatch):
     from atom.utils.forward_context import AttentionMetaData
 
     monkeypatch.delenv("ATOM_DSA_ROW_PARALLEL_PREFILL", raising=False)
+    monkeypatch.delenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", raising=False)
     assert envs.ATOM_DSA_ROW_PARALLEL_PREFILL is False
+    assert envs.ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT is False
     assert AttentionMetaData().dsa_row_parallel is None
     assert aiter_mla.AiterMLAMetadataBuilder._dsa_row_parallel is False
     assert attention_mla.MLAAttention.dsa_row_parallel is False
@@ -427,6 +429,7 @@ def test_a_step_it_takes_plans_this_ranks_rows(monkeypatch, rank, ctx, tokens):
     assert plan.kv.rows_pad == dcp_ops.dcp_sparse_prefill_kv_rows(
         [ctx + tokens], WORLD, BLOCK
     )
+    assert not plan.front and plan.kv.new_meta is None
     # One plan of this rank's rows at the "q" plan's (group) width, into the
     # step's own buffers.
     _name, (rows, prefix, heads), kw = calls[1]
@@ -434,6 +437,47 @@ def test_a_step_it_takes_plans_this_ranks_rows(monkeypatch, rank, ctx, tokens):
     assert rows.sparse_cu_seqlens_q is plan.cu_seqlens_q
     assert (prefix, heads, kw) == ("", HEADS, {})
     assert dict(plan.work) == {n: n for n in PERSISTENT_WORK_BUFFERS}
+
+
+@pytest.mark.parametrize("rank", [0, 3, 7])
+@pytest.mark.parametrize(
+    "ctxs,tokens", [([0], [16384]), ([114688], [16384]), ([0, 70000], [5000, 3195])]
+)
+def test_a_front_step_plans_its_new_rows(monkeypatch, rank, ctxs, tokens):
+    """With the front, the gathered KV holds each request's cached rows, then
+    every rank's ``stride`` new rows: token ``j`` at rank ``j // stride``'s
+    block, row ``rows_pad + j % stride``; this rank's q tail writes its rows
+    at ``new_slots``."""
+    b, _calls = _builder(monkeypatch, rank=rank)
+    b._dsa_row_parallel_front = True
+    batch = _batch([c + t for c, t in zip(ctxs, tokens)], tokens)
+    total = sum(tokens)
+    md = _metadata(total)
+    _finish(b, batch, _staged(batch), md)
+    plan = md.dsa_row_parallel
+    stride = -(-total // WORLD)
+    first, end = min(rank * stride, total), min((rank + 1) * stride, total)
+    assert plan.front and (plan.first, plan.end) == (first, end)
+    kv = plan.kv
+    assert kv.rows_pad == dcp_ops.dcp_sparse_prefill_kv_rows(ctxs, WORLD, BLOCK)
+    assert (kv.new_stride, kv.block_rows) == (stride, kv.rows_pad + stride)
+    starts = np.concatenate([[0], np.cumsum(tokens)[:-1]])
+    assert kv.new_meta.view(3, -1).tolist() == [ctxs, starts.tolist(), tokens]
+    assert plan.new_slots.tolist() == list(
+        range(kv.rows_pad, kv.rows_pad + end - first)
+    )
+
+
+@pytest.mark.parametrize("spare,taken", [(0, True), (-1, False)])
+def test_the_front_s_new_rows_count_against_the_cap(monkeypatch, spare, taken):
+    tokens, ctx = 16000, 114688
+    cached = WORLD * dcp_ops.dcp_sparse_prefill_kv_rows([ctx], WORLD, BLOCK)
+    b, _calls = _builder(monkeypatch, cap=cached + WORLD * 2000 + spare)
+    b._dsa_row_parallel_front = True
+    batch = _batch([ctx + tokens], [tokens])
+    md = _metadata(tokens)
+    _finish(b, batch, _staged(batch), md)
+    assert (md.dsa_row_parallel is not None) is taken
 
 
 def test_the_builder_resolves_the_switch_after_what_it_reads():
@@ -497,21 +541,33 @@ def _resolvable(monkeypatch, mode="auto", **kw):
     b.cp_kv_cache_interleave_size, b.index_topk, b.device = 1, TOPK, "dev"
     for k, v in kw.items():
         setattr(b, k, v)
-    return b, SimpleNamespace(kv_cache_dtype="fp8")
+    hf_config = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
+    return b, SimpleNamespace(kv_cache_dtype="fp8", hf_config=hf_config)
 
 
-@pytest.mark.parametrize("mode,warmed", [("auto", False), ("q", True)])
-def test_the_switch_on_warms_the_index_kernel_once(monkeypatch, mode, warmed):
-    """The "kv" transport warms the same index kernel unless it is off."""
-    warmed_calls = []
+@pytest.mark.parametrize(
+    "mode,front,warmed",
+    [("auto", "0", False), ("q", "0", True), ("auto", "1", True), ("q", "1", True)],
+)
+def test_the_switch_on_warms_the_index_kernel_once(monkeypatch, mode, front, warmed):
+    """The "kv" transport warms the same index kernel unless it is off; the
+    front warms its new-rows variant and `write_new_kv`."""
+    monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", front)
+    warmed_calls, writes = [], []
     monkeypatch.setattr(
-        dcp_ops, "warm_dcp_sparse_prefill_kv_index", lambda *a: warmed_calls.append(a)
+        dcp_ops,
+        "warm_dcp_sparse_prefill_kv_index",
+        lambda *a, **k: warmed_calls.append((a, k)),
     )
+    monkeypatch.setattr(rp, "warm_write_new_kv", lambda *a: writes.append(a))
     b, config = _resolvable(monkeypatch, mode)
     assert b._resolve_dsa_row_parallel(config) is True
     assert b._dsa_row_parallel_layers is None
     assert b._dsa_row_parallel_max_kv_rows == 1 << 20
-    assert warmed_calls == ([(WORLD, 1, TOPK, "dev")] if warmed else [])
+    assert b._dsa_row_parallel_front is (front == "1")
+    expected = [((WORLD, 1, TOPK, "dev"), {"new_rows": front == "1"})]
+    assert warmed_calls == (expected if warmed else [])
+    assert writes == ([(576, "dev")] if front == "1" else [])
 
 
 def test_the_cap_is_the_kv_transports(monkeypatch):

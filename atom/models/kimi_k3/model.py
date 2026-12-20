@@ -29,6 +29,7 @@ from einops import rearrange
 from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
+from atom.distributed.pcp_utils import pcp_is_enabled
 from atom.distributed.tp_rows import TpRowShard
 from atom.model_ops.attention_mla import (
     MLAModules,
@@ -73,6 +74,7 @@ from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v2 import (
     FusedIndexerProjection,
     Indexer,
+    _fuse_rmsnorm_quant,
     indexer_projection_fusable,
 )
 from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
@@ -221,6 +223,14 @@ def _kimi_packed_modules_mapping(config) -> dict[str, tuple[str, int]]:
         mapping[f"{prefix}indexer.wk"] = (f"{prefix}fused_qkv_a_proj", 2)
         mapping[f"{prefix}indexer.weights_proj"] = (f"{prefix}fused_qkv_a_proj", 3)
     return mapping
+
+
+def _linear_into(layer, x: torch.Tensor, out: torch.Tensor) -> None:
+    """``out[:] = layer(x)``, in place where ``layer``'s GEMM takes ``out=``."""
+    if layer.supports_out():
+        layer(x, out=out)
+    else:
+        out.copy_(layer(x))
 
 
 def _extract_layer_idx(prefix: str) -> int:
@@ -1185,6 +1195,80 @@ class KimiFullAttention(nn.Module):
         self.o_proj_quant_type_value = (
             o_type.value if self.fuse_sigmoid_mul_quant else QuantType.No.value
         )
+        # The front -- fused_qkv_a, the q_a/kv_a norms, the indexer's wq_b --
+        # in `kimi_k3_dsa_front`, which a row-parallel step runs on the rank's
+        # rows (ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT). PCP's indexer op
+        # projects q itself.
+        self.dsa_front_name = None
+        if (
+            getattr(self.attn.impl, "dsa_row_parallel", False)
+            and envs.ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT
+            and not self.fuse_input_norm_quant
+            and not pcp_is_enabled()
+        ):
+            self.dsa_front_name = f"{prefix}.dsa_front"
+            cc = get_current_atom_config().compilation_config
+            if self.dsa_front_name in cc.static_forward_context:
+                raise ValueError(f"Duplicate layer: {self.dsa_front_name}")
+            cc.static_forward_context[self.dsa_front_name] = self
+
+    def _qk_norms(self, q_c, kv_c):
+        """The q_a / kv_a RMSNorms of the BF16 front (no q quant)."""
+        (q, _), _, kv, _ = _fuse_rmsnorm_quant(
+            q_c,
+            self.q_a_layernorm.weight,
+            self.q_a_layernorm.eps,
+            kv_c,
+            self.kv_a_layernorm.weight,
+            self.kv_a_layernorm.eps,
+            None,
+            dtype_quant=self.qknorm_dtype,
+            shuffle=False,
+            scale_shuffle_padding=False,
+            group_size=128,
+            quant_type=self.qknorm_quant_type_value,
+            output_unquantized_inp1=False,
+            transpose_scale=True,
+            e8m0_scale=self.qknorm_e8m0_scale,
+        )
+        return q, kv
+
+    def dsa_front(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`kimi_k3_dsa_front`: ``fused_qkv_a``'s output, the normed q_a and
+        kv_a, and the indexer's ``wq_b`` of q_a, each over every row. On a
+        front row-parallel step (`DsaRowParallel.front`) they are this rank's
+        rows' -- and the index keys every row's; the other rows are undefined,
+        and nothing reads them."""
+        q_end = self.q_lora_rank
+        kv_end = q_end + self.kv_lora_rank
+        plan = getattr(get_forward_context().attn_metadata, "dsa_row_parallel", None)
+        if plan is None or not plan.front:
+            projected = self.fused_qkv_a_proj(hidden_states)
+            q, kv = self._qk_norms(projected[:, :q_end], projected[:, q_end:kv_end])
+            return projected, q, kv, self.indexer.wq_b(q)
+
+        own = slice(plan.first, plan.end)
+        rows = hidden_states.shape[0]
+        projected = hidden_states.new_empty(rows, sum(self.projection_split_sizes))
+        _linear_into(self.fused_qkv_a_proj, hidden_states[own], projected[own])
+        # Every row's index keys: the indexer caches them at this rank's slots.
+        k_start = sum(self.projection_split_sizes[:3])
+        k_width = self.projection_split_sizes[3]
+        index_k = self.fused_qkv_a_proj.make_row_view(k_start, k_width)
+        projected[:, k_start : k_start + k_width].copy_(index_k(hidden_states))
+        q_own, kv_own = self._qk_norms(
+            projected[own, :q_end], projected[own, q_end:kv_end]
+        )
+        q = hidden_states.new_empty(rows, q_own.shape[1])
+        kv = hidden_states.new_empty(rows, kv_own.shape[1])
+        q[own], kv[own] = q_own, kv_own
+        index_q = hidden_states.new_empty(
+            rows, self.indexer.n_head * self.indexer.head_dim
+        )
+        _linear_into(self.indexer.wq_b, q_own, index_q[own])
+        return projected, q, kv, index_q
 
     def _mla_inputs(self, positions: torch.Tensor, hidden_states):
         """``fused_qkv_a_proj``, the q_a / kv_a RMSNorms (+ q's activation quant)
@@ -1200,6 +1284,21 @@ class KimiFullAttention(nn.Module):
         hidden_states_scale = None
         if isinstance(hidden_states, tuple):
             hidden_states, hidden_states_scale = hidden_states
+
+        if self.dsa_front_name is not None:
+            projected, q, kv, index_q = torch.ops.aiter.kimi_k3_dsa_front(
+                hidden_states, self.dsa_front_name
+            )
+            projected = torch.split(projected, self.projection_split_sizes, dim=-1)
+            self.indexer(
+                hidden_states,
+                q,
+                None,
+                positions,
+                projected_k_weights=(projected[3], projected[4]),
+                projected_q=index_q,
+            )
+            return hidden_states, hidden_states_scale, q, None, kv, projected[2]
 
         projected = torch.split(
             self.fused_qkv_a_proj(hidden_states, hidden_states_scale),

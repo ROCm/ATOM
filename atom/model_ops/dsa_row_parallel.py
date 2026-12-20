@@ -28,18 +28,35 @@ A rank's attention work item is a row with all the group's heads, so a rank
 runs 1/dcp of the rows' items instead of all of them (the "kv" transport's
 items are every row with a rank's few heads).
 
+With ``ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT`` the front of the layer runs on
+this rank's rows too (``torch.ops.aiter.kimi_k3_dsa_front``): ``fused_qkv_a``,
+the q/kv norms and the indexer's ``wq_b``. Only the index keys are projected
+for every row: the indexer caches them at the slots this rank owns, which lie
+in every rank's rows. The new tokens' KV then comes from their own ranks: step
+2 writes this rank's rows' codes after its shard of the gathered KV
+(``block_rows`` = shard rows + ``new_stride``), step 3 gathers both at once,
+and each rank copies its owned slots out of the gathered rows
+(``write_new_kv``).
+
 Numerics: a row's softmax runs over its whole top-k in one kernel call, as
 without DCP and as the "kv" transport does, instead of the "q" transport's
 dcp LSE-merged partials. The KV codes, the fp8 query and the bf16 V
-projection are the "q" transport's.
+projection are the "q" transport's. With the front, its GEMMs see this
+rank's rows, or the index-key columns, only, so a kernel may sum in another
+order.
 """
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import numpy as np
 import torch
+import triton
+import triton.language as tl
+
+from atom.utils import upload_numpy
 
 logger = logging.getLogger("atom")
 
@@ -103,10 +120,114 @@ class DsaRowParallel:
     last_page_lens: torch.Tensor  # int32 [end - first]
     no_slots: torch.Tensor  # int64 [end - first], all -1
     work: Mapping[str, torch.Tensor]
+    # A front step (ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT): ``kv`` carries the
+    # new rows, which the q tail writes at these rows of `local_kv`'s block.
+    new_slots: torch.Tensor | None = None  # int64 [end - first], kv.rows_pad + i
 
     @property
     def rows(self) -> int:
         return self.end - self.first
+
+    @property
+    def front(self) -> bool:
+        return self.new_slots is not None
+
+
+def with_new_rows(kv, cached_lens, seqlens_q, new_stride: int, device):
+    """``kv`` (a `DcpSparsePrefillKV` planned over ``cached_lens``) with the
+    step's new tokens after each rank's shard, ``new_stride`` rows a rank
+    (``RowSplit.of``)."""
+    cached_lens = np.asarray(cached_lens, dtype=np.int64)
+    seqlens_q = np.asarray(seqlens_q, dtype=np.int64)
+    if new_stride < 1 or cached_lens.shape != seqlens_q.shape:
+        raise ValueError(
+            f"new rows: stride {new_stride}, {cached_lens.shape} cached lens, "
+            f"{seqlens_q.shape} new lens"
+        )
+    first = np.zeros_like(seqlens_q)
+    np.cumsum(seqlens_q[:-1], out=first[1:])
+    meta = np.stack([cached_lens, first, seqlens_q]).astype(np.int32)
+    return replace(
+        kv, new_stride=new_stride, new_meta=upload_numpy(meta.reshape(-1), device)
+    )
+
+
+def local_kv(kv_cache: torch.Tensor, plan) -> torch.Tensor:
+    """This rank's block of a gathered KV with new rows, ``[block_rows, d]``:
+    its shard read from ``kv_cache``, then ``new_stride`` rows for the caller
+    to write its rows' new KV into."""
+    d = kv_cache.shape[-1]
+    local = torch.empty(
+        (plan.block_rows, d), dtype=kv_cache.dtype, device=kv_cache.device
+    )
+    torch.index_select(
+        kv_cache.view(-1, d).view(torch.uint8),
+        0,
+        plan.slot_ids,
+        out=local[: plan.rows_pad].view(torch.uint8),
+    )
+    return local
+
+
+@triton.jit(do_not_specialize=["num_tokens", "block_rows", "rows_pad", "new_stride"])
+def _write_new_kv_kernel(
+    kv,  # int32 words [world * block_rows, WORDS]
+    kv_cache,  # int32 words [slots, WORDS]
+    slot_mapping,  # int64 [num_tokens]
+    num_tokens,
+    block_rows,
+    rows_pad,
+    new_stride,
+    kv_stride: tl.int64,
+    cache_stride: tl.int64,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    slot = tl.load(slot_mapping + token)
+    row = (token // new_stride) * block_rows + rows_pad + token % new_stride
+    cols = tl.arange(0, BLOCK)
+    mask = (cols < WORDS) & (slot >= 0)
+    words = tl.load(kv + row * kv_stride + cols, mask=mask)
+    tl.store(kv_cache + slot * cache_stride + cols, words, mask=mask)
+
+
+def write_new_kv(kv, kv_cache, slot_mapping, plan) -> None:
+    """``kv_cache[slot_mapping[j]] =`` token ``j``'s row of the gathered
+    ``kv`` for every slot >= 0: this rank's owned slots of the step's new
+    tokens, the codes their own ranks wrote. Bytes are copied."""
+    d = kv_cache.shape[-1]
+    assert kv.shape[-1] == d and d % 4 == 0 and plan.new_stride > 0
+    assert slot_mapping.dtype == torch.int64
+    num_tokens = slot_mapping.shape[0]
+    if num_tokens == 0:
+        return
+    src = kv.reshape(-1, d).view(torch.int32)
+    dst = kv_cache.view(-1, d).view(torch.int32)
+    words = d // 4
+    _write_new_kv_kernel[(num_tokens,)](
+        src,
+        dst,
+        slot_mapping,
+        num_tokens,
+        plan.block_rows,
+        plan.rows_pad,
+        plan.new_stride,
+        src.stride(0),
+        dst.stride(0),
+        WORDS=words,
+        BLOCK=triton.next_power_of_2(words),
+    )
+
+
+def warm_write_new_kv(width: int, device) -> None:
+    """Compile `write_new_kv` for ``width``-byte KV rows with one unowned
+    token: dummy runs build no plan, so the first live front step would JIT
+    it."""
+    rows = torch.zeros(1, width, dtype=torch.uint8, device=device)
+    no_slot = torch.full((1,), -1, dtype=torch.int64, device=device)
+    plan = SimpleNamespace(block_rows=1, rows_pad=0, new_stride=1)
+    write_new_kv(rows, rows, no_slot, plan)
 
 
 def own_kv_indptr(

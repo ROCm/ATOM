@@ -856,6 +856,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: (
         os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "0") == "1"
     ),
+    # With ATOM_DSA_ROW_PARALLEL_PREFILL, a row-parallel step's front
+    # (fused_qkv_a, the q/kv norms, the indexer's wq_b) on the rank's rows
+    # only; 0 runs it on every row. Off by default: the GEMMs see other shapes.
+    "ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT": lambda: (
+        os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", "0") == "1"
+    ),
     # Stable DSA prefill top-k of a wide band (paged rows, eager: at least
     # 384 rows x 80K columns) through AITER's sampled selector in its stable
     # mode, which reads the band's logits about once where the one-block
