@@ -14,16 +14,16 @@ The table compares the two configurations on e15-06 (image 20261219, the 455-CI 
 
 Cold starts count the GSM8K starts too (default 13 = 11 bench starts + 2 GSM8K starts; setting 12 = 10 + 2); the bench columns average the starts that reached the bench (default 5, setting 10). If the setting did nothing, all 6 hangs would fall in the default group with probability C(13,6) / C(25,6) = 1716 / 177100 ≈ 1 % (Fisher's exact test, one-sided). The c4 throughput spreads widely in both groups (setting: 4630.7-5636.4) because the first bench of a fresh server holds compile stalls (`repro.md`); ITL p50 is steady (setting: 9.32-9.57 ms). Cost of the setting: about 2 GB more device memory held a GPU (`non_torch` 19.2-19.8 GB → 20.9-21.8 GB in the server's memory budget), so the KV pool shrinks by 0.65 % (338.1-338.7 GB → 336.1-336.3 GB); warmup takes the same time (221.4-221.6 s vs 221.6-221.7 s).
 
-GSM8K does not move beyond its run-to-run spread; measured on e15-06 with the same image and command (`startup_hang/20261220/gsm8k_1221.txt`; the 2026-12-19 row from `accuracy.csv`):
+GSM8K does not move beyond its run-to-run spread. The 2026-12-21 runs are on e15-06 with the same image and command (`startup_hang/20261220/gsm8k_1221.txt`); the 2026-12-19 CI row ran on e15-07 (`accuracy.csv`) and is for reference only:
 
 | Run | Configuration | flexible-extract | strict-match |
 |---|---|---|---|
-| 2026-12-19 CI | default | 0.8734 | 0.9340 |
+| 2026-12-19 CI (e15-07) | default | 0.8734 | 0.9340 |
 | 2026-12-21 03:59 start | default | 0.8688 | 0.9356 |
 | 2026-12-21 03:35 start | + `HSA_NO_SCRATCH_RECLAIM=1` | 0.8506 | 0.9333 |
 | 2026-12-21 04:10 start | + `HSA_NO_SCRATCH_RECLAIM=1` | 0.8704 | 0.9431 |
 
-The two runs with the setting differ by 1.98 points of flexible-extract on one machine within 35 min, so one run's 0.8506 is within the spread; the four CI sessions before (2026-12-09 to 12-19, default) range 0.8590-0.8741 flexible and 0.9340-0.9447 strict.
+On e15-06 the default run (0.8688 flexible, 0.9356 strict) lies inside the range of the two runs with the setting (0.8506-0.8704 flexible, 0.9333-0.9431 strict), which differ by 1.98 points of flexible-extract within 35 min. The four CI sessions before (2026-12-09 to 12-19, default, on several trays) range 0.8590-0.8741 flexible and 0.9340-0.9447 strict.
 
 Next steps:
 1. The 455-CI recipe sets `HSA_NO_SCRATCH_RECLAIM=1` for the Qwen3.6 server (this follow-up). Measure the other models with it at the next CI before setting it for them: any model whose NCCL kernels need scratch may pay the same round trip.
@@ -32,7 +32,7 @@ Next steps:
 
 <details><summary>Starts and data</summary>
 
-Every cold start of 2026-12-20/21 on e15-06 (`startup_hang/20261220/hang_rocgdb_06.txt`; results from each start's `driver.log`). Start 11 ran the warmup-repeat debug patch; its first forward is the one the others run. Starts 8-10, 12-15 and 18-20 were not run (each batch stopped at the hung start it kept).
+Every cold start of 2026-12-20/21 on e15-06 (`startup_hang/20261220/hang_rocgdb_06.txt`; results from each start's `driver.log`). Start 11 ran the warmup-repeat debug patch; its first forward is the one the others run. Starts 8-10, 12-15 and 18-20 were not run: the batches of 8-10 and 18-20 stopped at the hung start they kept (7, 17); the batch of 12-15 was stopped by hand during start 11, in its bench after its 20 warmup forwards, to free the GPUs for the UT.
 
 | Start | Configuration | Result | c4 total tok/s | c4 ITL p50 (ms) | c1 total tok/s | c1 ITL p50 (ms) |
 |---|---|---|---|---|---|---|

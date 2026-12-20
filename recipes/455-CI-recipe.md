@@ -738,7 +738,7 @@ python3 -u -m atom.entrypoints.openai_server --model /models/Qwen3.6-35B-A3B-MXF
 
 这条命令（默认 block，FP8 KV + aiter#9220）测过 GSM8K 0.8840 / 0.9431（2026-12-07，e15-07，Qwen3.6-35B-A3B-BF16-MXFP4 权重，`max_gen_toks=2048`）。CI 镜像带上 #4275 后，再看是否改回 block 128 + `ATOM_USE_UNIFIED_ATTN=1`（这条路在 main 上只能用 bf16 KV）。
 
-DP4 启动偶尔卡在 warmup（2026-12-05 e15-06 一次，2026-12-07 e15-07 一次；e15-07 上另外 8 次冷启动都正常）：一个 rank 的主队列停在 NCCL 前的一个 AMD vendor 包上，其余 rank 在 collective 里等它。按 §3.7 处理：卡住时停掉重跑。
+2026-12-21 之前（不加 `HSA_NO_SCRATCH_RECLAIM=1`）DP4 启动偶尔卡在 warmup（2026-12-05 e15-06 一次，2026-12-07 e15-07 一次；e15-07 上另外 8 次冷启动都正常）：一个 rank 的主队列停在 NCCL 前的一个 AMD vendor 包上，其余 rank 在 collective 里等它。原因和现在的设置见上面「2026-12-21 加 `HSA_NO_SCRATCH_RECLAIM=1`」一段；万一还卡住，按 §3.7 停掉重跑。
 
 2026-12-05 第一次在 main 上跑时改了两处：加 `ATOM_PA_FLYDSL=1`，去掉镜像脚本里的 `ATOM_USE_UNIFIED_ATTN=1`。main 上 FP8 KV cache 带逐 token 的缩放，unified attention 不支持，gfx1250 上 decode 只能走 FlyDSL paged attention；而 `ATOM_USE_UNIFIED_ATTN=1` 会让 decode 留在 unified attention 上（`attention_mha.py` 的 `_flydsl_may_take_decode`）。两处不改，server 启动时都会退出：`NotImplementedError: layer 3 cannot decode its per-token FP8 KV cache on this GPU: set ATOM_PA_FLYDSL=1` / `FlyDSL paged decode did not take this call`, `unified_attention cannot carry per-token KV scales, and there is no gluon fallback`。
 
