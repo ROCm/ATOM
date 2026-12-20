@@ -569,8 +569,9 @@ int main(int argc, char** argv) {
   CK(hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &freq));
   g_sys_ns = 1e9 / double(freq);
   CK(hsa_iterate_agents(agent_cb, nullptr));
-  printf("K31-HWP start gpus=%zu cpu_agents=%zu seconds_per_phase=%.0f k_mark_wgs=%u\n",
-         g_gpus.size(), g_cpus.size(), seconds, nwg);
+  printf("K31-HWP start gpus=%zu cpu_agents=%zu seconds_per_phase=%.0f k_mark_wgs=%u phases=%s\n",
+         g_gpus.size(), g_cpus.size(), seconds, nwg,
+         getenv("K31_HWP_PHASES") ? getenv("K31_HWP_PHASES") : "all");
   std::vector<Gpu> gpus(g_gpus.size());
   for (size_t i = 0; i < gpus.size(); ++i) {
     Gpu& g = gpus[i];
@@ -600,7 +601,12 @@ int main(int argc, char** argv) {
     for (Gpu& g : gpus) latency(g, int(node), buf, kWords);
   }
   fflush(stdout);
+  // K31_HWP_PHASES: comma-separated subset of the phase names (default: all)
+  const char* sel = getenv("K31_HWP_PHASES");
+  const std::string phases = sel && *sel ? "," + std::string(sel) + "," : "";
   for (int phase = 0; phase < kPhases; ++phase) {
+    const std::string me = "," + std::string(kPhaseName[phase]) + ",";
+    if (!phases.empty() && phases.find(me) == std::string::npos) continue;
     std::vector<std::thread> th;
     for (Gpu& g : gpus) th.emplace_back(hammer, std::ref(g), phase, seconds, nwg);
     for (auto& t : th) t.join();
