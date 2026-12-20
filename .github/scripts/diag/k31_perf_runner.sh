@@ -50,6 +50,15 @@ case "$act" in
     fi
     echo "K31-PERF act=set mode=$mode via=$via uid=$(id -u) image=$img runner=${RUNNER_NAME:-?}"
     [ "$via" != none ] || exit 0
+    # Privileged node snapshot (full PCIe config, interrupts, debugfs), every diag arm.
+    bdfs=$(docker exec "$c" sh -c 'for d in /sys/class/drm/card*/device; do
+      [ -e "$d/power_dpm_force_performance_level" ] && basename "$(readlink -f "$d")"; done' 2>/dev/null)
+    case "$via" in
+      runner) bash "$here/k31_node_priv.sh" $bdfs ;;
+      privileged)
+        docker run --rm --privileged --network none -v "$here":/k31:ro --entrypoint bash \
+          "$img" /k31/k31_node_priv.sh $bdfs ;;
+    esac 2>&1 | head -120
     apply "$mode" "$via" "$img" || true
     [ "$mode" = auto ] && exit 0
     printf '%s %s %s\n' "$via" "$img" "$c" > "$state"

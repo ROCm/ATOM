@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """[Diag] PCIe settings of a GPU and every bridge above it, as the VM sees them.
 
-Usage: k31_pcicfg.py <bdf>. One K31-DIAG-PCI line per device, from its config
+Usage: k31_pcicfg.py <bdf>... One K31-DIAG-PCI line per device, from its config
 space in sysfs (root reads all 4 KiB): the bits that decide how the GPU's reads
 of host memory (AQL rings, signals) are ordered and cached, and the link power
 state. A hypervisor or host firmware change would show here.
@@ -100,14 +100,15 @@ def describe(path):
 
 
 def main():
-    bdf = sys.argv[1]
-    path = os.path.realpath(f"/sys/bus/pci/devices/{bdf}")
-    depth = 0
-    while os.path.exists(os.path.join(path, "config")) and depth < 8:
-        print(
-            f"K31-DIAG-PCI gpu={bdf} up{depth} {os.path.basename(path)} {describe(path)}"
-        )
-        path, depth = os.path.dirname(path), depth + 1
+    for bdf in sys.argv[1:]:
+        path = os.path.realpath(f"/sys/bus/pci/devices/{bdf}")
+        depth = 0
+        while os.path.exists(os.path.join(path, "config")) and depth < 8:
+            print(
+                f"K31-DIAG-PCI gpu={bdf} up{depth} {os.path.basename(path)}"
+                f" {describe(path)}"
+            )
+            path, depth = os.path.dirname(path), depth + 1
 
 
 if __name__ == "__main__":
