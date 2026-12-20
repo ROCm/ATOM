@@ -167,8 +167,13 @@ def _install_deepseek_v41_adapters(model: Any) -> None:
     # chunk (`v41_chunk_finals`), and a later step computing every row of
     # such a request starts its decoder window where its rings hold rows
     # (`v41_decoder_floors`).
+    from atom.plugin.sglang.attention_backend.deepseek_v41_prefill import (
+        install_mi308x_prefill,
+    )
+
     install_v41_chunk_decoder_gate()
     install_v41_decoder_floor_gate()
+    install_mi308x_prefill()
     log_deepseek_v41_runtime(model)
 
 
