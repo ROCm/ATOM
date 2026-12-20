@@ -68,7 +68,7 @@ from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.utils import envs, forward_context
 from atom.utils.region_graph import eager_region, forks, join_stream
 
-from .config import AttentionMode
+from .config import AttentionMode, decode_woa_fp8_enabled
 from .layers import converted_linear_config, native_quant_config
 
 logger = logging.getLogger("atom")
@@ -383,9 +383,7 @@ class Attention(nn.Module):
             reduce_results=True,
         )
         self._decode_woa_fp8 = (
-            envs.ATOM_DSV41_DECODE_WOA_FP8
-            and tp_size == 4
-            and woa_m1_supported_device()
+            decode_woa_fp8_enabled(tp_size) and woa_m1_supported_device()
         )
         if self._decode_woa_fp8 and spec.layer_id == 0:
             logger.info(

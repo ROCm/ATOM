@@ -45,6 +45,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # Native fused FP8 decode can share AITER tail plans on its step. The vLLM
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
+# Only native ATOM passes a step to _project_out for the decode GEMV.
 CORE_FORWARD_DIGEST = "3481d45234b5b6da"
 
 
@@ -141,10 +142,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
     assert call[10] is False
     assert call[11] is False
     attention._project_out.assert_called_once_with(
-        attn_out,
-        rope,
-        queries.positions if bounded_queries else positions,
-        None if bounded_queries else step,
+        attn_out, rope, queries.positions if bounded_queries else positions
     )
     assert output is attention._project_out.return_value
 

@@ -18,11 +18,11 @@ def test_decode_woa_fp8_graph():
     assert woa_m1_supported_device() == (props.multi_processor_count == 80)
     x = torch.zeros((1, 2, 4096), dtype=torch.bfloat16, device="cuda")
     weight = torch.zeros((2, 1024, 4096), dtype=x.dtype, device=x.device)
-    # Each output uses one value from either side of the K split. Unequal
-    # group magnitudes distinguish the per-token scale from a per-group one.
+    # Touch every K column, with distinct coefficients in each quarter.
+    # Unequal group magnitudes distinguish per-token from per-group scaling.
     cols = torch.arange(1024, device=x.device)
-    weight[:, cols, cols] = -1
-    weight[:, cols, 2048 + cols] = 2
+    for quarter, coefficient in enumerate((-1, 3, 2, -2)):
+        weight[:, cols, quarter * 1024 + cols] = coefficient
     woa_m1_fp8(x, weight)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

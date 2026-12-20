@@ -17,6 +17,8 @@ def modules():
         yield SimpleNamespace(
             attention=load("atom.models.deepseek_v41.attention"),
             topology=load("atom.models.deepseek_v41.config"),
+            metadata=load("atom.model_ops.attentions.deepseek_v41.metadata"),
+            plugin=load("atom.plugin.prepare"),
             linear=load("atom.model_ops.linear"),
             layernorm=load("atom.model_ops.layernorm"),
         )
@@ -132,6 +134,8 @@ def test_forward_passes_step_only_for_full_rows(modules, monkeypatch, bounded):
         "gfx950",
         "other-cu-count",
         "prefill",
+        "vllm-prompt",
+        "vllm-decode",
         "tentative",
         "bounded",
         "multiple-rows",
@@ -149,6 +153,8 @@ def test_forward_passes_step_only_for_full_rows(modules, monkeypatch, bounded):
 )
 def test_bf16_projection_handoff(modules, monkeypatch, case):
     """Exercise the constructor and dispatch with CPU tensors and stubbed GPU ops."""
+    framework = "vllm" if case.startswith("vllm-") else "atom"
+    monkeypatch.setattr(modules.plugin, "_CURRENT_FRAMEWORK", framework)
     monkeypatch.setenv("ATOM_DSV41_DECODE_WOA_FP8", "0" if case == "flag-off" else "1")
     props = SimpleNamespace(
         gcnArchName="gfx950" if case == "gfx950" else "gfx942:sramecc+:xnack-",
@@ -210,17 +216,26 @@ def test_bf16_projection_handoff(modules, monkeypatch, case):
     fused = Mock(return_value=(q, scale))
     monkeypatch.setattr(attention, "woa_m1_fp8", fused)
     output = torch.zeros(1, rows, 16, config.head_dim, dtype=dtype)
-    positions = torch.arange(rows)
+    # Eager vLLM uses the core forward and can leave is_prefill unset even
+    # for a fresh one-token prompt. Both plugin cases then look like decode.
+    start = 0 if case in ("prefill", "vllm-prompt") else 1
+    step = modules.metadata.prepare_batch_step(
+        tuple(modules.metadata.RequestSpan(i, start, i, 1, i) for i in range(rows)),
+        "cpu",
+        block_tables=[[i] for i in range(rows)],
+        is_prefill=case == "prefill",
+        tentative=case == "tentative",
+    )
+    if framework == "vllm":
+        assert step.decode
+    positions = step.positions
     rotated = torch.ones_like(output)
     if case == "strided-input":
         rotated = torch.ones(*output.shape, 2, dtype=dtype)[..., 0]
     rope = Mock(return_value=rotated)
-    step = (
-        None
-        if case == "bounded"
-        else SimpleNamespace(decode=case != "prefill", tentative=case == "tentative")
+    result = model._project_out(
+        output, rope, positions, None if case == "bounded" else step
     )
-    result = model._project_out(output, rope, positions, step)
     rope.assert_called_once()
     assert rope.call_args.args[0].data_ptr() == output.data_ptr()
     assert rope.call_args.args[1].data_ptr() == positions.data_ptr()
