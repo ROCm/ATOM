@@ -450,11 +450,12 @@ some layers and the device path for others, which is the confusing state.
 ## Attention side streams (DeepSeek-V4.1)
 
 The compressor reads the hidden row and its own arena state. The Indexer
-needs the normalized query latent and its scale. On the separate path, the
-Indexer can overlap the query projection and RoPE/window update. When
-`ATOM_DSV41_DECODE_WQ_B_Q_KV` selects the fused kernel, that kernel produces
-the latent and scale, so the Indexer starts after it finishes. In either
-case, the scorer waits for the compressor to publish the current index row.
+reads the normalized query latent. It also reads the scale if the latent
+is quantized. On the separate path, the Indexer can overlap the query
+projection and RoPE/window update. When `ATOM_DSV41_DECODE_WQ_B_Q_KV`
+selects the fused kernel, that kernel produces the latent and scale, so
+the Indexer starts after it finishes. In either case, the scorer waits
+for the compressor to publish the current index row.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
