@@ -263,8 +263,8 @@ def test_eager_forwards_keep_the_five_launch_path(monkeypatch):
 
 @pytest.mark.parametrize("m", [4, 36])
 def test_mfma_mix_replays_in_a_cuda_graph(monkeypatch, m):
-    """Built and recorded inside the capture (as the capture loop does for a
-    token count its warmup did not reach), then replayed on new inputs."""
+    """Recorded inside a capture, then replayed on new inputs: the same bits
+    as an eager mix of those inputs."""
     hc = _hc(monkeypatch)
     calls = _spy(monkeypatch)
     streams, pending = _inputs(m, True)

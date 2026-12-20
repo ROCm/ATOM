@@ -57,18 +57,10 @@ HIDDEN = 2560
 HC = 4
 WIDTH = HIDDEN * HC
 RANK = 320
-THREADS = 256
-WAVES = THREADS // 64
 KSTEP = 32  # the MFMA's K
-CHUNK = 640  # K a down CTA covers, within one stream
-CHUNKS = WIDTH // CHUNK
-STREAM_CHUNKS = HIDDEN // CHUNK
-DOWN_STEPS = CHUNK // KSTEP // WAVES  # K steps a wave of a down CTA takes
 UP_STEPS = RANK // KSTEP
 MAX_ROWS = 48
 MAX_TILES = (MAX_ROWS + 15) // 16
-O_TILE = 32  # down outputs a CTA covers
-OT = O_TILE // 16
 _CURRENT_STREAM = Stream(None)
 
 
@@ -103,7 +95,7 @@ def _operand(words):
     return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
 
 
-def down_tiles(outputs: int, o_tile: int = O_TILE) -> int:
+def down_tiles(outputs: int, o_tile: int) -> int:
     return -(-outputs // o_tile)
 
 
