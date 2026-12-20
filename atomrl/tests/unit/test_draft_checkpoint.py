@@ -71,6 +71,7 @@ def _trainer(
     optimizer_cls: type[torch.optim.Optimizer] = torch.optim.AdamW,
     checkpoint_identity: str | None = None,
     actor_rank: int = 0,
+    anchor_generator_device: torch.device | None = None,
 ) -> DraftTrainer:
     model = _model(block_size=block_size)
     optimizer = FP32MasterWeightOptimizer(model.parameters(), optimizer_cls, lr=0.01)
@@ -97,6 +98,7 @@ def _trainer(
         mask_token_id=10,
         checkpoint_identity=checkpoint_identity,
         actor_rank=actor_rank,
+        anchor_generator_device=anchor_generator_device,
     )
 
 
@@ -160,6 +162,33 @@ def test_roundtrip_and_lightweight_preflight_marker(tmp_path):
         torch.equal(left, right)
         for left, right in zip(expected_anchors, actual_anchors)
     )
+
+
+def test_explicit_cpu_anchor_generator_remains_deterministic():
+    first = _trainer(anchor_generator_device=torch.device("cpu"))
+    second = _trainer(anchor_generator_device=torch.device("cpu"))
+    loss_mask = torch.ones(1, 8)
+
+    first_anchors = first.model._sample_anchors(8, loss_mask, 3)
+    second_anchors = second.model._sample_anchors(8, loss_mask, 3)
+
+    assert all(
+        torch.equal(left, right)
+        for left, right in zip(first_anchors, second_anchors, strict=True)
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_anchor_generator_matches_cuda_sampling_device_with_cpu_parameters():
+    trainer = _trainer(anchor_generator_device=torch.device("cuda:0"))
+
+    anchors, keep = trainer.model._sample_anchors(
+        8, torch.ones(1, 8, device="cuda:0"), 3
+    )
+
+    assert trainer.anchor_generator.device.type == "cuda"
+    assert anchors.device.type == "cuda"
+    assert keep.device.type == "cuda"
 
 
 @pytest.mark.parametrize(

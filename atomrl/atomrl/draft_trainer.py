@@ -144,6 +144,7 @@ class DraftTrainer:
         checkpoint_identity: str | None = None,
         checkpoint_model_name: str | None = None,
         anchor_seed: int | None = None,
+        anchor_generator_device: torch.device | str | None = None,
     ) -> None:
         self.model = model
         self.optimizer = optimizer
@@ -164,7 +165,9 @@ class DraftTrainer:
         self._anchor_model = self._find_anchor_model()
         parameter = next(self._anchor_model.parameters(), None)
         generator_device = (
-            parameter.device if parameter is not None else torch.device("cpu")
+            torch.device(anchor_generator_device)
+            if anchor_generator_device is not None
+            else parameter.device if parameter is not None else torch.device("cpu")
         )
         self.anchor_generator = torch.Generator(device=generator_device)
         self.anchor_generator.manual_seed(
@@ -1648,6 +1651,7 @@ def build_qwen3_dspark_trainer(
         ),
         checkpoint_model_name="local" if is_local_checkpoint else model_name,
         anchor_seed=anchor_seed,
+        anchor_generator_device=device,
     )
 
 

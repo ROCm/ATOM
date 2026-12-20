@@ -373,6 +373,7 @@ def _one_actor_microbatch() -> dict[str, object]:
 def test_one_cpu_cycle_connects_rollout_joint_training_publish_and_next_generation(
     monkeypatch,
 ):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     trainer, server, actors, events = _controller(monkeypatch)
     policy, policy_optimizer, draft_trainer, engine, actor = _training_stack(
         monkeypatch
