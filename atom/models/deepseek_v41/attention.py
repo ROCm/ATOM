@@ -751,14 +751,12 @@ class Attention(nn.Module):
     def _fork_select(self, hidden, qr, qr_scale, cache, step, rope, *, compressed):
         """The scorer, and the compressor's join, wherever those two run.
 
-        Moving the indexer off the main stream buys nothing by itself; what it
-        buys is the other side, where the query projection and the fused
-        rope/window launch stop being in front of it. Where it is not forked,
-        the scorer runs on the main stream and its wait is that stream's join
-        with the compressor -- the same edge, drawn on one stream fewer.
+        On the separate path, the Indexer can overlap the query projection
+        and RoPE/window update. Fused decode produces the Indexer latent in
+        the query/window kernel, so that kernel runs before this fork.
 
-        Both waits are lines here: the projections cannot precede `qk_norm`,
-        the scorer cannot precede the compressor's index row.
+        In both paths the scorer waits for the compressor's index row.
+        Without a side stream the same wait runs on the main stream.
         """
         if self.indexer is not None:
             self._select(hidden, qr, qr_scale, cache, step, rope, compressed)
