@@ -40,6 +40,20 @@ class _Linear:
         return _Linear(self.weight.narrow(0, start, length))
 
 
+class _Indexer:
+    """The indexer's wq_b, recording the q it is handed (the front's own wq_b
+    output)."""
+
+    n_head, head_dim = INDEX_HEADS, INDEX_K
+
+    def __init__(self, wq_b):
+        self.wq_b = wq_b
+
+    def __call__(self, hidden, qr, qr_scale, positions, *, projected_k_weights=None,
+                 projected_q=None):  # fmt: skip
+        self.index_q = projected_q
+
+
 @pytest.fixture(scope="module")
 def layer():
     from aiter import QuantType
@@ -65,13 +79,10 @@ def layer():
         qknorm_dtype=torch.bfloat16,
         qknorm_quant_type_value=QuantType.No.value,
         qknorm_e8m0_scale=False,
-        indexer=SimpleNamespace(
-            wq_b=_Linear(w(INDEX_HEADS * INDEX_K, Q)),
-            n_head=INDEX_HEADS,
-            head_dim=INDEX_K,
-        ),
+        indexer=_Indexer(_Linear(w(INDEX_HEADS * INDEX_K, Q))),
     )
     attn._qk_norms = MethodType(km.KimiFullAttention._qk_norms, attn)
+    attn._dsa_front_rows = MethodType(km.KimiFullAttention._dsa_front_rows, attn)
     return km, attn
 
 
@@ -80,9 +91,10 @@ def _front(km, attn, x, plan, monkeypatch):
     monkeypatch.setattr(
         km, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
     )
-    out = km.KimiFullAttention.dsa_front(attn, x)
+    positions = torch.arange(x.shape[0], device=x.device)
+    projected, q, kv = km.KimiFullAttention.dsa_front(attn, x, positions)
     torch.cuda.synchronize()
-    return out
+    return projected, q, kv, attn.indexer.index_q
 
 
 def _row_ulps(got, ref):

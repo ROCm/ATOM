@@ -179,26 +179,29 @@ maybe_dual_stream_split_forward_op = direct_register_custom_op(
 )
 
 
-# K3 sparse-MLA front: fused_qkv_a, the q_a/kv_a norms and the indexer's wq_b.
-# The registered KimiFullAttention exposes `dsa_front(hidden_states)` ->
-# (projected, q, kv, index_q), each [T, ...]; a row-parallel step computes
-# only the rank's rows, which only the op can see.
+# K3 sparse-MLA front: fused_qkv_a, the q_a/kv_a norms and the indexer (with
+# its wq_b). The registered KimiFullAttention exposes
+# `dsa_front(hidden_states, positions)` -> (projected, q, kv), each [T, ...];
+# a row-parallel step computes only the rank's rows, which only the op can see.
+# The indexer writes its module-owned cache and buffers, as its own ops do.
 
 
 def kimi_k3_dsa_front(
     hidden_states: torch.Tensor,
+    positions: torch.Tensor,
     layer_name: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
-    return self.dsa_front(hidden_states)
+    return self.dsa_front(hidden_states, positions)
 
 
 def _kimi_k3_dsa_front_fake(
     hidden_states: torch.Tensor,
+    positions: torch.Tensor,
     layer_name: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
@@ -207,7 +210,6 @@ def _kimi_k3_dsa_front_fake(
         hidden_states.new_empty(rows, sum(self.projection_split_sizes)),
         hidden_states.new_empty(rows, self.q_lora_rank),
         hidden_states.new_empty(rows, self.kv_lora_rank),
-        hidden_states.new_empty(rows, self.indexer.n_head * self.indexer.head_dim),
     )
 
 

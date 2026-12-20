@@ -8,6 +8,8 @@ weights live under ``language_model.*`` in the checkpoint, so this module keeps
 the same object hierarchy and skips the vision tower/projector tensors.
 """
 
+import functools
+import inspect
 import logging
 import math
 import weakref
@@ -223,6 +225,16 @@ def _kimi_packed_modules_mapping(config) -> dict[str, tuple[str, int]]:
         mapping[f"{prefix}indexer.wk"] = (f"{prefix}fused_qkv_a_proj", 2)
         mapping[f"{prefix}indexer.weights_proj"] = (f"{prefix}fused_qkv_a_proj", 3)
     return mapping
+
+
+@functools.cache
+def _takes_projected_q(forward) -> bool:
+    """Whether an indexer's instance ``forward`` (None: the class's own,
+    which does) takes ``projected_q``: a plugin's routing forward may not."""
+    if forward is None:
+        return True
+    params = inspect.signature(forward).parameters.values()
+    return any(p.name == "projected_q" or p.kind is p.VAR_KEYWORD for p in params)
 
 
 def _linear_into(layer, x: torch.Tensor, out: torch.Tensor) -> None:
@@ -1234,20 +1246,45 @@ class KimiFullAttention(nn.Module):
         return q, kv
 
     def dsa_front(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`kimi_k3_dsa_front`: ``fused_qkv_a``'s output, the normed q_a and
-        kv_a, and the indexer's ``wq_b`` of q_a, each over every row. On a
-        front row-parallel step (`DsaRowParallel.front`) they are this rank's
-        rows' -- and the index keys every row's; the other rows are undefined,
-        and nothing reads them."""
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`kimi_k3_dsa_front`: ``fused_qkv_a``'s output and the normed q_a and
+        kv_a, each over every row, with the indexer run on them. On a front
+        row-parallel step (`DsaRowParallel.front`) they are this rank's rows'
+        -- and the index keys every row's; the other rows are undefined, and
+        nothing reads them."""
+        projected, q, kv, index_q = self._dsa_front_rows(hidden_states)
+        sizes = self.projection_split_sizes
+        k_weights = torch.split(projected, sizes, dim=-1)[3:5]
+        # Here, not in the traced forward: a plugin may route the indexer
+        # through its own forward, which takes no `projected_q`.
+        if _takes_projected_q(vars(self.indexer).get("forward")):
+            self.indexer(
+                hidden_states,
+                q,
+                None,
+                positions,
+                projected_k_weights=k_weights,
+                projected_q=index_q,
+            )
+        else:
+            self.indexer(
+                hidden_states, q, None, positions, projected_k_weights=k_weights
+            )
+        return projected, q, kv
+
+    def _dsa_front_rows(self, hidden_states):
+        """`dsa_front`'s projections: ``(projected, q, kv, index_q)``;
+        ``index_q`` (the indexer's ``wq_b`` of q_a) is None for an indexer
+        forward that projects q itself."""
         q_end = self.q_lora_rank
         kv_end = q_end + self.kv_lora_rank
+        wq_b = _takes_projected_q(vars(self.indexer).get("forward"))
         plan = getattr(get_forward_context().attn_metadata, "dsa_row_parallel", None)
         if plan is None or not plan.front:
             projected = self.fused_qkv_a_proj(hidden_states)
             q, kv = self._qk_norms(projected[:, :q_end], projected[:, q_end:kv_end])
-            return projected, q, kv, self.indexer.wq_b(q)
+            return projected, q, kv, self.indexer.wq_b(q) if wq_b else None
 
         own = slice(plan.first, plan.end)
         rows = hidden_states.shape[0]
@@ -1264,6 +1301,8 @@ class KimiFullAttention(nn.Module):
         q = hidden_states.new_empty(rows, q_own.shape[1])
         kv = hidden_states.new_empty(rows, kv_own.shape[1])
         q[own], kv[own] = q_own, kv_own
+        if not wq_b:
+            return projected, q, kv, None
         index_q = hidden_states.new_empty(
             rows, self.indexer.n_head * self.indexer.head_dim
         )
@@ -1286,19 +1325,11 @@ class KimiFullAttention(nn.Module):
             hidden_states, hidden_states_scale = hidden_states
 
         if self.dsa_front_name is not None:
-            projected, q, kv, index_q = torch.ops.aiter.kimi_k3_dsa_front(
-                hidden_states, self.dsa_front_name
+            projected, q, kv = torch.ops.aiter.kimi_k3_dsa_front(
+                hidden_states, positions, self.dsa_front_name
             )
-            projected = torch.split(projected, self.projection_split_sizes, dim=-1)
-            self.indexer(
-                hidden_states,
-                q,
-                None,
-                positions,
-                projected_k_weights=(projected[3], projected[4]),
-                projected_q=index_q,
-            )
-            return hidden_states, hidden_states_scale, q, None, kv, projected[2]
+            k_rope = torch.split(projected, self.projection_split_sizes, dim=-1)[2]
+            return hidden_states, hidden_states_scale, q, None, kv, k_rope
 
         projected = torch.split(
             self.fused_qkv_a_proj(hidden_states, hidden_states_scale),
