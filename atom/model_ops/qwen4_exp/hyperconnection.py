@@ -207,13 +207,24 @@ class Qwen4ExpHyperConnection(nn.Module):
                 )
             )
 
+    # The hook refreshes the f32 norm copy where it is, so a weight cache
+    # `load` may run it again (`post_load_refusal`).
+    post_load_in_place = True
+
+    # The copy is made in the capture loop (`capture_cudagraph`), under
+    # inference mode, so only inference mode may write it in place.
+    @torch.inference_mode()
     def after_weight_update(self) -> None:
-        """A rollout weight sync rewrote the parameters in place: refresh the
-        f32 norm-weight copy in place too, since the captured MFMA mixes hold
-        its pointer. They read the `[down | inject]` and up weights from this
-        module, as the five-launch path does."""
-        if self._mfma is not None and self._mfma.hc_norm.weight is not None:
-            self._mfma.hc_norm.weight.copy_(self.hc_norm.weight.data)
+        """A rollout weight sync, or a weight cache daemon's load (`post_load`,
+        from `ModelRunner.weights_changed`), rewrote the parameters in place:
+        refresh the f32 norm-weight copy in place too, since the captured MFMA
+        mixes hold its pointer. They read the `[down | inject]` and up weights
+        from this module, as the five-launch path does."""
+        mfma = getattr(self, "_mfma", None)
+        if mfma is not None and mfma.hc_norm.weight is not None:
+            mfma.hc_norm.weight.copy_(self.hc_norm.weight.data)
+
+    post_load = after_weight_update
 
     def _use_mfma(self) -> bool:
         """`hc_mfma` covers the Qwen3.8-Flash-Next geometry in BF16 on gfx950.

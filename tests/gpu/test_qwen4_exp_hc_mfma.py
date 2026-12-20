@@ -25,6 +25,7 @@ def _hc(
     dtype=BF16,
     hc=HC,
     load=True,
+    eps=1e-6,
 ):
     from atom.model_ops import linear
     from atom.model_ops.qwen4_exp import hyperconnection
@@ -33,7 +34,7 @@ def _hc(
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
     torch.manual_seed(0)
     hc = hyperconnection.Qwen4ExpHyperConnection(
-        hidden, hc, lowrank, has_block_inject=inject, prefix=prefix
+        hidden, hc, lowrank, has_block_inject=inject, eps=eps, prefix=prefix
     ).to(device="cuda", dtype=dtype)
     with torch.no_grad():
         hc.hc_norm.weight.normal_(0, 0.1)
@@ -209,24 +210,49 @@ def test_mfma_mix_reads_the_module_weights_at_each_call(monkeypatch):
 
 
 def test_weight_update_refreshes_the_f32_norm_copy(monkeypatch):
-    """A rollout sync writes the parameters in place; the captured MFMA mixes
-    read the f32 norm copy by pointer, so the hook must refresh it in place."""
+    """A rollout sync (`after_weight_update`) or a weight cache daemon's load
+    (`post_load`) writes the parameters in place; the captured MFMA mixes read
+    the f32 norm copy by pointer, so the hook must refresh it in place, outside
+    the inference mode the capture loop made it under."""
+    from atom.model_loader.weight_cache.export import (
+        post_load_refusal,
+        run_post_load_hooks,
+    )
+
     hc = _hc(monkeypatch)
     assert hc._mfma.hc_norm.weight is None  # made by the first MFMA mix
     hc.after_weight_update()  # nothing to refresh yet
+    run_post_load_hooks(hc)
     _in_hipgraph(monkeypatch)
-    hc.mix_fused(*_inputs(4, True))
+    with torch.inference_mode():  # as `ModelRunner.capture_cudagraph`
+        hc.mix_fused(*_inputs(4, True))
     copy = hc._mfma.hc_norm.weight
+    assert copy.is_inference()
     ptr = copy.data_ptr()
-    with torch.no_grad():
-        hc.hc_norm.weight.normal_(0, 0.1)
-    hc.after_weight_update()
-    assert hc._mfma.hc_norm.weight.data_ptr() == ptr
-    torch.testing.assert_close(copy, hc.hc_norm.weight.float(), rtol=0, atol=0)
+    for refresh in (hc.after_weight_update, lambda: run_post_load_hooks(hc)):
+        with torch.no_grad():
+            hc.hc_norm.weight.normal_(0, 0.1)
+        refresh()
+        assert hc._mfma.hc_norm.weight.data_ptr() == ptr
+        torch.testing.assert_close(copy, hc.hc_norm.weight.float(), rtol=0, atol=0)
+    assert post_load_refusal(hc) is None  # a daemon load may go on
     # A sync also reaches every hyper-connection that built no MFMA weights.
     drafter = _hc(monkeypatch, prefix="mtp.hyper_connection_mixer")
     assert drafter._mfma is None
     drafter.after_weight_update()
+
+
+def test_an_epsilon_with_a_decimal_point_names_its_kernels(monkeypatch):
+    """`kernel_signature` renders eps 1e-4 as `0.0001`: the symbol is still
+    one `launcher` can name, and the mix runs."""
+    hc = _hc(monkeypatch, eps=1e-4)
+    calls = _spy(monkeypatch)
+    streams, pending = _inputs(4, True)
+    mixed, _ = hc.mix_fused(streams, pending)
+    assert len(calls) == 1
+    hc._mfma = None
+    ref, _ = hc.mix_fused(streams, pending)
+    torch.testing.assert_close(mixed, ref, atol=2e-2, rtol=2e-2)
 
 
 def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):

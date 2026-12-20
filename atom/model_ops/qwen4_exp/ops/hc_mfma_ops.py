@@ -34,8 +34,10 @@ CM_DEV = 16
 def kernel_symbol(stem, **params):
     """Kernel symbol that profilers demangle to ``atom::<stem>_<params>``. The
     amdhsa assembler rejects ``::`` in a symbol, so it is Itanium-mangled, as
-    aiter's ``_ZN5aiter...E`` kernels are."""
-    name = f"{stem}_{kernel_signature(**params)}"
+    aiter's ``_ZN5aiter...E`` kernels are. Any other non-word character
+    ``kernel_signature`` keeps (the ``.`` of ``e=1e-4``, rendered ``0.0001``)
+    becomes ``_`` too, so ``launcher`` can read the name back as one word."""
+    name = re.sub(r"\W", "_", f"{stem}_{kernel_signature(**params)}")
     return f"_ZN4atom{len(name)}{name}E"
 
 
