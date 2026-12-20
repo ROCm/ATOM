@@ -440,14 +440,23 @@ def test_unqualified_builder_keeps_existing_geometry(runtime, native, supported)
 
 
 def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
+    flags = SimpleNamespace(ATOM_MLA_DCP_DECODE_HEAD_SPLIT=False)
     floor = methods(
-        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, {"torch": torch}
+        stub_aiter_mla,
+        {"sparse_dcp_decode_template_min_rows"},
+        {"torch": torch, "envs": flags},
     )["sparse_dcp_decode_template_min_rows"]
     gfx950, gfx942 = SimpleNamespace(arch="gfx950"), SimpleNamespace(arch="gfx942")
     bf16, fp8 = torch.bfloat16, torch.float8_e4m3fn
     for heads in (96, 128):
         assert floor(gfx950, heads, bf16, bf16) == 32
+        assert floor(gfx950, heads, fp8, fp8) == 16
+    # The head split needs the template, so FP8 takes it from one row.
+    flags.ATOM_MLA_DCP_DECODE_HEAD_SPLIT = True
+    for heads in (96, 128):
+        assert floor(gfx950, heads, bf16, bf16) == 32
         assert floor(gfx950, heads, fp8, fp8) == 1
+    flags.ATOM_MLA_DCP_DECODE_HEAD_SPLIT = False
     for unqualified in (
         (gfx942, 96, bf16, bf16),
         (gfx950, 64, bf16, bf16),
@@ -470,7 +479,9 @@ def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
 
 def test_verify_template_floor_reads_the_captured_width(runtime):
     runtime["sparse_dcp_decode_template_min_rows"] = methods(
-        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, {"torch": torch}
+        stub_aiter_mla,
+        {"sparse_dcp_decode_template_min_rows"},
+        {"torch": torch, "envs": runtime["envs"]},
     )["sparse_dcp_decode_template_min_rows"]
     runtime["get_mla_decode_shape_support"] = lambda *a, **kw: SimpleNamespace(
         arch="gfx950", native=True, supported=True

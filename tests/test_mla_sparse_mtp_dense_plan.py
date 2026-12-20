@@ -3,7 +3,8 @@
 """A sparse MTP verify step plans the per-token `sparse_mtp_` work its sparse
 layers read; the dense plan next to it is read only by a dense MLA layer
 decoding under the target's metadata. With ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
-(on by default) the builder skips that plan when no such layer exists."""
+(off by default; the Kimi-K3.1 recipe sets it) the builder skips that plan when no such layer exists.
+"""
 
 from types import SimpleNamespace
 

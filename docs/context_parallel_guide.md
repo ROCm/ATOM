@@ -640,7 +640,8 @@ With an **fp8 Q and an fp8 KV cache**, aiter serves gqa=64 only from the
 Native sparse MLA / DSA **decode** and sparse MTP verify under DCP build one
 whole-row template per step on gfx950 when AITER confirms native support at 96
 or 128 gathered heads with BF16 or FP8 Q and KV, and the step has at least 32
-BF16 or 16 FP8 rows (`sparse_dcp_decode_template_min_rows`; a sparse verify
+BF16 or 16 FP8 rows, or any FP8 rows under `ATOM_MLA_DCP_DECODE_HEAD_SPLIT`,
+which needs the template (`sparse_dcp_decode_template_min_rows`; a sparse verify
 counts the width its CUDA graph captured, so replay keeps the captured plan
 kind). From those rows an indexer-owner layer measured faster per layer and a
 shared IndexShare layer at most 0.8 us slower

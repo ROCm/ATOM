@@ -129,6 +129,11 @@ python -m atom.entrypoints.openai_server \
   (bit-identical). On MI355X at TP8/DCP8 it cut 1.9 ms of GPU kernel time from
   a 128K + 2K-token prefill step, and 0.6 ms from a step without a cached
   prefix.
+- At TP > 1, set `ATOM_DSA_PREFILL_TOPK_SAMPLED=1`: a wide stable prefill
+  band (at least 384 rows over at least 81920 columns) selects its top-k
+  through AITER's sampled selector, with the one-block kernel's ids. On MI355X
+  (C48 launch, whole-context prefill + 16K new tokens) it cut 74 ms at 384K
+  context and 392 ms at 576K, and changed nothing at 0K.
 
 ## Validated scope
 

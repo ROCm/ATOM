@@ -93,10 +93,10 @@ def test_score_topk_asks_only_for_stable_one_row_items(
     assert [args[-1] for args in seen] == [sampled]
 
 
-def test_on_by_default(monkeypatch):
+def test_off_by_default(monkeypatch):
     from atom.utils import envs
 
     monkeypatch.delenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", raising=False)
-    assert envs.ATOM_DSA_PREFILL_TOPK_SAMPLED is True
-    monkeypatch.setenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "0")
     assert envs.ATOM_DSA_PREFILL_TOPK_SAMPLED is False
+    monkeypatch.setenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "1")
+    assert envs.ATOM_DSA_PREFILL_TOPK_SAMPLED is True

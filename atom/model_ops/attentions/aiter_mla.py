@@ -232,14 +232,16 @@ def sparse_dcp_decode_template_min_rows(support, heads, dtype_q, dtype_kv):
     rows an indexer-owner layer's patch plus whole-row attention beats its
     rebuild plus split attention. A shared IndexShare layer, whose baseline is
     attention alone, loses 3.8-5.5 us at 16 BF16 rows and at most 0.8 us from
-    32, so BF16 starts at 32. FP8 takes the template from one row: #3622's
-    16-row FP8 floor was measured at other step widths, and a Kimi-K3.1 B=1
-    MTP-7 step (8 rows) otherwise rebuilds 24 owner plans and pays split plus
-    reduce attention (ROCm/ATOM#4579).
+    32, so BF16 starts at 32; FP8 gains for both layer kinds from 16. Under
+    ATOM_MLA_DCP_DECODE_HEAD_SPLIT, which needs the template, FP8 takes it from
+    one row: a Kimi-K3.1 B=1 MTP-7 step (8 rows) otherwise rebuilds 24 owner
+    plans, pays split plus reduce attention and never splits its heads
+    (ROCm/ATOM#4579, -0.6 ms a step).
     """
     if support.arch != "gfx950" or heads not in (96, 128) or dtype_q != dtype_kv:
         return None
-    return {torch.bfloat16: 32, torch.float8_e4m3fn: 1}.get(dtype_q)
+    fp8 = 1 if envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT else 16
+    return {torch.bfloat16: 32, torch.float8_e4m3fn: fp8}.get(dtype_q)
 
 
 def _native_template_floor(heads, dtype_q, dtype_kv):
