@@ -363,7 +363,7 @@ def decode_woa_fp8_enabled(tp_size: int) -> bool:
 
 def projection_compile_factors(config) -> tuple[str, ...]:
     """Separate opt-in V4.1 TP4 projection graphs without changing other models' keys."""
-    model_type = getattr(config.hf_config, "model_type", None)
+    model_type = config.hf_config.model_type
     if model_type == "deepseek_v41_text" and decode_woa_fp8_enabled(
         config.tensor_parallel_size
     ):

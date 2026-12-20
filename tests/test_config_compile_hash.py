@@ -23,7 +23,7 @@ def _hash(**overrides):
         "enable_mixed_prefill_decode": False,
         "index_cache_dtype": None,
         "index_cache_layout": None,
-        "hf_config": SimpleNamespace(),
+        "hf_config": SimpleNamespace(model_type="llama"),
         "max_model_len": 4096,
         "max_num_seqs": 256,
         "max_num_batched_tokens": 16384,

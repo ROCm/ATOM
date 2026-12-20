@@ -45,7 +45,8 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # Native fused FP8 decode can share AITER tail plans on its step. The vLLM
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
-# Only native ATOM passes a step to _project_out for the decode GEMV.
+# The capture copy omits the step passed by the core forward. Eager plugins
+# can pass a step too, but the constructor enables the GEMV only in native ATOM.
 CORE_FORWARD_DIGEST = "3481d45234b5b6da"
 
 
