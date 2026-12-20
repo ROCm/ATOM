@@ -674,7 +674,16 @@ def _make_builder_cls():
                 )
                 self._sglang_decoder_replays = batch.decoder_replays
                 try:
-                    return super()._prepare(batch, running_bs, running_tokens, **kwargs)
+                    metadata, positions = super()._prepare(
+                        batch, running_bs, running_tokens, **kwargs
+                    )
+                    if kwargs.get("is_prefill") and not batch.is_dummy_run:
+                        from atom.plugin.sglang.attention_backend.deepseek_v41_short_index import (
+                            bind_short_prefill_indexer,
+                        )
+
+                        bind_short_prefill_indexer(metadata.step, self.geometry)
+                    return metadata, positions
                 finally:
                     self._sglang_decoder_replays = True
 
