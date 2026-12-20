@@ -110,13 +110,13 @@ run_point $RESULT_DIR/run.yaml > $RESULT_DIR/bench.log 2>&1
 
 ### 8K/1K 的 bench（所有模型共用）
 
-ATOM 的 `benchmark_serving`：随机数据，输入 8192、输出 1024，`--random-range-ratio 0.8`，请求数 `10 × CONC`，warmup `2 × CONC`（不计入结果），`--ignore-eos`。各模型那一节只给 `MODEL_PATH` 和 `PORT`。每卡吞吐按指南 §4.1 取 `total_token_throughput ÷ GPU 数`。
+ATOM 的 `benchmark_serving`：随机数据，输入 8192、输出 1024，`--random-range-ratio 0.8`，请求数 `10 × CONC`，warmup `2 × CONC`（不计入结果），`--ignore-eos`。各模型那一节只给 `MODEL_PATH` 和 `PORT`，要多用 prompt 时再给 `PROMPTS_PER_CONC`（请求数 = `PROMPTS_PER_CONC × CONC`，默认 10；目前只有 MiniMax-M3 的 c4 用）。每卡吞吐按指南 §4.1 取 `total_token_throughput ÷ GPU 数`。
 
 ```bash
 python3 -m atom.benchmarks.benchmark_serving \
   --model=$MODEL_PATH --backend=vllm --base-url=http://127.0.0.1:$PORT \
   --dataset-name=random --random-input-len=8192 --random-output-len=1024 --random-range-ratio=0.8 \
-  --max-concurrency=$CONC --num-prompts=$((CONC * 10)) --num-warmups=$((CONC * 2)) \
+  --max-concurrency=$CONC --num-prompts=$((CONC * ${PROMPTS_PER_CONC:-10})) --num-warmups=$((CONC * 2)) \
   --request-rate=inf --ignore-eos --trust-remote-code \
   --save-result --result-dir=$RESULT_DIR --result-filename=raw.json \
   --percentile-metrics="ttft,tpot,itl,e2el"
@@ -308,7 +308,9 @@ accuracy.csv 的 `num_fewshot` 写 `5`。
 
 ### bench
 
-按通用约定的 8K/1K 命令，`MODEL_PATH=/models/MiniMax-M3-MXFP4`，`PORT=8890`。
+按通用约定的 8K/1K 命令，`MODEL_PATH=/models/MiniMax-M3-MXFP4`，`PORT=8890`；**c4 设 `PROMPTS_PER_CONC=40`**（160 条 prompt），c64 照旧。
+
+EAGLE3 的接受率跟着 prompt 走。c4 只有 40 条 seed 0 的 prompt 时，镜像之间一点数值变化就能让这批 prompt 换一条生成路径，c4 吞吐跟着跳：2026-12-12 −10.5%，2026-12-19 +14.4%（接受率 55.4% → 60.3%），而 ITL P50 只变了 −1.4% 和 0%（5.79 → 5.71 → 5.71 ms）。2026-12-12 的复现里，同一个 12-12 镜像原样和去掉 ROCm/ATOM#3619 的 FP32 改动两个版本，seed 0–7 合并（320 条）后接受率只差 0.5 个点（65.48% 对 66.00%，`runs/20261212/minimax-m3/repro.md`），单看 seed 0 却是 56% 对 74%。用 160 条以后的第一场，c4 和之前 40 条的 c4 不能直接比，在 findings 里写明。
 
 结果 JSON 里的 `acceptance_rate` 是 server 启动以来的累计值（读的是 `/debug/mtp_stats`），会把 GSM8K 和前一个并发都算进去。要看单个并发的接受率，就在 bench 前后各读一次 `curl -s http://127.0.0.1:8890/debug/mtp_stats`，用 `total_accepted_tokens / total_draft_tokens` 的差值算。
 
@@ -678,16 +680,18 @@ few-shot 数写在 yaml 里，命令行不再给 `--num_fewshot`。1319 题在 6
 
 - 场景：MLPerf Endpoint；GPU：4（1 tray x 1P4G）
 - 并行：注意力 DP4（DP attention），MoE TP4（`perf.csv` 里记作 `dp4tp4`）；MTP，每步 3 个草稿 token，草稿层的 MoE 专家在线量化成 MXFP4；FP8 KV cache，block size 用默认的 16（镜像是 128，见下面的「2026-12-07 去掉 `--block-size 128`」）
-- MODEL_PATH：`/models/Qwen3.6-35B-A3B-MXFP4`；PORT：`8000`。权重是 `Qwen3.6-35B-A3B-MXFP4.tar.xz` 解出来的目录。SHA-256 和下面三个检查值取自 2026-11-22 那轮 sweep 的说明，写这份 recipe 时没有重算：
+- MODEL_PATH：`/models/Qwen3.6-35B-A3B-MXFP4`；PORT：`8000`。**权重用 `Qwen3.6-35B-A3B-BF16-MXFP4`**，挂到这个路径：AMD 内部的 checkpoint，不在 Hugging Face 上。它是 [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) @ `995ad96eacd98c81ed38be0c5b274b04031597b0` 用 AMD Quark 做的 MXFP4 训练后量化，只量化路由专家，其余都是 BF16 原值；做法记在目录里的 `QUANTIZATION.md`。负责人 Vinayak Gokhale（`vigokhal`），要拷贝找他。455-CI 的 GSM8K 从 2026-12-09 起、性能从 2026-12-13 起都用它（`455-CI-BKC-reference.md` §5.8）。检查值（2026-12-19 在 e15-07 上算的，不含 `.cache/` 下的下载记录）：
 
   ```bash
-  echo "63a4d90ce6fdb648f09bf0ea66489b66a91bf57321a408ecf871b6025660e90e  Qwen3.6-35B-A3B-MXFP4.tar.xz" | sha256sum -c
-  xz -T0 -dc Qwen3.6-35B-A3B-MXFP4.tar.xz | tar -x
-  find Qwen3.6-35B-A3B-MXFP4 -type f | wc -l    # 114
-  du -sb Qwen3.6-35B-A3B-MXFP4                   # 24629961488
+  cd Qwen3.6-35B-A3B-BF16-MXFP4
+  find . -type f -not -path './.cache/*' | wc -l                                       # 40：26 个 shard、13 个配置和 tokenizer 文件、QUANTIZATION.md
+  find . -type f -not -path './.cache/*' -printf '%s\n' | awk '{s+=$1} END {print s}'  # 24630680849
+  sha256sum model.safetensors.index.json   # 4b737f134b6f26dc0ab8e8df86235f4376d3a9905b1ffc6e7f309f953dd471be
   ```
 
-  `model.safetensors.index.json` 列的 42 个 shard 都要在。e15-07 上的 `/data/Qwen3.6-35B-A3B-MXFP4` 不是从这个 tar.xz 解出来的：它是 2026-11-06 用 `hf download` 下的（HF commit `95a723d08a9490559dae23d0cff1d9466213d989`，仓库名没有记录）。它的这三个检查值都对得上，其中 59 个文件是 `.cache/huggingface` 下的下载记录，但没有和 tar.xz 逐个文件比过。
+  `QUANTIZATION.md` 提到的 `checksums_bf16_mxfp4.sha256` 不在这个目录里。
+
+  **不要用名字相近的 `Qwen3.6-35B-A3B-MXFP4`**：e15-07 上的 `/data/Qwen3.6-35B-A3B-MXFP4` 是 2026-11-06 用 `hf download` 下的另一个 checkpoint（HF commit `95a723d08a9490559dae23d0cff1d9466213d989`，42 个 shard），这份 recipe 原来写的 `Qwen3.6-35B-A3B-MXFP4.tar.xz`（SHA-256 `63a4d90ce6fdb648f09bf0ea66489b66a91bf57321a408ecf871b6025660e90e`，114 个文件，24629961488 字节）的检查值也和它对得上。同一个 20261212 镜像上它的 GSM8K 是 0.8226 / 0.9151（BF16-MXFP4 是 0.8741 / 0.9447），c4 / c64 是 101.76 / 1137.80 tok/s/GPU，不能和历史数据比。
   `config.json` 的 architectures 是 `Qwen3_5MoeForConditionalGeneration`，这是对的：Qwen3.6 沿用 3.5 的模型类。不要用名字相近的 `Qwen3.6-35B-A3B-MXFP4-experts-MXFP8-gemm-lmhead`，那是另一个 checkpoint。
 
 命令取自 Qwen3.6 的 MLPerf 镜像 `rocm/fw-bringup-mlperf:gfx1250-atom-qwen-20261121`（ID `081131e3edff`）里 `/opt/qwen35/official/official_point.sh 64`，即 2026-11-22 那轮 sweep 的 c64 点；server 参数和环境变量是在不挂 GPU 的容器里截下来的（2026-12-04）。按 455-CI 的规矩改了这些，其余参数原样：
@@ -744,7 +748,7 @@ DP4 启动偶尔卡在 warmup（2026-12-05 e15-06 一次，2026-12-07 e15-07 一
 
 ### bench
 
-按通用约定的 MLPerf Endpoint 命令：`SERVED_NAME=/models/Qwen3.6-35B-A3B-MXFP4`，`TOKENIZER=<宿主机上的模型目录>/Qwen3.6-35B-A3B-MXFP4`，`SERVER=127.0.0.1:8000`。
+按通用约定的 MLPerf Endpoint 命令：`SERVED_NAME=/models/Qwen3.6-35B-A3B-MXFP4`，`TOKENIZER=<宿主机上 Qwen3.6-35B-A3B-BF16-MXFP4 的目录>`，`SERVER=127.0.0.1:8000`。
 
 ### 参考值
 
