@@ -53,8 +53,17 @@ class _Indexer(nn.Module):
         self.wq_b = wq_b
         self.calls = []
 
-    def forward(self, hidden_states, qr, qr_scale, positions, rotary_emb=None, *,
-                projected_k_weights=None, projected_q=None):  # fmt: skip
+    def forward(
+        self,
+        hidden_states,
+        qr,
+        qr_scale,
+        positions,
+        rotary_emb=None,
+        *,
+        projected_k_weights=None,
+        projected_q=None,
+    ):
         self.calls.append(("atom", qr, projected_k_weights, projected_q))
 
 
@@ -62,8 +71,15 @@ def _plugin_routed(module):
     """plugin_poc's mono DSA indexer binding: the module's forward replaced by
     one without ``projected_q``."""
 
-    def forward(hidden_states, qr, qr_scale, positions, rotary_emb=None, *,
-                projected_k_weights=None):  # fmt: skip
+    def forward(
+        hidden_states,
+        qr,
+        qr_scale,
+        positions,
+        rotary_emb=None,
+        *,
+        projected_k_weights=None,
+    ):
         module.calls.append(("plugin", qr, projected_k_weights, None))
 
     module.forward = forward
@@ -135,3 +151,19 @@ def test_the_op_runs_the_indexer_with_what_its_forward_takes(
         assert index_q is None  # the plugin's forward projects q itself
     else:
         assert _close(index_q[rows], q[rows] @ attn.indexer.wq_b.weight.T)
+
+
+def test_the_indexer_forward_passes_projected_q_only_when_given(modules, monkeypatch):
+    """GLM-5.3-Flash's ``forward_impl`` overrides take no ``projected_q``."""
+    with atom_without_aiter() as load:
+        v2 = load("atom.models.deepseek_v2")
+    monkeypatch.setattr(v2, "pcp_is_enabled", lambda: False)
+    calls = []
+
+    def forward_impl(*args, projected_k_weights=None):
+        calls.append(projected_k_weights)
+
+    v2.Indexer.forward(
+        SimpleNamespace(forward_impl=forward_impl), None, None, None, None
+    )
+    assert calls == [None]

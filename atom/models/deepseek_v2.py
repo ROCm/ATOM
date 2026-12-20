@@ -1769,7 +1769,8 @@ class Indexer(nn.Module):
             positions,
             rotary_emb,
             projected_k_weights=projected_k_weights,
-            projected_q=projected_q,
+            # Only when given: GLM-5.3-Flash's forward_impl overrides take no projected_q.
+            **({} if projected_q is None else {"projected_q": projected_q}),
         )
 
     def forward_impl(

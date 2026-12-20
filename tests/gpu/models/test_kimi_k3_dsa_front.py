@@ -49,8 +49,16 @@ class _Indexer:
     def __init__(self, wq_b):
         self.wq_b = wq_b
 
-    def __call__(self, hidden, qr, qr_scale, positions, *, projected_k_weights=None,
-                 projected_q=None):  # fmt: skip
+    def __call__(
+        self,
+        hidden,
+        qr,
+        qr_scale,
+        positions,
+        *,
+        projected_k_weights=None,
+        projected_q=None,
+    ):
         self.index_q = projected_q
 
 
