@@ -320,11 +320,10 @@ class Qwen4ExpHyperConnection(nn.Module):
         # call costs ~0.04 ms of host time; the first call of each token count
         # compiles its kernels or loads them from FlyDSL's disk cache.
         if (
-            getattr(self, "_mfma", None) is not None
+            self._mfma is not None
             and HC_MFMA_ROWS[0] <= hyper_input.shape[0] <= HC_MFMA_ROWS[1]
             and get_forward_context().in_hipgraph
-            and h_out is None
-            and mixed_out is None
+            and mixed_out is None  # not `mix_fused_rows`, which always passes it
             and hyper_input.is_contiguous()
             and self.input_mix_weight_up.weight.is_contiguous()
             and (

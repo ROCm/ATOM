@@ -252,6 +252,19 @@ def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):
     assert not calls
 
 
+def test_a_strided_up_weight_keeps_the_five_launch_path(monkeypatch):
+    """`hc_mfma` reads the up weight as dense [HC * HIDDEN, RANK] rows."""
+    hc = _hc(monkeypatch)
+    calls = _spy(monkeypatch)
+    up = hc.input_mix_weight_up.weight
+    padded = torch.zeros(up.shape[0], up.shape[1] + 64, dtype=BF16, device="cuda")
+    padded[:, : up.shape[1]] = up.data
+    up.data = padded[:, : up.shape[1]]
+    assert not up.is_contiguous()
+    hc.mix_fused(*_inputs(8, True))
+    assert not calls
+
+
 def test_eager_forwards_keep_the_five_launch_path(monkeypatch):
     """Outside the capture loop (an eager prefill extend of a few tokens)."""
     hc = _hc(monkeypatch)
