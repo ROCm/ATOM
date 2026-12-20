@@ -1,0 +1,46 @@
+slot  dword0      wg          grid                 WGs   first  kernel
+ 2341 0x00000001  128x1x1    65536x65537x2130772225 71497942686630400        at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunc
+ 2342 0x00000001  128x1x1    65536x65537x2130772225 71497942686630400        at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunc
+ 2343 0x00000001  128x1x1    65536x65537x2130772225 71497942686630400        at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::(anonymous
+ 2344 0x00000001  256x1x1    32768x65537x2130772225 17874485671657600        at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFlo
+ 2345 0x00000001  128x1x1    32x65544x2130772228 139659334912032        opus_gemm_gfx1250_4wave_wl_co_128x128x256x128_4x1_16x16x32_0x0x0_w2x2_c4x1_p3_v1024w1[kd]
+ 2346 0x00000001  128x1x1    16384x65537x2130772225 17874485671657600        _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EEEvPT0_PvPT
+ 2347 0x00000001  128x1x1    384x65537x2130772225 418933257929475        _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_128_BLOCK_N_128_BLOCK_K_64_NUM_BUFFERS_4_LAYOUT_TN_USE_ACT
+ 2348 0x00000001  32x8x1    1024x65537x2130772225 558637338861600        vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 0, (vllm::moe::SharedExpertScoringFunc)0>(
+ 2349 0x00000001  256x1x1    256x65537x2130772225 139644419309825        ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+ 2350 0x00000001  256x1x1    1x65537x2130772225 139644419309825        at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::n
+ 2351 0x00000001  256x1x1    2048x65537x2130772225 1117155354478600        moe_route_lds[kd]
+ 2352 0x00000001  512x1x1    256x65537x2130772225 139644419309825        moe_contiguous_psum_remap[kd]
+ 2353 0x00000001  256x1x1    528x65537x2130772225 418933257929475        at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::n
+ 2354 0x00000001  256x1x1    8192x65537x2130772225 4468621417914400        moe_token_multidest_quant_fusepre_k8_fd2048_r4_fp4_pk8_hidtdm4_quant[kd]
+ 2355 0x00000001  256x1x1    8444x65537x2130772225 4608265837224225        moe_scatter_preshuffle_scale_b64_r4_k4_g[kd]
+ 2356 0x00000001  128x1x1    16888x65537x2130772225 18433063348896900        mxfp4_tdm_fp4_t64x256x128_w1x4_b4_K2048_e256_act1_q1r4_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_d
+ 2357 0x00000001  64x1x1    135104x65537x2130772225 294789369163040575        mxfp4_tdm_fp4_t64x128x128_w1x2_b2_K256_e256_wpt1_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_demap64
+ 2358 0x00000001  256x1x1    65536x65537x2130772225 35748971343315200        moe_gather_reduce_bf16_d2048_tk8_sk1_v4_wf32_frlds[kd]
+ 2359 0x00000001  256x1x1    256x65537x2130772225 139644419309825        ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+ 2360 0x00000001  256x1x1    256x65537x2130772225 139644419309825        ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+ 2361 0x00000001  128x1x1    512x65537x2130772225 558577677239300        _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_256_BLOCK_K_64_NUM_BUFFERS_4_LAYOUT_TN_USE_ACTIV
+ 2362 0x00000001  64x1x1    16384x65537x2130772225 35748971343315200        _ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb0ELi3ENS_14ActAndM
+ 2363 0x00000001  128x1x1    512x65537x2130772225 558577677239300        _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_256_BLOCK_N_256_BLOCK_K_64_NUM_BUFFERS_3_LAYOUT_TN_USE_ACTIV
+ 2364 0x00000001  128x1x1    16x65537x2130772225 139644419309825        at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::sigmoid_ke
+ 2365 0x00000001  128x1x1    32768x65537x2130772225 35748971343315200        at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunc
+ 2366 0x00000001  256x1x1    16384x65537x2130772225 8937242835828800        at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul
+ 2367 0x00000001  128x1x1    16384x65537x2130772225 17874485671657600        _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EEEvPT0_PvPT
+ 2368 0x00000001  128x1x1    3072x65537x2130772225 3351466063435800        _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_256_BLOCK_N_256_BLOCK_K_64_NUM_BUFFERS_3_LAYOUT_TN_USE_ACTIV
+ 2369 0x00000001  128x1x1    128x65537x2130772225 139644419309825        _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_128_BLOCK_N_128_BLOCK_K_64_NUM_BUFFERS_4_LAYOUT_TN_USE_ACT
+ 2370 0x00000001  256x1x1    32768x65537x2130772225 17874485671657600        at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array<char*, 1ul> >(
+ 2371 0x00000001  256x1x1    32768x65537x2130772225 17874485671657600        at::native::vectorized_elementwise_kernel<8, at::native::(anonymous namespace)::pow_tensor_scalar_kernel_impl<
+ 2372 0x00000001  16x32x1    16384x65537x2130772225 4470735143961600        at::native::reduce_kernel<512, 1, at::native::ReduceOp<c10::BFloat16, at::native::MeanOps<c10::BFloat16, float
+ 2373 0x00000001  256x1x1    256x65537x2130772225 139644419309825        at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctorOnSelf_add<c10::BFloat16>, std::array<char
+ 2374 0x00000001  256x1x1    256x65537x2130772225 139644419309825        at::native::vectorized_elementwise_kernel<8, at::native::rsqrt_kernel_cuda(at::TensorIteratorBase&)::{lambda()
+ 2375 0x00000001  128x1x1    65536x65537x2130772225 71497942686630400        at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunc
+ 2376 0x00000001  128x1x1    65536x65537x2130772225 71497942686630400        at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunc
+ 2377 0x00000001  128x1x1    65536x65537x2130772225 71497942686630400        at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::native::(anonymous
+ 2378 0x00000001  256x1x1    32768x65537x2130772225 17874485671657600        at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFlo
+ 2379 0x00000001  128x1x1    32x65544x2130772228 139659334912032        opus_gemm_gfx1250_4wave_wl_co_128x128x256x128_4x1_16x16x32_0x0x0_w2x2_c4x1_p3_v1024w1[kd]
+ 2380 0x00000001  (no kernel symbol at 0x0: barrier or other packet)
+ 2381 0x00000001  128x1x1    16384x65537x2130772225 17874485671657600        _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EEEvPT0_PvPT
+ 2382 0x00000001  128x1x1    384x65537x2130772225 418933257929475        _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_128_BLOCK_N_128_BLOCK_K_64_NUM_BUFFERS_4_LAYOUT_TN_USE_ACT  <== lag XCC's next slot
+ 2383 0x03030b00  32x8x1    1024x65537x2130772225 558637338861600        vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 0, (vllm::moe::SharedExpertScoringFunc)0>(
+ 2384 0x03031500  256x1x1    256x65537x2130772225 139644419309825        ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+ 2385 0x03030b00  256x1x1    1x65537x2130772225 139644419309825        at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, at::n

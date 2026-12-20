@@ -1,0 +1,40 @@
+[Sat Dec 19 09:49:55 2026] workqueue: delayed_fput hogged CPU for >10000us 67 times, consider switching to WQ_UNBOUND
+[Sat Dec 19 10:03:33 2026] docker0: port 1(veth9946b50) entered blocking state
+[Sat Dec 19 10:03:33 2026] docker0: port 1(veth9946b50) entered disabled state
+[Sat Dec 19 10:03:33 2026] veth9946b50: entered allmulticast mode
+[Sat Dec 19 10:03:33 2026] veth9946b50: entered promiscuous mode
+[Sat Dec 19 10:03:33 2026] eth0: renamed from vethb204aad
+[Sat Dec 19 10:03:33 2026] docker0: port 1(veth9946b50) entered blocking state
+[Sat Dec 19 10:03:33 2026] docker0: port 1(veth9946b50) entered forwarding state
+[Sat Dec 19 10:03:33 2026] docker0: port 1(veth9946b50) entered disabled state
+[Sat Dec 19 10:03:33 2026] vethb204aad: renamed from eth0
+[Sat Dec 19 10:03:33 2026] docker0: port 1(veth9946b50) entered disabled state
+[Sat Dec 19 10:03:33 2026] veth9946b50 (unregistering): left allmulticast mode
+[Sat Dec 19 10:03:33 2026] veth9946b50 (unregistering): left promiscuous mode
+[Sat Dec 19 10:03:33 2026] docker0: port 1(veth9946b50) entered disabled state
+[Sat Dec 19 10:03:56 2026] docker0: port 1(veth5c403d4) entered blocking state
+[Sat Dec 19 10:03:56 2026] docker0: port 1(veth5c403d4) entered disabled state
+[Sat Dec 19 10:03:56 2026] veth5c403d4: entered allmulticast mode
+[Sat Dec 19 10:03:56 2026] veth5c403d4: entered promiscuous mode
+[Sat Dec 19 10:03:56 2026] eth0: renamed from vethac572bc
+[Sat Dec 19 10:03:56 2026] docker0: port 1(veth5c403d4) entered blocking state
+[Sat Dec 19 10:03:56 2026] docker0: port 1(veth5c403d4) entered forwarding state
+[Sat Dec 19 10:03:56 2026] docker0: port 1(veth5c403d4) entered disabled state
+[Sat Dec 19 10:03:56 2026] vethac572bc: renamed from eth0
+[Sat Dec 19 10:03:56 2026] docker0: port 1(veth5c403d4) entered disabled state
+[Sat Dec 19 10:03:56 2026] veth5c403d4 (unregistering): left allmulticast mode
+[Sat Dec 19 10:03:56 2026] veth5c403d4 (unregistering): left promiscuous mode
+[Sat Dec 19 10:03:56 2026] docker0: port 1(veth5c403d4) entered disabled state
+[Sat Dec 19 10:04:05 2026] docker0: port 1(vetha3288ba) entered blocking state
+[Sat Dec 19 10:04:05 2026] docker0: port 1(vetha3288ba) entered disabled state
+[Sat Dec 19 10:04:05 2026] vetha3288ba: entered allmulticast mode
+[Sat Dec 19 10:04:05 2026] vetha3288ba: entered promiscuous mode
+[Sat Dec 19 10:04:05 2026] eth0: renamed from vethdb133d5
+[Sat Dec 19 10:04:05 2026] docker0: port 1(vetha3288ba) entered blocking state
+[Sat Dec 19 10:04:05 2026] docker0: port 1(vetha3288ba) entered forwarding state
+[Sat Dec 19 10:04:05 2026] docker0: port 1(vetha3288ba) entered disabled state
+[Sat Dec 19 10:04:05 2026] vethdb133d5: renamed from eth0
+[Sat Dec 19 10:04:05 2026] docker0: port 1(vetha3288ba) entered disabled state
+[Sat Dec 19 10:04:05 2026] vetha3288ba (unregistering): left allmulticast mode
+[Sat Dec 19 10:04:05 2026] vetha3288ba (unregistering): left promiscuous mode
+[Sat Dec 19 10:04:05 2026] docker0: port 1(vetha3288ba) entered disabled state

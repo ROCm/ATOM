@@ -1,0 +1,18 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219",
+ "digest": "sha256:89f82197e77ae2c6f40a94af53fa03ef36b935e236d16cb4cd13156083ad8aee",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261216",
+ "atom": {
+  "commit": "09f0f52ccf2df4613d0f2b57f520c30ed9b04f08",
+  "date": "2026-12-18",
+  "title": "[BugFix][Profiling] Preserve GEMM metadata in eager Linear traces with out= (#4636)"
+ },
+ "aiter": {
+  "commit": "1c7856f86c54ffc2eabdd85d08d2db130b524799",
+  "date": "2026-12-19",
+  "title": "[FlyDSL] [MoE] [Bugfix] Give stage 1 only the padding columns its stage 2 skips (#7822)"
+ },
+ "dependency_changes": [
+  "flydsl 0.5.5 -> 0.6.0"
+ ]
+}

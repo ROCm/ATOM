@@ -1,0 +1,36 @@
+##### /mnt/data/qichu/ci455/runs/20261220/hang_s5/kfd_hqds_2.txt - 1024 compute-queue instances
+ instances with PROCESSING_MQD or QUANTUM_ACTIVE: 25
+  node 2 pipe/q 3/0 base 0xaf542000 inst 0 fetched=15676 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 2 pipe/q 3/0 base 0xaf542000 inst 1 fetched=15676 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 2 pipe/q 3/0 base 0xaf542000 inst 2 fetched=15676 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 2 pipe/q 3/0 base 0xaf542000 inst 3 fetched=15676 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 2 pipe/q 3/0 base 0xaf542000 inst 4 fetched=15676 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 2 pipe/q 3/0 base 0xaf542000 inst 5 fetched=15676 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 2 pipe/q 3/0 base 0xaf542000 inst 6 fetched=15676 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 2 pipe/q 3/0 base 0xaf542000 inst 7 fetched=15676 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 3 pipe/q 0/0 base 0x7f048000 inst 0 fetched=2701 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 3 pipe/q 0/0 base 0x7f048000 inst 1 fetched=2701 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 3 pipe/q 0/0 base 0x7f048000 inst 2 fetched=2701 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 3 pipe/q 0/0 base 0x7f048000 inst 3 fetched=2701 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 3 pipe/q 0/0 base 0x7f048000 inst 4 fetched=2701 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 3 pipe/q 0/0 base 0x7f048000 inst 5 fetched=2701 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 3 pipe/q 0/0 base 0x7f048000 inst 6 fetched=2701 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 3 pipe/q 0/0 base 0x7f048000 inst 7 fetched=2701 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 4 pipe/q 0/0 base 0xf85ee000 inst 1 fetched=2382 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x1
+  node 5 pipe/q 0/0 base 0xc64ac000 inst 0 fetched=2704 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 5 pipe/q 0/0 base 0xc64ac000 inst 1 fetched=2704 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 5 pipe/q 0/0 base 0xc64ac000 inst 2 fetched=2704 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 5 pipe/q 0/0 base 0xc64ac000 inst 3 fetched=2704 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 5 pipe/q 0/0 base 0xc64ac000 inst 4 fetched=2704 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 5 pipe/q 0/0 base 0xc64ac000 inst 5 fetched=2704 iq_active=0 quantum=0x80000111 mqd_ctl=0x1100 eop_events=1 aql_ctl=0x801
+  node 5 pipe/q 0/0 base 0xc64ac000 inst 6 fetched=2704 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+  node 5 pipe/q 0/0 base 0xc64ac000 inst 7 fetched=2704 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=1 aql_ctl=0x801
+ fetch disagreement: node 4 pipe/q 0/0 base 0xf85ee000
+    inst 0 fetched=2384 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=9 aql_ctl=0x1
+    inst 1 fetched=2382 iq_active=0 quantum=0x80000111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x1
+    inst 2 fetched=2384 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x21
+    inst 3 fetched=2384 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x21
+    inst 4 fetched=2383 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x21
+    inst 5 fetched=2383 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x21
+    inst 6 fetched=2383 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x21
+    inst 7 fetched=2383 iq_active=1 quantum=0x111 mqd_ctl=0x100 eop_events=0 aql_ctl=0x25

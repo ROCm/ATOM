@@ -1,0 +1,702 @@
+########## ATOM::DP1TP0 pid 441
+[New LWP 1898]
+[New LWP 1897]
+[New LWP 1896]
+[New LWP 1286]
+[New LWP 1279]
+[New LWP 1276]
+[New LWP 1273]
+[New LWP 1268]
+[New LWP 1266]
+[New LWP 1260]
+[New LWP 1256]
+[New LWP 1255]
+[New LWP 1247]
+[New LWP 1130]
+[New LWP 1124]
+[New LWP 1121]
+[New LWP 1117]
+[New LWP 1113]
+[New LWP 754]
+[New LWP 753]
+[New LWP 747]
+[New LWP 745]
+[New LWP 742]
+[New LWP 738]
+[New LWP 735]
+[New LWP 733]
+[New LWP 730]
+[New LWP 728]
+[New LWP 724]
+[New LWP 723]
+[New LWP 718]
+[New LWP 703]
+[New LWP 700]
+[New LWP 697]
+[New LWP 694]
+[New LWP 686]
+[New LWP 680]
+[New LWP 679]
+[New LWP 674]
+[New LWP 671]
+[New LWP 666]
+[New LWP 660]
+[New LWP 658]
+[New LWP 650]
+[New LWP 649]
+[New LWP 648]
+[New LWP 645]
+[New LWP 644]
+[New LWP 643]
+[New LWP 642]
+[New LWP 598]
+[New LWP 597]
+[New LWP 596]
+[New LWP 595]
+[New LWP 594]
+[New LWP 593]
+[New LWP 592]
+[New LWP 591]
+[New LWP 515]
+[New LWP 514]
+[New LWP 491]
+[New LWP 490]
+[New LWP 489]
+[New LWP 488]
+[New LWP 486]
+[New LWP 474]
+[New LWP 473]
+[New LWP 472]
+[New LWP 462]
+[New LWP 461]
+[New LWP 460]
+[New LWP 450]
+[New LWP 449]
+[New LWP 448]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+0x00007d17d8c803b2 in rocr::core::InterruptSignal::WaitRelaxed(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+=== info agents ===
+  Id State Target Id                  Architecture Device Name         Cores Threads Location 
+  1  A     AMDGPU Agent (GPUID 56179) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  2  A     AMDGPU Agent (GPUID 9367)  gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  3  A     AMDGPU Agent (GPUID 45514) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  4  A     AMDGPU Agent (GPUID 39772) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+
+=== info dispatches ===
+  Id   Target Id                         Grid        Cluster Workgroup Fence   Kernel Function 
+  1    AMDGPU Dispatch 2:2:1 (PKID 2407) [65536,1,1] -       [256,1,1] B|As|Rs ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) 
+
+=== info queues ===
+  Id   Target Id                Type         Read   Write  Size     Address            
+  1    AMDGPU Queue 2:1 (QID 5) DMA                        8388608  0x00007cd269e00000 
+  2    AMDGPU Queue 2:2 (QID 4) HSA          2407   3084   1048576  0x00007cd599400000 
+  3    AMDGPU Queue 2:3 (QID 3) HSA          3359   3359   1048576  0x00007cd5a8800000 
+  4    AMDGPU Queue 2:4 (QID 2) HSA          2483   2483   1048576  0x00007cd5b7c00000 
+  5    AMDGPU Queue 2:5 (QID 1) HSA          12871  12877  1048576  0x00007cd65c200000 
+  6    AMDGPU Queue 2:6 (QID 0) HSA          122    122    4096     0x00007d179c801000 
+
+=== main thread bt ===
+#0  0x00007d17d8c803b2 in rocr::core::InterruptSignal::WaitRelaxed(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#1  0x00007d17d8c80457 in rocr::core::InterruptSignal::WaitAcquire(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#2  0x00007d17d8c6fdb4 in rocr::HSA::hsa_signal_wait_scacquire(hsa_signal_s, hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#3  0x00007d17d8c2c52f in rocr::AMD::BlitKernel::SubmitLinearCopyCommand(void*, void const*, unsigned long) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#4  0x00007d17d8c65466 in rocr::(anonymous namespace)::RegionMemory::Freeze() () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#5  0x00007d17d8cea8e3 in rocr::amd::hsa::loader::ExecutableImpl::Freeze(char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#6  0x00007d17d8ce21c7 in rocr::amd::hsa::loader::AmdHsaCodeLoader::FreezeExecutable(rocr::amd::hsa::loader::Executable*, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#7  0x00007d17d8c7435c in rocr::HSA::hsa_executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#8  0x00007d17b265edb5 in rocprofiler::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#9  0x00007d17b26d52b6 in rocprofiler::pc_sampling::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#10 0x00007d17b26f9b56 in rocprofiler::thread_trace::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#11 0x00007d17d97413e3 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#12 0x00007d17d96d5af6 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#13 0x00007d17d9724c74 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#14 0x00007d17d92d9233 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#15 0x00007d17d92dd23a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#16 0x00007d17d9528b63 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#17 0x00007d17d94e980a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#18 0x00007d17d94ea17a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#19 0x00007d17d9601d23 in hipLaunchKernel () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#20 0x00007d1707307b9c in at::native::index_select_out_cuda(at::Tensor const&, long, at::Tensor const&, at::Tensor&)::{lambda()#2}::operator()() const () from /root/venv/rocm-venv/lib/python3.12/site-packages/torch/lib/libtorch_hip.so
+#21 0x00007d17072f58eb in at::native::index_select_out_cuda(at::Tensor const&, long, at::Tensor const&, at::Tensor&) () from /root/venv/rocm-venv/lib/python3.12/site-packages/torch/lib/libtorch_hip.so
+#22 0x00007d1707325005 in at::native::index_select_cuda(at::Tensor const&, long, at::Tensor const&) () from /root/venv/rocm-venv/lib/python3.12/site-packages/torch/lib/libtorch_hip.so
+#23 0x00007d17060feb13 in c10::impl::wrap_kernel_functor_unboxed_<c10::impl::detail::WrapFunctionIntoFunctor_<c10::CompileTimeFunctionPointer<at::Tensor (at::Tensor const&, long, at::Tensor const&), &at::(anonymous namespace)::(anonymous namespace)::wrapper_CUDA__index_select>, at::Tensor, c10::guts::typelist::typelist<at::Tensor const&, long, at::Tensor const&> >, at::Tensor (at::Tensor const&, long, at::Tensor const&)>::call(c10::OperatorKernel*, c10::DispatchKeySet, at::Tensor const&, long, at::Tensor const&) () from /root/venv/rocm-venv/lib/python3.12/site-packages/torch/lib/libtorch_hip.so
+#24 0x00007d1721fab23b in at::_ops::index_select::call(at::Tensor const&, long, at::Tensor const&) () from /root/venv/rocm-venv/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so
+#25 0x00007d172e467328 in torch::autograd::THPVariable_index_select(_object*, _object*, _object*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/torch/lib/libtorch_python.so
+#26 0x000000000058216f in ?? ()
+#27 0x000000000054b12c in PyObject_Call ()
+#28 0x00000000005db2ee in _PyEval_EvalFrameDefault ()
+#29 0x000000000054caed in ?? ()
+[Inferior 1 (process 441) detached]
+---------- waves (info threads)
+  76   AMDGPU Wave 2:2:1:1 (4,0,0)/0 "ncclDevKern-14a7"      0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  77   AMDGPU Wave 2:2:1:2 (4,0,0)/1 "ncclDevKern-14a7"      0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  78   AMDGPU Wave 2:2:1:3 (4,0,0)/2 "ncclDevKern-14a7"      0x00007cd5f85e1ea4 in readLL () at hipify/src/device/prims_ll.h:204
+  79   AMDGPU Wave 2:2:1:4 (4,0,0)/3 "ncclDevKern-14a7"      0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  80   AMDGPU Wave 2:2:1:5 (4,0,0)/4 "ncclDevKern-14a7"      0x00007cd5f85e1ea4 in readLL () at hipify/src/device/prims_ll.h:204
+  81   AMDGPU Wave 2:2:1:6 (4,0,0)/5 "ncclDevKern-14a7"      0x00007cd5f85e1ea4 in readLL () at hipify/src/device/prims_ll.h:204
+  82   AMDGPU Wave 2:2:1:7 (4,0,0)/6 "ncclDevKern-14a7"      0x00007cd5f85e1ea4 in readLL () at hipify/src/device/prims_ll.h:204
+  83   AMDGPU Wave 2:2:1:8 (4,0,0)/7 "ncclDevKern-14a7"      0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  84   AMDGPU Wave 2:2:1:9 (12,0,0)/0 "ncclDevKern-14a7"     0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  85   AMDGPU Wave 2:2:1:10 (12,0,0)/1 "ncclDevKern-14a7"    0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  86   AMDGPU Wave 2:2:1:11 (12,0,0)/2 "ncclDevKern-14a7"    0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  87   AMDGPU Wave 2:2:1:12 (12,0,0)/3 "ncclDevKern-14a7"    0x00007cd5f85e1e28 in checkAbort () at hipify/src/device/prims_ll.h:132
+  88   AMDGPU Wave 2:2:1:13 (12,0,0)/4 "ncclDevKern-14a7"    0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  89   AMDGPU Wave 2:2:1:14 (12,0,0)/5 "ncclDevKern-14a7"    0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  90   AMDGPU Wave 2:2:1:15 (12,0,0)/6 "ncclDevKern-14a7"    0x00007cd5f85e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  91   AMDGPU Wave 2:2:1:16 (12,0,0)/7 "ncclDevKern-14a7"    0x00007cd5f85e1e24 in checkAbort () at hipify/src/device/prims_ll.h:132
+  92   AMDGPU Wave 2:2:1:17 (20,0,0)/0 "ncclDevKern-14a7"    0x00007cd5f4bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  93   AMDGPU Wave 2:2:1:18 (20,0,0)/1 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  94   AMDGPU Wave 2:2:1:19 (20,0,0)/2 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  95   AMDGPU Wave 2:2:1:20 (20,0,0)/3 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  96   AMDGPU Wave 2:2:1:21 (20,0,0)/4 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  97   AMDGPU Wave 2:2:1:22 (20,0,0)/5 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  98   AMDGPU Wave 2:2:1:23 (20,0,0)/6 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  99   AMDGPU Wave 2:2:1:24 (20,0,0)/7 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  100  AMDGPU Wave 2:2:1:25 (28,0,0)/0 "ncclDevKern-14a7"    0x00007cd5f4bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  101  AMDGPU Wave 2:2:1:26 (28,0,0)/1 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  102  AMDGPU Wave 2:2:1:27 (28,0,0)/2 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  103  AMDGPU Wave 2:2:1:28 (28,0,0)/3 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  104  AMDGPU Wave 2:2:1:29 (28,0,0)/4 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  105  AMDGPU Wave 2:2:1:30 (28,0,0)/5 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  106  AMDGPU Wave 2:2:1:31 (28,0,0)/6 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  107  AMDGPU Wave 2:2:1:32 (28,0,0)/7 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  108  AMDGPU Wave 2:2:1:33 (36,0,0)/0 "ncclDevKern-14a7"    0x00007cd5f4bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  109  AMDGPU Wave 2:2:1:34 (36,0,0)/1 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  110  AMDGPU Wave 2:2:1:35 (36,0,0)/2 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  111  AMDGPU Wave 2:2:1:36 (36,0,0)/3 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  112  AMDGPU Wave 2:2:1:37 (36,0,0)/4 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  113  AMDGPU Wave 2:2:1:38 (36,0,0)/5 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  114  AMDGPU Wave 2:2:1:39 (36,0,0)/6 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  115  AMDGPU Wave 2:2:1:40 (36,0,0)/7 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  116  AMDGPU Wave 2:2:1:41 (44,0,0)/0 "ncclDevKern-14a7"    0x00007cd5f4bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  117  AMDGPU Wave 2:2:1:42 (44,0,0)/1 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  118  AMDGPU Wave 2:2:1:43 (44,0,0)/2 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  119  AMDGPU Wave 2:2:1:44 (44,0,0)/3 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  120  AMDGPU Wave 2:2:1:45 (44,0,0)/4 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  121  AMDGPU Wave 2:2:1:46 (44,0,0)/5 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  122  AMDGPU Wave 2:2:1:47 (44,0,0)/6 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  123  AMDGPU Wave 2:2:1:48 (44,0,0)/7 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  124  AMDGPU Wave 2:2:1:49 (52,0,0)/0 "ncclDevKern-14a7"    0x00007cd5f4bfafe0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  125  AMDGPU Wave 2:2:1:50 (52,0,0)/1 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  126  AMDGPU Wave 2:2:1:51 (52,0,0)/2 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  127  AMDGPU Wave 2:2:1:52 (52,0,0)/3 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  128  AMDGPU Wave 2:2:1:53 (52,0,0)/4 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  129  AMDGPU Wave 2:2:1:54 (52,0,0)/5 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  130  AMDGPU Wave 2:2:1:55 (52,0,0)/6 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  131  AMDGPU Wave 2:2:1:56 (52,0,0)/7 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  132  AMDGPU Wave 2:2:1:57 (60,0,0)/0 "ncclDevKern-14a7"    0x00007cd5f4bfafdc in loadStepValue () at hipify/src/device/prims_simple.h:125
+  133  AMDGPU Wave 2:2:1:58 (60,0,0)/1 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  134  AMDGPU Wave 2:2:1:59 (60,0,0)/2 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  135  AMDGPU Wave 2:2:1:60 (60,0,0)/3 "ncclDevKern-14a7"    0x00007cd5f4bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+########## ATOM::DP2TP0 pid 442
+[New LWP 1901]
+[New LWP 1900]
+[New LWP 1899]
+[New LWP 1295]
+[New LWP 1282]
+[New LWP 1275]
+[New LWP 1271]
+[New LWP 1265]
+[New LWP 1264]
+[New LWP 1259]
+[New LWP 1252]
+[New LWP 1251]
+[New LWP 1246]
+[New LWP 1128]
+[New LWP 1123]
+[New LWP 1118]
+[New LWP 1115]
+[New LWP 1114]
+[New LWP 756]
+[New LWP 755]
+[New LWP 746]
+[New LWP 743]
+[New LWP 740]
+[New LWP 737]
+[New LWP 734]
+[New LWP 731]
+[New LWP 729]
+[New LWP 726]
+[New LWP 722]
+[New LWP 720]
+[New LWP 717]
+[New LWP 692]
+[New LWP 691]
+[New LWP 690]
+[New LWP 689]
+[New LWP 685]
+[New LWP 678]
+[New LWP 677]
+[New LWP 670]
+[New LWP 669]
+[New LWP 665]
+[New LWP 661]
+[New LWP 657]
+[New LWP 654]
+[New LWP 653]
+[New LWP 646]
+[New LWP 637]
+[New LWP 636]
+[New LWP 635]
+[New LWP 634]
+[New LWP 613]
+[New LWP 612]
+[New LWP 611]
+[New LWP 610]
+[New LWP 609]
+[New LWP 608]
+[New LWP 607]
+[New LWP 606]
+[New LWP 517]
+[New LWP 516]
+[New LWP 495]
+[New LWP 494]
+[New LWP 493]
+[New LWP 492]
+[New LWP 487]
+[New LWP 477]
+[New LWP 476]
+[New LWP 475]
+[New LWP 465]
+[New LWP 464]
+[New LWP 463]
+[New LWP 453]
+[New LWP 452]
+[New LWP 451]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+0x00007771e376c7d3 in rocr::core::BusyWaitSignal::WaitRelaxed(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+=== info agents ===
+  Id State Target Id                  Architecture Device Name         Cores Threads Location 
+  1  A     AMDGPU Agent (GPUID 56179) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  2  A     AMDGPU Agent (GPUID 9367)  gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  3  A     AMDGPU Agent (GPUID 45514) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  4  A     AMDGPU Agent (GPUID 39772) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+
+=== info dispatches ===
+No dispatches are currently active.
+
+=== info queues ===
+  Id   Target Id                Type         Read   Write  Size     Address            
+  1    AMDGPU Queue 3:1 (QID 5) DMA                        8388608  0x0000772c74600000 
+  2    AMDGPU Queue 3:2 (QID 4) HSA          2407   3156   1048576  0x0000772fa3800000 
+  3    AMDGPU Queue 3:3 (QID 3) HSA          3359   3359   1048576  0x0000773059200000 
+  4    AMDGPU Queue 3:4 (QID 2) HSA          2219   2219   1048576  0x000077305a400000 
+  5    AMDGPU Queue 3:5 (QID 1) HSA          13125  13134  1048576  0x000077306c200000 
+  6    AMDGPU Queue 3:6 (QID 0) HSA          140    140    4096     0x0000777167b5a000 
+
+=== main thread bt ===
+#0  0x00007771e376c7d3 in rocr::core::BusyWaitSignal::WaitRelaxed(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#1  0x00007771e376c877 in rocr::core::BusyWaitSignal::WaitAcquire(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#2  0x00007771e376fdb4 in rocr::HSA::hsa_signal_wait_scacquire(hsa_signal_s, hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#3  0x00007771e423ac0a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#4  0x00007771e3dbdfe7 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#5  0x00007771e3dc6f55 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#6  0x00007771e40e98fb in hipEventSynchronize () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#7  0x00007771398655f0 in THCPEvent_synchronize(_object*, _object*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/torch/lib/libtorch_python.so
+#8  0x0000000000551591 in ?? ()
+#9  0x00000000005499b5 in PyObject_Vectorcall ()
+#10 0x00000000005d710f in _PyEval_EvalFrameDefault ()
+#11 0x000000000054a802 in _PyObject_Call_Prepend ()
+#12 0x000000000059e0ff in ?? ()
+#13 0x0000000000599bd3 in ?? ()
+#14 0x000000000054b12c in PyObject_Call ()
+#15 0x00000000005db2ee in _PyEval_EvalFrameDefault ()
+#16 0x000000000054a8ca in _PyObject_Call_Prepend ()
+#17 0x000000000059e0ff in ?? ()
+#18 0x0000000000599bd3 in ?? ()
+#19 0x000000000054b12c in PyObject_Call ()
+#20 0x00000000005db2ee in _PyEval_EvalFrameDefault ()
+#21 0x00000000005d55eb in PyEval_EvalCode ()
+#22 0x0000000000608733 in PyRun_StringFlags ()
+#23 0x00000000006b40de in PyRun_SimpleStringFlags ()
+#24 0x00000000006bcda1 in Py_RunMain ()
+#25 0x00000000006bc7bd in Py_BytesMain ()
+#26 0x00007771fb61d1ca in __libc_start_call_main (main=main@entry=0x5188c0, argc=argc@entry=4, argv=argv@entry=0x7fffb446fec8) at ../sysdeps/nptl/libc_start_call_main.h:58
+#27 0x00007771fb61d28b in __libc_start_main_impl (main=0x5188c0, argc=4, argv=0x7fffb446fec8, init=<optimized out>, fini=<optimized out>, rtld_fini=<optimized out>, stack_end=0x7fffb446feb8) at ../csu/libc-start.c:360
+#28 0x0000000000657a05 in _start ()
+[Inferior 1 (process 442) detached]
+---------- waves (info threads)
+########## ATOM::DP3TP0 pid 443
+[New LWP 1895]
+[New LWP 1894]
+[New LWP 1893]
+[New LWP 1289]
+[New LWP 1281]
+[New LWP 1274]
+[New LWP 1272]
+[New LWP 1269]
+[New LWP 1267]
+[New LWP 1258]
+[New LWP 1253]
+[New LWP 1250]
+[New LWP 1248]
+[New LWP 1127]
+[New LWP 1126]
+[New LWP 1119]
+[New LWP 1116]
+[New LWP 1111]
+[New LWP 750]
+[New LWP 749]
+[New LWP 748]
+[New LWP 744]
+[New LWP 741]
+[New LWP 739]
+[New LWP 736]
+[New LWP 732]
+[New LWP 727]
+[New LWP 725]
+[New LWP 721]
+[New LWP 719]
+[New LWP 716]
+[New LWP 702]
+[New LWP 699]
+[New LWP 695]
+[New LWP 693]
+[New LWP 687]
+[New LWP 683]
+[New LWP 681]
+[New LWP 675]
+[New LWP 672]
+[New LWP 668]
+[New LWP 664]
+[New LWP 662]
+[New LWP 656]
+[New LWP 651]
+[New LWP 633]
+[New LWP 632]
+[New LWP 631]
+[New LWP 630]
+[New LWP 629]
+[New LWP 583]
+[New LWP 582]
+[New LWP 581]
+[New LWP 580]
+[New LWP 579]
+[New LWP 578]
+[New LWP 577]
+[New LWP 576]
+[New LWP 511]
+[New LWP 510]
+[New LWP 485]
+[New LWP 484]
+[New LWP 483]
+[New LWP 482]
+[New LWP 481]
+[New LWP 471]
+[New LWP 470]
+[New LWP 469]
+[New LWP 459]
+[New LWP 458]
+[New LWP 457]
+[New LWP 447]
+[New LWP 446]
+[New LWP 445]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+0x000070820d092352 in rocr::core::InterruptSignal::WaitRelaxed(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+=== info agents ===
+  Id State Target Id                  Architecture Device Name         Cores Threads Location 
+  1  A     AMDGPU Agent (GPUID 56179) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  2  A     AMDGPU Agent (GPUID 9367)  gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  3  A     AMDGPU Agent (GPUID 45514) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  4  A     AMDGPU Agent (GPUID 39772) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+
+=== info dispatches ===
+  Id   Target Id                         Grid        Cluster Workgroup Fence   Kernel Function 
+  1    AMDGPU Dispatch 4:2:1 (PKID 2084) [65536,1,1] -       [256,1,1] B|As|Rs ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) 
+
+=== info queues ===
+  Id   Target Id                Type         Read   Write  Size     Address            
+  1    AMDGPU Queue 4:1 (QID 5) DMA                        8388608  0x0000703c65e00000 
+  2    AMDGPU Queue 4:2 (QID 4) HSA          2084   2794   1048576  0x000070407d600000 
+  3    AMDGPU Queue 4:3 (QID 3) HSA          3487   3487   1048576  0x000070407e800000 
+  4    AMDGPU Queue 4:4 (QID 2) HSA          2547   2547   1048576  0x000070407fa00000 
+  5    AMDGPU Queue 4:5 (QID 1) HSA          13382  13388  1048576  0x0000704089200000 
+  6    AMDGPU Queue 4:6 (QID 0) HSA          138    138    4096     0x00007081334cd000 
+
+=== main thread bt ===
+#0  0x000070820d092352 in rocr::core::InterruptSignal::WaitRelaxed(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#1  0x000070820d092457 in rocr::core::InterruptSignal::WaitAcquire(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#2  0x000070820d081db4 in rocr::HSA::hsa_signal_wait_scacquire(hsa_signal_s, hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#3  0x000070820d03e52f in rocr::AMD::BlitKernel::SubmitLinearCopyCommand(void*, void const*, unsigned long) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#4  0x000070820d077466 in rocr::(anonymous namespace)::RegionMemory::Freeze() () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#5  0x000070820d0fc8e3 in rocr::amd::hsa::loader::ExecutableImpl::Freeze(char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#6  0x000070820d0f41c7 in rocr::amd::hsa::loader::AmdHsaCodeLoader::FreezeExecutable(rocr::amd::hsa::loader::Executable*, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#7  0x000070820d08635c in rocr::HSA::hsa_executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#8  0x00007081e6a69db5 in rocprofiler::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#9  0x00007081e6ae02b6 in rocprofiler::pc_sampling::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#10 0x00007081e6b04b56 in rocprofiler::thread_trace::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#11 0x000070820db533e3 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#12 0x000070820dae7af6 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#13 0x000070820db36c74 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#14 0x000070820d6eb233 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#15 0x000070820d6ef23a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#16 0x000070820d93ab63 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#17 0x000070820d8fb80a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#18 0x000070820d8fc17a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#19 0x000070820da13d23 in hipLaunchKernel () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#20 0x0000704089830642 in void aiter::CustomAllreduce::dispatchReduceScatter<std::bfloat16_t>(ihipStream_t*, std::bfloat16_t*, std::bfloat16_t*, int, int, int, aiter::ReduceScatterSplitDim) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#21 0x000070408981f696 in aiter::_reduce_scatter(long, void*, void*, int, int, int, aiter::ReduceScatterSplitDim, AiterDtype) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#22 0x000070408981f2ba in aiter::reduce_scatter(long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#23 0x00007040898d6603 in void pybind11::detail::function_ref<void (long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>::callback_fn<void (*)(long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>(long, long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#24 0x00007040898d6512 in void pybind11::detail::argument_loader<long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long>::call_impl<void, pybind11::detail::function_ref<void (long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>&, 0ul, 1ul, 2ul, 3ul, 4ul, 5ul, 6ul, 7ul, 8ul, pybind11::detail::void_type>(pybind11::detail::function_ref<void (long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>&, std::integer_sequence<unsigned long, 0ul, 1ul, 2ul, 3ul, 4ul, 5ul, 6ul, 7ul, 8ul>, pybind11::detail::void_type&&) && () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#25 0x00007040898d5fa8 in pybind11::handle pybind11::cpp_function::call_impl<void, pybind11::detail::void_type, pybind11::detail::argument_loader<long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long>, long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long>(pybind11::detail::function_call&, pybind11::detail::function_ref<void (long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#26 0x00007040898b8390 in pybind11::cpp_function::dispatcher(_object*, _object* const*, unsigned long, _object*) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#27 0x0000000000581fed in ?? ()
+#28 0x00000000005db2ee in _PyEval_EvalFrameDefault ()
+#29 0x00000000005499b5 in PyObject_Vectorcall ()
+[Inferior 1 (process 443) detached]
+---------- waves (info threads)
+  76   AMDGPU Wave 4:2:1:1 (4,0,0)/0 "ncclDevKern-14a7"      0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  77   AMDGPU Wave 4:2:1:2 (4,0,0)/1 "ncclDevKern-14a7"      0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  78   AMDGPU Wave 4:2:1:3 (4,0,0)/2 "ncclDevKern-14a7"      0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  79   AMDGPU Wave 4:2:1:4 (4,0,0)/3 "ncclDevKern-14a7"      0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  80   AMDGPU Wave 4:2:1:5 (4,0,0)/4 "ncclDevKern-14a7"      0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  81   AMDGPU Wave 4:2:1:6 (4,0,0)/5 "ncclDevKern-14a7"      0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  82   AMDGPU Wave 4:2:1:7 (4,0,0)/6 "ncclDevKern-14a7"      0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  83   AMDGPU Wave 4:2:1:8 (4,0,0)/7 "ncclDevKern-14a7"      loadLLLineB128 () at hipify/src/device/prims_ll.h:100
+  84   AMDGPU Wave 4:2:1:9 (12,0,0)/0 "ncclDevKern-14a7"     0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  85   AMDGPU Wave 4:2:1:10 (12,0,0)/1 "ncclDevKern-14a7"    0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  86   AMDGPU Wave 4:2:1:11 (12,0,0)/2 "ncclDevKern-14a7"    0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  87   AMDGPU Wave 4:2:1:12 (12,0,0)/3 "ncclDevKern-14a7"    0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  88   AMDGPU Wave 4:2:1:13 (12,0,0)/4 "ncclDevKern-14a7"    0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  89   AMDGPU Wave 4:2:1:14 (12,0,0)/5 "ncclDevKern-14a7"    0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  90   AMDGPU Wave 4:2:1:15 (12,0,0)/6 "ncclDevKern-14a7"    0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  91   AMDGPU Wave 4:2:1:16 (12,0,0)/7 "ncclDevKern-14a7"    0x00007040285e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  92   AMDGPU Wave 4:2:1:17 (20,0,0)/0 "ncclDevKern-14a7"    0x0000704024bfafe0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  93   AMDGPU Wave 4:2:1:18 (20,0,0)/1 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  94   AMDGPU Wave 4:2:1:19 (20,0,0)/2 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  95   AMDGPU Wave 4:2:1:20 (20,0,0)/3 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  96   AMDGPU Wave 4:2:1:21 (20,0,0)/4 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  97   AMDGPU Wave 4:2:1:22 (20,0,0)/5 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  98   AMDGPU Wave 4:2:1:23 (20,0,0)/6 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  99   AMDGPU Wave 4:2:1:24 (20,0,0)/7 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  100  AMDGPU Wave 4:2:1:25 (28,0,0)/0 "ncclDevKern-14a7"    0x0000704024bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  101  AMDGPU Wave 4:2:1:26 (28,0,0)/1 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  102  AMDGPU Wave 4:2:1:27 (28,0,0)/2 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  103  AMDGPU Wave 4:2:1:28 (28,0,0)/3 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  104  AMDGPU Wave 4:2:1:29 (28,0,0)/4 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  105  AMDGPU Wave 4:2:1:30 (28,0,0)/5 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  106  AMDGPU Wave 4:2:1:31 (28,0,0)/6 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  107  AMDGPU Wave 4:2:1:32 (28,0,0)/7 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  108  AMDGPU Wave 4:2:1:33 (36,0,0)/0 "ncclDevKern-14a7"    0x0000704024bfafe0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  109  AMDGPU Wave 4:2:1:34 (36,0,0)/1 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  110  AMDGPU Wave 4:2:1:35 (36,0,0)/2 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  111  AMDGPU Wave 4:2:1:36 (36,0,0)/3 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  112  AMDGPU Wave 4:2:1:37 (36,0,0)/4 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  113  AMDGPU Wave 4:2:1:38 (36,0,0)/5 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  114  AMDGPU Wave 4:2:1:39 (36,0,0)/6 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  115  AMDGPU Wave 4:2:1:40 (36,0,0)/7 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  116  AMDGPU Wave 4:2:1:41 (44,0,0)/0 "ncclDevKern-14a7"    0x0000704024bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  117  AMDGPU Wave 4:2:1:42 (44,0,0)/1 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  118  AMDGPU Wave 4:2:1:43 (44,0,0)/2 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  119  AMDGPU Wave 4:2:1:44 (44,0,0)/3 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  120  AMDGPU Wave 4:2:1:45 (44,0,0)/4 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  121  AMDGPU Wave 4:2:1:46 (44,0,0)/5 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  122  AMDGPU Wave 4:2:1:47 (44,0,0)/6 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  123  AMDGPU Wave 4:2:1:48 (44,0,0)/7 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  124  AMDGPU Wave 4:2:1:49 (52,0,0)/0 "ncclDevKern-14a7"    0x0000704024bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  125  AMDGPU Wave 4:2:1:50 (52,0,0)/1 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  126  AMDGPU Wave 4:2:1:51 (52,0,0)/2 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  127  AMDGPU Wave 4:2:1:52 (52,0,0)/3 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  128  AMDGPU Wave 4:2:1:53 (52,0,0)/4 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  129  AMDGPU Wave 4:2:1:54 (52,0,0)/5 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  130  AMDGPU Wave 4:2:1:55 (52,0,0)/6 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  131  AMDGPU Wave 4:2:1:56 (52,0,0)/7 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  132  AMDGPU Wave 4:2:1:57 (60,0,0)/0 "ncclDevKern-14a7"    0x0000704024bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  133  AMDGPU Wave 4:2:1:58 (60,0,0)/1 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  134  AMDGPU Wave 4:2:1:59 (60,0,0)/2 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  135  AMDGPU Wave 4:2:1:60 (60,0,0)/3 "ncclDevKern-14a7"    0x0000704024bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+########## ATOM::DP0TP0 pid 444
+[New LWP 1904]
+[New LWP 1903]
+[New LWP 1902]
+[New LWP 1305]
+[New LWP 1280]
+[New LWP 1278]
+[New LWP 1277]
+[New LWP 1263]
+[New LWP 1262]
+[New LWP 1261]
+[New LWP 1257]
+[New LWP 1254]
+[New LWP 1249]
+[New LWP 1129]
+[New LWP 1125]
+[New LWP 1122]
+[New LWP 1120]
+[New LWP 1112]
+[New LWP 752]
+[New LWP 751]
+[New LWP 715]
+[New LWP 714]
+[New LWP 713]
+[New LWP 712]
+[New LWP 711]
+[New LWP 710]
+[New LWP 709]
+[New LWP 708]
+[New LWP 707]
+[New LWP 706]
+[New LWP 705]
+[New LWP 704]
+[New LWP 701]
+[New LWP 698]
+[New LWP 696]
+[New LWP 688]
+[New LWP 684]
+[New LWP 682]
+[New LWP 676]
+[New LWP 673]
+[New LWP 667]
+[New LWP 663]
+[New LWP 659]
+[New LWP 655]
+[New LWP 652]
+[New LWP 647]
+[New LWP 641]
+[New LWP 640]
+[New LWP 639]
+[New LWP 638]
+[New LWP 628]
+[New LWP 627]
+[New LWP 626]
+[New LWP 625]
+[New LWP 624]
+[New LWP 623]
+[New LWP 622]
+[New LWP 621]
+[New LWP 533]
+[New LWP 532]
+[New LWP 500]
+[New LWP 499]
+[New LWP 498]
+[New LWP 497]
+[New LWP 496]
+[New LWP 480]
+[New LWP 479]
+[New LWP 478]
+[New LWP 468]
+[New LWP 467]
+[New LWP 466]
+[New LWP 456]
+[New LWP 455]
+[New LWP 454]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+0x000075df30ac6399 in rocr::core::InterruptSignal::WaitRelaxed(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+=== info agents ===
+  Id State Target Id                  Architecture Device Name         Cores Threads Location 
+  1  A     AMDGPU Agent (GPUID 56179) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  2  A     AMDGPU Agent (GPUID 9367)  gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  3  A     AMDGPU Agent (GPUID 45514) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+  4  A     AMDGPU Agent (GPUID 39772) gfx1250      Device 1002:75c1.00 1024  16384   0000:01:00.0 
+
+=== info dispatches ===
+  Id   Target Id                          Grid        Cluster Workgroup Fence   Kernel Function 
+  1    AMDGPU Dispatch 1:5:1 (PKID 13979) [65536,1,1] -       [256,1,1] B|As|Rs ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) 
+
+=== info queues ===
+  Id   Target Id                Type         Read   Write  Size     Address            
+  1    AMDGPU Queue 1:1 (QID 5) DMA                        8388608  0x0000759989e00000 
+  2    AMDGPU Queue 1:2 (QID 4) HSA          1734   1740   1048576  0x0000759d9d000000 
+  3    AMDGPU Queue 1:3 (QID 3) HSA          3487   3487   1048576  0x0000759d9e200000 
+  4    AMDGPU Queue 1:4 (QID 2) HSA          2291   2291   1048576  0x0000759d9f400000 
+  5    AMDGPU Queue 1:5 (QID 1) HSA          13979  14689  1048576  0x0000759dac200000 
+  6    AMDGPU Queue 1:6 (QID 0) HSA          138    138    4096     0x000075def4603000 
+
+=== main thread bt ===
+#0  0x000075df30ac6399 in rocr::core::InterruptSignal::WaitRelaxed(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#1  0x000075df30ac6457 in rocr::core::InterruptSignal::WaitAcquire(hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#2  0x000075df30ab5db4 in rocr::HSA::hsa_signal_wait_scacquire(hsa_signal_s, hsa_signal_condition_t, long, unsigned long, hsa_wait_state_t) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#3  0x000075df30a7252f in rocr::AMD::BlitKernel::SubmitLinearCopyCommand(void*, void const*, unsigned long) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#4  0x000075df30aab466 in rocr::(anonymous namespace)::RegionMemory::Freeze() () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#5  0x000075df30b308e3 in rocr::amd::hsa::loader::ExecutableImpl::Freeze(char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#6  0x000075df30b281c7 in rocr::amd::hsa::loader::AmdHsaCodeLoader::FreezeExecutable(rocr::amd::hsa::loader::Executable*, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#7  0x000075df30aba35c in rocr::HSA::hsa_executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libhsa-runtime64.so.1
+#8  0x000075df0a49ddb5 in rocprofiler::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#9  0x000075df0a5142b6 in rocprofiler::pc_sampling::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#10 0x000075df0a538b56 in rocprofiler::thread_trace::code_object::(anonymous namespace)::executable_freeze(hsa_executable_s, char const*) () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/librocprofiler-sdk.so.1
+#11 0x000075df315873e3 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#12 0x000075df3151baf6 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#13 0x000075df3156ac74 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#14 0x000075df3111f233 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#15 0x000075df3112323a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#16 0x000075df3136eb63 in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#17 0x000075df3132f80a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#18 0x000075df3133017a in ?? () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#19 0x000075df31447d23 in hipLaunchKernel () from /root/venv/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/libamdhip64.so.7
+#20 0x0000759dad02f642 in void aiter::CustomAllreduce::dispatchReduceScatter<std::bfloat16_t>(ihipStream_t*, std::bfloat16_t*, std::bfloat16_t*, int, int, int, aiter::ReduceScatterSplitDim) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#21 0x0000759dad01e696 in aiter::_reduce_scatter(long, void*, void*, int, int, int, aiter::ReduceScatterSplitDim, AiterDtype) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#22 0x0000759dad01e2ba in aiter::reduce_scatter(long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#23 0x0000759dad0d5603 in void pybind11::detail::function_ref<void (long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>::callback_fn<void (*)(long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>(long, long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#24 0x0000759dad0d5512 in void pybind11::detail::argument_loader<long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long>::call_impl<void, pybind11::detail::function_ref<void (long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>&, 0ul, 1ul, 2ul, 3ul, 4ul, 5ul, 6ul, 7ul, 8ul, pybind11::detail::void_type>(pybind11::detail::function_ref<void (long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>&, std::integer_sequence<unsigned long, 0ul, 1ul, 2ul, 3ul, 4ul, 5ul, 6ul, 7ul, 8ul>, pybind11::detail::void_type&&) && () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#25 0x0000759dad0d4fa8 in pybind11::handle pybind11::cpp_function::call_impl<void, pybind11::detail::void_type, pybind11::detail::argument_loader<long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long>, long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long>(pybind11::detail::function_call&, pybind11::detail::function_ref<void (long, aiter_tensor_t const&, aiter_tensor_t const&, long, long, long, long, long, long)>) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#26 0x0000759dad0b7390 in pybind11::cpp_function::dispatcher(_object*, _object* const*, unsigned long, _object*) () from /app/aiter/aiter/jit/module_custom_all_reduce_gfx1250.so
+#27 0x0000000000581fed in ?? ()
+#28 0x00000000005db2ee in _PyEval_EvalFrameDefault ()
+#29 0x00000000005499b5 in PyObject_Vectorcall ()
+[Inferior 1 (process 444) detached]
+---------- waves (info threads)
+  76   AMDGPU Wave 1:5:1:1 (1,0,0)/0 "ncclDevKern-14a7"      0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  77   AMDGPU Wave 1:5:1:2 (1,0,0)/1 "ncclDevKern-14a7"      0x0000759d485e1dfc in loadLLLineB128 () at hipify/src/device/prims_ll.h:100
+  78   AMDGPU Wave 1:5:1:3 (1,0,0)/2 "ncclDevKern-14a7"      0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  79   AMDGPU Wave 1:5:1:4 (1,0,0)/3 "ncclDevKern-14a7"      0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  80   AMDGPU Wave 1:5:1:5 (1,0,0)/4 "ncclDevKern-14a7"      0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  81   AMDGPU Wave 1:5:1:6 (1,0,0)/5 "ncclDevKern-14a7"      0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  82   AMDGPU Wave 1:5:1:7 (1,0,0)/6 "ncclDevKern-14a7"      0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  83   AMDGPU Wave 1:5:1:8 (1,0,0)/7 "ncclDevKern-14a7"      0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  84   AMDGPU Wave 1:5:1:9 (9,0,0)/0 "ncclDevKern-14a7"      0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  85   AMDGPU Wave 1:5:1:10 (9,0,0)/1 "ncclDevKern-14a7"     0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  86   AMDGPU Wave 1:5:1:11 (9,0,0)/2 "ncclDevKern-14a7"     0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  87   AMDGPU Wave 1:5:1:12 (9,0,0)/3 "ncclDevKern-14a7"     0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  88   AMDGPU Wave 1:5:1:13 (9,0,0)/4 "ncclDevKern-14a7"     0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  89   AMDGPU Wave 1:5:1:14 (9,0,0)/5 "ncclDevKern-14a7"     0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  90   AMDGPU Wave 1:5:1:15 (9,0,0)/6 "ncclDevKern-14a7"     0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  91   AMDGPU Wave 1:5:1:16 (9,0,0)/7 "ncclDevKern-14a7"     0x0000759d485e1e94 in readLL () at hipify/src/device/prims_ll.h:204
+  92   AMDGPU Wave 1:5:1:17 (17,0,0)/0 "ncclDevKern-14a7"    0x0000759d44bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  93   AMDGPU Wave 1:5:1:18 (17,0,0)/1 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  94   AMDGPU Wave 1:5:1:19 (17,0,0)/2 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  95   AMDGPU Wave 1:5:1:20 (17,0,0)/3 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  96   AMDGPU Wave 1:5:1:21 (17,0,0)/4 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  97   AMDGPU Wave 1:5:1:22 (17,0,0)/5 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  98   AMDGPU Wave 1:5:1:23 (17,0,0)/6 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  99   AMDGPU Wave 1:5:1:24 (17,0,0)/7 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  100  AMDGPU Wave 1:5:1:25 (25,0,0)/0 "ncclDevKern-14a7"    0x0000759d44bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  101  AMDGPU Wave 1:5:1:26 (25,0,0)/1 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  102  AMDGPU Wave 1:5:1:27 (25,0,0)/2 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  103  AMDGPU Wave 1:5:1:28 (25,0,0)/3 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  104  AMDGPU Wave 1:5:1:29 (25,0,0)/4 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  105  AMDGPU Wave 1:5:1:30 (25,0,0)/5 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  106  AMDGPU Wave 1:5:1:31 (25,0,0)/6 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  107  AMDGPU Wave 1:5:1:32 (25,0,0)/7 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  108  AMDGPU Wave 1:5:1:33 (33,0,0)/0 "ncclDevKern-14a7"    0x0000759d44bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  109  AMDGPU Wave 1:5:1:34 (33,0,0)/1 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  110  AMDGPU Wave 1:5:1:35 (33,0,0)/2 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  111  AMDGPU Wave 1:5:1:36 (33,0,0)/3 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  112  AMDGPU Wave 1:5:1:37 (33,0,0)/4 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  113  AMDGPU Wave 1:5:1:38 (33,0,0)/5 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  114  AMDGPU Wave 1:5:1:39 (33,0,0)/6 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  115  AMDGPU Wave 1:5:1:40 (33,0,0)/7 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  116  AMDGPU Wave 1:5:1:41 (41,0,0)/0 "ncclDevKern-14a7"    0x0000759d44bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  117  AMDGPU Wave 1:5:1:42 (41,0,0)/1 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  118  AMDGPU Wave 1:5:1:43 (41,0,0)/2 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  119  AMDGPU Wave 1:5:1:44 (41,0,0)/3 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  120  AMDGPU Wave 1:5:1:45 (41,0,0)/4 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  121  AMDGPU Wave 1:5:1:46 (41,0,0)/5 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  122  AMDGPU Wave 1:5:1:47 (41,0,0)/6 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  123  AMDGPU Wave 1:5:1:48 (41,0,0)/7 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  124  AMDGPU Wave 1:5:1:49 (49,0,0)/0 "ncclDevKern-14a7"    0x0000759d44bfaff0 in loadStepValue () at hipify/src/device/prims_simple.h:125
+  125  AMDGPU Wave 1:5:1:50 (49,0,0)/1 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  126  AMDGPU Wave 1:5:1:51 (49,0,0)/2 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  127  AMDGPU Wave 1:5:1:52 (49,0,0)/3 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  128  AMDGPU Wave 1:5:1:53 (49,0,0)/4 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  129  AMDGPU Wave 1:5:1:54 (49,0,0)/5 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  130  AMDGPU Wave 1:5:1:55 (49,0,0)/6 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  131  AMDGPU Wave 1:5:1:56 (49,0,0)/7 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  132  AMDGPU Wave 1:5:1:57 (57,0,0)/0 "ncclDevKern-14a7"    0x0000759d44bfaf80 in waitPeer<1, 1, 1, 1, 0, 1> () at hipify/src/device/prims_simple.h:140
+  133  AMDGPU Wave 1:5:1:58 (57,0,0)/1 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  134  AMDGPU Wave 1:5:1:59 (57,0,0)/2 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69
+  135  AMDGPU Wave 1:5:1:60 (57,0,0)/3 "ncclDevKern-14a7"    0x0000759d44bfb55c in barrier () at hipify/src/device/prims_simple.h:69

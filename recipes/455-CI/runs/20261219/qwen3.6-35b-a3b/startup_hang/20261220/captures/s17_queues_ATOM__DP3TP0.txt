@@ -1,0 +1,421 @@
+=== queue 4:2 4) read 1752 write 1761 (9 pending), ring 0x7aaf78200000, slots 1728..1762
+    1728 0x00000001 WGs 1       void (anonymous namespace)::elementwise_kernel_with_index_grid_stride<int, at::native::arange_cuda_o
+    1729 0x00000001 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1u
+    1730 0x00000001 (no kernel at 0x0)
+    1731 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1732 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1733 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1734 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1735 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1736 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1737 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1738 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1739 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1740 0x00000001 (no kernel at 0x0)
+    1741 0x00000001 (no kernel at 0x0)
+    1742 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1743 0x00000001 (no kernel at 0x0)
+    1744 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1745 0x00000001 (no kernel at 0x0)
+    1746 0x00000001 (no kernel at 0x0)
+    1747 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    1748 0x00000001 (no kernel at 0x0)
+    1749 0x00000001 (no kernel at 0x0)
+    1750 0x00000001 (no kernel at 0x0)
+    1751 0x00000001 (no kernel at 0x0)
+    1752 0x00000003 BARRIER_AND deps ['0x7aeff33d2b00'] compl 0x7aeff33d0780  <== read
+    1753 0x01030b00 WGs 1       __amd_rocclr_copyBuffer.kd
+    1754 0x00001503 BARRIER_AND deps [] compl 0x7aeff33cd880
+    1755 0x00000103 BARRIER_AND deps ['0x7aeff33d2b00'] compl 0x7aeff33d0700
+    1756 0x01030b00 WGs 1       __amd_rocclr_copyBuffer.kd
+    1757 0x00001503 BARRIER_AND deps [] compl 0x7aeff33cd980
+    1758 0x00000103 BARRIER_AND deps ['0x7aeff33cf300'] compl 0x7aeff33d1880
+    1759 0x01030b00 WGs 1       __amd_rocclr_copyBuffer.kd
+    1760 0x00001503 BARRIER_AND deps [] compl 0x7aeff33cda80
+    1761 0x00000001 (no kernel at 0x0)  <== write
+    1762 0x00000001 (no kernel at 0x0)
+=== queue 4:3 3) read 3479 write 3479 (0 pending), ring 0x7aaf79400000, slots 3455..3480
+    3455 0x00000001 (no kernel at 0x0)
+    3456 0x00000001 WGs 256     __amd_rocclr_fillBufferUnAligned.kd
+    3457 0x00000001 (no kernel at 0x0)
+    3458 0x00000001 WGs 256     __amd_rocclr_fillBufferUnAligned.kd
+    3459 0x00000001 (no kernel at 0x0)
+    3460 0x00000001 WGs 25      __amd_rocclr_fillBufferUnAligned.kd
+    3461 0x00000001 (no kernel at 0x0)
+    3462 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    3463 0x00000001 (no kernel at 0x0)
+    3464 0x00000001 WGs 13      __amd_rocclr_fillBufferUnAligned.kd
+    3465 0x00000001 WGs 2       __amd_rocclr_fillBufferUnAligned.kd
+    3466 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    3467 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    3468 0x00000001 WGs 256     __amd_rocclr_fillBufferUnAligned.kd
+    3469 0x00000001 (no kernel at 0x0)
+    3470 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    3471 0x00000001 (no kernel at 0x0)
+    3472 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    3473 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    3474 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    3475 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    3476 0x00000001 (no kernel at 0x0)
+    3477 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    3478 0x00000001 (no kernel at 0x0)
+    3479 0x00000001 (no kernel at 0x0)  <== read
+    3480 0x00000001 (no kernel at 0x0)
+=== queue 4:4 2) read 13657 write 13934 (277 pending), ring 0x7aaf7a600000, slots 13633..13935
+   13633 0x00000001 WGs 160     __amd_rocclr_copyBuffer.kd
+   13634 0x00000001 WGs 40      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13635 0x00000001 WGs 160     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_16_BLOCK_N_32_BLOCK_K_256_NUM_BUFFERS_5_LAYOUT_TN_
+   13636 0x00000001 WGs 80      _ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb0ELi3ENS
+   13637 0x00000001 WGs 64      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_2_LAYOUT_T
+   13638 0x00000001 WGs 1       void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13639 0x00000001 WGs 160     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13640 0x00000001 WGs 80      void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::a
+   13641 0x00000001 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13642 0x00000001 WGs 192     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_64_BLOCK_K_128_NUM_BUFFERS_4_LAYOUT_TN
+   13643 0x00000001 WGs 2       _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13644 0x00000001 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array
+   13645 0x00000001 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::(anonymous namespace)::pow_tensor_scal
+   13646 0x00000001 WGs 80      void at::native::reduce_kernel<512, 1, at::native::ReduceOp<c10::BFloat16, at::native::MeanOps<c10::
+   13647 0x00000001 WGs 2       void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctorOnSelf_add<c10::BFloat16>, 
+   13648 0x00000001 WGs 2       void at::native::vectorized_elementwise_kernel<8, at::native::rsqrt_kernel_cuda(at::TensorIteratorBa
+   13649 0x00000001 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13650 0x00000001 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13651 0x00000001 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13652 0x00000001 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13653 0x00000001 WGs 192     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_4_LAYOUT_T
+   13654 0x00000001 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13655 0x00000001 WGs 10      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13656 0x00000001 WGs 5       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 0, (vllm::moe::SharedExpert
+   13657 0x03031500 WGs 163     ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]  <== read
+   13658 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1u
+   13659 0x03030b00 WGs 10      moe_route_lds[kd]
+   13660 0x03030b00 WGs 256     moe_contiguous_psum_remap[kd]
+   13661 0x03030b00 WGs 40      moe_token_multidest_quant_k8_fd2048_r1_fp4_pk8_scpk_ks8[kd]
+   13662 0x03030b00 WGs 656     mxfp4_tdm_fp4_t32x256x512_w2x2_b2_K2048_e256_act1_q1r2_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13663 0x03030b00 WGs 1312    mxfp4_tdm_fp4_t32x512x128_w1x2_b2_K256_e256_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13664 0x03030b00 WGs 320     moe_gather_reduce_bf16_d2048_tk8_sk1_v4_wf32_frlds[kd]
+   13665 0x01030b00 WGs 160     __amd_rocclr_copyBuffer.kd
+   13666 0x03030b00 WGs 40      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13667 0x03030b00 WGs 160     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_16_BLOCK_N_32_BLOCK_K_256_NUM_BUFFERS_5_LAYOUT_TN_
+   13668 0x03030b00 WGs 80      _ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb0ELi3ENS
+   13669 0x03030b00 WGs 64      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_2_LAYOUT_T
+   13670 0x03030b00 WGs 1       void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13671 0x03030b00 WGs 160     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13672 0x03030b00 WGs 80      void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::a
+   13673 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13674 0x03030b00 WGs 144     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_64_BLOCK_K_64_NUM_BUFFERS_6_LAYOUT_TN_
+   13675 0x03030b00 WGs 1440    _fused_qk_norm_single_kernel.kd
+   13676 0x03030b00 WGs 1440    _mrope_qk_kernel.kd
+   13677 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13678 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13679 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_4_LAYOUT_T
+   13680 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13681 0x03030b00 WGs 10      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13682 0x03030b00 WGs 5       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 0, (vllm::moe::SharedExpert
+   13683 0x03031500 WGs 163     ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13684 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1u
+   13685 0x03030b00 WGs 10      moe_route_lds[kd]
+   13686 0x03030b00 WGs 256     moe_contiguous_psum_remap[kd]
+   13687 0x03030b00 WGs 40      moe_token_multidest_quant_k8_fd2048_r1_fp4_pk8_scpk_ks8[kd]
+   13688 0x03030b00 WGs 656     mxfp4_tdm_fp4_t32x256x512_w2x2_b2_K2048_e256_act1_q1r2_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13689 0x03030b00 WGs 1312    mxfp4_tdm_fp4_t32x512x128_w1x2_b2_K256_e256_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13690 0x03030b00 WGs 320     moe_gather_reduce_bf16_d2048_tk8_sk1_v4_wf32_frlds[kd]
+   13691 0x01030b00 WGs 160     __amd_rocclr_copyBuffer.kd
+   13692 0x03030b00 WGs 40      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13693 0x03030b00 WGs 160     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_16_BLOCK_N_32_BLOCK_K_256_NUM_BUFFERS_5_LAYOUT_TN_
+   13694 0x03030b00 WGs 80      _ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb0ELi3ENS
+   13695 0x03030b00 WGs 64      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_2_LAYOUT_T
+   13696 0x03030b00 WGs 1       void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13697 0x03030b00 WGs 160     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13698 0x03030b00 WGs 80      void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::a
+   13699 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13700 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_64_BLOCK_K_128_NUM_BUFFERS_4_LAYOUT_TN
+   13701 0x03030b00 WGs 2       _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13702 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array
+   13703 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::(anonymous namespace)::pow_tensor_scal
+   13704 0x03030b00 WGs 80      void at::native::reduce_kernel<512, 1, at::native::ReduceOp<c10::BFloat16, at::native::MeanOps<c10::
+   13705 0x03030b00 WGs 2       void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctorOnSelf_add<c10::BFloat16>, 
+   13706 0x03030b00 WGs 2       void at::native::vectorized_elementwise_kernel<8, at::native::rsqrt_kernel_cuda(at::TensorIteratorBa
+   13707 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13708 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13709 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13710 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13711 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_4_LAYOUT_T
+   13712 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13713 0x03030b00 WGs 10      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13714 0x03030b00 WGs 5       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 0, (vllm::moe::SharedExpert
+   13715 0x03031500 WGs 163     ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13716 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1u
+   13717 0x03030b00 WGs 10      moe_route_lds[kd]
+   13718 0x03030b00 WGs 256     moe_contiguous_psum_remap[kd]
+   13719 0x03030b00 WGs 40      moe_token_multidest_quant_k8_fd2048_r1_fp4_pk8_scpk_ks8[kd]
+   13720 0x03030b00 WGs 656     mxfp4_tdm_fp4_t32x256x512_w2x2_b2_K2048_e256_act1_q1r2_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13721 0x03030b00 WGs 1312    mxfp4_tdm_fp4_t32x512x128_w1x2_b2_K256_e256_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13722 0x03030b00 WGs 320     moe_gather_reduce_bf16_d2048_tk8_sk1_v4_wf32_frlds[kd]
+   13723 0x01030b00 WGs 160     __amd_rocclr_copyBuffer.kd
+   13724 0x03030b00 WGs 40      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13725 0x03030b00 WGs 160     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_16_BLOCK_N_32_BLOCK_K_256_NUM_BUFFERS_5_LAYOUT_TN_
+   13726 0x03030b00 WGs 80      _ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb0ELi3ENS
+   13727 0x03030b00 WGs 64      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_2_LAYOUT_T
+   13728 0x03030b00 WGs 1       void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13729 0x03030b00 WGs 160     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13730 0x03030b00 WGs 80      void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::a
+   13731 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13732 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_64_BLOCK_K_128_NUM_BUFFERS_4_LAYOUT_TN
+   13733 0x03030b00 WGs 2       _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13734 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array
+   13735 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::(anonymous namespace)::pow_tensor_scal
+   13736 0x03030b00 WGs 80      void at::native::reduce_kernel<512, 1, at::native::ReduceOp<c10::BFloat16, at::native::MeanOps<c10::
+   13737 0x03030b00 WGs 2       void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctorOnSelf_add<c10::BFloat16>, 
+   13738 0x03030b00 WGs 2       void at::native::vectorized_elementwise_kernel<8, at::native::rsqrt_kernel_cuda(at::TensorIteratorBa
+   13739 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13740 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13741 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13742 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13743 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_4_LAYOUT_T
+   13744 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13745 0x03030b00 WGs 10      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13746 0x03030b00 WGs 5       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 0, (vllm::moe::SharedExpert
+   13747 0x03031500 WGs 163     ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13748 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1u
+   13749 0x03030b00 WGs 10      moe_route_lds[kd]
+   13750 0x03030b00 WGs 256     moe_contiguous_psum_remap[kd]
+   13751 0x03030b00 WGs 40      moe_token_multidest_quant_k8_fd2048_r1_fp4_pk8_scpk_ks8[kd]
+   13752 0x03030b00 WGs 656     mxfp4_tdm_fp4_t32x256x512_w2x2_b2_K2048_e256_act1_q1r2_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13753 0x03030b00 WGs 1312    mxfp4_tdm_fp4_t32x512x128_w1x2_b2_K256_e256_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13754 0x03030b00 WGs 320     moe_gather_reduce_bf16_d2048_tk8_sk1_v4_wf32_frlds[kd]
+   13755 0x01030b00 WGs 160     __amd_rocclr_copyBuffer.kd
+   13756 0x03030b00 WGs 40      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13757 0x03030b00 WGs 160     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_16_BLOCK_N_32_BLOCK_K_256_NUM_BUFFERS_5_LAYOUT_TN_
+   13758 0x03030b00 WGs 80      _ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb0ELi3ENS
+   13759 0x03030b00 WGs 64      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_2_LAYOUT_T
+   13760 0x03030b00 WGs 1       void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13761 0x03030b00 WGs 160     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13762 0x03030b00 WGs 80      void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::a
+   13763 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13764 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_64_BLOCK_K_128_NUM_BUFFERS_4_LAYOUT_TN
+   13765 0x03030b00 WGs 2       _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13766 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>, std::array
+   13767 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::(anonymous namespace)::pow_tensor_scal
+   13768 0x03030b00 WGs 80      void at::native::reduce_kernel<512, 1, at::native::ReduceOp<c10::BFloat16, at::native::MeanOps<c10::
+   13769 0x03030b00 WGs 2       void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctorOnSelf_add<c10::BFloat16>, 
+   13770 0x03030b00 WGs 2       void at::native::vectorized_elementwise_kernel<8, at::native::rsqrt_kernel_cuda(at::TensorIteratorBa
+   13771 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13772 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13773 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13774 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13775 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_4_LAYOUT_T
+   13776 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13777 0x03030b00 WGs 10      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13778 0x03030b00 WGs 5       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 0, (vllm::moe::SharedExpert
+   13779 0x03031500 WGs 163     ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13780 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1u
+   13781 0x03030b00 WGs 10      moe_route_lds[kd]
+   13782 0x03030b00 WGs 256     moe_contiguous_psum_remap[kd]
+   13783 0x03030b00 WGs 40      moe_token_multidest_quant_k8_fd2048_r1_fp4_pk8_scpk_ks8[kd]
+   13784 0x03030b00 WGs 656     mxfp4_tdm_fp4_t32x256x512_w2x2_b2_K2048_e256_act1_q1r2_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13785 0x03030b00 WGs 1312    mxfp4_tdm_fp4_t32x512x128_w1x2_b2_K256_e256_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13786 0x03030b00 WGs 320     moe_gather_reduce_bf16_d2048_tk8_sk1_v4_wf32_frlds[kd]
+   13787 0x01030b00 WGs 160     __amd_rocclr_copyBuffer.kd
+   13788 0x03030b00 WGs 40      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13789 0x03030b00 WGs 160     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_16_BLOCK_N_32_BLOCK_K_256_NUM_BUFFERS_5_LAYOUT_TN_
+   13790 0x03030b00 WGs 80      _ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb0ELi3ENS
+   13791 0x03030b00 WGs 64      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_2_LAYOUT_T
+   13792 0x03030b00 WGs 1       void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13793 0x03030b00 WGs 160     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13794 0x03030b00 WGs 80      void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::a
+   13795 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13796 0x03030b00 WGs 144     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_64_BLOCK_K_64_NUM_BUFFERS_6_LAYOUT_TN_
+   13797 0x03030b00 WGs 1440    _fused_qk_norm_single_kernel.kd
+   13798 0x03030b00 WGs 1440    _mrope_qk_kernel.kd
+   13799 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13800 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13801 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_4_LAYOUT_T
+   13802 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13803 0x03030b00 WGs 10      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13804 0x03030b00 WGs 5       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 0, (vllm::moe::SharedExpert
+   13805 0x03031500 WGs 163     ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13806 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1u
+   13807 0x03030b00 WGs 10      moe_route_lds[kd]
+   13808 0x03030b00 WGs 256     moe_contiguous_psum_remap[kd]
+   13809 0x03030b00 WGs 40      moe_token_multidest_quant_k8_fd2048_r1_fp4_pk8_scpk_ks8[kd]
+   13810 0x03030b00 WGs 656     mxfp4_tdm_fp4_t32x256x512_w2x2_b2_K2048_e256_act1_q1r2_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13811 0x03030b00 WGs 1312    mxfp4_tdm_fp4_t32x512x128_w1x2_b2_K256_e256_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13812 0x03030b00 WGs 320     moe_gather_reduce_bf16_d2048_tk8_sk1_v4_wf32_frlds[kd]
+   13813 0x01030b00 WGs 160     __amd_rocclr_copyBuffer.kd
+   13814 0x03030b00 WGs 40      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13815 0x03030b00 WGs 160     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_16_BLOCK_N_32_BLOCK_K_256_NUM_BUFFERS_5_LAYOUT_TN_
+   13816 0x03030b00 WGs 80      _ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb0ELi3ENS
+   13817 0x03030b00 WGs 64      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_2_LAYOUT_T
+   13818 0x03030b00 WGs 1       void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13819 0x03030b00 WGs 160     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13820 0x03030b00 WGs 80      void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::a
+   13821 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13822 0x03030b00 WGs 970     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_256_BLOCK_K_64_NUM_BUFFERS_4_LAYOUT_TN
+   13823 0x03030b00 WGs 60      void at::native::vectorized_gather_kernel<16, long>(char*, char*, long*, int, long, long, long, long
+   13824 0x03030b00 WGs 2048    void at::native::(anonymous namespace)::distribution_elementwise_grid_stride_kernel<float, 4, at::na
+   13825 0x03030b00 WGs 2048    void at::native::(anonymous namespace)::distribution_elementwise_grid_stride_kernel<float, 4, at::na
+   13826 0x03030b00 WGs 1280    void aiter::spec_verify_pick_split_kernel<std::bfloat16_t, 64, 4, 4>(std::bfloat16_t const*, float c
+   13827 0x03030b00 WGs 80      aiter::spec_verify_pick_finish_kernel(float const*, int const*, int const*, int*, int*, int, int, fl
+   13828 0x03030b00 WGs 20      rejection_greedy_sample_kernel[kd]
+   13829 0x00001503 BARRIER_AND deps [] compl 0x7aeff33d2b00
+   13830 0x03030b00 WGs 1       void at::native::_scatter_gather_elementwise_kernel<256, 4, at::native::_cuda_scatter_gather_interna
+   13831 0x03030b00 WGs 1       void at::native::_scatter_gather_elementwise_kernel<256, 4, at::native::_cuda_scatter_gather_interna
+   13832 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::arra
+   13833 0x01030b00 WGs 1       __amd_rocclr_copyBuffer.kd
+   13834 0x03030b00 WGs 80      _masked_embedding_kernel.kd
+   13835 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13836 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13837 0x03030b00 WGs 80      void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)
+   13838 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_4_LAYOUT_T
+   13839 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13840 0x03030b00 WGs 144     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_128_BLOCK_N_64_BLOCK_K_64_NUM_BUFFERS_6_LAYOUT_TN_
+   13841 0x03030b00 WGs 1440    _fused_qk_norm_single_kernel.kd
+   13842 0x03030b00 WGs 1440    _mrope_qk_kernel.kd
+   13843 0x03030b00 WGs 320     void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13844 0x03030b00 WGs 160     void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13845 0x03030b00 WGs 192     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_4_LAYOUT_T
+   13846 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13847 0x03030b00 WGs 10      _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_64_BLOCK_N_64_BLOCK_K_256_NUM_BUFFERS_4_LAYOUT_T
+   13848 0x03030b00 WGs 5       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 1, (vllm::moe::SharedExpert
+   13849 0x03031500 WGs 163     ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13850 0x03030b00 WGs 2       _copy_shared_ids_kernel.kd
+   13851 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1u
+   13852 0x03030b00 WGs 12      moe_route_lds[kd]
+   13853 0x03030b00 WGs 256     moe_contiguous_psum_remap[kd]
+   13854 0x03030b00 WGs 360     moe_fused_quant_preshuffle_routeks_fd2048_r4_fp4_pk8_srctk9[kd]
+   13855 0x03030b00 WGs 596     mxfp4_tdm_fp4_t64x256x128_w1x4_b3_K2048_e257_act1_q1r4_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13856 0x03030b00 WGs 2384    mxfp4_tdm_fp4_t64x256x128_w1x4_b2_K256_e257_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13857 0x03030b00 WGs 320     moe_gather_reduce_bf16_d2048_tk9_sk1_v4_wf32_frlds[kd]
+   13858 0x03031500 WGs 60      ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13859 0x03030b00 WGs 20      ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13860 0x03030b00 WGs 80      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13861 0x03030b00 WGs 20      void at::native::vectorized_gather_kernel<16, int>(char*, char*, int*, int, long, long, long, long, 
+   13862 0x03030b00 WGs 970     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_32_BLOCK_N_256_BLOCK_K_128_NUM_BUFFERS_2_LAYOUT_TN
+   13863 0x03030b00 WGs 52      topk_per_row_argmax_fold0_single0_blk256_vec8_tybf16_full1_exact1[kd]
+   13864 0x03030b00 WGs 20      topk_per_row_argmax_fold1_single0_blk256_vec8_tybf16_full1_exact1[kd]
+   13865 0x01030b00 WGs 1       __amd_rocclr_copyBuffer.kd
+   13866 0x03030b00 WGs 1       void at::native::_scatter_gather_elementwise_kernel<256, 4, at::native::_cuda_scatter_gather_interna
+   13867 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<int>, std::array
+   13868 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::arra
+   13869 0x03030b00 WGs 1       kv_indices_generate_kernel[kd]
+   13870 0x03030b00 WGs 1       _mtp_prepare_decode_metadata_kernel.kd
+   13871 0x03030b00 WGs 20      _masked_embedding_kernel.kd
+   13872 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13873 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13874 0x03030b00 WGs 20      void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)
+   13875 0x03030b00 WGs 256     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_16_BLOCK_N_16_BLOCK_K_512_NUM_BUFFERS_3_LAYOUT_T
+   13876 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13877 0x03030b00 WGs 144     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_32_BLOCK_N_64_BLOCK_K_128_NUM_BUFFERS_6_LAYOUT_TN_
+   13878 0x03030b00 WGs 360     _fused_qk_norm_single_kernel.kd
+   13879 0x03030b00 WGs 360     _mrope_qk_kernel.kd
+   13880 0x03030b00 WGs 80      void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13881 0x03030b00 WGs 40      void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13882 0x03030b00 WGs 256     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_16_BLOCK_N_16_BLOCK_K_512_NUM_BUFFERS_3_LAYOUT_T
+   13883 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13884 0x03030b00 WGs 9       _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_3_LAYOUT_T
+   13885 0x03030b00 WGs 2       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 1, (vllm::moe::SharedExpert
+   13886 0x00001503 BARRIER_AND deps [] compl 0x7aeff33f0f80
+   13887 0x03031500 WGs 41      ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13888 0x03030b00 WGs 1       _copy_shared_ids_kernel.kd
+   13889 0x03030b00 WGs 1       moe_route_psum_fused_lean[kd]
+   13890 0x03030b00 WGs 90      moe_fused_quant_preshuffle_routeks_fd2048_r4_fp4_pk8_srctk9[kd]
+   13891 0x03030b00 WGs 530     mxfp4_tdm_fp4_t64x256x128_w1x4_b3_K2048_e257_act1_q1r4_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13892 0x03030b00 WGs 2120    mxfp4_tdm_fp4_t64x256x128_w1x4_b2_K256_e257_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13893 0x03030b00 WGs 80      moe_gather_reduce_bf16_d2048_tk9_sk1_v2_wf32_frlds[kd]
+   13894 0x01030b00 WGs 40      __amd_rocclr_copyBuffer.kd
+   13895 0x03030b00 WGs 10      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13896 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13897 0x03030b00 WGs 970     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_32_BLOCK_N_256_BLOCK_K_128_NUM_BUFFERS_2_LAYOUT_TN
+   13898 0x03030b00 WGs 52      topk_per_row_argmax_fold0_single0_blk256_vec8_tybf16_full1_exact1[kd]
+   13899 0x03030b00 WGs 20      topk_per_row_argmax_fold1_single0_blk256_vec8_tybf16_full1_exact1[kd]
+   13900 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<int>, std::array
+   13901 0x03030b00 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<long>, std::arra
+   13902 0x03030b00 WGs 1       kv_indices_generate_kernel[kd]
+   13903 0x03030b00 WGs 1       _mtp_prepare_decode_metadata_kernel.kd
+   13904 0x03030b00 WGs 20      _masked_embedding_kernel.kd
+   13905 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13906 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13907 0x03030b00 WGs 20      void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)
+   13908 0x03030b00 WGs 256     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_16_BLOCK_N_16_BLOCK_K_512_NUM_BUFFERS_3_LAYOUT_T
+   13909 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb0ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13910 0x03030b00 WGs 144     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_32_BLOCK_N_64_BLOCK_K_128_NUM_BUFFERS_6_LAYOUT_TN_
+   13911 0x03030b00 WGs 360     _fused_qk_norm_single_kernel.kd
+   13912 0x03030b00 WGs 360     _mrope_qk_kernel.kd
+   13913 0x03030b00 WGs 80      void at::native::elementwise_kernel_manual_unroll<128, 8, at::native::gpu_kernel_impl_nocast<at::nat
+   13914 0x03030b00 WGs 40      void at::native::vectorized_elementwise_kernel<8, at::native::BinaryFunctor<c10::BFloat16, c10::BFlo
+   13915 0x03030b00 WGs 256     _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_16_BLOCK_N_16_BLOCK_K_512_NUM_BUFFERS_3_LAYOUT_T
+   13916 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13917 0x03030b00 WGs 9       _gemm_a16w16_gfx1250_bandwidth_bound_kernel_BLOCK_M_32_BLOCK_N_32_BLOCK_K_512_NUM_BUFFERS_3_LAYOUT_T
+   13918 0x03030b00 WGs 2       void vllm::moe::topkGatingSoftmax<std::bfloat16_t, 16, 256, 8, 32, true, 1, (vllm::moe::SharedExpert
+   13919 0x03031500 WGs 41      ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+   13920 0x03030b00 WGs 1       _copy_shared_ids_kernel.kd
+   13921 0x03030b00 WGs 1       moe_route_psum_fused_lean[kd]
+   13922 0x03030b00 WGs 90      moe_fused_quant_preshuffle_routeks_fd2048_r4_fp4_pk8_srctk9[kd]
+   13923 0x03030b00 WGs 530     mxfp4_tdm_fp4_t64x256x128_w1x4_b3_K2048_e257_act1_q1r4_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_
+   13924 0x03030b00 WGs 2120    mxfp4_tdm_fp4_t64x256x128_w1x4_b2_K256_e257_mg10_et0_prebarrier0_barrier0_ksl0tail_8_ab2_earlyacc_de
+   13925 0x03030b00 WGs 80      moe_gather_reduce_bf16_d2048_tk9_sk1_v2_wf32_frlds[kd]
+   13926 0x01030b00 WGs 40      __amd_rocclr_copyBuffer.kd
+   13927 0x03030b00 WGs 10      void aiter::rs_gfx1250_split_first_dim<std::bfloat16_t, 4>(aiter::RankData*, aiter::RankSignals, ait
+   13928 0x03030b00 WGs 20      _ZN5aiter35fused_qk_rmsnorm_group_quant_kernelIDF16bDB8_Li128ELi16ELi8ELb1ELb1ELb1ELb1ELb0ELb0ELb0EE
+   13929 0x03030b00 WGs 970     _gemm_a16w16_gfx1250_compute_bound_kernel_BLOCK_M_32_BLOCK_N_256_BLOCK_K_128_NUM_BUFFERS_2_LAYOUT_TN
+   13930 0x03030b00 WGs 52      topk_per_row_argmax_fold0_single0_blk256_vec8_tybf16_full1_exact1[kd]
+   13931 0x03030b00 WGs 20      topk_per_row_argmax_fold1_single0_blk256_vec8_tybf16_full1_exact1[kd]
+   13932 0x03030b00 WGs 1       void at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl_nocast<at::nat
+   13933 0x00001503 BARRIER_AND deps [] compl 0x7aeff33cf300
+   13934 0x00000001 (no kernel at 0x0)  <== write
+   13935 0x00000001 (no kernel at 0x0)
+=== queue 4:5 1) read 4454 write 4454 (0 pending), ring 0x7aaf80200000, slots 4430..4455
+    4430 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    4431 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    4432 0x00000001 (no kernel at 0x0)
+    4433 0x00000001 (no kernel at 0x0)
+    4434 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    4435 0x00000001 (no kernel at 0x0)
+    4436 0x00000001 WGs 256     __amd_rocclr_fillBufferUnAligned.kd
+    4437 0x00000001 (no kernel at 0x0)
+    4438 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    4439 0x00000001 (no kernel at 0x0)
+    4440 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    4441 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    4442 0x00000001 WGs 256     __amd_rocclr_fillBufferUnAligned.kd
+    4443 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    4444 0x00000001 WGs 1       void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 
+    4445 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    4446 0x00000001 WGs 1       ncclDevKernel_Generic_32(ncclDevKernelArgsStorage<5120ul>) [clone .kd]
+    4447 0x00000001 (no kernel at 0x0)
+    4448 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    4449 0x00000001 WGs 1       __amd_rocclr_fillBufferUnAligned.kd
+    4450 0x00000001 WGs 1       __amd_rocclr_copyBuffer.kd
+    4451 0x00000001 WGs 256     __amd_rocclr_fillBufferUnAligned.kd
+    4452 0x00000001 WGs 256     __amd_rocclr_fillBufferUnAligned.kd
+    4453 0x00000001 (no kernel at 0x0)
+    4454 0x00000001 (no kernel at 0x0)  <== read
+    4455 0x00000001 (no kernel at 0x0)
+=== queue 4:6 0) read 159 write 159 (0 pending), ring 0x7af029c84000, slots 135..160
+     135 0x00000001 (no kernel at 0x0)
+     136 0x00000001 (no kernel at 0x0)
+     137 0x00000001 (no kernel at 0x7af029c56000)
+     138 0x00000001 (no kernel at 0x0)
+     139 0x00000001 (no kernel at 0x0)
+     140 0x00000001 (no kernel at 0x0)
+     141 0x00000001 (no kernel at 0x0)
+     142 0x00000001 (no kernel at 0x0)
+     143 0x00000001 (no kernel at 0x0)
+     144 0x00000001 (no kernel at 0x0)
+     145 0x00000001 (no kernel at 0x0)
+     146 0x00000001 (no kernel at 0x0)
+     147 0x00000001 (no kernel at 0x0)
+     148 0x00000001 (no kernel at 0x0)
+     149 0x00000001 (no kernel at 0x0)
+     150 0x00000001 (no kernel at 0x0)
+     151 0x00000001 (no kernel at 0x0)
+     152 0x00000001 (no kernel at 0x0)
+     153 0x00000001 (no kernel at 0x0)
+     154 0x00000001 (no kernel at 0x0)
+     155 0x00000001 (no kernel at 0x0)
+     156 0x00000001 (no kernel at 0x0)
+     157 0x00000001 (no kernel at 0x0)
+     158 0x00000001 (no kernel at 0x0)
+     159 0x00000001 (no kernel at 0x0)  <== read
+     160 0x00000001 (no kernel at 0x0)

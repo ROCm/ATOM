@@ -1,0 +1,26 @@
+# Every generated token (reasoning + answer) recounted from each run's report/events.jsonl with the model's tokenizer:
+#   true_tpot.py <tokenizer> runs/<date>/deepseek-r1/<cN>/report 4   (2026-12-12 = previous session, 2026-12-19 = this one; 4 GPUs)
+== 20261212 c4
+n=141 gen tokens mean=531.1 (answer 218.8 + reasoning 312.4); reasoning share=58.8%
+TPOT over all generated tokens: p50=19.7 mean=20.1 p90=22.4 ms
+TPOT over answer tokens only : p50=72.6 mean=167.7 ms
+generated tok/s/GPU (all tokens) over 631s = 29.65;  answer-only = 12.21
+TTFT mean=593 ms
+== 20261212 c64
+n=1253 gen tokens mean=645.7 (answer 215.7 + reasoning 430.0); reasoning share=66.6%
+TPOT over all generated tokens: p50=41.9 mean=41.0 p90=47.2 ms
+TPOT over answer tokens only : p50=151.7 mean=312.1 ms
+generated tok/s/GPU (all tokens) over 716s = 282.50;  answer-only = 94.37
+TTFT mean=1107 ms
+== 20261219 c4
+n=153 gen tokens mean=520.5 (answer 144.0 + reasoning 376.5); reasoning share=72.3%
+TPOT over all generated tokens: p50=20.0 mean=20.0 p90=21.7 ms
+TPOT over answer tokens only : p50=89.0 mean=116.6 ms
+generated tok/s/GPU (all tokens) over 660s = 30.14;  answer-only = 8.34
+TTFT mean=479 ms
+== 20261219 c64
+n=1204 gen tokens mean=674.1 (answer 224.5 + reasoning 449.6); reasoning share=66.7%
+TPOT over all generated tokens: p50=40.4 mean=40.1 p90=45.8 ms
+TPOT over answer tokens only : p50=158.1 mean=239.6 ms
+generated tok/s/GPU (all tokens) over 714s = 284.31;  answer-only = 94.68
+TTFT mean=1081 ms
