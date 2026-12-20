@@ -182,3 +182,11 @@ runs:
         $MMAP_FLAG \
         --name "$CONTAINER_NAME" \
         $IMAGE_TAG
+
+    # [Diag] K31 (Kimi DSpark hang): pin the GPU clocks in ATOM_DIAG_PERFLEVEL
+    # arms, reset other diag arms to auto; a no-op for every other container.
+    - name: "[Diag] K31 GPU perf level"
+      shell: bash
+      env:
+        CONTAINER_NAME: ${{ inputs.container-name }}
+      run: bash "${{ github.workspace }}/.github/scripts/diag/k31_perf_runner.sh" set || true

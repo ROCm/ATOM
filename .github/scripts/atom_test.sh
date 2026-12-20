@@ -24,7 +24,7 @@ if [ -n "${ATOM_DIAG_MI350X_ONLY:-}${ATOM_DUAL_STREAM_DEVICE_FENCE:-}${ATOM_DIAG
     # What the SMU firmware turns on (power features, DPM levels) and the PCIe
     # link the command processor polls host-memory signals over.
     echo "K31-DIAG-SMU features: $(head -c 3000 "$_c/pp_features" 2>/dev/null | tr -s ' \n' ' ')"
-    for _f in power_dpm_force_performance_level pp_dpm_sclk pp_dpm_mclk pp_dpm_fclk pp_dpm_socclk pp_dpm_pcie current_link_speed current_link_width max_link_speed max_link_width numa_node; do
+    for _f in power_dpm_force_performance_level pp_power_profile_mode pp_od_clk_voltage pp_dpm_sclk pp_dpm_mclk pp_dpm_fclk pp_dpm_socclk pp_dpm_pcie current_link_speed current_link_width max_link_speed max_link_width numa_node; do
       printf '%s=%s | ' "$_f" "$(head -c 400 "$_c/$_f" 2>/dev/null | tr '\n' ',')"
     done | sed 's/^/K31-DIAG-SMU /'
     echo
@@ -41,6 +41,15 @@ if [ -n "${ATOM_DIAG_MI350X_ONLY:-}${ATOM_DUAL_STREAM_DEVICE_FENCE:-}${ATOM_DIAG
     _bdf=$(basename "$(readlink -f /sys/class/drm/renderD$_r/device 2>/dev/null)" 2>/dev/null)
     echo "K31-DIAG-TOPO kfdnode=${_n##*/} render=$_r bdf=$_bdf $(awk '$1~/^(location_id|domain|numa_node|num_xcc|unique_id)$/{printf "%s=%s ", $1, $2}' "$_p") pcie=$(cat /sys/class/drm/renderD$_r/device/current_link_speed 2>/dev/null | tr -d ' ')x$(cat /sys/class/drm/renderD$_r/device/current_link_width 2>/dev/null) dev_numa=$(cat /sys/class/drm/renderD$_r/device/numa_node 2>/dev/null)"
   done 2>/dev/null || true
+  # Perf level as this job runs with it (ATOM_DIAG_PERFLEVEL arms set it from the
+  # runner before this step), and each GPU's PCIe settings up to the root port.
+  for _c in /sys/class/drm/card*/device; do
+    [ -r "$_c/power_dpm_force_performance_level" ] || continue
+    _bdf=$(basename "$(readlink -f "$_c")")
+    echo "K31-DIAG-PERF bdf=$_bdf want=${ATOM_DIAG_PERFLEVEL:-auto} level=$(cat "$_c/power_dpm_force_performance_level" 2>/dev/null) sclk=[$(head -c 200 "$_c/pp_dpm_sclk" 2>/dev/null | tr -s ' \n' ' ')] busy=$(cat "$_c/gpu_busy_percent" 2>/dev/null)"
+    python3 .github/scripts/diag/k31_pcicfg.py "$_bdf" 2>&1 | head -8 || true
+  done
+  echo "K31-DIAG-IRQ amdgpu_vectors=$(grep -c amdgpu /proc/interrupts 2>/dev/null) types=$(awk '/amdgpu/{for(i=1;i<=NF;i++) if($i ~ /MSI|IO-APIC|PCI/){print $i; break}}' /proc/interrupts 2>/dev/null | sed -E 's/-[0-9a-f:.]+$//' | sort | uniq -c | tr -s ' \n' ' ') iommu=[$(ls /sys/class/iommu 2>/dev/null | tr '\n' ' ')] groups=$(ls /sys/kernel/iommu_groups 2>/dev/null | wc -l)"
   # The host as the VM sees it: a hypervisor or host change would show here.
   echo "K31-DIAG-HOST dmi: $(for _f in sys_vendor product_name product_version bios_vendor bios_version board_vendor board_name; do printf '%s=%s; ' "$_f" "$(cat /sys/class/dmi/id/$_f 2>/dev/null)"; done)"
   echo "K31-DIAG-HOST cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2) x$(nproc) hv=$(grep -m1 -o hypervisor /proc/cpuinfo 2>/dev/null) numa=$(ls -d /sys/devices/system/node/node* 2>/dev/null | wc -l) cmdline: $(cat /proc/cmdline 2>/dev/null)"

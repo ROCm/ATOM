@@ -52,13 +52,21 @@ DLOG_WORDS = 256
 # [96] early XCC mask, [97] post time, [98] post XCC, [99] workgroups;
 # owner's spin samples (read index - own packet, time, dep value): [100..102]
 # about 20 us in, [103..105] the last one before the post; [106] owner XCC,
-# [107] owner's read index - own packet at detect.
+# [107] owner's read index - own packet at detect; shader clock (s_memtime):
+# [108] at the owner's start, [109] at the ~20 us sample, [110] that sample's
+# realtime, [111] when the post arrived.
 WAIT_WGS = max(1, min(16, int(os.environ.get("ATOM_K31_WAIT_WGS", "8") or 8)))
 # Per-XCC statistics, same offsets in the device log and its pinned host mirror.
 # XS: workgroups by [kind][early][xcc]; RS: read index minus own packet by
 # [kind][early][bucket <=-3,-2,-1,0,1,2,>=3,unknown]; PC: early dispatches by
 # [kind][number of XCCs that were early].
 XS, RS, PC = 64, 96, 128
+# CK: effective shader clock, s_memtime over s_memrealtime, by bucket (MHz
+# <400,<800,<1200,<1600,<1800,<2000,<2200,>=2200): [0..7] a 5 us window in
+# one in 1024 waits that did not start early, [8..15] start to ~20 us of every
+# workgroup that started early.
+CK = 224
+CK_EDGES = (400, 800, 1200, 1600, 1800, 2000, 2200)
 
 _SRC = r"""
 #include <hip/hip_runtime.h>
@@ -72,6 +80,7 @@ _SRC = r"""
 #define XS @XS@
 #define RS @RS@
 #define PC @PC@
+#define CK @CK@
 // device-log scratch for the dispatch in flight, per kind
 #define ARR 32   // workgroups arrived
 #define MASK 34  // XCCs that started early
@@ -114,6 +123,12 @@ __device__ static int64_t rd_rel(const char* q, uint64_t me) {
 }
 __device__ static inline int rd_bucket(int64_t r) {
   return r == 1000 ? 7 : r <= -3 ? 0 : r >= 3 ? 6 : (int)r + 3;
+}
+// Shader clock in MHz from s_memtime ticks over 100 MHz realtime ticks.
+__device__ static inline int mhz_bucket(uint64_t dc, uint64_t dt) {
+  const uint64_t m = dt ? dc * 100 / dt : 0;
+  return m < 400 ? 0 : m < 800 ? 1 : m < 1200 ? 2 : m < 1600 ? 3
+       : m < 1800 ? 4 : m < 2000 ? 5 : m < 2200 ? 6 : 7;
 }
 
 // Dependencies of a consumed packet (its header type is INVALID by now).
@@ -174,6 +189,8 @@ __device__ static void wait_finish(uint64_t* seen, uint64_t* info, uint64_t* dlo
   if (mask || (waits & 255) == 1) {
     for (int i = XS; i < PC + 32; ++i)
       st_sys(hlog + i, __hip_atomic_load(dlog + i, __ATOMIC_RELAXED, AGT));
+    for (int i = CK; i < CK + 16; ++i)
+      st_sys(hlog + i, __hip_atomic_load(dlog + i, __ATOMIC_RELAXED, AGT));
   }
   if (evi && evi != ~0ull && evi <= NEV) {
     uint64_t* ev = hlog + EV0 + (evi - 1) * EVW;
@@ -195,6 +212,7 @@ extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* inf
                                     uint64_t* dlog, uint64_t* hlog, uint64_t tag) {
   if (threadIdx.x != 0) return;
   const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
+  const uint64_t c0 = __builtin_amdgcn_s_memtime();
   const uint64_t xcc = xcc_id();
   const uint64_t kind = tag & 1;
   const uint64_t target = __hip_atomic_load(seen, __ATOMIC_ACQUIRE, AGT) + 1;
@@ -212,6 +230,14 @@ extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* inf
   dlog[WGW + 16 * kind + wg] =
       1 | ((uint64_t)early << 1) | (xcc << 4) | ((uint64_t)((rel0 + 128) & 0xffff) << 8);
   if (!early) {
+    if (wg == 0 && (target & 1023) == 512) {
+      while (__builtin_amdgcn_s_memrealtime() - t0 < 500) {
+      }
+      const uint64_t c = __builtin_amdgcn_s_memtime();
+      const uint64_t t = __builtin_amdgcn_s_memrealtime();
+      __hip_atomic_fetch_add(dlog + CK + mhz_bucket(c - c0, t - t0), (uint64_t)1,
+                             __ATOMIC_RELAXED, AGT);
+    }
     wait_finish(seen, info, dlog, hlog, kind, target);
     return;
   }
@@ -290,6 +316,17 @@ extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* inf
   while (__hip_atomic_load(cnt, __ATOMIC_ACQUIRE, AGT) < target) {
     ++spins;
     __builtin_amdgcn_s_sleep(2);
+    if (spins == 40) {
+      const uint64_t c = __builtin_amdgcn_s_memtime();
+      const uint64_t t = __builtin_amdgcn_s_memrealtime();
+      __hip_atomic_fetch_add(dlog + CK + 8 + mhz_bucket(c - c0, t - t0), (uint64_t)1,
+                             __ATOMIC_RELAXED, AGT);
+      if (ev) {
+        st_sys(ev + 108, c0);
+        st_sys(ev + 109, c);
+        st_sys(ev + 110, t);
+      }
+    }
     if (ev && (spins == 40 || (spins & 7) == 0)) {
       const int64_t r = rd_rel(q, me);
       const uint64_t t = __builtin_amdgcn_s_memrealtime();
@@ -301,6 +338,7 @@ extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* inf
     }
   }
   const uint64_t t1 = __builtin_amdgcn_s_memrealtime();
+  const uint64_t c1 = __builtin_amdgcn_s_memtime();
   const uint64_t mx = __hip_atomic_fetch_max(head + 2, spins, __ATOMIC_RELAXED, AGT);
   const uint64_t tot = __hip_atomic_fetch_add(head + 3, spins, __ATOMIC_RELAXED, AGT) + spins;
   st_sys(hlog + 8 * kind + 2, mx > spins ? mx : spins);
@@ -338,6 +376,7 @@ extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* inf
     st_sys(ev + 3, spins);
     st_sys(ev + 55, t0);
     st_sys(ev + 56, t1);
+    st_sys(ev + 111, c1);
   }
   wait_finish(seen, info, dlog, hlog, kind, target);
 }
@@ -349,6 +388,7 @@ _SRC = (
     .replace("@XS@", str(XS))
     .replace("@RS@", str(RS))
     .replace("@PC@", str(PC))
+    .replace("@CK@", str(CK))
 )
 
 
@@ -546,6 +586,12 @@ def describe(ev: list[int]) -> str:
         out.append(
             f"owner spin samples: ~20us {_s(e[100], e[101], e[102])};"
             f" last before post {_s(e[103], e[104], e[105])}"
+        )
+    if e[109] and e[110] > e[55]:
+        late = e[56] - e[110]
+        out.append(
+            f"sclk_mhz: start->~20us {(e[109] - e[108]) * 100 / (e[110] - e[55]):.0f},"
+            f" ~20us->post {(e[111] - e[109]) * 100 / late if late > 0 else 0:.0f}"
         )
     if e[10]:
         pbase, psize, post = e[57], e[58], e[14]

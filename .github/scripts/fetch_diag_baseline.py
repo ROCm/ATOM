@@ -60,6 +60,15 @@ def _job_passed(repo, run_id, model_name):
 
 
 def main():
+    # [Diag] K31: this always() step runs before Clean Up on the Kimi DSpark
+    # arms, so it puts the GPU perf level back to auto (k31_perf_runner.sh
+    # does nothing unless this job changed it). Its log goes to stderr: the
+    # caller captures stdout.
+    k31 = os.path.join(os.path.dirname(__file__), "diag", "k31_perf_runner.sh")
+    if os.path.exists(k31):
+        import subprocess
+
+        subprocess.run(["bash", k31, "restore"], stdout=sys.stderr, check=False)
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-name", required=True)
     ap.add_argument("--out", required=True)

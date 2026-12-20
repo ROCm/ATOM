@@ -233,20 +233,23 @@ def _report_probe(device: int, hlog: torch.Tensor) -> None:
     while True:
         time.sleep(30)
         v = hlog.tolist()
-        xs = v[fh.XS : fh.PC + 32]
+        xs = v[fh.XS : fh.PC + 32] + v[fh.CK : fh.CK + 16]
         if xs != last_x and any(xs):
             last_x = xs
 
             def _f(o, v=v):
                 return ",".join(str(x) for x in v[o : o + 8])
 
+            edges = ",".join(f"<{e}" for e in fh.CK_EDGES)
             print(
                 f"K31-FENCE-XCC dev={device} wgs={fh.WAIT_WGS} fork:"
                 f" ok_by_xcc=[{_f(fh.XS)}] early_by_xcc=[{_f(fh.XS + 8)}]"
                 f" rd_minus_own(<=-3,-2,-1,0,1,2,>=3,?)_ok=[{_f(fh.RS)}]"
                 f" _early=[{_f(fh.RS + 8)}] early_xcc_count=[{_f(fh.PC)},{v[fh.PC + 8]}]"
                 f" | join: ok_by_xcc=[{_f(fh.XS + 16)}] early_by_xcc=[{_f(fh.XS + 24)}]"
-                f" rd_ok=[{_f(fh.RS + 16)}] rd_early=[{_f(fh.RS + 24)}]",
+                f" rd_ok=[{_f(fh.RS + 16)}] rd_early=[{_f(fh.RS + 24)}]"
+                f" | sclk_mhz({edges},>={fh.CK_EDGES[-1]}) sampled_ok=[{_f(fh.CK)}]"
+                f" early=[{_f(fh.CK + 8)}]",
                 flush=True,
             )
         head = v[:17]
