@@ -1779,9 +1779,7 @@ class AtomActorWorker(BaseWorker):
             draft_paths = (
                 draft_trainer.distributed_checkpoint_paths(path, world_size=world)
                 if world > 1
-                else draft_trainer.checkpoint_paths(
-                    path, world_size=world, rank=rank
-                )
+                else draft_trainer.checkpoint_paths(path, world_size=world, rank=rank)
             )
             draft_manifest_path = draft_paths["manifest"]
             draft_manifest = {
@@ -1872,13 +1870,9 @@ class AtomActorWorker(BaseWorker):
             nonlocal committed_global_step, legacy_policy_only, validated_draft
             from atomrl.draft_trainer import _sha256_file
 
-            commit_path = (
-                path / f"actor_commit_world_size_{world}_rank_{rank}.pt"
-            )
+            commit_path = path / f"actor_commit_world_size_{world}_rank_{rank}.pt"
             if commit_path.is_file():
-                commit = torch.load(
-                    commit_path, map_location="cpu", weights_only=False
-                )
+                commit = torch.load(commit_path, map_location="cpu", weights_only=False)
                 if (
                     not isinstance(commit, dict)
                     or commit.get("version") != 1
@@ -1902,9 +1896,7 @@ class AtomActorWorker(BaseWorker):
                         )
                 policy_metadata = commit.get("policy_files")
                 if not isinstance(policy_metadata, list):
-                    raise ValueError(
-                        "actor checkpoint policy file manifest is invalid"
-                    )
+                    raise ValueError("actor checkpoint policy file manifest is invalid")
                 metadata_names = [
                     metadata.get("filename")
                     for metadata in policy_metadata
@@ -1923,14 +1915,9 @@ class AtomActorWorker(BaseWorker):
                     )
                 for metadata in policy_metadata:
                     filename = (
-                        metadata.get("filename")
-                        if isinstance(metadata, dict)
-                        else None
+                        metadata.get("filename") if isinstance(metadata, dict) else None
                     )
-                    if (
-                        not isinstance(filename, str)
-                        or Path(filename).name != filename
-                    ):
+                    if not isinstance(filename, str) or Path(filename).name != filename:
                         raise ValueError("actor checkpoint filename is unsafe")
                     payload = path / filename
                     if (
@@ -1963,8 +1950,7 @@ class AtomActorWorker(BaseWorker):
                 if commit_path.is_file():
                     draft_manifest_path = draft_paths["manifest"]
                     if (
-                        draft_manifest_path.name
-                        != draft_metadata.get("filename")
+                        draft_manifest_path.name != draft_metadata.get("filename")
                         or draft_manifest_path.stat().st_size
                         != draft_metadata.get("size")
                         or _sha256_file(draft_manifest_path)
@@ -2098,14 +2084,13 @@ class AtomActorWorker(BaseWorker):
         finally:
             if checkpoint_group is not None:
                 torch.distributed.destroy_process_group(checkpoint_group)
-        if distributed_draft:
-            if validated_draft is not None:
-                draft_trainer.load_checkpoint(
-                    path,
-                    world_size=world,
-                    rank=rank,
-                    validated_checkpoint=validated_draft,
-                )
+        if distributed_draft and validated_draft is not None:
+            draft_trainer.load_checkpoint(
+                path,
+                world_size=world,
+                rank=rank,
+                validated_checkpoint=validated_draft,
+            )
         return global_step
 
     @staticmethod
@@ -2323,9 +2308,7 @@ class AtomActorWorker(BaseWorker):
                     default=0,
                 )
             else:
-                min_bucket_bytes = self._engine.largest_export_tensor_bytes(
-                    keep_fp32
-                )
+                min_bucket_bytes = self._engine.largest_export_tensor_bytes(keep_fp32)
 
         # ATOM's receive loop needs the whole bucket for its largest tensor
         # and one mapping per cycle, so it keeps the verl protocol.

@@ -508,9 +508,7 @@ class EngineUtilityHandler:
                     group, version = self._awaiting_finish_stream
                     self._committed_stream_versions[group] = version
                     self._awaiting_finish_stream = None
-                remaining = self._remove_inconsistent_scope(
-                    engine, self._sync_scope
-                )
+                remaining = self._remove_inconsistent_scope(engine, self._sync_scope)
                 engine._weight_sync_fenced = bool(remaining)
                 engine._is_rl_weights_offloaded = False
                 self._sync_scope = None

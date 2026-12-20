@@ -1506,10 +1506,7 @@ class AtomRLConfig:
                         "one-step online draft co-training requires "
                         "enable_sleep_mode=false"
                     )
-                if (
-                    self.checkpointing.resume
-                    or bool(self.checkpointing.checkpoint_dir)
-                ):
+                if self.checkpointing.resume or bool(self.checkpointing.checkpoint_dir):
                     raise ValueError(
                         "one-step 4+4 online draft checkpoint/resume is not "
                         "implemented yet; set checkpointing.resume=false and "
@@ -1523,10 +1520,7 @@ class AtomRLConfig:
                         "rollout.num_workers=0, TP=1, "
                         f"and DP=1; got {topology}"
                     )
-                if (
-                    not vllm_cfg.enable_sleep_mode
-                    or int(vllm_cfg.sleep_level) != 2
-                ):
+                if not vllm_cfg.enable_sleep_mode or int(vllm_cfg.sleep_level) != 2:
                     raise ValueError(
                         "synchronous online draft co-training requires "
                         "enable_sleep_mode=true and sleep_level=2"

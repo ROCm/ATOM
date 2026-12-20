@@ -1371,7 +1371,9 @@ class ATOMRayServer:
         root = Path(version_dir).resolve()
         manifest_path = root / "manifest.json"
         if not manifest_path.is_file():
-            raise FileNotFoundError(f"joint weight manifest is missing: {manifest_path}")
+            raise FileNotFoundError(
+                f"joint weight manifest is missing: {manifest_path}"
+            )
         manifest = json.loads(manifest_path.read_text())
         if manifest.get("format_version") != 1:
             raise ValueError(
@@ -1386,11 +1388,15 @@ class ATOMRayServer:
         def inspect(scope: str) -> tuple[Path, list[str], tuple[str, ...], int]:
             section = manifest.get(scope)
             if not isinstance(section, dict):
-                raise ValueError(f"joint weight manifest is missing {scope!r}")
+                raise ValueError(  # noqa: TRY004
+                    f"joint weight manifest is missing {scope!r}"
+                )
             relative = section.get("path")
             expected = section.get("tensor_names")
             if not isinstance(relative, str) or not isinstance(expected, list):
-                raise ValueError(f"invalid {scope} entry in joint weight manifest")
+                raise ValueError(  # noqa: TRY004
+                    f"invalid {scope} entry in joint weight manifest"
+                )
             directory = (root / relative).resolve()
             if not directory.is_relative_to(root) or not directory.is_dir():
                 raise FileNotFoundError(
@@ -1405,7 +1411,9 @@ class ATOMRayServer:
                 indexed_names = tuple(weight_map)
                 filenames = sorted(set(weight_map.values()))
             else:
-                filenames = sorted(path.name for path in directory.glob("*.safetensors"))
+                filenames = sorted(
+                    path.name for path in directory.glob("*.safetensors")
+                )
                 indexed_names = None
             if not filenames:
                 raise FileNotFoundError(f"no {scope} safetensors found in {directory}")

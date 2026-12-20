@@ -347,7 +347,9 @@ def test_local_identity_handles_snapshots_move_and_same_size_changes(tmp_path):
     assert left_identity.startswith("local:")
 
 
-def test_distributed_world_routes_to_collective_checkpoint_backend(tmp_path, monkeypatch):
+def test_distributed_world_routes_to_collective_checkpoint_backend(
+    tmp_path, monkeypatch
+):
     trainer = _trainer()
     calls = []
     marker = {"manifest_sha256": "a" * 64}
@@ -569,9 +571,7 @@ def test_actor_saves_distributed_draft_after_policy_shard(tmp_path, monkeypatch)
         def save_checkpoint(self, path, *, world_size, rank):
             assert (world_size, rank) == (2, 0)
             assert (Path(path) / "model_world_size_2_rank_0.pt").is_file()
-            manifest = (
-                Path(path) / "draft_distributed_manifest_world_size_2.pt"
-            )
+            manifest = Path(path) / "draft_distributed_manifest_world_size_2.pt"
             torch.save({"generation_id": "0" * 32}, manifest)
             events.append("draft")
 
@@ -680,9 +680,7 @@ def _distributed_roundtrip_rank(
                     torch.testing.assert_close(value, restored_value)
                 else:
                     assert value == restored_value
-        actual_anchors = restored.model._sample_anchors(
-            8, torch.ones(1, 8), 3
-        )
+        actual_anchors = restored.model._sample_anchors(8, torch.ones(1, 8), 3)
         assert all(
             torch.equal(left, right)
             for left, right in zip(expected_anchors, actual_anchors, strict=True)

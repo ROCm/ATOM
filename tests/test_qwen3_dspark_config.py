@@ -53,9 +53,7 @@ def test_qwen3_dspark_rejects_invalid_block_size(block_size):
     else:
         config.block_size = block_size
 
-    with pytest.raises(
-        ValueError, match=r"Qwen3 DSpark.*block_size.*positive integer"
-    ):
+    with pytest.raises(ValueError, match=r"Qwen3 DSpark.*block_size.*positive integer"):
         SpeculativeConfig.hf_config_override(config, model_path=None)
 
 

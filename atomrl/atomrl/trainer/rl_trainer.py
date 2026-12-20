@@ -1973,9 +1973,7 @@ class RLTrainer:
             backend = str(getattr(self.config.weight_sync, "backend", "auto"))
             controller = getattr(self.config, "controller", None)
             ray_config = getattr(controller, "ray", None)
-            one_step = bool(
-                getattr(ray_config, "one_step_off_policy", False)
-            )
+            one_step = bool(getattr(ray_config, "one_step_off_policy", False))
             manager_actor_wg = getattr(mgr, "actor_wg", None)
             if (
                 not one_step
@@ -2461,12 +2459,8 @@ class RLTrainer:
                     raise RuntimeError(
                         f"joint snapshot run mismatch at {manifest_path}"
                     )
-                policy_meta = {
-                    "total_bytes": int(manifest["policy"]["total_bytes"])
-                }
-                draft_meta = {
-                    "total_bytes": int(manifest["draft"]["total_bytes"])
-                }
+                policy_meta = {"total_bytes": int(manifest["policy"]["total_bytes"])}
+                draft_meta = {"total_bytes": int(manifest["draft"]["total_bytes"])}
 
             try:
                 mgr.reload_joint_weights_from_path(

@@ -7,9 +7,7 @@ from pathlib import Path
 
 import pytest
 
-CONFIGS = (
-    Path(__file__).parents[2] / "examples" / "rl-draft-cotraining" / "configs"
-)
+CONFIGS = Path(__file__).parents[2] / "examples" / "rl-draft-cotraining" / "configs"
 
 
 def _load_pair(monkeypatch, ar_name: str, dspark_name: str):

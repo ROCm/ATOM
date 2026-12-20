@@ -857,6 +857,7 @@ def test_replica_manager_fences_all_servers_after_partial_joint_failure(
     ]
     servers = []
     for index, state in enumerate(states):
+
         def prepare(version, state=state, index=index):
             if index == 1 and fail_phase == "prepare":
                 raise RuntimeError("replica prepare failed")
@@ -879,7 +880,7 @@ def test_replica_manager_fences_all_servers_after_partial_joint_failure(
                 prepare_joint_weight_update=_Remote("prepare", prepare),
                 reload_joint_weights_from_path=_Remote("reload", reload),
                 fail_joint_weight_update=_Remote("fail", fail),
-                get_joint_weight_status=_Remote("status", lambda: {}),
+                get_joint_weight_status=_Remote("status", dict),
             )
         )
 

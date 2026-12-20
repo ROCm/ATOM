@@ -986,9 +986,12 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
             hf_config.architectures = original_arch
         flatten_dsa_config(hf_config)
         # Propagate top-level token IDs if missing in text config
-        for field in ("bos_token_id", "eos_token_id", "pad_token_id"):
-            if getattr(hf_config, field, None) is None and field in config_dict:
-                setattr(hf_config, field, config_dict[field])
+        for field_name in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            if (
+                getattr(hf_config, field_name, None) is None
+                and field_name in config_dict
+            ):
+                setattr(hf_config, field_name, config_dict[field_name])
         if not hasattr(hf_config, "text_config"):
             hf_config.text_config = hf_config
         # Store full multimodal config (with vision_config) for vision encoder init
@@ -1029,9 +1032,9 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
         # source-specific fields would be dropped. Re-inject them so V4-only
         # attrs (compress_ratios, num_hash_layers, hc_mult, swiglu_limit, ...)
         # remain accessible via getattr(hf_config, field) downstream.
-        for field, value in config_dict.items():
-            if not hasattr(hf_config, field):
-                setattr(hf_config, field, value)
+        for field_name, value in config_dict.items():
+            if not hasattr(hf_config, field_name):
+                setattr(hf_config, field_name, value)
         return hf_config
     try:
         hf_config = AutoConfig.from_pretrained(

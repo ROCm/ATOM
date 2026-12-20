@@ -14,8 +14,8 @@ except ModuleNotFoundError:
         getrusage=lambda _: SimpleNamespace(ru_maxrss=0),
     )
 
-import torch
 import pytest
+import torch
 from atomrl.trainer.callbacks import CheckpointCallback, WandbCallback
 from atomrl.utils.checkpoint import CheckpointManager
 

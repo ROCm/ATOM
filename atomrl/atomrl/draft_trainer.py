@@ -603,8 +603,10 @@ class DraftTrainer:
     @staticmethod
     def _state_values_equal(left: Any, right: Any) -> bool:
         if isinstance(left, torch.Tensor) and isinstance(right, torch.Tensor):
-            return left.shape == right.shape and left.dtype == right.dtype and torch.equal(
-                left, right
+            return (
+                left.shape == right.shape
+                and left.dtype == right.dtype
+                and torch.equal(left, right)
             )
         if isinstance(left, dict) and isinstance(right, dict):
             return set(left) == set(right) and all(
@@ -663,7 +665,11 @@ class DraftTrainer:
         setup_failures: list[str | None] = [None] * int(world_size)
         torch.distributed.all_gather_object(
             setup_failures,
-            None if setup_error is None else f"{type(setup_error).__name__}: {setup_error}",
+            (
+                None
+                if setup_error is None
+                else f"{type(setup_error).__name__}: {setup_error}"
+            ),
         )
         if any(setup_failures):
             raise RuntimeError(
@@ -731,9 +737,7 @@ class DraftTrainer:
             options = StateDictOptions(full_state_dict=False, cpu_offload=True)
             state = {
                 "model": get_model_state_dict(self.model, options=options),
-                "optimizer": self.optimizer.distributed_state_dict(
-                    self.model, options
-                ),
+                "optimizer": self.optimizer.distributed_state_dict(self.model, options),
                 "optimizer_masters": self.optimizer.distributed_master_state_dict(
                     self.model, options
                 ),
@@ -872,16 +876,11 @@ class DraftTrainer:
             if payload_index % int(world_size) != int(rank):
                 continue
             filename = metadata.get("filename") if isinstance(metadata, dict) else None
-            if (
-                not isinstance(filename, str)
-                or Path(filename).name != filename
-            ):
+            if not isinstance(filename, str) or Path(filename).name != filename:
                 raise ValueError("distributed draft payload filename is unsafe")
             payload = generation_dir / filename
             if not payload.is_file() or payload.stat().st_size != metadata.get("size"):
-                raise ValueError(
-                    f"distributed draft payload size mismatch: {filename}"
-                )
+                raise ValueError(f"distributed draft payload size mismatch: {filename}")
             expected_digest = metadata.get("sha256")
             if expected_digest is not None and _sha256_file(payload) != expected_digest:
                 raise ValueError(
@@ -957,9 +956,7 @@ class DraftTrainer:
                 prepare()
             state = {
                 "model": get_model_state_dict(self.model, options=options),
-                "optimizer": self.optimizer.distributed_state_dict(
-                    self.model, options
-                ),
+                "optimizer": self.optimizer.distributed_state_dict(self.model, options),
                 "optimizer_masters": self.optimizer.distributed_master_state_dict(
                     self.model, options
                 ),
@@ -984,9 +981,7 @@ class DraftTrainer:
             )
             if self.scheduler is not None:
                 self.scheduler.load_state_dict(manifest["scheduler_state"])
-            self.set_anchor_rng_state(
-                manifest["rank_anchor_rng_states"][int(rank)]
-            )
+            self.set_anchor_rng_state(manifest["rank_anchor_rng_states"][int(rank)])
             self.completed_steps = int(manifest["completed_steps"])
             self.joint_local_version = int(manifest["joint_local_version"])
         except Exception as exc:  # noqa: BLE001 - fail-stop after DCP mutation

@@ -119,9 +119,7 @@ def _flex_kernel(
         # path this is meant to avoid. Automatic mode specialises once, then
         # recompiles dynamic and reuses.
         if strict:
-            compiled = torch.compile(
-                flex_attention, backend="inductor", fullgraph=True
-            )
+            compiled = torch.compile(flex_attention, backend="inductor", fullgraph=True)
             if compiled is flex_attention:
                 return None
             return create_block_mask, compiled
@@ -907,9 +905,9 @@ class DSparkModel(nn.Module):
         if num_anchors == 0:
             raise ValueError("DSpark requires at least one anchor slot")
 
-        label_offsets = torch.arange(
-            1, self.block_size + 1, device=device
-        ).view(1, 1, -1)
+        label_offsets = torch.arange(1, self.block_size + 1, device=device).view(
+            1, 1, -1
+        )
         label_indices = anchors.unsqueeze(-1) + label_offsets
         valid_label_mask = label_indices < seq_len
         safe_label_indices = label_indices.clamp(max=seq_len - 1)
@@ -929,9 +927,7 @@ class DSparkModel(nn.Module):
             safe_label_indices,
         )
         eval_bool = (
-            block_keep_mask.unsqueeze(-1)
-            & valid_label_mask
-            & (target_loss_mask > 0.5)
+            block_keep_mask.unsqueeze(-1) & valid_label_mask & (target_loss_mask > 0.5)
         )
         packing: dict[str, Tensor] = {}
         if document_ids is not None:
@@ -1017,9 +1013,13 @@ class DSparkModel(nn.Module):
                     "DSpark L1/confidence losses require target hidden states"
                 )
             l1_per_token = (
-                logits.float().softmax(dim=-1)
-                - teacher_logits.float().softmax(dim=-1)
-            ).abs().sum(dim=-1)
+                (
+                    logits.float().softmax(dim=-1)
+                    - teacher_logits.float().softmax(dim=-1)
+                )
+                .abs()
+                .sum(dim=-1)
+            )
             if l1_alpha > 0:
                 l1_num = (l1_per_token * decay_weight_mask).sum()
             accept_rate = (1.0 - 0.5 * l1_per_token).clamp(0, 1)
@@ -1043,9 +1043,13 @@ class DSparkModel(nn.Module):
             block_valid = eval_mask.bool().any(dim=-1)
             if accept_rate is None and teacher_logits is not None:
                 l1_per_token = (
-                    logits.float().softmax(dim=-1)
-                    - teacher_logits.float().softmax(dim=-1)
-                ).abs().sum(dim=-1)
+                    (
+                        logits.float().softmax(dim=-1)
+                        - teacher_logits.float().softmax(dim=-1)
+                    )
+                    .abs()
+                    .sum(dim=-1)
+                )
                 accept_rate = (1.0 - 0.5 * l1_per_token).clamp(0, 1)
             accept_len_sum = ce_num.new_full((), float("nan"))
             if accept_rate is not None:
