@@ -1265,49 +1265,25 @@ def _resolve_cco_lsa_ptrs(
     cpu_group: Any = None,
     expected_rank: int | None = None,
     total_bytes: int = 0,
-    probe_consensus: bool = False,
 ) -> tuple[list[int], Any]:
     """Resolve every peer rank's direct P2P base pointer for a MoRI CCO window
     via ``cco_comm.create_dev_comm()`` flat LSA VA geometry
     (``flat_base + peer_lsa_rank * per_rank_size + peer_local_offset``).
 
+    ``create_dev_comm()`` is a MoRI collective: a failure in it fails the
+    rank (the caller agrees on the LSA domain before calling this).
+
     Returns ``(peer_ptrs, dev_comm_handle)`` where ``dev_comm_handle`` must
     stay alive for the lifetime of the communicator.
     """
-    dev_comm = None
-    dev_exc: BaseException | None = None
-    try:
-        dev_comm = cco_comm.create_dev_comm()
-    except Exception as exc:
-        _drain_hip_error("mori.cco create_dev_comm")
-        if not probe_consensus:
-            raise
-        dev_exc = exc
-
-    if probe_consensus and not group_agree(dev_exc is None, cpu_group):
-        if dev_comm is not None:
-            _close_dev_comm(dev_comm)
-        reason = (
-            f"{type(dev_exc).__name__}: {dev_exc}"
-            if dev_exc is not None
-            else "create_dev_comm failed on peer rank"
-        )
-        raise _ProbeFallbackError(reason) from dev_exc
-
+    dev_comm = cco_comm.create_dev_comm()
     try:
         cco_comm.barrier()
         flat_base = int(dev_comm.flat_base)
         per_rank_size = int(dev_comm.per_rank_size)
         lsa_rank = int(dev_comm.lsa_rank)
         lsa_size = int(dev_comm.lsa_size)
-        lsa_ok = lsa_size >= world_size
-        if probe_consensus:
-            if not group_agree(lsa_ok, cpu_group):
-                raise _ProbeFallbackError(
-                    f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
-                    "EP ranks do not share one LSA P2P/fabric domain"
-                )
-        elif not lsa_ok:
+        if lsa_size < world_size:
             raise RuntimeError(
                 f"mori.cco lsa_size={lsa_size} < world_size={world_size}; "
                 "all EP ranks must share one LSA P2P/fabric domain"
@@ -1558,8 +1534,8 @@ class MoriCcoSymmMemEplbCommunicator(_MoriEplbCommunicator):
 
         # Do not gate on same hostname: on Helios (gfx1250), one unified
         # scale-up UALoE fabric spans multiple trays inside a vPOD with
-        # ``dev_comm.lsa_size == world_size``. Clusters without unified LSA
-        # report ``lsa_size < world_size`` in ``_resolve_cco_lsa_ptrs`` and
+        # ``lsa_size == world_size``. Clusters without unified LSA report
+        # ``lsa_size < world_size``, agreed on below right after init, and
         # fall back via ``_ProbeFallbackError`` under ``probe_consensus=True``.
         self._offsets, self._layer_bytes = _compute_layer_slab_layout(template_layer)
         self._tensor_row_bytes = [t.nbytes // int(t.shape[0]) for t in template_layer]
@@ -1597,58 +1573,46 @@ class MoriCcoSymmMemEplbCommunicator(_MoriEplbCommunicator):
                 )
                 uid = uids[0]
 
-                init_exc: BaseException | None = None
+                # init and barrier are MoRI collectives: a rank that fails
+                # inside one fails here rather than voting, since its peers may
+                # still be inside the collective (as register_window and
+                # create_dev_comm below).
                 try:
-                    cco_comm = comm_cls.init(
+                    self._cco_comm = comm_cls.init(
                         self._world_size,
                         self._rank,
                         uid,
                         per_rank_vmm=self._per_rank_vmm,
                     )
-                    self._cco_comm = cco_comm
                     self._owns_comm = True
-                except Exception as exc:
-                    if not probe_consensus:
-                        self.close()
-                        raise
-                    init_exc = exc
-
-                # Agree on init success across all ranks BEFORE calling
-                # cco_comm.barrier() so a single-rank init failure never
-                # deadlocks healthy peers inside the CCO collective barrier.
-                if probe_consensus and not group_agree(
-                    init_exc is None, self._main_group
-                ):
-                    self.close()
-                    reason = (
-                        f"{type(init_exc).__name__}: {init_exc}"
-                        if init_exc is not None
-                        else "mori.cco.Communicator.init failed on peer rank"
-                    )
-                    raise _ProbeFallbackError(reason) from init_exc
-                assert self._cco_comm is not None
-                barrier_exc: BaseException | None = None
-                try:
                     self._cco_comm.barrier()
-                except Exception as exc:
-                    if not probe_consensus:
-                        self.close()
-                        raise
-                    barrier_exc = exc
-
-                if probe_consensus and not group_agree(
-                    barrier_exc is None, self._main_group
-                ):
+                except BaseException:
                     self.close()
-                    reason = (
-                        f"{type(barrier_exc).__name__}: {barrier_exc}"
-                        if barrier_exc is not None
-                        else "mori.cco.Communicator.barrier failed on peer rank"
-                    )
-                    raise _ProbeFallbackError(reason) from barrier_exc
+                    raise
             else:
                 self._cco_comm = cco_comm
                 self._owns_comm = False
+
+            # The LSA domain is known after init without a collective, so the
+            # fallback is decided here, before any collective a split domain
+            # could strand a rank in.
+            lsa_size = int(self._cco_comm.lsa_size)
+            lsa_ok = lsa_size >= self._world_size
+            if probe_consensus:
+                if not group_agree(lsa_ok, self._main_group):
+                    self.close()
+                    raise _ProbeFallbackError(
+                        f"mori.cco lsa_size={lsa_size} < world_size={self._world_size}; "
+                        "EP ranks do not share one LSA P2P/fabric domain"
+                        if not lsa_ok
+                        else "mori.cco LSA domain is split on a peer rank"
+                    )
+            elif not lsa_ok:
+                self.close()
+                raise RuntimeError(
+                    f"mori.cco lsa_size={lsa_size} < world_size={self._world_size}; "
+                    "all EP ranks must share one LSA P2P/fabric domain"
+                )
 
             # Local symmetric buffer allocation — agree on an ok flag across
             # all ranks BEFORE entering collective ``register_window`` so a
@@ -1673,10 +1637,8 @@ class MoriCcoSymmMemEplbCommunicator(_MoriEplbCommunicator):
                 )
                 raise _ProbeFallbackError(reason) from alloc_exc
 
-            # Collective window registration + DevComm LSA pointer resolution:
-            # under probe_consensus=True, create_dev_comm failure or
-            # lsa_size < world_size raises _ProbeFallbackError after consensus
-            # and releases all local handles cleanly via self.close().
+            # Collective window registration + DevComm LSA pointer resolution;
+            # a failure in either fails this rank (self.close() releases it).
             try:
                 local_ptr = int(self._local_raw.ptr)
                 local_size = int(self._local_raw.size)
@@ -1689,7 +1651,6 @@ class MoriCcoSymmMemEplbCommunicator(_MoriEplbCommunicator):
                     cpu_group=self._main_group,
                     expected_rank=self._rank,
                     total_bytes=self._total_bytes,
-                    probe_consensus=probe_consensus,
                 )
                 for r, ptr in enumerate(peer_ptrs):
                     if not ptr:

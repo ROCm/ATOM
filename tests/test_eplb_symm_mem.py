@@ -350,6 +350,7 @@ class _FakeCcoWorld:
         *,
         lsa_size: int | None = None,
         lsa_rank_map: list[int] | None = None,
+        barrier_timeout: float = 10.0,
     ) -> None:
         self.world_size = world_size
         self.lsa_size = world_size if lsa_size is None else int(lsa_size)
@@ -357,9 +358,12 @@ class _FakeCcoWorld:
             list(range(world_size)) if lsa_rank_map is None else list(lsa_rank_map)
         )
         self._lock = threading.Lock()
-        self._barrier = threading.Barrier(world_size, timeout=10.0)
+        # register_window, create_dev_comm's barrier and barrier() are MoRI
+        # collectives: a rank that never arrives breaks it for the others.
+        self._barrier = threading.Barrier(world_size, timeout=barrier_timeout)
         self._slab: torch.Tensor | None = None
         self._per_rank_size: int = 0
+        self.dev_comm_created: int = 0
         self.dev_comm_closed: int = 0
         self.closed: list[str] = []
 
@@ -390,6 +394,8 @@ class _FakeCcoWorld:
                     world.dev_comm_closed += 1
 
         class _Comm:
+            lsa_size = world.lsa_size
+
             def alloc_mem(self, nbytes: int):
                 flat_base, per_rank = world._ensure_slab(nbytes)
                 return SimpleNamespace(
@@ -405,6 +411,8 @@ class _FakeCcoWorld:
 
             def create_dev_comm(self):
                 assert world._slab is not None
+                with world._lock:
+                    world.dev_comm_created += 1
                 return _DevComm(int(world._slab.data_ptr()), world._per_rank_size)
 
             def barrier(self) -> None:
@@ -665,10 +673,11 @@ def test_mori_io_fabric_refused_session_fails_or_falls_back(monkeypatch):
     assert all(isinstance(c, eplb_comm.MoriIoRdmaEplbCommunicator) for c in chosen)
 
 
-def test_mori_cco_standalone_init_and_fallback(monkeypatch):
+def test_mori_cco_standalone_init_and_collective_failures(monkeypatch):
     """Verify standalone ``Communicator.get_unique_id`` / ``init(per_rank_vmm)``
-    / ``destroy()``, plus ``init`` failure converting to ``_ProbeFallbackError``
-    under ``probe_consensus=True``."""
+    / ``destroy()``, and that a rank failing inside ``init`` or ``barrier()``
+    (MoRI collectives) raises its own error under ``probe_consensus=True``
+    instead of voting, while its peer fails in the collective it is left in."""
     group = _FakeCpuGroup(2)
     rank_tls = threading.local()
     _install_fake_dist(monkeypatch, rank_tls)
@@ -721,11 +730,23 @@ def test_mori_cco_standalone_init_and_fallback(monkeypatch):
     assert all(rec["per_rank_vmm"] == 4 << 20 for rec in seen_init)
     assert sorted(destroyed) == [0, 1]
 
-    # Single-rank Communicator.init failure under probe_consensus=True raises
-    # _ProbeFallbackError on all ranks without deadlocking on cco_comm.barrier().
-    # A real 2-rank threading.Barrier catches any AB-BA deadlock if barrier()
-    # were invoked before group_agree(init_exc is None).
-    cco_init_barrier = threading.Barrier(2)
+    def _probe_raises(module: Any) -> list[BaseException | None]:
+        raised: list[BaseException | None] = [None, None]
+
+        def _worker(rank: int) -> None:
+            rank_tls.rank = rank
+            with pytest.raises(Exception) as info:
+                _cco(rank, module, probe_consensus=True)
+            raised[rank] = info.value
+
+        _run_ranks(2, _worker, timeout=5.0)
+        return raised
+
+    # Rank 1 fails inside init: it raises that error at once, not a fallback
+    # (a vote there would wait for rank 0, which waits in the collective for
+    # rank 1); rank 0 fails in the collective rank 1 never joins.
+    init_collective = threading.Barrier(2, timeout=1.0)
+    init_destroyed: list[int] = []
 
     class _FailingInitComm:
         @staticmethod
@@ -737,23 +758,19 @@ def test_mori_cco_standalone_init_and_fallback(monkeypatch):
             if rank == 1:
                 raise RuntimeError("injected CCO init failure")
             return SimpleNamespace(
-                barrier=lambda: cco_init_barrier.wait(timeout=3.0),
-                destroy=lambda: None,
+                lsa_size=2,
+                barrier=init_collective.wait,
+                destroy=lambda: init_destroyed.append(rank),
             )
 
-    def _fail_worker(rank: int) -> None:
-        rank_tls.rank = rank
-        with pytest.raises(eplb_comm._ProbeFallbackError):
-            _cco(
-                rank,
-                SimpleNamespace(Communicator=_FailingInitComm),
-                probe_consensus=True,
-            )
+    raised = _probe_raises(SimpleNamespace(Communicator=_FailingInitComm))
+    assert not isinstance(raised[1], eplb_comm._ProbeFallbackError)
+    assert "injected CCO init failure" in str(raised[1])
+    assert isinstance(raised[0], threading.BrokenBarrierError)
+    assert init_destroyed == [0]
 
-    _run_ranks(2, _fail_worker, timeout=5.0)
-
-    # Single-rank Communicator.barrier() failure after init under
-    # probe_consensus=True closes cco_comm and raises _ProbeFallbackError on all ranks.
+    # The same for a rank failing inside barrier() after init; both close.
+    barrier_collective = threading.Barrier(2, timeout=1.0)
     barrier_destroyed: list[int] = []
 
     class _FailingBarrierComm:
@@ -766,22 +783,18 @@ def test_mori_cco_standalone_init_and_fallback(monkeypatch):
             def _bar() -> None:
                 if rank == 1:
                     raise RuntimeError("injected CCO barrier failure")
+                barrier_collective.wait()
 
             return SimpleNamespace(
+                lsa_size=2,
                 barrier=_bar,
                 destroy=lambda: barrier_destroyed.append(rank),
             )
 
-    def _fail_barrier_worker(rank: int) -> None:
-        rank_tls.rank = rank
-        with pytest.raises(eplb_comm._ProbeFallbackError):
-            _cco(
-                rank,
-                SimpleNamespace(Communicator=_FailingBarrierComm),
-                probe_consensus=True,
-            )
-
-    _run_ranks(2, _fail_barrier_worker, timeout=5.0)
+    raised = _probe_raises(SimpleNamespace(Communicator=_FailingBarrierComm))
+    assert not isinstance(raised[1], eplb_comm._ProbeFallbackError)
+    assert "injected CCO barrier failure" in str(raised[1])
+    assert isinstance(raised[0], threading.BrokenBarrierError)
     assert sorted(barrier_destroyed) == [0, 1]
 
 
@@ -809,7 +822,32 @@ def test_mori_cco_rejects_split_lsa_domain_and_bad_offset(monkeypatch, probe_con
             )
 
     _run_ranks(2, _worker, timeout=5.0)
-    assert cco_world.dev_comm_closed == 2
+    # Refused on the LSA domain before any collective: no DevComm was made.
+    assert cco_world.dev_comm_created == 0
+
+    if probe_consensus:
+        # Only rank 1 sees a split domain: rank 0 falls back with it.
+        mixed_world = _FakeCcoWorld(2)
+
+        def _mixed(rank: int) -> None:
+            rank_tls.rank = rank
+            comm = mixed_world.make_comm(rank)
+            comm.lsa_size = 1 if rank == 1 else 2
+            w = [torch.zeros((2, 4), dtype=torch.float32)]
+            with pytest.raises(eplb_comm._ProbeFallbackError):
+                eplb_comm.MoriCcoSymmMemEplbCommunicator(
+                    groups=_groups(group),
+                    rank=rank,
+                    world_size=2,
+                    template_layer=w,
+                    expert_weights_of_layer={0: w},
+                    num_buffers=1,
+                    cco_comm=comm,
+                    probe_consensus=True,
+                )
+
+        _run_ranks(2, _mixed, timeout=5.0)
+        assert mixed_world.dev_comm_created == 0
 
     # Out-of-bounds local_off rejected loudly.
     bad_comm = SimpleNamespace(
@@ -1073,28 +1111,17 @@ def test_symm_mem_auto_selection_and_hip_error_cleanup(monkeypatch):
     chosen = _pick(_FakeCcoWorld(2, lsa_size=1), _FakeMoriIoWorld(has_fabric=True))
     assert all(isinstance(c, eplb_comm.MoriIoFabricEplbCommunicator) for c in chosen)
 
-    # 3. CCO's DevComm fails + fabric_alloc returns NULL -> HIP's last error
-    #    reset after each failure -> mori_io_rdma
+    # 3. Split LSA CCO (multi-node) + fabric_alloc returns NULL -> HIP's last
+    #    error reset after the failed fabric_alloc -> mori_io_rdma
     hip_clears: list[int] = []
     monkeypatch.setattr(
         eplb_comm, "clear_hip_last_error", lambda: hip_clears.append(1) or 7
     )
-    no_dev_comm = _FakeCcoWorld(2)
-    orig_make = no_dev_comm.make_comm
-
-    def _make_without_dev_comm(rank: int):
-        comm = orig_make(rank)
-        comm.create_dev_comm = lambda: (_ for _ in ()).throw(
-            RuntimeError("ccoDevCommCreate failed")
-        )
-        return comm
-
-    no_dev_comm.make_comm = _make_without_dev_comm
     rdma_world = _FakeMoriIoWorld(has_fabric=False)
     monkeypatch.setattr(rdma_world, "fabric_alloc", lambda nbytes, dev_id: 0)
-    chosen = _pick(no_dev_comm, rdma_world)
+    chosen = _pick(_FakeCcoWorld(2, lsa_size=1), rdma_world)
     assert all(isinstance(c, eplb_comm.MoriIoRdmaEplbCommunicator) for c in chosen)
-    assert len(hip_clears) == 4  # a DevComm and a fabric_alloc a rank
+    assert len(hip_clears) == 2  # a fabric_alloc a rank
 
     # 4. All 3 candidates fail -> RuntimeError naming all three
     broken_io = _FakeMoriIoWorld(has_fabric=False)
@@ -1123,7 +1150,8 @@ def test_symm_mem_auto_selection_and_hip_error_cleanup(monkeypatch):
 
 def test_auto_select_single_rank_local_failure_no_deadlock(monkeypatch):
     """Single-rank local failures during ``symm_mem`` probing (CCO ``alloc_mem``
-    or Fabric ``fabric_alloc``) agree via ``group_agree`` and fall back cleanly."""
+    or Fabric ``fabric_alloc``) agree via ``group_agree`` and fall back cleanly;
+    one inside a MoRI collective (CCO ``create_dev_comm``) fails the rank."""
     group = _FakeCpuGroup(2)
     rank_tls = threading.local()
     _install_fake_dist(monkeypatch, rank_tls)
@@ -1190,9 +1218,11 @@ def test_auto_select_single_rank_local_failure_no_deadlock(monkeypatch):
     assert all(isinstance(c, eplb_comm.MoriIoRdmaEplbCommunicator) for c in chosen2)
     assert len(hip_clears) == 2
 
-    # Rank 1 fails CCO create_dev_comm -> both fall back to mori_io_fabric
-    cco_world3 = _FakeCcoWorld(2)
-    chosen3: list[Any] = [None, None]
+    # Rank 1 fails inside CCO create_dev_comm (a MoRI collective): it raises
+    # that error, not a fallback, and rank 0 fails in the collective step rank
+    # 1 never joins instead of waiting for a vote.
+    cco_world3 = _FakeCcoWorld(2, barrier_timeout=1.0)
+    raised3: list[BaseException | None] = [None, None]
 
     def _w3(rank: int) -> None:
         rank_tls.rank = rank
@@ -1201,22 +1231,23 @@ def test_auto_select_single_rank_local_failure_no_deadlock(monkeypatch):
             raw_cco.create_dev_comm = lambda: (_ for _ in ()).throw(
                 MemoryError("ccoDevCommCreate")
             )
-        c = _mori_comm(
-            "symm_mem",
-            group,
-            rank,
-            2,
-            {0: tmpl},
-            cco_comm=raw_cco,
-            mori_io_module=_FakeMoriIoWorld(has_fabric=True),
-        )
-        chosen3[rank] = c
-        c.close()
+        with pytest.raises(Exception) as info:
+            _mori_comm(
+                "symm_mem",
+                group,
+                rank,
+                2,
+                {0: tmpl},
+                cco_comm=raw_cco,
+                mori_io_module=_FakeMoriIoWorld(has_fabric=True),
+            )
+        raised3[rank] = info.value
 
     _run_ranks(2, _w3, timeout=5.0)
-    assert all(isinstance(c, eplb_comm.MoriIoFabricEplbCommunicator) for c in chosen3)
-    assert len(hip_clears) == 3
-    assert cco_world3.dev_comm_closed == 1  # rank 0's, after the vote
+    assert isinstance(raised3[1], MemoryError)
+    assert isinstance(raised3[0], threading.BrokenBarrierError)
+    assert len(hip_clears) == 2
+    assert cco_world3.dev_comm_closed == 1  # rank 0's, on its way out
 
 
 @pytest.mark.parametrize("fail_stage", ["desc_alloc", "triton_warmup"])

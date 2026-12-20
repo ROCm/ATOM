@@ -104,6 +104,8 @@ def test_cco_p2p_copy_kernel_gpu_launch(monkeypatch):
 
     def _make_gpu_lsa_comm(rank: int):
         class _Comm:
+            lsa_size = world_size
+
             def alloc_mem(self, nbytes: int):
                 assert nbytes >= total_bytes
                 return SimpleNamespace(
