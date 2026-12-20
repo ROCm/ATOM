@@ -224,6 +224,63 @@ def test_anchors_are_sampled_from_supervised_positions_only():
     assert anchors[0, :4].tolist() == [5, 6, 7, 8]
 
 
+def test_loss_metadata_respects_document_boundaries():
+    model = tiny_dspark_model(anchor_num=1)
+    input_ids = torch.arange(10).unsqueeze(0)
+    documents = torch.tensor([[0] * 5 + [1] * 5])
+
+    metadata = model.prepare_loss_metadata(
+        input_ids,
+        torch.ones_like(input_ids),
+        4.0,
+        anchors=torch.tensor([[3]]),
+        block_keep_mask=torch.tensor([[True]]),
+        document_ids=documents,
+    )
+
+    assert metadata["context_start"].tolist() == [[0]]
+    assert metadata["eval_mask"].tolist() == [[[1.0, 0.0, 0.0]]]
+    assert metadata["position_ids"].tolist() == [[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]]
+
+
+def test_prebuilt_loss_metadata_reuses_anchor_selection():
+    model = tiny_dspark_model(anchor_num=2)
+    batch = _batch(batch_size=1)
+    metadata = model.prepare_loss_metadata(
+        batch["input_ids"],
+        batch["loss_mask"],
+        4.0,
+        anchors=torch.tensor([[1, 6]]),
+        block_keep_mask=torch.tensor([[True, True]]),
+    )
+
+    first = model(**batch, loss_metadata=metadata)
+    second = model(**batch, loss_metadata=metadata)
+
+    torch.testing.assert_close(first["total_loss"], second["total_loss"])
+    assert torch.equal(first["position_counts"], metadata["eval_mask"].sum((0, 1)))
+
+
+def test_chunked_loss_terms_match_unsliced_objective():
+    batch = _batch(batch_size=1)
+    whole = tiny_dspark_model(anchor_num=4, loss_chunk_anchors=0)
+    chunked = tiny_dspark_model(anchor_num=4, loss_chunk_anchors=2)
+    chunked.load_state_dict(whole.state_dict())
+    metadata = whole.prepare_loss_metadata(
+        batch["input_ids"],
+        batch["loss_mask"],
+        4.0,
+        anchors=torch.tensor([[1, 4, 7, 10]]),
+        block_keep_mask=torch.ones(1, 4, dtype=torch.bool),
+    )
+
+    expected = whole(**batch, loss_metadata=metadata)
+    actual = chunked(**batch, loss_metadata=metadata)
+
+    for name in ("total_loss", "ce_loss", "tv_loss", "conf_loss"):
+        torch.testing.assert_close(actual[name], expected[name])
+
+
 _real_flex_kernel = dspark._flex_kernel
 
 
