@@ -120,8 +120,11 @@ def score_topk(
     if out is None:
         out = torch.empty(rows.out_rows, topk, dtype=torch.int32, device=weights.device)
     if rows.passes is not None:
-        if stable or not _score_concat_passes_dense(
-            query, weights, cache, rows, topk, out
+        # A dense plan lists each pass's requests (`ConcatPass.requests`); the
+        # packed default leaves them empty, so it costs one attribute read.
+        dense = not stable and bool(rows.passes and rows.passes[0].requests)
+        if not (
+            dense and _score_concat_passes_dense(query, weights, cache, rows, topk, out)
         ):
             _score_concat_passes(query, weights, cache, rows, topk, stable, out)
         elif envs.ATOM_DSA_PREFILL_DENSE_HIP_CHECK:
@@ -351,10 +354,7 @@ def dense_hip_supported(heads, head_dim) -> bool:
     """Whether aiter has the HIP prefill logits for this indexer on this GPU."""
     if _hip_fp8_mqa_supported is None:
         return False
-    try:
-        return bool(_hip_fp8_mqa_supported(heads, head_dim))
-    except Exception:  # noqa: BLE001 -- no device, an unbuilt module
-        return False
+    return bool(_hip_fp8_mqa_supported(heads, head_dim))
 
 
 def _sampled_takes(rows, keys, k, device) -> bool:
@@ -513,9 +513,17 @@ def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
                     scratch = _scratch_at(flat, m, n, topk)
                 if scratch is not None:
                     top_k_per_row_prefill_sampled(
-                        plane, starts, ends, out[a:b], None, m, n, 1, k=topk,
+                        plane,
+                        starts,
+                        ends,
+                        out[a:b],
+                        None,
+                        m,
+                        n,
+                        1,
+                        k=topk,
                         workspace=scratch,
-                    )  # fmt: skip
+                    )
                 else:
                     top_k_per_row_prefill(
                         plane, starts, ends, out[a:b], None, m, n, 1, k=topk

@@ -142,9 +142,15 @@ def test_builder_passes_match_dense(monkeypatch, world, local, mode, stable):
     torch.testing.assert_close(picked(actual), picked(expected), rtol=0, atol=0)
 
 
-@pytest.mark.skipif(
-    not score.dense_hip_supported(HEADS, DIM), reason="HIP fp8_mqa_logits (gfx950)"
-)
+def _assert_dense_kernels(sampled=False):
+    """On gfx950 the dense path's aiter kernels are there: a stack that lost
+    them fails here rather than skipping."""
+    assert score.dense_hip_supported(HEADS, DIM), "aiter's HIP fp8_mqa_logits"
+    if sampled:
+        assert score._should_use_sampled_prefill is not None, "aiter's sampled door"
+
+
+@pytest.mark.arch("gfx950")
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("prefix", ["", "ubatch_0_"])
 @pytest.mark.parametrize(
@@ -167,6 +173,7 @@ def test_dense_hip_passes_match_dense(
     sampled one; `test_dense_hip_wide_band_sampled_top_k` covers it) -- and a
     narrower step packed; both select what dense scoring of every key selects,
     in request-local ids or the gathered run's."""
+    _assert_dense_kernels()
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", str(min_keys))
     torch.manual_seed(3043)
@@ -206,9 +213,15 @@ def test_dense_hip_passes_match_dense(
 
     monkeypatch.setattr(score, "_score_concat_passes", record)
     score.score_topk(
-        q, w, IndexCache(cache, None, BLOCK), rows,
-        topk=topk, stable=False, out=actual, request_local=local,
-    )  # fmt: skip
+        q,
+        w,
+        IndexCache(cache, None, BLOCK),
+        rows,
+        topk=topk,
+        stable=False,
+        out=actual,
+        request_local=local,
+    )
     assert bool(calls) != step_dense  # the packed path ran only on a packed step
     assert torch.isnan(storage[:17]).all() and torch.isnan(storage[-17:]).all()
     base = starts[:, None] if local else 0
@@ -223,19 +236,24 @@ def test_dense_hip_passes_match_dense(
     monkeypatch.setattr(score, "_score_concat_passes", real)
     stable = torch.full((count, topk), -99, dtype=torch.int32, device="cuda")
     score.score_topk(
-        q, w, IndexCache(cache, None, BLOCK), rows,
-        topk=topk, stable=True, out=stable, request_local=local,
-    )  # fmt: skip
+        q,
+        w,
+        IndexCache(cache, None, BLOCK),
+        rows,
+        topk=topk,
+        stable=True,
+        out=stable,
+        request_local=local,
+    )
     _, _, expected_stable = _expected(q, w, keys, table, starts, vis, topk, True, local)
     torch.testing.assert_close(stable, expected_stable, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(
-    not score.dense_hip_supported(HEADS, DIM), reason="HIP fp8_mqa_logits (gfx950)"
-)
+@pytest.mark.arch("gfx950")
 def test_dense_hip_check_logs_full_recall(monkeypatch, caplog):
     """ATOM_DSA_PREFILL_DENSE_HIP_CHECK rescores on the packed path and logs the
     dense selection's recall of it; the dense result is what is returned."""
+    _assert_dense_kernels()
     for name, value in (("", "1"), ("_MIN_KEYS", "0"), ("_CHECK", "1")):
         monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP" + name, value)
     torch.manual_seed(7)
@@ -337,9 +355,15 @@ def _score_wide(monkeypatch, step, topk):
     monkeypatch.setattr(score, "_score_concat_passes", packed_path)
     out = torch.full((step.q.shape[0], topk), -99, dtype=torch.int32, device="cuda")
     score.score_topk(
-        step.q, step.w, IndexCache(step.cache, None, BLOCK), step.rows,
-        topk=topk, stable=False, out=out, request_local=True,
-    )  # fmt: skip
+        step.q,
+        step.w,
+        IndexCache(step.cache, None, BLOCK),
+        step.rows,
+        topk=topk,
+        stable=False,
+        out=out,
+        request_local=True,
+    )
     return out, launched, bool(packed)
 
 
@@ -361,14 +385,7 @@ def _assert_exact_top_k(step, keys, out, topk):
     torch.testing.assert_close(have, want, rtol=1e-5, atol=1e-6)
 
 
-needs_sampled = pytest.mark.skipif(
-    not score.dense_hip_supported(HEADS, DIM)
-    or score._should_use_sampled_prefill is None,
-    reason="HIP fp8_mqa_logits and aiter's sampled top-k (gfx950)",
-)
-
-
-@needs_sampled
+@pytest.mark.arch("gfx950")
 @pytest.mark.parametrize("new,keys", [(96, 131072), (1024, 131072), (256, 262144)])
 @pytest.mark.parametrize("disabled", [False, True])
 def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
@@ -378,6 +395,7 @@ def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
     band's scratch lies in the plane, and the selection is the exact top-k of
     every key. AITER_DISABLE_TOPK_SAMPLED=1 keeps every band off the sampled
     kernel."""
+    _assert_dense_kernels(sampled=True)
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     if disabled:
         monkeypatch.setenv("AITER_DISABLE_TOPK_SAMPLED", "1")
@@ -404,13 +422,14 @@ def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
     _assert_exact_top_k(step, keys, out, topk)
 
 
-@needs_sampled
+@pytest.mark.arch("gfx950")
 def test_dense_hip_step_packed_when_sampled_scratch_cannot_fit(monkeypatch):
     """Sampling enabled, one query row at 131072 keys, a plane of its logits and
     256 bytes: aiter's door takes the band to `sampled`, whose scratch cannot
     fit, and `top_k_per_row_prefill` would route the band there all the same
     and allocate it. The step is scored packed instead, and the sampled kernel
     never runs."""
+    _assert_dense_kernels(sampled=True)
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     monkeypatch.delenv("AITER_DISABLE_TOPK_SAMPLED", raising=False)
     keys, topk = 131072, 2048

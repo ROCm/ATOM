@@ -131,9 +131,16 @@ def test_dense_passes_refuse_a_split_over_ranks():
     cu = np.array([0, 2])
     with pytest.raises(ValueError, match="dense indexer passes"):
         concat_passes(
-            cu, np.array([0, 9]), np.array([8, 9], np.int32),
-            np.zeros(2, np.int32), 100, 4096, 0, 2, dense=True,
-        )  # fmt: skip
+            cu,
+            np.array([0, 9]),
+            np.array([8, 9], np.int32),
+            np.zeros(2, np.int32),
+            100,
+            4096,
+            0,
+            2,
+            dense=True,
+        )
 
 
 @pytest.mark.parametrize(
