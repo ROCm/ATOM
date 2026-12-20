@@ -1586,7 +1586,7 @@ def build_qwen3_dspark_trainer(
         ),
         anchor_num=int(draft_config.num_anchors),
         markov_rank=int(_config_value(hf_config, "markov_rank", 256)),
-        enable_confidence_head=float(draft_config.confidence_loss_alpha) > 0,
+        enable_confidence_head=True,
         mask_token_id=mask_token_id,
     )
     checkpoint_loader(model, checkpoint_path)

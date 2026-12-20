@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 try:
@@ -29,6 +30,7 @@ from atomrl.draft_trainer import (
 )
 from atomrl.engine.training.base_engine import BaseEngine
 from atomrl.engine.training.fsdp_engine import FSDP2Engine
+from atomrl.models import Qwen3DSparkModel
 from atomrl.workers.actor_worker import (
     AtomActorWorker,
     _build_draft_fsdp_config,
@@ -864,6 +866,75 @@ def test_builder_strictly_validates_geometry_loads_and_full_shards(monkeypatch):
             optimizer_builder=optimizer_builder,
             world_size=1,
         )
+
+
+def test_builder_loads_official_confidence_head_when_confidence_loss_is_zero(
+    tmp_path,
+):
+    model_kwargs = {
+        "hidden_dim": 4,
+        "vocab_size": 11,
+        "num_heads": 2,
+        "num_kv_heads": 1,
+        "num_layers": 1,
+        "target_layer_ids": (0, 2),
+        "block_size": 3,
+        "ffn_dim": 8,
+        "head_dim": 2,
+        "anchor_num": 2,
+        "markov_rank": 2,
+        "mask_token_id": 10,
+        "max_position_embeddings": 64,
+    }
+    source = Qwen3DSparkModel(**model_kwargs)
+    tensors = {
+        name: parameter.detach().clone()
+        for name, parameter in source.named_parameters()
+    }
+    tensors["embed_tokens.weight"] = torch.randn(11, 4)
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    trainer = build_qwen3_dspark_trainer(
+        _Policy(),
+        SimpleNamespace(
+            hidden_size=4,
+            vocab_size=11,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=2,
+            num_hidden_layers=3,
+        ),
+        _draft_config(
+            model_name=str(tmp_path),
+            target_layer_ids=[0, 2],
+            num_anchors=2,
+            confidence_loss_alpha=0.0,
+        ),
+        total_steps=1,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        config_loader=lambda _: SimpleNamespace(
+            architectures=["Qwen3DSparkModel"],
+            hidden_size=4,
+            vocab_size=11,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=2,
+            num_hidden_layers=1,
+            intermediate_size=8,
+            target_layer_ids=[0, 2],
+            block_size=3,
+            markov_rank=2,
+            mask_token_id=10,
+            max_position_embeddings=64,
+        ),
+        optimizer_builder=_optimizer_builder,
+        world_size=1,
+    )
+
+    assert trainer.model.confidence_head is not None
+    for name, expected in source.named_parameters():
+        assert torch.equal(dict(trainer.model.named_parameters())[name], expected), name
 
 
 def test_builder_keeps_local_checkpoint_directory(tmp_path):
