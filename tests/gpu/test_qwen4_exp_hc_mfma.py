@@ -255,18 +255,35 @@ def test_an_epsilon_with_a_decimal_point_names_its_kernels(monkeypatch):
     torch.testing.assert_close(mixed, ref, atol=2e-2, rtol=2e-2)
 
 
-def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):
+def _every_other_column(t):
+    wide = torch.zeros(t.shape[0], 2 * t.shape[1], dtype=t.dtype, device=t.device)
+    wide[:, ::2] = t
+    return wide[:, ::2]
+
+
+def _column_slice(t, pad):
+    wide = torch.zeros(t.shape[0], pad + t.shape[1], dtype=t.dtype, device=t.device)
+    wide[:, pad:] = t
+    return wide[:, pad:]
+
+
+@pytest.mark.parametrize("m", [2, 8])  # `hc_rows`, then `hc_combine_norm`
+def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch, m):
+    """Views the MFMA kernels do not read take the five-launch path, which
+    copies a non-dense view (its outputs are dense, written at the input's row
+    stride), giving the contiguous input's results."""
     hc = _hc(monkeypatch)
     calls = _spy(monkeypatch)
-    m = 8
     streams, (block, raw) = _inputs(m, True)
-    # The five-launch path's inject logits are a column slice of its GEMM.
-    wide = torch.randn(m, LOWRANK + HC, dtype=BF16, device="cuda")
-    hc.mix_fused(streams, (block, wide[:, LOWRANK:]))
-    hc.mix_fused(torch.randn(m, 2 * HC * HIDDEN, dtype=BF16, device="cuda")[:, ::2])
-    # A strided block output (the pending combine's other operand).
-    wide_block = torch.randn(m, 2 * HIDDEN, dtype=BF16, device="cuda")
-    hc.mix_fused(streams, (wide_block[:, ::2], raw))
+    cases = [
+        # The five-launch path's inject logits are a column slice of its GEMM.
+        (streams, (block, _column_slice(raw, LOWRANK))),
+        (_every_other_column(streams), None),
+        (_column_slice(streams, HIDDEN), (block, raw)),
+        # A strided block output (the pending combine's other operand).
+        (streams, (_every_other_column(block), raw)),
+    ]
+    got = [hc.mix_fused(h, pending) for h, pending in cases]
     hc.mix_fused_rows(
         streams,
         (block, raw),
@@ -276,6 +293,16 @@ def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch):
         raw_out=None,
     )
     assert not calls
+    hc._mfma = None
+    for (h, pending), (mixed, (h_new, raw_new)) in zip(cases, got):
+        if pending is not None:
+            pending = tuple(t.contiguous() for t in pending)
+        ref_mixed, (ref_h, ref_raw) = hc.mix_fused(h.contiguous(), pending)
+        # The streams are elementwise; the mix and the logits go through the
+        # GEMMs, which differ by an ulp between two calls on the same input.
+        torch.testing.assert_close(h_new, ref_h, atol=0, rtol=0)
+        torch.testing.assert_close(mixed, ref_mixed, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(raw_new, ref_raw, atol=6e-2, rtol=2e-2)
 
 
 def test_a_strided_up_weight_keeps_the_five_launch_path(monkeypatch):

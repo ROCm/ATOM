@@ -536,6 +536,21 @@ def hc_row_chunks(hidden: int, hc: int) -> int:
     return chunks if hc == 4 and not rest and chunks in (4, 5) else 0
 
 
+def _dense_rows(h, block_out, raw):
+    """The kernels read every row at unit column stride and write their
+    `empty_like(h)` outputs at `h.stride(0)`; `empty_like` of a non-dense view
+    (a stepped or column slice) is dense, so those stores would land past its
+    end. Such views are copied; contiguous inputs pass through unchanged."""
+    if not h.is_contiguous():
+        h = h.contiguous()
+    if block_out is not None:
+        if block_out.stride(-1) != 1:
+            block_out = block_out.contiguous()
+        if raw.stride(-1) != 1:
+            raw = raw.contiguous()
+    return h, block_out, raw
+
+
 def hc_rows(
     h: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -554,6 +569,7 @@ def hc_rows(
     which stay cache resident, so this is for small batches. `chunks` is the
     geometry's `hc_row_chunks`, four or five.
     """
+    h, block_out, raw = _dense_rows(h, block_out, raw)
     m, width = h.shape
     hidden = width // hc
     nout = w_cat.shape[0]
@@ -620,6 +636,7 @@ def hc_combine_norm(
 ):
     """Deferred combine (optional) + grouped norm; returns (streams, normed).
     The combined streams go to `h_out` (same strides as `h`) when given."""
+    h, block_out, raw = _dense_rows(h, block_out, raw)
     m, width = h.shape
     hidden = width // hc
     combine = block_out is not None
