@@ -68,7 +68,7 @@ if [ "${ATOM_DIAG_HWPROBE:-${ATOM_DIAG_MI350X_ONLY:-0}}" = "1" ] && [ "$TYPE" = 
     fi
     echo "K31-HWP-BUILD arch=$_arch"
     timeout -k 10 300 "$_hw" "$_hw.hsaco" "${ATOM_DIAG_HWPROBE_SECONDS:-25}" 8 2>&1 \
-      | grep -a -E '^K31-HWP' | head -400 || true
+      | grep -a -E '^K31-HWP' | head -900 || true
   else
     echo "K31-HWP-BUILD failed: $(tail -c 1500 /tmp/k31_hwk.log | tr '\n' ' ')"
   fi
