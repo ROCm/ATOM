@@ -784,8 +784,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # FP8 DSA prefill indexer (the packed concat passes): score each request's
     # rows into a dense [rows, keys] view of the logits plane with aiter's HIP
-    # gfx950 `fp8_mqa_logits` (32 heads x 128) and take the top-k with
-    # `top_k_per_row_prefill_sampled` on wide rows. Only where every rank
+    # gfx950 `fp8_mqa_logits` (32 heads x 128) and take the top-k with aiter's
+    # `top_k_per_row_prefill`, given each band's shortest row and plane room
+    # for its sampled selector (ROCm/aiter#9884). Only where every rank
     # scores every row (no DCP, no PCP split), non-stable top-k, and the HIP
     # kernel serves the shape; anything else keeps the packed path. Off: the
     # packed path everywhere, as before.

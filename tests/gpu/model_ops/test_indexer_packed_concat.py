@@ -142,12 +142,10 @@ def test_builder_passes_match_dense(monkeypatch, world, local, mode, stable):
     torch.testing.assert_close(picked(actual), picked(expected), rtol=0, atol=0)
 
 
-def _assert_dense_kernels(sampled=False):
-    """On gfx950 the dense path's aiter kernels are there: a stack that lost
-    them fails here rather than skipping."""
+def _assert_dense_kernels():
+    """On gfx950 aiter's HIP logits serve the indexer: a stack that lost them
+    fails here rather than skipping."""
     assert score.dense_hip_supported(HEADS, DIM), "aiter's HIP fp8_mqa_logits"
-    if sampled:
-        assert score._should_use_sampled_prefill is not None, "aiter's sampled door"
 
 
 @pytest.mark.arch("gfx950")
@@ -395,7 +393,7 @@ def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
     band's scratch lies in the plane, and the selection is the exact top-k of
     every key. AITER_DISABLE_TOPK_SAMPLED=1 keeps every band off the sampled
     kernel."""
-    _assert_dense_kernels(sampled=True)
+    _assert_dense_kernels()
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     if disabled:
         monkeypatch.setenv("AITER_DISABLE_TOPK_SAMPLED", "1")
@@ -423,20 +421,21 @@ def test_dense_hip_wide_band_sampled_top_k(monkeypatch, new, keys, disabled):
 
 
 @pytest.mark.arch("gfx950")
-def test_dense_hip_step_packed_when_sampled_scratch_cannot_fit(monkeypatch):
+def test_dense_hip_band_without_scratch_room_takes_per_row_top_k(monkeypatch):
     """Sampling enabled, one query row at 131072 keys, a plane of its logits and
-    256 bytes: aiter's door takes the band to `sampled`, whose scratch cannot
-    fit, and `top_k_per_row_prefill` would route the band there all the same
-    and allocate it. The step is scored packed instead, and the sampled kernel
-    never runs."""
-    _assert_dense_kernels(sampled=True)
+    256 bytes: aiter would take the band to `sampled`, but its scratch does not
+    fit the plane, so aiter runs its per-row top-k instead of allocating. The
+    step stays dense, the sampled kernel never runs, and the top-k is exact."""
+    _assert_dense_kernels()
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     monkeypatch.delenv("AITER_DISABLE_TOPK_SAMPLED", raising=False)
     keys, topk = 131072, 2048
-    assert score._sampled_takes(1, keys, topk, 0)
+    assert score.top_k_per_row_prefill_uses_sampled(
+        1, keys, topk, min_row_len=keys, device=0
+    )
     step = _wide_step(1, keys, keys + 64)
     out, launched, packed = _score_wide(monkeypatch, step, topk)
-    assert packed and not launched
+    assert not packed and not launched
     _assert_exact_top_k(step, keys, out, topk)
 
 
