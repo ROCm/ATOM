@@ -539,7 +539,9 @@ def describe(ev: list[int]) -> str:
                 return "none"
             rel = r - (1 << 64) if r >= 1 << 63 else r
             dv = "-" if d == _M64 else d
-            return f"rd{rel:+d} dep={dv} at {(t - t_post) / 100 if t_post else 0:+.1f}us"
+            return (
+                f"rd{rel:+d} dep={dv} at {(t - t_post) / 100 if t_post else 0:+.1f}us"
+            )
 
         out.append(
             f"owner spin samples: ~20us {_s(e[100], e[101], e[102])};"

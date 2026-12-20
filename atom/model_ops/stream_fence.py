@@ -237,7 +237,7 @@ def _report_probe(device: int, hlog: torch.Tensor) -> None:
         if xs != last_x and any(xs):
             last_x = xs
 
-            def _f(o):
+            def _f(o, v=v):
                 return ",".join(str(x) for x in v[o : o + 8])
 
             print(
