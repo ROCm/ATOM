@@ -610,6 +610,24 @@ def _scratch(device: torch.device) -> _Scratch:
     return _Scratch(device)
 
 
+# (launcher, device index) -> FlyDSL compiled handle. Calling a launcher
+# re-traces its Python kernel body into IR every time, even when the binary is
+# cached (~20-25 ms a launcher on MI355X); a handle from `flyc.compile` skips
+# the trace. A handle takes only new pointers and the stream: the launchers
+# here take nothing else (every shape and constant is a `build_*` argument, so
+# a different launcher), and the device is part of the key.
+_HANDLES: dict = {}
+
+
+def _launch(launch, device: torch.device, stream, *ptrs: int) -> None:
+    key = (launch, device.index)
+    handle = _HANDLES.get(key)
+    if handle is None:  # compiles (or loads the disk cache) and launches once
+        _HANDLES[key] = flyc.compile(launch, *ptrs, stream)
+    else:
+        handle(*ptrs, stream)
+
+
 def mix_fused(hc, hyper_input: torch.Tensor, pending=None):
     """``Qwen4ExpHyperConnection.mix_fused`` in two launches (shapes checked
     by the caller)."""
@@ -632,7 +650,12 @@ def mix_fused(hc, hyper_input: torch.Tensor, pending=None):
         else gate
     )
     stream = torch.cuda.current_stream(device)
-    build_down(rows, has_pending, outputs, eps, DOWN_CHUNK, DOWN_THREADS, DOWN_O_TILE)(
+    _launch(
+        build_down(
+            rows, has_pending, outputs, eps, DOWN_CHUNK, DOWN_THREADS, DOWN_O_TILE
+        ),
+        device,
+        stream,
         hyper_input.data_ptr(),
         block.data_ptr(),
         raw_prev.data_ptr(),
@@ -644,15 +667,16 @@ def mix_fused(hc, hyper_input: torch.Tensor, pending=None):
         scratch.count.data_ptr(),
         gate.data_ptr(),
         raw_out.data_ptr(),
-        stream=stream,
     )
-    build_up(rows, eps, DOWN_CHUNK, UP_THREADS)(
+    _launch(
+        build_up(rows, eps, DOWN_CHUNK, UP_THREADS),
+        device,
+        stream,
         h_new.data_ptr(),
         hc.hc_norm.weight.data_ptr(),
         scratch.sq.data_ptr(),
         gate.data_ptr(),
         hc.input_mix_weight_up.weight.data_ptr(),
         mixed.data_ptr(),
-        stream=stream,
     )
     return mixed, (h_new, raw_out if has_inject else None)

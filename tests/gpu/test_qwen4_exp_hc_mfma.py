@@ -170,6 +170,25 @@ def test_weight_cache_ships_the_mfma_weights(monkeypatch):
     assert exp["unshippable"] == []
 
 
+def test_a_token_count_compiles_once(monkeypatch):
+    """Later calls go through the compiled handles: no new trace or compile
+    (a traced FlyDSL launcher call costs ~25 ms of host time)."""
+    from atom.model_ops.qwen4_exp.ops import hc_mfma
+
+    hc = _hc(monkeypatch)
+    _in_hipgraph(monkeypatch)
+    streams, pending = _inputs(5, True)
+    first, _ = hc.mix_fused(streams, pending)
+    compiled = []
+    real = hc_mfma.flyc.compile
+    monkeypatch.setattr(
+        hc_mfma.flyc, "compile", lambda *a, **kw: compiled.append(a) or real(*a, **kw)
+    )
+    again, _ = hc.mix_fused(streams, pending)
+    assert compiled == []
+    torch.testing.assert_close(again, first, atol=0, rtol=0)
+
+
 def test_mfma_mix_reads_the_module_weights_at_each_call(monkeypatch):
     """A rollout sleep rebinds the parameters to new storage: the mix reads
     the module's weights then, as the five-launch path does."""

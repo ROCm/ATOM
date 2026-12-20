@@ -314,14 +314,11 @@ class Qwen4ExpHyperConnection(nn.Module):
             )
             return mixed, None, (h, raw)
         # Only in the cudagraph capture loop (`in_hipgraph`, its warmup forward
-        # included), whose graphs replay without Python: one eager `hc_mfma`
-        # call measured 47-76 ms of host time (MI355X, after the first
-        # compile). FlyDSL's JIT re-traces each launcher's Python kernel body
-        # into IR on every call, even when the compiled binary is cached
-        # (cProfile: `jit_function._trace` -> `kernel_function._emit_kernel`,
-        # ~40 of the ~50 ms). So an eager step (a small prefill extend) keeps
-        # the five launches; the capture loop pays it once per captured size,
-        # plus the first compile of each size.
+        # included): the MFMA mix was measured end to end in graph forwards,
+        # with eager steps (small prefill extends) on the five launches.
+        # `hc_mfma` calls each launcher through a compiled FlyDSL handle, so a
+        # call costs ~0.04 ms of host time; the first call of each token count
+        # compiles its kernels or loads them from FlyDSL's disk cache.
         if (
             getattr(self, "_mfma", None) is not None
             and HC_MFMA_ROWS[0] <= hyper_input.shape[0] <= HC_MFMA_ROWS[1]
