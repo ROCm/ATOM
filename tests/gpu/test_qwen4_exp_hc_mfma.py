@@ -270,7 +270,7 @@ def _column_slice(t, pad):
 @pytest.mark.parametrize("m", [2, 8])  # `hc_rows`, then `hc_combine_norm`
 def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch, m):
     """Views the MFMA kernels do not read take the five-launch path, which
-    copies a non-dense view (its outputs are dense, written at the input's row
+    copies a non-contiguous `h` (its outputs are dense, written at h's row
     stride), giving the contiguous input's results."""
     hc = _hc(monkeypatch)
     calls = _spy(monkeypatch)
@@ -280,8 +280,8 @@ def test_strided_or_row_range_inputs_keep_the_five_launch_path(monkeypatch, m):
         (streams, (block, _column_slice(raw, LOWRANK))),
         (_every_other_column(streams), None),
         (_column_slice(streams, HIDDEN), (block, raw)),
-        # A strided block output (the pending combine's other operand).
-        (streams, (_every_other_column(block), raw)),
+        # A row-strided block output (the pending combine's other operand).
+        (streams, (_column_slice(block, HIDDEN), raw)),
     ]
     got = [hc.mix_fused(h, pending) for h, pending in cases]
     hc.mix_fused_rows(
