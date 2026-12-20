@@ -47,6 +47,32 @@ if [ -n "${ATOM_DIAG_MI350X_ONLY:-}${ATOM_DUAL_STREAM_DEVICE_FENCE:-}${ATOM_DIAG
   # Arm knobs: graph queue count (HIP) and the K3 dual-stream MoE bound.
   env | grep -E '^(DEBUG_HIP_|AMD_DIRECT_DISPATCH|HIP_|ROC_|ATOM_DUAL_STREAM|ATOM_DIAG_COH)' | sed 's/^/K31-DIAG-ARM /' || true
 fi
+# [Diag] Raw-AQL probe (k31_hwprobe), on both pools before the server starts:
+# replays the in-situ early-pass packet pattern (idle queue, two dependency-free
+# barriers, a barrier on a held signal, one k_mark workgroup per XCC) on every GPU
+# and records which XCC passed early, plus CP wake-up / dependency latency, XCC
+# start spread and host-memory load latency, to compare 1K1-030A, 1K2-040D, pitt.
+if [ "${ATOM_DIAG_HWPROBE:-${ATOM_DIAG_MI350X_ONLY:-0}}" = "1" ] && [ "$TYPE" = "launch" ]; then
+  _hw=/tmp/k31_hwprobe
+  _arch=$( (/opt/rocm/llvm/bin/amdgpu-arch 2>/dev/null || true) | head -1)
+  _arch=${_arch:-gfx950}
+  if /opt/rocm/bin/hipcc --genco --offload-arch="$_arch" --no-gpu-bundle-output -O3 \
+       -o "$_hw.hsaco" .github/scripts/diag/k31_hwk.hip > /tmp/k31_hwk.log 2>&1 \
+     && /opt/rocm/llvm/bin/clang++ -O2 -std=c++17 -I/opt/rocm/include -o "$_hw" \
+       .github/scripts/diag/k31_hwprobe.cpp -L/opt/rocm/lib -lhsa-runtime64 -lpthread \
+       -Wl,-rpath,/opt/rocm/lib >> /tmp/k31_hwk.log 2>&1; then
+    if head -c 24 "$_hw.hsaco" | grep -q CLANG_OFFLOAD_BUNDLE; then
+      /opt/rocm/llvm/bin/clang-offload-bundler --type=o --unbundle --input="$_hw.hsaco" \
+        --output="$_hw.elf" --targets="hipv4-amdgcn-amd-amdhsa--$_arch" >> /tmp/k31_hwk.log 2>&1 \
+        && mv "$_hw.elf" "$_hw.hsaco"
+    fi
+    echo "K31-HWP-BUILD arch=$_arch"
+    timeout -k 10 300 "$_hw" "$_hw.hsaco" "${ATOM_DIAG_HWPROBE_SECONDS:-25}" 8 2>&1 \
+      | grep -a -E '^K31-HWP' | head -400 || true
+  else
+    echo "K31-HWP-BUILD failed: $(tail -c 1500 /tmp/k31_hwk.log | tr '\n' ' ')"
+  fi
+fi
 if [ "${ATOM_DIAG_MI350X_ONLY:-0}" = "1" ] && [ "$TYPE" != "stop" ]; then
   _dids=$( (cat /sys/class/drm/card*/device/device 2>/dev/null || true) | sort -u | tr '\n' ' ')
   if ! grep -q 0x75b0 <<< "$_dids"; then

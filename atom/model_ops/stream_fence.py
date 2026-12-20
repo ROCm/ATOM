@@ -229,10 +229,26 @@ def _report_probe(device: int, hlog: torch.Tensor) -> None:
     """Counts when they change, and each early pass once, decoded."""
     from atom.model_ops import stream_fence_hip as fh
 
-    last, shown = None, 0
+    last, last_x, shown = None, None, 0
     while True:
         time.sleep(30)
         v = hlog.tolist()
+        xs = v[fh.XS : fh.PC + 32]
+        if xs != last_x and any(xs):
+            last_x = xs
+
+            def _f(o):
+                return ",".join(str(x) for x in v[o : o + 8])
+
+            print(
+                f"K31-FENCE-XCC dev={device} wgs={fh.WAIT_WGS} fork:"
+                f" ok_by_xcc=[{_f(fh.XS)}] early_by_xcc=[{_f(fh.XS + 8)}]"
+                f" rd_minus_own(<=-3,-2,-1,0,1,2,>=3,?)_ok=[{_f(fh.RS)}]"
+                f" _early=[{_f(fh.RS + 8)}] early_xcc_count=[{_f(fh.PC)},{v[fh.PC + 8]}]"
+                f" | join: ok_by_xcc=[{_f(fh.XS + 16)}] early_by_xcc=[{_f(fh.XS + 24)}]"
+                f" rd_ok=[{_f(fh.RS + 16)}] rd_early=[{_f(fh.RS + 24)}]",
+                flush=True,
+            )
         head = v[:17]
         if head != last:
             last = head
@@ -265,7 +281,7 @@ def reserve(device: torch.device) -> None:
             from atom.model_ops import stream_fence_hip as fh
 
             _hip = fh.Kernels(device)
-            _dlog = torch.zeros(64, dtype=torch.int64, device=device)
+            _dlog = torch.zeros(fh.DLOG_WORDS, dtype=torch.int64, device=device)
             _hlog = torch.zeros(
                 fh.LOG_WORDS, dtype=torch.int64, device="cpu"
             ).pin_memory()

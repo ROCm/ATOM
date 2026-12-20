@@ -21,6 +21,15 @@ met. A signal that already reads 0 means the barrier saw a value the producer
 had not written yet in program order (the marker completed before the kernels
 ahead of it, or the barrier names another signal).
 
+On MI350X an AQL queue is served by the command processor of every XCC, and
+only one of them (the master) advances the queue's read index. The waiting
+kernel therefore runs WAIT_WGS workgroups, one per XCC, and each records the
+XCC it ran on, its start time, whether it started before the post, and where
+the queue read index stood relative to its own packet. Per dispatch this says
+which XCCs passed the barrier early; the early workgroup also samples the read
+index (and the dependency) while it spins, which says whether the master XCC
+was still holding the barrier.
+
 The kernels are built with hipcc when the fence is reserved and launched with
 hipModuleLaunchKernel, which stream capture records like any kernel launch.
 """
@@ -34,9 +43,22 @@ import tempfile
 import torch
 
 NEV = 32  # events kept per process
-EVW = 64  # u64 words per event
-EV0 = 64  # first event word in the log
+EVW = 128  # u64 words per event
+EV0 = 256  # first event word in the log
 LOG_WORDS = EV0 + NEV * EVW
+DLOG_WORDS = 256
+# Event words 0..63 as before; per workgroup w (< 16): [64 + w] start time,
+# [80 + w] 1 | early << 1 | xcc << 4 | (read index - own packet + 128) << 8;
+# [96] early XCC mask, [97] post time, [98] post XCC, [99] workgroups;
+# owner's spin samples (read index - own packet, time, dep value): [100..102]
+# about 20 us in, [103..105] the last one before the post; [106] owner XCC,
+# [107] owner's read index - own packet at detect.
+WAIT_WGS = max(1, min(16, int(os.environ.get("ATOM_K31_WAIT_WGS", "8") or 8)))
+# Per-XCC statistics, same offsets in the device log and its pinned host mirror.
+# XS: workgroups by [kind][early][xcc]; RS: read index minus own packet by
+# [kind][early][bucket <=-3,-2,-1,0,1,2,>=3,unknown]; PC: early dispatches by
+# [kind][number of XCCs that were early].
+XS, RS, PC = 64, 96, 128
 
 _SRC = r"""
 #include <hip/hip_runtime.h>
@@ -47,6 +69,15 @@ _SRC = r"""
 #define NEV @NEV@
 #define EVW @EVW@
 #define EV0 @EV0@
+#define XS @XS@
+#define RS @RS@
+#define PC @PC@
+// device-log scratch for the dispatch in flight, per kind
+#define ARR 32   // workgroups arrived
+#define MASK 34  // XCCs that started early
+#define EVI 36   // event index + 1 claimed by the first early workgroup
+#define WGT 160  // [kind*16 + wg] start time
+#define WGW 192  // [kind*16 + wg] 1 | early << 1 | xcc << 4 | (rel + 128) << 8
 
 // Host memory (rings, signals, the log) is read and written at system scope so
 // that no GPU cache sits between this kernel and what the CPU or the command
@@ -66,6 +97,23 @@ __device__ static inline uint64_t opaque(uint64_t x) {
 }
 __device__ static inline bool sig_ok(uint64_t h) {
   return h != 0 && (h & 63) == 0 && h < (1ull << 47);
+}
+// HW_REG_XCC_ID (gfx940+): bits [3:0] are the XCC this wave runs on.
+__device__ static inline uint64_t xcc_id() {
+  return __builtin_amdgcn_s_getreg((3 << 11) | (0 << 6) | 20) & 0xf;
+}
+// Read index of queue q minus the ring position of packet `me` (1000: unknown).
+__device__ static int64_t rd_rel(const char* q, uint64_t me) {
+  if (!q) return 1000;
+  const uint64_t qbase = ld_sys(q + 8), qsize = ld_sys(q + 24) & 0xffffffffull;
+  if (!qsize || me < qbase || me >= qbase + qsize * 64) return 1000;
+  const uint64_t pos = (me - qbase) / 64;
+  int64_t r = (int64_t)((ld_sys(q + 128) % qsize + qsize - pos) % qsize);
+  if (r > (int64_t)(qsize / 2)) r -= (int64_t)qsize;
+  return r;
+}
+__device__ static inline int rd_bucket(int64_t r) {
+  return r == 1000 ? 7 : r <= -3 ? 0 : r >= 3 ? 6 : (int)r + 3;
 }
 
 // Dependencies of a consumed packet (its header type is INVALID by now).
@@ -92,6 +140,8 @@ extern "C" __global__ void k31_post(uint64_t* cnt, uint64_t* info, uint64_t* dlo
   const uint64_t q = (uint64_t)__builtin_amdgcn_queue_ptr();
   info[0] = q;
   info[1] = (uint64_t)__builtin_amdgcn_dispatch_ptr();
+  info[2] = __builtin_amdgcn_s_memrealtime();
+  info[3] = xcc_id();
   dlog[24 + kind] = q;
   __hip_atomic_fetch_add(cnt, (uint64_t)1, __ATOMIC_RELEASE, AGT);
 }
@@ -103,28 +153,87 @@ extern "C" __global__ void k31_delay(uint64_t ticks) {
   while (__builtin_amdgcn_s_memrealtime() - t0 < ticks) __builtin_amdgcn_s_sleep(1);
 }
 
+__device__ static void wait_finish(uint64_t* seen, uint64_t* info, uint64_t* dlog,
+                                   uint64_t* hlog, uint64_t kind, uint64_t target) {
+  // Arrive; the last workgroup of the dispatch does the per-dispatch accounting.
+  const uint64_t a =
+      __hip_atomic_fetch_add(dlog + ARR + kind, (uint64_t)1, __ATOMIC_ACQ_REL, AGT) + 1;
+  if (a < gridDim.x) return;
+  __hip_atomic_store(dlog + ARR + kind, (uint64_t)0, __ATOMIC_RELAXED, AGT);
+  const uint64_t mask = __hip_atomic_exchange(dlog + MASK + kind, (uint64_t)0, __ATOMIC_ACQ_REL, AGT);
+  const uint64_t evi = __hip_atomic_exchange(dlog + EVI + kind, (uint64_t)0, __ATOMIC_ACQ_REL, AGT);
+  uint64_t* head = dlog + 8 * kind;
+  const uint64_t waits = __hip_atomic_fetch_add(head, (uint64_t)1, __ATOMIC_RELAXED, AGT) + 1;
+  st_sys(hlog + 8 * kind, waits);
+  if (mask) {
+    st_sys(hlog + 8 * kind + 1,
+           __hip_atomic_fetch_add(head + 1, (uint64_t)1, __ATOMIC_RELAXED, AGT) + 1);
+    __hip_atomic_fetch_add(dlog + PC + 16 * kind + __builtin_popcountll(mask), (uint64_t)1,
+                           __ATOMIC_RELAXED, AGT);
+  }
+  if (mask || (waits & 255) == 1) {
+    for (int i = XS; i < PC + 32; ++i)
+      st_sys(hlog + i, __hip_atomic_load(dlog + i, __ATOMIC_RELAXED, AGT));
+  }
+  if (evi && evi != ~0ull && evi <= NEV) {
+    uint64_t* ev = hlog + EV0 + (evi - 1) * EVW;
+    for (uint32_t w = 0; w < gridDim.x && w < 16; ++w) {
+      st_sys(ev + 64 + w, dlog[WGT + 16 * kind + w]);
+      st_sys(ev + 80 + w, dlog[WGW + 16 * kind + w]);
+    }
+    st_sys(ev + 96, mask);
+    st_sys(ev + 97, info[2]);
+    st_sys(ev + 98, info[3]);
+    st_sys(ev + 99, gridDim.x);
+    __hip_atomic_store(ev + 63, (uint64_t)1, __ATOMIC_RELEASE, SYS);  // complete
+    st_sys(hlog + 16, __hip_atomic_load(dlog + 16, __ATOMIC_RELAXED, AGT));
+  }
+  __hip_atomic_store(seen, target, __ATOMIC_RELEASE, AGT);
+}
+
 extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* info,
                                     uint64_t* dlog, uint64_t* hlog, uint64_t tag) {
   if (threadIdx.x != 0) return;
+  const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
+  const uint64_t xcc = xcc_id();
   const uint64_t kind = tag & 1;
   const uint64_t target = __hip_atomic_load(seen, __ATOMIC_ACQUIRE, AGT) + 1;
   const uint64_t cur0 = __hip_atomic_load(cnt, __ATOMIC_ACQUIRE, AGT);
-  uint64_t* head = dlog + 8 * kind;
-  st_sys(hlog + 8 * kind, __hip_atomic_fetch_add(head, (uint64_t)1, __ATOMIC_RELAXED, AGT) + 1);
-  if (cur0 >= target) {
-    __hip_atomic_store(seen, target, __ATOMIC_RELEASE, AGT);
-    return;
-  }
-  // Early: this kernel runs although the other stream has not posted.
-  const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
-  const uint64_t n = __hip_atomic_fetch_add(dlog + 16, (uint64_t)1, __ATOMIC_RELAXED, AGT);
-  uint64_t* ev = n < NEV ? hlog + EV0 + n * EVW : nullptr;
   const uint64_t me = opaque((uint64_t)__builtin_amdgcn_dispatch_ptr());
   const char* q = (const char*)opaque((uint64_t)__builtin_amdgcn_queue_ptr());
+  const int64_t rel0 = rd_rel(q, me);
+  const bool early = cur0 < target;
+  const uint32_t wg = blockIdx.x & 15;
+  __hip_atomic_fetch_add(dlog + XS + 16 * kind + 8 * early + (xcc & 7), (uint64_t)1,
+                         __ATOMIC_RELAXED, AGT);
+  __hip_atomic_fetch_add(dlog + RS + 16 * kind + 8 * early + rd_bucket(rel0), (uint64_t)1,
+                         __ATOMIC_RELAXED, AGT);
+  dlog[WGT + 16 * kind + wg] = t0;
+  dlog[WGW + 16 * kind + wg] =
+      1 | ((uint64_t)early << 1) | (xcc << 4) | ((uint64_t)((rel0 + 128) & 0xffff) << 8);
+  if (!early) {
+    wait_finish(seen, info, dlog, hlog, kind, target);
+    return;
+  }
+  // Early: this workgroup runs although the other stream has not posted.
+  __hip_atomic_fetch_or(dlog + MASK + kind, (uint64_t)1 << xcc, __ATOMIC_RELAXED, AGT);
+  uint64_t* head = dlog + 8 * kind;
+  uint64_t* ev = nullptr;
+  uint64_t claim = 0;
+  if (__hip_atomic_compare_exchange_strong(dlog + EVI + kind, &claim, ~0ull, __ATOMIC_ACQ_REL,
+                                           __ATOMIC_RELAXED, AGT)) {
+    const uint64_t n = __hip_atomic_fetch_add(dlog + 16, (uint64_t)1, __ATOMIC_RELAXED, AGT);
+    if (n < NEV) {
+      ev = hlog + EV0 + n * EVW;
+      __hip_atomic_store(dlog + EVI + kind, n + 1, __ATOMIC_RELEASE, AGT);
+    }
+  }
   const char* pq = (const char*)dlog[24 + kind];
   uint64_t deps[5] = {0, 0, 0, 0, 0};
   int nd = 0;
   if (ev) {
+    st_sys(ev + 106, xcc);
+    st_sys(ev + 107, (uint64_t)rel0);
     uint64_t qbase = 0, qsize = 0, flags = 0;
     if (q) {
       qbase = ld_sys(q + 8);
@@ -174,16 +283,26 @@ extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* inf
     st_sys(ev + 7, qsize);
     st_sys(ev + 15, flags);
   }
+  // While spinning, the event owner samples the queue read index and the
+  // dependency: ~20 us in, and the last sample before the post arrives.
   uint64_t spins = 0;
+  const char* dep0 = nd && sig_ok(deps[0]) ? (const char*)deps[0] + 8 : nullptr;
   while (__hip_atomic_load(cnt, __ATOMIC_ACQUIRE, AGT) < target) {
     ++spins;
     __builtin_amdgcn_s_sleep(2);
+    if (ev && (spins == 40 || (spins & 7) == 0)) {
+      const int64_t r = rd_rel(q, me);
+      const uint64_t t = __builtin_amdgcn_s_memrealtime();
+      const uint64_t dv = dep0 ? ld_sys(dep0) : ~0ull;
+      const int o = spins == 40 ? 100 : 103;
+      st_sys(ev + o, (uint64_t)r);
+      st_sys(ev + o + 1, t);
+      st_sys(ev + o + 2, dv);
+    }
   }
   const uint64_t t1 = __builtin_amdgcn_s_memrealtime();
-  const uint64_t early = __hip_atomic_fetch_add(head + 1, (uint64_t)1, __ATOMIC_RELAXED, AGT) + 1;
   const uint64_t mx = __hip_atomic_fetch_max(head + 2, spins, __ATOMIC_RELAXED, AGT);
   const uint64_t tot = __hip_atomic_fetch_add(head + 3, spins, __ATOMIC_RELAXED, AGT) + spins;
-  st_sys(hlog + 8 * kind + 1, early);
   st_sys(hlog + 8 * kind + 2, mx > spins ? mx : spins);
   st_sys(hlog + 8 * kind + 3, tot);
   if (ev) {
@@ -219,16 +338,17 @@ extern "C" __global__ void k31_wait(uint64_t* cnt, uint64_t* seen, uint64_t* inf
     st_sys(ev + 3, spins);
     st_sys(ev + 55, t0);
     st_sys(ev + 56, t1);
-    st_sys(ev + 63, 1);  // complete
-    st_sys(hlog + 16, n + 1);
   }
-  __hip_atomic_store(seen, target, __ATOMIC_RELEASE, AGT);
+  wait_finish(seen, info, dlog, hlog, kind, target);
 }
 """
 _SRC = (
     _SRC.replace("@NEV@", str(NEV))
     .replace("@EVW@", str(EVW))
     .replace("@EV0@", str(EV0))
+    .replace("@XS@", str(XS))
+    .replace("@RS@", str(RS))
+    .replace("@PC@", str(PC))
 )
 
 
@@ -303,14 +423,14 @@ class Kernels:
         )
         return p.value
 
-    def _launch(self, func: ctypes.c_void_p, args: list) -> None:
+    def _launch(self, func: ctypes.c_void_p, args: list, grid: int = 1) -> None:
         params = (ctypes.c_void_p * len(args))(
             *[ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in args]
         )
         stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
         self._check(
             self._hip.hipModuleLaunchKernel(
-                func, 1, 1, 1, 64, 1, 1, 0, stream, params, None
+                func, grid, 1, 1, 64, 1, 1, 0, stream, params, None
             ),
             "hipModuleLaunchKernel",
         )
@@ -341,6 +461,7 @@ class Kernels:
                 ctypes.c_uint64(hlog),
                 ctypes.c_uint64(tag),
             ],
+            grid=WAIT_WGS,
         )
 
 
@@ -396,6 +517,34 @@ def describe(ev: list[int]) -> str:
         )
     else:
         out.append("no packet within 16 after the post completes a dep of pkt-1")
+    if e[99]:
+        t_post, wgs = e[97], []
+        for w in range(min(e[99], 16)):
+            word = e[80 + w]
+            if not word & 1:
+                wgs.append("-")
+                continue
+            rel = ((word >> 8) & 0xFFFF) - 128
+            dt = (e[64 + w] - t_post) / 100 if t_post else float("nan")
+            wgs.append(
+                f"x{(word >> 4) & 0xF}{'E' if word & 2 else ''}:rd{rel:+d}:{dt:+.1f}us"
+            )
+        out.append(
+            f"xcc: early_mask={e[96]:#x} post_xcc={e[98]} owner_xcc={e[106]}"
+            f" wgs(xcc[E=early]:rd-own:start-post)=[{' '.join(wgs)}]"
+        )
+
+        def _s(r, t, d):
+            if not t:
+                return "none"
+            rel = r - (1 << 64) if r >= 1 << 63 else r
+            dv = "-" if d == _M64 else d
+            return f"rd{rel:+d} dep={dv} at {(t - t_post) / 100 if t_post else 0:+.1f}us"
+
+        out.append(
+            f"owner spin samples: ~20us {_s(e[100], e[101], e[102])};"
+            f" last before post {_s(e[103], e[104], e[105])}"
+        )
     if e[10]:
         pbase, psize, post = e[57], e[58], e[14]
         line = (
