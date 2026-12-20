@@ -28,7 +28,15 @@ def test_decode_woa_fp8_graph():
     with torch.cuda.graph(graph):
         result, scale = woa_m1_fp8(x, weight)
 
+    # Both first halves sum to 257. The second half subtracts 256 only
+    # in column 0. Early BF16 rounding loses the 1 there, and skipping
+    # the final BF16 rounding sets the peak to 257 instead of 256.
+    rounding = torch.zeros_like(x)
+    rounding[0, 0, :2] = -254
+    rounding[0, 0, 1024:1026] = 1
+    rounding[0, 0, 2048] = -128
     for row in (
+        rounding,
         torch.zeros_like(x),
         torch.arange(x.numel(), device=x.device).view_as(x) % 19,
     ):
