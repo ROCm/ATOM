@@ -111,8 +111,11 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
     learning-rate schedulers and hooks work transparently.
     """
 
-    def __init__(self, params, optimizer_cls, **optimizer_kwargs):
+    def __init__(
+        self, params, optimizer_cls, *, zero_nan_grads=False, **optimizer_kwargs
+    ):
         model_params = list(params)
+        self._zero_nan_grads = zero_nan_grads
         self._model_params: list[nn.Parameter] = []
         self._fp32_masters: list[nn.Parameter | None] = []
 

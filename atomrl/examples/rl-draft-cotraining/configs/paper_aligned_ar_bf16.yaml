@@ -88,8 +88,7 @@ weight_sync:
   backend: auto
 
 reward:
-  type: function
-  function: atomrl.rewards.math_reward.dapo_math_reward
+  scorer: dapo
   dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt4096/dapo-math-17k.filtered.parquet"
   shuffle: true
   shuffle_seed: 10086
