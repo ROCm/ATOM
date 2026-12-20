@@ -18,7 +18,6 @@ def modules():
             attention=load("atom.models.deepseek_v41.attention"),
             topology=load("atom.models.deepseek_v41.config"),
             metadata=load("atom.model_ops.attentions.deepseek_v41.metadata"),
-            plugin=load("atom.plugin.prepare"),
             linear=load("atom.model_ops.linear"),
             layernorm=load("atom.model_ops.layernorm"),
         )
@@ -151,10 +150,10 @@ def test_forward_passes_step_only_for_full_rows(modules, monkeypatch, bounded):
         "static-scale",
     ],
 )
-def test_bf16_projection_handoff(modules, monkeypatch, case):
+def test_bf16_projection_handoff(modules, monkeypatch, set_plugin_framework, case):
     """Exercise the constructor and dispatch with CPU tensors and stubbed GPU ops."""
     framework = "vllm" if case.startswith("vllm-") else "atom"
-    monkeypatch.setattr(modules.plugin, "_CURRENT_FRAMEWORK", framework)
+    set_plugin_framework(framework)
     monkeypatch.setenv("ATOM_DSV41_DECODE_WOA_FP8", "0" if case == "flag-off" else "1")
     props = SimpleNamespace(
         gcnArchName="gfx950" if case == "gfx950" else "gfx942:sramecc+:xnack-",
