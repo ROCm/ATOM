@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-# Paper-aligned DSpark arm. Non-draft settings match paper_aligned_ar_bf16.yaml.
+# Matched asynchronous DSpark arm for async_4plus4_ar_bf16.yaml.
 cluster:
   num_nodes: 1
   gpus_per_node: 8
@@ -11,11 +11,12 @@ controller:
   ray:
     enabled: true
     fuse_actor_ref: false
+    one_step_off_policy: true
     actor:
-      num_workers: 8
+      num_workers: 4
       dispatch_mode: dp_compute_proto
     rollout:
-      num_workers: 0
+      num_workers: 4
 
 policy:
   model_name: "${oc.env:DATA_ROOT}/models/Qwen3-8B"
@@ -45,7 +46,7 @@ policy:
       data_parallel_size: 1
       max_model_len: 20480
       kv_cache_dtype: bf16
-      gpu_memory_utilization: 0.55
+      gpu_memory_utilization: 0.9
       enable_prefix_caching: false
       online_quant_config: null
       engine_kwargs:
@@ -62,8 +63,7 @@ policy:
       enforce_eager: true
       enable_chunked_prefill: true
       calculate_log_probs: true
-      enable_sleep_mode: true
-      sleep_level: 2
+      enable_sleep_mode: false
       update_weights_bucket_megabytes: 512
       temperature: 1.0
       top_p: 1.0
@@ -103,7 +103,8 @@ quantization:
 
 weight_sync:
   enabled: true
-  backend: auto
+  backend: shared_folder
+  shared_folder: "${oc.env:ATOMRL_WEIGHT_SYNC_DIR}"
 
 reward:
   scorer: dapo
@@ -111,7 +112,6 @@ reward:
   shuffle: true
   shuffle_seed: 10086
 
-# val_batch_size=0 evaluates all 960 rows; completed steps 5 and 10 validate.
 val_dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt4096/aime-2024.filtered.parquet"
 val_steps: 5
 val_batch_size: 0
@@ -129,5 +129,5 @@ logger:
   wandb_enabled: false
   log_interval: 1
 
-num_training_steps: 10
+num_training_steps: 100
 seed: 10086

@@ -1,6 +1,5 @@
-logs/*
-!logs/README.md
-results/runs/
+logs/
+results/
 checkpoints/
 models/
 data/

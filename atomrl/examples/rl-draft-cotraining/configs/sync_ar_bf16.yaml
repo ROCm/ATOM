@@ -2,8 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-# Matched async AR baseline for one_step_4plus4_dspark_bf16.yaml.
-# GPUs 0-3 train Qwen3-8B; GPUs 4-7 run four ATOM TP1 AR replicas.
+# Synchronous autoregressive control: 32 prompts x 16 responses = 512.
 cluster:
   num_nodes: 1
   gpus_per_node: 8
@@ -12,12 +11,11 @@ controller:
   ray:
     enabled: true
     fuse_actor_ref: false
-    one_step_off_policy: true
     actor:
-      num_workers: 4
+      num_workers: 8
       dispatch_mode: dp_compute_proto
     rollout:
-      num_workers: 4
+      num_workers: 0
 
 policy:
   model_name: "${oc.env:DATA_ROOT}/models/Qwen3-8B"
@@ -47,7 +45,7 @@ policy:
       data_parallel_size: 1
       max_model_len: 20480
       kv_cache_dtype: bf16
-      gpu_memory_utilization: 0.9
+      gpu_memory_utilization: 0.55
       enable_prefix_caching: false
       online_quant_config: null
     vllm_cfg:
@@ -60,13 +58,12 @@ policy:
       enforce_eager: true
       enable_chunked_prefill: true
       calculate_log_probs: true
-      enable_sleep_mode: false
+      enable_sleep_mode: true
+      sleep_level: 2
       update_weights_bucket_megabytes: 512
       temperature: 1.0
       top_p: 1.0
       top_k: -1
-  draft:
-    enabled: false
 
 algorithm:
   name: grpo
@@ -88,8 +85,7 @@ quantization:
 
 weight_sync:
   enabled: true
-  backend: shared_folder
-  shared_folder: "${oc.env:ATOMRL_WEIGHT_SYNC_DIR}"
+  backend: auto
 
 reward:
   scorer: dapo
@@ -97,6 +93,7 @@ reward:
   shuffle: true
   shuffle_seed: 10086
 
+# val_batch_size=0 evaluates all 960 rows; completed steps 5 and 10 validate.
 val_dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt4096/aime-2024.filtered.parquet"
 val_steps: 5
 val_batch_size: 0
@@ -114,5 +111,5 @@ logger:
   wandb_enabled: false
   log_interval: 1
 
-num_training_steps: 100
+num_training_steps: 10
 seed: 10086

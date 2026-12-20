@@ -38,8 +38,3 @@ The Kimi K2.5 recipe, its image, data and benchmarks are in
 The Kimi K3 DSpark recipe (bf16 draft, ATOM teachers, N nodes of 8× MI355X) is in
 [Kimi_K3_SDDD_MI355_ATOM/](Kimi_K3_SDDD_MI355_ATOM/README.md). It is not in
 `examples.yaml`: in this tree it has been checked by unit tests only.
-
-The [Qwen3-8B synchronous RL + DSpark co-training
-recipe](Qwen3_8B_RL_DSpark/README.md) connects one packed policy forward and one
-GQA DSpark draft forward on a colocated single-GPU lifecycle. Its connected CPU
-tests pass; ROCm GPU validation is still pending.

@@ -210,11 +210,8 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
             if param.grad is not None
         ]
         grad_norm = torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
-        finite, positive = torch.isfinite(grad_norm), grad_norm > 0
         if nan_flags:
-            finite, positive, nan_count = torch.stack(
-                (finite, positive, torch.stack(nan_flags).sum())
-            ).tolist()
+            nan_count = torch.stack(nan_flags).sum().item()
             if nan_count:
                 logger.warning(
                     "FP32MasterWeightOptimizer: zeroed NaN gradients in %d parameters",
@@ -315,6 +312,7 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
             state_dict,
             options=options,
         )
+        self.param_groups = self._inner.param_groups
         self.state = self._inner.state
 
     def load_distributed_master_state_dict(

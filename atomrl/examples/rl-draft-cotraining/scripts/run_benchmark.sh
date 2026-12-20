@@ -7,7 +7,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 {ar|dspark|fixed-prompts32} {smoke|full}" >&2
+  echo "Usage: $0 {sync-ar|sync-dspark|async-ar|async-dspark} {smoke|full}" >&2
   exit 2
 }
 
@@ -21,16 +21,10 @@ EXAMPLE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ATOMRL_DIR="$(cd "$EXAMPLE_DIR/../.." && pwd)"
 
 case "$ARM" in
-  ar) CONFIG="$EXAMPLE_DIR/configs/paper_aligned_ar_bf16.yaml" ;;
-  dspark) CONFIG="$EXAMPLE_DIR/configs/paper_aligned_dspark_bf16.yaml" ;;
-  fixed-prompts32)
-    CONFIG="$EXAMPLE_DIR/configs/fixed_prompts32_acceptance_bf16.yaml"
-    ;;
-  fixed32)
-    echo "warning: fixed32 is deprecated; use fixed-prompts32" >&2
-    ARM="fixed-prompts32"
-    CONFIG="$EXAMPLE_DIR/configs/fixed_prompts32_acceptance_bf16.yaml"
-    ;;
+  sync-ar) CONFIG="$EXAMPLE_DIR/configs/sync_ar_bf16.yaml" ;;
+  sync-dspark) CONFIG="$EXAMPLE_DIR/configs/sync_dspark_bf16.yaml" ;;
+  async-ar) CONFIG="$EXAMPLE_DIR/configs/async_4plus4_ar_bf16.yaml" ;;
+  async-dspark) CONFIG="$EXAMPLE_DIR/configs/async_4plus4_dspark_bf16.yaml" ;;
   *) usage ;;
 esac
 

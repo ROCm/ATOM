@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-# DSpark acceptance control: repeat the same 32 unique prompts each step.
+# Matched asynchronous AR baseline for async_4plus4_dspark_bf16.yaml.
+# GPUs 0-3 train Qwen3-8B; GPUs 4-7 run four ATOM TP1 AR replicas.
 cluster:
   num_nodes: 1
   gpus_per_node: 8
@@ -11,11 +12,12 @@ controller:
   ray:
     enabled: true
     fuse_actor_ref: false
+    one_step_off_policy: true
     actor:
-      num_workers: 8
+      num_workers: 4
       dispatch_mode: dp_compute_proto
     rollout:
-      num_workers: 0
+      num_workers: 4
 
 policy:
   model_name: "${oc.env:DATA_ROOT}/models/Qwen3-8B"
@@ -45,13 +47,9 @@ policy:
       data_parallel_size: 1
       max_model_len: 20480
       kv_cache_dtype: bf16
-      gpu_memory_utilization: 0.55
+      gpu_memory_utilization: 0.9
       enable_prefix_caching: false
       online_quant_config: null
-      engine_kwargs:
-        method: dspark
-        draft_model: "${oc.env:DATA_ROOT}/models/dspark_qwen3_8b_block7"
-        num_speculative_tokens: 7
     vllm_cfg:
       transport: ray_http
       ray_http_start_server: false
@@ -62,26 +60,13 @@ policy:
       enforce_eager: true
       enable_chunked_prefill: true
       calculate_log_probs: true
-      enable_sleep_mode: true
-      sleep_level: 2
+      enable_sleep_mode: false
       update_weights_bucket_megabytes: 512
       temperature: 1.0
       top_p: 1.0
       top_k: -1
   draft:
-    enabled: true
-    model_name: "${oc.env:DATA_ROOT}/models/dspark_qwen3_8b_block7"
-    speculator_type: dspark
-    target_layer_ids: [1, 9, 17, 25, 33]
-    loss_weight: 1.0
-    learning_rate: 3.0e-5
-    weight_decay: 0.01
-    num_anchors: 64
-    ce_loss_alpha: 0.1
-    l1_loss_alpha: 0.9
-    confidence_loss_alpha: 1.0
-    loss_decay_gamma: 4.0
-    share_policy_embed_and_head: true
+    enabled: false
 
 algorithm:
   name: grpo
@@ -103,12 +88,14 @@ quantization:
 
 weight_sync:
   enabled: true
-  backend: auto
+  backend: shared_folder
+  shared_folder: "${oc.env:ATOMRL_WEIGHT_SYNC_DIR}"
 
 reward:
   scorer: dapo
-  dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt4096/dapo-math-fixed-prompts32.parquet"
-  shuffle: false
+  dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt4096/dapo-math-17k.filtered.parquet"
+  shuffle: true
+  shuffle_seed: 10086
 
 val_dataset: "${oc.env:DATA_ROOT}/data_cached/qwen3-8b-maxprompt4096/aime-2024.filtered.parquet"
 val_steps: 5
@@ -127,5 +114,5 @@ logger:
   wandb_enabled: false
   log_interval: 1
 
-num_training_steps: 10
+num_training_steps: 100
 seed: 10086

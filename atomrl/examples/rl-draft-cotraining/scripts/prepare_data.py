@@ -2,14 +2,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Prepare revision-pinned models, filtered datasets, and 32 unique prompts."""
+"""Prepare revision-pinned models and 4K-filtered datasets."""
 
 from __future__ import annotations
 
-import json
 import os
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -19,48 +18,6 @@ REVISIONS = {
     "dapo_math": "65877096c24ffa7abc4e4fa5edb95cf3413a5674",
     "aime": "aa49075e24ad594b79fdf0bdcefa735c2181be67",
 }
-
-
-def canonical_prompt_content(row: Mapping[str, Any]) -> str:
-    """Serialize only prompt content canonically for stable deduplication."""
-    if "prompt" not in row:
-        raise ValueError("dataset row has no prompt field")
-    return json.dumps(
-        row["prompt"],
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-
-
-def select_unique_prompt_indices(
-    rows: Iterable[Mapping[str, Any]], *, count: int = 32
-) -> list[int]:
-    """Select the first ``count`` rows with unique canonical prompt content."""
-    selected: list[int] = []
-    seen: set[str] = set()
-    for index, row in enumerate(rows):
-        prompt = canonical_prompt_content(row)
-        if prompt in seen:
-            continue
-        seen.add(prompt)
-        selected.append(index)
-        if len(selected) == count:
-            return selected
-    raise ValueError(f"dataset contains fewer than {count} unique prompt contents")
-
-
-def validate_unique_prompt_rows(
-    rows: Sequence[Mapping[str, Any]], *, count: int = 32
-) -> None:
-    """Validate a pre-existing fixed prompt dataset."""
-    if len(rows) != count:
-        raise ValueError(f"fixed prompt dataset must contain exactly {count} rows")
-    unique = {canonical_prompt_content(row) for row in rows}
-    if len(unique) != count:
-        raise ValueError(
-            f"fixed prompt dataset must contain exactly {count} unique prompt contents"
-        )
 
 
 def main(data_root: str) -> None:
@@ -110,7 +67,7 @@ def main(data_root: str) -> None:
         print(f"[write] {destination}: {len(dataset)} -> {len(filtered)}")
         return filtered
 
-    train = prepare(
+    prepare(
         "BytedTsinghua-SIA/DAPO-Math-17k",
         REVISIONS["dapo_math"],
         out / "dapo-math-17k.filtered.parquet",
@@ -124,25 +81,6 @@ def main(data_root: str) -> None:
         raise RuntimeError(
             f"expected the existing 960-row AIME semantics, got {len(aime)}"
         )
-
-    fixed = out / "dapo-math-fixed-prompts32.parquet"
-    rebuild = not fixed.exists()
-    if fixed.exists():
-        existing = Dataset.from_parquet(str(fixed))
-        try:
-            validate_unique_prompt_rows(existing, count=32)
-            print(f"[skip] {fixed}: 32 unique prompt contents verified")
-        except ValueError as exc:
-            print(f"[rebuild] {fixed}: {exc}")
-            rebuild = True
-    if rebuild:
-        indices = select_unique_prompt_indices(train, count=32)
-        selected = train.select(indices)
-        validate_unique_prompt_rows(selected, count=32)
-        temporary = fixed.with_suffix(".tmp.parquet")
-        selected.to_parquet(str(temporary))
-        temporary.replace(fixed)
-        print(f"[write] {fixed}: 32 unique fixed prompt contents")
 
 
 if __name__ == "__main__":

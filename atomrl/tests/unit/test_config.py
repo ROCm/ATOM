@@ -45,9 +45,6 @@ DSV4_LONGRUN_YAML = (
 KIMI_K25_CONFIG_DIR = (
     REPO_ROOT / "examples" / "SDDD" / "Kimi_K25_SDDD_MI350_ATOM" / "configs"
 )
-QWEN3_8B_RL_DSPARK_YAML = (
-    REPO_ROOT / "examples" / "SDDD" / "Qwen3_8B_RL_DSpark" / "config.yaml"
-)
 ACTOR_NODE_IPS = "192.0.2.10,192.0.2.11"
 ROLLOUT_NODE_IPS = "192.0.2.12"
 
@@ -312,37 +309,6 @@ def test_existing_config_loads_with_policy_draft_disabled() -> None:
 
     assert config.policy.draft.enabled is False
     assert config.policy.draft.model_name is None
-
-
-def test_qwen3_8b_rl_dspark_example_is_dp8_bf16_dapo_atom_config() -> None:
-    config = AtomRLConfig.from_yaml(QWEN3_8B_RL_DSPARK_YAML)
-    atom_cfg = config.policy.generation.atom_cfg
-
-    assert config.cluster.num_nodes == 1
-    assert config.cluster.gpus_per_node == 8
-    assert config.controller.ray.enabled is True
-    assert config.controller.ray.actor.num_workers == 8
-    assert config.controller.ray.rollout.num_workers == 0
-    assert config.policy.model_name == "Qwen/Qwen3-8B"
-    assert config.policy.generation_backend == "atom"
-    assert config.algorithm.name == "dapo"
-    assert config.policy.max_response_length == 4096
-    assert config.quantization.rollout.precision == "bf16"
-    assert config.quantization.training.fp8 is None
-    assert config.policy.draft.enabled is True
-    assert config.policy.generation.vllm_cfg.enable_sleep_mode is True
-    assert config.policy.generation.vllm_cfg.sleep_level == 2
-    assert config.policy.training.fsdp_cfg["param_offload"] is False
-    assert config.policy.training.fsdp_cfg["optimizer_offload"] is False
-    assert config.policy.draft.target_layer_ids == [1, 9, 17, 25, 33]
-    assert config.policy.draft.model_name == "deepseek-ai/dspark_qwen3_8b_block7"
-    assert config.checkpointing.checkpoint_dir == ""
-    assert config.checkpointing.resume is False
-    assert atom_cfg.engine_kwargs == {
-        "method": "dspark",
-        "draft_model": "deepseek-ai/dspark_qwen3_8b_block7",
-        "num_speculative_tokens": 7,
-    }
 
 
 @pytest.mark.parametrize("config_type", [CoreTeacherConfig, TrainingTeacherConfig])
