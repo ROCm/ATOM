@@ -30,6 +30,17 @@ if [ -n "${ATOM_DIAG_MI350X_ONLY:-}${ATOM_DUAL_STREAM_DEVICE_FENCE:-}${ATOM_DIAG
     echo
     break
   done
+  # Per-GPU placement (HIP device i = i-th GPU KFD node): in-situ early passes
+  # cluster on one device index, so record each GPU's bus location and NUMA node.
+  for _n in /sys/class/kfd/kfd/topology/nodes/*; do
+    _p="$_n/properties"
+    [ -r "$_p" ] || continue
+    _g=$(awk '$1=="gfx_target_version"{print $2}' "$_p")
+    [ "${_g:-0}" != "0" ] || continue
+    _r=$(awk '$1=="drm_render_minor"{print $2}' "$_p")
+    _bdf=$(basename "$(readlink -f /sys/class/drm/renderD$_r/device 2>/dev/null)" 2>/dev/null)
+    echo "K31-DIAG-TOPO kfdnode=${_n##*/} render=$_r bdf=$_bdf $(awk '$1~/^(location_id|domain|numa_node|num_xcc|unique_id)$/{printf "%s=%s ", $1, $2}' "$_p") pcie=$(cat /sys/class/drm/renderD$_r/device/current_link_speed 2>/dev/null | tr -d ' ')x$(cat /sys/class/drm/renderD$_r/device/current_link_width 2>/dev/null) dev_numa=$(cat /sys/class/drm/renderD$_r/device/numa_node 2>/dev/null)"
+  done 2>/dev/null || true
   # The host as the VM sees it: a hypervisor or host change would show here.
   echo "K31-DIAG-HOST dmi: $(for _f in sys_vendor product_name product_version bios_vendor bios_version board_vendor board_name; do printf '%s=%s; ' "$_f" "$(cat /sys/class/dmi/id/$_f 2>/dev/null)"; done)"
   echo "K31-DIAG-HOST cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2) x$(nproc) hv=$(grep -m1 -o hypervisor /proc/cpuinfo 2>/dev/null) numa=$(ls -d /sys/devices/system/node/node* 2>/dev/null | wc -l) cmdline: $(cat /proc/cmdline 2>/dev/null)"

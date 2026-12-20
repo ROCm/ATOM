@@ -637,6 +637,10 @@ class KimiSparseMoeBlock(nn.Module):
             cc.static_forward_context[self.prefix] = self
             if stream_fence.ENABLED:
                 stream_fence.reserve(torch.device("cuda", torch.cuda.current_device()))
+            if stream_fence.SIDE_DELAY_US:
+                stream_fence.reserve_side_delay(
+                    torch.device("cuda", torch.cuda.current_device())
+                )
 
         # Whether the routed + shared add can be deferred past this module, i.e.
         # whether both branches are already full-rank when they are handed back.
@@ -935,7 +939,7 @@ class KimiSparseMoeBlock(nn.Module):
         fence = stream_fence.slot_for(self) if stream_fence.ENABLED else None
         if fence is not None:
             fence.post_fork()
-        if stream_fence.PROBE and stream_fence.SIDE_DELAY_US:
+        if stream_fence.SIDE_DELAY_US:
             with torch.cuda.stream(alt):
                 stream_fence.side_delay()
         alt.wait_stream(current)

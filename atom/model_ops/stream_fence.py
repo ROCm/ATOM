@@ -43,9 +43,10 @@ MODE = int(os.environ.get("ATOM_DUAL_STREAM_DEVICE_FENCE", "0") or 0)
 ENABLED = MODE in (1, 2, 3)
 DETECT = MODE == 2
 PROBE = MODE == 3
-# Busy the waiting stream this long before each fork barrier (needs MODE 3), so
-# the barrier reaches the packet processor on a queue that is not idle and well
-# after the host wrote its dependency signal.
+# Run a busy kernel this long on the waiting stream right before each fork
+# barrier, so the side queue processes a dispatch before the barrier instead of
+# taking the barrier as the first packet after it went idle. Works in any MODE
+# (MODE 0 = the bare workaround, no fence).
 SIDE_DELAY_US = int(os.environ.get("ATOM_DUAL_STREAM_SIDE_DELAY_US", "0") or 0)
 
 _WORDS = 16  # int64 words per counter: 128 B, its own cache line
@@ -287,8 +288,23 @@ def reserve(device: torch.device) -> None:
         )
 
 
+def reserve_side_delay(device: torch.device) -> None:
+    """Build the HIP busy kernel for side_delay(); call outside graph capture."""
+    global _hip
+    if _hip is None:
+        from atom.model_ops import stream_fence_hip as fh
+
+        _hip = fh.Kernels(device)
+        logging.getLogger("atom").info(
+            "stream_fence: %d us side kernel before each dual-stream fork (mode %d)",
+            SIDE_DELAY_US,
+            MODE,
+        )
+
+
 def side_delay() -> None:
     """Launch the SIDE_DELAY_US busy kernel on the current stream."""
+    assert _hip is not None, "stream_fence.reserve_side_delay() was not called"
     _hip.delay(SIDE_DELAY_US)
 
 
