@@ -226,12 +226,10 @@ def _index_rows(
         # 98,048; 1,952 live queries padded to 2,048 at context 100,000.
         # Ratio 2 stores 64 index keys per 128-token page, so the widths are
         # ceil(context / 128) * 64. Other score shapes keep replicated scoring.
-        rows = scaled.shape[0]
-        if prefill_tp_rank is not None and (rows, width) in (
-            (8192, 49024),
-            (2048, 50048),
-        ):
-            split = RowSplit.of(rows, prefill_tp_rank, 4, group="tp")
+        if prefill_tp_rank is not None:
+            rows = scaled.shape[0]
+            if (rows, width) in ((8192, 49024), (2048, 50048)):
+                split = RowSplit.of(rows, prefill_tp_rank, 4, group="tp")
         return fp8_rows(bound, width, workspace, table, split=split)
     count, heads = scaled.shape
     starts = (

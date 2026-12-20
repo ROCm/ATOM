@@ -107,8 +107,10 @@ def test_v41_prefill_indexer_tp_keys_compile_cache(monkeypatch):
     model = SimpleNamespace(model_type="deepseek_v41_text")
     monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "0")
     original, other = _hash(hf_config=model), _hash()
+    tp8 = _hash(hf_config=model, tensor_parallel_size=8)
     monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "1")
     assert _hash(hf_config=model) != original
+    assert _hash(hf_config=model, tensor_parallel_size=8) == tp8
     assert _hash() == other
 
 

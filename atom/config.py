@@ -843,6 +843,76 @@ def flatten_dsa_config(hf_config) -> None:
     hf_config.dsa_layer_indices = tuple(sorted(i - 1 for i in dsa["dsa_layers"]))
 
 
+# The DSpark fields a speculators checkpoint keeps at its top level, carried
+# onto the flat config as they are.
+_SPECULATORS_DSPARK_FIELDS = (
+    "mask_token_id",
+    "markov_rank",
+    "markov_head_type",
+    "block_size",
+    "draft_vocab_size",
+    "target_hidden_size",
+    "sample_from_anchor",
+    "enable_confidence_head",
+    "confidence_head_with_markov",
+    "dtype",
+)
+
+
+def flatten_speculators_dspark_config(config_dict: dict) -> PretrainedConfig:
+    """A speculators DSpark draft config (``speculators_model_type: dspark``,
+    e.g. ``Inferact/Kimi-K3.1-Pro-DSpark``) as the flat config a standalone
+    draft reads.
+
+    The layer geometry sits under ``transformer_layer_config`` and the DSpark
+    fields at the top. ``aux_hidden_state_layer_ids`` count the embedding as
+    hidden state 0, so the target layer whose output is tapped is one less
+    (vLLM's ``update_dspark``). Not left to ``AutoConfig``: the checkpoint's
+    ``auto_map`` config class imports the ``speculators`` package.
+
+    Only the shape ATOM runs is accepted: every layer a causal sliding window
+    (``K3DSparkGQASWAModel``), drafting from the anchor, with the vanilla
+    Markov head. Causality is the checkpoint's: ``transformer_layer_config``'s
+    ``is_causal`` if set, else ``not sliding_window_non_causal``, as
+    speculators masks a sliding layer in training.
+    """
+    layer = dict(config_dict["transformer_layer_config"])
+    layer_types = layer.get("layer_types") or []
+    window = layer.get("sliding_window")
+    causal = layer.get("is_causal")
+    if causal is None:
+        causal = not config_dict.get("sliding_window_non_causal", False)
+    refusals = []
+    if len(layer_types) != layer.get("num_hidden_layers") or any(
+        t != "sliding_attention" for t in layer_types
+    ):
+        refusals.append(f"layer_types {layer_types} (needs every layer sliding)")
+    if not window or int(window) <= 0:
+        refusals.append(f"sliding_window {window!r}")
+    if not causal:
+        refusals.append("non-causal sliding layers")
+    if not config_dict.get("sample_from_anchor", False):
+        refusals.append("sample_from_anchor false (a bonus-token anchor)")
+    if config_dict.get("markov_head_type", "vanilla") != "vanilla":
+        refusals.append(f"markov_head_type {config_dict['markov_head_type']!r}")
+    if refusals:
+        raise ValueError(
+            "ATOM runs a speculators DSpark draft whose every layer is a causal "
+            "sliding window, drafting from the anchor with the vanilla Markov "
+            "head; this one has " + ", ".join(refusals)
+        )
+
+    flat = layer
+    for key in _SPECULATORS_DSPARK_FIELDS:
+        if config_dict.get(key) is not None:
+            flat[key] = config_dict[key]
+    flat["target_layer_ids"] = [
+        int(i) - 1 for i in config_dict["aux_hidden_state_layer_ids"]
+    ]
+    flat["architectures"] = ["K3DSparkGQASWAModel"]
+    return PretrainedConfig.from_dict(flat)
+
+
 def get_hf_config(model: str, trust_remote_code: bool = False) -> PretrainedConfig:
     """``model``'s config, its architecture the one ATOM's tables key
     (``ARCH_ALIASES``)."""
@@ -867,6 +937,8 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
         from atom.models.deepseek_v41.config import normalize_hf_config
 
         return normalize_hf_config(config_dict)
+    if config_dict.get("speculators_model_type") == "dspark":
+        return flatten_speculators_dspark_config(config_dict)
 
     def _get_hf_token() -> str | None:
         token = os.getenv("HF_TOKEN")
@@ -1302,7 +1374,12 @@ def _resolve_sequential_drafter_max_spec(
 # listed; they ship inside the target checkpoint and are told by
 # `dspark_block_size`.
 _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
-    {"K3DSparkModel", "DSparkMiniMaxDraftModel", "K3DSparkGQAModel"}
+    {
+        "K3DSparkModel",
+        "DSparkMiniMaxDraftModel",
+        "K3DSparkGQAModel",
+        "K3DSparkGQASWAModel",
+    }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
 # Kimi-K3's top-level names, then MiniMax-M3.1's `dspark_*` names and its DFlash
@@ -1525,6 +1602,29 @@ class SpeculativeConfig:
         """
         cfg = self.draft_model_hf_config
         return bool(getattr(cfg, "dspark_with_draft", False))
+
+    def standalone_checkpoint(self) -> bool:
+        """Whether the draft's weights are a checkpoint of their own (an Eagle3
+        head, a DSpark draft given with --draft-model), not inside the target's."""
+        return self.method == "eagle3" or self.use_dspark_with_draft()
+
+    def synthetic_forces_greedy(self) -> bool:
+        """Whether forced acceptance admits every request greedy (`LLMEngine`).
+
+        It does wherever the draft is greedy: the forced verify then emits the
+        target argmax at a rejection, whatever the request's sampling. A DSpark
+        draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
+        request's sampling instead, as vLLM's and SGLang's forced acceptance
+        do: the draft samples from it and the probability-ratio verify runs in
+        full, only its accept decision following the configured rates
+        (`chain_speculative_sampling_from_renorm`'s ``synthetic_rates``). A
+        drafter that cannot arm the sampled draft refuses to start under
+        forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
+        nothing, still starts): unset the flag to force the greedy pair.
+        """
+        if self.synthetic_acceptance_rates is None:
+            return False
+        return not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and self.use_dspark())
 
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
@@ -1861,6 +1961,11 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
+    # Also place the drafter's MoE layers (DSpark / MTP): a placement of
+    # their own (`ExpertPlacement`) on their own load window and count, at
+    # the target's rebalance points; a permutation of the draft's experts over
+    # its slots (the draft keeps no redundant slots).
+    include_draft_layers: bool = False
 
     def __post_init__(self):
         self.load_window_size = int(self.load_window_size)
@@ -1897,6 +2002,11 @@ class EPLBConfig:
         assert (
             self.placement_policy != "swap" or self.num_redundant_experts == 0
         ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+        if not isinstance(self.include_draft_layers, bool):
+            raise TypeError(
+                "eplb.include_draft_layers must be true or false, got "
+                f"{self.include_draft_layers!r}"
+            )
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":
@@ -2196,7 +2306,7 @@ def indexer_cp_unsupported_reason(
     # Speculative decoding is deliberately NOT rejected. The whole chain takes
     # max_query_len as a runtime argument and validates against it --
     # indexer_context_scores, local_candidate_keys, merge_candidate_keys --
-    # and ``tests/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
+    # and ``tests/gpu/model_ops/test_indexer_cp_parity.py`` pins torch.equal against
     # the native kernel at both qlen 1 and qlen 4 (EAGLE3 with 3 draft tokens).
     #
     # Rejecting it is also a throughput loss, though NOT for the reason an
@@ -2328,6 +2438,20 @@ def _m3_pull_mxfp8() -> bool:
     return _aiter_pull_mxfp8()
 
 
+def _check_connector_settings(kv_transfer_config: dict) -> None:
+    """Refuse at startup a setting the backend a connector resolves to refuses.
+
+    A backend that resolves by its settings (`umbp_pool` at share_ratio 0) takes
+    only its resolved mode's settings. An unnamed or unknown connector is not
+    judged here: the factory says so when it builds it.
+    """
+    try:
+        name = KVConnectorFactory.canonical_name(kv_transfer_config.get("kv_connector"))
+    except ValueError:
+        return
+    KVConnectorFactory.resolve_backend(name, kv_transfer_config)
+
+
 def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
     """The Mono mailbox retry spacing a model runner of this deployment sets
     before it imports ``atom.mono.polling`` (which reads it once; only the
@@ -2364,6 +2488,32 @@ def _aiter_has_tp_small_moe() -> bool:
         return False
     entries = ("small_weights", "small_ok", "forward_small")
     return all(hasattr(MegaMoeTP, name) for name in entries)
+
+
+# Below this per-forward token budget a DWDP forward cannot hide the pull of
+# the peers' experts (12-08, M3.1-Flash on MI355X: 32K prompts at MNBT 32K left
+# 0.36 s of waiting per forward, MNBT 64K under 25 ms).
+DWDP_MIN_BATCHED_TOKENS = 65536
+# The DSpark drafts DWDP takes, by their normalized architecture: those whose
+# layers have no MoE (a dense MLP each). A draft MoE layer would hold one EP
+# slice with nothing staging the rest; DeepSeek-V4 / V4.1's DSpark blocks are
+# MoE. Deliberately not `_STANDALONE_DSPARK_ARCHS`, though the same today: a
+# standalone draft with MoE layers added there must stay refused here.
+DWDP_DENSE_DSPARK_DRAFTS = frozenset(
+    {
+        "DSparkMiniMaxDraftModel",
+        "K3DSparkModel",
+        "K3DSparkGQAModel",
+        "K3DSparkGQASWAModel",
+    }
+)
+
+
+def _dwdp_gfx() -> str:
+    # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
 
 
 @dataclass
@@ -2484,14 +2634,16 @@ class Config:
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
     enable_request_context_metrics: bool = False
-    # --sampler-independent-noise: draw a fresh exponential noise row per
-    # stochastic row of an unfiltered temperature batch instead of broadcasting
+    # --sampler-independent-noise: sample a fresh exponential noise row per
+    # stochastic token of an unfiltered temperature batch instead of broadcasting
     # one row, so ordinary n=1 requests (not only fan-out siblings and
     # speculative verification) are sampled independently. Off by default; the
     # option costs a (num_tokens, vocab_size) float32 allocation per sampler
-    # call and changes the RNG stream. The top-k/top-p path already draws
-    # per-row noise, so the option is inert there by design; greedy rows never
-    # draw noise. Native ATOM engine only.
+    # call and changes the RNG stream. The top-k/top-p path already samples
+    # per-token noise, so the option is inert there by design; greedy tokens never
+    # sample noise. The lossless verify (ATOM_SPEC_LOSSLESS_SAMPLING) samples
+    # every request on its own noise stream, keyed by its request id, whether
+    # this is on or off. Native ATOM engine only.
     sampler_independent_noise: bool = False
     # Seconds between engine-status lines. Validated > 0 by EngineStats.
     throughput_log_interval: float = 10.0
@@ -2534,6 +2686,10 @@ class Config:
     dp_logical_size: int = 0
     master_addr: str = "127.0.0.1"
     enable_dp_attention: bool = False
+    # Distributed Weight Data Parallelism: the DP engines (TP 1, pure DP) run
+    # every step on their own, with no cross-rank collective in the forward.
+    # See `_init_dwdp`.
+    enable_dwdp: bool = False
     # DP request-routing strategy used by CoreManager to pick an engine rank:
     # "round_robin" | "least_requests" (default) | "least_tokens" |
     # "prefix_spread". Only has an effect when more than one DP engine rank is
@@ -2811,6 +2967,144 @@ class Config:
                 }
             )
         )
+
+    def _init_dwdp(self) -> None:
+        """Validate DWDP: pure-DP engines (TP 1, no DP attention, no EP) that
+        each run a whole forward alone on one node, as a P/D prefill instance
+        (aggregated only with ATOM_DWDP_AGGREGATED). Called from
+        `prepare_config`, once the DP topology is final."""
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            disaggregated_kv_role,
+        )
+        from atom.process_env import expandable_segments
+
+        pc = self.parallel_config
+        dp = pc.data_parallel_size
+        local = pc.data_parallel_size_local
+        spec = self.speculative_config
+        role = disaggregated_kv_role(self)
+        # A P/D producer's DSpark drafter only writes the draft's context KV
+        # for the consumer: it never proposes, so it issues no DP collective.
+        dspark_producer = (
+            spec is not None and role == "kv_producer" and spec.use_dspark()
+        )
+        draft = spec.draft_model_hf_config.architectures[0] if dspark_producer else None
+        checks = (
+            (dp < 2, f"--data-parallel-size {dp}: DWDP needs at least 2 engines"),
+            (self.tensor_parallel_size != 1, "--tensor-parallel-size must be 1"),
+            (self.enable_dp_attention, "--enable-dp-attention is not supported"),
+            (self.enable_expert_parallel, "expert parallelism is not supported"),
+            (self.pipeline_parallel_size != 1, "pipeline parallelism is not supported"),
+            (
+                self.prefill_context_parallel_size != 1
+                or self.decode_context_parallel_size != 1
+                or self.sequence_parallel_size != 1,
+                "PCP / DCP / SP are not supported",
+            ),
+            (
+                spec is not None and not dspark_producer,
+                (
+                    "speculative decoding is supported only as a P/D kv_producer "
+                    "with a DSpark drafter"
+                ),
+            ),
+            (
+                dspark_producer and self.dspark.draft_window_state,
+                "--dspark-config draft_window_state is not supported",
+            ),
+            (
+                dspark_producer and draft not in DWDP_DENSE_DSPARK_DRAFTS,
+                (
+                    f"the DSpark draft {draft} has MoE layers, or is not known "
+                    "to have none; supported drafts: "
+                    f"{', '.join(sorted(DWDP_DENSE_DSPARK_DRAFTS))}"
+                ),
+            ),
+            (self.eplb_enable, "EPLB is not supported"),
+            (self.enable_tbo or self.enable_tbo_decode, "TBO is not supported"),
+            (self.moe_backend == "mega", "--moe-backend mega is not supported"),
+            (self.enable_mixed_prefill_decode, "mixed prefill/decode is not supported"),
+            (
+                local != dp,
+                (
+                    "DWDP runs on one node: --data-parallel-size-local must equal "
+                    "--data-parallel-size"
+                ),
+            ),
+            (role == "kv_consumer", "a P/D decode instance cannot run DWDP"),
+            (
+                role != "kv_producer" and not envs.ATOM_DWDP_AGGREGATED,
+                (
+                    "DWDP serves P/D prefill (kv_role kv_producer): aggregated, "
+                    "every decode step pulls every peer's experts; set "
+                    "ATOM_DWDP_AGGREGATED=1 to run it anyway"
+                ),
+            ),
+            (
+                envs.ATOM_USE_TRITON_MOE or envs.ATOM_USE_TRITON_MOE_A4W4,
+                (
+                    "ATOM_USE_TRITON_MOE / ATOM_USE_TRITON_MOE_A4W4 read their own "
+                    "expert layouts, which the staged expert table does not replace"
+                ),
+            ),
+            (self.enable_rapidserve, "RapidServe is not supported"),
+            (self.dp_logical_size > 0, "simulated DP is not supported"),
+            (self.weight_sync_runner, "the weight-sync runner is not supported"),
+            (is_plugin_mode(), "plugin mode is not supported"),
+            (
+                not self.enforce_eager,
+                (
+                    "--enforce-eager is required: the expert prefetch is not "
+                    "captured in CUDA graphs"
+                ),
+            ),
+            (
+                expandable_segments(),
+                "expandable segments cannot be shared over CUDA IPC",
+            ),
+            (
+                envs.ATOM_DP_LM_HEAD_MODE == "argmax",
+                "ATOM_DP_LM_HEAD_MODE=argmax shards the LM head across DP",
+            ),
+            (
+                self.dp_share_cache_lockstep,
+                "--dp-share-cache-lockstep models engines that step together",
+            ),
+        )
+        for bad, reason in checks:
+            if bad:
+                raise ValueError(f"--enable-dwdp: {reason}.")
+        # MXFP4 experts only, checked once the layers are built (`dwdp.py`).
+        gfx = _dwdp_gfx()
+        if gfx != "gfx950":
+            raise ValueError(f"--enable-dwdp: validated on gfx950 only, not {gfx}.")
+        if envs.ATOM_DP_DISPATCH_DEPTH > 0:
+            logger.warning(
+                "--enable-dwdp: ATOM_DP_DISPATCH_DEPTH paces dispatch for "
+                "lockstep DP engines; it has no use here."
+            )
+        if self.max_num_batched_tokens < DWDP_MIN_BATCHED_TOKENS:
+            logger.warning(
+                "--enable-dwdp: --max-num-batched-tokens %d; every forward pulls "
+                "every peer's experts once, which a forward of fewer than about "
+                "%d tokens does not hide.",
+                self.max_num_batched_tokens,
+                DWDP_MIN_BATCHED_TOKENS,
+            )
+        # Mono's own deployment check (`data_parallel_size == 1`) keeps it off
+        # here; its programs would bypass the staging in FusedMoE.
+        if envs.is_set("ATOM_MONO_ENABLE") and envs.ATOM_MONO_ENABLE:
+            logger.warning(
+                "--enable-dwdp: ATOM_MONO_ENABLE=1 has no effect; mono needs DP = 1."
+            )
+        elif not envs.is_set("ATOM_MONO_ENABLE"):
+            logger.info("--enable-dwdp: mono stays off; it needs DP = 1.")
+        # The workers default it to 0 (`process_env.gpu_worker_env`).
+        if os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
+            logger.warning(
+                "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
+                "pulls from several peers may share an SDMA engine."
+            )
 
     def _init_sequence_parallel(self) -> None:
         """Validate Ulysses SP, which runs over AITER's PCP process group."""
@@ -3175,6 +3469,8 @@ class Config:
             # Refuse a composite the engine cannot run now, not when a worker
             # builds it after the weights are loaded.
             validate_multi_config(self.kv_transfer_config)
+        elif isinstance(self.kv_transfer_config, dict):
+            _check_connector_settings(self.kv_transfer_config)
         self.dspark.validate_draft_window(self)
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
@@ -4184,12 +4480,12 @@ class Config:
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)
         factors.append(self.index_cache_dtype)
-        if (
-            envs.ATOM_DSV41_PREFILL_INDEXER_TP
-            and getattr(self.hf_config, "model_type", None) == "deepseek_v41_text"
-            and self.tensor_parallel_size == 4
-        ):
-            factors.append("dsv41_prefill_indexer_tp")
+
+        from atom.models.deepseek_v41.config import (
+            compile_factors as v41_compile_factors,
+        )
+
+        factors.extend(v41_compile_factors(self))
         # DeepSeek-V4.1 decoder SWA bounded replay compiles the backbone as two
         # graphs (early + late layers) instead of one; both compile under the
         # `backbone` tag, so the flag must key the artifacts.

@@ -107,7 +107,7 @@ implementation. Its contracts are covered at three levels:
   ring retains an incomplete pool plus two verification windows, then rounds
   that correctness floor to a power of two for efficient modulo and stable
   kernel shapes. With pool size 4 and MTP3, 12 live rows therefore allocate 16.
-* `tests/model_ops/test_glm5_kpool_kernels.py` runs on ROCm and compares the
+* `tests/gpu/model_ops/test_glm5_kpool_kernels.py` runs on ROCm and compares the
   production pooling/Hadamard/query-quant kernels directly with their torch
   references. It also asserts that query quantization uses AITER's
   architecture-dependent FP8 dtype and max.

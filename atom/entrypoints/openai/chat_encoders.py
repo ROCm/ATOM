@@ -84,6 +84,8 @@ def _load_encoder_from_dir(model_path: str) -> MessageEncoderAdapter | None:
     # Its own message processing, for text placed after the render (an
     # assistant prefix); see `MessageEncoderAdapter.process_image_messages`.
     process = getattr(mod, "process_image_messages", None)
+    # The token the encoder reserves for an image slot and refuses in text.
+    placeholder = getattr(mod, "IMAGE_PLACEHOLDER", None)
     # Handed to the adapter rather than applied in a wrapper here. A wrapper
     # runs *after* the adapter has filtered kwargs against the encoder's
     # signature, so the one kwarg it adds is the one the filter cannot remove:
@@ -98,6 +100,7 @@ def _load_encoder_from_dir(model_path: str) -> MessageEncoderAdapter | None:
         defaults={"thinking_mode": "thinking"},
         model_type=model_type,
         process_image_messages=process if callable(process) else None,
+        image_placeholder=placeholder if isinstance(placeholder, str) else None,
     )
 
 
@@ -425,6 +428,8 @@ def apply_chat_template(
                 custom_encoder.name,
             )
         messages = custom_encoder.prepare_messages(messages, tools)
+        # After preparation, so it sees the shape the encoder will validate.
+        messages = custom_encoder.neutralize_image_placeholder(messages)
         return custom_encoder(messages, **kwargs)
 
     kwargs["tokenize"] = False

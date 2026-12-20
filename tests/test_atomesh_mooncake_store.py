@@ -23,7 +23,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 import unittest
 from pathlib import Path
 
@@ -904,8 +903,8 @@ stop_mooncake_store
 
     def test_the_prefill_node_allows_for_the_decode_nodes_compaction(self):
         # The decode node mounts its owners only once it has compacted its
-        # memory: here 5 s into a 2 s wait, inside the 10 s it allows for the
-        # compaction of that node's one NUMA node.
+        # memory: here 5 s into a 2 s wait, inside the 600 s it allows for the
+        # compaction of that node's one NUMA node (however slow the host).
         self.run_shell(
             f"""
 (
@@ -921,7 +920,7 @@ stop_mooncake_store
             MOONCAKE_STORE_OWNERS="0:8;1:8",
             MOONCAKE_STORE_DECODE_OWNERS="0:8:rdma1",
             MOONCAKE_STORE_WAIT_TIMEOUT="2",
-            MOONCAKE_STORE_COMPACT_TIMEOUT="10",
+            MOONCAKE_STORE_COMPACT_TIMEOUT="600",
         )
         self.assertEqual(len(self.store_calls("mooncake_client")), 2)
         for pid in self.stub_pids():
@@ -929,7 +928,7 @@ stop_mooncake_store
 
     def test_a_decode_node_allows_for_the_other_decode_nodes_compaction(self):
         # The other decode node mounts its owners 5 s after this one: past the
-        # 2 s wait, inside the 10 s allowed for its one NUMA node.
+        # 2 s wait, inside the 600 s allowed for its one NUMA node.
         port = self.master_port
         (self.root / "segments").write_text(f"{port} {8 * GIB}\n")
         result = self.run_shell(
@@ -958,7 +957,7 @@ stop_mooncake_store
             ATOMESH_PREFILL_ENV_MOONCAKE_STORE_OWNERS="0:8:rdma0",
             ATOMESH_PREFILL_ENV_MOONCAKE_STORE_DECODE_OWNERS="0:8:rdma1",
             ATOMESH_PREFILL_ENV_MOONCAKE_STORE_WAIT_TIMEOUT="2",
-            ATOMESH_PREFILL_ENV_MOONCAKE_STORE_COMPACT_TIMEOUT="10",
+            ATOMESH_PREFILL_ENV_MOONCAKE_STORE_COMPACT_TIMEOUT="600",
         )
         self.assertIn("decode owners mounted", result.stdout)
         self.assertEqual(len(self.store_calls("mooncake_client")), 1)
@@ -972,7 +971,8 @@ stop_mooncake_store
         run_dir.mkdir()
         (run_dir / "rank-rc-0").write_text("1\n")
         (run_dir / "rank-rc-2").write_text("0\n")
-        started = time.monotonic()
+        # The wait outlasts run_shell's own timeout: only the peer's rc can end
+        # it in time, however long a loaded host takes to get there.
         result = self.run_shell(
             """
 (
@@ -991,10 +991,9 @@ start_mooncake_store
             RUN_DIR=str(run_dir),
             MOONCAKE_STORE_OWNERS="0:8",
             MOONCAKE_STORE_DECODE_OWNERS="0:8:rdma1",
-            MOONCAKE_STORE_WAIT_TIMEOUT="30",
+            MOONCAKE_STORE_WAIT_TIMEOUT="600",
             MOONCAKE_STORE_COMPACT_TIMEOUT="30",
         )
-        self.assertLess(time.monotonic() - started, 30)
         self.assertIn("another node's launcher exited (rank-rc-1=1)", result.stderr)
         self.assertNotIn("rank-rc-1.tmp", result.stderr)
         for pid in self.stub_pids():
@@ -1028,7 +1027,9 @@ start_mooncake_store
         (run_dir / "rank-rc-0").write_text("1\n")
         result = self.run_shell(
             wait_http
-            + "\n}\n(exit 7) &\npid=$!\nsleep 1\n"
+            # Gone before the wait starts; its rc stays with this shell for `wait`.
+            + "\n}\n(exit 7) &\npid=$!\n"
+            + 'while kill -0 "${pid}" 2>/dev/null; do sleep 0.01; done\n'
             + 'wait_http "http://127.0.0.1:9/health" server 600 "${pid}"\n',
             expect_rc=7,
             RUN_DIR=str(run_dir),

@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU and device arithmetic for DSA selection and short-step ownership."""
 
 from dataclasses import dataclass
 
 from atom.mono.dsa_indexer.plan import SCORE_KEYS
 from atom.mono.plan.execution import THREADS, WAVES
+
+ROW_COPIES = 4
 
 
 @dataclass(frozen=True)
@@ -56,8 +59,6 @@ WIDE_RADIX = Radix((7, 7, 7, 7, 4))
 SHORT_WIDE_RADIX = Radix((6, 6, 6, 6, 6, 2))
 SHORT_VERIFY_CTX = 8192
 SPLIT_MIN = 262144
-COUNT_BITS = 22
-ARRIVED = 1 << COUNT_BITS
 # a packed histogram pair (``IxBuild.packed_hist``): PACK bins' counts of
 # PACK_BITS each, then the launch's tag in the high PACK_TAG_BITS
 PACK = 3
@@ -106,10 +107,12 @@ def request_owner(row, qlen, world):
     return row // qlen % world
 
 
-def split_request_keys(context, total, world, *, low_requests=False):
+def split_request_keys(
+    context, total, world, *, low_requests=False, short_ctx=SHORT_VERIFY_CTX
+):
     """Keep short verify local; split a large request that would idle peers."""
     if low_requests:
-        return context > SHORT_VERIFY_CTX
+        return context > short_ctx
     return (context > SPLIT_MIN) & (2 * world * context > total)
 
 
@@ -121,3 +124,17 @@ def prefix_row(lane, tile):
 def short_flag_count(flag_stride):
     """Only poll/reset score flags reachable by a short-verify request."""
     return min(-(-SHORT_VERIFY_CTX // SCORE_KEYS), flag_stride // 8)
+
+
+# ==== the DeepSeek V4 indexer (``dsa_indexer`` V4 modules)
+# LDS selection segments sized for a standalone indexer.
+
+
+def row_segment(bound_max):
+    # Leave room for a short speculative suffix instead of adding a tiny leaf
+    # at the common 8K/80K boundaries. Widths remain whole per-thread quads.
+    return 18432 if bound_max > 16384 else 10240
+
+
+def segment_for(segment, kind):
+    return min(segment, 8192) if kind == "blk" else segment

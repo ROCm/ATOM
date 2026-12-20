@@ -266,6 +266,7 @@ pub mod names {
     pub const WORKER_CONNECTIONS_ACTIVE: &str = "mesh_worker_connections_active";
     pub const WORKER_REQUESTS_ACTIVE: &str = "mesh_worker_requests_active";
     pub const WORKER_PREFILL_TOKENS: &str = "mesh_worker_prefill_tokens";
+    pub const WORKER_DECODE_KV_TOKENS: &str = "mesh_worker_decode_kv_tokens";
     pub const WORKER_HEALTH: &str = "mesh_worker_health";
     pub const WORKER_HEALTH_CHECKS_TOTAL: &str = "mesh_worker_health_checks_total";
     pub const WORKER_SELECTION_TOTAL: &str = "mesh_worker_selection_total";
@@ -273,6 +274,8 @@ pub mod names {
     pub const MANUAL_POLICY_CACHE_ENTRIES: &str = "mesh_manual_policy_cache_entries";
     pub const MANUAL_POLICY_BRANCH_TOTAL: &str = "mesh_manual_policy_branch_total";
     pub const PREFIX_HASH_POLICY_BRANCH_TOTAL: &str = "mesh_prefix_hash_policy_branch_total";
+    pub const SESSION_AFFINITY_ENTRIES: &str = "mesh_session_affinity_entries";
+    pub const SESSION_AFFINITY_EVICTED_TOTAL: &str = "mesh_session_affinity_evicted_total";
     pub const WORKER_ROUTING_KEYS_ACTIVE: &str = "mesh_worker_routing_keys_active";
 
     pub const ROUTE_BRANCH_TOTAL: &str = "mesh_route_branch_total";
@@ -446,6 +449,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         status: MetricStatus::Active,
     },
     MetricSpec {
+        name: names::WORKER_DECODE_KV_TOKENS,
+        kind: MetricKind::Gauge,
+        help: "Prompt tokens charged to a decode worker (url@rank) from placement until its decode response finishes, whatever the decode policy; only requests the router tokenized are charged: gRPC PD tokenizes every request, HTTP PD only when the prefill or decode policy uses tokens (so it stays 0 there under round_robin on both pools)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
         name: names::WORKER_HEALTH,
         kind: MetricKind::Gauge,
         help: "Worker health status (1=healthy, 0=unhealthy)",
@@ -488,6 +497,18 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         status: MetricStatus::Active,
     },
     MetricSpec {
+        name: names::SESSION_AFFINITY_ENTRIES,
+        kind: MetricKind::Gauge,
+        help: "Bindings held by the session tables of a scope, summed over the tables, as of each table's last sweep",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SESSION_AFFINITY_EVICTED_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Session bindings a sweep dropped because a session table was over --session-affinity-max-entries, by scope",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
         name: names::WORKER_ROUTING_KEYS_ACTIVE,
         kind: MetricKind::Gauge,
         help: "Active routing keys per worker",
@@ -520,13 +541,13 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::SELECTED_DP_RANK_TOTAL,
         kind: MetricKind::Counter,
-        help: "Dispatched requests after rank mapping by pool, worker (base URL), dp_rank (HTTP routers)",
+        help: "Dispatched requests after rank mapping by pool, worker (base URL), dp_rank (HTTP and gRPC routers)",
         status: MetricStatus::Active,
     },
     MetricSpec {
         name: names::ROUTE_CACHE_TOKENS_TOTAL,
         kind: MetricKind::Counter,
-        help: "Tokens of routed requests whose response reported cached tokens by pool (regular/prefill), kind (prompt/cached) (HTTP routers)",
+        help: "Tokens of routed requests whose response reported cached tokens by pool (regular/prefill), kind (prompt/cached) (HTTP routers; gRPC routers: an ATOM worker's answer)",
         status: MetricStatus::Active,
     },
     MetricSpec {
