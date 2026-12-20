@@ -588,6 +588,16 @@ int main(int argc, char** argv) {
                         UINT32_MAX, &g.qm));
     CK(hsa_amd_profiling_set_profiler_enabled(g.q, 1));
     CK(hsa_amd_profiling_set_profiler_enabled(g.qm, 1));
+    // Where ROCr put the AQL ring (HSA_ALLOCATE_QUEUE_DEV_MEM=1 moves it to VRAM).
+    hsa_amd_pointer_info_t pi{};
+    pi.size = sizeof(pi);
+    if (hsa_amd_pointer_info(g.q->base_address, &pi, nullptr, nullptr, nullptr) ==
+        HSA_STATUS_SUCCESS) {
+      const char* env = getenv("HSA_ALLOCATE_QUEUE_DEV_MEM");
+      printf("K31-HWP-QMEM gpu=%d ring=%p type=%d owner=%s HSA_ALLOCATE_QUEUE_DEV_MEM=%s\n",
+             g.idx, g.q->base_address, int(pi.type),
+             pi.agentOwner.handle == g.a.handle ? "this-gpu" : "not-this-gpu", env ? env : "-");
+    }
   }
   for (Gpu& g : gpus) clock_check(g);
   // Host-memory load latency, one GPU at a time, from each NUMA node's memory.

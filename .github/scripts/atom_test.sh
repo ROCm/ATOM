@@ -53,7 +53,10 @@ if [ -n "${ATOM_DIAG_MI350X_ONLY:-}${ATOM_DUAL_STREAM_DEVICE_FENCE:-}${ATOM_DIAG
   echo "K31-DIAG-HOST dmi: $(for _f in sys_vendor product_name product_version bios_vendor bios_version board_vendor board_name; do printf '%s=%s; ' "$_f" "$(cat /sys/class/dmi/id/$_f 2>/dev/null)"; done)"
   echo "K31-DIAG-HOST cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2) x$(nproc) hv=$(grep -m1 -o hypervisor /proc/cpuinfo 2>/dev/null) numa=$(ls -d /sys/devices/system/node/node* 2>/dev/null | wc -l) cmdline: $(cat /proc/cmdline 2>/dev/null)"
   # Arm knobs: graph queue count (HIP) and the K3 dual-stream MoE bound.
-  env | grep -E '^(DEBUG_HIP_|AMD_DIRECT_DISPATCH|HIP_|ROC_|ATOM_DUAL_STREAM|ATOM_DIAG_COH)' | sed 's/^/K31-DIAG-ARM /' || true
+  env | grep -E '^(DEBUG_HIP_|DEBUG_CLR_|AMD_DIRECT_DISPATCH|HIP_|HSA_|ROC_|ATOM_DUAL_STREAM|ATOM_DIAG_COH)' | sed 's/^/K31-DIAG-ARM /' || true
+  # Which placement knobs this image's runtime knows (an unknown one is a no-op).
+  _libs=$(ls /opt/rocm/lib/libamdhip64.so.* /opt/rocm/lib/libhsa-runtime64.so.* 2>/dev/null | tr '\n' ' ')
+  echo "K31-DIAG-KNOBS $(for _k in HSA_ALLOCATE_QUEUE_DEV_MEM DEBUG_CLR_DEV_SIGNALS DEBUG_CLR_GRAPH_DEV_SIGNALS DEBUG_CLR_AQL_DEV_QUEUE DEBUG_CLR_AQL_BARRIER_OPT ROC_SYSTEM_SCOPE_SIGNAL HIP_FORCE_DEV_KERNARG; do printf '%s=%s ' "$_k" "$(cat $_libs 2>/dev/null | grep -a -c "$_k")"; done)libs=[$_libs]"
 fi
 # [Diag] Raw-AQL probe (k31_hwprobe), on both pools before the server starts:
 # replays the in-situ early-pass packet pattern (idle queue, two dependency-free
