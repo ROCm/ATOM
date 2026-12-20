@@ -7,6 +7,12 @@ import torch
 import triton
 import triton.language as tl
 
+# Single-token 80-CU gfx942. Vary both launch widths and output tiles together:
+# the order of the GEMV reduction can change the FP8 byte at a rounding tie.
+_GEMV_BLOCK_N = 4
+_GEMV_WARPS = 4
+_COMBINE_WARPS = 8
+
 
 def woa_m1_supported_device() -> bool:
     if not torch.cuda.is_available():
@@ -59,8 +65,10 @@ def woa_m1_fp8(x: torch.Tensor, weight: torch.Tensor):
     partial = torch.empty((2, 2048), dtype=torch.float32, device=x.device)
     out = torch.empty((1, 2048), dtype=torch.float8_e4m3fnuz, device=x.device)
     scale = torch.empty((1, 1), dtype=torch.float32, device=x.device)
-    _woa_m1_gemv[(1024 // 4, 2, 2)](x, weight, partial, 4096, 1024, 4, num_warps=4)
+    _woa_m1_gemv[(1024 // _GEMV_BLOCK_N, 2, 2)](
+        x, weight, partial, 4096, 1024, _GEMV_BLOCK_N, num_warps=_GEMV_WARPS
+    )
     _woa_m1_combine[(1,)](
-        partial, out, scale, 2048, torch.finfo(out.dtype).max, num_warps=8
+        partial, out, scale, 2048, torch.finfo(out.dtype).max, num_warps=_COMBINE_WARPS
     )
     return out, scale

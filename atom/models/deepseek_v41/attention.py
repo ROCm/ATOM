@@ -97,7 +97,9 @@ def _log_woa_quant_path(fused: bool, why: str, *, final: bool = True) -> None:
     if state == "final" or (not final and state == "empty"):
         return
     _log_woa_quant_path.state = "final" if final else "empty"
-    logger.info("dsv41 wo_a quant: %s (%s)", "fused" if fused else "unfused", why)
+    logger.info(
+        "dsv41 wo_a MXFP8 epilogue: %s (%s)", "fused" if fused else "unfused", why
+    )
 
 
 class Indexer(nn.Module):
@@ -385,6 +387,10 @@ class Attention(nn.Module):
             and tp_size == 4
             and woa_m1_supported_device()
         )
+        if self._decode_woa_fp8 and spec.layer_id == 0:
+            logger.info(
+                "dsv41 wo_a: BF16 to FP8 fusion enabled for eligible Decode rows"
+            )
         # Set in `process_weights_after_loading`, once wo_a's shape is known.
         # Unsupported shapes stay on the unfused bf16 GEMM + quantize_fp8 path.
         self._fuse_woa_quant = False
