@@ -2475,20 +2475,72 @@ def test_pool_resident_not_double_counted_after_failed_recapture_and_wake_restor
     count_fail, text_fail = _gauge()
     assert count_fail == 1 and "atom:cudagraph_degraded_engines 1.0" in text_fail
 
+    pushed: list[int] = []
+    h.push_metrics = lambda: pushed.append(1)
+
     # Weights-only resume: runner still has graphs_failed=True -> engine fault stays.
     h.runner_mgr = _Runners({"graphs_failed": True}, {"graphs_failed": True})
     res_w = h._handle_resume_memory({"tags": ["weights"]})
     assert res_w == {"cmd": "resume_memory", "result": True}
     assert h.collect_metrics()["graphs_fault"] == "failed"
-    assert _gauge()[0] == 1
+    assert pushed == [] and _gauge()[0] == 1
 
-    # Full wake where every rank recaptured (graphs_failed=False) -> clears fault & gauge.
+    # Partial wake (one rank failed wake capture -> graphs_failed=True): fault stays.
+    h.runner_mgr = _Runners({"graphs_failed": False}, {"graphs_failed": True})
+    res_part = h._handle_resume_memory({"tags": ["weights", "kv_cache"]})
+    assert res_part == {"cmd": "resume_memory", "result": True}
+    assert h.collect_metrics()["graphs_fault"] == "failed"
+    assert pushed == [] and _gauge()[0] == 1
+
+    # Full wake where every rank recaptured (graphs_failed=False) -> clears fault,
+    # pushes metrics once, and drops gauge back to 0.
     h.runner_mgr = _Runners({"graphs_failed": False}, {"graphs_failed": False})
     res_kv = h._handle_resume_memory({"tags": ["weights", "kv_cache"]})
     assert res_kv == {"cmd": "resume_memory", "result": True}
     assert h.collect_metrics()["graphs_fault"] == ""
+    assert pushed == [1]
     count_ok, text_ok = _gauge()
     assert count_ok == 0 and "atom:cudagraph_degraded_engines 0.0" in text_ok
+
+    # A wake must NOT clear a terminal "wedged" fault.
+    h_wedged = _handler(_engine(_idle()), _Runners(_rank("wedged", error="timeout")))
+    h_wedged._handle_recapture({"args": {}})
+    wedged_pushed: list[int] = []
+    h_wedged.push_metrics = lambda: wedged_pushed.append(1)
+    h_wedged.runner_mgr = _Runners({"graphs_failed": False}, {"graphs_failed": False})
+    h_wedged._handle_resume_memory({"tags": ["weights", "kv_cache"]})
+    assert h_wedged.collect_metrics()["graphs_fault"] == "wedged"
+    assert wedged_pushed == []
+
+
+def test_rlhf_model_runner_resume_memory_reports_graphs_failed(monkeypatch):
+    """Plain ModelRunner carries no resume_memory; RLHFModelRunner.resume_memory
+    delegates to MemoryManagerMixin.resume_memory and reports graphs_failed."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load_mod:
+        mr_mod = load_mod("atom.model_engine.model_runner")
+        mm_mod = load_mod("atom.rollout.memory_manager")
+        ext_mod = load_mod("atom.rollout.model_runner_ext")
+
+        assert not hasattr(mr_mod.ModelRunner, "resume_memory")
+
+        recorded: list[list[str] | None] = []
+        monkeypatch.setattr(
+            mm_mod.MemoryManagerMixin,
+            "resume_memory",
+            lambda self, tags=None: (recorded.append(tags), True)[1],
+        )
+
+        runner = ext_mod.RLHFModelRunner.__new__(ext_mod.RLHFModelRunner)
+        runner._recapture = recapture_mod.RunnerRecapture()
+
+        runner._recapture.graphs_failed = "RuntimeError('oom')"
+        assert runner.resume_memory(["weights"]) == {"graphs_failed": True}
+
+        runner._recapture.graphs_failed = None
+        assert runner.resume_memory(["weights", "kv_cache"]) == {"graphs_failed": False}
+        assert recorded == [["weights"], ["weights", "kv_cache"]]
 
 
 def test_voter_agreement_broken_prevents_revote_on_subsequent_error(monkeypatch):

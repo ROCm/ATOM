@@ -5007,10 +5007,6 @@ class ModelRunner:
         else:
             self.capture_profiler = nullcontext()
 
-    def resume_memory(self, tags: list[str] | None = None) -> dict:
-        super().resume_memory(tags=tags)
-        return {"graphs_failed": self._recapture.graphs_failed is not None}
-
     def capture_vote(self) -> None:
         """Cast this rank's recapture vote before a collective (no-op on boot)."""
         self._recapture.voter.vote()

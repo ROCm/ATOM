@@ -983,26 +983,37 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
-    def _utility_on_every_rank(
+    def _call_every_rank(
         self, cmd: str, method: str, *call_args, timeout: float = 300.0
-    ) -> dict:
-        """Run an EngineCore-owned worker operation and hear every TP rank."""
+    ) -> tuple[list | None, dict | None]:
+        """Run an EngineCore-owned worker operation on every TP rank, returning
+        ``(replies, None)`` on success or ``(None, error_reply)`` on failure."""
         payload = RpcPayload(
             request_id=f"{cmd}-{uuid.uuid4().hex}",
             args=call_args,
         )
         try:
             replies = self.runner_mgr.utility_rpc(method, payload, timeout=timeout)
-        except Exception as exc:  # noqa: BLE001 - returned as the utility error
-            return self._error_reply(cmd, exc)
+        except Exception as exc:
+            logger.exception(f"{self.label}: {cmd} utility_rpc failed")
+            return None, self._error_reply(cmd, exc)
         failed = [reply for reply in replies if not reply.ok]
         if failed:
-            return {
+            return None, {
                 "cmd": cmd,
                 "error": "; ".join(
                     f"TP rank {reply.tp_rank}: {reply.error}" for reply in failed
                 ),
             }
+        return replies, None
+
+    def _utility_on_every_rank(
+        self, cmd: str, method: str, *call_args, timeout: float = 300.0
+    ) -> dict:
+        """Run an EngineCore-owned worker operation and hear every TP rank."""
+        replies, err = self._call_every_rank(cmd, method, *call_args, timeout=timeout)
+        if err is not None:
+            return err
         return {"cmd": cmd, "result": replies[0].value}
 
     def _together_on_every_rank(self, cmd: str, method: str, timeout: float) -> dict:
@@ -1042,31 +1053,17 @@ class EngineUtilityHandler:
         its retry into. The fence, not residency, is what keeps serving off.
         """
         tags = args.get("tags", ["weights", "kv_cache"])
-        payload = RpcPayload(
-            request_id=f"resume_memory-{uuid.uuid4().hex}",
-            args=(tags,),
+        replies, reply = self._call_every_rank(
+            "resume_memory",
+            "resume_memory",
+            tags,
+            timeout=_remaining_timeout(args, 300.0),
         )
-        try:
-            replies = self.runner_mgr.utility_rpc(
-                "resume_memory", payload, timeout=_remaining_timeout(args, 300.0)
-            )
-        except Exception as exc:
-            logger.exception(f"{self.label}: resume_memory failed")
-            reply = self._error_reply("resume_memory", exc)
-        else:
-            failed = [r for r in replies if not r.ok]
-            if failed:
-                reply = {
-                    "cmd": "resume_memory",
-                    "error": "; ".join(
-                        f"TP rank {r.tp_rank}: {r.error}" for r in failed
-                    ),
-                }
-            else:
-                if self._recapture.note_resume(replies):
-                    self.push_metrics()
-                reply = {"cmd": "resume_memory", "result": True}
-        logger.info(f"{self.label}: resume_memory completed, tags={tags}")
+        if reply is None:
+            if self._recapture.note_resume(replies):
+                self.push_metrics()
+            reply = {"cmd": "resume_memory", "result": True}
+            logger.info(f"{self.label}: resume_memory completed, tags={tags}")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

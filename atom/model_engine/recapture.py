@@ -337,10 +337,7 @@ class UtilityRecapture:
         runners all resumed with graphs captured (not a weights-only resume)."""
         if self.fault is None or self.fault[0] != "failed":
             return False
-        if not replies or not all(
-            r.ok and isinstance(r.value, dict) and r.value.get("graphs_failed") is False
-            for r in replies
-        ):
+        if not all(not r.value["graphs_failed"] for r in replies):
             return False
         self.fault = None
         return True
