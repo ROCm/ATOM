@@ -291,7 +291,7 @@ st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
 
 lm_head_weight = embed_weight = norm_weight = None
 if getattr(hf_text, "model_type", None) == "deepseek_v4":
-    from atomrl.engine.inference.teacher_weights import load_native_v4_weights
+    from atom.model_loader.teacher_weights import load_native_v4_weights
     lm_head_weight, embed_weight, norm_weight = load_native_v4_weights(model_path)
 
 for sf in st_files:
