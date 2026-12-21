@@ -167,10 +167,17 @@ acceptance length there.
 
 A sampled native validation run with the public Qwen3.8 target and DFlash2
 checkpoint recorded 292 accepted drafts from 1,981 proposals (14.74% overall)
-and an average 2.0318 committed tokens per forward at `S=7`.  The nightly TP1
-cell uses the shorter `S=3`; its 13% overall-acceptance floor is deliberately
-below that measured longer-block rate and still separates a live draft from the
-approximately-zero acceptance seen when its target LM-head adapter is missing.
+and an average 2.0318 committed tokens per forward at `S=7`.
+
+Through the vLLM plugin at `S=3` (TP1, gsm8k 5-shot, greedy, bf16 KV cache),
+three runs on MI350X recorded 0.8736 overall acceptance and per-position
+0.941-0.942, 0.875 and 0.803-0.804, with gsm8k flexible-extract 0.725-0.729.
+Tapping the target one layer early (the auxiliary layer IDs without their
+`+1`) lowers this only to 0.8658 overall and 0.937, 0.868 and 0.793 per
+position, so a floor 1.5 points under the measured runs does not catch that
+mistake; one 0.5 points under them does. With an fp8 KV cache the plugin
+target's gsm8k score falls to about 1% with or without the draft, so acceptance
+measured there does not describe the draft.
 
 ## Correctness validation
 
