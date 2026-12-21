@@ -462,14 +462,18 @@ Real example (ATOM#2607, valarLip, `COMMENTED`): "Incomplete fix (same allocatio
         "body": """\
 PR labeled "[MI308]" or "DSv4-only" but touches a backbone file shared with Kimi/DSv3/gfx950:
 - Special: `deepseek_v2.py` is the base class for DSv2, DSv3, DSv3-0324, and Kimi — a "Kimi-only fix" here affects all four.
-- Hardware evidence follows the code, not the arch list. Code that runs the same way on
-  every arch (no arch, dtype or kernel choice of its own) needs no run on another GPU: a
-  run on one arch is not a gap to ask about. Where the change does take an arch-specific
-  path (a different kernel, cache layout or dtype, or a refusal it lifts for an arch),
-  name that path at its line; the ask there is to keep the change off, or keep the
-  refusal, on the arch it was not run on, not a run on that GPU.
+- Hardware evidence follows behaviour, not the arch list. Judge it from what the changed
+  code does on each arch it serves: the kernels it launches, the dtypes it reads and
+  writes (fp8 is fnuz on gfx942 and fn on gfx950; `aiter.dtypes.fp8` picks it), and any
+  size the arch sets (tile shape, LDS budget, wave size). Code that does the same on
+  every arch it serves needs no run on another GPU: a run on one arch is not a gap to
+  ask about. Where the behaviour differs by arch -- a different kernel, cache layout or
+  dtype, an arch-set size, or a refusal the change lifts for an arch -- name that path
+  at its line; the ask there is to keep the change off, or keep the refusal, on the arch
+  it was not run on, not a run on that GPU.
 Real example (ATOM#1498): "[MI308]" backbone change still affects gfx950 (MI355X).
 → `⚠️ [change] labeled [scope] but shared backbone [file] also affects [other models/archs]`
+→ `⚠️ [file]:[line] takes [arch-specific path] on [arch], where the change was not run — keep [the change off / the refusal] on [arch]`
 
 """,
     },
