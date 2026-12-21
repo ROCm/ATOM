@@ -175,9 +175,9 @@ class RayControllerConfig:
     enabled: bool = False
     fuse_actor_ref: bool = False
     # Reference log-probs from the actors themselves: each keeps its shard of
-    # the initial weights on the GPU and swaps them in for a forward through the
-    # policy's own model, layout and packed log-prob path, as NeMo-RL does (it
-    # keeps them on the host). No reference workers start. megatron_native only.
+    # the initial weights on the GPU by default. Set
+    # policy.training.megatron_cfg.reference_weights_on_cpu for pinned host
+    # storage between forwards. No reference workers start. megatron_native only.
     ref_in_actor: bool = False
     actor: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     ref: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
@@ -269,6 +269,29 @@ class MegatronConfig:
     use_distributed_optimizer: bool = True
     # MILES numerical-alignment knobs for BF16 training.
     grad_reduce_in_fp32: bool = True
+    # Hold the actor's reference weights in pinned host memory instead of on the GPU
+    # (controller.ray.ref_in_actor), swapped in for each reference forward.
+    reference_weights_on_cpu: bool = False
+    # megatron_native only. Release DDP gradients for colocated rollout,
+    # then restore and zero them before the next update. Before the rollout is
+    # set up and before each weight sync to it, also empty the actors' allocator
+    # cache and drop their rotary tables and FP8 weight copies.
+    release_grads_between_updates: bool = False
+    # megatron_native: skip an update whose gradient is not finite on some rank
+    # (BF16 has no loss scaler, so Megatron would apply it), holding the LR schedule.
+    skip_nonfinite_grad: bool = False
+    # megatron_native: drop response tokens whose rollout log-prob is not finite
+    # from the loss, the in-loss importance weights and token_mult_prob_error.
+    # Needs the ray_http rollout with policy.generation.vllm_cfg.calculate_log_probs.
+    mask_nonfinite_rollout_logprobs: bool = False
+    # megatron_native only. Elements per bucket when gradient reduction overlaps.
+    ddp_bucket_size: int | None = None
+    # megatron_native only. Start bucket reductions in the last backward.
+    overlap_grad_reduce: bool = False
+    # megatron_native only, for families using the generic TransformerConfig.
+    # Enable fused RoPE and fused SwiGLU respectively.
+    apply_rope_fusion: bool = False
+    bias_activation_fusion: bool = False
     attention_softmax_in_fp32: bool = True
     # Activation recomputation (gradient checkpointing) for long sequences.
     recompute_granularity: str | None = None  # None | "full" | "selective"
@@ -315,6 +338,21 @@ class MegatronConfig:
     num_layers_in_last_pipeline_stage: int | None = None
     # R3 routing replay (MoE only)
     moe_enable_routing_replay: bool = False
+
+
+# The MegatronConfig options only megatron_native implements. The actor worker
+# passes them to the engine and warns when another backend is given them, and
+# the trainer refuses them off that path (trainer/option_paths.py).
+MEGATRON_NATIVE_ONLY_OPTIONS = (
+    "reference_weights_on_cpu",
+    "release_grads_between_updates",
+    "skip_nonfinite_grad",
+    "mask_nonfinite_rollout_logprobs",
+    "ddp_bucket_size",
+    "overlap_grad_reduce",
+    "apply_rope_fusion",
+    "bias_activation_fusion",
+)
 
 
 @dataclass
@@ -488,6 +526,16 @@ class PolicyConfig:
     wsd_decay_ratio: float = 0.2
     wsd_decay_style: str = "cosine"
     balance_batch: bool = False  # seqlen-balanced partitioning across DP ranks
+
+    def __post_init__(self) -> None:
+        # Spell the backends one way, as the engine registry does, so every
+        # check of them, score centering's among them, accepts Megatron-Native,
+        # FSDP2, its alias fsdp, or VLLM alike.
+        backend = getattr(self.training_backend, "value", self.training_backend)
+        backend = str(backend).strip().lower().replace("-", "_")
+        self.training_backend = "fsdp2" if backend == "fsdp" else backend
+        generation = getattr(self.generation_backend, "value", self.generation_backend)
+        self.generation_backend = str(generation).strip().lower()
 
 
 @dataclass

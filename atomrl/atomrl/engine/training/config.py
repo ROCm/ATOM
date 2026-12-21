@@ -201,6 +201,28 @@ class MegatronConfig:
     use_distributed_optimizer: bool = True
     # MILES numerical-alignment knobs for BF16 training.
     grad_reduce_in_fp32: bool = True
+    # Hold the actor's reference weights in pinned host memory instead of on the GPU
+    # (controller.ray.ref_in_actor), swapped in for each reference forward.
+    reference_weights_on_cpu: bool = False
+    # megatron_native only. Release DDP gradients for colocated rollout,
+    # then restore and zero them before the next update. Before the rollout is
+    # set up and before each weight sync to it, also empty the actors' allocator
+    # cache and drop their rotary tables and FP8 weight copies.
+    release_grads_between_updates: bool = False
+    # megatron_native: skip an update whose gradient is not finite on some rank
+    # (BF16 has no loss scaler, so Megatron would apply it), holding the LR schedule.
+    skip_nonfinite_grad: bool = False
+    # megatron_native: drop response tokens whose rollout log-prob is not finite
+    # from the loss, the in-loss importance weights and token_mult_prob_error.
+    mask_nonfinite_rollout_logprobs: bool = False
+    # megatron_native only. Elements per bucket when gradient reduction overlaps.
+    ddp_bucket_size: int | None = None
+    # megatron_native only. Start bucket reductions in the last backward.
+    overlap_grad_reduce: bool = False
+    # megatron_native only, for families using the generic TransformerConfig.
+    # Enable fused RoPE and fused SwiGLU respectively.
+    apply_rope_fusion: bool = False
+    bias_activation_fusion: bool = False
     attention_softmax_in_fp32: bool = True
     # Activation recomputation (gradient checkpointing) for long sequences.
     recompute_granularity: str | None = None  # None | "full" | "selective"
