@@ -164,18 +164,12 @@ class _Rig:
         self.worker.start_load_kv(meta)
 
     def poll(self):
-        """The engine's KV progress poll: worker completions to the scheduler."""
-        sweep = getattr(self.worker, "_expire_unpulled_sends", None)
-        if sweep is not None:  # run by the worker's `get_finished`
-            sweep()
-        with self.worker._completion_lock:
-            sent = set(self.worker.done_sending)
-            self.worker.done_sending.clear()
-        from atom.kv_transfer.disaggregation.types import KVConnectorOutput
-
-        self.sched._update_from_kv_xfer_finished(
-            KVConnectorOutput(finished_sending=sent)
-        )
+        """The engine's KV progress poll: the worker's real `get_finished`
+        (which runs the expiry sweep, also when P is idle) to the scheduler.
+        Nothing here sweeps by itself, so a `get_finished` without the sweep
+        leaves every timeout test below holding its source."""
+        output = self.worker.get_finished()
+        self.sched._update_from_kv_xfer_finished(output)
 
     def age(self, seq, seconds):
         state = getattr(self.worker, "_unpulled", None)
@@ -241,6 +235,75 @@ def test_unpulled_send_expires_without_any_abort(rig):
     rig.assert_held(seq)  # inside the window D may still pull
 
     rig.age(seq, TIMEOUT_S)
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
+class _ListenerStop(BaseException):
+    """Ends the write listener's loop after the iterations a test asks for."""
+
+
+def _run_listener_idle(worker, monkeypatch, iterations=1):
+    """Run the real `_write_listener` loop with no message arriving (P idle),
+    ZMQ stubbed, for ``iterations`` polls; the send process runs only this
+    loop, never `get_finished`."""
+    import contextlib
+    import threading
+
+    polls = []
+
+    class _IdleSocket:
+        def poll(self, timeout=None):
+            polls.append(timeout)
+            if len(polls) > iterations:
+                raise _ListenerStop
+            return 0
+
+    @contextlib.contextmanager
+    def _socket_ctx(*args, **kwargs):
+        yield _IdleSocket()
+
+    monkeypatch.setattr(mc, "zmq_socket_ctx", _socket_ctx)
+    worker._side_channel_port = 0
+    worker._listener_bound = threading.Event()
+    worker._listener_error = None
+    with pytest.raises(_ListenerStop):
+        worker._write_listener()
+    assert len(polls) == iterations + 1
+
+
+def test_idle_producer_get_finished_reports_the_expired_send(rig):
+    """P idle, D never asked: the engine's `get_finished` poll alone retires the
+    source once the timeout passes, and reports it in `finished_sending`."""
+    seq = rig.finish_prefill()
+    rig.age(seq, TIMEOUT_S / 2)
+    out = rig.worker.get_finished()
+    assert seq.id not in out.finished_sending
+    assert seq.id in rig.worker._completed_prefills
+
+    rig.age(seq, TIMEOUT_S)
+    out = rig.worker.get_finished()
+    assert out.finished_sending == {seq.id}
+    assert seq.id not in rig.worker._completed_prefills
+    rig.sched._update_from_kv_xfer_finished(out)
+    rig.assert_reclaimed(seq)
+
+
+def test_listener_alone_expires_an_unpulled_send(rig, monkeypatch):
+    """The send process path: no `get_finished` runs in that process, so the
+    write listener's idle poll loop must retire the source by itself."""
+    seq = rig.finish_prefill()
+    rig.age(seq, TIMEOUT_S / 2)
+    _run_listener_idle(rig.worker, monkeypatch)
+    with rig.worker._completion_lock:
+        assert seq.id not in rig.worker.done_sending  # still in D's window
+
+    rig.age(seq, TIMEOUT_S)
+    _run_listener_idle(rig.worker, monkeypatch)
+    # Retired by the listener loop alone, before any `get_finished`.
+    with rig.worker._completion_lock:
+        assert seq.id in rig.worker.done_sending
+    assert seq.id not in rig.worker._completed_prefills
     rig.poll()
     rig.assert_reclaimed(seq)
 
