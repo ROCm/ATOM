@@ -428,6 +428,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_migration_moves_away_from_the_workers_the_session_failed_on() {
+        let policy = with_gap(Some(3));
+        let ranks = dp_ranks(3);
+        let s = headers("s");
+        assert_eq!(place(&policy, &ranks, &s, "").await.0, Some(0));
+        // s fails on rank 0 and is placed again on rank 1, still avoiding rank 0.
+        policy.on_dispatch_failed(Some(&s), &ranks[0]);
+        assert_eq!(
+            place(&policy, &ranks, &s, "").await,
+            (Some(1), "rebind", None)
+        );
+        // Three above idle rank 2: s moves there, not back to idle rank 0,
+        // which comes first among the least loaded.
+        add_load(&ranks[1], 3);
+        assert_eq!(
+            place(&policy, &ranks, &s, "").await,
+            (Some(2), "rebalance", None)
+        );
+    }
+
+    #[tokio::test]
     async fn a_migration_counts_the_moved_prompt_tokens_by_pool() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
@@ -539,6 +560,28 @@ mod tests {
             .filter(|line| line.starts_with("mesh_session_rebalance_prompt_tokens_total{"))
             .map(str::to_string)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_migrate_gap_sizes_prompts_and_charges_none() {
+        // A gap sizes each prompt, to report what a move carries; only a
+        // prefill pool charges it. A hit and an inherited session carry none.
+        let policy = with_gap(Some(2));
+        let ranks = dp_ranks(2);
+        let text = "x".repeat(80);
+        let parent = headers("p");
+        assert_eq!(
+            place(&policy, &ranks, &parent, &text).await,
+            (Some(0), "new", None)
+        );
+        assert_eq!(
+            place(&policy, &ranks, &parent, &text).await,
+            (Some(0), "hit", None)
+        );
+        assert_eq!(
+            place(&policy, &ranks, &child_headers("c", "p"), &text).await,
+            (Some(0), "inherit", None)
+        );
     }
 
     #[tokio::test]
@@ -1108,6 +1151,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_factor_that_is_not_a_number_moves_no_session() {
+        // Startup rejects such a factor; a policy built with one keeps every
+        // session, as `load > NaN` never holds.
+        let policy = rebalancing(f64::NAN, 0);
+        let ranks = prefill_ranks(2);
+        let session = headers("s");
+        assert_eq!(place(&policy, &ranks, &session, "").await.0, Some(0));
+        let _busy = prefilling(&ranks[0], 100_000);
+        assert_eq!(
+            place(&policy, &ranks, &session, "").await,
+            (Some(0), "hit", None)
+        );
+    }
+
+    #[tokio::test]
     async fn rebalancing_measures_against_usable_workers_only() {
         let policy = rebalancing(2.0, 1000);
         let ranks = prefill_ranks(3);
@@ -1178,7 +1236,8 @@ mod tests {
             "rebalance"
         );
 
-        // A decode pool's dp_sticky has no prefill profile, so it never moves.
+        // A decode pool's dp_sticky without a migrate gap has no move rule, so
+        // it never moves.
         let decode_policy = SessionAffinityPolicy::dp_sticky();
         let decode = dp_workers();
         assert_eq!(

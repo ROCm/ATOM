@@ -131,6 +131,21 @@ struct StickyAssignment {
     moved_tokens: Option<usize>,
 }
 
+impl StickyAssignment {
+    /// Records the `prompt` of a request the session's worker keeps and
+    /// returns its charge: what the prompt grew by since the session's last
+    /// request (0 when it is the same length), or the whole prompt when it
+    /// shrank (the prefix cache may not hold it) or none is recorded.
+    fn charge_hit(&mut self, prompt: usize) -> usize {
+        let cached = self
+            .prompt_tokens
+            .filter(|&previous| prompt >= previous)
+            .unwrap_or(0);
+        self.prompt_tokens = Some(prompt);
+        prompt - cached
+    }
+}
+
 /// What the table holds for a session when a request arrives.
 enum Lookup {
     /// The bound worker, at this index, serves the request. `charge` is the
@@ -160,13 +175,6 @@ struct Bound<'a> {
     inherited: bool,
     /// The workers the session failed on since its last hit.
     avoid: &'a [WorkerIdentity],
-}
-
-/// The part of `prompt` a worker that served a session's `previous` prompt is
-/// taken to hold: all of `previous` when `prompt` is no shorter, none when it
-/// shrank (the prefix cache may not hold it) or the session has none recorded.
-fn cached_prefix(previous: Option<usize>, prompt: usize) -> usize {
-    previous.filter(|&previous| prompt >= previous).unwrap_or(0)
 }
 
 /// Session bindings and their transitions: a hit, a failure, a placement, a
@@ -255,11 +263,7 @@ impl SessionTable {
             };
         }
         assignment.avoid.clear();
-        let charge = prompt.map(|prompt| {
-            let charge = prompt - cached_prefix(assignment.prompt_tokens, prompt);
-            assignment.prompt_tokens = Some(prompt);
-            charge
-        });
+        let charge = prompt.map(|prompt| assignment.charge_hit(prompt));
         Lookup::Hit { index, charge }
     }
 
@@ -500,9 +504,7 @@ impl SessionTable {
     fn hit_charge(&self, key: &str, prompt: Option<usize>) -> Option<usize> {
         let prompt = prompt?;
         let mut entry = self.assignments.get_mut(key)?;
-        let charge = prompt - cached_prefix(entry.prompt_tokens, prompt);
-        entry.prompt_tokens = Some(prompt);
-        Some(charge)
+        Some(entry.charge_hit(prompt))
     }
 
     /// The per-worker counts match a recount of the bindings.
