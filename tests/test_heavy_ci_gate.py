@@ -43,7 +43,6 @@ def _run_gate(
     live_labels=None,
     labels_query_fails=False,
     review_decision="",
-    writer_reviews=(),
     review_query_fails=False,
     allowed="ci:full,ci:vllm",
     event_name="pull_request",
@@ -138,7 +137,7 @@ elif [[ "${2:-}" == "graphql" ]]; then
   if [[ "${FAKE_REVIEW_QUERY_FAIL:-0}" == "1" ]]; then
     exit 1
   fi
-  printf '%s\\n' "${FAKE_REVIEW_NODE}"
+  printf '%s\\n' "${FAKE_REVIEW_DECISION:-}"
 elif [[ " $* " == *"/issues/"*"/labels"* ]]; then
   if [[ "${FAKE_LABELS_QUERY_FAIL:-0}" == "1" ]]; then
     exit 1
@@ -154,6 +153,7 @@ fi
         encoding="utf-8",
     )
     fake_gh.chmod(0o755)
+
     env = os.environ.copy()
     env.update(
         {
@@ -171,16 +171,7 @@ fi
             "CI_GATE_LABELS": allowed,
             "CI_GATE_PATHS_IGNORE": paths_ignore,
             "CI_GATE_PATHS_INCLUDE": paths_include,
-            # The pullRequest node of the gate's review query: GitHub's
-            # decision (null where empty) and each writer's latest review.
-            "FAKE_REVIEW_NODE": json.dumps(
-                {
-                    "reviewDecision": review_decision or None,
-                    "latestOpinionatedReviews": {
-                        "nodes": [{"state": state} for state in writer_reviews]
-                    },
-                }
-            ),
+            "FAKE_REVIEW_DECISION": review_decision,
             "FAKE_REVIEW_QUERY_FAIL": "1" if review_query_fails else "0",
             "FAKE_PR_QUERY_FAIL": "1" if pr_query_fails else "0",
             "FAKE_CURRENT_PR": json.dumps(
@@ -602,31 +593,6 @@ def _approve(tmp_path, **kwargs):
             **kwargs,
         },
     )
-
-
-@pytest.mark.parametrize(
-    "writer_reviews, reason",
-    [
-        (("APPROVED",), "current-approval"),
-        (("APPROVED", "CHANGES_REQUESTED"), "changes-requested"),
-        ((), "not-approved"),
-    ],
-)
-def test_a_null_decision_is_read_from_the_writers_latest_reviews(
-    tmp_path, writer_reviews, reason
-):
-    # GitHub leaves reviewDecision null while a review thread is unresolved,
-    # even after an approval; the approval still releases heavy CI.
-    result = _approve(tmp_path, review_decision="", writer_reviews=writer_reviews)
-    assert result["reason"] == reason
-    assert result["should_run"] == ("true" if reason == "current-approval" else "false")
-
-
-def test_githubs_decision_wins_where_it_gives_one(tmp_path):
-    result = _approve(
-        tmp_path, review_decision="REVIEW_REQUIRED", writer_reviews=("APPROVED",)
-    )
-    assert result["reason"] == "not-approved"
 
 
 def test_first_approval_releases_previously_skipped_heavy_jobs(tmp_path):

@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from .approval import REVIEW_FIELDS, review_decision
 from .decide import (
     Attempt,
     ChangedPaths,
@@ -29,15 +28,11 @@ _DEPENDENCIES_PER_QUERY = 50
 _MAX_RUNS = 200  # runs of one commit listed; far more than a commit gets
 _READ_ATTEMPTS = 3  # reads of a PR whose head moves while it is read
 
-_PR_QUERY = (
-    """
+_PR_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      number state isDraft baseRefName headRefOid title body changedFiles
-      """
-    + REVIEW_FIELDS
-    + """
+      number state isDraft baseRefName headRefOid title body reviewDecision changedFiles
       headRepository { nameWithOwner }
       labels(first: 100) { totalCount nodes { name } }
       timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) {
@@ -50,7 +45,6 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }
 """
-)
 
 
 @dataclass(frozen=True)
@@ -95,7 +89,7 @@ def _pr_state(gh: GitHub, number: int, node: dict, changed: ChangedPaths) -> PrS
         head_repo=(node.get("headRepository") or {}).get("nameWithOwner", ""),
         base_repo=gh.repo,
         labels=_labels(gh, number, node["labels"]),
-        review_decision=review_decision(node),
+        review_decision=node["reviewDecision"] or "",
         changed=changed,
         last_base_change_at=(
             timestamp(base_changes[-1]["createdAt"]) if base_changes else None

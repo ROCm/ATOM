@@ -12,7 +12,6 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_FILE="${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-}"
 EVENT_NAME="${GITHUB_EVENT_NAME:-}"
@@ -557,24 +556,20 @@ fi
 
 check_relevant_paths
 
-# The PR's review decision as ci_gate/approval.py reads it: GitHub's, or,
-# where an unresolved review thread leaves it null, the writers' latest
-# reviews. The evaluator decides it with the same function.
-query_review_decision() {
-  local fields
-  fields="$(PYTHONPATH="${SCRIPT_DIR}" python3 -c 'from ci_gate.approval import REVIEW_FIELDS; print(REVIEW_FIELDS)')"
+if ! REVIEW_DECISION="$(
   gh api graphql \
     -f owner="${OWNER}" \
     -f name="${NAME}" \
     -F number="${PR_NUMBER}" \
-    -f query="query(\$owner: String!, \$name: String!, \$number: Int!) {
-      repository(owner: \$owner, name: \$name) { pullRequest(number: \$number) { ${fields} } }
-    }" \
-    --jq '.data.repository.pullRequest' \
-    | PYTHONPATH="${SCRIPT_DIR}" python3 -m ci_gate.approval
-}
-
-if ! REVIEW_DECISION="$(query_review_decision)"; then
+    -f query='query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          reviewDecision
+        }
+      }
+    }' \
+    --jq '.data.repository.pullRequest.reviewDecision // ""'
+)"; then
   echo "Failed to query the current PR review decision; skipping heavy CI."
   emit_undecidable "review-query-failed"
   exit 0

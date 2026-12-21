@@ -29,7 +29,6 @@ import time
 from dataclasses import dataclass, field
 
 from . import decide as d
-from .approval import REVIEW_FIELDS, review_decision
 from .github_api import GitHub, GitHubError
 from .refs import lone_number
 from .state import load_pr, load_runs
@@ -46,23 +45,19 @@ _MAX_MATRIX_JOBS = 256  # GitHub's limit on the jobs one matrix generates
 _MAX_CONTEXTS = 1000  # Status contexts read on one commit; far more than any has
 _PASS_PERIOD_S = 600  # the scheduled pass's cron period (ci-evaluator.yaml)
 
-_RECONCILE_QUERY = (
-    """
+_RECONCILE_QUERY = """
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number isDraft """
-    + REVIEW_FIELDS
-    + """
+        number isDraft reviewDecision
         commits(last: 1) { nodes { commit { status { contexts { context } } } } }
       }
     }
   }
 }
 """
-)
 
 
 class InputError(ValueError):
@@ -193,6 +188,8 @@ def _rotation(ring: list[int], step: int, pass_index: int) -> list[int]:
 
 
 def select_for_pass(
+    *,
+    approved_missing: list[int],
     approved: list[int],
     missing: list[int],
     other: list[int],
@@ -200,22 +197,31 @@ def select_for_pass(
     pass_index: int,
 ) -> list[int]:
     """At most `limit` PRs for one scheduled pass, without state kept between
-    passes. Each kind has slots of its own whenever it has PRs, so none waits
-    on another. A window's size does not depend on how many PRs miss a
-    Status, and it moves by that size with `pass_index`.
-    - The others: a window of half the pass, so over
+    passes, from four disjoint kinds: approved PRs missing a Status, the other
+    approved PRs, the other PRs missing a Status, and the rest. Approved PRs
+    and the rest have slots of their own whenever they have PRs, so neither
+    waits on another kind. A window's size does not depend on how many PRs
+    miss a Status, and it moves by that size with `pass_index`.
+    - The rest (`other`): a window of half the pass, so over
       ceil(len(other) / window) consecutive indices each is taken however
       many PRs are approved or miss a Status.
     - Approved PRs: their Statuses decide merges, and one a lost event left
       out of date would hold an approved PR until the others' window reached
-      it. A window of half the slots the others leave, plus any of those
-      slots no PR missing a Status takes.
-    - PRs missing a Status, newest first: the rest of those slots."""
-    # Half each, so with a limit of 3 or more every kind gets a slot.
+      it. A window of half the slots the rest leave, plus any of those slots
+      no other PR missing a Status takes. Those missing a Status come first,
+      newest first (evaluating a PR writes its Statuses, so they leave this
+      kind after their pass); the window rotates through the others, so over
+      ceil(len(approved) / window) consecutive indices with no approved PR
+      missing a Status each is taken.
+    - The other PRs missing a Status, newest first: the rest of those slots."""
+    # Half each, so with a limit of 3 or more the approved PRs, the other PRs
+    # missing a Status and the rest each get a slot.
     window = min(len(other), limit // 2)
     slots = limit - window
-    approved_window = min(len(approved), max(1, slots // 2))
-    approved_order = _rotation(approved, approved_window, pass_index)
+    approved_window = min(len(approved_missing) + len(approved), slots // 2)
+    approved_order = sorted(approved_missing, reverse=True) + _rotation(
+        approved, approved_window, pass_index
+    )
     picked = approved_order[:approved_window]
     picked += sorted(missing, reverse=True)[: slots - len(picked)]
     picked += approved_order[approved_window:][: slots - len(picked)]
@@ -228,9 +234,11 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
     pass. Every one is a candidate: a Status depends on the PR's text, its
     runs and its dependencies, which this page does not show, so after a lost
     event any Status may be out of date."""
-    approved: list[int] = []
-    missing: list[int] = []
-    other: list[int] = []
+    kinds: dict[tuple[bool, bool], list[int]] = {
+        (is_approved, misses): []
+        for is_approved in (True, False)
+        for misses in (True, False)
+    }
     after = None
     while True:
         data = gh.graphql(
@@ -240,17 +248,19 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
         for node in page["nodes"]:
             if node["isDraft"]:
                 continue
-            if review_decision(node) == "APPROVED":
-                target = approved
-            elif _misses_a_status(node):
-                target = missing
-            else:
-                target = other
-            target.append(node["number"])
+            is_approved = node["reviewDecision"] == "APPROVED"
+            kinds[is_approved, _misses_a_status(node)].append(node["number"])
         if not page["pageInfo"]["hasNextPage"]:
             break
         after = page["pageInfo"]["endCursor"]
-    return select_for_pass(approved, missing, other, limit, pass_index)
+    return select_for_pass(
+        approved_missing=kinds[True, True],
+        approved=kinds[True, False],
+        missing=kinds[False, True],
+        other=kinds[False, False],
+        limit=limit,
+        pass_index=pass_index,
+    )
 
 
 def _misses_a_status(node: dict) -> bool:
