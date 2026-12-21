@@ -20,6 +20,7 @@ from atomrl.core.config import (
     PolicyDraftConfig,
     RayControllerConfig,
     RayWorkerRoleConfig,
+    RolloutCorrectionConfig,
     SpecDistillConfig,
     TrainingConfig,
     WeightSyncConfig,
@@ -48,6 +49,7 @@ KIMI_K25_CONFIG_DIR = (
 )
 ACTOR_NODE_IPS = "192.0.2.10,192.0.2.11"
 ROLLOUT_NODE_IPS = "192.0.2.12"
+SYNC_COTRAIN_CONFIG_DIR = REPO_ROOT / "examples" / "rl-draft-cotraining" / "configs"
 
 
 @pytest.fixture(autouse=True)
@@ -95,6 +97,25 @@ def test_training_sampled_logprob_vocab_size_defaults_to_auto() -> None:
 def test_training_sampled_logprob_vocab_size_rejects_invalid_values(value) -> None:
     with pytest.raises(ValueError, match="sampled_logprob_vocab_size"):
         TrainingConfig(sampled_logprob_vocab_size=value)
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_mismatch_abs_diff_abort_rejects_invalid_values(value) -> None:
+    with pytest.raises(ValueError, match="mismatch_abs_diff_abort"):
+        RolloutCorrectionConfig(mismatch_abs_diff_abort=value)
+
+
+@pytest.mark.parametrize("name", ["sync_ar_bf16.yaml", "sync_dspark_bf16.yaml"])
+def test_sync_cotraining_configs_enable_token_tis(name) -> None:
+    cfg = AtomRLConfig.from_yaml(SYNC_COTRAIN_CONFIG_DIR / name)
+    correction = cfg.quantization.rollout_correction
+
+    assert correction.enabled is False
+    assert correction.rollout_is == "token"
+    assert correction.rollout_is_threshold == "2.0"
+    assert correction.rollout_is_batch_normalize is False
+    assert correction.rollout_rs == ""
+    assert correction.bypass_mode is False
 
 
 def test_policy_draft_defaults() -> None:

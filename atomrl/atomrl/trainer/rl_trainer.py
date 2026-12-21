@@ -6125,6 +6125,19 @@ class RLTrainer:
             metrics["mismatch/chi2_seq"] = seq_sum / max(n_seq, 1e-6)
 
     @staticmethod
+    def _enforce_mismatch_guard(metrics: dict[str, float], config: Any) -> None:
+        threshold = float(getattr(config, "mismatch_abs_diff_abort", 0.0) or 0.0)
+        if threshold <= 0:
+            return
+        value = metrics.get("mismatch/abs_diff")
+        if value is None:
+            return
+        if not math.isfinite(value) or value > threshold:
+            raise RuntimeError(
+                "mismatch/abs_diff fail-fast: " f"value={value!r} threshold={threshold}"
+            )
+
+    @staticmethod
     def _mismatch_by_response_position(
         old_log_probs: torch.Tensor,
         rollout_log_probs: torch.Tensor,
@@ -6952,6 +6965,9 @@ class RLTrainer:
                     metrics[_dst] = _s / _t
             self._finalize_score_centering_metrics(metrics)
             self._finalize_mismatch_metrics(metrics)
+            self._enforce_mismatch_guard(
+                metrics, self.config.quantization.rollout_correction
+            )
 
             if _rc_metrics_ray:
                 metrics.update(_rc_metrics_ray)

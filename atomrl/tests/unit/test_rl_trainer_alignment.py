@@ -730,6 +730,46 @@ def test_in_loss_rollout_is_is_refused_for_a_loss_that_ignores_it() -> None:
         trainer.setup()
 
 
+def _sync_tis_trainer(*, calculate_log_probs: bool = True) -> RLTrainer:
+    from atomrl.core.config import AtomRLConfig
+
+    cfg = AtomRLConfig()
+    cfg.controller.ray.enabled = True
+    cfg.policy.training_backend = "fsdp2"
+    cfg.policy.generation_backend = "atom"
+    cfg.policy.generation.atom_cfg.transport = "ray_http"
+    cfg.policy.generation.vllm_cfg.calculate_log_probs = calculate_log_probs
+    cfg.quantization.rollout_correction.rollout_is = "token"
+    trainer = object.__new__(RLTrainer)
+    trainer.config = cfg
+    trainer._use_ray_controller = True
+    return trainer
+
+
+def test_sync_tis_accepts_ray_rollout_log_probs() -> None:
+    trainer = _sync_tis_trainer()
+    refuse_unhonoured(trainer.config, trainer._trainer_path)
+
+
+def test_sync_tis_refuses_missing_rollout_log_probs() -> None:
+    trainer = _sync_tis_trainer(calculate_log_probs=False)
+    with pytest.raises(ValueError, match="calculate_log_probs"):
+        refuse_unhonoured(trainer.config, trainer._trainer_path)
+
+
+def test_mismatch_guard_allows_missing_metric_and_boundary() -> None:
+    config = SimpleNamespace(mismatch_abs_diff_abort=0.02)
+    RLTrainer._enforce_mismatch_guard({}, config)
+    RLTrainer._enforce_mismatch_guard({"mismatch/abs_diff": 0.02}, config)
+
+
+@pytest.mark.parametrize("value", [0.020001, float("nan"), float("inf")])
+def test_mismatch_guard_rejects_threshold_and_nonfinite(value) -> None:
+    config = SimpleNamespace(mismatch_abs_diff_abort=0.02)
+    with pytest.raises(RuntimeError, match="mismatch/abs_diff"):
+        RLTrainer._enforce_mismatch_guard({"mismatch/abs_diff": value}, config)
+
+
 def test_force_on_policy_ratio_is_refused_off_the_ray_path() -> None:
     """Only the Ray path reads the flag; elsewhere it used to be ignored."""
     trainer = _force_on_policy_trainer()

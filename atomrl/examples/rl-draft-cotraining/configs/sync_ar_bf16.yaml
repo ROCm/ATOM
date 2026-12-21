@@ -82,6 +82,13 @@ quantization:
     precision: bf16
   training:
     fp8: null
+  rollout_correction:
+    enabled: false
+    rollout_is: token
+    rollout_is_threshold: "2.0"
+    rollout_is_batch_normalize: false
+    rollout_rs: ""
+    bypass_mode: false
 
 weight_sync:
   enabled: true

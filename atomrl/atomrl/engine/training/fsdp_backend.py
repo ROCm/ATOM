@@ -73,9 +73,13 @@ def _install_packing_attention() -> None:
     so the Lumen kernel becomes the non-packed fallback.
     """
     try:
-        from atomrl.engine.training.packing import patch_attention_for_packing
+        from atomrl.engine.training.packing import (
+            patch_attention_for_packing,
+            patch_qwen35_gdn_for_packing,
+        )
 
         patch_attention_for_packing()
+        patch_qwen35_gdn_for_packing()
     except (AttributeError, RuntimeError) as exc:
         logger.warning("Packing attention patch failed: %s", exc)
 

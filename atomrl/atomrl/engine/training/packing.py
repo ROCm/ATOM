@@ -69,13 +69,17 @@ def _warn_if_many_fp32_packed_segments(segment_count: int) -> None:
 
 _cu_seqlens: torch.Tensor | None = None
 _max_seqlen: int = 0
+_sequence_boundaries: tuple[int, ...] = ()
 
 
 def set_packing_context(cu_seqlens: torch.Tensor, max_seqlen: int) -> None:
     """Store packing metadata (used by attention patch during forward)."""
-    global _cu_seqlens, _max_seqlen
+    global _cu_seqlens, _max_seqlen, _sequence_boundaries
     _cu_seqlens = cu_seqlens
     _max_seqlen = max_seqlen
+    _sequence_boundaries = tuple(
+        int(value) for value in cu_seqlens.detach().cpu().tolist()
+    )
 
 
 def get_packing_context() -> tuple[torch.Tensor, int] | None:
@@ -86,9 +90,10 @@ def get_packing_context() -> tuple[torch.Tensor, int] | None:
 
 
 def clear_packing_context() -> None:
-    global _cu_seqlens, _max_seqlen
+    global _cu_seqlens, _max_seqlen, _sequence_boundaries
     _cu_seqlens = None
     _max_seqlen = 0
+    _sequence_boundaries = ()
 
 
 class PackingContext:
@@ -108,6 +113,53 @@ class PackingContext:
 
     def __exit__(self, *args: object) -> None:
         clear_packing_context()
+
+
+def patch_qwen35_gdn_for_packing() -> None:
+    """Pass packed sequence boundaries into Qwen3.5 recurrent GDN layers."""
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+
+    original = Qwen3_5GatedDeltaNet.forward
+    if getattr(original, "_atomrl_packing_patch", False):
+        return
+
+    @functools.wraps(original)
+    def packed_forward(self, *args, **kwargs):
+        context = get_packing_context()
+        if context is None or kwargs.get("cu_seq_lens_q") is not None:
+            return original(self, *args, **kwargs)
+
+        if "hidden_states" in kwargs:
+            hidden_states = kwargs["hidden_states"]
+            positional = False
+        elif args:
+            hidden_states = args[0]
+            positional = True
+        else:
+            raise TypeError("Qwen3.5 GDN forward requires hidden_states")
+        if hidden_states.shape[0] != 1:
+            raise ValueError(
+                "packed Qwen3.5 GDN expects batch dimension 1, got "
+                f"{hidden_states.shape[0]}"
+            )
+
+        outputs = []
+        for start, end in itertools.pairwise(_sequence_boundaries):
+            segment = hidden_states[:, start:end]
+            segment_kwargs = dict(kwargs)
+            attention_mask = segment_kwargs.get("attention_mask")
+            if attention_mask is not None:
+                segment_kwargs["attention_mask"] = attention_mask[:, start:end]
+            if positional:
+                segment_args = (segment, *args[1:])
+            else:
+                segment_args = args
+                segment_kwargs["hidden_states"] = segment
+            outputs.append(original(self, *segment_args, **segment_kwargs))
+        return torch.cat(outputs, dim=1)
+
+    packed_forward._atomrl_packing_patch = True
+    Qwen3_5GatedDeltaNet.forward = packed_forward
 
 
 # ---------------------------------------------------------------------------

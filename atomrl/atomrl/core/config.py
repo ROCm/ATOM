@@ -976,6 +976,9 @@ class RolloutCorrectionConfig:
     enabled: bool = False
     method: str = "tis"
     clip: float = 1.5
+    # Abort after metric reduction when train/rollout mean absolute log-prob
+    # disagreement exceeds this value. 0 disables the guard.
+    mismatch_abs_diff_abort: float = 0.0
     # IS weights (verl rollout_corr_helper.py)
     rollout_is: str | None = ""  # "token" | "sequence" | "" | None
     # Thresholds are strings so that a single field can carry either a number
@@ -998,6 +1001,14 @@ class RolloutCorrectionConfig:
     loss_type: str = "ppo_clip"  # "ppo_clip" | "reinforce" (bypass mode only)
 
     def __post_init__(self) -> None:
+        if (
+            not math.isfinite(self.mismatch_abs_diff_abort)
+            or self.mismatch_abs_diff_abort < 0
+        ):
+            raise ValueError(
+                "rollout_correction.mismatch_abs_diff_abort must be finite "
+                "and non-negative"
+            )
         # Numbers from YAML reach the parsers as strings, which is what the
         # "lower_upper" and comma-separated forms need them to be.
         if not isinstance(self.rollout_is_threshold, str):

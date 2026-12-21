@@ -12,6 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from atomrl.engine.training import packing
+from atomrl.engine.training.fsdp_backend import _install_packing_attention
 from atomrl.engine.training.packing import (
     PackingContext,
     clear_packing_context,
@@ -84,6 +85,39 @@ class TestPackSequences:
         packed = pack_sequences(input_ids, attn_mask)
         assert packed.input_ids.shape == (1, 5)
         assert packed.cu_seqlens.tolist() == [0, 5]
+
+
+def test_qwen35_gdn_packing_isolates_sequence_boundaries():
+    from transformers.models.qwen3_5.configuration_qwen3_5 import (
+        Qwen3_5TextConfig,
+    )
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+
+    _install_packing_attention()
+    torch.manual_seed(7)
+    config = Qwen3_5TextConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        layer_types=["linear_attention"],
+    )
+    layer = Qwen3_5GatedDeltaNet(config, layer_idx=0).eval()
+    prefix = torch.randn(1, 5, config.hidden_size)
+    target = torch.randn(1, 7, config.hidden_size)
+    target_only = layer(target)
+    cu_seqlens = torch.tensor([0, 5, 12], dtype=torch.int32)
+
+    with PackingContext(cu_seqlens, max_seqlen=7):
+        packed = layer(torch.cat((prefix, target), dim=1))
+
+    torch.testing.assert_close(packed[:, 5:], target_only, rtol=1e-5, atol=1e-6)
 
 
 class TestPackedTokenLogProbs:
