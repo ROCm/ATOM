@@ -88,6 +88,11 @@ def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
     assert gpu_worker_env() == {VAR: "1", SVM_VAR: "0", XFER: XFER_NEVER}
 
 
+def test_gpu_worker_env_keeps_the_launchers_svm_value(monkeypatch):
+    monkeypatch.setenv(SVM_VAR, "1")
+    assert gpu_worker_env()[SVM_VAR] == "1"
+
+
 def test_pageable_copy_env_stages_every_pageable_copy():
     # HIP reads the threshold in MiB: 4 TiB, past any single copy.
     assert pageable_copy_env() == {XFER: XFER_NEVER}
