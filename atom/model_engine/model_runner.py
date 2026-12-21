@@ -195,9 +195,9 @@ from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
 from atom.utils.tbo import (
     cut_decode_ubatches,
-    cut_prefill_ubatches,
+    cut_prefill_batch_ubatches,
     decode_bucket_splits,
-    prefill_tbo_vote,
+    prefill_batch_tbo_vote,
 )
 from atom.utils.tbo.ubatch_wrapper import UBatchWrapper
 from atom.utils.tbo.ubatching import DPSyncResult
@@ -288,17 +288,21 @@ def _tp_ids_need_broadcast(
     verify_ids_agree: bool,
     all_greedy: bool,
     spec_decode_metadata,
+    sampler_ids_agree: bool = False,
 ) -> bool:
     """Whether postprocess broadcasts rank 0's sampled ids over the TP group:
     the ids feed the next forward (`_needs_id_sync`) and the ranks do not
     already hold the same ids. They do on an overridden step (``served``: its
     broadcast would also wait for the work it queued after them), on a verify
     head's step that says so (``VerifyHead.ids_agree``: picked over every
-    rank's vocab shard alike) and on an all-greedy step (`_greedy_ids_agree`)."""
+    rank's vocab shard alike), on an all-greedy step (`_greedy_ids_agree`) and
+    on a step whose rejection sampler says so (``sampler_ids_agree``, its
+    `RejectionSampler.ids_agree`, which a PCP / SP run never arms)."""
     ids_agree = (
         served
         or verify_ids_agree
         or _greedy_ids_agree(all_greedy, spec_decode_metadata)
+        or bool(sampler_ids_agree)
     )
     return world_size > 1 and _needs_id_sync(is_deferred_out, has_drafter, ids_agree)
 
@@ -3108,7 +3112,7 @@ class ModelRunner:
                 and batch.total_tokens_num_prefill // pcp_size >= 2
             )
             return (eligible, eligible, 0, 0)
-        return prefill_tbo_vote(batch.total_tokens_num_prefill)
+        return prefill_batch_tbo_vote(batch)
 
     def _cut_ubatches(
         self, forward_mode: ForwardMode, batch: ScheduledBatch
@@ -3133,10 +3137,8 @@ class ModelRunner:
                 self.config.prefill_context_parallel_size,
             )
         else:
-            ubatch_slices = cut_prefill_ubatches(
-                batch.total_seqs_num_prefill,
-                batch.num_scheduled_tokens,
-                forward_mode.running_tokens,
+            ubatch_slices = cut_prefill_batch_ubatches(
+                batch, forward_mode.running_tokens
             )
         return replace(forward_mode, ubatch_slices=ubatch_slices, pcp_groups=pcp_groups)
 
@@ -4253,6 +4255,9 @@ class ModelRunner:
         bs = batch.total_seqs_num
         verified, logits = lm_head_output
         any_greedy = _any_greedy(batch, all_greedy)
+        # Set where the rejection sampler's ids agree on every TP rank
+        # (`RejectionSampler.ids_agree`).
+        sampler_ids_agree = False
         # Keep probability payloads available on every participating rank.
         need_logprobs = batch.any_logprobs
         logprob_snapshot = None
@@ -4297,7 +4302,8 @@ class ModelRunner:
             # The verify head picked every token and verified the drafts on them
             # (`sample_token_ids`: greedy, or samples seeded alike on every
             # rank), as the rejection sampler would. The next ids are gathered
-            # below from the broadcast ids, as on the logits path.
+            # below from those ids (rank 0's where broadcast), as on the logits
+            # path.
             sampled_tokens = verified.token_ids[:bs]
             spec_status = verified.spec_status[:, :bs]
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
@@ -4312,6 +4318,9 @@ class ModelRunner:
             spec_counts = spec_status[:2]
         else:
             assert logits is not None
+            sampler_ids_agree = RejectionSampler.ids_agree(
+                all_greedy, _draft_lossless(self)
+            )
             sampled_tokens, spec_status = self.rejection_sampler.verify(
                 spec_decode_metadata,
                 logits,
@@ -4358,6 +4367,7 @@ class ModelRunner:
             verify_ids_agree=verified is not None and self.verify_head.ids_agree,
             all_greedy=all_greedy,
             spec_decode_metadata=spec_decode_metadata,
+            sampler_ids_agree=sampler_ids_agree,
         ):
             sampled_tokens = get_tp_group().broadcast(sampled_tokens, src=0)
 
