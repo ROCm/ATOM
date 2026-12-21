@@ -4,8 +4,70 @@
 """The gfx1250 DeepSeek-V4.1 single-launch step's host side where its modules need a GPU: aiter's blockscale
 GEMM, the mono dispatch and the step's sampling columns."""
 
+from types import SimpleNamespace
+
 import pytest
-from gfx1250_mono_host import atom_config, make_host
+
+
+def atom_config(**overrides):
+    fields = {
+        "tensor_parallel_size": 4,
+        "enable_expert_parallel": False,
+        "enable_dp_attention": False,
+        "parallel_config": SimpleNamespace(data_parallel_size=1),
+        "pipeline_parallel_size": 1,
+        "decode_context_parallel_size": 1,
+        "prefill_context_parallel_size": 1,
+        "is_multinode_tp": False,
+        "enable_tbo": False,
+        "enable_tbo_decode": False,
+        "compilation_config": SimpleNamespace(level=0),
+        "kv_cache_dtype": "fp4",
+        "index_cache_dtype": "fp4",
+        "index_cache_layout": "natural",
+        "speculative_config": SimpleNamespace(
+            method="dspark", num_speculative_tokens=5
+        ),
+        "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def make_host(monkeypatch):
+    """The gfx1250 host modules with the deployment probes pinned (the real aiter stack)."""
+    import torch
+    from torch import nn
+
+    from atom.models.deepseek_v41.mono import gfx1250
+    from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
+    from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
+    from atom.models.deepseek_v41.mono.kernels.dims import Dims
+    from atom.mono.runtime import deployment, prebuilt_co
+
+    # these tests read the shipped manifest's constants whatever FlyDSL the image carries: the loader's own
+    # toolchain refusal is tested in tests/mono (a fake FlyDSL), not here
+    monkeypatch.setattr(prebuilt_co, "_check_toolchain", lambda path, data: None)
+    real_device_refusal = config.device_refusal
+    # the deployment tests must not depend on the GPU they run on: the device gate stands down
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: False)
+    monkeypatch.setattr(deployment, "_uses_tr_hybrid", lambda c: False)
+    monkeypatch.setattr(deployment, "pcp_group_size_of", lambda c: 1)
+    monkeypatch.delenv("HSA_CU_MASK", raising=False)
+    monkeypatch.setattr(config, "device_refusal", lambda *args, **kwargs: None)
+    return SimpleNamespace(
+        torch=torch,
+        nn=nn,
+        gfx1250=gfx1250,
+        config=config,
+        dispatch=dispatch,
+        gate_query=gate_query,
+        Dims=Dims,
+        real_device_refusal=real_device_refusal,
+    )
 
 
 @pytest.fixture
