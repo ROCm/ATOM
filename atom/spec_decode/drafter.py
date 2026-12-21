@@ -708,20 +708,34 @@ class Drafter(abc.ABC):
             )
             for lid in spec.layer_ids
         ]
-        install_aux_taps(
-            target_model,
-            spec,
-            own,
-            lambda lid, extract: self._make_aux_hook(
-                spec.layer_ids.index(lid),
-                extract,
-                # The `-1` (embedding) tap takes its tensor verbatim.
-                writes_into=spec.writes_into and lid != -1,
-            ),
+        native_bind = _descend_wrappers(
+            target_model, lambda m: getattr(m, "bind_dspark_aux_buffers", None)
         )
+        native_capture = (
+            native_bind is not None
+            and get_pp_group().world_size == 1
+            and int(getattr(self.config, "tensor_parallel_size", 1) or 1) == 1
+            and not bool(getattr(self.config, "enable_tbo", False))
+            and not bool(getattr(self.config, "enable_tbo_decode", False))
+        )
+        if native_capture:
+            native_bind(tuple(spec.layer_ids), tuple(self._aux_buffers))
+        else:
+            install_aux_taps(
+                target_model,
+                spec,
+                own,
+                lambda lid, extract: self._make_aux_hook(
+                    spec.layer_ids.index(lid),
+                    extract,
+                    # The `-1` (embedding) tap takes its tensor verbatim.
+                    writes_into=spec.writes_into and lid != -1,
+                ),
+            )
         self._captures_aux = True
         logger.info(
-            f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
+            f"{type(self).__name__} aux capture on target layers: {spec.layer_ids} "
+            f"(native={native_capture})"
         )
 
     @property
