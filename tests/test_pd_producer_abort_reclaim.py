@@ -29,15 +29,15 @@ from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 from test_scheduler import _ConnectorNamespace
 
+from atom.kv_transfer.disaggregation.multi.multi_connector import (
+    MultiConnectorScheduler,
+)
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
 
 with stubbed_aiter():
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector",
-        reason="P/D backend deps (triton, mooncake) are absent on a CPU-only runner",
-    )
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
 TIMEOUT_S = 5.0
 
@@ -420,3 +420,61 @@ def test_abort_of_unknown_or_released_request_is_not_found(rig):
     rig.assert_reclaimed(seq)
     assert rig.sched.abort_request(seq.id) is False
     assert rig.sched.abort_request(10**9) is False
+
+
+def _multi(*subs):
+    multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+    multi._connectors = list(subs)
+    return multi
+
+
+def test_multi_connector_forwards_the_abort_to_the_sub_that_owns_the_send(rig):
+    """P/D plus an offload sub: the abort reaches the Mooncake sub through
+    `MultiConnectorScheduler`, whatever the other sub has, and is found only
+    when that sub queued the retirement."""
+    seq = rig.finish_prefill()
+    offload_sub = SimpleNamespace(is_producer=False)  # no hook: the base default
+    multi = _multi(offload_sub, rig.mc)
+    hooks = dict(rig.sched.kv_connector.__dict__)
+    hooks["abort_advertised_send"] = multi.abort_advertised_send
+    rig.sched.kv_connector = _ConnectorNamespace(**hooks)
+
+    rig.mc.pp_size = 2  # a PP stage queues nothing: not found
+    assert rig.sched.abort_request(seq.id) is False
+    rig.mc.pp_size = 1
+    rig.dispatch()
+    rig.poll()
+    rig.assert_held(seq)
+
+    assert rig.sched.abort_request(seq.id) is True
+    rig.dispatch()
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
+def test_multi_connector_asks_every_sub():
+    calls = []
+
+    def sub(answer):
+        return SimpleNamespace(
+            abort_advertised_send=lambda seq: calls.append(answer) or answer
+        )
+
+    assert _multi(sub(False), sub(True), sub(False)).abort_advertised_send(None)
+    assert calls == [False, True, False]
+    assert not _multi(sub(False), SimpleNamespace()).abort_advertised_send(None)
+
+
+def test_an_aborted_load_cleanup_keeps_its_own_path(rig):
+    """A parked request already waiting for its aborted load's cleanup is not
+    handed to the connector again: that path frees it."""
+    seq = rig.finish_prefill()
+    seen = []
+    hooks = dict(rig.sched.kv_connector.__dict__)
+    hooks["abort_advertised_send"] = lambda s: seen.append(s.id) or True
+    rig.sched.kv_connector = _ConnectorNamespace(**hooks)
+    seq._awaiting_aborted_load_cleanup = True
+
+    assert rig.sched.abort_request(seq.id) is False
+    assert seen == []
+    rig.assert_held(seq)
