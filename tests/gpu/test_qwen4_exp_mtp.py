@@ -443,6 +443,8 @@ def test_qwen_replay_uses_shared_record_dtype_and_preserves_state_dtype(monkeypa
     qwen._state_shape_for_runner = lambda: ((3, 32), (2, 4, 4))
     qwen._replayssm_buffer_shapes = lambda: ((2, 16, 4), (2, 16, 4), (2, 16))
     qwen.num_state_layers = lambda: 2
+    # The verify route is pinned in tests/model_ops/test_replayssm_launch_config.py.
+    qwen._resolve_replayssm_route = lambda ckpt_dtype: None
 
     # Exercise the real allocator and byte accounting without requiring a GPU.
     zeros = torch.zeros
