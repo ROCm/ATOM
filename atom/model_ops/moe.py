@@ -541,15 +541,20 @@ def get_max_tokens_across_dispatchers(input: torch.Tensor) -> int:
 
 
 def routing_folds_routed_scale(layer) -> bool:
-    """Whether ``routed_scaling_factor`` is folded into the routing weights
-    (the sigmoid route) rather than applied by the model afterwards: when the
+    """Whether the non-grouped sigmoid route folds ``routed_scaling_factor``
+    into the routing weights rather than leaving it to the model: when the
     layer fuses its shared expert into the routed table, whether routing
     appends the shared column itself (LEGACY_AITER) or the all2all dispatch
     appends it later (LOCAL_REPLICA / EPLB_ROUTED). Decided once per layer at
     construction (`FusedMoE.routing_folds_routed_scale`) for the routes that go
     through `_select_logical`, which pass it to the route; MiniMax-M3's block
     reads it to skip its own scaling in `combine`. TP MegaMoE's `_topk_routes`
-    always folds the factor on its own."""
+    always folds the factor on its own.
+
+    Only meaningful for non-grouped sigmoid routing. It is also True on fused
+    layers that route otherwise (e.g. Qwen3-Next's softmax), where nothing
+    reads it: non-grouped softmax never takes the factor, while grouped top-k and
+    ``sqrtsoftplus`` always fold it."""
     return layer.num_fused_shared_experts > 0
 
 
