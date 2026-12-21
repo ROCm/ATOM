@@ -430,7 +430,7 @@ def test_the_direct_qsa_core_matches_the_region_path_bit_for_bit(monkeypatch, m)
     out_direct = direct._core_rows(*inputs)
     region._core = lambda *a: m.qsa.Qwen4ExpAttention._core(region, *a)
     out_region = m.qsa._qsa_core_region(region, *inputs)
-    ((d,), (r,)) = direct.calls, region.calls
+    (d,), (r,) = direct.calls, region.calls
     assert all(a is b for a, b in zip(d, r))
     assert torch.equal(out_direct, out_region)
 
