@@ -9,7 +9,7 @@ def custom_gather_ok(group, tensor=None) -> bool:
     exists, is enabled and (aiter's public ``should_custom_ag``) accepts the payload.
     Without ``tensor`` only the communicator's presence and enabled state are checked.
     """
-    communicator = group.device_communicator
+    communicator = getattr(group, "device_communicator", None)
     ca = getattr(communicator, "ca_comm", None)
     if ca is None or ca.disabled:
         return False
