@@ -474,6 +474,7 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
         for j in range(p.gu_max)
         for gl in range(gu.gw)
     }
+    last = {}  # (j, gl) -> its chain's latest weight scale
     for x_ in range(n_units):
         j, i, gl = order[x_]
         st = fx.min(M._gu_kstep(gu, wk, i), fx.Int32(gu.eks - 1))
@@ -489,8 +490,10 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
             ws = dws[j, i, gl]
         else:
             ws = M._code(dws[j, i, gl // 2 if pair else gl], rg, st)
-        acc[j, gl] = M._mma(gu, acc[j, gl], q[x_], ws, xb, xs)
+        acc[j, gl] = M._mma(gu, acc[j, gl], q[x_], ws, xb, xs, last.get((j, gl)))
+        last[j, gl] = ws
     rocdl.sched_barrier(0)
+    acc = {key: M._mma_end(gu, a, last[key]) for key, a in acc.items()}
     dn = dn_issue() if p.dn_issue == "gu" else None
 
     # every unit's K-wave partials -> LDS [wk][unit][row group][row][16], then the epilogues
@@ -595,7 +598,7 @@ def _down_compute(k, p, lane, s, row0=0):
         u, hb, okm, _ = get(m)
         slot = M._slot(k, dn, u, row)
         sc = fx.max(slot, fx.Int32(0))
-        acc = fx.Vector.filled(4, 0.0, fx.Float32)
+        acc, prev = fx.Vector.filled(4, 0.0, fx.Float32), None
         for st in range(dn.eks):
             xb, xs = gemv.b_operand(
                 kx.lds,
@@ -610,9 +613,10 @@ def _down_compute(k, p, lane, s, row0=0):
             while len(q) < min(x_ + 1 + p.dn_pre, n_units):
                 q.append(unit(len(q)))
             ws = dws[m, st] if dn.fp8 else M._code(dws[m, st // 2], hb, st)
-            acc = M._mma(dn, acc, q[x_], ws, xb, xs)
+            acc, prev = M._mma(dn, acc, q[x_], ws, xb, xs, prev), ws
             x_ += 1
         rocdl.sched_barrier(0)
+        acc = M._mma_end(dn, acc, prev)
         wv = fx.Float32(fx.ptr_load(k.ldsf + (dn.r_wts + row * dn.slots + sc)))
         ok = okm & (slot >= 0) & (lane % 16 < dn.rows)
         grow, real = M._grow(dn, row0, row)

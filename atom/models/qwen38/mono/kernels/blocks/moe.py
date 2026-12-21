@@ -84,6 +84,7 @@ MXFP4 = "mxfp4"  # aiter's A8W4 experts: MXFP4 weights, E8M0 codes per row and 3
 FP8BLK = "fp8blk"  # aiter's block-FP8 experts: E4M3 weights, an fp32 scale per 128 rows x 128 K
 BLK = 128  # the block-FP8 scale block (rows and K)
 ZERO_CODE = 127  # E8M0 code of 1.0: the block-FP8 weights' MFMA scale (the fp32 block scale multiplies after)
+BS_FLOOR = 2.0**-60  # the smallest block scale ``_mma`` divides by
 
 
 @dataclass(frozen=True)
@@ -582,27 +583,34 @@ def _bs_issue(p, r_s, e, rg, st):
         + (_phys_rg(p, rg) // (BLK // 16)) * (p.k_stored // BLK)
         + st
     )
-    return fx.Float32(
+    s = fx.Float32(
         bo.buffer_load(r_s, off, vec_width=1, dtype=T.f32, cache_modifier=0)
     )
+    # ``_mma`` divides by it: an all-zero block's 0 would turn the chain into NaN
+    return fx.max(s, fx.Float32(BS_FLOOR))
 
 
-def _mma(p, acc, w, ws, x, xs):
+def _mma(p, acc, w, ws, x, xs, prev=None):
     """acc += one weight unit x the activation: MXFP4 (``ws`` its E8M0 dword code), or FP8BLK (``ws`` the block's
-    fp32 scale: the unit's MFMA at weight scale 1.0 on a zero accumulator, then times ``ws`` into ``acc``)."""
+    fp32 scale). FP8BLK chains keep ``acc`` in units of the current block's scale (``prev``: the chain's previous
+    block scale, None on its first unit, whose ``acc`` is 0): ``acc * prev / ws`` is the MFMA's accumulator, at
+    weight scale 1.0, and ``_mma_end`` multiplies the last scale back. Accumulating in place keeps the MFMA on its
+    own accumulator registers; a zero-accumulator MFMA plus ``acc += t * ws`` needs a second set (VGPR spills).
+    The ratio is a true division: ``prev * v_rcp(ws)`` spills at B2-B4 (LLVM keeps the raw intrinsic's operands
+    live across the chain), the IEEE divide does not."""
     if not p.fp8:
         return gemv.mfma_w4a8(acc, w, ws, x, xs)
-    t = gemv.mfma_wxa8(
-        fx.Vector.filled(4, 0.0, fx.Float32),
-        w,
-        fx.Int32(ZERO_CODE),
-        x,
-        xs,
-        gemv.MXFP8,
-    )
-    return fx.Vector.from_elements(
-        [acc[c] + t[c] * ws for c in range(4)], fx.Float32
-    )
+    if prev is not None:
+        r = prev / ws
+        acc = fx.Vector.from_elements([acc[c] * r for c in range(4)], fx.Float32)
+    return gemv.mfma_wxa8(acc, w, fx.Int32(ZERO_CODE), x, xs, gemv.MXFP8)
+
+
+def _mma_end(p, acc, ws):
+    """A finished ``_mma`` chain's sum (``ws``: its last unit's scale; MXFP4 chains are already the sum)."""
+    if not p.fp8:
+        return acc
+    return fx.Vector.from_elements([acc[c] * ws for c in range(4)], fx.Float32)
 
 
 def _s_issue(p, r_s, e, rg, k1, lane):
