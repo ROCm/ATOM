@@ -70,7 +70,9 @@ class _Runners:
         self.asked.append(method)
         self.payloads.append(payload)
         self.timeouts[method] = timeout
-        blocked = payload.args[0] if payload.args else None
+        blocked = (
+            payload.args[0] if method == "recapture_graphs" and payload.args else None
+        )
         results = []
         for rank, value in enumerate(self.values):
             if blocked:  # the ranks vote the engine's reason: every rank refuses
