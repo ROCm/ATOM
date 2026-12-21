@@ -87,7 +87,7 @@ def _load(out: Path) -> dict:
     tensors = {}
     for file in sorted(set(weight_map.values())):
         with safe_open(str(out / file), "pt") as f:
-            for name in f.keys():  # noqa: SIM118
+            for name in sorted(f.keys()):
                 assert name not in tensors, f"{name} stored twice"
                 tensors[name] = f.get_tensor(name)
     # what the loader reads is exactly the index
@@ -144,3 +144,31 @@ def test_merge_refuses_non_fp8_rows(checkpoints, tmp_path):
     )
     with pytest.raises(ValueError, match="expected float8_e4m3fn rows"):
         tool.merge(str(base), str(bad), str(out))
+
+
+@pytest.mark.parametrize(
+    "scale, match",
+    [
+        (None, "expected one n-gram weight_scale"),
+        (torch.ones(2), "expected a per-tensor scale"),
+    ],
+)
+def test_merge_refuses_a_scale_that_is_not_per_tensor(
+    checkpoints, tmp_path, scale, match
+):
+    base, _, out, _, fp8 = checkpoints
+    tensors = dict(zip(SHARDS, fp8))
+    if scale is not None:
+        tensors[SCALE] = scale
+    bad = tmp_path / "bad"
+    _write(bad, {"z.safetensors": tensors}, {})
+    with pytest.raises(ValueError, match=match):
+        tool.merge(str(base), str(bad), str(out))
+
+
+def test_merge_refuses_a_base_without_the_table(checkpoints, tmp_path):
+    _, src, out, other, _ = checkpoints
+    plain = tmp_path / "plain"
+    _write(plain, {"a.safetensors": other}, {})
+    with pytest.raises(ValueError, match="no PLE n-gram shards"):
+        tool.merge(str(plain), str(src), str(out))
