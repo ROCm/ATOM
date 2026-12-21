@@ -817,6 +817,7 @@ def test_the_runner_starts_the_runtime_on_its_built_model_before_warmup(
         quant_config=Mock(),
         enable_tbo=False,
         enable_dwdp=enabled,
+        enable_return_routed_experts=False,
         enable_mixed_prefill_decode=False,
     )
 
@@ -915,6 +916,7 @@ def test_a_dwdp_runner_sizes_its_running_tokens_for_itself(
         ),
         torch_profiler_dir=None,
         enable_dwdp=dwdp,
+        enable_return_routed_experts=False,
     )
 
     def sized(runner):
