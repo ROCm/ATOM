@@ -231,6 +231,19 @@ def _pad_preshuffled_rows(weight, weight_scale, align: int):
     return w.view(weight.dtype), s.view(weight_scale.dtype)
 
 
+def padded_preshuffled_group32(weight, weight_scale):
+    """The ``(weight, scale)`` of a preshuffled 32x32 group32 FP8 weight padded to the
+    GEMM's N alignment (zero rows give zero outputs), or None where it needs none.
+    Built once, when the weight is processed after loading; pass it to
+    ``native_quant_linear(padded=...)``, which trims the output."""
+    if weight.shape[0] % 32:
+        return None
+    align = _preshuffled_n_align()
+    if weight.shape[0] % align == 0:
+        return None
+    return _pad_preshuffled_rows(weight, weight_scale, align)
+
+
 def native_quant_linear(
     x,
     weight,
@@ -241,6 +254,7 @@ def native_quant_linear(
     dtype=torch.bfloat16,
     split_k=None,
     weight_preshuffled=False,
+    padded=None,
 ):
     """FP8 32x32/1x32 or W4A8 1x32 GEMM; inputs and weights stay native.
 
@@ -254,6 +268,8 @@ def native_quant_linear(
     BF16 for a plain MFMA; both accumulate in FP32 before the
     requested output conversion. A8 QAT and native
     weight storage are retained without materializing a dequantized weight.
+    ``padded`` is the weight's ``padded_preshuffled_group32`` (padded once at load);
+    without it a weight the GEMM cannot tile is padded on every call.
     """
     if x.ndim < 2 or weight.ndim != 2 or dtype not in (torch.bfloat16, torch.float32):
         raise ValueError(
@@ -294,11 +310,10 @@ def native_quant_linear(
         n_gemm = n
         # Pad N to the GEMM's alignment (zero rows give zero outputs) and trim afterwards.
         if weight_preshuffled and weight_group_rows == 32 and n % 32 == 0:
-            align = _preshuffled_n_align()
-            if n % align:
-                weight, weight_scale = _pad_preshuffled_rows(
-                    weight, weight_scale, align
-                )
+            if padded is None:
+                padded = padded_preshuffled_group32(weight, weight_scale)
+            if padded is not None:
+                weight, weight_scale = padded
                 n_gemm = weight.shape[0]
         output = _aiter_fp8_gemm(
             x.view(m, k) if batched else x,
