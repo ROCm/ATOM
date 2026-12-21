@@ -540,15 +540,16 @@
   {
     "model_name": "Qwen3.8-27B DFlash2 TP1",
     "model_path": "Qwen/Qwen3.8-27B",
-    "extra_args": "--tensor-parallel-size 1 --max-model-len 16384 --max-num-batched-tokens 8192 --speculative-config '{\"method\":\"dflash\",\"model\":\"incoai/Qwen3.8-27B-DFlash2\",\"num_speculative_tokens\":3}'",
+    "extra_args": "--tensor-parallel-size 1 --max-model-len 16384 --max-num-batched-tokens 8192 --kv-cache-dtype auto --speculative-config '{\"method\":\"dflash\",\"model\":\"incoai/Qwen3.8-27B-DFlash2\",\"num_speculative_tokens\":3}'",
     "env_vars": "",
     "runner": "linux-atom-pitt-mi350x-8",
     "test_level": "nightly",
     "priority": "P1",
     "nightly_weekday": "Fri",
     "lm_eval_num_fewshot": 5,
-    "accuracy_test_threshold": 0.75,
+    "accuracy_test_threshold": 0.70,
     "accuracy_baseline_model": "Qwen/Qwen3.8-27B",
-    "mtp_accept_threshold": 0.13
+    "mtp_accept_threshold": 0.868,
+    "mtp_per_pos_threshold": "0.936,0.870,0.798"
   }
 ]

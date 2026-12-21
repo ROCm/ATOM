@@ -175,9 +175,10 @@ three runs on MI350X recorded 0.8736 overall acceptance and per-position
 Tapping the target one layer early (the auxiliary layer IDs without their
 `+1`) lowers this only to 0.8658 overall and 0.937, 0.868 and 0.793 per
 position, so a floor 1.5 points under the measured runs does not catch that
-mistake; one 0.5 points under them does. With an fp8 KV cache the plugin
-target's gsm8k score falls to about 1% with or without the draft, so acceptance
-measured there does not describe the draft.
+mistake; one 0.5 points under them does. The nightly TP1 cell therefore gates
+on 0.868 overall and 0.936, 0.870 and 0.798 per position. It serves with a bf16
+KV cache: with fp8 the plugin target's gsm8k score falls to about 1% with or
+without the draft, so acceptance measured there does not describe the draft.
 
 ## Correctness validation
 
