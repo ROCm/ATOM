@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Qwen3.8-Flash-Next mono on the block-FP8 checkpoint: which quantization it recognizes as that family, the expert
-weight helpers (block quantization, the shared expert's extra slot) and the bind-time layout checks of ATOM's
-block-FP8 expert tensors. The deployment checks common to both families are tests/test_qwen38_mono.py.
+"""Qwen3.8-Flash-Next mono on the block-FP8 checkpoint: which quantization it recognizes as that family (on ATOM's own
+``QuantizationConfig``), the expert weight helpers (block quantization, the shared expert's extra slot, the drafter's
+experts) and the bind-time layout checks of ATOM's block-FP8 expert tensors. The deployment checks common to both
+families are tests/test_qwen38_mono.py.
 """
 
-import fnmatch
-from enum import Enum
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+# ATOM's QuantizationConfig loaded with its AITER / transformers stand-ins (the CPU lane has neither)
+from test_quant_config import BF16, FakeHFConfig, QuantizationConfig
 
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import families
@@ -24,9 +26,12 @@ from atom.models.qwen38.mono.weights import (
     _with_slot,
     block_fp8_experts,
     dequant_block_fp8,
+    fp8_experts_in_place,
     gdn_ba,
     quant_block_fp8,
+    stored_experts,
 )
+from atom.mono.runtime.consensus import MonoUnsupported
 
 # ATOM's Native FP8 deployment of the checkpoint (``--online_quant_config``)
 _EXCLUDE = [
@@ -41,75 +46,108 @@ _EXCLUDE = [
     "model.visual.*",
     "mtp.*",
 ]
+# Qwen4ExpForConditionalGeneration's packed names: ``remap_layer_name`` rewrites the exclusions to them
+_PACKED = {
+    ".q_proj": (".qkv_proj", "q"),
+    ".k_proj": (".qkv_proj", "k"),
+    ".v_proj": (".qkv_proj", "v"),
+    ".gate_proj": (".gate_up_proj", 0),
+    ".up_proj": (".gate_up_proj", 1),
+}
 
 
-class QuantType(Enum):
-    """The members of aiter's ``QuantType`` the check reads (it compares their names: no aiter on the CPU lane)."""
+def _not_converted() -> list[str]:
+    """The checkpoint's ``modules_to_not_convert``: every target linear but the routed experts (stored BF16)."""
+    names = ["lm_head"]
+    for layer, kind in enumerate(mono_config.LAYER_TYPES):
+        prefix = f"model.language_model.layers.{layer}."
+        if kind == "linear_attention":
+            projs = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
+            names += [f"{prefix}linear_attn.{p}" for p in projs]
+        else:
+            projs = ("q_proj", "k_proj", "v_proj", "o_proj", "indexer.index_qk_proj")
+            names += [f"{prefix}self_attn.{p}" for p in projs]
+        projs = ("gate_proj", "up_proj", "down_proj")
+        names += [f"{prefix}mlp.shared_expert.{p}" for p in projs]
+    return names
 
-    No = 0
-    per_Token = 2
-    per_1x128 = 3
 
-
-def _fp8_quant(exclude=_EXCLUDE, online=True, block=(128, 128)):
-    """The quant config ATOM builds for the checkpoint: experts per_1x128 as stored, online PTPC FP8 on every layer
-    ``exclude`` does not name (``check_children``: a module's own name or any child's).
+def _fp8_quant(exclude=_EXCLUDE, online=True, block=(128, 128), remap=True):
+    """ATOM's ``QuantizationConfig`` for the checkpoint, with ``--online_quant_config`` PTPC FP8 on every layer
+    ``exclude`` does not name; ``remap``: after ``remap_layer_name``, as the model is built.
     """
-
-    def get(name, use_online_quant=False, check_children=False):
-        if not use_online_quant:
-            stored = "mlp.experts" in name
-            return SimpleNamespace(
-                quant_type=QuantType.per_1x128 if stored else QuantType.No
-            )
-        names = [name, f"{name}.*"] if check_children else [name]
-        if "mlp.experts" in name and "*mlp.experts*" in exclude:
-            return SimpleNamespace(quant_type=QuantType.No)
-        skipped = any(fnmatch.fnmatch(n, p) for n in names for p in exclude)
-        return SimpleNamespace(
-            quant_type=QuantType.No if skipped else QuantType.per_Token
-        )
-
-    hf = {"quant_method": "fp8", "activation_scheme": "dynamic"}
+    hf_quant = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_per_tensor": False,
+        "act_per_tensor": False,
+        "modules_to_not_convert": _not_converted(),
+    }
     if block is not None:
-        hf["weight_block_size"] = list(block)
-    return SimpleNamespace(
-        quant_method="fp8",
-        hf_quant_config=hf,
-        online_quant=online,
-        get_layer_quant_config=get,
+        hf_quant["weight_block_size"] = list(block)
+    online_config = None
+    if online:
+        online_config = {"global_quant_config": "ptpc_fp8", "exclude_layer": exclude}
+    quant = QuantizationConfig(
+        FakeHFConfig(torch_dtype=BF16, quantization_config=hf_quant),
+        online_quant_config=online_config,
     )
+    if remap:
+        hf = FakeHFConfig(model_type="qwen4_exp")
+        quant.remap_layer_name(hf, packed_modules_mapping=_PACKED)
+    return quant
 
 
-def test_the_block_fp8_checkpoint_under_atoms_online_ptpc_is_its_family():
-    config = SimpleNamespace(quant_config=_fp8_quant())
-    assert mono_config.checkpoint_family(config) == families.FP8BLOCK
+def _family(quant):
+    return mono_config.checkpoint_family(SimpleNamespace(quant_config=quant))
 
 
+@pytest.mark.parametrize("remap", [False, True])
+def test_the_block_fp8_checkpoint_under_atoms_online_ptpc_is_its_family(remap):
+    assert _family(_fp8_quant(remap=remap)) == families.FP8BLOCK
+
+
+# the drafter's projections excluded one by one, its indexer left out
+_MTP_BUT_INDEXER = (
+    [p for p in _EXCLUDE if p not in ("mtp.*", "*indexer*")]
+    + [
+        "model.language_model.layers.*.indexer*",
+        "mtp.layers.0.mlp*",
+    ]
+    + [f"mtp.layers.0.self_attn.{p}_proj" for p in ("q", "k", "v", "o", "qkv")]
+)
+
+
+@pytest.mark.parametrize("remap", [False, True])
 @pytest.mark.parametrize(
-    "quant",
+    "kwargs",
     [
-        _fp8_quant(online=False),  # attention left BF16: not what the programs read
-        _fp8_quant(block=None),  # per-tensor / per-channel FP8 experts
-        _fp8_quant(block=(64, 64)),
-        # the experts or the shared expert quantized online: other bytes than the checkpoint's
-        _fp8_quant(exclude=[p for p in _EXCLUDE if p != "*mlp.experts*"]),
-        _fp8_quant(exclude=[p for p in _EXCLUDE if p != "*mlp.shared_expert*"]),
-        _fp8_quant(exclude=[p for p in _EXCLUDE if p != "mtp.*"]),
-        # one layer's projection kept BF16 by Native: prefill and verify would multiply by different weights
-        _fp8_quant(exclude=_EXCLUDE + ["*layers.1.linear_attn.out_proj"]),
-        _fp8_quant(exclude=_EXCLUDE + ["*layers.47.self_attn.o_proj"]),
-        # ... named as Native's modules resolve it: the ``model.layers.N`` spelling, a fused module (an exclusion of
-        # ``q_proj`` after ``remap_layer_name``), the packed GDN input projection
-        _fp8_quant(exclude=_EXCLUDE + ["model.layers.1.linear_attn.out_proj"]),
-        _fp8_quant(
-            exclude=_EXCLUDE + ["model.language_model.layers.47.self_attn.qkv_proj"]
-        ),
-        _fp8_quant(exclude=_EXCLUDE + ["*in_proj_qkvzba"]),
+        {"online": False},  # attention left BF16: not what the programs read
+        {"block": None},  # per-tensor / per-channel FP8 experts
+        {"block": (64, 64)},
+        # the experts, the shared expert or the drafter quantized online: other bytes than the checkpoint's
+        {"exclude": [p for p in _EXCLUDE if p != "*mlp.experts*"]},
+        {"exclude": [p for p in _EXCLUDE if p != "*mlp.shared_expert*"]},
+        {"exclude": [p for p in _EXCLUDE if p != "mtp.*"]},
+        {"exclude": _MTP_BUT_INDEXER},
+        # one layer's projection kept BF16 by Native: prefill and verify would multiply by different weights,
+        # under any name Native's modules resolve it by
+        {"exclude": _EXCLUDE + ["*layers.1.linear_attn.out_proj"]},
+        {"exclude": _EXCLUDE + ["model.layers.1.linear_attn.out_proj"]},
+        {"exclude": _EXCLUDE + ["*layers.47.self_attn.o_proj"]},
+        {"exclude": _EXCLUDE + ["model.language_model.layers.47.self_attn.q_proj"]},
+        {"exclude": _EXCLUDE + ["*layers.3.self_attn.qkv_proj"]},
+        {"exclude": _EXCLUDE + ["model.language_model.layers.5.linear_attn.in_proj_z"]},
+        {"exclude": _EXCLUDE + ["*in_proj_qkvzba"]},
     ],
 )
-def test_other_fp8_deployments_are_no_family(quant):
-    assert mono_config.checkpoint_family(SimpleNamespace(quant_config=quant)) is None
+def test_other_fp8_deployments_are_no_family(kwargs, remap):
+    assert _family(_fp8_quant(remap=remap, **kwargs)) is None
+
+
+def test_the_drafter_indexer_alone_left_quantized_is_refused_but_named_it_is_served():
+    served = _MTP_BUT_INDEXER + ["mtp.layers.0.self_attn.indexer*"]
+    assert _family(_fp8_quant(exclude=served)) == families.FP8BLOCK
 
 
 def test_block_quantization_round_trips_within_e4m3():
@@ -189,3 +227,102 @@ def test_block_fp8_experts_are_recognized_by_their_block_scales():
     assert not block_fp8_experts(experts(fp8, fp8, torch.ones(4, 4, 1)))  # other blocks
     bf16 = fp8.to(torch.bfloat16)
     assert not block_fp8_experts(experts(bf16, bf16, blocks))
+
+
+_ARGS = SimpleNamespace(w13="w13", s13="s13", w2="w2", s2="s2")
+_GEO = SimpleNamespace(experts=2, hidden=256, moe_inter=128, layers=48)
+
+
+def _fp8_moe(shuffled=True, w13_dtype=torch.float8_e4m3fn):
+    """A layer's ``FusedMoE`` block-FP8 parameters as ATOM's ``Fp8MoEMethod`` leaves them (``_GEO``'s shape)."""
+    e, h, i = _GEO.experts, _GEO.hidden, _GEO.moe_inter
+
+    def param(t):
+        p = torch.nn.Parameter(t, requires_grad=False)
+        p.is_shuffled = shuffled
+        return p
+
+    return SimpleNamespace(
+        w13_weight=param(torch.randn(e, 2 * i, h).to(w13_dtype)),
+        w2_weight=param(torch.randn(e, h, i).to(torch.float8_e4m3fn)),
+        w13_weight_scale=param(torch.rand(e, 2 * i // 128, h // 128) + 0.5),
+        w2_weight_scale=param(torch.rand(e, h // 128, i // 128) + 0.5),
+    )
+
+
+def _shared(dtype=torch.bfloat16):
+    h, i = _GEO.hidden, _GEO.moe_inter
+    prefix = "model.language_model.layers.0.mlp.shared_expert."
+    return {
+        prefix + "gate_proj.weight": torch.randn(i, h).to(dtype),
+        prefix + "up_proj.weight": torch.randn(i, h).to(dtype) * 4,
+        prefix + "down_proj.weight": torch.randn(h, i).to(dtype),
+    }
+
+
+def _in_place(moe, shared, monkeypatch):
+    from atom.models.qwen38.mono import weights
+
+    monkeypatch.setattr(weights, "read_tensors", lambda keys, ckpt, dev: dict(shared))
+    shuffle = lambda w, layout: w
+    return fp8_experts_in_place(0, "ckpt", _GEO, moe, _ARGS, shuffle=shuffle)
+
+
+def test_the_shared_expert_becomes_slot_e_gate_then_up_and_atoms_params_views(
+    monkeypatch,
+):
+    torch.manual_seed(0)
+    moe, shared = _fp8_moe(), _shared()
+    before = moe.w13_weight.clone()
+    out = _in_place(moe, shared, monkeypatch)
+    e = _GEO.experts
+    assert out["w13"].shape[0] == out["s13"].shape[0] == e + 1
+    assert out["w2"].shape[0] == out["s2"].shape[0] == e + 1
+    assert moe.w13_weight.data_ptr() == out["w13"].data_ptr()
+    assert torch.equal(moe.w13_weight.float(), before.float())
+    assert out["w13"].is_shuffled and out["w2"].is_shuffled
+    keys = list(shared)
+    gate_up = torch.cat([shared[keys[0]], shared[keys[1]]]).float()
+    for w, s, ref in (
+        (out["w13"][e], out["s13"][e], gate_up),
+        (out["w2"][e], out["s2"][e], shared[keys[2]].float()),
+    ):
+        err = (dequant_block_fp8(w, s).float() - ref).abs()
+        assert bool((err <= ref.abs() / 16 + s.max() * 2.0**-9).all())
+
+
+@pytest.mark.parametrize(
+    "moe, shared, match",
+    [
+        (lambda: _fp8_moe(w13_dtype=torch.bfloat16), _shared, "not the block-FP8"),
+        (lambda: _fp8_moe(shuffled=False), _shared, "not shuffled"),
+        (_fp8_moe, lambda: _shared(torch.float32), "not BF16"),
+    ],
+)
+def test_other_expert_tensors_are_refused(moe, shared, match, monkeypatch):
+    with pytest.raises(MonoUnsupported, match=match):
+        _in_place(moe(), shared(), monkeypatch)
+
+
+def test_the_drafters_block_fp8_experts_are_dequantized_to_bf16():
+    torch.manual_seed(0)
+    parts = [
+        "mtp.layers.0.mlp.experts.0.gate_proj",
+        "mtp.layers.0.mlp.experts.1.gate_proj",
+    ]
+    raw = {}
+    for k in parts:
+        raw[k + ".weight"], raw[k + ".weight_scale_inv"] = quant_block_fp8(
+            torch.randn(128, 256).to(torch.bfloat16)
+        )
+    want = torch.cat(
+        [
+            dequant_block_fp8(raw[k + ".weight"], raw[k + ".weight_scale_inv"])
+            for k in parts
+        ]
+    )
+    got = stored_experts(raw, parts)
+    assert got.dtype == torch.bfloat16 and torch.equal(got, want)
+    assert not raw  # each expert's FP8 copy released as it goes
+    bf16 = {k + ".weight": torch.randn(128, 256).to(torch.bfloat16) for k in parts}
+    assert torch.equal(stored_experts(bf16, parts), torch.cat(list(bf16.values())))

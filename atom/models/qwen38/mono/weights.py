@@ -198,6 +198,29 @@ def quant_block_fp8(
     return q.reshape(n, k).to(torch.float8_e4m3fn), scale.contiguous()
 
 
+def stored_experts(raw: dict[str, torch.Tensor], parts: list[str]):
+    """One projection of a layer's routed experts (``parts``: each expert's tensor name without ``.weight``) as
+    ``load_layer`` keeps it, [E x N, K]: BF16 as stored (the BF16 drafter's), block FP8 dequantized to BF16 (the
+    block-FP8 checkpoint's drafter, on the drafter's BF16 expert path; ``raw``'s copies are released as it goes), or
+    MXFP4 (``MXLinear``)."""
+    first = raw[parts[0] + ".weight"]
+    if first.dtype == torch.bfloat16:
+        return torch.cat([raw[k + ".weight"] for k in parts])
+    if first.dtype == torch.float8_e4m3fn and parts[0] + ".weight_scale_inv" in raw:
+        return torch.cat(
+            [
+                dequant_block_fp8(
+                    raw.pop(k + ".weight"), raw.pop(k + ".weight_scale_inv")
+                )
+                for k in parts
+            ]
+        )
+    return MXLinear(
+        torch.cat([raw[k + ".weight"] for k in parts]),
+        torch.cat([raw[k + ".weight_scale"] for k in parts]),
+    )
+
+
 def load_layer(
     index: int,
     checkpoint,
@@ -206,22 +229,26 @@ def load_layer(
     experts: bool,
     device="cuda",
     ba_ptpc: bool = True,
+    shared_expert: bool = True,
 ) -> QuantizedLayer:
     """Layer ``index`` as stored, as a ``kind`` layer ("delta" | "qsa" | "mtp"); ``experts=False`` leaves the routed
     experts out (the target binds Mono's own copies, ``own_experts``, or ATOM's block-FP8 tensors in place,
     ``fp8_experts_in_place``). Block-FP8 experts (the drafter's, in the block-FP8 checkpoint) are dequantized to BF16
     (``dequant_block_fp8``), the drafter's BF16 expert path. ``ba_ptpc`` False keeps BF16 GDN b / a as stored (the
-    block-FP8 checkpoint: ATOM keeps them at source precision under online PTPC)."""
+    block-FP8 checkpoint: ATOM keeps them at source precision under online PTPC). ``shared_expert=False`` leaves the
+    shared expert's linears out (the block-FP8 target: ``fp8_experts_in_place`` makes it a slot of the experts).
+    """
     prefix = layer_prefix(index, geo)
     retained_names = HC_RETAINED + MOE_RETAINED
+    moe_linears = MOE_LINEARS if shared_expert else ()
     if kind == "delta":
         linear_names, retained_names = (
-            GDN_LINEARS + MOE_LINEARS,
+            GDN_LINEARS + moe_linears,
             GDN_RETAINED + retained_names,
         )
     else:
         linear_names, retained_names = (
-            QSA_LINEARS + MOE_LINEARS,
+            QSA_LINEARS + moe_linears,
             QSA_RETAINED + retained_names,
         )
     weight_map = _weight_map(str(checkpoint))
@@ -257,27 +284,7 @@ def load_layer(
         linears[n] = as_linear(n, w, s)
     for p in EXPERT_PROJS if experts else ():
         parts = [f"{prefix}mlp.experts.{e}.{p}" for e in range(geo.experts)]
-        if (
-            raw[parts[0] + ".weight"].dtype == torch.bfloat16
-        ):  # (the BF16 drafter's experts: [E x N, K] bf16)
-            linears[f"mlp.experts.{p}"] = torch.cat([raw[k + ".weight"] for k in parts])
-            continue
-        if raw[parts[0] + ".weight"].dtype == torch.float8_e4m3fn and (
-            parts[0] + ".weight_scale_inv" in raw
-        ):  # (the block-FP8 checkpoint's drafter experts -> BF16, [E x N, K])
-            linears[f"mlp.experts.{p}"] = torch.cat(
-                [
-                    dequant_block_fp8(
-                        raw.pop(k + ".weight"), raw.pop(k + ".weight_scale_inv")
-                    )
-                    for k in parts
-                ]
-            )
-            continue
-        linears[f"mlp.experts.{p}"] = MXLinear(
-            torch.cat([raw[k + ".weight"] for k in parts]),
-            torch.cat([raw[k + ".weight_scale"] for k in parts]),
-        )
+        linears[f"mlp.experts.{p}"] = stored_experts(raw, parts)
     retained = {n: raw[_key(prefix, n)] for n in retained_names}
     for n in GDN_BA:
         if n in retained:
@@ -310,15 +317,17 @@ def _with_slot(param: torch.nn.Parameter, extra: torch.Tensor) -> torch.Tensor:
 
 
 def fp8_experts_in_place(
-    index: int, checkpoint, geo, moe, args
+    index: int, checkpoint, geo, moe, args, shuffle=None
 ) -> dict[str, torch.Tensor]:
     """The block-FP8 family's expert tensors of target layer ``index`` under the MoE blocks' arg names ``args``
     (``MoEArgs``): ATOM's own ``Fp8MoEMethod`` tensors (``moe``: the layer's ``FusedMoE``; per_1x128, shuffled by
     aiter's ``shuffle_weight(layout=(16, 16))``, gate rows then up rows), each extended by one slot, the shared
     expert: the checkpoint keeps it BF16, here it is quantized to 128 x 128 block FP8 as the routed experts are
     (``quant_block_fp8``) and shuffled like them. ATOM's parameters become views of the first E slots of the
-    extended tensors (no copy of the experts stays behind: ~5 MB a layer more)."""
-    from aiter.ops.shuffle import shuffle_weight
+    extended tensors (no copy of the experts stays behind: ~5 MB a layer more). ``shuffle``: aiter's
+    ``shuffle_weight`` unless given."""
+    if shuffle is None:
+        from aiter.ops.shuffle import shuffle_weight as shuffle
 
     w13, s13 = moe.w13_weight, moe.w13_weight_scale
     w2, s2 = moe.w2_weight, moe.w2_weight_scale
@@ -344,8 +353,8 @@ def fp8_experts_in_place(
         raise MonoUnsupported(f"layer {index} shared expert is not BF16")
     q13, sc13 = quant_block_fp8(torch.cat([gate, up]))
     q2, sc2 = quant_block_fp8(down)
-    q13 = shuffle_weight(q13, layout=(16, 16))
-    q2 = shuffle_weight(q2, layout=(16, 16))
+    q13 = shuffle(q13, layout=(16, 16))
+    q2 = shuffle(q2, layout=(16, 16))
     return {
         args.w13: _with_slot(w13, q13),
         args.s13: _with_slot(s13, sc13),

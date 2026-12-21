@@ -31,7 +31,8 @@ dimension is every row of the chunk, and only the rows that picked the expert ke
 and store nothing), each with its own routing and union. The slots of a row are its ``top_k`` routed ranks, then the
 fixed experts ``shared`` (the fused shared expert, slot E of the tensors).
 
-The experts are Atom's tensors in aiter's A8W4 MoE layout, read **in place** (``Experts``;
+The experts are read **in place** (``Experts``): tensors in aiter's A8W4 MoE layout (the Quark checkpoint), or ATOM's
+block-FP8 ones in aiter's (16, 16) shuffle with fp32 128 x 128 block scales (``FP8BLK``;
 ``weights.source.bind`` checks the layout): one buffer resource per tensor, the expert's offset in
 the per-lane offset. Expert ids are clamped to the tensors' slots (a corrupt id reads a wrong expert, never out of
 bounds).

@@ -8,7 +8,8 @@
   width): the kernels' metadata args (``step_meta.meta_buffers``). Every served shape is built at startup
   (``build``): one that does not build stops the server; a step never builds.
 - ``Layer``: one decoder layer on its kind's kernel, reading and writing ATOM's pools in place. Its weights are bound
-  once (Mono's own A8W4 experts in place, the rest packed from the checkpoint); a pointer table per (shape, input,
+  once (the experts in place: Mono's own A8W4 copies, or ATOM's block-FP8 tensors; the rest packed from the
+  checkpoint); a pointer table per (shape, input,
   output) is built on the first eager step that needs it, so a graph capture must follow an eager warm-up with the same
   buffers, as ATOM's does.
 - ``TargetRunner``: the 48 target layers for the served verify steps; the PLE layer's PLE block runs Native first.
@@ -188,7 +189,8 @@ class Layer:
     def __init__(self, q, kernels: Kernels, experts: dict | None = None):
         self.index, self.kind, self.q = q.index, q.kind, q
         self.kernels = kernels
-        # the expert blocks' args (MoEArgs names) -> Mono's own A8W4 tensors
+        # the expert blocks' args (MoEArgs names) -> Mono's own A8W4 tensors, or ATOM's block-FP8 ones extended by
+        # the shared expert's slot
         self.experts = experts or {}
         self.bound: dict[str, torch.Tensor] = {}
         self.tables = {}
@@ -355,7 +357,15 @@ class TargetRunner:
             self.layers = []
             for i in range(geo.layers):
                 kind = "qsa" if geo.layer_kind(i) == "qsa" else "delta"
-                q = load_layer(i, checkpoint, geo, kind, experts=False, ba_ptpc=not fp8)
+                q = load_layer(
+                    i,
+                    checkpoint,
+                    geo,
+                    kind,
+                    experts=False,
+                    ba_ptpc=not fp8,
+                    shared_expert=not fp8,
+                )
                 if fp8:
                     moe = _fused_moe(layers[i], i)
                     experts = fp8_experts_in_place(i, checkpoint, geo, moe, MoEArgs())

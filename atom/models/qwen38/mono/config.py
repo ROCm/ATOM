@@ -178,7 +178,7 @@ def _fp8_online_policy() -> list[tuple[str, str]]:
             ptpc, kept = _QSA_PTPC, _QSA_KEPT + _MOE_KEPT
         policy += [(prefix + n, "per_Token") for n in ptpc]
         policy += [(prefix + n, "No") for n in kept]
-    policy += [(f"mtp.layers.0.{n}", "No") for n in _QSA_PTPC + _MOE_KEPT]
+    policy += [(f"mtp.layers.0.{n}", "No") for n in _QSA_PTPC + _QSA_KEPT + _MOE_KEPT]
     return policy
 
 
@@ -203,8 +203,8 @@ _TARGET = "model.language_model.layers."
 
 def _native_names(name: str) -> list[str]:
     """Every name Native may resolve ``name``'s policy under: the checkpoint's, its fused module's, each also spelled
-    ``model.layers.N`` (``qwen4_exp._Qwen4ExpQuantizationConfig`` queries both spellings). The policy is the same
-    under all of them only if no exclusion or layer rule names one of them alone."""
+    ``model.layers.N`` (``qwen4_exp._Qwen4ExpQuantizationConfig`` queries both spellings and excludes a module that
+    any of them names)."""
     head, _, module = name.partition(".layers.")
     layer, _, proj = module.partition(".")
     names = [name] + [f"{head}.layers.{layer}.{f}" for f in _FUSED.get(proj, ())]
@@ -242,12 +242,19 @@ def _fp8_block(atom_config) -> bool:
         if kind(experts) != "per_1x128":
             return False
     for name, want in _fp8_online_policy():
-        for alias in _native_names(name):
-            spec = quant.get_layer_quant_config(
-                alias, use_online_quant=True, check_children=want == "No"
+        kept = want == "No"
+        kinds = [
+            kind(
+                quant.get_layer_quant_config(
+                    a, use_online_quant=True, check_children=kept
+                )
             )
-            if kind(spec) != want:
-                return False
+            for a in _native_names(name)
+        ]
+        # Native keeps a projection at source precision when an exclusion names it under any of its names, and
+        # quantizes it only when none does
+        if kept and "No" not in kinds or not kept and set(kinds) != {want}:
+            return False
     return True
 
 
