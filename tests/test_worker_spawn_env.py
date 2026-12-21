@@ -27,6 +27,7 @@ with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
 
 VAR = "HSA_USERPTR_FOR_PAGED_MEM"
+# Set to 0 with the userptr variable by default (see gpu_worker_env).
 SVM_VAR = "HSA_SVM_FOR_PAGED_MEM"
 SDMA_VAR = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
 # HIP's threshold for copying pageable host memory by registering its pages.

@@ -589,6 +589,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         # Custom, like the logits path above: `graph_capture()` arms only that
         # one, and a draft pass records this. The RCCL path is what made the
         # head un-capturable on HIP at TP > 1.
+        # aiter's custom gather only when this group's communicator has it (it does not
+        # across hosts); otherwise fall back to the group's regular all-gather.
         group = get_tp_group()
         gathered = group.all_gather(packed, dim=0, use_custom=custom_gather_ok(group))
         gathered = gathered.view(self.tp_size, -1, 2)
@@ -600,6 +602,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         path: one all-gather)."""
         if self.tp_size <= 1:
             return logits
+        # Custom gather only where the TP group's communicator supports it.
         return tensor_model_parallel_all_gather(
             logits, use_custom=custom_gather_ok(get_tp_group())
         )

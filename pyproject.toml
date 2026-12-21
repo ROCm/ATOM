@@ -63,6 +63,7 @@ include-package-data = true
 atom = [
     "mesh/target/release/libmesh.so",
     "benchmarks/results/schemas/*.json",
+    # Prebuilt step code objects and their index.
     "models/**/prebuilt/*.json",
     "models/**/prebuilt/*.o",
 ]

@@ -29,6 +29,8 @@ def packed_prefill(
     scale,
     *,
     out=None,
+    # Queries per chunk. 384 (up from 32) amortizes the per-chunk gather/launch cost on
+    # long prompts; the scratch holds query_tile * rows_per_query gathered rows.
     query_tile=384,
 ):
     if (

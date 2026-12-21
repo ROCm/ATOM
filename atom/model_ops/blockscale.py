@@ -199,6 +199,8 @@ def _fp4_split_k(m: int, n: int, k: int, device) -> int:
     return max(1, min(16, k // 1024, -(-units // blocks)))
 
 
+# gfx1250's preshuffled GEMM tile covers 128 output columns, so a narrower N (e.g. a
+# 32-multiple projection) would read past the weight; pad it up front.
 # Architectures whose preshuffled 32x32 group32 FP8 GEMM needs N in multiples of this; a narrower N is zero-padded.
 _PRESHUFFLED_32X32_N_ALIGN = {"gfx1250": 128}
 
@@ -290,6 +292,7 @@ def native_quant_linear(
     if not fp4 and _aiter_fp8_gemm is not None:
         batched = x.ndim > 2
         n_gemm = n
+        # Pad N to the GEMM's alignment (zero rows give zero outputs) and trim afterwards.
         if weight_preshuffled and weight_group_rows == 32 and n % 32 == 0:
             align = _preshuffled_n_align()
             if n % align:
@@ -306,6 +309,7 @@ def native_quant_linear(
             isBpreshuffled=weight_preshuffled,
             split_k=split_k,
         )
+        # Drop the columns produced by the zero-padded rows.
         if n_gemm != n:
             output = output[:, :n].contiguous()
         return output.view(*x.shape[:-1], n) if batched else output

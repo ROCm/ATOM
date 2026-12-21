@@ -146,6 +146,7 @@ class EngramUva:
                 # Rank-major concatenation puts head `h` back at column
                 # `h * head_dim`, so the result needs no transpose; the trailing
                 # columns are the padding an indivisible head count leaves.
+                # Custom gather only where the group's communicator supports it.
                 out = host._tp_group.all_gather(
                     out, use_custom=custom_gather_ok(host._tp_group), dim=1
                 )

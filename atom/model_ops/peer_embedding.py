@@ -69,6 +69,8 @@ class PeerEmbedding:
             )
         self.rows_per_rank, self.dim = weight.shape
         self.ranks = embed.tp_size
+        # A TP group spanning hosts has no peer-mapped shards: the embedding's vocab shard
+        # is a normal allocation, so refuse here rather than map it over a fabric transport.
         if probe_transport(self.ranks, group) == "fabric":
             # the vocab shard is the module's own allocation, not a fabric one
             raise MonoUnsupported(
@@ -80,6 +82,7 @@ class PeerEmbedding:
             self.ranks,
             group,
             "peer embedding",
+            # The shard is a plain device allocation: map it over HIP IPC explicitly.
             transport="ipc",
         )
 

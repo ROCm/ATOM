@@ -6,6 +6,8 @@ from collections import deque
 
 import torch
 
+# Lets a producer that already writes a step output to pinned host memory (e.g. the
+# gfx1250 single-launch step) skip the per-step device-to-host copy.
 # A step output also written to host memory: id(tensor) -> (weak ref to the
 # tensor, host view, event after which the view is readable). Keyed by id, not
 # by the tensor: a tensor's ``==`` is elementwise, so it cannot be a dict key.
@@ -42,6 +44,7 @@ class _D2HSlot:
         self.buffer_array = self.buffer.numpy()
         self.copy_done = torch.cuda.Event()
         self.shape = None
+        # (host_view, host_ready) when the source has a host mirror: no D2H copy is made.
         self.host = None
         # The tensor being copied, held until copy_done has been waited on.
         self.source: torch.Tensor | None = None
@@ -91,7 +94,8 @@ class D2HQueue:
         if slot is None or slot.buffer.dtype != source.dtype:
             slot = _D2HSlot(self.capacity, source.dtype)
         slot.set_shape_from(source)
-        # Host mirror: read in place, no D2H.
+        # Host mirror: read in place after its event, no D2H copy; the slot is still
+        # queued so results stay in FIFO order.
         slot.host = host_mirror(source)
         if slot.host is not None:
             slot.source = source
@@ -114,6 +118,7 @@ class D2HQueue:
         if not self._pending:
             return None
         slot = self._pending[0]
+        # Wait on the mirror's ready event for a mirrored slot, on the copy event otherwise.
         if slot.host is not None:
             slot.host[1].synchronize()
             output = self._copy_output(slot.host[0].numpy())
@@ -139,6 +144,7 @@ class D2HQueue:
         """Wait for every pending transfer, then drop its output and source."""
         while self._pending:
             slot = self._pending[0]
+            # Mirrored slots have no copy in flight; wait on the mirror's ready event.
             (slot.copy_done if slot.host is None else slot.host[1]).synchronize()
             slot.source = None
             self._pending.popleft()

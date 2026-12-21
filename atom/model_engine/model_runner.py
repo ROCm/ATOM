@@ -400,7 +400,9 @@ class tokenIDProcessor:
     ):
         mirror = host_mirror(gpu_tensor)
         if mirror is not None and gpu_logprobs is None:
-            # Host mirror: read in place once its event completes, no D2H.
+            # A whole-step kernel (e.g. the gfx1250 single-launch decode step) can write its
+            # output ids straight to a host-visible mirror; read them in place once the
+            # mirror's event completes instead of issuing a device-to-host copy per step.
             cpu_tensor_handle.append((*mirror, (gpu_tensor, None)))
             self.logprobs_cpu.append(None)
             return
@@ -4322,7 +4324,8 @@ class ModelRunner:
             spec_counts = spec_status[:2]
             mirror = host_mirror(spec_status)
             if mirror is not None:
-                # Outputs also written to host memory: transfers read them there.
+                # The step's spec counts also have a host mirror (see output_transfer);
+                # the slice shares it so the later transfer skips the D2H copy.
                 attach_host_mirror(spec_counts, mirror[0][:2], mirror[1])
         else:
             assert logits is not None
@@ -5346,7 +5349,8 @@ class ModelRunner:
             # made by the drafter and ragged bucket builder.
             return self._build_capture(stage_and_build, *args, **kwargs)
 
-        # The first decode capture batch's metadata, for the model's `startup`.
+        # Remember the first decode capture batch's metadata: it is the sample input
+        # handed to the model's `startup` hook after capture (see below).
         startup_batch = None
         with retain_eager_cache(cache_primed):
             with (
@@ -5521,7 +5525,8 @@ class ModelRunner:
 
             check_dcp_mailbox_launches()
 
-        # A model serving whole decode steps prepares its launches here, outside any capture.
+        # A model that serves whole decode steps through a step override (e.g. the gfx1250
+        # single-launch step) prepares its launches here, once, outside any graph capture.
         if self._step_override is not None and startup_batch is not None:
             startup_md, startup_tokens = startup_batch
             self.model.startup(input_ids[:startup_tokens], startup_md)

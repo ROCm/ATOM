@@ -47,6 +47,8 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
 # the GPU (``gpu_worker_env``).
 _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+# HSA_SVM_FOR_PAGED_MEM=0 next to HSA_USERPTR_FOR_PAGED_MEM=0 avoids the page-migration
+# stalls and queue-eviction hangs of paged host memory seen on gfx1250.
 # The thunk's SVM path for the same host memory, read once as a process opens the GPU.
 _HOST_SVM_ENV = "HSA_SVM_FOR_PAGED_MEM"
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
@@ -172,6 +174,7 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     affected."""
     env = {
         _HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0"),
+        # Default off, like the userptr variable above; a launcher's value wins.
         _HOST_SVM_ENV: os.environ.get(_HOST_SVM_ENV, "0"),
         **pageable_copy_env(),
     }
