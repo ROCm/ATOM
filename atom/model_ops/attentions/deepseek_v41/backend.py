@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM scheduling adapter for the eager CSA2 paged runtime."""
 
+import importlib.util
 import logging
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -66,6 +67,20 @@ from .metadata import (
 from .score_planner import ScorePlanner
 
 logger = logging.getLogger("atom")
+
+
+def _single_step_planned(model_runner) -> bool:
+    """Whether the gfx1250 single-launch decode step will wrap this runner's
+    model (the optional ``mono.gfx1250`` package; its install runs right after
+    this builder is made)."""
+    if importlib.util.find_spec("atom.models.deepseek_v41.mono.gfx1250") is None:
+        return False
+    from atom.models.deepseek_v41.mono import gfx1250
+
+    return gfx1250.single_step_planned(
+        model_runner.config, getattr(model_runner, "drafter", None)
+    )
+
 
 # the forward_vars buffer of Engram's live count and dead flags (``EngramStep``)
 ENGRAM_ROWS = "v41_engram_rows"
@@ -292,6 +307,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.config,
                 self.max_num_batched_tokens,
                 self.device,
+                # a persistent single-launch decode step (gfx1250 mono) cannot
+                # share the GPU with a side-stream collective: decided here,
+                # before the staging's storage and IPC registration
+                side_stream_collective=not _single_step_planned(model_runner),
             )
 
     step_planners = ()

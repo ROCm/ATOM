@@ -25,6 +25,18 @@ def enabled() -> bool:
     )
 
 
-def refusal(atom_config) -> str | None:
+def refusal(atom_config, drafter=None) -> str | None:
     """Why this deployment cannot run the single-launch step, or None."""
-    return config_refusal(atom_config, Dims)
+    why = config_refusal(atom_config, Dims)
+    if why is None and drafter is not None and drafter.lossless is not None:
+        # The step drafts and verifies inside the kernel, without the q the
+        # ratio verify of a step it does not serve would read.
+        return "lossless speculative sampling (the kernel's draft publishes no q)"
+    return why
+
+
+def single_step_planned(atom_config, drafter=None) -> bool:
+    """Whether ``install_single_step`` will wrap this deployment's model. Known
+    before the model runner builds its metadata builder, which is where the
+    Engram staging's TP reassembly is chosen."""
+    return enabled() and refusal(atom_config, drafter) is None

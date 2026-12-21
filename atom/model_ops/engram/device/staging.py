@@ -61,7 +61,13 @@ class EngramStep:
 
 
 class EngramStaging:
-    def __init__(self, uva):
+    def __init__(self, uva, side_stream_collective=True):
+        # ``side_stream_collective``: reassemble over TP on a private
+        # side-stream collective (default); False gathers on the compute
+        # stream. Fixed here, before any storage or IPC registration: a model
+        # whose decode step is one persistent launch passes False (its
+        # preparation graph and the side-stream collective cannot share the GPU).
+        self.side_stream_collective = side_stream_collective
         # The UVA gather's programs a layer when `start` forks a prefill's
         # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a
         # CU, as inline). The gather is bound by host-memory latency and
@@ -115,7 +121,7 @@ class EngramStaging:
     def _init_collective(self):
         host = self.host
         group = host._tp_group
-        if group is None:
+        if group is None or not self.side_stream_collective:
             return
         # The last-dimension kernel supports these TP sizes and 16-byte packs;
         # its output is a layer's rows in place only when the ranks' heads
@@ -162,17 +168,6 @@ class EngramStaging:
         logger.info(
             "engram: hash/UVA/TP gather on one side stream with private IPC state"
         )
-
-    # Called by a model whose whole step runs in one launch: the private side-stream
-    # collective cannot overlap with it, so gather on the compute stream instead.
-    def use_main_stream_gather(self):
-        """Reassemble over TP on the compute stream, dropping the private side-stream collective. Before any graph capture."""
-        if self.collective is None:
-            return
-        self.collective = self.gathered = None
-        self.fallback_done = {
-            layer: torch.cuda.Event() for layer in self.host.layer_ids
-        }
 
     def _rows(self, width):
         """Every layer's looked-up rows of a ``width``-row step, [layer, row,

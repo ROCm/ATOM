@@ -41,12 +41,6 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         self._drafter = drafter
         # the serving metadata builder: its Engram step inputs name the preparation launch's build at startup
         self._builder = metadata_builder
-        # a persistent step launch cannot share the GPU with a side-stream collective queued behind it (a cross-GPU circular
-        # wait): the Engram rows are reassembled over TP on the compute stream, before any graph is captured
-        if metadata_builder is not None and metadata_builder.engram is not None:
-            staging = metadata_builder.engram.host.overlap
-            if staging is not None:
-                staging.use_main_stream_gather()
 
         def create(cache=None):
             # (imported on first use: the runner needs aiter and FlyDSL, the routing above must import without them)
@@ -185,11 +179,7 @@ class SingleStepModel(StepOverrideModel, nn.Module):
 def install_single_step(
     model: nn.Module, atom_config, drafter, metadata_builder=None
 ) -> nn.Module:
-    why = refusal(atom_config)
-    if why is None and drafter is not None and drafter.lossless is not None:
-        # The step drafts and verifies inside the kernel, without the q the
-        # ratio verify of a step it does not serve would read.
-        why = "lossless speculative sampling (the kernel's draft publishes no q)"
+    why = refusal(atom_config, drafter)
     if why is not None:
         logger.info("V4.1 single-launch step off: %s", why)
         return model
