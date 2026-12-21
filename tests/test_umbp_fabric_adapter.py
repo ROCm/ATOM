@@ -172,20 +172,41 @@ def test_default_settings_keep_the_ipc_pool_name():
     assert pool_id_for(config, settings, rank=1) == "atom:dp2:tp1"
 
 
-def test_old_extension_is_rejected_for_fabric_without_changing_ipc(monkeypatch):
-    module = SimpleNamespace(NATIVE_L1_FABRIC_VERSION=1, L1Client=Mock())
-    helpers = Mock(side_effect=AssertionError("unexpected native helper import"))
+def test_extension_mori_refuses_is_rejected_for_fabric_without_changing_ipc(
+    monkeypatch,
+):
+    module = SimpleNamespace(L1Client=Mock())
+    refuse = Mock(side_effect=RuntimeError("needs a mori_umbp_l1 extension"))
+    helpers = Mock(return_value=(Mock(), refuse))
     monkeypatch.setattr(umbp_pool, "_load_client_module", lambda: module)
     monkeypatch.setattr(umbp_pool, "_load_native_l1_helpers", helpers)
-    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION=3"):
+    with pytest.raises(RuntimeError, match="mori_umbp_l1 extension"):
         umbp_pool._connect(UmbpPoolSettings(ADDRESS, transport="fabric"))
+    refuse.assert_called_once_with(module)
     module.L1Client.assert_not_called()
-    helpers.assert_not_called()
+    helpers.reset_mock()
     assert umbp_pool._connect(UmbpPoolSettings(ADDRESS)) == (
         module,
         module.L1Client.return_value,
     )
     helpers.assert_not_called()
+
+
+@pytest.mark.parametrize("layout", ["partitioned", "canonical"])
+@pytest.mark.parametrize("attributes", [{}, {"NATIVE_L1_FABRIC_VERSION": 4}])
+def test_fabric_reads_no_version_attribute_of_the_extension(
+    monkeypatch, layout, attributes
+):
+    # Neither MORI export is read here, with or without a canonical layout:
+    # MORI's helper decides, and MORI refuses a named layout it cannot bind.
+    module = SimpleNamespace(L1Client=Mock(), **attributes)
+    accept = Mock(side_effect=lambda m: m)
+    monkeypatch.setattr(umbp_pool, "_load_client_module", lambda: module)
+    monkeypatch.setattr(umbp_pool, "_load_native_l1_helpers", lambda: (Mock(), accept))
+    settings = UmbpPoolSettings(ADDRESS, transport="fabric", layout=layout)
+    assert umbp_pool._connect(settings) == (module, module.L1Client.return_value)
+    accept.assert_called_once_with(module)
+    module.L1Client.assert_called_once_with(ADDRESS)
 
 
 @pytest.mark.parametrize(

@@ -114,16 +114,12 @@ def _load_native_l1_helpers():
 def _connect(settings: UmbpPoolSettings):
     module = _load_client_module()
     if settings.transport == "fabric":
-        if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 3:
-            raise RuntimeError(
-                "UMBP FABRIC needs the MORI extension with "
-                "NATIVE_L1_FABRIC_VERSION=3"
-            )
-        if (
-            settings.layout == "canonical"
-            and getattr(module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0) != 1
-        ):
-            raise RuntimeError("canonical UMBP needs native L1 named layout support")
+        # MORI decides whether its extension serves FABRIC: the helper and the
+        # extension ship together, and it refuses one that does not match. ATOM
+        # reads no version attribute of its own: the two MORI exports are
+        # deprecated and go away once nothing compares them. A canonical layout
+        # on an extension or a service without named layouts is refused by
+        # MORI when the layout is bound, before anything is registered.
         _, require_native_l1_support = _load_native_l1_helpers()
         module = require_native_l1_support(module)
     return module, module.L1Client(settings.address)
