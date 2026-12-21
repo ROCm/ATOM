@@ -86,6 +86,7 @@ def pr_node(**changes):
         "title": "x",
         "body": "",
         "reviewDecision": None,
+        "latestOpinionatedReviews": {"nodes": []},
         "changedFiles": 1,
         "headRepository": {"nameWithOwner": "ROCm/ATOM"},
         "labels": {"totalCount": 0, "nodes": []},

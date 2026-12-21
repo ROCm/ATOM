@@ -12,6 +12,7 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_FILE="${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-}"
 EVENT_NAME="${GITHUB_EVENT_NAME:-}"
@@ -556,47 +557,24 @@ fi
 
 check_relevant_paths
 
-# Seconds to wait before each new read of the review decision on an approval.
-REVIEW_DECISION_RETRY_DELAYS=(10 20 30 60)
-
+# The PR's review decision as ci_gate/approval.py reads it: GitHub's, or,
+# where an unresolved review thread leaves it null, the writers' latest
+# reviews. The evaluator decides it with the same function.
 query_review_decision() {
+  local fields
+  fields="$(PYTHONPATH="${SCRIPT_DIR}" python3 -c 'from ci_gate.approval import REVIEW_FIELDS; print(REVIEW_FIELDS)')"
   gh api graphql \
     -f owner="${OWNER}" \
     -f name="${NAME}" \
     -F number="${PR_NUMBER}" \
-    -f query='query($owner: String!, $name: String!, $number: Int!) {
-      repository(owner: $owner, name: $name) {
-        pullRequest(number: $number) {
-          reviewDecision
-        }
-      }
-    }' \
-    --jq '.data.repository.pullRequest.reviewDecision // ""'
+    -f query="query(\$owner: String!, \$name: String!, \$number: Int!) {
+      repository(owner: \$owner, name: \$name) { pullRequest(number: \$number) { ${fields} } }
+    }" \
+    --jq '.data.repository.pullRequest' \
+    | PYTHONPATH="${SCRIPT_DIR}" python3 -m ci_gate.approval
 }
 
-# GitHub can report the review decision from before an approval for a while
-# after it (seen still 20 s after it): read as not approved, the approval
-# would leave the head without heavy CI. So an approval reads it again,
-# backing off, until it is APPROVED or the delays run out; an approval that
-# does not make the PR approved (another reviewer's changes requested, say)
-# waits them all out.
-read_review_decision() {
-  local delay
-  if ! REVIEW_DECISION="$(query_review_decision)"; then
-    return 1
-  fi
-  [ "${EVENT_NAME}" = "pull_request_review" ] || return 0
-  for delay in "${REVIEW_DECISION_RETRY_DELAYS[@]}"; do
-    [ "${REVIEW_DECISION}" != "APPROVED" ] || return 0
-    echo "Review decision '${REVIEW_DECISION}' right after an approval; reading it again in ${delay}s."
-    sleep "${delay}"
-    if ! REVIEW_DECISION="$(query_review_decision)"; then
-      return 1
-    fi
-  done
-}
-
-if ! read_review_decision; then
+if ! REVIEW_DECISION="$(query_review_decision)"; then
   echo "Failed to query the current PR review decision; skipping heavy CI."
   emit_undecidable "review-query-failed"
   exit 0

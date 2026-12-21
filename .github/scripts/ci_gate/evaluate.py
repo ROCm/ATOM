@@ -29,6 +29,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import decide as d
+from .approval import REVIEW_FIELDS, review_decision
 from .github_api import GitHub, GitHubError
 from .refs import lone_number
 from .state import load_pr, load_runs
@@ -45,19 +46,23 @@ _MAX_MATRIX_JOBS = 256  # GitHub's limit on the jobs one matrix generates
 _MAX_CONTEXTS = 1000  # Status contexts read on one commit; far more than any has
 _PASS_PERIOD_S = 600  # the scheduled pass's cron period (ci-evaluator.yaml)
 
-_RECONCILE_QUERY = """
+_RECONCILE_QUERY = (
+    """
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number isDraft reviewDecision
+        number isDraft """
+    + REVIEW_FIELDS
+    + """
         commits(last: 1) { nodes { commit { status { contexts { context } } } } }
       }
     }
   }
 }
 """
+)
 
 
 class InputError(ValueError):
@@ -235,7 +240,7 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
         for node in page["nodes"]:
             if node["isDraft"]:
                 continue
-            if node["reviewDecision"] == "APPROVED":
+            if review_decision(node) == "APPROVED":
                 target = approved
             elif _misses_a_status(node):
                 target = missing

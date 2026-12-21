@@ -215,7 +215,7 @@ this repository and on throwaway branches, 2026-11):
 | Each attempt has its own start (`run_started_at`, a re-run's after its run's `created_at`); a later run has a larger id | `attempt_order`: the latest failure, smoke test and re-run target, attempts started in one second | measured |
 | An App's or Actions' account is named `<name>[bot]`; attempt 1 is started by the run's event | a run is re-run automatically at most once, whichever account the gate writes as | docs, measured |
 | A fork run awaiting approval is `completed` / `action_required` | `evidence` (proves nothing) | measured |
-| `reviewDecision` is `APPROVED` exactly when an approval counts for `main` (open PRs: 0 of 100 differ) | `is_authorized`, `changes_ci_definition` | measured |
+| `reviewDecision` is null while a review thread is unresolved (the ruleset requires resolved threads), even after a writer approved; otherwise `APPROVED` exactly when an approval counts for `main`. So the approval is read through `approval.review_decision`: GitHub's decision, or where it is null each writer's latest review | `is_authorized`, `changes_ci_definition`, the scheduled pass, the heavy-CI gate | measured (12-21: #4539 turned APPROVED the moment its one thread was resolved) |
 | A fork PR's review runs report the base repository; the commit identifies the code | `speaks_for` | measured |
 | `pull_request_target` runs the default branch's workflow; `workflow_run` fires only for it | the jobs never run PR code | measured |
 | Rate limits: REST 403 / 429 (`retry-after`, else `x-ratelimit-reset` at 0 remaining, else 1 min); GraphQL a 200 with an error (primary: `x-ratelimit-remaining` 0) or a 403 | `github_api.py` retries them | docs |

@@ -104,6 +104,7 @@ def pr_node(**changes):
         "title": "feat: x",
         "body": "",
         "reviewDecision": "APPROVED",
+        "latestOpinionatedReviews": {"nodes": [{"state": "APPROVED"}]},
         "changedFiles": 2,
         "headRepository": {"nameWithOwner": "ROCm/ATOM"},
         "labels": {"totalCount": 0, "nodes": []},
@@ -255,12 +256,15 @@ def test_same_named_workflow_that_is_not_a_suite_is_ignored():
 # ---- the scheduled pass -----------------------------------------------------------
 
 
-def page_entry(number, suites, draft=False, review_decision=None):
+def page_entry(number, suites, draft=False, review_decision=None, writer_reviews=()):
     contexts = [{"context": s.status_context} for s in suites]
     return {
         "number": number,
         "isDraft": draft,
         "reviewDecision": review_decision,
+        "latestOpinionatedReviews": {
+            "nodes": [{"state": state} for state in writer_reviews]
+        },
         "commits": {"nodes": [{"commit": {"status": {"contexts": contexts}}}]},
     }
 
@@ -275,6 +279,8 @@ def test_scheduled_pass_takes_approved_then_missing_then_every_other():
                 page_entry(3, SUITES),
                 page_entry(9, SUITES[:1]),  # missing the others
                 page_entry(2, SUITES, review_decision="APPROVED"),
+                # Null while a review thread is open; a writer approved it.
+                page_entry(11, SUITES, writer_reviews=("APPROVED",)),
             ],
         },
         {
@@ -289,6 +295,7 @@ def test_scheduled_pass_takes_approved_then_missing_then_every_other():
     ]
     assert ev.reconcile_targets(FakeGitHub(pages=pages), limit=10, pass_index=0) == [
         2,
+        11,
         9,
         8,
         7,
