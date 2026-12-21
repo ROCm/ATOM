@@ -420,7 +420,8 @@ class MoRIIOConnector(KVConnectorBase):
             self.layer_name_to_local_kv_cache_metadata[layer_name] = meta_list
 
         logger.info(
-            "MORI-IO chunked registration: %d K chunks + %d V chunks, " "%d blocks/chunk",
+            "MORI-IO chunked registration: %d K chunks + %d V chunks, "
+            "%d blocks/chunk",
             self.num_k_chunks,
             len(meta_list) - self.num_k_chunks,
             self.blocks_per_chunk,
