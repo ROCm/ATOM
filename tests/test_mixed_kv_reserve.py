@@ -1022,7 +1022,9 @@ def test_mixed_profile_runs_the_pp_agreed_bound_probe_on_every_stage(
             pipeline_parallel_size=2,
             enable_tbo_decode=False,
             speculative_config=SimpleNamespace(
-                num_speculative_tokens=6, use_dspark=lambda: False
+                num_speculative_tokens=6,
+                use_dspark=lambda: False,
+                block_drafter_profile=None,
             ),
         ),
         device="cpu",

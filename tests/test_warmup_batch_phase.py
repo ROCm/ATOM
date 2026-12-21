@@ -189,7 +189,11 @@ def test_default_warmup_runs_the_sharded_head_at_its_bound(
         enable_dwdp=False,
         pipeline_parallel_size=1,
         speculative_config=(
-            SimpleNamespace(use_dspark=lambda: False, num_speculative_tokens=mtp_k)
+            SimpleNamespace(
+                use_dspark=lambda: False,
+                num_speculative_tokens=mtp_k,
+                block_drafter_profile=None,
+            )
             if mtp_k
             else None
         ),
