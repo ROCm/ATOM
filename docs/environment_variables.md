@@ -686,8 +686,9 @@ hold in a row from the first its own device misses (one probe; what a pool
 holds past a gap is not reached), and at `--kv-share-weight` above 0 scores it
 by that. It counts the blocks of a rank with `fetch` off for the other ranks of
 its group, none of the blocks of a rank with a `share_ratio` below 1, and none
-of a rank whose event stream it has lost, until the stream is back. It does not
-know how much room a rank's pool has for the copies.
+of a rank whose event stream it has lost, until the stream is back and its next
+batch has started the router's record of the rank over. It does not know how
+much room a rank's pool has for the copies.
 At `--kv-dram-weight` above 0 it also counts, for a rank with `fetch` on and a
 `store`, the blocks that store holds past those: every block a rank of the
 group stored (on prefill and decode workers alike, a `share_ratio` below 1
