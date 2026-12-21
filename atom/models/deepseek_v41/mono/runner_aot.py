@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The V4.1 mono runners' kernels (the target's and the DSpark draft's),
+built in the background from the model's install (``aot_preload``, through
+``aot_keys``), as the standalone indexer's are (``indexer_aot``).
+
+The keys are a plan's at the widths its graphs take: the install's plan
+(``runner.target_plan`` / ``draft_runner.draft_plan``) with its scratch
+placed as the runner places it (``StepPlan.with_scratch_placed``, before any
+bind trims a launch), at each captured width it runs (``plan_widths``). A
+key a runner names that the preloader does not hold -- a launch a bind
+changed, an eager width, a failed build -- makes that step build where the
+runner is created, as without it (``StepKernels``).
+``ATOM_MONO_AOT_PRELOAD=0`` builds every step there.
+"""
+
+import logging
+
+from atom.models.deepseek_v41.mono.sources import SOURCE_PATHS
+from atom.mono.runtime import aot_keys
+from atom.mono.runtime.aot_preload import AotPreloader
+from atom.utils import envs
+
+logger = logging.getLogger("atom")
+
+# the modules registering the V4.1 runners' key types (``kernels.builds``):
+# every build ``StepPlan.kernels`` names
+BUILDERS = tuple(
+    f"atom.models.deepseek_v41.mono.kernels.{name}"
+    for name in (
+        "attn_pre", "attn_post", "col_gather", "compress", "draft_ctx",
+        "draft_head", "engram", "layer", "layer_post", "layer_run", "moe",
+    )
+) + ("atom.mono.lm_head.kernel",)  # fmt: skip
+
+# the variables the sources read beyond ``ROCM_PATH`` and the poll spacing:
+# none reaches a runner build (the gfx1250 runner's and the hi path's, the
+# contract harness's model path), but aiter's cache keys every variable its
+# sources read by name, so a new one there is declared here
+# (tests/test_mono_aot_keys.py)
+ENV = ("ARCH", "HSA_CU_MASK", "MODEL", "SLOAD_INV")
+
+# filed under the sources every V4.1 build's JIT key carries (``sources``:
+# the LM head's, ``mono``, among them)
+KERNELS = aot_keys.step_kernels(
+    "V4.1 mono", "atom_v41_mono_runner", SOURCE_PATHS, BUILDERS, ENV
+)
+
+
+def graph_rows(config) -> list[int]:
+    """The rows of the decode graphs: each batch size of the capture ladder
+    (``Config.capture_sizes``: the declared list, else the default one) times
+    a request's rows (its draft tokens and one), and the declared list taken
+    as rows too (``indexer_dispatch.graph_widths``)."""
+    from atom.models.deepseek_v41.mono.indexer_dispatch import graph_widths
+
+    spec = config.speculative_config
+    per = 1 + ((spec.num_speculative_tokens or 0) if spec is not None else 0)
+    sizes = getattr(config, "capture_sizes", None) or []
+    return sorted({int(s) * per for s in sizes} | set(graph_widths(config)))
+
+
+def plan_widths(plan, sizes) -> list[int]:
+    """The widths of ``sizes`` (the graphs' rows) ``plan`` runs: each within
+    its widest step, the DSpark draft's down to whole blocks (as
+    ``contract.plan_widths``)."""
+    block = plan.block_rows
+    if not block:
+        return sorted({s for s in sizes if 0 < s <= plan.max_rows})
+    return sorted({min(s, plan.max_rows) // block * block for s in sizes} - {0})
+
+
+def preload_keys(plan, widths) -> list:
+    """``plan``'s keys at ``widths`` (its scratch placed), widest first."""
+    return aot_keys.step_keys(plan.with_scratch_placed().kernels, widths)
+
+
+def preloader(plan, widths) -> AotPreloader:
+    """``plan``'s keys at ``widths``, built and loaded in the background once
+    started."""
+    return AotPreloader(KERNELS, preload_keys(plan, widths))
+
+
+def start(plan, config, what: str) -> AotPreloader | None:
+    """``plan``'s preloader at the widths of ``config``'s graphs it runs
+    (``graph_rows``), started; None where it is switched off, runs no width,
+    or cannot start (logged: the runner then builds every step where it is
+    created, as without it)."""
+    if plan is None or not envs.ATOM_MONO_AOT_PRELOAD:
+        return None
+    try:
+        widths = plan_widths(plan, graph_rows(config))
+        return preloader(plan, widths).start() if widths else None
+    except Exception:
+        logger.exception("%s: AOT preload not started; built at creation", what)
+        return None

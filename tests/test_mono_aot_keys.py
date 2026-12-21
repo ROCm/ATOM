@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""A mono runner's build keys in the AOT cache (``aot_keys``) and the V4.1
+runners' (``runner_aot``), on the host: the entry key, the spec crossing to a
+build process, the keys a plan's widths take, the widths a plan runs, the
+variables the cache's sources read, and the switch. Every V4.1 key type
+having a builder among ``runner_aot.BUILDERS`` needs FlyDSL:
+tests/compile_only/test_deepseek_v41_mono_runner_aot.py."""
+
+import dataclasses
+import enum
+import pickle
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from atom.models.deepseek_v41.mono import runner_aot
+from atom.models.deepseek_v41.mono.sources import SOURCE_PATHS
+from atom.mono import polling_env
+from atom.mono.runtime import aot_keys, kernels
+from atom.mono.runtime.abi import KernelAbi
+
+ATOM = Path(aot_keys.__file__).resolve().parents[2]
+
+
+class Mode(enum.Enum):
+    A = 0
+    B = 1
+
+
+@dataclasses.dataclass(frozen=True)
+class Inner:
+    rows: int = 4
+
+
+@dataclasses.dataclass(frozen=True)
+class KeyA:
+    rows: int = 6
+    mode: Mode = Mode.A
+    inner: Inner = Inner()
+
+
+@dataclasses.dataclass(frozen=True)
+class KeyB:
+    rows: int = 6
+    mode: Mode = Mode.A
+    inner: Inner = Inner()
+
+
+@pytest.fixture
+def spec():
+    return aot_keys.step_kernels("test", "atom_test_cache", ("mono",), ())
+
+
+def test_entry_key_tells_types_fields_and_sources_apart(spec):
+    key = spec.entry_key(KeyA())
+    assert key == spec.entry_key(KeyA())
+    assert key != spec.entry_key(KeyB())  # same fields, another type
+    assert key != spec.entry_key(KeyA(rows=12))
+    assert key != spec.entry_key(KeyA(mode=Mode.B))
+    assert key != spec.entry_key(KeyA(inner=Inner(rows=8)))  # a nested field
+    other = aot_keys.step_kernels("test", "atom_test_cache", SOURCE_PATHS, ())
+    assert key != other.entry_key(KeyA())  # another source set
+
+
+def test_the_cache_is_filed_under_the_sources_and_the_baked_variables(spec):
+    assert spec.sources == (str(ATOM / "mono"),)
+    assert spec.env[:2] == ("ROCM_PATH", polling_env.ENV)
+    extra = aot_keys.step_kernels("t", "n", ("mono",), (), env=("X_VAR",))
+    assert extra.env == ("ROCM_PATH", polling_env.ENV, "X_VAR")
+
+
+def test_the_spec_crosses_to_a_build_process():
+    """Pickled into the build process (``aot_preload._spawn_build``): its
+    functions module-level, the sources digest and modules bound."""
+    spec = pickle.loads(pickle.dumps(runner_aot.KERNELS))
+    assert spec.name == "atom_v41_mono_runner"
+    assert spec.entry_key(KeyA()) == runner_aot.KERNELS.entry_key(KeyA())
+
+
+def test_build_and_abi_import_the_registering_modules(monkeypatch):
+    """A build process unpickles the key alone: ``build`` / ``abi`` import the
+    modules that register its builder first, and build afresh."""
+    abi = KernelAbi(("x",))
+    built = []
+    module = types.ModuleType("atom_test_registers_keya")
+
+    def register():
+        kernels.builds(KeyA, abi)(lambda key: built.append(key) or object())
+
+    monkeypatch.setattr(kernels, "_BINDINGS", dict(kernels._BINDINGS))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    imported = []
+    real = aot_keys.importlib.import_module
+
+    def import_module(name):
+        if name == module.__name__ and not imported:
+            imported.append(name)
+            register()
+        return real(name)
+
+    monkeypatch.setattr(aot_keys.importlib, "import_module", import_module)
+    spec = aot_keys.step_kernels("t", "n", ("mono",), (module.__name__,))
+    first, second = spec.build(KeyA()), spec.build(KeyA())
+    assert imported == [module.__name__]
+    assert first is not second and built == [KeyA(), KeyA()]
+    assert spec.abi(KeyA()) is abi
+
+
+def test_launcher_is_held_and_build_is_afresh(monkeypatch):
+    monkeypatch.setattr(kernels, "_BINDINGS", dict(kernels._BINDINGS))
+    kernels.builds(KeyB, KernelAbi(("x",)))(lambda key: object())
+    assert kernels.build(KeyB()) is not kernels.build(KeyB())
+    try:
+        assert kernels.launcher(KeyB(rows=7)) is kernels.launcher(KeyB(rows=7))
+    finally:
+        kernels.launcher.cache_clear()
+
+
+def test_step_keys_take_each_key_once_widest_first():
+    of = {1: ["a", "s1"], 4: ["b", "a", "s4"], 2: ["s2", "a"]}
+    assert aot_keys.step_keys(of.__getitem__, [2, 1, 4, 4]) == [
+        "b", "a", "s4", "s2", "s1",
+    ]  # fmt: skip
+
+
+def _plan(max_rows, block_rows=0):
+    return types.SimpleNamespace(max_rows=max_rows, block_rows=block_rows)
+
+
+def test_plan_widths():
+    # a target step: each width within its widest
+    assert runner_aot.plan_widths(_plan(48), [6, 12, 48, 96, 0]) == [6, 12, 48]
+    # the DSpark draft: down to whole blocks, none of no block
+    assert runner_aot.plan_widths(_plan(40, 5), [6, 12, 48, 3]) == [5, 10, 40]
+
+
+def _config(capture_sizes, spec_tokens, declared=None):
+    spec = (
+        None
+        if spec_tokens is None
+        else types.SimpleNamespace(num_speculative_tokens=spec_tokens)
+    )
+    return types.SimpleNamespace(
+        capture_sizes=capture_sizes,
+        speculative_config=spec,
+        compilation_config=types.SimpleNamespace(cudagraph_capture_sizes=declared),
+    )
+
+
+def test_graph_rows_take_the_capture_ladder_in_rows():
+    # the default ladder (no declared list) still names the graphs' widths
+    assert runner_aot.graph_rows(_config([1, 2, 4], 5)) == [6, 12, 24]
+    assert runner_aot.graph_rows(_config([1, 2], None)) == [1, 2]
+    # a declared list is the ladder, also taken as rows where whole requests
+    assert runner_aot.graph_rows(_config([1, 12], 5, [1, 12])) == [6, 12, 72]
+
+
+def test_switched_off_or_no_width_starts_none(monkeypatch):
+    config = _config([1, 2], 5)
+    monkeypatch.setattr(runner_aot.envs, "ATOM_MONO_AOT_PRELOAD", False, raising=False)
+    assert runner_aot.start(_plan(48), config, "t") is None
+    monkeypatch.setattr(runner_aot.envs, "ATOM_MONO_AOT_PRELOAD", True, raising=False)
+    assert runner_aot.start(None, config, "t") is None
+    assert runner_aot.start(_plan(4), config, "t") is None
+
+
+def test_a_preloader_that_cannot_start_leaves_the_runner_to_build(monkeypatch):
+    monkeypatch.setattr(runner_aot.envs, "ATOM_MONO_AOT_PRELOAD", True, raising=False)
+
+    def broken(plan, widths):
+        raise RuntimeError("no CUDA")
+
+    monkeypatch.setattr(runner_aot, "preloader", broken)
+    assert runner_aot.start(_plan(48), _config([1, 2], 5), "t") is None
+    # nor does a config without the graphs' fields fail the install
+    assert runner_aot.start(_plan(48), types.SimpleNamespace(), "t") is None
+
+
+def test_started_on_the_widths_the_plan_runs(monkeypatch):
+    monkeypatch.setattr(runner_aot.envs, "ATOM_MONO_AOT_PRELOAD", True, raising=False)
+    seen = []
+
+    def fake(plan, widths):
+        seen.append(widths)
+        return types.SimpleNamespace(start=lambda: "started")
+
+    monkeypatch.setattr(runner_aot, "preloader", fake)
+    assert runner_aot.start(_plan(12), _config([1, 2, 4], 5), "t") == "started"
+    assert seen == [[6, 12]]
+
+
+def test_the_v41_runner_cache_declares_every_variable_its_sources_read():
+    """aiter's cache refuses to build an entry whose sources read a variable
+    it neither declares nor fingerprints (every V4.1 build would fall back to
+    the trace, logged): a new read under the sources is declared in
+    ``runner_aot.ENV``."""
+    aot_cache = pytest.importorskip("aiter.aot.flydsl.aot_cache")
+    files = []
+    for source in runner_aot.KERNELS.sources:
+        root = Path(source)
+        files += [root] if root.is_file() else sorted(root.rglob("*.py"))
+    files = [str(f) for f in files]
+    assert aot_cache._undeclared_env(files, runner_aot.KERNELS.env) == []

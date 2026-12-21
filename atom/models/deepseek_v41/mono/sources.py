@@ -6,6 +6,7 @@ decode router whose device helpers the MoE kernel calls."""
 
 from atom.mono.plan.build_key import source_digest
 
-SOURCES = source_digest(
-    "mono", "models/deepseek_v41/mono", "model_ops/deepseek_v41/router.py"
-)
+# relative to the ``atom`` package; the AOT cache files the runners' entries
+# under them too (``runner_aot``)
+SOURCE_PATHS = ("mono", "models/deepseek_v41/mono", "model_ops/deepseek_v41/router.py")
+SOURCES = source_digest(*SOURCE_PATHS)

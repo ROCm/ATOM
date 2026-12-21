@@ -62,13 +62,17 @@ class DraftMonoRunner(V41MonoDecodeRunner):
     heads = None
     audit_path = "V4.1 mono draft"
 
-    def __init__(self, draft, plan: build_plan.StepPlan, derived=None) -> None:
+    def __init__(
+        self, draft, plan: build_plan.StepPlan, derived=None, preloader=None
+    ) -> None:
         # the draft's plan (``draft_plan``): its attention over its window and
         # its block, no selection (``write_draft_step_meta``), no indexer; its
         # routing; the embedding gather known once bound (``_bind_agreed``)
         self.plan = plan
         self.width = plan.block_rows
         self.derived = derived
+        # the background build of the plan's keys (``runner_aot``), or None
+        self.preloader = preloader
         # the target's runner shares the standalone indexer's workspace; the
         # draft has no indexer, so its buffers are its own
         self.index_workspace = None

@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Any mono runner's build keys in the AOT cache (``aot_preload``).
+
+A runner's ``StepKernels`` builds its keys (``kernels.launcher``) where the
+runner is created, and FlyDSL traces every key before its disk cache can hit:
+seconds a key, on every rank, at every start. ``aot_preload`` builds them in
+the background from the model's install instead, and a start whose entries
+are on disk loads their objects without a trace. What it needs of a runner's
+keys is what ``kernels`` already holds -- every key type's builder and
+arguments (``@builds``) -- and what the JIT key holds besides the key: the
+sources its builds are keyed on (``build_key.source_digest``). So one
+``step_kernels`` serves every runner whose builds a frozen key decides
+(``build_key``: a build compiles from its key alone):
+
+- ``entry_key``: the key's type and fields (``dataclasses.astuple``) and the
+  digest of ``source_paths``, the sources the runner's JIT key carries (its
+  ``SOURCES``): a key edited or a source edited is another entry;
+- ``build`` / ``abi``: the registered builder, afresh (``kernels.build``), and
+  the key's arguments (``kernels.abi``), after importing ``modules`` -- the
+  modules that register the runner's key types, which a build process that
+  unpickles only the key would not import;
+- the cache filed under the same sources (absolute paths) and the variables
+  baked into the kernels: ``ROCM_PATH`` and the poll spacing
+  (``polling_env.ENV``), and any the runner adds.
+
+``step_keys`` is a runner's keys at the widths its graphs take, widest first:
+the ones a cold start waits on longest come first.
+"""
+
+import dataclasses
+import functools
+import importlib
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+from atom.mono import polling_env
+from atom.mono.plan.build_key import source_digest
+from atom.mono.runtime import kernels
+from atom.mono.runtime.aot_preload import AotKernels
+
+_ATOM = Path(__file__).resolve().parents[2]
+
+
+def _import(modules: tuple) -> None:
+    """``modules`` imported: their ``@builds`` registered."""
+    for name in modules:
+        importlib.import_module(name)
+
+
+def _entry_key(sources: str, key) -> tuple:
+    """An AOT entry's key: ``key``'s type and fields and the sources digest
+    ``sources``. Module-level (``functools.partial``): pickled into the build
+    processes."""
+    kind = type(key)
+    return (f"{kind.__module__}.{kind.__qualname__}", dataclasses.astuple(key), sources)
+
+
+def _build(modules: tuple, key):
+    """``key``'s FlyDSL launcher, built afresh."""
+    _import(modules)
+    return kernels.build(key)
+
+
+def _abi(modules: tuple, key):
+    """The arguments ``key``'s launcher takes."""
+    _import(modules)
+    return kernels.abi(key)
+
+
+def step_kernels(
+    what: str,
+    name: str,
+    source_paths: tuple,
+    modules: Iterable[str],
+    env: tuple = (),
+) -> AotKernels:
+    """A runner's keys in the AOT cache ``name`` (logged as ``what``):
+    ``source_paths`` its JIT key's sources (relative to the ``atom``
+    package, as ``source_digest`` takes them), ``modules`` those registering
+    its key types' builders, ``env`` variables its kernels read beyond
+    ``ROCM_PATH`` and the poll spacing."""
+    modules = tuple(modules)
+    return AotKernels(
+        what=what,
+        name=name,
+        sources=tuple(str(_ATOM / path) for path in source_paths),
+        env=("ROCM_PATH", polling_env.ENV, *env),
+        entry_key=functools.partial(_entry_key, source_digest(*source_paths)),
+        build=functools.partial(_build, modules),
+        abi=functools.partial(_abi, modules),
+    )
+
+
+def step_keys(kernels_of: Callable[[int], Iterable], widths) -> list:
+    """Every key ``kernels_of(width)`` names at ``widths``, each once, the
+    widest width's first."""
+    keys = {}
+    for width in sorted(set(widths), reverse=True):
+        for key in kernels_of(width):
+            keys.setdefault(key, None)
+    return list(keys)

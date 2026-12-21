@@ -100,6 +100,7 @@ class MonoDecodeModel(nn.Module):
         derived: DerivedWeights | None = None,
         *,
         index_workspace=None,
+        preloader=None,
     ) -> None:
         super().__init__()
         self.model = model
@@ -130,6 +131,7 @@ class MonoDecodeModel(nn.Module):
                 draft_context,
                 self.mono_derived,
                 index_workspace=index_workspace,
+                preloader=preloader,
             ),
             "V4.1 mono decode",
         )
@@ -246,7 +248,11 @@ class MonoDraftModel(nn.Module):
     (``build_plan.widest_step``)."""
 
     def __init__(
-        self, draft: nn.Module, plan, derived: DerivedWeights | None = None
+        self,
+        draft: nn.Module,
+        plan,
+        derived: DerivedWeights | None = None,
+        preloader=None,
     ) -> None:
         super().__init__()
         self.model = draft
@@ -254,7 +260,8 @@ class MonoDraftModel(nn.Module):
         self.mono_derived = derived
         self._max_requests = plan.max_rows // plan.block_rows
         self._mono = LazyRunner(
-            lambda: DraftMonoRunner(draft, plan, derived), "V4.1 mono draft"
+            lambda: DraftMonoRunner(draft, plan, derived, preloader),
+            "V4.1 mono draft",
         )
         # the last block's backbone ran on the mono kernels: its head may too
         # (a pass's head follows its backbone, recorded or not)
@@ -439,8 +446,14 @@ def install_mono_decode(
     if why is not None:
         logger.info("V4.1 mono decode off: %s", why)
         return model
+    # every captured width's runner kernels, built in the background from now
+    # on (``runner_aot``); a runner builds a step it misses where it is created
+    from atom.models.deepseek_v41.mono import runner_aot
+
+    preloader = runner_aot.start(plan, atom_config, "V4.1 mono")
     if draft is not None:
-        draft = drafter.model = MonoDraftModel(draft, drafted, derived)
+        draft_preloader = runner_aot.start(drafted, atom_config, "V4.1 mono draft")
+        draft = drafter.model = MonoDraftModel(draft, drafted, derived, draft_preloader)
     # the forward's output buffer and the step's staged sampling and input ids
     # (one slot: mono refuses pipeline parallel, whose forward_vars ring would
     # swap them)
@@ -454,6 +467,7 @@ def install_mono_decode(
         (staged["temperatures"].gpu, staged["top_ps"].gpu, staged["input_ids"].gpu),
         derived=derived,
         index_workspace=None if index is None else index[1],
+        preloader=preloader,
     )
     if draft is not None:
         draft.context_writer = decoder.write_context
