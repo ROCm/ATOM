@@ -271,11 +271,12 @@ if any(t in ("deepseek_v41", "deepseek_v41_text") for t in model_types):
         "vector before final normalization."
     )
 if "deepseek_v4" in model_types and not os.path.isdir(model_path):
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import constants, snapshot_download
 
     # Use one immutable snapshot for the engine, tokenizer, and teacher weights.
     model_path = snapshot_download(
-        model_path, revision=raw["_commit_hash"], ignore_patterns=["original/*"],
+        model_path, revision=raw["_commit_hash"], local_files_only=constants.HF_HUB_OFFLINE,
+        ignore_patterns=["original/*"],
         allow_patterns=["*.safetensors", "*.json", "*.py", "*.model", "*.txt",
                         "*.tiktoken", "*.jinja", "*.spm", "*.vocab", "*.bpe"],
     )
