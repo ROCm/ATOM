@@ -218,7 +218,7 @@ class RLHFModelRunner(
         return output
 
     def _model_forward_accepts_capture_arg(self) -> bool:
-        if self._find_model_attr("prefill_for_hidden_state_export") is not None:
+        if getattr(self, "_prefill_export", None) is not None:
             return False  # The native exporter collects its auxiliary rows with hooks.
         signature = inspect.signature(self.model.forward)
         for param in signature.parameters.values():
