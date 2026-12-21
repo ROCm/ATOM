@@ -3,7 +3,7 @@
 
 Without this, every turn of every session leaves one image in the CPU tier and
 the tier's LRU cap is spent on images no request will load again (c80 AgentX:
-847 kept, 5696 evicted in 3600 s).
+600 kept, 5,485 evicted in 3,600 s).
 """
 
 from collections import OrderedDict
@@ -597,3 +597,68 @@ def test_an_external_transfer_lease_names_nothing():
     TestCoordinatorNamesTheResumedImage.store_for(c, seq, 22)
     leased = c.store.acquire_checkpoint_source(22)
     assert leased is not None and leased[0].supersedes == -1
+
+
+def test_the_engines_reorders_reach_the_codec_before_the_steps_loads(monkeypatch):
+    """The whole handoff: the scheduler publishes the index's decisions, the
+    K3 metadata carries them, and the worker applies them before its loads."""
+    from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
+    from atom.kv_transfer.offload.dense.connector import (
+        DenseOffloadConnector,
+        DenseOffloadScheduler,
+    )
+    from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
+        KimiK3OffloadConnector,
+        KimiK3OffloadScheduler,
+    )
+    from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
+    from atom.model_engine.scheduler import Scheduler
+
+    # Engine: 12 was retired and sent, then restored again (a rewarm); 11 is
+    # retired by a store settling now (a demote).
+    ix = StateOffloadIndex(max_cpu_entries=1000)
+    for h in (11, 12, 13):
+        ix.note_stored(h)
+    _demoted_and_sent(ix, 12, _Connector())
+    ix.on_restore(12)
+    bm = BlockManager.__new__(BlockManager)
+    bm.state_offload = ix
+    bm.paged_state_checkpoints = None
+    ix.stores_attempted += 1
+    bm.settle_state_store(StateStoreOperationId(1011, 1, supersedes=11), ok=True)
+
+    # Scheduler side: the K3 state scheduling behind the offload connector.
+    monkeypatch.setattr(
+        DenseOffloadScheduler,
+        "build_connector_meta",
+        lambda self: LMCacheOffloadMetadata(),
+    )
+    k3 = KimiK3OffloadScheduler.__new__(KimiK3OffloadScheduler)
+    k3._pending_state_loads = []
+    k3._pending_state_stores = []
+    k3._pending_state_touches = []
+    k3._pending_state_demotes = []
+    k3._pending_state_rewarms = []
+    k3._touch_generation = 0
+    k3._refresh_save_stall = lambda: None
+    conn = LMCacheOffloadConnectorScheduler.__new__(LMCacheOffloadConnectorScheduler)
+    conn._impl = k3
+    sched = Scheduler.__new__(Scheduler)
+    sched.kv_connector = conn
+    sched.block_manager = SimpleNamespace(state_offload=ix)
+    sched._publish_state_loads()
+    meta = k3.build_connector_meta()
+    assert (meta.state_demotes, meta.state_rewarms) == ([11], [12])
+
+    # Worker side: the codec is reordered before this step's loads run.
+    monkeypatch.setattr(DenseOffloadConnector, "start_load_kv", lambda self, m: None)
+    codec = _Codec([12, 13, 11])
+    seen = []
+    worker = KimiK3OffloadConnector.__new__(KimiK3OffloadConnector)
+    worker._state_tier = SimpleNamespace(codec=codec)
+    worker._touch_states = lambda m: None
+    worker._arm_joint_loads = lambda m: None
+    worker._start_state_loads = lambda m: seen.append(list(codec._cache_keys))
+    worker._start_state_stores = lambda m: None
+    worker.start_load_kv(meta)
+    assert seen == [[11, 13, 12]]
