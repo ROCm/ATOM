@@ -179,7 +179,18 @@ class StoreLookupBase(LookupClient):
 
         Every rank's keys share the chunks' digests: each is hex-encoded once.
         """
-        digests = [chunk_digest(hashes, index).hex() for index in range(first, last)]
+        # Encode the whole span in C, separating complete digests at byte
+        # boundaries. Preserve per-chunk slicing for empty or clipped spans.
+        if 0 <= first < last <= len(hashes) // DIGEST_BYTES:
+            digests = (
+                hashes[first * DIGEST_BYTES : last * DIGEST_BYTES]
+                .hex(":", DIGEST_BYTES)
+                .split(":")
+            )
+        else:
+            digests = [
+                chunk_digest(hashes, index).hex() for index in range(first, last)
+            ]
         keys = []
         for rank in range(self._world):
             prefix = rank_key_prefix(self._namespace, rank, self._world)
