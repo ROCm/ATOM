@@ -43,9 +43,9 @@ from atom.mono.device.ops import (
     bound,
     close_dma_group,
     hw_exp2,
+    intrinsic_lds_dma,
     lane_reduce_scatters,
     ld_i32,
-    lds_dma,
     rsrc,
     traced,
     uniform,
@@ -183,10 +183,10 @@ def _copy_thread_share_words(
     ptr, at, park, tid, q_entries_per_thread: int, num_q_candidates: int
 ):
     """`_load_thread_share_words`' words copied into the LDS array ``park``
-    instead, a word a lane a copy (`ops.lds_dma`), entry ``e`` of every
-    thread one run of lanes (`parked_q_candidate_words`' layout): no register
-    holds them. The copies closed as a group (`ops.close_dma_group`), so a
-    wait for any load this wave issues past them covers them too."""
+    instead, a word a lane a copy (`ops.intrinsic_lds_dma`), entry ``e`` of
+    every thread one run of lanes (`parked_q_candidate_words`' layout): no
+    register holds them. The copies closed as a group (`ops.close_dma_group`),
+    so a wait for any load this wave issues past them covers them too."""
     wave_size = wave_of(None)
     wave = uniform_below(tid // wave_size, cta_waves(wave_size))
     if const_expr(q_ragged(num_q_candidates)):
@@ -195,7 +195,7 @@ def _copy_thread_share_words(
     else:
         words, first = rsrc(ptr), at
     for e in range_constexpr(q_entries_per_thread):
-        lds_dma(
+        intrinsic_lds_dma(
             words, first * 4, park.ptr + e * THREADS + wave * wave_size, 4, base=4 * e
         )
     close_dma_group()

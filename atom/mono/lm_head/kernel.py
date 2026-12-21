@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-# Copyright (ctx) 2026 ATOM Project Contributors
 """A model's LM head on this rank's vocab shard picking each token's id in
 one launch: ``x`` the step's tokens (``norm``: the final RMSNorm of
 ``hidden``, else ``hidden`` itself), each token's id over every rank's vocab

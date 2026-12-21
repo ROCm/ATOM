@@ -5,21 +5,29 @@
 all-reduce's sum of the ranks' partials. ``tp`` is a build-time constant."""
 
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import range_constexpr
+from flydsl.expr.typing import T
 
-from atom.mono.device.ops import LaneAddr, bf2_f32, lane_table64
+from atom.mono.device.ops import (
+    IntrinsicLaneAddr,
+    LaneAddr,
+    bf2_f32,
+    i64_words,
+    lane_table64,
+    lane_table_entries,
+    write_lane_i32,
+)
+from atom.mono.device.pointers import scalar_load
 
 
-class PeerBases:
-    """Every rank's peer buffer base, the ``peers`` table (an i64 a rank) in one
-    VGPR (``lane_table64``): loaded once, read where a put or poll uses it
-    (``LaneAddr``), so a put's address waits on no load of its own and the
-    bases hold no SGPRs between uses. ``[p]``: a Python int in 0 .. tp - 1
-    (the table holds no other: a lane past it reads its last entry), or a
-    wave-uniform traced rank."""
+class PeerTable:
+    """Every rank's peer buffer base, a lane table (``words``) of ``tp``
+    ranks: ``PeerBases``' and ``IntrinsicPeerBases``' alike but for the
+    table's load and its entries' address (``address_type``)."""
 
-    def __init__(self, peers, tp):
-        self.words = lane_table64(peers, tp)
+    def __init__(self, words, tp):
+        self.words = words
         self.tp = tp
 
     def __len__(self):
@@ -28,15 +36,60 @@ class PeerBases:
     def __getitem__(self, p):
         if isinstance(p, int):
             assert 0 <= p < self.tp, f"rank {p} of {self.tp}"
-        return LaneAddr(self.words, p)
+        return self.address_type(self.words, p)
 
     def __iter__(self):
         return iter([self[p] for p in range(self.tp)])
 
 
+class PeerBases(PeerTable):
+    """Every rank's peer buffer base, the ``peers`` table (an i64 a rank) in one
+    VGPR (``lane_table64``): loaded once, read where a put or poll uses it
+    (``LaneAddr``), so a put's address waits on no load of its own and the
+    bases hold no SGPRs between uses. ``[p]``: a Python int in 0 .. tp - 1
+    (the table holds no other: a lane past it reads its last entry), or a
+    wave-uniform traced rank."""
+
+    address_type = LaneAddr
+
+    def __init__(self, peers, tp):
+        super().__init__(lane_table64(peers, tp), tp)
+
+
 def peer_bases(peers, tp):
     """Every rank's peer buffer base (``PeerBases``)."""
     return PeerBases(peers, tp)
+
+
+def intrinsic_lane_table64(table, n):
+    """``ops.lane_table64`` without an asm: entries 0 .. n - 1 (n <=
+    `lane_table_entries`) of the i64 table at ``table`` in one VGPR of the
+    target's wave, entry p's low word in lane p, its high word in lane p +
+    `lane_table_entries`, the other lanes undefined. Built where it is
+    traced: each entry one ``s_load`` (`pointers.scalar_load`, which ``ops``
+    cannot import: hence here), its words written into their lanes by
+    ``v_writelane``, which writes its lane whatever the exec mask, so the
+    table is whole wherever its construction lands, under a branch too."""
+    entries = lane_table_entries()
+    assert n <= entries, f"{n} entries: a lane table holds {entries}"
+    words = fx.Int32(llvm.mlir_undef(T.i32))
+    for p in range_constexpr(n):
+        lo, hi = i64_words(scalar_load(fx.Int64(table) + 8 * p, fx.Int64))
+        words = write_lane_i32(lo, p, words)
+        words = write_lane_i32(hi, p + entries, words)
+    return words
+
+
+class IntrinsicPeerBases(PeerTable):
+    """``PeerBases`` without an asm: the table `intrinsic_lane_table64`'s
+    (a lane past it holds nothing, so ``[p]`` is in 0 .. tp - 1), a rank's
+    base read through ``ops.IntrinsicLaneAddr``. The lossless sampling's
+    kernels take it."""
+
+    address_type = IntrinsicLaneAddr
+
+    def __init__(self, peers, tp):
+        super().__init__(intrinsic_lane_table64(peers, tp), tp)
 
 
 class OwnBase:

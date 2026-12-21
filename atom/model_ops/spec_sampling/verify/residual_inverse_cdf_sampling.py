@@ -49,7 +49,7 @@ from atom.model_ops.spec_sampling.verify.residual_mass import (
     readlane_f64,
     relu,
 )
-from atom.mono.device.lane_max import block_folds, lane_max, lane_min
+from atom.mono.device.lane_max import block_folds, intrinsic_lane_max, lane_min
 from atom.mono.device.ops import (
     block_excl_scan,
     hw_exp2,
@@ -69,7 +69,7 @@ def _block_min_first_max_last(first_last_ptr, first, last, lane, wave):
     ``last`` (`lane_max.block_folds`); ``first_last_ptr`` needs 2
     `cta_waves` words."""
     return block_folds(
-        [lane_min(first), lane_max(last)],
+        [lane_min(first), intrinsic_lane_max(last)],
         [fx.min, fx.max],
         lane,
         wave,
@@ -161,7 +161,7 @@ def _locate_tile(
     ]
     first = lane_min(fold_groups(fx.min, passed))
     with_mass = [(m > 0.0).select(t, Int32(-1)) for m, t in zip(masses, tiles)]
-    last = lane_max(fold_groups(fx.max, with_mass))
+    last = intrinsic_lane_max(fold_groups(fx.max, with_mass))
     tile = uniform(_inverse_cdf_id(first, last))
     mass_before_tile = Float64(0.0)
     if tile >= 0:
@@ -181,9 +181,10 @@ def _mark_q_candidates_in_tile_bitmap(
     shard's end is never read. An entry off the tile issues no atomic:
     same-word LDS atomics serialize."""
     tile_first, tile_ids = tile
+    entries_in_count = count - tid * q_entries_per_thread
     for k in range_constexpr(q_entries_per_thread):
         at = ids[k] - tile_first
-        if (tid * q_entries_per_thread + k < count) & (at >= 0) & (at < tile_ids):
+        if (entries_in_count > k) & (at >= 0) & (at < tile_ids):
             fx.llvm.atomic_or(
                 lds.candidate_bitmap.ptr + (at >> 5),
                 Int32(1) << (at & 31),

@@ -30,6 +30,7 @@ from atom.mono.device.gemv import dma_rows
 from atom.mono.device.ops import (
     CM_DEV,
     CM_NT,
+    LOADS_STAY,
     bf16_round,
     butterfly,
     close_dma_group,
@@ -52,11 +53,6 @@ UNIT = 4
 STAGE_PITCH = UNIT * KSTEP // 2 + 4  # words a staged row (+4: bank spread)
 VT = WAVES * RG  # vocab rows a block
 LDS_BYTES = 160 * 1024
-# sched_barrier mask: the classes that may cross it -- VALU, SALU, VMEM
-# write, DS write, TRANS; not vector-memory reads, MFMAs nor DS reads (nor
-# "all ALU", which takes MFMAs in, nor "all DS", which takes the reads in):
-# x's B-operand reads hoisted units ahead hold a VGPR quad each
-LOADS_STAY = 0x2 | 0x4 | 0x40 | 0x200 | 0x400
 FUSE_CHUNKS = 4  # x's chunks from which a task's blocks share a pass (``fused_blocks``)
 
 

@@ -25,33 +25,6 @@ import flydsl.expr as fx
 import pytest
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr.typing import Int32, Int64
-from spec_lossless_reference import (
-    ACCEPT_KEY,
-    DEV,
-    MARKOV_RANK,
-    VOCAB_SIZE,
-    P,
-    Q,
-    draft_args,
-    draft_q,
-    empty_store,
-    first_token_law,
-    forced_stop_reference,
-    ratio_verify_reference,
-    renormed_rows,
-    sample,
-    sample_ids,
-    sampler_kept,
-    sparse,
-    tables,
-    tied_logits,
-    top_of,
-    uniform53,
-    verify,
-    verify_batch,
-)
-
 from atom.model_ops.rejection_sampler import (
     acceptance_length_to_rates,
     synthetic_cond_rates,
@@ -95,6 +68,33 @@ from atom.mono.device import target
 from atom.mono.device.ops import i64_words, kernel_symbol, ld_i32, rsrc
 from atom.mono.runtime.code_objects import compute_units
 from atom.sampling_params import SAMPLER_EPS
+from flydsl.expr.typing import Int32, Int64
+from spec_lossless_reference import (
+    ACCEPT_KEY,
+    DEV,
+    MARKOV_RANK,
+    VOCAB_SIZE,
+    P,
+    Q,
+    draft_args,
+    draft_q,
+    empty_store,
+    first_token_law,
+    forced_stop_reference,
+    markov_logits_reference,
+    ratio_verify_reference,
+    renormed_rows,
+    sample,
+    sample_ids,
+    sampler_kept,
+    sparse,
+    tables,
+    tied_logits,
+    top_of,
+    uniform53,
+    verify,
+    verify_batch,
+)
 
 REAL_VOCAB = 129280
 _STREAM = fx.Stream(None)
@@ -1166,15 +1166,8 @@ def test_a_chained_block_follows_the_autoregressive_target(num_q_candidates, blo
     base[:, ~live] = -30.0
     # The target near the draft (the draft's own logits given each previous
     # id, perturbed), so enough requests reach the last position.
-    _, draft_logits = sample(
-        base.expand(vocab_size, -1).contiguous(),
-        torch.arange(vocab_size, device=DEV),
-        w1,
-        w2,
-        empty_store(vocab_size, 1),
-        torch.arange(vocab_size, dtype=torch.int32, device=DEV),
-        0,
-        *draft_args(vocab_size),
+    draft_logits = markov_logits_reference(
+        base, torch.arange(vocab_size, device=DEV), w1, w2
     )
     table = draft_logits + torch.randn(vocab_size, vocab_size, device=DEV) * 0.5
     table[torch.rand(vocab_size, vocab_size, device=DEV) < 0.2] = float("-inf")

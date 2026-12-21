@@ -10,6 +10,13 @@ stand-ins (`aiter_stub.atom_without_aiter`).
   `dspark_markov_sample` takes; a sharded head's (DeepSeek-V4.1's where its
   greedy block keeps the head sharded) its TP group's, which is what
   `dspark_markov_sample_tp` takes. V4.1's block samples by the same answer.
+- The work's ``survivors`` form hand-offs hold the max batch's rows only
+  where a batch of up to its tokens takes that form (`survivors_max_num_tokens`:
+  wide enough at the draft's Markov rank, `is_survivors_batch`, and one the
+  form's launches take, `survivors_batch_unsupported`).
+- The work's tile statistics are a view of the tokens' rows, their
+  allocation holding past the last the tail `block_stats` may read
+  (`stats_tail_words`).
 - A verified step's noise stream ids are its requests' ids, so no two
   requests of a step share the verify's uniforms, fan-out siblings or not.
 
@@ -28,6 +35,7 @@ from aiter_stub import atom_without_aiter
 MAX_BS = 4
 MTP_K = 3
 VOCAB_SIZE = 64
+MARKOV_RANK = 16
 TP_SIZE = 8
 LOSSLESS = (
     "draft_seed",
@@ -43,6 +51,9 @@ def m():
         yield SimpleNamespace(
             lossless=load("atom.spec_decode.dspark_lossless"),
             staging=load("atom.spec_decode.draft_q_staging"),
+            sample_plan=load("atom.model_ops.spec_sampling.draft.markov_sample_plan"),
+            unit_plan=load("atom.model_ops.spec_sampling.draft.unit_plan"),
+            target=load("atom.mono.device.target"),
             draft=load("atom.models.dspark_draft"),
             v41=load("atom.models.deepseek_v41.dspark"),
             k3=load("atom.models.kimi_k3_dspark"),
@@ -67,6 +78,10 @@ class FakeDraftModel:
     def __init__(self, shard=None):
         self.shard = shard
         self.draft_sampling = None
+        self.markov_head = SimpleNamespace(
+            markov_w1=SimpleNamespace(weight=torch.empty(VOCAB_SIZE, MARKOV_RANK)),
+            markov_w2=SimpleNamespace(weight=torch.empty(VOCAB_SIZE, MARKOV_RANK)),
+        )
 
     def lossless_sample_shard(self):
         return self.shard
@@ -76,7 +91,11 @@ def drafter(model):
     """A drafter as `DSparkLossless` reads it, at an engine TP above one: the
     engine's TP does not decide the work, the draft's head does."""
     return SimpleNamespace(
-        config=SimpleNamespace(max_num_seqs=MAX_BS, tensor_parallel_size=TP_SIZE),
+        config=SimpleNamespace(
+            max_num_seqs=MAX_BS,
+            tensor_parallel_size=TP_SIZE,
+            torch_dtype=torch.bfloat16,
+        ),
         draft_tokens_per_seq=MTP_K,
         device=torch.device("cpu"),
         model=model,
@@ -217,12 +236,110 @@ def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch,
     (args,) = calls
     assert args["owner"] is lossless
     assert (args["max_num_tokens"], args["vocab_size"]) == (MAX_BS, VOCAB_SIZE)
+    assert args["markov_w1"] is model.markov_head.markov_w1.weight
+    assert args["markov_w2"] is model.markov_head.markov_w2.weight
+    assert args["logits_dtype"] is armed.config.torch_dtype
     if shard is None:
         assert (args["group"], args["tp_rank"], args["tp_size"]) == (None, 0, 1)
     else:
         assert args["group"] is cpu_group
         assert (args["tp_rank"], args["tp_size"]) == shard
     assert model.draft_sampling.work == (work,)
+
+
+@pytest.mark.parametrize(
+    "taken_from_min_tokens, is_allocated",
+    [(None, False), (0, True), (1, True)],
+    ids=["no_batch", "the_fewest_alone", "past_the_fewest_alone"],
+)
+def test_the_survivors_hand_offs_hold_rows_where_any_batch_up_to_the_max_takes_it(
+    m, monkeypatch, taken_from_min_tokens, is_allocated
+):
+    """Whether a batch's CTAs share rows follows its grid, not monotone in
+    its tokens: the hand-offs hold the max batch's rows where the form's
+    launches take any one batch up to it (`survivors_batch_unsupported`
+    None at its tokens alone, the max's not among them), and none where
+    they take none (a target whose CTAs never share rows)."""
+    sample_plan = m.sample_plan
+    min_tokens = sample_plan.SURVIVORS_MIN_TOKENS[256]
+    max_num_tokens = min_tokens + 2
+    taken_num_tokens = (
+        () if taken_from_min_tokens is None else (min_tokens + taken_from_min_tokens,)
+    )
+    work = _work_of_64_id_tiles(
+        sample_plan, monkeypatch, max_num_tokens, 256, taken_num_tokens
+    )
+    _assert_survivor_rows(work, max_num_tokens if is_allocated else 0)
+
+
+def _assert_survivor_rows(work, num_rows):
+    """``work``'s ``survivors`` form hand-offs hold ``num_rows`` tokens'
+    rows."""
+    assert work.heads_and_floors.shape[0] == num_rows
+    assert work.candidate_tiles.shape[1] == num_rows
+    assert work.survivor_records.shape[0] == num_rows
+
+
+@pytest.mark.parametrize(
+    "wave_size, tail_words", [(64, 256), (32, 896)], ids=["wave64", "wave32"]
+)
+def test_the_statistics_tail_is_a_head_block_less_a_wave(
+    m, monkeypatch, wave_size, tail_words
+):
+    """`stats_tail_words`, the words `block_stats` may read past the last
+    token's statistics: a head block's tiles less a wave's lanes,
+    `STAT_WORDS` words each, a plain int on a target of either wave
+    (`target.wave_size`), whatever the stand-ins' target."""
+    monkeypatch.setattr(m.target, "wave_size", lambda: wave_size)
+    assert type(m.sample_plan.stats_tail_words()) is int
+    assert m.sample_plan.stats_tail_words() == tail_words
+
+
+def test_the_statistics_allocation_holds_the_tail_past_the_tokens(m, monkeypatch):
+    """The work's ``stats`` is a view of the tokens' rows alone, its
+    allocation `stats_tail_words` words past them, on a wave64 target."""
+    monkeypatch.setattr(m.target, "wave_size", lambda: 64)
+    sample_plan = m.sample_plan
+    work = _work_of_64_id_tiles(sample_plan, monkeypatch, MAX_BS, MARKOV_RANK)
+    stats = work.stats
+    assert stats.shape == (MAX_BS, -(-VOCAB_SIZE // 64), sample_plan.STAT_WORDS)
+    assert stats.is_contiguous()
+    allocation_words = stats.untyped_storage().nbytes() // stats.element_size()
+    assert allocation_words == stats.numel() + sample_plan.stats_tail_words()
+
+
+def _work_of_64_id_tiles(
+    sample_plan, monkeypatch, max_num_tokens, markov_rank, taken_num_tokens=None
+):
+    """`dspark_markov_sample_work` over `VOCAB_SIZE` ids on one GPU, the
+    tiles of a 64-id wave, whatever the stand-ins' target, the ``survivors``
+    form's launches taking a batch of any of ``taken_num_tokens`` tokens
+    (any batch where None; `survivors_batch_unsupported`)."""
+    monkeypatch.setattr(
+        sample_plan, "tile_count", lambda vocab_size: -(-vocab_size // 64)
+    )
+    monkeypatch.setattr(
+        sample_plan,
+        "plane_ids",
+        lambda vocab_size: sample_plan.tile_count(vocab_size) * 64,
+    )
+
+    def batch_unsupported(num_tokens, *_):
+        if taken_num_tokens is None or num_tokens in taken_num_tokens:
+            return None
+        return f"no batch of {num_tokens} tokens"
+
+    monkeypatch.setattr(sample_plan, "survivors_batch_unsupported", batch_unsupported)
+    monkeypatch.setattr(sample_plan, "compute_units", lambda device_index: 256)
+    return sample_plan.dspark_markov_sample_work(
+        object(),
+        max_num_tokens,
+        VOCAB_SIZE,
+        torch.empty(VOCAB_SIZE, markov_rank),
+        torch.empty(VOCAB_SIZE, markov_rank),
+        torch.bfloat16,
+        torch.device("cpu"),
+    )
 
 
 # ---- a verified step's noise stream ids are its requests' ids -----------------

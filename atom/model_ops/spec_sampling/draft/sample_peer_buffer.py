@@ -35,7 +35,9 @@ it (``launch_counts``). A token t is its owner rank's, ``t % tp_size``, the
   rank pushes its candidates of every token into every rank's buffer, half
   ``launch parity`` of them.
 
-Plain words, read once their pair carries the launch's tag. One copy of
+Plain words, stored and loaded at system scope (`hand_off.ACROSS_RANKS`: a
+row may share a cache line with the next, read before that row's push),
+read once their pair carries the launch's tag. One copy of
 each: a rank starts its next launch past its last one's every q row, each
 pushed by the one CTA that ran the token's sampling past its reads of the
 candidates (an owner CTA that lost the task reads none), so every owner is

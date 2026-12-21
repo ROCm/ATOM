@@ -75,6 +75,7 @@ from atom.model_ops.spec_sampling.sampling_request import (
     request_filter,
     survives,
 )
+from atom.model_ops.spec_sampling.sparse_q_store import q_words, word_runs, words_as_f32
 from atom.model_ops.spec_sampling.verify.floor_bin_counts import (
     COUNTED_KEY_BITS,
     KEYS_PER_BIN,
@@ -164,9 +165,10 @@ from atom.model_ops.spec_sampling.verify.softmax_tile_stats_from_logits import (
 )
 from atom.mono.device.halves import hi_u, lo_u
 from atom.mono.device.kernargs import arg_fields, read_stage_args
-from atom.mono.device.lane_max import lane_max, lane_min
+from atom.mono.device.lane_max import intrinsic_lane_max, lane_min
 from atom.mono.device.ops import (
     block_excl_scans,
+    dpp_pin_tid,
     hw_exp2,
     i64_of,
     i64_words,
@@ -175,11 +177,11 @@ from atom.mono.device.ops import (
     launcher,
     ld_f32,
     ld_i32,
-    pin_tid,
     readlane,
     rsrc,
     traced,
     uniform,
+    uniform_below,
     uniform_f32,
     wave_of,
     wave_offsets,
@@ -293,7 +295,7 @@ def _tile_stats(loaded: _SlotTileStats, scale):
     Z)``, the lists a group each."""
     on = loaded.on
     tile_max = [o.select(t, Float32(NEG_INF)) for o, t in zip(on, loaded.tile_max)]
-    m = lane_max(fold_groups(fx.max, tile_max))
+    m = intrinsic_lane_max(fold_groups(fx.max, tile_max))
     at = [
         ((t == m) & o).select(a, Int32(NO_ID))
         for t, o, a in zip(tile_max, on, loaded.tile_argmax)
@@ -309,7 +311,7 @@ def _tile_stats(loaded: _SlotTileStats, scale):
     ]
     z = wave_sum(fold_groups(operator.add, share))
     nan = [is_nan_bits(e.bitcast(Int32)).select(Int32(1), Int32(0)) for e in exp_sum]
-    clean = lane_max(fold_groups(fx.max, nan)) == 0
+    clean = intrinsic_lane_max(fold_groups(fx.max, nan)) == 0
     sound = (m > NEG_INF) & (m < float("inf")) & (z > 0.0) & clean
     return tile_max, m, argmax, sound, z, share
 
@@ -386,7 +388,10 @@ def _load_coarse_bin_key_counts(counts, tid, num_tiles: int, access) -> _SlotKey
     """Keys 2 tid and 2 tid + 1 of the floor's coarse bin, from each tile's
     count of it (`floor_bin_counts.store_fine_counts`, its top key first, in the
     tile's window counts, read by ``access``): a word a tile as
-    `_load_window_key_counts`', 0 past the bin."""
+    `_load_window_key_counts`', 0 past the bin. A tile's word ``at`` of its
+    window: the tile the load's scalar offset, ``at`` the vector one every
+    tile's load shares (every word within the resource, so the scalar part
+    the bounds check leaves out reads as it would)."""
     r = rsrc(counts, num_tiles * WINDOW * 2)
     inside = 2 * tid < KEYS_PER_BIN
     at = fx.min(tid, KEYS_PER_BIN // 2 - 1)
@@ -399,10 +404,11 @@ def _load_coarse_bin_key_counts(counts, tid, num_tiles: int, access) -> _SlotKey
             Int32(
                 bo.buffer_load(
                     r,
-                    group_tile(c, g, wave_size) * (WINDOW // 2) + at,
+                    at,
                     vec_width=1,
                     dtype=T.i32,
                     cache_modifier=access.cache,
+                    soffset_bytes=group_tile(c, g, wave_size) * (WINDOW // 2) * 4,
                 )
             )
             for c in range_constexpr(group_tiles(num_tiles, g, wave_size))
@@ -450,12 +456,6 @@ def _key_prob_and_mass_fixed(n, d, top, m, scale, fmt: LogitFormat, frac_bits: i
     return unit, Int64(n) * unit
 
 
-def _key_is_kept(n_above, m_above, d, bounds):
-    """Does key d survive with ``n_above`` ids of ``m_above`` above it
-    (`survives`)? The top key always does."""
-    return survives(n_above, m_above, bounds) | (d == 0)
-
-
 def _key_is_dropped(n_above, m_above, bounds):
     """Not `survives`, for a key past the first."""
     return (n_above >= bounds.top_k) | (m_above.to(Float64) >= bounds.top_p_mass)
@@ -485,7 +485,7 @@ def _run_filter_down_keys(
             n0 = n0 + lo_u(s)
             n1 = n1 + hi_u(s)
     u0, mass0 = _key_prob_and_mass_fixed(n0, d0, top, m, scale, fmt, frac_bits)
-    u1, mass1 = _key_prob_and_mass_fixed(n1, d0 + 1, top, m, scale, fmt, frac_bits)
+    u1, mass1 = _key_prob_and_mass_fixed(n1, d0, top - 1, m, scale, fmt, frac_bits)
     scans = block_excl_scans(
         [n0 + n1] + split_mass_limbs(mass0 + mass1, _SCAN_LIMB_BITS, _SCAN_LIMBS),
         lane,
@@ -496,8 +496,9 @@ def _run_filter_down_keys(
     n_scan, total = scans[0]
     n_at = n_off + n_scan
     m_at = m_off + join_mass_limbs([s for s, _ in scans[1:]], _SCAN_LIMB_BITS)
-    a0 = _key_is_kept(n_at, m_at, d0, bounds)
-    a1 = _key_is_kept(n_at + n0, m_at + mass0, d0 + 1, bounds)
+    # the top key always survives
+    a0 = survives(n_at, m_at, bounds) | (d0 == 0)
+    a1 = survives(n_at + n0, m_at + mass0, bounds)
     end0 = a0 & _key_is_dropped(n_at + n0, m_at + mass0, bounds)
     end1 = a1 & (
         (tid == THREADS - 1)
@@ -512,7 +513,9 @@ def _run_filter_down_keys(
         fx.ptr_store((total > upto).select(Int32(1), Int32(0)), sm.ends.ptr + 2)
     kept0 = (n0 > 0) & a0
     kept1 = (n1 > 0) & a1
-    floor_d = lane_max(kept1.select(d0 + 1, kept0.select(d0, Int32(-1))))
+    floor_d = intrinsic_lane_max(
+        (kept0 | kept1).select(d0 | kept1.select(Int32(1), Int32(0)), Int32(-1))
+    )
     if lane == 0:
         fx.ptr_store(floor_d, sm.top.ptr + wave)
     unit = float(2.0**-frac_bits)
@@ -708,9 +711,16 @@ def _queue_pending_slot(
         for field, v in record.items():
             store_pending(access, v, work["pending_record"], at + field)
         store_pending(access, Int32(0), work["coarse_done"], slot)
-    first = at + PENDING_RECORD_HEAD + tid * len(logits)
-    for e in range_constexpr(len(logits)):
-        store_pending(access, logits[e], work["pending_record"], first + e)
+    # the record's logits past its head, a thread's share off their uniform
+    # base
+    logits_at = work["pending_record"] + Int64(at + PENDING_RECORD_HEAD) * 4
+    first = tid * len(logits)
+    for e, width in word_runs(len(logits)):
+        if const_expr(width == 1):
+            store_pending(access, logits[e], logits_at, first + e)
+        else:
+            words = fx.Vector.from_elements(logits[e : e + width])
+            store_pending(access, words, logits_at, first + e)
     k = slot * THREADS + tid
     store_pending(access, Int32(0), work["coarse_count"], k)
     store_pending(access, Int32(0), work["coarse_mass"], 2 * k)
@@ -880,7 +890,7 @@ def renorm_slot(sm, slot, kernel, build: RenormBuildParams):
     whether the slot is pending."""
     tid = fx.thread_idx.x
     lane = tid % wave_of(None)
-    wave = tid // wave_of(None)
+    wave = uniform_below(tid // wave_of(None), cta_waves(wave_of(None)))
     frac_bits = mass_frac_bits(build.geometry.vocab_size)
     ctx = (tid, lane, wave, frac_bits)
     has_per_req_filters = (build.has_per_req_top_k, build.has_per_req_top_p)
@@ -962,7 +972,7 @@ def renorm_slot(sm, slot, kernel, build: RenormBuildParams):
         scale = exp2_scale(temp)
         if const_expr(not build.filtered):
             loaded, x, lx = gathered
-            q_words = issued_q_candidate_words(q_loads)
+            q_candidate_words = issued_q_candidate_words(q_loads)
             _store_draft_token(x, is_draft, tid, (slot_args["draft_token_out"], slot))
         sampled = temp > SAMPLER_EPS
         tile_max, m, argmax, sound, z, share = _tile_stats(handed, scale)
@@ -990,7 +1000,7 @@ def renorm_slot(sm, slot, kernel, build: RenormBuildParams):
                     (slot_in_req, num_draft_tokens),
                     (x, lx),
                     (m, scale, inv_z_f, floor_key, survivor_mass),
-                    (q_words, loaded),
+                    (q_candidate_words, loaded),
                     build,
                     ctx,
                 )
@@ -1010,9 +1020,9 @@ def finish_pending_slot(sm, slot, kernel, build: RenormBuildParams):
     allocated."""
     # Pinned: the finish's lane math built here, none hoisted out of the
     # floor units' loop around it.
-    tid = pin_tid(fx.thread_idx.x, THREADS)
+    tid = dpp_pin_tid(fx.thread_idx.x, THREADS)
     lane = tid % wave_of(None)
-    wave = tid // wave_of(None)
+    wave = uniform_below(tid // wave_of(None), cta_waves(wave_of(None)))
     vocab_size = build.geometry.vocab_size
     frac_bits = mass_frac_bits(vocab_size)
     num_tiles = build.geometry.num_tiles
@@ -1024,11 +1034,11 @@ def finish_pending_slot(sm, slot, kernel, build: RenormBuildParams):
         field: load_pending_i32(access, f["pending_record"], at + field)
         for field in PendingRecord
     }
-    first = at + PENDING_RECORD_HEAD + tid * build.q_entries_per_thread
-    logits = [
-        load_pending_f32(access, f["pending_record"], first + e)
-        for e in range_constexpr(build.q_entries_per_thread)
-    ]
+    # the record's logits past its head, a thread's share off their uniform
+    # base
+    logits_at = f["pending_record"] + Int64(at + PENDING_RECORD_HEAD) * 4
+    q_entries = build.q_entries_per_thread
+    logits = words_as_f32(q_words(logits_at, tid * q_entries, q_entries))
     m = load_pending_f32(access, f["row_max_out"], slot)
     floor_bin, above, keys, tile_mass = _load_floor_counts(
         f, f["counts_ptr"], slot, num_tiles, (tid, lane)

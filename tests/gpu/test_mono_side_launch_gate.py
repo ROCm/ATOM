@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from models.deepseek_v41 import ci_deploy
 
 from atom.config import get_hf_config
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
@@ -153,11 +154,9 @@ def _served_plans(config):
     """TP8 DSpark's target plan with every launch beside the layers the
     config serves, and its DSpark draft's with the draft head at every
     request count it serves."""
-    deploy = bp.Deploy(
-        tp=8, kv_fp8=True, index_fp4=True, index_layout=FP4_MFMA,
-        max_model_len=1 << 20, aux_ids=tuple(config.dspark_target_layer_ids),
-        num_speculative_tokens=config.dspark_block_size,
-    )  # fmt: skip
+    deploy = ci_deploy.deploy(
+        SimpleNamespace(bp=bp, fp4_mfma=FP4_MFMA, config=config), {"tp": 8}
+    )
     target = bp.of_target_config(config, deploy).with_scratch_placed()
     assert target.lm_head_keys and target.engram_eps and target.draft_ctx_eps
     draft = bp.of_draft_config(config, replace(deploy, embed_peer=True))

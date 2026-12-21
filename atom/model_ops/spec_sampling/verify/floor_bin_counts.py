@@ -84,7 +84,7 @@ from atom.model_ops.spec_sampling.verify.pending_floor_queue import (
     queue_words,
     store_pending,
 )
-from atom.mono.device.lane_max import block_folds, lane_max
+from atom.mono.device.lane_max import block_folds, intrinsic_lane_max
 from atom.mono.device.ops import (
     ballot,
     block_excl_scans,
@@ -95,6 +95,7 @@ from atom.mono.device.ops import (
     traced,
     trunc_u32,
     uniform,
+    uniform_below,
     uniform_f32,
     wave_of,
     wave_sum,
@@ -149,9 +150,15 @@ _SHIFT = KEYS_PER_BIN.bit_length() - 1
 NUM_HIST_COPIES = 16
 _HIST_COPY_STRIDE = BINS + 1  # a copy's bins, then its junk word
 #: LDS words of a count's bins, a word a (copy, bin): the coarse count's
-#: Int64 words, each a run's ids and their mass packed (`coarse_bins`), or
-#: a fine tile's ids (Int32).
+#: Int64 words, each a run's ids and their mass packed (`coarse_bins`).
 HIST_WORDS = NUM_HIST_COPIES * _HIST_COPY_STRIDE
+#: A fine copy's Int32 words: its bins (a tile's ids, `fine_bins`) where the
+#: coarse copy's lie, the two counts one LDS place, so a lane's copy is one
+#: address for both.
+_FINE_COPY_STRIDE = 2 * _HIST_COPY_STRIDE
+#: LDS words of a fine count's bins, Int32: the place of the coarse count's
+#: `HIST_WORDS` Int64 words.
+FINE_HIST_WORDS = NUM_HIST_COPIES * _FINE_COPY_STRIDE
 #: The most tiles a run (a floor unit) adds to its bins between two
 #: zeroings.
 MAX_RUN_TILES = 8
@@ -257,11 +264,14 @@ class FineOut(NamedTuple):
 
 
 @traced
-def zero_hist(hist, tid, zero):
-    """Zero a count's `HIST_WORDS` LDS words, the CTA's threads striding."""
+def zero_hist(hist, tid):
+    """Zero a count's bins from ``hist``, the coarse count's `HIST_WORDS`
+    Int64 words (a fine count's lie within them, `FINE_HIST_WORDS`), the
+    CTA's threads striding."""
+    words = fx.recast_iter(Int64, hist)
     for r in range_constexpr(-(-HIST_WORDS // THREADS)):
         if tid + THREADS * r < HIST_WORDS:
-            fx.ptr_store(zero, hist + (tid + THREADS * r))
+            fx.ptr_store(Int64(0), words + (tid + THREADS * r))
 
 
 @traced
@@ -299,8 +309,8 @@ def find_floor_bin(top, top_k, top_p, z, coarse_bin, red, ctx, vocab_size: int):
     n_at = scans[0][0]
     m_at = join_mass_limbs([scans[1 + p][0] for p in range(_MASS_LIMBS)], limb_bits)
     bounds = filter_bounds(top_k, top_p, z, mass_frac_bits(vocab_size))
-    alive = survives(n_at, m_at, bounds) & (tid * KEYS_PER_BIN <= top)
-    wave_floor_bin = lane_max(alive.select(tid, Int32(0)))
+    alive = survives(n_at, m_at, bounds) & (tid <= top >> _SHIFT)
+    wave_floor_bin = intrinsic_lane_max(alive.select(tid, Int32(0)))
     # every wave past its reads of the scans' totals in ``red``
     gpu.barrier()
     (floor_bin,) = block_folds([wave_floor_bin], [fx.max], lane, wave, red, num_waves)
@@ -378,16 +388,16 @@ def fine_bins(hist, above_lds, read, words, counted, lo, top, m, scale, tid, fmt
     ``fmt``, a 16-bit key's) counted by key into ``hist``, each wave's ids'
     p above the bin into ``above_lds``; none where not ``counted`` (CTA
     uniform: a tile past its run, or one wholly below the bin,
-    `tile_below_bin`), its ids then not visited. ``hist`` `HIST_WORDS` Int32
-    words, its copies as `coarse_bins`'. Ends past a barrier."""
+    `tile_below_bin`), its ids then not visited. ``hist`` `FINE_HIST_WORDS`
+    Int32 words, its copies where `coarse_bins`' lie. Ends past a barrier."""
     lane = tid % wave_of(None)
-    wave = tid // wave_of(None)
+    wave = uniform_below(tid // wave_of(None), cta_waves(wave_of(None)))
     above = Float32(0.0)
     if counted:
         bits = unpack_logit_bits(words, fmt)
         keys = logit_keys(words, fmt)
         k0 = tid * IDS_PER_THREAD
-        mine = hist + (tid % NUM_HIST_COPIES) * _HIST_COPY_STRIDE
+        mine = hist + (tid % NUM_HIST_COPIES) * _FINE_COPY_STRIDE
         ids_left = ids_left_in_vocab_shard(read, k0)
         for e in range_constexpr(IDS_PER_THREAD):
             logit = logit_bits_to_f32(bits[e], fmt)
@@ -421,7 +431,7 @@ def store_fine_counts(hist, above_lds, out: FineOut, slot_tile, tid):
     if tid < BINS // 2:
         pair = Int32(0)
         for c in range_constexpr(NUM_HIST_COPIES):
-            at = hist + c * _HIST_COPY_STRIDE + 2 * tid
+            at = hist + c * _FINE_COPY_STRIDE + 2 * tid
             pair = pair + fx.ptr_load(at) + (fx.ptr_load(at + 1) << 16)
         store_pending(WITHIN_LAUNCH, pair, out.counts, slot_tile * (WINDOW // 2) + tid)
 

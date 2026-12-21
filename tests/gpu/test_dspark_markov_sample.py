@@ -11,9 +11,13 @@ delta on it; and its input contract.
 The set, the weights and the sample are checked against the oracle
 (`markov_q_reference`) over the logits the op's own planes hold, so the
 selection, the top-p cut and the sample are compared exactly, the GEMV to its
-rounding (`markov_logits_reference`). Statistical checks use fixed seeds and
-tolerances several standard errors wide, so they are deterministic on a
-given platform and fail only on a real bias.
+rounding (`markov_logits_reference`); a batch the survivors form may take
+writes the planes only in part (its first launch none), so a check reading
+them holds the op to the forms that write them whole (`planes_forms`), and
+`test_dspark_markov_survivors` holds the survivors form to their bits.
+Statistical checks use fixed seeds and tolerances several standard errors
+wide, so they are deterministic on a given platform and fail only on a real
+bias.
 """
 
 import pytest
@@ -25,29 +29,34 @@ from spec_lossless_reference import (
     draft_args,
     empty_store,
     filters,
+    forms_taken,
     greedy_at_eps,
     markov_logits_reference,
     markov_q_reference_rows,
+    planes_forms,
     poisoned_work,
     raw_argmax,
     sample,
     stored,
+    survivors_form,
     tables,
 )
 
 from atom.model_ops.dspark_markov_argmax import dspark_markov_argmax
-from atom.model_ops.spec_sampling.draft import (
-    dspark_markov_sample as sample_module,
-)
+from atom.model_ops.spec_sampling.draft import markov_sample_plan
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
-    MarkovWork,
     dspark_markov_sample,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     GROUP_TOKENS,
     MASKED_KEY,
-    TABLE_OFFSET_BYTES,
     plane_ids,
+)
+from atom.model_ops.spec_sampling.draft.markov_sample_plan import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_tile_gemv import TABLE_OFFSET_BYTES
+from atom.model_ops.spec_sampling.draft.q_select_and_sample import (
+    STAGING_TAG_WORD,
+    build_stage,
 )
 from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, MAX_UNITS
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
@@ -64,7 +73,7 @@ from tests.test_markov_cut_rule import (
 VOCAB_SIZE = 129280
 #: Markov ranks past `MARKOV_RANK` (the op runs any): a rank short of a
 #: 32-column K step, the deployments' 256 and 512, past
-#: `markov_logits_and_tile_stats.RESIDENT_MARKOV_RANK` streamed, and odd ones
+#: `markov_tile_gemv.RESIDENT_MARKOV_RANK` streamed, and odd ones
 #: (rows off the word, streamed: in one go, and pass by pass).
 OTHER_MARKOV_RANKS = (64, 77, 96, 200, 256, 512, 768, 1023, 1024)
 #: The Markov ranks the deployments run, every store width each.
@@ -74,7 +83,7 @@ DEPLOYED_MARKOV_RANKS = (MARKOV_RANK, 256, 512)
 def _split_at(monkeypatch, shard_bits):
     """Every unsharded sample over 2**``shard_bits`` shards a token: the
     launch's own choice (`shard_bits`) set, its forms unchanged."""
-    monkeypatch.setattr(sample_module, "shard_bits", lambda *_: shard_bits)
+    monkeypatch.setattr(markov_sample_plan, "shard_bits", lambda *_: shard_bits)
 
 
 def _assert_tokens(
@@ -173,7 +182,7 @@ def test_the_planes_hold_the_markov_logits(vocab_size, format_name, markov_rank)
     temperatures, greedy, seed = draft_args(num_tokens)
     store = empty_store(num_tokens, 1024)
     q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
-    work = poisoned_work(num_tokens, vocab_size)
+    work = poisoned_work(num_tokens, vocab_size, w1, w2, base.dtype)
     _, logits = sample(
         base,
         prev_ids,
@@ -377,7 +386,7 @@ def test_oversized_work_buffers_draft_exactly_what_exact_ones_do():
     base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK)
     temperatures, greedy, seed = draft_args(num_tokens, temperature=0.9, step=5)
     greedy[::3] = 1
-    work = poisoned_work(64, vocab_size)  # sized above num_tokens
+    work = poisoned_work(64, vocab_size, w1, w2, base.dtype)  # above num_tokens
     results = []
     for buffers in (None, work):
         store = empty_store(num_tokens, num_q_candidates)
@@ -624,11 +633,11 @@ def test_a_token_of_one_cta_selects_its_runs_as_the_whole_plane_does(
     top_k_column = torch.full((num_tokens,), top_k, dtype=torch.int32, device=DEV)
     top_p = torch.ones(num_tokens, device=DEV)
     q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
-    one_launch = sample_module._split_args
+    one_launch = markov_sample_plan._split_args
     results = []
     for split_refused in (False, True):
         monkeypatch.setattr(
-            sample_module,
+            markov_sample_plan,
             "_split_args",
             (lambda *_: None) if split_refused else one_launch,
         )
@@ -798,11 +807,14 @@ def test_ids_sampled_from_a_cut_in_the_reach_digit_follow_their_q():
     assert chi2 < dof + 6 * (2 * dof) ** 0.5, (chi2, dof)
 
 
-def _flagged_batch(num_tokens, vocab_size, seed_value, markov_rank=MARKOV_RANK):
+def _flagged_batch(
+    num_tokens, vocab_size, seed_value, markov_rank=MARKOV_RANK, format_name="bf16"
+):
     """A batch with greedy tokens, top-k and top-p tokens and tokens without
-    a store row, the clamped temperatures and the filters."""
+    a store row, the clamped temperatures and the filters; its base logits
+    and tables of ``format_name`` (`FORMATS`)."""
     base, prev_ids, w1, w2 = tables(
-        num_tokens, vocab_size, markov_rank, seed=seed_value
+        num_tokens, vocab_size, markov_rank, seed_value, *FORMATS[format_name]
     )
     temperatures, greedy, seed = draft_args(num_tokens, temperature=0.8, step=21)
     greedy[::5] = 1
@@ -815,15 +827,24 @@ def _flagged_batch(num_tokens, vocab_size, seed_value, markov_rank=MARKOV_RANK):
     return (base, prev_ids, w1, w2), token_filters, q_row_base, seed
 
 
-def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike():
+@pytest.mark.parametrize(
+    "hold_form", [planes_forms, survivors_form], ids=["planes", "survivors"]
+)
+def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike(
+    monkeypatch, hold_form
+):
     """What keeps TP ranks in agreement: integer counts and fixed-order sums,
     no float atomics, so the same key stores and drafts the same bits, eager
-    or replayed."""
+    or replayed, in the forms that write the planes and in the survivors
+    form, every call in the form held (`forms_taken`)."""
+    hold_form(monkeypatch)
+    taken = forms_taken(monkeypatch)
     num_tokens, num_q_candidates = 64, 1024
     markov_inputs, (temperatures, top_k, top_p), q_row_base, seed = _flagged_batch(
         num_tokens, VOCAB_SIZE, 13
     )
-    work = poisoned_work(num_tokens, VOCAB_SIZE)
+    base, _, w1, w2 = markov_inputs
+    work = poisoned_work(num_tokens, VOCAB_SIZE, w1, w2, base.dtype)
     out = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
     store = empty_store(num_tokens + 1, num_q_candidates)  # position 1
 
@@ -863,6 +884,8 @@ def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike():
     snapshots.append([tensor.clone() for tensor in (out, *store)])
     for first_run, second_run, replayed in zip(*snapshots):
         assert torch.equal(first_run, second_run) and torch.equal(first_run, replayed)
+    takes_survivors = hold_form is survivors_form
+    assert taken and all((form == "survivors") == takes_survivors for form in taken)
 
 
 @pytest.mark.parametrize(
@@ -897,7 +920,7 @@ def test_a_token_stores_and_drafts_alike_in_any_batch(num_tokens, markov_rank):
             top_p[:batch_num_tokens],
             seed,
             0,
-            *poisoned_work(batch_num_tokens, VOCAB_SIZE),
+            *poisoned_work(batch_num_tokens, VOCAB_SIZE, w1, w2, base.dtype),
         )
         # the store rows the leading tokens own: the full batch writes the rest
         results.append((out[:num_tokens], *(tensor[:num_tokens] for tensor in store)))
@@ -905,12 +928,14 @@ def test_a_token_stores_and_drafts_alike_in_any_batch(num_tokens, markov_rank):
         assert torch.equal(in_full_batch, alone)
 
 
-def test_tokens_past_one_ctas_keys_and_one_launch_store_the_oracles_q():
-    """163840 ids past 512 tokens on one GPU: a token's keys past what one
-    CTA holds (two shards at least, `least_shard_bits`), its units past those
-    resident at once and its tokens past a split launch's arrival counts (a
-    CTA a token, selecting from its run maxima): every stored token the
-    oracle's q, every token its sample."""
+def test_tokens_past_one_ctas_keys_and_one_launch_store_the_oracles_q(monkeypatch):
+    """163840 ids past 512 tokens on one GPU, in the forms that write the
+    planes (`planes_forms`): a token's keys past what one CTA holds (two
+    shards at least, `least_shard_bits`), its units past those resident at
+    once and its tokens past a split launch's arrival counts (a CTA a token,
+    selecting from its run maxima): every stored token the oracle's q, every
+    token its sample."""
+    planes_forms(monkeypatch)
     num_tokens, vocab_size = 520, 163840
     base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, MARKOV_RANK, seed=17)
     temperatures, greedy, seed = draft_args(num_tokens)
@@ -940,7 +965,7 @@ def test_tokens_past_one_ctas_keys_and_one_launch_store_the_oracles_q():
 )
 def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_size):
     """A token's cut, q and sample do not depend on how many CTAs share it
-    (`dspark_markov_sample.shard_bits`, one fused launch to
+    (`markov_sample_plan.shard_bits`, one fused launch to
     the most units a token has) nor on whether a split token's units meet in
     the split launch or the token falls to a CTA of its own, selecting from
     its run maxima (`_split_args` None): integer counts and sums and
@@ -950,8 +975,9 @@ def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_si
     markov_inputs, (temperatures, top_k, top_p), q_row_base, seed = _flagged_batch(
         num_tokens, vocab_size, 41
     )
+    base, _, w1, w2 = markov_inputs
     num_head_blocks = -(-vocab_size // BLOCK_IDS)
-    one_launch = sample_module._split_args
+    one_launch = markov_sample_plan._split_args
     results = []
     for shard_bits in range(MAX_UNITS.bit_length()):
         if 1 << shard_bits > num_head_blocks:
@@ -959,7 +985,7 @@ def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_si
         _split_at(monkeypatch, shard_bits)
         for split_refused in (False, True) if shard_bits else (False,):
             monkeypatch.setattr(
-                sample_module,
+                markov_sample_plan,
                 "_split_args",
                 (lambda *_: None) if split_refused else one_launch,
             )
@@ -976,7 +1002,7 @@ def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_si
                 top_p,
                 seed,
                 0,
-                *poisoned_work(num_tokens, vocab_size),
+                *poisoned_work(num_tokens, vocab_size, w1, w2, base.dtype),
             )
             results.append(((shard_bits, split_refused), (out, *store)))
     assert len(results) == 2 * min(num_head_blocks, MAX_UNITS).bit_length() - 1
@@ -984,6 +1010,86 @@ def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_si
     for case, got in rest:
         for unsplit, split in zip(first, got):
             assert torch.equal(unsplit, split), case
+
+
+def _build_split(monkeypatch, is_unit_0_unclaimed, built_stages):
+    """Every launch's build `build_stage`'s, a ``split`` one with
+    ``is_unit_0_unclaimed`` (unit 0's own CTA claims nothing, a harness's
+    build), each stage built recorded in ``built_stages``. Its arguments
+    passed as `markov_sample_plan.stage_args` passes them, by position: every
+    build but the harness's the deployment's own (`build_stage`'s cache)."""
+
+    def build(stage, *args):
+        built_stages.append(stage)
+        if is_unit_0_unclaimed and stage == "split":
+            return build_stage(stage, *args, True)
+        return build_stage(stage, *args)
+
+    monkeypatch.setattr(markov_sample_plan, "build_stage", build)
+
+
+@pytest.mark.parametrize("shard_bits", [2, 3])
+def test_a_rescued_unit_0_samples_the_bits_its_own_cta_does(monkeypatch, shard_bits):
+    """Unit 0's own CTA claiming nothing (`_build_split`): another CTA's
+    first pass rescues unit 0 -- which of the token's CTAs, and whether it
+    also finishes the token last, as they run -- and, unit 0's holder,
+    samples the token from the staged entries: each sampled token's id
+    written over ``out``'s -1 (no CTA but unit 0's holder writes it), the
+    bits of the launch whose unit 0's own CTA runs it. The builds a
+    deployment's split launch takes: int32 ids (the proposer's
+    ``anchor_ids``), at shard counts of its steps. Two calls in a row, other
+    inputs each, over one work: a sampled token moves its staging tag on
+    once a call, so a call's poll never takes the previous call's entries,
+    and leaves its counter, arrival-count words and claims zero; a token not
+    sampled leaves its tag."""
+    planes_forms(monkeypatch)
+    _split_at(monkeypatch, shard_bits)
+    num_tokens, num_q_candidates = 9, 1024
+    batches = [_flagged_batch(num_tokens, VOCAB_SIZE, seed) for seed in (43, 47)]
+    base, _, w1, w2 = batches[0][0]
+    work = poisoned_work(num_tokens, VOCAB_SIZE, w1, w2, base.dtype)
+    counts = work.counts[:num_tokens]
+    results = []
+    for is_unit_0_unclaimed in (False, True):
+        built_stages = []
+        _build_split(monkeypatch, is_unit_0_unclaimed, built_stages)
+        for (base, prev_ids, w1, w2), token_filters, q_row_base, seed in batches:
+            temperatures, top_k, top_p = token_filters
+            tags_before = counts[:, STAGING_TAG_WORD].clone()
+            store = empty_store(num_tokens, num_q_candidates)
+            out = torch.full((num_tokens,), -1, dtype=torch.int32, device=DEV)
+            dspark_markov_sample(
+                base,
+                prev_ids.int(),
+                w1,
+                w2,
+                out,
+                *store,
+                q_row_base,
+                0,
+                temperatures,
+                top_k,
+                top_p,
+                seed,
+                0,
+                *work,
+            )
+            results.append((out, *store))
+            is_sampled = (q_row_base >= 0) & (temperatures > SAMPLER_EPS)
+            assert is_sampled.any()
+            # every sampled token's unit 0 held: rescued where its own CTA
+            # claims nothing
+            assert (out[is_sampled] >= 0).all(), out
+            assert torch.equal(
+                counts[:, STAGING_TAG_WORD], tags_before + is_sampled.int()
+            )
+            assert not counts[:, :STAGING_TAG_WORD].any()
+            assert not counts[:, STAGING_TAG_WORD + 1 :].any()
+        assert built_stages == ["split"] * len(batches), built_stages
+    own, rescued = results[: len(batches)], results[len(batches) :]
+    for own_call, rescued_call in zip(own, rescued):
+        for own_bits, rescued_bits in zip(own_call, rescued_call):
+            assert torch.equal(own_bits, rescued_bits)
 
 
 @pytest.mark.parametrize(
@@ -1191,7 +1297,13 @@ def test_the_block_sampler_chains_the_op_through_its_bound_buffers():
         q_store=empty_store(3 * steps, num_q_candidates),
         q_row_base=q_row_base,
         seed=seed,
-        work=poisoned_work(max_num_tokens, vocab_size),
+        work=poisoned_work(
+            max_num_tokens,
+            vocab_size,
+            head.markov_w1.weight,
+            head.markov_w2.weight,
+            base.dtype,
+        ),
         temperatures=greedy_at_eps(temperatures, greedy),
         top_k=top_k,
         top_p=top_p,
@@ -1242,7 +1354,13 @@ def test_the_greedy_block_ignores_the_bound_sampling():
         q_store=empty_store(3 * steps, num_q_candidates),
         q_row_base=torch.tensor([6, 3, 0, -1], dtype=torch.int32, device=DEV),
         seed=seed,
-        work=poisoned_work(max_num_tokens, vocab_size),
+        work=poisoned_work(
+            max_num_tokens,
+            vocab_size,
+            head.markov_w1.weight,
+            head.markov_w2.weight,
+            base.dtype,
+        ),
         temperatures=temperatures,
         top_k=top_k,
         top_p=top_p,

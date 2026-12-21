@@ -154,18 +154,19 @@ from atom.model_ops.spec_sampling.verify.residual_mass import (
     round_down_to_residual_grid,
 )
 from atom.mono.device.kernargs import arg_fields, read_stage_args
-from atom.mono.device.lane_max import lane_max, lane_min
+from atom.mono.device.lane_max import intrinsic_lane_max, lane_min
 from atom.mono.device.ops import (
     ballot,
+    dpp_pin_tid,
     launcher,
     ld_f32,
     ld_i32,
-    pin_tid,
     popcount,
     readlane,
     rsrc,
     traced,
     uniform,
+    uniform_below,
     uniform_f32,
     wave_of,
 )
@@ -320,7 +321,7 @@ def slot_min(values):
 def slot_max(values):
     """The maximum of an Int32 per-position value over every position,
     uniform."""
-    return lane_max(fold_groups(fx.max, values))
+    return intrinsic_lane_max(fold_groups(fx.max, values))
 
 
 def first_greedy_mismatch(draft, x, argmax, positions, num_draft_tokens):
@@ -742,9 +743,10 @@ def mask_q_candidates_past_count(
     there +inf, ``relu(w p - inf)`` 0 whatever ``w p``, so the count is
     taken here and no lane mask lives on to the sums)."""
     slot_ids, slot_q, slot_p_at = q_candidate_row
+    entries_in_count = count - tid * q_entries_per_thread
     ids, q = [], []
     for e in range_constexpr(q_entries_per_thread):
-        in_count = tid * q_entries_per_thread + e < count
+        in_count = entries_in_count > e
         ids.append(in_count.select(slot_ids[e], Int32(NO_ID)))
         q.append(
             in_count.select(q_or_zero_if_invalid(slot_q[e]), Float32(float("inf")))
@@ -761,15 +763,26 @@ def _load_tile_survivor_masses(src, first, slot_tiles: int, tid):
     """The request's ``slot_tiles`` (position, tile) entries of the
     survivors' and the stored mass from ``first``, a thread entry ``tid``
     and every `THREADS` on: ``[(survivors', stored)]``
-    (`_stage_tile_masses_in_lds` puts them in LDS)."""
-    survivor_mass_ptr, survivor_mass_on_q_candidates_ptr = src
+    (`_stage_tile_masses_in_lds` puts them in LDS). Entry ``first + min(tid
+    + i THREADS, slot_tiles - 1)``: its request's part the load's scalar
+    offset, the thread's (``tid``, clamped on the last of them) the vector
+    one."""
     masses = []
     for i in range_constexpr(_tile_mass_entries_per_thread(slot_tiles)):
-        at = first + fx.min(tid + i * THREADS, slot_tiles - 1)
+        lane_entry = fx.min(tid, slot_tiles - 1 - i * THREADS)
+        entry_bytes = (first + i * THREADS) * 4
         masses.append(
-            (
-                ld_f32(survivor_mass_ptr, at),
-                ld_f32(survivor_mass_on_q_candidates_ptr, at),
+            tuple(
+                fx.Float32(
+                    bo.buffer_load(
+                        rsrc(ptr),
+                        lane_entry,
+                        vec_width=1,
+                        dtype=T.f32,
+                        soffset_bytes=entry_bytes,
+                    )
+                )
+                for ptr in src
             )
         )
     return masses
@@ -928,7 +941,7 @@ class _RequestLoads(NamedTuple):
     """A request's loads ahead of its add, issued and none yet used
     (`_request_loads`), and the thread that issued them."""
 
-    #: The thread's index, `ops.pin_tid`'s where filtered.
+    #: The thread's index, `ops.dpp_pin_tid`'s where filtered.
     tid: object
     #: Its span words (`request_span_words`).
     span_words: tuple
@@ -1003,7 +1016,7 @@ def _request_loads(args, build: _ChainBuild, request, has_finished_slot=None):
         # The chain shares a loop with the floor units (`_run_filtered_cta`):
         # its lane math built here, not hoisted out of the loop and held
         # across the units.
-        tid = pin_tid(tid, THREADS)
+        tid = dpp_pin_tid(tid, THREADS)
     lane = tid % wave_of(None)
     span_words = request_span_words(args["cu_num_draft_tokens"], request)
     position = slot_lanes(lane, slots_per_req)
@@ -1178,7 +1191,7 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
     num_bitmap_words = TILE // 32
     slot_tiles = _staged_slot_tiles(slots_per_req, num_tiles)
     lane = tid % wave_of(None)
-    wave = tid // wave_of(None)
+    wave = uniform_below(tid // wave_of(None), cta_waves(wave_of(None)))
     first_draft_token, num_draft_tokens = reads.span
     position = reads.position
     is_draft_position = reads.is_draft_position
@@ -1412,7 +1425,7 @@ def _run_filtered_cta(
     rocdl.s_setprio(UNIT_PRIORITY)
     cta = fx.block_idx.x
     request_side = split.request.peek()
-    lds = helper_lds(split.helper.helper.peek())
+    lds = helper_lds(split.helper.helper)
     request = (cta < num_request_ctas).select(cta, Int32(-1))
     has_finished_slot = Int32(0)
     queued_counts = Int32(0)

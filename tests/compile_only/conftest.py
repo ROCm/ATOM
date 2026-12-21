@@ -9,8 +9,10 @@ the build gate) without launching one.
 .github/scripts/run_compile_only_unit_tests.sh runs it with no GPU visible,
 beside the GPU suite (tests/gpu) on the GPU runner's CPU cores; the rest of
 tests/ is the CPU suite (.github/scripts/run_unit_tests.sh). A host without
-the stack fails these tests, and so does one that shows them a GPU: a test
-that needs one belongs in tests/gpu, and only a GPU-less run tells.
+the stack fails these tests, and so does a test that initializes CUDA, on any
+host: one that uses a GPU belongs in tests/gpu. Nothing here asks the driver
+whether a GPU is visible: the query opens /dev/kfd, and the worker's exit then
+preempts the queues of every process running on the GPUs.
 """
 
 import importlib
@@ -20,13 +22,20 @@ import torch
 
 
 @pytest.fixture(scope="session", autouse=True)
-def compile_only_host():
-    """Fail, rather than skip, on a host without the stack or with a GPU."""
+def compile_only_stack():
+    """Fail, rather than skip, on a host without the stack."""
     for name in ("aiter", "triton", "flydsl"):
         importlib.import_module(name)
-    if torch.cuda.is_available():
+
+
+@pytest.fixture(autouse=True)
+def leaves_cuda_uninitialized():
+    """Fail a test that initializes CUDA: it belongs in tests/gpu."""
+    was_initialized = torch.cuda.is_initialized()
+    yield
+    if not was_initialized and torch.cuda.is_initialized():
         pytest.fail(
-            "tests/compile_only runs with no GPU visible: "
-            "run it with .github/scripts/run_compile_only_unit_tests.sh",
+            "this test initialized CUDA: a test that uses a GPU belongs in "
+            "tests/gpu, not tests/compile_only",
             pytrace=False,
         )

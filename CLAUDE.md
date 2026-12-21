@@ -24,10 +24,11 @@ is for -- the CPU suite on one without the GPU stack, the compile-only suite
 with the stack and no GPU visible, the GPU suite with a GPU and the stack --
 none skips a test for a missing GPU or GPU stack: a GPU test in the CPU suite
 fails there, `tests/compile_only/conftest.py` fails its suite where the stack
-is missing or a GPU is visible, and `tests/gpu/conftest.py` fails the GPU
-suite on a host without a GPU or the stack. (A CPU-suite test run on a host
-with AITER is in none of these: there `aiter_stub.atom_without_aiter` skips
-rather than mix the real AITER with its stand-ins.) A test that needs several
+is missing and, on any host, a test of it that initializes CUDA, and
+`tests/gpu/conftest.py` fails the GPU suite on a host without a GPU or the
+stack. (A CPU-suite test run on a host with AITER is in none of these: there
+`aiter_stub.atom_without_aiter` skips rather than mix the real AITER with its
+stand-ins.) A test that needs several
 GPUs in one process is marked `multi_gpu(n)`.
 
 ## Running

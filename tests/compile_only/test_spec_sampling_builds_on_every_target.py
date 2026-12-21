@@ -23,7 +23,13 @@ sizes:
   (`_fitting_wave_counts`), with and without run maxima; on one GPU the
   ``fused`` sampling and the ``split`` one at each width a power-of-two
   token count up to a 16K-token step takes (`shard_bits`,
-  `fits_one_launch`); over TP 2 / 4 / 8 the sampling across ranks.
+  `fits_one_launch`), and, for a drafter of a Markov rank the ``survivors``
+  form takes (`SURVIVORS_MIN_TOKENS`), that form's where the target takes
+  it (`SURVIVORS_ARCHS`): the Markov statistics without planes and
+  `markov_survivors` at each CTA width (`cta_grid`) of the batches the
+  dispatch sends to the form (`survivors_batch_unsupported`),
+  `markov_candidate_tiles` and `survivor_select_and_sample`; over TP 2 / 4
+  / 8 the sampling across ranks.
 """
 
 import json
@@ -35,21 +41,36 @@ import pytest
 import torch
 
 from atom.model_ops.spec_sampling.draft import markov_logits_and_tile_stats as planes
+from atom.model_ops.spec_sampling.draft.markov_candidate_tiles import (
+    build_candidate_tiles,
+    tile_keys_per_thread,
+)
 from atom.model_ops.spec_sampling.draft.markov_sample_across_ranks import (
     build_across_ranks,
 )
-from atom.model_ops.spec_sampling.draft.q_sample_device import (
-    MAX_BLOCKS,
-    head_block_tiles,
+from atom.model_ops.spec_sampling.draft.markov_sample_plan import (
+    SURVIVORS_MIN_TOKENS,
+    is_survivors_batch,
 )
-from atom.model_ops.spec_sampling.draft.q_select_and_sample import (
+from atom.model_ops.spec_sampling.draft.markov_survivors import (
+    build_survivors,
+    survivors_batch_unsupported,
+)
+from atom.model_ops.spec_sampling.draft.markov_tile_gemv import TABLE_DTYPES
+from atom.model_ops.spec_sampling.draft.q_sample_device import (
     FUSED_SEGMENT_KEYS,
-    build_stage,
-    fits_one_launch,
+    MAX_BLOCKS,
     head_block_limit,
 )
-from atom.model_ops.spec_sampling.draft.top_k_radix_select import keys_per_thread
-from atom.model_ops.spec_sampling.draft.unit_plan import shard_bits
+from atom.model_ops.spec_sampling.draft.q_select_and_sample import (
+    build_stage,
+    fits_one_launch,
+)
+from atom.model_ops.spec_sampling.draft.survivor_select_and_sample import (
+    build_survivor_sample,
+    survivor_tiles_per_thread,
+)
+from atom.model_ops.spec_sampling.draft.unit_plan import keys_per_thread, shard_bits
 from atom.model_ops.spec_sampling.sampling_filter import request_filters
 from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
 from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
@@ -81,13 +102,19 @@ NUM_INDEX_ENTRY_WORDS = 1
 DRAFTERS = ((129280, 256), (163840, 256), (163840, 512))
 #: The Markov tables' rows, contiguous (`row_layout`), and their dtype.
 ROW_LAYOUT = "c"
-TABLE_DTYPE = planes.TABLE_DTYPES[torch.bfloat16]
+TABLE_DTYPE = TABLE_DTYPES[torch.bfloat16]
 #: The TP sizes a sharded draft head samples across.
 ACROSS_TP_SIZES = (2, 4, 8)
 #: A draft step's tokens: the powers of two up to a 16K-token step.
 DRAFT_NUM_TOKENS = tuple(1 << i for i in range(15))
 #: The compute units a compile-only process is told (``CU_NUM``).
 NUM_COMPUTE_UNITS = 256
+#: The groups of the one-GPU ``survivors`` form, and the targets they build
+#: on: those whose CTAs walk its batches' tokens on shared rows
+#: (`shares_rows`: the 16-byte global LDS DMA, the blocks in a CU's LDS);
+#: none elsewhere, where the batches take another form.
+SURVIVORS_GROUPS = ("survivors", "survivor_sample")
+SURVIVORS_ARCHS = ("gfx950", "gfx1250")
 
 
 def _geometries():
@@ -156,15 +183,14 @@ def _plane_builds(markov_rank):
                 False,
                 num_waves,
                 has_run_maxima,
+                True,
             )
 
 
 def _fused_builds(vocab_size):
     """The one-GPU ``fused`` sampling's launcher of a drafter of
-    ``vocab_size`` ids, as `dspark_markov_sample._fused_build` keys it."""
-    max_head_blocks = head_block_limit(
-        -(-planes.tile_count(vocab_size) // head_block_tiles())
-    )
+    ``vocab_size`` ids, as `markov_sample_plan._fused_build` keys it."""
+    max_head_blocks = head_block_limit(planes.tile_count(vocab_size))
     keys = FUSED_SEGMENT_KEYS
     if max_head_blocks == MAX_BLOCKS:
         keys = keys_per_thread(planes.plane_ids(vocab_size) // planes.RUN_IDS)
@@ -179,8 +205,10 @@ def _split_builds(vocab_size):
     split_keys = set()
     for num_tokens in DRAFT_NUM_TOKENS:
         bits = shard_bits(num_tokens, num_plane_ids, NUM_COMPUTE_UNITS)
+        if not bits:
+            continue
         keys = keys_per_thread(-(-num_plane_ids >> bits))
-        if bits and fits_one_launch(1 << bits, (keys // 8) << bits):
+        if fits_one_launch(1 << bits, (keys // 8) << bits):
             split_keys.add(keys)
     for keys in sorted(split_keys):
         yield build_stage("split", False, keys)
@@ -196,6 +224,76 @@ def _across_builds(vocab_size):
         yield build_across_ranks(False, keys, tp_size, True)
 
 
+def _survivors_wave_counts(markov_rank):
+    """The CTA widths a ``survivors`` batch of a drafter of ``markov_rank``
+    takes on the target, widest first: `cta_grid`'s at each `DRAFT_NUM_TOKENS`
+    step of each such drafter that the dispatch's rule sends to the form
+    (`is_survivors_batch`, `survivors_batch_unsupported`; its tables and
+    logits bf16)."""
+    tables = {
+        vocab_size: torch.empty(
+            vocab_size, markov_rank, dtype=torch.bfloat16, device="meta"
+        )
+        for vocab_size, rank in DRAFTERS
+        if rank == markov_rank
+    }
+    wave_counts = {
+        planes.cta_grid(
+            num_tokens,
+            planes.tile_count(vocab_size),
+            markov_rank,
+            NUM_COMPUTE_UNITS,
+            LOGIT_FORMAT,
+            ROW_LAYOUT,
+        )[1]
+        for vocab_size, table in tables.items()
+        for num_tokens in DRAFT_NUM_TOKENS
+        if is_survivors_batch(num_tokens, markov_rank)
+        and survivors_batch_unsupported(
+            num_tokens, vocab_size, table, table, torch.bfloat16, NUM_COMPUTE_UNITS
+        )
+        is None
+    }
+    return sorted(wave_counts, reverse=True)
+
+
+def _survivors_builds(markov_rank):
+    """The one-GPU ``survivors`` form's GEMV launchers of a drafter of
+    ``markov_rank``, at each CTA width its batches take
+    (`_survivors_wave_counts`): the Markov statistics storing no planes, and
+    `markov_survivors`."""
+    for num_waves in _survivors_wave_counts(markov_rank):
+        yield planes._build(
+            markov_rank,
+            False,
+            ROW_LAYOUT,
+            LOGIT_FORMAT,
+            TABLE_DTYPE,
+            False,
+            num_waves,
+            False,
+            False,
+        )
+        yield build_survivors(markov_rank, False, LOGIT_FORMAT, TABLE_DTYPE, num_waves)
+
+
+def _survivor_sample_builds(vocab_size):
+    """The one-GPU ``survivors`` form's launchers past its GEMVs of a drafter
+    of ``vocab_size`` ids, as `markov_sample_plan.survivors_args` keys them,
+    where a drafter of them takes the form on the target
+    (`_survivors_builds`): `markov_candidate_tiles` and
+    `survivor_select_and_sample`."""
+    if not any(
+        _survivors_wave_counts(rank) for size, rank in DRAFTERS if size == vocab_size
+    ):
+        return
+    num_tiles = planes.tile_count(vocab_size)
+    yield build_candidate_tiles(
+        tile_keys_per_thread(num_tiles), head_block_limit(num_tiles)
+    )
+    yield build_survivor_sample(False, survivor_tiles_per_thread(num_tiles))
+
+
 #: Each process's launchers, by the name its group leads with.
 BUILDS = {
     "stats": _stats_builds,
@@ -205,6 +303,8 @@ BUILDS = {
     "fused": _fused_builds,
     "split": _split_builds,
     "across": _across_builds,
+    "survivors": _survivors_builds,
+    "survivor_sample": _survivor_sample_builds,
 }
 
 
@@ -226,6 +326,15 @@ def _groups():
         for name in ("fused", "split", "across")
         for vocab_size in sorted({v for v, _ in DRAFTERS})
     ]
+    # the survivors form's: the drafters of a Markov rank it takes alone
+    survivors_drafters = [d for d in DRAFTERS if d[1] in SURVIVORS_MIN_TOKENS]
+    groups += [
+        ("survivors", rank) for rank in sorted({r for _, r in survivors_drafters})
+    ]
+    groups += [
+        ("survivor_sample", vocab_size)
+        for vocab_size in sorted({v for v, _ in survivors_drafters})
+    ]
     return groups
 
 
@@ -239,7 +348,7 @@ def _compile_group(arch, name, *args):
         assert refusal is None, (kernel_names(launcher), refusal)
         print("BUILT " + ",".join(kernel_names(launcher)), flush=True)
         count += 1
-    assert count, (name, args)
+    assert count or name in SURVIVORS_GROUPS, (name, args)
 
 
 @pytest.mark.parametrize("arch", IMPLEMENTED_ARCHS)
@@ -263,7 +372,9 @@ def test_every_deployed_build_compiles_on_each_target(arch, group):
         timeout=900,
     )
     built = [line for line in out.stdout.splitlines() if line.startswith("BUILT ")]
-    assert out.returncode == 0 and built, out.stderr[-4000:]
+    assert out.returncode == 0, out.stderr[-4000:]
+    is_built = group[0] not in SURVIVORS_GROUPS or arch in SURVIVORS_ARCHS
+    assert bool(built) == is_built, (arch, group, built)
 
 
 if __name__ == "__main__":

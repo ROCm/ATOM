@@ -16,7 +16,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from atom.mono.device.ops import (
-    LaneAddr,
+    LaneTableAddr,
     ballot,
     bf16_pair,
     memrealtime,
@@ -168,11 +168,11 @@ class Addr:
         return self.offset + nbytes
 
     def read_base(self):
-        """This address with a lane-table base (``LaneAddr``) read here into
-        SGPRs, before a branch whose accesses would otherwise read a table
+        """This address with a lane-table base (``LaneTableAddr``) read here
+        into SGPRs, before a branch whose accesses would otherwise read a table
         written over under the branch's partial exec mask (the mono LM
         head's fans)."""
-        if const_expr(isinstance(self.base, LaneAddr)):
+        if const_expr(isinstance(self.base, LaneTableAddr)):
             return replace(self, base=self.base.address())
         return self
 
@@ -351,15 +351,21 @@ class Mailbox:
         (values, its result)."""
         if const_expr(between is not None and self.diag is None):
             return _spin_first(load_all, pending, between)
-        if const_expr(self.diag is None):
-            v = _spin(load_all, pending)
-        else:
-            rid = self.region_ids.get(a.region, -1)
-            # the record names the wait by the static tag (``static_tag``)
-            v = _spin_bounded(load_all, pending, self.diag, rid, index, self.static_tag)
+        v = self.intrinsic_spin(a, index, load_all, pending)
         if const_expr(between is not None):
             return v, between()
         return v
+
+    def intrinsic_spin(self, a, index, load_all, pending):
+        """``spin`` without ``between`` (whose first pass ``_spin_first``
+        holds apart by an asm): the wait alone -> the values; ``spin`` waits
+        by it. The lossless sampling's kernels take it, so none of them reads
+        ``spin``."""
+        if const_expr(self.diag is None):
+            return _spin(load_all, pending)
+        rid = self.region_ids.get(a.region, -1)
+        # the record names the wait by the static tag (``static_tag``)
+        return _spin_bounded(load_all, pending, self.diag, rid, index, self.static_tag)
 
     def poll_coded(self, specs):
         """``poll`` of ``specs`` in one batch, pairs ``put_coded`` stored: stale
@@ -508,27 +514,36 @@ class Mailbox:
         v = self.spin(specs[0][0], specs[0][1], load_all, pending)
         return [(v[2 * k], v[2 * k + 1]) for k in range(len(specs))]
 
-    def each_lane_poll(self, a, index, live):
+    def each_lane_poll(self, a, index, live, pairs=1):
         """Up to a wave's lanes' worth of mailboxes awaited as one, for the
-        caller's own wait: each lane's pair ``index`` (traced, the lane's own)
-        of region ``a``, one load a lane, pending while a lane where ``live``
-        holds lacks this launch's tag (a ballot, so the wait is the wave's
-        whatever the count); a lane not ``live`` loads its pair, never waited
-        on. Nothing a mailbox stays in scalar registers, as ``poll``'s specs
-        do. -> ``(load_all, pending)``, the caller's to spin on: ``load_all()``
-        loads the lane's pair, ``pending(pair)`` says whether to load again."""
+        caller's own wait: each lane's ``pairs`` pairs (1 or 2) from pair
+        ``index`` (traced, the lane's own) of region ``a``, one load a lane,
+        pending while a lane where ``live`` holds lacks this launch's tag in
+        any of them (a ballot, so the wait is the wave's whatever the
+        count); a lane not ``live`` loads its pairs, never waited on.
+        Nothing a mailbox stays in scalar registers, as ``poll``'s specs do.
+        -> ``(load_all, pending)``, the caller's to spin on: ``load_all()``
+        loads the lane's pairs, ``pending(pairs)`` says whether to load
+        again."""
         base = self._noted(a, "poll")
-        at, cm, tag = _pair_word(a, index), a.cache_modifier, self.tag
+        at, cm, tag = _pair_word(a, index, pairs), a.cache_modifier, self.tag
 
         def load_all():
             return fx.Vector(
                 bo.buffer_load(
-                    rsrc(base), at, vec_width=2, dtype=T.i32, cache_modifier=cm
+                    rsrc(base),
+                    at,
+                    vec_width=2 * pairs,
+                    dtype=T.i32,
+                    cache_modifier=cm,
                 )
             )
 
         def pending(v):
-            return ballot((v[1] != tag) & live) != 0
+            stale = v[1] != tag
+            for e in range_constexpr(3, 2 * pairs, 2):
+                stale = stale | (v[e] != tag)
+            return ballot(stale & live) != 0
 
         return load_all, pending
 

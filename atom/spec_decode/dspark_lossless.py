@@ -16,14 +16,15 @@ import logging
 import torch
 from aiter.dist.parallel_state import get_tp_group
 from aiter.jit.utils.chip_info import get_gfx_runtime
-
 from atom.distributed.pcp_utils import get_pcp_world_size
 from atom.kv_transfer.disaggregation import kv_config_has_producer
 from atom.model_ops.rejection_sampler import VerifySampling
 from atom.model_ops.sampler import AITER_TOPK_TOPP_AVAILABLE
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
-    dspark_markov_sample_work,
     sampled_weights_unsupported,
+)
+from atom.model_ops.spec_sampling.draft.markov_sample_plan import (
+    dspark_markov_sample_work,
 )
 from atom.model_ops.spec_sampling.draft.race_sample import (
     RACE_ARCHS,
@@ -422,7 +423,17 @@ class DSparkLossless:
         shard = model.lossless_sample_shard()
         self.ids_agree = shard is not None
         # The draft's own work: the verify reads q from the store, not from it.
-        args = (self, drafter.config.max_num_seqs, vocab_size, drafter.device)
+        # Sized for the tables and the logits' dtype `sample_block` hands the op.
+        head = model.markov_head
+        args = (
+            self,
+            drafter.config.max_num_seqs,
+            vocab_size,
+            head.markov_w1.weight,
+            head.markov_w2.weight,
+            drafter.config.torch_dtype,
+            drafter.device,
+        )
         if shard is None:
             work = dspark_markov_sample_work(*args)
         else:

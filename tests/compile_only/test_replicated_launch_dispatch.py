@@ -38,7 +38,7 @@ def test_the_tp_launch_takes_the_build_and_regions_its_switch_says(
     `REPLICATED_MAX_TOKENS` the owner launch whatever it says."""
     from types import SimpleNamespace
 
-    from atom.model_ops.spec_sampling.draft import dspark_markov_sample as dms
+    from atom.model_ops.spec_sampling.draft import markov_sample_plan as dms
     from atom.model_ops.spec_sampling.draft import sample_peer_buffer as spb
 
     if env is None:

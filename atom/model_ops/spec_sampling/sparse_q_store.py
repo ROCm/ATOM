@@ -53,12 +53,24 @@ def q_or_zero_if_invalid(prob):
     return ((prob >= 0.0) & (prob <= 1.0)).select(prob, type(prob)(0.0))
 
 
+def word_runs(count: int):
+    """``(first, words)`` of ``count`` consecutive words moved in accesses of
+    4, 2 and 1 words: a thread's share of a q row or of a pending record's
+    logits, read (`q_words`) or stored (the renorm's pending queue)."""
+    e = 0
+    while e < count:
+        words = 4 if count - e >= 4 else (2 if count - e >= 2 else 1)
+        yield e, words
+        e += words
+
+
 def q_words(ptr, first, q_entries_per_thread: int, nbytes=None, ragged: bool = False):
-    """``q_entries_per_thread`` consecutive words of a store's tensor from
-    word ``first``, as a verify kernel reads a q row's share (``nbytes`` the
-    resource's bytes, reads past it 0; None: unbounded), in loads of 4, 2 and
-    1 words. ``ragged``: the share may run past the resource's end, so a word
-    a load, each past it 0 and each before it read."""
+    """``q_entries_per_thread`` consecutive words from word ``first``, as a
+    verify kernel reads a thread's share of a q row or of a pending record's
+    logits (``nbytes`` the resource's bytes, reads past it 0; None:
+    unbounded), in loads of 4, 2 and 1 words (`word_runs`). ``ragged``: the
+    share may run past the resource's end, so a word a load, each past it 0
+    and each before it read."""
     r = rsrc(ptr, nbytes)
     if const_expr(ragged):
         return [
@@ -66,13 +78,7 @@ def q_words(ptr, first, q_entries_per_thread: int, nbytes=None, ragged: bool = F
             for e in range_constexpr(q_entries_per_thread)
         ]
     words = []
-    e = 0
-    while e < q_entries_per_thread:
-        words_per_load = (
-            4
-            if q_entries_per_thread - e >= 4
-            else (2 if q_entries_per_thread - e >= 2 else 1)
-        )
+    for e, words_per_load in word_runs(q_entries_per_thread):
         word_offset = first if e == 0 else first + e
         v = bo.buffer_load(r, word_offset, vec_width=words_per_load, dtype=T.i32)
         if const_expr(words_per_load == 1):
@@ -80,7 +86,6 @@ def q_words(ptr, first, q_entries_per_thread: int, nbytes=None, ragged: bool = F
         else:
             v = fx.Vector(v)
             words += [Int32(v[k]) for k in range_constexpr(words_per_load)]
-        e += words_per_load
     return words
 
 

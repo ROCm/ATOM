@@ -90,13 +90,13 @@ from atom.model_ops.spec_sampling.hand_off import (
     ACROSS_LAUNCHES,
     WITHIN_LAUNCH,
     HandOffAccess,
+    load_hand_off,
     store_hand_off,
 )
 from atom.model_ops.spec_sampling.verify.layout import Region
 from atom.mono.device.ops import (
     ballot,
     keep_issued,
-    ld_dev,
     ld_f32,
     ld_i32,
     popcount,
@@ -248,19 +248,20 @@ def load_pending_i32(access: HandOffAccess, ptr, i):
     the launch stored (`store_pending`) at device scope, past this XCD's L2,
     which may hold the word from an earlier launch."""
     if _within_launch(access):
-        return Int32(ld_dev(ptr, i))
+        return Int32(load_hand_off(access, rsrc(ptr), i, 1))
     return ld_i32(ptr, i)
 
 
 def load_pending_f32(access: HandOffAccess, ptr, i):
     """`load_pending_i32` of an fp32 word."""
     if _within_launch(access):
-        return Int32(ld_dev(ptr, i)).bitcast(Float32)
+        return Int32(load_hand_off(access, rsrc(ptr), i, 1)).bitcast(Float32)
     return ld_f32(ptr, i)
 
 
 def store_pending(access: HandOffAccess, v, ptr, i):
-    """Word ``i`` of a hand-off written as ``access`` says."""
+    """Word ``i`` of a hand-off written as ``access`` says (``v`` a vector:
+    its words from ``i`` on)."""
     if _within_launch(access):
         store_hand_off(access, v, rsrc(ptr), i)
     else:
@@ -364,9 +365,9 @@ def add_unfinished_slots(num_unfinished_slots, request, num_slots, tid, flag):
 def load_taken_count(sync):
     """The launch's take count (`TAKEN_COUNT_WORD` of the sync set at device
     address ``sync``): the tickets taken so far, every one of them a CTA's
-    running unit (`pending_floor_helper_ctas`). Read at device scope, issued
-    where called."""
-    return Int32(ld_dev(sync, TAKEN_COUNT_WORD))
+    running unit (`pending_floor_helper_ctas`). Read as a hand-off of the
+    launch (`WITHIN_LAUNCH`), issued where called."""
+    return Int32(load_hand_off(WITHIN_LAUNCH, rsrc(sync), TAKEN_COUNT_WORD, 1))
 
 
 @traced
