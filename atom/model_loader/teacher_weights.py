@@ -23,12 +23,24 @@ def load_native_v4_weights(model_dir: str):
             raise ValueError(f"Native V4 engine does not load checkpoint shard {shard}")
 
     names = ("head.weight", "embed.weight", "norm.weight")
-    tensors = []
     for name in names:
         if name not in weight_map:
             raise ValueError(
                 f"Native V4 teacher checkpoint {model_dir} is missing {name}"
             )
-        with safe_open(root / weight_map[name], framework="pt", device="cpu") as shard:
-            tensors.append(shard.get_tensor(name))
-    return tuple(tensors)
+
+    # The native engine loads every key in a selected shard, even unindexed
+    # keys. Both the bare and model-prefixed spellings write the same parameter.
+    mapped = {"model." + name for name in names}
+    tensors = {}
+    for path in sorted(engine_shards):
+        with safe_open(path, framework="pt", device="cpu") as shard:
+            for key in shard.keys():
+                if key in mapped or (key in names and path != root / weight_map[key]):
+                    raise ValueError(f"Competing native V4 teacher weight {key} in {path}")
+                if key in names:
+                    tensors[key] = shard.get_tensor(key)
+    for name in names:
+        if name not in tensors:
+            raise ValueError(f"Native V4 shard {weight_map[name]} is missing {name}")
+    return tuple(tensors[name] for name in names)

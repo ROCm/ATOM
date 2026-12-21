@@ -158,6 +158,38 @@ def _layer_stack(layer_type, num_layers):
     return model
 
 
+@pytest.mark.parametrize("name", ["head.weight", "embed.weight", "norm.weight"])
+@pytest.mark.parametrize("prefixed", [True, False])
+def test_v4_teacher_refuses_competing_engine_weights(load, tmp_path, name, prefixed):
+    import json
+    from safetensors.torch import save_file
+
+    model = load("atom.models.deepseek_v4").DeepseekV4ForCausalLM
+    iterator = load("atom.model_loader.weight_iterator").safetensors_weights_iterator
+    read = load("atom.model_loader.teacher_weights").load_native_v4_weights
+    native = {
+        key: torch.ones(1) for key in ("head.weight", "embed.weight", "norm.weight")
+    }
+    alternate = "model." + name if prefixed else name
+    save_file(native, tmp_path / "a.safetensors")
+    save_file(
+        {alternate: torch.zeros(1), "marker": torch.ones(1)}, tmp_path / "b.safetensors"
+    )
+    # The index names both shards but omits the duplicate physical tensor.
+    index = dict.fromkeys(native, "a.safetensors") | {"marker": "b.safetensors"}
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": index})
+    )
+    writes = [
+        tensor.item()
+        for key, tensor in model.weights_mapper.apply(iterator(str(tmp_path)))
+        if key == "model." + name
+    ]
+    assert sorted(writes) == [0, 1]
+    with pytest.raises(ValueError, match="Competing native V4 teacher weight"):
+        read(str(tmp_path))
+
+
 def test_hook_export_bypasses_warm_bytecode_only_for_extraction(
     load, export, monkeypatch
 ):
@@ -180,9 +212,9 @@ def test_hook_export_bypasses_warm_bytecode_only_for_extraction(
     backbone = Backbone(atom_config=config)
 
     class Model(torch.nn.Module):
-        prefill_for_hidden_state_export = load(
-            "atom.models.deepseek_v4"
-        ).DeepseekV4ForCausalLM.prefill_for_hidden_state_export
+        v4 = load("atom.models.deepseek_v4").DeepseekV4ForCausalLM
+        get_hidden_state_prefill_exporter = v4.get_hidden_state_prefill_exporter
+        prefill_for_hidden_state_export = v4.prefill_for_hidden_state_export
 
         def export_last_hidden_states(self, rows):
             return rows
@@ -218,12 +250,12 @@ def test_hook_export_bypasses_warm_bytecode_only_for_extraction(
 @pytest.mark.parametrize(
     ("tbo", "pcp", "graph"), [(True, 1, False), (False, 2, False), (False, 1, True)]
 )
-def test_v4_capture_checks_prefill_before_store(rollout, monkeypatch, tbo, pcp, graph):
-    class Model(torch.nn.Module):
-        def prefill_for_hidden_state_export(self, forward_model, ids, pos):
-            raise AssertionError("not reached")
-
-    runner = _runner(rollout, Model())
+def test_v4_capture_checks_prefill_before_store(
+    load, rollout, monkeypatch, tbo, pcp, graph
+):
+    v4 = load("atom.models.deepseek_v4").DeepseekV4ForCausalLM
+    runner = _runner(rollout, v4.__new__(v4))
+    torch.nn.Module.__init__(runner.model)
     runner.config.enable_tbo = tbo
     runner.config.prefill_context_parallel_size = pcp
     runner.prefill_token_graphs = lambda: graph

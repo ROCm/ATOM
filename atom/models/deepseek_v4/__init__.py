@@ -4281,6 +4281,20 @@ class DeepseekV4ForCausalLM(nn.Module):
                     h = h[:n_global]
         return h
 
+    def get_hidden_state_prefill_exporter(self, config, prefill_token_graphs):
+        """Select the native V4 teacher's eager, whole-batch capture path."""
+        if config.enable_tbo or config.prefill_context_parallel_size > 1:
+            raise ValueError(
+                "Native V4 teacher export requires unsplit prefill rows: "
+                "disable TBO and use prefill_context_parallel_size=1"
+            )
+        if prefill_token_graphs:
+            raise ValueError(
+                "Native V4 teacher export requires live layer hooks: "
+                "disable prefill token graph replay"
+            )
+        return self.prefill_for_hidden_state_export
+
     def prefill_for_hidden_state_export(self, forward_model, input_ids, positions):
         """Run the wrapper's prefill with live layer hooks, even after compile warmup."""
         backbone = self.model

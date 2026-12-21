@@ -354,18 +354,11 @@ class RLHFModelRunner(
                 f"{self.label}: hidden-state export reads every prefill row; "
                 "launch with --no-decoder-swa-bounded-replay"
             )
-        self._prefill_export = self._find_model_attr("prefill_for_hidden_state_export")
-        if self._prefill_export is not None:
-            if self.config.enable_tbo or self.config.prefill_context_parallel_size > 1:
-                raise ValueError(
-                    "Native V4 teacher export requires unsplit prefill rows: "
-                    "disable TBO and use prefill_context_parallel_size=1"
-                )
-            if self.prefill_token_graphs():
-                raise ValueError(
-                    "Native V4 teacher export requires live layer hooks: "
-                    "disable prefill token graph replay"
-                )
+        get_exporter = self._find_model_attr("get_hidden_state_prefill_exporter")
+        self._prefill_export = (
+            get_exporter(self.config, self.prefill_token_graphs())
+            if get_exporter is not None else None
+        )
         self._aux_layer_ids = set(aux_layer_ids)
         self._mooncake_store = self._build_hidden_state_store(mooncake_config)
         self._extract_mode = True
