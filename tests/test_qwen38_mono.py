@@ -13,6 +13,7 @@ import pytest
 import torch
 from qwen38_mono_helpers import _fwd, _qsa
 
+from atom.model_ops.attentions.gdn_attn import GDNStateMixin
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import dispatch, step_meta
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
@@ -104,6 +105,36 @@ def native(monkeypatch):
     monkeypatch.setenv("ATOM_ENABLE_REPLAYSSM", "0")
     monkeypatch.setenv("ATOM_GDN_SSM_DTYPE", "fp32")
     monkeypatch.delenv("ATOM_QSA_DRAFT_KV_BF16", raising=False)
+
+
+def _qwen35_gdn_builder(checkpoint_dtype):
+    builder = object.__new__(GDNStateMixin)
+    builder.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            torch_dtype=torch.bfloat16,
+            hf_config=SimpleNamespace(
+                model_type="qwen3_5_text",
+                mamba_ssm_dtype=checkpoint_dtype,
+            ),
+        )
+    )
+    return builder
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_dtype", "expected"),
+    [("float32", torch.float32), ("bfloat16", torch.bfloat16)],
+)
+def test_qwen35_gdn_state_dtype_follows_checkpoint(checkpoint_dtype, expected):
+    assert _qwen35_gdn_builder(checkpoint_dtype)._state_dtypes() == (
+        torch.bfloat16,
+        expected,
+    )
+
+
+def test_qwen35_gdn_state_dtype_rejects_unknown_name():
+    with pytest.raises(ValueError, match="mamba_ssm_dtype"):
+        _qwen35_gdn_builder("float16")._state_dtypes()
 
 
 @pytest.mark.parametrize("replayssm", ["0", "1", None])

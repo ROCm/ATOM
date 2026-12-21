@@ -165,6 +165,22 @@ class BaseWorker(ABC):
         self.rank = rank
         self.world_size = world_size
         self.config: dict[str, Any] = dict(config or {})
+        vocab_size = int(
+            get_nested_config(
+                self.config,
+                "policy",
+                "training",
+                "sampled_logprob_vocab_size",
+                default=0,
+            )
+            or 0
+        )
+        if vocab_size > 0:
+            from atomrl.engine.training.packing import (
+                configure_sampled_logprob_vocab,
+            )
+
+            configure_sampled_logprob_vocab(vocab_size)
         self._log = logging.getLogger(
             f"{self.__class__.__module__}.{self.__class__.__name__}"
         )

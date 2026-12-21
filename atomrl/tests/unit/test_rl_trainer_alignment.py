@@ -4,12 +4,10 @@
 
 from __future__ import annotations
 
-import ast
 import inspect
 import logging
 import math
 import sys
-import textwrap
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -26,6 +24,38 @@ except ModuleNotFoundError:
 from atomrl.trainer import rl_trainer
 from atomrl.trainer.option_paths import check_setup, refuse_unhonoured
 from atomrl.trainer.rl_trainer import RLTrainer
+
+
+def test_configure_tokenizer_propagates_sampled_logprob_vocab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from atomrl.engine.training import packing
+
+    class Tokenizer:
+        pad_token = None
+        pad_token_id = None
+        eos_token = "<eos>"
+        eos_token_id = 1
+        padding_side = "right"
+
+        def __len__(self):
+            return 248077
+
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(training=SimpleNamespace(sampled_logprob_vocab_size=0))
+    )
+    monkeypatch.delenv("ATOMRL_TRAIN_VOCAB_MASK", raising=False)
+    packing.reset_env_cache()
+    try:
+        trainer._configure_tokenizer(Tokenizer())
+
+        assert trainer._tokenizer.pad_token == "<eos>"
+        assert trainer._tokenizer.padding_side == "left"
+        assert trainer.config.policy.training.sampled_logprob_vocab_size == 248077
+        assert packing._consistency_env() == (False, 248077)
+    finally:
+        packing.reset_env_cache()
 
 
 def _cleanup_trainer(**overrides) -> RLTrainer:

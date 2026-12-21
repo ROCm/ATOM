@@ -21,6 +21,7 @@ from atomrl.core.config import (
     RayControllerConfig,
     RayWorkerRoleConfig,
     SpecDistillConfig,
+    TrainingConfig,
     WeightSyncConfig,
 )
 from atomrl.core.config import MegatronConfig as CoreMegatronConfig
@@ -84,6 +85,16 @@ def test_default_config() -> None:
     assert cfg.logger.wandb_enabled is False
     assert cfg.assembly.training_backend == "fsdp2"
     assert cfg.assembly.inference_backend == "atom"
+
+
+def test_training_sampled_logprob_vocab_size_defaults_to_auto() -> None:
+    assert TrainingConfig().sampled_logprob_vocab_size == 0
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5])
+def test_training_sampled_logprob_vocab_size_rejects_invalid_values(value) -> None:
+    with pytest.raises(ValueError, match="sampled_logprob_vocab_size"):
+        TrainingConfig(sampled_logprob_vocab_size=value)
 
 
 def test_policy_draft_defaults() -> None:

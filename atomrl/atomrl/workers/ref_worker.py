@@ -13,6 +13,7 @@ import torch
 
 from atomrl.core.protocol import DataProto
 from atomrl.engine.training.fsdp_backend import FSDP2Backend
+from atomrl.engine.training.packing import sampled_token_log_softmax
 from atomrl.insight.api.markers import stage_marker
 from atomrl.insight.api.stages import STAGE_REF
 from atomrl.workers.base_worker import BaseWorker, get_nested_config
@@ -61,7 +62,7 @@ class RefPolicyWorker(BaseWorker):
         input_ids = batch["input_ids"].to(self._device)
         with torch.no_grad():
             logits = self._model(input_ids)
-            log_probs = torch.log_softmax(logits[:, :-1], dim=-1)
+            log_probs = sampled_token_log_softmax(logits[:, :-1])
             targets = input_ids[:, 1:]
             token_log_probs = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
 

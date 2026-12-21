@@ -233,6 +233,45 @@ def reset_env_cache() -> None:
     _consistency_env.cache_clear()
 
 
+def configure_sampled_logprob_vocab(vocab_size: int) -> None:
+    """Configure the real vocabulary used by sampled-token log-prob scoring."""
+    if (
+        isinstance(vocab_size, bool)
+        or not isinstance(vocab_size, int)
+        or vocab_size <= 0
+    ):
+        raise ValueError("sampled logprob vocabulary must be a positive integer")
+    os.environ["ATOMRL_TRAIN_VOCAB_MASK"] = str(vocab_size)
+    reset_env_cache()
+
+
+def _sampled_logprob_settings(logits_width: int) -> tuple[bool, int, bool]:
+    consistent, vocab_mask = _consistency_env()
+    if vocab_mask < 0 or vocab_mask > logits_width:
+        raise ValueError(
+            f"sampled logprob vocabulary {vocab_mask} exceeds logits width "
+            f"{logits_width}"
+        )
+    use_masked_scoring = 0 < vocab_mask < logits_width
+    return consistent, vocab_mask if use_masked_scoring else 0, use_masked_scoring
+
+
+def sampled_token_log_softmax(
+    logits: torch.Tensor, *, temperature: float = 1.0
+) -> torch.Tensor:
+    """Log-softmax with the same precision and effective vocabulary as rollout."""
+    consistent, vocab_mask, use_masked_scoring = _sampled_logprob_settings(
+        logits.shape[-1]
+    )
+    values = logits.float() if consistent or use_masked_scoring else logits
+    if temperature != 1.0:
+        values = values / temperature
+    if use_masked_scoring:
+        values = values.clone()
+        values[..., vocab_mask:] = float("-inf")
+    return F.log_softmax(values, dim=-1)
+
+
 def packed_token_log_probs(
     logits: torch.Tensor,
     packed_ids: torch.Tensor,
@@ -281,11 +320,9 @@ def packed_token_log_probs(
     # rows on Qwen3-8B). The fused cross-entropy rounds about 1e-6 away from that
     # and keeps the tail in its denominator, so consistency runs take the
     # chunked float32 path with the same mask.
-    consistent, vocab_mask = _consistency_env()
-    if not consistent or vocab_mask >= logits.shape[-1]:
-        vocab_mask = 0
+    consistent, _, use_masked_scoring = _sampled_logprob_settings(logits.shape[-1])
 
-    if logits.is_cuda and not consistent:
+    if logits.is_cuda and not consistent and not use_masked_scoring:
         # Fused path: AITER's Triton cross-entropy over the full (total_tokens, V)
         # buffer, the same kernel Lumen's vocab-parallel loss uses. The forward
         # computes the loss and writes dlogits into its input in place, so the
@@ -328,13 +365,7 @@ def packed_token_log_probs(
     for start in range(0, shifted_logits.shape[0], chunk_size):
         end = min(start + chunk_size, shifted_logits.shape[0])
         z = shifted_logits[start:end]
-        if consistent:
-            z = z.float()
-        if temperature != 1.0:
-            z = z / temperature
-        if vocab_mask:
-            z[..., vocab_mask:] = float("-inf")
-        row_lp = F.log_softmax(z, dim=-1)
+        row_lp = sampled_token_log_softmax(z, temperature=temperature)
         lp_parts.append(row_lp.gather(-1, shifted_targets[start:end]).squeeze(-1))
     return torch.cat(lp_parts, dim=0).float()  # (total - B,)
 

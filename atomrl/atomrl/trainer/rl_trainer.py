@@ -682,6 +682,31 @@ class RLTrainer:
             f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
         )
 
+    def _configure_tokenizer(self, tokenizer: Any) -> None:
+        """Install the tokenizer and align trainer scoring to its real vocabulary."""
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "left"
+        vocab_size = len(tokenizer)
+        configured = int(
+            getattr(
+                self.config.policy.training,
+                "sampled_logprob_vocab_size",
+                0,
+            )
+            or 0
+        )
+        if configured not in (0, vocab_size):
+            raise ValueError(
+                "policy.training.sampled_logprob_vocab_size="
+                f"{configured} does not match tokenizer vocabulary {vocab_size}"
+            )
+        self.config.policy.training.sampled_logprob_vocab_size = vocab_size
+        from atomrl.engine.training.packing import configure_sampled_logprob_vocab
+
+        configure_sampled_logprob_vocab(vocab_size)
+        self._tokenizer = tokenizer
+
     def setup(self) -> None:
         """Initialize models, optimizer, dataset, and algorithm."""
         check_setup(self.config, self._trainer_path)
@@ -803,12 +828,9 @@ class RLTrainer:
 
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        self._tokenizer = AutoTokenizer.from_pretrained(
-            model_name, trust_remote_code=True
+        self._configure_tokenizer(
+            AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
         )
-        if self._tokenizer.pad_token is None:
-            self._tokenizer.pad_token = self._tokenizer.eos_token
-        self._tokenizer.padding_side = "left"
 
         kl_coeff = 0.0
         algo_name = self.config.algorithm.name.lower()
@@ -2597,6 +2619,11 @@ class RLTrainer:
         self._world_size = 1
 
         model_name = self.config.policy.model_name
+        from transformers import AutoTokenizer
+
+        self._configure_tokenizer(
+            AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+        )
         cfg_dict = self._to_plain_dict(self.config)
         default_workers = max(
             1, self.config.cluster.num_nodes * self.config.cluster.gpus_per_node
@@ -2786,15 +2813,6 @@ class RLTrainer:
                 "engine, and datasets"
             )
             return
-
-        from transformers import AutoTokenizer
-
-        self._tokenizer = AutoTokenizer.from_pretrained(
-            model_name, trust_remote_code=True
-        )
-        if self._tokenizer.pad_token is None:
-            self._tokenizer.pad_token = self._tokenizer.eos_token
-        self._tokenizer.padding_side = "left"
 
         vcfg = self.config.policy.generation.vllm_cfg
         atom_cfg = self.config.policy.generation.atom_cfg

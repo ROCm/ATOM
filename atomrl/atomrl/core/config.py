@@ -420,6 +420,9 @@ class VLLMConfig:
 class TrainingConfig:
     megatron_cfg: MegatronConfig = field(default_factory=MegatronConfig)
     fsdp_cfg: dict | None = None
+    # Real tokenizer vocabulary used to normalize sampled-token log-probabilities.
+    # 0 means derive it from the policy tokenizer before workers are launched.
+    sampled_logprob_vocab_size: int = 0
     # Compute (forward/backward) dtype used by FSDP2 MixedPrecisionPolicy
     # param_dtype. The optimizer ALWAYS keeps FP32 master weights + Adam
     # moments regardless of this value, so small updates (lr ~1e-6) are not
@@ -432,6 +435,16 @@ class TrainingConfig:
     max_memory_fraction: float | None = None
 
     def __post_init__(self) -> None:
+        vocab_size = self.sampled_logprob_vocab_size
+        if (
+            isinstance(vocab_size, bool)
+            or not isinstance(vocab_size, int)
+            or vocab_size < 0
+        ):
+            raise ValueError(
+                "policy.training.sampled_logprob_vocab_size must be a "
+                "non-negative integer"
+            )
         frac = self.max_memory_fraction
         if frac is not None and not 0.0 < float(frac) <= 1.0:
             raise ValueError(

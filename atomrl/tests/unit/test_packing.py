@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from atomrl.engine.training import packing
 from atomrl.engine.training.packing import (
     PackingContext,
     clear_packing_context,
@@ -171,6 +172,39 @@ class TestPackedTokenLogProbs:
                 atol=1e-6,
                 msg=f"Sequence {i} log_probs mismatch",
             )
+
+    def test_vocab_mask_applies_without_full_consistency(self, monkeypatch):
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+        packing.reset_env_cache()
+        try:
+            logits = torch.zeros(3, 8)
+            logits[:, 5:] = 20
+            ids = torch.tensor([0, 1, 2])
+            cu = torch.tensor([0, 3], dtype=torch.int32)
+
+            got = packed_token_log_probs(logits, ids, cu)
+            expected = torch.log_softmax(logits[:2, :5].float(), -1)[
+                torch.arange(2), ids[1:]
+            ]
+
+            torch.testing.assert_close(got, expected)
+        finally:
+            packing.reset_env_cache()
+
+    def test_vocab_mask_rejects_size_larger_than_logits(self, monkeypatch):
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "9")
+        packing.reset_env_cache()
+        try:
+            with pytest.raises(ValueError, match="vocabulary"):
+                packed_token_log_probs(
+                    torch.zeros(3, 8),
+                    torch.tensor([0, 1, 2]),
+                    torch.tensor([0, 3], dtype=torch.int32),
+                )
+        finally:
+            packing.reset_env_cache()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="fused path needs a GPU")

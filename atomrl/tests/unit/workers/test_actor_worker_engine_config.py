@@ -20,7 +20,25 @@ except ModuleNotFoundError:
     )
 
 from atomrl.core.protocol import DataProto
+from atomrl.engine.training import packing
 from atomrl.workers.actor_worker import AtomActorWorker
+
+
+def test_actor_worker_propagates_sampled_logprob_vocab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ATOMRL_TRAIN_VOCAB_MASK", raising=False)
+    packing.reset_env_cache()
+    try:
+        AtomActorWorker(
+            rank=0,
+            world_size=1,
+            config={"policy": {"training": {"sampled_logprob_vocab_size": 248077}}},
+        )
+
+        assert packing._consistency_env() == (False, 248077)
+    finally:
+        packing.reset_env_cache()
 
 
 def _mock_checkpoint_control_group(monkeypatch) -> object:
