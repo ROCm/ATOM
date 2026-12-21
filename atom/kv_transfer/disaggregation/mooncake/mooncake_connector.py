@@ -1306,6 +1306,9 @@ class _UnpulledSends:
     abort_requested: set = field(default_factory=set)
     # Retired transfers, oldest first; their late write requests are refused.
     retired: OrderedDict = field(default_factory=OrderedDict)
+    # A lower bound on min(idle_since): until it is a timeout old, no source
+    # can be due, so a sweep with no abort queued returns without a scan.
+    oldest: float = float("inf")
 
 
 def _pack_unit_layout(pages) -> bytes | None:
@@ -2331,9 +2334,11 @@ class MooncakeConnector(KVConnectorBase):
         now = time.monotonic()
         with self._completed_prefills_cv:
             self._completed_prefills.update(entries)
-            idle_since = self._unpulled.idle_since
+            state = self._unpulled
             for req_id in entries:
-                idle_since[req_id] = now
+                state.idle_since[req_id] = now
+            if entries:
+                state.oldest = min(state.oldest, now)
             self._completed_prefills_cv.notify_all()
 
     @property
@@ -2363,7 +2368,9 @@ class MooncakeConnector(KVConnectorBase):
             else:
                 state.active.pop(transfer_id, None)
             if transfer_id in state.idle_since:
-                state.idle_since[transfer_id] = time.monotonic()
+                now = time.monotonic()
+                state.idle_since[transfer_id] = now
+                state.oldest = min(state.oldest, now)
 
     def _expire_unpulled_sends(self, now: float | None = None) -> list[TransferId]:
         """Retire finished sources no write runs for: aborted ones at once, the
@@ -2381,6 +2388,10 @@ class MooncakeConnector(KVConnectorBase):
         such a source at once. That late RDMA only reads the source, and lands
         in the destination of a receive decode has already failed and holds
         (``ATOM_PD_FAILED_WRITE_HOLD_S``), so no live request reads its bytes.
+
+        It runs every producer step and listener poll, so a call with no abort
+        queued and no source a timeout idle returns in O(1) (`oldest`); only a
+        call that may retire something scans the sources.
         """
         if not self.is_producer or getattr(self, "pp_size", 1) != 1:
             return []
@@ -2391,15 +2402,21 @@ class MooncakeConnector(KVConnectorBase):
         now = time.monotonic() if now is None else now
         expired: list[TransferId] = []
         with self._completed_prefills_lock:
+            if not state.abort_requested and (
+                timeout <= 0 or now - state.oldest < timeout
+            ):
+                return []  # nothing aborted, and no source can be idle that long
+            oldest = float("inf")
             for transfer_id, idle_since in list(state.idle_since.items()):
                 if transfer_id not in self._completed_prefills:
                     del state.idle_since[transfer_id]
                     state.abort_requested.discard(transfer_id)
                     continue
                 if state.active.get(transfer_id):
-                    continue
+                    continue  # its write's exit restarts its clock (`_end_send`)
                 aborted = transfer_id in state.abort_requested
                 if not aborted and not (timeout > 0 and now - idle_since >= timeout):
+                    oldest = min(oldest, idle_since)
                     continue
                 expired.append(transfer_id)
                 del state.idle_since[transfer_id]
@@ -2421,6 +2438,7 @@ class MooncakeConnector(KVConnectorBase):
                         "(ATOM_PD_SEND_TIMEOUT_S)"
                     ),
                 )
+            state.oldest = oldest
         if expired:
             with self._transfer_refcount_lock:
                 for transfer_id in expired:

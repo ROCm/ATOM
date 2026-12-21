@@ -177,6 +177,8 @@ class _Rig:
         with self.worker._completed_prefills_lock:
             if seq.id in idle_since:
                 idle_since[seq.id] -= seconds
+                if state is not None and hasattr(state, "oldest"):
+                    state.oldest = min(state.oldest, idle_since[seq.id])
 
     def has_pending_kv_work(self):
         with stubbed_aiter():
