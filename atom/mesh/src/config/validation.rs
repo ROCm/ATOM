@@ -247,6 +247,16 @@ impl ConfigValidator {
                     reason: "Must be a finite number >= 1.0".to_string(),
                 });
             }
+            PolicyConfig::DpSticky {
+                migrate_gap: Some(0),
+                ..
+            } => {
+                return Err(ConfigError::InvalidValue {
+                    field: "dp_sticky_migrate_gap".to_string(),
+                    value: "0".to_string(),
+                    reason: "Must be >= 1 (unset never moves a session)".to_string(),
+                });
+            }
             PolicyConfig::DpSticky { .. } => {}
             PolicyConfig::Agentic {
                 request_token_equivalent: _,
@@ -1155,6 +1165,7 @@ mod tests {
                 request_token_equivalent,
                 rebalance_factor: factor,
                 rebalance_slack,
+                migrate_gap: None,
             })
         };
         assert!(with_factor(None).is_ok());
@@ -1167,6 +1178,32 @@ mod tests {
                 "{bad}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_dp_sticky_migrate_gap() {
+        let with_gap = |migrate_gap| {
+            let PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+                ..
+            } = PolicyConfig::dp_sticky()
+            else {
+                unreachable!()
+            };
+            ConfigValidator::validate_policy(&PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+                migrate_gap,
+            })
+        };
+        assert!(with_gap(None).is_ok());
+        assert!(with_gap(Some(1)).is_ok());
+        assert!(with_gap(Some(4)).is_ok());
+        let error = with_gap(Some(0)).unwrap_err().to_string();
+        assert!(error.contains("dp_sticky_migrate_gap"), "{error}");
     }
 
     #[test]

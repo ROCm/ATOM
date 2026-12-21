@@ -133,6 +133,9 @@ class PluginSchedulerMixin:
 class PluginMPScheduler(PluginSchedulerMixin, LMCacheMPConnectorScheduler):
     """LMCache MP scheduler as the plugin drives it."""
 
+    # vLLM's requests (`SeqView`) carry no ATOM status or leave reason.
+    _supports_defer_decode_save = False
+
     def enforce_transfer_deadlines(self) -> None:
         self._enforce_transfer_deadlines()
 
