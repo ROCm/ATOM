@@ -85,6 +85,8 @@ class StateOffloadTier:
         self._index_failed: set = set()
         # op -> monotonic at submission, for `oldest_store_age_s`.
         self._store_submitted_at: dict = {}
+        # op -> the codec's load count of `op.supersedes` at submission.
+        self._supersede_loads: dict = {}
 
     def _register(self, fut) -> None:
         """Add *fut* to the inflight set and attach a callback that removes it
@@ -128,6 +130,16 @@ class StateOffloadTier:
         that copy. Past `deadline` (monotonic) the codec starts no read of
         them: the engine may have handed them to another request.
         """
+        loads_of = getattr(self.codec, "loads_of", None)
+        if loads_of is not None and op.supersedes >= 0:
+            try:
+                loads = loads_of(op.supersedes)
+            except Exception:  # deliberately blind: `key` can raise; a hint only
+                logger.debug("state offload: loads_of failed", exc_info=True)
+                loads = None
+            if loads is not None:
+                with self._lock:
+                    self._supersede_loads[op] = loads
         with self._lock:
             self._store_submitted_at[op] = monotonic()
         self._register(
@@ -217,14 +229,23 @@ class StateOffloadTier:
                 op.generation,
                 exc_info=True,
             )
-        superseded = int(getattr(op, "supersedes", -1))
-        if stored and superseded >= 0 and superseded != int(op.prefix_hash):
-            demote = getattr(self.codec, "demote", None)
-            if demote is not None:
-                try:
-                    demote(superseded)
-                except Exception:  # deliberately blind: an LRU hint only
-                    logger.debug("state offload: demote failed", exc_info=True)
+        with self._lock:
+            loads_at_submit = self._supersede_loads.pop(op, None)
+        superseded = int(op.supersedes)
+        # The Mooncake Store codecs have no `demote`: that tier retires
+        # superseded images through its own policy (`SupersededImages`).
+        demote = getattr(self.codec, "demote", None)
+        if (
+            stored
+            and demote is not None
+            and loads_at_submit is not None
+            and superseded >= 0
+            and superseded != int(op.prefix_hash)
+        ):
+            try:
+                demote(superseded, loads_at_submit)
+            except Exception:  # deliberately blind: `key` can raise; a hint only
+                logger.debug("state offload: demote failed", exc_info=True)
         # The release here is a backstop for the paths the callback never
         # reached -- a refused allocation never read the units, and a throwing
         # `pack` drained the device first (`StagedTransfer._drain_device`) --

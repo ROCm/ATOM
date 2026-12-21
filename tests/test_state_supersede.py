@@ -60,6 +60,31 @@ class TestIndex:
         assert ix.is_shared(5)
         assert not ix.demote(5)
 
+    def test_hbm_restores_count_as_uses(self):
+        ix = self.index()
+        ix.on_restore(5)  # before the tier holds it
+        ix.note_stored(5)
+        assert not ix.is_shared(5)
+        ix.on_restore(5)
+        assert ix.is_shared(5)
+        assert not ix.demote(5)
+
+    def test_an_hbm_restore_and_a_tier_load_make_it_shared(self):
+        ix = self.index()
+        ix.note_stored(5)
+        ix.on_restore(5)
+        assert ix.request_load("r1", 5)
+        ix.complete_load("r1")
+        assert ix.is_shared(5)
+
+    def test_a_pending_load_is_seen(self):
+        ix = self.index()
+        ix.note_stored(5)
+        assert ix.request_load("r1", 5)
+        assert ix.is_loading(5)
+        ix.complete_load("r1")
+        assert not ix.is_loading(5)
+
     def test_unknown_hash_is_not_demoted(self):
         assert not self.index().demote(99)
 
@@ -116,6 +141,28 @@ class TestCoordinatorNamesTheResumedImage:
         [(op, _units)] = c.store.take_offload_stores(max_inflight=4)
         assert op.supersedes == -1
 
+    def test_a_midstep_image_names_its_source(self):
+        from atom.model_engine.state_pool import StateSlotPool
+
+        c = PagedStateCheckpointCoordinator(
+            BlockPool(20),
+            PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25),
+            enabled=True,
+            readable_midstep=True,
+        )
+        c.attach_midstep_scratch(StateSlotPool(2), 8)
+        c.store._offload_sink = True
+        seq = _seq(1)
+        seq.midstep_anchor_pos = 40
+        c.note_tier_resume(seq, 11)
+        c.publish_midstep(c.reserve_midstep(seq, [(40, 22)]), seq)
+        c.take_checkpoint_ops()
+        c.complete_previous_batch()
+        assert c.store.contains(22)
+        [(op, _units)] = c.store.take_offload_stores(max_inflight=4)
+        assert (op.prefix_hash, op.supersedes) == (22, 11)
+        assert c._scratch_parent == {}
+
     def test_the_resume_is_forgotten_with_the_request(self):
         c = self.coordinator()
         seq = _seq(1)
@@ -168,6 +215,27 @@ class TestTakeStateStoresRetiresTheGrandparent:
         [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
         assert out.supersedes == -1
 
+    def test_a_grandparent_being_loaded_is_kept(self):
+        ix = StateOffloadIndex()
+        for h in (11, 22):
+            ix.note_stored(h)
+        ix.note_parent(22, 11)
+        assert ix.request_load("other", 11)
+        op = StateStoreOperationId(33, 1, supersedes=22)
+        [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
+        assert out.supersedes == -1
+
+    def test_a_grandparent_restored_from_hbm_twice_is_kept(self):
+        ix = StateOffloadIndex()
+        for h in (11, 22):
+            ix.note_stored(h)
+        ix.note_parent(22, 11)
+        ix.on_restore(11)
+        ix.on_restore(11)
+        op = StateStoreOperationId(33, 1, supersedes=22)
+        [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
+        assert out.supersedes == -1
+
     def test_settle_demotes_on_success_only(self):
         ix = StateOffloadIndex(max_cpu_entries=16 + 3)
         for h in (11, 22, 5):
@@ -197,9 +265,11 @@ class _Codec:
         )
 
         self._cache_keys = OrderedDict((k, None) for k in keys)
+        self._loads = {}
         self._cache_lock = threading.Lock()
         self.key = lambda h: h
         self.demote = StateByteCodec.demote.__get__(self)
+        self.loads_of = StateByteCodec.loads_of.__get__(self)
 
 
 def test_codec_demote_moves_the_key_to_the_evict_end():
@@ -209,21 +279,40 @@ def test_codec_demote_moves_the_key_to_the_evict_end():
     assert not codec.demote(9)
 
 
+def test_codec_keeps_an_image_loaded_twice_or_since_submit():
+    codec = _Codec([1, 2, 3])
+    codec._loads[1] = 2
+    assert not codec.demote(1)
+    codec._loads[2] = 1
+    assert not codec.demote(2, loads_at_submit=0)
+    assert codec.demote(2, loads_at_submit=1)
+    assert next(iter(codec._cache_keys)) == 2
+    assert codec.loads_of(2) == 1 and codec.loads_of(9) == 0
+
+
 def test_worker_store_demotes_only_after_a_successful_put():
     from atom.kv_transfer.offload.hybrid.kimi_k3 import state_tier
 
     calls = []
 
     class Codec:
-        ok = True
+        def __init__(self):
+            self.ok = True
+            self.loads = {}
 
         def put(self, h, unit_ids, on_source_released=None, deadline=None):
             if on_source_released:
                 on_source_released()
             return self.ok
 
-        def demote(self, h):
+        def loads_of(self, h):
+            return self.loads.get(h, 0)
+
+        def demote(self, h, loads_at_submit=None):
+            if self.loads.get(h, 0) > (loads_at_submit or 0):
+                return False
             calls.append(h)
+            return True
 
     tier = state_tier.StateOffloadTier.__new__(state_tier.StateOffloadTier)
     import threading
@@ -232,20 +321,32 @@ def test_worker_store_demotes_only_after_a_successful_put():
     tier._staging_budget = threading.BoundedSemaphore(1)
     tier._source_released = set()
     tier._store_submitted_at = {}
+    tier._supersede_loads = {}
     tier._indexed = set()
     tier._index_failed = set()
     tier.codec = Codec()
     orig = state_tier.wait_save_fence
     state_tier.wait_save_fence = lambda ev: None
+
+    def store(op, load_between=False):
+        # What `submit_store` records, then the worker's run of it.
+        tier._supersede_loads[op] = tier.codec.loads_of(op.supersedes)
+        if load_between:
+            tier.codec.loads[op.supersedes] = 1
+        tier._do_store(op, (), None, None)
+
     try:
-        tier._do_store(StateStoreOperationId(33, 1, supersedes=11), (), None, None)
+        store(StateStoreOperationId(33, 1, supersedes=11))
         tier.codec.ok = False
-        tier._do_store(StateStoreOperationId(44, 2, supersedes=22), (), None, None)
+        store(StateStoreOperationId(44, 2, supersedes=22))
         tier.codec.ok = True
-        tier._do_store(StateStoreOperationId(55, 3), (), None, None)
+        store(StateStoreOperationId(55, 3))
+        # Loaded by another request after the engine named it: kept.
+        store(StateStoreOperationId(66, 4, supersedes=12), load_between=True)
     finally:
         state_tier.wait_save_fence = orig
     assert calls == [11]
+    assert tier._supersede_loads == {}
 
 
 def test_an_external_transfer_lease_names_nothing():

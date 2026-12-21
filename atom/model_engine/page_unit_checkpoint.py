@@ -1192,6 +1192,9 @@ class PagedStateCheckpointCoordinator:
         self._max_ops_per_batch = 0
         # Published `(hash, scratch slot)` not yet begun, oldest first.
         self._scratch_queued: list[tuple[int, int]] = []
+        # hash -> the image its publishing request resumed from, for a
+        # queued scratch store (`_tier_parent`); taken when the store begins.
+        self._scratch_parent: dict[int, int] = {}
         # Scratch slots whose store rides the batch built last pass.
         self._scratch_issued: list[int] = []
         # The CPU tier beneath this one, or None. Not a member of
@@ -1300,6 +1303,9 @@ class PagedStateCheckpointCoordinator:
             self._scratch_queued.append((h, slot))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
+                parent = self._tier_parent(seq, h)
+                if parent != -1:
+                    self._scratch_parent[h] = parent
 
     def cancel_midstep(self, reservations: list[tuple]) -> None:
         """Hand back scratch slots whose forward never ran."""
@@ -1314,8 +1320,11 @@ class PagedStateCheckpointCoordinator:
                 self._scratch_queued = queued[i:]
                 return
             op = None
+            parent = self._scratch_parent.pop(h, -1)
             if not self.store.contains_or_pending(h):
                 op = self.store.begin_store(h, slot)
+            if op is not None and parent != -1:
+                self.store.set_tier_supersedes(h, parent)
             if op is None:
                 # Already stored, or no units for it: the scratch holds
                 # nothing anybody will read, and the forward that wrote it has
@@ -1468,12 +1477,18 @@ class PagedStateCheckpointCoordinator:
         """`seq` resumes from the CPU tier's image `h`."""
         self._tier_resumed_from[id(seq)] = int(h)
 
-    def _note_tier_supersedes(self, seq: Sequence, h: int) -> None:
-        """A new image `h` of `seq` supersedes the image `seq` resumed from."""
+    def _tier_parent(self, seq: Sequence, h: int) -> int:
+        """The image (CPU tier, else HBM) `seq` resumed from, which its new
+        image `h` supersedes; -1 for none."""
         sup = self._tier_resumed_from.get(id(seq), -1)
         if sup == -1:
             sup = self._resumed_from.get(id(seq), -1)
-        if sup not in (-1, h):
+        return -1 if sup == h else sup
+
+    def _note_tier_supersedes(self, seq: Sequence, h: int) -> None:
+        """A new image `h` of `seq` supersedes the image `seq` resumed from."""
+        sup = self._tier_parent(seq, h)
+        if sup != -1:
             self.store.set_tier_supersedes(h, sup)
 
     def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:

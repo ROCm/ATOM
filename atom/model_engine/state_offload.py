@@ -33,6 +33,10 @@ _TIER_VERIFIED_MAX_S = 60.0
 _TIER_TOUCH_INTERVAL_S = 0.5
 
 
+#: Images whose resume count `StateOffloadIndex` keeps for `is_shared`.
+_USES_CAP = 1 << 14
+
+
 class StateOffloadIndex:
     """What is believed to be in LMCache, and what is being fetched back.
 
@@ -80,9 +84,11 @@ class StateOffloadIndex:
             margin = max(16, max_cpu_entries // 32)
             self._hash_cap = max(1, min(self._hash_cap, max_cpu_entries - margin))
         self.hashes_evicted = 0
-        # Completed loads per indexed hash: one restored by more than one
-        # request is a shared prefix and is never demoted as superseded.
-        self._loads_by_hash: dict[int, int] = {}
+        # Resumes per image, HBM restores (`on_restore`) and landed tier loads
+        # together, whether or not the tier holds it yet: one resumed by more
+        # than one request is a shared prefix and is never demoted as
+        # superseded. Bounded, oldest use dropped first.
+        self._uses: OrderedDict[int, int] = OrderedDict()
         # hash -> the image its storing request resumed from (bounded by
         # `_hash_cap` plus in-flight stores: trimmed with the hash).
         self._parent: dict[int, int] = {}
@@ -160,7 +166,6 @@ class StateOffloadIndex:
         while len(self._hash_lru) > self._hash_cap:
             old, _ = self._hash_lru.popitem(last=False)
             self.hashes.discard(old)
-            self._loads_by_hash.pop(old, None)
             self._parent.pop(old, None)
             self._drop_touch_state(old)
             self.hashes_evicted += 1
@@ -169,7 +174,6 @@ class StateOffloadIndex:
         """Drop a hash whose load failed, so the next request does not retry."""
         self.hashes.discard(h)
         self._hash_lru.pop(h, None)
-        self._loads_by_hash.pop(h, None)
         self._parent.pop(h, None)
         self._drop_touch_state(h)
         if self.retention is not None:
@@ -187,9 +191,19 @@ class StateOffloadIndex:
         """The image `h`'s storing request resumed from, or -1."""
         return self._parent.get(int(h), -1)
 
+    def _count_use(self, h: int) -> None:
+        h = int(h)
+        self._uses[h] = self._uses.pop(h, 0) + 1
+        while len(self._uses) > _USES_CAP:
+            self._uses.popitem(last=False)
+
     def is_shared(self, h: int) -> bool:
-        """Whether more than one request was restored from `h`."""
-        return self._loads_by_hash.get(int(h), 0) > 1
+        """Whether more than one request resumed from `h` (HBM or tier)."""
+        return self._uses.get(int(h), 0) > 1
+
+    def is_loading(self, h: int) -> bool:
+        """Whether a tier load of `h` is offered and not yet settled."""
+        return int(h) in self.pending_loads.values()
 
     def demote(self, h: int) -> bool:
         """A newer image of the same session landed: make `h` the first this
@@ -375,8 +389,7 @@ class StateOffloadIndex:
             if self.retention is not None:
                 self.retention.load_landed(self, req_id, h)
             self.loads_completed += 1
-            if h in self.hashes:
-                self._loads_by_hash[h] = self._loads_by_hash.get(h, 0) + 1
+            self._count_use(h)
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
             if h in self._hash_lru:
@@ -408,6 +421,7 @@ class StateOffloadIndex:
     def on_restore(self, h: int) -> None:
         """A request resumed from HBM image `h`. Passed on to the tier's
         retention policy, if it has one."""
+        self._count_use(h)
         if self.retention is not None:
             self.retention.restored(self, int(h))
 

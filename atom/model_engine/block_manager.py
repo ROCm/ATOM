@@ -2607,8 +2607,8 @@ class BlockManager:
         # `op.supersedes` arrives as the image this store's request resumed
         # from (its parent). Retire the parent's own parent instead: the
         # parent was just resumed from, which is when HBM demotes its
-        # predecessor too. A retired image other requests also resumed from
-        # stays put.
+        # predecessor too. A retired image other requests also resumed from,
+        # or one a load is still bringing back, stays put.
         index = self.state_offload
         handed = []
         for op, units in out:
@@ -2617,7 +2617,11 @@ class BlockManager:
             if parent >= 0:
                 index.note_parent(int(op.prefix_hash), parent)
                 retire = index.parent_of(parent)
-                if retire in (int(op.prefix_hash), parent) or index.is_shared(retire):
+                if (
+                    retire in (int(op.prefix_hash), parent)
+                    or index.is_shared(retire)
+                    or index.is_loading(retire)
+                ):
                     retire = -1
             if retire != parent:
                 op = replace(op, supersedes=retire)
@@ -2674,7 +2678,7 @@ class BlockManager:
             self.state_offload.stores_completed += 1
             # Demote first, so the trim this store may cause takes the retired
             # image -- as the worker codec did before its put.
-            superseded = int(getattr(op, "supersedes", -1))
+            superseded = int(op.supersedes)
             if superseded >= 0 and superseded != int(op.prefix_hash):
                 self.state_offload.demote(superseded)
             self.state_offload.note_stored(int(op.prefix_hash))
