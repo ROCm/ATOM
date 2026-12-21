@@ -663,6 +663,7 @@ def test_token_byte_table_is_built_once_without_changing_cleanup(cleanup):
             decoder=SimpleNamespace(__getstate__=lambda: b'{"type":"ByteLevel"}')
         ),
         all_special_ids=[],
+        added_tokens_decoder={},
         get_vocab=vocab,
         clean_up_tokenization_spaces=cleanup,
     )

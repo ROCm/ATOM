@@ -46,6 +46,9 @@ class FSDPEngineConfig:
     # Opt-in stub body for tests and offline development: when set, the engine
     # builds _TinyLM with this arch instead of loading ``local_path``.
     tiny_lm: dict | None = None
+    # Load FSDP2 actor shards from a shared checkpoint directory created by
+    # atomrl.dcp_weights. If unset, rank 0 loads the Hugging Face weights.
+    dcp_path: str | None = None
 
 
 @dataclass
@@ -240,6 +243,20 @@ class MegatronConfig:
     # Keep the router at its initial weights (NeMo-RL's GRPO default).
     # megatron_native only; other backends refuse it.
     freeze_moe_router: bool = False
+    # "fp32": the experts get fp32 routing probabilities from an fp64 router, so the
+    # probability-weighted activation runs in fp32 (about 4e-6 of the bf16
+    # activations move by one ulp). None keeps the router's dtype.
+    moe_expert_probs_dtype: str | None = None
+    # Write routed-token counts per expert and MoE layer here after every update.
+    moe_expert_load_dump: str | None = None
+    # Place experts on EP ranks by such counts instead of contiguously; only where
+    # an expert runs changes. Not with dist checkpoints; a rank-local checkpoint
+    # resumes only with the same counts file and EP size.
+    moe_expert_placement: str | None = None
+    # Sort the router's top-k in no-grad (log-prob / reference) forwards too, as
+    # training forwards do; unsorted, ROCm's order varies and those forwards do
+    # not reproduce bit for bit.
+    moe_router_sorted_topk: bool = False
     moe_token_dispatcher_type: str = "alltoall"
     # Flex dispatcher backend when ``moe_token_dispatcher_type`` is ``flex``.
     # ``mori`` matches Megatron-LM ``ENABLE_MORI=true``
@@ -571,6 +588,30 @@ class SpecDistillConfig:
     aux_hidden_state_layer_ids: list[int] | None = None
     anchor_num: int = 512
     spec_length: int = 5
+    # How teacher extraction and draft training share the cluster. None trains
+    # against a teacher on the same node. "streaming_disaggregated" is for
+    # teachers that need a whole node's GPUs for tensor parallelism: the
+    # teacher runs on its own nodes and streams hidden states to the trainer.
+    sequential_mode: str | None = None
+    # Streaming mode. Ray assigns one whole batch to each teacher replica in
+    # round-robin order; the tensors travel through Mooncake.
+    teacher_replicas: int = 1
+    teacher_actor_prefix: str = "kimi-k3-sddd-teacher"
+    stream_prefetch_batches: int = 8
+    # The launcher exports this file and passes its path; there is no default
+    # location for the trainer to pick up a file from.
+    teacher_weights_path: str = ""
+    # DSpark loss weights
+    ce_loss_alpha: float = 0.1
+    l1_loss_alpha: float = 0.9
+    confidence_loss_alpha: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.sequential_mode not in {None, "streaming_disaggregated"}:
+            raise ValueError(
+                f"Unsupported spec_distill.sequential_mode {self.sequential_mode!r}; "
+                "leave it unset or choose 'streaming_disaggregated'."
+            )
 
 
 @dataclass
@@ -634,6 +675,19 @@ class DraftModelConfig:
     max_window_layers: int | None = None
     dtype: str = "float16"
     resume_from: str | None = None
+    # MLA dimensions (DSpark)
+    q_lora_rank: int = 1536
+    kv_lora_rank: int = 512
+    qk_nope_head_dim: int = 128
+    qk_rope_head_dim: int = 64
+    v_head_dim: int = 128
+    # DSpark-specific
+    markov_rank: int = 0
+    markov_head_type: str = "vanilla"
+    enable_confidence_head: bool = False
+    confidence_head_with_markov: bool = False
+    mask_token_id: int | None = None
+    block_size: int = 7
 
 
 @dataclass
@@ -785,6 +839,22 @@ class AlgorithmConfig:
             f"{sorted([*carries, AlgorithmName.OPD.value, AlgorithmName.SPEC_DISTILL.value])}"
         )
 
+    def __post_init__(self) -> None:
+        if self.spec_distill.draft_type != "dspark":
+            return
+        # A DSpark draft has no fallback for these: each has to match the
+        # config.json the draft is served with.
+        unset = [
+            name
+            for name in ("num_layers", "num_heads", "ffn_dim", "mask_token_id")
+            if getattr(self.draft, name) is None
+        ]
+        if unset:
+            raise ValueError(
+                "draft_type 'dspark' needs algorithm.draft."
+                + ", algorithm.draft.".join(unset)
+            )
+
 
 @dataclass
 class RolloutQuantConfig:
@@ -924,6 +994,13 @@ class DatasetConfig:
     min_loss_tokens: int = 0
     num_preprocess_workers: int = 16
     cache_dir: str = "/dev/shm/atomrl_cache"
+    # Drop samples that do not fit the window instead of truncating them.
+    # Truncation ends a conversation mid-response with no terminator, so the
+    # draft learns to continue text the teacher would never have produced.
+    drop_overlong: bool = False
+    # Passed to the Kimi K3 chat template. Non-thinking keeps the response
+    # inside a small window; with thinking on, the reasoning can fill it.
+    thinking: bool = True
 
 
 @dataclass
@@ -938,6 +1015,11 @@ class EvalConfig:
     temperature: float = 0.0
     top_p: float = 1.0
     top_k: int = -1
+    # Fixed eval slices, each an entry of {path, prefix}. The slice implied by
+    # ``num_samples`` is the tail of whatever dataset this run trains on, so it
+    # moves with the training set and its metrics are not comparable across
+    # runs. A slice listed here stays the same from run to run.
+    extra_slices: list = field(default_factory=list)
 
 
 @dataclass

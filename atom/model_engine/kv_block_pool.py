@@ -160,6 +160,11 @@ class KVBlockPool(ABC):
     def free(self, block_id: int) -> None:
         """Drop one share of `block_id`."""
 
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` each of `block_ids`, in order."""
+        for block_id in block_ids:
+            self.free(block_id)
+
     # ------------------------------ raw units ------------------------------ #
     @abstractmethod
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None: ...
@@ -296,8 +301,13 @@ def make_block_pool(
     protected_ratio: float = 0.5,
     reserve_null_block: bool = False,
     kv_connector: Any = None,
+    retain_waiting_prefix: bool = False,
 ) -> KVBlockPool:
-    """The scheduler-side pool: the connector's if it provides one, else ATOM's."""
+    """The scheduler-side pool: the connector's if it provides one, else ATOM's.
+
+    `retain_waiting_prefix` (decided in `Scheduler.__init__`) builds ATOM's
+    as a `RetainingBlockPool`; a connector's pool orders no claims, and the
+    scheduler then runs no retention."""
     if kv_connector is not None:
         pool = kv_connector.make_block_pool(
             config,
@@ -310,9 +320,9 @@ def make_block_pool(
         )
         if pool is not None:
             return pool
-    from atom.model_engine.block_pool import BlockPool
+    from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
 
-    return BlockPool(
+    return (RetainingBlockPool if retain_waiting_prefix else BlockPool)(
         num_blocks,
         on_evict=on_evict,
         cache_policy=cache_policy,

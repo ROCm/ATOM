@@ -167,7 +167,8 @@ class _StoreLookup(StoreLookupBase):
         Store keys chain from `Sequence.cache_seed`, the source of the media
         salt, so the lookup takes no salt argument.
         """
-        started = time.perf_counter()
+        debug = logger.isEnabledFor(logging.DEBUG)
+        started = time.perf_counter() if debug else 0.0
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         chunks = len(hashes) // DIGEST_BYTES
         if not chunks:
@@ -184,26 +185,28 @@ class _StoreLookup(StoreLookupBase):
         # present).
         held, bound = self._rank_prefixes(merged, chunks)
         hit_chunks = min(held)
-        if min(bound) != hit_chunks:
+        upper = min(bound)
+        if upper != hit_chunks:
             logger.debug(
                 "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d: keys no pool answered "
                 "decide the hit (%d to %d chunks); no answer",
                 lookup_id,
                 chunks,
                 hit_chunks,
-                min(bound),
+                upper,
             )
             return None
         self._count_lookup(sum(present - hit_chunks for present in held))
         hit = hit_chunks * self._chunk_tokens
-        logger.debug(
-            "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d elapsed_ms=%.2f",
-            lookup_id,
-            chunks,
-            len(keys),
-            hit,
-            (time.perf_counter() - started) * 1000,
-        )
+        if debug:
+            logger.debug(
+                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d elapsed_ms=%.2f",
+                lookup_id,
+                chunks,
+                len(keys),
+                hit,
+                (time.perf_counter() - started) * 1000,
+            )
         if probe is not None and lookup_id is not None:
             found = probe.present(images, image_codes)
             with self._found_lock:

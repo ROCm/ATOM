@@ -96,7 +96,8 @@ the bottleneck.
 * **Output read as the OpenAI server reads it** (`ModelProfile::bridge`, its
   `ReplyDialect`).
   Stop strings go to the engine, which ends the output where their ids
-  match; like the OpenAI server, the text is not cut at them again. The
+  match; as on the OpenAI server's other routes, the text is not cut at
+  them again (its `/v1/chat/completions` differs, see Known differences). The
   model's end-of-sequence ids are left out of the text (the tiktoken
   decoder ignores `skip_special_tokens`).
 * **One model.** The router loads the model's tokenizer (`--model-path` is
@@ -294,6 +295,10 @@ every endpoint, GSM8K, and a concurrency sweep.
   answer re-enters reasoning; a thinking-off reply over 64 KiB keeps
   `<|close|>response<|sep|>` in its content.
 * `/health` is the router's liveness, not the engine's (P1).
+* A chat's stop strings end the output where their ids match, in the
+  reasoning too, and stay in the text; the OpenAI server's chat matches them
+  on the answer's text before its first tool call, and cuts them off (a stop
+  holding a special token still goes to the engine).
 
 ## Moving to B
 

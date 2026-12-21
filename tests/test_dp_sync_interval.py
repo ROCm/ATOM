@@ -208,7 +208,12 @@ def _run(
                 hold_round=lambda: e.events.append(("held", e.tick))
             ),
         }
-        for name, method in {**_loop_methods(scope), **_drain_handler(scope)}.items():
+        for name, method in {
+            **_loop_methods(scope),
+            **_drain_handler(scope),
+            # The idle path completes the last batch's checkpoint copies here.
+            **_class_methods(scope, "EngineCore", {"_complete_last_checkpoint_copies"}),
+        }.items():
             setattr(engine, name, method.__get__(engine))
         # what the manager sends this rank: ``pause_generation(mode="drain")`` / ``resume_generation``
         engine.resume_generation = lambda e=engine: setattr(

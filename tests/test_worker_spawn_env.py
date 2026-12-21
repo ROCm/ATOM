@@ -27,6 +27,7 @@ with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
 
 VAR = "HSA_USERPTR_FOR_PAGED_MEM"
+SDMA_VAR = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
 # HIP's threshold for copying pageable host memory by registering its pages.
 XFER = "GPU_PINNED_MIN_XFER_SIZE"
 XFER_NEVER = str(4 * 1024 * 1024)
@@ -49,6 +50,7 @@ class _Recorder:
         self.at_start = []
         self.xfer_at_start = []
         self.log_level_at_start = []
+        self.sdma_at_start = []
 
     def Process(self, *args, **kwargs):
         recorder = self
@@ -59,6 +61,7 @@ class _Recorder:
 
             def start(self):
                 recorder.at_start.append(os.environ.get(VAR))
+                recorder.sdma_at_start.append(os.environ.get(SDMA_VAR))
                 recorder.xfer_at_start.append(os.environ.get(XFER))
                 recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
 
@@ -108,7 +111,12 @@ def test_gpu_worker_env_scoped_around_a_spawn(monkeypatch):
 # -- AsyncIOProcManager --------------------------------------------------
 
 
-def test_model_runner_workers_start_with_gtt_backed_host_memory(monkeypatch):
+@pytest.mark.parametrize("dwdp,sdma", [(False, None), (True, "0")])
+def test_model_runner_workers_start_with_gtt_backed_host_memory(
+    monkeypatch, dwdp, sdma
+):
+    """And, under DWDP, with ROCr's SDMA engine round-robin."""
+    monkeypatch.delenv(SDMA_VAR, raising=False)
     recorder = _Recorder()
     manager_cls = async_proc_module.AsyncIOProcManager
     monkeypatch.setattr(async_proc_module, "get_mp_context", lambda: recorder)
@@ -128,11 +136,14 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(monkeypatch):
     ):
         monkeypatch.setattr(manager_cls, name, lambda *a, **k: None)
     monkeypatch.setattr(manager_cls, "_reply_addr", lambda self, i, host: f"ipc://{i}")
-    manager = manager_cls(None, 2, "pkg.ModelRunner", SimpleNamespace())
+    config = SimpleNamespace(enable_dwdp=dwdp)
+    manager = manager_cls(None, 2, "pkg.ModelRunner", config)
     try:
         assert recorder.at_start == ["0", "0"]
+        assert recorder.sdma_at_start == [sdma, sdma]
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
         assert VAR not in os.environ
+        assert SDMA_VAR not in os.environ
         assert XFER not in os.environ
     finally:
         for sock in manager.side_kv_sockets:

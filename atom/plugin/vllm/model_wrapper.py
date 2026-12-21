@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import functools
 import importlib
 import logging
@@ -1334,7 +1337,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 hidden_states, self.model
             )
         logits = self.model.compute_logits(hidden_states)
-        return logits
+        return logits.reshape(logits.shape[0], -1)
 
     def get_top_tokens(
         self,
