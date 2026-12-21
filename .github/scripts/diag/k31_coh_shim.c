@@ -11,6 +11,12 @@
 //                       the last doorbell on that queue. DRAM then holds what the CPU wrote.
 // K31_SHIM_MODE=dummy : same interposition, same fences, but flush a private line instead.
 //                       This is the timing control for "flush".
+// K31_SHIM_MODE=hdp   : for HSA_ALLOCATE_QUEUE_DEV_MEM=1 (AQL rings in VRAM). The CPU writes
+//                       packets through the PCIe BAR, so they pass HDP and are visible to the
+//                       CP only after an HDP flush (or a read-back). ROCm 7.2 CLR writes the
+//                       packet and ROCr rings the doorbell with only an sfence, so the CP can
+//                       fetch a stale packet body. Before every doorbell: sfence, write the
+//                       agent's HDP_MEM_FLUSH_CNTL, read it back. Host signal stores untouched.
 //
 // libamdhip64 calls these HSA functions through dynamic symbols (hsa_*@ROCR_1), so this
 // library interposes them when it is in LD_PRELOAD. Built with a version script that gives
@@ -45,10 +51,15 @@ typedef hsa_status_t (*queue_create_t)(hsa_agent_t, uint32_t, uint32_t, queue_cb
                                        uint32_t, hsa_queue_t**);
 typedef void (*store_t)(hsa_signal_t, hsa_signal_value_t);
 
+typedef hsa_status_t (*agent_get_info_t)(hsa_agent_t, int, void*);
+typedef struct { uint32_t* mem; uint32_t* reg; } hdp_flush_t;  // hsa_amd_hdp_flush_t
+#define AGENT_INFO_HDP_FLUSH 0xA00E                              // HSA_AMD_AGENT_INFO_HDP_FLUSH
+
 static queue_create_t real_queue_create;
 static store_t real_store_relaxed, real_silent_store_relaxed, real_store_screlease;
+static agent_get_info_t real_agent_get_info;
 
-enum { MODE_OFF = 0, MODE_FLUSH = 1, MODE_DUMMY = 2 };
+enum { MODE_OFF = 0, MODE_FLUSH = 1, MODE_DUMMY = 2, MODE_HDP = 3 };
 static int mode = -1;
 
 #define MAXQ 256
@@ -56,6 +67,7 @@ typedef struct {
   _Atomic uint64_t doorbell;  // doorbell signal handle, 0 = free slot
   hsa_queue_t* q;
   _Atomic uint64_t flushed;  // packets below this index are flushed
+  volatile uint32_t* hdp;    // HDP_MEM_FLUSH_CNTL of the queue's agent (MODE_HDP)
 } qent_t;
 static qent_t queues[MAXQ];
 static _Atomic int nqueues;
@@ -79,7 +91,9 @@ static void resolve(void) {
   real_store_relaxed = (store_t)dlvsym(h, "hsa_signal_store_relaxed", "ROCR_1");
   real_silent_store_relaxed = (store_t)dlvsym(h, "hsa_signal_silent_store_relaxed", "ROCR_1");
   real_store_screlease = (store_t)dlvsym(h, "hsa_signal_store_screlease", "ROCR_1");
-  if (!real_queue_create || !real_store_relaxed || !real_silent_store_relaxed || !real_store_screlease) {
+  real_agent_get_info = (agent_get_info_t)dlvsym(h, "hsa_agent_get_info", "ROCR_1");
+  if (!real_queue_create || !real_store_relaxed || !real_silent_store_relaxed || !real_store_screlease ||
+      !real_agent_get_info) {
     fprintf(stderr, "K31-SHIM pid=%d missing HSA symbols\n", getpid());
     abort();
   }
@@ -87,13 +101,14 @@ static void resolve(void) {
   int v = MODE_OFF;
   if (m && !strcmp(m, "flush")) v = MODE_FLUSH;
   if (m && !strcmp(m, "dummy")) v = MODE_DUMMY;
+  if (m && !strcmp(m, "hdp")) v = MODE_HDP;
   mode = v;
 }
 
 static void announce(const char* what) {
   if (atomic_exchange(&announced, 1)) return;
   fprintf(stderr, "K31-SHIM pid=%d mode=%s first=%s real=%p/%p/%p/%p\n", getpid(),
-          mode == MODE_FLUSH ? "flush" : mode == MODE_DUMMY ? "dummy" : "off", what,
+          mode == MODE_FLUSH ? "flush" : mode == MODE_DUMMY ? "dummy" : mode == MODE_HDP ? "hdp" : "off", what,
           (void*)real_queue_create, (void*)real_store_relaxed, (void*)real_silent_store_relaxed,
           (void*)real_store_screlease);
 }
@@ -111,6 +126,20 @@ static qent_t* find_queue(uint64_t doorbell) {
 
 // Flush the packets written since the last doorbell, then the doorbell write happens in ROCr.
 static void before_doorbell(qent_t* e) {
+  if (mode == MODE_HDP) {
+    // Drain this core's WC buffers to PCIe, then flush HDP and wait for it (read-back), so the
+    // packets written so far are in VRAM before the CP is told about them.
+    _mm_sfence();
+    if (e->hdp) {
+      *e->hdp = 1u;
+      (void)*e->hdp;
+      atomic_fetch_add_explicit(&n_lines, 1, memory_order_relaxed);
+    }
+    _mm_mfence();
+    uint64_t d = atomic_fetch_add_explicit(&n_doorbell, 1, memory_order_relaxed);
+    if (d == 0) announce("doorbell");
+    return;
+  }
   hsa_queue_t* q = e->q;
   // amd_queue_t starts with hsa_queue_t; write_dispatch_id is at offset 56.
   uint64_t wid = *(volatile uint64_t*)((char*)q + 56);
@@ -150,6 +179,14 @@ __attribute__((visibility("default"))) hsa_status_t hsa_queue_create(
       queues[n].q = *queue;
       uint64_t wid = *(volatile uint64_t*)((char*)*queue + 56);
       atomic_store(&queues[n].flushed, wid);
+      queues[n].hdp = NULL;
+      if (mode == MODE_HDP) {
+        hdp_flush_t hi = {0, 0};
+        hsa_status_t gs = real_agent_get_info(agent, AGENT_INFO_HDP_FLUSH, &hi);
+        queues[n].hdp = gs == 0 ? hi.mem : NULL;
+        fprintf(stderr, "K31-SHIM pid=%d hdp queue=%d ring=%p hdp_mem_flush=%p status=%d\n", getpid(), n,
+                (*queue)->base_address, (void*)hi.mem, gs);
+      }
       atomic_store(&queues[n].doorbell, (*queue)->doorbell_signal.handle);
       atomic_store_explicit(&nqueues, n + 1, memory_order_release);
     }
@@ -162,7 +199,7 @@ __attribute__((visibility("default"))) void hsa_signal_silent_store_relaxed(hsa_
                                                                              hsa_signal_value_t v) {
   resolve();
   real_silent_store_relaxed(s, v);
-  if (mode != MODE_OFF) after_store(s);
+  if (mode == MODE_FLUSH || mode == MODE_DUMMY) after_store(s);
 }
 
 __attribute__((visibility("default"))) void hsa_signal_store_relaxed(hsa_signal_t s,
@@ -171,7 +208,7 @@ __attribute__((visibility("default"))) void hsa_signal_store_relaxed(hsa_signal_
   qent_t* e = mode != MODE_OFF ? find_queue(s.handle) : NULL;
   if (e) before_doorbell(e);
   real_store_relaxed(s, v);
-  if (mode != MODE_OFF && !e) after_store(s);
+  if ((mode == MODE_FLUSH || mode == MODE_DUMMY) && !e) after_store(s);
 }
 
 __attribute__((visibility("default"))) void hsa_signal_store_screlease(hsa_signal_t s,
@@ -180,7 +217,7 @@ __attribute__((visibility("default"))) void hsa_signal_store_screlease(hsa_signa
   qent_t* e = mode != MODE_OFF ? find_queue(s.handle) : NULL;
   if (e) before_doorbell(e);
   real_store_screlease(s, v);
-  if (mode != MODE_OFF && !e) after_store(s);
+  if ((mode == MODE_FLUSH || mode == MODE_DUMMY) && !e) after_store(s);
 }
 
 __attribute__((destructor)) static void k31_shim_fini(void) {

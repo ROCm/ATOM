@@ -201,9 +201,10 @@ if [ "$TYPE" == "launch" ]; then
   fi
   SERVER_PORT_ARGS=("--server-port" "$ATOM_SERVER_PORT")
   print_device_mapping_debug
-  # [Diag] ATOM_DIAG_COH_SHIM=flush|dummy: LD_PRELOAD k31_coh_shim into the server. flush
+  # [Diag] ATOM_DIAG_COH_SHIM=flush|dummy|hdp: LD_PRELOAD k31_coh_shim into the server. flush
   # writes every host signal reset and every new AQL packet back to DRAM (clflush) before
-  # the doorbell; dummy does the same calls and fences on a private line (timing control).
+  # the doorbell; dummy does the same calls and fences on a private line (timing control);
+  # hdp flushes HDP before every doorbell (for AQL rings in VRAM, HSA_ALLOCATE_QUEUE_DEV_MEM=1).
   if [ -n "${ATOM_DIAG_COH_SHIM:-}" ]; then
     _shim_cc=$(command -v /opt/rocm/llvm/bin/clang gcc cc 2>/dev/null | head -1)
     if "$_shim_cc" -O2 -shared -fPIC -o /tmp/k31_coh_shim.so .github/scripts/diag/k31_coh_shim.c \
