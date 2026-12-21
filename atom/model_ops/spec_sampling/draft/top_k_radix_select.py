@@ -45,7 +45,8 @@ in), the CTA that stages the token's last unit zeroing them
 by integer adds (any order), the histograms give the token's cut, and each
 unit's counts above and at the cut give its first slot (`unit_first`). Over
 TP ranks no histogram is handed over: the owner rank selects from the
-candidates every rank sends (`markov_sample_across_ranks`). A sum over the
+candidates every rank sends, or, for a batch the launch replicates, every
+rank selects from them itself (`markov_sample_across_ranks`). A sum over the
 units or the waves is a word a lane and one scan (`_lanes_before`,
 `_wave_offset`).
 
