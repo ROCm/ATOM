@@ -23,6 +23,8 @@ use http::HeaderMap;
 use crate::core::placement::backend::vllm::VllmAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::observability::metrics::metrics_labels;
+use crate::observability::route_trace::record_dispatch;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -319,6 +321,7 @@ impl GrpcEngine {
         let (prefill_load, mut loads) = loads.take_prefill();
         let handle = match placement {
             PlacementPlan::Single { worker, .. } => {
+                record_dispatch(metrics_labels::WORKER_REGULAR, worker);
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx, None)
                     .await
             }
@@ -358,6 +361,8 @@ impl GrpcEngine {
                     bootstrap_room: (rand::random::<u32>() & (i32::MAX as u32)) as i32,
                 });
                 let payload_ref: &GenerationPayload = payload;
+                record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
+                record_dispatch(metrics_labels::WORKER_DECODE, decode);
                 // This pair keeps its planned decode rank; under late binding its lease is
                 // claimed there.
                 if let (Some(pairs), Some(load)) = (self.atom_pairs.as_deref(), loads.single_mut())
