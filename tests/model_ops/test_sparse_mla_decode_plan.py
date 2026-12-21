@@ -445,9 +445,9 @@ def template_floor(fp8_rows=16):
         "torch": torch,
         "envs": SimpleNamespace(ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=fp8_rows),
     }
-    return methods(
-        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, namespace
-    )["sparse_dcp_decode_template_min_rows"]
+    return methods(stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, namespace)[
+        "sparse_dcp_decode_template_min_rows"
+    ]
 
 
 @pytest.mark.parametrize("value, rows", [(None, 16), ("16", 16), ("1", 1)])
@@ -470,7 +470,7 @@ def test_fp8_template_floor_switch_refuses_zero(monkeypatch):
 
     monkeypatch.setenv("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", "0")
     with pytest.raises(ValueError):
-        envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8
+        _ = envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8
 
 
 def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
