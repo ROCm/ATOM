@@ -5,7 +5,7 @@
 TP4 (and TP8 where the manifest has objects for it), DSpark with a block of 5 (a verify of 6 rows a request), 1 to 16 requests (6 to 96 rows a step, 16 widths), the 40
 target layers and 3 draft stages of DeepSeek-V4.1-Flash. The KV cache is FP4 (the main pool's compressed rows E2M1 +
 E4M3 group-16 scales, the window rings MXFP8) or BF16, and the index cache is FP4 in the natural layout. The step is a
-set of prebuilt code objects (``prebuilt/index.json`` and the manifest in ``objects.tar.xz``; FlyDSL version, constants and digests come from the manifest),
+set of prebuilt code objects (``prebuilt/index.json``, which holds the manifest: FlyDSL version, constants and digests come from it),
 so a deployment is served only if the objects exist for its KV / index format pair; everything else is refused here with
 one reason and takes the native path.
 """
