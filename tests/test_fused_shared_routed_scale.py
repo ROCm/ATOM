@@ -66,3 +66,23 @@ def test_dispatch_fused_shared_expert_folds_the_routed_scale(
     moe_mod.Mxfp4MoEMethod.select_experts(method, layer, logits, logits)
     # Routed columns only: the dispatch appends the shared one.
     assert seen == [(4, scale)]
+
+
+def test_all2all_route_differs_only_by_the_fold(monkeypatch, moe_mod):
+    """`_select_logical_all2all` is `_select_logical` with no shared column
+    plus the fold flag; every other route passes no extra argument."""
+    calls = []
+    monkeypatch.setattr(
+        moe_mod.FusedMoE, "select_experts", lambda **kwargs: calls.append(kwargs)
+    )
+    logits = torch.zeros(3, 128)
+    layer = _layer("sigmoid", True)
+    layer.routing_folds_routed_scale = moe_mod.routing_folds_routed_scale(layer)
+    moe_mod._select_logical(layer, logits, logits, 128, 0)
+    moe_mod._select_logical_all2all(layer, logits, logits, 128)
+    plain, all2all = calls
+    assert "fold_routed_scale" not in plain
+    assert all2all.pop("fold_routed_scale") is True
+    assert all2all.keys() == plain.keys()
+    for key, value in plain.items():
+        assert all2all[key] is value, key

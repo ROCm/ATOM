@@ -553,8 +553,8 @@ def routing_folds_routed_scale(layer) -> bool:
     folds the factor on its own.
 
     Only meaningful for non-grouped sigmoid routing. It is also True on fused
-    layers that route otherwise (e.g. Qwen3-Next's softmax), where nothing
-    reads it: non-grouped softmax never takes the factor, while grouped top-k and
+    layers that route otherwise (e.g. Qwen3-Next's softmax), where no route
+    uses it: non-grouped softmax never takes the factor, while grouped top-k and
     ``sqrtsoftplus`` always fold it."""
     return layer.num_fused_shared_experts > 0
 
@@ -594,7 +594,8 @@ def _select_logical_all2all(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`_select_logical` for a layer whose all2all dispatch appends the shared
     column in `place_experts`: no shared column here, but the routed scale is
-    still folded. Kept apart so that no other route passes the extra argument."""
+    still folded. Kept apart so that no other route pays for the extra
+    argument on every call; keep the two argument lists in step."""
     return FusedMoE.select_experts(
         hidden_states=x,
         router_logits=router_logits,
@@ -2317,6 +2318,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
         layout = layer.expert_layout
         if layout.uses_all2all_fusion:
+            # The shared column comes in `place_experts`; the scale still folds.
             return _select_logical_all2all(layer, x, router_logits, layout.num_routed)
         return _select_logical(
             layer,
