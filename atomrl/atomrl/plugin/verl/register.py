@@ -203,10 +203,15 @@ class ATOMRolloutAdapter:
             default=None,
         )
         self._weight_version += 1
-        with tempfile.TemporaryDirectory(
-            prefix=f"atomrl-verl-v{self._weight_version:06d}-",
-            dir=staging_root,
-        ) as weight_dir:
+        try:
+            staging = tempfile.TemporaryDirectory(
+                prefix=f"atomrl-verl-v{self._weight_version:06d}-",
+                dir=staging_root,
+            )
+        except OSError:
+            await _write_safetensors(weights, None)
+            raise
+        with staging as weight_dir:
             if not await _write_safetensors(weights, weight_dir):
                 logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
                 return
@@ -252,14 +257,19 @@ class ATOMRolloutAdapter:
             await _write_safetensors(weights, None)
             raise
         self._weight_version += 1
-        os.makedirs(root, exist_ok=True)
+        try:
+            os.makedirs(root, exist_ok=True)
+            staging = tempfile.TemporaryDirectory(
+                prefix=f"weight_v{self._weight_version:06d}-",
+                dir=root,
+                ignore_cleanup_errors=True,
+            )
+        except OSError:
+            await _write_safetensors(weights, None)
+            raise
         # The directory outlives every reload: gather waits for all of them,
         # failed or not, before the context removes it.
-        with tempfile.TemporaryDirectory(
-            prefix=f"weight_v{self._weight_version:06d}-",
-            dir=root,
-            ignore_cleanup_errors=True,
-        ) as weight_dir:
+        with staging as weight_dir:
             if not await _write_safetensors(weights, weight_dir):
                 logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
                 return

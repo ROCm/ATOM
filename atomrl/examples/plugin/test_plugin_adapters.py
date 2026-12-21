@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import logging
 import sys
+import tempfile
 import threading
 import types
 from pathlib import Path
@@ -1175,6 +1176,30 @@ def test_verl_weight_sync_uses_scoped_checkpoint(monkeypatch):
     assert written_paths and not written_paths[0].parent.exists()
 
 
+def test_verl_manager_weight_sync_drains_stream_when_staging_creation_fails(
+    monkeypatch,
+):
+    register = _verl_register(monkeypatch)
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = _FakeManager()
+    adapter._weight_version = 0
+    drained = []
+
+    def weights():
+        yield "weight", torch.ones(2)
+        drained.append("weight")
+
+    monkeypatch.setattr(
+        tempfile,
+        "TemporaryDirectory",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(adapter.update_weights(weights(), wire_format="named_tensors"))
+    assert drained == ["weight"]
+
+
 def test_verl_weight_sync_rejects_delta_flush_wire_format(monkeypatch):
     register = _verl_register(monkeypatch)
     adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
@@ -1580,6 +1605,40 @@ def test_verl_replica_weight_sync_keeps_checkpoint_until_every_reload_settles(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("failure", ("makedirs", "temporary-directory"))
+def test_verl_replica_weight_sync_drains_stream_when_staging_creation_fails(
+    monkeypatch, failure
+):
+    register = _verl_register(monkeypatch)
+
+    async def reload(i, path):
+        raise AssertionError("no reload when staging creation fails")
+
+    adapter = _replica_servers_for(register, monkeypatch, ["n0"], reload)
+    drained = []
+
+    def weights():
+        yield "a", torch.ones(2)
+        drained.append("a")
+
+    if failure == "makedirs":
+        monkeypatch.setattr(
+            register.os,
+            "makedirs",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
+        )
+    else:
+        monkeypatch.setattr(
+            tempfile,
+            "TemporaryDirectory",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
+        )
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(adapter.update_weights(weights()))
+    assert drained == ["a"]
+
+
 def test_verl_replica_forwards_only_named_quantization():
     source = (
         PROJECT_ROOT / "atomrl" / "plugin" / "verl" / "atom_replica.py"
@@ -1853,7 +1912,9 @@ def test_disk_weight_sync_reloads_atom_after_the_host_export(
         lambda path: events.append(("reload", path)),
     )
     monkeypatch.setattr(
-        weight_sync, "_wait_for_reload", lambda: events.append("barrier")
+        weight_sync,
+        "_wait_for_reload",
+        lambda error=None: events.append("barrier"),
     )
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(
@@ -1909,6 +1970,13 @@ def test_reload_wait_outlasts_the_host_distributed_timeout(monkeypatch):
     )
     monkeypatch.setattr(
         torch.distributed,
+        "broadcast_object_list",
+        lambda objects, src, group=None: events.append(
+            ("broadcast", list(objects), src, group)
+        ),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
         "destroy_process_group",
         lambda group=None: events.append(("destroy", group)),
     )
@@ -1918,9 +1986,35 @@ def test_reload_wait_outlasts_the_host_distributed_timeout(monkeypatch):
 
     assert events == [
         ("new", "gloo", datetime.timedelta(hours=1)),
+        ("broadcast", [None], 0, "g"),
         ("barrier", "g"),
         ("destroy", "g"),
     ]
+
+
+@pytest.mark.parametrize("rank", (0, 1))
+def test_reload_failure_reaches_every_rank(monkeypatch, rank):
+    weight_sync = importlib.import_module("atomrl.plugin._weight_sync")
+    atom_service = importlib.import_module("atomrl.plugin._atom_service")
+    seen = []
+
+    def reload(path):
+        if rank == 0:
+            raise OSError("reload failed")
+
+    monkeypatch.setattr(atom_service, "reload_on_rank_zero", reload)
+    monkeypatch.setattr(
+        weight_sync,
+        "_wait_for_reload",
+        lambda error=None: seen.append(error) or "OSError: reload failed",
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+
+    with pytest.raises(
+        RuntimeError, match="ATOM reload failed.*OSError: reload failed"
+    ):
+        weight_sync._reload_and_remove("/weights/v1")
+    assert seen == ["OSError: reload failed" if rank == 0 else None]
 
 
 def _write_fake_host_package(root, framework):
@@ -2017,7 +2111,9 @@ def test_miles_weight_sync_exports_hf_and_reloads_atom(monkeypatch, tmp_path):
         torch.distributed, "broadcast_object_list", lambda objects, src: None
     )
     monkeypatch.setattr(
-        weight_sync, "_wait_for_reload", lambda: events.append("barrier")
+        weight_sync,
+        "_wait_for_reload",
+        lambda error=None: events.append("barrier"),
     )
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(atom_service, "_trainer_node_ids", frozenset({"n0", "n1"}))

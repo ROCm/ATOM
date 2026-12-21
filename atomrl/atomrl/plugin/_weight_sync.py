@@ -49,8 +49,8 @@ def _memory_saver_scope(actor_module: Any, args: Any) -> Any:
     return nullcontext()
 
 
-def _wait_for_reload() -> None:
-    """Hold every rank until rank zero's ATOM reload returns.
+def _wait_for_reload(error: str | None = None) -> str | None:
+    """Share rank zero's reload status and hold every rank until it returns.
 
     A host barrier on the default group times out at the host's distributed
     timeout (ten minutes by default), which a large reload can outlast.
@@ -60,7 +60,10 @@ def _wait_for_reload() -> None:
     timeout = timedelta(seconds=float(os.environ.get(RELOAD_TIMEOUT_ENV, "7200")))
     group = dist.new_group(backend="gloo", timeout=timeout)
     try:
+        status = [error]
+        dist.broadcast_object_list(status, src=0, group=group)
         dist.barrier(group=group)
+        return status[0]
     finally:
         dist.destroy_process_group(group)
 
@@ -73,8 +76,18 @@ def _reload_and_remove(version_dir: str | Path) -> None:
     """
     import torch.distributed as dist
 
-    _atom_service.reload_on_rank_zero(str(version_dir))
-    _wait_for_reload()
+    reload_error = None
+    reload_exception = None
+    try:
+        _atom_service.reload_on_rank_zero(str(version_dir))
+    except Exception as exc:  # noqa: BLE001 - rank zero must release its peers
+        reload_exception = exc
+        reload_error = f"{type(exc).__name__}: {exc}"
+    shared_error = _wait_for_reload(reload_error)
+    if shared_error is not None:
+        raise RuntimeError(f"ATOM reload failed on rank zero: {shared_error}") from (
+            reload_exception
+        )
     if dist.get_rank() == 0:
         shutil.rmtree(version_dir, ignore_errors=True)
 
@@ -155,13 +168,26 @@ def _install_miles_export() -> None:
         temporary_groups = args.offload_train and self._asleep
         if temporary_groups:
             actor_module.reload_process_groups()
-        paths: list[str | None] = [None]
+        staging: list[str | None] = [None, None]
+        staging_exception = None
         if dist.get_rank() == 0:
             root = root or _DEFAULT_WEIGHT_DIR
-            os.makedirs(root, exist_ok=True)
-            paths[0] = tempfile.mkdtemp(prefix=f"weight_v{version:06d}-", dir=root)
-        dist.broadcast_object_list(paths, src=0)
-        path = paths[0]
+            try:
+                os.makedirs(root, exist_ok=True)
+                staging[0] = tempfile.mkdtemp(
+                    prefix=f"weight_v{version:06d}-", dir=root
+                )
+            except OSError as exc:
+                staging_exception = exc
+                staging[1] = f"{type(exc).__name__}: {exc}"
+        dist.broadcast_object_list(staging, src=0)
+        path, staging_error = staging
+        if staging_error is not None:
+            raise RuntimeError(
+                f"rank zero could not create the weight staging directory: "
+                f"{staging_error}"
+            ) from staging_exception
+        assert path is not None
         with _memory_saver_scope(actor_module, args):
             self.export_hf(rollout_id if rollout_id is not None else version, path)
         dist.barrier()
