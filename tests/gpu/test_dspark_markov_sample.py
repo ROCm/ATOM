@@ -1290,6 +1290,7 @@ def test_the_tp_launch_takes_the_build_and_regions_its_switch_says(
         monkeypatch.delenv("ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", raising=False)
     else:
         monkeypatch.setenv("ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", env)
+    monkeypatch.setattr(spb, "_runtime_arch", lambda: "gfx950")
     spb.replicated_launch_cap.cache_clear()
     built = []
 
@@ -1321,9 +1322,10 @@ def test_the_tp_launch_takes_the_build_and_regions_its_switch_says(
     owner = (layout.q_row_flags_offset, layout.q_rows_offset)
     replicated_regions = (layout.replicated_flags_offset, layout.replicated_rows_offset)
     assert owner != replicated_regions
-    # (launcher, num_tokens, 3 pointers, tp_rank, counts, flags, candidates,
-    # rows, claims, grid)
-    assert args[0] == "launcher" and args[1] == num_tokens
+    # (launcher, num_tokens, sample bytes, peer bases, tp_rank, launch counts,
+    # flags, candidates, rows, claims, grid): the plane and token arguments
+    # stubbed out above
+    assert args[0] == "launcher" and args[1] == num_tokens and args[4] == 1
     assert built == [replicated]
-    assert (args[7], args[9]) == (replicated_regions if replicated else owner)
-    assert (args[8], args[10]) == (layout.candidates_offset, layout.claims_offset)
+    assert (args[6], args[8]) == (replicated_regions if replicated else owner)
+    assert (args[7], args[9]) == (layout.candidates_offset, layout.claims_offset)

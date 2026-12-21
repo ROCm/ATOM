@@ -63,6 +63,7 @@ On one rank, none: nothing there hands off across ranks
 (`open_sample_peers`)."""
 
 import functools
+import logging
 from typing import NamedTuple
 
 import torch
@@ -70,6 +71,8 @@ import torch
 from atom.model_ops.spec_sampling.draft.unit_plan import THREADS
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.utils import envs
+
+logger = logging.getLogger("atom")
 
 #: The widest store row: a selected id a thread.
 MAX_NUM_Q_CANDIDATES = THREADS
@@ -126,15 +129,46 @@ def replicated_tokens(max_num_tokens: int) -> int:
     return min(max_num_tokens, REPLICATED_MAX_TOKENS)
 
 
+#: The GPUs the replicated launch was measured on, where it is the default.
+#: Its build is no arch-specific code (every target's compiles), but no other
+#: GPU has timed it; elsewhere a batch takes the owner launch unless
+#: ``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` says otherwise.
+REPLICATED_LAUNCH_ARCHS = ("gfx950",)
+
+
+def _runtime_arch() -> str | None:
+    """The GPU this process runs on (None where it cannot tell)."""
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        return get_gfx_runtime()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @functools.cache
 def replicated_launch_cap() -> int:
-    """The most tokens a batch hands to the replicated launch by default:
-    `REPLICATED_MAX_TOKENS`, or fewer under
-    ``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` (0: every batch takes the owner
-    launch; the same q rows and ids either way). Read once; the regions stay
-    sized for `replicated_tokens` whatever it says."""
+    """The most tokens a batch hands to the replicated launch:
+    ``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` where set (0: every batch takes
+    the owner launch), never past `REPLICATED_MAX_TOKENS`; unset,
+    `REPLICATED_MAX_TOKENS` on the GPUs it was measured on
+    (`REPLICATED_LAUNCH_ARCHS`), 0 elsewhere, said once. The same q rows and
+    ids either way. Read once; the regions stay sized for `replicated_tokens`
+    whatever it says."""
     cap = envs.ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS
-    return REPLICATED_MAX_TOKENS if cap is None else min(cap, REPLICATED_MAX_TOKENS)
+    if cap is not None:
+        return min(cap, REPLICATED_MAX_TOKENS)
+    arch = _runtime_arch()
+    if arch in REPLICATED_LAUNCH_ARCHS:
+        return REPLICATED_MAX_TOKENS
+    logger.info(
+        "ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS: the replicated draft sampling "
+        "launch was measured on %s only, this GPU is %s: every batch takes the "
+        "owner launch (the same ids); set the variable to enable it",
+        ", ".join(REPLICATED_LAUNCH_ARCHS),
+        arch,
+    )
+    return 0
 
 
 def replicated_entries(max_num_tokens: int, tp_size: int) -> int:

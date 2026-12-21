@@ -139,13 +139,26 @@ def test_the_schedule_finishes_at_any_grid(tp_size, num_tokens):
         assert _schedule_finishes(tp_size, num_tokens, grids), grids
 
 
-@pytest.mark.parametrize("env, cap", [(None, 8), ("0", 0), ("4", 4), ("99", 8)])
-def test_the_replicated_launch_cap_follows_its_switch(monkeypatch, env, cap):
-    """``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` lowers the default replicated
-    launch's batch (0: owner launches only), never past the buffer's
-    `REPLICATED_MAX_TOKENS`; the regions keep their size."""
+@pytest.mark.parametrize(
+    "env, arch, cap",
+    [
+        (None, "gfx950", 8),
+        (None, "gfx942", 0),
+        (None, None, 0),
+        ("0", "gfx950", 0),
+        ("4", "gfx950", 4),
+        ("4", "gfx942", 4),
+        ("99", "gfx950", 8),
+    ],
+)
+def test_the_replicated_launch_cap_follows_its_switch(monkeypatch, env, arch, cap):
+    """``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` sets the replicated launch's
+    batch (0: owner launches only), never past the buffer's
+    `REPLICATED_MAX_TOKENS`; unset, the replicated launch is the default only
+    on the GPUs it was measured on. The regions keep their size."""
     from atom.model_ops.spec_sampling.draft import sample_peer_buffer as spb
 
+    monkeypatch.setattr(spb, "_runtime_arch", lambda: arch)
     if env is None:
         monkeypatch.delenv("ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", raising=False)
     else:
