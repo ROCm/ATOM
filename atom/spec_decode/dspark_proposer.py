@@ -847,7 +847,11 @@ class DSparkProposer(Drafter):
         n = hidden_states.shape[0]
         n_local = pcp_aux_rows(n)
         if n_local is None:
-            taps, kw = self.aux_for(hidden_states), {}
+            if num_rows > n and self._captures_aux:
+                taps = [buffer[:num_rows] for buffer in aux_blocks(self)]
+            else:
+                taps = self.aux_for(hidden_states)
+            kw = {}
             if taps is not None:
                 taps = [h[:num_rows] for h in taps]
         else:
