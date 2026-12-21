@@ -91,6 +91,18 @@ def _runs_on_gfx950() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _runs_on_gfx1250() -> bool:
+    """The GPU this process runs on is MI455X (gfx1250 family, including
+    gfx1250-strict); False where it cannot tell (no aiter, no GPU)."""
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        return str(get_gfx_runtime()).startswith("gfx1250")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _graph_side_streams_default() -> str:
     # Off where HIP's pool has more than four hardware queues (HIP's default
     # is four) on MI355X: there the fifth queue is the first on the launch
@@ -1118,6 +1130,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
+    # Enable the gfx1250 V=129280 zero-materialization 1-pass online-softmax +
+    # top-k/top-p HIP sampler. Active only on gfx1250 for contiguous BF16 logits
+    # with vocab size 129280; falls back gracefully otherwise. Set to "0" to disable.
+    "ATOM_FUSED_V41_SAMPLER": lambda: _flag_env("ATOM_FUSED_V41_SAMPLER", "1"),
+    # Enable Triton fused temperature-scaling + FP32 softmax in Sampler's
+    # top-k/top-p path. Defaults on for measured gfx1250 targets and off
+    # elsewhere until benchmarked; set to "1" / "0" to override explicitly.
+    "ATOM_FUSED_TEMP_SOFTMAX": lambda: _flag_env(
+        "ATOM_FUSED_TEMP_SOFTMAX", "1" if _runs_on_gfx1250() else "0"
+    ),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft
