@@ -116,11 +116,11 @@ class DFlash2Lossless(DSparkLossless):
         )
         self._logged_ratio_verify = False
 
-    def bind_target(self, forward_vars, model) -> None:
+    def bind_target(self, forward_vars, drafter) -> None:
         self.binding.temperatures = forward_vars["temperatures"].gpu
         self.binding.seeds = self.request_seeds.gpu
         self.binding.bind_sparse_q(self.q_store, self.q_row_base.gpu)
-        model.bind_dflash2_sampling(self.binding)
+        drafter.model.bind_dflash2_sampling(self.binding)
 
     def stage(
         self,

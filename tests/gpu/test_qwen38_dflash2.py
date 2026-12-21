@@ -1599,7 +1599,9 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
     state = DFlash2Lossless(proposer)
     state.bind_target(
         {"temperatures": types.SimpleNamespace(gpu=torch.full((4,), 0.8))},
-        types.SimpleNamespace(bind_dflash2_sampling=lambda _binding: None),
+        types.SimpleNamespace(
+            model=types.SimpleNamespace(bind_dflash2_sampling=lambda _binding: None)
+        ),
     )
 
     class Group:
