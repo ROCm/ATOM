@@ -1087,8 +1087,9 @@ class InputOutputProcessor:
                 seq.prompt_hash_chain = seqs[0].prompt_hash_chain
 
         # Debug, not info: every request passes here, and a handler writes
-        # under its own lock, which the Rust frontend's many submit threads
-        # (and the OpenAI server's preprocessing executor) then queue on.
+        # under its own lock. The Rust frontend's one submit thread admits the
+        # rest of its batch only once the line is written, and the OpenAI
+        # server's preprocessing executor queues on that lock.
         if n == 1:
             logger.debug(
                 "Request %s arrived, input tokens: %d, pending requests: %d",

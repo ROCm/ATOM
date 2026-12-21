@@ -85,7 +85,7 @@ the bottleneck.
   submit aborts it as it returns. A request that finished is never aborted.
 * **Errors keep their meaning.** A `ValueError` from Python (sampling values,
   `max_tokens` over the deployment cap, a context or KV pool overflow) is a
-  400; anything else is a 503.
+  400; anything else is a 503, and `TokenBridge` logs it with its traceback.
 * **Admission as the OpenAI server's.** `TokenBridge` builds `SamplingParams`
   with the same defaults (`protocol.py`), caps `max_tokens` by
   `deployment_metadata`, shrinks a defaulted `max_tokens` to the context left
@@ -185,7 +185,9 @@ mesh's gRPC routing already runs.
   `resolve_prompt_token_ids` resolves them (two forms that disagree are a
   400; any request may send them, P/D or not); a prefill's response
   carries its `kv_transfer_params_output` as `kv_transfer_params`, and with
-  `return_token_ids` its `prompt_token_ids`; `/kv_transfer_info` and
+  `return_token_ids` its `prompt_token_ids`, unless it was sent them as
+  `prompt_token_ids_b64` (the router forwards that field to the decode
+  itself; the OpenAI server's `echo_ids`); `/kv_transfer_info` and
   `/server_info` answer the router's registration and dp-aware discovery.
   A P/D leg with `n > 1` (sampled; greedy collapses it to 1) is refused: each
   sibling would hold a transfer of its own and the response names one
@@ -242,11 +244,15 @@ tools, since rendered as the checkpoint's encoder renders them (below). These mo
 a GPU run: V4.1 on gfx942 needs the FP4PTPC checkpoint.
 
 Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
-and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
-affinity, the K3 tool-call refusal); `events.rs` (a request's steps as its
+and a refusal failing alone, a server's failure logged, the per-step push, abort, a lost step, the rendered prompt's encoding, session
+affinity, a P/D leg's refusals, the K3 tool-call refusal); `events.rs` (a request's steps as its
 `TokenChunk` stream, siblings in index order, the abort on either side of the
 submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
-Python's); `reasoning/kimi_k3.rs` (the K3 channels);
+Python's; over a fake `TokenBridge`, a request whose client left in the queue
+or during the submit); `atom_bridge/mod.rs` (through the router, its
+dispatcher and sink over the same fake bridge: a decode's reply read after
+the opener its sent ids end on, what a prefill's response names,
+`/server_info`); `reasoning/kimi_k3.rs` (the K3 channels);
 `render/chat_aggregator.rs` (`split_reasoning`); the rest end to end on a GPU.
 
 ### Not yet

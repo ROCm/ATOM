@@ -221,10 +221,10 @@ pub(crate) struct RequestExtras {
     /// encoder reads (`thinking`, a system message's `tools`, a tool message's
     /// `name`) and normalizes others (`tool_choice`).
     pub chat_body: Option<Arc<Map<String, Value>>>,
-    /// The chat's body as JSON, for `TokenBridge.submit` to check its tool
+    /// The chat's body as JSON, for `TokenBridge.submit_batch` to check its tool
     /// calls against the grammar (`checks_tool_call_grammar`).
     pub chat_json: Option<String>,
-    /// A P/D leg's `kv_transfer_params` as JSON, for `TokenBridge.submit`,
+    /// A P/D leg's `kv_transfer_params` as JSON, for `TokenBridge.submit_batch`,
     /// without the prompt ids a prefill handed its decode (`prompt_token_ids`).
     pub kv_transfer_params: Option<String>,
     /// The prompt ids the request was sent (`prompt_token_ids`,
@@ -271,6 +271,7 @@ impl RequestExtras {
             .map_err(|e| error::bad_request("invalid_request", e.to_string()))?;
         let field = |name: &str| raw.get(name).filter(|v| !v.is_null());
         let mut from_kv = None;
+        let (mut prefill_leg, mut sent_as_b64) = (false, false);
         if let Some(sent) = field("kv_transfer_params") {
             if matches!(request.parsed, ParsedInference::Generate(_)) {
                 return Err(pd_refused());
@@ -281,10 +282,9 @@ impl RequestExtras {
             if let Some(ids) = params.remove("prompt_token_ids").filter(|v| !v.is_null()) {
                 from_kv = Some(prompt_token_ids(&ids, KV_PROMPT_TOKEN_IDS)?);
             }
+            prefill_leg = params.get("do_remote_decode") == Some(&Value::Bool(true));
             // Its handoff goes in the response body, which a stream has not.
-            if params.get("do_remote_decode") == Some(&Value::Bool(true))
-                && field("stream") == Some(&Value::Bool(true))
-            {
+            if prefill_leg && field("stream") == Some(&Value::Bool(true)) {
                 return Err(error::bad_request(
                     "invalid_request",
                     "a prefill leg (do_remote_decode) is served without streaming",
@@ -297,14 +297,21 @@ impl RequestExtras {
             ParsedInference::Chat(_) | ParsedInference::Completion(_)
         ) {
             let chat = matches!(request.parsed, ParsedInference::Chat(_));
-            extras.prompt_token_ids = resolve_prompt_token_ids(
-                field("prompt_token_ids"),
-                field("prompt_token_ids_b64").filter(|_| chat && prompt_ids_b64_read()),
-                from_kv,
-            )?
-            .map(Arc::new);
+            let encoded = field("prompt_token_ids_b64").filter(|_| chat && prompt_ids_b64_read());
+            sent_as_b64 = encoded.is_some();
+            extras.prompt_token_ids =
+                resolve_prompt_token_ids(field("prompt_token_ids"), encoded, from_kv)?
+                    .map(Arc::new);
         }
-        let return_token_ids = field("return_token_ids") == Some(&Value::Bool(true));
+        // As the OpenAI server's `echo_ids`: a prefill leg that was sent its
+        // ids as `prompt_token_ids_b64` is not handed them back. The router
+        // forwards that field to the decode, and an echo would be a second
+        // copy, a JSON list, for it to carry, and the decode to parse and
+        // compare. Any other request that asks gets the ids it ran. (The
+        // OpenAI server also echoes to a multimodal prefill, whose ids it
+        // expanded; no chat with media is served here, `media_in`.)
+        let return_token_ids =
+            field("return_token_ids") == Some(&Value::Bool(true)) && !(prefill_leg && sent_as_b64);
         if extras.kv_transfer_params.is_some() || return_token_ids {
             extras.returned = Some(Arc::new(Returned::new(return_token_ids)));
         }
@@ -555,7 +562,7 @@ impl AtomBridgeRouter {
             .is_some()
     }
 
-    /// A chat's body as sent is read: by an encoder, or by `submit`'s tool-call check.
+    /// A chat's body as sent is read: by an encoder, or by `submit_batch`'s tool-call check.
     fn keeps_chat_body(&self) -> bool {
         self.renders_with_encoder() || self.runtime.checks_tool_call_grammar
     }
@@ -748,7 +755,7 @@ impl RouterTrait for AtomBridgeRouter {
             let typed = serde_json::to_value(&body).ok()?;
             typed.as_object().cloned().map(Arc::new)
         });
-        // Every chat goes to `submit`'s check, whose `request_tools` also reads
+        // Every chat goes to `submit_batch`'s check, whose `request_tools` also reads
         // the tools a message declares (K3's dynamic tools).
         if self.runtime.checks_tool_call_grammar {
             extras.chat_json = chat_body
@@ -831,7 +838,17 @@ impl RouterTrait for AtomBridgeRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routers::prepare::generation_payload::GenerationPayload;
+    use crate::{
+        routers::{
+            prepare::generation_payload::GenerationPayload,
+            test_mocks::{
+                app_context::app_context_with_router_config, tokenizer::byte_level_tokenizer_dir,
+            },
+        },
+        tokenizer::{
+            huggingface::HuggingFaceTokenizer, registry::TokenizerRegistry, traits::Tokenizer,
+        },
+    };
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -858,20 +875,211 @@ mod tests {
         (pool, Arc::new(app))
     }
 
+    async fn parsed(app: &Arc<AppContext>, path: &str, body: &Value) -> InferenceEnvelope {
+        InferenceEnvelope::parse(
+            path.parse().unwrap(),
+            headers(&[("content-type", "application/json")]),
+            serde_json::to_vec(body).unwrap().into(),
+            app,
+        )
+        .await
+        .unwrap()
+    }
+
     pub(super) async fn extras(
         app: &Arc<AppContext>,
         path: &str,
         body: Value,
     ) -> Result<RequestExtras, u16> {
-        let request = InferenceEnvelope::parse(
-            path.parse().unwrap(),
-            headers(&[("content-type", "application/json")]),
-            serde_json::to_vec(&body).unwrap().into(),
-            app,
-        )
-        .await
-        .unwrap();
+        let request = parsed(app, path, &body).await;
         RequestExtras::read(&request, false).map_err(|r| r.status().as_u16())
+    }
+
+    /// Token ids as `prompt_token_ids_b64` carries them.
+    fn b64(ids: &[u32]) -> String {
+        use base64::Engine as _;
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// A `TokenBridge` as Rust sees one. `submit_batch` admits each request
+    /// as one sequence, notes it in `submitted` (its key, prompt ids and
+    /// `kv_transfer_params`), calls `admitting(key)` where one is set, and
+    /// answers it with `reply` in one finished step, a prefill leg's with
+    /// its handoff; `abort` notes its keys in `aborted`.
+    const FAKE_BRIDGE: &std::ffi::CStr = cr#"
+import array
+import json
+
+
+class Bridge:
+    checks_tool_call_grammar = False
+    end_token_ids = []
+    reasoning_open_markers = ["<think>"]
+    prompt_hash_block_size = 0
+
+    def __init__(self, sink, reply):
+        self.sink = sink
+        self.reply = reply
+        self.submitted = []
+        self.aborted = []
+        self.admitting = None
+        self.info = {"tp_size": 2, "dp_size": 4, "kv_role": "kv_producer"}
+
+    def submit_batch(self, requests):
+        steps = []
+        for key, token_ids, params, _block_hashes in requests:
+            ids = array.array("i")
+            ids.frombytes(token_ids)
+            leg = params["kv_transfer_params"]
+            self.submitted.append((key, ids.tolist(), leg))
+            if self.admitting is not None:
+                self.admitting(key)
+            prefill = leg is not None and json.loads(leg).get("do_remote_decode")
+            handoff = json.dumps({"remote_host": "h", "dp_rank": 1}) if prefill else None
+            steps.append((key, 0, self.reply, True, "eos", 0, handoff))
+        self.sink.push(steps)
+        return [1] * len(requests)
+
+    def abort(self, keys):
+        self.aborted.extend(keys)
+
+    def kv_transfer_info(self):
+        return json.dumps(self.info)
+"#;
+
+    /// The name the tests' model is served as.
+    const MODEL: &str = "m";
+
+    /// A fake bridge (`FAKE_BRIDGE`) pushing into a `StepSink` of its own,
+    /// every request's reply `reply`.
+    pub(super) fn fake_bridge(reply: &[u32]) -> Arc<Py<PyAny>> {
+        let built = Python::attach(|py| {
+            let module = PyModule::from_code(py, FAKE_BRIDGE, c"fake_bridge.py", c"fake_bridge")?;
+            let sink = Py::new(py, py_bridge::StepSink::new())?;
+            let bridge = module.getattr("Bridge")?.call1((sink, reply.to_vec()))?;
+            PyResult::Ok(bridge.unbind())
+        });
+        Arc::new(built.unwrap())
+    }
+
+    /// What Rust reads off `bridge` at launch.
+    pub(super) fn runtime(bridge: &Py<PyAny>) -> AtomBridgeRuntime {
+        Python::attach(|py| {
+            AtomBridgeRuntime::from_bridge(bridge.bind(py).clone(), MODEL.to_string(), None)
+        })
+        .unwrap()
+    }
+
+    /// Each request `bridge` was submitted: its key, prompt ids and `kv_transfer_params`.
+    pub(super) fn submitted(bridge: &Py<PyAny>) -> Vec<(u64, Vec<u32>, Option<String>)> {
+        Python::attach(|py| bridge.bind(py).getattr("submitted")?.extract()).unwrap()
+    }
+
+    /// The keys `bridge` was told to abort, in order.
+    pub(super) fn aborted(bridge: &Py<PyAny>) -> Vec<u64> {
+        Python::attach(|py| bridge.bind(py).getattr("aborted")?.extract()).unwrap()
+    }
+
+    /// The router serving `MODEL` over a fake bridge: its dispatcher, submit
+    /// thread and sink are the real ones. A chat renders to its first
+    /// message's content, a token a byte, and a reply is read by the parser
+    /// ATOM's launcher names from the closer (`atom_markers:</think>`).
+    struct Served {
+        router: AtomBridgeRouter,
+        bridge: Arc<Py<PyAny>>,
+        tokenizer: Arc<dyn Tokenizer>,
+        /// Requests are parsed on this app's prepare pool.
+        ingress: Arc<AppContext>,
+        _pool: crate::core::prepare_pool::PreparePoolRuntime,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Served {
+        /// Every request is answered `reply`.
+        async fn answering(reply: &str) -> Self {
+            let template = json!({"chat_template": "{{ messages[0]['content'] }}"});
+            let dir = byte_level_tokenizer_dir(&[], false, template);
+            let path = dir.path().join("tokenizer.json");
+            let path = path.to_str().unwrap();
+            let tokenizer: Arc<dyn Tokenizer> =
+                Arc::new(HuggingFaceTokenizer::from_file(path).unwrap());
+            let config = crate::config::RouterConfig {
+                reasoning_parser: Some("atom_markers:</think>".to_string()),
+                tokenizer_path: Some(path.to_string()),
+                ..Default::default()
+            };
+            let ctx = app_context_with_router_config(config);
+            let (id, loaded) = (TokenizerRegistry::generate_id(), Arc::clone(&tokenizer));
+            let load = ctx
+                .tokenizer_registry
+                .load(&id, MODEL, path, || async { Ok(loaded) });
+            load.await.unwrap();
+            let reply = tokenizer.encode(reply, false).unwrap();
+            let bridge = fake_bridge(reply.token_ids());
+            let router = AtomBridgeRouter::new(&ctx, Arc::new(runtime(&bridge))).unwrap();
+            let (pool, ingress) = app().await;
+            Self {
+                router,
+                bridge,
+                tokenizer,
+                ingress,
+                _pool: pool,
+                _dir: dir,
+            }
+        }
+
+        fn ids(&self, text: &str) -> Vec<u32> {
+            let encoding = self.tokenizer.encode(text, false).unwrap();
+            encoding.token_ids().to_vec()
+        }
+
+        /// The body answered to `body` on `path`, through `route_inference`.
+        async fn answer(&self, path: &str, body: &Value) -> String {
+            let request = parsed(&self.ingress, path, body).await;
+            let response = self.router.route_inference(request, &self.ingress).await;
+            let status = response.status();
+            let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer = String::from_utf8(answer.to_vec()).unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}: {answer}");
+            answer
+        }
+
+        async fn json(&self, path: &str, body: &Value) -> Value {
+            serde_json::from_str(&self.answer(path, body).await).unwrap()
+        }
+
+        /// A chat's reply: its reasoning and its answer, streamed or whole.
+        async fn reply(&self, body: &Value) -> (String, String) {
+            let answer = self.answer("/v1/chat/completions", body).await;
+            let text = |part: &Value, field: &str| part[field].as_str().unwrap_or("").to_string();
+            if body["stream"] != true {
+                let answer: Value = serde_json::from_str(&answer).unwrap();
+                let message = &answer["choices"][0]["message"];
+                return (text(message, "reasoning_content"), text(message, "content"));
+            }
+            let (mut reasoning, mut content) = (String::new(), String::new());
+            let events = answer
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "));
+            for event in events.filter(|event| *event != "[DONE]") {
+                let chunk: Value = serde_json::from_str(event).unwrap();
+                let delta = &chunk["choices"][0]["delta"];
+                reasoning.push_str(&text(delta, "reasoning_content"));
+                content.push_str(&text(delta, "content"));
+            }
+            (reasoning, content)
+        }
+    }
+
+    /// `body` with the fields of `extra`.
+    fn with(body: &Value, extra: Value) -> Value {
+        let mut body = body.clone();
+        let fields = body.as_object_mut().unwrap();
+        fields.extend(extra.as_object().unwrap().clone());
+        body
     }
 
     #[tokio::test]
@@ -929,12 +1137,7 @@ mod tests {
     /// disagree are refused.
     #[tokio::test]
     async fn top_level_prompt_ids_are_resolved_as_the_openai_server_resolves_them() {
-        use base64::Engine as _;
         let (_pool, app) = app().await;
-        let b64 = |ids: &[u32]| {
-            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        };
         let decode = json!({"do_remote_prefill": true});
         let chat = |extra: Value| {
             let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
@@ -1117,6 +1320,142 @@ mod tests {
         );
     }
 
+    /// A decode runs the prompt its prefill ran, and its reply's channel is the
+    /// opener those ids end on, which its own render does not: the pipeline
+    /// reads the sent ids inside the request's `REQUEST_EXTRAS`
+    /// (`read_after_sent_prompt_ids`), where the dispatcher reads them too.
+    #[tokio::test]
+    async fn a_decodes_reply_is_read_after_the_opener_its_sent_prompt_ends_on() {
+        let served = Served::answering("17*23</think>391").await;
+        let chat = json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]});
+        let (rendered, sent) = (served.ids("hi"), served.ids("hi<think>"));
+        let leg = r#"{"do_remote_prefill":true}"#;
+        // The prefill's prompt, top-level (as a list, or base64) or in the handoff.
+        let top_level = json!({"kv_transfer_params": {"do_remote_prefill": true},
+                               "prompt_token_ids": sent});
+        let encoded = json!({"kv_transfer_params": {"do_remote_prefill": true},
+                             "prompt_token_ids_b64": b64(&sent)});
+        let kv_carried = json!({"kv_transfer_params": {"do_remote_prefill": true,
+                                                       "prompt_token_ids": sent}});
+        for decode in [top_level, encoded, kv_carried] {
+            for stream in [false, true] {
+                let body = with(&with(&chat, decode.clone()), json!({"stream": stream}));
+                let (reasoning, answer) = served.reply(&body).await;
+                assert_eq!(
+                    (reasoning.as_str(), answer.as_str()),
+                    ("17*23", "391"),
+                    "{body}"
+                );
+                let (_, ran, handed) = submitted(&served.bridge).pop().unwrap();
+                assert_eq!(
+                    (ran, handed.as_deref()),
+                    (sent.clone(), Some(leg)),
+                    "{body}"
+                );
+            }
+        }
+        // Its own render opens no reasoning: the closer is the model's words.
+        for stream in [false, true] {
+            let body = with(&chat, json!({"stream": stream}));
+            let (reasoning, answer) = served.reply(&body).await;
+            assert_eq!(
+                (reasoning.as_str(), answer.as_str()),
+                ("", "17*23</think>391")
+            );
+            let (_, ran, handed) = submitted(&served.bridge).pop().unwrap();
+            assert_eq!((ran, handed), (rendered.clone(), None));
+        }
+    }
+
+    /// A prefill's response names its handoff and, asked, the prompt it ran,
+    /// for the router to hand its decode; but not ids it was sent as
+    /// `prompt_token_ids_b64`, which the router forwards itself (the OpenAI
+    /// server's `echo_ids`). Any other request that asks is named its ids.
+    #[tokio::test]
+    async fn a_prefill_names_the_prompt_it_ran_unless_it_was_sent_it_as_base64() {
+        let served = Served::answering("ok").await;
+        let path = "/v1/chat/completions";
+        let chat = json!({"model": "x", "messages": [{"role": "user", "content": "hi"}],
+                          "return_token_ids": true});
+        let (rendered, sent) = (served.ids("hi"), served.ids("hi<think>"));
+        let prefill = json!({"do_remote_decode": true});
+        let handoff = json!({"remote_host": "h", "dp_rank": 1});
+        for (extra, ran, named) in [
+            (json!({"kv_transfer_params": prefill}), &rendered, true),
+            (
+                json!({"kv_transfer_params": prefill, "prompt_token_ids": sent}),
+                &sent,
+                true,
+            ),
+            (
+                json!({"kv_transfer_params": prefill, "prompt_token_ids_b64": b64(&sent)}),
+                &sent,
+                false,
+            ),
+            (
+                json!({"kv_transfer_params": prefill, "prompt_token_ids": sent,
+                       "prompt_token_ids_b64": b64(&sent)}),
+                &sent,
+                false,
+            ),
+            // Not a prefill leg: a single server's request, and a decode.
+            (json!({"prompt_token_ids_b64": b64(&sent)}), &sent, true),
+            (
+                json!({"kv_transfer_params": {"do_remote_prefill": true},
+                       "prompt_token_ids_b64": b64(&sent)}),
+                &sent,
+                true,
+            ),
+        ] {
+            let is_prefill = extra["kv_transfer_params"] == prefill;
+            let answer = served.json(path, &with(&chat, extra.clone())).await;
+            assert_eq!(submitted(&served.bridge).pop().unwrap().1, *ran, "{extra}");
+            let ids = named.then(|| json!(ran));
+            assert_eq!(answer.get("prompt_token_ids"), ids.as_ref(), "{extra}");
+            let handed = is_prefill.then_some(&handoff);
+            assert_eq!(answer.get("kv_transfer_params"), handed, "{extra}");
+        }
+        // Unasked, none; and a completion has no `prompt_token_ids_b64` to be sent.
+        let unasked = with(&chat, json!({"return_token_ids": false}));
+        let answer = served.json(path, &unasked).await;
+        assert!(answer.get("prompt_token_ids").is_none());
+        let completion = json!({"model": "x", "prompt": "hi", "return_token_ids": true,
+                                "kv_transfer_params": prefill, "prompt_token_ids": sent,
+                                "prompt_token_ids_b64": b64(&rendered)});
+        let answer = served.json("/v1/completions", &completion).await;
+        assert_eq!(answer["prompt_token_ids"], json!(sent));
+        assert_eq!(answer["kv_transfer_params"], handoff);
+    }
+
+    /// `/server_info` as the OpenAI server answers it (`pd_handoff.server_info`),
+    /// the sizes from the bridge's `kv_transfer_info`; the router's dp-aware
+    /// discovery reads `dp_size` there.
+    #[tokio::test]
+    async fn server_info_names_the_model_and_the_sizes_the_bridge_reports() {
+        let bridge = fake_bridge(&[]);
+        let runtime = runtime(&bridge);
+        let read = |response: Response| async {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            (status, serde_json::from_slice::<Value>(&body.unwrap()).ok())
+        };
+        let info = json!({"model_id": MODEL, "served_model_name": MODEL,
+                          "tp_size": 2, "dp_size": 4});
+        let answered = read(server_info(&runtime).await).await;
+        assert_eq!(answered, (StatusCode::OK, Some(info)));
+        let info = json!({"tp_size": 2, "dp_size": 4, "kv_role": "kv_producer"});
+        let answered = read(kv_transfer_info(&runtime).await).await;
+        assert_eq!(answered, (StatusCode::OK, Some(info)));
+        // A bridge that cannot answer is not a server of one rank.
+        Python::attach(|py| bridge.bind(py).delattr("info")).unwrap();
+        for response in [
+            server_info(&runtime).await,
+            kv_transfer_info(&runtime).await,
+        ] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
     /// MiniMax-M3's parser, as ATOM's launcher names it (`_mesh_reasoning_parser`):
     /// read after the opener the prompt ended on, rendered or sent as ids.
     #[test]
@@ -1126,7 +1465,7 @@ mod tests {
             reasoning_parser: Some(name.to_string()),
             ..Default::default()
         };
-        let app = crate::routers::test_mocks::app_context::app_context_with_router_config(config);
+        let app = app_context_with_router_config(config);
         register_named_marker_parser(&app);
         let registry = app.reasoning_parser_factory.as_ref().unwrap().registry();
         let mut parser = registry.create_parser(name).expect("registered");
@@ -1143,7 +1482,7 @@ mod tests {
             reasoning_parser: Some("qwen3".to_string()),
             ..Default::default()
         };
-        let app = crate::routers::test_mocks::app_context::app_context_with_router_config(config);
+        let app = app_context_with_router_config(config);
         register_named_marker_parser(&app);
         let registry = app.reasoning_parser_factory.as_ref().unwrap().registry();
         assert!(registry.has_parser("qwen3"));

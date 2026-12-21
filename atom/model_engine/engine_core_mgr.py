@@ -1506,8 +1506,9 @@ class CoreManager:
         # load-aware strategies) the resulting in-flight distribution across all
         # ranks, so a single grep shows both what changed and how balanced it is.
         # Debug, not info: every request passes here, writing the line takes as
-        # long as the rest of the add, and the Rust frontend's submit threads
-        # wait on their engine lock meanwhile.
+        # long as the rest of the add, and the Rust frontend's one submit
+        # thread holds its engine lock meanwhile, with its next batch and every
+        # abort behind it.
         if not logger.isEnabledFor(logging.DEBUG):
             return
         if reqs_snapshot is not None:

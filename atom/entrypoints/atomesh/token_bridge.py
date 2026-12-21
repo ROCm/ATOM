@@ -24,8 +24,8 @@ DeepSeek-V4.1 and Kimi-K3 alike (``atom/mesh/src/routers/prepare/chat_render.rs`
 Python takes token ids only.
 
 A request is known by the key Rust gives it, not by sequence id: Rust has
-registered the key before ``submit`` is called, so no output can arrive for a
-request Rust does not know yet.
+registered the key before ``submit_batch`` is called, so no output can arrive
+for a request Rust does not know yet.
 """
 
 from __future__ import annotations
@@ -255,7 +255,11 @@ class TokenBridge:
         for key, token_ids, params, block_hashes in requests:
             try:
                 seqs = self._admit(key, token_ids, params, block_hashes)
-            except Exception as exc:  # noqa: BLE001 - goes to its own client
+            except ValueError as exc:  # the request's fault: its client's 400
+                results.append(exc)
+                continue
+            except Exception as exc:  # the server's: logged, and its client's
+                logger.exception("TokenBridge: request %s was not admitted", key)
                 results.append(exc)
                 continue
             admitted.append((len(results), key, seqs))
@@ -263,15 +267,6 @@ class TokenBridge:
         if admitted:
             self._add(admitted, results)
         return results
-
-    def submit(
-        self, key: int, token_ids: bytes | list[int], params: dict[str, Any]
-    ) -> int:
-        """One request through ``submit_batch``, raising what refuses it."""
-        (result,) = self.submit_batch([(key, token_ids, params, None)])
-        if isinstance(result, Exception):
-            raise result
-        return result
 
     def abort(self, keys: list[int]) -> None:
         """Stop the requests behind ``keys``; a finished or unknown key is a no-op."""
@@ -461,7 +456,11 @@ class TokenBridge:
         except ValueError as exc:
             if len(admitted) == 1:
                 failure = exc
-        except Exception as exc:  # noqa: BLE001 - goes to every client
+        except Exception as exc:  # the server's: logged, and every client's
+            logger.exception(
+                "TokenBridge: add_request failed; its %d requests fail and are aborted",
+                len(admitted),
+            )
             failure = exc
         for index, key, seqs in admitted:
             error = failure
@@ -470,7 +469,10 @@ class TokenBridge:
                     with self._engine_lock:
                         self.engine.core_mgr.add_request(seqs)
                     continue
-                except Exception as exc:  # noqa: BLE001 - goes to its own client
+                except ValueError as exc:  # the request's fault: its client's 400
+                    error = exc
+                except Exception as exc:  # the server's: logged, and its client's
+                    logger.exception("TokenBridge: add_request failed for %s", key)
                     error = exc
             # Also forgets it; a sequence no engine took is a no-op there.
             self.abort([key])

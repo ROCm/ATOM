@@ -4636,8 +4636,9 @@ def main():
         help=(
             "Stop uvicorn logging a line per HTTP request. It copies a "
             "LogRecord and writes to the same stdout the engine logs to, on "
-            "the event loop, and says less than the engine's own "
-            "'Request N arrived' line."
+            "the event loop. The engine's own 'Request N arrived' line says "
+            "more, but is written at DEBUG only (ATOM_LOG_LEVEL=DEBUG): at "
+            "the default level this flag leaves no line per request."
         ),
     )
     parser.add_argument(

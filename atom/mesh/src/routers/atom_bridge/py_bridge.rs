@@ -550,6 +550,103 @@ mod tests {
         assert_eq!(rendered.token_ids, [1, 2]);
     }
 
+    /// A request on its way to `bridge`: its submission, its client's claim on
+    /// it, and where its dispatch waits for the outcome.
+    fn submission(
+        bridge: &Arc<Py<PyAny>>,
+        registry: &Arc<EventRegistry>,
+    ) -> (
+        Submission,
+        Admission,
+        oneshot::Receiver<Result<usize, EngineError>>,
+    ) {
+        let (key, _events) = registry.register();
+        let aborter = Arc::new(PyAborter {
+            bridge: Arc::clone(bridge),
+        });
+        let admission = Admission::new(key, Arc::clone(registry), aborter);
+        let request =
+            BridgeRequest::from_payload(&payload(vec![1, 2]), &RequestExtras::default()).unwrap();
+        let (done, outcome) = oneshot::channel();
+        let submission = Submission {
+            key,
+            request,
+            block_hashes: None,
+            stage: admission.stage(),
+            done,
+        };
+        (submission, admission, outcome)
+    }
+
+    fn submitted_keys(bridge: &Py<PyAny>) -> Vec<u64> {
+        let submitted = super::super::tests::submitted(bridge);
+        submitted.into_iter().map(|(key, ..)| key).collect()
+    }
+
+    /// A request whose client left while it queued never reaches Python, and
+    /// leaves nothing to stop; the rest of its batch is submitted. Once
+    /// submitted, a client that leaves stops its request through
+    /// `TokenBridge.abort`.
+    #[test]
+    fn a_request_cancelled_in_the_queue_is_not_submitted() {
+        use super::super::tests::{aborted, fake_bridge, runtime};
+        let bridge = fake_bridge(&[7]);
+        let registry = runtime(&bridge).registry;
+        let (left, leaving, mut left_outcome) = submission(&bridge, &registry);
+        let (stays, staying, mut outcome) = submission(&bridge, &registry);
+        let (key, stage) = (stays.key, Arc::clone(&stays.stage));
+        drop(leaving);
+        submit_batch(&bridge, vec![left, stays]);
+        assert_eq!(submitted_keys(&bridge), [key]);
+        assert!(matches!(outcome.try_recv(), Ok(Ok(1))));
+        // Its dispatch went with its client: there is nobody to tell.
+        assert!(left_outcome.try_recv().is_err());
+        assert!(aborted(&bridge).is_empty());
+        assert_eq!(*stage.lock(), Stage::Submitted);
+        drop(staying);
+        assert_eq!(aborted(&bridge), [key]);
+
+        // A batch nobody waits for any more is not a call.
+        let (gone, leaving, _outcome) = submission(&bridge, &registry);
+        drop(leaving);
+        submit_batch(&bridge, vec![gone]);
+        assert_eq!(submitted_keys(&bridge), [key]);
+        assert_eq!(aborted(&bridge), [key]);
+    }
+
+    /// A client that leaves while Python is admitting its request: nobody
+    /// holds the request any more when the submit returns, which stops it
+    /// there, once, and leaves the rest of the batch running.
+    #[test]
+    fn a_request_cancelled_during_the_submit_is_aborted_as_it_returns() {
+        use super::super::tests::{aborted, fake_bridge, runtime};
+        use pyo3::types::{PyCFunction, PyTuple};
+        let bridge = fake_bridge(&[7]);
+        let registry = runtime(&bridge).registry;
+        let (leaves, leaving, mut left_outcome) = submission(&bridge, &registry);
+        let (stays, _staying, mut outcome) = submission(&bridge, &registry);
+        let (left_key, key, stage) = (leaves.key, stays.key, Arc::clone(&leaves.stage));
+        let leaving = Mutex::new(Some(leaving));
+        let leave = move |args: &Bound<'_, PyTuple>, _: Option<&Bound<'_, PyDict>>| {
+            let (admitting,) = args.extract::<(u64,)>()?;
+            if admitting == left_key {
+                drop(leaving.lock().take());
+            }
+            PyResult::Ok(())
+        };
+        Python::attach(|py| {
+            let leave = PyCFunction::new_closure(py, None, None, leave)?;
+            bridge.bind(py).setattr("admitting", leave)
+        })
+        .unwrap();
+        submit_batch(&bridge, vec![leaves, stays]);
+        assert_eq!(submitted_keys(&bridge), [left_key, key]);
+        assert_eq!(*stage.lock(), Stage::Cancelled);
+        assert_eq!(aborted(&bridge), [left_key]);
+        assert!(matches!(left_outcome.try_recv(), Ok(Ok(1))));
+        assert!(matches!(outcome.try_recv(), Ok(Ok(1))));
+    }
+
     fn chain(token_ids: &[u32]) -> Vec<u64> {
         prompt_block_hashes(token_ids, 16)
             .chunks_exact(8)
