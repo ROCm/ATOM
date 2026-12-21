@@ -42,6 +42,8 @@ service AtomEngine {
   // Packed int lists (engine_v1's Value.int_list_value) go only to a side that
   // reads them: the server says it does in server_info_json's `packed_int_lists`,
   // the client in the call's `atom-packed-int-lists: 1` metadata.
+  // A Preload instruction (engine_v1's RequestSpec.preload) goes only to a server
+  // that reads it, which says so in server_info_json's `preload`.
   rpc Session(stream Frames) returns (stream Frames);
   // The structured-output fields of a chat sent over the Session, derived as the
   // HTTP chat route derives them; the request's SamplingParams takes them.

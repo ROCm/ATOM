@@ -1585,6 +1585,10 @@ class BlockManager:
         """`seq`'s contiguous HBM prefix hit, the costly half of `can_allocate`."""
         if self.kv.shares_content and self.enable_prefix_caching:
             self._fetch_shared_prefix(seq)
+        return self._walk_resident_prefix(seq)
+
+    def _walk_resident_prefix(self, seq: Sequence) -> _PrefixWalk:
+        """`_walk_prefix` over what this pool holds now: nothing is fetched."""
         prompt = self._prompt_hashes(seq)
         if self.fast_prefix_walk:
             hashes, ids = self._hit_walk(seq, prompt)
@@ -4109,6 +4113,38 @@ class BlockManager:
         # Preserve token order until that trim is complete; a set is suitable
         # only after the exact ordered prefix has been selected.
         return block_ids, available_end, tuple(claimed)
+
+    def resident_prefix_tokens(self, seq: Sequence) -> int:
+        """Leading tokens of `seq`'s prompt a request that goes on from it would
+        reuse from the device cache as it is now.
+
+        That is the contiguous prefix hit such a request would find: the hit an
+        admission of `seq` finds (`_walk_prefix`, without asking another pool
+        for more) and the prompt's last full block, which `seq` itself would
+        recompute. Where state checkpoints are PAGE images (DeepSeek-V4's
+        compressor ring) a hit is cut back to a boundary with an image
+        (`_gated_hit`), often the end of the last full block: the rightmost one
+        the pool holds counts, none when it holds none. A checkpoint that is a
+        free state slot (`StateSlotPool`: GDN, KDA) is not looked at.
+        """
+        if not self.enable_prefix_caching:
+            return 0
+        hashes = list(self._walk_resident_prefix(seq).hashes)
+        chain = self.full_prompt_chain(seq)
+        last = len(hashes)
+        if last == self._n_hash_blocks(seq) - 1 and last < len(chain):
+            block_id = self.kv.lookup(chain[last])
+            if block_id != -1 and self.kv.block(block_id).token_bytes == (
+                self._hash_block_tokens(seq, last).tobytes()
+            ):
+                hashes.append(chain[last])
+        resumable = len(hashes)
+        paged = self.paged_state_checkpoints
+        if paged is not None and paged.applies(seq):
+            contains = paged.store.contains
+            while resumable and not contains(hashes[resumable - 1]):
+                resumable -= 1
+        return resumable * self.hash_block_size
 
     def free_leased_blocks(self, block_ids) -> None:
         """Return block IDs a `deallocate_partial` lease held back, to the pool.

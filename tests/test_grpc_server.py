@@ -37,7 +37,7 @@ from atom.model_engine import prefix_hash
 from atom.model_engine.engine_core_mgr import CoreManager
 from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.recapture import EngineRecapture
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import PRELOAD_REASON, RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.sampling_params import RequiredChannel
 
@@ -753,6 +753,7 @@ def test_server_info_offers_the_hash_block_size_a_router_hashes_by(
         "dp_size": 8,
         "prefix_hash_block_size": offered,
         "packed_int_lists": True,
+        "preload": True,
         "session_counts": dict.fromkeys(grpc_session.COUNTS, 0),
     }
 
@@ -768,6 +769,7 @@ def test_server_info_offers_no_hash_block_size_without_a_prefix_cache(
     assert json.loads(info.server_info_json) == {
         "prefix_hash_block_size": 0,
         "packed_int_lists": True,
+        "preload": True,
         "session_counts": dict.fromkeys(grpc_session.COUNTS, 0),
     }
 
@@ -1868,6 +1870,59 @@ def test_a_session_request_the_server_ended_is_rejected_as_overloaded(serve):
     assert (rejected.seq_id, rejected.code) == (1, v1.RejectedRequest.OVERLOADED)
     assert rejected.reason.endswith(why) and session.outbox.empty()
     assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+def test_a_session_preload_reaches_the_engine_as_an_instruction(serve):
+    engine = FakeEngine()
+    servicer = serve(engine)
+    session = servicer.sessions.open()
+    add, seen = engine.core_mgr.add_request, []
+
+    def add_request(seqs):  # what each seq carries as the engine takes it
+        seen.extend(getattr(seq, "preload_only", False) for seq in seqs)
+        add(seqs)
+
+    engine.core_mgr.add_request = add_request
+
+    async def submitted():
+        await _submitting(servicer, session, replace(_submit(), preload=True))
+        await _submitting(servicer, session, replace(_submit(), seq_id=2))
+
+    asyncio.run(submitted())
+    assert seen == [True, False]
+    counts = servicer.sessions.counts
+    assert (counts["requests"], counts["preloads"]) == (2, 1)
+
+
+def test_a_session_preload_ends_with_what_the_rank_holds_and_no_stream(serve):
+    engine = FakeEngine()
+    session = serve(engine).sessions.open()
+    submission = _running(engine, session, replace(_submit(), preload=True))
+    # As the engine ends one (`CoreManager._deliver_terminal_output`).
+    output = RequestOutput(
+        submission.engine_id, [], True, PRELOAD_REASON, num_cached_tokens=2
+    )
+    session.put((output, 0.0))
+    session.flush()
+    (done,) = _envelope(session.outbox.get_nowait()).completions.items
+    assert (done.seq_id, done.leave_reason) == (1, PRELOAD_REASON)
+    assert (done.num_prompt_tokens, done.num_cached_tokens) == (2, 2)
+    assert done.completion_token_ids.nbytes == 0
+    assert session.outbox.empty() and session.live == {}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"kv_transfer_params": {"do_remote_decode": True}},
+        {"structured": {**frames.unstructured(), "json_schema": "{}"}},
+    ],
+)
+def test_a_session_refuses_a_preload_that_asks_for_more_than_a_load(serve, fields):
+    servicer = serve(FakeEngine())
+    request = replace(_submit(), preload=True, **fields)
+    with pytest.raises(ValueError, match="Preload instruction"):
+        asyncio.run(_submitting(servicer, servicer.sessions.open(), request))
 
 
 def test_a_session_completion_counts_the_cached_tokens_the_engine_reports(serve):

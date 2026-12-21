@@ -39,6 +39,7 @@ ABORTED = "aborted"  # the engine's finish reason for an aborted request
 # whose router hashes and packs has every chain shipped and none hashed here.
 COUNTS = (
     "requests",  # preprocessed
+    "preloads",  # of them: Preload instructions, which generate nothing
     "prompt_chains_shipped",  # of them: shipped the block hashes its client sent
     "prompt_chains_hashed_here",  # of them: hashed here; its hashes unread or unfit
     "kv_params_packed",  # of them: their kv_transfer_params came with packed block ids
@@ -184,6 +185,7 @@ class Session:
         of its client's that preprocess was given, None when the server read none."""
         counts, request = self.sessions.counts, submission.request
         counts["requests"] += 1
+        counts["preloads"] += request.preload
         if request.prompt_hash_chain is not None:
             ships = read is not None and _ships(read, seq)
             shipped = "shipped" if ships else "hashed_here"

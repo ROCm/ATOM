@@ -64,7 +64,7 @@ from atom.model_engine.prefill_order import (
     choose_prefill_order,
 )
 from atom.model_engine.queue_retention import WaitingRetention
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import PRELOAD_REASON, RequestOutput
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -1393,6 +1393,10 @@ class Scheduler:
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()
+        # Preload instructions not ended yet (`Sequence.preload_only`): seq id ->
+        # (seq, monotonic time it was added). Each waits in `waiting`, where the
+        # early tier load finds it, and never prefills (`_settle_preloads`).
+        self._preloads: dict[int, tuple[Sequence, float]] = {}
         # seq id -> when `has_forward_work` first saw it blocked on a tier lookup
         # (ATOM_DP_IDLE_WHEN_BLOCKED). Bounded by the waiting queue.
         self._forward_blocked_since: dict[int, float] = {}
@@ -1515,7 +1519,10 @@ class Scheduler:
         effects): what follows its HBM hit and, for a request whose tier load is
         in flight or done, what follows the loaded prefix. With `estimate`, a
         request not allocated yet also counts the router's estimate of its
-        cached prefix (`dp_est_cached_tokens`)."""
+        cached prefix (`dp_est_cached_tokens`). A Preload instruction computes
+        nothing."""
+        if seq.preload_only:
+            return 0
         cached = seq.num_cached_tokens
         if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
             # Admission resumes at the replay-adjusted start of the loaded
@@ -2343,7 +2350,12 @@ class Scheduler:
         produced no token (an aborted one is reclaimed as always). A remote-KV receive in
         flight is not held back: it is already admitted (its blocks are allocated and the
         transfer writes into them), so the drain lets it land; once it has landed it is
-        held back like the rest and starts after the drain."""
+        held back like the rest and starts after the drain.
+
+        A Preload instruction is held back always: it keeps its place in `waiting`
+        for the early tier load and is never admitted (`_settle_preloads`)."""
+        if seq.preload_only:
+            return seq.status != SequenceStatus.ABORTED
         return (
             self.admission_closed
             and seq.status != SequenceStatus.ABORTED
@@ -2405,6 +2417,10 @@ class Scheduler:
         # Phase 2's order: rejection first, then the load, the P/D admission
         # gate and the lookup.
         for seq in self.waiting:
+            if seq.preload_only and seq.status != SequenceStatus.ABORTED:
+                if self._still_loading(seq):
+                    continue  # lands without a forward
+                return True  # a pass loads it or ends it (`_settle_preloads`)
             if self._held_back(seq):
                 continue
             if seq.status == SequenceStatus.ABORTED:
@@ -2445,7 +2461,10 @@ class Scheduler:
         self._warn_if_unschedulable(seq)
         self._register_connector_admission(seq)
         self.waiting.append(seq)
-        self._arrived_requests += 1
+        if seq.preload_only:
+            self._preloads[seq.id] = (seq, time.monotonic())
+        else:
+            self._arrived_requests += 1
 
     def extend(self, seqs: list[Sequence]):
         tracing.enqueue_many(seqs)
@@ -2456,7 +2475,10 @@ class Scheduler:
             self._warn_if_unschedulable(seq)
             self._register_connector_admission(seq)
         self.waiting.extend(seqs)
-        self._arrived_requests += len(seqs)
+        now = time.monotonic()
+        preloads = {seq.id: (seq, now) for seq in seqs if seq.preload_only}
+        self._preloads.update(preloads)
+        self._arrived_requests += len(seqs) - len(preloads)
 
     @staticmethod
     def _cap_handoff_output(seq: Sequence) -> None:
@@ -3006,6 +3028,8 @@ class Scheduler:
         if self._early_load.take_tick_pass():
             self._prefetch_waiting_lookups()
             self._early_load_tier_prefixes()
+        if self._preloads:
+            self._settle_preloads()
 
         # should_allow_prefill() runs a cross-DP all_reduce and MUST be called
         # every tick on every rank for lockstep — hence before the early-return.
@@ -3056,7 +3080,7 @@ class Scheduler:
             )
             admittable_waiting = (
                 sum(not self._held_back(seq) for seq in self.waiting)
-                if self.admission_closed
+                if self.admission_closed or self._preloads
                 else len(self.waiting)
             )
             waiting_requests = admittable_waiting + self._partial_prefill_count
@@ -5267,7 +5291,8 @@ class Scheduler:
         if (
             seq.status != SequenceStatus.WAITING
             or seq.id in state.settled
-            or self._held_back(seq)
+            # A Preload instruction is here for this load; a drain holds it too.
+            or (self.admission_closed if seq.preload_only else self._held_back(seq))
         ):
             return False
         retry = state.retry_at.get(seq.id)
@@ -5421,6 +5446,98 @@ class Scheduler:
         if parked:
             logger.debug("[EARLY-LOAD] parked %d tier load(s)", parked)
         return parked
+
+    # Seconds a Preload instruction waits for its tier lookup or for room to
+    # load; past it the instruction ends having loaded nothing.
+    _PRELOAD_WAIT_S = 1.0
+
+    def _settle_preloads(self) -> None:
+        """End each Preload instruction that has nothing left to wait for.
+
+        A Preload instruction (`Sequence.preload_only`) waits in `waiting` like a
+        request, so the early tier load above allocates its blocks and submits
+        its load; it is never admitted for prefill (`_held_back`) and counts as
+        no prefill work. It ends here, as a waiting request that is aborted
+        ends (`_finish_rejected_waiting`: the same teardown of its blocks, its
+        load and its connector state), with the reason `PRELOAD_REASON`:
+          - once its load landed: the loaded prefix is in the device cache's
+            index (`_mark_offload_load_ready`) and stays there as its blocks
+            are freed;
+          - once the early load ruled it out (no tier hit beyond what the
+            device cache holds, too short, unaligned, ...) or its load failed;
+          - without a tier that loads early, or after `_PRELOAD_WAIT_S` without
+            a load (its lookup unanswered, the pool under pressure, more than
+            `_EARLY_LOAD_SCAN` requests ahead of it): nothing is loaded;
+          - on its first pass, when the device cache already holds all of the
+            prompt a load could add to (`_preload_held`): nothing to wait for,
+            wherever it stands in `waiting`.
+        `preloaded_tokens` tells its client what the rank holds of the prompt.
+        Nothing holds that prefix once the instruction has ended: it lasts as
+        any cached prefix does, until the pool hands its blocks out.
+        """
+        state = self._early_load
+        loads_early = (
+            self.kv_connector is not None
+            and self._connector_flag("is_offload")
+            and self.kv_connector.supports_early_load
+        )
+        now = time.monotonic()
+        for seq_id, (seq, since) in list(self._preloads.items()):
+            if seq.status == SequenceStatus.FINISHED:
+                del self._preloads[seq_id]  # aborted, or ended with the queue
+                continue
+            if seq.status == SequenceStatus.ABORTED or self._still_loading(seq):
+                continue  # reclaimed where aborted requests are; or in flight
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                # Landed or failed, and not resolved yet this tick.
+                self._resolve_offload_load(seq)
+                if seq.status != SequenceStatus.WAITING:
+                    continue
+            settled = (
+                seq.offload_loaded
+                or seq.offload_load_failed
+                or seq_id in state.settled
+                or not loads_early
+                or now - since > self._PRELOAD_WAIT_S
+                or self._preload_held(seq)
+            )
+            if not settled:
+                continue
+            try:
+                self.waiting.remove(seq)
+            except ValueError:
+                del self._preloads[seq_id]
+                continue
+            # What a request that goes on from the prompt would reuse: of a
+            # load that landed, at least what the instruction itself resumed at.
+            seq.preloaded_tokens = max(
+                int(seq.num_cached_tokens) if seq.block_table else 0,
+                self.block_manager.resident_prefix_tokens(seq),
+            )
+            del self._preloads[seq_id]
+            state.note_gone(seq_id)
+            self._finish_rejected_waiting(seq, reason=PRELOAD_REASON)
+
+    def _preload_held(self, seq: Sequence) -> bool:
+        """Whether the device cache already holds all of a Preload instruction's
+        prompt that a tier load could add to, asked once an instruction: all a
+        request that goes on from the prompt would reuse
+        (`BlockManager.resident_prefix_tokens`) but a tail of less than a hash
+        block, or than the shortest load (`offload_min_load_tokens`, as
+        `_early_load_candidate`). Such an instruction ends on its first pass
+        instead of waiting for the early tier load to reach it, which looks at
+        `_EARLY_LOAD_SCAN` requests a tick and would load nothing the cache
+        has: the common one when the rank has just computed the prompt."""
+        if seq.block_table or getattr(seq, "_preload_probed", False):
+            return False
+        seq._preload_probed = True
+        bm = self.block_manager
+        if bm is None or not self.config.enable_prefix_caching:
+            return False
+        uncached = seq.num_tokens - bm.resident_prefix_tokens(seq)
+        return uncached <= bm.hash_block_size or uncached < int(
+            self.config.offload_min_load_tokens or 0
+        )
 
     def _prefetch_waiting_lookups(self) -> None:
         """Submit the async tier lookups of the head of `waiting`, once per
@@ -7203,6 +7320,7 @@ class Scheduler:
             for seq in self.waiting
             if seq.status
             not in (SequenceStatus.ABORTED, SequenceStatus.WAITING_FOR_REMOTE_KVS)
+            and not seq.preload_only
         ]
         if eligible_waiting:
             # new request is waiting, will do prefill

@@ -46,6 +46,7 @@ _READ = frozenset(
         "external_request_id",
         "kv_transfer_params",
         "prompt_hash_chain",
+        "preload",
         *_ROUTING,
     )
 )
@@ -98,6 +99,7 @@ class SubmitRequest:
     data_parallel_rank: int | None = None
     dp_session_id: str | None = None
     dp_parent_session_id: str | None = None
+    preload: bool = False  # a Preload instruction: the engine loads, forwards nothing
 
 
 @dataclass
@@ -281,6 +283,7 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
         packed_kv=_packed_kv(spec),
         prompt_hash_chain=_prompt_chain(spec, frames, len(prompt)),
         request_id=_optional(spec, "external_request_id"),
+        preload=spec.preload,
         **{name: _optional(spec, name) for name in _ROUTING},
     )
 
