@@ -1118,6 +1118,28 @@ mod tests {
         panic!("timed out following {worker}");
     }
 
+    /// Whether the worker's rank is among those its share group copies from: its stream's
+    /// task has told the group that its lane is what its pool holds now.
+    fn current(monitor: &KvEventMonitor) -> bool {
+        let subscription = monitor.subscriptions.get(WORKER).unwrap();
+        let member = subscription.member.as_ref().unwrap();
+        let own = subscription.holder.as_ref().unwrap().lane().1.bit();
+        let donors = member.group.donors.read();
+        donors.lanes & own != 0
+    }
+
+    /// Waits for the task to tell that the lane is, or is not: it tells after the status
+    /// that shows why.
+    async fn current_once(monitor: &KvEventMonitor, is_current: bool) {
+        for _ in 0..500 {
+            if current(monitor) == is_current {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("lane current not {is_current} at {:?}", status(monitor));
+    }
+
     /// Waits for the writer, which applies a batch after the batch is counted, to leave the
     /// rank with `blocks` indexed, the first `hit` tokens of 1..=10 among them.
     async fn indexed(monitor: &KvEventMonitor, blocks: u64, hit: u32) {
@@ -1241,16 +1263,29 @@ mod tests {
     async fn a_rank_stream_is_followed_from_attach_to_detach() {
         let endpoint = free_endpoint();
         let monitor = KvEventMonitor::start().unwrap();
+        // In a share group, which the stream's task tells when to copy from the rank.
+        let kv_pool = Some(KvPoolReport {
+            backend: "umbp_pool".into(),
+            address: "unix:///a".into(),
+            group: "atom-5f0e3c9a2b7d41e6".into(),
+            transport: "ipc".into(),
+            share_ratio: 1.0,
+            fetch: true,
+            store: String::new(),
+        });
         let source = KvEventSource {
             endpoint: endpoint.clone(),
             topic: "kv".into(),
             block_size: 4,
+            kv_pool,
             ..Default::default()
         };
         // Registered before its engine binds, as a worker whose HTTP server is up first.
         monitor.attach(WORKER, "model", "regular", 1, source);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!status(&monitor).connected);
+        // No stream has reached the lane yet.
+        assert!(!current(&monitor));
         let mut publisher = bind(&endpoint).await;
         let base = clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
         assert_eq!((base.trust, base.last_seq), (Trust::Exact, Some(0)));
@@ -1261,6 +1296,8 @@ mod tests {
         publish(&mut publisher, "kv", 1, stored, 1).await;
         publish(&mut publisher, "other", 2, stored, 1).await;
         indexed(&monitor, 2, 8).await;
+        // The stream's task tells the rank's share group, whose walk copies from it then.
+        current_once(&monitor, true).await;
         // Without its first block, the chain matches nothing.
         publish(&mut publisher, "kv", 2, removed, 1).await;
         indexed(&monitor, 1, 0).await;
@@ -1284,14 +1321,20 @@ mod tests {
         // A restarted engine binds again and starts over at seq 0.
         drop(publisher);
         status_once(&monitor, |s| !s.connected).await;
+        current_once(&monitor, false).await;
         let mut publisher = bind(&endpoint).await;
+        // The connection is back before a batch is: the lane is still the earlier run's.
+        status_once(&monitor, |s| s.connected).await;
+        assert!(!current(&monitor));
         let restarted = clear_until(&mut publisher, &monitor, |s| s.last_seq == Some(0)).await;
         assert!(restarted.connected && restarted.resets > status.resets);
         assert_eq!(restarted.trust, Trust::Exact);
+        current_once(&monitor, true).await;
         // Batches may be lost from the moment the connection is.
         drop(publisher);
         let lost = status_once(&monitor, |s| !s.connected).await;
         assert_eq!(lost.trust, Trust::Partial);
+        current_once(&monitor, false).await;
 
         monitor.detach(WORKER);
         assert!(monitor.sources().is_empty());
