@@ -250,6 +250,7 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
             torch.nn.Module.__init__(self)
             self.model = torch.nn.Module()
             self.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+            self.model.do_not_compile = True
             self.model.head = Head()
             self.model.hc_head_fn, self.model.hc_head_scale, self.model.hc_head_base = (
                 1,

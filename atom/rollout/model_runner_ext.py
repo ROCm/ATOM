@@ -218,8 +218,6 @@ class RLHFModelRunner(
         return output
 
     def _model_forward_accepts_capture_arg(self) -> bool:
-        if getattr(self, "_prefill_export", None) is not None:
-            return False  # The native exporter collects its auxiliary rows with hooks.
         signature = inspect.signature(self.model.forward)
         for param in signature.parameters.values():
             if param.kind == inspect.Parameter.VAR_KEYWORD:
@@ -265,9 +263,9 @@ class RLHFModelRunner(
             module = inner
         return None
 
-    def _register_hidden_state_hooks(self) -> bool:
+    def _register_hidden_state_hooks(self, *, force_hooks: bool = False) -> bool:
         self._hooked_layer_ids: set[int] = set()
-        if self._model_forward_accepts_capture_arg():
+        if not force_hooks and self._model_forward_accepts_capture_arg():
             return False
 
         layers = self._find_decoder_layers_for_capture()
@@ -375,7 +373,7 @@ class RLHFModelRunner(
         self._captured_last_hidden_states: torch.Tensor | None = None
         self._hook_capture_enabled = False
         self._hook_captured_hidden_states: dict[int, torch.Tensor] = {}
-        self._use_hook_capture = self._register_hidden_state_hooks()
+        self._use_hook_capture = self._register_hidden_state_hooks(force_hooks=self._prefill_export is not None)
         logger.info(
             f"{self.label}: hidden states extraction enabled, "
             f"aux_layers={sorted(self._aux_layer_ids)}, "

@@ -315,6 +315,14 @@ if lm_head_weight is None or embed_weight is None:
         f"Searched {len(st_files)} safetensors files."
     )
 
+if "deepseek_v4" in model_types:
+    if norm_weight is None:
+        raise ValueError("V4 teacher logits require the final RMSNorm weight")
+    # The colocated trainer's receiving ranks allocate BF16 for all three.
+    lm_head_weight = lm_head_weight.to(torch.bfloat16)
+    embed_weight = embed_weight.to(torch.bfloat16)
+    norm_weight = norm_weight.to(torch.bfloat16)
+
 torch.save(lm_head_weight, os.path.join(hidden_dir, "lm_head_weight.pt"))
 torch.save(embed_weight, os.path.join(hidden_dir, "embed_weight.pt"))
 if norm_weight is not None:
@@ -341,6 +349,11 @@ engine_kwargs = dict(
 for k, v in atom_extra.items():
     engine_kwargs[k] = v
 
+# A null engine length requests automatic model sizing. Keep the teacher's
+# requested sequence limit for validation and for its transfer buffers.
+if engine_kwargs.get("max_model_len") is not None:
+    max_seq = engine_kwargs["max_model_len"]
+
 if "deepseek_v4" in model_types:
     engine_kwargs.setdefault("enable_chunked_prefill", False)
     engine_kwargs.setdefault("enable_prefix_caching", False)
@@ -359,9 +372,7 @@ if strict_engine_config:
 if strict_engine_config or "deepseek_v4" in model_types:
     from atomrl.engine.inference.atom_teacher_engine import _require_single_step_prefill
     # Checked before the engine loads the model, which takes minutes.
-    _require_single_step_prefill(
-        engine_kwargs, engine_kwargs.get("max_model_len", max_seq)
-    )
+    _require_single_step_prefill(engine_kwargs, max_seq)
 
 logger.info("Creating AsyncLLMEngine: %s", engine_kwargs)
 engine = AsyncLLMEngine(model_path, **engine_kwargs)
@@ -379,8 +390,6 @@ else:
         "No aux layer ids configured; using the Eagle3 3-layer heuristic %s",
         aux_layer_ids,
     )
-
-max_seq = engine_kwargs.get("max_model_len", max_seq)
 
 mooncake_config = {
     # ATOM's runner imports this callable and builds its store with the rest

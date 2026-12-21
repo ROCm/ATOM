@@ -39,7 +39,11 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
     native = ("head.weight", "embed.weight", "norm.weight")
     hf = ("lm_head.weight", "model.embed_tokens.weight", "model.norm.weight")
-    expected = [torch.full((2, 3), 2.0), torch.full((2, 3), 3.0), torch.ones(3)]
+    expected = [
+        torch.full((2, 3), 1.125, dtype=torch.float16),
+        torch.full((2, 3), -2.25, dtype=torch.float16),
+        torch.full((3,), 1.234567, dtype=torch.float32),
+    ]
     names = hf if layout == "hf" else native
     shard = "weights.safetensors"
     tensors = dict(zip(names, expected))
@@ -93,11 +97,67 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
     embed = torch.load(out / "embed_weight.pt", weights_only=True)
     norm = torch.load(out / "norm_weight.pt", weights_only=True)
     for actual, reference in zip((head, embed, norm["weight"]), expected):
-        torch.testing.assert_close(actual, reference)
+        torch.testing.assert_close(actual, reference.bfloat16())
     assert norm["eps"] == 1e-6
+    if layout == "native-indexed":
+        torch.multiprocessing.spawn(
+            _check_colocated_v4_weights,
+            args=((tmp_path / "gloo").as_uri(), str(out)),
+            nprocs=2,
+        )
 
 
-def test_native_v4_hub_worker_pins_engine_to_exported_weights(tmp_path):
+def _check_colocated_v4_weights(rank, rendezvous, weights_dir):
+    from pathlib import Path
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from atomrl.trainer.spec_distill_trainer import SpecDistillTrainer
+
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        path = Path(weights_dir)
+        head = torch.load(path / "lm_head_weight.pt", weights_only=True)
+        embed = torch.load(path / "embed_weight.pt", weights_only=True)
+        packed_norm = torch.load(path / "norm_weight.pt", weights_only=True)
+        norm = packed_norm["weight"]
+        with patch.object(atom_teacher_engine, "AtomTeacherEngine") as engine:
+            teacher = engine.return_value
+            teacher.get_lm_head_weight.return_value = head
+            teacher.get_embed_weight.return_value = embed
+            teacher.get_norm_weight.return_value = norm, packed_norm["eps"]
+            trainer = SpecDistillTrainer.__new__(SpecDistillTrainer)
+            trainer._device = torch.device("cpu")
+            trainer._rank = rank
+            trainer._is_distributed = True
+            trainer.config = SimpleNamespace(
+                policy=SimpleNamespace(
+                    train_global_batch_size=1, max_total_sequence_length=4
+                )
+            )
+            trainer._setup_teacher_atom(
+                SimpleNamespace(gpu_ids=[0], tensor_parallel_size=1), "teacher"
+            )
+            for actual, expected in zip(
+                (trainer._lm_head_weight, trainer._embed_weight, trainer._norm_weight),
+                (head, embed, norm),
+            ):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert trainer._norm_eps == packed_norm["eps"]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_native_v4_hub_worker_pins_engine_to_exported_weights(tmp_path, chunked):
     from safetensors.torch import save_file
 
     cache = tmp_path / "hub"
@@ -119,10 +179,8 @@ def test_native_v4_hub_worker_pins_engine_to_exported_weights(tmp_path):
     ref.write_text(a)
     out = tmp_path / "weights"
     # Move the default branch after the real config read, before resolving
-    # shards. Stop at the engine constructor and check the path handed to it.
-    startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition(
-        "# ---- Configure hidden states"
-    )
+    # shards. Check the engine path and the transfer config it receives.
+    startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition("# ---- Signal ready ----")
     assert marker
     stub = """
 import os, sys, types
@@ -140,7 +198,10 @@ def config(path, **kw):
 AutoConfig.from_pretrained = config
 def engine(path, **kw):
     assert Path(path).name == "a"*40 and not kw["enable_chunked_prefill"] and not kw["enable_prefix_caching"]
-    assert kw["enforce_eager"]
+    assert kw["max_model_len"] is None and kw["enforce_eager"]
+    def configure(taps, transfer):
+        assert transfer["max_seq_len"] == 8
+    return types.SimpleNamespace(configure_hidden_states=configure)
 sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=engine)
 """
     proc = subprocess.run(
@@ -155,6 +216,7 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
             str(out),
             "1",
             "8",
+            json.dumps({"max_model_len": None, "enable_chunked_prefill": chunked}),
         ],
         env=dict(
             os.environ,
@@ -167,6 +229,10 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
         text=True,
         timeout=60,
     )
+    if chunked:
+        assert proc.returncode != 0
+        assert "enable_chunked_prefill must be false" in proc.stderr
+        return
     assert proc.returncode == 0, proc.stderr
     assert ref.read_text() == b
     assert torch.load(out / "lm_head_weight.pt", weights_only=True).item() == 1.0

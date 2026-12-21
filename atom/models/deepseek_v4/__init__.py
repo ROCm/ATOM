@@ -4284,7 +4284,7 @@ class DeepseekV4ForCausalLM(nn.Module):
     def prefill_for_hidden_state_export(self, forward_model, input_ids, positions):
         """Run the wrapper's prefill with live layer hooks, even after compile warmup."""
         backbone = self.model
-        if getattr(backbone, "do_not_compile", True):
+        if backbone.do_not_compile:
             raw = forward_model(input_ids, positions)
         else:
             backbone.do_not_compile = True
