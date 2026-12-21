@@ -1881,7 +1881,8 @@ mod tests {
     /// a lost connection until the next batch applied, which starts the lane over: not
     /// when the socket reports the connection back, and not while a replay still applies
     /// the batches that arrived before the loss. A rank that held nothing holds nothing
-    /// stale.
+    /// stale. Nor is the lane current while the stream of an engine that restarted under a
+    /// live connection is replayed.
     #[tokio::test]
     async fn a_rank_is_current_again_at_its_first_batch_after_a_lost_connection() {
         let mut rank = rank();
@@ -1921,6 +1922,17 @@ mod tests {
         rank.admit(decoded(9, &payload("[]", 1)), false).await;
         assert!(current());
         assert_eq!(rank.status.lock().resets, 2);
+
+        // The engine restarted under a live connection: its stream starts over, at a seq
+        // already applied. The lane is of the earlier run while the batches before that
+        // one are asked for, and current once it is applied.
+        let restarted = decoded(3, &payload("[]", 1));
+        let (from, held) = rank.admit(restarted, true).await.unwrap();
+        assert_eq!(from, 0);
+        assert!(rank.status.lock().connected && !current());
+        rank.admit(held, false).await;
+        assert!(current());
+        assert_eq!(rank.status.lock().resets, 3);
     }
 
     /// The ranks of a share group copy from a rank whose connection was lost only once its
