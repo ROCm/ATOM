@@ -678,3 +678,83 @@ def test_a_step_the_model_rejects_hands_nothing_out(monkeypatch):
 
     order = _handed_out(monkeypatch, reject, True)
     assert order == [("settle", True), "raised timed out"]
+
+
+@pytest.mark.parametrize(
+    "lossless, all_greedy, sharded",
+    [
+        (True, False, True),
+        (True, False, False),
+        (False, False, True),
+        (True, True, True),
+    ],
+    ids=["ratio-verified", "gathered-draft", "no-lossless-drafter", "all-greedy"],
+)
+def test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast(
+    monkeypatch, lossless, all_greedy, sharded
+):
+    """Through postprocess, at TP 2 with a drafter: a drafted step the
+    rejection sampler verifies by the probability ratio hands its own ids on
+    (to the output and the drafter) with no TP broadcast, every rank having
+    verified the same ids (`RejectionSampler.ids_agree`); a drafted step verified any
+    other way (no lossless drafter, or all greedy), or drafted over gathered
+    logits (no `DSparkLossless.ids_agree`), still takes rank 0's."""
+    broadcasts = not (lossless and not all_greedy and sharded)
+    metadata = types.SimpleNamespace()
+    monkeypatch.setattr(
+        mod,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(spec_decode_metadata=metadata),
+    )
+    sent = []
+
+    def broadcast(tensor, src):
+        sent.append(src)
+        return tensor.clone()
+
+    monkeypatch.setattr(
+        mod,
+        "get_tp_group",
+        lambda: types.SimpleNamespace(world_size=2, broadcast=broadcast),
+    )
+    bs, k = 2, 3
+    runner = _runner({})
+    runner._pp_last_async_out = False
+    runner.drafter = types.SimpleNamespace(
+        lossless=types.SimpleNamespace(ids_agree=sharded) if lossless else None
+    )
+    verified = torch.arange(bs * (k + 1), dtype=torch.int32).view(bs, k + 1)
+    asked = {}
+
+    def verify(meta, logits, sampling, sampler, draft_lossless):
+        asked["lossless"] = draft_lossless
+        return verified, torch.zeros(3, bs, dtype=torch.int32)
+
+    runner.rejection_sampler = types.SimpleNamespace(verify=verify)
+    handed = {}
+
+    class HandedOut(Exception):
+        pass
+
+    def prepare(batch, ids, event, logprobs, **kwargs):
+        handed["ids"] = ids
+        raise HandedOut
+
+    runner.tokenID_processor.prepare_sampled_ids = prepare
+    batch = _batch(bs)
+    batch.num_spec_step = k
+    with pytest.raises(HandedOut):
+        runner.postprocess(
+            batch=batch,
+            lm_head_output=mod.LmHeadOutput(None, torch.zeros(bs * (k + 1), 1, 8)),
+            temperatures=torch.ones(bs),
+            top_ks=None,
+            top_ps=None,
+            all_greedy=all_greedy,
+            hidden_states=None,
+        )
+    assert asked["lossless"] is runner.drafter.lossless
+    assert sent == ([0] if broadcasts else [])
+    # the ids handed on are the verify's own unless rank 0's were broadcast
+    assert (handed["ids"] is verified) is (not broadcasts)
+    assert torch.equal(handed["ids"], verified)
