@@ -5,11 +5,11 @@ It uses SGLang's GPT-OSS implementation: GPT-OSS is not registered as an ATOM
 external model in the plugin's [model registry](../atom/plugin/register.py).
 For the native ATOM server, use the separate [GPT-OSS recipe](GPT-OSS.md).
 
-The backend selection and EP restrictions below follow SGLang `v0.5.22`
-(`baa9befa381511cd4d56f83980951e5a45fffc6d`). This recipe has not yet been
-validated with a complete model run; startup, graph capture, GSM8K accuracy,
-and performance remain unverified. The older import-only result is described
-under [Troubleshooting](#troubleshooting).
+The backend selection and EP restrictions below follow SGLang `v0.5.23`
+(the pin selected by the [release workflow](../.github/workflows/docker-release.yaml)).
+This recipe has not yet been validated with a complete model run; startup,
+graph capture, GSM8K accuracy, and performance remain unverified. The older
+import-only result is described under [Troubleshooting](#troubleshooting).
 
 ## Prepare the image and model
 
@@ -61,7 +61,7 @@ python3 -c 'import torch; print("Torch:", torch.__version__, "HIP:", torch.versi
 Use the SGLang and Triton-kernels versions selected together by the
 [release workflow](../.github/workflows/docker-release.yaml) and
 [base image](../docker/atom_release.dockerfile). If the installed SGLang version
-differs from `v0.5.22`, check the corresponding release's arguments and backend
+differs from `v0.5.23`, check the corresponding release's arguments and backend
 support before treating this as the same configuration. Do not replace just
 one package to reproduce an old import result.
 

@@ -55,12 +55,9 @@ def _native_arch_in(archs: str) -> str:
 
 
 def _is_atom_external_model_enabled() -> bool:
-    try:
-        from sglang.srt.environ import envs
+    from sglang.srt.environ import envs
 
-        return envs.SGLANG_EXTERNAL_MODEL_PACKAGE.get() == "atom.plugin.sglang.models"
-    except Exception:  # noqa: BLE001 - optional across SGLang versions
-        return False
+    return envs.SGLANG_EXTERNAL_MODEL_PACKAGE.get() == "atom.plugin.sglang.models"
 
 
 def _hf_quant_method(model_config) -> str:
@@ -126,17 +123,14 @@ def _install_loader_quant_patch() -> None:
 
 
 def _install_decode_graph_forward_context_patch() -> None:
-    try:
-        from sglang.srt.model_executor.forward_context import (
-            ForwardContext,
-            forward_context,
-            has_forward_context,
-        )
-        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
-            DecodeCudaGraphRunner,
-        )
-    except Exception:  # noqa: BLE001 - optional across SGLang versions
-        return
+    from sglang.srt.model_executor.forward_context import (
+        ForwardContext,
+        forward_context,
+        has_forward_context,
+    )
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
 
     if getattr(DecodeCudaGraphRunner, "_atom_forward_context_patched", False):
         return
