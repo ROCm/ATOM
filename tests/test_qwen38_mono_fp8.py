@@ -83,11 +83,12 @@ def _fp8_quant(
     stored_fp8=(),
     stored_bf16=(),
     rules=None,
+    hf_extra=None,
 ):
     """ATOM's ``QuantizationConfig`` for the checkpoint, with ``--online_quant_config`` PTPC FP8 on every layer
     ``exclude`` does not name; ``remap``: after ``remap_layer_name``, as the model is built; ``stored_fp8``: linears
     the checkpoint would store block FP8 too; ``stored_bf16``: modules it would store BF16 too; ``rules``: ordered
-    per-layer rules in place of the global target.
+    per-layer rules in place of the global target; ``hf_extra``: other values of the checkpoint's quantization config.
     """
     not_converted = [n for n in _not_converted() if n not in stored_fp8]
     hf_quant = {
@@ -96,6 +97,7 @@ def _fp8_quant(
         "weight_per_tensor": False,
         "act_per_tensor": False,
         "modules_to_not_convert": not_converted + list(stored_bf16),
+        **(hf_extra or {}),
     }
     if block is not None:
         hf_quant["weight_block_size"] = list(block)
@@ -165,6 +167,9 @@ _NO_MTP = [p for p in _EXCLUDE if p != "mtp.*"] + [
         # q stored block FP8 beside BF16 k / v: Native's fused qkv_proj, excluded after remapping, does not show it
         {"stored_fp8": ["model.language_model.layers.3.self_attn.q_proj"]},
         {"block": None},  # per-tensor / per-channel FP8 experts
+        # static activation scales, or one weight scale a tensor: not the checkpoint's dynamic block FP8
+        {"hf_extra": {"activation_scheme": "static"}},
+        {"hf_extra": {"weight_per_tensor": True}},
         {"block": (64, 64)},
         # the experts, the shared expert or the drafter quantized online: other bytes than the checkpoint's
         {"exclude": [p for p in _EXCLUDE if p != "*mlp.experts*"]},
@@ -327,8 +332,12 @@ _ARGS = SimpleNamespace(w13="w13", s13="s13", w2="w2", s2="s2")
 _GEO = SimpleNamespace(experts=2, hidden=256, moe_inter=128, layers=48)
 
 
-def _fp8_moe(shuffled=True, w13_dtype=torch.float8_e4m3fn):
-    """A layer's ``FusedMoE`` block-FP8 parameters as ATOM's ``Fp8MoEMethod`` leaves them (``_GEO``'s shape)."""
+def _fp8_moe(
+    shuffled=True, w13_dtype=torch.float8_e4m3fn, w13_strided=False, s2_blocks=None
+):
+    """A layer's ``FusedMoE`` block-FP8 parameters as ATOM's ``Fp8MoEMethod`` leaves them (``_GEO``'s shape);
+    ``w13_strided``: w13 a non-contiguous view of that shape; ``s2_blocks``: w2's scale blocks in place of
+    [h / 128, i / 128]."""
     e, h, i = _GEO.experts, _GEO.hidden, _GEO.moe_inter
 
     def param(t):
@@ -336,11 +345,18 @@ def _fp8_moe(shuffled=True, w13_dtype=torch.float8_e4m3fn):
         p.is_shuffled = shuffled
         return p
 
+    w13 = (
+        torch.randn(e, h, 2 * i).to(w13_dtype).transpose(1, 2)
+        if w13_strided
+        else torch.randn(e, 2 * i, h).to(w13_dtype)
+    )
     return SimpleNamespace(
-        w13_weight=param(torch.randn(e, 2 * i, h).to(w13_dtype)),
+        w13_weight=param(w13),
         w2_weight=param(torch.randn(e, h, i).to(torch.float8_e4m3fn)),
         w13_weight_scale=param(torch.rand(e, 2 * i // 128, h // 128) + 0.5),
-        w2_weight_scale=param(torch.rand(e, h // 128, i // 128) + 0.5),
+        w2_weight_scale=param(
+            torch.rand(e, *(s2_blocks or (h // 128, i // 128))) + 0.5
+        ),
     )
 
 
@@ -405,6 +421,9 @@ def test_the_shared_expert_becomes_slot_e_gate_then_up_and_atoms_params_views(
     "moe, shared, match",
     [
         (lambda: _fp8_moe(w13_dtype=torch.bfloat16), _shared, "not the block-FP8"),
+        # w2's scales one per row block, not per 128 x 128 block
+        (lambda: _fp8_moe(s2_blocks=(2, 128)), _shared, "s2: .* not the block-FP8"),
+        (lambda: _fp8_moe(w13_strided=True), _shared, "w13: .* not the block-FP8"),
         (lambda: _fp8_moe(shuffled=False), _shared, "not shuffled"),
         (_fp8_moe, lambda: _shared(torch.float32), "not BF16"),
     ],
