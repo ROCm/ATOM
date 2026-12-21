@@ -270,7 +270,6 @@ def install_extension_model(
     model,
     atom_config,
     *,
-    drafter=None,
     metadata_builder=None,
     allow_replace: bool = True,
 ):
@@ -291,7 +290,7 @@ def install_extension_model(
     installed = resolve_obj_by_qualname(installer)(
         model,
         atom_config,
-        drafter,
+        None,
         metadata_builder=metadata_builder,
     )
     if not allow_replace and installed is not model:
@@ -308,16 +307,13 @@ def load_and_install_model_in_plugin_mode(
     atom_config,
     *,
     install_target=None,
-    is_draft: bool = False,
-    drafter=None,
-    metadata_builder=None,
     allow_replace: bool = True,
     install_context=None,
     **load_kwargs,
 ):
-    """Load weights through ``load_model_in_plugin_mode`` and, for non-draft
-    target models, run any extension-registered ``mono_decode_installers[arch]``
-    hook on ``install_target`` (defaults to ``model``).
+    """Load weights through ``load_model_in_plugin_mode`` and run any
+    extension-registered ``mono_decode_installers[arch]`` hook on
+    ``install_target`` (defaults to ``model``).
 
     When ``install_context`` (a 0-arg context manager factory) is provided and
     an extension installer resolves, it wraps only the installer call so the
@@ -329,14 +325,12 @@ def load_and_install_model_in_plugin_mode(
 
     loaded = load_model_in_plugin_mode(model=model, config=atom_config, **load_kwargs)
     target = model if install_target is None else install_target
-    if is_draft or resolve_extension_model_installer(atom_config) is None:
+    if resolve_extension_model_installer(atom_config) is None:
         return loaded, target
     with (install_context or contextlib.nullcontext)():
         installed = install_extension_model(
             target,
             atom_config,
-            drafter=drafter,
-            metadata_builder=metadata_builder,
             allow_replace=allow_replace,
         )
     return loaded, installed

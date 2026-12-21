@@ -500,33 +500,23 @@ def test_load_and_install_model_in_plugin_mode_contract(monkeypatch):
         hf_config=types.SimpleNamespace(architectures=["FakeArch"])
     )
     model = object()
-    builder = object()
 
     # No extension loaded -> loads weights, leaves model untouched.
-    loaded, out = load_and_install_model_in_plugin_mode(
-        model, cfg, prefix="model.", metadata_builder=builder
-    )
-    assert loaded == {"loaded.weight"} and out is model and installed_calls == []
-
-    # Draft model -> skips installer even when extension is loaded.
-    _load_fake_extensions(monkeypatch, _point("plugin_poc", lambda: None))
-    loaded, out = load_and_install_model_in_plugin_mode(
-        model, cfg, prefix="model.", is_draft=True, metadata_builder=builder
-    )
+    loaded, out = load_and_install_model_in_plugin_mode(model, cfg, prefix="model.")
     assert loaded == {"loaded.weight"} and out is model and installed_calls == []
 
     # Target model -> installer runs on install_target and returns wrapped model.
+    _load_fake_extensions(monkeypatch, _point("plugin_poc", lambda: None))
     outer = object()
     loaded, out = load_and_install_model_in_plugin_mode(
         outer,
         cfg,
         install_target=model,
         prefix="",
-        metadata_builder=builder,
     )
     assert loaded == {"loaded.weight"} and out == ("wrapped", model)
     assert loads[-1][0] is outer
-    assert installed_calls == [(model, cfg, None, builder)]
+    assert installed_calls == [(model, cfg, None, None)]
 
     # allow_replace=False refuses loudly when installer returns a different instance.
     with pytest.raises(RuntimeError, match="cannot replace its model instance"):

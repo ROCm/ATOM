@@ -259,6 +259,8 @@ def _install_sglang_compile_hash_patch() -> None:
     ``TORCHINDUCTOR_CACHE_DIR`` and ``TRITON_CACHE_DIR`` per extension set and
     compile-cache factors, without modifying SGLang's source."""
     global _PATCHED_SGLANG_HASH_CLS
+    from functools import wraps
+
     from sglang.srt.compilation.compiler_interface import InductorAdaptor
 
     if _PATCHED_SGLANG_HASH_CLS is InductorAdaptor:
@@ -266,6 +268,7 @@ def _install_sglang_compile_hash_patch() -> None:
 
     original_compute_hash = InductorAdaptor.compute_hash
 
+    @wraps(original_compute_hash)
     def compute_hash_with_extensions(self, *args, **kwargs) -> str:
         base_hash = original_compute_hash(self, *args, **kwargs)
         ext_key = extensions.compile_cache_key()
