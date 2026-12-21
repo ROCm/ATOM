@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -112,6 +112,8 @@ struct Subscription {
     shares_part: bool,
     /// Whether the rank copies in what the other pools of its group hold.
     fetches: bool,
+    /// Whether the rank's lane is what its pool holds now, as the stream's task tells it.
+    current: Arc<AtomicBool>,
 }
 
 impl Subscription {
@@ -124,12 +126,14 @@ impl Subscription {
 
     /// The rank's share group and the holder of its lane, while its stream is followed,
     /// and whether the other ranks of its group copy from it: it shares all its blocks,
-    /// and its stream is connected, so that its lane is what its pool holds now and not
-    /// what it held when the connection was lost.
+    /// and its lane is what its pool holds now. A lane is not while the rank's stream is
+    /// disconnected, nor from then until its next batch starts it over: the socket reports
+    /// the connection back first, and the lane is still what the pool held when the
+    /// connection was lost, of an engine that may have restarted since.
     fn shared(&self) -> Option<(&Arc<ShareGroup>, Arc<Holder>, bool)> {
         let share = self.share.as_ref()?;
         let holder = self.holder.as_ref().filter(|_| !self.task.is_finished())?;
-        let donates = !self.shares_part && self.status.lock().connected;
+        let donates = !self.shares_part && self.current.load(Ordering::Relaxed);
         Some((share, holder.clone(), donates))
     }
 }
@@ -225,9 +229,15 @@ impl KvEventMonitor {
                 "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken"
             ),
         }
-        let task = self
-            .threads
-            .spawn(follow(source, dp_rank, status.clone(), holder.clone()));
+        let current = Arc::new(AtomicBool::new(false));
+        let followed = follow(
+            source,
+            dp_rank,
+            status.clone(),
+            holder.clone(),
+            current.clone(),
+        );
+        let task = self.threads.spawn(followed);
         // Counted before it is in the map, so that its detach cannot uncount it first.
         if share.is_some() {
             self.shared_ranks.fetch_add(1, Ordering::Relaxed);
@@ -240,6 +250,7 @@ impl KvEventMonitor {
             share,
             shares_part,
             fetches,
+            current,
         };
         let earlier = self.subscriptions.insert(worker.into(), subscription);
         if earlier.is_some_and(|earlier| earlier.share.is_some()) {
@@ -465,6 +476,7 @@ async fn follow(
     dp_rank: u32,
     status: Arc<Mutex<SourceStatus>>,
     holder: Option<Arc<Holder>>,
+    current: Arc<AtomicBool>,
 ) {
     let mut options = SocketOptions::default();
     options.no_connect_timeout();
@@ -487,7 +499,11 @@ async fn follow(
         status,
         admission: RankState::of_stream(source.first_batch_holds_events),
         holder,
+        untold_losses: 0,
+        current,
     };
+    // Connected, and nothing held yet.
+    rank.tell_current();
     let mut recv_failed = false;
     loop {
         let message = tokio::select! {
@@ -533,28 +549,52 @@ struct Rank {
     status: Arc<Mutex<SourceStatus>>,
     admission: RankState,
     holder: Option<Arc<Holder>>,
+    /// Lost connections `disconnected` has yet to tell the admission of: a replay applies
+    /// the live batches that arrived before them first.
+    untold_losses: usize,
+    /// Tells the rank's subscription whether its lane is what its pool holds now.
+    current: Arc<AtomicBool>,
 }
 
 impl Rank {
-    /// Shows a socket event; true when the connection was lost, and batches with it.
-    fn lost_connection(&self, event: SocketEvent) -> bool {
+    /// Shows a socket event; true when the connection was lost, and batches with it:
+    /// `disconnected` is then due, at once or after the batches that arrived before.
+    fn lost_connection(&mut self, event: SocketEvent) -> bool {
         let connected = match event {
             SocketEvent::Connected(..) => true,
             SocketEvent::Disconnected(_) => false,
             _ => return false,
         };
-        let mut status = self.status.lock();
-        status.connected = connected;
-        if !connected {
-            status.trust = Trust::Partial;
+        {
+            let mut status = self.status.lock();
+            status.connected = connected;
+            if !connected {
+                status.trust = Trust::Partial;
+            }
         }
+        if !connected {
+            self.untold_losses += 1;
+        }
+        self.tell_current();
         !connected
     }
 
     /// Starts the rank over at its next batch, the connection lost since the last.
     fn disconnected(&mut self) {
+        self.untold_losses = self.untold_losses.saturating_sub(1);
         self.admission.disconnected();
         self.status.lock().trust = self.admission.trust();
+        self.tell_current();
+    }
+
+    /// Tells the subscription whether the rank's lane is what its pool holds now: the
+    /// stream is connected, and the lane keeps no blocks of an earlier connection or of an
+    /// earlier run of the engine. After a lost connection it does until the next batch
+    /// applied, which starts it over; a rank that held nothing yet holds nothing stale.
+    fn tell_current(&self) {
+        let connected = self.status.lock().connected;
+        let current = connected && self.untold_losses == 0 && !self.admission.stale();
+        self.current.store(current, Ordering::Relaxed);
     }
 
     /// The batch in `[topic, seq, payload]`, or None, counted, if there is none.
@@ -579,7 +619,12 @@ impl Rank {
             Admit::Apply => false,
             Admit::ClearAndApply => true,
             Admit::Duplicate => return None,
-            Admit::Missing { from } if replay => return Some((from, (seq, batch))),
+            Admit::Missing { from } if replay => {
+                // Where the admission saw an engine that restarted, the lane is of its
+                // earlier run until the replay starts it over.
+                self.tell_current();
+                return Some((from, (seq, batch)));
+            }
             Admit::Missing { .. } => self.admission.lose(seq, batch.ts) == Admit::ClearAndApply,
         };
         if reset {
@@ -595,6 +640,8 @@ impl Rank {
         if let Some(holder) = &self.holder {
             holder.write(reset, batch.events).await;
         }
+        // A batch that started the lane over is with its writer: the lane is current.
+        self.tell_current();
         None
     }
 
@@ -934,12 +981,13 @@ mod tests {
         assert_eq!(told(monitor, prompt, workers), hits);
     }
 
-    /// Marks the streams of `workers` connected, as a publisher that bound would have:
-    /// the ranks of a share group copy from a rank only while its stream is.
+    /// Marks the streams of `workers` connected and their lanes current, as a publisher
+    /// that bound would have: the ranks of a share group copy from a rank only then.
     fn connect(monitor: &KvEventMonitor, workers: &[String], connected: bool) {
         for worker in workers {
             let subscription = monitor.subscriptions.get(worker).unwrap();
             subscription.status.lock().connected = connected;
+            subscription.current.store(connected, Ordering::Relaxed);
         }
     }
 
@@ -956,7 +1004,19 @@ mod tests {
             status: Arc::new(Mutex::new(status)),
             admission: RankState::default(),
             holder: None,
+            untold_losses: 0,
+            current: Arc::default(),
         }
+    }
+
+    fn lost() -> SocketEvent {
+        SocketEvent::Disconnected(PeerIdentity::new())
+    }
+
+    /// The socket's report of a connection that is back.
+    fn back() -> SocketEvent {
+        let endpoint = "tcp://127.0.0.1:1".parse().unwrap();
+        SocketEvent::Connected(endpoint, PeerIdentity::new())
     }
 
     fn decoded(seq: u64, payload: &Bytes) -> Batch {
@@ -1817,6 +1877,137 @@ mod tests {
         assert_eq!(hits, [hit(8, 0), hit(0, 4)]);
     }
 
+    /// A rank's lane is what its pool holds now from its first connection on, and not from
+    /// a lost connection until the next batch applied, which starts the lane over: not
+    /// when the socket reports the connection back, and not while a replay still applies
+    /// the batches that arrived before the loss. A rank that held nothing holds nothing
+    /// stale.
+    #[tokio::test]
+    async fn a_rank_is_current_again_at_its_first_batch_after_a_lost_connection() {
+        let mut rank = rank();
+        let current = rank.current.clone();
+        let current = || current.load(Ordering::Relaxed);
+        rank.tell_current();
+        assert!(current());
+        // Nothing applied yet: a lost connection leaves nothing stale behind.
+        assert!(rank.lost_connection(lost()));
+        rank.disconnected();
+        assert!(!current());
+        assert!(!rank.lost_connection(back()));
+        assert!(current());
+        rank.admit(decoded(0, &payload(CLEAR, 1)), false).await;
+        rank.admit(decoded(1, &payload("[]", 1)), false).await;
+        assert!(current());
+
+        // The connection is lost, and back before a batch arrives.
+        assert!(rank.lost_connection(lost()));
+        rank.disconnected();
+        assert!(!rank.lost_connection(back()));
+        assert!(rank.status.lock().connected && !current());
+        // The engine went on meanwhile: the batches lost are given up.
+        rank.admit(decoded(5, &payload("[]", 1)), false).await;
+        assert!(current());
+        assert_eq!(rank.status.lock().resets, 1);
+
+        // Lost during a replay, which tells the admission after the batches held: back
+        // before that, the lane is not current, nor after it until the next batch.
+        assert!(rank.lost_connection(lost()));
+        assert!(!rank.lost_connection(back()));
+        assert!(!current());
+        rank.admit(decoded(6, &payload("[]", 1)), false).await;
+        assert!(!current());
+        rank.disconnected();
+        assert!(!current());
+        rank.admit(decoded(9, &payload("[]", 1)), false).await;
+        assert!(current());
+        assert_eq!(rank.status.lock().resets, 2);
+    }
+
+    /// The ranks of a share group copy from a rank whose connection was lost only once its
+    /// next batch has started its lane over. The socket reports the connection back first,
+    /// and the lane is then still what the rank's pool held when the connection was lost:
+    /// here its engine restarted, and holds less.
+    #[tokio::test]
+    async fn a_reconnected_rank_is_copied_from_once_a_batch_starts_its_lane_over() {
+        let monitor = KvEventMonitor::start().unwrap();
+        let pool = || {
+            Some(KvPoolReport {
+                backend: "umbp_pool".into(),
+                address: "unix:///a".into(),
+                group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
+                share_ratio: 1.0,
+                fetch: true,
+            })
+        };
+        let urls = ["http://127.0.0.1:8000@0", WORKER].map(String::from);
+        for (rank, url) in urls.iter().enumerate() {
+            // Its engine never binds, so only the test writes the rank's lane.
+            let source = KvEventSource {
+                endpoint: "tcp://127.0.0.1:1".into(),
+                topic: "kv".into(),
+                block_size: 4,
+                kv_pool: pool(),
+                ..Default::default()
+            };
+            monitor.attach(url, "model", "regular", rank as u32, source);
+        }
+        connect(&monitor, &urls, true);
+        // Rank 1's stream, as its task follows it.
+        let mut donor = {
+            let subscription = monitor.subscriptions.get(WORKER).unwrap();
+            Rank {
+                status: subscription.status.clone(),
+                holder: subscription.holder.clone(),
+                current: subscription.current.clone(),
+                ..rank()
+            }
+        };
+        let prompt: Vec<u32> = (1..=13).collect();
+        let stored = |blocks: usize| {
+            let hashes: Vec<usize> = (11..11 + blocks).collect();
+            let tokens = &prompt[..blocks * 4];
+            let events = format!(
+                r#"[{{"type": "BlockStored", "block_hashes": {hashes:?}, "token_ids": {tokens:?}, "block_size": 4, "medium": "GPU"}}]"#
+            );
+            payload(&events, 1)
+        };
+        donor.admit(decoded(0, &payload(CLEAR, 1)), false).await;
+        donor.admit(decoded(1, &stored(2)), false).await;
+        let workers: Vec<Arc<dyn Worker>> = (urls.iter())
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        matched(&monitor, &prompt, &workers, &[Some(0), Some(8)]).await;
+        let counted = TierWeights {
+            shared: 0.9,
+            ..Default::default()
+        };
+        let hit = |device, shared| {
+            Some(TieredHit {
+                device,
+                shared,
+                stored: Some(0),
+            })
+        };
+        let hits = || monitor.tiered_hits(&prompt, &workers, &counted);
+        // Rank 0 copies in the 8 tokens rank 1 holds.
+        assert_eq!(hits(), [hit(0, 8), hit(8, 0)]);
+        // The connection is lost, and rank 1 is not copied from.
+        assert!(donor.lost_connection(lost()));
+        donor.disconnected();
+        assert_eq!(hits(), [hit(0, 0), hit(8, 0)]);
+        // The socket is connected again. The lane still holds the two blocks, which rank 1
+        // is matched by, and its group does not copy them.
+        assert!(!donor.lost_connection(back()));
+        assert!(donor.status.lock().connected);
+        assert_eq!(hits(), [hit(0, 0), hit(8, 0)]);
+        // The engine had restarted: its stream starts over, and it holds the first block.
+        donor.admit(decoded(0, &payload(CLEAR, 1)), false).await;
+        donor.admit(decoded(1, &stored(1)), false).await;
+        matched(&monitor, &prompt, &workers, &[Some(0), Some(4)]).await;
+        assert_eq!(hits(), [hit(0, 4), hit(4, 0)]);
+    }
+
     /// A rank that keeps some of its blocks private adds none to what its group holds, as
     /// its events do not say which it shares, and copies in what the others hold. A rank
     /// that does not copy in is copied from all the same.
@@ -1888,7 +2079,9 @@ mod tests {
         // rank 1 copies nothing in; rank 0 holds more than its group does.
         assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(4, 4)]);
         // A rank whose stream is lost is not copied from: its lane is what its pool held
-        // then. Rank 2 copies from rank 1 again once the stream is back.
+        // then. Rank 2 copies from rank 1 again once the stream is back and its lane is
+        // current, which a stream's own task tells at its next batch, not at the socket's
+        // report (`a_reconnected_rank_is_copied_from_once_a_batch_starts_its_lane_over`).
         connect(&monitor, &urls[1..2], false);
         let hits = monitor.tiered_hits(&prompt, &workers, &counted);
         assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(4, 0)]);

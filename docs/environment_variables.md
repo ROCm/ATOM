@@ -686,8 +686,9 @@ hold in a row from the first its own device misses (one probe; what a pool
 holds past a gap is not reached), and at `--kv-share-weight` above 0 scores it
 by that. It counts the blocks of a rank with `fetch` off for the other ranks of
 its group, none of the blocks of a rank with a `share_ratio` below 1, and none
-of a rank whose event stream it has lost, until the stream is back. It does not
-know how much room a rank's pool has for the copies.
+of a rank whose event stream it has lost, until the stream is back and its next
+batch has started the router's record of the rank over. It does not know how
+much room a rank's pool has for the copies.
 The report carries no identity of the UMBP server itself, so a router takes one
 server a node and `address`: engines on one node that reach different servers
 at the same `address` (separate containers on the host network, each with its
