@@ -1474,7 +1474,8 @@ def _replayssm_ut_fwd_kernel(
 # cold state, a third of the slots flushing, CUDA graph, us per call, serial route
 # (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9, N=4 17.9 -> 14.1, N=8
 # 22.4 -> 19.7, N=16 35.5 -> 30.0, N=34 75.0 -> 49.4, N=48 91.5 -> 62.5, N=80
-# 134.3 -> 99.3.  N=2 is 12.0 -> 12.4 and N=1 even, so fewer than 3 sequences
+# 134.3 -> 99.3; a BF16 checkpoint (36 layers in one CUDA graph): N=4 16.4 ->
+# 10.3, N=16 33.5 -> 21.2, N=34 57.6 -> 35.1, N=80 105.0 -> 70.9.  N=2 is 12.0 -> 12.4 and N=1 even, so fewer than 3 sequences
 # run the serial kernel (`MM_MIN_SEQS`).
 
 #: Fewest sequences the "mm" route runs `_replayssm_mm3_fwd_kernel` for.
