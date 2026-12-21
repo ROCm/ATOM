@@ -84,7 +84,6 @@ def test_published_mla_config_is_redeclared_as_its_latent_pool():
     assert draft.dflash2_mla == {**MLA, "num_key_value_heads": 96, "head_dim": 64}
     assert not any(hasattr(draft, field) for field in MLA_FIELDS)
     assert draft.dspark_target_layer_ids == list(TAPS)
-    assert draft.dflash_with_draft is True
 
     _, target = dflash2_profile_configs("kimi_k31_pro")
     assert resolve_dflash2_profile(draft, target).profile_id == "kimi_k31_pro"
@@ -227,7 +226,7 @@ def test_kimi_tap_on_the_last_layer_or_a_non_kimi_target_is_refused():
         kimi.KimiK3DFlash2._target_aux_extract(None, layers, (92,))
 
     layers[7] = SimpleNamespace(layer_idx=7)
-    with pytest.raises(AttributeError, match="check_aggregate_source"):
+    with pytest.raises(ValueError, match="Kimi-K3 target only"):
         kimi.KimiK3DFlash2._target_aux_extract(None, layers, TAPS)
 
 

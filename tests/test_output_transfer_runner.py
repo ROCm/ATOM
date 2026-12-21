@@ -96,11 +96,17 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
             **fields,
         )
 
-    monkeypatch.setattr(
-        runner_module,
-        "get_tp_group",
-        lambda: rank0_group(world_size=1) if dcp else SimpleNamespace(world_size=1),
-    )
+    tp_broadcasts = []
+
+    def tp_group():
+        group = rank0_group(world_size=2)
+        pcp_broadcast = group.broadcast
+        group.broadcast = lambda value, src: (
+            tp_broadcasts.append(value.numel()) or pcp_broadcast(value, src)
+        )
+        return group
+
+    monkeypatch.setattr(runner_module, "get_tp_group", tp_group)
     monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: pcp_size)
     monkeypatch.setattr(runner_module, "dcp_is_enabled", lambda: dcp)
     monkeypatch.setattr(runner_module, "get_pcp_group", rank0_group)
@@ -120,11 +126,6 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
     )
     runner = SimpleNamespace(
         dcp_verdict_sync=dcp,
-        config=SimpleNamespace(
-            speculative_config=SimpleNamespace(
-                block_drafter_profile=SimpleNamespace(needs_tp_verdict_sync=True)
-            )
-        ),
         tokenID_processor=processor,
         sampler=mock.Mock(return_value=sampled[:, 0]),
         rejection_sampler=SimpleNamespace(
@@ -158,6 +159,13 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
             hidden_states=None,
         )
     send_status.assert_called_once()
+    # One TP broadcast per verify step: the DCP verdict sync carries the ids, so
+    # the ids-only broadcast must not run again. An all-greedy prefill has none.
+    if verified:
+        ids_and_verdict = sampled.numel() + verdict.numel()
+        assert tp_broadcasts == [ids_and_verdict if dcp else sampled.numel()]
+    else:
+        assert tp_broadcasts == []
     counts = send_status.call_args.args[0]
     if verified:
         expected = broadcast_verdict if pcp_size > 1 or dcp else verdict

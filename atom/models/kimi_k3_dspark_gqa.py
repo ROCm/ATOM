@@ -87,6 +87,11 @@ logger = logging.getLogger("atom")
 
 def successor_aux_extract(target_layers, layer_ids, *, draft_name: str):
     """Build Kimi's aggregate extractor from each tapped layer's successor."""
+    # layer_id -> the layer that scores layer_id's aggregate. Keyed by the
+    # layer's OWN `layer_idx`, which is what the extract can read back off the
+    # module it is handed: a module int attribute, which Dynamo constant-folds
+    # inside the target's traced region, where an `id()`-keyed lookup would
+    # graph-break.
     successors: dict[int, nn.Module] = {}
     for layer_id in layer_ids:
         if layer_id == -1:
@@ -97,6 +102,13 @@ def successor_aux_extract(target_layers, layer_ids, *, draft_name: str):
                 f"a successor layer in a {len(target_layers)}-layer stack"
             )
         layer = target_layers[layer_id]
+        # The checkpoint arch is generic (see `hf_config_override`), so the
+        # target is checked here, where its layers are known.
+        if not hasattr(layer, "check_aggregate_source"):
+            raise ValueError(
+                f"The {draft_name} draft serves a Kimi-K3 target only; "
+                f"target layer {layer_id} is {type(layer).__name__}"
+            )
         if layer.layer_idx != layer_id:
             raise ValueError(
                 f"{draft_name} aggregate tap on target layer {layer_id}: the "
@@ -483,7 +495,7 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         it by not implementing this method.
         """
         extract = successor_aux_extract(
-            target_layers, layer_ids, draft_name="DSpark GQA"
+            target_layers, layer_ids, draft_name="Kimi-K3 DSpark GQA"
         )
         tapped = [layer_id for layer_id in layer_ids if layer_id != -1]
         if tapped:

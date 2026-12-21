@@ -107,9 +107,6 @@ def dflash2_paged_block_attention(
     )
 
 
-validate_text_only_request = dflash2_contract.validate_text_only_request
-
-
 def target_aux_hidden_state(output, layer: nn.Module) -> torch.Tensor:
     """Read the target layer's family-owned auxiliary hidden-state contract."""
     return layer.aux_hidden_state(output)
@@ -951,14 +948,6 @@ class DFlash2Model(DSparkDraftModel):
             binding.draw_position_offsets[None, :num_draft],
             out=binding.draw_counter_positions[:batch],
         )
-
-    def block_query_rows(self, num_draft: int) -> int:
-        if num_draft != self.block_size - 1:
-            raise ValueError(
-                f"DFlash2 active block expects {self.block_size - 1} proposals, "
-                f"got {num_draft}"
-            )
-        return num_draft + 1
 
     def block_backbone(self, input_ids, positions, num_draft):
         if num_draft != self.block_size - 1:

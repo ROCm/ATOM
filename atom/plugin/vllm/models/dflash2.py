@@ -133,12 +133,10 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             enable_tbo=parallel_config.enable_dbo,
             kv_transfer_config=vllm_config.kv_transfer_config,
             draft_uses_mrope=draft_uses_mrope,
-            draft_is_multimodal=(
-                getattr(draft_model_config, "multimodal_config", None) is not None
-            ),
+            draft_is_multimodal=draft_model_config.multimodal_config is not None,
         )
         self._dflash2_profile = geometry.profile
-        self._draft_kv_requested = getattr(speculative_config, "kv_cache_dtype", None)
+        self._draft_kv_requested = speculative_config.kv_cache_dtype
         self._draft_kv_contract_logged = False
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 

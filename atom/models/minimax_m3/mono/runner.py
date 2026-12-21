@@ -392,12 +392,7 @@ class MonoDecodeRunner:
             self._write_aux(lw.layer_id - 1, self.h[: res.shape[0]])
             if lw.layer_id in aux_layers:
                 aux.append(self.h[: res.shape[0]].clone())
-        final_boundary = self.sparse[-1].layer_id + 1
-        hidden = (
-            self.finish_step(res, aux_layers, aux)
-            if final_boundary in aux_layers
-            else self.finish_step(res)
-        )
+        hidden = self.finish_step(res, aux_layers, aux)
         if aux_layers:
             validate_aux_hidden_state_count(aux, aux_layers)
         if self.timeline is not None:
@@ -563,7 +558,6 @@ class MonoDecodeRunner:
         self._write_aux(self.sparse[-1].layer_id, residual)
         final_boundary = self.sparse[-1].layer_id + 1
         if final_boundary in aux_layers:
-            assert aux is not None
             aux.append(residual.clone())
         if self.debug and not torch.cuda.is_current_stream_capturing():
             self.raise_on_given_up_waits(res.shape[0])

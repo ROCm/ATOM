@@ -222,6 +222,7 @@ def test_plugin_uses_framework_neutral_native_admission_before_model_init(
         model_config=SimpleNamespace(hf_config=target),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=7,
+            kv_cache_dtype=None,
             draft_model_config=SimpleNamespace(
                 hf_config=draft,
                 multimodal_config=None,
@@ -275,6 +276,7 @@ def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
         model_config=SimpleNamespace(hf_config=target),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=7,
+            kv_cache_dtype=None,
             draft_model_config=SimpleNamespace(
                 hf_config=draft,
                 multimodal_config=None,
@@ -346,6 +348,7 @@ def test_actual_five_layer_wrapper_walk_and_full_state_loading(monkeypatch):
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=target),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=7,
+            kv_cache_dtype=None,
             draft_model_config=SimpleNamespace(
                 hf_config=draft,
                 multimodal_config=None,

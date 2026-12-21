@@ -106,8 +106,7 @@ class DraftKvPoolSpec:
 
 def draft_kv_dtype(config) -> torch.dtype:
     """Resolved dtype shared by a draft's own pool allocator and reader."""
-    speculative_config = getattr(config, "speculative_config", None)
-    resolved = getattr(speculative_config, "draft_kv_dtype", None)
+    resolved = config.speculative_config.draft_kv_dtype
     if resolved is None:
         raise ValueError(
             "draft KV reader requires speculative_config.draft_kv_dtype to be "

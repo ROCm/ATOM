@@ -148,6 +148,9 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 - **MoE:** `Qwen3NextSparseMoeBlock` with `FusedMoE`, shared expert fusion support.
 - **Normalization:** Uses `GemmaRMSNorm` (aliased as `Qwen3NextRMSNorm`).
 - **MTP:** Separate draft model in `atom/models/qwen3_next_mtp.py` (`Qwen3NextMTP`).
+
+### GLM-5.3-Flash (`Glm5NextForConditionalGeneration`)
+
 - **DFlash2:** GLM-5.3-Flash supports the profile-gated text-only DFlash2 draft at TP4, PP1, PCP1, DCP1, with EP disabled.
 
 ### MiniMax-M3.1 (`MiniMaxM3SparseForCausalLM`)
