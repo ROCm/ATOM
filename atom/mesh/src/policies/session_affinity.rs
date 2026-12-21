@@ -140,6 +140,23 @@ struct StickyAssignment {
     moved_tokens: Option<usize>,
 }
 
+impl StickyAssignment {
+    /// Records the `prompt` of a request the session's worker keeps and
+    /// returns its charge: what the prompt grew by since the session's last
+    /// request (0 when it is the same length), or the whole prompt when it
+    /// shrank (the prefix cache may not hold it) or none is recorded. The
+    /// longest prompt the worker was sent only grows.
+    fn charge_hit(&mut self, prompt: usize) -> usize {
+        let cached = self
+            .prompt_tokens
+            .filter(|&previous| prompt >= previous)
+            .unwrap_or(0);
+        self.prompt_tokens = Some(prompt);
+        self.held_tokens = self.held_tokens.max(prompt);
+        prompt - cached
+    }
+}
+
 /// What the table holds for a session when a request arrives.
 enum Lookup {
     /// The bound worker, at this index, serves the request. `charge` is the
@@ -172,13 +189,6 @@ struct Bound<'a> {
     /// Prompt tokens the bound worker's cache is taken to hold for the
     /// session: the longest prompt the session has sent to it.
     cached: usize,
-}
-
-/// The part of `prompt` a worker that served a session's `previous` prompt is
-/// taken to hold: all of `previous` when `prompt` is no shorter, none when it
-/// shrank (the prefix cache may not hold it) or the session has none recorded.
-fn cached_prefix(previous: Option<usize>, prompt: usize) -> usize {
-    previous.filter(|&previous| prompt >= previous).unwrap_or(0)
 }
 
 /// Session bindings and their transitions: a hit, a failure, a placement, a
@@ -268,12 +278,7 @@ impl SessionTable {
             };
         }
         assignment.avoid.clear();
-        let charge = prompt.map(|prompt| {
-            let charge = prompt - cached_prefix(assignment.prompt_tokens, prompt);
-            assignment.prompt_tokens = Some(prompt);
-            assignment.held_tokens = assignment.held_tokens.max(prompt);
-            charge
-        });
+        let charge = prompt.map(|prompt| assignment.charge_hit(prompt));
         Lookup::Hit { index, charge }
     }
 
@@ -516,10 +521,7 @@ impl SessionTable {
     fn hit_charge(&self, key: &str, prompt: Option<usize>) -> Option<usize> {
         let prompt = prompt?;
         let mut entry = self.assignments.get_mut(key)?;
-        let charge = prompt - cached_prefix(entry.prompt_tokens, prompt);
-        entry.prompt_tokens = Some(prompt);
-        entry.held_tokens = entry.held_tokens.max(prompt);
-        Some(charge)
+        Some(entry.charge_hit(prompt))
     }
 
     /// The per-worker counts match a recount of the bindings.
