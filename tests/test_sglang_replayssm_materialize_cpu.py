@@ -215,20 +215,26 @@ def test_replacement_checkpoint_dtype_is_revalidated(routing, plugin):
 
 
 @pytest.mark.parametrize(
-    ("gfx", "heads", "ckpt_dtype", "expected"),
+    ("requested", "gfx", "heads", "ckpt_dtype", "cache_len", "expected"),
     [
-        ("gfx950", 48, torch.float32, "mm"),
-        ("gfx942", 48, torch.float32, "auto"),
-        ("gfx950", 24, torch.float32, "auto"),
-        ("gfx950", 48, torch.bfloat16, "auto"),
+        # No SGLang serving run on "mm" yet: "auto" does not take it.
+        ("auto", "gfx950", 48, torch.float32, 16, "auto"),
+        ("mm", "gfx950", 48, torch.float32, 16, "mm"),
+        ("serial", "gfx950", 48, torch.float32, 16, "serial"),
+        # An explicit "mm" off the measured shape fails at allocation.
+        ("mm", "gfx942", 48, torch.float32, 16, ValueError),
+        ("mm", "gfx950", 24, torch.float32, 16, ValueError),
+        ("mm", "gfx950", 48, torch.bfloat16, 16, ValueError),
+        ("mm", "gfx950", 48, torch.float32, 32, ValueError),
     ],
 )
 def test_ring_allocation_resolves_the_route(
-    routing, monkeypatch, plugin, gfx, heads, ckpt_dtype, expected
+    routing, monkeypatch, plugin, requested, gfx, heads, ckpt_dtype, cache_len, expected
 ):
     # The ring resolves ATOM_REPLAYSSM_ROUTE once, from the real resolver,
-    # the ring's head geometry and the checkpoint / activation dtypes.
-    monkeypatch.delenv("ATOM_REPLAYSSM_ROUTE", raising=False)
+    # the ring's head geometry and length and the checkpoint / activation dtypes.
+    monkeypatch.setenv("ATOM_REPLAYSSM_ROUTE", requested)
+    monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", str(cache_len))
     replay = sys.modules[plugin.resolve_replayssm_route.__module__]
     monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
     pool = Pool()
@@ -236,16 +242,25 @@ def test_ring_allocation_resolves_the_route(
         1, 2, heads, 128, 128, dtype=ckpt_dtype
     )
     pool.mamba_map = {17: 0}
-    plugin.prepare_layer(
-        17,
-        pool,
-        num_v_heads=heads,
-        head_k_dim=128,
-        head_v_dim=128,
-        max_query_len=4,
-        activation=torch.empty(1, dtype=torch.bfloat16),
-    )
-    assert plugin.replay_runtime().route == expected
+
+    def prepare_ring():
+        plugin.prepare_layer(
+            17,
+            pool,
+            num_v_heads=heads,
+            head_k_dim=128,
+            head_v_dim=128,
+            max_query_len=4,
+            activation=torch.empty(1, dtype=torch.bfloat16),
+        )
+
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="route='mm' needs"):
+            prepare_ring()
+        assert plugin.replay_runtime().write_pos is None  # no ring left behind
+    else:
+        prepare_ring()
+        assert plugin.replay_runtime().route == expected
 
 
 def test_replacement_device_is_revalidated(routing, plugin):

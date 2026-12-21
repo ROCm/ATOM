@@ -1469,8 +1469,9 @@ def _replayssm_ut_fwd_kernel(
 #
 # Route "mm", which `resolve_replayssm_route` picks for "auto" on the measured
 # shape only (`_mm_verify_fits`): gfx950, Qwen3.8 TP1 H=16 HV=48 K=V=128, T=4,
-# fp32 checkpoint, BF16 records.  MI355X, 36 layers of distinct cold state, a
-# third of the slots flushing, CUDA graph, us per call, serial route
+# fp32 checkpoint, BF16 records, 16-record ring; native ATOM serving (the
+# SGLang plugin takes it only when asked for).  MI355X, 36 layers of distinct
+# cold state, a third of the slots flushing, CUDA graph, us per call, serial route
 # (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9, N=4 17.9 -> 14.1, N=8
 # 22.4 -> 19.7, N=16 35.5 -> 30.0, N=34 75.0 -> 49.4, N=48 91.5 -> 62.5, N=80
 # 134.3 -> 99.3.  N=2 is 12.0 -> 12.4 and N=1 even, so fewer than 3 sequences
@@ -1688,6 +1689,7 @@ def _mm_verify_fits(
     head_v_dim: int,
     ckpt_dtype: torch.dtype,
     record_dtype: torch.dtype,
+    cache_len: int,
     is_kda: bool,
     headwise_beta: bool,
 ) -> bool:
@@ -1695,8 +1697,9 @@ def _mm_verify_fits(
 
     Only the shape it was measured on: gfx950, a scalar gate (GDN) with
     per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (Qwen3.8
-    TP1), K = V = 128, an fp32 checkpoint and BF16 k / u records (the record
-    products split only the fp32 side).  (I + A)^-1 = (I - A)(I + A^2) is
+    TP1), K = V = 128, an fp32 checkpoint, BF16 k / u records (the record
+    products split only the fp32 side) and the default 16-record ring (the
+    kernel's record tile is sized from it).  (I + A)^-1 = (I - A)(I + A^2) is
     exact only up to 4 tokens.
     """
     return (
@@ -1706,6 +1709,7 @@ def _mm_verify_fits(
         and num_v_heads == 48
         and head_k_dim == 128
         and head_v_dim == 128
+        and cache_len == 16
         and ckpt_dtype == torch.float32
         and record_dtype == torch.bfloat16
         and get_gfx_runtime() == "gfx950"
@@ -1721,16 +1725,19 @@ def resolve_replayssm_route(
     head_v_dim: int,
     ckpt_dtype: torch.dtype,
     record_dtype: torch.dtype,
+    cache_len: int,
     is_kda: bool = False,
     headwise_beta: bool = False,
+    auto_mm: bool = True,
 ) -> str:
     """The ``route`` a layer passes to `replayssm_gated_delta_rule`, decided
     once when its record pool is laid out (fixed verify window, pool dtypes,
-    per-rank head geometry), not per call.
+    record ring length, per-rank head geometry), not per call.
 
-    ``"auto"`` becomes ``"mm"`` where `_mm_verify_fits`, and stays ``"auto"``
-    elsewhere (serial, or UT at long windows, per call).  An explicit ``"mm"``
-    must fit; ``"serial"`` and ``"ut"`` pass through.
+    ``"auto"`` becomes ``"mm"`` where `_mm_verify_fits` and ``auto_mm`` (a
+    serving path measured on "mm"), and stays ``"auto"`` elsewhere (serial,
+    or UT at long windows, per call).  An explicit ``"mm"`` must fit;
+    ``"serial"`` and ``"ut"`` pass through.
     """
     if route not in REPLAYSSM_ROUTES:
         raise ValueError(
@@ -1745,16 +1752,19 @@ def resolve_replayssm_route(
         head_v_dim,
         ckpt_dtype,
         record_dtype,
+        cache_len,
         is_kda,
         headwise_beta,
     )
-    if route == "mm" and not fits:
-        raise ValueError(
-            "replayssm route='mm' needs gfx950, GDN with per-head beta, a "
-            "4-token window, 48 v-heads per rank, K = V = 128, an fp32 "
-            "checkpoint and BF16 records"
-        )
-    return "mm" if fits else "auto"
+    if route == "mm":
+        if not fits:
+            raise ValueError(
+                "replayssm route='mm' needs gfx950, GDN with per-head beta, a "
+                "4-token window, 48 v-heads per rank, K = V = 128, an fp32 "
+                "checkpoint, BF16 records and a 16-record ring"
+            )
+        return "mm"
+    return "mm" if fits and auto_mm else "auto"
 
 
 def _serial_launch_config(

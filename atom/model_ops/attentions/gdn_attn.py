@@ -631,11 +631,12 @@ class GDNStateMixin(PoolRowsMixin):
             "glm5_next_text",
         )
 
-    def _resolve_replayssm_route(self, ckpt_dtype: torch.dtype) -> None:
-        """Fix the verify kernel once the record pool's dtypes are known:
+    def _resolve_replayssm_route(self, ckpt_dtype: torch.dtype, cache_len: int) -> None:
+        """Fix the verify kernel once the record pool is laid out:
         `ATOM_REPLAYSSM_ROUTE` through `resolve_replayssm_route` (the verify
-        window, the per-rank head geometry and the pool dtypes do not change
-        per step). The metadata carries the result to every layer call."""
+        window, the per-rank head geometry, the pool dtypes and the record
+        ring length do not change per step). The metadata carries the result
+        to every layer call."""
         hf = self.model_runner.config.hf_config
         requested = envs.ATOM_REPLAYSSM_ROUTE
         self.replayssm_route = resolve_replayssm_route(
@@ -646,6 +647,7 @@ class GDNStateMixin(PoolRowsMixin):
             head_v_dim=hf.linear_value_head_dim,
             ckpt_dtype=ckpt_dtype,
             record_dtype=self.model_runner.config.torch_dtype,
+            cache_len=cache_len,
             is_kda=self._is_kda(),
         )
         if self.replayssm_route != requested:
@@ -852,7 +854,7 @@ class GDNStateMixin(PoolRowsMixin):
         shapes = self._replayssm_buffer_shapes()
         if shapes is not None:
             sk, su, sg = shapes
-            self._resolve_replayssm_route(dt_v)
+            self._resolve_replayssm_route(dt_v, sk[1])
             self.replayssm_flush_wait = replayssm_flush_wait()
             tensors["replayssm_flush_arrivals"] = torch.zeros(
                 (n, num_slots, sk[0]), dtype=torch.int32, device="cuda"

@@ -104,6 +104,7 @@ def test_auto_resolves_to_mm_on_the_measured_shape():
         head_v_dim=D,
         ckpt_dtype=state["ckpt"].dtype,
         record_dtype=state["buf_k"].dtype,
+        cache_len=CAP,
     )
     assert route == "mm"
 
@@ -173,6 +174,7 @@ def test_unmeasured_shapes_resolve_off_mm_and_run_serial(change, launches):
         head_v_dim=D,
         ckpt_dtype=state["ckpt"].dtype,
         record_dtype=state["buf_k"].dtype,
+        cache_len=CAP,
         headwise_beta=headwise,
     )
     assert route == "auto"
@@ -181,13 +183,14 @@ def test_unmeasured_shapes_resolve_off_mm_and_run_serial(change, launches):
 
 
 def test_sglang_ring_resolves_mm_and_matches_serial(monkeypatch, launches):
-    # The SGLang plugin's path: its layer-major ring resolves the route when it
-    # is allocated, and the verify runs on that ring's views with that route.
+    # The SGLang plugin's path, with ATOM_REPLAYSSM_ROUTE=mm (its `auto` does not
+    # take mm yet): the layer-major ring resolves the route when it is allocated,
+    # and the verify runs on that ring's views with that route.
     from atom.plugin.sglang.attention_backend import gdn_replayssm as plugin
 
     monkeypatch.setattr(plugin, "install_sglang_replayssm_commit", lambda: None)
     monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", str(CAP))
-    monkeypatch.delenv("ATOM_REPLAYSSM_ROUTE", raising=False)
+    monkeypatch.setenv("ATOM_REPLAYSSM_ROUTE", "mm")
     n = 34
     state, inputs = _step(n, [(3 * i) % 12 for i in range(n)])
     slots = state["ckpt"].shape[0]

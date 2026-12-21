@@ -134,7 +134,8 @@ def test_gfx942_bound_does_not_change_other_architectures(replay, monkeypatch, g
 
 # --- route "mm": resolved once per record pool, then one check per call ----------
 
-# The measured shape: Qwen3.8 TP1 GDN, MTP 3, fp32 checkpoint, BF16 records.
+# The measured shape: Qwen3.8 TP1 GDN, MTP 3, fp32 checkpoint, BF16 records,
+# the default 16-record ring.
 _MM_SHAPE = {
     "max_query_len": 4,
     "num_v_heads": 48,
@@ -142,6 +143,7 @@ _MM_SHAPE = {
     "head_v_dim": 128,
     "ckpt_dtype": torch.float32,
     "record_dtype": torch.bfloat16,
+    "cache_len": 16,
     "is_kda": False,
     "headwise_beta": False,
 }
@@ -155,6 +157,12 @@ def _route(replay, monkeypatch, gfx="gfx950", route="auto", **change):
 def test_auto_takes_mm_on_the_measured_gfx950_shape(replay, monkeypatch):
     assert _route(replay, monkeypatch) == "mm"
     assert _route(replay, monkeypatch, route="mm") == "mm"
+
+
+def test_auto_mm_off_keeps_auto_but_honours_an_explicit_mm(replay, monkeypatch):
+    # The SGLang ring resolves with auto_mm=False: no serving run there yet.
+    assert _route(replay, monkeypatch, auto_mm=False) == "auto"
+    assert _route(replay, monkeypatch, route="mm", auto_mm=False) == "mm"
 
 
 @pytest.mark.parametrize("gfx", ["gfx942", "gfx1250", "gfx90a"])
@@ -179,6 +187,8 @@ def test_auto_stays_auto_on_other_architectures(replay, monkeypatch, gfx):
         {"ckpt_dtype": torch.bfloat16},
         {"record_dtype": torch.float16},
         {"record_dtype": torch.float32},
+        {"cache_len": 8},
+        {"cache_len": 32},
     ],
     ids=lambda c: "-".join(f"{k}={v}" for k, v in c.items()),
 )
@@ -200,23 +210,37 @@ def test_unknown_route_is_rejected(replay, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("gfx", "model_type", "tp", "expected"),
+    ("builder_cls", "gfx", "hf", "tp", "cache_len", "expected"),
     [
-        ("gfx950", "qwen4_exp", 1, "mm"),
-        ("gfx942", "qwen4_exp", 1, "auto"),
-        ("gfx950", "qwen4_exp", 2, "auto"),  # 24 v-heads per rank
-        ("gfx950", "kimi_linear", 1, "auto"),
+        # Qwen3.8: the real Qwen4Exp builder, whose fp32 checkpoint comes from
+        # the checkpoint's mamba_ssm_dtype.
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 1, 16, "mm"),
+        ("qwen4_exp", "gfx950", {}, 1, 16, "mm"),  # float32 is the default
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "bfloat16"}, 1, 16, "auto"),
+        ("qwen4_exp", "gfx942", {"mamba_ssm_dtype": "float32"}, 1, 16, "auto"),
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 2, 16, "auto"),
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 1, 32, "auto"),
+        # The base GDN builder keeps the state at the model dtype (BF16).
+        ("gdn", "gfx950", {"model_type": "qwen3_next"}, 1, 16, "auto"),
+        ("gdn", "gfx950", {"model_type": "kimi_linear"}, 1, 16, "auto"),
     ],
 )
 def test_native_record_pool_resolves_the_route(
-    monkeypatch, gfx, model_type, tp, expected
+    monkeypatch, builder_cls, gfx, hf, tp, cache_len, expected
 ):
-    """The native GDN builder fixes the route when it allocates the record
-    pool, from the pool's checkpoint dtype and the per-rank head count."""
+    """The native builder fixes the route when it allocates the record pool,
+    from its own state dtypes, the per-rank head count and the ring length."""
     monkeypatch.delenv("ATOM_REPLAYSSM_ROUTE", raising=False)
+    monkeypatch.delenv("ATOM_GDN_SSM_DTYPE", raising=False)
     with atom_under_stubs() as load:
         gdn = load("atom.model_ops.attentions.gdn_attn")
         replay = load("atom.model_ops.fla_ops.replayssm")
+        if builder_cls == "qwen4_exp":
+            qwen = load("atom.model_ops.attentions.qwen4_exp_attn")
+            cls = qwen.Qwen4ExpMetadataBuilder
+            hf = {"ple_layer_ids": [], **hf}
+        else:
+            cls = gdn.GDNAttentionMetadataBuilder
         monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
         monkeypatch.setattr(gdn, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
         monkeypatch.setattr(gdn, "replayssm_flush_wait", lambda: "wait")
@@ -224,28 +248,27 @@ def test_native_record_pool_resolves_the_route(
         monkeypatch.setattr(
             torch, "zeros", lambda *a, device=None, **kw: zeros(*a, **kw)
         )
-        builder = object.__new__(gdn.GDNAttentionMetadataBuilder)
+        builder = object.__new__(cls)
         builder.replayssm_route = "auto"
         builder.replayssm_max_query_len = 4
         builder.model_runner = SimpleNamespace(
             config=SimpleNamespace(
                 torch_dtype=torch.bfloat16,
                 hf_config=SimpleNamespace(
-                    model_type=model_type,
                     linear_num_value_heads=48,
                     linear_key_head_dim=128,
                     linear_value_head_dim=128,
+                    **hf,
                 ),
             )
         )
         hv = 48 // tp
         builder._state_shape_for_runner = lambda: ((3, 8), (hv, 128, 128))
-        builder._state_dtypes = lambda: (torch.bfloat16, torch.float32)
         builder.num_state_layers = lambda: 1
         builder._replayssm_buffer_shapes = lambda: (
-            (hv, 8, 128),
-            (hv, 8, 128),
-            (hv, 8),
+            (hv, cache_len, 128),
+            (hv, cache_len, 128),
+            (hv, cache_len),
         )
         builder._assert_checkpoint_geometry_still_holds = lambda: None
         builder.allocate_per_req_cache({gdn.STATE_SLOT_CLASS: 2})
