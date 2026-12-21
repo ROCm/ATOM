@@ -779,6 +779,10 @@ class BlockManager:
         are reserved up front. ``ref_count == 1`` blocks recycle their own unit
         and never fail.
         """
+        if self.paged_state_checkpoints is not None:
+            # Recomputed, not resumed: a tier image it loaded, or asked to
+            # load, is no ancestor of what it stores next.
+            self.paged_state_checkpoints.forget_tier_resume(seq)
         if not self.enable_prefix_caching:
             return True
         table = seq.block_table
@@ -2541,8 +2545,6 @@ class BlockManager:
         self._state_loads = [e for e in self._state_loads if e[0] != seq.id]
         if self.state_offload is not None:
             self.state_offload.abandon_load(seq.id)
-        if self.paged_state_checkpoints is not None:
-            self.paged_state_checkpoints.forget_tier_resume(seq)
         seq.offload_joint.load_hash = -1
         disowned = self.disown_claimed_prefix(seq)
         seq.num_cached_tokens = 0

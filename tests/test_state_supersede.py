@@ -259,6 +259,17 @@ class TestTakeStateStoresRetiresTheGrandparent:
         [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
         assert out.supersedes == -1
 
+    def test_a_disown_forgets_the_tier_resume(self):
+        forgotten = []
+        bm = BlockManager.__new__(BlockManager)
+        bm.enable_prefix_caching = False
+        bm.paged_state_checkpoints = SimpleNamespace(
+            forget_tier_resume=forgotten.append
+        )
+        seq = _seq(1)
+        assert bm.disown_claimed_prefix(seq)
+        assert forgotten == [seq]
+
     def test_settle_demotes_on_success_only(self):
         ix = StateOffloadIndex(max_cpu_entries=16 + 3)
         for h in (22, 11, 5):
