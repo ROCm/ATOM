@@ -56,32 +56,38 @@ _PACKED = {
 }
 
 
+_QSA_PROJS = ("q_proj", "k_proj", "v_proj", "o_proj", "indexer.index_qk_proj")
+
+
 def _not_converted() -> list[str]:
-    """The checkpoint's ``modules_to_not_convert``: every target linear but the routed experts (stored BF16)."""
+    """The checkpoint's ``modules_to_not_convert``: every linear but the routed experts (stored BF16)."""
     names = ["lm_head"]
+    shared = [f"mlp.shared_expert.{p}" for p in ("gate_proj", "up_proj", "down_proj")]
     for layer, kind in enumerate(mono_config.LAYER_TYPES):
         prefix = f"model.language_model.layers.{layer}."
         if kind == "linear_attention":
             projs = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj")
             names += [f"{prefix}linear_attn.{p}" for p in projs]
         else:
-            projs = ("q_proj", "k_proj", "v_proj", "o_proj", "indexer.index_qk_proj")
-            names += [f"{prefix}self_attn.{p}" for p in projs]
-        projs = ("gate_proj", "up_proj", "down_proj")
-        names += [f"{prefix}mlp.shared_expert.{p}" for p in projs]
-    return names
+            names += [f"{prefix}self_attn.{p}" for p in _QSA_PROJS]
+        names += [prefix + p for p in shared]
+    names += [f"mtp.layers.0.self_attn.{p}" for p in _QSA_PROJS]
+    return names + [f"mtp.layers.0.{p}" for p in shared]
 
 
-def _fp8_quant(exclude=_EXCLUDE, online=True, block=(128, 128), remap=True):
+def _fp8_quant(
+    exclude=_EXCLUDE, online=True, block=(128, 128), remap=True, stored_fp8=()
+):
     """ATOM's ``QuantizationConfig`` for the checkpoint, with ``--online_quant_config`` PTPC FP8 on every layer
-    ``exclude`` does not name; ``remap``: after ``remap_layer_name``, as the model is built.
+    ``exclude`` does not name; ``remap``: after ``remap_layer_name``, as the model is built; ``stored_fp8``: linears
+    the checkpoint would store block FP8 too.
     """
     hf_quant = {
         "quant_method": "fp8",
         "activation_scheme": "dynamic",
         "weight_per_tensor": False,
         "act_per_tensor": False,
-        "modules_to_not_convert": _not_converted(),
+        "modules_to_not_convert": [n for n in _not_converted() if n not in stored_fp8],
     }
     if block is not None:
         hf_quant["weight_block_size"] = list(block)
@@ -123,6 +129,14 @@ _MTP_BUT_INDEXER = (
     "kwargs",
     [
         {"online": False},  # attention left BF16: not what the programs read
+        # a linear Mono reads as stored BF16 stored block FP8 instead
+        {
+            "stored_fp8": [
+                "model.language_model.layers.3.self_attn.indexer.index_qk_proj"
+            ]
+        },
+        {"stored_fp8": ["model.language_model.layers.0.mlp.shared_expert.down_proj"]},
+        {"stored_fp8": ["mtp.layers.0.self_attn.o_proj"]},
         {"block": None},  # per-tensor / per-channel FP8 experts
         {"block": (64, 64)},
         # the experts, the shared expert or the drafter quantized online: other bytes than the checkpoint's

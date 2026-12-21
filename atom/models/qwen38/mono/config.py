@@ -242,6 +242,14 @@ def _fp8_block(atom_config) -> bool:
         if kind(experts) != "per_1x128":
             return False
     for name, want in _fp8_online_policy():
+        names = _native_names(name)
+        # Mono reads every projection but the routed experts from the checkpoint as BF16 (``weights.load_layer``):
+        # stored unquantized, as Native finds it under any of its names
+        stored = [
+            kind(quant.get_layer_quant_config(a, check_children=True)) for a in names
+        ]
+        if not name.endswith(".mlp.experts") and "No" not in stored:
+            return False
         kept = want == "No"
         kinds = [
             kind(
@@ -249,7 +257,7 @@ def _fp8_block(atom_config) -> bool:
                     a, use_online_quant=True, check_children=kept
                 )
             )
-            for a in _native_names(name)
+            for a in names
         ]
         # Native keeps a projection at source precision when an exclusion names it under any of its names, and
         # quantizes it only when none does
