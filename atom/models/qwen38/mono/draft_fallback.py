@@ -63,7 +63,7 @@ def native(model, experts, positions, hidden, selected_rows):
         ]
     hc = layer.mlp_hyper_connection
     mixed, (streams, raw) = hc.mix_fused(streams, (block, raw))
-    if mixed.shape[0] == 1:
+    if mixed.shape[0] == 1 and experts is not None:
         mlp = layer.mlp
         logits = mlp.gate(mixed)
         weights, ids = _select(mlp.experts, mixed, logits[:, :512])
@@ -88,14 +88,18 @@ def _select(experts, mixed, logits):
     )
 
 
-def prepare_experts(model) -> NativeExperts:
+def prepare_experts(model) -> NativeExperts | None:
     """The one-row fallback's experts (``draft_experts.NativeExperts``), built and run once at startup, before warm-up
     and graph capture: their CK stages come from aiter's MoE configuration (checked by name) and load on first use, so
-    neither a changed configuration nor the load can surface in the middle of serving.
+    neither a changed configuration nor the load can surface in the middle of serving. None for the block-FP8
+    checkpoint's drafter experts: its one-row fallback runs ATOM's own MoE.
     """
     layer = model.layers[0]
     validate_layer(layer)
     ex = layer.mlp.experts
+    if _block_fp8(ex):
+        logger.info("Qwen mono fallback draft: block-FP8 experts on ATOM's MoE")
+        return None
     assert ex.top_k == 10 and ex.renormalize and ex.scoring_func == "softmax"
     assert ex.expert_map is None and not ex.apply_router_weight_on_input
     experts = NativeExperts(ex.w13_weight, ex.w2_weight, 10)
@@ -178,13 +182,26 @@ def compact_forward(layer, positions, hidden):
     return hc.apply_pending(streams, (layer.mlp(mixed), raw))
 
 
+def _block_fp8(experts) -> bool:
+    """The block-FP8 checkpoint's drafter experts: E4M3 with fp32 128 x 128 block scales."""
+    w13, s13 = experts.w13_weight, getattr(experts, "w13_weight_scale", None)
+    return (
+        w13.dtype == experts.w2_weight.dtype == torch.float8_e4m3fn
+        and s13 is not None
+        and s13.dtype == torch.float32
+        and s13.dim() == 3
+        and s13.shape[1] * 128 == w13.shape[1]
+    )
+
+
 def validate_layer(layer):
     assert layer.tp_size == 1 and layer.ple is None and not layer.fused_hc
     assert layer.layer_type in ("full_attention", "qwen_sparse_attention")
     # the checkpoint's draft layer unquantized
     quant = layer._attn_input_quant_dtype()
     w13, w2 = layer.mlp.experts.w13_weight, layer.mlp.experts.w2_weight
-    if quant is not None or not w13.dtype == w2.dtype == torch.bfloat16:
+    bf16 = w13.dtype == w2.dtype == torch.bfloat16
+    if quant is not None or not (bf16 or _block_fp8(layer.mlp.experts)):
         raise MonoUnsupported(
             f"draft layer attention input {quant}, experts {w13.dtype} / {w2.dtype}"
         )

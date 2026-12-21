@@ -57,6 +57,11 @@ QSA_LINEARS = (
 # the quark_attnfp8 checkpoint family: every FP8 projection is ``Linear(weight_format="mxfp8", row_scale=True)`` (E4M3
 # values as stored, the fp32 row scale on the sum); the HC down / up weights are real bf16
 QUARK = "quark_attnfp8"
+# the block-FP8 checkpoint family (``Qwen/Qwen3.8-Flash-Next-FP8``): routed experts E4M3 with 128 x 128 fp32 block
+# scales, read in place from ATOM's ``Fp8MoEMethod`` tensors (``moe.FP8BLK``); every other projection as in QUARK
+# (ATOM's online PTPC FP8 rows). The shared expert is the experts' slot E (``weights.fp8_shared_slot``).
+FP8BLOCK = "qwen_fp8block"
+FAMILIES = (QUARK, FP8BLOCK)
 FP8_ROWS = {"weight_format": "mxfp8", "row_scale": True}
 # ATOM Qwen's QSA caches (``--kv_cache_dtype fp8 --block-size 64``): fp8 K / V rows with fp32 (token, head) scales,
 # bf16 index caches, pages of 64 tokens; the drafter's caches are bf16 on pages of ``MTP_KV_BLOCK`` tokens
@@ -116,10 +121,16 @@ def _hc_in(which: str, src, ch: Channels, geo: Geometry, knobs: dict) -> HCIn:
     return HCIn(name, src, geo.hc, out, inj, hc_names(which), bf16_out=bf, **kw)
 
 
-def mlp_blocks(ch: Channels, geo: Geometry, knobs: dict) -> list:
+def _experts_fmt(family: str) -> str:
+    from atom.models.qwen38.mono.kernels.blocks import moe
+
+    return moe.FP8BLK if family == FP8BLOCK else moe.MXFP4
+
+
+def mlp_blocks(ch: Channels, geo: Geometry, knobs: dict, family: str = QUARK) -> list:
     """The MLP half: h1 -> the MLP HC -> MoE (router, gathered gate_up with the fused shared
     expert, gathered down + weighted combine into the streams) -> ``h_out``. The router's select
-    stage is left out (the gathered stages select from its partials)."""
+    stage is left out (the gathered stages select from its partials). ``family``: the experts' format."""
     moe_knobs = dict(knobs.get("moe", {}))
     moe_knobs["router"] = {"select": False, **moe_knobs.get("router", {})}
     combine = Combine(hc=HCWrite(geo.hc_count, ch.inj_m, out="h_out", channel=ch.h1))
@@ -131,11 +142,14 @@ def mlp_blocks(ch: Channels, geo: Geometry, knobs: dict) -> list:
         combine,
         knobs=moe_knobs,
         base=knobs.get("moe_base", 0),
+        wfmt=_experts_fmt(family),
     )
     return [_hc_in("mlp", ch.h1, ch, geo, knobs)] + moe
 
 
-def delta_blocks(geo: Geometry = G, knobs: dict | None = None, replay: int = 0) -> list:
+def delta_blocks(
+    geo: Geometry = G, knobs: dict | None = None, replay: int = 0, family: str = QUARK
+) -> list:
     """GDN and MoE (after Native PLE on the PLE layer). ``replay``: the ReplaySSM record capacity (0: classic
     verify)."""
     knobs = knobs or {}
@@ -148,11 +162,14 @@ def delta_blocks(geo: Geometry = G, knobs: dict | None = None, replay: int = 0) 
                 **knobs.get("gdn", {})),
         Linear("out_proj", ("linear_attn.out_proj",), ch.core, geo.hidden,
                HCWrite(geo.hc_count, ch.inj_a, publish=ch.h1, arg="h_in"), **_fp8(knobs.get("out_proj", {}))),
-    ] + mlp_blocks(ch, geo, knobs)  # fmt: skip
+    ] + mlp_blocks(ch, geo, knobs, family)  # fmt: skip
 
 
 def qsa_blocks(
-    geo: Geometry = G, knobs: dict | None = None, table_width: int = 2048
+    geo: Geometry = G,
+    knobs: dict | None = None,
+    table_width: int = 2048,
+    family: str = QUARK,
 ) -> list:
     """A QSA (sparse attention + MoE) layer; ``table_width``: block-table entries per request (the context bucket).
     q / k / v are the FP8 rows Linear (``qkv``); ATOM keeps ``indexer.index_qk_proj`` bf16 (its online PTPC excludes
@@ -181,7 +198,7 @@ def qsa_blocks(
         SparseAttnCore(geo.attn, geo.indexer, proj=proj.name, out=ch.attn, proj_width=pw, **tw, **knobs.get("sa", {})),
         Linear("o_proj", ("self_attn.o_proj",), ch.attn, geo.hidden,
                HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1), **_fp8(knobs.get("o_proj", {}))),
-    ] + mlp_blocks(ch, geo, knobs)  # fmt: skip
+    ] + mlp_blocks(ch, geo, knobs, family)  # fmt: skip
 
 
 def mtp_bf16_blocks(geo: Geometry = G, knobs: dict | None = None, table_width: int = 2048, batch: int = 1,
@@ -314,16 +331,16 @@ def compose_layer(
 ):
     """The one way to build a Flash layer program: the recipe of ``kind`` ("delta" | "qsa" | "mtp": the drafter's,
     named as the qsa program) with the scenario's schedule (``schedules.KNOBS``) -> (blocks, Program).
-    ``table_width``: QSA's block-table bucket; ``family``: the checkpoint family (``QUARK`` only); ``replay``: the
-    GDN verify's ReplaySSM record capacity (0: classic).
+    ``table_width``: QSA's block-table bucket; ``family``: the checkpoint family (``FAMILIES``: the experts' format;
+    the drafter's layer is BF16 in both); ``replay``: the GDN verify's ReplaySSM record capacity (0: classic).
     """
     from atom.models.qwen38.mono.kernels import schedules
     from atom.models.qwen38.mono.kernels.blocks.prefetch import Prefetch
     from atom.models.qwen38.mono.kernels.layer import compose
 
-    if family != QUARK:
+    if family not in FAMILIES:
         raise ValueError(
-            f"Qwen Mono builds the {QUARK} checkpoint family only, got {family!r}"
+            f"Qwen Mono builds the checkpoint families {FAMILIES}, got {family!r}"
         )
     mtp = kind == "mtp"
     if (kind, sc.batch, sc.spec) not in schedules.KNOBS:
@@ -334,9 +351,9 @@ def compose_layer(
     if mtp:
         blocks = mtp_bf16_blocks(geo, knobs, table_width, batch=sc.batch, spec=sc.spec)
     elif kind == "qsa":
-        blocks = qsa_blocks(geo, knobs, table_width)
+        blocks = qsa_blocks(geo, knobs, table_width, family)
     elif kind == "delta":
-        blocks = delta_blocks(geo, knobs, replay)
+        blocks = delta_blocks(geo, knobs, replay, family)
     else:
         raise ValueError(f"unknown Flash layer kind {kind!r}")
     sched = schedule(knobs)
