@@ -301,8 +301,10 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         qk_norm=lambda q, k: (q, k),
         o_proj=lambda x: x,
         _store_kv=lambda key, value, slots: None,
+        # Sequence-parallel rows exist only at TP > 1, which records nothing.
+        may_take_region=not sharded,
     )
-    for name in ("_select_tokens", "_flydsl_attention"):
+    for name in ("_core", "_core_rows", "_select_tokens", "_flydsl_attention"):
         setattr(layer, name, getattr(qa.Qwen4ExpAttention, name).__get__(layer))
 
     def native(*args, **kwargs):

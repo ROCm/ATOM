@@ -41,7 +41,7 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
 )
-from atom.mono.device.ring_gemv import VMCNT_MAX
+from atom.mono.device.pointers import VMCNT_MAX
 from atom.mono.plan.execution import WAVES
 
 RG = 16  # vocab rows a row group (the MFMA's M) and rows a chunk of x (its N)

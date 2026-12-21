@@ -3,8 +3,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, ConfigResult};
-use crate::core::{
-    prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+use crate::{
+    core::{
+        prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+    },
+    kv_tiers::TierWeights,
 };
 
 /// Backend runtime type for inference workers.
@@ -664,6 +667,11 @@ pub enum PolicyConfig {
         /// before the session moves (default: 0)
         #[serde(default)]
         rebalance_slack: u64,
+        /// Move an established decode or regular session at its next request when
+        /// its worker carries at least this many in-flight requests more than the
+        /// least-loaded one (default: unset, never)
+        #[serde(default)]
+        migrate_gap: Option<usize>,
     },
 
     #[serde(rename = "cache_aware")]
@@ -757,6 +765,7 @@ impl PolicyConfig {
             request_token_equivalent: defaults.request_token_equivalent,
             rebalance_factor: defaults.rebalance_factor,
             rebalance_slack: defaults.rebalance_slack,
+            migrate_gap: None,
         }
     }
 
@@ -1128,6 +1137,14 @@ impl RouterConfig {
     /// concurrently with prefill: `--atom-pd-concurrent` on the ATOM backend.
     pub fn atom_pd_concurrent_dispatch(&self) -> bool {
         matches!(self.backend, BackendType::Atom) && self.atom_pd_concurrent
+    }
+
+    /// What `kv_storage_weight` counts the tier below a worker's device cache for, as
+    /// the `KvTiers` of the context built from this config hold it.
+    pub fn kv_tier_weights(&self) -> TierWeights {
+        TierWeights {
+            stored: self.kv_storage_weight,
+        }
     }
 
     /// Create a new configuration with mode and policy
@@ -1596,7 +1613,7 @@ mod tests {
         let json = serde_json::to_string(&dp_sticky).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0}"#
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0,"migrate_gap":null}"#
         );
         // A config written before dp_sticky had settings takes their defaults.
         let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();

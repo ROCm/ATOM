@@ -1604,6 +1604,7 @@ class TestPaddedPrefillRuntime:
             enable_dp_attention=False,
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             compilation_config=SimpleNamespace(static_forward_context={}),
+            enable_dwdp=False,
         )
         monkeypatch.setattr(
             plugin_fc, "_resolve_running_tokens_are_unified", lambda *a: True

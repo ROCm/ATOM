@@ -173,6 +173,26 @@ def _nonnegative_int_env(name: str, default: int) -> int:
     return value
 
 
+def _optional_nonnegative_int_env(name: str) -> int | None:
+    """Unset or empty reads as None (the caller's default); negative or
+    unparsable warns and also reads as None."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        logger.warning(
+            "Invalid %s=%r: expected a nonnegative integer; using the default",
+            name,
+            raw,
+        )
+        return None
+    return value
+
+
 def _optional_path_env(name: str) -> str | None:
     """Unset or empty reads as None: ``VAR=`` clears a path inline."""
     return os.getenv(name) or None
@@ -298,7 +318,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # other role, holding each handoff request's T0 in flight instead of
     # decoding it (`defers_output`, `Scheduler._inflight_token_block`).
     # Default 0 = such a producer runs undeferred. Paged producers always
-    # defer; PP never does.
+    # defer; PP and --enable-dwdp never do (ignored there).
     "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
         "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
     ),
@@ -320,6 +340,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFIX_CACHE_POLICY": lambda: os.getenv("ATOM_PREFIX_CACHE_POLICY", "lru"),
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
         os.getenv("ATOM_PREFIX_CACHE_PROTECTED_RATIO", "0.5")
+    ),
+    # Floor each prompt-end state checkpoint (the anchor the next turn resumes
+    # from) onto the offload tier's chunk grid, as the joint load does. The
+    # LMCache MP native-state tier stores a boundary only on that grid, so an
+    # off-grid anchor never reaches the CPU tier. Off by default.
+    "ATOM_SCHED_ANCHOR_TIER_CHUNK": lambda: _flag_env(
+        "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
+    ),
+    # LMCache MP native-state saves for a request that finishes while its
+    # on-grid prompt-end image is already being stored (a max_tokens=1 request
+    # whose finish lands a step after its prefill): keep the save open until
+    # the image lands. An image not yet begun does not count. Off by default.
+    "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
+    ),
+    # Queue-aware eviction (off by default): a free cached KV block or a PAGE
+    # state checkpoint whose hash is in a waiting request's prompt chain is spent only
+    # after every other evictable one, and then from the request furthest back
+    # in the queue first (a checkpoint store's many-block take can still reach
+    # claimed blocks while an unclaimed image survives, as on main). Under FIFO
+    # admission plain LRU evicts the queue head's prefix first -- it was
+    # released longest ago -- which is exactly the one needed next. Order only:
+    # nothing is pinned, so admission fit is unchanged.
+    "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
+        "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
     ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
@@ -384,6 +429,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_DP_PREFIX_IDLE_TOKENS", min_value=1
     )
     or 32768,
+    # --enable-dwdp: after mapping the peers' expert slices, stage every layer
+    # once and check each block against its owner's, the shared tail too (byte
+    # sums), before serving.
+    "ATOM_DWDP_VERIFY": lambda: os.getenv("ATOM_DWDP_VERIFY", "0") == "1",
+    # --enable-dwdp: time the compute stream's waits on the expert copies and
+    # log them every 50 forwards (two events per MoE layer run).
+    "ATOM_DWDP_STATS": lambda: os.getenv("ATOM_DWDP_STATS", "0") == "1",
+    # --enable-dwdp without a P/D kv_producer role: aggregated serving, where
+    # every decode step pulls every peer's experts. Off: DWDP is for prefill.
+    "ATOM_DWDP_AGGREGATED": lambda: os.getenv("ATOM_DWDP_AGGREGATED", "0") == "1",
     # Place a new agent session on the lightest DP rank, then keep every later
     # request on that immutable cache owner. Existing sessions never spill;
     # child correlation ids are independently load-placed rather than
@@ -596,7 +651,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
     # experts: auto (the checkpoint's declared expert activation quant: a4w4
     # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)
-    # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
+    # or a4w4 (MXFP4 activations). An explicit a8w4 / a4w4 applies to the
+    # target model's layers only: a speculative draft's (MTP / DSpark) MoE
+    # layers keep the auto format. The MXFP4 expert weights and their MegaMoE
     # layout are the same for every value.
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
     .strip()
@@ -675,6 +732,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
+    # Mooncake Store state tier: retire the state image a request resumed from
+    # once the newer image it left is fresh in the Store, and have every holder
+    # remove it (non-force). An image more than one of this engine's requests
+    # resumed from (HBM restores plus Store loads) is a shared prefix and
+    # stays. For a namespace one engine owns: off with more than one DP rank;
+    # servers of one model and layout on one Store master share it undetected.
+    # Off by default.
+    "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
+        os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
+    ),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the
@@ -744,6 +811,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launches.
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
+    ),
+    # Once the engine is built (after graph capture), cap torch's caching
+    # allocator so the device keeps this many GiB free beside what lives
+    # outside torch (RCCL, ROCr scratch, HIP graphs): past the cap the
+    # allocator frees its unused blocks and retries, instead of growing its
+    # cache to the device's end. 0 (default): no cap. Changes the memory
+    # policy (atom/utils/torch_reserved_cap.py). Applied after ATOM's CUDA-graph
+    # capture only: not in plugin mode or under --enforce-eager.
+    "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(
+        os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
     ),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
@@ -912,16 +989,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_A8W4_ATTN": lambda: os.getenv("ATOM_DSV41_A8W4_ATTN", "auto")
     .strip()
     .lower(),
+    # Fold KV RoPE and quantization into the dual norm for fused A8W4.
+    "ATOM_DSV41_A8W4_NORM_ROPE": lambda: _flag_env("ATOM_DSV41_A8W4_NORM_ROPE", "1"),
     # DeepSeek-V4.1 mono decode's high-interactivity (hi) monokernels (the
     # `mono/hi` package, imported only with this on): on the decode steps it
     # serves, every decoder layer, the verify head, the DSpark draft and the
     # round's glue run the hi programs (atom/models/deepseek_v41/mono/hi_*.py).
-    # "auto" (default): on for the deployment they serve (MI355X, TP2 / TP4 /
-    # TP8, BF16 KV, DSpark, ...: `mono/hi_gate.py`; at TP8 ATOM's own path
-    # starts on gfx950 through the shared expert's in-place K pad, 288 -> 320,
-    # until ROCm/aiter#7967), any other keeps ATOM's mono path; "1": on, or an
-    # error naming why not; "0": off.
-    "ATOM_DSV41_MONO_HI": lambda: os.getenv("ATOM_DSV41_MONO_HI", "auto"),
+    # "0" (default): off, ATOM's mono path; "1": on, for the deployment they
+    # serve (MI355X, TP2 / TP4 / TP8, BF16 KV, DSpark, ...: `mono/hi_gate.py`;
+    # at TP8 ATOM's own path starts on gfx950 through the shared expert's
+    # in-place K pad, 288 -> 320, until ROCm/aiter#7967), any other an error
+    # naming why not.
+    "ATOM_DSV41_MONO_HI": lambda: os.getenv("ATOM_DSV41_MONO_HI", "0"),
     # The standalone FP4 indexer on ordinary gfx950 V4.1 decode: on by default
     # for TP2/4/8 and attention DP2/4/8 (DP selections stay local to each
     # attention rank); an installed HI and its per-step fallback keep their
@@ -1016,7 +1095,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # since the two paths are not bit-identical by construction. Read once when
     # the Markov head is built, so it must be set before the server starts.
     # Once ATOM_SPEC_LOSSLESS_SAMPLING arms, Kimi-K3 honours this only on steps
-    # that replay the greedy block (no row draws q).
+    # that replay the greedy block (no row samples q).
     # Under TP, "0" also turns off the sharded greedy block of both
     # DeepSeek-V4.1 and MiniMax-M3.1 (`_sharded_markov_sample` requires
     # `markov.fused_sample`): their greedy blocks all-gather the logits
@@ -1347,7 +1426,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SYNC_INTERVAL": _dp_sync_interval_env,
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
-    # case — TP>1, DP off, prefill, ragged/draft rows — falls back to the
+    # case — TP>1, DP off, prefill, ragged/draft rows, or a unified decode above
+    # the mode's token bound (measured at warmup, ATOM_DP_LM_HEAD_MAX_TOKENS)
+    # under "all2all" / "allgather" — falls back to the
     # replicated path via `_can_use_dp_sharded_head`, except that "argmax" fails
     # at startup without pure DP):
     #   "all2all"   -> shard vocab across the DP group + gather hidden, then a
@@ -1367,6 +1448,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_MODE": lambda: os.getenv(
         "ATOM_DP_LM_HEAD_MODE", "all2all"
     ).lower(),
+    # Token threshold of the DP-sharded decode head under "all2all" /
+    # "allgather": a unified decode whose DP-agreed running_tokens (tokens per
+    # rank, MTP verify rows included) is above it runs the replicated full-vocab
+    # GEMM on its own rows instead, with no collective. Sharding saves weight
+    # reads, not FLOPs: every rank still multiplies sum(rows) x V/dp = rows x V,
+    # so once that GEMM is no longer weight-read bound the hidden all-gather
+    # and the logits exchange are pure overhead. Where that happens depends on
+    # the machine (arch, DP size, intra- or inter-node collectives) and the
+    # model's H and V, so unset (None) it is measured once at warmup, before
+    # the memory profile and graph capture (`ParallelLMHead.calibrate_dp_head`):
+    # the configured mode's sharded head against the replicated GEMM on the
+    # loaded weight, at a ladder of tokens per rank up to the largest decode;
+    # each point's time is the best round of the per-round maximum over the
+    # DP ranks and, under context parallelism, the CP group, so every rank
+    # picks the same bound: the last count before the sharded head first loses (0:
+    # it loses at 1 token, so no decode shards). Rank 0 logs the table. A set
+    # value overrides the measurement for both modes; 0 keeps every unified
+    # decode sharded (the old behaviour), so a measured 0 is pinned with
+    # ATOM_DP_LM_HEAD_MODE="default" instead. Negative or unparsable warns and
+    # measures. "argmax" ignores it: its sampler takes ids, which the
+    # replicated path does not produce. Read once at head init.
+    "ATOM_DP_LM_HEAD_MAX_TOKENS": lambda: _optional_nonnegative_int_env(
+        "ATOM_DP_LM_HEAD_MAX_TOKENS"
+    ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP
@@ -1654,6 +1759,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # Shortest-first admission: order the head of `waiting` by the prefill
+    # tokens each request would compute; requests that own blocks, preemption
+    # victims and requests waiting at least this many seconds keep their order
+    # ahead of the rest.
+    # 0 (default) keeps FIFO.
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S": lambda: max(
+        0.0, float(os.getenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "0") or "0")
+    ),
+    # While a chunked prefill is in progress, leave up to this many tokens of
+    # the step's prefill budget to waiting requests whose whole prefill fits
+    # in it, so short requests are admitted beside the long prefill instead of
+    # queueing until its last chunk. 0 (default) disables.
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
+        0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and
@@ -1664,7 +1784,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # batching) arms no interval, as no mixed forward does: intended.
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
-    # delayer, the DP chunk-cost estimate, the short-first prefill order;
+    # delayer, the DP chunk-cost estimate, the short-first prefill order, the
+    # shortest-first sort and the partial-reserve count;
     # `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
@@ -1811,6 +1932,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
+    # Opt-in (default off). Mooncake Store only: lookups lease no chunk past
+    # the hit, and remove the rank objects past a hit some rank truncated.
+    # Needs the batch_probe_key and batch_remove bindings.
+    "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
@@ -1904,6 +2029,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it and submitted once that step's forward has finished, instead of at the
     # next step.
     "OFFLOAD_MP_SAVE_SAME_STEP": lambda: _flag_env("OFFLOAD_MP_SAVE_SAME_STEP"),
+    # lmcache_mp: hold a decoding request's prompt save until it finishes
+    # (emitted then as a late save), off the decode steps. For low load (C1).
+    "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.

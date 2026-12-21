@@ -1144,6 +1144,42 @@ def test_generation_metrics_survive_rejection():
     assert not batch["response_mask"].any()
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_native_metrics_keep_generated_length_after_rejection_and_balance(rank) -> None:
+    from atomrl.core.protocol import DataProto
+    from atomrl.trainer.metric_utils import compute_data_metrics
+
+    trainer = object.__new__(RLTrainer)
+    trainer._device = torch.device("cpu")
+    trainer._rank = rank
+    trainer._world_size = 2
+    lengths = [1, 4, 2, 3]
+    batch = DataProto(
+        tensors={
+            "attention_mask": torch.arange(6) < torch.tensor(lengths)[:, None] + 2,
+            "response_mask": torch.arange(5) < torch.tensor([0, 4, 2, 3])[:, None],
+            "rewards": torch.tensor(lengths, dtype=torch.float),
+        },
+        meta={"response_lengths": lengths},
+    )
+    trainer.config = SimpleNamespace(policy=SimpleNamespace(balance_batch=True))
+    indices, _ = trainer._rollout_shard(batch["attention_mask"], 1)
+    batch.reorder(torch.tensor(indices))
+    lengths = [lengths[i] for i in indices]
+    batch.meta["response_lengths"] = lengths
+    expected = batch["rewards"].tolist()
+    assert batch.meta["response_lengths"] == expected
+    mask = batch["response_mask"].clone()
+    data = compute_data_metrics(
+        rl_trainer._generation_metrics_batch(batch, lengths), use_critic=False
+    )
+    assert data["response_length/mean"] == pytest.approx(sum(expected) / len(expected))
+    assert data["prompt_length/mean"] == 2
+    assert data["response/aborted_ratio"] == 0
+    assert torch.equal(batch["response_mask"], mask)
+    assert "response_length" not in batch.tensors
+
+
 def test_generation_metrics_follow_balanced_rows() -> None:
     from atomrl.core.protocol import DataProto
 
@@ -1186,6 +1222,227 @@ def test_ess_for_uniform_small_weights(level):
         ratios, torch.ones_like(ratios), rollout_is=level
     )
     assert metrics["rollout_is_eff_sample_size"] == pytest.approx(1.0)
+
+
+def _distributed_rollout_metrics_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.rollout_correction import (
+        RolloutCorrectionConfig,
+        compute_rollout_correction_and_add_to_batch,
+        compute_rollout_correction_weights,
+    )
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=15),
+    )
+    try:
+        reducer = rl_trainer._StepMetrics(True, torch.device("cpu"))
+        prefix = "rollout_corr/"
+
+        def inputs(old, mask, index):
+            return DataProto(
+                tensors={
+                    "old_log_probs": old[index],
+                    "rollout_log_probs": torch.full_like(old[index], -3.0),
+                    "response_mask": mask[index].clone(),
+                }
+            )
+
+        for level in ("token", "sequence"):
+            for lengths, ratios in (
+                ([0, 1], [0.0, 2.0]),
+                ([1, 1, 1], [-1.0, 0.0, 2.0]),
+                ([1, 3, 2], [-1.0, 0.0, 2.0]),
+                ([1, 1], [-20.0, -20.0]),
+                ([0, 0], [0.0, 0.0]),
+            ):
+                mask = (torch.arange(3) < torch.tensor(lengths)[:, None]).float()
+                old = (torch.tensor(ratios)[:, None] - 3).expand_as(mask)
+                config = RolloutCorrectionConfig(
+                    rollout_is=level,
+                    rollout_is_threshold="2",
+                    rollout_rs="token_k1,seq_sum_k1",
+                    rollout_rs_threshold="2",
+                )
+                _, expected = compute_rollout_correction_and_add_to_batch(
+                    inputs(old, mask, slice(None)), config
+                )
+                _, observed = reducer.correct(
+                    inputs(old, mask, slice(rank, None, 2)), config
+                )
+                reducer.reduce(observed, 0.0, 0.0)
+                assert observed.keys() == expected.keys(), (
+                    observed.keys() ^ expected.keys()
+                )
+                for key, value in expected.items():
+                    assert observed[key] == pytest.approx(value, rel=1e-6, abs=1e-7), (
+                        key,
+                        observed[key],
+                        value,
+                    )
+                if ratios[0] == -20.0:
+                    assert observed[
+                        prefix + "rollout_is_eff_sample_size"
+                    ] == pytest.approx(1.0)
+
+        # No new key on either rank means no schema exchange. A key
+        # appearing on a single rank must trigger discovery on both.
+        from unittest.mock import patch
+
+        with patch.object(
+            dist, "all_gather_object", wraps=dist.all_gather_object
+        ) as gather:
+            for step in range(3):
+                current = {"one_rank": 3.0} if rank and step < 2 else {}
+                reducer.reduce(current, 0.0, 0.0)
+                assert current == ({"one_rank": 3.0} if step < 2 else {})
+            assert gather.call_count == 1
+
+        for empty, reject_all in ((False, False), (True, False), (False, True)):
+            mask = torch.ones(1, 2)
+            if empty and rank == 0:
+                mask.zero_()
+            ratio = torch.full_like(mask, 2.0 if rank == 0 or reject_all else 0.0)
+            _, stats = reducer.correct(
+                DataProto(
+                    tensors={
+                        "old_log_probs": ratio - 3,
+                        "rollout_log_probs": torch.full_like(ratio, -3),
+                        "response_mask": mask,
+                    }
+                ),
+                RolloutCorrectionConfig(
+                    rollout_is="token", rollout_is_threshold="0.5_2.0"
+                ),
+            )
+            metrics = {
+                "loss": float(rank),
+                "len/max": 2.0 + rank,
+                "len/min": 2.0 + rank,
+            }
+            metrics.update(stats)
+            metrics["entropy"] = 0.75
+            if rank:
+                metrics = dict(reversed(metrics.items()))
+                metrics["only/min"] = 7.0
+            else:
+                metrics["only/max"] = -7.0
+            reducer.reduce(metrics, 1.5 * rank, 2.0 * rank)
+            assert metrics["loss"] == 0.5
+            assert metrics["entropy"] == 0.75
+            assert metrics["len/max"] == 3.0
+            assert metrics["len/min"] == 2.0
+            assert metrics["only/min"] == 7.0
+            assert metrics["only/max"] == -7.0
+            assert not any(key.startswith("rollout_corr/_") for key in metrics)
+            ess = "rollout_corr/rollout_is_eff_sample_size"
+            if reject_all:
+                assert ess not in metrics
+            else:
+                all_masks = torch.ones(2, 2)
+                if empty:
+                    all_masks[0].zero_()
+                _, reference = compute_rollout_correction_weights(
+                    torch.tensor([[2.0, 2.0], [0.0, 0.0]]),
+                    all_masks,
+                    rollout_is_threshold="0.5_2.0",
+                )
+                assert metrics[ess] == pytest.approx(
+                    reference["rollout_is_eff_sample_size"]
+                )
+            assert metrics["rollout_corr/rollout_is_mean"] == (
+                0.0 if reject_all else 1.0 if empty else 0.5
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_distributed_rollout_metrics_allow_missing_ess(tmp_path) -> None:
+    torch.multiprocessing.spawn(
+        _distributed_rollout_metrics_worker,
+        args=((tmp_path / "init").as_uri(),),
+        nprocs=2,
+    )
+
+
+def _shared_is_normalization_worker(rank, init_method, level, case):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.rollout_correction import (
+        RolloutCorrectionConfig,
+        compute_rollout_correction_and_add_to_batch,
+    )
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        # Every response empty, or every log-ratio at the -20 safety bound,
+        # where the mean weight (~2e-9) is too small to divide by.
+        lengths, ratio = {
+            "empty": ([0, 0, 0, 0], 0.0),
+            "vanishing": ([1, 3, 2, 2], -20.0),
+        }[case]
+        mask = (torch.arange(3) < torch.tensor(lengths)[:, None]).float()
+        old = torch.full_like(mask, ratio - 3.0)
+        config = RolloutCorrectionConfig(
+            rollout_is=level,
+            rollout_is_threshold="2",
+            rollout_is_batch_normalize=True,
+        )
+
+        def inputs(rows, meta):
+            return DataProto(
+                tensors={
+                    "old_log_probs": old[rows],
+                    "rollout_log_probs": torch.full_like(old[rows], -3.0),
+                    "response_mask": mask[rows].clone(),
+                },
+                meta=meta,
+            )
+
+        full, expected = compute_rollout_correction_and_add_to_batch(
+            inputs(slice(None), {}), config
+        )
+        shard = slice(2 * rank, 2 * rank + 2)
+        reducer = rl_trainer._StepMetrics(True, torch.device("cpu"))
+        batch, observed = reducer.correct(
+            inputs(shard, {"balanced_data_parallel": True, "global_batch_size": 4}),
+            config,
+        )
+        reducer.reduce(observed, 0.0, 0.0, generation_lengths=lengths[shard])
+        torch.testing.assert_close(
+            batch["rollout_is_weights"], full["rollout_is_weights"][shard]
+        )
+        assert observed.keys() == expected.keys(), observed.keys() ^ expected.keys()
+        for key, value in expected.items():
+            assert observed[key] == pytest.approx(value, rel=1e-6, abs=1e-7), key
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("case", ["empty", "vanishing"])
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_shared_is_normalization_matches_unsharded_at_its_limits(tmp_path, level, case):
+    torch.multiprocessing.spawn(
+        _shared_is_normalization_worker,
+        args=((tmp_path / "norm").as_uri(), level, case),
+        nprocs=2,
+        join=True,
+    )
 
 
 def _fsdp_mismatch(mask, log_ratios):
@@ -1392,18 +1649,276 @@ def test_local_data_metrics_see_the_generation_before_training(monkeypatch):
         trainer.train()
 
 
-def test_the_local_step_reduces_its_metrics_over_the_ranks_keys() -> None:
-    """The helper has a two-process test; this pins that the step calls it."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(RLTrainer.train)))
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and getattr(node.func, "id", None) == "_all_reduce_rank_metrics"
-    ]
-    assert len(calls) == 1
-    (skip,) = calls[0].keywords
-    assert skip.arg == "skip" and ast.literal_eval(skip.value) == ("entropy",)
+def _non_ray_publication_worker(rank, init_method, reject, lengths, group_size):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        trainer = _rejection_trainer(False, "grpo", None)
+        trainer._rank, trainer._world_size, trainer._is_distributed = rank, 2, True
+        cfg = trainer.config
+        cfg.policy.balance_batch = group_size is not None
+        cfg.policy.train_global_batch_size = len(lengths)
+        width = max(4, max(lengths) + 1)
+        cfg.policy.max_response_length = width - 1
+        cfg.algorithm.grpo.num_generations = group_size or 1
+        cfg.algorithm.grpo.num_ppo_epochs = 1
+        cfg.algorithm.grpo.kl_coeff = 0.0
+        cfg.algorithm.loss_agg_mode = "seq-mean-token-mean"
+        cfg.val_steps = 0
+        rc = cfg.quantization.rollout_correction
+        rc.rollout_rs = "token_k1" if reject else None
+        rc.rollout_is = "token" if len(lengths) == 2 else None
+        rc.rollout_is_threshold = "2"
+        rc.rollout_is_batch_normalize = False
+        rows = len(lengths)
+        rewards = torch.tensor([-1.0] + [1.0] * (rows - 1))
+        seq = torch.ones(rows, width, dtype=torch.long)
+        seq[:, 0] = torch.arange(rows) + 1
+        prompts = [1] * rows if group_size else [width - n for n in lengths]
+        attention = (
+            torch.arange(width)
+            < (torch.tensor(prompts) + torch.tensor(lengths))[:, None]
+        )
+        rollout = torch.tensor([[-3.0] * 3, [-1.0] * 3]) if rc.rollout_is else None
+        trainer._collect_rollout_batch = lambda *_: (
+            seq,
+            attention.long(),
+            prompts,
+            rewards,
+            [f"r{i}" for i in range(rows)] if rank == 0 else [],
+            [f"g{i}" for i in range(rows)],
+            rollout,
+            {"row_id": list(range(rows))},
+        )
+        trainer._compute_log_probs_for_model = lambda model, ids, *a, **kw: torch.full(
+            (len(ids), width - 1), -1.0
+        )
+
+        def with_advantages(batch):
+            ids = (batch["input_ids"][:, 0] - 1).tolist()
+            if group_size:
+                assert len(ids) % group_size == 0
+                for offset in range(0, len(ids), group_size):
+                    start = ids[offset]
+                    assert start % group_size == 0
+                    assert ids[offset : offset + group_size] == list(
+                        range(start, start + group_size)
+                    )
+            assert batch.ragged["row_id"] == ids
+            # Only rank 0 decodes; the other ranks have no response texts.
+            assert batch.meta["responses"] == (
+                [f"r{i}" for i in ids] if rank == 0 else []
+            )
+            assert batch.meta["ground_truths"] == [f"g{i}" for i in ids]
+            assert batch.meta["response_lengths"] == [lengths[i] for i in ids]
+            torch.testing.assert_close(batch["rewards"], rewards[ids])
+            batch.tensors["advantages"] = batch["rewards"]
+            return batch
+
+        trainer._algorithm = SimpleNamespace(compute_advantages=with_advantages)
+        trainer._optimizer = SimpleNamespace(
+            param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+        )
+        trainer._update_lr = lambda step: None
+        trainer._sync_rollout_weights = lambda: None
+        trainer._dynamic_mini_batches = lambda batch, *a: [batch]
+
+        seen = []
+
+        def train_step(batch, **kwargs):
+            tokens = int(batch["response_mask"].sum())
+            ids = (batch["input_ids"][:, 0] - 1).tolist()
+            seen.extend(ids)
+            assert tokens == sum(lengths[i] for i in ids if not (reject and i == 0))
+            batch.meta["dp_size"] = kwargs["dp_size"]
+            logp = batch["old_log_probs"].clone().requires_grad_()
+            batch.tensors["log_probs"] = logp
+            loss, _ = GRPOAlgorithm(cfg).compute_loss(batch)
+            if group_size:
+                # After DP averaging each response contributes exactly 1 / rows.
+                grad = torch.autograd.grad(loss, logp)[0] / kwargs["dp_size"]
+                mask = batch["response_mask"].float()
+                expected = (
+                    -rewards[ids, None] * mask / mask.sum(-1, keepdim=True).clamp_min(1)
+                )
+                torch.testing.assert_close(grad, expected / rows)
+            return {
+                "loss": loss.item(),
+                "entropy_sum": tokens * (2.0 if rank else 1.0),
+                "entropy_tok": tokens,
+            }
+
+        trainer._train_step = train_step
+        trainer.train()
+        shards = [None, None]
+        dist.all_gather_object(shards, seen)
+        assert sorted(shards[0] + shards[1]) == list(range(rows)), shards
+        metrics = trainer.last_metrics
+        # Ratio one makes the sequence-mean loss the negative mean advantage.
+        # A rank-local denominator overweights rows on the smaller shard.
+        if group_size:
+            valid = torch.tensor(lengths) > 0
+            assert metrics["loss"] == pytest.approx(-rewards[valid].sum().item() / rows)
+        # Compare the reported step to the unsplit generation, before rejection.
+        active = [n for n in lengths if n] or lengths
+        assert metrics["response_length/mean"] == pytest.approx(sum(lengths) / rows)
+        assert metrics["seq/mean_response_len"] == pytest.approx(sum(lengths) / rows)
+        assert metrics["prompt_length/mean"] == pytest.approx(sum(prompts) / rows)
+        assert metrics["response/aborted_ratio"] == pytest.approx(
+            lengths.count(0) / rows
+        )
+        assert metrics["response_length/clip_ratio"] == pytest.approx(
+            lengths.count(width - 1) / rows
+        )
+        prefix = "response_length_non_aborted/"
+        assert metrics[prefix + "mean"] == pytest.approx(sum(active) / len(active))
+        assert metrics[prefix + "clip_ratio"] == pytest.approx(
+            active.count(width - 1) / len(active)
+        )
+        assert metrics[prefix + "min"] == min(active)
+        assert metrics[prefix + "max"] == max(active)
+        # Raw rewards count every rollout. Score summaries exclude aborted
+        # responses, while advantage and return summaries count loss tokens.
+        from atomrl.core.protocol import DataProto
+        from atomrl.trainer.metric_utils import compute_data_metrics
+
+        loss_mask = torch.arange(width - 1) < torch.tensor(lengths)[:, None]
+        if reject:
+            loss_mask[0] = False
+        reference = DataProto(
+            tensors={
+                "response_mask": loss_mask,
+                "response_length": torch.tensor(lengths, dtype=torch.float),
+                "prompt_length": torch.tensor(prompts, dtype=torch.float),
+                "rewards": rewards,
+                "advantages": rewards,
+            }
+        )
+        for key, value in compute_data_metrics(reference, use_critic=False).items():
+            if key.startswith("critic/"):
+                assert metrics[key] == pytest.approx(value, nan_ok=True), key
+        assert metrics["reward/mean"] == pytest.approx(rewards.mean().item())
+        assert metrics["reward/accuracy"] == pytest.approx((rows - 1) / rows)
+        if not rc.rollout_is:
+            return
+        # The four generated tokens have weights [2, 1, 1, 1] before rejection.
+        assert metrics["rollout_corr/rollout_is_eff_sample_size"] == pytest.approx(
+            25 / 28
+        )
+        assert metrics["entropy"] == pytest.approx(2.0 if reject else 7 / 4)
+        assert not any(k.startswith("rollout_corr/_") for k in metrics)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "lengths, reject, group_size",
+    [
+        ([1, 3], False, None),
+        ([1, 3], True, None),
+        ([1, 3, 3], False, None),
+        ([0, 1, 3], False, None),
+        ([1, 0, 3], False, None),
+        ([0, 0, 0], False, None),
+        ([1, 3, 4, 2, 0], False, 1),
+        ([1, 2, 3, 1, 0, 3], False, 2),
+        ([9, 1, 1, 1], False, 1),
+    ],
+)
+def test_non_ray_train_publishes_pooled_metrics(tmp_path, lengths, reject, group_size):
+    torch.multiprocessing.spawn(
+        _non_ray_publication_worker,
+        args=((tmp_path / "gloo").as_uri(), reject, lengths, group_size),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("epochs, microbatches", [(1, 2), (2, 3)])
+def test_non_ray_train_logs_the_critic_loss_it_returns(epochs, microbatches):
+    trainer = _rejection_trainer(False, "grpo", None)
+    cfg = trainer.config
+    cfg.algorithm.grpo.num_generations = 1
+    cfg.algorithm.grpo.num_ppo_epochs = epochs
+    cfg.quantization.rollout_correction.rollout_rs = None
+    cfg.val_steps = 0
+    values = torch.zeros(1, 3)
+
+    def with_advantages(batch):
+        batch.tensors["advantages"] = torch.zeros_like(values)
+        batch.tensors["returns"] = torch.ones_like(values)
+        return batch
+
+    critic_steps = []
+
+    def critic_step(batch):
+        critic_steps.append(batch.batch_size)
+        return {"critic_loss": 0.75}
+
+    trainer._algorithm = SimpleNamespace(compute_advantages=with_advantages)
+    trainer._critic_worker = SimpleNamespace(
+        compute_values=lambda batch: SimpleNamespace(tensors={"values": values}),
+        train_step=critic_step,
+        cleanup=lambda: None,
+    )
+    trainer._optimizer = SimpleNamespace(
+        param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+    )
+    trainer._update_lr = lambda step: None
+    trainer._sync_rollout_weights = lambda: None
+    actor_steps = []
+    trainer._dynamic_mini_batches = lambda batch, *a: [batch] * microbatches
+
+    def actor_step(batch, **kwargs):
+        actor_steps.append(batch.batch_size)
+        return {"loss": 0.5}
+
+    trainer._train_step = actor_step
+    trainer.train()
+    assert len(actor_steps) == epochs * microbatches
+    assert critic_steps == [1]
+    # The critic trains once per step on the whole batch; the actor's
+    # microbatch count must not divide what it reports.
+    assert trainer.last_metrics["critic_loss"] == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize("balance", [False, True])
+@pytest.mark.parametrize("rows", [2, 5])
+def test_balance_requires_complete_groups_on_each_rank(rows, balance):
+    trainer = _rejection_trainer(False, "grpo", None)
+    trainer._world_size = 2
+    trainer.config.policy.balance_batch = balance
+    with pytest.raises(ValueError, match="complete prompt groups"):
+        trainer._rollout_shard(torch.ones(rows, 5), 2)
+
+
+@pytest.mark.parametrize("rows, group_size", [(5, 1), (6, 2)])
+def test_balance_reports_actual_contiguous_loads(rows, group_size):
+    from atomrl.utils.seqlen_balancing import calculate_workload
+
+    trainer = _rejection_trainer(False, "grpo", None)
+    trainer._world_size = 2
+    trainer.config.policy.balance_batch = True
+    mask = torch.ones(rows, 4, dtype=torch.long)
+    unit = calculate_workload(mask.sum(-1)).tolist()[0]
+    _, metrics = trainer._rollout_shard(mask, group_size)
+    split = rows // (2 * group_size) * group_size
+    assert metrics["balance/min"] == split * unit
+    assert metrics["balance/max"] == (rows - split) * unit
+    assert metrics["balance/mean"] == rows * unit / 2
+    bigger = ((rows // group_size + 1) // 2) * group_size
+    assert metrics["balance/balanced_max"] == bigger * unit
+    assert metrics["balance/balanced_min"] == (rows - bigger) * unit
 
 
 @pytest.mark.parametrize("estimator", ["grpo", "dapo"])
@@ -1655,9 +2170,7 @@ def _reduce_rank_metrics(rank, init_method):
         else:
             # This rank's rows define fewer metrics, and in another order.
             metrics = {"x/min": 0.0, "entropy": 9.0, "a": 3.0, "x/max": 2.0}
-        rl_trainer._all_reduce_rank_metrics(
-            metrics, torch.device("cpu"), skip=("entropy",)
-        )
+        rl_trainer._StepMetrics(True, torch.device("cpu")).reduce(metrics, 0.0, 0.0)
         expected = {"a": 2.0, "x/max": 3.0, "x/min": 0.0, "only0": 5.0}
         if rank == 1:
             expected["entropy"] = 9.0
@@ -1677,7 +2190,9 @@ def _reduce_rank_metrics(rank, init_method):
             }
         )
         data = compute_data_metrics(batch, use_critic=False)
-        rl_trainer._all_reduce_rank_metrics(data, torch.device("cpu"))
+        rl_trainer._StepMetrics(True, torch.device("cpu")).reduce(
+            data, 0.0, 0.0, loss_tokens=int(mask.sum())
+        )
         for stat in ("mean", "max", "min"):
             assert data[f"critic/advantages/{stat}"] == 2.0
             assert data[f"critic/returns/{stat}"] == 2.0
@@ -1696,3 +2211,844 @@ def test_ranks_reduce_metrics_that_only_some_of_them_report(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def _explained_variance_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.core.protocol import DataProto
+    from atomrl.trainer.metric_utils import compute_data_metrics
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        g = torch.Generator().manual_seed(0)
+        returns = torch.randn(4, 3, generator=g)
+        # The critic fits rank 0's rows well and rank 1's badly, so the mean of
+        # the two ranks' ratios is far from the ratio of the whole rollout.
+        noise = torch.tensor([0.1, 0.1, 2.0, 2.0])[:, None]
+        values = returns + noise * torch.randn(4, 3, generator=g)
+        mask = torch.tensor([[1, 1, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]])
+
+        def data(rows, meta):
+            return DataProto(
+                tensors={
+                    "response_mask": mask[rows].float(),
+                    "rewards": torch.ones(len(mask[rows])),
+                    "advantages": returns[rows],
+                    "returns": returns[rows],
+                    "values": values[rows],
+                },
+                meta=meta,
+            )
+
+        expected = compute_data_metrics(data(slice(None), {}))
+        shard = slice(2 * rank, 2 * rank + 2)
+        metrics = compute_data_metrics(data(shard, {"balanced_data_parallel": True}))
+        assert metrics["critic/vf_explained_var"] != pytest.approx(
+            expected["critic/vf_explained_var"], rel=1e-2
+        )
+        rl_trainer._StepMetrics(True, torch.device("cpu")).reduce(
+            metrics, 0.0, 0.0, loss_tokens=int(mask[shard].sum())
+        )
+        assert metrics["critic/vf_explained_var"] == pytest.approx(
+            expected["critic/vf_explained_var"], rel=1e-5
+        )
+        assert not [key for key in metrics if key.startswith("critic/_")]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sharded_explained_variance_matches_the_rollout(tmp_path):
+    torch.multiprocessing.spawn(
+        _explained_variance_worker,
+        args=((tmp_path / "vf").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _sharded_reward_kl_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.kl_controller import FixedKLController, apply_kl_penalty
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        # Rank 0 keeps one of two responses, with KL 1; rank 1 keeps four with KL 0.
+        mask = torch.tensor([[1.0], [0.0]]) if rank == 0 else torch.ones(4, 1)
+        batch = DataProto(
+            tensors={
+                "response_mask": mask,
+                "old_log_probs": torch.full_like(mask, float(rank == 0)),
+                "ref_log_probs": torch.zeros_like(mask),
+                "rewards": torch.zeros(len(mask)),
+            },
+            meta={"balanced_data_parallel": True, "global_batch_size": 6},
+        )
+        _, metrics = apply_kl_penalty(batch, FixedKLController(0.1), "kl")
+        assert metrics["actor/reward_kl_penalty"] == 0.2
+        # Pooling by rows (2 and 4) would give 0.20000000000000004.
+        rl_trainer._StepMetrics(True, torch.device("cpu")).reduce(
+            metrics, 0.0, 0.0, generation_lengths=mask[:, 0].int().tolist()
+        )
+        assert metrics["actor/reward_kl_penalty"] == 0.2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fixed_kl_controller_reports_the_rollout_reward_kl(tmp_path):
+    torch.multiprocessing.spawn(
+        _sharded_reward_kl_worker,
+        args=((tmp_path / "kl").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _adaptive_kl_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.kl_controller import AdaptiveKLController, apply_kl_penalty
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+
+        def rollout(step, rows, meta):
+            g = torch.Generator().manual_seed(step)
+            old = -torch.rand(8, 6, generator=g)
+            # Row KLs rise from 0 to 0.5: the shards' means (0.07 and 0.36)
+            # differ from the rollout's 0.25, which is within the 20% clip of
+            # the 0.3 target.
+            ref = old - torch.linspace(0.0, 0.5, 8)[:, None]
+            mask = torch.ones(8, 6)
+            mask[:, :2] = 0
+            rewards = torch.rand(8, 6, generator=g)
+            return DataProto(
+                tensors={
+                    "old_log_probs": old[rows],
+                    "ref_log_probs": ref[rows],
+                    "response_mask": mask[rows],
+                    "rewards": rewards[rows],
+                },
+                meta=meta,
+            )
+
+        # Unequal shards, as balancing can leave them.
+        shard = slice(0, 3) if rank == 0 else slice(3, 8)
+        sharded = {"balanced_data_parallel": True, "global_batch_size": 8}
+        local = AdaptiveKLController(0.1, target_kl=0.3, horizon=40)
+        whole = AdaptiveKLController(0.1, target_kl=0.3, horizon=40)
+        for step in range(2):
+            batch, metrics = apply_kl_penalty(rollout(step, shard, sharded), local)
+            full, expected = apply_kl_penalty(rollout(step, slice(None), {}), whole)
+            assert metrics["actor/reward_kl_penalty"] == pytest.approx(
+                expected["actor/reward_kl_penalty"], abs=1e-6
+            )
+            assert local.value == pytest.approx(whole.value, abs=1e-7)
+            # From the second step on, the penalty uses the updated coefficient.
+            torch.testing.assert_close(batch["rewards"], full["rewards"][shard])
+            values = [None, None]
+            dist.all_gather_object(values, local.value)
+            assert values[0] == values[1]
+        assert whole.value != 0.1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_adaptive_kl_controller_follows_the_rollout_on_every_rank(tmp_path):
+    torch.multiprocessing.spawn(
+        _adaptive_kl_worker,
+        args=((tmp_path / "adaptive").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _sparse_whitening_worker(rank, init_method, lengths):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.advantage_estimators import (
+        compute_reinforce_plus_plus_advantage,
+    )
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        mask = torch.arange(2) < torch.tensor(lengths[2 * rank : 2 * rank + 2])[:, None]
+        batch = DataProto(
+            tensors={"response_mask": mask, "rewards": torch.full((2,), 3.0)},
+            meta={"balanced_data_parallel": True, "global_batch_size": 4},
+        )
+        advantages = compute_reinforce_plus_plus_advantage(batch, AtomRLConfig())[
+            "advantages"
+        ]
+        # Under two valid tokens in the whole rollout there is no variance:
+        # the returns pass through instead of becoming NaN.
+        torch.testing.assert_close(advantages, mask.float() * 3.0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("lengths", [[1, 0, 0, 0], [0, 0, 0, 0]])
+def test_sharded_whitening_leaves_a_single_token_unscaled(tmp_path, lengths):
+    torch.multiprocessing.spawn(
+        _sparse_whitening_worker,
+        args=((tmp_path / "whiten").as_uri(), lengths),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _check_balanced_statistics(rank, init_method, level, balance):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.algorithms.kl_controller import AdaptiveKLController
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        trainer = _rejection_trainer(False, "reinforce_plus_plus", None)
+        trainer._rank, trainer._world_size, trainer._is_distributed = rank, 2, True
+        cfg = trainer.config
+        cfg.policy.balance_batch = balance
+        cfg.policy.train_global_batch_size = 4
+        cfg.policy.max_response_length = 9
+        cfg.algorithm.grpo.num_generations = 1
+        cfg.algorithm.grpo.num_ppo_epochs = 1
+        cfg.algorithm.ppo.discount = 1.0
+        cfg.algorithm.use_kl_in_reward = True
+        cfg.algorithm.grpo.kl_coeff = 0.1
+        cfg.algorithm.kl_ctrl_type = "adaptive"
+        cfg.algorithm.kl_penalty = "kl"
+        cfg.val_steps = 0
+        rc = cfg.quantization.rollout_correction
+        rc.rollout_rs = None
+        rc.rollout_is = level
+        rc.rollout_is_threshold = "2"
+        rc.rollout_is_batch_normalize = True
+        trainer._algorithm = GRPOAlgorithm(cfg)
+        trainer._kl_ctrl = AdaptiveKLController(0.1, 0.01, 100)
+        trainer._ref_model = torch.nn.Identity()
+        trainer._compute_log_probs_for_model = lambda model, ids, *a, **kw: torch.full(
+            (len(ids), 9), -1.0
+        )
+        trainer._optimizer = SimpleNamespace(
+            param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+        )
+        trainer._update_lr = lambda step: None
+        trainer._sync_rollout_weights = lambda: None
+        trainer._dynamic_mini_batches = lambda batch, *a: [batch]
+        seq = torch.ones(4, 10, dtype=torch.long)
+        seq[:, 0] = torch.arange(4) + 1
+        scores = torch.tensor([1.0, -1.0, -1.0, -1.0])
+        rollout = torch.full((4, 9), -1.0)
+        rollout[0] -= math.log(2)
+        captured = []
+
+        def capture(batch, **kwargs):
+            ids = batch["input_ids"][:, 0] - 1
+            valid = batch["response_mask"].bool()
+            captured.append(
+                (ids, valid, batch["advantages"], batch["rollout_is_weights"])
+            )
+            return {"loss": 0.0}
+
+        trainer._train_step = capture
+        for step, lengths in enumerate(([9, 1, 1, 1], [9, 0, 0, 0]), 1):
+            # Balancing gives the long response a shard of its own; contiguous
+            # shards take rows 0-1 and 2-3. Either way one shard has no valid
+            # tokens in the second step but must join every reduction.
+            attention = (torch.arange(10) < torch.tensor(lengths)[:, None] + 1).long()
+            trainer._collect_rollout_batch = lambda *_, att=attention: (
+                seq,
+                att,
+                [1] * 4,
+                scores,
+                ["a"] * 4,
+                ["b"] * 4,
+                rollout,
+                {},
+            )
+            trainer.train()
+            assert trainer._kl_ctrl.value == pytest.approx(
+                0.1 * (1 - 0.2 * 4 / 100) ** step
+            )
+            ids, valid, advantages, weights = captured[-1]
+            full = scores.repeat_interleave(torch.tensor(lengths))
+            expected = (scores - full.mean()) / full.std().clamp_min(1e-8)
+            torch.testing.assert_close(
+                advantages[valid], expected[ids, None].expand_as(valid)[valid]
+            )
+            factor = (21 / 12 if level == "token" else 5 / 4) if step == 1 else 2.0
+            expected_is = torch.where(ids == 0, 2.0, 1.0) / factor
+            torch.testing.assert_close(
+                weights[valid], expected_is[:, None].expand_as(valid)[valid]
+            )
+            assert trainer.last_metrics[
+                "rollout_corr/rollout_is_batch_norm_factor"
+            ] == pytest.approx(factor)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("balance", [True, False])
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_balanced_shards_match_unsharded_training_statistics(tmp_path, level, balance):
+    torch.multiprocessing.spawn(
+        _check_balanced_statistics,
+        args=((tmp_path / "stats").as_uri(), level, balance),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("mode", ["gmpo", "sequence"])
+def test_dapo_row_loss_matches_unsharded_gradients(mode):
+    from atomrl.algorithms.dapo import DAPOAlgorithm
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    cfg = AtomRLConfig()
+    cfg.algorithm.name = "dapo"
+    cfg.algorithm.dapo.loss_mode = "gmpo" if mode == "gmpo" else "token_level"
+    cfg.algorithm.dapo.token_level_pg = mode == "gmpo"
+    cfg.algorithm.dapo.kl_coeff = 0.1
+    cfg.algorithm.kl_penalty = "kl"
+    algorithm = DAPOAlgorithm(cfg)
+    current = torch.tensor([[-0.9], [-1.1], [-1.05], [-1.0], [-0.8], [-0.9]])
+    advantage = torch.tensor([1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+
+    def compute(section, dp, *, dummy=False):
+        logp = current[section].clone().requires_grad_()
+        mask = torch.zeros_like(logp) if dummy else torch.ones_like(logp)
+        batch = DataProto(
+            tensors={
+                "log_probs": logp,
+                "old_log_probs": torch.full_like(logp, -1.0),
+                "ref_log_probs": torch.full_like(logp, -1.5),
+                "advantages": advantage[section] * mask[:, 0],
+                "response_mask": mask,
+            },
+            meta=(
+                {"dp_size": dp, "global_batch_size": 6, "full_batch_num_tokens": 6}
+                if dp > 1
+                else {}
+            ),
+        )
+        loss, metrics = algorithm.compute_loss(batch)
+        return loss.detach(), torch.autograd.grad(loss, logp)[0], metrics
+
+    full, grad, metrics = compute(slice(None), 1)
+    left = compute(slice(2), 2)
+    right = compute(slice(2, None), 2)
+    torch.testing.assert_close(torch.cat([left[1], right[1]]) / 2, grad)
+    torch.testing.assert_close((left[0] + right[0]) / 2, full)
+    for key in ("loss_pg", "kl", "loss_total"):
+        assert (left[2][key] + right[2][key]) / 2 == pytest.approx(
+            metrics[key], abs=1e-6
+        )
+    dummy, dummy_grad, _ = compute(slice(2), 2, dummy=True)
+    assert dummy == 0 and not dummy_grad.any()
+
+
+def _balanced_group_worker(rank, init_method, estimator, balance, rows):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.dapo import DAPOAlgorithm
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+    from atomrl.core.protocol import DataProto
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        trainer = _rejection_trainer(False, estimator, None)
+        trainer._rank, trainer._world_size, trainer._is_distributed = rank, 2, True
+        cfg = trainer.config
+        cfg.policy.balance_batch = balance
+        n = rows
+        cfg.policy.train_global_batch_size = n
+        cfg.policy.max_response_length = 3
+        cfg.algorithm.grpo.num_generations = 2
+        cfg.algorithm.grpo.num_ppo_epochs = 1
+        cfg.algorithm.grpo.kl_coeff = 0.0
+        cfg.algorithm.dapo.num_generations = 2
+        cfg.algorithm.dapo.dynamic_sampling = True
+        cfg.algorithm.dapo.kl_coeff = 0.1
+        cfg.algorithm.kl_penalty = "kl"
+        cfg.quantization.rollout_correction.rollout_rs = None
+        cfg.val_steps = 0
+        if estimator == "dapo":
+            cfg.algorithm.name = "dapo"
+            trainer._algorithm = DAPOAlgorithm(cfg)
+        else:
+            trainer._algorithm = GRPOAlgorithm(cfg)
+        lens = [1, 3, 2, 2, 1, 2][:n]
+        valid = (torch.arange(3) < torch.tensor(lens)[:, None]).long().flip(1)
+        att = (torch.arange(4) < torch.tensor(lens)[:, None] + 1).long().flip(1)
+        ids = torch.arange(1, n * 4 + 1).view(n, 4)
+        scores = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 1.0][:n])
+        trainer._collect_rollout_batch = lambda *_: (
+            ids,
+            att,
+            [1] * n,
+            scores,
+            ["a"] * n,
+            ["b"] * n,
+            None,
+            {},
+        )
+        trainer._ref_model = torch.nn.Identity()
+        trainer._compute_log_probs_for_model = lambda model, x, *a, **kw: torch.full(
+            (len(x), 3), -1.5 if model is trainer._ref_model else -1.0
+        )
+        trainer._optimizer = SimpleNamespace(
+            param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+        )
+        trainer._update_lr = lambda step: None
+        trainer._sync_rollout_weights = lambda: None
+        trainer._dynamic_mini_batches = lambda batch, *a: [batch]
+        captured = []
+
+        def update(batch, **kwargs):
+            # _train_step normalizes by the trainer's global token count.
+            batch.meta.update(
+                dp_size=2, batch_num_tokens=batch.meta["full_batch_num_tokens"]
+            )
+            captured.append(batch)
+            return {"loss": 0.0}
+
+        trainer._train_step = update
+        trainer.train()
+        actual = captured[0]
+        selected = (actual["input_ids"][:, 0] - 1) // 4
+        if not balance:
+            expected = {4: ([0, 1], [2, 3]), 6: ([0, 1], [2, 3, 4, 5])}[n][rank]
+            assert selected.tolist() == expected
+        ref = DataProto(
+            tensors={
+                "response_mask": valid,
+                "rewards": scores,
+                "old_log_probs": torch.full((n, 3), -1.0),
+                "ref_log_probs": torch.full((n, 3), -1.5),
+            },
+            meta={
+                "response_lengths": lens,
+                "batch_num_tokens": int(valid.sum()),
+                "global_batch_size": n,
+            },
+        )
+        trainer._algorithm.compute_advantages(ref)
+        if estimator == "dapo":
+            # The unsharded reference trains only on the rows DAPO keeps.
+            keep = ref["dapo_sample_mask"].bool()
+            ref.tensors["response_mask"] = valid * keep[:, None]
+        ref.meta["batch_num_tokens"] = int(ref["response_mask"].sum())
+        assert torch.equal(
+            actual["response_mask"].bool(), ref["response_mask"][selected].bool()
+        )
+        torch.testing.assert_close(actual["advantages"], ref["advantages"][selected])
+        if estimator == "dapo":
+            torch.testing.assert_close(
+                actual["dapo_sample_mask"], ref["dapo_sample_mask"][selected]
+            )
+
+        def grad(batch):
+            lp = batch["old_log_probs"].clone().requires_grad_()
+            batch.tensors["log_probs"] = lp
+            loss, _ = trainer._algorithm.compute_loss(batch)
+            return torch.autograd.grad(loss, lp)[0]
+
+        torch.testing.assert_close(grad(actual) / 2, grad(ref)[selected])
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "estimator,balance,rows",
+    [
+        ("gpg", True, 4),
+        ("dapo", True, 4),
+        ("rloo", True, 4),
+        ("gdpo", True, 4),
+        ("reinforce_plus_plus_baseline", True, 4),
+        ("grpo", False, 6),
+        ("dapo", False, 6),
+        ("gpg", False, 6),
+        ("dapo", False, 4),
+        ("gpg", False, 4),
+    ],
+)
+def test_group_shards_match_unsplit_advantages_and_gradients(
+    tmp_path, estimator, balance, rows
+):
+    torch.multiprocessing.spawn(
+        _balanced_group_worker,
+        args=((tmp_path / "groups").as_uri(), estimator, balance, rows),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _group_shortfall_worker(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        trainer = _rejection_trainer(False, "grpo", None)
+        trainer._rank, trainer._world_size, trainer._is_distributed = rank, 2, True
+        cfg = trainer.config
+        cfg.num_training_steps = 2
+        cfg.policy.train_global_batch_size = 4
+        cfg.policy.max_response_length = 3
+        cfg.algorithm.grpo.num_generations = 2
+        cfg.algorithm.grpo.num_ppo_epochs = 1
+        cfg.algorithm.grpo.kl_coeff = 0.0
+        cfg.quantization.rollout_correction.rollout_rs = None
+        cfg.val_steps = 0
+        trainer._algorithm = GRPOAlgorithm(cfg)
+
+        def rollout(step, *_):
+            # As filter_groups can after max_num_gen_batches: one group kept
+            # in the first step, then one group per rank.
+            n = 2 if step == 0 else 4
+            ids = torch.arange(1, n * 4 + 1).view(n, 4)
+            scores = torch.tensor([1.0, 0.0, 0.0, 1.0][:n])
+            return (
+                ids,
+                torch.ones_like(ids),
+                [1] * n,
+                scores,
+                ["a"] * n,
+                ["b"] * n,
+                None,
+                {},
+            )
+
+        trainer._collect_rollout_batch = rollout
+        trainer._ref_model = torch.nn.Identity()
+        trainer._compute_log_probs_for_model = lambda model, x, *a, **kw: torch.full(
+            (len(x), 3), -1.0
+        )
+        trainer._optimizer = SimpleNamespace(
+            param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+        )
+        trainer._update_lr = lambda step: None
+        trainer._sync_rollout_weights = lambda: None
+        trainer._dynamic_mini_batches = lambda batch, *a: [batch]
+        updates, steps = [], []
+        trainer._train_step = lambda batch, **kw: updates.append(batch) or {"loss": 0.0}
+        trainer.callbacks = [
+            SimpleNamespace(
+                on_train_begin=lambda t: None,
+                on_step_begin=lambda t, s: None,
+                on_step_end=lambda t, s, m: steps.append((s, dict(m))),
+                on_train_end=lambda t: None,
+            )
+        ]
+        trainer.train()
+        assert [s for s, _ in steps] == [0, 1]
+        assert steps[0][1]["train/skipped_group_shortfall"] == 1.0
+        assert "train/skipped_group_shortfall" not in steps[1][1]
+        # Only the second step updates, on this rank's group of two rows.
+        assert len(updates) == 1 and updates[0].batch_size == 2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_a_group_shortfall_skips_the_update_on_every_rank(tmp_path):
+    torch.multiprocessing.spawn(
+        _group_shortfall_worker,
+        args=((tmp_path / "shortfall").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_setup_refuses_fewer_groups_than_ranks():
+    trainer = _rejection_trainer(False, "grpo", None)
+    trainer._is_distributed, trainer._world_size = True, 4
+    cfg = trainer.config
+    cfg.policy.model_name = "unused"
+    cfg.policy.train_global_batch_size = 6
+    cfg.algorithm.grpo.num_generations = 2
+    with pytest.raises(ValueError, match="3 prompt group.*4 training ranks"):
+        trainer.setup()
+
+
+@pytest.mark.parametrize("mode", ["seq-mean-token-mean", "token-mean"])
+@pytest.mark.parametrize(("algo", "epochs"), [("grpo", 1), ("grpo", 2), ("dapo", 1)])
+def test_non_ray_loss_reporting_is_independent_of_microbatch_size(algo, mode, epochs):
+    from atomrl.algorithms.dapo import DAPOAlgorithm
+    from atomrl.algorithms.grpo import GRPOAlgorithm
+
+    def run(micro):
+        trainer = _rejection_trainer(False, "remax", None)
+        cfg = trainer.config
+        cfg.algorithm.name = algo
+        cfg.algorithm.grpo.num_generations = 2
+        cfg.algorithm.grpo.num_ppo_epochs = epochs
+        cfg.algorithm.grpo.kl_coeff = 0.1
+        cfg.algorithm.dapo.num_generations = 2
+        cfg.algorithm.dapo.kl_coeff = 0.1
+        cfg.algorithm.dapo.dynamic_sampling = False
+        cfg.algorithm.dapo.filter_groups.enable = False
+        cfg.algorithm.dapo.overlong_reward_shaping = False
+        cfg.algorithm.loss_agg_mode = mode
+        cfg.algorithm.kl_penalty = "kl"
+        cfg.val_steps = 0
+        cfg.policy.train_global_batch_size = 2
+        cfg.policy.train_micro_batch_size = micro
+        cfg.policy.max_token_len_per_gpu = 0
+        cfg.quantization.rollout_correction.rollout_rs = None
+        seq = torch.ones(2, 2, dtype=torch.long)
+        trainer._collect_rollout_batch = lambda *_: (
+            seq,
+            seq.clone(),
+            [1, 1],
+            torch.ones(2),
+            ["a", "b"],
+            ["c", "d"],
+            None,
+            {},
+        )
+        trainer._ref_model = torch.nn.Identity()
+        trainer._compute_log_probs_for_model = lambda model, *a, **kw: torch.full(
+            (2, 1), -1.5 if model is trainer._ref_model else -1.0
+        )
+        trainer._algorithm = (DAPOAlgorithm if algo == "dapo" else GRPOAlgorithm)(cfg)
+        trainer._optimizer = SimpleNamespace(
+            param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+        )
+        trainer._update_lr = lambda step: None
+        trainer._sync_rollout_weights = lambda: None
+
+        def update(batch, **kwargs):
+            batch.meta["batch_num_tokens"] = batch.meta["full_batch_num_tokens"]
+            batch.tensors["log_probs"] = batch["old_log_probs"]
+            loss, metrics = trainer._algorithm.compute_loss(batch)
+            return dict(
+                metrics,
+                loss=loss.item(),
+                entropy_sum=float(batch.batch_size),
+                entropy_tok=float(batch.batch_size),
+            )
+
+        trainer._train_step = update
+        trainer.train()
+        return trainer.last_metrics
+
+    unsplit, split = run(2), run(1)
+    # DAPO normalises advantages within the group, so at a ratio of 1 its
+    # policy term is 0 and the KL term (0.1 * 0.5) carries the check.
+    pg = -1.0 if algo == "grpo" else 0.0
+    for key, value in {
+        "loss": pg + 0.05,
+        "loss_pg": pg,
+        "loss_total": pg + 0.05,
+        "kl": 0.5,
+        "entropy": 1.0,
+    }.items():
+        assert unsplit[key] == pytest.approx(value)
+        assert split[key] == pytest.approx(value)
+
+
+def test_filtered_dapo_group_does_not_add_to_sequence_loss():
+    from atomrl.algorithms.dapo import DAPOAlgorithm
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.protocol import DataProto
+
+    cfg = AtomRLConfig()
+    cfg.algorithm.name = "dapo"
+    cfg.algorithm.dapo.num_generations = 2
+    cfg.algorithm.dapo.token_level_pg = False
+    cfg.algorithm.dapo.kl_coeff = 0.1
+    cfg.algorithm.kl_penalty = "kl"
+    cfg.policy.max_response_length = 2
+    ob = cfg.algorithm.dapo.overlong_buffer
+    ob.enable = True
+    ob.len = 1
+    ob.penalty_factor = 2**-20
+    algo = DAPOAlgorithm(cfg)
+    batch = DataProto(
+        tensors={
+            "response_mask": torch.tensor([[0, 1], [1, 1], [1, 1], [1, 1]]),
+            "rewards": torch.tensor([1.0, 1.0, 1.0, -1.0]),
+            "log_probs": torch.full((4, 2), -1.0),
+            "old_log_probs": torch.full((4, 2), -1.0),
+            "ref_log_probs": torch.full((4, 2), -1.5),
+        },
+        meta={
+            "response_lengths": [1, 2, 2, 2],
+            "full_batch_num_tokens": 7,
+            "global_batch_size": 4,
+        },
+    )
+    algo.compute_advantages(batch)
+    assert batch["dapo_sample_mask"].tolist() == [0.0, 0.0, 1.0, 1.0]
+    actual, _ = algo.compute_loss(batch)
+    batch["advantages"][:2] = 0
+    expected, _ = algo.compute_loss(batch)
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "ray, backend", [(True, "fsdp2"), (True, "megatron_native"), (False, "fsdp2")]
+)
+@pytest.mark.parametrize(
+    "dynamic, signal", [(True, True), (False, True), (True, False)]
+)
+def test_dynamic_groups_reach_the_update(ray, backend, dynamic, signal):
+    from atomrl.algorithms.dapo import DAPOAlgorithm
+
+    trainer = _rejection_trainer(ray, "dapo", None)
+    cfg = trainer.config
+    cfg.policy.training_backend = backend
+    cfg.algorithm.name = "dapo"
+    cfg.algorithm.dapo.dynamic_sampling = dynamic
+    rc = cfg.quantization.rollout_correction
+    rc.rollout_rs = None
+    rc.rollout_is = "token"
+    rc.rollout_is_threshold = "2"
+    rc.rollout_is_batch_normalize = True
+    cfg.val_steps = 0
+    trainer._algorithm = DAPOAlgorithm(cfg)
+    g = cfg.algorithm.dapo.num_generations
+    n = 2 * g
+    seq = torch.ones(n, 3, dtype=torch.long)
+    scores = torch.ones(n)
+    if signal:
+        scores[-1] = -1.0
+    # The first group is the one filtered out. Both paths correct the rollout
+    # before the estimators, so its tokens count in the IS batch normalization.
+    rollout = torch.full((n, 2), -1.0)
+    rollout[:g] -= math.log(2)
+    trainer._collect_rollout_batch = lambda *_: (
+        seq,
+        seq.clone(),
+        [1] * n,
+        scores,
+        ["a"] * n,
+        ["b"] * n,
+        rollout,
+        {},
+    )
+    old = torch.full((n, 2), -1.0)
+    trainer._compute_log_probs_with_worker_group = lambda *a, **kw: (old, None)
+    trainer._compute_log_probs_for_model = lambda *a, **kw: old
+    expected = torch.ones(n, 2)
+    if dynamic and signal:
+        expected[:g] = 0
+    kept = expected.bool()
+    raw = (old - rollout).exp()
+    weights = raw / raw.mean()
+
+    class ReachedUpdate(Exception):
+        pass
+
+    def check(batch, **kwargs):
+        torch.testing.assert_close(batch["response_mask"].float(), expected)
+        tokens = batch.meta["batch_num_tokens" if ray else "full_batch_num_tokens"]
+        assert tokens == int(expected.sum())
+        assert batch.meta["response_lengths"] == [2] * n
+        assert batch["attention_mask"].all()
+        torch.testing.assert_close(batch["rollout_is_weights"][kept], weights[kept])
+        raise ReachedUpdate
+
+    if ray:
+        trainer._update_actor_with_ray = check
+    else:
+        trainer._ref_model = torch.nn.Identity()
+        trainer._optimizer = SimpleNamespace(
+            param_groups=[{"lr": 0.0}], zero_grad=lambda **kw: None, step=lambda: None
+        )
+        trainer._update_lr = lambda step: None
+        trainer._sync_rollout_weights = lambda: None
+        trainer._dynamic_mini_batches = lambda batch, *a: [batch]
+        trainer._train_step = check
+    with pytest.raises(ReachedUpdate):
+        trainer.train()
+
+
+def test_balanced_shards_split_whole_groups_by_load():
+    # Groups 0 and 1 are long, 2 and 3 short: contiguous halves would give the
+    # ranks 45 and 10 of the 55 tokens.
+    lengths = torch.tensor([12, 11, 10, 12, 3, 2, 2, 3])
+    mask = (torch.arange(12) >= 12 - lengths[:, None]).long()
+    trainer = _rejection_trainer(False, "grpo", None)
+    trainer._world_size = 2
+    trainer.config.policy.balance_batch = True
+    shards = []
+    for rank in range(2):
+        trainer._rank = rank
+        shard, _ = trainer._rollout_shard(mask, 2)
+        shards.append(list(shard))
+        # Whole prompt groups, each in rollout order.
+        for k in range(0, len(shard), 2):
+            assert shard[k] % 2 == 0 and shard[k + 1] == shard[k] + 1
+    assert sorted(shards[0] + shards[1]) == list(range(8))
+    assert sorted(int(lengths[s].sum()) for s in shards) == [27, 28]
+
+
+@pytest.mark.parametrize("rows, group_size, split", [(6, 2, 2), (8, 2, 4), (5, 1, 2)])
+def test_default_shards_keep_prompt_groups(rows, group_size, split):
+    trainer = _rejection_trainer(False, "grpo", None)
+    trainer._world_size = 2
+    trainer.config.policy.balance_batch = False
+    for rank, expected in enumerate([slice(0, split), slice(split, rows)]):
+        trainer._rank = rank
+        shard, metrics = trainer._rollout_shard(torch.ones(rows, 4), group_size)
+        assert shard == expected
+        assert not metrics
