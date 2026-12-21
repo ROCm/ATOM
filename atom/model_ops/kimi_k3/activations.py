@@ -437,6 +437,7 @@ def rmsnorm_gated(
     quant_dtype: torch.dtype | None = None,
     is_prefill: bool = False,
     e8m0_scale: bool = False,
+    transpose_scale: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """rmsnorm(x) over last dim * weight * sigmoid(gate).
 
@@ -447,7 +448,8 @@ def rmsnorm_gated(
     bf16 tensor shaped like ``x``. Per-token FP8 is the only fused scheme
     besides ``e8m0_scale`` (per-1x128 FP8, one group per 128-wide head:
     ``(fp8 [t, heads*H], E8M0 scale [t, heads])``, bit-identical to
-    ``per_1x128_e8m0_quant`` of the bf16 output); any other scheme asserts.
+    ``per_1x128_e8m0_quant`` of the bf16 output; ``transpose_scale``: the
+    column-major scale a preshuffled o_proj reads); any other scheme asserts.
 
     ``gate`` may be strided (e.g. a column slice of a fused GEMM output): the
     kernel reads it via (outer, head) strides so no contiguous copy is needed.
@@ -463,9 +465,6 @@ def rmsnorm_gated(
             x.shape,
             gate.shape,
         )
-        from atom.utils import envs
-
-        col_major = envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
         t, heads = x.shape[0], x.shape[1]
         if t == 0:
             return (
@@ -475,13 +474,15 @@ def rmsnorm_gated(
         gluon = None if is_prefill else _onorm_gluon_module()
         if gluon is not None:
             return gluon.rmsnorm_gated_e8m0(
-                x, weight, gate, eps, quant_dtype, col_major
+                x, weight, gate, eps, quant_dtype, transpose_scale
             )
         # Prefill (the multirow kernel) and other archs quantize separately.
         from atom.model_ops.linear import per_1x128_e8m0_quant
 
         y = rmsnorm_gated(x, weight, gate, eps, is_prefill=is_prefill)
-        return per_1x128_e8m0_quant(y.view(t, heads * 128), quant_dtype, col_major)
+        return per_1x128_e8m0_quant(
+            y.view(t, heads * 128), quant_dtype, transpose_scale
+        )
     # Only the no-quant (bf16) path remains. Any other requested scheme is
     # unsupported here -- fail loud rather than silently feed bf16 activations to
     # a GEMM that expects quantized input.

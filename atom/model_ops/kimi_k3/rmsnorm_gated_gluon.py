@@ -34,7 +34,7 @@ from aiter import dtypes
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE
+from atom.model_ops.blockscale_kernels.quantization import fp8_e8m0_group_scale
 
 
 @gluon.jit
@@ -53,8 +53,6 @@ def _rmsnorm_gated_e8m0_kernel(
     stride_s_outer,
     stride_s_head,
     HEADS: gl.constexpr,
-    FP8_MAX: gl.constexpr,
-    AMAX_FLOOR: gl.constexpr,
     NUM_XCDS: gl.constexpr,
 ):
     layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [1, 1], [1, 0])
@@ -90,16 +88,11 @@ def _rmsnorm_gated_e8m0_kernel(
     bits = gl.where(tie, gl.where((err > 0.0) == (p > 0.0), bits + 1, bits - 1), bits)
     y = bits.to(gl.float32, bitcast=True).to(x_ptr.dtype.element_ty).to(gl.float32)
 
-    # blockscale_kernels.quantization.fp8_e8m0_group_scale, which Gluon cannot
-    # call: RoundUp of max(amax, AMAX_FLOOR) / FP8_MAX capped at 254, and a multiply
-    # by 2**(127 - code) (code 254: the subnormal 2**-127). No clamp: an Inf
-    # stays Inf and casts to NaN of its sign, as aiter's convert does.
-    amax = gl.maximum(gl.max(gl.max(gl.abs(y), axis=1), axis=0), AMAX_FLOOR)
-    bits = (amax * (1.0 / FP8_MAX)).to(gl.uint32, bitcast=True)
-    code = gl.minimum((bits >> 23) + ((bits & 0x7FFFFF) != 0).to(gl.uint32), 254)
-    mult = ((254 - code) << 23) + (code == 254).to(gl.uint32) * 0x400000
-    y = y * mult.to(gl.float32, bitcast=True)
-    gl.store(s_ptr + outer * stride_s_outer + head * stride_s_head, code.to(gl.uint8))
+    # the shared E8M0 rule; no clamp: an Inf stays Inf and casts to NaN of its
+    # sign, as aiter's convert does
+    code, mult = fp8_e8m0_group_scale(gl.max(gl.max(gl.abs(y), axis=1), axis=0))
+    y = y * mult
+    gl.store(s_ptr + outer * stride_s_outer + head * stride_s_head, code)
     gl.store(y_ptr + row.to(gl.int64) * stride_ym + cols, y.to(y_ptr.dtype.element_ty))
 
 
@@ -116,17 +109,19 @@ def rmsnorm_gated_e8m0(
     gate: torch.Tensor,
     eps: float,
     quant_dtype: torch.dtype,
-    col_major: bool,
+    transpose_scale: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(fp8 [t, heads * 128], E8M0 scale [t, heads])`` of x [t, heads, 128] and a
-    gate [t, heads, 128] that may be strided; ``col_major`` stores the scale
-    transposed, as aiter's preshuffled GEMM reads it."""
+    gate [t, heads, 128] that may be strided; ``transpose_scale`` stores the scale
+    column-major, as aiter's preshuffled GEMM reads it."""
     t, heads, h = x.shape
     m = t * heads
     x2 = x.reshape(m, h).contiguous()
     y = torch.empty((m, h), dtype=quant_dtype, device=x.device)
     scale = torch.empty(
-        (heads, t) if col_major else (t, heads), dtype=torch.uint8, device=x.device
+        (heads, t) if transpose_scale else (t, heads),
+        dtype=torch.uint8,
+        device=x.device,
     )
     if m:
         _rmsnorm_gated_e8m0_kernel[(m,)](
@@ -141,11 +136,9 @@ def rmsnorm_gated_e8m0(
             y.stride(0),
             gate.stride(0),
             gate.stride(1),
-            1 if col_major else heads,
-            t if col_major else 1,
+            1 if transpose_scale else heads,
+            t if transpose_scale else 1,
             HEADS=heads,
-            FP8_MAX=float(torch.finfo(quant_dtype).max),
-            AMAX_FLOOR=AMAX_FLOOR_VALUE,
             NUM_XCDS=_num_xcds(),
             num_warps=1,
         )

@@ -290,6 +290,8 @@ class KimiRMSNormGated(nn.Module):
         self.weight = atom_parameter(torch.ones(hidden_size, dtype=weight_dtype))
         self.variance_epsilon = eps
         self.e8m0_scale = e8m0_scale
+        # the E8M0 scale's layout: column-major for a preshuffled o_proj
+        self.transpose_scale = e8m0_scale and envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
         # When ``quant_type`` names a fusable scheme (per-token FP8, or per-1x128
         # FP8 with ``e8m0_scale``), the per-head sigmoid-gated norm also emits
         # (quantized, scale) so the consuming o_proj skips its standalone quant;
@@ -309,6 +311,7 @@ class KimiRMSNormGated(nn.Module):
             quant_dtype=self.quant_dtype,
             is_prefill=is_prefill,
             e8m0_scale=self.e8m0_scale,
+            transpose_scale=self.transpose_scale,
         )
 
 
