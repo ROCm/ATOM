@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """tools/qwen38_ple_fp8/merge_ple_fp8.py on tiny checkpoints (CPU only)."""
 
 import importlib.util

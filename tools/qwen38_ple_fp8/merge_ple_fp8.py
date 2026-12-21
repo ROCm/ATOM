@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Give a Qwen3.8 checkpoint with a BF16 PLE n-gram table the FP8 table of another.
 
 The PLE n-gram table is Qwen3.8-Flash-Next's largest tensor: 128 checkpoint
