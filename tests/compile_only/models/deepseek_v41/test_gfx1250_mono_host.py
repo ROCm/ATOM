@@ -126,7 +126,7 @@ def test_tp_follows_the_serving_config_set_in_atom():
     saved = atom_config_mod._current_atom_config
     try:
         for tp in (4, 8):
-            atom_config_mod.set_currentatom_config(
+            atom_config_mod.set_current_atom_config(
                 SimpleNamespace(tensor_parallel_size=tp)
             )
             assert importlib.reload(importlib.import_module(abi_name)).TP == tp
@@ -468,7 +468,7 @@ def test_install_keeps_the_model_where_the_step_is_off_or_refused(host, monkeypa
     )
     assert out is inner
     # an armed lossless drafter: the launch drafts and verifies inside the kernel and publishes no q
-    monkeypatch.setattr(host.dispatch, "refusal", lambda cfg: None)
+    monkeypatch.setattr(host.gfx1250, "config_refusal", lambda cfg, dims: None)
     assert (
         host.dispatch.install_single_step(
             inner, atom_config(), SimpleNamespace(lossless=object())

@@ -94,7 +94,7 @@ def test_mono_dispatch_routes_to_the_single_launch_when_enabled(host, monkeypatc
     monkeypatch.setattr(host.gfx1250, "enabled", lambda: True)
     seen = {}
 
-    def install(model, cfg, drafter):
+    def install(model, cfg, drafter, metadata_builder=None):
         seen["args"] = (model, cfg, drafter)
         return "single"
 
