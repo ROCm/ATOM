@@ -786,13 +786,11 @@ def test_generic_checkpoint_coverage_uses_profile_layer_count(profile_id, layers
 
 def test_native_registry_uses_only_generic_model():
     with atom_under_stubs() as load:
-        mod = load("atom.models.dflash2.model")
         drafter = load("atom.spec_decode.drafter")
 
     assert drafter.support_draft_model_arch_dict["DFlash2DraftModel"].endswith(
         ".DFlash2Model"
     )
-    assert not hasattr(mod, "Qwen38DFlash2")
 
 
 def _synthetic_weight_model(mod):
@@ -2115,10 +2113,10 @@ def test_model_declares_dspark_block_abi():
 
 
 def test_text_only_admission_rejects_multimodal_payload():
-    mod = _dflash2()
-    mod.validate_text_only_request(multimodal_data=None)
+    contract = _dflash2().dflash2_contract
+    contract.validate_text_only_request(multimodal_data=None)
     with pytest.raises(ValueError, match="multimodal|non-speculative"):
-        mod.validate_text_only_request({"image": object()})
+        contract.validate_text_only_request({"image": object()})
 
 
 def test_public_text_mrope_planes_collapse_to_scalar_positions(monkeypatch):

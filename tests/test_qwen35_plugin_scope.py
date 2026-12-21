@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Tests for Qwen3.5 plugin patch scope helpers."""
 
 from __future__ import annotations
@@ -5,9 +8,10 @@ from __future__ import annotations
 import sys
 from types import ModuleType, SimpleNamespace
 
+import pytest
 from aiter_stub import atom_under_stubs
 
-from atom.plugin.vllm.qwen35_plugin_scope import use_qwen35_vllm_attention_patch
+from atom.plugin.vllm import qwen35_plugin_scope
 
 
 def _atom_config(*, hidden: int, layers: int, experts: int):
@@ -26,26 +30,29 @@ def _atom_config(*, hidden: int, layers: int, experts: int):
     return SimpleNamespace(hf_config=hf_config, plugin_config=plugin_config)
 
 
-def test_scope_matches_35b_a3b():
-    cfg = _atom_config(hidden=2048, layers=40, experts=256)
-    assert use_qwen35_vllm_attention_patch(cfg)
-
-
-def test_scope_excludes_397b():
-    cfg = _atom_config(hidden=4096, layers=60, experts=512)
-    assert not use_qwen35_vllm_attention_patch(cfg)
-
-
-def test_scope_excludes_non_qwen():
-    llama = SimpleNamespace(
-        hf_config=SimpleNamespace(
-            architectures=["LlamaForCausalLM"],
-            model_type="llama",
+@pytest.mark.parametrize(
+    "atom_config, expected",
+    [
+        (_atom_config(hidden=2048, layers=40, experts=256), True),
+        (_atom_config(hidden=4096, layers=60, experts=512), False),
+        (
+            SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["LlamaForCausalLM"], model_type="llama"
+                ),
+                plugin_config=SimpleNamespace(is_vllm=True),
+            ),
+            False,
         ),
-        plugin_config=SimpleNamespace(is_vllm=True),
+        (None, False),
+    ],
+    ids=["35b-a3b", "397b", "non-qwen", "no-config"],
+)
+def test_scope_matches_only_35b_a3b(monkeypatch, atom_config, expected):
+    monkeypatch.setattr(
+        qwen35_plugin_scope, "get_current_atom_config", lambda: atom_config
     )
-
-    assert not use_qwen35_vllm_attention_patch(llama)
+    assert qwen35_plugin_scope.use_qwen35_vllm_attention_patch() is expected
 
 
 def test_attention_new_patch_routes_only_supported_qwen35(monkeypatch):

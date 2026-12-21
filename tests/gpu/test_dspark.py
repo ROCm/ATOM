@@ -255,7 +255,6 @@ def test_speculative_config_preserves_native_dflash2_without_dspark_rewrite():
     SpeculativeConfig.hf_config_override(hf, model_path=None)
     assert hf.architectures == ["DFlash2DraftModel"]
     assert hf.dflash_config == dflash
-    assert hf.dflash_with_draft is True
     assert hf.dspark_target_layer_ids == dflash["target_layer_ids"]
     assert not getattr(hf, "dspark_with_draft", False)
 
@@ -1071,7 +1070,6 @@ def _proposer_with_graph_bs(
         vocab_size=1024,
         window_size=window,
         supports_block_graph=True,
-        block_query_rows=lambda num_draft: num_draft,
     )
     p.runner = types.SimpleNamespace(
         capture_vote=lambda: None,
@@ -2579,7 +2577,6 @@ def _paged_proposer(
             window_size=None,
             block_attention_is_mla=True,
             kv_pool_spec=None,
-            block_query_rows=lambda num_draft: num_draft,
         )
     n_cols = max_model_len // block_size
     tables = CpuGpuBuffer(
@@ -2860,7 +2857,6 @@ def _persistent_probe(monkeypatch, *, page_size, dcp_world_size, dcp_persistent)
                 )
             )
         ],
-        block_query_rows=lambda num_draft: num_draft,
     )
     monkeypatch.setattr(envs, "ATOM_MLA_PAGE_SIZE", page_size, raising=False)
     monkeypatch.setattr(
@@ -3460,7 +3456,6 @@ def test_csr_buffers_are_allocated_only_for_mla_block_plans(module, cls_name, is
     p.model = types.SimpleNamespace(
         block_attention_is_mla=draft_cls.block_attention_is_mla,
         kv_pool_spec=draft_cls.kv_pool_spec,
-        block_query_rows=lambda num_draft: num_draft,
     )
     p._init_draft_block_buffers()
 

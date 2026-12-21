@@ -531,6 +531,30 @@ def test_forward_taps_the_residual_entering_the_next_layer(monkeypatch):
 
     stub.run_sparse_layer = sparse
     stub._write_aux = lambda layer, value: tapped.append((layer, float(value[0, 0])))
-    stub.finish_step = lambda res: res
+    stub.finish_step = lambda res, aux_layers, aux: res
     runner.MonoDecodeRunner.forward(stub, *_step(1))
     assert tapped == [(2, 1.0), (3, 2.0)]
+
+
+def test_forward_refuses_a_step_that_missed_a_configured_aux_layer(monkeypatch):
+    monkeypatch.setattr(runner, "get_forward_context", lambda: _forward_context())
+    monkeypatch.setattr(
+        runner,
+        "token_rows",
+        lambda fwd, n: (torch.empty(0), torch.empty(0)),
+    )
+    stub = runner.MonoDecodeRunner.__new__(runner.MonoDecodeRunner)
+    # Boundary 4 is the output of sparse layer 3; boundary 5 is the final one,
+    # which this `finish_step` stand-in does not capture.
+    stub.model = SimpleNamespace(aux_hidden_state_layers=(4, 5))
+    stub.mailboxes = SimpleNamespace(begin_step=lambda: None)
+    stub.dense_mono = False
+    stub.sparse = [SimpleNamespace(layer_id=3), SimpleNamespace(layer_id=4)]
+    stub.timeline = None
+    stub.h = torch.zeros(1, HIDDEN)
+    stub.run_dense = lambda *args: torch.zeros(1, HIDDEN)
+    stub.run_sparse_layer = lambda *args: torch.zeros(1, HIDDEN)
+    stub._write_aux = lambda layer, value: None
+    stub.finish_step = lambda res, aux_layers, aux: res
+    with pytest.raises(RuntimeError, match="captured 1 auxiliary states for 2"):
+        runner.MonoDecodeRunner.forward(stub, *_step(1))

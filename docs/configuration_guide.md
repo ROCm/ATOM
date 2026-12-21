@@ -343,8 +343,10 @@ identity, draft geometry, TP/DCP topology, private draft-KV format and maximum
 runtime width before model allocation. DFlash2 requires the block-local
 dynamic convolution and unified-attention APIs from the current AIter
 dependency. Serving is text-only; unsupported multimodal/MRoPE, PP/PCP,
-mixed-prefill/decode, Mono, expert-parallel and KV-transfer combinations fail
-at admission according to the selected profile.
+mixed-prefill/decode, expert-parallel and KV-transfer combinations fail at
+admission according to the selected profile. Mono does not refuse DFlash2:
+Qwen3.8 and MiniMax-M3.1 Mono switch themselves off and serve without Mono,
+and Kimi-K3.1 Mono serves the DFlash2 verify.
 
 ### Table-driven MTP config
 

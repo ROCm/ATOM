@@ -42,11 +42,13 @@ def install_target_interface(
     """Install the one matching target hook, if this wrapper is a target."""
     if selected_model_arch != main_model_arch:
         return False
-    speculative_config = getattr(vllm_config, "speculative_config", None)
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is None:
+        return False
     matches = [
         hook
         for hook in _TARGET_INTERFACE_HOOKS
-        if hook.method == getattr(speculative_config, "method", None)
+        if hook.method == speculative_config.method
         and _resolve_callable(hook.matcher)(speculative_config)
     ]
     if len(matches) > 1:

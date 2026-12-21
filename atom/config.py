@@ -1433,6 +1433,12 @@ def spec_uses_block_drafter(speculative_config: Any) -> bool:
     return resolve_block_drafter_profile(speculative_config) is not None
 
 
+def tp_verdict_sync_needed(speculative_config: Any, dcp_enabled: bool) -> bool:
+    """Whether TP ranks broadcast rank 0's verify verdict (ids and spec status)."""
+    profile = resolve_block_drafter_profile(speculative_config)
+    return bool(dcp_enabled and profile is not None and profile.needs_tp_verdict_sync)
+
+
 def _standalone_dspark_field(hf_config: PretrainedConfig, field: str):
     """The value of the first alias of `field` the draft config sets, or None."""
     for alias in _STANDALONE_DSPARK_FIELD_ALIASES[field]:
@@ -1520,12 +1526,11 @@ def _normalize_dflash2_config(hf_config: PretrainedConfig) -> None:
     missing = [field for field in required if field not in values]
     if missing:
         raise ValueError(f"DFlash2 dflash_config is missing {missing[0]!r}.")
-    # Keep dflash_config byte-for-byte in meaning. These aliases are consumed by
-    # the shared block-drafter capture/staging code and do not mark it DSpark.
+    # Keep dflash_config byte-for-byte in meaning. This alias is consumed by the
+    # shared block-drafter capture/staging code and does not mark it DSpark.
     hf_config.dspark_target_layer_ids = [
         int(value) for value in values["target_layer_ids"]
     ]
-    hf_config.dflash_with_draft = True
     if values.get("attention_mode") == "mla" and not hasattr(hf_config, "dflash2_mla"):
         _expose_dflash2_mla_latent_pool(hf_config)
 

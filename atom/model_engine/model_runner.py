@@ -35,6 +35,7 @@ from atom.config import (
     Config,
     set_current_atom_config,
     spec_uses_block_drafter,
+    tp_verdict_sync_needed,
 )
 from atom.distributed.dcp_utils import dcp_is_enabled
 from atom.distributed.group_agreement import agree_kv_budget, group_agree
@@ -1279,11 +1280,8 @@ class ModelRunner:
             # Bind both widths: schedulers consume emitted S, while the draft
             # model, collectives, and graph publications consume query rows Q.
             self.tokenID_processor.bind_drafter_widths(self.drafter)
-            profile = self.config.speculative_config.block_drafter_profile
-            self.dcp_verdict_sync = bool(
-                dcp_is_enabled()
-                and profile is not None
-                and profile.needs_tp_verdict_sync
+            self.dcp_verdict_sync = tp_verdict_sync_needed(
+                self.config.speculative_config, dcp_is_enabled()
             )
             # NOTE: aux-hidden-state capture is armed AFTER the optional TBO wrap
             # below, so the drafter's capture hook lands on the object whose
@@ -4567,10 +4565,9 @@ class ModelRunner:
             # PCP ranks decode redundantly but not bit-identically, so their
             # accept counts can differ: take rank 0's spec status. Separately,
             # rank-local verdict divergence was observed on about 1% of Kimi
-            # DFlash2 steps under DCP; its numerical trigger is not established.
-            # The registered DFlash2 capability scopes the TP sync, with no
-            # claim that DSpark or MTP can produce the same divergence. Ids are
-            # synced below, outside this branch.
+            # DFlash2 steps under DCP; its numerical trigger is not established,
+            # so those TP ranks take rank 0's ids and status together
+            # (`tp_verdict_sync_needed`). Otherwise ids are synced below.
             if hasattr(self, "drafter"):
                 if get_pcp_world_size() > 1:
                     spec_status = get_pcp_group().broadcast(spec_status, src=0)
@@ -4596,8 +4593,9 @@ class ModelRunner:
                 sampled_tokens.contiguous(), src=0
             )
 
-        # Drafter input must agree across TP ranks. Ids only: the spec status
-        # is deterministic on TP ranks' bit-identical inputs.
+        # Drafter input must agree across TP ranks. Ids only: the spec status is
+        # taken as deterministic on TP ranks' bit-identical inputs, except under
+        # the DCP verdict sync above, which already broadcast ids and status.
         if not tp_verdict_synced and _tp_ids_need_broadcast(
             world_size=get_tp_group().world_size,
             is_deferred_out=self.tokenID_processor.is_deferred_out,

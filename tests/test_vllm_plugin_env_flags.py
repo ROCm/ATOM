@@ -24,7 +24,7 @@ def test_disable_vllm_plugin_flag_disables_platform(monkeypatch):
     assert register_module.register_platform() is None
 
 
-def _attention_factory(monkeypatch, hf_config, *, dflash=False):
+def _attention_factory(monkeypatch, hf_config):
     ops = ModuleType("atom.plugin.vllm.attention.ops")
     monkeypatch.setitem(sys.modules, ops.__name__, ops)
     mha = ModuleType("atom.plugin.vllm.attention.layer_mha")
@@ -42,7 +42,6 @@ def _attention_factory(monkeypatch, hf_config, *, dflash=False):
             vllm_use_atom_attention=False,
         ),
         hf_config=hf_config,
-        speculative_config=SimpleNamespace(method="dflash") if dflash else None,
     )
     monkeypatch.setattr(layer, "get_current_atom_config", lambda: atom_config)
     monkeypatch.setattr(layer, "AttentionForVllmMHA", lambda *_args, **_kwargs: "atom")
@@ -80,20 +79,18 @@ def _qwen35_hf(*, hidden, layers, experts):
 
 
 @pytest.mark.parametrize(
-    ("hf_config", "dflash", "kwargs", "expected"),
+    ("hf_config", "kwargs", "expected"),
     [
-        (_qwen35_hf(hidden=2048, layers=40, experts=256), False, {}, "atom"),
-        (_qwen35_hf(hidden=4096, layers=60, experts=512), False, {}, "atom"),
-        (SimpleNamespace(model_type="llama"), False, {}, "atom"),
+        (_qwen35_hf(hidden=2048, layers=40, experts=256), {}, "atom"),
+        (_qwen35_hf(hidden=4096, layers=60, experts=512), {}, "atom"),
+        (SimpleNamespace(model_type="llama"), {}, "atom"),
         (
             _qwen35_hf(hidden=2048, layers=40, experts=256),
-            False,
             {"use_mla": True},
             "atom-mla",
         ),
         (
             _qwen35_hf(hidden=2048, layers=40, experts=256),
-            False,
             {
                 "use_mla": True,
                 "mla_modules": SimpleNamespace(is_sparse=True, indexer=None),
@@ -102,19 +99,16 @@ def _qwen35_hf(*, hidden, layers, experts):
         ),
         (
             _qwen35_hf(hidden=2048, layers=40, experts=256),
-            False,
             {"impl_cls": object()},
             "atom",
         ),
         (
             SimpleNamespace(model_type="deepseek_v3"),
-            False,
             {"use_mla": True},
             "atom-mla",
         ),
         (
             SimpleNamespace(model_type="deepseek_v3"),
-            False,
             {
                 "use_mla": True,
                 "mla_modules": SimpleNamespace(is_sparse=True, indexer=None),
@@ -123,15 +117,12 @@ def _qwen35_hf(*, hidden, layers, experts):
         ),
         (
             SimpleNamespace(model_type="minimax_m3"),
-            False,
             {"rotary_emb": object(), "q_norm": object(), "k_norm": object()},
             "minimax",
         ),
     ],
 )
 def test_disable_only_atom_attention_preserves_model_specific_routing(
-    monkeypatch, hf_config, dflash, kwargs, expected
+    monkeypatch, hf_config, kwargs, expected
 ):
-    assert (
-        _attention_factory(monkeypatch, hf_config, dflash=dflash)(**kwargs) == expected
-    )
+    assert _attention_factory(monkeypatch, hf_config)(**kwargs) == expected

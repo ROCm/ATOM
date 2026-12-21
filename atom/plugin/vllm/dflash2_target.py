@@ -92,10 +92,8 @@ def resolve_dflash2_target_profile(
     """Resolve the exact profile after the generic registry matched DFlash2."""
     from atom.spec_decode.dflash2_contract import resolve_dflash2_profile
 
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    draft_model_config = getattr(speculative_config, "draft_model_config", None)
     return resolve_dflash2_profile(
-        draft_model_config.hf_config,
+        vllm_config.speculative_config.draft_model_config.hf_config,
         vllm_config.model_config.hf_config,
     )
 

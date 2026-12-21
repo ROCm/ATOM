@@ -14,22 +14,19 @@ _QWEN35_35B_A3B_LAYERS = 40
 _QWEN35_35B_A3B_EXPERTS = 256
 
 
-def _qwen35_text_config(atom_config=None):
-    atom_config = atom_config or get_current_atom_config()
-    if atom_config is None:
-        return None
+def _qwen35_text_config(atom_config):
     hf_config = atom_config.hf_config
     text_config = getattr(hf_config, "text_config", None)
     return text_config if text_config is not None else hf_config
 
 
-def use_qwen35_vllm_attention_patch(atom_config=None) -> bool:
+def use_qwen35_vllm_attention_patch() -> bool:
     """Whether the validated Qwen3.5-35B-A3B vLLM patch is supported.
 
     The 397B-A17B variant is intentionally excluded: its dimensions have not
     been validated on this legacy paged-attention path.
     """
-    atom_config = atom_config or get_current_atom_config()
+    atom_config = get_current_atom_config()
     plugin_config = getattr(atom_config, "plugin_config", None)
     if atom_config is None or not getattr(plugin_config, "is_vllm", False):
         return False
@@ -49,8 +46,6 @@ def use_qwen35_vllm_attention_patch(atom_config=None) -> bool:
     ):
         return False
     text_config = _qwen35_text_config(atom_config)
-    if text_config is None:
-        return False
     return (
         getattr(text_config, "hidden_size", None) == _QWEN35_35B_A3B_HIDDEN
         and getattr(text_config, "num_hidden_layers", None) == _QWEN35_35B_A3B_LAYERS

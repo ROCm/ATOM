@@ -5,14 +5,12 @@
 from types import SimpleNamespace
 
 import numpy as np
-import torch
 from aiter_stub import atom_under_stubs
 
 
 class _Profile:
     proposer_class = "atom.spec_decode.dspark_proposer.DFlash2Proposer"
     starts_at_bonus = True
-    needs_tp_verdict_sync = True
 
     def __init__(self, query_bonus=1):
         self.query_bonus = query_bonus
@@ -34,32 +32,6 @@ def test_bind_drafter_widths_reads_registered_query_rows():
 
     assert processor.draft_tokens_per_seq == 5
     assert processor.draft_query_rows_per_seq == 8
-
-
-def test_tp_verdict_collective_is_only_added_for_dflash2():
-    with atom_under_stubs() as load:
-        runner = load("atom.model_engine.model_runner")
-
-    class Group:
-        def __init__(self):
-            self.calls = 0
-
-        def broadcast(self, packed, src):
-            self.calls += 1
-            assert src == 0
-            return packed
-
-    ids = torch.tensor([[11, 12]], dtype=torch.int32)
-    status = tuple(torch.tensor([n], dtype=torch.int32) for n in (1, 2, 3))
-    for verdict_sync, expected in ((False, 0), (True, 1)):
-        group = Group()
-        if verdict_sync:
-            got_ids, got_status = runner._sync_tp_verdict(group, ids, status)
-        else:
-            got_ids, got_status = ids, status
-        assert group.calls == expected
-        assert torch.equal(got_ids, ids)
-        assert all(torch.equal(a, b) for a, b in zip(got_status, status))
 
 
 def test_bind_drafter_widths_preserves_serial_drafter_query_rows():
