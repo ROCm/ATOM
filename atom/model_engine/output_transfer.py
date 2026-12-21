@@ -100,7 +100,7 @@ class D2HQueue:
         if slot.host is not None:
             slot.source = source
             self._pending.append(slot)
-            return
+            return slot.copy_done
         producer = torch.cuda.current_stream() if ready is None else None
         with torch.cuda.stream(self.stream):
             if ready is None:
@@ -118,13 +118,7 @@ class D2HQueue:
         if not self._pending:
             return None
         slot = self._pending[0]
-        # Wait on the mirror's ready event for a mirrored slot, on the copy event otherwise.
-        if slot.host is not None:
-            slot.host[1].synchronize()
-            output = self._copy_output(slot.host[0].numpy())
-        else:
-            slot.copy_done.synchronize()
-            output = self._copy_output(slot.array_view)
+        output = self._read(slot)
         # The copy has completed; only now may the allocator reuse the source.
         slot.source = None
         self._pending.popleft()
@@ -136,7 +130,14 @@ class D2HQueue:
         queued for the ``receive`` that consumes it."""
         if not self._pending:
             return None
-        slot = self._pending[0]
+        return self._read(self._pending[0])
+
+    def _read(self, slot):
+        """``slot``'s output once it is readable: after the mirror's ready event for a
+        mirrored slot (read in place), after the copy event otherwise."""
+        if slot.host is not None:
+            slot.host[1].synchronize()
+            return self._copy_output(slot.host[0].numpy())
         slot.copy_done.synchronize()
         return self._copy_output(slot.array_view)
 
