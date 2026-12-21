@@ -286,42 +286,40 @@ num_layers = hf_text.num_hidden_layers
 hidden_dim = hf_text.hidden_size
 norm_eps = getattr(hf_text, "rms_norm_eps", 1e-6)
 
-from safetensors.torch import load_file as st_load
-st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
-
-lm_head_weight = embed_weight = norm_weight = None
-if getattr(hf_text, "model_type", None) == "deepseek_v4":
-    from atom.model_loader.teacher_weights import load_native_v4_weights
-    lm_head_weight, embed_weight, norm_weight = load_native_v4_weights(model_path)
-
-for sf in st_files:
-    if all(w is not None for w in (lm_head_weight, embed_weight, norm_weight)):
-        break
-    tensors = st_load(sf, device="cpu")
-    for name, tensor in tensors.items():
-        if "lm_head" in name and "weight" in name and lm_head_weight is None:
-            lm_head_weight = tensor
-        if "embed_tokens" in name and "weight" in name and embed_weight is None:
-            embed_weight = tensor
-        if norm_weight is None and "norm.weight" in name and "layer" not in name:
-            if any(p in name for p in ["model.norm.weight",
-                                        "language_model.model.norm.weight"]):
-                norm_weight = tensor
-    del tensors
-
-if lm_head_weight is None or embed_weight is None:
-    raise RuntimeError(
-        f"Could not find lm_head/embed_tokens weights in {model_path}. "
-        f"Searched {len(st_files)} safetensors files."
-    )
-
 if "deepseek_v4" in model_types:
-    if norm_weight is None:
-        raise ValueError("V4 teacher logits require the final RMSNorm weight")
+    from atom.model_loader.teacher_weights import load_native_v4_weights
+
+    lm_head_weight, embed_weight, norm_weight = load_native_v4_weights(model_path)
     # The colocated trainer's receiving ranks allocate BF16 for all three.
     lm_head_weight = lm_head_weight.to(torch.bfloat16)
     embed_weight = embed_weight.to(torch.bfloat16)
     norm_weight = norm_weight.to(torch.bfloat16)
+else:
+    from safetensors.torch import load_file as st_load
+    st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
+
+    lm_head_weight = embed_weight = norm_weight = None
+
+    for sf in st_files:
+        tensors = st_load(sf, device="cpu")
+        for name, tensor in tensors.items():
+            if "lm_head" in name and "weight" in name and lm_head_weight is None:
+                lm_head_weight = tensor
+            if "embed_tokens" in name and "weight" in name and embed_weight is None:
+                embed_weight = tensor
+            if norm_weight is None and "norm.weight" in name and "layer" not in name:
+                if any(p in name for p in ["model.norm.weight",
+                                            "language_model.model.norm.weight"]):
+                    norm_weight = tensor
+        del tensors
+        if all(w is not None for w in [lm_head_weight, embed_weight, norm_weight]):
+            break
+
+    if lm_head_weight is None or embed_weight is None:
+        raise RuntimeError(
+            f"Could not find lm_head/embed_tokens weights in {model_path}. "
+            f"Searched {len(st_files)} safetensors files."
+        )
 
 torch.save(lm_head_weight, os.path.join(hidden_dir, "lm_head_weight.pt"))
 torch.save(embed_weight, os.path.join(hidden_dir, "embed_weight.pt"))

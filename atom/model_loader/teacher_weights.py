@@ -11,12 +11,10 @@ from atom.model_loader.weight_utils import safetensors_weight_map
 
 
 def load_native_v4_weights(model_dir: str):
-    """Load the three native tensors, or fall back for an entirely HF-named model."""
+    """Load the same three checkpoint tensors consumed by the native engine."""
     root = Path(model_dir)
     weight_map = safetensors_weight_map(root)
     names = ("head.weight", "embed.weight", "norm.weight")
-    if not any(name in weight_map for name in names):
-        return None, None, None
     tensors = []
     for name in names:
         if name not in weight_map:

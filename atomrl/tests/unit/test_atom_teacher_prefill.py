@@ -31,9 +31,17 @@ from atomrl.transfer.mooncake_config import MooncakeConfig
 
 
 @pytest.mark.parametrize(
-    "layout", ["native-indexed", "native-unindexed", "hf", "incomplete"]
+    "layout, missing",
+    [
+        ("native-indexed", None),
+        ("native-unindexed", None),
+        ("native-missing-embed", "embed.weight"),
+        ("native-missing-norm", "norm.weight"),
+        ("hf", "head.weight"),
+        ("hf-missing-norm", "head.weight"),
+    ],
 )
-def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
+def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, missing):
     from safetensors.torch import save_file
 
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
@@ -44,15 +52,17 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
         torch.full((2, 3), -2.25, dtype=torch.float16),
         torch.full((3,), 1.234567, dtype=torch.float32),
     ]
-    names = hf if layout == "hf" else native
+    names = hf if layout.startswith("hf") else native
     shard = "weights.safetensors"
     tensors = dict(zip(names, expected))
-    if layout != "hf":
+    if names == native:
         tensors.update(
             {"mtp.0." + key: torch.zeros_like(v) for key, v in zip(hf, expected)}
         )
-    if layout == "incomplete":
-        del tensors["norm.weight"]
+    if layout.startswith("native-missing"):
+        del tensors[missing]
+    elif layout == "hf-missing-norm":
+        del tensors["model.norm.weight"]
     if layout == "native-indexed":
         (tmp_path / "shards").mkdir()
         shard = "shards/" + shard
@@ -89,8 +99,9 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
         text=True,
         timeout=60,
     )
-    if layout == "incomplete":
-        assert proc.returncode != 0 and "missing norm.weight" in proc.stderr
+    if missing:
+        assert proc.returncode != 0 and f"missing {missing}" in proc.stderr
+        assert not list(out.glob("*.pt"))
         return
     assert proc.returncode == 0, proc.stderr
     head = torch.load(out / "lm_head_weight.pt", weights_only=True)
@@ -156,8 +167,28 @@ def _check_colocated_v4_weights(rank, rendezvous, weights_dir):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("chunked", [False, True])
-def test_native_v4_hub_worker_pins_engine_to_exported_weights(tmp_path, chunked):
+@pytest.mark.parametrize(
+    "settings, transfer_len, error",
+    [
+        ({}, 8, None),
+        ({"max_model_len": None}, 8, None),
+        ({"max_model_len": 12, "max_num_batched_tokens": 12}, 12, None),
+        (
+            {"max_model_len": 12, "max_num_batched_tokens": 10},
+            None,
+            "below max_seq_len=12",
+        ),
+        (
+            {"enable_chunked_prefill": True},
+            None,
+            "enable_chunked_prefill must be false",
+        ),
+        ({"enable_prefix_caching": True}, None, "enable_prefix_caching must be false"),
+    ],
+)
+def test_native_v4_hub_worker_pins_engine_to_exported_weights(
+    tmp_path, settings, transfer_len, error
+):
     from safetensors.torch import save_file
 
     cache = tmp_path / "hub"
@@ -183,7 +214,7 @@ def test_native_v4_hub_worker_pins_engine_to_exported_weights(tmp_path, chunked)
     startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition("# ---- Signal ready ----")
     assert marker
     stub = """
-import os, sys, types
+import json, os, sys, types
 from pathlib import Path
 from transformers import AutoConfig, PretrainedConfig
 read = PretrainedConfig.get_config_dict
@@ -198,9 +229,12 @@ def config(path, **kw):
 AutoConfig.from_pretrained = config
 def engine(path, **kw):
     assert Path(path).name == "a"*40 and not kw["enable_chunked_prefill"] and not kw["enable_prefix_caching"]
-    assert kw["max_model_len"] is None and kw["enforce_eager"]
+    expected = json.loads(sys.argv[8])
+    assert ("max_model_len" in kw) == ("max_model_len" in expected)
+    assert kw.get("max_model_len") == expected.get("max_model_len")
+    assert kw["enforce_eager"]
     def configure(taps, transfer):
-        assert transfer["max_seq_len"] == 8
+        assert transfer["max_seq_len"] == int(os.environ["TEST_TRANSFER_LEN"])
     return types.SimpleNamespace(configure_hidden_states=configure)
 sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=engine)
 """
@@ -216,7 +250,7 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
             str(out),
             "1",
             "8",
-            json.dumps({"max_model_len": None, "enable_chunked_prefill": chunked}),
+            json.dumps(settings),
         ],
         env=dict(
             os.environ,
@@ -224,14 +258,14 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
             HF_HUB_CACHE=str(cache),
             TRANSFORMERS_CACHE=str(cache),
             TEST_REF=str(ref),
+            TEST_TRANSFER_LEN=str(transfer_len),
         ),
         capture_output=True,
         text=True,
         timeout=60,
     )
-    if chunked:
-        assert proc.returncode != 0
-        assert "enable_chunked_prefill must be false" in proc.stderr
+    if error:
+        assert proc.returncode != 0 and error in proc.stderr
         return
     assert proc.returncode == 0, proc.stderr
     assert ref.read_text() == b
