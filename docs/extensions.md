@@ -50,7 +50,11 @@ model construction in every serving mode:
     `install_extension_model` runs any `mono_decode_installers[arch]` entry registered
     or replaced by an extension on the target model object that `forward()` calls
     (no-op when no extension is loaded, or when an architecture still points at ATOM's
-    built-in native installer; draft-model wrappers skip it). Plugin installer
+    built-in native installer; draft-model wrappers skip it). In vLLM plugin mode,
+    loaded-weight tracking follows ``nn.Parameter`` object identity: installers should
+    move or wrap the loaded ``Parameter`` objects rather than re-creating them, because
+    a newly constructed ``Parameter`` drops out of the loaded-weight record and fails
+    vLLM's strict missing-weight check. Plugin installer
     contract: `drafter` is always `None` today and `metadata_builder` is `None` outside
     DeepSeek-V4.1 in vLLM plugin mode. In SGLang plugin mode, `load_weights()` runs
     before SGLang's deferred `postprocess_weights()` (which executes

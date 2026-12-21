@@ -1287,8 +1287,6 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
     def _load_and_install_model(
         self,
         load_fn,
-        *,
-        is_draft: bool = False,
     ) -> set[str]:
         """Run ``load_fn`` then, for non-draft targets with an active extension
         installer, snapshot post-load parameter identities, invoke the installer,
@@ -1300,7 +1298,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
 
         orig_model = self.model
         loaded = load_fn()
-        if is_draft or resolve_extension_model_installer(self.atom_config) is None:
+        if (
+            self.is_spec_draft_model
+            or resolve_extension_model_installer(self.atom_config) is None
+        ):
             return loaded
         # Snapshot AFTER load_fn() so parameters rebound during loading (e.g.
         # online quantization replacing weights/scales) are tracked accurately,
@@ -1366,7 +1367,6 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 hf_config_override=draft_hf_config,
                 model_name_or_path_override=draft_model_path,
             ),
-            is_draft=is_mtp_draft_model or self._is_standalone_draft,
         )
         if self.is_eagle3_draft_model:
             self.has_own_embed_tokens = any(
@@ -1465,10 +1465,7 @@ class ATOMForConditionalGeneration(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
-        return self._load_and_install_model(
-            lambda: self.model.load_weights(weights),
-            is_draft=self._is_standalone_draft,
-        )
+        return self._load_and_install_model(lambda: self.model.load_weights(weights))
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

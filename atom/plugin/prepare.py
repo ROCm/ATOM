@@ -1,3 +1,4 @@
+import contextlib
 import logging
 from typing import Any
 
@@ -330,16 +331,7 @@ def load_and_install_model_in_plugin_mode(
     target = model if install_target is None else install_target
     if is_draft or resolve_extension_model_installer(atom_config) is None:
         return loaded, target
-    if install_context is not None:
-        with install_context():
-            installed = install_extension_model(
-                target,
-                atom_config,
-                drafter=drafter,
-                metadata_builder=metadata_builder,
-                allow_replace=allow_replace,
-            )
-    else:
+    with (install_context or contextlib.nullcontext)():
         installed = install_extension_model(
             target,
             atom_config,

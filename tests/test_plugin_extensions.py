@@ -69,6 +69,36 @@ def _load_fake_extensions(monkeypatch, *points, order: str | None = None):
     extensions.load_extensions()
 
 
+def _stub_package(monkeypatch, prefix: str, make_attr):
+    """Install a temporary MetaPathFinder for ``<prefix>`` and ``<prefix>.*``."""
+
+    def _stub_getattr(attr):
+        if attr.startswith("__") and attr.endswith("__"):
+            raise AttributeError(attr)
+        return make_attr(attr)
+
+    class _PkgStubLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            mod = types.ModuleType(spec.name)
+            mod.__path__ = []
+            mod.__getattr__ = _stub_getattr
+            monkeypatch.setitem(sys.modules, spec.name, mod)
+            return mod
+
+        def exec_module(self, module):
+            pass
+
+    class _PkgStubFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            if fullname == prefix or fullname.startswith(f"{prefix}."):
+                return importlib.machinery.ModuleSpec(
+                    fullname, _PkgStubLoader(), is_package=True
+                )
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [_PkgStubFinder(), *sys.meta_path])
+
+
 def _register_fake_installer(monkeypatch, arch: str, fn):
     from atom.models import registry
 
@@ -595,6 +625,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         atom_config=cfg,
         model_arch="FakeVllmArch",
         _is_standalone_draft=False,
+        is_spec_draft_model=False,
         is_eagle3_draft_model=False,
         is_mtp=False,
         is_eagle3=False,
@@ -625,6 +656,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         ),
         model_arch="FakeVllmArch",
         _is_standalone_draft=True,
+        is_spec_draft_model=True,
         is_eagle3_draft_model=False,
         _metadata_builder=None,
     )
@@ -648,6 +680,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         atom_config=mtp_cfg,
         model_arch=mtp_arch,
         _is_standalone_draft=False,
+        is_spec_draft_model=True,
         is_eagle3_draft_model=False,
         _metadata_builder=None,
     )
@@ -703,6 +736,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.atom_config = mod_cfg
             self._metadata_builder = None
             self._is_standalone_draft = False
+            self.is_spec_draft_model = False
             self.is_mtp = False
             self.is_eagle3 = False
 
@@ -757,6 +791,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.atom_config = inplace_cfg
             self._metadata_builder = None
             self._is_standalone_draft = False
+            self.is_spec_draft_model = False
             self.is_mtp = False
             self.is_eagle3 = False
 
@@ -772,9 +807,9 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         "model.uninit"
     }
 
-    # 3c. ATOMForConditionalGeneration respects _is_standalone_draft=True and skips installer.
+    # 3c. ATOMForConditionalGeneration respects is_spec_draft_model=True and skips installer.
     vlm_draft = OuterChildVLM()
-    vlm_draft._is_standalone_draft = True
+    vlm_draft.is_spec_draft_model = True
     vlm_draft._load_and_install_model = types.MethodType(
         mw.ATOMModelBase._load_and_install_model, vlm_draft
     )
@@ -793,31 +828,11 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
                 raise AttributeError(name)
             return name
 
-    def _vllm_stub_getattr(attr):
-        if attr.startswith("__") and attr.endswith("__"):
-            raise AttributeError(attr)
-        return _VllmStubMeta(attr, (), {"__init__": lambda self, *a, **kw: None})
-
-    class _VllmStubLoader(importlib.abc.Loader):
-        def create_module(self, spec):
-            mod = types.ModuleType(spec.name)
-            mod.__path__ = []
-            mod.__getattr__ = _vllm_stub_getattr
-            monkeypatch.setitem(sys.modules, spec.name, mod)
-            return mod
-
-        def exec_module(self, module):
-            pass
-
-    class _VllmStubFinder(importlib.abc.MetaPathFinder):
-        def find_spec(self, fullname, path, target=None):
-            if fullname == "vllm" or fullname.startswith("vllm."):
-                return importlib.machinery.ModuleSpec(
-                    fullname, _VllmStubLoader(), is_package=True
-                )
-            return None
-
-    monkeypatch.setattr(sys, "meta_path", [_VllmStubFinder(), *sys.meta_path])
+    _stub_package(
+        monkeypatch,
+        "vllm",
+        lambda attr: _VllmStubMeta(attr, (), {"__init__": lambda self, *a, **kw: None}),
+    )
     offload_mod = types.ModuleType("atom.plugin.vllm.kv_transfer.offload_config")
     offload_mod.remember_page_geometry = lambda cfg: None
     monkeypatch.setitem(
@@ -1075,6 +1090,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             hf_config=types.SimpleNamespace(architectures=["FakeVllmMtpFreshUninit"])
         ),
         _metadata_builder=None,
+        is_spec_draft_model=False,
         is_mtp=False,
         is_eagle3=False,
     )
@@ -1085,7 +1101,7 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         == set()
     )
 
-    # 5c. DeepSeek-V4 style inner.head -> model.lm_head -> self.lm_head refresh.
+    # 5c. DeepSeek-V4 style inner.embed -> model.embedding and inner.head -> model.lm_head -> self.lm_head refresh.
     class V4HeadBackbone(nn.Module):
         def __init__(self):
             super().__init__()
@@ -1097,15 +1113,15 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             super().__init__()
             self.model = V4HeadBackbone()
 
+    new_v4_embed = nn.Linear(2, 2, bias=False)
     new_v4_head = nn.Linear(2, 2, bias=False)
-    _register_fake_installer(
-        monkeypatch,
-        "FakeVllmV4Head",
-        lambda m, c, d, *, metadata_builder=None: (
-            setattr(m.model, "head", new_v4_head),
-            m,
-        )[1],
-    )
+
+    def swap_v4_embed_and_head(m, c, d, *, metadata_builder=None):
+        m.model.embed = new_v4_embed
+        m.model.head = new_v4_head
+        return m
+
+    _register_fake_installer(monkeypatch, "FakeVllmV4Head", swap_v4_embed_and_head)
     v4h_model = V4HeadModel()
     v4h_owner = types.SimpleNamespace(
         model=v4h_model,
@@ -1129,10 +1145,12 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
         mw.ATOMModelBase._expose_spec_decode_attrs, v4h_owner
     )
     v4h_owner._expose_spec_decode_attrs()
+    assert v4h_model.embedding is not new_v4_embed
     assert v4h_owner.lm_head is not new_v4_head
     mw.ATOMModelBase._load_and_install_model(
         v4h_owner, lambda: {"model.model.head.weight"}
     )
+    assert v4h_model.embedding is new_v4_embed
     assert v4h_model.lm_head is new_v4_head
     assert v4h_owner.lm_head is new_v4_head
 
@@ -1221,32 +1239,11 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
 def _stub_sglang_modules(monkeypatch):
     """Install a temporary MetaPathFinder for ``sglang.*`` so SGLang model
     wrappers import cleanly on CPU CI without leaking stubs after the test."""
-
-    def _stub_getattr(attr):
-        if attr.startswith("__") and attr.endswith("__"):
-            raise AttributeError(attr)
-        return type(attr, (), {"__post_init__": lambda self: None})
-
-    class _SglangStubLoader(importlib.abc.Loader):
-        def create_module(self, spec):
-            mod = types.ModuleType(spec.name)
-            mod.__path__ = []
-            mod.__getattr__ = _stub_getattr
-            monkeypatch.setitem(sys.modules, spec.name, mod)
-            return mod
-
-        def exec_module(self, module):
-            pass
-
-    class _SglangStubFinder(importlib.abc.MetaPathFinder):
-        def find_spec(self, fullname, path, target=None):
-            if fullname == "sglang" or fullname.startswith("sglang."):
-                return importlib.machinery.ModuleSpec(
-                    fullname, _SglangStubLoader(), is_package=True
-                )
-            return None
-
-    monkeypatch.setattr(sys, "meta_path", [_SglangStubFinder(), *sys.meta_path])
+    _stub_package(
+        monkeypatch,
+        "sglang",
+        lambda attr: type(attr, (), {"__post_init__": lambda self: None}),
+    )
 
 
 def test_sglang_wrappers_load_weights_install_on_forward_target(monkeypatch):
