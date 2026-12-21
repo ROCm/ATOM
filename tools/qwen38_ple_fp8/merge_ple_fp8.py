@@ -53,6 +53,14 @@ def _link(src: str, dst: str) -> None:
         shutil.copy2(src, dst)
 
 
+def _nople(file: str) -> str:
+    return file.replace(".safetensors", "-nople.safetensors")
+
+
+def _part(i: int) -> str:
+    return f"ple-fp8-{i:03d}.safetensors"
+
+
 def merge(base: str, fp8_source: str, out: str) -> dict:
     """Build `out`; returns its weight map."""
     import torch
@@ -62,7 +70,6 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
     if os.path.exists(out) and os.listdir(out):
         # a stale file of the same name would be kept under the new index
         raise ValueError(f"{out}: the output directory must be new or empty")
-    os.makedirs(out, exist_ok=True)
     base_index = _read_json(os.path.join(base, INDEX))
     base_map = base_index["weight_map"]
     src_map = _read_json(os.path.join(fp8_source, INDEX))["weight_map"]
@@ -86,6 +93,19 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
     by_file = collections.defaultdict(list)
     for name, file in base_map.items():
         by_file[file].append(name)
+    mixed = [
+        file
+        for file, names in by_file.items()
+        if 0 < sum(n in base_shards for n in names) < len(names)
+    ]
+    parts = -(-(len(src_shards) + 1) // SHARDS_PER_FILE)
+    new_files = [_nople(file) for file in mixed] + [_part(i) for i in range(parts)]
+    clash = sorted(set(new_files) & set(by_file))
+    if clash:
+        # a linked base file would be overwritten through its hard link
+        raise ValueError(f"{base}: holds files named like the tool's output {clash}")
+
+    os.makedirs(out, exist_ok=True)
     out_map = {}
     for file, names in sorted(by_file.items()):
         rest = [n for n in names if n not in base_shards]
@@ -93,7 +113,7 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
             _link(os.path.join(base, file), os.path.join(out, file))
             out_map.update(dict.fromkeys(names, file))
         elif rest:
-            name = file.replace(".safetensors", "-nople.safetensors")
+            name = _nople(file)
             with safe_open(os.path.join(base, file), "pt") as f:
                 metadata = f.metadata() or {"format": "pt"}
                 tensors = {n: f.get_tensor(n) for n in rest}
@@ -107,7 +127,7 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
     def flush():
         nonlocal group, part
         if group:
-            name = f"ple-fp8-{part:03d}.safetensors"
+            name = _part(part)
             save_file(group, os.path.join(out, name), metadata={"format": "pt"})
             out_map.update(dict.fromkeys(group, name))
             group, part = {}, part + 1

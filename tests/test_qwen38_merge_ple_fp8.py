@@ -140,6 +140,30 @@ def test_merge_refuses_a_non_empty_output_directory(checkpoints):
     assert (out / "c.safetensors").read_text() == "stale"
 
 
+@pytest.mark.parametrize("clash", ["a-nople.safetensors", "ple-fp8-000.safetensors"])
+def test_merge_refuses_a_base_file_named_like_its_output(checkpoints, tmp_path, clash):
+    _, src, out, other, _ = checkpoints
+    named = tmp_path / "named"
+    _write(
+        named,
+        {
+            # a.safetensors mixes a shard with another tensor: rewritten as a-nople
+            "a.safetensors": {
+                SHARDS[0]: torch.zeros(4, 8, dtype=torch.bfloat16),
+                "model.language_model.layers.1.mlp.weight": torch.zeros(2, 2),
+            },
+            "b.safetensors": {
+                n: torch.zeros(4, 8, dtype=torch.bfloat16) for n in SHARDS[1:]
+            },
+            clash: {"mtp.fc.weight": other["mtp.fc.weight"]},
+        },
+        {},
+    )
+    with pytest.raises(ValueError, match="named like the tool's output"):
+        tool.merge(str(named), str(src), str(out))
+    assert not out.exists()
+
+
 def test_merge_refuses_mismatched_shards(checkpoints):
     base, src, out, _, _ = checkpoints
     index = json.loads((src / tool.INDEX).read_text())
