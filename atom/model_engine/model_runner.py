@@ -32,10 +32,7 @@ from torch.profiler import record_function
 
 from atom import extensions, structured_output
 from atom.config import Config, set_current_atom_config
-from atom.distributed.group_agreement import (
-    agree_kv_budget,
-    group_agree,
-)
+from atom.distributed.group_agreement import agree_kv_budget, group_agree
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
     cut_pcp_prefill_ubatches,
@@ -5298,7 +5295,10 @@ class ModelRunner:
         except BaseException:
             try:
                 self.h2d_owner.finish()
-            except (RuntimeError, OSError):
+            except Exception:
+                logger.exception(
+                    "failed to seal H2D owner after blank_cache_write_targets"
+                )
                 self.h2d_owner.fail()
             raise
         try:
@@ -5691,7 +5691,8 @@ class ModelRunner:
             # eager steps and a later capture. `fail` would need the owner rebuilt.
             try:
                 self.h2d_owner.finish()
-            except (RuntimeError, OSError):
+            except Exception:
+                logger.exception("failed to seal H2D owner after capture build error")
                 self.h2d_owner.fail()
             raise
         return built

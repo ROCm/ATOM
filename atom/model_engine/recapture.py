@@ -45,35 +45,38 @@ class CaptureVoter:
         self.verdict: RuntimeError | None = None
         self.agreement_broken: bool = False
 
-    def _agree(self, ok: bool) -> bool:
+    def _run(self, fn, *args):
         try:
-            return group_agree(ok, self.group)
+            return fn(*args)
         except Exception as exc:
             self.agreement_broken = True
             raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
         except BaseException:
             self.agreement_broken = True
             raise
+
+    def _agree(self, ok: bool) -> bool:
+        return self._run(group_agree, ok, self.group)
 
     def _max_each(self, values: tuple[int, ...]) -> tuple[int, ...]:
-        try:
-            return group_max_each(values, self.group)
-        except Exception as exc:
-            self.agreement_broken = True
-            raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
-        except BaseException:
-            self.agreement_broken = True
-            raise
+        return self._run(group_max_each, values, self.group)
 
     def _min(self, value: int, group) -> int:
+        return self._run(group_min, value, group)
+
+    def _tell_no(self, exc: BaseException) -> None:
+        """Record *exc* and tell peers 'no'; never let a broken collective
+        replace a process-control signal (e.g. KeyboardInterrupt)."""
+        self.failure = exc
+        if isinstance(exc, Exception):
+            self._agree(False)
+            return
         try:
-            return group_min(value, group)
-        except Exception as exc:
-            self.agreement_broken = True
-            raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
-        except BaseException:
-            self.agreement_broken = True
-            raise
+            self._agree(False)
+        except Exception:
+            logger.exception(
+                "recapture agreement collective failed while reporting interrupt"
+            )
 
     def vote(self) -> None:
         """Cast this rank's vote before a collective; raises on every rank
@@ -102,19 +105,7 @@ class CaptureVoter:
                 and exc is not self.verdict
                 and exc is not self.failure
             ):
-                self.failure = exc
-                if isinstance(exc, Exception):
-                    self._agree(False)
-                else:
-                    # Process-control signal (e.g. KeyboardInterrupt): try to
-                    # notify peers, but never let a broken collective replace
-                    # the signal with _AgreementBroken.
-                    try:
-                        self._agree(False)
-                    except Exception:
-                        logger.exception(
-                            "recapture agreement collective failed while reporting interrupt"
-                        )
+                self._tell_no(exc)
             raise
 
 
@@ -224,7 +215,6 @@ class RunnerRecapture:
         voter = CaptureVoter(world.cpu_group if world.world_size > 1 else None)
         error_text: str | None = None
         dropped = False
-        preflight_refused = False
         agreement_broken = False
         self.voter = voter
         try:
@@ -252,17 +242,10 @@ class RunnerRecapture:
                     )
                     voter.failure = exc
                 except BaseException as exc:
-                    voter.failure = exc
                     if voter.group is not None:
-                        try:
-                            voter._agree(False)
-                        except Exception:
-                            logger.exception(
-                                f"[{runner.rank_name}] preflight agreement failed while reporting interrupt"
-                            )
+                        voter._tell_no(exc)
                     raise
                 if not voter._agree(voter.failure is None):
-                    preflight_refused = True
                     raise voter.failure or RuntimeError("a peer rank cannot capture")
                 if not graphs:
                     return {
@@ -301,11 +284,7 @@ class RunnerRecapture:
         finally:
             runner._graphs_released_for_sleep = marker
         h2d_poisoned = runner.h2d_owner._state in ("active", "failed")
-        if (
-            h2d_poisoned
-            or agreement_broken
-            or (error_text is not None and not dropped and not preflight_refused)
-        ):
+        if h2d_poisoned or agreement_broken:
             status = "wedged"
         elif error_text is None:
             status = "ok"

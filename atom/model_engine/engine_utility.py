@@ -31,6 +31,7 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
+
 # Commands whose senders never wait, so their handlers answer nothing and a
 # synchronous caller could only wait out its timeout on them.
 FIRE_AND_FORGET_UTILITY_CMDS = frozenset(
