@@ -461,6 +461,20 @@ def test_a_session_follows_a_prefix_only_for_what_its_state_resumes(
         assert _counters(mgr) == {**NOTHING, "refused_threshold": 1}
 
 
+def test_equal_credit_goes_to_the_rank_holding_more_of_the_prompt(monkeypatch):
+    """Two ranks whose prefixes a resume restores equally far (both to the
+    65536 anchor on its 256 grid): the longer prefix wins, not the lower rank."""
+    mgr = _mgr(monkeypatch, n_ranks=3)
+    mgr._record_ready_payload({"prefix_resume": _resume(8192)})
+    for seq_id, at, tokens in ((1, 0, 65536 + HBS), (2, 1, 65536 + 2 * HBS)):
+        seq = _Seq(seq_id, tokens, session=f"s{seq_id}")
+        assert _route(mgr, seq, explicit_rank=at) == at
+        _finish(mgr, seq)
+    mgr._rank_tokens[:] = [20_000, 20_000, 0]
+    assert _route(mgr, _Seq(3, 70_000, session="child")) == 1
+    assert mgr._seq_load[3][2] == 70_000 - 65_536
+
+
 @pytest.mark.parametrize("owner_tokens,names_switch", [(0, False), (16384, True)])
 def test_the_checkpointing_off_warning_names_the_prefix_owner_switch_only_when_set(
     monkeypatch, caplog, owner_tokens, names_switch

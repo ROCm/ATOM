@@ -36,6 +36,7 @@ from atom.kv_transfer.disaggregation.types import (
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.load_math import (
     chunk_floor,
+    load_start,
     loadable_hit,
     tier_load_tokens,
 )
@@ -1042,7 +1043,7 @@ class OffloadSchedulerMixin(ABC):
         lmc: int,
         chunk: int,
     ) -> bool:
-        boundary = ((hbm + chunk - 1) // chunk) * chunk
+        boundary = load_start(hbm, chunk)
         remaining_after_boundary = lmc - boundary
         min_load = int(self._min_load_tokens)
         if boundary <= hbm or not tier_load_tokens(hbm, lmc, chunk, min_load):

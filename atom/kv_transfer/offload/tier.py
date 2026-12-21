@@ -6,8 +6,11 @@
 from dataclasses import dataclass, replace
 
 from atom.kv_transfer.offload.load_math import (
+    anchor_floor,
     chunk_floor,
+    load_start,
     loadable_hit,
+    rebuild_boundary,
     tier_load_tokens,
 )
 
@@ -153,12 +156,12 @@ class OffloadTierProfile:
             return max(0, local - self.replay_backoff_tokens)
         if not self.credits_local:
             return 0
-        resumable = local - self.local_backoff_tokens
-        # `_record_checkpoint_end` floors an anchor to the grid only once it
-        # reaches a step; one below keeps its HBM reuse.
-        if resumable >= self.local_grid_tokens:
-            return chunk_floor(resumable, self.local_grid_tokens)
-        return chunk_floor(resumable, self.local_floor_tokens)
+        # Where `_record_checkpoint_end` puts the producer's anchor.
+        return anchor_floor(
+            local - self.local_backoff_tokens,
+            self.local_grid_tokens,
+            self.local_floor_tokens,
+        )
 
     def loadable_tokens(
         self,
@@ -201,13 +204,15 @@ class OffloadTierProfile:
                 hit - self.state_backoff_tokens, self.state_grid_tokens
             )
         if self.rebuild_tail_tokens and num_prompt is not None:
-            # `_rebuild_boundary`: within the tier's hit, and only past the
-            # rank's HBM hit.
-            rebuilt = chunk_floor(
-                min(hit, num_prompt - self.rebuild_tail_tokens), self.load_chunk_tokens
+            # `_rebuild_boundary`, within the tier's hit.
+            rebuilt = rebuild_boundary(
+                hit,
+                num_prompt,
+                self.rebuild_tail_tokens,
+                self.load_chunk_tokens,
+                resident,
             )
-            if rebuilt > resident:
-                resumable = max(resumable, rebuilt)
+            resumable = max(resumable, rebuilt)
         return chunk_floor(resumable, self.load_chunk_tokens)
 
     def credited_tokens(self, local: int, loaded: int, resident: int = 0) -> int:
@@ -220,7 +225,7 @@ class OffloadTierProfile:
             start = resident
             if self.lowers_hbm_hit_to_chunk:
                 start = chunk_floor(start, chunk)
-            start = -(-start // chunk) * chunk
+            start = load_start(start, chunk)
             return max(local, start + loaded - self.replay_backoff_tokens)
         if loaded and self.lowers_hbm_hit_to_chunk:
             return max(local, chunk_floor(local, chunk) + loaded)

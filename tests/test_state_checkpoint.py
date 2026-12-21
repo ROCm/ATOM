@@ -5690,7 +5690,26 @@ class TestPrefixResume:
         # No state tier hosted: anchors stay on the hash-block grid.
         assert paged.prefix_resume.anchor_grid_tokens == BLOCK
 
-    def test_reports_a_rebuild_and_the_state_tier_chunk(self):
+    def test_anchor_backoff_covers_the_widest_class_room(self, monkeypatch):
+        """A resume needs every class's checkpoint, so the class leaving the
+        most room behind its anchor bounds the back-off."""
+        monkeypatch.delenv("ATOM_STATE_CHECKPOINT_END_MARGIN", raising=False)
+        bm = make_block_manager(ckpt_config(state_checkpoint_interval_tokens=8))
+        bm.state_caches = (*bm.state_caches, StubStateCache(successor_room=13))
+        assert bm.prefix_resume.anchor_backoff_tokens == 4 * BLOCK
+
+    def test_anchor_backoff_covers_the_end_margin(self, monkeypatch):
+        """`ATOM_STATE_CHECKPOINT_END_MARGIN` wider than the room moves the
+        anchor back too (`anchor_room`)."""
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_END_MARGIN", "13")
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=8),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        assert bm.prefix_resume.anchor_backoff_tokens == 4 * BLOCK
+
+    @staticmethod
+    def _rebuild_bm():
         """A state tier hosted through the config (Kimi-K3's layout on a
         Mooncake Store with 2-block chunks) and a state a prefill rebuilds, as
         a draft window declares one."""
@@ -5706,8 +5725,22 @@ class TestPrefixResume:
         )
         bm = make_block_manager(config, state_runtime=PAGED_COPY_RUNTIME)
         assert bm.state_offload is not None
+        return bm
+
+    def test_reports_a_rebuild_and_the_state_tier_chunk(self):
+        bm = self._rebuild_bm()
         assert bm.prefix_resume.rebuild_tail_tokens == 12
         assert bm.prefix_resume.anchor_grid_tokens == 2 * BLOCK
+
+    def test_a_rebuild_resumes_only_past_the_hbm_hit(self):
+        """`_rebuild_boundary`: 12 tokens before the end of 40, on the 8-token
+        chunk, so 24 tokens (6 blocks); at most `cap` blocks, and nothing where
+        the HBM hit already reaches it."""
+        bm = self._rebuild_bm()
+        seq = stateful_seq(list(range(40)))
+        assert bm._rebuild_boundary(seq, 10, 5) == 6
+        assert bm._rebuild_boundary(seq, 4, 0) == 4
+        assert bm._rebuild_boundary(seq, 10, 6) == 0
 
     @pytest.mark.parametrize("hosted", [False, True])
     def test_reports_no_rebuild_without_a_joint_chunk(self, monkeypatch, hosted):

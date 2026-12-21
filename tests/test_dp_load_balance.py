@@ -1640,6 +1640,8 @@ _LOCAL_CREDIT_CASES = [
     (_resume(0, tail=128), 0),
     # On: the producer's prompt-end anchor, as for a tier hit.
     (_resume(8192), 7936),
+    # An anchor under one step of its grid stays on its hash block.
+    (_resume(8192, grid=16384), 8064),
 ]
 
 
