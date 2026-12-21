@@ -100,7 +100,11 @@ def blas_ready():
 
 @pytest.fixture
 def context(monkeypatch):
-    ctx = SimpleNamespace(in_hipgraph=False, main_stream=torch.cuda.current_stream())
+    ctx = SimpleNamespace(
+        in_hipgraph=False,
+        main_stream=torch.cuda.current_stream(),
+        token_graph_variant=None,
+    )
     monkeypatch.setattr(forward_context, "_forward_context", ctx)
     return ctx
 

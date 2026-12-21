@@ -411,3 +411,77 @@ def test_the_local_probe_walks_a_head_waiting_below_its_resume(monkeypatch, on):
     )
     assert (prefillable, pending, fresh) == ((True, 8, 1) if on else (False, 0, 0))
     assert _scheduled_ids(sched) == ({small.id} if on else set())
+
+
+def _hbm_short_head_then_loads(monkeypatch, head, max_num_seqs=3):
+    """A P/D prefill server with a bound of 3 (`max_num_seqs` 3): a running
+    32-token prompt holds 8 of 10 blocks, then ``head``, three parked loads in
+    flight that spend the bound, and a 4-token request that fits."""
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=max_num_seqs))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))
+    assert sched.schedule() is not None
+    small = _seq(4)
+    sched.add(head)
+    for _ in range(3):  # parked for a load still in flight
+        seq = _seq(4)
+        seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched.waiting.append(seq)
+    sched.add(small)
+    assert sched._prefix_bypass_limit() == 3
+    return sched
+
+
+def test_past_an_hbm_short_head_the_local_probe_spends_the_bound(monkeypatch):
+    """Past a head HBM cannot take (`can_allocate_memoized` refuses) the local
+    probe spends the bound as Phase 2 does: three parked loads behind it use
+    it up, so neither counts nor admits the fitting request after them."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    sched = _hbm_short_head_then_loads(monkeypatch, _seq(16))
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert (prefillable, pending, fresh) == (False, 0, 0)
+    assert _scheduled_ids(sched) == set()
+
+
+def test_past_a_head_waiting_below_its_resume_the_local_probe_spends_the_bound(
+    monkeypatch,
+):
+    """The same past a head walked for waiting below its resume point
+    (`_waits_below_resume`): the bound is spent by the loads behind it."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    head = _seq(4)
+    sched = _hbm_short_head_then_loads(monkeypatch, head)
+    monkeypatch.setattr(sched, "_waits_below_resume", lambda seq, *a: seq is head)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert (prefillable, pending, fresh) == (False, 0, 0)
+    assert _scheduled_ids(sched) == set()
+
+
+def test_a_shared_prefix_waiter_past_a_walk_is_charged_once(monkeypatch):
+    """Past a walked blocked head each request waiting for its prefix from
+    another rank's pool (`shared_prefix_pending`) spends one of the bound
+    (16), as in Phase 2, not two: eight of them and then a fitting request
+    leave the head probe reporting that request, and admission takes it."""
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))  # holds 8 of the 10 blocks
+    assert sched.schedule() is not None
+    big, small = _seq(16), _seq(4)
+    waiters = [_seq(4) for _ in range(8)]
+    for seq in (big, *waiters, small):
+        sched.add(seq)
+    ids = {seq.id for seq in waiters}
+    monkeypatch.setattr(
+        sched.block_manager, "shared_prefix_pending", lambda seq: seq.id in ids
+    )
+    assert sched._prefix_bypass_limit() == 16
+    assert sched._can_admit_head_prefill()
+    assert small.id in _scheduled_ids(sched)

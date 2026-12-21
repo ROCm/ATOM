@@ -115,7 +115,7 @@ def test_sp_token_graphs_are_bucketed_by_step_rows(monkeypatch, load, model_runn
         "get_pcp_group",
         lambda: SimpleNamespace(rank_in_group=3),
     )
-    state = SimpleNamespace(tr_graph=None, context=None)
+    state = SimpleNamespace(tr_graph=None, context=None, token_graph_variant=None)
     monkeypatch.setattr(forward_context, "get_forward_context", lambda: state)
     monkeypatch.setattr(sp_wrapper, "get_forward_context", lambda: state)
     monkeypatch.setattr(sp_wrapper, "sp_gather_tokens", lambda x, rows: x)

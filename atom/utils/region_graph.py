@@ -796,7 +796,7 @@ def _run_token_graph(owner, forward: Callable, args, kwargs, per_phase=False):
     # Set only by PP prefill token graphs (one recording per ring slot), the
     # one user whose stages pass a container of named tensors; the default
     # path pays this one read.
-    variant = getattr(ctx, "token_graph_variant", None)
+    variant = ctx.token_graph_variant
     if variant is None:
         key = TokenGraph.key(args, kwargs)
     else:
