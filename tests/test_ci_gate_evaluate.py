@@ -352,6 +352,14 @@ def test_an_approved_pr_missing_a_status_comes_first_of_those_missing_one():
     assert picked == [41, 70, 60, 30, 5, 6]
     picked = select(6, 0, approved_missing=[60], missing=[30, 31, 32, 33], other=[5, 6])
     assert picked == [60, 33, 32, 31, 5, 6]
+    # Before a newer PR that is not approved.
+    assert select(
+        3, 0, approved_missing=[10], approved=[40], missing=[30], other=[5]
+    ) == [
+        40,
+        10,
+        5,
+    ]
     approved = range(2000, 2030)
     for pass_index in range(7):
         picked = select(
