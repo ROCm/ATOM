@@ -34,7 +34,7 @@
 > | `TR_HYBRID` | `1` | Token graphs, breaking at eager regions (default for level 3) |
 > | `FULL` | `2` | Whole-model capture |
 > | `FULL_DECODE_ONLY` | `(FULL, NONE)` | Full for decode, none for mixed batches |
-> | `FULL_AND_TR_HYBRID` | `(FULL, TR_HYBRID)` | Recorded as `TR_HYBRID` by the native runner: decode replays token graphs too |
+> | `FULL_AND_TR_HYBRID` | `(FULL, TR_HYBRID)` | Follows `TR_HYBRID`. Native DeepSeek-V4 with mixed scheduling replays FULL on pure decode, uses eager on pure prefill, and can replay token graphs on mixed steps. |
 
 ## Compilation levels
 
@@ -77,9 +77,9 @@ No CUDA graph capture or replay. Every forward pass launches kernels individuall
 
 ### TR_HYBRID (value: 1)
 
-Token graphs and request graphs mixed, for every step alike. The compiled forward is recorded as a `TokenGraph` (`atom/utils/region_graph.py`) per token bucket: one bucket per `bs * q` the capture loop visits, which any decode step padded to that many rows replays, whatever its requests. The compiled pieces are recorded inline; the recording breaks only where a split op calls an `@eager_region` -- the work whose launches depend on host data (the attention / mixer of most models). Those run eagerly between the graph's segments, reading the live step's metadata, and hand their result to the next segment at the address it was recorded reading. A region whose launches a request bucket fixes is where a `ReqGraph` joins the mix; no model records one there yet.
+With native DeepSeek-V4 mixed scheduling, pure decode uses FULL, pure prefill runs eagerly, and a mixed DP step can replay a token graph. In the standard decode token-graph path, the compiled forward is recorded as a `TokenGraph` (`atom/utils/region_graph.py`) per token bucket: one bucket per `bs * q` the capture loop visits, which any decode step padded to that many rows replays, whatever its requests. The compiled pieces are recorded inline; the recording breaks only where a split op calls an `@eager_region` -- the work whose launches depend on host data (the attention / mixer of most models). Those run eagerly between the graph's segments, reading the live step's metadata, and hand their result to the next segment at the address it was recorded reading. A region whose launches a request bucket fixes is where a `ReqGraph` joins the mix; no model records one there yet.
 
-A split op (`mark_spliting_op`) is a compile boundary only; it is a graph break only where it calls an `@eager_region`. The attention op calls its region on every recorded forward; on a prefill token-graph recording, Kimi-K3's MLA and KDA layers call theirs around the attention and the recurrence alone. DeepSeek-V4's compressor launch (`v4_attn_compress_launch`) is a split op recorded inline: its plan is sized by the token count. It runs ahead of the Q/KV projections and forks the compressors onto side streams, as FULL does, so the projections overlap them; `_sparse_attention` joins them before the first eager region, so fork and join land in one recorded segment. Its only break is the FP4 indexer's logits (`_fp4_band_logits` in `atom/model_ops/indexer/score.py`), whose launch is planned from the step's sequences; the bands, the FP8 launch and the top-k follow the rows alone and are recorded.
+A split op (`mark_spliting_op`) is a compile boundary only; it is a graph break only where it calls an `@eager_region`. The attention op calls its region on every recorded forward; on a prefill token-graph recording, Kimi-K3's MLA and KDA layers call theirs around the attention and the recurrence alone. When mixed scheduling is disabled, DeepSeek-V4's compressor launch (`v4_attn_compress_launch`) is a split op recorded inline: its plan is sized by the token count. It runs ahead of the Q/KV projections and forks the compressors onto side streams, as FULL does, so the projections overlap them; `_sparse_attention` joins them before the first eager region, so fork and join land in one recorded segment. Its only break is the FP4 indexer's logits (`_fp4_band_logits` in `atom/model_ops/indexer/score.py`), whose launch is planned from the step's sequences; the bands, the FP8 launch and the top-k follow the rows alone and are recorded. With mixed scheduling enabled, the V4 target records the operations surrounding the whole attention op. Attention runs eagerly on each replay. A locally mixed rank uses its scheduled rows. A homogeneous peer can use the padded rows that fit its attention metadata.
 
 ### FULL (value: 2)
 
@@ -95,9 +95,12 @@ This is useful for prefill/decode disaggregated (P/D) setups where decode latenc
 
 ### FULL_AND_TR_HYBRID (value: (FULL, TR_HYBRID))
 
-A tuple mode that the native runner records exactly as `TR_HYBRID`
-(`ModelRunner._tr_hybrid_active` asks `uses_tr_hybrid()`): decode batches
-replay token graphs as well, and no full decode graph is captured.
+The native runner handles this mode the same way as `TR_HYBRID`. With
+DeepSeek-V4 mixed scheduling enabled, pure decode uses the FULL whole-forward
+request graphs and pure prefill runs eagerly. A DP group can replay a prefill
+token bucket when at least one rank has a native mixed batch and every rank
+can use the same recorded width. Other native TR_HYBRID configurations keep
+their existing decode token-graph path.
 
 ### Helper methods
 
@@ -205,29 +208,17 @@ list(range(1, 9)) + [i for i in range(16, cuda_graph_sizes[0] + 1, 16)]
 
 ### Graph replay in run_model()
 
-During inference, `ModelRunner.run_model()` decides whether to use eager execution or graph replay:
+For native V4 with mixed scheduling in a hybrid mode, the DP group settles its path before the model forward. The following pseudocode shows the routing for a non-speculative step.
 
 ```python
-def run_model(self, input_ids):
-    forward_context = get_forward_context()
-    context = forward_context.context
-    bs = context.batch_size
-    is_prefill = context.is_prefill
-    positions = context.positions
-
-    if is_prefill or self.enforce_eager or bs > self.capture_sizes[-1]:
-        # Eager path: prefills, enforce_eager mode, or oversized batches
-        hidden_states = self.model(input_ids, positions)
-    else:
-        # Graph replay path: decode batches within captured range
-        graph_key = request_bucket(
-            context.running_bs, forward_context.attn_metadata.max_seqlen_q
-        )
-        self._decode_graph(graph_key)()  # ReqGraph.replay
-        num_tokens = context.batch_size * max_q_len
-        hidden_states = self.forward_vars["outputs"][:num_tokens]
-
-    return hidden_states
+if group_needs_eager:
+    run_eager()
+elif any_rank_has_local_mixed_batch and fitting_prefill_bucket:
+    replay_token_graph_with_live_attention(fitting_prefill_bucket)
+elif all_ranks_decode and fitting_request_bucket:
+    replay_full_decode(fitting_request_bucket)
+else:
+    run_eager()
 ```
 
 A decode graph records the forward alone: the head (a verify head's ids or
@@ -235,11 +226,7 @@ the logits, `ModelRunner.run_lm_head`) runs after it, eagerly, on the forward's
 stream, so a model whose head is not graph-safe (a sampling launch, a head
 with its own peer buffers) still replays its forward from a graph.
 
-Key decisions:
-- **Prefill**: Always eager (variable sequence lengths make CUDA graphs impractical).
-- **Decode with bs <= max captured size**: Replay the pre-captured graph.
-- **Decode with bs > max captured size**: Fall back to eager execution.
-- **enforce_eager=True**: Always eager, regardless of batch size.
+In native V4 mixed scheduling, a prefill-only rank can join a peer that locally scheduled both prefill and decode. A group containing only separate prefill-only and decode-only ranks runs eagerly. A mixed group beyond its largest recorded token width also runs eagerly.
 
 ## Piecewise compilation
 
@@ -333,11 +320,11 @@ For TR_HYBRID token graphs, `ForwardMode.decide` settles whether the step runs a
 
 A model declares its recording unit with `@token_graph` (`atom/utils/region_graph.py`), independently of `@support_torch_compile`, so a token graph does not depend on torch.compile. The unit is the outermost module whose forward holds all the step's per-token work: DeepSeek-V4 marks `DeepseekV4ForCausalLM`, whose DP-attention `input_ids` gather feeds the hash MoE, and V4.1 marks its three stages (`_Backbone`, `_EarlyLayers`, `_LateLayers`). Every other target model marks its compiled `*Model`.
 
-A recording serves prefill and decode steps of its token count alike, so a decode bucket recorded at capture is not recorded again for prefill. It counts as a phase's bucket only once that phase's record pass asked for it, though: `TokenGraph.captured_sizes("prefill" | "decode")` are the buckets a step of that phase pads to, so a model that records only decode buckets (DeepSeek-V4 under TR_HYBRID) reports no prefill bucket, and its scheduler never gives a decode up for an idle step in a peer's prefill. A unit whose forward records different work in each phase declares `@token_graph(per_phase=True)` and is recorded once per phase. V4.1's stages are per phase: a decode forward computes no `kv` for the attention region a prefill reads. Drafters are not marked: each records its own passes as `DraftGraph`s (`atom/spec_decode/draft_graph.py`) in either graph mode.
+A recording serves prefill and decode steps of its token count alike, so a decode bucket recorded at capture is not recorded again for prefill. It counts as a phase's bucket only once that phase's record pass asked for it, though: `TokenGraph.captured_sizes("prefill" | "decode")` are the buckets a step of that phase pads to, so a model that records only decode buckets (DeepSeek-V4 under TR_HYBRID with mixed scheduling disabled) reports no prefill bucket, and its scheduler never gives a decode up for an idle step in a peer's prefill. A unit whose forward records different work in each phase declares `@token_graph(per_phase=True)` and is recorded once per phase. DeepSeek-V4 records separate prefill buckets when mixed scheduling is enabled. V4.1's stages are per phase: a decode forward computes no `kv` for the attention region a prefill reads. Drafters are not marked: each records its own passes as `DraftGraph`s (`atom/spec_decode/draft_graph.py`) in either graph mode.
 
 Every recording (`TokenGraph.record`, and through it `ReqGraph` and `DraftGraph`) first waits out the NCCL watchdog (`atom/distributed/nccl_watchdog.py:drain_nccl_works`). A collective recorded into the graph joins its NCCL stream into the capture, and a watchdog poll of an eager collective still pending on that stream fails with `hipErrorCapturedEvent` and invalidates the capture; `torch.cuda.synchronize()` alone does not prevent it.
 
-aiter's custom collectives keep their registered (direct-read) capture path inside token graphs, as under FULL: each recorded collective reads its peers' inputs at the addresses the recording gave them, which a segment's pool holds fixed, and the kernels' closing barrier keeps a rank from overwriting an input before every peer has read it. A recording's collectives are thus sized by its bucket, so under DP attention every rank of a step some rank prefills -- a rank with no request, which runs the group's prefill phase, included, and without the prefill delayer or under mixed scheduling a decoding rank too -- replays the prefill bucket holding the group's largest row count (`ForwardMode._pad_to_token_graph`); ranks on different buckets, or one running eagerly beside a replay, would hang. A decoding rank keys its lookup under the prefill phase (`region_graph._phase`) and runs its own decode in the attention regions. The copy-in path the removed PIECEWISE mode forced cost one device-to-device copy per collective (about 0.9 ms per DeepSeek-V4-Flash DP decode step).
+aiter's custom collectives keep their direct-read path inside token graphs. Each recorded collective reads peer inputs at fixed addresses and closes with a barrier before those inputs can be overwritten. All participating DP ranks therefore replay the same token width. `ForwardMode._pad_to_token_graph` selects a bucket that fits the largest live rank once an eligible rank starts replay. With native V4 mixed scheduling, a rank must locally schedule both prefill and decode to start it. Prefill-only, decode-only and idle ranks can join that replay. A decode-only rank reads the prefill graph under `region_graph._phase` and performs live decode attention between its recorded segments. The former PIECEWISE path copied each collective input on device, adding about 0.9 ms to a DeepSeek-V4-Flash DP decode step.
 
 ## Compiler backend
 

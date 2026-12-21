@@ -909,7 +909,7 @@ def num_tokens(self, value):
 `--enable-mixed-prefill-decode` packs a batch as `[prefill | decode]`.
 The feature requires chunked prefill and supports DSpark.
 Other attention families, chunked prefill off, M-RoPE, TBO (including decode
-TBO), PCP, DCP, EPLB, TR_HYBRID graph modes, speculative methods other than
+TBO), PCP, DCP, EPLB, speculative methods other than
 DSpark, and speculative decoding with pipeline parallelism are rejected at
 startup. RapidServe and P/D producer transports also reject the flag. For
 speculative decoding, any `kv_producer` role (including offload and nested
@@ -921,6 +921,17 @@ still apply. A lossless draft that would otherwise arm is also rejected with mix
 scheduling. Merely setting `ATOM_SPEC_LOSSLESS_SAMPLING` does not reject a model
 that keeps greedy drafting or has no drafter; its existing fallback remains.
 Expert parallelism alone does not enable EPLB.
+
+With mixed scheduling, `--cudagraph-mode TR_HYBRID` or
+`FULL_AND_TR_HYBRID` records prefill token buckets from `ATOM_TOKEN_GRAPH_SIZES`.
+Pure decode keeps its FULL whole-forward graphs. Pure prefill runs eagerly.
+A DP group can replay the dense and MoE regions when at least one rank
+locally schedules both prefill and decode and the largest rank fits an
+available bucket. Every participating rank uses that bucket. Attention runs
+eagerly on each replay using the current prefill and decode segments, compressor
+plans and cache slots. Padding fills the model's token bucket after the last decode
+token and is excluded from both attention segments. Steps above the largest
+available bucket run eagerly.
 
 ### Scheduling
 
@@ -1071,9 +1082,11 @@ free blocks intended for eager forwards. Native `ReqGraph` and `DraftGraph`
 captures retain this cache in a scoped capture mode; native prefill recording
 also keeps it. Direct model-owned `torch.cuda.graph` captures are outside this
 retention scope.
-There is no additional post-capture warmup, persistent mixed attention
-workspace, or change to capture behavior with mixed disabled. Eager mode
-performs the same priming without graph capture. Synthetic request history
+Priming finishes before capture and uses temporary mixed attention workspace.
+With mixed scheduling disabled, ordinary decode still follows its configured
+graph policy. Token-bucket admission compares the byte requirement with the
+minimum available across participating peers. Eager mode performs the same
+priming. Synthetic request history
 and writes into KV/state are cleared in place. If the serving pool cannot back
 all synthetic layouts, all ranks skip priming together and log the constraint.
 Skipped priming uses ordinary cache-clearing capture behavior. Cache retention

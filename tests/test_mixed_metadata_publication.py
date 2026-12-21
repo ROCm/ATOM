@@ -119,6 +119,39 @@ def test_bank_publishes_prefill_spans_and_restores_live_owner(monkeypatch, slots
         live_owner.finish()
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_prepare_model_forwards_v4_prefill_graph_vote(monkeypatch, mixed):
+    from atom.model_engine import model_runner
+
+    batch = make_batch()
+    if not mixed:
+        batch = batch.slice_rows(0, batch.total_seqs_num_prefill)
+    runner, _, _, _ = _cpu_query_runner(monkeypatch)
+    runner.config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        enable_tbo=False,
+        enable_tbo_decode=False,
+    )
+    runner._dspark_apply_q_bucket = lambda batch: None
+    runner._local_tbo_eligibility = lambda batch: (False, False, 0, 0)
+    runner._producer_graph_shapes = lambda: None
+    runner.enforce_eager = False
+    runner.capture_sizes_np = np.array([], dtype=np.int32)
+    runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
+    runner.tbo_decode_graphs = False
+
+    class VoteObserved(Exception):
+        pass
+
+    def decide(*, prefill_graph_eligible=True, **kwargs):
+        assert prefill_graph_eligible is mixed
+        raise VoteObserved
+
+    monkeypatch.setattr(model_runner.ForwardMode, "decide", decide)
+    with pytest.raises(VoteObserved):
+        model_runner.ModelRunner.prepare_model(runner, batch)
+
+
 @pytest.mark.parametrize("spec", [0, 1])
 def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     from atom.model_engine import model_runner

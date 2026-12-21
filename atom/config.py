@@ -211,8 +211,9 @@ class CompilationConfig:
     decode instances in a P/D setup where prefill is not as important so we
     can save some memory.
 
-    FULL_AND_TR_HYBRID mode: the native runner records it as TR_HYBRID --
-    decode replays token graphs too, not a full graph (`_tr_hybrid_active`).
+    FULL_AND_TR_HYBRID follows TR_HYBRID. With native V4 mixed batching both
+    modes use token graphs only for mixed groups, eager forward for pure
+    prefill, and whole-forward request graphs for pure decode.
 
     Note that the cudagraph logic is generally orthogonal to the
     compilation logic: full cudagraphs and token graphs are recorded with and
@@ -4262,7 +4263,6 @@ class Config:
         family = attn_family(hf)
         spec = self.speculative_config
         spec_method = None if spec is None else spec.method
-        cg_mode = self.compilation_config.cudagraph_mode
         rope_parameters = getattr(hf, "rope_parameters", None) or {}
         # (is this config affected, what it is, why it cannot run mixed)
         refusals = [
@@ -4295,23 +4295,6 @@ class Config:
                 (
                     "mixed prefill+decode batching is implemented for "
                     "DeepSeek-V4 only"
-                ),
-            ),
-            # The same predicate `DeepseekV4Attention.forward` routes on: a
-            # TR_HYBRID V4 layer takes its narrow split order on EVERY forward,
-            # captured or not, and that order has no mixed form -- it hands the
-            # merged carrier to the paged prefill kernel whole, which then fails
-            # on the segment index arrays only the per-segment metadata
-            # carries. Only the FULL path (`forward_impl`) splits a mixed batch.
-            (
-                family == Family.V4
-                and cg_mode is not None
-                and cg_mode.uses_tr_hybrid(),
-                f"--cudagraph-mode {getattr(cg_mode, 'name', cg_mode)} on DeepSeek-V4",
-                (
-                    "a TR_HYBRID V4 layer runs its narrow split order on every "
-                    "forward, which has no mixed form; use FULL (the CLI default), "
-                    "FULL_DECODE_ONLY or NONE"
                 ),
             ),
             # Speculative decoding runs mixed only as V4 + DSpark: a prefill row

@@ -25,6 +25,65 @@ def modules():
         )
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_run_model_pads_builder_positions_only_for_the_target(
+    monkeypatch, modules, mixed
+):
+    runner_module = modules.runner
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(prefill_context_parallel_size=1)
+    runner.sp_mega_moe = None
+    runner.use_mrope = False
+    runner._detailed_label_suffix = lambda batch: ""
+    runner._dynamic_chunking = runner_module.DynamicChunkingWorker(runner)
+    ids = torch.tensor([4, 5, 6, -1])
+    runner.forward_vars = {
+        "input_ids": SimpleNamespace(gpu=ids),
+        "positions": SimpleNamespace(gpu=torch.full((4,), -99)),
+    }
+    positions = torch.tensor([0, 1, 87])  # one prompt and a running decode
+    batch = SimpleNamespace(
+        is_mixed=mixed,
+        is_dummy_run=False,
+        total_tokens_num=3,
+        context_lens=np.array([2, 88]),
+        produces_output=lambda: True,
+    )
+    mode = SimpleNamespace(
+        use_cudagraph=False,
+        pcp_groups=None,
+        scheduled_tokens=3,
+        running_tokens=4,
+        sync=SimpleNamespace(prefill_across_dp=(True,)),
+        assert_shape_contract=lambda *_: None,
+    )
+    ctx = SimpleNamespace(
+        context=SimpleNamespace(
+            scheduled_bs=2,
+            running_bs=2,
+            is_prefill=True,
+            positions=positions,
+            forward_mode=mode,
+        ),
+        attn_metadata=None,
+        ubatch_slices=None,
+    )
+    monkeypatch.setattr(runner_module, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(
+        runner_module, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
+
+    def target(input_ids, model_positions):
+        assert input_ids.tolist() == [4, 5, 6, 0]
+        assert model_positions.tolist() == [0, 1, 87, 0]
+        return model_positions[:, None]
+
+    runner.model = target
+    runner.run_model(ids[:3], batch)
+    assert ctx.context.positions is positions
+    assert positions.tolist() == [0, 1, 87]
+
+
 @pytest.mark.parametrize("sp_rank", [None, 0, 3])
 @pytest.mark.parametrize("mrope", [False, True])
 @pytest.mark.parametrize("dummy", [False, True])
