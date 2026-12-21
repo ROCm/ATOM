@@ -11,19 +11,12 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from atomrl.algorithms.advantage_estimators import _response_mask_from_batch
 from atomrl.algorithms.base_algorithm import BaseAlgorithm
 from atomrl.algorithms.loss_functions import asymmetric_clip_loss, reference_kl_penalty
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.core.types import AlgorithmName
-
-
-def _response_mask(batch: DataProto) -> Tensor | None:
-    if "response_mask" in batch.tensors:
-        return batch.tensors["response_mask"].to(dtype=torch.bool)
-    if "attention_mask" in batch.tensors:
-        return batch.tensors["attention_mask"].to(dtype=torch.bool)
-    return None
 
 
 def _expand_adv_to_tokens(advantages: Tensor, mask: Tensor | None) -> Tensor:
@@ -54,7 +47,7 @@ class GRPOAlgorithm(BaseAlgorithm):
         logp = batch.tensors["log_probs"]
         old_logp = batch.tensors["old_log_probs"]
         adv = batch.tensors["advantages"]
-        mask = _response_mask(batch)
+        mask = _response_mask_from_batch(batch, logp.shape[-1])
         rollout_is_weights = batch.tensors.get("rollout_is_weights")
 
         adv_tok = _expand_adv_to_tokens(adv, mask)
