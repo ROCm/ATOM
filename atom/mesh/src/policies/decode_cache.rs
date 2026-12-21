@@ -400,6 +400,10 @@ impl std::fmt::Debug for CacheLease {
 }
 
 impl CacheLease {
+    pub(crate) fn units(&self) -> &[u64] {
+        &self.units
+    }
+
     pub fn rank(&self) -> Option<usize> {
         self.claimed.map(|(rank, _)| rank)
     }

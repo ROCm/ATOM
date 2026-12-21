@@ -334,6 +334,7 @@ impl GrpcEngine {
                     payload,
                     prefill_load,
                     decode_load,
+                    self.atom_pairs.as_deref().map(|pairs| (pairs, ctx)),
                 )
                 .await
             }
