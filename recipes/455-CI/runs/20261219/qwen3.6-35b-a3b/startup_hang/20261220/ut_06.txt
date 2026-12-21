@@ -1,0 +1,30 @@
+2026-12-20 14:09:19 [ut smoke] launched 4 processes (GPU 1,2 storm; 0,3 control), 1 min
+2026-12-20 14:10:29 [ut smoke] gpu0: 06:10:20 [ut gpu0 control] DONE iterations 676550 memory maps 0
+2026-12-20 14:10:29 [ut smoke] gpu1: 06:10:20 [ut gpu1 storm] DONE iterations 671450 memory maps 36669
+2026-12-20 14:10:29 [ut smoke] gpu2: 06:10:20 [ut gpu2 storm] DONE iterations 672900 memory maps 37688
+2026-12-20 14:10:29 [ut smoke] gpu3: 06:10:20 [ut gpu3 control] DONE iterations 682650 memory maps 0
+2026-12-20 14:10:29 [ut smoke] no hang; container removed
+2026-12-20 14:10:29 [ut smoke] UTDONE
+2026-12-20 14:10:44 [ut storm20] launched 4 processes (GPU 1,2 storm; 0,3 control), 20 min
+2026-12-20 14:17:41 [ut storm20] stopped by hand at 7 min: no hang (GPU 1,2 ~250k memory maps each, GPU 0,3 none; ~4.6M iterations each); moving to the ATOM-op UT
+2026-12-20 14:17:41 [ut storm20] UTDONE
+2026-12-20 14:17:42 [ut prof1] rocprofv3 kernel trace, 40 iterations, args: 
+2026-12-20 14:17:44 [ut prof1] rocprofv3 rc=1: 0 DONE lines; 0 kernel-trace files
+2026-12-20 14:17:44 [ut prof1] UTDONE
+2026-12-20 14:18:13 [ut prof2] rocprofv3 kernel trace, 40 iterations, args: 
+2026-12-20 14:22:49 [ut prof2] rocprofv3 rc=0: 4 DONE lines; 0 kernel-trace files
+2026-12-20 14:22:49 [ut prof2] UTDONE
+2026-12-20 14:23:17 [ut prof3] rocprofv3 kernel trace, 40 iterations, args: 
+2026-12-20 14:27:37 [ut prof3] rocprofv3 rc=0: 4 DONE lines; 4 kernel-trace files
+2026-12-20 14:27:37 [ut prof3] UTDONE
+2026-12-20 14:28:22 [ut atomop_pre_storm] launched torchrun x4, 15 min, args: --with-pre --storm
+2026-12-20 14:50:02 [ut atomop_pre_storm] all 4 ranks DONE at 14:47:18 (843000 iterations each, 900 s, ~32k memory maps each), no HANG; runner stopped by hand (two DONE lines shared one output line, so its count of 4 never matched); container removed
+2026-12-20 14:50:02 [ut atomop_pre_storm] UTDONE
+2026-12-20 15:21:36 [ut gap300_t80] launched torchrun x4, 10 min, args: --tokens 80 --host-gap-us 300
+2026-12-20 15:33:03 [ut gap300_t80] ended by hand after 10 min: iter=710000 a rank (80 tokens, 0-300 us host gaps), 0 HANG; container removed
+2026-12-20 15:33:03 [ut gap300_t80] UTDONE
+2026-12-20 15:33:03 [ut ab_default_t80] launched torchrun x4, 2 min, args: --tokens 80, extra env: none
+2026-12-20 15:38:53 [ut ab_noreclaim_t80] launched torchrun x4, 2 min, args: --tokens 80, extra env: -e HSA_NO_SCRATCH_RECLAIM=1
+2026-12-20 15:44:44 [ut ab_noreclaim_t80] 4 DONE, 0 HANG; last: PROGRESS rank=0 iter=609000 done=608980 it/s=5071.8 maps=0 utc=2026-12-20T07:44:35Z
+2026-12-20 15:44:44 [ut ab_noreclaim_t80] container removed
+2026-12-20 15:44:44 [ut ab_noreclaim_t80] UTDONE

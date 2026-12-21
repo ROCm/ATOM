@@ -710,7 +710,7 @@ MLPerf Endpoints 官方支持的就是 Qwen3.6-35B-A3B。2026-12-04 之前 455-C
 ```bash
 export HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 AITER_LOG_LEVEL=WARNING HF_HUB_OFFLINE=1 PYTHONFAULTHANDLER=1
 export MORI_AMD_SMI_PATH=/opt/rocm/lib/libamd_smi.so.27 MORI_GPU_ARCHS=gfx1250 FLYDSL_GPU_ARCH=gfx1250
-export HIP_FORCE_DEV_KERNARG=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1
+export HIP_FORCE_DEV_KERNARG=1 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1 HSA_NO_SCRATCH_RECLAIM=1
 export TRITON_CACHE_AUTOTUNING=1 ATOM_GC_THRESHOLD=20000,50,50 AITER_CUSTOM_AR_MAX_SIZE=0
 export ATOM_DISABLE_MORI_EP=1
 export ATOM_GDN_STATE_MIDSTEP=1 ATOM_PA_FLYDSL=1
@@ -730,13 +730,15 @@ python3 -u -m atom.entrypoints.openai_server --model /models/Qwen3.6-35B-A3B-MXF
 
 `--enable-dp-attention` 把 `-tp 4` 改成 4 个 DP rank，`--max-num-seqs` 是每个 rank 的上限：c64 平均每个 rank 16 个。
 
+**2026-12-21 加 `HSA_NO_SCRATCH_RECLAIM=1`**：不加时 ROCr 每次 NCCL kernel（每个线程要 3600 B scratch）用完就释放 scratch、下一次再申请，冷启动的第一次 forward 里偶发某个 XCC 漏读一个 AQL 包，server 卡在 warmup（e15-06，20261219 镜像：13 次冷启动卡 6 次）。加上后 12 次冷启动 0 次卡，decode ITL p50 降 28%（c4 13.13 → 9.44 ms），GSM8K 不变（4 次对照），代价是每卡多占约 2 GB 显存（KV 少 0.65%）。根因在 ROCr / CP 固件，这只是绕过。数据见 [startup_hang_20261220.md](455-CI/runs/20261219/qwen3.6-35b-a3b/startup_hang_20261220.md)。其他模型还没测，没有加。
+
 **2026-12-07 去掉 `--block-size 128`**，用默认的 16，DP4 不变。main 上 block 128 有两个问题（[repro](455-CI/runs/20261205/qwen3.6-35b-a3b/repro.md)）：
 - 不开 unified attention 时输出乱码（GSM8K 约 0.01）：attention 的 page 是 16，调度器的 block 要换算成多个 page，这条路径对这个模型算错，TP1 也复现，还没修。
 - 开 `ATOM_USE_UNIFIED_ATTN=1` 时，空闲 DP rank 的 dummy step 以 0 个序列调用 unified attention，gfx1250 的 split rebalance reduce 读 `seqused_k[-1]`，GPU 访存越界。修复：[ROCm/ATOM#4275](https://github.com/ROCm/ATOM/pull/4275)（空闲 rank 不调用，2026-12-08 合入）；[ROCm/aiter#9359](https://github.com/ROCm/aiter/pull/9359) 已关闭，修复统一放在调用方，同 [ROCm/ATOM#4025](https://github.com/ROCm/ATOM/pull/4025)。挂上 #4275 后 DP4 + block 128 + unified attention + bf16 KV 的 GSM8K 是 0.8696 / 0.9401。main 的 unified attention 读不了逐 token 缩放的 FP8 KV，所以这条路要用 bf16 KV。
 
 这条命令（默认 block，FP8 KV + aiter#9220）测过 GSM8K 0.8840 / 0.9431（2026-12-07，e15-07，Qwen3.6-35B-A3B-BF16-MXFP4 权重，`max_gen_toks=2048`）。CI 镜像带上 #4275 后，再看是否改回 block 128 + `ATOM_USE_UNIFIED_ATTN=1`（这条路在 main 上只能用 bf16 KV）。
 
-DP4 启动偶尔卡在 warmup（2026-12-05 e15-06 一次，2026-12-07 e15-07 一次；e15-07 上另外 8 次冷启动都正常）：一个 rank 的主队列停在 NCCL 前的一个 AMD vendor 包上，其余 rank 在 collective 里等它。按 §3.7 处理：卡住时停掉重跑。
+2026-12-21 之前（不加 `HSA_NO_SCRATCH_RECLAIM=1`）DP4 启动偶尔卡在 warmup（2026-12-05 e15-06 一次，2026-12-07 e15-07 一次；e15-07 上另外 8 次冷启动都正常）：一个 rank 的主队列停在 NCCL 前的一个 AMD vendor 包上，其余 rank 在 collective 里等它。原因和现在的设置见上面「2026-12-21 加 `HSA_NO_SCRATCH_RECLAIM=1`」一段；万一还卡住，按 §3.7 停掉重跑。
 
 2026-12-05 第一次在 main 上跑时改了两处：加 `ATOM_PA_FLYDSL=1`，去掉镜像脚本里的 `ATOM_USE_UNIFIED_ATTN=1`。main 上 FP8 KV cache 带逐 token 的缩放，unified attention 不支持，gfx1250 上 decode 只能走 FlyDSL paged attention；而 `ATOM_USE_UNIFIED_ATTN=1` 会让 decode 留在 unified attention 上（`attention_mha.py` 的 `_flydsl_may_take_decode`）。两处不改，server 启动时都会退出：`NotImplementedError: layer 3 cannot decode its per-token FP8 KV cache on this GPU: set ATOM_PA_FLYDSL=1` / `FlyDSL paged decode did not take this call`, `unified_attention cannot carry per-token KV scales, and there is no gluon fallback`。
 
