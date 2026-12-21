@@ -61,10 +61,10 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
     )
     assert marker
     stub = (
-        "from types import SimpleNamespace\\n"
-        "from transformers import AutoConfig\\n"
+        "from types import SimpleNamespace\n"
+        "from transformers import AutoConfig\n"
         "AutoConfig.from_pretrained = lambda *a, **kw: "
-        "SimpleNamespace(model_type='deepseek_v4', num_hidden_layers=4, hidden_size=3)\\n"
+        "SimpleNamespace(model_type='deepseek_v4', num_hidden_layers=4, hidden_size=3)\n"
     )
     proc = subprocess.run(
         [
