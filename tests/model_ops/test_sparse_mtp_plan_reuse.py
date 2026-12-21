@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM_MLA_SPARSE_MTP_PLAN_REUSE: the target's sparse MTP verify template stays
 in its buffers while the step's template geometry repeats (TemplatePlans).
 
