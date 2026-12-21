@@ -457,6 +457,9 @@ def init_mega_transport(
     )
     # What it was built with, for _check_same_situ on the layers that follow.
     mega._atom_situ_betas = (situ_beta, situ_linear_beta)
+    # Every layer shares this recipe. Resolve the opt-in once per transport.
+    compact_dispatch, _ = _mega_kinds(mega)
+    mega._atom_round_route_bf16 = _MEGA_ROUND_ROUTE_WEIGHTS_BF16 and compact_dispatch
     # Peer-region stride in the flat symmetric VA. triton_mega_moe needs it to
     # address the combine staging window, and MegaMoE does not keep it.
     #
@@ -495,7 +498,7 @@ def init_mega_transport(
         # The other half of the wire pair: logged together so a mismatch reads.
         os.environ.get("AITER_FORCE_A8W4", "0"),
         per_rank_vmm / (1 << 30),
-        _round_route_weights_bf16(mega),
+        mega._atom_round_route_bf16,
     )
     return mega
 
@@ -825,7 +828,7 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
 
         # MoRI rounded selected weights to BF16. Compact dispatch takes FP32
         # weights, so opt in to that rounding before the usual conversion.
-        if _round_route_weights_bf16(mega):
+        if mega._atom_round_route_bf16:
             topk_weights = topk_weights.to(torch.bfloat16)
         ids = topk_ids.to(torch.int32).contiguous()
         return mega(
@@ -878,10 +881,6 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
                 "this layer's expert-GEMM recipe differs from the one MegaMoE was "
                 f"built with (this layer vs built): {differing}"
             )
-
-
-def _round_route_weights_bf16(mega: Any) -> bool:
-    return _MEGA_ROUND_ROUTE_WEIGHTS_BF16 and _mega_kinds(mega)[0]
 
 
 def _mega_kinds(mega: Any) -> tuple[bool, bool]:

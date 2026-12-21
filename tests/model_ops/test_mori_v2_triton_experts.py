@@ -114,6 +114,7 @@ class Mega:
     def from_recipe(cls, recipe, geometry, communicator, situ_beta, situ_linear_beta):
         mega = cls()
         mega.recipe, mega.geometry, mega.communicator = recipe, geometry, communicator
+        mega.max_tokens_per_rank = geometry.max_tokens_per_rank
         mega.close = communicator.log.call(f"mega{len(cls.built)}.close")
         cls.built.append(mega)
         return mega
@@ -131,6 +132,10 @@ class Manager:
 
 @pytest.fixture(autouse=True)
 def fresh_state(monkeypatch):
+    return _transport_state(monkeypatch, mv2)
+
+
+def _transport_state(monkeypatch, module):
     log = Log()
     own = []
     gathered = []
@@ -145,24 +150,26 @@ def fresh_state(monkeypatch):
         return [value] * WORLD
 
     monkeypatch.setattr(
-        mv2, "Communicator", SimpleNamespace(get_unique_id=lambda: "uid", init=init)
+        module, "Communicator", SimpleNamespace(get_unique_id=lambda: "uid", init=init)
     )
-    monkeypatch.setattr(mv2, "_broadcast_from_ep_group", lambda value, src: value)
-    monkeypatch.setattr(mv2, "_import_mega_recipe", lambda: API)
-    monkeypatch.setattr(mv2, "_import_mega", lambda: Mega)
-    monkeypatch.setattr(mv2, "_gather_from_ep_group", gather)
-    monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {})
-    monkeypatch.setattr(mv2, "_OWN_COMMUNICATORS", [])
-    monkeypatch.setattr(mv2, "_BORROWED_COMMUNICATOR", None)
-    monkeypatch.setattr(mv2, "_SETTINGS_AGREED", False)
+    monkeypatch.setattr(module, "_broadcast_from_ep_group", lambda value, src: value)
+    monkeypatch.setattr(module, "_import_mega_recipe", lambda: API)
+    monkeypatch.setattr(module, "_import_mega", lambda: Mega)
+    monkeypatch.setattr(module, "_gather_from_ep_group", gather)
+    monkeypatch.setattr(module, "_MEGA_TRANSPORTS", {})
+    monkeypatch.setattr(module, "_OWN_COMMUNICATORS", [])
+    monkeypatch.setattr(module, "_BORROWED_COMMUNICATOR", None)
+    monkeypatch.setattr(module, "_SETTINGS_AGREED", False)
     monkeypatch.setattr(Mega, "built", [])
-    return SimpleNamespace(log=log, own=own, gathered=gathered, manager=Manager(log))
+    return SimpleNamespace(
+        module=module, log=log, own=own, gathered=gathered, manager=Manager(log)
+    )
 
 
 def _build(
     state, max_tokens=MAX_TOKENS, situ_beta=None, activation="silu", combine_wire="fp4"
 ):
-    return mv2.init_mega_transport(
+    return state.module.init_mega_transport(
         ep_rank=0,
         ep_size=WORLD,
         ep_src_global_rank=0,
@@ -406,16 +413,17 @@ def test_triton_experts_add_the_shared_output_after_their_combine(monkeypatch):
     assert waited == [ready]
 
 
-def _recording_kernel(monkeypatch, module=mv2, dispatch=DispatchKind.MORI):
+def _recording_kernel(monkeypatch, state):
+    module = state.module
     calls = []
 
-    class CallableMega(SimpleNamespace):
+    class CallableMega(Mega):
         def __call__(self, hidden, weights, ids, **kwargs):
             calls.append((weights, ids, kwargs))
             return hidden
 
-    mega = CallableMega(**vars(_mega(dispatch)))
-    monkeypatch.setattr(module, "_import_mega_recipe", lambda: API)
+    monkeypatch.setattr(module, "_import_mega", lambda: CallableMega)
+    mega = _build(state)
     monkeypatch.setattr(
         module.MoriV2ModularKernel, "_assert_recipe_matches", lambda *_args: None
     )
@@ -428,12 +436,29 @@ def _recording_kernel(monkeypatch, module=mv2, dispatch=DispatchKind.MORI):
     return module.MoriV2ModularKernel(prepare_finalize), calls
 
 
-@pytest.mark.parametrize("dispatch", [DispatchKind.COMPACT, DispatchKind.MORI])
+@pytest.mark.parametrize(
+    "wire,stage1,stage2,dispatch",
+    [
+        ("fp4", "1", "1", DispatchKind.COMPACT),
+        ("fp8", "1", "1", DispatchKind.COMPACT),
+        ("bf16", "1", "1", DispatchKind.MORI),
+        ("fp4", "0", "1", DispatchKind.MORI),
+        ("fp4", "1", "0", DispatchKind.MORI),
+    ],
+)
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "empty"])
-def test_route_rounding_after_topk(monkeypatch, dispatch, enabled, layout):
+def test_route_rounding_after_topk(
+    monkeypatch, wire, stage1, stage2, dispatch, enabled, layout
+):
+    monkeypatch.delenv("MEGA_WIRE", raising=False)
+    monkeypatch.setenv("MEGA_DISPATCH_WIRE", wire)
+    monkeypatch.setenv("ATOM_MEGA_STAGE1_FUSED", stage1)
+    monkeypatch.setenv("ATOM_MEGA_STAGE2_FUSED", stage2)
     module = _with_route_rounding(monkeypatch, enabled)
-    kernel, calls = _recording_kernel(monkeypatch, module, dispatch)
+    state = _transport_state(monkeypatch, module)
+    kernel, calls = _recording_kernel(monkeypatch, state)
+    assert kernel.prepare_finalize.mega.recipe.dispatch is dispatch
     # Two half-way values round to opposite even neighbors in BF16.
     weights = torch.tensor([[0.501953125, 0.505859375], [1.0, 0.0]])
     bf16_values = torch.tensor([[0.5, 0.5078125], [1.0, 0.0]])
@@ -458,9 +483,9 @@ def test_route_rounding_after_topk(monkeypatch, dispatch, enabled, layout):
         assert sent.data_ptr() == weights.data_ptr()
 
 
-def test_megamoe_is_handed_the_shared_output(monkeypatch):
+def test_megamoe_is_handed_the_shared_output(fresh_state, monkeypatch):
     waited = _stream_waits(monkeypatch)
-    kernel, calls = _recording_kernel(monkeypatch)
+    kernel, calls = _recording_kernel(monkeypatch, fresh_state)
     shared, ready = torch.ones(TOKENS, 8), object()
     for kwargs in ({}, {"shared_add": shared, "shared_ready": ready}):
         kernel.forward(
