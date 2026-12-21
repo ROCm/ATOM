@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import dataclasses
 from dataclasses import dataclass
 
 import numpy as np
@@ -24,6 +25,9 @@ class UBatchSlice:
     # The requests its per-request metadata spans: its share of the step's
     # `running_bs` (`cut_decode_ubatches`), or `request_slice`'s.
     running_bs: int | None = None
+
+    num_prefill_tokens: int | None = None
+    num_prefill_seqs: int | None = None
 
     def __post_init__(self):
         if self.scheduled_token_slice is None:
@@ -136,6 +140,12 @@ def prefill_token_halves(tokens: int) -> tuple[int, int] | None:
     return half, tokens - half
 
 
+def mixed_token_halves(total: int, prefill_tokens: int) -> tuple[int, int] | None:
+    """Both children inherit prefill mode, so cut strictly inside prefill."""
+    halves = prefill_token_halves(total)
+    return halves if halves is not None and halves[0] < prefill_tokens else None
+
+
 def cut_prefill_ubatches(
     num_reqs: int,
     num_scheduled_tokens: np.ndarray,
@@ -179,3 +189,60 @@ def cut_prefill_ubatches(
         )
         tok_start = tok_end
     return slices
+
+
+def cut_prefill_batch_ubatches(batch, running_tokens: int):
+    """Cut a non-PCP prefill after the collective decision.
+
+    Ordinary prefill includes DP padding, even a padding-only child. Mixed
+    splits scheduled tokens only and must cut strictly inside prefill.
+    """
+    if batch.is_mixed:
+        slices = split_mixed_token_midpoint(
+            batch.total_seqs_num,
+            batch.total_seqs_num_prefill,
+            batch.total_tokens_num_prefill,
+            batch.num_scheduled_tokens,
+        )
+        if slices is None:
+            raise RuntimeError(
+                "collective TBO decision admitted an invalid mixed split"
+            )
+        return tuple(slices)
+    return cut_prefill_ubatches(
+        batch.total_seqs_num_prefill, batch.num_scheduled_tokens, running_tokens
+    )
+
+
+def split_mixed_token_midpoint(
+    num_reqs: int,
+    num_prefill_seqs: int,
+    num_prefill_tokens: int,
+    num_scheduled_tokens,
+) -> list[UBatchSlice] | None:
+    """Use the ordinary prefill cut over all scheduled tokens, including decode.
+
+    The midpoint must stay inside prefill, so only the last micro-batch has
+    decode rows. The vote uses the same `mixed_token_halves` boundary.
+    Each child records its own prefill rows and tokens for metadata assembly.
+    """
+    toks = np.asarray(num_scheduled_tokens[:num_reqs], dtype=np.int64)
+    halves = mixed_token_halves(int(toks.sum()), num_prefill_tokens)
+    if halves is None:
+        return None
+    slices = cut_prefill_ubatches(num_reqs, toks, int(toks.sum()))
+    if slices is None:
+        return None
+    return [
+        dataclasses.replace(
+            s,
+            # `max(0, ...)` covers a slice that starts past the boundary.
+            num_prefill_tokens=max(
+                0, min(s.token_slice.stop, num_prefill_tokens) - s.token_slice.start
+            ),
+            num_prefill_seqs=max(
+                0, min(s.request_slice.stop, num_prefill_seqs) - s.request_slice.start
+            ),
+        )
+        for s in slices
+    ]
