@@ -186,6 +186,41 @@ class TestCoordinatorNamesTheResumedImage:
         [(op, _units)] = c.store.take_offload_stores(max_inflight=4)
         assert (op.prefix_hash, op.supersedes) == (22, 11)
 
+    @staticmethod
+    def wired_manager(c):
+        bm = BlockManager.__new__(BlockManager)
+        bm.paged_state_checkpoints = c
+        bm.state_offload = StateOffloadIndex(max_cpu_entries=1000)
+        bm.state_offload.note_stored(11)
+        bm._state_loads = []
+        return bm
+
+    @staticmethod
+    def loading_seq(slot):
+        seq = _seq(slot)
+        seq.id = f"req-{slot}"
+        seq.offload_joint = SimpleNamespace(load_hash=-1)
+        return seq
+
+    def test_a_requested_tier_load_names_its_source(self):
+        c = self.coordinator()
+        bm = self.wired_manager(c)
+        seq = self.loading_seq(1)
+        assert bm._request_state_load(seq, 11)
+        self.store_for(c, seq, 22)
+        [(op, _units)] = c.store.take_offload_stores(max_inflight=4)
+        assert (op.prefix_hash, op.supersedes) == (22, 11)
+
+    def test_a_dropped_tier_load_names_nothing(self):
+        c = self.coordinator()
+        bm = self.wired_manager(c)
+        seq = self.loading_seq(1)
+        assert bm._request_state_load(seq, 11)
+        bm._drop_boundary_state(seq)
+        self.store_for(c, seq, 22)
+        [(op, _units)] = c.store.take_offload_stores(max_inflight=4)
+        assert op.supersedes == -1
+
     def test_the_resume_is_forgotten_with_the_request(self):
         c = self.coordinator()
         seq = _seq(1)
@@ -209,7 +244,7 @@ class TestTakeStateStoresRetiresTheGrandparent:
         return bm
 
     def test_chain(self):
-        ix = StateOffloadIndex()
+        ix = StateOffloadIndex(max_cpu_entries=1000)
         for h in (11, 22):
             ix.note_stored(h)
         ix.note_parent(22, 11)
@@ -220,14 +255,14 @@ class TestTakeStateStoresRetiresTheGrandparent:
         assert ix.parent_of(33) == 22
 
     def test_no_grandparent_retires_nothing(self):
-        ix = StateOffloadIndex()
+        ix = StateOffloadIndex(max_cpu_entries=1000)
         ix.note_stored(11)
         op = StateStoreOperationId(22, 1, supersedes=11)
         [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
         assert out.supersedes == -1
 
     def test_a_shared_grandparent_is_kept(self):
-        ix = StateOffloadIndex()
+        ix = StateOffloadIndex(max_cpu_entries=1000)
         for h in (11, 22):
             ix.note_stored(h)
         ix.note_parent(22, 11)
@@ -239,7 +274,7 @@ class TestTakeStateStoresRetiresTheGrandparent:
         assert out.supersedes == -1
 
     def test_a_grandparent_being_loaded_is_kept(self):
-        ix = StateOffloadIndex()
+        ix = StateOffloadIndex(max_cpu_entries=1000)
         for h in (11, 22):
             ix.note_stored(h)
         ix.note_parent(22, 11)
@@ -249,7 +284,7 @@ class TestTakeStateStoresRetiresTheGrandparent:
         assert out.supersedes == -1
 
     def test_a_grandparent_restored_from_hbm_twice_is_kept(self):
-        ix = StateOffloadIndex()
+        ix = StateOffloadIndex(max_cpu_entries=1000)
         for h in (11, 22):
             ix.note_stored(h)
         ix.note_parent(22, 11)
@@ -258,6 +293,28 @@ class TestTakeStateStoresRetiresTheGrandparent:
         op = StateStoreOperationId(33, 1, supersedes=22)
         [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
         assert out.supersedes == -1
+
+    def test_an_uncapped_index_retires_nothing(self):
+        ix = StateOffloadIndex()  # the Mooncake Store's: no cap
+        for h in (11, 22):
+            ix.note_stored(h)
+        ix.note_parent(22, 11)
+        op = StateStoreOperationId(33, 1, supersedes=22)
+        [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
+        assert out.supersedes == -1 and ix.parent_of(33) == -1
+
+    def test_settle_rewarms_an_image_it_refuses_to_demote(self):
+        ix = StateOffloadIndex(max_cpu_entries=1000, verified_for_s=1.0)
+        ix.note_stored(11)
+        ix.on_restore(11)
+        ix.on_restore(11)  # shared after the hint was handed out
+        bm = BlockManager.__new__(BlockManager)
+        bm.state_offload = ix
+        bm.paged_state_checkpoints = None
+        ix.stores_attempted += 1
+        bm.settle_state_store(StateStoreOperationId(33, 1, supersedes=11), ok=True)
+        assert ix.superseded_demoted == 0 and ix.superseded_rewarmed == 1
+        assert 11 in ix.take_touches()
 
     def test_a_disown_forgets_the_tier_resume(self):
         forgotten = []
@@ -290,7 +347,7 @@ class TestTakeStateStoresRetiresTheGrandparent:
         assert ix.hashes == {5, 33, 44}
 
     def test_an_image_being_loaded_is_not_demoted(self):
-        ix = StateOffloadIndex()
+        ix = StateOffloadIndex(max_cpu_entries=1000)
         ix.note_stored(11)
         assert ix.request_load("r", 11)
         assert not ix.demote(11)

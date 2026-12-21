@@ -93,6 +93,11 @@ class StateOffloadIndex:
         # `_hash_cap` plus in-flight stores: trimmed with the hash).
         self._parent: dict[int, int] = {}
         self.superseded_demoted = 0
+        self.superseded_rewarmed = 0
+        # Superseded images are retired only on a capped (LMCache) tier, whose
+        # codec evicts in this index's order. The Mooncake Store evicts on its
+        # own and has its own policy (`SupersededImages`).
+        self.retires_superseded = max_cpu_entries is not None and max_cpu_entries > 0
         # req_id -> hash, for loads offered and not yet settled. Keyed by
         # request because that is what comes back, on the same
         # `finished_loading`/`failed_loading` channel a KV load uses.
@@ -215,6 +220,18 @@ class StateOffloadIndex:
             return False
         self._hash_lru.move_to_end(h, last=False)
         self.superseded_demoted += 1
+        return True
+
+    def rewarm(self, h: int) -> bool:
+        """Undo a worker demote of `h` the engine refused (shared, or being
+        loaded): the worker cannot see HBM restores, so its hint may have
+        retired an image this index keeps. A touch moves it back to the warm
+        end of the codec's order; without hit refresh nothing carries it."""
+        h = int(h)
+        if h not in self.hashes or not self.refresh_hits:
+            return False
+        self._touch_wanted.add(h)
+        self.superseded_rewarmed += 1
         return True
 
     def _drop_touch_state(self, h: int) -> None:
@@ -465,6 +482,8 @@ class StateOffloadIndex:
             "hashes_evicted": self.hashes_evicted,
             # Images demoted because a newer image of the same session landed.
             "superseded_demoted": self.superseded_demoted,
+            # Refused at settle after the worker demoted it: touched back.
+            "superseded_rewarmed": self.superseded_rewarmed,
             # Hit refresh. `touch_misses`: images a touch found gone, which
             # left the index (one a load was already offered on also counts in
             # `loads_failed`). `loads_deferred_for_verify`: admission passes

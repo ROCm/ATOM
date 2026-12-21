@@ -2620,7 +2620,7 @@ class BlockManager:
         for op, units in out:
             parent = int(op.supersedes)
             retire = -1
-            if parent >= 0:
+            if parent >= 0 and index.retires_superseded:
                 index.note_parent(int(op.prefix_hash), parent)
                 retire = index.parent_of(parent)
                 if (
@@ -2683,11 +2683,17 @@ class BlockManager:
         if ok:
             self.state_offload.stores_completed += 1
             self.state_offload.note_stored(int(op.prefix_hash))
-            # After indexing, as the worker codec demotes after its put: the
-            # next eviction takes the retired image, in the same order on both.
+            # After indexing, as the worker codec demotes after its put, so
+            # both evict the retired image next. The worker cannot see HBM
+            # restores: an image this index refuses to demote (shared, or being
+            # loaded) is touched back to the warm end of the codec's order.
             superseded = int(op.supersedes)
-            if superseded >= 0 and superseded != int(op.prefix_hash):
-                self.state_offload.demote(superseded)
+            if (
+                superseded >= 0
+                and superseded != int(op.prefix_hash)
+                and not self.state_offload.demote(superseded)
+            ):
+                self.state_offload.rewarm(superseded)
         elif attempted:
             self.state_offload.stores_failed += 1
         else:
