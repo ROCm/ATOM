@@ -333,6 +333,7 @@ def test_expandable_segments_are_refused(monkeypatch, name):
     "conf,expandable",
     [
         ("expandable_segments:True", True),
+        # ATOM's own leniency: torch takes the spaces but fails on "true".
         ("max_split_size_mb:512, expandable_segments : true", True),
         ("expandable_segments:False", False),
         ("max_split_size_mb:512", False),
@@ -370,6 +371,14 @@ def test_the_allocator_setting_is_read_as_torch_parses_it(
                 "PYTORCH_ALLOC_CONF": "expandable_segments:False",
             },
             True,
+        ),
+        # A name set to nothing is still the first one set.
+        (
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "",
+                "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
         ),
         # In it, the last option wins.
         (

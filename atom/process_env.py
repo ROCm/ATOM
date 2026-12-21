@@ -59,8 +59,9 @@ _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
 # (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
 # The caching allocator's settings, under every name torch reads them by, in
-# the order it tries them: it parses only the first one set (torch 2.10, c10
-# `AcceleratorAllocatorConfig`), on ROCm too.
+# the order it tries them: it parses only the first one set, even an empty
+# one, on ROCm too (c10 `AcceleratorAllocatorConfig`, torch 2.10 and later;
+# 2.9 tried PYTORCH_ALLOC_CONF first).
 ALLOC_CONF_ENVS = (
     "PYTORCH_CUDA_ALLOC_CONF",
     "PYTORCH_HIP_ALLOC_CONF",
@@ -70,9 +71,10 @@ ALLOC_CONF_ENVS = (
 
 def expandable_segments() -> bool:
     """Whether the caching allocator maps expandable segments: memory no CUDA
-    IPC handle exports. Read as torch reads it: the first name set, and in it
-    the last ``expandable_segments`` option. Spaces around a key or value are
-    tolerated."""
+    IPC handle exports. The option torch takes: the first name set, and in it
+    the last ``expandable_segments`` option. Spaces and the value's case are
+    tolerated, where torch accepts only ``True`` / ``False`` and fails on
+    anything else."""
     conf = next((os.environ[n] for n in ALLOC_CONF_ENVS if n in os.environ), "")
     on = False
     for option in conf.split(","):
