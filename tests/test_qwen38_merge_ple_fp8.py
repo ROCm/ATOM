@@ -28,8 +28,9 @@ def _write(root: Path, files: dict, config: dict) -> None:
     for file, tensors in files.items():
         save_file(tensors, str(root / file), metadata={"format": "pt"})
         weight_map.update(dict.fromkeys(tensors, file))
+    metadata = {"total_size": 1, "note": "kept"}
     (root / tool.INDEX).write_text(
-        json.dumps({"metadata": {}, "weight_map": weight_map})
+        json.dumps({"metadata": metadata, "weight_map": weight_map})
     )
     (root / "config.json").write_text(json.dumps(config))
     (root / "tokenizer.json").write_text("{}")
@@ -92,8 +93,10 @@ def _load(out: Path) -> dict:
     return tensors
 
 
-def test_merge_takes_only_the_fp8_table(checkpoints):
+def test_merge_takes_only_the_fp8_table(checkpoints, monkeypatch):
     base, src, out, other, fp8 = checkpoints
+    # 3 shards and the scale over two output files
+    monkeypatch.setattr(tool, "SHARDS_PER_FILE", 2)
     assert (
         tool.main(["--base", str(base), "--fp8-source", str(src), "--out", str(out)])
         == 0
@@ -110,6 +113,15 @@ def test_merge_takes_only_the_fp8_table(checkpoints):
     assert not os.path.islink(out / "c.safetensors")
     assert os.path.samefile(out / "c.safetensors", base / "c.safetensors")
     assert not (out / "b.safetensors").exists()
+    index = json.loads((out / tool.INDEX).read_text())
+    assert sorted(set(index["weight_map"].values())) == [
+        "a-nople.safetensors",
+        "c.safetensors",
+        "ple-fp8-000.safetensors",
+        "ple-fp8-001.safetensors",
+    ]
+    # the base's total_size no longer holds; the rest of its metadata is kept
+    assert index["metadata"] == {"note": "kept"}
     assert (out / "tokenizer.json").exists()
     config = json.loads((out / "config.json").read_text())
     assert config["ple_embedding_dtype"] == "float8_e4m3fn"
@@ -191,19 +203,21 @@ def test_merge_refuses_non_fp8_rows(checkpoints, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "scale, match",
+    "scales, match",
     [
-        (None, "expected one n-gram weight_scale"),
-        (torch.ones(2), "expected a per-tensor scale"),
+        ({}, "expected one n-gram weight_scale"),
+        (
+            {SCALE: torch.ones(1), f"{P}.shard_0.weight_scale": torch.ones(1)},
+            "expected one n-gram weight_scale",
+        ),
+        ({SCALE: torch.ones(2)}, "expected a per-tensor scale"),
     ],
 )
 def test_merge_refuses_a_scale_that_is_not_per_tensor(
-    checkpoints, tmp_path, scale, match
+    checkpoints, tmp_path, scales, match
 ):
     base, _, out, _, fp8 = checkpoints
-    tensors = dict(zip(SHARDS, fp8))
-    if scale is not None:
-        tensors[SCALE] = scale
+    tensors = {**dict(zip(SHARDS, fp8)), **scales}
     bad = tmp_path / "bad"
     _write(bad, {"z.safetensors": tensors}, {})
     with pytest.raises(ValueError, match=match):

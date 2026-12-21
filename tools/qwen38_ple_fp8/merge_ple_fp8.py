@@ -150,7 +150,15 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
 
     with open(os.path.join(out, INDEX), "w") as f:
         json.dump(
-            {"metadata": base_index.get("metadata", {}), "weight_map": out_map},
+            {
+                # the base's total_size no longer holds
+                "metadata": {
+                    k: v
+                    for k, v in base_index.get("metadata", {}).items()
+                    if k != "total_size"
+                },
+                "weight_map": out_map,
+            },
             f,
             indent=1,
         )
