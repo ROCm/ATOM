@@ -45,8 +45,10 @@ class ReplaySSMRuntime:
             int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
         self.flush_wait: str | None = None
-        # `resolve_replayssm_route`, fixed with the ring like the window.
+        # `resolve_replayssm_route`, fixed with the ring like the window, for
+        # the checkpoint dtype it was resolved with.
         self.route: str | None = None
+        self.ckpt_dtype: torch.dtype | None = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
@@ -59,6 +61,7 @@ class ReplaySSMRuntime:
         self.bufs.clear()
         self.flush_wait = None
         self.route = None
+        self.ckpt_dtype = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
@@ -187,6 +190,7 @@ def prepare_layer(
                 ckpt_dtype=temporal.dtype,
                 record_dtype=dtype,
             )
+            _RUNTIME.ckpt_dtype = temporal.dtype
             _RUNTIME.cache_len = cache_len
             _RUNTIME.max_query_len = max_query_len
             _RUNTIME.engaged = True
@@ -206,6 +210,8 @@ def prepare_layer(
             or _RUNTIME.layer_major_bufs[1].shape != (*shape, head_v_dim)
             or _RUNTIME.layer_major_bufs[0].dtype != activation.dtype
             or _RUNTIME.layer_major_bufs[0].device != temporal.device
+            # The route was resolved for this checkpoint dtype.
+            or temporal.dtype != _RUNTIME.ckpt_dtype
         ):
             raise RuntimeError(
                 "ReplaySSM verify window or ring layout changed after allocation."

@@ -2,6 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Selector policy boundaries; these CPU cases do not measure GPU performance."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from aiter_stub import atom_under_stubs
@@ -195,6 +197,59 @@ def test_explicit_routes_pass_through(replay, monkeypatch, route):
 def test_unknown_route_is_rejected(replay, monkeypatch):
     with pytest.raises(ValueError, match="unknown replayssm route"):
         _route(replay, monkeypatch, route="fast")
+
+
+@pytest.mark.parametrize(
+    ("gfx", "model_type", "tp", "expected"),
+    [
+        ("gfx950", "qwen4_exp", 1, "mm"),
+        ("gfx942", "qwen4_exp", 1, "auto"),
+        ("gfx950", "qwen4_exp", 2, "auto"),  # 24 v-heads per rank
+        ("gfx950", "kimi_linear", 1, "auto"),
+    ],
+)
+def test_native_record_pool_resolves_the_route(
+    monkeypatch, gfx, model_type, tp, expected
+):
+    """The native GDN builder fixes the route when it allocates the record
+    pool, from the pool's checkpoint dtype and the per-rank head count."""
+    monkeypatch.delenv("ATOM_REPLAYSSM_ROUTE", raising=False)
+    with atom_under_stubs() as load:
+        gdn = load("atom.model_ops.attentions.gdn_attn")
+        replay = load("atom.model_ops.fla_ops.replayssm")
+        monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+        monkeypatch.setattr(gdn, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
+        monkeypatch.setattr(gdn, "replayssm_flush_wait", lambda: "wait")
+        zeros = torch.zeros
+        monkeypatch.setattr(
+            torch, "zeros", lambda *a, device=None, **kw: zeros(*a, **kw)
+        )
+        builder = object.__new__(gdn.GDNAttentionMetadataBuilder)
+        builder.replayssm_route = "auto"
+        builder.replayssm_max_query_len = 4
+        builder.model_runner = SimpleNamespace(
+            config=SimpleNamespace(
+                torch_dtype=torch.bfloat16,
+                hf_config=SimpleNamespace(
+                    model_type=model_type,
+                    linear_num_value_heads=48,
+                    linear_key_head_dim=128,
+                    linear_value_head_dim=128,
+                ),
+            )
+        )
+        hv = 48 // tp
+        builder._state_shape_for_runner = lambda: ((3, 8), (hv, 128, 128))
+        builder._state_dtypes = lambda: (torch.bfloat16, torch.float32)
+        builder.num_state_layers = lambda: 1
+        builder._replayssm_buffer_shapes = lambda: (
+            (hv, 8, 128),
+            (hv, 8, 128),
+            (hv, 8),
+        )
+        builder._assert_checkpoint_geometry_still_holds = lambda: None
+        builder.allocate_per_req_cache({gdn.STATE_SLOT_CLASS: 2})
+        assert builder.replayssm_route == expected
 
 
 @pytest.fixture

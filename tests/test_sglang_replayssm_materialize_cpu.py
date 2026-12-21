@@ -197,6 +197,22 @@ def test_cached_pool_still_rejects_changed_call_contract(
         plugin.prepare_layer(17, pool, activation=torch.empty(1, dtype=dtype), **kwargs)
 
 
+def test_replacement_checkpoint_dtype_is_revalidated(routing, plugin):
+    # The verify route is resolved once for the checkpoint dtype (an fp32
+    # checkpoint can pick the matrix kernel); a same-shape BF16 replacement
+    # must not keep that route.
+    pool = Pool()
+    prepare(plugin, pool)
+    original = pool.mamba_pool.mamba_cache.temporal
+    assert plugin.replay_runtime().ckpt_dtype == torch.float32
+    pool.mamba_pool.mamba_cache.temporal = original.to(torch.bfloat16)
+    with pytest.raises(RuntimeError, match="layout changed"):
+        prepare(plugin, pool)
+    assert plugin.replay_runtime().checked_temporal is original
+    plugin.reset_replay_runtime_for_tests()
+    assert plugin.replay_runtime().ckpt_dtype is None
+
+
 def test_replacement_device_is_revalidated(routing, plugin):
     pool = Pool()
     prepare(plugin, pool)
