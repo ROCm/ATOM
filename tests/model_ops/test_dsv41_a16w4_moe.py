@@ -28,8 +28,8 @@ TEST_ROOT = str(Path(__file__).resolve().parents[1])
 if TEST_ROOT not in sys.path:
     sys.path.insert(0, TEST_ROOT)
 
-from aiter_stub import ActivationType, QuantType, atom_under_stubs  # noqa: E402
-from conftest import atom_config_double  # noqa: E402
+from aiter_stub import ActivationType, QuantType, atom_under_stubs
+from conftest import atom_config_double
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
