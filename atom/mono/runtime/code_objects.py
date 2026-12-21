@@ -4,7 +4,9 @@
 """A compiled launcher's code objects: the ELF objects of the binary a
 launcher compiled last, read through FlyDSL's MLIR bindings, and what is read
 from them per launcher -- its kernels' names and resources, its scratch, the
-mono build gate's verdict (``build_gate``'s, on these objects).
+mono build gate's verdict (``build_gate``'s, on these objects) -- and the
+CTAs a compute unit holds of its launch (HIP's occupancy,
+``compiled_ctas_per_cu``).
 
 ``launcher_code_objects``: every object of the binary a launcher compiled
 last (``compiled_artifact``: the artifact FlyDSL records for its last compile
@@ -17,6 +19,10 @@ The host-only side (``compile``'s and ``build_gate``'s ELF readers,
 FlyDSL.
 """
 
+import functools
+
+import torch
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu
 
@@ -24,6 +30,7 @@ from atom.mono.runtime import kernels
 from atom.mono.runtime.build_gate import GateRefused, elf_refusal
 from atom.mono.runtime.compile import (
     compile_kernels,
+    compile_only,
     kernel_name,
     kernel_resources,
     scratch_bytes,
@@ -94,6 +101,38 @@ def launcher_resources(launcher) -> list[dict]:
     last compile: what this process runs, unlike FlyDSL's disk cache, whose
     entries do not say which source tree built them."""
     return [kernel_resources(elf) for elf in launcher_code_objects(launcher)]
+
+
+@functools.cache
+def compute_units(device_index: int) -> int:
+    """The compute units of device ``device_index``."""
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def compiled_ctas_per_cu(launcher) -> int:
+    """CTAs of a ``launcher``'s last compile a compute unit of this GPU holds
+    at once: HIP's occupancy of its one kernel launch, at that launch's block
+    size and dynamic LDS (FlyDSL's ``max_blocks_per_cu``), so the device's
+    own allocation rules -- LDS and VGPR granules, SGPRs, wave slots --
+    decide it, not a model of them. Needs the GPU; raises where HIP admits
+    none."""
+    return compiled_artifact(launcher).max_blocks_per_cu()
+
+
+#: `launcher_ctas_per_cu`'s, by launcher.
+_CTAS_PER_CU: dict = {}
+
+
+def launcher_ctas_per_cu(launcher, args) -> int:
+    """``compiled_ctas_per_cu`` of ``launcher``'s build, for a launch that
+    sizes its grid by it: the first time compiled without a launch (``args``
+    the launcher's, the stream last, through aiter's ``_run_compiled`` as it
+    launches), then its launch's occupancy queried."""
+    if launcher not in _CTAS_PER_CU:
+        with compile_only():
+            _run_compiled(launcher, *args)
+        _CTAS_PER_CU[launcher] = compiled_ctas_per_cu(launcher)
+    return _CTAS_PER_CU[launcher]
 
 
 def launcher_refusal(launcher, abi) -> str | None:

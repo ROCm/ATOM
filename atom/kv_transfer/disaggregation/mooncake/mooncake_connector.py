@@ -2632,17 +2632,18 @@ class MooncakeConnector(KVConnectorBase):
                         [MSG_WRITE_REQUEST, stage_requests.get(stage, write_request)],
                     )
                 )
-                logger.debug(
-                    "[CONSUMER] write_request queued for req %s (transfer_id=%s) "
-                    "to stage %d/%d at %s, off=%d, dst_block_ids=%s",
-                    req_id,
-                    meta.transfer_id,
-                    stage,
-                    remote_pp_size,
-                    remote_addr,
-                    off,
-                    dst_block_ids[:10],
-                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "[CONSUMER] write_request queued for req %s (transfer_id=%s) "
+                        "to stage %d/%d at %s, off=%d, dst_block_ids=%s",
+                        req_id,
+                        meta.transfer_id,
+                        stage,
+                        remote_pp_size,
+                        remote_addr,
+                        off,
+                        dst_block_ids[:10],
+                    )
             # Per request, not after the loop: the next request may block in
             # `_staging_slots.acquire()` until a transfer already prepared here
             # completes and frees its row, which needs its write request out.
@@ -4819,15 +4820,16 @@ class MooncakeConnector(KVConnectorBase):
             slot_dst.append(consumer_staging_addr)
             slot_sizes.append(self._staging_slot_bytes)
 
-        logger.debug(
-            "[PRODUCER] slot RDMA: req=%s, %d entries, "
-            "src_slot=%d → dst_slot=%d, total_bytes=%d",
-            req_id,
-            len(slot_src),
-            src_slot,
-            dst_slot,
-            sum(slot_sizes),
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "[PRODUCER] slot RDMA: req=%s, %d entries, "
+                "src_slot=%d → dst_slot=%d, total_bytes=%d",
+                req_id,
+                len(slot_src),
+                src_slot,
+                dst_slot,
+                sum(slot_sizes),
+            )
 
         slot_ok = self._rdma_write(
             target,

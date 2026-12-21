@@ -546,6 +546,16 @@ reverse).
   prompt and floored to a chunk, is below `OFFLOAD_MIN_LOAD_TOKENS` -- is not
   looked up at all; its saves then cannot skip chunks the Store already holds,
   and a put of those returns at once without a transfer.
+  With `ATOM_STORE_COEVICT_ORPHANS=1` (opt-in, default off) the lookup asks
+  every chunk key with the lease-free `batch_probe_key` instead, computes the
+  hit the same way, and then leases only every rank's chunks `[0, hit)` (and
+  the state images) with `batch_is_exist`; a key no pool answered in either
+  pass leaves the lookup `None`. When some rank truncated the hit and every
+  pool answered, the objects of chunks past the hit -- which no prompt can
+  load -- are removed (non-force, on a background worker) once that hole was
+  seen at least 35 s earlier by lookups at most 70 s apart; a hole found
+  present again starts over. It needs the `batch_probe_key` and
+  `batch_remove` bindings of the Mooncake build the images pin.
 - With per-NIC pools the scheduler cannot tell which pool a rank writes to, so
   it asks every pool for every key, concurrently: a key is present if any pool
   holds it, and absent if a pool answered and none holds it, so a pool that
@@ -559,7 +569,15 @@ reverse).
   per prefix, never with another layout's bytes. Asking each rank's own pool
   needs the workers' NIC placement in the scheduler (a follow-up).
 - `batch_is_exist` gives each present key a 10 s read lease (master default),
-  and only the lease keeps it from eviction. A request that waits for KV
+  and only the lease keeps it from eviction; ATOM itself removes objects only
+  with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
+  and the state tier's retired images (`ATOM_STORE_STATE_DROP_SUPERSEDED`: a
+  state image a request resumed from, once its newer image is fresh in the
+  Store and no other request of this engine resumed from it; every holding
+  worker removes its part, non-force). The use counts are this engine's own, so
+  the switch is off with more than one DP rank; several servers of the same
+  model and layout on one Store master share the namespace too, and nothing
+  detects that. A request that waits for KV
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
@@ -1559,17 +1577,22 @@ keyed per chunk; it needs to know nothing about `x`, heads, or paging.
 - **block** — one slot on a segment's dim 0: `segment[block_id]`, a contiguous byte
   run. `bytes_per_block` = Σ `seg_block_bytes` over all segments (one block across
   every layer/tensor).
-- **MemoryObj** — LMCache's storage unit for one chunk. Here it is **not** a typed
-  KV tensor but a flat, contiguous `uint8` blob of `nblocks × bytes_per_block`
-  bytes (`nblocks = chunk_size / block_size`). The honest `MemoryFormat` for raw
-  bytes would be `BINARY`, but LMCache's LocalCPU allocator rejects `BINARY` for a
-  normal MemoryObj allocation. So we set `engine.fmt = KV_2LTD` — any format the
-  allocator *accepts* — purely to pass that check; the value is otherwise inert,
-  because `ATOMRawBytesLMCacheMetadata` already overrides `get_shapes`/`get_dtypes`
-  to force a flat `uint8` of exactly this size. The buffer you get is the opaque
-  blob we want regardless of `fmt`. Internally it is **segment-major, then
-  block-major**:
-
+- **MemoryObj** — LMCache's storage unit for one chunk. ATOM stores one opaque
+  `uint8` record with TD shape `(1, nblocks × bytes_per_block)`
+  (`nblocks = ceil(tokens / block_size)`). The singleton axis counts the
+  indivisible record; the trailing axis holds its original bytes. Both raw KV
+  chunks, K3/Qwen state checkpoints and DSV4 AOS1 sidecars use `EC_TD`.
+  This format is supported by both LMCache v0.4.5 and the newer release wheel
+  and selects the pinned-tensor allocator with one record. `BINARY` is rejected by the mixed allocator;
+  `BINARY_BUFFER` selects unpinned byte storage and is not a substitute.
+  `fmt` is **not inert**: LocalCPU cleanup uses its record dimension. Accordingly,
+  `get_num_tokens()` and `clear()` count opaque records for these objects, not
+  covered request tokens. Lookup/retrieve token ranges still come from the token
+  database, and the byte codec flattens each object without changing its payload,
+  size or key. `metadata.py` defines this record once (`opaque_record_shape`,
+  `opaque_record_format`) for every allocation site. `build_lmcache_config()`
+  rejects LMCache's token-sliced P2P/PD modes for this layout.
+  Internally the bytes remain **segment-major, then block-major**:
   ```
   one MemoryObj  (= 1 chunk = nblocks blocks):
     [ L0.K : blk0 blk1 … blk_{n-1} ]   each blk = seg_block_bytes, raw AITER bytes
@@ -1683,8 +1706,8 @@ env var. This per-thread isolation is exactly why load and save never contend.
   servers derive the **same** ZMQ socket path, one per server
   (`server_instance_id`) and DP rank.
 - **`metadata.py`** — `ATOMRawBytesLMCacheMetadata` overrides LMCache's allocation
-  to hand out opaque `uint8` MemoryObjs (`get_shapes` returns
-  `nblocks × bytes_per_block`) and asserts
+  to hand out opaque `uint8` MemoryObjs (`get_shapes` returns the record shape
+  `(1, nblocks × bytes_per_block)`) and asserts
   `chunk_size % virtual_block_size == 0`. The
   dataclasses `LoadSpec` / `SaveSpec` / `LMCacheReqMeta` / `LMCacheOffloadMetadata`
   are the per-request descriptors that travel scheduler → worker each step.
@@ -1704,7 +1727,7 @@ pass our own `metadata` and `gpu_connector` and otherwise let LMCache run.
 | `lmcache.v1.config.LMCacheEngineConfig` | `from_env()` builds config from `LMCACHE_*` (`config.py`) |
 | `lmcache.v1.metadata.LMCacheMetadata` | base metadata, then wrapped (see below) |
 | `lmcache.v1.cache_engine.LMCacheEngineBuilder` | `get_or_create()` builds the engine; we call `engine.store()` / `engine.retrieve()` / `engine.lookup_unpin()` / `post_init()` |
-| `lmcache.v1.memory_management.MemoryFormat` | `KV_2LTD` fed to `engine.fmt` (allocator check) |
+| `lmcache.v1.memory_management.MemoryFormat` | `EC_TD`, fed to `engine.fmt` (one opaque record) |
 | `lmcache.v1.lookup_client.factory.LookupClientFactory` | `create_lookup_server()` (worker) / `create_lookup_client()` (scheduler); client `.lookup()` / `.clear_lookup_status()` |
 
 **Core idea:** LMCache is used as a *storage-orchestration engine*. Chunking, key
@@ -1723,7 +1746,7 @@ LMCache version, these are what to re-check.**
 | **`DenseKVByteCodec`** | *(nothing — new component)* | LMCache has no concept of AITER's paged x-packed byte layout | Owned by `BlockGPUConnector`; does the actual block-byte gather/scatter via Triton |
 | **`DSV4PageSlotCodec`** | *(DSV4-specific component)* | DSV4 PAGE is explicit forward-indexed `block_regions`; SLOT is complete reverse-indexed request state | Selected at DSV4 registration. One codec builds both copy-plan types, but PAGE and SLOT remain separate storage objects with separate cadences |
 | **`DSV4CheckpointCodec` / `DSV4CheckpointStore`** | *(separate request-state checkpoint)* | Request state is one boundary snapshot, not token-chunked PAGE data | AOS1 uses the engine's `StorageManager` directly; it does not replace or fork `LMCacheEngine.store/retrieve` |
-| `engine.fmt = KV_2LTD` + `post_init()` | the format LMCache would pick for allocation | `BINARY` (the honest format for raw bytes) is **rejected** by the LocalCPU allocator; we set an *accepted* format only to pass that check — the real shape is forced by our metadata, so the value is otherwise inert | `_offload_common.py` `build_offload_engine` |
+| `engine.fmt = opaque_record_format()` (`EC_TD`) + `post_init()` | the format LMCache would pick for allocation | Each opaque uint8 blob has shape `(1, nbytes)` so allocator and cleanup share a valid record dimension; token coverage comes from the token database | `_offload_common.py` `build_offload_engine`; the record itself is defined in `metadata.py` |
 | `get_or_create(…, lambda t,s: None, lambda o,s: o)` | LMCache's trailing token-processing / output-transform callbacks | We don't use LMCache's token-shaping hooks — our codec moves raw bytes | Passed as no-op / identity callables |
 | `cfg.lookup_server_worker_ids = [0]` | default: every rank answers lookup, client takes `min()` | At TP>1 a non-rank-0 shard returning 0 would zero out a real hit; rank 0 is made authoritative | `config.py` (see [TP > 1 Notes](#tp--1-notes)) |
 | `cfg.use_gds = False` | LMCache may enable cufile GDS | cufile init hangs without NVMe-GDS hardware here | `config.py` |
@@ -1773,6 +1796,8 @@ Connector-specific tuning (env):
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
+| `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
+| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per
@@ -2019,7 +2044,8 @@ PAGE keys now use a deterministic model-name namespace containing an explicit
 ATOM PAGE layout version plus a config fingerprint. The fingerprint covers
 PAGE mode, KV/index dtype, the actual DSV4 `kv_head_dim` and `index_head_dim`,
 model/compression geometry, block/chunk, TP/DCP, and speculative configuration.
-Version 2 also binds the corrected virtual-DCP block mapping. Scheduler and
+Version 2 also binds the corrected virtual-DCP block mapping. Version 4 stores
+every LMCache object as one opaque `EC_TD` `(1, nbytes)` record. Scheduler and
 workers derive the same namespace; `worker_id` remains the rank-local
 `CacheEngineKey` dimension. Semantic PAGE packing changes must bump
 `PAGE_LAYOUT_VERSION`.
@@ -2175,15 +2201,15 @@ python3 multi-round-qa.py \
 | [`tests/test_dsv4_checkpoint_codec.py`](../../../tests/test_dsv4_checkpoint_codec.py) | AOS1 round trip, deterministic rank-local key, identity checks, and CRC rejection. |
 | [`tests/test_dsv4_checkpoint_format.py`](../../../tests/test_dsv4_checkpoint_format.py), [`tests/test_dsv4_checkpoint_store.py`](../../../tests/test_dsv4_checkpoint_store.py) | Detailed AOS1 framing/corruption validation and LMCache StorageManager ownership. |
 | [`tests/test_dsv4_staging_admission.py`](../../../tests/test_dsv4_staging_admission.py), [`tests/test_dsv4_policy.py`](../../../tests/test_dsv4_policy.py) | Bounded temp-row ownership/quarantine and checkpoint-grid policy. |
-| [`tests/test_dsv4_page_slot_triton.py`](../../../tests/test_dsv4_page_slot_triton.py) | PAGE-then-SLOT launch order on one stream, enqueue-only wrappers, and GPU round trip where available. |
+| [`tests/test_dsv4_page_slot_triton.py`](../../../tests/test_dsv4_page_slot_triton.py) | PAGE-then-SLOT launch order on one stream and enqueue-only wrappers; the GPU round trips are in [`tests/gpu/test_dsv4_page_slot_triton.py`](../../../tests/gpu/test_dsv4_page_slot_triton.py). |
 | [`tests/test_lmcache_offload_config.py`](../../../tests/test_lmcache_offload_config.py) | Stable PAGE namespace derivation, geometry/version separation, and scheduler/worker metadata parity. |
 | [`tests/test_lmcache_offload_v4_page_slot.py`](../../../tests/test_lmcache_offload_v4_page_slot.py) | PAGE-before-SLOT save, PAGE-then-SLOT load, missing/corrupt SLOT, staging exhaustion, and bounded logs. |
 | [`tests/test_lmcache_offload_connector.py`](../../../tests/test_lmcache_offload_connector.py) | Scheduler cadence, session commits, nonzero-HBM guard, exact save generations, and dense regressions. |
 | [`tests/test_kv_aggregator.py`](../../../tests/test_kv_aggregator.py) | TP all-rank completion/failure and cross-generation isolation. |
 | [`tests/test_lmcache_offload_disk_integration.py`](../../../tests/test_lmcache_offload_disk_integration.py) | Real-LMCache local-disk PAGE and AOS1 sidecar round trips; explicit skip without LMCache. |
-| [`tests/test_lmcache_offload_gpu_disk_e2e.py`](../../../tests/test_lmcache_offload_gpu_disk_e2e.py) | Real PAGE-region + full-SLOT GPU `LocalDiskBackend` round trip; explicit prerequisite probes for ROCm/CUDA, LMCache, and Triton. |
+| [`tests/gpu/test_lmcache_offload_gpu_disk_e2e.py`](../../../tests/gpu/test_lmcache_offload_gpu_disk_e2e.py) | Real PAGE-region + full-SLOT GPU `LocalDiskBackend` round trip; skips without LMCache (the GPU suite provides the rest). |
 | [`tests/test_mooncake_store_offload.py`](../../../tests/test_mooncake_store_offload.py) | `mooncake_store` on CPU with a fake Store: settings, keys and namespace, NIC choice on a fake sysfs, lookups (rank minimum, pools, non-answers), request metadata, windowed save/load, failure terminals, slot quarantine, the PP quorum of a failed stage, the startup probe. |
-| [`tests/test_mooncake_store_offload_gpu_e2e.py`](../../../tests/test_mooncake_store_offload_gpu_e2e.py) | Real GPU KV through a running Mooncake Store and back into other blocks; needs a GPU, Triton, `mooncake.store` and `ATOM_TEST_MOONCAKE_STORE_{MASTER,METADATA}`. |
+| [`tests/gpu/test_mooncake_store_offload_gpu_e2e.py`](../../../tests/gpu/test_mooncake_store_offload_gpu_e2e.py) | Real GPU KV through a running Mooncake Store and back into other blocks; needs a GPU, Triton, `mooncake.store` and `ATOM_TEST_MOONCAKE_STORE_{MASTER,METADATA}`. |
 
 ## Known Limitations & Future Work
 

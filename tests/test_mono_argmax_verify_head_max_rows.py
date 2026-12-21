@@ -28,7 +28,7 @@ def bound_rows(monkeypatch):
 
     def bind(weight, bias, norm, tp, max_rows, verifiers, input_ids):
         seen.append(max_rows)
-        return SimpleNamespace(max_rows=max_rows, open_peers=lambda g, r: None)
+        return SimpleNamespace(max_num_tokens=max_rows, open_peers=lambda g, r: None)
 
     monkeypatch.setattr(head.MonoLmHead, "bind", staticmethod(bind))
     monkeypatch.setattr(head, "bind_agreed", lambda bind, cpu_group: bind())
@@ -39,7 +39,7 @@ def bound_rows(monkeypatch):
         monkeypatch.setattr(head, "get_tp_group", lambda: group)
         fallback = SimpleNamespace(
             lm_head=SimpleNamespace(weight=SimpleNamespace(shape=shape), bias=None),
-            verifiers=SimpleNamespace(rq=rq),
+            verifiers=SimpleNamespace(num_tokens_per_req=rq),
             input_ids=None,
         )
         seen.clear()

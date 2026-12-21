@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Muse Spark Open, served text-only (``MuseSparkForConditionalGeneration``).
 
@@ -446,7 +447,11 @@ class MuseSparkTextModel(nn.Module):
 
 
 class MuseSparkLMHead(ParallelLMHead):
-    """fp32 logits (the reference accumulates and softcaps in fp32)."""
+    """fp32 logits (the reference accumulates and softcaps in fp32), laid out
+    as `ParallelLMHead.forward`'s: ``(num_tokens, 1, vocab_size)``."""
+
+    # this forward never takes the DP-sharded head: no bound, no calibration
+    dp_sharded_dispatch = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
@@ -459,7 +464,7 @@ class MuseSparkLMHead(ParallelLMHead):
             logits = tensor_model_parallel_all_gather(
                 logits, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
             )
-        return logits
+        return logits.unsqueeze(1)
 
 
 class _LanguageModelHolder(nn.Module):

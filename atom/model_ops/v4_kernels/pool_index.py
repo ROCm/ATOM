@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The unified V4 pool's row formulas, as Triton device functions.
 
@@ -7,7 +8,7 @@
 kernels address the pool — the two index builders, the ring write, the DSpark
 window gather and the CSA topk translator — and every one of them would
 otherwise carry its own transcription of the same two expressions. They call
-these instead, and `tests/test_pool_index.py` pins them to the Python side, so
+these instead, and `tests/gpu/test_pool_index.py` pins them to the Python side, so
 a layout change has one place to land per side rather than six.
 
 `ring_start` is an ordinary argument and the rest `constexpr`, but nothing here
