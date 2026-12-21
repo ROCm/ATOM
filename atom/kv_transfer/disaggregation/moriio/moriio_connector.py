@@ -2216,8 +2216,10 @@ class MoRIIOConnectorMetadata(ConnectorMetadata):
 
     def __init__(self) -> None:
         super().__init__()
-        # Transfer id -> (live slot, transfer slot), copied by the runner this step.
-        self.state_stages: dict[TransferId, tuple[int, int]] = {}
+        # seq.id -> (live slot, transfer slot), copied by the runner this step.
+        # Keyed by seq.id (`stage_state_for_send`), the same id as
+        # `batch.req_ids` and the runner's `_final_chunk_ready`.
+        self.state_stages: dict[int, tuple[int, int]] = {}
 
 
 class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
@@ -2255,7 +2257,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # the claim is taken in `request_finished` rather than at alloc.
         self._awaiting_send: set[str] = set()
         # Producer: state copies into transfer slots, until the next metadata.
-        self._state_stages: dict[TransferId, tuple[int, int]] = {}
+        # Keyed by seq.id, not a transfer id (`stage_state_for_send`).
+        self._state_stages: dict[int, tuple[int, int]] = {}
         self._has_transfer_slots = config.state_transfer_slots > 0
         if self._has_transfer_slots:
             self.build_connector_meta = self._build_staging_connector_meta
@@ -2318,11 +2321,12 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 local_block_ids=block_ids,
                 kv_transfer_params=req.kv_transfer_params,
             )
-        logger.debug(
-            "Built connector metadata with %d recv requests: %s",
-            len(self._reqs_need_recv),
-            list(self._reqs_need_recv.keys()),
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Built connector metadata with %d recv requests: %s",
+                len(self._reqs_need_recv),
+                list(self._reqs_need_recv.keys()),
+            )
         self._reqs_need_recv.clear()
         return meta
 

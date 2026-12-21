@@ -7,6 +7,7 @@ import pickle
 import queue
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 
 import torch
@@ -21,6 +22,7 @@ from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
 from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.async_proc import AsyncIOProcManager
+from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.disagg_types import BlockAssignment, DisaggMsgType, PrefillDone
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
 from atom.model_engine.dynamic_chunking import (
@@ -50,6 +52,7 @@ from atom.utils import (
     init_exit_handler,
     make_zmq_socket,
     set_process_title,
+    torch_reserved_cap,
 )
 from atom.utils.distributed.utils import (
     stateless_destroy_torch_distributed_process_group,
@@ -133,13 +136,39 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
+def reports_prefill_backlog(config) -> bool:
+    """Whether an engine that steps alone reports its prefill backlog: what
+    `share_cache` routing balances on. A lockstep DP engine reports from
+    `DPEngineCoreProc`'s loop instead."""
+    return (
+        config.parallel_config.data_parallel_size > 1
+        and not dp_lockstep(config)
+        and config.dp_load_balance == "share_cache"
+    )
+
+
+def flush_owed_output(core) -> bool:
+    """A step with nothing to forward while output is still owed
+    (`Scheduler.owes_output`: a request held for its in-flight tokens): take
+    the last step's deferred output from the runner and land it, so the held
+    requests finish (or, on a P/D producer, hand off) now. Local RPC, no
+    collective; under DP the dummy that follows finds nothing owed. Whether
+    it flushed."""
+    if not core.scheduler.owes_output():
+        return False
+    fwd_out = core.runner_mgr.call_func("flush_deferred_output", wait_out=True)
+    core._postprocess((), fwd_out, None)
+    return True
+
+
 class EngineCore:
     # This process's name, for the title and every GC log line. A class
     # attribute because it is per-process state and each engine is spawned into
     # its own interpreter; `_setup_engine_process` is the only writer.
     _process_name = "EngineCore"
     # Whether the engine reports its prefill backlog to the CoreManager
-    # (`share_cache` routing); the data-parallel engine turns it on.
+    # (`share_cache` routing); the data-parallel engine turns it on, and so
+    # does a DP engine that steps alone (`reports_prefill_backlog`).
     _report_backlog = False
     # Objects called around every step: `before_schedule()` ahead of
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
@@ -282,6 +311,10 @@ class EngineCore:
                     f"{self.label}: cudagraph capture{decode_sizes} cost: {cap_cost:.2f} "
                     f"seconds, pool: {pool_bytes / (1 << 30):.2f}GB"
                 )
+            elif config.enforce_eager:
+                # Eager mode has no graph capture to finish startup priming.
+                self.runner_mgr.call_func("warmup_kv_cache", wait_out=True)
+                torch_reserved_cap.warn_unapplied("eager mode captures no CUDA graphs")
             # Fixed once the model is loaded, so asked once.
             unavailable = (
                 ask_what_runners_cannot_take(self.runner_mgr, self.label)
@@ -310,7 +343,7 @@ class EngineCore:
                 ),
             )
             if (
-                config.parallel_config.data_parallel_size == 1
+                not dp_lockstep(config)
                 and config.pipeline_parallel_size == 1
                 and (
                     envs.ATOM_PREFILL_DECODE_INTERVAL > 0
@@ -321,6 +354,8 @@ class EngineCore:
 
         self._dynamic_chunking_enabled = config.enable_dynamic_chunking
         self._dynamic_chunking_poll_countdown = DYNAMIC_CHUNKING_POLL_STEPS
+
+        self._report_backlog = reports_prefill_backlog(config)
 
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
@@ -357,7 +392,7 @@ class EngineCore:
 
         self.scheduler.set_prefill_delayer(
             PrefillDelayer(
-                dp_size=config.parallel_config.data_parallel_size,
+                dp_size=forward_dp_size(config),
                 cpu_group=cpu_group,
                 max_num_batched_tokens=config.max_num_batched_tokens,
                 target_fill=envs.ATOM_PREFILL_DELAYER_TARGET_FILL,
@@ -516,7 +551,7 @@ class EngineCore:
                 from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
                 engine = PPEngineCoreProc(config, input_address, output_address)
-            elif config.parallel_config.data_parallel_size > 1:
+            elif dp_lockstep(config):
                 engine = DPEngineCoreProc(config, input_address, output_address)
             else:
                 engine = EngineCore(config, input_address, output_address)
@@ -561,6 +596,13 @@ class EngineCore:
         waits meanwhile for what its runners do with other engines'."""
         time.sleep(HELD_POLL_S)
 
+    def hold_group_command(self, cmd: str, args: object) -> bool:
+        """Whether this engine takes *cmd* out of the queue itself, to run it together
+        with its peers (or to answer that they gave it up). An engine without peers
+        takes none: every command runs when it is dequeued.
+        """
+        return False
+
     def prepare_weight_sync(self, deadline: float) -> None:
         """Get ready for a weight sync's first update, or raise.
 
@@ -579,7 +621,15 @@ class EngineCore:
         instead (`Scheduler.preempt_running`). When the weights
         change, the KV connector must also drop what it keeps for later
         requests. Raises with the reason, changing nothing that was running.
+
+        Output still owed to a held request is landed first (a held request
+        is not preemptable; landed, it finishes): a request that lands its
+        last token can hand off and start a KV send, which the wait below then
+        covers like any other.
         """
+        scheduler = self.scheduler
+        if scheduler.can_recompute_prompts:
+            flush_owed_output(self)
         if self.has_pending_kv_work():
             logger.info(
                 f"{self.label}: waiting up to "
@@ -590,9 +640,11 @@ class EngineCore:
             if time.monotonic() >= deadline:
                 raise RuntimeError("KV transfers are still in flight")
             self._next_idle_kv_drain = 0.0
+            # No `schedule()` runs here either: a save waiting on a store the
+            # last forward began (`ATOM_SCHED_SAVE_PENDING_CKPT`) needs it READY.
+            self._complete_last_checkpoint_copies()
             self._advance_idle_kv_transfer(dispatch_new=False)
             time.sleep(0.01)
-        scheduler = self.scheduler
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
             raise RuntimeError(
                 f"{type(scheduler).__name__} cannot recompute the requests it "
@@ -662,6 +714,8 @@ class EngineCore:
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if shutdown:
                     break
+                if self._report_backlog:
+                    self._report_prefill_backlog(time.monotonic())
                 if self._is_engine_held():
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
@@ -684,6 +738,12 @@ class EngineCore:
                 else:
                     self.scheduler.engine_stats.note_idle(now)
                     if self.has_pending_kv_work():
+                        # As the DP idle path: the last batch's checkpoint
+                        # copies complete in the next `schedule()`, which an
+                        # idle pass never runs; a store begun there (a save
+                        # `ATOM_SCHED_SAVE_PENDING_CKPT` waits on) would stay
+                        # pending until the next request.
+                        self._complete_last_checkpoint_copies()
                         self._advance_idle_kv_transfer()
                     else:
                         self._wait_for_input()
@@ -767,12 +827,14 @@ class EngineCore:
             self.output_queue.put_nowait(rejected)
 
         if result is None:
+            flush_owed_output(self)
             self._advance_idle_kv_transfer()
             return False
         scheduled_batch, seqs = result
 
         if scheduled_batch is None:
             logger.debug("%s: No sequences to schedule, skipping forward", self.label)
+            flush_owed_output(self)
             self._advance_idle_kv_transfer()
             return False
 
@@ -813,6 +875,8 @@ class EngineCore:
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
+            if flush_owed_output(self):
+                return False
             if self.kv_transfer_enabled and not kv_progress:
                 self._wait_for_kv_progress()
             return False
@@ -906,6 +970,14 @@ class EngineCore:
         self._next_idle_kv_drain = now + KV_IDLE_DRAIN_INTERVAL_S
         self._dispatch_idle_offload_work(dispatch_new=dispatch_new)
         self._poll_kv_transfer_progress()
+
+    def _complete_last_checkpoint_copies(self) -> None:
+        """Complete the PAGE checkpoint copies the last batch issued, which
+        only a `schedule()` completes otherwise (RapidServe's prefill
+        scheduler has no block manager)."""
+        bm = self.scheduler.block_manager
+        if bm is not None:
+            bm.complete_previous_checkpoint_batch()
 
     def _drain_kv_work_at_exit(self) -> None:
         """Give in-flight KV transfers a bounded window to report back.
@@ -1041,7 +1113,7 @@ class EngineCore:
                     return True
                 recv_reqs.append(seq)
         if len(recv_reqs) > 0:
-            logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
+            logger.debug("%s: put %d reqs to scheduler", self.label, len(recv_reqs))
             self.scheduler.extend(recv_reqs)
             self._ingested_seqs += len(recv_reqs)
             if self._ends_new is not None:
@@ -1149,10 +1221,11 @@ class EngineCore:
                         tracing.enqueue_many(reqs, received_at=received_at)
                         for req in reqs:
                             SchedulerMetrics.enqueue(req, received_at=received_at)
-                        req_ids = [req.id for req in reqs]
-                        logger.debug(
-                            f"{self.label}: input get {request_type} {req_ids}"
-                        )
+                        if logger.isEnabledFor(logging.DEBUG):
+                            req_ids = [req.id for req in reqs]
+                            logger.debug(
+                                "%s: input get %s %s", self.label, request_type, req_ids
+                            )
                         self.input_queue.put_nowait(reqs)
                         self._wake_event.set()
                         self._offer_tier_lookups(reqs)
@@ -1255,6 +1328,12 @@ class DPEngineCoreProc(EngineCore):
         self._dp_group_hidden_work = False
         # Reduced by `_sync_dp_state`: some rank of the group has a running decode.
         self.dp_group_decoding = False
+        # The one `dp_sync` utility command this engine holds, as (id, cmd, args), until
+        # every rank of the group holds it (`_sync_dp_state` says when). `_dp_expired_ids`:
+        # recent commands the group found past their deadlines (a late copy of one is
+        # answered with that, not held).
+        self._dp_slot: tuple[int, str, dict] | None = None
+        self._dp_expired_ids: deque[int] = deque(maxlen=64)
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
         """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
@@ -1305,10 +1384,46 @@ class DPEngineCoreProc(EngineCore):
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
 
+    def hold_group_command(self, cmd: str, args: object) -> bool:
+        if not (isinstance(args, dict) and args.get("dp_sync")):
+            return False
+        # Held until every rank of the DP group holds it, then run by all in
+        # the same round (`_sync_dp_state`). One at a time (`CoreManager`), so
+        # a slot suffices: a command it still holds has been given up by its
+        # caller. The id is the same on every engine.
+        dp_id = int(args["request_id"][:15], 16) or 1
+        if dp_id in self._dp_expired_ids:
+            # A late copy of a command the group gave up: not held, and answered as the
+            # ranks that held it answered, so the caller hears from every engine that
+            # nothing ran instead of waiting for this one.
+            self._answer_dp_expired(cmd, args)
+        else:
+            self._dp_slot = (dp_id, cmd, args)
+        return True
+
+    def _answer_dp_expired(self, cmd: str, args: dict) -> None:
+        # Straight to the output queue, with the command's own id: this may run inside
+        # `hold_round`, while the handler of another command is answering.
+        error = TimeoutError(
+            "the DP engines did not all have the dp_sync command by its "
+            "deadline; none of them ran it"
+        )
+        self.output_queue.put_nowait(
+            (
+                "UTILITY_RESPONSE",
+                {
+                    **EngineUtilityHandler._error_reply(cmd, error),
+                    "request_id": args["request_id"],
+                },
+            )
+        )
+
     def hold_round(self) -> None:
         # A peer reads its utility command only after the state sync it is
-        # in, which waits for this rank's.
-        self._sync_dp_state(False, False, True)
+        # in, which waits for this rank's. Pass `ready=False` so this rank
+        # votes `ready_id=0` and no peer in `busy_loop` starts a `dp_sync`
+        # command while this rank cannot execute it.
+        self._sync_dp_state(False, False, True, ready=False)
         super().hold_round()
 
     def busy_loop(self):
@@ -1370,13 +1485,25 @@ class DPEngineCoreProc(EngineCore):
                         local_hidden = (
                             not local_unfinished and not self.scheduler.is_finished()
                         )
-                    global_has_unfinished, global_shutdown, global_held = (
-                        self._sync_dp_state(
-                            local_unfinished, shutdown, local_held, local_hidden
-                        )
+                    (
+                        global_has_unfinished,
+                        global_shutdown,
+                        global_held,
+                        command_due,
+                    ) = self._sync_dp_state(
+                        local_unfinished, shutdown, local_held, local_hidden
                     )
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
+                    if command_due:
+                        # Every rank holds this command: all run it now through
+                        # the normal utility dispatch path, paired, held or not.
+                        # Continue so the next round re-votes with any state
+                        # change the command made.
+                        _, cmd, args = self._dp_slot
+                        self._dp_slot = None
+                        self.utility_handler.dispatch_command(cmd, args, self)
+                        continue
                 else:
                     # The last sync found unfinished work in the group: stay
                     # paired, including a dummy on ranks with no local work.
@@ -1419,7 +1546,7 @@ class DPEngineCoreProc(EngineCore):
                     # so they turn READY (reusable, evictable, storable to the
                     # CPU tier) instead of staying COPYING with their pins
                     # (`BlockManager.complete_previous_checkpoint_batch`).
-                    self.scheduler.block_manager.complete_previous_checkpoint_batch()
+                    self._complete_last_checkpoint_copies()
                     blocked = idle_when_blocked and bool(self.scheduler.waiting)
                     if self.has_pending_kv_work() or blocked:
                         # Local RPCs only. Anything that reaches schedule()
@@ -1504,7 +1631,9 @@ class DPEngineCoreProc(EngineCore):
         local_shutdown: bool = False,
         local_held: bool = False,
         local_hidden: bool = False,
-    ) -> tuple[bool, bool, bool]:
+        *,
+        ready: bool = True,
+    ) -> tuple[bool, bool, bool, bool]:
         """MAX-reduce this rank's flags over the DP group. `local_hidden`
         (ATOM_DP_IDLE_WHEN_BLOCKED: unfinished work the vote left out) is
         reduced too, into `_dp_group_hidden_work`; every rank sends it, so the
@@ -1512,13 +1641,25 @@ class DPEngineCoreProc(EngineCore):
         this rank has a running decode (`Scheduler.has_running_decode`), into
         `dp_group_decoding`: some rank of the group decodes, so anything that
         delays this rank's next forward delays those decodes at the collective
-        too (a step hook reads it). Kept until the next sync."""
+        too (a step hook reads it). Kept until the next sync.
+
+        The held `dp_sync` command rides the same all-reduce as ``(ready_id, -ready_id,
+        expired)`` where ``ready_id`` is the command id if this rank holds it and
+        ``ready`` is True (False in ``hold_round``), else ``0``: it is due (the fourth
+        result) when ``head > 0`` and ``head == -neg_head``, i.e. every rank is ready
+        with the same command. ``expired`` is the id of a command past its deadline on
+        this rank's clock; the reduced value is the group's verdict, read alike by
+        every rank, so the command fails on all of them and runs on none. Returns
+        ``(unfinished, shutdown, held, command_due)``."""
         local_decoding = self.scheduler.has_running_decode()
         self._dp_group_hidden_work = local_hidden
         self.dp_group_decoding = local_decoding
         if self._shutting_down:
-            return local_has_unfinished, True, local_held
+            return local_has_unfinished, True, local_held, False
 
+        slot = self._dp_slot
+        dp_id = slot[0] if slot else 0
+        ready_id = dp_id if (slot is not None and ready) else 0
         try:
             state_tensor = torch.tensor(
                 [
@@ -1527,6 +1668,9 @@ class DPEngineCoreProc(EngineCore):
                     int(local_held),
                     int(local_hidden),
                     int(local_decoding),
+                    ready_id,
+                    -ready_id,
+                    dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
                 ],
                 dtype=torch.int64,
                 device="cpu",
@@ -1534,15 +1678,33 @@ class DPEngineCoreProc(EngineCore):
             torch.distributed.all_reduce(
                 state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
             )
-            # One decode for the five flags.
-            unfinished, shutdown, held, hidden, decoding = state_tensor.tolist()
+            # One decode for the flags and the dp_sync command.
+            (
+                unfinished,
+                shutdown,
+                held,
+                hidden,
+                decoding,
+                head,
+                neg_head,
+                expired,
+            ) = state_tensor.tolist()
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
-            return unfinished == 1, shutdown == 1, held == 1
+            due = False
+            if expired:
+                if expired not in self._dp_expired_ids:
+                    self._dp_expired_ids.append(expired)
+                if dp_id == expired:
+                    self._dp_slot = None
+                    self._answer_dp_expired(slot[1], slot[2])
+            else:
+                due = head > 0 and head == -neg_head
+            return unfinished == 1, shutdown == 1, held == 1, due
         except RuntimeError as e:
             logger.warning(f"{self.label}: _sync_dp_state failed: {e}")
             self._shutting_down = True
-            return local_has_unfinished, True, local_held
+            return local_has_unfinished, True, local_held, False
 
 
 # ---------------------------------------------------------------------------

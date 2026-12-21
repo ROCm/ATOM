@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 from collections.abc import Iterable
 from typing import Any, ClassVar
 
@@ -148,7 +151,7 @@ class KimiK25ForCausalLM(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         logits = self.lm_head(hidden_states)
-        return logits
+        return logits.reshape(logits.shape[0], -1)
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -310,9 +313,3 @@ class KimiK25ForConditionalGeneration(ATOMForConditionalGeneration):
             return "<|kimi_k25_video_placeholder|>"
 
         raise ValueError(f"Unsupported modality: {modality}")
-
-    def load_weights(
-        self,
-        weights: Iterable[tuple[str, torch.Tensor]],
-    ) -> set[str]:
-        return self.model.load_weights(weights)

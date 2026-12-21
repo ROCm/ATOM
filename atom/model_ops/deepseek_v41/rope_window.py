@@ -37,9 +37,19 @@ from atom.model_ops.v4_kernels.pool_index import window_row
 # reference.
 _HEAD_BLOCK = True
 
-# At this token count the norm grid is large enough for one-warp programs;
-# group-aligned Q splitting also reduces padding for the 1280-wide latent.
-_NORM_PREFILL_MIN_TOKENS = 768
+# `norm_rope_quant_window` launch by architecture: `(lanes_below,
+# split_from, short_warps)`. Below `lanes_below` tokens the Q and KV chains
+# get a program each; from `split_from` group-aligned Q splitting reduces
+# padding for the 1280-wide latent, and below it programs get `short_warps`
+# warps (one otherwise). gfx1250, measured on MI455X: one-warp programs at
+# every size, two lanes below 8192 tokens (decode 12 rows 1.78 -> 1.57 us,
+# prefill 2048 rows 3.47 -> 2.90 us; from 16384 rows the second program costs
+# more than it hides), the split from 4096 (neutral to slower below it).
+# Other architectures, gfx950's FP8 fused attention among them, keep one
+# program per token: four warps below 768 tokens, one warp and the split
+# from 768.
+_NORM_LAUNCH_BY_ARCH = {"gfx1250": (8192, 4096, 1)}
+_NORM_LAUNCH_DEFAULT = (0, 768, 4)
 
 # The MXFP8 query's heads quantized by one program rather than one each, with
 # the same bytes out. 8 heads on 2 warps, 64 heads at 1344 / 16384 tokens:
@@ -66,6 +76,13 @@ _FP8_HEADS_MIN_PROGRAMS_PER_CU = 2
 @functools.lru_cache
 def _cu_count(device):
     return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@functools.lru_cache
+def _arch_norm_launch():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return _NORM_LAUNCH_BY_ARCH.get(get_gfx_runtime(), _NORM_LAUNCH_DEFAULT)
 
 
 @functools.lru_cache
@@ -628,10 +645,13 @@ def _norm_rope_window_kernel(
     EMIT_PACKED: tl.constexpr,
     WRITE_RING: tl.constexpr,
     PLANAR_RING: tl.constexpr,
+    LANES: tl.constexpr,
 ):
     """One program per token: Q's RMSNorm to MXFP8, and the KV row's RMSNorm
-    through `_rope_window_kernel`'s KV chain. `SPLIT_Q` holds Q as a
-    `BLOCK_KQ` head and a power-of-two tail rather than one padded tile.
+    through `_rope_window_kernel`'s KV chain. `LANES` 2 gives each token two
+    programs, one per chain, so a short grid runs them side by side.
+    `SPLIT_Q` holds Q as a `BLOCK_KQ` head and a power-of-two tail rather than
+    one padded tile.
 
     This extends AITER's dual latent RMSNorm with ATOM's window addressing.
     Compared with `DualRMSNormMXFP8` followed by `rope_quant_window`, it
@@ -640,19 +660,88 @@ def _norm_rope_window_kernel(
     `_mxfp8_quant_op`; the KV chain shares `_quantized_values` and `_store_ring`
     with the unfused attention path.
     """
+    dim = tl.arange(0, D)
+    activation = kv.dtype.element_ty
+    token = tl.program_id(0).to(tl.int64)
+    if LANES == 2:
+        lane = tl.program_id(1)
+    else:
+        lane = 0
+    if lane == 0:
+        _norm_q_mxfp8(
+            q,
+            q_weight,
+            q_values,
+            q_scales,
+            token,
+            q_stride,
+            eps_q,
+            KQ,
+            BLOCK_KQ,
+            SPLIT_Q,
+            Q_AMAX_FLOOR,
+        )
+    if lane == LANES - 1:
+        gk = tl.load(kv_weight + dim).to(tl.float32)
+        xk = tl.load(kv + token * kv_stride + dim).to(tl.float32)
+        # Rounded where the dual RMSNorm stored its BF16 row, for the same bytes.
+        normed = (
+            (xk * tl.math.rsqrt((tl.sum(xk * xk, axis=-1) / D) + eps_kv) * gk)
+            .to(activation)
+            .to(tl.float32)
+        )
+        position = tl.load(positions + token)
+        quantized, code, step = _quantized_values(
+            normed, activation, position, cos, sin, D, ROPE
+        )
+        if EMIT_PACKED:
+            tl.store(values + token * values_stride + dim, tl.reshape(quantized, (D,)))
+            tl.store(scales + token * scales_stride + tl.arange(0, D // 32), code)
+        if WRITE_RING:
+            _store_ring(
+                quantized,
+                code,
+                step,
+                token,
+                position,
+                pool,
+                pool_scale,
+                batches,
+                cu,
+                slots,
+                ring_start,
+                D,
+                RING_SLOTS,
+                SLOT_ROWS,
+                RING_STRIDE,
+                RUN_ROWS,
+                PLANAR_RING,
+            )
+
+
+@triton.jit
+def _norm_q_mxfp8(
+    q,
+    q_weight,
+    q_values,
+    q_scales,
+    token,
+    q_stride,
+    eps_q,
+    KQ: tl.constexpr,
+    BLOCK_KQ: tl.constexpr,
+    SPLIT_Q: tl.constexpr,
+    Q_AMAX_FLOOR: tl.constexpr,
+):
     groups: tl.constexpr = BLOCK_KQ // 32
     cols = tl.arange(0, BLOCK_KQ)
     mask = cols < KQ
     group = tl.arange(0, groups)
-    dim = tl.arange(0, D)
-    activation = kv.dtype.element_ty
     g = tl.load(q_weight + cols, mask=mask, other=0.0).to(tl.float32)
-    gk = tl.load(kv_weight + dim).to(tl.float32)
     if SPLIT_Q:
         TAIL: tl.constexpr = KQ - BLOCK_KQ
         cols_t = BLOCK_KQ + tl.arange(0, TAIL)
         g_t = tl.load(q_weight + cols_t).to(tl.float32)
-    token = tl.program_id(0).to(tl.int64)
     x = tl.load(q + token * q_stride + cols, mask=mask, other=0.0).to(tl.float32)
     if SPLIT_Q:
         x_t = tl.load(q + token * q_stride + cols_t).to(tl.float32)
@@ -684,41 +773,6 @@ def _norm_rope_window_kernel(
         tl.reshape(q_code, (groups,)),
         mask=group < KQ // 32,
     )
-
-    xk = tl.load(kv + token * kv_stride + dim).to(tl.float32)
-    # Rounded where the dual RMSNorm stored its BF16 row, for the same bytes.
-    normed = (
-        (xk * tl.math.rsqrt((tl.sum(xk * xk, axis=-1) / D) + eps_kv) * gk)
-        .to(activation)
-        .to(tl.float32)
-    )
-    position = tl.load(positions + token)
-    quantized, code, step = _quantized_values(
-        normed, activation, position, cos, sin, D, ROPE
-    )
-    if EMIT_PACKED:
-        tl.store(values + token * values_stride + dim, tl.reshape(quantized, (D,)))
-        tl.store(scales + token * scales_stride + tl.arange(0, D // 32), code)
-    if WRITE_RING:
-        _store_ring(
-            quantized,
-            code,
-            step,
-            token,
-            position,
-            pool,
-            pool_scale,
-            batches,
-            cu,
-            slots,
-            ring_start,
-            D,
-            RING_SLOTS,
-            SLOT_ROWS,
-            RING_STRIDE,
-            RUN_ROWS,
-            PLANAR_RING,
-        )
 
 
 def norm_rope_quant_window(
@@ -759,12 +813,13 @@ def norm_rope_quant_window(
     pool, pool_scale = pool if planar_ring else (pool, None)
     # A long prefill is bound by the padded lanes of a 2048-wide tile for a
     # 1280-wide Q; a decode bucket is too short to notice them.
+    lanes_below, split_from, short_warps = _arch_norm_launch()
     block_kq = triton.next_power_of_2(q_dim)
     tail = q_dim - block_kq // 2
     # Both pieces are reshaped into group-32 rows. In particular, a 32-wide
     # Q must stay unsplit: two 16-wide pieces contain no quantization group.
     split_q = (
-        tokens >= _NORM_PREFILL_MIN_TOKENS
+        tokens >= split_from
         and block_kq // 2 % 32 == 0
         and tail > 0
         and tail % 32 == 0
@@ -772,7 +827,8 @@ def norm_rope_quant_window(
     )
     if split_q:
         block_kq //= 2
-    _norm_rope_window_kernel[(tokens,)](
+    lanes = 2 if tokens < lanes_below else 1
+    _norm_rope_window_kernel[(tokens, lanes)](
         q,
         kv,
         q_norm.weight,
@@ -809,8 +865,7 @@ def norm_rope_quant_window(
         EMIT_PACKED=values is not None,
         WRITE_RING=ring is not None,
         PLANAR_RING=planar_ring,
-        # Use more warps for short grids. Large prefills combine one warp
-        # with group-aligned Q splitting; the measured gain includes both.
-        num_warps=4 if tokens < _NORM_PREFILL_MIN_TOKENS else 1,
+        LANES=lanes,
+        num_warps=short_warps if tokens < split_from else 1,
     )
     return q_values, q_scales

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import argparse
 import json
 import sys
@@ -40,6 +42,25 @@ def main(argv=None):
     build.add_argument("--output", required=True)
     build.add_argument("--exit-code", type=int, default=0)
     build.add_argument("--require-full", action="store_true")
+    run = commands.add_parser(
+        "run", help="run a benchmark phase under one cell's bundle (lifecycle.py)"
+    )
+    run.add_argument("--kind", choices=("random", "agentic"), required=True)
+    run.add_argument("--model", required=True)
+    run.add_argument("--concurrency", type=int, required=True)
+    run.add_argument("--work", required=True)
+    run.add_argument("--output", required=True)
+    run.add_argument("--server-url", required=True)
+    run.add_argument("--launch")
+    run.add_argument("--records", required=True)
+    run.add_argument("--record-format", choices=("atom", "aiperf"), default="atom")
+    run.add_argument("--raw-dir")
+    run.add_argument("--client-log")
+    run.add_argument("--server-log")
+    run.add_argument("--harness-summary")
+    run.add_argument("--require-full", action="store_true")
+    run.add_argument("--stop-grace", type=float, default=5.0)
+    run.add_argument("args", nargs=argparse.REMAINDER)
     check = commands.add_parser("verify")
     check.add_argument("bundle")
     check.add_argument("--require-full", action="store_true")
@@ -91,47 +112,50 @@ def main(argv=None):
             )
             write_json(args.output, config)
         elif args.command == "build":
-            from .bundle import build_bundle
+            from .lifecycle import build_and_report
 
-            logs = {
-                k: v
-                for k, v in {
-                    "client": args.client_log,
-                    "server": args.server_log,
-                    "collector": args.collector_log,
-                }.items()
-                if v
-            }
-            result = build_bundle(
+            return build_and_report(
                 read_json(args.config),
                 args.records,
                 args.output,
                 record_format=args.record_format,
                 raw_dir=args.raw_dir,
                 telemetry_dir=args.telemetry_dir,
-                logs=logs,
+                logs={
+                    k: v
+                    for k, v in {
+                        "client": args.client_log,
+                        "server": args.server_log,
+                        "collector": args.collector_log,
+                    }.items()
+                    if v
+                },
                 exit_code=args.exit_code,
                 require_full=args.require_full,
                 client_launch=args.client_launch,
                 harness_summary=args.harness_summary,
             )
-            validation = read_json(Path(args.output) / "validation.json")
-            print(
-                json.dumps(
-                    {
-                        "output": args.output,
-                        "status": result["status"],
-                        "point_id": result["point_id"],
-                        "missing": validation["missing"],
-                    }
-                )
+        elif args.command == "run":
+            from .lifecycle import run_bundle
+
+            return run_bundle(
+                args.args[1:] if args.args[:1] == ["--"] else args.args,
+                kind=args.kind,
+                model=args.model,
+                concurrency=args.concurrency,
+                work=args.work,
+                output=args.output,
+                server_url=args.server_url,
+                launch=args.launch,
+                records=args.records,
+                record_format=args.record_format,
+                raw_dir=args.raw_dir,
+                client_log=args.client_log,
+                server_log=args.server_log,
+                harness_summary=args.harness_summary,
+                require_full=args.require_full,
+                stop_grace_s=args.stop_grace,
             )
-            for reason in validation["missing"]:
-                print(f"Bundle incomplete: {reason}", file=sys.stderr)
-            if result["status"] == "failed":
-                return 1
-            if args.require_full and result["status"] != "complete":
-                return 2
         elif args.command == "verify":
             from .bundle import verify_bundle
 

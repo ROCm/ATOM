@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from atom.config import Config, KVCacheTensor, ParallelConfig
+from atom.model_engine.capabilities import forward_dp_size
 
 # Modules, not their names: `region_graph` reads this one back at call time,
 # and `envs` reads a variable each time it is asked.
@@ -734,6 +735,9 @@ class AttentionMetaData:
     reduce_indptr: torch.Tensor | None = None
     reduce_final_map: torch.Tensor | None = None
     reduce_partial_map: torch.Tensor | None = None
+    # The step's native whole-row sparse DCP decode or verify template:
+    # (rows, heads, dtype_q, dtype_kv, fallback work buffers), else None.
+    sparse_dcp_decode_plan: tuple | None = None
 
     # The model's decode round's share of this step (`RoundService`): set once
     # by the attention builder; the builder, its cache, Engram staging, the
@@ -793,6 +797,7 @@ class AttentionMetaData:
         total_kv: int | None = None,
         num_cached_tokens: torch.Tensor | None = None,
         seq_starts: torch.Tensor | None = None,
+        sparse_dcp_decode_plan: tuple | None = None,
     ):
         self.has_cached = has_cached
         self.total_kv = total_kv
@@ -824,6 +829,7 @@ class AttentionMetaData:
         self.reduce_indptr = reduce_indptr
         self.reduce_final_map = reduce_final_map
         self.reduce_partial_map = reduce_partial_map
+        self.sparse_dcp_decode_plan = sparse_dcp_decode_plan
         self.sparse_cu_seqlens_q = sparse_cu_seqlens_q
         self.batch_id_per_q_token = batch_id_per_q_token
         # [total_kv] int32 — the KV-axis twin, over the gathered cached+new KV.
@@ -1164,7 +1170,7 @@ def set_forward_context(
     global _forward_context
     dp_metadata = (
         DPMetadata(running_tokens_per_dp_rank)
-        if atom_config.parallel_config.data_parallel_size > 1
+        if forward_dp_size(atom_config) > 1
         else None
     )
 

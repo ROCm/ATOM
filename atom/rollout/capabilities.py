@@ -79,15 +79,17 @@ class CapabilityProviderMixin:
     def _holds_fp8_weights(self) -> bool:
         """Whether any loaded parameter is one a weight update requantizes.
 
-        Asked of the weights, through the updater's own test, not of whether
-        that test exists: every RLHFModelRunner inherits it, quantised or not.
+        Asked of the weights, through the updater's own test
+        (``_requantized_on_sync``, which the refusal before a sync and the
+        expert writes read too), not of whether that test exists: every
+        RLHFModelRunner inherits it, quantised or not.
         """
-        is_fp8 = getattr(self, "_is_fp8_param", None)
+        requantized = getattr(self, "_requantized_on_sync", None)
         modules = getattr(getattr(self, "model", None), "modules", None)
-        if not callable(is_fp8) or not callable(modules):
+        if not callable(requantized) or not callable(modules):
             return False
         return any(
-            is_fp8(module, param)
+            requantized(module, name, param)
             for module in modules()
-            for param in module.parameters(recurse=False)
+            for name, param in module.named_parameters(recurse=False)
         )

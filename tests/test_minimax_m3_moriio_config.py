@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""MiniMax-M3 over MoRIIO: the layout its fp8 scale planes and indexer keys were run
-on, and nothing else. The connector routes any all-MHA pool's extra PAGE regions as
-regions; this file is where the model admits its own layout."""
+# Copyright (C) 2026-2027, Advanced Micro Devices, Inc. All rights reserved.
 
 from types import SimpleNamespace
 
@@ -12,7 +10,6 @@ from atom.models.minimax_m3.config import validate_runtime_config
 
 
 def check(**kw):
-    """`validate_runtime_config` on an M3 config over MoRIIO, a field changed."""
     fields = {
         "kv_cache_dtype": "fp8",
         "index_cache_dtype": "fp8",
@@ -54,8 +51,6 @@ def test_other_layouts_over_moriio_are_refused(kw, match):
     ],
 )
 def test_the_layout_is_only_held_to_moriio(kw):
-    # Another transport, or none, keeps its own rules: the fp8 layout is not
-    # refused here, and a bf16 KV is not this path's concern.
     check(**kw, kv_cache_dtype="bf16", index_cache_dtype="bf16")
     check(**kw, speculative_config=SimpleNamespace(draft_kv_dtype="bf16"))
 
@@ -79,8 +74,6 @@ def test_moriio_inside_multi_still_enforces_the_layout():
 
 
 def test_plugin_mode_skips_moriio_check(monkeypatch):
-    # vLLM/SGLang bridges carry their own connector names (e.g. NixlConnector)
-    # and dtype spellings (e.g. "auto"); ATOM's MoRIIO never runs there.
     from atom import config as config_module
 
     monkeypatch.setattr(config_module, "is_plugin_mode", lambda: True)
