@@ -48,6 +48,7 @@ def _make_block(monkeypatch, mode, tp, hidden):
         enable_dp_attention=False,
         enable_expert_parallel=False,
         enable_tbo=False,
+        enable_dwdp=False,
         moe_all2all_backend="none",
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
@@ -62,6 +63,7 @@ def _make_block(monkeypatch, mode, tp, hidden):
         # both custom-op boundaries, routing, and method.apply unmodified.
         layer = object.__new__(moe.FusedMoE)
         torch.nn.Module.__init__(layer)
+        layer.expert_pass = layer._run_experts
         layer.moe_parallel_config = SimpleNamespace(
             tp_size=tp,
             tp_rank=0,

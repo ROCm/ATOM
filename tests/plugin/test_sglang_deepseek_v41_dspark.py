@@ -1196,6 +1196,7 @@ class TestDraftBlock:
         atom_config = SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             compilation_config=SimpleNamespace(static_forward_context={}),
+            enable_dwdp=False,
         )
         with v41_dspark_draft_forward_context(atom_config, cache=cache, block=block):
             forward = get_forward_context()

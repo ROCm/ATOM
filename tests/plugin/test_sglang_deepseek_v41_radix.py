@@ -1992,6 +1992,7 @@ class TestPrefillTokenGraphsUnderRadix:
             enable_dp_attention=False,
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             compilation_config=SimpleNamespace(static_forward_context={}),
+            enable_dwdp=False,
         )
         with plugin_fc.SGLangPluginRuntime(
             atom_config=atom_config,
