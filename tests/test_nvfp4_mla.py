@@ -659,12 +659,15 @@ def test_dp_decode_warmup_before_nvfp4_cache_allocation(monkeypatch):
         max_num_batched_tokens=128,
         enable_dp_attention=True,
         enable_dwdp=False,
+        enable_tbo_decode=False,
+        pipeline_parallel_size=1,
         parallel_config=SimpleNamespace(data_parallel_size=dp_size),
         prefill_context_parallel_size=1,
         speculative_config=None,
     )
     runner.block_size, runner.label = 64, "test"
-    runner.tokenID_processor = SimpleNamespace(clean=lambda: None)
+    runner.model = torch.nn.Module()
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
     batches = []
     runner.forward = batches.append
     monkeypatch.setattr(
@@ -672,7 +675,9 @@ def test_dp_decode_warmup_before_nvfp4_cache_allocation(monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
-    runner.warmup_model()
+    # The DP head probe imports the Triton-backed LM head lazily.
+    with atom_without_aiter():
+        runner.warmup_model()
     _, batch = batches
     assert batch.is_dummy_run and batch.total_seqs_num_decode == 3
 
