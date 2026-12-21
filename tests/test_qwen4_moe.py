@@ -4,6 +4,7 @@
 """A `qwen4_moe` checkpoint is the `qwen4_exp` model under new names."""
 
 import logging
+import types
 from copy import deepcopy
 
 import pytest
@@ -122,3 +123,87 @@ def test_row_kernels_run_only_where_the_geometry_is_covered(monkeypatch, caplog)
     # One line a geometry without row kernels, however many modules share it.
     logged = [r.args for r in caplog.records if "row kernel" in r.getMessage()]
     assert logged == [(4, 2304), (2, 2048)]
+
+
+def test_the_mfma_route_is_bound_for_the_target_geometry_on_gfx950(monkeypatch):
+    """`_bind_route` builds the MFMA mix only for a target-model
+    hyper-connection of 4 x 2560 BF16 streams and rank 320, on gfx950 with
+    ATOM_QWEN4_EXP_HC_MFMA on; `_mix_fused` takes it for 3..36 rows of a
+    CUDA-graph forward whose operands are dense, else `hc_rows` or the norm +
+    GEMMs."""
+    with atom_without_aiter() as load:
+        module = load("atom.model_ops.qwen4_exp.hyperconnection")
+    monkeypatch.setattr(
+        module, "ReplicatedLinear", lambda k, n, **_: torch.nn.Linear(k, n, bias=False)
+    )
+    target = {"switch": True, "arch": "gfx950"}
+    monkeypatch.setattr(module.envs, "ATOM_QWEN4_EXP_HC_MFMA", target["switch"])
+    monkeypatch.setattr(module, "get_gfx_runtime", lambda: target["arch"])
+
+    def bound(hidden=2560, hc_count=4, lowrank=320, dtype=torch.bfloat16, **kw):
+        module._mfma_target.cache_clear()
+        monkeypatch.setattr(module.envs, "ATOM_QWEN4_EXP_HC_MFMA", target["switch"])
+        hc = module.Qwen4ExpHyperConnection(hidden, hc_count, lowrank, **kw)
+        hc.to(dtype)
+        hc.process_weights_after_loading()
+        return hc
+
+    hc = bound()
+    assert hc._mfma is not None and hc.small_rows_max == module.HC_MFMA_ROWS_MAX
+    for kw in (
+        {"drafter": True},
+        {"hidden": 2048, "lowrank": 256},
+        {"lowrank": 288},
+        {"hc_count": 2},
+        {"dtype": torch.float32},
+    ):
+        other = bound(**kw)
+        assert other._mfma is None, kw
+        assert other.small_rows_max == other.rows_max, kw
+    for key, value in (("switch", False), ("arch", "gfx942")):
+        target[key] = value
+        other = bound()
+        assert other._mfma is None and other.small_rows_max == other.rows_max
+        target.update(switch=True, arch="gfx950")
+    module._mfma_target.cache_clear()
+
+    def norm_and_gemms(*_a, **_k):
+        raise _NormAndGemms
+
+    graph = {"on": True}
+    monkeypatch.setattr(
+        module,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(in_hipgraph=graph["on"]),
+    )
+    monkeypatch.setattr(module, "hc_combine_norm", norm_and_gemms)
+    monkeypatch.setattr(module, "hc_rows", lambda *a: ("rows", "rows", "rows"))
+    monkeypatch.setattr(hc, "_mix_mfma", lambda h, pending: ("mfma", None))
+
+    def route(rows, pending=None, mixed_out=None):
+        streams = torch.zeros(rows, hc.hc_dim, dtype=torch.bfloat16)
+        try:
+            return hc._mix_fused(streams, pending, None, mixed_out=mixed_out)[0]
+        except _NormAndGemms:
+            return "gemms"
+
+    def dense(rows):
+        return (
+            torch.zeros(rows, 2560, dtype=torch.bfloat16),
+            torch.zeros(rows, 4, dtype=torch.bfloat16),
+        )
+
+    assert [route(m) for m in (1, 2, 3, 36, 37)] == [
+        "rows",
+        "rows",
+        "mfma",
+        "mfma",
+        "gemms",
+    ]
+    assert route(8, dense(8)) == "mfma"
+    strided = torch.zeros(8, 2 * 2560, dtype=torch.bfloat16)[:, :2560]
+    assert route(8, (strided, dense(8)[1])) == "gemms"
+    # `mix_fused_rows` passes its output
+    assert route(8, mixed_out=torch.zeros(8, 2560, dtype=torch.bfloat16)) == "gemms"
+    graph["on"] = False
+    assert route(8) == "gemms"
