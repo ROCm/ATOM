@@ -419,6 +419,16 @@ def indexes_by_token_table(is_sparse: bool, dcp_world_size: int, kpool: int) -> 
     return is_sparse and (dcp_world_size > 1 or kpool > 1)
 
 
+def fp4_prefill_scores_own_tables(
+    indexer_fp4: bool, kpool: int, dcp_world_size: int
+) -> bool:
+    """Whether the FP4 prefill indexer scores its rows off the step's own
+    block tables: FP4, no index pool (which scores its prefill as concat
+    rows) and no DCP (whose ranks score their share in bands). Only these rows
+    take the TP row split and the per-share logits plane."""
+    return indexer_fp4 and kpool == 1 and dcp_world_size == 1
+
+
 class AiterMLABackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -3317,8 +3327,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         Sized at the raw model length, not ``aligned_spans`` as the FP8 plane
         is: a band holds capacity // width rows, so near the full model length
         a step can at worst take one more band."""
-        if not (
-            self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
+        if not fp4_prefill_scores_own_tables(
+            self._indexer_fp4, self.index_kpool, self.dcp_world_size
         ):
             return 0
         rows = cdiv(
@@ -3591,8 +3601,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         its own, as unsplit, so the split has no switch. A P/D decode instance
         keeps its rare recompute prefills whole and skips the startup
         gather."""
-        if not (
-            self._indexer_fp4 and self.index_kpool == 1 and self.dcp_world_size == 1
+        if not fp4_prefill_scores_own_tables(
+            self._indexer_fp4, self.index_kpool, self.dcp_world_size
         ):
             return 1
         return tp_indexer_qsplit_world(
