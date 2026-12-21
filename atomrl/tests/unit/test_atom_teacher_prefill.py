@@ -417,8 +417,8 @@ def test_worker_script_delegates_the_strict_checks_and_stays_prefill_only():
     assert "generate_tokens" not in _TEACHER_WORKER_SCRIPT
     # Keys keep the layout they have always had: prefix, request, row.
     assert 'f"{key_prefix}_{req_counter}_{i}"' in script
-    # Without configured layers the store sizes its own host buffer, as it
-    # always has for Eagle3, and the worker imports nothing from AtomRL.
+    # Only explicit tap counts need AtomRL's buffer-sizing helper. Other
+    # worker paths may import AtomRL conditionally during setup.
     assert '"host_buffer_size":' not in script
     unconditional = [
         line

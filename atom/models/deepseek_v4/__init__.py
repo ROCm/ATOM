@@ -4057,6 +4057,14 @@ class DeepseekV4Model(nn.Module):
         self.hc_head_base = atom_parameter(torch.empty(hc_mult, dtype=torch.float32))
         self.hc_head_scale = atom_parameter(torch.empty(1, dtype=torch.float32))
 
+    @property
+    def uses_preshuffled_residuals(self) -> bool:
+        return (
+            self.enable_res_preshuffle
+            and self.layers[0]._mhc_fused_post_pre is not None
+            and hasattr(aiter, "mhc_res_repeat")
+        )
+
     def process_weights_after_loading(self):
         """Pack the head's constant fn using AITER's architecture-specific layout."""
         if (
@@ -4092,9 +4100,7 @@ class DeepseekV4Model(nn.Module):
         h = self.embed(input_ids)  # [num_tokens, dim]
         # Keep this static: concrete-M gating is handled inside AITER custom ops.
         # Checking h.size(0) here would specialize the compiled graph to warmup M.
-        res_preshuffle = self.enable_res_preshuffle and (
-            self.layers[0]._mhc_fused_post_pre is not None
-        )
+        res_preshuffle = self.uses_preshuffled_residuals
         if hasattr(aiter, "mhc_res_repeat"):
             # Aiter writes either the ordinary repeated residual or the shuffled
             # gfx1250 layout directly, without materializing repeat + shuffle.
@@ -4102,7 +4108,6 @@ class DeepseekV4Model(nn.Module):
         else:
             # Older AITER versions only support the ordinary residual layout.
             h = h.unsqueeze(-2).repeat(1, self.hc_mult, 1)
-            res_preshuffle = False
         hc_state = HCState(
             residual=h,
             post_mix=None,
@@ -4292,6 +4297,11 @@ class DeepseekV4ForCausalLM(nn.Module):
             raise ValueError(
                 "Native V4 teacher export requires live layer hooks: "
                 "disable prefill token graph replay"
+            )
+        if self.model.uses_preshuffled_residuals:
+            raise ValueError(
+                "Native V4 teacher export requires the ordinary mHC residual layout; "
+                "shuffled residuals are unsupported"
             )
         return self.prefill_for_hidden_state_export
 

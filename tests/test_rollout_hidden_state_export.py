@@ -207,6 +207,8 @@ def test_hook_export_bypasses_warm_bytecode_only_for_extraction(
 
     @decorators.support_torch_compile(dynamic_arg_dims={"rows": 0})
     class Backbone(torch.nn.Module):
+        uses_preshuffled_residuals = False
+
         def __init__(self, atom_config):
             super().__init__()
             self.layers = torch.nn.ModuleList([torch.nn.ReLU()])
@@ -275,6 +277,64 @@ def test_v4_capture_checks_prefill_before_store(
         runner.configure_hidden_states([0], {})
 
 
+@pytest.mark.parametrize(
+    "policy, fused_post_pre, native_repeat, shuffled",
+    [
+        (True, True, True, True),
+        (False, True, True, False),
+        (True, False, True, False),
+        (True, True, False, False),
+    ],
+)
+def test_v4_teacher_follows_forward_residual_layout(
+    load, rollout, monkeypatch, policy, fused_post_pre, native_repeat, shuffled
+):
+    v4 = load("atom.models.deepseek_v4")
+    ops = types.SimpleNamespace()
+    if native_repeat:
+
+        def repeat(h, hc_mult, res_preshuffle):
+            assert res_preshuffle is shuffled
+            return h.unsqueeze(-2).repeat(1, hc_mult, 1)
+
+        ops.mhc_res_repeat = repeat
+    monkeypatch.setattr(v4, "aiter", ops)
+
+    class Layer(torch.nn.Module):
+        _mhc_fused_post_pre = object() if fused_post_pre else None
+
+        def forward(self, state, positions):
+            assert state.res_preshuffle is shuffled
+            return state
+
+        def hc_post(self, x, residual, post, comb, *, res_preshuffle):
+            return residual
+
+    backbone = v4.DeepseekV4Model.__new__(v4.DeepseekV4Model)
+    torch.nn.Module.__init__(backbone)
+    backbone.enable_res_preshuffle = policy
+    backbone.embed = torch.nn.Embedding(4, 2)
+    backbone.hc_mult = 2
+    backbone.layers = torch.nn.ModuleList([Layer()])
+    ids = torch.tensor([1, 2])
+    assert backbone.forward(ids, torch.arange(2)).shape == (2, 2, 2)
+
+    model = v4.DeepseekV4ForCausalLM.__new__(v4.DeepseekV4ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.model = backbone
+    runner = _runner(rollout, model)
+    if shuffled:
+        monkeypatch.setattr(
+            runner, "_build_hidden_state_store", lambda _: pytest.fail("unexpected store")
+        )
+        with pytest.raises(ValueError, match="shuffled residuals"):
+            runner.configure_hidden_states([0], {})
+    else:
+        assert model.get_hidden_state_prefill_exporter(runner.config, False) == (
+            model.prefill_for_hidden_state_export
+        )
+
+
 @pytest.mark.parametrize("wrapper_kind", ["native", "mono", "level1"])
 def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
     load, export, wrapper_kind
@@ -286,12 +346,20 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
             assert (fn, scale, base) == (1, 2, 3)
             return stack[:, 0] + 2 * stack[:, 1]
 
+        def get_logits(self, rows):
+            weight = rows.new_tensor([[1, -1], [2, 0], [0, -3]])
+            return torch.nn.functional.linear(rows, weight)
+
     class Model(v4.DeepseekV4ForCausalLM):
         def __init__(self):
             torch.nn.Module.__init__(self)
             self.model = torch.nn.Module()
             self.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
             self.model.do_not_compile = True
+            self.model.uses_preshuffled_residuals = False
+            self.model.norm = torch.nn.RMSNorm(2, eps=0.25)
+            with torch.no_grad():
+                self.model.norm.weight.copy_(torch.tensor([1.5, 0.75]))
             self.model.head = Head()
             self.model.hc_head_fn, self.model.hc_head_scale, self.model.hc_head_base = (
                 1,
@@ -300,7 +368,8 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
             )
 
         def forward(self, input_ids, positions):
-            rows = self.model.layers[0](input_ids[:, None].float())
+            rows = torch.stack((input_ids, 1 - input_ids), dim=1).float()
+            rows = self.model.layers[0](rows)
             return torch.stack((rows, rows + 7), dim=1)
 
     model = Model()
@@ -318,10 +387,16 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
         model = torch.compile(model, backend="eager")
     runner, writes = export(model, [0])
     native = runner.forward(_batch())
-    assert native.shape == (5, 2, 1)
+    assert native.shape == (5, 2, 2)
+    reduced = native[:, 0] + 2 * native[:, 1]
+    normalized = reduced / (reduced.square().mean(dim=1, keepdim=True) + 0.25).sqrt()
+    x, y = (normalized * normalized.new_tensor([1.5, 0.75])).unbind(dim=1)
+    expected_logits = torch.stack((x - y, 2 * x, -3 * y), dim=1)
+    torch.testing.assert_close(model.compute_logits(native), expected_logits)
     _assert_batch_writes(writes)
     for write in writes:
-        rows = write["input_ids"][:, None].float()
+        ids = write["input_ids"]
+        rows = torch.stack((ids, 1 - ids), dim=1).float()
         torch.testing.assert_close(write["hidden_states"], rows)
         torch.testing.assert_close(write["last_hidden_states"], rows * 3 + 14)
 
