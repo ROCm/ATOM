@@ -353,15 +353,6 @@ def test_the_mtp_drafter_builds_its_hyper_connections_as_the_drafters(
     # stops right after the hyper-connections, at the layer type
     with pytest.raises(ValueError, match="Invalid layer_type"):
         qwen4_exp.Qwen4ExpDecoderLayer(
-            SimpleNamespace(
-                hf_config=hf,
-                # one rank of one: what `records_token_graphs` reads first
-                parallel_config=SimpleNamespace(data_parallel_size=1),
-                tensor_parallel_size=1,
-                sequence_parallel_size=1,
-                prefill_context_parallel_size=1,
-            ),
-            "no_such_layer",
-            drafter=True,
+            SimpleNamespace(hf_config=hf), "no_such_layer", drafter=True
         )
     assert layer_hcs == [True, True]
