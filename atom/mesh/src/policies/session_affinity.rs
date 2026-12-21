@@ -36,7 +36,8 @@ use dashmap::DashMap;
 use super::{
     decode_cache::{cost_pick, CacheLease, DecodeCacheModel, RankCost},
     dp_sticky::{prefill_load, prompt_tokens},
-    get_healthy_worker_indices, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+    get_healthy_worker_indices, LateDecodeBinder, LoadBalancingPolicy, RouteDecision,
+    SelectWorkerInfo,
 };
 use crate::{
     core::Worker,
@@ -44,7 +45,7 @@ use crate::{
         metrics_labels::{
             AFFINITY_COLD, AFFINITY_EXPIRED, AFFINITY_FULL, AFFINITY_HIT, AFFINITY_INHERIT,
             AFFINITY_MOVED, AFFINITY_NEW, AFFINITY_OVERFLOW, AFFINITY_REBALANCE, AFFINITY_REBIND,
-            WORKER_CHANGE_RANK_MAPPING,
+            LATE_BIND_KEPT, LATE_BIND_MOVED, WORKER_CHANGE_RANK_MAPPING,
         },
         MeshMetrics,
     },
@@ -329,6 +330,8 @@ pub struct SessionAffinityPolicy {
     assign_lock: tokio::sync::Mutex<()>,
     /// `dp_session`'s decode cache model: with it, every request is placed by the cost.
     cache: Option<Arc<DecodeCacheModel>>,
+    /// The decode leg fixes the rank (`LateDecodeBinder`); plan time only proposes one.
+    late_bind: bool,
     /// Cost ties go to the lowest index instead of at random (replay parity tests).
     lowest_ties: bool,
 }
@@ -352,13 +355,20 @@ impl SessionAffinityPolicy {
             inner,
             assign_lock: tokio::sync::Mutex::new(()),
             cache: None,
+            late_bind: false,
             lowest_ties: false,
         }
     }
 
-    /// Places by `cache`'s cost.
-    pub(crate) fn with_decode_cache(mut self, cache: Arc<DecodeCacheModel>) -> Self {
+    /// Places by `cache`'s cost, binding the rank at plan time or, with `late_bind`, at
+    /// the decode leg.
+    pub(crate) fn with_decode_cache(
+        mut self,
+        cache: Arc<DecodeCacheModel>,
+        late_bind: bool,
+    ) -> Self {
         self.cache = Some(cache);
+        self.late_bind = late_bind;
         self
     }
 
@@ -542,20 +552,22 @@ impl SessionAffinityPolicy {
 }
 
 impl SessionAffinityPolicy {
-    /// The candidates' costs: `rows` and `kv` count every request placed; a warm rank admits
-    /// up to the stay bar, a cold one a seat.
+    /// The candidates' costs: `rows` and `kv` count every request placed, or at the decode
+    /// leg (`late`) only those sent; a warm rank admits up to the stay bar, a cold one a seat.
     fn rank_costs(
         &self,
         workers: &[Arc<dyn Worker>],
         candidates: &[usize],
         held: &[usize],
         info: &SelectWorkerInfo<'_>,
+        late: bool,
         warm_tokens: usize,
     ) -> Vec<RankCost> {
         candidates
             .iter()
             .map(|&index| {
                 let worker = workers[index].as_ref();
+                let (unsent, unsent_kv) = if late { worker.unsent() } else { (0, 0) };
                 let admits = if held[index] >= warm_tokens {
                     self.inner.has_room_to_stay(worker, info)
                 } else {
@@ -564,8 +576,8 @@ impl SessionAffinityPolicy {
                 RankCost {
                     index,
                     held: held[index],
-                    rows: worker.load(),
-                    kv: worker.kv_tokens(),
+                    rows: worker.load().saturating_sub(unsent),
+                    kv: worker.kv_tokens().saturating_sub(unsent_kv),
                     admits,
                 }
             })
@@ -583,6 +595,7 @@ impl SessionAffinityPolicy {
         units: &[u64],
         prompt_len: usize,
         avoid: &[WorkerIdentity],
+        late: bool,
     ) -> Option<(usize, bool, Vec<usize>)> {
         let healthy = get_healthy_worker_indices(workers);
         let held = cache.held(workers, &healthy, units, prompt_len)?;
@@ -594,13 +607,13 @@ impl SessionAffinityPolicy {
             None => healthy,
         };
         let cfg = cache.config();
-        let costs = self.rank_costs(workers, &candidates, &held, info, cfg.warm_tokens);
+        let costs = self.rank_costs(workers, &candidates, &held, info, late, cfg.warm_tokens);
         let (pick, overflow) = cost_pick(&costs, cfg.row_tokens, self.lowest_ties)?;
         Some((pick, overflow, held))
     }
 
     /// Plan time under the cache model: None falls back to the placement without it (no
-    /// prompt, or no trusted model).
+    /// prompt, or no trusted model). With `late_bind` the pick only proposes the rank.
     async fn place_by_content(
         &self,
         cache: &DecodeCacheModel,
@@ -618,7 +631,7 @@ impl SessionAffinityPolicy {
             Some(Lookup::Miss { result, avoid }) => (None, result, avoid),
         };
         let (pick, overflow, held) =
-            self.pick_by_content(cache, workers, info, &units, tokens.len(), &avoid)?;
+            self.pick_by_content(cache, workers, info, &units, tokens.len(), &avoid, false)?;
         let warm = cache.config().warm_tokens;
         let branch = match bound {
             _ if overflow => AFFINITY_OVERFLOW,
@@ -627,17 +640,72 @@ impl SessionAffinityPolicy {
             Some(bound) if held[bound] < warm => AFFINITY_COLD,
             Some(_) => AFFINITY_MOVED,
         };
-        if let Some(key) = key.filter(|_| bound != Some(pick)) {
-            let moved = if bound.is_some() {
-                AFFINITY_MOVED
-            } else {
-                result
-            };
-            let worker = WorkerIdentity::from_worker(&workers[pick]);
-            self.table.bind(key, worker, now, moved, false, None);
+        if !self.late_bind {
+            if let Some(key) = key.filter(|_| bound != Some(pick)) {
+                let moved = if bound.is_some() {
+                    AFFINITY_MOVED
+                } else {
+                    result
+                };
+                let worker = WorkerIdentity::from_worker(&workers[pick]);
+                self.table.bind(key, worker, now, moved, false, None);
+            }
+            MeshMetrics::record_decode_cache_prediction(held[pick], tokens.len());
         }
-        MeshMetrics::record_decode_cache_prediction(held[pick], tokens.len());
         Some((Some(pick), RouteDecision::branch(branch)))
+    }
+}
+
+#[async_trait]
+impl LateDecodeBinder for SessionAffinityPolicy {
+    /// The cost placement again with what the ranks' engines were sent; without a trusted
+    /// model the planned rank. Binds the session there and claims the lease.
+    async fn rebind(
+        &self,
+        ranks: &[Arc<dyn Worker>],
+        planned: &Arc<dyn Worker>,
+        tokens: &[u32],
+        headers: Option<&http::HeaderMap>,
+        lease: Option<&mut CacheLease>,
+    ) -> Option<usize> {
+        let cache = self.cache.as_ref()?;
+        let lease = lease?;
+        let planned = ranks.iter().position(|rank| rank.url() == planned.url())?;
+        let key = self.binding_key(headers);
+        let info = SelectWorkerInfo {
+            tokens: Some(tokens),
+            headers,
+            ..Default::default()
+        };
+        let _assign_guard = self.assign_lock.lock().await;
+        let now = Instant::now();
+        let avoid = key.map(|key| self.table.avoided(key)).unwrap_or_default();
+        let (units, prompt_len) = (lease.units(), tokens.len());
+        let placed = self.pick_by_content(cache, ranks, &info, units, prompt_len, &avoid, true);
+        let pick = placed.as_ref().map_or(planned, |(pick, _, _)| *pick);
+        if let Some((pick, _, held)) = &placed {
+            MeshMetrics::record_decode_cache_prediction(held[*pick], prompt_len);
+        }
+        if let Some(key) = key {
+            let bound = self.table.bound_index(key, ranks, now);
+            if bound != Some(pick) {
+                let result = if bound.is_some() {
+                    AFFINITY_MOVED
+                } else {
+                    AFFINITY_NEW
+                };
+                let worker = WorkerIdentity::from_worker(&ranks[pick]);
+                self.table.bind(key, worker, now, result, false, None);
+            }
+        }
+        lease.claim_on(ranks[pick].as_ref());
+        let outcome = if pick == planned {
+            LATE_BIND_KEPT
+        } else {
+            LATE_BIND_MOVED
+        };
+        MeshMetrics::record_decode_late_bind(outcome);
+        Some(pick)
     }
 }
 
@@ -818,8 +886,14 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 
     fn decode_lease(&self, tokens: &[u32], worker: &Arc<dyn Worker>) -> Option<CacheLease> {
         let mut lease = self.cache.as_ref()?.lease(tokens, worker)?;
-        lease.claim_on(worker.as_ref());
+        if !self.late_bind {
+            lease.claim_on(worker.as_ref());
+        }
         Some(lease)
+    }
+
+    fn late_binder(&self) -> Option<&dyn LateDecodeBinder> {
+        (self.cache.is_some() && self.late_bind).then_some(self as &dyn LateDecodeBinder)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

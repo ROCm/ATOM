@@ -189,13 +189,52 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     }
 
     /// The decode cache model's lease of the prompt `tokens` on `worker`, a decode the
-    /// router reserved, claimed there. None without a model.
+    /// router reserved; claimed there unless the rank is bound late. None without a model.
     fn decode_lease(&self, _tokens: &[u32], _worker: &Arc<dyn Worker>) -> Option<CacheLease> {
+        None
+    }
+
+    /// What fixes a decode's rank when its decode leg is sent; None binds it at plan time.
+    fn late_binder(&self) -> Option<&dyn LateDecodeBinder> {
         None
     }
 
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// Fixes a P/D request's decode rank when its decode leg is sent, after its prefill answered.
+#[async_trait]
+pub trait LateDecodeBinder: Send + Sync {
+    /// The index in `ranks` (`planned`'s instance's healthy ranks) the decode goes to, its
+    /// `lease` claimed there and its session bound; None keeps `planned`, unclaimed.
+    async fn rebind(
+        &self,
+        ranks: &[Arc<dyn Worker>],
+        planned: &Arc<dyn Worker>,
+        tokens: &[u32],
+        headers: Option<&http::HeaderMap>,
+        lease: Option<&mut CacheLease>,
+    ) -> Option<usize>;
+}
+
+/// The late binder of the decode policy `policies` holds when a decode leg is sent.
+pub(crate) struct DecodePolicyBinder(pub Arc<PolicyRegistry>);
+
+#[async_trait]
+impl LateDecodeBinder for DecodePolicyBinder {
+    async fn rebind(
+        &self,
+        ranks: &[Arc<dyn Worker>],
+        planned: &Arc<dyn Worker>,
+        tokens: &[u32],
+        headers: Option<&http::HeaderMap>,
+        lease: Option<&mut CacheLease>,
+    ) -> Option<usize> {
+        let policy = self.0.get_decode_policy();
+        let binder = policy.late_binder()?;
+        binder.rebind(ranks, planned, tokens, headers, lease).await
+    }
 }
 
 /// Configuration for cache-aware policy

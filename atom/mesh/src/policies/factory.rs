@@ -41,15 +41,18 @@ impl PolicyFactory {
                 sent_room,
                 stay_slack,
                 cache: None,
+                late_bind: false,
             } => Arc::new(SessionAffinityPolicy::dp_session(*sent_room, *stay_slack)),
             PolicyConfig::DpSession {
                 sent_room,
                 stay_slack,
                 cache,
+                late_bind,
             } => Arc::new(SessionAffinityPolicy::dp_session_with(
                 *sent_room,
                 *stay_slack,
                 cache.as_deref().copied(),
+                *late_bind,
             )),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {

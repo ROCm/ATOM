@@ -1143,6 +1143,29 @@ impl WorkerLoadGuard {
         self
     }
 
+    pub(crate) fn lease_mut(&mut self) -> Option<&mut crate::policies::CacheLease> {
+        self.lease.as_mut()
+    }
+
+    /// The same load, prefill, KV and unsent charges, and lease, on `worker` instead.
+    pub(crate) fn retarget(&mut self, worker: Arc<dyn Worker>) {
+        worker.increment_load();
+        if self.prefill_tokens > 0 {
+            worker.charge_prefill_tokens(self.prefill_tokens);
+            self.worker.release_prefill_tokens(self.prefill_tokens);
+        }
+        if self.kv_tokens > 0 {
+            worker.charge_kv_tokens(self.kv_tokens);
+            self.worker.release_kv_tokens(self.kv_tokens);
+        }
+        if self.unsent {
+            worker.charge_unsent(self.kv_tokens);
+            self.worker.release_unsent(self.kv_tokens);
+        }
+        self.worker.decrement_load();
+        self.worker = worker;
+    }
+
     /// Also charge `tokens` of KV to the worker until the guard drops. Call once, on
     /// a new guard.
     pub fn with_kv_tokens(mut self, tokens: usize) -> Self {

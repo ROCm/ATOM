@@ -512,6 +512,9 @@ pub enum PolicyConfig {
         /// Place by a router-side model of each rank's prefix cache (default: unset, off)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache: Option<Box<DpSessionCacheConfig>>,
+        /// Fix the rank when D's leg is sent rather than at plan time; needs `cache`
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        late_bind: bool,
     },
 
     #[serde(rename = "cache_aware")]
