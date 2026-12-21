@@ -187,6 +187,16 @@ class AtomActorWorker(BaseWorker):
         self._peak_carry_alloc = 0.0
         self._peak_carry_reserved = 0.0
 
+    @staticmethod
+    def _build_draft_optimizer_policy(policy: Mapping[str, Any]):
+        from types import SimpleNamespace
+
+        values = dict(policy)
+        values["optimizer"] = str(
+            values.get("optimizer") or values.get("optimizer_type") or "adamw"
+        )
+        return SimpleNamespace(**values)
+
     def init_model(self, forward_only: bool = False) -> None:
         """Build policy network via EngineRegistry."""
         if forward_only:
@@ -267,39 +277,14 @@ class AtomActorWorker(BaseWorker):
 
         draft_cfg = policy.get("draft", {}) or {}
         if backend_key in ("fsdp", "fsdp2") and bool(draft_cfg.get("enabled", False)):
-            from types import SimpleNamespace
-
             from transformers import AutoConfig
 
-            from atomrl.core.config import PolicyConfig, PolicyDraftConfig
+            from atomrl.core.config import PolicyDraftConfig
             from atomrl.draft_capture import DraftCaptureService
             from atomrl.draft_trainer import build_qwen3_dspark_trainer
 
             draft_config = PolicyDraftConfig(**draft_cfg)
-            optimizer_defaults = PolicyConfig()
-            optimizer_values = {
-                name: getattr(optimizer_defaults, name)
-                for name in (
-                    "optimizer",
-                    "learning_rate",
-                    "weight_decay",
-                    "muon_lr",
-                    "muon_weight_decay",
-                    "muon_momentum",
-                    "muon_nesterov",
-                    "muon_ns_steps",
-                    "muon_adjust_lr_fn",
-                    "warmup_ratio",
-                    "min_lr",
-                    "lr_decay_style",
-                    "wsd_decay_style",
-                    "wsd_decay_ratio",
-                )
-            }
-            optimizer_values.update(
-                {key: policy[key] for key in optimizer_values if key in policy}
-            )
-            optimizer_policy = SimpleNamespace(**optimizer_values)
+            optimizer_policy = self._build_draft_optimizer_policy(policy)
             draft_fsdp_config = _build_draft_fsdp_config(self._engine, training_cfg)
             dtype = _resolve_draft_parameter_dtype(
                 self._engine.module, draft_fsdp_config.get("param_dtype")

@@ -24,6 +24,26 @@ from atomrl.engine.training import packing
 from atomrl.workers.actor_worker import AtomActorWorker
 
 
+def test_draft_optimizer_policy_uses_current_policy_schema() -> None:
+    policy = {
+        "optimizer_type": "adamw",
+        "learning_rate": 1.0e-6,
+        "weight_decay": 0.1,
+        "lr_warmup_steps": 5,
+        "warmup_ratio": 0.0,
+        "min_lr": 0.0,
+        "lr_decay_style": "constant",
+        "wsd_decay_style": "cosine",
+        "wsd_decay_ratio": 0.2,
+    }
+
+    optimizer_policy = AtomActorWorker._build_draft_optimizer_policy(policy)
+
+    assert optimizer_policy.optimizer == "adamw"
+    assert optimizer_policy.learning_rate == 1.0e-6
+    assert optimizer_policy.lr_decay_style == "constant"
+
+
 def test_actor_worker_propagates_sampled_logprob_vocab(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
