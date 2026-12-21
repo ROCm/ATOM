@@ -2492,6 +2492,18 @@ def test_pool_resident_not_double_counted_after_failed_recapture_and_wake_restor
     assert h.collect_metrics()["graphs_fault"] == "failed"
     assert pushed == [] and _gauge()[0] == 1
 
+    # Resume RPC error on one rank: returns TP-rank error, keeps fault='failed', does not push metrics.
+    h.runner_mgr = _Runners(
+        {"graphs_failed": False},
+        {"graphs_failed": False},
+        errors={1: "wake boom"},
+    )
+    res_err = h._handle_resume_memory({"tags": ["weights", "kv_cache"]})
+    assert "error" in res_err and "TP rank 1: wake boom" in res_err["error"]
+    assert "result" not in res_err
+    assert h.collect_metrics()["graphs_fault"] == "failed"
+    assert pushed == []
+
     # Full wake where every rank recaptured (graphs_failed=False) -> clears fault,
     # pushes metrics once, and drops gauge back to 0.
     h.runner_mgr = _Runners({"graphs_failed": False}, {"graphs_failed": False})

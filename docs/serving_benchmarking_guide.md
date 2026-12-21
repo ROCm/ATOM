@@ -111,11 +111,13 @@ when `restart_required` is `false` (no engine is `"wedged"`), admission reopens 
 `POST /recapture` again retries capture (success clears the state); when `restart_required` is
 `true`, the drain hold stays even if another engine reported `"ok"` or `"failed"`.
 `atom:cudagraph_degraded_engines` counts the engines that serve eagerly because of it. Sleep /
-wake keeps its own graph handling, as before: a wake whose capture succeeds on every rank also
-clears a retryable `"failed"` state and its `atom:cudagraph_degraded_engines` count (a
-weights-only resume does not), while a wake whose capture fails sets `enforce_eager` on that
-runner, which this state does not show and a recapture does not undo (ranks that all run
-eager answer `"eager"`; ranks that disagree refuse, 409).
+wake keeps its own graph handling, as before. A wake captures only when its sleep released
+graphs. A failed `POST /recapture` leaves the runner without graphs, so a later sleep / wake
+does not capture, and the `"failed"` state stays until a `POST /recapture` succeeds. Only after
+a recapture that failed while the engine slept does the wake capture; if it captures on every
+rank, it clears `"failed"` and its `atom:cudagraph_degraded_engines` count. A wake whose capture
+fails sets `enforce_eager` on that runner, which this state does not show and a recapture does
+not undo (ranks that all run eager answer `"eager"`; ranks that disagree refuse, 409).
 
 One outcome cannot be recovered in process, and the report says `restart_required: true`:
 
