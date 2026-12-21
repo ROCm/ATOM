@@ -3,9 +3,11 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The one Qwen3.8-Flash-Next deployment Mono serves, and why any other is refused.
 
-Mono serves the full 48-layer Quark MXFP4 checkpoint at TP1 with MTP3 verify on MI355X: the target's 36 GDN and 12
-QSA decoder layers as one program a layer for verify steps of 1-4 requests x ``SPEC`` rows, and the BF16 MTP
-drafter's layer. ``config_refusal`` names the first condition a deployment misses. It is asked at the PLE table's
+Mono serves the full 48-layer Quark MXFP4 checkpoint, or the block-FP8 checkpoint (128x128 E4M3 routed experts) run
+with ATOM's online PTPC FP8 projections, at TP1 with MTP3 verify on MI355X: the target's 36 GDN and 12 QSA decoder
+layers as one program a layer for verify steps of 1-4 requests x ``SPEC`` rows, and the BF16 MTP drafter's layer.
+``checkpoint_family`` tells the two apart; the block-FP8 programs read ATOM's own shuffled expert tensors in place.
+``config_refusal`` names the first condition a deployment misses. It is asked at the PLE table's
 construction (``ple.make_host_embedding``) and at install (``dispatch.install_mono_decode``), both before any state
 is written; a refused deployment runs Native for the whole model.
 

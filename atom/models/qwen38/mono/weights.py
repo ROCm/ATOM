@@ -277,6 +277,8 @@ def _with_slot(param: torch.nn.Parameter, extra: torch.Tensor) -> torch.Tensor:
     out[:e].copy_(param.data)
     out[e].copy_(extra.to(param.dtype))
     param.data = out[:e]
+    if hasattr(param, "is_shuffled"):  # the layout flag the MoE blocks' source check reads
+        out.is_shuffled = param.is_shuffled
     return out
 
 
