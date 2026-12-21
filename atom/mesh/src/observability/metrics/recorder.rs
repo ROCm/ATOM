@@ -599,6 +599,13 @@ impl MeshMetrics {
             .record(waited.as_secs_f64());
     }
 
+    /// Set the requests the pull policy granted a worker ahead of its room that the
+    /// worker has not started to prefill.
+    pub fn set_pull_preload(worker: &str, requests: usize) {
+        gauge!(names::PULL_PRELOAD_REQUESTS, "worker" => intern_string(worker))
+            .set(requests as f64);
+    }
+
     /// Count a rank's prefix reuse report by what the pull policy made of it.
     pub fn record_pull_reuse_report(result: &'static str) {
         counter!(names::PULL_REUSE_REPORTS_TOTAL, "result" => result).increment(1);

@@ -25,6 +25,13 @@
 //! waiting a little longer, one moved off its prefix computes or loads it again.
 //!
 //! A request that waited `max_wait` goes by room alone, as without affinity.
+//!
+//! With `preload`, a request that has to load its prefix from the store does not wait
+//! for its best rank's room: it is granted there at once, while the rank still has a
+//! slot for it, so that the engine looks the prefix up and loads it while the request
+//! waits in the rank's own queue for the steps ahead of it. In the router's queue
+//! nothing loads for it: an engine starts a request's load when the request reaches it.
+//! No more than `requests` such requests are ahead of a rank's prefill at a time.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,7 +39,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Chosen, Model, ModelState, Room, Waiting, PULLED, WINDOW};
+use super::{Chosen, Model, ModelState, Room, Waiting, PRELOAD, PULLED, WINDOW};
 use crate::{
     core::Worker,
     policies::share_cache::{
@@ -54,6 +61,26 @@ pub(super) const OVERDUE: &str = "overdue";
 /// How long what the index said of a waiting request stands once the index changed.
 const ASK_AGAIN: Duration = Duration::from_millis(100);
 
+/// Configuration of `--pull-preload`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreloadConfig {
+    /// The fewest tokens a request loads from the store on its best rank to be granted
+    /// there ahead of the rank's room. Default: 4096.
+    pub min_tokens: usize,
+    /// The requests so granted that a rank has not started to prefill, at most.
+    /// Default: 4.
+    pub requests: usize,
+}
+
+impl Default for PreloadConfig {
+    fn default() -> Self {
+        Self {
+            min_tokens: 4096,
+            requests: 4,
+        }
+    }
+}
+
 /// Configuration of `--pull-affinity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AffinityConfig {
@@ -71,6 +98,9 @@ pub struct AffinityConfig {
     pub block_tokens: usize,
     /// Token budget of the prefix index. Default: 2^29.
     pub max_index_tokens: usize,
+    /// With it, a request that loads its prefix from the store goes to its best rank
+    /// ahead of the rank's room (`--pull-preload`). Default: none.
+    pub preload: Option<PreloadConfig>,
 }
 
 impl Default for AffinityConfig {
@@ -82,6 +112,7 @@ impl Default for AffinityConfig {
             tier: TierProfile::mooncake_store(256, 512),
             block_tokens: 16,
             max_index_tokens: 1 << 29,
+            preload: None,
         }
     }
 }
@@ -231,6 +262,8 @@ impl State {
 struct Seat {
     /// The room it has for one more request.
     room: i64,
+    /// The requests a rank that pulls can still hold.
+    slots: i64,
     /// [`PULLED`] or [`WINDOW`].
     kind: &'static str,
     /// The prefill it has not computed; None when its instance pulls and says nothing.
@@ -241,10 +274,13 @@ struct Seat {
 struct Best {
     position: usize,
     room: i64,
+    slots: i64,
     kind: &'static str,
     branch: &'static str,
     /// The prompt tokens it would prefill there.
     miss: u64,
+    /// The prompt tokens it would load from the store there.
+    loaded: usize,
 }
 
 impl Model {
@@ -257,11 +293,13 @@ impl Model {
                 backlog,
             } => Seat {
                 room: if requests > 0 { tokens } else { 0 },
+                slots: requests,
                 kind: PULLED,
                 ahead: Some(backlog),
             },
             Room::Stale => Seat {
                 room: 0,
+                slots: 0,
                 kind: PULLED,
                 ahead: None,
             },
@@ -269,6 +307,7 @@ impl Model {
                 let held = worker.prefill_tokens() as u64;
                 Seat {
                     room: self.config.fallback_window_tokens as i64 - held as i64,
+                    slots: 0,
                     kind: WINDOW,
                     ahead: Some(held),
                 }
@@ -317,9 +356,11 @@ impl Model {
                 let found = Best {
                     position,
                     room: seat.room,
+                    slots: seat.slots,
                     kind: seat.kind,
                     branch,
                     miss,
+                    loaded,
                 };
                 best = Some((key, found));
             }
@@ -336,7 +377,12 @@ impl Model {
         scanned: &[(usize, u64)],
         now: Instant,
     ) -> Option<Chosen> {
-        let ModelState { lanes, cursor, .. } = state;
+        let ModelState {
+            lanes,
+            cursor,
+            preloads,
+            ..
+        } = state;
         // Those that waited long enough go by room alone.
         for &(lane, ticket) in scanned {
             let waiting = &lanes[lane].queue[&ticket];
@@ -379,8 +425,25 @@ impl Model {
                         branch: best.branch,
                     });
                 }
-                // It waits for that rank: the requests behind it count it there.
                 let url = waiting.candidates[best.position].url();
+                // A rank that pulls and still has a slot takes it ahead of its room,
+                // to load its prefix while it waits there.
+                let ahead_of_room = config.preload.is_some_and(|preload| {
+                    best.kind == PULLED
+                        && best.slots > 0
+                        && best.loaded >= preload.min_tokens.max(1)
+                        && preloads.get(url).copied().unwrap_or(0) < preload.requests
+                });
+                if ahead_of_room {
+                    return Some(Chosen {
+                        lane,
+                        ticket,
+                        position: best.position,
+                        kind: best.kind,
+                        branch: PRELOAD,
+                    });
+                }
+                // It waits for that rank: the requests behind it count it there.
                 *reserved.entry(url.to_string()).or_default() += best.miss;
             }
         }

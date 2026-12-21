@@ -48,8 +48,8 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
-pub use self::affinity::AffinityConfig;
 use self::affinity::Prefix;
+pub use self::affinity::{AffinityConfig, PreloadConfig};
 pub use self::board::{PullBoard, PullLink, RankRoom, Room};
 use super::{
     get_healthy_worker_indices, normalize_model_key, share_cache::chain_hashes,
@@ -66,6 +66,9 @@ pub const QUEUE_TIMEOUT: &str = "queue_timeout";
 const PULLED: &str = "pulled";
 /// Branch of a request that went to a worker whose instance does not pull.
 const WINDOW: &str = "window";
+/// Branch of a request a rank was granted ahead of its room, to load its prefix from the
+/// store while it waits there (`--pull-preload`).
+const PRELOAD: &str = "preload";
 
 /// How often the oldest waiting request looks again, for what no event announces: a
 /// worker that turned healthy or unhealthy.
@@ -151,6 +154,9 @@ struct Load {
     key: Option<u64>,
     /// Whether its rank reported what it reused.
     reported: bool,
+    /// Whether it was granted ahead of its rank's room, and the rank has not started to
+    /// prefill it as far as the router knows.
+    preload: bool,
 }
 
 /// The waiting requests of one range of prompt lengths.
@@ -182,6 +188,9 @@ struct ModelState {
     keys: HashMap<u64, u64>,
     /// The ranks' reuse reports read so far (`PrefixMatchProvider::reuse_generation`).
     reuse_generation: u64,
+    /// By worker, the requests granted ahead of its room that it has not started to
+    /// prefill.
+    preloads: HashMap<String, usize>,
 }
 
 impl ModelState {
@@ -204,8 +213,25 @@ impl ModelState {
         heads.min().copied()
     }
 
+    /// The request's rank started to prefill it, or the request left before: one
+    /// granted ahead of the rank's room counts there no longer.
+    fn started(&mut self, request: u64) {
+        let Some(load) = self.loads.get_mut(&request) else {
+            return;
+        };
+        if !std::mem::replace(&mut load.preload, false) {
+            return;
+        }
+        let url = load.worker.url();
+        if let Some(count) = self.preloads.get_mut(url) {
+            *count = count.saturating_sub(1);
+            MeshMetrics::set_pull_preload(url, *count);
+        }
+    }
+
     /// The request's prefill ended, or the request left before: its tokens are released.
     fn prefill_ended(&mut self, request: u64) {
+        self.started(request);
         let Some(load) = self.loads.get_mut(&request) else {
             return;
         };
@@ -277,6 +303,10 @@ impl ModelState {
     /// request is charged what it prefills more, which is returned with it.
     fn reused(&mut self, key: u64, reused: usize, block_tokens: usize) -> Option<(u64, usize)> {
         let request = self.keys.get(&key).copied();
+        // A rank reports a request's reuse when it starts to prefill it.
+        if let Some(request) = request {
+            self.started(request);
+        }
         let Some((request, load)) = request.and_then(|r| Some((r, self.loads.get_mut(&r)?))) else {
             MeshMetrics::record_pull_reuse_report("unknown");
             return None;
@@ -483,10 +513,18 @@ impl Model {
                     branch: chosen.branch,
                     key: None,
                     reported: false,
+                    preload: chosen.branch == PRELOAD,
                 };
                 state.loads.insert(request, load);
                 let waited = now.saturating_duration_since(waiting.since);
-                MeshMetrics::record_pull_wait(chosen.kind, waited);
+                if chosen.branch == PRELOAD {
+                    let ahead = state.preloads.entry(worker.url().to_string()).or_default();
+                    *ahead += 1;
+                    MeshMetrics::set_pull_preload(worker.url(), *ahead);
+                    MeshMetrics::record_pull_wait(PRELOAD, waited);
+                } else {
+                    MeshMetrics::record_pull_wait(chosen.kind, waited);
+                }
                 let mut lease = RouteLease::new(me.clone(), request).counting_load();
                 // A rank that pulls counts a request by the reuse expected of it.
                 if hit > 0 && chosen.kind == PULLED {
@@ -742,6 +780,7 @@ impl PullPolicy {
                         affinity: self.config.affinity.as_ref().map(affinity::State::new),
                         keys: HashMap::new(),
                         reuse_generation: 0,
+                        preloads: HashMap::new(),
                     }),
                     lanes,
                     reports: reports.filter(|_| self.config.affinity.is_some()),
