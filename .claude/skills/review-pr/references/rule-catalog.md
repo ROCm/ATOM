@@ -107,7 +107,14 @@ math, bounds or layout: scan the same file for `_opt`, `_prefill_opt`, `_decode`
 
 **A2 One model/GPU tested, shared path affects others** [should fix]. "[MI308]"
 or "DSv4-only" on a backbone file still reaches gfx950 / Kimi / DSv3
-(ATOM#1498). If benchmarks show one arch, ask about the other.
+(ATOM#1498). Hardware evidence follows behaviour: judge it from the kernels,
+dtypes (fp8 fnuz on gfx942, fn on gfx950) and arch-set sizes (tile, LDS budget,
+wave size) the changed code uses on each arch. Code that does the same on every
+arch needs no run on another GPU. Where the behaviour differs by arch (kernel,
+cache layout, dtype, an arch-set size, a refusal it lifts), name the line and
+ask to keep the change off or the refusal on that arch rather than for a run
+there: `⚠️ [file]:[line] takes [path] on [arch], where the change was not run —
+keep [the change off / the refusal] on [arch]`.
 
 **A3 Activation broader than validated** [should fix]. A new dispatch enables a
 kernel for family X but only subcase Y was tested (vLLM#16435).

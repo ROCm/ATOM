@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 import numpy as np
 import torch
@@ -19,8 +19,11 @@ from atom.distributed.pcp_utils import (
     pcp_allgather_rerange_many,
     pcp_pad_len,
 )
+from atom.model_engine.capabilities import forward_dp_size
 from atom.model_loader.loader import load_model
+from atom.model_ops.fused_moe.config import draft_model_build
 from atom.models.utils import PPMissingLayer
+from atom.spec_decode.aux_capture import aux_hook
 from atom.spec_decode.draft_graph import DraftGraph
 from atom.utils import CpuGpuBuffer, resolve_obj_by_qualname
 from atom.utils.forward_context import (
@@ -196,59 +199,11 @@ def _identity_extract(output: Any, _module: nn.Module) -> torch.Tensor:
     return output[0] if isinstance(output, tuple) else output
 
 
-def _aux_hook(
-    extract: Callable[[Any, nn.Module], torch.Tensor | None] | WritingAuxExtract,
-    write: Callable[[torch.Tensor, slice | torch.Tensor], None],
-    dest: Callable[[slice], torch.Tensor] | None = None,
-):
-    """A target-layer forward hook handing ``write(tensor, tokens)`` the tap's
-    aux tensor and the step's tokens it is for (a slice, or a split decode
-    micro-batch's packed positions), on target forwards only. With ``dest``
-    (``dest(tokens)`` -> the destination rows) an ``extract`` that writes into
-    a destination is offered the contiguous rows of a slice -- in an eager
-    forward only (level 0), and not to a TBO micro-batch with a packed token
-    order (``ubatch_token_order``): there, and under
-    ``torch.compiler.is_compiling()``, it is called without them and
-    ``write`` copies as for any other spec."""
-
-    def _hook(module, _inputs, output):
-        ctx = get_forward_context().context
-        # Target forwards only. The `-1` tap sits on the embedding, which the
-        # draft model shares — its forward_spec would otherwise clobber these
-        # rows with noise-token embeddings.
-        if ctx.is_draft:
-            return
-        # One read: the rows offered to the extract and the rows written below
-        # come from the same offset.
-        offset = ctx.ubatch_token_offset
-        if (
-            dest is not None
-            and ctx.ubatch_token_order is None
-            and not torch.compiler.is_compiling()
-        ):
-            tensor = extract(
-                output, module, out_for=lambda n: dest(slice(offset, offset + n))
-            )
-        else:
-            tensor = extract(output, module)
-        if tensor is None:
-            return
-        # Under TBO this hook fires once per micro-batch on its own tokens --
-        # writing at token 0 unconditionally would make the ubatches overwrite
-        # each other.
-        tokens = ctx.ubatch_token_order
-        if tokens is None:
-            tokens = slice(offset, offset + tensor.shape[0])
-        write(tensor, tokens)
-
-    return _hook
-
-
 def install_aux_taps(
-    target_model: nn.Module, spec: AuxCaptureSpec, layer_ids, make_hook
+    target_model: nn.Module, spec: AuxCaptureSpec, layer_ids, destination_for
 ):
     """Hook each of ``layer_ids`` (a subset of ``spec.layer_ids``) on the target
-    with ``make_hook(lid, extract)``.
+    with the buffer or write callback returned by ``destination_for(lid)``.
 
     Reference convention (deepspec validate_target_layer_ids): ``spec``'s ids
     must be strictly increasing and each in {-1} U [0, n_layers). Each id
@@ -276,7 +231,11 @@ def install_aux_taps(
             if lid == -1
             else (layers[lid], spec.extract)
         )
-        hook = make_hook(lid, extract)
+        hook = aux_hook(
+            extract,
+            destination_for(lid),
+            writes_into=spec.writes_into and lid != -1,
+        )
         if lid != -1 and spec.capture == "input":
 
             def pre_hook(module, inputs, hook=hook):
@@ -311,6 +270,51 @@ support_draft_model_arch_dict = {
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
 }
+
+
+class VerifyLogitsIndices(NamedTuple):
+    """A verify's tokens in the step's logits (`verify_logits_indices`)."""
+
+    num_draft_tokens: np.ndarray
+    cu_num_draft_tokens: np.ndarray
+    target_logits_indices: np.ndarray
+    bonus_logits_indices: np.ndarray
+
+
+def verify_logits_indices(
+    num_sampled_tokens: np.ndarray,
+    cu_num_sampled_tokens: np.ndarray,
+    num_spec_steps: int,
+) -> VerifyLogitsIndices:
+    """Where a verify's tokens lie in the logits, the one layout every
+    verify reads: the tokens the forward samples, in order, request
+    ``req_idx``'s ``num_draft_tokens[req_idx]`` drafts and then its bonus,
+    so its draft ``j`` (its bonus at ``j = num_draft_tokens[req_idx]``) is
+    at ``cu_num_draft_tokens[req_idx - 1] + req_idx + j``. The verify kernels
+    derive each from ``cu_num_draft_tokens`` by this formula
+    (`logits.verify_token_index`) and read no index; the indices are for the host
+    and the torch paths."""
+    num_sampled = np.asarray(num_sampled_tokens, dtype=np.int32)
+    num_draft_tokens = num_sampled - 1
+    assert ((num_draft_tokens >= 0) & (num_draft_tokens <= num_spec_steps)).all(), (
+        f"a verify samples 1 .. {num_spec_steps + 1} tokens a request, "
+        f"got {num_sampled}"
+    )
+    assert (
+        cu_num_sampled_tokens == np.cumsum(num_sampled)
+    ).all(), "a verify's sampled tokens are packed in request order"
+    cu_num_draft_tokens = np.cumsum(num_draft_tokens, dtype=np.int32)
+    total = int(cu_num_draft_tokens[-1]) if len(num_sampled) else 0
+    req_indices = np.arange(len(num_sampled), dtype=np.int32)
+    target_logits_indices = np.arange(total, dtype=np.int32) + np.repeat(
+        req_indices, num_draft_tokens
+    )
+    return VerifyLogitsIndices(
+        num_draft_tokens,
+        cu_num_draft_tokens,
+        target_logits_indices,
+        cu_num_draft_tokens + req_indices,
+    )
 
 
 class Drafter(abc.ABC):
@@ -364,7 +368,9 @@ class Drafter(abc.ABC):
         model_class = resolve_obj_by_qualname(
             support_draft_model_arch_dict[draft_hf.architectures[0]]
         )
-        self.model = self._build_draft_model(model_class)
+        # Its MoE layers are draft layers (`FusedMoEConfig.is_draft`).
+        with draft_model_build():
+            self.model = self._build_draft_model(model_class)
 
         # Drafter-owned aux capture state (armed by arm_aux_capture).
         self._captures_aux = False
@@ -662,12 +668,7 @@ class Drafter(abc.ABC):
             target_model,
             spec,
             own,
-            lambda lid, extract: self._make_aux_hook(
-                spec.layer_ids.index(lid),
-                extract,
-                # The `-1` (embedding) tap takes its tensor verbatim.
-                writes_into=spec.writes_into and lid != -1,
-            ),
+            lambda lid: self._aux_buffers[spec.layer_ids.index(lid)],
         )
         self._captures_aux = True
         logger.info(
@@ -678,24 +679,6 @@ class Drafter(abc.ABC):
     def captures_aux(self) -> bool:
         """Did `arm_aux_capture` tap target layers for this drafter?"""
         return self._captures_aux
-
-    def _make_aux_hook(
-        self,
-        buf_idx: int,
-        extract: Callable[[Any, nn.Module], torch.Tensor | None] | WritingAuxExtract,
-        writes_into: bool = False,
-    ):
-        buffer = self._aux_buffers[buf_idx]
-
-        def write(tensor, tokens):
-            # In-place write into the fixed buffer (cudagraph-safe). When a
-            # `writes_into` extract returns the buffer rows themselves, this
-            # copies them onto themselves: `copy_` returns early for the same
-            # view, so nothing is copied.
-            buffer[tokens] = tensor
-
-        dest = (lambda tokens: buffer[tokens]) if writes_into else None
-        return _aux_hook(extract, write, dest)
 
     def aux_for(self, target_hidden_states: torch.Tensor) -> list[torch.Tensor] | None:
         """The target aux hidden states captured during the last forward,
@@ -918,8 +901,9 @@ class Drafter(abc.ABC):
         # The pass's own rows; a draft that PCP-splits them says so where it does.
         context.pcp_split = False
         parallel_config = self.config.parallel_config
-        # A group of one is uniform whatever it runs; only the table needs peers.
-        if parallel_config.data_parallel_size <= 1:
+        # A group of one is uniform whatever it runs; only the table needs peers,
+        # and engines that step alone (DWDP) have none to exchange with.
+        if forward_dp_size(self.config) <= 1:
             return
         context.running_tokens_are_unified = running_tokens_are_unified
         # Stating it is what spares the all_reduce: a unified height is every
@@ -956,37 +940,20 @@ class Drafter(abc.ABC):
         reads them.
         """
         scheduled_bs = len(num_sampled_tokens)
-
-        # num_draft = num_sampled - 1 per request. num_sampled_tokens is the
-        # per-seq token count for THIS forward (anchor + drafts). In Phase 1 that
-        # is mtp_k+1 (full). With DSpark plan Y the q-bucket already shrank it to
-        # q (uniform), so deriving num_draft from num_sampled keeps draft / target
-        # / bonus indices consistent with the actual forward layout — no separate
-        # mtp_k constant that could desync (the A-bug: 98%->52%).
-        num_draft_tokens = np.asarray(num_sampled_tokens, dtype=np.int32) - 1
-        np.clip(num_draft_tokens, 0, self.mtp_k, out=num_draft_tokens)
-        sum_drafted_tokens = int(num_draft_tokens.sum())
-
-        # Compute the bonus logits indices.
-        bonus_logits_indices = cu_num_sampled_tokens - 1
-
-        # Compute the draft logits indices.
-        # cu_num_draft_tokens: [3, 3, 5, 5, 6]
-        # arange: [0, 1, 2, 0, 1, 0]
-        cu_num_draft_tokens, arange = self.runner._get_cumsum_and_arange(
-            num_draft_tokens, cumsum_dtype=np.int32
+        # num_sampled_tokens is THIS forward's per-request count (anchor +
+        # drafts), already shrunk by a DSpark q-bucket, so the indices follow
+        # the forward's layout with no separate mtp_k that could desync.
+        indices = verify_logits_indices(
+            num_sampled_tokens, cu_num_sampled_tokens, self.mtp_k
         )
-        # [0, 0, 0, 5, 5, 9]
-        target_logits_indices = np.repeat(
-            cu_num_sampled_tokens - num_sampled_tokens, num_draft_tokens
-        )
-        # [0, 1, 2, 5, 6, 9]
-        target_logits_indices += arange
+        sum_drafted_tokens = len(indices.target_logits_indices)
 
         var = self.runner.forward_vars
-        var["target_logits_indices"].np[:sum_drafted_tokens] = target_logits_indices
-        var["cu_num_draft_tokens"].np[:scheduled_bs] = cu_num_draft_tokens
-        var["bonus_logits_indices"].np[:scheduled_bs] = bonus_logits_indices
+        var["target_logits_indices"].np[
+            :sum_drafted_tokens
+        ] = indices.target_logits_indices
+        var["cu_num_draft_tokens"].np[:scheduled_bs] = indices.cu_num_draft_tokens
+        var["bonus_logits_indices"].np[:scheduled_bs] = indices.bonus_logits_indices
         publication_group.set_counts(
             {
                 "target_logits_indices": sum_drafted_tokens,
@@ -994,7 +961,7 @@ class Drafter(abc.ABC):
                 "bonus_logits_indices": scheduled_bs,
             }
         )
-        return num_draft_tokens, sum_drafted_tokens
+        return indices.num_draft_tokens, sum_drafted_tokens
 
     def calc_spec_decode_metadata(
         self,

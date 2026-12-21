@@ -4,18 +4,17 @@
 //! Batches the stream missed are replayed from the engine, if it serves a replay.
 //! Admitted batches go to the writer of the rank's index partition, which has a thread of
 //! its own. What each stream carried is what `/kv_events/sources` shows. A registered
-//! worker without exact events is also predicted to hold the prompts routed to it. What a
-//! worker's engine will report cached also counts what it loads from the store it reads,
-//! if any.
+//! worker without exact events is also predicted to hold the prompts routed to it. Of each
+//! worker the index tells the policies what its device cache holds. What a lower tier
+//! counts for, and the stores the workers read, are the policies'.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures::StreamExt;
@@ -34,12 +33,12 @@ use super::{
     model::{DropReason, KvEvent},
     rank_state::{Admit, RankState, Trust},
     source::KvEventSource,
-    wire::{self, DecodedBatch},
+    wire::{self, DecodedBatch, Followed, OpenBatch},
 };
 use crate::{
-    core::{worker::PrefillCharge, Worker, WorkerType},
+    core::{worker::PrefillCharge, Worker},
     kv_index::{match_lanes, Holder, Lane, Partition, Predictor, PrefixMatchProvider},
-    kv_storage::StorageSources,
+    kv_tiers::TieredHit,
     observability::metrics::schema::names,
 };
 
@@ -55,8 +54,9 @@ const HELD_BATCHES: usize = 1024;
 /// The seq of ATOM's last replay message: `[b"", b"", REPLAY_DONE, window]`.
 const REPLAY_DONE: [u8; 8] = [0xff; 8];
 
-/// A batch and its seq.
-type Batch = (u64, DecodedBatch);
+/// A batch and its seq. Which of its events are of the group followed is judged as it is
+/// applied, in the order of the stream: it may be held behind a replay until then.
+type Batch = (u64, OpenBatch);
 /// What a socket reports of its connections.
 type SocketEvents = futures::channel::mpsc::Receiver<SocketEvent>;
 
@@ -68,7 +68,6 @@ pub struct KvEventMonitor {
     /// while its partition has no lane left.
     predictors: DashMap<String, Option<Predictor>>,
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
-    stores: OnceLock<(Arc<StorageSources>, f64)>,
     threads: Handle,
     runtime: Option<Runtime>,
 }
@@ -122,6 +121,10 @@ pub struct SourceStatus {
     pub dp_rank: u32,
     #[serde(flatten)]
     pub source: KvEventSource,
+    /// The KV cache group followed, once a store has named its kind: a hybrid model's
+    /// full-attention group. Null of a source whose events name no kind, as ATOM's, and
+    /// group 0 is followed.
+    pub kv_cache_group: Option<u32>,
     pub connected: bool,
     /// Why the subscription stopped, if it did: its socket could not connect or subscribe.
     pub error: Option<String>,
@@ -157,7 +160,6 @@ impl KvEventMonitor {
             subscriptions: DashMap::new(),
             predictors: DashMap::new(),
             partitions: DashMap::new(),
-            stores: OnceLock::new(),
             threads: runtime.handle().clone(),
             runtime: Some(runtime),
         })
@@ -216,12 +218,6 @@ impl KvEventMonitor {
         self.subscriptions.remove(worker);
     }
 
-    /// Counts, in what a worker's engine will report cached, what it loads from the store
-    /// it reads among `stores`, and in its match rate `weight` of each of those tokens.
-    pub fn read_stores(&self, stores: Arc<StorageSources>, weight: f64) {
-        let _ = self.stores.set((stores, weight));
-    }
-
     /// Releases `charge` when `worker`'s followed rank stores the last full block of `tokens`,
     /// and says whether it waits for that: not without a followed rank or a full block.
     pub fn watch_prefill(&self, worker: &str, tokens: &[u32], charge: &Arc<PrefillCharge>) -> bool {
@@ -251,10 +247,12 @@ impl KvEventMonitor {
         sources.sort_by(|a, b| a.worker.cmp(&b.worker));
         sources
     }
-}
 
-#[async_trait]
-impl PrefixMatchProvider for KvEventMonitor {
+    /// The leading tokens of `tokens` each worker's device cache holds, in the order of
+    /// `workers`: by its KV events when they are exact, raised to the prompts routed to it
+    /// when they are partial, and by those prompts alone when it has none indexed.
+    /// `Some(0)` for a worker that holds none of them, `None` for one the index knows
+    /// nothing of. The walk read-locks the shards of the partitions it reads.
     fn match_workers(&self, tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
         let (events, predicted): (Vec<_>, Vec<_>) = workers
             .iter()
@@ -274,6 +272,17 @@ impl PrefixMatchProvider for KvEventMonitor {
             })
             .unzip();
         match_lanes(tokens, &events, &predicted)
+    }
+}
+
+impl PrefixMatchProvider for KvEventMonitor {
+    fn tiered_hits(&self, tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<TieredHit>> {
+        let on_device = |device: u32| TieredHit {
+            device,
+            stored: Some(0),
+        };
+        let device = self.match_workers(tokens, workers);
+        device.into_iter().map(|hit| hit.map(on_device)).collect()
     }
 
     fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
@@ -308,41 +317,6 @@ impl PrefixMatchProvider for KvEventMonitor {
         if let Some(predictor) = entry.as_ref() {
             predict(predictor, tokens, worker);
         }
-    }
-
-    async fn cached_tokens(
-        &self,
-        tokens: &[u32],
-        workers: &[Arc<dyn Worker>],
-        device: &[Option<u32>],
-    ) -> Vec<Option<u32>> {
-        let mut cached = device.to_vec();
-        let Some((stores, _)) = self.stores.get() else {
-            return cached;
-        };
-        // Only prefill and regular workers load a prompt's KV from the stores: a decode
-        // worker takes it from its prefill worker, and an encode worker holds no KV.
-        let (readers, asked): (Vec<usize>, Vec<(&str, u32)>) = (workers.iter().zip(device))
-            .enumerate()
-            .filter(|(_, (worker, _))| {
-                matches!(
-                    worker.worker_type(),
-                    WorkerType::Prefill { .. } | WorkerType::Regular
-                )
-            })
-            .filter_map(|(i, (worker, device))| Some((i, (worker.url(), (*device)?))))
-            .unzip();
-        for (i, found) in readers
-            .into_iter()
-            .zip(stores.cached_tokens(tokens, &asked).await)
-        {
-            cached[i] = found;
-        }
-        cached
-    }
-
-    fn store_weight(&self) -> f64 {
-        self.stores.get().map_or(0.0, |(_, weight)| *weight)
     }
 }
 
@@ -392,9 +366,9 @@ async fn follow(
     let replay = source.replay_endpoint.as_deref();
     let mut rank = Rank {
         dp_rank,
-        block_size: source.block_size,
+        followed: Followed::new(source.block_size),
         status,
-        admission: RankState::default(),
+        admission: RankState::of_stream(source.first_batch_holds_events),
         holder,
     };
     let mut recv_failed = false;
@@ -438,7 +412,7 @@ async fn follow(
 /// A followed rank: what its stream carried, and where its batches go.
 struct Rank {
     dp_rank: u32,
-    block_size: u32,
+    followed: Followed,
     status: Arc<Mutex<SourceStatus>>,
     admission: RankState,
     holder: Option<Arc<Holder>>,
@@ -468,7 +442,7 @@ impl Rank {
 
     /// The batch in `[topic, seq, payload]`, or None, counted, if there is none.
     fn decode(&self, frames: &[Bytes]) -> Option<Batch> {
-        match batch(frames, self.block_size, self.dp_rank) {
+        match batch(frames, &self.followed, self.dp_rank) {
             Ok(batch) => Some(batch),
             Err(e) => {
                 let mut status = self.status.lock();
@@ -484,21 +458,23 @@ impl Rank {
     /// Applies the batch unless it was already. A batch with batches missing before it
     /// is returned, with the first missing seq, when `replay`; else they are given up.
     async fn admit(&mut self, (seq, batch): Batch, replay: bool) -> Option<(u64, Batch)> {
-        let clears = batch.events.contains(&KvEvent::Cleared);
-        let reset = match self.admission.admit(seq, batch.ts, clears) {
+        let reset = match self.admission.admit(seq, batch.ts, batch.clears()) {
             Admit::Apply => false,
             Admit::ClearAndApply => true,
             Admit::Duplicate => return None,
             Admit::Missing { from } if replay => return Some((from, (seq, batch))),
             Admit::Missing { .. } => self.admission.lose(seq, batch.ts) == Admit::ClearAndApply,
         };
-        record(
-            &mut self.status.lock(),
-            self.admission.trust(),
-            seq,
-            &batch,
-            reset,
-        );
+        if reset {
+            // Nothing is held of the rank from here, and its engine may be another.
+            self.followed.start_over();
+        }
+        let batch = batch.judge(&mut self.followed);
+        {
+            let mut status = self.status.lock();
+            status.kv_cache_group = self.followed.group();
+            record(&mut status, self.admission.trust(), seq, &batch, reset);
+        }
         if let Some(holder) = &self.holder {
             holder.write(reset, batch.events).await;
         }
@@ -621,7 +597,7 @@ impl Rank {
 }
 
 /// A message's seq and batch: `[topic, seq as 8 big-endian bytes, payload]`.
-fn batch(frames: &[Bytes], block_size: u32, dp_rank: u32) -> Result<Batch, String> {
+fn batch(frames: &[Bytes], followed: &Followed, dp_rank: u32) -> Result<Batch, String> {
     let [_topic, seq, payload] = frames else {
         return Err(format!(
             "{} frames, not [topic, seq, payload]",
@@ -629,7 +605,7 @@ fn batch(frames: &[Bytes], block_size: u32, dp_rank: u32) -> Result<Batch, Strin
         ));
     };
     let seq = seq.as_ref().try_into().map_err(|_| "seq is not 8 bytes")?;
-    let batch = wire::decode(payload, block_size).map_err(|e| e.to_string())?;
+    let batch = wire::open(payload, followed).map_err(|e| e.to_string())?;
     match batch.dp_rank {
         Some(rank) if rank != dp_rank => Err(format!("a batch of DP rank {rank}")),
         _ => Ok((u64::from_be_bytes(seq), batch)),
@@ -777,7 +753,7 @@ pub(crate) mod tests {
         panic!("not indexed at {:?}", status(monitor));
     }
 
-    /// Publishes the startup clear, as every publisher does at seq 0, until `done` holds:
+    /// Publishes the startup clear, as an ATOM publisher does at seq 0, until `done` holds:
     /// what is published before a subscription reaches the publisher is lost.
     async fn clear_until(
         publisher: &mut PubSocket,
@@ -828,7 +804,23 @@ pub(crate) mod tests {
         publish(publisher, "kv", seq, &stored, 1).await;
     }
 
-    /// Waits for the writers to apply the prompts routed, until `workers` match `hits`.
+    /// What the policies are told of `prompt` at `workers`: each one's device tier, and
+    /// nothing in a store, which is not the index's to tell.
+    fn told(
+        monitor: &KvEventMonitor,
+        prompt: &[u32],
+        workers: &[Arc<dyn Worker>],
+    ) -> Vec<Option<u32>> {
+        let device = |hit: TieredHit| {
+            assert_eq!(hit.stored, Some(0));
+            hit.device
+        };
+        let hits = monitor.tiered_hits(prompt, workers);
+        hits.into_iter().map(|hit| hit.map(device)).collect()
+    }
+
+    /// Waits for the writers to apply the prompts routed, until the policies are told
+    /// that `workers` hold `hits`.
     async fn matched(
         monitor: &KvEventMonitor,
         prompt: &[u32],
@@ -836,12 +828,12 @@ pub(crate) mod tests {
         hits: &[Option<u32>],
     ) {
         for _ in 0..500 {
-            if monitor.match_workers(prompt, workers) == hits {
+            if told(monitor, prompt, workers) == hits {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(monitor.match_workers(prompt, workers), hits);
+        assert_eq!(told(monitor, prompt, workers), hits);
     }
 
     /// Rank 1 of a connected worker, its batches counted but not indexed.
@@ -853,7 +845,7 @@ pub(crate) mod tests {
         };
         Rank {
             dp_rank: 1,
-            block_size: 4,
+            followed: Followed::new(4),
             status: Arc::new(Mutex::new(status)),
             admission: RankState::default(),
             holder: None,
@@ -861,7 +853,8 @@ pub(crate) mod tests {
     }
 
     fn decoded(seq: u64, payload: &Bytes) -> Batch {
-        batch(&[Bytes::new(), seq_frame(seq), payload.clone()], 4, 1).unwrap()
+        let frames = [Bytes::new(), seq_frame(seq), payload.clone()];
+        batch(&frames, &Followed::new(4), 1).unwrap()
     }
 
     #[tokio::test]
@@ -965,6 +958,94 @@ pub(crate) mod tests {
         assert_eq!(lost.trust, Trust::Partial);
     }
 
+    /// A source says whether its stream's seq 0 holds events. A vLLM worker's does: joined at
+    /// seq 1 without a replay endpoint, its rank is a lower bound of the engine's cache. An
+    /// ATOM worker's seq 0 is the startup clear, and the same stream is whole.
+    #[tokio::test]
+    async fn a_source_whose_first_batch_holds_events_is_not_whole_from_its_second() {
+        let second = r#"[{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "medium": "GPU"}]"#;
+        for (first_batch_holds_events, trust) in [(true, Trust::Partial), (false, Trust::Exact)] {
+            let endpoint = free_endpoint();
+            let mut publisher = bind(&endpoint).await;
+            let monitor = KvEventMonitor::start().unwrap();
+            let source = KvEventSource {
+                endpoint,
+                topic: "kv".into(),
+                block_size: 4,
+                first_batch_holds_events,
+                ..Default::default()
+            };
+            monitor.attach(WORKER, "model", "regular", 1, source);
+            // seq 0 went out before the router joined: seq 1 is the first batch it sees,
+            // sent until the subscription has arrived, the later copies duplicates.
+            let batch = payload(second, 1);
+            for _ in 0..500 {
+                send(&mut publisher, "kv", 1, batch.clone()).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if status(&monitor).batches > 0 {
+                    break;
+                }
+            }
+            let joined = status_once(&monitor, |s| s.last_seq == Some(1)).await;
+            assert_eq!(
+                (joined.trust, joined.batches, joined.resets, joined.replays),
+                (trust, 1, 0, 0),
+                "{first_batch_holds_events}"
+            );
+            monitor.detach(WORKER);
+        }
+    }
+
+    /// A rank whose stream's seq 0 holds events, joined at seq 1, asks for seq 0. Where the
+    /// engine keeps it the rank is exact with both batches; where the engine keeps batches
+    /// from seq 1 on, and where it keeps none, the rank is a lower bound of its cache.
+    #[tokio::test]
+    async fn a_rank_joined_at_seq_1_has_seq_0_replayed_where_the_engine_keeps_it() {
+        let (first, second) = (payload("[]", 1), payload("[]", 1));
+        let vllm = || Rank {
+            admission: RankState::of_stream(true),
+            ..rank()
+        };
+        let endpoint = free_endpoint();
+        let mut router = RouterSocket::new();
+        router.bind(&endpoint).await.unwrap();
+        let both = vec![(0, first.clone()), (1, second.clone())];
+        let from_second = vec![(1, second.clone())];
+        for (kept, failed, batches, trust) in [
+            (both, 0, 2, Trust::Exact),
+            (from_second, 1, 1, Trust::Partial),
+        ] {
+            let mut joined = vllm();
+            let (from, held) = joined.admit(decoded(1, &second), true).await.unwrap();
+            assert_eq!((from, held.0), (0, 1));
+            let mut live = SubSocket::new();
+            let (_lost, mut events) = futures::channel::mpsc::channel(1);
+            let recovered = joined.recover(&endpoint, from, held, &mut live, &mut events);
+            tokio::join!(recovered, replay(&mut router, 0, &kept));
+            let status = joined.status.lock().clone();
+            assert_eq!(
+                (status.replays, status.failed_replays, status.resets),
+                (1, failed, 0)
+            );
+            assert_eq!(
+                (status.last_seq, status.batches, status.trust),
+                (Some(1), batches, trust)
+            );
+        }
+        // Without a replay endpoint the batch is applied and the batch before it given up.
+        let mut given_up = vllm();
+        assert!(given_up.admit(decoded(1, &second), false).await.is_none());
+        let status = given_up.status.lock().clone();
+        assert_eq!(
+            (status.last_seq, status.batches, status.trust, status.resets),
+            (Some(1), 1, Trust::Partial, 0)
+        );
+        // An ATOM rank joined at seq 1 has missed its engine's startup clear alone.
+        let mut atom = rank();
+        assert!(atom.admit(decoded(1, &second), true).await.is_none());
+        assert_eq!(atom.status.lock().trust, Trust::Exact);
+    }
+
     /// A replay the engine never ends is given up at its deadline, with the batches it was
     /// to fill in.
     #[tokio::test]
@@ -1028,6 +1109,112 @@ pub(crate) mod tests {
         );
         rank.admit(decoded(3, &payload("[]", 1)), false).await;
         assert_eq!(rank.status.lock().resets, 1);
+    }
+
+    /// A hybrid model's store, which names its full-attention group, and a removal of it.
+    fn group_store(group: u32, hashes: &str, tokens: &str) -> String {
+        format!(
+            r#"[{{"type": "BlockStored", "block_hashes": {hashes}, "token_ids": {tokens}, "block_size": 4, "medium": "GPU", "group_idx": {group}, "kv_cache_spec_kind": "mla_attention"}}]"#
+        )
+    }
+
+    fn group_removal(group: u32, hash: u64) -> String {
+        format!(
+            r#"[{{"type": "BlockRemoved", "block_hashes": [{hash}], "medium": "GPU", "group_idx": {group}}}]"#
+        )
+    }
+
+    /// A live batch held behind a replay is judged once the batches replayed are applied:
+    /// its removal arrived before the store that names its group, and is of that group.
+    #[tokio::test]
+    async fn a_batch_held_behind_a_replay_is_judged_after_the_batches_replayed() {
+        let (endpoint, replay_endpoint) = (free_endpoint(), free_endpoint());
+        let mut router = RouterSocket::new();
+        router.bind(&replay_endpoint).await.unwrap();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            replay_endpoint: Some(replay_endpoint),
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let base = clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+        assert_eq!(base.kv_cache_group, None);
+
+        // seq 1, the store that names group 4, never arrives live. seq 2 asks for its
+        // replay, and seq 3, the removal, arrives before the replay does.
+        let second = payload("[]", 1);
+        send(&mut publisher, "kv", 2, second.clone()).await;
+        let peer = request(&mut router, 1).await;
+        publish(&mut publisher, "kv", 3, &group_removal(4, 12), 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stored = group_store(4, "[11, 12]", "[1, 2, 3, 4, 5, 6, 7, 8]");
+        answer(&mut router, &peer, &[(1, payload(&stored, 1)), (2, second)]).await;
+
+        indexed(&monitor, 1, 4).await;
+        let status = status_once(&monitor, |s| s.replays == 1 && s.last_seq == Some(3)).await;
+        assert_eq!((status.failed_replays, status.resets), (0, base.resets));
+        assert_eq!(status.kv_cache_group, Some(4));
+        assert_eq!((status.stored_blocks, status.removed_blocks), (2, 1));
+        assert_eq!(status.dropped_events, BTreeMap::new());
+    }
+
+    /// A store that is left out names no group: a rank's first store, of group 2 and of a
+    /// full-attention kind, is malformed, and its next, of group 4, is whole. Group 4 is the
+    /// one followed, its block indexed and matched, and the first store counted as dropped.
+    #[tokio::test]
+    async fn a_store_left_out_leaves_the_group_to_the_next_store() {
+        let endpoint = free_endpoint();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let base = clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+
+        // Seven tokens are not two blocks of 4.
+        let malformed = group_store(2, "[21, 22]", "[1, 2, 3, 4, 5, 6, 7]");
+        publish(&mut publisher, "kv", 1, &malformed, 1).await;
+        let status = status_once(&monitor, |s| s.last_seq == Some(1)).await;
+        assert_eq!(status.kv_cache_group, None);
+        let whole = group_store(4, "[41]", "[1, 2, 3, 4]");
+        publish(&mut publisher, "kv", 2, &whole, 1).await;
+
+        indexed(&monitor, 1, 4).await;
+        let status = status_once(&monitor, |s| s.last_seq == Some(2)).await;
+        assert_eq!(status.kv_cache_group, Some(4));
+        assert_eq!((status.trust, status.resets), (Trust::Exact, base.resets));
+        assert_eq!((status.stored_blocks, status.indexed_blocks), (1, Some(1)));
+        let dropped = BTreeMap::from([(DropReason::Decode, 1)]);
+        assert_eq!(status.dropped_events, dropped);
+    }
+
+    /// A rank that starts over forgets the group its stores named: the engine that follows
+    /// may give its full-attention group another index.
+    #[tokio::test]
+    async fn a_rank_that_starts_over_names_its_group_anew() {
+        let mut rank = rank();
+        let stored = |group| payload(&group_store(group, "[11]", "[1, 2, 3, 4]"), 1);
+        rank.admit(decoded(0, &payload(CLEAR, 1)), false).await;
+        rank.admit(decoded(1, &stored(4)), false).await;
+        assert_eq!(rank.status.lock().kv_cache_group, Some(4));
+
+        // The connection is lost and the engine restarts, its stream at seq 0 again.
+        rank.disconnected();
+        rank.admit(decoded(0, &payload(CLEAR, 1)), false).await;
+        assert_eq!(rank.status.lock().kv_cache_group, None);
+        rank.admit(decoded(1, &stored(2)), false).await;
+        let status = rank.status.lock().clone();
+        assert_eq!((status.kv_cache_group, status.resets), (Some(2), 1));
+        assert_eq!(status.stored_blocks, 2);
+        assert_eq!(status.dropped_events, BTreeMap::new());
     }
 
     #[tokio::test]
@@ -1143,81 +1330,20 @@ pub(crate) mod tests {
         assert!(recorder.handle().render().contains(dropped));
     }
 
-    /// A decode worker takes the prompt's KV from its prefill worker, an encode worker
-    /// holds none, and a worker whose device cache the index knows nothing of is not
-    /// asked for: of five workers registered with a store, it answers for the last two,
-    /// each by what its own device holds.
-    #[tokio::test]
-    async fn a_store_answers_for_its_readers_the_index_knows_but_decode_and_encode_workers() {
-        use std::collections::HashMap;
-
-        use axum::{extract::Query, routing::get, Json, Router};
-        use serde_json::{json, Map, Value};
-
-        use crate::kv_storage::{keys, OffloadReport};
-
-        // A master's admin service that holds every key but the taint key.
-        let answer = |Query(query): Query<HashMap<String, String>>| async move {
-            let state = |key: &str| json!({"ok": key != keys::TAINT_KEY, "values": [{}]});
-            let data: Map<String, Value> = (query["keys"].split(','))
-                .map(|key| (key.to_string(), state(key)))
-                .collect();
-            Json(json!({"success": true, "data": data}))
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let service = Router::new().route("/batch_query_keys", get(answer));
-        tokio::spawn(async move { axum::serve(listener, service).await });
-        let stores = StorageSources::new(port, Duration::from_millis(500), reqwest::Client::new());
-        let report = OffloadReport {
-            backend: "mooncake_store".into(),
-            masters: vec!["127.0.0.1:50051".into()],
-            namespace: "atomkv1-0123456789abcdef01234567".into(),
-            chunk_tokens: 2,
-            world: 1,
-            min_load_tokens: 4,
-            chain_check: keys::chain_check(2),
-        };
-        let urls = [
-            "http://d:8000",
-            "http://e:8000",
-            "http://n:8000",
-            "http://r:8000",
-            "http://h:8000",
-        ];
-        for url in urls {
-            stores.add(url, "model", &report);
-        }
-        let monitor = KvEventMonitor::start().unwrap();
-        monitor.read_stores(Arc::new(stores), 1.0);
-        let decode = BasicWorkerBuilder::new(urls[0]).worker_type(WorkerType::Decode);
-        let encode = BasicWorkerBuilder::new(urls[1]).worker_type(WorkerType::Encode);
-        let workers: Vec<Arc<dyn Worker>> = vec![
-            Arc::new(decode.build()),
-            Arc::new(encode.build()),
-            Arc::new(BasicWorkerBuilder::new(urls[2]).build()),
-            Arc::new(BasicWorkerBuilder::new(urls[3]).build()),
-            Arc::new(BasicWorkerBuilder::new(urls[4]).build()),
-        ];
-        // The store holds the 6 chunks of 12 tokens, of which the engine takes 10. With 8 on
-        // the device, the 2 more are under the 4 it loads at least.
-        let prompt: Vec<u32> = (0..12).collect();
-        let device = [Some(0), Some(0), None, Some(0), Some(8)];
-        let cached = monitor.cached_tokens(&prompt, &workers, &device).await;
-        assert_eq!(cached, [Some(0), Some(0), None, Some(10), Some(8)]);
-    }
-
     #[test]
     fn a_message_is_a_batch_of_the_rank_or_dropped() {
         let payload = Bytes::from(encode(&format!("[1.0, {CLEAR}, 1]")));
         let seq = Bytes::copy_from_slice(&7u64.to_be_bytes());
         let frames = |frames: &[&Bytes]| frames.iter().map(|&f| f.clone()).collect::<Vec<_>>();
         let topic = Bytes::new();
-        let (seq_no, decoded) = batch(&frames(&[&topic, &seq, &payload]), 4, 1).unwrap();
+        let (seq_no, opened) =
+            batch(&frames(&[&topic, &seq, &payload]), &Followed::new(4), 1).unwrap();
+        assert!(opened.clears());
+        let decoded = opened.judge(&mut Followed::new(4));
         assert_eq!((seq_no, decoded.events), (7, vec![KvEvent::Cleared]));
-        assert!(batch(&frames(&[&topic, &seq, &payload]), 4, 2).is_err());
-        assert!(batch(&frames(&[&seq, &payload]), 4, 1).is_err());
-        assert!(batch(&frames(&[&topic, &payload, &payload]), 4, 1).is_err());
-        assert!(batch(&frames(&[&topic, &seq, &seq]), 4, 1).is_err());
+        assert!(batch(&frames(&[&topic, &seq, &payload]), &Followed::new(4), 2).is_err());
+        assert!(batch(&frames(&[&seq, &payload]), &Followed::new(4), 1).is_err());
+        assert!(batch(&frames(&[&topic, &payload, &payload]), &Followed::new(4), 1).is_err());
+        assert!(batch(&frames(&[&topic, &seq, &seq]), &Followed::new(4), 1).is_err());
     }
 }

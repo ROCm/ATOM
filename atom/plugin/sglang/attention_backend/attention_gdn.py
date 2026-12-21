@@ -32,6 +32,7 @@ from atom.plugin.sglang.attention_backend.backend_resolver import (
 from atom.plugin.sglang.attention_backend.gdn_replayssm import (
     note_full_state_write,
     prepare_layer,
+    replay_runtime,
     replayssm_enabled,
 )
 from atom.plugin.sglang.patches.qwen4_exp_gdn_pad import (
@@ -281,6 +282,7 @@ def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:
                 bs,
                 check_freed_slots=True,
             )
+            _track_ple_radix_slots(pool, cache_indices, track_mask, track_indices, bs)
         return
 
     track_mamba_states_if_needed(
@@ -291,6 +293,32 @@ def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:
         track_indices,
         bs,
         check_freed_slots=True,
+    )
+    mamba_map = getattr(pool, "mamba_map", None)
+    if not mamba_map or layer_id == int(max(mamba_map.keys())):
+        _track_ple_radix_slots(pool, cache_indices, track_mask, track_indices, bs)
+
+
+def _track_ple_radix_slots(
+    pool: Any,
+    cache_indices: torch.Tensor,
+    track_mask: torch.Tensor | None,
+    track_indices: torch.Tensor,
+    bs: int,
+) -> None:
+    """Copy committed PLE windows into decode radix track slots beside GDN."""
+    ple = getattr(pool, "_atom_pd_ple", None)
+    if ple is None:
+        return
+    from atom.model_ops.qwen4_exp.ops.ple import copy_ple_state_slots
+
+    copy_ple_state_slots(
+        ple.ngram,
+        ple.conv,
+        cache_indices,
+        track_indices,
+        track_mask,
+        bs,
     )
 
 
@@ -708,7 +736,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             max_query_len=draft_token_num,
             use_qk_l2norm_in_kernel=True,
             is_kda=False,
-            route=envs.ATOM_REPLAYSSM_ROUTE,
+            route=replay_runtime().route,
             o=output_blocks.view(bs * draft_token_num, *output_blocks.shape[2:]),
         )
 

@@ -18,11 +18,11 @@ import pytest
 import torch
 from torch import nn
 
-from atom.model_ops.sampler import Sampler
+from atom.model_ops.rejection_sampler import VerifySampling
 from atom.model_ops.spec_sampling import sparse_q_store
-from atom.model_ops.spec_sampling.dspark_markov_sample import _sample_scratch
-from atom.model_ops.spec_sampling.ratio_verify import RatioVerifyInputs
-from atom.model_ops.spec_sampling.sampling_scratch import carve
+from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
+from atom.model_ops.spec_sampling.verify.layout import TILE
+from atom.mono.device import target
 from atom.spec_decode import dspark_lossless, dspark_proposer
 from atom.spec_decode.drafter import Drafter
 from atom.spec_decode.dspark_proposer import DSparkProposer
@@ -30,25 +30,30 @@ from atom.utils import CpuGpuBuffer
 from atom.utils.h2d import PublicationGroup
 
 MAX_BS = 4
-T = 3
-VOCAB = 16
+MTP_K = 3
+VOCAB_SIZE = 16
 LOSSLESS = (
     "draft_seed",
     "draft_q_row_base",
     "draft_verify_q_row_base",
+    "draft_verify_noise_stream_ids",
 )
 
 
 class FakeDraftModel:
     supports_lossless_draft = True
     lossless_block_verify = False
-    vocab_size = VOCAB
+    vocab_size = VOCAB_SIZE
 
     def __init__(self):
         self.markov_head = SimpleNamespace(
-            markov_w1=nn.Embedding(VOCAB, 8), markov_w2=nn.Embedding(VOCAB, 8)
+            markov_w1=nn.Embedding(VOCAB_SIZE, 8),
+            markov_w2=nn.Embedding(VOCAB_SIZE, 8),
         )
         self.draft_sampling = None
+
+    def lossless_sample_shard(self):
+        return None
 
 
 def proposer(
@@ -66,15 +71,16 @@ def proposer(
     monkeypatch.setattr(dspark_lossless, "get_pcp_world_size", lambda: pcp)
     # CPU stand-in weights; the GPU arming check has its own test below.
     monkeypatch.setattr(
-        dspark_lossless, "markov_weights_unsupported", lambda w1, w2: None
+        dspark_lossless, "sampled_weights_unsupported", lambda w1, w2: None
     )
+    monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: "gfx950")
     prop = DSparkProposer.__new__(DSparkProposer)
     prop._fused_meta = False  # the generic block metadata path
     prop.config = SimpleNamespace(
         max_num_seqs=MAX_BS,
         pipeline_parallel_size=pp,
-        tensor_parallel_size=1,
         **{
+            "torch_dtype": torch.bfloat16,
             "kv_transfer_config": {},
             "enable_rapidserve": False,
             "disagg_is_decode": False,
@@ -86,11 +92,11 @@ def proposer(
     prop.device = torch.device("cpu")
     prop.runner = SimpleNamespace(rank=1)
     prop.metadata_buffers = {}
-    prop.mtp_k = T
+    prop.mtp_k = MTP_K
     prop.model = FakeDraftModel() if model is None else model
     prop.lossless = dspark_lossless.DSparkLossless.arm(prop)
     if bind and prop.lossless is not None:
-        prop.lossless.bind_target(target_vars(), prop.model)
+        prop.lossless.bind_target(target_vars(), prop)
     return prop
 
 
@@ -140,11 +146,15 @@ def batch(
     )
 
 
-def stage(prop, b, *, verifiable=True, verifies=True):
+def stage(prop, scheduled_batch, *, verifiable=True, verifies=True):
     """One forward's staging."""
     g = group(prop)
     prop.lossless.stage(
-        b, len(b.req_ids), g, drafts_verifiable=verifiable, verifies=verifies
+        scheduled_batch,
+        len(scheduled_batch.req_ids),
+        g,
+        drafts_verifiable=verifiable,
+        verifies=verifies,
     )
     return {name: g.counts[g.indices[name]] for name in LOSSLESS}
 
@@ -177,7 +187,7 @@ def test_the_draft_reads_the_targets_own_temperatures_and_filters(monkeypatch):
     prop = proposer(monkeypatch, bind=False)
     assert prop.model.draft_sampling is None
     forward_vars = target_vars()
-    prop.lossless.bind_target(forward_vars, prop.model)
+    prop.lossless.bind_target(forward_vars, prop)
     sampling = prop.model.draft_sampling
     assert sampling.temperatures is forward_vars["temperatures"].gpu
     assert sampling.top_k is forward_vars["top_ks"].gpu
@@ -215,17 +225,24 @@ def test_an_armed_drafter_declares_a_greedy_block_only_without_dp(
     assert prop.block_greedy.name != prop.block.name
 
 
-@pytest.mark.parametrize("topk, width", [(None, VOCAB), (5, 5), (99999, VOCAB)])
-def test_the_q_store_is_k_wide_and_never_wider_than_the_vocab(monkeypatch, topk, width):
-    if topk is not None:
-        monkeypatch.setattr(sparse_q_store, "Q_WIDTH", topk)
+@pytest.mark.parametrize(
+    "top_k, num_q_candidates", [(None, VOCAB_SIZE), (5, 5), (99999, VOCAB_SIZE)]
+)
+def test_the_q_store_is_k_wide_and_never_wider_than_the_vocab(
+    monkeypatch, top_k, num_q_candidates
+):
+    if top_k is not None:
+        monkeypatch.setattr(sparse_q_store, "NUM_Q_CANDIDATES", top_k)
     sampling = proposer(monkeypatch).model.draft_sampling
     store = sampling.q_store
-    assert store.ids.shape == store.probs.shape == (2 * MAX_BS * T, width)
-    assert store.meta.shape == (2 * MAX_BS * T, 2)
-    # The draft's dense scores are per batch row, whatever K is.
-    s = carve(sampling.scratch, _sample_scratch(MAX_BS, VOCAB)).s
-    assert s.shape == (MAX_BS, VOCAB)
+    num_q_rows = 2 * MAX_BS * MTP_K
+    assert store.ids.shape == store.probs.shape == (num_q_rows, num_q_candidates)
+    assert store.meta.shape == (num_q_rows, 2)
+    # The draft's planes and statistics are per draft token, whatever K is.
+    work = sampling.work
+    assert work.planes.shape[:2] == (2, MAX_BS)
+    assert work.planes.shape[2] >= VOCAB_SIZE
+    assert work.stats.shape[0] == MAX_BS
 
 
 @pytest.mark.parametrize(
@@ -259,15 +276,15 @@ def test_a_block_narrower_than_the_verify_keeps_the_greedy_pair(monkeypatch, cap
     """A window caps the drafted rows below `mtp_k`, which the verify walks;
     q rows that short would let the verify read into the next slot."""
     model = FakeDraftModel()
-    model.window_size = T - 1
+    model.window_size = MTP_K - 1
     with caplog.at_level("WARNING", logger="atom"):
         prop = proposer(monkeypatch, model=model)
     assert prop.lossless is None
     assert not set(LOSSLESS) & set(prop.metadata_buffers)
-    assert f"draft_tokens_per_seq={T - 1}, mtp_k={T}" in caplog.text
+    assert f"draft_tokens_per_seq={MTP_K - 1}, mtp_k={MTP_K}" in caplog.text
     # A window at least as wide as the block arms.
     model = FakeDraftModel()
-    model.window_size = T
+    model.window_size = MTP_K
     assert proposer(monkeypatch, model=model).lossless is not None
 
 
@@ -288,7 +305,7 @@ def test_a_head_the_fused_op_cannot_run_keeps_the_greedy_pair(monkeypatch):
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(
         dspark_lossless,
-        "markov_weights_unsupported",
+        "sampled_weights_unsupported",
         lambda w1, w2: "markov weights are torch.float32/torch.float32",
     )
     prop.lossless = dspark_lossless.DSparkLossless.arm(prop)
@@ -297,7 +314,7 @@ def test_a_head_the_fused_op_cannot_run_keeps_the_greedy_pair(monkeypatch):
 
 def test_a_sampler_without_aiters_filters_keeps_the_greedy_pair(monkeypatch):
     """The verify's p_f is aiter's kept set; `Sampler`'s native fallback
-    would draw the bonus from another one."""
+    would sample the bonus from another one."""
     prop = proposer(monkeypatch, lossless=False)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(dspark_lossless, "AITER_TOPK_TOPP_AVAILABLE", False)
@@ -305,94 +322,121 @@ def test_a_sampler_without_aiters_filters_keeps_the_greedy_pair(monkeypatch):
     assert prop.lossless is None and prop.model.draft_sampling is None
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {},
-        {"lossless": False},
-        {"pp": 2},
-        {"pcp": 2},
-        {"model": SimpleNamespace(supports_lossless_draft=False)},
-        {"kv_transfer_config": {"kv_role": "kv_producer"}},
-        {"enable_rapidserve": True, "disagg_is_decode": False},
-    ],
-    ids=[
-        "armed",
-        "flag-off",
-        "pp",
-        "pcp",
-        "unported-flavor",
-        "pd-producer",
-        "rapidserve-prefill",
-    ],
-)
-def test_only_an_armed_engine_keeps_top_k_ties(monkeypatch, kwargs):
-    """A refused or unset flag leaves `Sampler` on aiter's own law: the
-    runner keeps ties (`Sampler.keep_ties`) only where the drafter arms."""
-    prop = proposer(monkeypatch, **kwargs)
-    armed = prop.lossless is not None
-    assert armed is (kwargs == {})
-    assert not Sampler().keep_top_k_ties
+def test_the_ops_scratch_is_allocated_once_when_bound(monkeypatch):
+    """When the loaded draft binds, before the KV cache is sized: the
+    profiling run sees it and no step allocates. A whole-vocab draft's work
+    is this rank's own (`dspark_markov_sample`'s, one peer base)."""
+    prop = proposer(monkeypatch, bind=False)
+    assert prop.model.draft_sampling is None
+    prop.lossless.bind_target(target_vars(), prop)
+    work = prop.model.draft_sampling.work
+    assert sum(t.nbytes for t in work) > 0
+    assert work.sample_peer_bases.numel() == 1
 
 
-def test_the_ops_scratch_is_allocated_once_when_armed(monkeypatch):
-    """Next to the q store, before the KV cache is sized: the profiling run
-    sees it and no step allocates."""
-    prop = proposer(monkeypatch)
-    assert prop.lossless.draft_scratch.nbytes
-
-
+@pytest.mark.parametrize("vocab_shard_counts", [(1,), (1, 8)])
 @pytest.mark.parametrize("block", [False, True])
-def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(monkeypatch, block):
-    """The ratio verify compiles per store width, draft count, vocab, logits
-    dtype and verify rule, so the warmup must use the ones serving will; its
-    scratch, warmup and step counter are the rejection sampler's, not the
-    drafter's."""
+def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
+    monkeypatch, block, vocab_shard_counts
+):
+    """The ratio verify compiles per store num_q_candidates, draft count,
+    vocab, logits dtype, verify rule and a token's ``num_vocab_shards``, so
+    the warmup must use the ones serving will; its scratch, sized for the
+    most tiles any of those layouts cuts, warmup and step counter are the
+    rejection sampler's, not the drafter's."""
     from atom.model_ops import rejection_sampler as rs_mod
 
     sampler = rs_mod.RejectionSampler()
-    monkeypatch.setattr(sparse_q_store, "Q_WIDTH", 8)
+    monkeypatch.setattr(sparse_q_store, "NUM_Q_CANDIDATES", 8)
     calls = []
     monkeypatch.setattr(rs_mod, "warmup_ratio_verify", lambda *a: calls.append(a))
-    sampler.arm_ratio(MAX_BS, T, VOCAB, torch.bfloat16, "cpu", block=block)
-    assert sampler._ratio_scratch.nbytes
-    ((steps, vocab, width, dtype, scratch, rule),) = calls
-    # The store's width, as the drafter sizes it (`store_width`).
-    assert (steps, vocab, width, dtype, rule) == (T, VOCAB, 8, torch.bfloat16, block)
+    sampler.arm_ratio(
+        MAX_BS,
+        MTP_K,
+        VOCAB_SIZE,
+        torch.bfloat16,
+        "cpu",
+        block=block,
+        vocab_shard_counts=vocab_shard_counts,
+    )
+    renorm = sampler._ratio_scratch.work.renorm
+    assert renorm.row_max.shape[0] == MAX_BS * (MTP_K + 1)
+    # A tile a vocab shard: 8 vocab shards of 2 ids cut 8 tiles, contiguous
+    # logits one.
+    assert renorm.survivor_mass.shape[1] == max(vocab_shard_counts)
+    (
+        (
+            steps,
+            vocab_size,
+            num_q_candidates,
+            dtype,
+            scratch,
+            rule,
+            warmed_vocab_shard_counts,
+            synthetic,
+        ),
+    ) = calls
+    # The store's num_q_candidates, as the drafter sizes it
+    # (`num_q_candidates_for`).
+    assert (steps, vocab_size, num_q_candidates, dtype, rule) == (
+        MTP_K,
+        VOCAB_SIZE,
+        8,
+        torch.bfloat16,
+        block,
+    )
     assert scratch is sampler._ratio_scratch
+    assert warmed_vocab_shard_counts == vocab_shard_counts
+    # No forced acceptance: the real accept decision's build.
+    assert synthetic is None
 
 
-def test_the_verify_refuses_logits_it_was_not_warmed_for(monkeypatch):
-    """A verify on another logits dtype would JIT every ratio kernel
-    mid-serving, so it is refused instead."""
-    from atom.model_ops import rejection_sampler as rs_mod
-
-    sampler = rs_mod.RejectionSampler()
-    monkeypatch.setattr(rs_mod, "warmup_ratio_verify", lambda *a: None)
-    sampler.arm_ratio(MAX_BS, T, VOCAB, torch.bfloat16, "cpu")
-    reached = []
-    monkeypatch.setattr(rs_mod, "rejection_sample", lambda *a, **k: reached.append(a))
-    meta = SimpleNamespace(
-        input_ids=None,
-        target_logits_indices=None,
-        num_spec_steps=1,
-        cu_num_draft_tokens=None,
-        bonus_logits_indices=None,
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ({"config": {"torch_dtype": torch.float32}}, "verifies bf16 logits"),
+        ({"config": {"torch_dtype": torch.float16}}, "verifies bf16 logits"),
+        (
+            {"arch": "gfx1201"},
+            "has kernels for gfx942, gfx950, gfx1250 only; this GPU is gfx1201",
+        ),
+    ],
+    ids=["fp32-logits", "fp16-logits", "arch"],
+)
+def test_what_the_verify_does_not_take_keeps_the_greedy_pair(
+    monkeypatch, caplog, case, match
+):
+    """An LM head the ratio verify cannot read, or a GPU its kernels do not
+    run on, is refused once at arming, as every refusal is
+    (`lossless_unsupported_reason`): a warning, and the greedy pair kept."""
+    prop = proposer(monkeypatch, lossless=False, **case.get("config", {}))
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.setattr(
+        dspark_lossless, "get_gfx_runtime", lambda: case.get("arch", "gfx950")
     )
-    ratio = RatioVerifyInputs(
-        None, torch.full((2,), -1, dtype=torch.int32), 0, None, None, None
-    )
-    sampler(meta, torch.zeros(2, VOCAB, dtype=torch.bfloat16), None, ratio=ratio)
-    assert len(reached) == 1
-    # The drafter's inputs, verified in the scratch the sampler owns.
-    passed = reached[0][4]
-    assert passed.scratch is sampler._ratio_scratch
-    assert passed._replace(scratch=None) == ratio
-    with pytest.raises(RuntimeError, match="warmed up for torch.bfloat16"):
-        sampler(meta, torch.zeros(2, VOCAB), None, ratio=ratio)
-    # Exact match reads no ratio kernel, so any dtype goes.
-    sampler(meta, torch.zeros(2, VOCAB), None)
-    assert len(reached) == 2
+    with caplog.at_level("WARNING"):
+        prop.lossless = dspark_lossless.DSparkLossless.arm(prop)
+    assert prop.lossless is None and prop.model.draft_sampling is None
+    assert match in caplog.text
+
+
+@pytest.mark.parametrize("arch", IMPLEMENTED_ARCHS)
+def test_arming_accepts_every_implemented_target(monkeypatch, arch):
+    """Arming refuses no target the kernels are written for
+    (`targets.IMPLEMENTED_ARCHS`); that each of their builds compiles there
+    is tests/compile_only/test_spec_sampling_builds_on_every_target.py's."""
+    prop = proposer(monkeypatch, lossless=False)
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: arch)
+    assert dspark_lossless.DSparkLossless.arm(prop) is not None
+
+
+def test_a_vocab_past_a_wave_of_tiles_arms(monkeypatch):
+    """The verify holds a row's tiles in groups of a wave's lanes
+    (`layout.tile_groups`): no vocab is refused."""
+    model = FakeDraftModel()
+    model.vocab_size = target.wave_size() * TILE + 1
+    assert proposer(monkeypatch, model=model).lossless is not None
 
 
 # ---- staging ----------------------------------------------------------------
@@ -412,7 +456,7 @@ def test_every_flavors_propose_claims_its_staging(monkeypatch):
         MonoDSparkProposer, "_propose", lambda self, *args: drafted.append(args)
     )
     args = tuple(range(6))
-    stage(mono, batch(["a"]))
+    stage(mono, batch([1]))
     mono.propose(*args)
     assert drafted == [args]
     # A second propose without a staging of its own never reaches the flavor.
@@ -426,7 +470,7 @@ def test_a_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
     through propose; whatever bases the last served step staged must not
     reach it, or the synthetic batch overwrites live requests' q."""
     prop = proposer(monkeypatch)
-    stage(prop, batch(["a", "b", "c"]))
+    stage(prop, batch([1, 2, 3]))
     assert any(base >= 0 for base in dest(prop)[:3])
     seen = {}
 
@@ -438,7 +482,7 @@ def test_a_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
     prop.warmup_draft_graphs(None)
     assert seen["np"] == [-1] * MAX_BS and seen["gpu"] == [-1] * MAX_BS
     # The slot map is untouched: those requests still own their q rows.
-    assert {"a", "b", "c"} <= set(prop.lossless.staging.slots._slot_of)
+    assert {1, 2, 3} <= set(prop.lossless.staging.slots._slot_of)
 
 
 def test_the_v4_mono_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
@@ -447,7 +491,7 @@ def test_the_v4_mono_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
     from atom.models.deepseek_v4.mono.proposer import MonoDSparkProposer
 
     prop = proposer(monkeypatch)
-    stage(prop, batch(["a", "b", "c"]))
+    stage(prop, batch([1, 2, 3]))
     assert any(base >= 0 for base in dest(prop)[:3])
     mono = MonoDSparkProposer.__new__(MonoDSparkProposer)
     mono._fused_meta = False  # the generic block metadata path
@@ -473,12 +517,13 @@ def test_the_v4_mono_draft_graph_warmup_writes_through_no_row_base(monkeypatch):
 
 def test_the_verify_reads_the_store_and_each_requests_first_q_row(monkeypatch):
     prop = proposer(monkeypatch)
-    stage(prop, batch(["a", "b"]))
-    stage(prop, batch(["b", "a"]))
+    stage(prop, batch([1, 2]))
+    stage(prop, batch([2, 1]))
     temps, top_ks, top_ps = torch.ones(2), 5, torch.tensor([0.9, 0.7])
-    ratio = prop.lossless.verify_inputs(2, temps, top_ks, top_ps)
+    sampling = VerifySampling(temps, top_ks, top_ps, False, False, False)
+    ratio = prop.lossless.verify_inputs(2, sampling)
     # The sparse store itself; the verify borrows nothing of the draft's.
-    assert ratio.q is prop.lossless.q_store
+    assert ratio.q_store is prop.lossless.q_store
     # The step the last stage published: this forward's draft and verify key.
     assert ratio.step == prop.metadata_buffers["draft_seed"].np[0] == 1
     # The published verify bases, read where the H2D lands them.
@@ -488,6 +533,12 @@ def test_the_verify_reads_the_store_and_each_requests_first_q_row(monkeypatch):
     # The batch's own sampling inputs, as `postprocess` took them.
     assert ratio.temperatures is temps
     assert ratio.top_ks is top_ks and ratio.top_ps is top_ps
+    # Every request's noise stream id as staged, its request id, read where
+    # the H2D lands it (`tests/test_dspark_lossless.py` stages a real batch).
+    noise_stream_ids = prop.metadata_buffers["draft_verify_noise_stream_ids"]
+    assert ratio.noise_stream_ids.data_ptr() == noise_stream_ids.gpu.data_ptr()
+    assert ratio.noise_stream_ids.dtype == torch.int64
+    assert noise_stream_ids.np[:2].tolist() == [2, 1]
     # The scratch is the rejection sampler's.
     assert ratio.scratch is None
     assert min(verify(prop)[:2]) >= 0
@@ -518,16 +569,14 @@ def test_dspark_refuses_relaxed_mtp_where_lossless_sampling_arms(
 
 
 @pytest.mark.parametrize("lossless", [True, False])
-def test_dspark_refuses_synthetic_acceptance_where_lossless_sampling_arms(
+def test_dspark_arms_lossless_sampling_under_synthetic_acceptance(
     monkeypatch, lossless
 ):
-    """Synthetic acceptance replaces the verify, so the sampled draft's q
-    would be stored and never read."""
-    if lossless:
-        with pytest.raises(ValueError, match="synthetic_acceptance_rates"):
-            proposer(monkeypatch, synthetic=[0.5])
-    else:
-        assert proposer(monkeypatch, lossless=False, synthetic=[0.5]).lossless is None
+    """Forced acceptance keeps the sampled draft and the ratio verify, only
+    the accept decision following its rates (InferenceX's throughput runs
+    set both), so it arms exactly where the flag says."""
+    prop = proposer(monkeypatch, lossless=lossless, synthetic=[0.5])
+    assert (prop.lossless is not None) is lossless
 
 
 def test_a_plain_drafter_starts_with_both_flags_set(monkeypatch):
