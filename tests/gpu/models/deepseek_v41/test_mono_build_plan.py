@@ -462,5 +462,8 @@ def test_the_contract_checks_every_deployed_width(flash_config):
     } <= checks  # fmt: skip
     readers = {check: key for check, key in jobs if isinstance(key, tuple)}
     assert all(len(key) == 2 for key in readers.values())
+    # the head's race builds too, whatever this process's environment arms
+    heads = [key[0] for check, key in jobs if check is contract.check_draft_head]
+    assert any(head.race for head in heads) and not all(head.race for head in heads)
     with pytest.raises(RuntimeError, match="runs no width"):
         contract.deployed_jobs(flash_config, [64])

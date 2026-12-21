@@ -1086,6 +1086,15 @@ def _draft_race_keys(heads: tuple) -> tuple:
         return ()
     if not envs.ATOM_SPEC_LOSSLESS_RACE_HEAD:
         return ()
+    return race_head_keys(heads)
+
+
+def race_head_keys(heads: tuple) -> tuple:
+    """The race builds of the head builds ``heads`` up to the race draft's
+    batch (``race_sample.race_max_rows``), whatever arms them
+    (``_draft_race_keys``, the served plan's; ``contract.deployed_jobs``
+    checks them in every deployment); a request count its build refuses
+    left out."""
     # imported here: the race draft's module imports Triton
     from atom.model_ops.spec_sampling.draft.race_sample import race_max_rows
 

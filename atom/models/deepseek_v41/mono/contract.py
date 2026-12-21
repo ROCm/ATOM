@@ -641,13 +641,22 @@ def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
 
 def deployed_jobs(config, sizes) -> list[tuple]:
     """``width_jobs`` of every deployment's target and DSpark draft plan
-    (``deployments``, ``build_plan.of_target_config`` / ``of_draft_config``)
+    (``deployments``, ``build_plan.of_target_config`` / ``of_draft_config``,
+    the draft's with its head's race builds, ``build_plan.race_head_keys``)
     at each width of ``sizes`` it runs, each build once; raises where a plan
     runs none of them, or a width it runs no build."""
     jobs = []
     for deploy in deployments(config):
         for of in (bp.of_target_config, bp.of_draft_config):
-            plan = of(config, deploy).with_scratch_placed()
+            plan = of(config, deploy)
+            if of is bp.of_draft_config:
+                # the head's race builds, which the plan holds only where this
+                # process arms the race (``bp._draft_race_keys``): checked
+                # whatever the environment
+                plan = replace(
+                    plan, draft_race_keys=bp.race_head_keys(plan.draft_head_keys)
+                )
+            plan = plan.with_scratch_placed()
             widths = plan_widths(plan, sizes)
             if not widths:
                 raise RuntimeError(f"{of.__name__} {deploy}: runs no width of {sizes}")

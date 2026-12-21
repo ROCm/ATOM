@@ -90,9 +90,15 @@ def _run(rank):
     dev = torch.device("cuda", rank)
     shard = VOCAB // TP
     key = dh.DraftHeadBuild(
-        requests=REQUESTS, positions=WIDTH, vocab=shard, hidden=HIDDEN,
-        rank_r=RANK_R, tp=TP, race=True, greedy_eps=SAMPLER_EPS,
-    )  # fmt: skip
+        requests=REQUESTS,
+        positions=WIDTH,
+        vocab=shard,
+        hidden=HIDDEN,
+        rank_r=RANK_R,
+        tp=TP,
+        race=True,
+        greedy_eps=SAMPLER_EPS,
+    )
     assert key.refusal() is None, key.refusal()
     rows = REQUESTS * WIDTH
 
@@ -121,13 +127,26 @@ def _run(rank):
     p = torch.Tensor.data_ptr
     args = {name: 0 for name in dh.ABI.names}
     args.update(
-        x=p(x), w=p(w), w1=p(w1), w2=p(w2), anchor=p(anchors), ids=p(ids),
-        embeds=p(embeds), temps=p(temps), seed=p(seed), qbase=p(q_row_base),
-        qids=p(q_store[0]), qprobs=p(q_store[1]), qmeta=p(q_store[2]),
-        lse=p(work.store.lse), raced=p(work.store.raced),
-        sstore=p(work.store.logits), nstride=stride,
-        qstride=q_store[0].stride(0), **peers.kernel_args(),
-    )  # fmt: skip
+        x=p(x),
+        w=p(w),
+        w1=p(w1),
+        w2=p(w2),
+        anchor=p(anchors),
+        ids=p(ids),
+        embeds=p(embeds),
+        temps=p(temps),
+        seed=p(seed),
+        qbase=p(q_row_base),
+        qids=p(q_store[0]),
+        qprobs=p(q_store[1]),
+        qmeta=p(q_store[2]),
+        lse=p(work.store.lse),
+        raced=p(work.store.raced),
+        sstore=p(work.store.logits),
+        nstride=stride,
+        qstride=q_store[0].stride(0),
+        **peers.kernel_args(),
+    )
     launch = kernels.launcher(key)
     live = torch.cat([torch.arange(b, b + WIDTH) for b in Q_BASE[:REQUESTS]])
     out = []
@@ -150,9 +169,20 @@ def _run(rank):
         head = ids.view(REQUESTS, WIDTH)
         check = race_check_buffers(work, q_store, len(Q_BASE), WIDTH)
         race_check_block(
-            head, anchors, w1, w2, q_store, q_row_base[:REQUESTS], temps, seed,
-            stride, work, check, rank * shard, _Group(),
-        )  # fmt: skip
+            head,
+            anchors,
+            w1,
+            w2,
+            q_store,
+            q_row_base[:REQUESTS],
+            temps,
+            seed,
+            stride,
+            work,
+            check,
+            rank * shard,
+            _Group(),
+        )
         torch.cuda.synchronize()
         want_s, tol = _host_s(
             x, w, w1, w2[rank * shard : (rank + 1) * shard], anchors, head, temps
