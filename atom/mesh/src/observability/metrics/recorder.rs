@@ -542,6 +542,11 @@ impl MeshMetrics {
         counter!(names::DECODE_LATE_BIND_TOTAL, "outcome" => outcome).increment(1);
     }
 
+    /// A final dp_session decision the context term changed.
+    pub fn record_decode_ctx_term_changed() {
+        counter!(names::DECODE_CTX_TERM_CHANGED_TOTAL).increment(1);
+    }
+
     /// Record the worker and DP rank a request was finally dispatched to.
     pub fn record_selected_dp_rank(pool: &'static str, base_url: &str, dp_rank: Option<usize>) {
         let dp_rank: metrics::SharedString = match dp_rank {

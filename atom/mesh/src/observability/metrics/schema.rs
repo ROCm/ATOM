@@ -297,6 +297,7 @@ pub mod names {
     pub const DECODE_CACHE_RESETS_TOTAL: &str = "mesh_decode_cache_resets_total";
     pub const DECODE_CACHE_UNTRUSTED_TOTAL: &str = "mesh_decode_cache_untrusted_total";
     pub const DECODE_LATE_BIND_TOTAL: &str = "mesh_decode_late_bind_total";
+    pub const DECODE_CTX_TERM_CHANGED_TOTAL: &str = "mesh_decode_ctx_term_changed_total";
     pub const ROUTE_CACHE_TOKENS_TOTAL: &str = "mesh_route_cache_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_TOKENS_TOTAL: &str = "mesh_route_cache_estimate_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_ERROR_RATIO: &str = "mesh_route_cache_estimate_error_ratio";
@@ -585,6 +586,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::DECODE_LATE_BIND_TOTAL,
         kind: MetricKind::Counter,
         help: "dp_session late binding: decode legs sent to the planned rank (kept) or another one (moved), by outcome",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CTX_TERM_CHANGED_TOTAL,
+        kind: MetricKind::Counter,
+        help: "dp_session cache model: final decisions whose rank the cost without the context term would never pick",
         status: MetricStatus::Active,
     },
     MetricSpec {

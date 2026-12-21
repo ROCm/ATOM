@@ -603,6 +603,22 @@ pub struct DpSessionCacheConfig {
     pub warm_tokens: usize,
     /// Modelled units per rank: max_pool_tokens / unit_tokens times this
     pub pool_scale: f64,
+    /// Rows per ms the decode instance's smooth-max context cost rises with the request on a
+    /// rank; 0 leaves context out of the cost
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub ctx_weight: f64,
+    /// Smooth-max temperature of the context term, in ms
+    #[serde(
+        default = "default_ctx_temp_ms",
+        skip_serializing_if = "is_default_ctx_temp_ms"
+    )]
+    pub ctx_temp_ms: f64,
+    /// Decode step ms per million context tokens on a rank
+    #[serde(
+        default = "default_ctx_ms_per_mtok",
+        skip_serializing_if = "is_default_ctx_ms_per_mtok"
+    )]
+    pub ctx_ms_per_mtok: f64,
 }
 
 impl Default for DpSessionCacheConfig {
@@ -612,8 +628,31 @@ impl Default for DpSessionCacheConfig {
             row_tokens: 16384,
             warm_tokens: 4096,
             pool_scale: 1.0,
+            ctx_weight: 0.0,
+            ctx_temp_ms: default_ctx_temp_ms(),
+            ctx_ms_per_mtok: default_ctx_ms_per_mtok(),
         }
     }
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+fn default_ctx_temp_ms() -> f64 {
+    0.5
+}
+
+fn is_default_ctx_temp_ms(value: &f64) -> bool {
+    *value == default_ctx_temp_ms()
+}
+
+fn default_ctx_ms_per_mtok() -> f64 {
+    1.0
+}
+
+fn is_default_ctx_ms_per_mtok(value: &f64) -> bool {
+    *value == default_ctx_ms_per_mtok()
 }
 
 impl PolicyConfig {
