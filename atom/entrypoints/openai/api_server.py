@@ -1325,12 +1325,25 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
 
 
 class _EarlyPrefill:
-    """A prefill whose HTTP answer left when P scheduled it, until the engine
-    ends it."""
+    """A prefill whose answer (HTTP line 1, or Generate's handoff chunk) left
+    when P scheduled it, until the engine ends it."""
 
-    def __init__(self, seq, token_queue: asyncio.Queue):
+    def __init__(
+        self,
+        seq,
+        token_queue: asyncio.Queue,
+        read_cached_tokens: Callable[[], int],
+    ):
         self.seq = seq
+        self._read_cached_tokens = read_cached_tokens
         self.task = asyncio.create_task(self._drain(token_queue))
+
+    @property
+    def num_cached_tokens(self) -> int:
+        """The prompt tokens the engine reused, as its latest output counts
+        them: the answer left before the engine had said, so whoever writes
+        the prefill's end reads it here, once `task` is done."""
+        return self._read_cached_tokens()
 
     async def _drain(self, token_queue: asyncio.Queue) -> dict[str, Any]:
         try:
@@ -1494,8 +1507,11 @@ async def generate_async(
             "kv_transfer_output_meta_info": _early_handoff_answer(
                 early_params["transfer_id"], int(dp_rank)
             ),
-            # Read by `_nonstream_response`; no response builder copies it.
-            "_early_prefill": _EarlyPrefill(seq, token_queue),
+            # Read by `_nonstream_response` and the gRPC servicer's
+            # `_early_prefill`; no response builder copies it.
+            "_early_prefill": _EarlyPrefill(
+                seq, token_queue, lambda: num_cached_tokens_seen
+            ),
         }
         if return_token_ids:
             response["prompt_token_ids"] = list(seq.prompt_token_ids)
@@ -2302,12 +2318,13 @@ async def setup_streaming_request_fanout(
             _validate_sequence_context_length(seq, sampling_params)
         # debug for the same reason as its single-sequence counterpart:
         # per-request logging on the event loop stalls it under load.
-        logger.debug(
-            "API: Created fan-out request_id=%s, n=%s, seq_ids=%s",
-            request_id,
-            n,
-            [seq.id for seq in seqs],
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "API: Created fan-out request_id=%s, n=%s, seq_ids=%s",
+                request_id,
+                n,
+                [seq.id for seq in seqs],
+            )
         await _submit_engine_requests(seqs)
     except BaseException:  # a cancel too: no stream reader will clean up
         cleanup_request(request_id)
