@@ -1158,6 +1158,9 @@ class Scheduler:
             prefill_token_graphs and not config.enable_mixed_prefill_decode
         )
         self.max_num_seqs = config.max_num_seqs
+        if config.scheduler_max_num_seqs is not None:
+            self.max_num_seqs = min(self.max_num_seqs, config.scheduler_max_num_seqs)
+            logger.info("Scheduler sequence cap: %d", self.max_num_seqs)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.admission_policy = MuseAdmissionPolicy.for_max_num_seqs(self.max_num_seqs)
         # The Muse Spark admission policy applies to Muse Spark models only;
