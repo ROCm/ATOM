@@ -14,11 +14,11 @@ from types import SimpleNamespace
 import pytest
 import torch.distributed as dist
 
+from atom import process_env
 from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.engine import core_manager
 from atom.model_engine import tp_multinode
 from atom.model_engine.arg_utils import EngineArgs
-from atom import process_env
 from atom.process_env import gpu_worker_env, pageable_copy_env, scoped_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
