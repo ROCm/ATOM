@@ -2973,6 +2973,9 @@ class Scheduler:
         )
         if self.enable_mixed_prefill_decode:
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
+        # The prefill order's arrangement of `waiting`: before the remote-KV
+        # pass, so a settled resume still moves ahead.
+        self.prefill_order.arrange_waiting(self)
         self._prioritize_ready_remote_kv_requests()
         self._park_ready_offload_partial_prefills()
         # Reclaim aborted heads even when decode protection vetoes Phase 2.
@@ -4538,17 +4541,18 @@ class Scheduler:
                 # so counting only `len(drafts)` would leave that EOS behind as
                 # real context. T0 is excluded: it is a real generated token.
                 seq.num_placeholder_tokens = self.mtp_k
-        logger.debug(
-            "[PD-TRANSITION] seq %s: num_tokens=%d, "
-            "num_prompt=%d, blocks=%d, first_token=%s, "
-            "last_5_tids=%s",
-            seq.id,
-            seq.num_tokens,
-            seq.num_prompt_tokens,
-            len(seq.block_table),
-            first_token_id,
-            seq.token_ids[-5:],
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "[PD-TRANSITION] seq %s: num_tokens=%d, "
+                "num_prompt=%d, blocks=%d, first_token=%s, "
+                "last_5_tids=%s",
+                seq.id,
+                seq.num_tokens,
+                seq.num_prompt_tokens,
+                len(seq.block_table),
+                first_token_id,
+                seq.token_ids[-5:],
+            )
         self.running.append(seq)
 
     def install_chunk_latency_model(self, predictor: ChunkSizePredictor) -> bool:
@@ -5311,10 +5315,13 @@ class Scheduler:
         or FIRE), wherever the request waits; its load leaves with this tick's
         batch (`build_connector_meta`) or the idle-dispatch path. Nothing else
         moves earlier:
-          - the request stays where it is in `waiting`, and Phase 2 reaches it
-            in arrival order (`_prioritize_ready_remote_kv_requests` moves a
+          - the request stays where it is in `waiting`, and Phase 2 reaches
+            it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
-            does not push it to the tail);
+            does not push it to the tail) -- unless
+            `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
+            which puts a load in flight behind the rest of the first 64 and a
+            settled one in front;
           - it is not prefillable while its load is in flight (`_still_loading`),
             and once loaded it prefills only when a FIRE admits it;
           - no collective runs and no step type changes, so DP lockstep holds.
@@ -6319,7 +6326,7 @@ class Scheduler:
             if self.mtp_k > 0 and draft_token_ids is not None:
                 seq.spec_token_ids = draft_token_ids[idx]
 
-            if seq.num_completion_tokens <= 3 and seq.kv_transfer_params:
+            if debug and seq.num_completion_tokens <= 3 and seq.kv_transfer_params:
                 logger.debug(
                     "[PD-DECODE] seq %s: comp_tokens=%d, "
                     "new_token=%s, num_tokens=%d, blocks=%d",
@@ -6489,7 +6496,7 @@ class Scheduler:
                     num_cached_tokens=getattr(seq, "prefix_cache_hit_tokens", 0),
                 )
 
-                if request_output.kv_transfer_params_output is not None:
+                if debug and request_output.kv_transfer_params_output is not None:
                     logger.debug("KV transfer output present in stream output.")
 
                 stream_outputs.append((seq.id, request_output))
@@ -6838,7 +6845,10 @@ class Scheduler:
 
         With neither trigger the method returns without copying `waiting`: a
         settled early load behind a head that can run keeps its arrival
-        position, and nothing is re-sorted on those ticks. The other ways a
+        position, and nothing is re-sorted on those ticks (save by
+        `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass:
+        it keeps a load in flight behind and moves a settled one, which owns
+        its blocks, to the front). The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
         A P/D-only receive is only reordered here; admission resolves it before
@@ -6967,8 +6977,9 @@ class Scheduler:
 
         self.running = keep_running
         if parked:
-            # Not in front of a settled resume: event-free ticks never re-rank,
-            # so four parked loads there would hide it from admission probes.
+            # Not in front of a settled resume: event-free ticks never re-rank
+            # (shortest-first keeps parked loads behind too), so four parked
+            # loads there would hide it from admission probes.
             pos = self._behind_settled_resumes()
             for offset, seq in enumerate(parked):
                 self.waiting.insert(pos + offset, seq)

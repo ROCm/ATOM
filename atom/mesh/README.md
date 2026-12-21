@@ -214,6 +214,16 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
   --policy cache_aware
 ```
 
+`--policy dp_sticky` (or `--decode-policy dp_sticky` in PD mode) pins each
+session to a DP worker, placing a new session on the worker with the fewest
+in-flight requests. `--dp-sticky-migrate-gap N` (unset: off) also moves an
+established session to the least-loaded worker once its own worker carries N
+or more in-flight requests more, at the cost of the prefix its old worker
+cached; see [session affinity](docs/metrics.md#session-affinity). A
+`dp_sticky` that a worker's `policy` label selects takes the gap only when the
+main `--policy` is `dp_sticky`; under another main policy it never moves
+sessions.
+
 ATOM workers need `--backend atom`, in regular mode as in PD mode. Without it
 the router keys an image chat as it would for SGLang: two chats that differ only
 in an image past `prefix_hash`'s token window, or after a long shared text, get

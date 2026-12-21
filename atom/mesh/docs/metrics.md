@@ -70,6 +70,7 @@ skipped after a failed prefill adds none.
 | `mesh_session_affinity_evicted_total` | Counter, bindings | `scope` | A sweep finds its table over `--session-affinity-max-entries`. |
 | `mesh_worker_decode_kv_tokens` | Gauge, tokens | `worker` (`url@rank`) | PD routers, whatever the decode policy: a decode worker's charge rises by the prompt tokens when the request is placed and falls when its decode response ends. Only requests the router tokenized add to it. gRPC PD tokenizes every request; HTTP PD tokenizes only when the prefill or the decode policy uses tokens (`least_load` does), so on HTTP with `round_robin` on both pools it stays 0. `least_load` ranks decode workers by it, first under `--least-load-order tokens` and among equal in-flight counts under `requests`, unless a request without a token count is in play (see [Branches](#branches)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
+| `mesh_session_rebalance_prompt_tokens_total` | Counter, tokens | `pool` | HTTP routers (like `mesh_session_worker_change_total`, it is counted at the policy's dispatch hook). Prompt tokens of `dp_sticky` session requests a load rebalance moved to another worker (`--dp-sticky-migrate-gap` in a decode or regular pool): the prefix the old worker's cache held, sent or recomputed again. Counted when the session's first request on its new worker is sent: a move whose request is never sent counts nothing only when the session is placed again first (a failure reported on its new worker, or under idx2idx a failed prefill); otherwise it counts, with that request's prompt tokens, when the session's next request is sent to its new worker. Only when the request carries tokens or routing text. |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | The HTTP and gRPC routers send a request to a worker, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers: the response reported cached tokens. gRPC routers: an ATOM worker's answer, which always reports them. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
@@ -167,9 +168,9 @@ the least-loaded worker (`no_session`). Its branches:
   and no request of the session has failed since it was last placed;
 - `new`: first request of the session. In a prefill pool it goes to the worker
   with the least prefill load, ties broken by the fewest session bindings; in a
-  decode or regular pool to the worker holding the fewest bindings, ties
-  broken by load. An idle binding still counts until the next sweep drops
-  it. A worker's prefill load is the prompt tokens charged to it whose
+  regular, decode or encode pool to the worker with the fewest in-flight requests,
+  ties broken by the fewest bindings. An idle binding still counts until the
+  next sweep drops it. A worker's prefill load is the prompt tokens charged to it whose
   prefill has not finished (`mesh_worker_prefill_tokens`) plus
   `--agentic-request-token-equivalent` (512) per request it is prefilling
   (`mesh_worker_requests_active`). `dp_sticky` charges a placement (`new`,
@@ -208,10 +209,23 @@ the least-loaded worker (`no_session`). Its branches:
 - `expired`: the session was idle for more than `--session-affinity-ttl-secs`
   (120 minutes) and is placed again, still away from the workers it failed on
   since its last hit;
-- `rebalance`: only with `--dp-sticky-rebalance-factor` F, in a prefill pool:
+- `rebalance`: in a prefill pool with `--dp-sticky-rebalance-factor` F, or in a
+  decode or regular pool with `--dp-sticky-migrate-gap` N. In a prefill pool:
   the pinned worker's prefill load exceeds the least load times F plus
   `--dp-sticky-rebalance-slack`, so a session not placed by `inherit` moves to
   the least-loaded worker at this request, leaving its prefix cache behind.
+  In a decode or regular pool, only with `--dp-sticky-migrate-gap` N (unset:
+  off): the pinned worker carries at least N in-flight requests more than the
+  least-loaded usable worker, so the session (`inherit` ones too) moves there.
+  `mesh_session_rebalance_prompt_tokens_total` counts the prompt tokens of the
+  moved requests, the prefix their old worker's cache held, when the moved
+  request is sent. A move whose request is never sent counts nothing only when
+  the session is placed again first: a failure reported on its new worker
+  releases the binding as any failure does (and the session can go back to its
+  old worker), as does a failed prefill under idx2idx. Otherwise (a failed
+  prefill under the default rank mapping, which leaves the decode binding) it
+  counts, with that request's prompt tokens, when the session's next request
+  is sent to its new worker.
 
 With N turns per session and stable workers, the hit rate approaches
 (N - 1) / N, and `rebind` points at worker churn or failing requests. Under
