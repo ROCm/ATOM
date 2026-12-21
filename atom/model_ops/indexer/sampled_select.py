@@ -21,7 +21,9 @@ from aiter.ops.topk import top_k_per_row_prefill_sampled, topk_sampled_supports
 
 # The smallest band it takes (MI355X, k=2048, causal rows): below either bound
 # the one-block kernel was as fast or faster (1018 rows over 72K columns, 256
-# over 152K).
+# over 152K). ATOM owns these bounds only because aiter's top_k_per_row_prefill
+# routes unstable calls to the sampled kernels but has no stable route; once it
+# does, score.py calls that entry and this module goes.
 MIN_ROWS = 384
 MIN_WIDTH = 81920
 

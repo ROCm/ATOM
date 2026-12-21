@@ -111,7 +111,7 @@ def test_exchange_scores_local_rows_then_gathers_and_filters_on_its_stream(fp4):
             ),
             "get_dcp_rank": lambda: 0,
             "get_dcp_world_size": lambda: 2,
-            "envs": SimpleNamespace(ATOM_DSA_PREFILL_TOPK_SAMPLED=True),
+            "SAMPLED_PREFILL_TOPK": True,
         },
         "_dcp_prefill_exchange",
     )
@@ -208,7 +208,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
 
     ns = {
         "context": SimpleNamespace(is_prefill=prefill),
-        "envs": SimpleNamespace(ATOM_DSA_PREFILL_TOPK_SAMPLED=True),
+        "SAMPLED_PREFILL_TOPK": True,
         "get_dcp_world_size": lambda: dcp,
         "get_dcp_rank": lambda: 0,
         "indexer_module": SimpleNamespace(exchange_stream=side),

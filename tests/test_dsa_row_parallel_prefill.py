@@ -688,7 +688,7 @@ def test_an_indexer_without_a_plan_runs_the_exchange(monkeypatch):
 
 def test_row_parallel_selection_scores_and_maps_only_its_rows(monkeypatch):
     plan, split = _plan()
-    monkeypatch.setenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "1")
+    monkeypatch.setattr(indexer_forward, "SAMPLED_PREFILL_TOPK", True)
     called, md, scored, cache = _indexer_call(monkeypatch, plan, split)
     assert [c[0] for c in called] == [
         "score_topk",

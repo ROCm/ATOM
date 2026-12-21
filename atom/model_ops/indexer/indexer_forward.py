@@ -41,6 +41,9 @@ from .nope import indexer_nope_quant_and_cache
 from .rows import IndexCache
 from .score import _gather_split, score_topk
 
+# Read once at import: fixed for the process, and the indexer runs per layer per step.
+SAMPLED_PREFILL_TOPK = envs.ATOM_DSA_PREFILL_TOPK_SAMPLED
+
 
 def _dcp_stage_indexer_fp4_prefill(
     kv_cache: torch.Tensor,
@@ -471,7 +474,7 @@ def sparse_attn_indexer(
         stable=stable_topk,
         out=topk_indices[: rows.out_rows],
         request_local=not single_rank_prefill,
-        sampled_topk=context.is_prefill and envs.ATOM_DSA_PREFILL_TOPK_SAMPLED,
+        sampled_topk=context.is_prefill and SAMPLED_PREFILL_TOPK,
     )
     if not context.is_prefill:
         if attn_metadata.max_seqlen_q > 1:
@@ -578,7 +581,7 @@ def _dcp_prefill_exchange(
         weight_scale=weight_scale,
         stable=stable,
         out=topk_indices[: rows.out_rows],
-        sampled_topk=envs.ATOM_DSA_PREFILL_TOPK_SAMPLED,
+        sampled_topk=SAMPLED_PREFILL_TOPK,
     )
     exchange.wait_stream(torch.cuda.current_stream())
     topk_indices.record_stream(exchange)
@@ -638,7 +641,7 @@ def _row_parallel_select(
         weight_scale=weight_scale,
         stable=stable,
         out=topk_indices[: rows.out_rows],
-        sampled_topk=envs.ATOM_DSA_PREFILL_TOPK_SAMPLED,
+        sampled_topk=SAMPLED_PREFILL_TOPK,
     )
     own = slice(plan.first, plan.end)
     triton_dcp_sparse_prefill_kv_index(
