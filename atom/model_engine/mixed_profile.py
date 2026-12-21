@@ -15,7 +15,7 @@ from atom.model_engine.block_manager import draft_kv_lookahead
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_budget import (
     decode_seats,
-    max_schedulable_decode_bs,
+    max_schedulable_decode,
     prefill_floor,
 )
 from atom.model_engine.scheduler import ScheduledBatch
@@ -60,6 +60,88 @@ def mixed_profile_shapes(
         for n in sorted(decodes)
         if n > 0
     ]
+
+
+def dp_decode_profile_shapes(
+    decode_bs: int, width: int, head_max_tokens: int, tbo_decode: bool = False
+):
+    """DP-unified pure-decode probes: the maximum schedulable decode and, when
+    the DP-sharded head's token bound sends that one to the replicated head,
+    also the largest decode the sharded head still runs (its exchange buffers
+    grow with the tokens, so that is the sharded head's peak).
+
+    ``head_max_tokens`` is the bounded head's `ParallelLMHead.dp_head_max_tokens`
+    (0: no bounded sharded head, or one that never shards). ``tbo_decode``:
+    decode TBO pads an odd request count off the graph ladder up by one
+    (`ForwardMode.decide`), and these probes run before graph capture, so an
+    odd count would be padded past the bound; the probe is rounded down to an
+    even count instead."""
+    if not decode_bs:
+        return []
+    shapes = [(0, decode_bs, width)]
+    at_bound = head_max_tokens // width
+    if tbo_decode:
+        at_bound -= at_bound % 2
+    if 0 < at_bound < decode_bs:
+        shapes.append((0, at_bound, width))
+    return shapes
+
+
+def dp_head_max_tokens(model) -> int:
+    """The largest DP-sharded head token bound of ``model``'s `ParallelLMHead`s
+    (0: none). An unbounded head (None) needs no at-bound probe: the maximum
+    decode already takes it. The warmup calibration has set the bound by now
+    (`ModelRunner._maybe_warmup` runs it before `warmup_model` and the memory
+    profile)."""
+    from atom.model_ops.embed_head import ParallelLMHead
+
+    bounds = (
+        m.dp_head_max_tokens for m in model.modules() if isinstance(m, ParallelLMHead)
+    )
+    return max((b for b in bounds if b is not None), default=0)
+
+
+def _pp_group():
+    from aiter.dist.parallel_state import get_pp_group
+
+    return get_pp_group()
+
+
+def dp_head_probe_bound(runner) -> int:
+    """`dp_head_max_tokens` agreed over the PP stages, for the DP decode
+    probes of the warmup and the mixed profile. Only the last stage holds the
+    head, but every stage runs the same forwards (they pass activations on),
+    so a stage without it takes the last stage's bound (a MAX all-reduce over
+    the PP group; collective: every stage calls it at the same point)."""
+    bound = dp_head_max_tokens(runner.model)
+    if runner.config.pipeline_parallel_size <= 1:
+        return bound
+    t = torch.tensor([bound], dtype=torch.int64, device=runner.device)
+    torch.distributed.all_reduce(
+        t, op=torch.distributed.ReduceOp.MAX, group=_pp_group().device_group
+    )
+    return int(t.item())
+
+
+def dp_decode_probe_shapes(runner):
+    """The DP-unified pure-decode probes run before KV sizing ->
+    ``[(0, requests, width), ...]``; [] without DP.
+
+    The one owner for both KV-sizing paths, `ModelRunner.warmup_model` and
+    the mixed memory profile (`_profile_shapes`), so they cannot disagree:
+    the largest schedulable decode (`max_schedulable_decode`) and the
+    sharded head's at-bound probe (`dp_decode_profile_shapes`), at the
+    PP-agreed bound (`dp_head_probe_bound`, a collective over the PP group:
+    every stage calls this at the same point), rounded for decode TBO."""
+    if runner.config.parallel_config.data_parallel_size <= 1:
+        return []
+    decode_bs, width = max_schedulable_decode(runner)
+    return dp_decode_profile_shapes(
+        decode_bs,
+        width,
+        dp_head_probe_bound(runner),
+        tbo_decode=runner.config.enable_tbo_decode,
+    )
 
 
 def _profile_spec_tokens(runner):
@@ -175,11 +257,9 @@ def _prime_shapes(runner):
         # Cover DP-unified pure decode at its maximum schedulable row count,
         # charging each request its complete scheduled draft span. This also
         # profiles the DP-sharded head when its own eligibility checks pass.
-        decode_bs = max_schedulable_decode_bs(
-            runner.config.max_num_seqs, runner.config.max_num_batched_tokens, width
-        )
+        decode_bs, decode_width = max_schedulable_decode(runner)
         if decode_bs:
-            shapes.append((0, decode_bs, width))
+            shapes.append((0, decode_bs, decode_width))
     return shapes
 
 
@@ -195,7 +275,18 @@ def _profile_shapes(runner):
     # Each shape runs once. Repeating mixed shapes between decode steps only
     # measures discarded allocation history; it adds no new workspace probe.
     decode = [(0, n, q) for _, n, q in intermediate if n]
-    return list(dict.fromkeys([*_prime_shapes(runner), *intermediate, *decode]))
+    # The DP decode probes, the sharded head's at-bound one included, are
+    # memory profiling only: serving-cache priming does not replay them.
+    return list(
+        dict.fromkeys(
+            [
+                *_prime_shapes(runner),
+                *intermediate,
+                *decode,
+                *dp_decode_probe_shapes(runner),
+            ]
+        )
+    )
 
 
 def _can_prime_mixed_cache(runner):

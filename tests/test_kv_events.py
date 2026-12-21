@@ -29,6 +29,7 @@ import pytest
 from conftest import MockConfig
 from wait_helpers import WAIT_S, wait_until
 
+import atom.model_engine.block_manager as block_manager_mod
 from atom.config import KVEventsConfig
 from atom.distributed.kv_events import (
     _PACK_MIN_TOKENS,
@@ -73,6 +74,28 @@ def _bm_with_events(**overrides) -> BlockManager:
     cfg = MockConfig(**kwargs)
     cfg.kv_events_config = _KVEventsConfig()
     return BlockManager(cfg)
+
+
+def _chain_hashes(bm: BlockManager, seq, blocks: int) -> list[int]:
+    """`seq`'s first `blocks` chained hashes, one `compute_hash` per block,
+    independent of the manager's chain cache."""
+    hbs, h, out = bm.hash_block_size, seq.cache_seed, []
+    for i in range(blocks):
+        h = bm.compute_hash(seq.token_ids[i * hbs : (i + 1) * hbs], h)
+        out.append(h)
+    return out
+
+
+def _cache_chain_under_seed(bm: BlockManager, seq, seed: int) -> None:
+    """Leave `seq`'s whole prompt chain cached, by its production writer,
+    under `seed` in place of the seq's own (restored before returning)."""
+    own, seq.cache_seed = seq.cache_seed, seed
+    try:
+        chain = bm.full_prompt_chain(seq)
+        assert chain == _chain_hashes(bm, seq, len(chain))
+    finally:
+        seq.cache_seed = own
+    assert bm._prompt_hash_chains[seq][0] == seed
 
 
 def _token_ids(event: BlockStored) -> list[int]:
@@ -445,6 +468,197 @@ class TestBlockManagerHooks:
         assert (first.token_offset, _token_ids(first)) == (0, tokens[:4])
         assert (rest.block_hashes, rest.parent_block_hash) == (hashes[2:], hashes[1])
         assert (rest.token_offset, _token_ids(rest)) == (8, tokens[8:])
+
+    @pytest.mark.parametrize(
+        "collision, hashed",
+        [
+            (None, [(1, 2), (2, 34), (34, 66), (66, 70)]),
+            (1, [(1, 2)]),
+            (34, [(1, 2), (2, 34), (34, 66)]),
+            (49, [(1, 2), (2, 34), (34, 66)]),
+        ],
+    )
+    def test_loaded_prefix_across_hash_batches(
+        self, seq_factory, monkeypatch, collision, hashed
+    ):
+        # Block 0 is cached. Load block 1, then two batches of 32 and a tail.
+        # A collision must stop publication even if later hashes are ready,
+        # and no batch past the one holding it is hashed.
+        bm = _bm_with_events(num_kvcache_blocks=96)
+        tokens = list(range(70 * 4 + 3))
+        seed = 2**64 - 1
+        seq = seq_factory(tokens, multimodal_data={"cache_seed": seed})
+        bm.allocate(seq)
+        hashes = []
+        for i in range(70):
+            piece = seq.token_ids[i * 4 : i * 4 + 4]
+            hashes.append(bm.compute_hash(piece, hashes[-1] if hashes else seed))
+        bm.hash_blocks(seq, 4)
+        if collision is not None:
+            other = seq_factory([0, 1, 2, 3])
+            bm.allocate(other)
+            bm.kv.publish(other.block_table[0], hashes[collision], other.token_ids)
+        bm.take_events()
+        calls = []
+        hash_run = bm._hash_run
+
+        def spy(s, start, end, parent, known=()):
+            calls.append((start, end))
+            return hash_run(s, start, end, parent, known)
+
+        monkeypatch.setattr(bm, "_hash_run", spy)
+
+        stop = collision if collision is not None else len(hashes)
+        assert bm.publish_loaded_prefix(seq, 4, len(tokens)) == (stop - 1) * 4
+        assert calls == hashed
+        assert [bm.kv.block(b).hash for b in seq.block_table[:stop]] == hashes[:stop]
+        assert all(bm.kv.block(b).hash == -1 for b in seq.block_table[stop:])
+        assert list(seq.token_ids) == tokens
+        if stop == 1:
+            assert not bm.take_events()
+            return
+        (event,) = bm.take_events()
+        assert event.parent_block_hash == hashes[0]
+        assert event.block_hashes == hashes[1:stop]
+        assert event.token_offset == 4
+        assert _token_ids(event) == tokens[4 : stop * 4]
+        assert len(event.extra_keys) == stop - 1
+
+    @staticmethod
+    def _spy_hashing(bm, monkeypatch):
+        """Record the `_hash_run` calls and the blocks they actually hash:
+        `(start, end)` per `chained_block_hashes` run, `1` per lone block."""
+        calls, hashed = [], []
+        hash_run, compute_hash = bm._hash_run, bm.compute_hash
+        chained = block_manager_mod.chained_block_hashes
+
+        def spy_run(s, start, end, parent, known=()):
+            calls.append((start, end))
+            return hash_run(s, start, end, parent, known)
+
+        def spy_chained(tokens, hbs, start, end, parent):
+            hashed.append((start, end))
+            return chained(tokens, hbs, start, end, parent)
+
+        def spy_one(block, parent):
+            hashed.append(1)
+            return compute_hash(block, parent)
+
+        monkeypatch.setattr(bm, "_hash_run", spy_run)
+        monkeypatch.setattr(bm, "compute_hash", spy_one)
+        monkeypatch.setattr(block_manager_mod, "chained_block_hashes", spy_chained)
+        return calls, hashed
+
+    @pytest.mark.parametrize(
+        "chain, hashed",
+        [
+            ("full", []),
+            ("first_40", [(40, 66), (66, 70)]),
+            ("stale_link", [1, (2, 34), (34, 66), (66, 70)]),
+            ("other_seed", [1, (2, 34), (34, 66), (66, 70)]),
+        ],
+    )
+    def test_loaded_prefix_names_blocks_from_prompt_chain(
+        self, seq_factory, monkeypatch, chain, hashed
+    ):
+        # Block 0 is cached; blocks 1-69 are loaded. Blocks the seq's prompt
+        # chain names are not hashed again; a chain for another seed, or one
+        # whose link before the load is not the parent, is not used.
+        bm = _bm_with_events(num_kvcache_blocks=96)
+        tokens = list(range(70 * 4 + 3))
+        seed = 2**64 - 1
+        seq = seq_factory(tokens, multimodal_data={"cache_seed": seed})
+        bm.allocate(seq)
+        hashes = _chain_hashes(bm, seq, 70)
+        bm.hash_blocks(seq, 4)
+        assert bm.kv.block(seq.block_table[0]).hash == hashes[0]
+        # The chain is cached by its production writer (`_prompt_hashes`).
+        if chain == "full":
+            assert bm.full_prompt_chain(seq) == hashes
+        elif chain == "first_40":
+            assert bm.prefix_hash_chain(seq, [], 40) == hashes[:40]
+        elif chain == "other_seed":
+            _cache_chain_under_seed(bm, seq, seed ^ 1)
+        else:
+            # Defensive guard only: no production path is known to leave a
+            # chain under the seq's own seed whose link before the load
+            # differs from the block table, so this state is written by hand.
+            bm._prompt_hash_chains[seq] = (seed, [h ^ 1 for h in hashes])
+        cached = len(bm._prompt_hash_chains[seq][1])
+        assert cached == (40 if chain == "first_40" else 70)
+        bm.take_events()
+        calls, got = self._spy_hashing(bm, monkeypatch)
+
+        assert bm.publish_loaded_prefix(seq, 4, len(tokens)) == 69 * 4
+        assert calls == [(1, 2), (2, 34), (34, 66), (66, 70)]
+        assert got == hashed
+        assert [bm.kv.block(b).hash for b in seq.block_table[:70]] == hashes
+        (event,) = bm.take_events()
+        assert event.block_hashes == hashes[1:]
+        assert _token_ids(event) == tokens[4:280]
+
+    @pytest.mark.parametrize("other_seed", [False, True])
+    def test_loaded_prefix_from_block_0_checks_chain_seed(
+        self, seq_factory, monkeypatch, other_seed
+    ):
+        # A load from block 0 has no parent link to check: only the seed
+        # keeps another seed's chain out.
+        bm = _bm_with_events(num_kvcache_blocks=96)
+        tokens = list(range(70 * 4 + 3))
+        seq = seq_factory(tokens)
+        bm.allocate(seq)
+        hashes = _chain_hashes(bm, seq, 70)
+        if other_seed:
+            _cache_chain_under_seed(bm, seq, 7)  # the seq's own is -1
+        else:
+            assert bm.full_prompt_chain(seq) == hashes
+        bm.take_events()
+        calls, got = self._spy_hashing(bm, monkeypatch)
+
+        assert bm.publish_loaded_prefix(seq, 0, len(tokens)) == 70 * 4
+        assert calls == [(0, 1), (1, 33), (33, 65), (65, 70)]
+        assert got == ([1, (1, 33), (33, 65), (65, 70)] if other_seed else [])
+        assert [bm.kv.block(b).hash for b in seq.block_table[:70]] == hashes
+        (event,) = bm.take_events()
+        assert event.block_hashes == hashes
+
+    def test_completion_block_never_looks_up_the_prompt_chain(
+        self, seq_factory, monkeypatch
+    ):
+        # A completion block lies past the prompt chain (which ends at the
+        # last full prompt block), so publishing it never reads the chain:
+        # `_known_chain` runs only on the `_hash_run` branch, not per step.
+        bm = _bm_with_events(num_kvcache_blocks=16)
+        tokens = list(range(2 * 4 + 1))
+        seq = seq_factory(tokens)
+        assert bm.allocate(seq)
+        hashes = _chain_hashes(bm, seq, 2)
+        assert bm.full_prompt_chain(seq) == hashes
+        looked_up = []
+        known_chain = bm._known_chain
+
+        def spy(s, start, parent):
+            looked_up.append(start)
+            return known_chain(s, start, parent)
+
+        monkeypatch.setattr(bm, "_known_chain", spy)
+        bm.hash_blocks(seq, len(tokens))
+        assert looked_up == [0]  # the prompt run reads the chain
+        assert [bm.kv.block(b).hash for b in seq.block_table[:2]] == hashes
+        bm.take_events()
+        looked_up.clear()
+
+        for t in range(3):
+            seq.append_token(100 + t)
+        assert len(seq.block_table) == 3
+        bm.hash_decode_blocks(seq, 12, snapshot_step=0)
+        assert looked_up == []
+        (h2,) = _chain_hashes(bm, seq, 3)[2:]
+        assert bm.kv.block(seq.block_table[2]).hash == h2
+        (event,) = bm.take_events()
+        assert event.block_hashes == [h2]
+        assert event.parent_block_hash == hashes[1]
+        assert _token_ids(event) == [8, 100, 101, 102]
 
     def test_packed_token_ids_decode_as_the_list(self):
         # The array header changes form at 16 and at 65536 tokens.

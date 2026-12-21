@@ -173,6 +173,26 @@ def _nonnegative_int_env(name: str, default: int) -> int:
     return value
 
 
+def _optional_nonnegative_int_env(name: str) -> int | None:
+    """Unset or empty reads as None (the caller's default); negative or
+    unparsable warns and also reads as None."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        logger.warning(
+            "Invalid %s=%r: expected a nonnegative integer; using the default",
+            name,
+            raw,
+        )
+        return None
+    return value
+
+
 def _optional_path_env(name: str) -> str | None:
     """Unset or empty reads as None: ``VAR=`` clears a path inline."""
     return os.getenv(name) or None
@@ -1396,7 +1416,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SYNC_INTERVAL": _dp_sync_interval_env,
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
-    # case — TP>1, DP off, prefill, ragged/draft rows — falls back to the
+    # case — TP>1, DP off, prefill, ragged/draft rows, or a unified decode above
+    # the mode's token bound (measured at warmup, ATOM_DP_LM_HEAD_MAX_TOKENS)
+    # under "all2all" / "allgather" — falls back to the
     # replicated path via `_can_use_dp_sharded_head`, except that "argmax" fails
     # at startup without pure DP):
     #   "all2all"   -> shard vocab across the DP group + gather hidden, then a
@@ -1416,6 +1438,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_MODE": lambda: os.getenv(
         "ATOM_DP_LM_HEAD_MODE", "all2all"
     ).lower(),
+    # Token threshold of the DP-sharded decode head under "all2all" /
+    # "allgather": a unified decode whose DP-agreed running_tokens (tokens per
+    # rank, MTP verify rows included) is above it runs the replicated full-vocab
+    # GEMM on its own rows instead, with no collective. Sharding saves weight
+    # reads, not FLOPs: every rank still multiplies sum(rows) x V/dp = rows x V,
+    # so once that GEMM is no longer weight-read bound the hidden all-gather
+    # and the logits exchange are pure overhead. Where that happens depends on
+    # the machine (arch, DP size, intra- or inter-node collectives) and the
+    # model's H and V, so unset (None) it is measured once at warmup, before
+    # the memory profile and graph capture (`ParallelLMHead.calibrate_dp_head`):
+    # the configured mode's sharded head against the replicated GEMM on the
+    # loaded weight, at a ladder of tokens per rank up to the largest decode;
+    # each point's time is the best round of the per-round maximum over the
+    # DP ranks and, under context parallelism, the CP group, so every rank
+    # picks the same bound: the last count before the sharded head first loses (0:
+    # it loses at 1 token, so no decode shards). Rank 0 logs the table. A set
+    # value overrides the measurement for both modes; 0 keeps every unified
+    # decode sharded (the old behaviour), so a measured 0 is pinned with
+    # ATOM_DP_LM_HEAD_MODE="default" instead. Negative or unparsable warns and
+    # measures. "argmax" ignores it: its sampler takes ids, which the
+    # replicated path does not produce. Read once at head init.
+    "ATOM_DP_LM_HEAD_MAX_TOKENS": lambda: _optional_nonnegative_int_env(
+        "ATOM_DP_LM_HEAD_MAX_TOKENS"
+    ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP
@@ -1703,6 +1749,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # Shortest-first admission: order the head of `waiting` by the prefill
+    # tokens each request would compute; requests that own blocks, preemption
+    # victims and requests waiting at least this many seconds keep their order
+    # ahead of the rest.
+    # 0 (default) keeps FIFO.
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S": lambda: max(
+        0.0, float(os.getenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "0") or "0")
+    ),
+    # While a chunked prefill is in progress, leave up to this many tokens of
+    # the step's prefill budget to waiting requests whose whole prefill fits
+    # in it, so short requests are admitted beside the long prefill instead of
+    # queueing until its last chunk. 0 (default) disables.
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
+        0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and
@@ -1713,7 +1774,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # batching) arms no interval, as no mixed forward does: intended.
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
-    # delayer, the DP chunk-cost estimate, the short-first prefill order;
+    # delayer, the DP chunk-cost estimate, the short-first prefill order, the
+    # shortest-first sort and the partial-reserve count;
     # `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
@@ -1953,6 +2015,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it and submitted once that step's forward has finished, instead of at the
     # next step.
     "OFFLOAD_MP_SAVE_SAME_STEP": lambda: _flag_env("OFFLOAD_MP_SAVE_SAME_STEP"),
+    # lmcache_mp: hold a decoding request's prompt save until it finishes
+    # (emitted then as a late save), off the decode steps. For low load (C1).
+    "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.
