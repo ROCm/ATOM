@@ -47,7 +47,12 @@ from atomrl.transfer.mooncake_config import MooncakeConfig
 def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, error):
     from safetensors.torch import save_file
 
-    (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+    (tmp_path / "config.json").write_text(
+        json.dumps({
+            "model_type": "deepseek_v4", "num_hidden_layers": 4,
+            "hidden_size": 3, "rms_norm_eps": 1e-6,
+        })
+    )
     native = ("head.weight", "embed.weight", "norm.weight")
     hf = ("lm_head.weight", "model.embed_tokens.weight", "model.norm.weight")
     expected = [
@@ -91,17 +96,11 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, error):
         "# ---- Create AsyncLLMEngine"
     )
     assert marker
-    stub = (
-        "from types import SimpleNamespace\n"
-        "from transformers import AutoConfig\n"
-        "AutoConfig.from_pretrained = lambda *a, **kw: "
-        "SimpleNamespace(model_type='deepseek_v4', num_hidden_layers=4, hidden_size=3)\n"
-    )
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
-            stub + startup,
+            startup,
             "-",
             "-",
             str(tmp_path),
@@ -195,6 +194,9 @@ def _check_colocated_v4_weights(rank, rendezvous, weights_dir):
     [
         ({}, 8, None),
         ({"max_model_len": None}, 8, None),
+        ({"hf_overrides": {"rms_norm_eps": 1e-3}}, 8, None),
+        ({"hf_overrides": {"max_position_embeddings": 6}}, 8, "exceeds engine context 6"),
+        ({"max_num_batched_tokens": 0}, 8, "max_num_batched_tokens=0 is below"),
         ({"max_model_len": 8, "max_num_batched_tokens": 8}, 8, None),
         ({"max_model_len": 12, "max_num_batched_tokens": 10}, 8, None),
         ({"max_model_len": 12, "max_num_batched_tokens": 7}, 8, "below max_seq_len=8"),
@@ -220,7 +222,15 @@ def test_native_v4_hub_worker_pins_engine_to_exported_weights(
     for rev, value in [(a, 1.0), (b, 2.0)]:
         snapshot = model / "snapshots" / rev
         snapshot.mkdir(parents=True)
-        (snapshot / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+        config = {
+            "model_type": "deepseek_v4",
+            "architectures": ["DeepseekV4ForCausalLM"],
+            "num_hidden_layers": 6,
+            "hidden_size": 1,
+            "max_position_embeddings": 16,
+            "rms_norm_eps": 1e-6,
+        }
+        (snapshot / "config.json").write_text(json.dumps(config))
         save_file(
             {
                 name: torch.tensor([value])
@@ -239,20 +249,13 @@ def test_native_v4_hub_worker_pins_engine_to_exported_weights(
     stub = """
 import json, os, sys, types
 from pathlib import Path
-from transformers import AutoConfig, PretrainedConfig
+from transformers import PretrainedConfig
 read = PretrainedConfig.get_config_dict
 def move(*args, **kw):
     result = read(*args, **kw)
     Path(os.environ["TEST_REF"]).write_text("b"*40)
     return result
 PretrainedConfig.get_config_dict = move
-def config(path, **kw):
-    assert Path(path).name == "a"*40, path
-    return types.SimpleNamespace(
-        model_type="deepseek_v4", num_hidden_layers=6, hidden_size=1,
-        max_position_embeddings=16,
-    )
-AutoConfig.from_pretrained = config
 def engine(path, **kw):
     assert Path(path).name == "a"*40 and not kw["enable_chunked_prefill"] and not kw["enable_prefix_caching"]
     expected = json.loads(sys.argv[8])
@@ -296,6 +299,8 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
     assert proc.returncode == 0, proc.stderr
     assert ref.read_text() == b
     assert torch.load(out / "lm_head_weight.pt", weights_only=True).item() == 1.0
+    exported_norm = torch.load(out / "norm_weight.pt", weights_only=True)
+    assert exported_norm["eps"] == settings.get("hf_overrides", {}).get("rms_norm_eps", 1e-6)
 
 
 @pytest.mark.parametrize(

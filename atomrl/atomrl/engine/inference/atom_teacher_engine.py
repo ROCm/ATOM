@@ -112,8 +112,8 @@ def _require_single_step_prefill(
     after the step's forward. So the step also has to be one forward of the
     whole batch through every layer, on this rank, in Python.
     """
-    batched_token_budget = engine_kwargs.get("max_num_batched_tokens", 0)
-    if batched_token_budget and batched_token_budget < max_seq_len:
+    batched_token_budget = engine_kwargs.get("max_num_batched_tokens")
+    if batched_token_budget is not None and batched_token_budget < max_seq_len:
         raise ValueError(
             f"max_num_batched_tokens={batched_token_budget} is below "
             f"max_seq_len={max_seq_len}: with chunked prefill off, ATOM drops a "
@@ -280,8 +280,17 @@ if "deepseek_v4" in model_types and not os.path.isdir(model_path):
         allow_patterns=["*.safetensors", "*.json", "*.py", "*.model", "*.txt",
                         "*.tiktoken", "*.jinja", "*.spm", "*.vocab", "*.bpe"],
     )
-hf_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
-hf_text = getattr(hf_config, "text_config", hf_config)
+if "deepseek_v4" in model_types:
+    from atom.config import get_hf_config
+
+    hf_text = get_hf_config(
+        model_path, trust_remote_code=atom_extra.get("trust_remote_code", True)
+    )
+    if atom_extra.get("hf_overrides"):
+        hf_text.update(atom_extra["hf_overrides"])
+else:
+    hf_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    hf_text = getattr(hf_config, "text_config", hf_config)
 num_layers = hf_text.num_hidden_layers
 hidden_dim = hf_text.hidden_size
 norm_eps = getattr(hf_text, "rms_norm_eps", 1e-6)
