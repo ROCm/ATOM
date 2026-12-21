@@ -49,8 +49,8 @@ def _patch_reload_policy(module) -> None:
     policy = module.ReloadPolicyMixin
     orig = policy._unreloadable_params
 
-    def _unreloadable_params(self):
-        held = orig(self)
+    def _unreloadable_params(self, allowed_param_ids=None):
+        held = orig(self, allowed_param_ids)
         if not held:
             return held
         writable = set()
