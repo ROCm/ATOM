@@ -591,7 +591,7 @@ Every rank must reach the same verdict. Each rule gets there its own way:
 - **Synthetic**: a per-device `torch.Generator` re-seeded from a step counter each step; inside the probability-ratio verify, its accept uniforms.
 - **Relaxed** and greedy rows sample nothing.
 
-Only the tokens are broadcast (not on a step verified by the probability ratio, whose ranks already hold the same ids) and every rank computes its own verdict, so every rule also needs the target logits bitwise equal across TP ranks; otherwise accepted counts differ while tokens follow rank 0, and `next_token_locs`, the KDA state commit and the KV release diverge silently. **Minimum aiter**: a build that includes ROCm/aiter#6954. From aiter `2039d2b96c` (2026-09-13) until that PR, the custom all-reduce's LL/LL128 paths summed ranks in a rank-dependent order.
+Only the tokens are broadcast (not on a step verified by the probability ratio with a TP-sharded DSpark draft, `DSparkLossless.ids_agree`, whose ranks already hold the same ids; under PCP/SP they are still broadcast) and every rank computes its own verdict, so every rule also needs the target logits bitwise equal across TP ranks; otherwise accepted counts differ while tokens follow rank 0, and `next_token_locs`, the KDA state commit and the KV release diverge silently. **Minimum aiter**: a build that includes ROCm/aiter#6954. From aiter `2039d2b96c` (2026-09-13) until that PR, the custom all-reduce's LL/LL128 paths summed ranks in a rank-dependent order.
 
 #### Lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`)
 
