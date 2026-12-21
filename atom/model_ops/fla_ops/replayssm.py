@@ -1631,10 +1631,15 @@ def _replayssm_mm3_fwd_kernel(
     p_r = _replay_dot(xr, b_ru, True, 2)
 
     # ---- P = X S_h = e^C X S_0 + ((X K^T) * w) U
-    p = tl.dot(x, b_s0, input_precision="ieee") * e_c + p_r
+    if b_s0.dtype == tl.bfloat16:
+        # A BF16 checkpoint (mamba_ssm_dtype=bfloat16) is exact in BF16: split
+        # only the fp32 side, two BF16 MFMAs, instead of an fp32 product.
+        p = _replay_dot(x, b_s0, True, 2) * e_c + p_r
+    else:
+        p = tl.dot(x, b_s0, input_precision="ieee") * e_c + p_r
     if do_flush:
         kw = b_rk.to(tl.float32) * b_w[:, None]
-        b_h = b_s0 * e_c + _replay_dot(tl.trans(kw), b_ru, True, 2)
+        b_h = b_s0.to(tl.float32) * e_c + _replay_dot(tl.trans(kw), b_ru, True, 2)
         tl.store(p_ckpt, b_h.to(p_ckpt.dtype.element_ty))
 
     b_b = tl.where(is_k[:, None], b_beta[:, None] * (b_vt - p), 0.0)
@@ -1696,8 +1701,8 @@ def _mm_verify_fits(
 
     Only the shape it was measured on: gfx950, a scalar gate (GDN) with
     per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (Qwen3.8
-    TP1), K = V = 128, an fp32 checkpoint, BF16 k / u records (the record
-    products split only the fp32 side) and the default 16-record ring (the
+    TP1), K = V = 128, an fp32 or BF16 checkpoint, BF16 k / u records (the
+    record products split only the fp32 side) and the default 16-record ring (the
     kernel's record tile is sized from it).  (I + A)^-1 = (I - A)(I + A^2) is
     exact only up to 4 tokens.
 
@@ -1713,7 +1718,7 @@ def _mm_verify_fits(
         and head_k_dim == 128
         and head_v_dim == 128
         and cache_len == 16
-        and ckpt_dtype == torch.float32
+        and ckpt_dtype in (torch.float32, torch.bfloat16)
         and record_dtype == torch.bfloat16
         and get_gfx_runtime() == "gfx950"
     )
