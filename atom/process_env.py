@@ -29,6 +29,8 @@ write is AITER's, not ATOM's, which is why the rule's scan does not list it.
 
 from __future__ import annotations
 
+import functools
+import glob
 import logging
 import os
 from collections.abc import Iterator, Mapping
@@ -48,9 +50,11 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # the GPU (``gpu_worker_env``).
 _HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 # HSA_SVM_FOR_PAGED_MEM=0 next to HSA_USERPTR_FOR_PAGED_MEM=0 avoids the page-migration
-# stalls and queue-eviction hangs of paged host memory seen on gfx1250.
+# stalls and queue-eviction hangs of paged host memory seen on gfx1250 (set there only).
 # The thunk's SVM path for the same host memory, read once as a process opens the GPU.
 _HOST_SVM_ENV = "HSA_SVM_FOR_PAGED_MEM"
+# KFD's ``gfx_target_version`` of gfx1250 (12.5.0).
+_GFX1250_TARGET_VERSION = 120500
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
 # copy, read once, as a process opens the GPU (``gpu_worker_env``).
 _SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
@@ -143,6 +147,25 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
+@functools.lru_cache(maxsize=1)
+def _has_gfx1250() -> bool:
+    """Whether this node has a gfx1250 GPU, from KFD's topology: the engine process
+    cannot ask AITER or torch, which would open the GPU before the worker's
+    environment is set."""
+    for path in glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties"):
+        try:
+            with open(path) as f:
+                for line in f:
+                    key, _, value = line.partition(" ")
+                    if key == "gfx_target_version":
+                        if int(value) == _GFX1250_TARGET_VERSION:
+                            return True
+                        break
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
@@ -163,9 +186,9 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     reads them, and they count against TTM's limit (half the RAM); a launcher
     that wants userptr memory sets the variable itself.
 
-    ``HSA_SVM_FOR_PAGED_MEM=0`` likewise (the thunk's SVM path for the same
-    memory); the two are set together, the combination measured to remove the
-    queue-eviction hangs.
+    On a gfx1250 node ``HSA_SVM_FOR_PAGED_MEM=0`` likewise (the thunk's SVM path
+    for the same memory); the two are set together, the combination measured to
+    remove the queue-eviction hangs there. Other archs keep the thunk's default.
 
     Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
     launcher set it: with the driver's per-pair recommended engine, a GPU
@@ -174,10 +197,11 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     affected."""
     env = {
         _HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0"),
-        # Default off, like the userptr variable above; a launcher's value wins.
-        _HOST_SVM_ENV: os.environ.get(_HOST_SVM_ENV, "0"),
         **pageable_copy_env(),
     }
+    if _has_gfx1250():
+        # Default off, like the userptr variable above; a launcher's value wins.
+        env[_HOST_SVM_ENV] = os.environ.get(_HOST_SVM_ENV, "0")
     if dwdp:
         env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
     return env

@@ -18,6 +18,7 @@ from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.engine import core_manager
 from atom.model_engine import tp_multinode
 from atom.model_engine.arg_utils import EngineArgs
+from atom import process_env
 from atom.process_env import gpu_worker_env, pageable_copy_env, scoped_env
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,6 +31,8 @@ VAR = "HSA_USERPTR_FOR_PAGED_MEM"
 # Set to 0 with the userptr variable by default (see gpu_worker_env).
 SVM_VAR = "HSA_SVM_FOR_PAGED_MEM"
 SDMA_VAR = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+# The real probe, which the autouse fixture below replaces.
+_REAL_HAS_GFX1250 = process_env._has_gfx1250
 # HIP's threshold for copying pageable host memory by registering its pages.
 XFER = "GPU_PINNED_MIN_XFER_SIZE"
 XFER_NEVER = str(4 * 1024 * 1024)
@@ -37,6 +40,8 @@ XFER_NEVER = str(4 * 1024 * 1024)
 
 @pytest.fixture(autouse=True)
 def _launcher_env(monkeypatch):
+    # Not a gfx1250 node unless a test says so.
+    monkeypatch.setattr(process_env, "_has_gfx1250", lambda: False)
     # setenv first: delenv of a variable that is not set records nothing, so
     # a value the code under test writes would outlive the test.
     for name in (VAR, SVM_VAR, XFER):
@@ -80,17 +85,44 @@ class _Recorder:
 
 
 def test_gpu_worker_env_defaults_to_gtt_backed_host_memory():
-    assert gpu_worker_env() == {VAR: "0", SVM_VAR: "0", XFER: XFER_NEVER}
+    assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
 
 
 def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
     monkeypatch.setenv(VAR, "1")
-    assert gpu_worker_env() == {VAR: "1", SVM_VAR: "0", XFER: XFER_NEVER}
+    assert gpu_worker_env() == {VAR: "1", XFER: XFER_NEVER}
+
+
+def test_gpu_worker_env_turns_svm_paged_memory_off_on_gfx1250(monkeypatch):
+    monkeypatch.setattr(process_env, "_has_gfx1250", lambda: True)
+    assert gpu_worker_env() == {VAR: "0", SVM_VAR: "0", XFER: XFER_NEVER}
 
 
 def test_gpu_worker_env_keeps_the_launchers_svm_value(monkeypatch):
+    monkeypatch.setattr(process_env, "_has_gfx1250", lambda: True)
     monkeypatch.setenv(SVM_VAR, "1")
     assert gpu_worker_env()[SVM_VAR] == "1"
+
+
+def test_has_gfx1250_reads_kfd_topology(monkeypatch, tmp_path):
+    def node(name, version):
+        d = tmp_path / name
+        d.mkdir()
+        text = f"cpu_cores_count 0\ngfx_target_version {version}\n"
+        (d / "properties").write_text(text)
+
+    def probe():
+        paths = sorted(str(p / "properties") for p in tmp_path.iterdir())
+        monkeypatch.setattr(process_env.glob, "glob", lambda pattern: paths)
+        _REAL_HAS_GFX1250.cache_clear()
+        return _REAL_HAS_GFX1250()
+
+    node("0", 0)
+    node("1", 90500)
+    assert probe() is False
+    node("2", 120500)
+    assert probe() is True
+    _REAL_HAS_GFX1250.cache_clear()
 
 
 def test_pageable_copy_env_stages_every_pageable_copy():
