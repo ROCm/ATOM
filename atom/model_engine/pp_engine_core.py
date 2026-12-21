@@ -114,7 +114,12 @@ class PPEngineCoreProc(EngineCore):
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if shutdown:
                     break
-                if self._is_engine_held():
+                # The head launches several batches a pass, so it reports between
+                # passes: what is in the pipeline still counts as its backlog.
+                held = self._is_engine_held()
+                if getattr(self, "_pull_horizon", None) is not None:
+                    self._report_prefill_pull(held=held, now=now)
+                if held:
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue

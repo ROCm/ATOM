@@ -16,6 +16,8 @@ from functools import partial
 from atom.entrypoints.grpc import frames
 from atom.entrypoints.openai.frontend_workers import worker_seq_id_base, worker_seq_ids
 from atom.entrypoints.openai.protocol import ServerAborted, resolve_prompt_token_ids
+from atom.entrypoints.openai.streaming_dispatch import call_soon_unless_closed
+from atom.model_engine.prefill_pull import pull_charge
 from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.utils import envs
@@ -46,6 +48,10 @@ COUNTS = (
     "kv_outputs_packed",  # of them: to a client that reads packed block ids
     "decode_kv_outputs_withheld",  # decode block tables kept here (`_returned_kv`)
 )
+# A Session whose client reads PrefillPull is sent one whenever a rank's figures
+# change, and one this often when none does: its client reads a Session silent for
+# several of these as one whose figures no longer hold.
+PULL_BEAT_S = 1.0
 STRUCTURED_ERROR = "structured_output_error"  # a grammar failure's finish reason
 STRUCTURED_FAILED = "Structured decoding failed for this request"  # HTTP chat's 500
 # An early-handoff prefill that ended without handing its KV off, after its handoff
@@ -79,6 +85,9 @@ class Submission:
     scheduled: bool = False
     handed_off: bool = False
     early_failure: str | None = None  # why it was ended without a handoff, if known
+    # Prefill pull: (rank, prefill tokens) while it is read and CoreManager has not
+    # sent it to the rank its router chose.
+    transit: tuple[int, int] | None = None
 
     @property
     def client_id(self) -> int:
@@ -96,10 +105,99 @@ class Sessions:
         # requests, by when CoreManager has long forgotten it, as for HTTP's ids.
         self.engine_ids = [worker_seq_ids(window) for window in range(WINDOWS)]
         self.counts = dict.fromkeys(COUNTS, 0)
+        # Prefill pull (ATOM_PREFILL_PULL). `pulling`: the open Sessions whose clients
+        # read PrefillPull. `transit`: per rank, the [requests, prefill tokens] any
+        # Session has read for it that CoreManager has not sent it; CoreManager's
+        # figures count a request from that send on.
+        self.pulls = envs.ATOM_PREFILL_PULL
+        self.pulling: list[Session] = []
+        self.transit: dict[int, list[int]] = {}
+        self._turn = 0  # which Session takes the remainder of a split
+        self._noticed = False
+        self._beat: asyncio.TimerHandle | None = None
 
     def open(self) -> "Session | None":
         """A Session in the next free window; None while every window is held."""
         return Session(self, self.free.popleft()) if self.free else None
+
+    def join(self, session: "Session") -> None:
+        """`session`'s client reads PrefillPull: it is sent the ranks' figures from
+        now on, the first ones behind its Ready."""
+        session.pulls = True
+        self.pulling.append(session)
+        if self._beat is None:
+            self._beat = asyncio.get_running_loop().call_later(PULL_BEAT_S, self._beats)
+        self.pull()
+
+    def leave(self, session: "Session") -> None:
+        if session.pulls:
+            session.pulls = False
+            self.pulling.remove(session)
+
+    def moved(self, transit: tuple[int, int], sign: int) -> None:
+        """A request read for a rank enters (`sign` 1) or leaves (-1) `transit`."""
+        rank, tokens = transit
+        held = self.transit.setdefault(rank, [0, 0])
+        held[0] += sign
+        held[1] += sign * tokens
+
+    def notice(self, loop: asyncio.AbstractEventLoop) -> None:
+        """From any thread: a rank's figures changed. One `pull` on `loop`, the
+        Sessions' own, answers every notice that came before it ran."""
+        if not self._noticed:
+            self._noticed = True
+            call_soon_unless_closed(loop, self._answer_notices)
+
+    def _answer_notices(self) -> None:
+        self._noticed = False  # before the figures are read: a later change asks again
+        self.pull()
+
+    def _beats(self) -> None:
+        self._beat = None
+        if self.pulling:
+            self.pull(beat=True)
+            self._beat = asyncio.get_running_loop().call_later(PULL_BEAT_S, self._beats)
+
+    def pull(self, beat: bool = False) -> None:
+        """Sends each pulling Session what the ranks can take now, if it differs from
+        what it was sent last or on a `beat`. Each rank's room is CoreManager's less
+        what the Sessions hold in transit for it, shared between the pulling Sessions;
+        the remainder of an uneven split goes to each in turn."""
+        figures = self.figures()
+        if not self.pulling or not figures:
+            return
+        self._turn += 1
+        pulling = list(self.pulling)  # a Session that fails on its send leaves
+        for index, session in enumerate(pulling):
+            place = (index + self._turn) % len(pulling)
+            shares = tuple(
+                (
+                    rank,
+                    _share(tokens, len(pulling), place),
+                    _share(requests, len(pulling), place),
+                    backlog,
+                )
+                for rank, tokens, requests, backlog in figures
+            )
+            session.pull(shares, beat)
+
+    def figures(self) -> list[tuple[int, int, int, int]]:
+        """Per rank that has reported: (rank, the prefill tokens and the requests it
+        can take, its prefill backlog), requests in transit counted as its own."""
+        pull = getattr(self.api.engine.core_mgr, "prefill_pull", None)
+        ranks = pull() if self.pulls and pull is not None else None
+        figures = []
+        for rank in ranks or ():
+            requests, tokens = self.transit.get(rank.rank, (0, 0))
+            figures.append(
+                (
+                    rank.rank,
+                    max(0, rank.want_tokens - tokens),
+                    max(0, rank.want_requests - requests),
+                    rank.backlog_tokens + tokens,
+                )
+            )
+        return figures
 
 
 class Session:
@@ -123,6 +221,9 @@ class Session:
         self.failed: str | None = None  # why the Session failed its client's call
         self.reader: asyncio.Task | None = None  # admits the client's messages
         self.packs_ints = False  # its client reads packed int lists
+        self.pulls = False  # its client reads PrefillPull (`Sessions.join`)
+        self.read_count = 0  # the RequestSpecs read of its client so far
+        self.pulled = None  # the last PrefillPull sent: its shares and read_count
 
     def submit(self, item, received: float) -> frames.Rejection | None:
         """Admits `item`, or queues it past ADMISSIONS; the Rejection of one the codec
@@ -152,7 +253,26 @@ class Session:
         submission = Submission(request, received, next(self.engine_ids))
         self.live[submission.client_id] = submission
         self.by_engine[submission.engine_id] = submission
+        rank = request.data_parallel_rank
+        if self.sessions.pulls and rank is not None:
+            charge = pull_charge(_prompt_length(request), request.kv_transfer_params)
+            submission.transit = (rank, charge)
+            self.sessions.moved(submission.transit, 1)
         return submission
+
+    def pull(self, shares: tuple, beat: bool) -> None:
+        """Sends its client `shares`, its part of what each rank can take, with the
+        requests read of it so far: those in transit are already left out."""
+        pulled = (shares, self.read_count)
+        if beat or pulled != self.pulled:
+            self.pulled = pulled
+            self.send(frames.encode_pull(shares, self.read_count))
+
+    def _landed(self, submission: Submission) -> None:
+        """`submission` left transit: CoreManager sent it to its rank, or it ended."""
+        if submission.transit is not None:
+            self.sessions.moved(submission.transit, -1)
+            submission.transit = None
 
     def _admit(self, submission: Submission) -> None:
         submission.state = State.PREPARING
@@ -173,6 +293,7 @@ class Session:
         """The engine has `submission`, and is `aborting` it or not: unless it is, an
         Abort read while it prepared, or the end of the call, applies now. One that
         already ended through flush stays ended."""
+        self._landed(submission)
         if submission.state is not State.PREPARING:
             return
         submission.state = State.RUNNING
@@ -242,6 +363,7 @@ class Session:
         """The call has ended: every Submission not ended is aborted."""
         if self.open:
             self.open = False
+            self.sessions.leave(self)
             self.abort(list(self.live))
         self._release()
 
@@ -387,6 +509,7 @@ class Session:
         if submission.early_transfer is not None and not submission.handed_off:
             self.api._early_answers().forget(submission.early_transfer)
         submission.state = State.ENDED
+        self._landed(submission)
         del self.live[submission.client_id]
         del self.by_engine[submission.engine_id]
         self._release()
@@ -395,6 +518,11 @@ class Session:
         if not self.open and not self.by_engine and self.window is not None:
             self.sessions.free.append(self.window)
             self.window = None
+
+
+def _share(total: int, parts: int, place: int) -> int:
+    """The `place`-th of `parts` shares of `total`: the first ones take its remainder."""
+    return total // parts + (place < total % parts)
 
 
 def _ships(sent: frames.PromptChain, seq) -> bool:

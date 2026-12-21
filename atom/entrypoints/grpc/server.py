@@ -361,6 +361,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 grpc.StatusCode.RESOURCE_EXHAUSTED, "no Session window free"
             )
         session.packs_ints = _reads_packed_ints(context)
+        if _reads_prefill_pull(context):
+            self.sessions.join(session)
         reader = session.reader = asyncio.create_task(
             self._read(session, request_iterator)
         )
@@ -394,6 +396,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 if kind == "abort":
                     session.abort(items)
                     continue
+                session.read_count += len(items)
                 submitted = (session.submit(item, received) for item in items)
                 session.reject([refused for refused in submitted if refused])
         finally:
@@ -581,7 +584,16 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             "packed_int_lists": envs.ATOM_GRPC_PACKED_INT_LISTS,
             # What the Sessions did with both so far (`session.COUNTS`).
             "session_counts": dict(self.sessions.counts),
+            # Whether a Session sends PrefillPull to a client that reads it.
+            "prefill_pull": envs.ATOM_PREFILL_PULL,
         }
+        if envs.ATOM_PREFILL_PULL:
+            # What each rank can take now, before it is shared between the Sessions.
+            names = ("rank", "want_tokens", "want_requests", "backlog_tokens")
+            server_info["prefill_pull_ranks"] = [
+                dict(zip(names, figures)) for figures in self.sessions.figures()
+            ]
+            server_info["prefill_pull_sessions"] = len(self.sessions.pulling)
         return pb.GetServerInfoResponse(
             protocol_version=pb.PROTOCOL_VERSION_CURRENT,
             kv_transfer_info_json=json.dumps(kv_transfer_info),
@@ -605,6 +617,15 @@ def _reads_packed_ints(context) -> bool:
         return False
     metadata = tuple(context.invocation_metadata() or ())
     return (frames.PACKED_INTS_METADATA, "1") in metadata
+
+
+def _reads_prefill_pull(context) -> bool:
+    """Whether the Session's client reads PrefillPull, as its call's metadata says,
+    and this server's ranks report what they can take (ATOM_PREFILL_PULL)."""
+    if not envs.ATOM_PREFILL_PULL:
+        return False
+    metadata = tuple(context.invocation_metadata() or ())
+    return (frames.PREFILL_PULL_METADATA, "1") in metadata
 
 
 def _with_chain(prompt, chain):
@@ -737,10 +758,15 @@ def start_grpc_server(api: ModuleType, args: Namespace) -> Callable[[], None]:
     )
     thread.start()
     loop, stopping = listening.result()
+    if envs.ATOM_PREFILL_PULL:
+        # A rank's report, on CoreManager's output thread: the Sessions pass it on.
+        core_mgr._pull_notify_fn = partial(servicer.sessions.notice, loop)
 
     def stop() -> None:
         """Refuses new calls and ends the running ones, their seqs aborted; run before
         the engine closes, which would leave them waiting forever."""
+        if envs.ATOM_PREFILL_PULL:
+            core_mgr._pull_notify_fn = None
         loop.call_soon_threadsafe(stopping.set)
         thread.join()  # server.stop returns before the calls' teardown has run
 

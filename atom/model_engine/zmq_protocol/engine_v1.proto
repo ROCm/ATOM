@@ -215,6 +215,7 @@ message Envelope {
     Rejected rejected = 25;
     Stopped stopped = 26;
     AdminReply admin_reply = 27;
+    PrefillPull prefill_pull = 28;
   }
 }
 
@@ -443,3 +444,27 @@ message Rejected {
 
 // The Core is going away; no message follows.
 message Stopped {}
+
+// What one data-parallel rank can take now.
+message RankPull {
+  uint32 data_parallel_rank = 1;
+  // Prefill tokens that fit before the rank's next steps are full, and the
+  // requests its scheduler has room for. Both already leave out what the
+  // sender has read for the rank and the rank has not taken in.
+  uint64 want_tokens = 2;
+  uint32 want_requests = 3;
+  // Prefill tokens the rank has not computed, those on their way to it included.
+  uint64 backlog_tokens = 4;
+}
+
+// The prefill each rank can take: sent by AtomEngine's Session, and only to a
+// client that asked for it (call metadata `atom-prefill-pull: 1`), whenever a
+// rank's figures change and at least once a second. A client sends a rank no
+// more than `want_tokens` and `want_requests`, less what it has sent the rank
+// since: the requests after the first `read_count` it wrote on this Session.
+// Several Sessions asking share each rank's figures between them.
+message PrefillPull {
+  repeated RankPull ranks = 1;
+  // RequestSpecs the sender had read on this Session when it took the figures.
+  uint64 read_count = 2;
+}
