@@ -391,13 +391,10 @@ class TargetRunner:
                 self.kernels.build(b, SPEC, self.width)
         if fp8:
             # Bind (pack) every layer's weights now, before ATOM sizes the KV pool from the free memory: the first
-            # served step would otherwise allocate them after the pool took it all. And give back the 512-slot
-            # expert storage the 513-slot tensors replaced (cached on the loader's stream, the steps could not
-            # reuse it).
+            # served step would otherwise allocate them after the pool took it all.
             for layer in self.layers:
                 lk, _ = self.kernels.kernel(layer.kind, 1, SPEC, self.width)
                 layer.bind(lk.blocks)
-            torch.cuda.empty_cache()
         logger.info("Qwen mono: %d layers, batches %s, table width %d, served %s",
                     len(self.layers), BATCHES, self.width, sorted(self.kernels.served))  # fmt: skip
 

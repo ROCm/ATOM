@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Reading the Qwen3.8-Flash-Next checkpoints (Quark MXFP4; block FP8) for Mono's layer programs.
+"""Reading the Qwen3.8-Flash-Next Quark MXFP4 checkpoint for Mono's layer programs.
 
 ``load_layer`` reads one decoder layer (index ``geo.layers``: the MTP drafter's) into a ``QuantizedLayer``, each
 linear by its stored dtype (``as_linear``): FP8 rows with an fp32 row scale -> ``FP8RowWeight``, MXFP4 -> ``MXLinear``,
@@ -279,6 +279,10 @@ def _with_slot(param: torch.nn.Parameter, extra: torch.Tensor) -> torch.Tensor:
     param.data = out[:e]
     if hasattr(param, "is_shuffled"):  # the layout flag the MoE blocks' source check reads
         out.is_shuffled = param.is_shuffled
+    # Give the old storage back now, whole: left cached, the next layers' (slightly larger) tensors would be split
+    # into it and strand the remainders (~0.6 GB a layer, outside both ATOM's peak and the free memory it sizes
+    # the KV pool from, so later graph captures run out of memory).
+    torch.cuda.empty_cache()
     return out
 
 
