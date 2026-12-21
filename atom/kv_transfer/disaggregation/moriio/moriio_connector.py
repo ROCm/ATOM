@@ -159,6 +159,11 @@ class MoRIIOConnector(KVConnectorBase):
                 f"moriio_backend must be 'rdma' or 'xgmi', got {backend!r}"
             )
         self.backend = backend.lower()
+        if self.backend == "xgmi" and not hasattr(BackendType, "XGMI"):
+            raise RuntimeError(
+                "moriio_backend='xgmi' requires MORI v0.1.0 or newer "
+                "with BackendType.XGMI"
+            )
         self.local_ip = get_ip()
 
         self.is_producer = (
@@ -454,6 +459,7 @@ class MoRIIOConnector(KVConnectorBase):
         metadata = MoRIIOAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
+            backend=self.backend,
             kv_caches_base_addr=None,
             num_blocks=self.num_blocks,
             block_len=self.block_len,
@@ -528,6 +534,7 @@ class MoRIIOConnector(KVConnectorBase):
         return MoRIIOAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
+            backend=self.backend,
             region_layout=json.dumps([r.layout() for r in regions]),
         )
 
@@ -1973,6 +1980,11 @@ class MoRIIOConnector(KVConnectorBase):
             metadata_bytes = received_frame[1]
             decoder = msgspec.msgpack.Decoder(MoRIIOAgentMetadata)
             metadata = decoder.decode(metadata_bytes)
+            if metadata.backend != self.backend:
+                raise ValueError(
+                    f"MORI-IO backend mismatch with {expected_engine_id}: "
+                    f"local={self.backend!r}, remote={metadata.backend!r}"
+                )
             got_metadata_time = time.perf_counter()
             logger.info(
                 "MoRIIO handshake: get metadata took: %s",
