@@ -86,7 +86,7 @@ class MoE(V4MoE):
         if config.fp4ptpc and not self._fuse_shared_into_routed:
             # Standalone, the per-channel FP8 shared expert has no GEMM at TP4.
             raise ValueError(f"{prefix}: {FP4PTPC_RECIPE}")
-        if not self._fuse_shared_into_routed:
+        if not self._fuse_shared_into_routed and self.shared_experts is not None:
             # Its gate_up is 576 wide at TP8, which gfx1250's preshuffled group32 GEMM
             # (128-column tiles) cannot step: it runs N-padded and trimmed (`narrow_n`), a
             # temporary workaround until the AITER fix for the N tail lands.
