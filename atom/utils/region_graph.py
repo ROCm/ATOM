@@ -252,20 +252,16 @@ class _Recorder:
 
 
 def _weak_output(output):
-    """A recorded forward's output as a replay hands it back: its tensors
-    without their storage, in its structure -- a tensor, a tuple or list of
-    them, or a container of named tensors (a PP stage's `IntermediateTensors`,
-    returned as its own type)."""
-    if output is None:
-        return None
+    """A recorded forward's output as a replay hands it back, without its
+    tensors' storage: `weak_ref_tensors` of it, exactly as before, except a
+    container of named tensors (a PP stage's `IntermediateTensors`, only under
+    PP prefill token graphs), which comes back as its own type."""
     tensors = getattr(output, "tensors", None)
     if isinstance(tensors, dict):
-        return type(output)({k: _weak_output(v) for k, v in tensors.items()})
-    if isinstance(output, list):
-        return [_weak_output(v) for v in output]
-    if isinstance(output, tuple):
-        return tuple(_weak_output(v) for v in output)
-    return weak_ref_tensors(output)
+        return type(output)(
+            {k: v if v is None else weak_ref_tensors(v) for k, v in tensors.items()}
+        )
+    return output if output is None else weak_ref_tensors(output)
 
 
 def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:

@@ -137,8 +137,21 @@ def test_a_recorded_container_output_comes_back_as_its_own_type(monkeypatch):
     weak = region_graph._weak_output(_it(2))
     assert isinstance(weak, IntermediateTensors)
     assert weak["hidden_states"][0] == "weak"
-    pair = region_graph._weak_output((torch.ones(1), [torch.ones(1)]))
-    assert pair[0][0] == "weak" and pair[1][0][0] == "weak"
+
+
+def test_any_other_recorded_output_is_weakened_as_before(monkeypatch):
+    """Every output but a named-tensor container goes through
+    `weak_ref_tensors` unchanged, as on main: a tensor, a tuple or list, and
+    whatever they hold (a nested list, a non-tensor) as that function treats
+    it."""
+    seen = []
+    monkeypatch.setattr(
+        region_graph, "weak_ref_tensors", lambda t: seen.append(t) or ("weak", t)
+    )
+    for output in (torch.ones(1), (torch.ones(1), [torch.ones(1)], 3), [None]):
+        assert region_graph._weak_output(output) == ("weak", output)
+        assert seen.pop() is output
+    assert region_graph._weak_output(None) is None and not seen
 
 
 def test_each_ring_slot_records_and_replays_its_own_bucket(monkeypatch):
