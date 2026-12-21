@@ -637,10 +637,11 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
             "atom/model_ops/engram/device/staging.py",
             "EngramStaging",
             ("start", "consume", "join"),
-            # core's prefill fork passes the UVA side-grid cap (#4402); not
+            # core's `consume` gathers with `custom_gather_ok`, which the plugin's
+            # copy now does too. core's prefill fork passes the UVA side-grid cap (#4402); not
             # ported on purpose: the plugin forks on decode too and stays
             # uncapped
-            "e741ffd6402a6419",
+            "4f2167e0dc655be1",
         ),
     ],
 )
