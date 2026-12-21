@@ -372,6 +372,13 @@ def test_the_allocator_setting_is_read_as_torch_parses_it(
             },
             True,
         ),
+        (
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
+                "PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
+        ),
         # A name set to nothing is still the first one set.
         (
             {
