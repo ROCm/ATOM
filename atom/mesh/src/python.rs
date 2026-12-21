@@ -160,6 +160,10 @@ pub fn parse_from(py: Python<'_>, args: Vec<String>) -> PyResult<Py<PyDict>> {
         "share_cache_store_min_load_tokens",
         cli_args.share_cache_store_min_load_tokens,
     )?;
+    cli_args_dict.set_item(
+        "share_cache_block_tokens",
+        cli_args.share_cache_block_tokens,
+    )?;
     cli_args_dict.set_item("dp_aware", cli_args.dp_aware)?;
     cli_args_dict.set_item("pd_disaggregation", cli_args.pd_disaggregation)?;
     cli_args_dict.set_item("decode", cli_args.decode)?;

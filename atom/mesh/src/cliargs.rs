@@ -295,6 +295,11 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
     pub share_cache_store_min_load_tokens: usize,
 
+    /// Tokens per block of the share_cache policy's prefix record: the engines' prefix
+    /// cache hash block (KV cache block size times the DCP world size)
+    #[arg(long, default_value_t = 16, help_heading = "Routing Policy")]
+    pub share_cache_block_tokens: usize,
+
     /// Where the share_cache policy takes a worker's prefill backlog from: router (what
     /// the router charged the requests it placed there) or rank (what the worker's rank
     /// reports on its KV event stream: --kv-events and the engine's
@@ -682,6 +687,7 @@ impl CliArgs {
                 request_token_equivalent: self.share_cache_request_token_equivalent,
                 store_chunk_tokens: self.share_cache_store_chunk_tokens,
                 store_min_load_tokens: self.share_cache_store_min_load_tokens,
+                block_tokens: self.share_cache_block_tokens,
                 backlog: self.share_cache_backlog,
             },
             _ => PolicyConfig::RoundRobin,
@@ -1309,6 +1315,7 @@ mod tests {
                      --share-cache-request-token-equivalent 64 \
                      --share-cache-store-chunk-tokens 128 \
                      --share-cache-store-min-load-tokens 256 \
+                     --share-cache-block-tokens 128 \
                      --share-cache-backlog rank";
         let cli = Cli::try_parse_from(flags.split_whitespace());
         let args = cli.expect("share_cache is a prefill policy").router_args;
@@ -1316,6 +1323,7 @@ mod tests {
             request_token_equivalent: 64,
             store_chunk_tokens: 128,
             store_min_load_tokens: 256,
+            block_tokens: 128,
             backlog: ShareCacheBacklog::Rank,
         };
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
@@ -1347,6 +1355,7 @@ impl Default for CliArgs {
             share_cache_request_token_equivalent: 512,
             share_cache_store_chunk_tokens: 256,
             share_cache_store_min_load_tokens: 512,
+            share_cache_block_tokens: 16,
             share_cache_backlog: ShareCacheBacklog::Router,
             dp_aware: false,
             dp_aware_pools: Vec::new(),

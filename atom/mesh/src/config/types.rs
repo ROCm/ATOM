@@ -595,10 +595,20 @@ pub enum PolicyConfig {
         /// (default: 512)
         #[serde(default = "default_share_cache_store_min_load_tokens")]
         store_min_load_tokens: usize,
+        /// Tokens per block of the prefix record, the granularity of a hit: the
+        /// engines' prefix cache hash block, their KV cache block size times the DCP
+        /// world size (default: 16). Smaller than the engines', a hit counts up to
+        /// one engine block more than the engine reuses.
+        #[serde(default = "default_share_cache_block_tokens")]
+        block_tokens: usize,
         /// Where a worker's prefill backlog is taken from (default: the router's record)
         #[serde(default)]
         backlog: ShareCacheBacklog,
     },
+}
+
+fn default_share_cache_block_tokens() -> usize {
+    crate::policies::ShareCacheConfig::default().block_tokens
 }
 
 fn default_share_cache_store_chunk_tokens() -> usize {

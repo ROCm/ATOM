@@ -24,7 +24,7 @@ Ties go to the worker that holds the prefix, then round-robin. A worker's
 | Input | Source |
 | --- | --- |
 | `prompt_tokens` | The request's tokens (`--model-path` or `--tokenizer-path`). A request without tokens, or with media, is placed by load alone. |
-| Held and pending prefixes | The router's own record of the requests it placed, as chained hashes of 16-token blocks; 2^29 tokens at most, the least recently used leaves evicted first. |
+| Held and pending prefixes | The router's own record of the requests it placed, as chained hashes of `--share-cache-block-tokens` (16) token blocks; 2^29 tokens at most, the least recently used leaves evicted first. A hit is whole blocks, as in the engine: set it to the engines' prefix cache hash block, their KV cache block size times the DCP world size (16 unless the model sets its own: DeepSeek-V4.1 128, DeepSeek-V4 256). Left smaller, a hit counts up to one engine block more than the engine reuses. |
 | Device cache | With `--kv-events`, what each worker's KV events show replaces the finished part of that record for the worker; prefixes still being prefilled are added from the record. |
 | Store | `--share-cache-store-chunk-tokens` (256, the engines' `mooncake_store.chunk_tokens`; 0 if the workers share no store) and `--share-cache-store-min-load-tokens` (512). |
 | `inflight_prefill_tokens` | `--share-cache-backlog router` (default): tokens charged to the worker whose prefill has not finished, `mesh_worker_prefill_tokens{worker}`. `--share-cache-backlog rank`: what the worker's rank reports it has left, see [The ranks' reports](#the-ranks-reports). |
