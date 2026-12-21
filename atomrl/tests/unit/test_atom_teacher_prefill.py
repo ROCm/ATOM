@@ -34,6 +34,7 @@ from atomrl.transfer.mooncake_config import MooncakeConfig
     "layout, error",
     [
         ("native-indexed", None),
+        ("stale-index", "Native V4 shard extra.safetensors is missing norm.weight"),
         ("native-unindexed", None),
         ("native-missing-embed", "missing embed.weight"),
         ("native-missing-norm", "missing norm.weight"),
@@ -66,7 +67,7 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, error):
     elif layout == "hf-missing-norm":
         del tensors["model.norm.weight"]
     first = "weights.safetensors"
-    if layout == "native-indexed" or layout.startswith("nested-"):
+    if layout in ("native-indexed", "stale-index") or layout.startswith("nested-"):
         second = "extra.safetensors"
         if layout.startswith("nested-"):
             (tmp_path / "shards").mkdir()
@@ -76,8 +77,10 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, error):
             if layout == "nested-layer"
             else {"norm.weight": tensors.pop("norm.weight")}
         )
-        save_file(moved, tmp_path / second)
         weight_map = dict.fromkeys(tensors, first) | dict.fromkeys(moved, second)
+        if layout == "stale-index":
+            moved = {"other.weight": torch.ones(1)}
+        save_file(moved, tmp_path / second)
         (tmp_path / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": weight_map})
         )
@@ -188,26 +191,26 @@ def _check_colocated_v4_weights(rank, rendezvous, weights_dir):
 
 
 @pytest.mark.parametrize(
-    "settings, transfer_len, error",
+    "settings, requested_len, error",
     [
         ({}, 8, None),
         ({"max_model_len": None}, 8, None),
-        ({"max_model_len": 12, "max_num_batched_tokens": 12}, 12, None),
-        (
-            {"max_model_len": 12, "max_num_batched_tokens": 10},
-            None,
-            "below max_seq_len=12",
-        ),
+        ({"max_model_len": 8, "max_num_batched_tokens": 8}, 8, None),
+        ({"max_model_len": 12, "max_num_batched_tokens": 10}, 8, None),
+        ({"max_model_len": 12, "max_num_batched_tokens": 7}, 8, "below max_seq_len=8"),
+        ({"max_model_len": 6}, 8, "max_seq_len=8 exceeds engine context 6"),
+        ({"max_model_len": 32}, 17, "max_seq_len=17 exceeds engine context 16"),
+        ({"max_model_len": None}, 17, "max_seq_len=17 exceeds engine context 16"),
         (
             {"enable_chunked_prefill": True},
-            None,
+            8,
             "enable_chunked_prefill must be false",
         ),
-        ({"enable_prefix_caching": True}, None, "enable_prefix_caching must be false"),
+        ({"enable_prefix_caching": True}, 8, "enable_prefix_caching must be false"),
     ],
 )
 def test_native_v4_hub_worker_pins_engine_to_exported_weights(
-    tmp_path, settings, transfer_len, error
+    tmp_path, settings, requested_len, error
 ):
     from safetensors.torch import save_file
 
@@ -245,7 +248,10 @@ def move(*args, **kw):
 PretrainedConfig.get_config_dict = move
 def config(path, **kw):
     assert Path(path).name == "a"*40, path
-    return types.SimpleNamespace(model_type="deepseek_v4", num_hidden_layers=6, hidden_size=1)
+    return types.SimpleNamespace(
+        model_type="deepseek_v4", num_hidden_layers=6, hidden_size=1,
+        max_position_embeddings=16,
+    )
 AutoConfig.from_pretrained = config
 def engine(path, **kw):
     assert Path(path).name == "a"*40 and not kw["enable_chunked_prefill"] and not kw["enable_prefix_caching"]
@@ -269,7 +275,7 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
             "1",
             str(out),
             "1",
-            "8",
+            str(requested_len),
             json.dumps(settings),
         ],
         env=dict(
@@ -278,7 +284,7 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
             HF_HUB_CACHE=str(cache),
             TRANSFORMERS_CACHE=str(cache),
             TEST_REF=str(ref),
-            TEST_TRANSFER_LEN=str(transfer_len),
+            TEST_TRANSFER_LEN=str(requested_len),
         ),
         capture_output=True,
         text=True,

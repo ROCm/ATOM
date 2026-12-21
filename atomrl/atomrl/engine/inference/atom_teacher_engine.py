@@ -347,14 +347,21 @@ engine_kwargs = dict(
 for k, v in atom_extra.items():
     engine_kwargs[k] = v
 
-# A null engine length requests automatic model sizing. Keep the teacher's
-# requested sequence limit for validation and for its transfer buffers.
-if engine_kwargs.get("max_model_len") is not None:
-    max_seq = engine_kwargs["max_model_len"]
-
+model_limit = engine_kwargs.get("max_model_len")
 if "deepseek_v4" in model_types:
+    # The trainer's longest example must fit both the engine context and
+    # a single prefill step. Only that many rows can enter the transfer store.
+    context_limit = getattr(hf_text, "max_position_embeddings", 8192)
+    if model_limit is not None:
+        context_limit = min(context_limit, model_limit)
+    if max_seq > context_limit:
+        raise ValueError(
+            f"V4 teacher max_seq_len={max_seq} exceeds engine context {context_limit}"
+        )
     engine_kwargs.setdefault("enable_chunked_prefill", False)
     engine_kwargs.setdefault("enable_prefix_caching", False)
+elif model_limit is not None:
+    max_seq = model_limit
 
 if strict_engine_config:
     from dataclasses import fields as _dc_fields
