@@ -234,28 +234,28 @@ class StateOffloadTier:
                 exc_info=True,
             )
         superseded = int(op.supersedes)
+        # The Mooncake Store codecs have no `demote`: that tier retires
+        # superseded images through its own policy (`SupersededImages`).
+        demote = getattr(self.codec, "demote", None)
+        # Checked and applied under the lock `submit_load` counts under, so no
+        # load is submitted between the check and the demote; one submitted
+        # after it finds the image demoted, and its `get` warms it again.
         with self._lock:
             seen = self._supersede_seen.pop(op, None)
             # Loaded by more than one request on this worker, or by any since
             # this store was submitted: shared, or the engine's hint is stale.
-            fresh = (
-                seen is not None
+            if (
+                stored
+                and demote is not None
+                and seen is not None
                 and seen <= 1
                 and self._loads_seen.get(superseded, 0) == seen
-            )
-        # The Mooncake Store codecs have no `demote`: that tier retires
-        # superseded images through its own policy (`SupersededImages`).
-        demote = getattr(self.codec, "demote", None)
-        if (
-            stored
-            and fresh
-            and demote is not None
-            and superseded != int(op.prefix_hash)
-        ):
-            try:
-                demote(superseded)
-            except Exception:  # deliberately blind: `key` can raise; a hint only
-                logger.debug("state offload: demote failed", exc_info=True)
+                and superseded != int(op.prefix_hash)
+            ):
+                try:
+                    demote(superseded)
+                except Exception:  # deliberately blind: `key` can raise; a hint only
+                    logger.debug("state offload: demote failed", exc_info=True)
         # The release here is a backstop for the paths the callback never
         # reached -- a refused allocation never read the units, and a throwing
         # `pack` drained the device first (`StagedTransfer._drain_device`) --

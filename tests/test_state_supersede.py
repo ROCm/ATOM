@@ -357,6 +357,7 @@ def _tier(monkeypatch, codec):
     tier._store_executor = _Inline()
     tier._load_executor = _Inline()
     tier.codec = codec
+    codec.tier = tier
     return tier
 
 
@@ -364,6 +365,7 @@ class _WorkerCodec:
     def __init__(self):
         self.ok = True
         self.demoted = []
+        self.tier = None
 
     def put(self, h, unit_ids, on_source_released=None, deadline=None):
         if on_source_released:
@@ -374,6 +376,9 @@ class _WorkerCodec:
         return True
 
     def demote(self, h):
+        # Under the lock `submit_load` counts under: no load slips in between
+        # the freshness check and the demote.
+        assert self.tier is None or self.tier._lock.locked()
         self.demoted.append(h)
         return True
 
