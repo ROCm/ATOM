@@ -29,6 +29,13 @@ struct PrefixHash(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct HolderId(u8);
 
+impl HolderId {
+    /// The lane's bit in the masks of its index.
+    pub(crate) fn bit(self) -> u64 {
+        1 << self.0
+    }
+}
+
 /// What policies read of the index.
 pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// What the index knows of the leading tokens of `tokens` at each worker, in the order

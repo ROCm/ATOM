@@ -310,7 +310,7 @@ async fn write(
                     table.clear(&mut ops);
                     partition.index.apply(holder, &mut ops);
                 }
-                *partition.lanes.lock() &= !(1 << holder.0);
+                *partition.lanes.lock() &= !holder.bit();
             }
             Write::Predict(lane, tokens) => {
                 partition
@@ -333,7 +333,7 @@ async fn write(
                     ops.extend(blocks.into_keys().map(Op::Remove));
                     partition.predicted.apply(lane, &mut ops);
                 }
-                *partition.predicting.lock() &= !(1 << lane.0);
+                *partition.predicting.lock() &= !lane.bit();
             }
         }
     }
@@ -381,10 +381,13 @@ pub(crate) fn match_lanes(
 
 /// What a rank's engine copies in from its share group, as the walk asks it.
 pub(crate) struct Copies {
-    /// The lanes of the other ranks of its group it can copy from, in one partition.
-    pub peers: Vec<Lane>,
-    /// The rank's own lane, in that partition.
-    pub own: Lane,
+    /// The rank's partition.
+    pub partition: Arc<Partition>,
+    /// The lanes of the other ranks of its group it can copy from, in that partition's
+    /// events, by bit.
+    pub peers: u64,
+    /// The rank's own lane there, by bit.
+    pub own: u64,
     /// The leading tokens its device cache holds.
     pub device: u32,
 }
@@ -393,30 +396,20 @@ pub(crate) struct Copies {
 /// copied in what its share group holds, in the order of `ranks`: the blocks past its own
 /// that any of its `peers` holds, up to the first none does, where the engine's one probe
 /// of the group ends, and the blocks of its own after them. Never fewer than `device`. One
-/// hashing and one walk per partition.
-///
-/// A rank's lanes must all be lanes in the events of one partition, that of its own: their
-/// ids are read in that partition's index, where the id of another partition's lane is
-/// some other holder's. Debug builds assert it.
+/// hashing and one walk per partition. A share group with ranks in several partitions is
+/// one group per partition.
 pub(crate) fn match_groups(tokens: &[u32], ranks: &[Copies]) -> Vec<u32> {
-    debug_assert!(
-        (ranks.iter()).all(|rank| rank.peers.iter().all(|(p, _)| Arc::ptr_eq(p, &rank.own.0))),
-        "a group's lanes are in one partition"
-    );
     let mut hits: Vec<u32> = ranks.iter().map(|rank| rank.device).collect();
     let mut walked: Vec<&Arc<Partition>> = Vec::new();
-    for (partition, _) in ranks.iter().map(|rank| &rank.own) {
+    for partition in ranks.iter().map(|rank| &rank.partition) {
         if walked.iter().any(|walked| Arc::ptr_eq(walked, partition)) {
             continue;
         }
         walked.push(partition);
         let block_size = partition.block_size;
         let (at, asked): (Vec<usize>, Vec<(u64, u64, u32)>) = (ranks.iter().enumerate())
-            .filter(|(_, rank)| Arc::ptr_eq(&rank.own.0, partition))
-            .map(|(r, rank)| {
-                let peers = rank.peers.iter().fold(0, |mask, (_, id)| mask | 1 << id.0);
-                (r, (peers, 1 << rank.own.1 .0, rank.device / block_size))
-            })
+            .filter(|(_, rank)| Arc::ptr_eq(&rank.partition, partition))
+            .map(|(r, rank)| (r, (rank.peers, rank.own, rank.device / block_size)))
             .unzip();
         let prefix = reusable_prefix(tokens, block_size);
         for (r, blocks) in at
