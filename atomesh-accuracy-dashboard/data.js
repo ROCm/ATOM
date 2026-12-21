@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797841717997,
+  "lastUpdate": 1797865549447,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7722,6 +7722,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8961,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50753167838 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.2002 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "jiayyu@amd.com",
+            "name": "Jiayun",
+            "username": "jiayyu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c1f8794f2d3d020a6567f0332b44efa561a5010a",
+          "message": "feat(v4): enable prefill TBO for mixed batches (#3460)\n\nEnable prefill TBO for DeepSeek V4 mixed batches, with or without\nDSpark, on top of the mixed scheduler and attention support already on\nmain.\n\nSplit the scheduled token range at its midpoint only when the cut lies\ninside prefill. The first microbatch contains prefill; the second\ncontains the remaining prefill and every decode row. DP ranks agree\nbefore splitting, and a decode-only peer can veto it. The V4 builder\npublishes private prefill microbatch metadata before worker threads\nstart while preserving the parent's decode and draft state. DSpark\nauxiliary capture uses the live microbatch offset or token permutation\nat execution time. Eager fixed-buffer hooks write directly; compiled\nregions retain an opaque operation so replay does not freeze that\ndestination.\n\nBoth memory profiling and serving-cache priming execute the configured\nTBO mode followed by its unsplit fallback at the same token budget,\nrestoring both flags on success or failure. They retain both modes in\nthe same cold-cache sequence, so main's budget includes the combined\nretained cache. Memory accounting and graph-cache retention otherwise\nfollow the #3881 implementation.\n\nOnly prefill TBO (`--enable-tbo`) is enabled with mixed scheduling.\nDecode TBO (`--enable-tbo all`) remains rejected. Existing non-TBO\nbenchmark entries are unchanged; new accuracy and benchmark entries\nexercise V4 mixed TBO with and without DSpark.",
+          "timestamp": "2026-12-21T22:11:26+08:00",
+          "tree_id": "6c476a4a5a78a2c02bf4d663c4d5fe62487e45c6",
+          "url": "https://github.com/ROCm/ATOM/commit/c1f8794f2d3d020a6567f0332b44efa561a5010a"
+        },
+        "date": 1797865548704,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9439,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50819093808 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9401 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8954,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50819093808 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1865 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.9022,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50819093808 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1759 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
