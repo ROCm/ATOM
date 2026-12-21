@@ -727,13 +727,15 @@ struct Reports {
 }
 
 impl Reports {
-    /// The rank of `url` has `left` tokens to prefill, having last taken `recent`.
-    fn report(&self, url: &'static str, left: u64, recent: &[&str]) {
+    /// The rank of `url` has `left` tokens to prefill of the `ingested` requests it
+    /// took, the last of them `recent`.
+    fn report(&self, url: &'static str, left: u64, ingested: u64, recent: &[&str]) {
         let mut backlogs = self.backlogs.lock().unwrap();
         let version = backlogs.get(url).map_or(1, |held| held.version + 1);
         let recent = recent.iter().map(|id| request_key(id)).collect();
         let report = RankBacklog {
             left,
+            ingested,
             recent,
             version,
             age: Duration::ZERO,
@@ -867,17 +869,19 @@ async fn a_ranks_report_is_its_backlog_with_what_it_has_not_taken_yet() {
     assert_eq!(decided.0, Some(1));
     drop(lease);
     // The router's record says a is busy; the ranks say b is.
-    reports.report(A, 0, &[]);
-    reports.report(B, 5000, &[]);
+    reports.report(A, 0, 0, &[]);
+    reports.report(B, 5000, 0, &[]);
     let (decided, first) = tracked(&policy, &workers, &prompt(&cold(0))).await;
     assert_eq!(decided.0, Some(0));
     let first = first.unwrap();
     assert_eq!(first.cached_tokens(), None);
+    first.sent("req-1");
     // Not in a's report yet, so counted with it: 2048 + 2048 + 512 against 5000 + 2048.
     assert_eq!(unseen(&policy, &workers), [2048, 0]);
     let (decided, second) = tracked(&policy, &workers, &prompt(&cold(10_000))).await;
     assert_eq!(decided.0, Some(0));
     let second = second.unwrap();
+    second.sent("req-2");
     assert_eq!(unseen(&policy, &workers), [4096, 0]);
     // 4096 + 2048 + 1024 against 5000 + 2048.
     let (decided, third) = tracked(&policy, &workers, &prompt(&cold(20_000))).await;
@@ -887,35 +891,52 @@ async fn a_ranks_report_is_its_backlog_with_what_it_has_not_taken_yet() {
     // A selection reads the reports; this one's request leaves at once.
     let read = || async { drop(tracked(&policy, &workers, &prompt(&cold(80_000))).await) };
     // a's rank took the first: its report counts it, and not yet the second.
-    first.sent("req-1");
-    second.sent("req-2");
-    reports.report(A, 2000, &["req-1"]);
+    reports.report(A, 2000, 1, &["req-1"]);
     read().await;
     assert_eq!(unseen(&policy, &workers), [2048, 0]);
     // The same report read again changes nothing; one that names neither, nothing.
     read().await;
-    reports.report(A, 2100, &["another-routers"]);
+    reports.report(A, 2100, 2, &["req-1", "another-routers"]);
     read().await;
     assert_eq!(unseen(&policy, &workers), [2048, 0]);
-    reports.report(A, 3000, &["req-1", "req-2"]);
+    reports.report(A, 3000, 3, &["req-1", "another-routers", "req-2"]);
     read().await;
     assert_eq!(unseen(&policy, &workers), [0, 0]);
 
-    // A request that left before the report naming it: those sent before it are taken.
-    reports.report(B, 50_000, &[]);
+    // The rank took three requests since and names one, which left before: the one
+    // sent before it is counted too.
+    reports.report(B, 50_000, 0, &[]);
     let (_, fifth) = tracked(&policy, &workers, &prompt(&cold(30_000))).await;
-    let (_, sixth) = tracked(&policy, &workers, &prompt(&cold(40_000))).await;
-    let (fifth, sixth) = (fifth.unwrap(), sixth.unwrap());
+    let fifth = fifth.unwrap();
     fifth.sent("req-5");
+    let (_, sixth) = tracked(&policy, &workers, &prompt(&cold(40_000))).await;
+    let sixth = sixth.unwrap();
     sixth.sent("req-6");
     assert_eq!(unseen(&policy, &workers), [4096, 0]);
     sixth.prefill_complete();
     drop(sixth);
     assert_eq!(unseen(&policy, &workers), [2048, 0]);
-    reports.report(A, 100, &["req-6"]);
+    reports.report(A, 100, 6, &["req-6"]);
     read().await;
     assert_eq!(unseen(&policy, &workers), [0, 0]);
     drop(fifth);
+
+    // Two sent together reach the rank the other way round: it took one request since
+    // the last report, the second, and the first is not counted until it is named.
+    let (_, seventh) = tracked(&policy, &workers, &prompt(&cold(50_000))).await;
+    let seventh = seventh.unwrap();
+    seventh.sent("req-7");
+    let (_, eighth) = tracked(&policy, &workers, &prompt(&cold(60_000))).await;
+    let eighth = eighth.unwrap();
+    eighth.sent("req-8");
+    assert_eq!(unseen(&policy, &workers), [4096, 0]);
+    reports.report(A, 2100, 7, &["req-6", "req-8"]);
+    read().await;
+    assert_eq!(unseen(&policy, &workers), [2048, 0]);
+    reports.report(A, 4100, 8, &["req-6", "req-8", "req-7"]);
+    read().await;
+    assert_eq!(unseen(&policy, &workers), [0, 0]);
+    drop((seventh, eighth));
 
     // What a holds is counted on with its rank, which is told the estimate.
     first.prefill_complete();
@@ -929,5 +950,31 @@ async fn a_ranks_report_is_its_backlog_with_what_it_has_not_taken_yet() {
     reports.age(A, Duration::from_secs(4));
     let (decided, _) = tracked(&policy, &workers, &prompt(&cold(70_000))).await;
     assert_eq!(decided.0, Some(1));
+    assert_eq!(counted(&workers), [(0, 9000), (0, 0)]);
+}
+
+#[tokio::test]
+async fn a_request_sent_under_no_id_leaves_the_backlog_to_the_routers_record() {
+    let workers = workers();
+    let reports = Arc::new(Reports::default());
+    let policy = by_rank(&reports);
+    // The router's record says a is busy; the ranks say b is.
+    workers[0].charge_prefill_tokens(9000);
+    reports.report(A, 0, 0, &[]);
+    reports.report(B, 5000, 0, &[]);
+    let (decided, unnamed) = tracked(&policy, &workers, &prompt(&cold(0))).await;
+    assert_eq!(decided.0, Some(0));
+    // Its path tells no id (an HTTP worker): a's rank counts it in what it reports,
+    // and no report says so. Added to the report it would count twice, so the router's
+    // record stands for both workers until its prefill ends.
+    reports.report(A, 2048, 1, &[]);
+    let (decided, other) = tracked(&policy, &workers, &prompt(&cold(10_000))).await;
+    assert_eq!(decided.0, Some(1));
+    drop(other);
+    unnamed.as_ref().unwrap().prefill_complete();
+    // The ranks' reports again: 2048 + 2048 + 512 against 5000 + 2048.
+    let (decided, next) = tracked(&policy, &workers, &prompt(&cold(20_000))).await;
+    assert_eq!(decided.0, Some(0));
+    drop((unnamed, next));
     assert_eq!(counted(&workers), [(0, 9000), (0, 0)]);
 }

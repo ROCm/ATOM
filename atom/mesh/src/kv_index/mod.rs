@@ -33,7 +33,10 @@ pub(crate) struct RankBacklog {
     /// Prompt tokens the rank still has to prefill, of the requests it has taken from
     /// its input queue.
     pub left: u64,
-    /// The last of those requests, as [`crate::kv_events::model::request_key`]s.
+    /// How many requests it has taken from its input queue so far.
+    pub ingested: u64,
+    /// The last of those a router sent it, oldest first, as
+    /// [`crate::kv_events::model::request_key`]s.
     pub recent: Arc<[u64]>,
     /// Grows with every snapshot of the rank.
     pub version: u64,

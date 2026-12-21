@@ -98,7 +98,9 @@ impl Drop for KvEventMonitor {
 }
 
 /// What a rank last reported for the router that places requests on it: no change of
-/// its cache, so it is read as it arrives, whatever batches the stream lost before it.
+/// its cache, so it is read whatever batches the stream lost before it. A snapshot is
+/// read as it arrives; a reuse report once its batch is admitted, so that a batch that
+/// arrives twice, live and replayed, reports each request once.
 #[derive(Debug, Default)]
 struct RoutingCell {
     backlog: Mutex<Option<BacklogSnapshot>>,
@@ -110,6 +112,7 @@ struct RoutingCell {
 #[derive(Debug)]
 struct BacklogSnapshot {
     left: u64,
+    ingested: u64,
     recent: Arc<[u64]>,
     version: u64,
     /// The engine's clock when it took the snapshot, and the router's when it arrived.
@@ -120,45 +123,61 @@ struct BacklogSnapshot {
 }
 
 impl RoutingCell {
-    /// Takes in the routing events of a batch made at `ts`; an older snapshot than the
-    /// one held, as a replay brings, is left out. Returns the snapshots and reports.
-    fn apply(&self, ts: f64, events: &[RoutingEvent]) -> (u64, u64) {
-        let (mut snapshots, mut reports) = (0, 0);
+    /// Takes in the backlog snapshots of a batch made at `ts`, whatever its seq; an
+    /// older snapshot than the one held, as a replay brings, is left out. Returns the
+    /// snapshots taken.
+    fn snapshots(&self, ts: f64, events: &[RoutingEvent]) -> u64 {
+        let mut snapshots = 0;
         for event in events {
-            match event {
-                RoutingEvent::Backlog { left, recent, .. } => {
-                    let mut backlog = self.backlog.lock();
-                    if backlog
-                        .as_ref()
-                        .is_some_and(|held| held.live && held.ts > ts)
-                    {
-                        continue;
-                    }
-                    let version = backlog.as_ref().map_or(1, |held| held.version + 1);
-                    *backlog = Some(BacklogSnapshot {
-                        left: *left,
-                        recent: recent.as_slice().into(),
-                        version,
-                        ts,
-                        received: Instant::now(),
-                        live: true,
-                    });
-                    snapshots += 1;
-                }
-                RoutingEvent::Reuse { request, reused } => {
-                    let mut reuse = self.reuse.lock();
-                    if reuse.len() == HELD_REUSE_REPORTS {
-                        reuse.pop_front();
-                    }
-                    reuse.push_back((*request, *reused));
-                    reports += 1;
-                }
+            let RoutingEvent::Backlog {
+                left,
+                ingested,
+                recent,
+            } = event
+            else {
+                continue;
+            };
+            let mut backlog = self.backlog.lock();
+            if backlog
+                .as_ref()
+                .is_some_and(|held| held.live && held.ts > ts)
+            {
+                continue;
             }
+            let version = backlog.as_ref().map_or(1, |held| held.version + 1);
+            *backlog = Some(BacklogSnapshot {
+                left: *left,
+                ingested: *ingested,
+                recent: recent.as_slice().into(),
+                version,
+                ts,
+                received: Instant::now(),
+                live: true,
+            });
+            snapshots += 1;
+        }
+        snapshots
+    }
+
+    /// Takes in the reuse reports of a batch its stream admitted: not of one already
+    /// applied. Returns the reports taken.
+    fn reports(&self, events: &[RoutingEvent]) -> u64 {
+        let mut reports = 0;
+        for event in events {
+            let RoutingEvent::Reuse { request, reused } = event else {
+                continue;
+            };
+            let mut reuse = self.reuse.lock();
+            if reuse.len() == HELD_REUSE_REPORTS {
+                reuse.pop_front();
+            }
+            reuse.push_back((*request, *reused));
+            reports += 1;
         }
         if reports > 0 {
             self.reuse_generation.fetch_add(1, Ordering::Release);
         }
-        (snapshots, reports)
+        reports
     }
 
     /// Forgets the snapshot of a stream that lost its connection: the rank may have
@@ -175,6 +194,7 @@ impl RoutingCell {
         let held = backlog.as_ref().filter(|held| held.live)?;
         Some(RankBacklog {
             left: held.left,
+            ingested: held.ingested,
             recent: held.recent.clone(),
             version: held.version,
             age: held.received.elapsed(),
@@ -600,20 +620,17 @@ impl Rank {
         self.status.lock().trust = self.admission.trust();
     }
 
-    /// The batch in `[topic, seq, payload]`, or None, counted, if there is none. What it
-    /// reports for routing is taken in at once, whatever its seq.
+    /// The batch in `[topic, seq, payload]`, or None, counted, if there is none. Its
+    /// backlog snapshot is taken in at once, whatever its seq.
     fn decode(&self, frames: &[Bytes]) -> Option<Batch> {
         match batch(frames, self.block_size, self.dp_rank) {
             Ok(batch) => {
                 let (_, decoded) = &batch;
-                if !decoded.routing.is_empty() {
-                    let (snapshots, reports) = self.routing.apply(decoded.ts, &decoded.routing);
+                let snapshots = self.routing.snapshots(decoded.ts, &decoded.routing);
+                if snapshots > 0 {
                     let mut status = self.status.lock();
                     status.backlog_snapshots += snapshots;
-                    status.reuse_reports += reports;
-                    if snapshots > 0 {
-                        status.backlog_left = self.routing.backlog().map(|held| held.left);
-                    }
+                    status.backlog_left = self.routing.backlog().map(|held| held.left);
                 }
                 Some(batch)
             }
@@ -639,6 +656,8 @@ impl Rank {
             Admit::Missing { from } if replay => return Some((from, (seq, batch))),
             Admit::Missing { .. } => self.admission.lose(seq, batch.ts) == Admit::ClearAndApply,
         };
+        let reports = self.routing.reports(&batch.routing);
+        self.status.lock().reuse_reports += reports;
         record(
             &mut self.status.lock(),
             self.admission.trust(),
@@ -1151,6 +1170,30 @@ mod tests {
         assert_eq!(rank.status.lock().resets, 1);
     }
 
+    /// A batch that arrives twice, live and replayed, reports each request's reuse once.
+    #[tokio::test]
+    async fn a_batch_that_arrives_twice_reports_its_reuse_once() {
+        let mut rank = rank();
+        rank.admit(decoded(0, &payload(CLEAR, 1)), false).await;
+        let reuse = |id: &str| {
+            let event =
+                format!(r#"[{{"type": "PrefixReuse", "request_id": "{id}", "reused": 96}}]"#);
+            payload(&event, 1)
+        };
+        let frames = [Bytes::new(), seq_frame(1), reuse("a")];
+        for _ in 0..2 {
+            let batch = rank.decode(&frames).unwrap();
+            assert!(rank.admit(batch, true).await.is_none());
+        }
+        assert_eq!(rank.status.lock().reuse_reports, 1);
+        assert_eq!(rank.routing.reuse.lock().len(), 1);
+        // One with batches missing before it reports once they are replayed or given up.
+        let (_, held) = rank.admit(decoded(3, &reuse("b")), true).await.unwrap();
+        assert_eq!(rank.status.lock().reuse_reports, 1);
+        rank.admit(held, false).await;
+        assert_eq!(rank.status.lock().reuse_reports, 2);
+    }
+
     #[tokio::test]
     async fn a_stream_that_cannot_start_keeps_its_lane_and_matches_nothing() {
         const OTHER: &str = "http://127.0.0.1:8001@1";
@@ -1353,20 +1396,25 @@ mod tests {
             }]
         };
         let held = |cell: &RoutingCell| cell.backlog().map(|held| (held.left, held.version));
-        assert_eq!(cell.apply(10.0, &snapshot(5)), (1, 0));
+        assert_eq!(cell.snapshots(10.0, &snapshot(5)), 1);
         // A replayed batch, older than the one held.
-        assert_eq!(cell.apply(9.0, &snapshot(7)), (0, 0));
+        assert_eq!(cell.snapshots(9.0, &snapshot(7)), 0);
         assert_eq!(held(&cell), Some((5, 1)));
         cell.disconnected();
         assert_eq!(held(&cell), None);
         // A restarted engine's clock may read anything.
-        assert_eq!(cell.apply(1.0, &snapshot(3)), (1, 0));
+        assert_eq!(cell.snapshots(1.0, &snapshot(3)), 1);
+        // Each reads its own kind of event.
+        assert_eq!(cell.reports(&snapshot(3)), 0);
         assert_eq!(held(&cell), Some((3, 2)));
 
         // Reports nobody takes are kept up to a bound, the newest ones.
         for request in 0..HELD_REUSE_REPORTS as u64 + 10 {
             let report = [RoutingEvent::Reuse { request, reused: 1 }];
-            assert_eq!(cell.apply(2.0, &report), (0, 1));
+            assert_eq!(
+                (cell.snapshots(2.0, &report), cell.reports(&report)),
+                (0, 1)
+            );
         }
         let reuse = cell.reuse.lock();
         assert_eq!(reuse.len(), HELD_REUSE_REPORTS);

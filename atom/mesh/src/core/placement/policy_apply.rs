@@ -36,7 +36,8 @@ pub async fn apply_policy(
     let selected = idx.map(|idx| candidates[idx].clone());
     // The planner passes the candidates of one pool.
     let pool = candidates[0].worker_type().as_str();
-    record_decision(pool, policy.name(), selected.as_ref(), decision);
+    let counted = lease.as_ref().is_some_and(RouteLease::counts_load);
+    record_decision(pool, policy.name(), selected.as_ref(), decision, counted);
     let worker = selected.ok_or(PlacementError::PolicyReturnedNone)?;
     Ok(PlacedWorker {
         worker,
@@ -45,13 +46,16 @@ pub async fn apply_policy(
     })
 }
 
-/// Records one selection. Runs before the router adds the request, so the
-/// selected worker's load does not include it.
+/// Records one selection, with the selected worker's load before the request: it
+/// runs before the router adds the request, and a policy that counted the request
+/// itself when it selected the worker (`counted`, [`RouteLease::counting_load`]) has
+/// it taken out again.
 fn record_decision(
     pool: &'static str,
     policy: &'static str,
     selected: Option<&Arc<dyn Worker>>,
     decision: RouteDecision,
+    counted: bool,
 ) {
     MeshMetrics::record_route_branch(pool, policy, decision.branch);
     if let Some(worker) = selected {
@@ -59,7 +63,7 @@ fn record_decision(
             pool,
             policy,
             decision.branch,
-            worker.load(),
+            worker.load().saturating_sub(usize::from(counted)),
         );
     }
     if let Some(ratio) = decision.match_ratio {

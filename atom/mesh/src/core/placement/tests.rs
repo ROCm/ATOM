@@ -3270,6 +3270,10 @@ mod i_route_metrics {
                     "{name} {metric}\n{rendered}"
                 );
             }
+            // The load before the request, also of a policy that counts the request
+            // on its worker when it selects it.
+            let loads = "mesh_route_selected_worker_active_requests_sum{";
+            assert_eq!(total(&rendered, loads, &labels), 0.0, "{name}\n{rendered}");
         }
     }
 

@@ -158,8 +158,13 @@ struct Rank {
     unseen: u64,
     /// Those of them that were sent, by ordinal.
     sent: BTreeMap<u64, RequestId>,
-    /// The last report read (`RankBacklog::version`).
+    /// Those of them that were not sent under an id: no report names them, so none
+    /// tells whether the rank counts them.
+    unnamed: usize,
+    /// The last report read (`RankBacklog::version`), and the requests the rank had
+    /// taken by then (`RankBacklog::ingested`).
     version: u64,
+    ingested: Option<u64>,
 }
 
 impl ModelState {
@@ -187,7 +192,9 @@ impl ModelState {
         if tokens > 0 {
             worker.charge_prefill_tokens(tokens);
         }
-        self.ranks.entry(slot).or_default().unseen += tokens as u64;
+        let rank = self.ranks.entry(slot).or_default();
+        rank.unseen += tokens as u64;
+        rank.unnamed += 1;
         let load = Load {
             slot,
             worker: worker.clone(),
@@ -236,6 +243,7 @@ impl ModelState {
         if load.unseen {
             let rank = self.ranks.entry(load.slot).or_default();
             rank.sent.insert(ordinal, request);
+            rank.unnamed = rank.unnamed.saturating_sub(1);
         }
     }
 
@@ -253,8 +261,13 @@ impl ModelState {
         if std::mem::replace(&mut load.unseen, false) {
             if let Some(rank) = self.ranks.get_mut(&load.slot) {
                 rank.unseen = rank.unseen.saturating_sub(load.tokens as u64);
-                if let Some(sent) = load.key.and_then(|key| self.keys.get(&key)) {
-                    rank.sent.remove(&sent.ordinal);
+                match load.key {
+                    Some(key) => {
+                        if let Some(sent) = self.keys.get(&key) {
+                            rank.sent.remove(&sent.ordinal);
+                        }
+                    }
+                    None => rank.unnamed = rank.unnamed.saturating_sub(1),
                 }
             }
         }
@@ -290,8 +303,14 @@ impl ModelState {
         }
     }
 
-    /// Reads a report of the rank of `slot`: the requests sent to the rank up to the
-    /// last one the report names are counted in it.
+    /// Reads a report of the rank of `slot`: the requests it names are counted in it.
+    ///
+    /// A rank need not take its requests in the order the router sent them: two sent
+    /// together may reach it either way round. So the order tells nothing while the
+    /// report names every request the rank took since the report read before, which the
+    /// rank's count of them shows. Only when it took more than it names are the requests
+    /// sent before the oldest one named counted too: they are a whole report's names
+    /// ahead of it.
     fn seen_by(&mut self, slot: Slot, report: &RankBacklog) {
         let Self {
             ranks, keys, loads, ..
@@ -301,19 +320,30 @@ impl ModelState {
             return;
         }
         rank.version = report.version;
+        // None: the rank started over.
+        let taken = match rank.ingested.replace(report.ingested) {
+            Some(before) => report.ingested.checked_sub(before),
+            None => Some(report.ingested),
+        };
+        let names_all = taken.is_some_and(|taken| taken <= report.recent.len() as u64);
         let named = report.recent.iter().filter_map(|key| keys.get(key));
-        let Some(last) = named
+        let named: Vec<u64> = named
             .filter(|sent| sent.slot == slot)
             .map(|sent| sent.ordinal)
-            .max()
-        else {
-            return;
-        };
-        while let Some(entry) = rank.sent.first_entry() {
-            if *entry.key() > last {
-                break;
+            .collect();
+        let mut seen: Vec<RequestId> = named
+            .iter()
+            .filter_map(|ordinal| rank.sent.remove(ordinal))
+            .collect();
+        if let Some(&oldest) = named.iter().min().filter(|_| !names_all) {
+            while let Some(entry) = rank.sent.first_entry() {
+                if *entry.key() > oldest {
+                    break;
+                }
+                seen.push(entry.remove());
             }
-            let request = entry.remove();
+        }
+        for request in seen {
             let Some(load) = loads.get_mut(&request) else {
                 continue;
             };
@@ -324,7 +354,10 @@ impl ModelState {
     }
 
     /// Each candidate's backlog as its rank reports it, with what the report does not
-    /// count yet; None unless every candidate has a report that still stands.
+    /// count yet. None unless every candidate has a report that still stands, and while
+    /// a candidate has a request that was not sent under an id: on a path that sends
+    /// none (`RouteTracker::sent`), the rank counts the request and no report tells so,
+    /// and its tokens would count twice.
     fn rank_backlogs(
         &mut self,
         reports: &dyn PrefixMatchProvider,
@@ -340,13 +373,20 @@ impl ModelState {
         if !reported.iter().all(stands) {
             return None;
         }
-        let backlog = |((report, &slot), worker): ((RankBacklog, &Slot), &Arc<dyn Worker>)| {
-            self.seen_by(slot, &report);
-            let unseen = self.ranks.get(&slot).map_or(0, |rank| rank.unseen);
+        let reported: Vec<RankBacklog> = reported.into_iter().flatten().collect();
+        for (report, &slot) in reported.iter().zip(slots) {
+            self.seen_by(slot, report);
+        }
+        let unnamed = |slot| self.ranks.get(slot).is_some_and(|rank| rank.unnamed > 0);
+        if slots.iter().any(unnamed) {
+            return None;
+        }
+        let backlog = |((report, slot), worker): ((RankBacklog, &Slot), &Arc<dyn Worker>)| {
+            let unseen = self.ranks.get(slot).map_or(0, |rank| rank.unseen);
             MeshMetrics::set_share_cache_rank_backlog(worker.url(), report.left, unseen);
             report.left + unseen
         };
-        let reported = reported.into_iter().flatten();
+        let reported = reported.into_iter();
         Some(reported.zip(slots).zip(candidates).map(backlog).collect())
     }
 
