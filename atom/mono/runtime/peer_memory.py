@@ -161,9 +161,16 @@ class PeerView:
     whoever made it's.
     """
 
-    def __init__(self, make_local, rank: int = 0, npes: int = 1, group=None,
-                 what: str = "peer memory", transport: str | None = None,
-                 fabric_nbytes: int | None = None):  # fmt: skip
+    def __init__(
+        self,
+        make_local,
+        rank: int = 0,
+        npes: int = 1,
+        group=None,
+        what: str = "peer memory",
+        transport: str | None = None,
+        fabric_nbytes: int | None = None,
+    ):
         if not 0 <= rank < npes:
             raise ValueError(f"rank must be in [0, {npes}), got {rank}")
         self.rank = rank
@@ -263,7 +270,7 @@ class PeerView:
             self._local_map = fabric.allocate(nbytes)
             self.local_address = self._local_map.va
             mine = (fabric.export_handle(self._local_map), self._local_map.size)
-        except Exception as error:  # noqa: BLE001 - reported to every rank below
+        except (RuntimeError, ValueError, OSError) as error:
             local_error = f"{type(error).__name__}: {error}"
         readiness = [None] * npes
         dist.all_gather_object(readiness, (local_error, mine), group=group)
@@ -284,7 +291,7 @@ class PeerView:
                 mapping = fabric.open_handle(peer[0], peer[1])
                 self._remote_maps.append(mapping)
                 addresses.append(mapping.va)
-            except Exception as error:  # noqa: BLE001 - reported to every rank below
+            except (RuntimeError, ValueError, OSError) as error:
                 open_error = f"{type(error).__name__}: {error}"
                 break
         open_status = [None] * npes
@@ -296,7 +303,7 @@ class PeerView:
             for mapping in self._remote_maps:
                 try:
                     fabric.close_mapping(mapping)
-                except Exception:  # noqa: BLE001,S110 - best-effort unwind
+                except (RuntimeError, ValueError, OSError):
                     pass
             self._remote_maps.clear()
             detail = "; ".join(f"rank {peer}: {error}" for peer, error in failed)
@@ -338,7 +345,7 @@ class PeerView:
             try:
                 self._fabric.close_mapping(mapping)
             # every mapping is closed, then the first error raised
-            except Exception as exc:  # noqa: BLE001
+            except (RuntimeError, ValueError, OSError) as exc:
                 failed_maps.append(mapping)
                 if first_error is None:
                     first_error = exc

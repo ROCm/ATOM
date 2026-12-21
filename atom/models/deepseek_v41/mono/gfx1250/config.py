@@ -14,9 +14,6 @@ import os
 
 from atom.models.deepseek_v41.mono.gfx1250 import abi as _abi
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as _query
-
-# the one place the TP is set (it follows the serving config)
-from atom.models.deepseek_v41.mono.gfx1250.abi import TP  # noqa: F401
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.deployment import common_refusals, first_refusal
 

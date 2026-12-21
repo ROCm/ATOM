@@ -66,7 +66,7 @@ def opt_out_of_numa_balancing(label: str = "") -> bool:
             return False
         if libc.syscall(nrs[0], ctypes.c_int(_MPOL_LOCAL), None, ctypes.c_ulong(0)):
             raise OSError(ctypes.get_errno(), "set_mempolicy")
-    except Exception as e:  # noqa: BLE001 - a latency optimization, never fatal
+    except (OSError, AttributeError) as e:  # a latency optimization, never fatal
         # EPERM: see the container note above
         hint = (
             " (needs CAP_SYS_NICE in a container: --cap-add SYS_NICE; or set "

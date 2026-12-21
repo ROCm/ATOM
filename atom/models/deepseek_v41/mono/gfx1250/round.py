@@ -115,8 +115,20 @@ class SingleStepRound(DecodeRound):
             on = False
         return on
 
-    def service(self, batch, spans, running_bs, running_tokens, *, max_q_len, decode, tentative, is_prefill,
-                resumes, image_rows) -> RoundService:  # fmt: skip
+    def service(
+        self,
+        batch,
+        spans,
+        running_bs,
+        running_tokens,
+        *,
+        max_q_len,
+        decode,
+        tentative,
+        is_prefill,
+        resumes,
+        image_rows,
+    ) -> RoundService:
         served = (
             decode
             and tentative

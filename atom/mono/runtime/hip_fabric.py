@@ -108,7 +108,7 @@ def fabric_supported() -> bool:
                 "hipMemSetAccess",
             )
         )
-    except Exception:  # noqa: BLE001 - a CPU host without HIP
+    except (RuntimeError, OSError, AttributeError):  # a CPU host without HIP
         return False
 
 

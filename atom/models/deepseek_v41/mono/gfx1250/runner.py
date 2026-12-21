@@ -32,13 +32,13 @@ from aiter.dist.parallel_state import (
 from atom.model_engine.output_transfer import attach_host_mirror
 from atom.model_ops.engram.device.staging import EngramStagedRows, EngramStaging
 from atom.models.deepseek_v41.mono.gfx1250 import abi, buffers, xnack
+from atom.models.deepseek_v41.mono.gfx1250.abi import TP
 from atom.models.deepseek_v41.mono.gfx1250.abi import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.config import (
     MAX_REQUESTS,
     NDR,
     NL,
     ROWS_PER_REQ,
-    TP,
 )
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs, sim_acc_words
 from atom.models.deepseek_v41.mono.gfx1250.poll_watch import OutputGuard, StepTimeout
@@ -142,9 +142,23 @@ def _stop_area_live(self):
             int((ffb.view(256, 4)[:, 1] != 0).sum()),
             int(ffb.to(torch.int64).mul(torch.arange(1, 1025)).sum()),
         ]
-    except Exception as ex:  # noqa: BLE001 (a diagnostic read must not raise)
+    except _STEP_ERRORS as ex:
         logger.error("V4.1 stopsafe: live STOP-area read failed: %r", ex)
         return [0] * 18
+
+
+# What a diagnostic read, a report or the loading of a step's objects raises (torch / HIP,
+# the object loader, a malformed record): the step refuses or the report goes on, nothing else is hidden.
+_STEP_ERRORS = (
+    MonoUnsupported,
+    RuntimeError,
+    OSError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    LookupError,
+    ArithmeticError,
+)
 
 
 def _flush_logs():
@@ -219,9 +233,9 @@ def _poll_expiry_report(self, why, stop_words=None):
                     len(fft),
                     (fft[-1][0] - fft[0][0]) / 100.0,
                 )
-        except Exception as e_:  # noqa: BLE001  (never let the report itself fail)
+        except _STEP_ERRORS as e_:
             logger.error("V4.1 first-failure words: unreadable (%s)", e_)
-    except Exception as ex:  # noqa: BLE001 (a diagnostic report must not raise)
+    except _STEP_ERRORS as ex:
         logger.error("V4.1 poll expiry report failed: %r", ex)
 
 
@@ -580,7 +594,7 @@ class SingleStepRunner(StepInputs):
                 fns = [self._co.load(ent) for ent in ents]
                 launch = tuple(ent["name"] for ent in ents)
             # any failure refuses the step: MonoUnsupported or a load error
-            except Exception as ex:  # noqa: BLE001
+            except _STEP_ERRORS as ex:
                 error = ex
             self._agreed_refuse(error, f"the {rows}-row step's prebuilt objects")
             self._fast[rows] = fns
@@ -650,7 +664,7 @@ class SingleStepRunner(StepInputs):
                         adv,
                     )
                     self._prep_compile(pkey, geom, args)
-        except Exception as ex:  # noqa: BLE001 (any failure refuses the step)
+        except _STEP_ERRORS as ex:
             logger.error(
                 "V4.1 single-launch step: the preparation launch's prebuilt object: %s (rank %d)",
                 ex,
@@ -813,7 +827,7 @@ class SingleStepRunner(StepInputs):
                         self._stop[0:1].copy_(src, non_blocking=True)
                     side.synchronize()
                 # stopsafe must go on to the drain
-                except Exception as ex:  # noqa: BLE001
+                except _STEP_ERRORS as ex:
                     logger.error(
                         "V4.1 stopsafe (rank %d): the host STOP write failed: %r",
                         self.rank,
@@ -894,7 +908,7 @@ class SingleStepRunner(StepInputs):
                         buf.copy_(self._stop, non_blocking=True)
                     side.synchronize()
                     words = [int(x) for x in buf]
-                except Exception as ex:  # noqa: BLE001 (the report goes on with zeros)
+                except _STEP_ERRORS as ex:
                     words = [0] * 16
                     logger.error("V4.1 watchdog STOP-area read failed: %r", ex)
                 _poll_expiry_report(
