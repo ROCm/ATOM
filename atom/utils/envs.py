@@ -724,6 +724,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_DEMAND": lambda: (
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
+    # Mooncake Store state tier: retire the state image a request resumed from
+    # once the newer image it left is fresh in the Store, and have every holder
+    # remove it (non-force). An image more than one of this engine's requests
+    # resumed from (HBM restores plus Store loads) is a shared prefix and
+    # stays. For a namespace one engine owns: off with more than one DP rank;
+    # servers of one model and layout on one Store master share it undetected.
+    # Off by default.
+    "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
+        os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
+    ),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the
@@ -1370,8 +1380,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # across the TP ranks (reduce-scatter + all-gather instead of all-reduce),
     # so the replicated HC norm/GEMM work is split TP ways. The target model
     # additionally never shards forwards of at most HC_QUANT_ROWS_MAX (1024)
-    # tokens, so they keep the fused HC FP8 quant; the MTP drafter (no fused
-    # quant) follows this value alone. 0 disables.
+    # tokens, so they keep the fused HC FP8 quant (except the graph-captured
+    # mixes ATOM_QWEN4_EXP_HC_MFMA covers); the MTP drafter (no fused quant)
+    # follows this value alone. 0 disables.
     "ATOM_QWEN4_EXP_SP_MIN_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_QWEN4_EXP_SP_MIN_TOKENS", 1024
     ),
@@ -1380,6 +1391,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overlapped with the hyper-connections. gfx942 only; needs mori with CCO
     # SDMA, FlyDSL and aiter's SdmaComm (fallback: docs/environment_variables.md).
     "ATOM_QWEN4_EXP_SP_SDMA": lambda: _flag_env("ATOM_QWEN4_EXP_SP_SDMA", "0"),
+    # Qwen3.8-Flash-Next on gfx950: target-model hyper-connection mixes of
+    # 3..36 tokens in CUDA-graph forwards (capture buckets of at most 36 rows:
+    # MTP 3 verify at batch <= 8 with the default capture sizes) take two
+    # FlyDSL MFMA launches (`hc_mfma`) instead of five; eager forwards and the
+    # SGLang / RTP-LLM plugins' graphs (no `in_hipgraph`) keep the five. 0
+    # keeps the five-launch path everywhere.
+    "ATOM_QWEN4_EXP_HC_MFMA": lambda: _flag_env("ATOM_QWEN4_EXP_HC_MFMA", "1"),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
@@ -1914,6 +1932,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
+    # Opt-in (default off). Mooncake Store only: lookups lease no chunk past
+    # the hit, and remove the rank objects past a hit some rank truncated.
+    # Needs the batch_probe_key and batch_remove bindings.
+    "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
