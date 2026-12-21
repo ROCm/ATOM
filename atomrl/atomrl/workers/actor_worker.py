@@ -58,6 +58,16 @@ from atomrl.workers.numa_affinity import (
 logger = logging.getLogger(__name__)
 
 
+def _atom_policy_weight_name(name: str, model_type: str) -> str:
+    """Map a text-only HF policy parameter to ATOM's conditional wrapper."""
+    if model_type == "qwen3_5_text":
+        if name.startswith("model."):
+            return f"language_model.{name}"
+        if name.startswith("lm_head."):
+            return f"language_model.{name}"
+    return name
+
+
 def apply_memory_cap(training_cfg: Mapping[str, Any]) -> None:
     """Apply ``policy.training.max_memory_fraction`` to this process's allocator.
 
@@ -2263,6 +2273,10 @@ class AtomActorWorker(BaseWorker):
             params, _ = self._engine.get_per_tensor_param(
                 stack_experts=stack_experts, stage_on_gpu=False
             )
+        policy_model_type = str(
+            getattr(getattr(self._engine.module, "config", None), "model_type", "")
+            or ""
+        )
         gather_s = 0.0
 
         def _gen():
@@ -2286,6 +2300,8 @@ class AtomActorWorker(BaseWorker):
                 if not full.is_cuda:
                     full = full.to("cuda", non_blocking=True)
                 gather_s += time.perf_counter() - t0
+                if scope == "policy" and is_atom:
+                    name = _atom_policy_weight_name(name, policy_model_type)
                 yield name, full
                 del full, param, name
 
