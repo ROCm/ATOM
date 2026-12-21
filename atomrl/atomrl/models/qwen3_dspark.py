@@ -18,6 +18,12 @@ from atomrl.models.dspark import DSparkMLP, DSparkModel
 from atomrl.models.eagle3 import RMSNorm
 
 
+def _local_tensor(value: Any) -> Any:
+    """Unwrap an FSDP2 DTensor view before mixing it with captured tensors."""
+    to_local = getattr(value, "to_local", None)
+    return to_local() if callable(to_local) else value
+
+
 def _rotate_half(x: Tensor) -> Tensor:
     first, second = x.chunk(2, dim=-1)
     return torch.cat((-second, first), dim=-1)
@@ -374,7 +380,7 @@ class Qwen3DSparkModel(DSparkModel):
         else:
             detached_embed = None
             token_embeds = self._batch_dim(token_embeds, "token embeddings", 2)
-            mask_embedding = mask_embedding.detach()
+            mask_embedding = _local_tensor(mask_embedding.detach())
         return super().forward(
             input_ids=input_ids,
             token_embeds=token_embeds,

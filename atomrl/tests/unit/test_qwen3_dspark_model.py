@@ -14,13 +14,24 @@ import torch
 from atomrl.draft_capture import DSparkTeacherBatch
 from atomrl.models import DSparkModel, Qwen3DSparkModel, dspark
 from atomrl.models.dspark_hf_import import load_dspark_from_hf
-from atomrl.models.qwen3_dspark import Qwen3DSparkAttention
+from atomrl.models.qwen3_dspark import Qwen3DSparkAttention, _local_tensor
 from safetensors.torch import save_file
 
 HIDDEN = 32
 VOCAB = 64
 BLOCK = 3
 TAPS = (1, 3)
+
+
+def test_local_tensor_unwraps_fsdp2_view():
+    local = torch.randn(3)
+
+    class View:
+        def to_local(self):
+            return local
+
+    assert _local_tensor(View()) is local
+    assert _local_tensor(local) is local
 
 
 def test_qwen38_yarn_rope_matches_transformers_reference():
