@@ -12,6 +12,8 @@ except ModuleNotFoundError:
 from atomrl.engine.training.fsdp_backend import _hf_load_overrides
 from atomrl.workers import actor_worker
 
+from atom.rollout.weight_updater import WeightUpdaterMixin
+
 
 def test_qwen38_conditional_checkpoint_loads_text_only_policy(monkeypatch):
     text_config = SimpleNamespace(
@@ -49,3 +51,24 @@ def test_qwen38_atom_refit_maps_text_policy_names_to_rollout():
     )
     assert mapper("lm_head.weight", "qwen3_5_text") == "lm_head.weight"
     assert mapper("model.layers.0.weight", "qwen3") == "model.layers.0.weight"
+
+
+def test_qwen38_rollout_normalizes_checkpoint_namespace():
+    model = SimpleNamespace(
+        weights_mapping={
+            "model.language_model.": "language_model.model.",
+            "lm_head.": "language_model.lm_head.",
+        }
+    )
+    updater = SimpleNamespace(_sync_target_model=lambda: model)
+
+    assert (
+        WeightUpdaterMixin._normalize_policy_weight_name(
+            updater, "model.language_model.layers.7.mlp.down_proj.weight"
+        )
+        == "language_model.model.layers.7.mlp.down_proj.weight"
+    )
+    assert (
+        WeightUpdaterMixin._normalize_policy_weight_name(updater, "lm_head.weight")
+        == "language_model.lm_head.weight"
+    )

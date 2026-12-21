@@ -286,6 +286,14 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 return target + name[len(source) :]
         return name
 
+    def _normalize_policy_weight_name(self, name: str) -> str:
+        """Apply the checkpoint-to-runtime namespace declared by the policy."""
+        model = self._sync_target_model()
+        for source, target in getattr(model, "weights_mapping", {}).items():
+            if source in name:
+                name = name.replace(source, target)
+        return name
+
     def _draft_private_manifest(self) -> dict[str, torch.nn.Parameter]:
         """Checkpoint-owned draft parameters, excluding target-shared objects."""
         model = self._draft_model_for_update()
@@ -1487,6 +1495,11 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     expected_names,
                     complete,
                 )
+        else:
+            named_tensors = [
+                (self._normalize_policy_weight_name(name), tensor)
+                for name, tensor in named_tensors
+            ]
         sync = self._open_sync()
         with _refused_if_it_raises(self.label):
             for name, _ in named_tensors:
