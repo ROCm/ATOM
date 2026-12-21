@@ -364,11 +364,6 @@ DSpark proposer of a served step
   - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`).
 - **Objects.** The step is a set of prebuilt code objects
   (`gfx1250/prebuilt/`); nothing is built at run time.
-- **Debug switches** (the mono ones, `atom/utils/envs.py`):
-  - `ATOM_MONO_TIMELINE=<prefix>`: per-step time split, averaged over 64
-    steps, logged and appended to `<prefix>_r<rank>.jsonl`;
-  - `ATOM_MONO_CHECK` (eager): the launch beside the production forward,
-    its head, selection, taps and drafts compared.
 
 Measured on MI455X (TP4, `--level 0`, same machine, original path as the
 reference):
