@@ -350,6 +350,9 @@ def test_the_mtp_drafter_builds_its_hyper_connections_as_the_drafters(
         lambda **kw: layer_hcs.append(kw["drafter"]) or nn.Identity(),
     )
     monkeypatch.setattr(qwen4_exp, "get_tensor_model_parallel_world_size", lambda: 1)
+    # the layer reads the deployment's parallel sizes (#4645) before its
+    # hyper-connections; this stub config carries only `hf_config`
+    monkeypatch.setattr(qwen4_exp, "records_token_graphs", lambda atom_config: False)
     # stops right after the hyper-connections, at the layer type
     with pytest.raises(ValueError, match="Invalid layer_type"):
         qwen4_exp.Qwen4ExpDecoderLayer(
