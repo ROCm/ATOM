@@ -5800,6 +5800,26 @@ class TestPrefixResume:
         assert bm.paged_state_checkpoints is not None
         assert not bm.prefix_resume.needs_checkpoint
         assert bm.prefix_resume.kv_only_replay
+        assert bm.prefix_resume.replay_backoff_tokens == 4 * BLOCK
+
+    def test_a_replay_transfer_backs_off_one_hash_block(self):
+        """DeepSeek-V4.1's replay transfer replays the hash block below a hit
+        (`replay_start`), with a tier load that is not KV-only."""
+        bm = make_block_manager(
+            ckpt_config(pool_entries={"state": 4}),
+            state_runtime=StateRuntime(transfer=StateTransfer.replay()),
+        )
+        resume = bm.prefix_resume
+        assert (resume.replay_backoff_tokens, resume.kv_only_replay) == (BLOCK, False)
+
+    def test_no_per_request_state_reports_no_replay(self):
+        """Without state slots there is nothing to replay, whatever the
+        transfer declares."""
+        bm = make_block_manager(
+            ckpt_config(pool_entries={}),
+            state_runtime=StateRuntime(transfer=StateTransfer.replay()),
+        )
+        assert bm.prefix_resume.replay_backoff_tokens == 0
 
     def test_anchor_backoff_covers_a_midstep_snap(self):
         """A readable forward on a 4-block grid files the anchor up to three

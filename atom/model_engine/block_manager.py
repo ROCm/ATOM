@@ -30,6 +30,7 @@ from atom.kv_transfer.offload.load_math import (
     anchor_room,
     chunk_floor,
     rebuild_boundary,
+    replay_backoff,
     tier_load_tokens,
 )
 from atom.kv_transfer.offload.tier import PrefixResume
@@ -894,12 +895,13 @@ class BlockManager:
             )
         )
         # Where `replay_start` begins a replayed state's prefill below a hit.
-        replay_backoff, kv_only_replay = 0, False
-        if stateful and self.state.transfer.replays:
-            replay_backoff = hbs
-        elif stateful and self.state_replay_tokens:
-            # `_replay_hit`: a load under it is KV-only (`replay_kv_load`).
-            replay_backoff, kv_only_replay = self.state_replay_tokens, True
+        replays = self.state.transfer.replays
+        replay = 0
+        if stateful:
+            replay = replay_backoff(replays, self.state_replay_tokens, hbs)
+        # `_replay_hit`: a load under a bounded replay is KV-only
+        # (`replay_kv_load`).
+        kv_only_replay = bool(replay) and not replays
         # The room `_record_checkpoint_end` and `checkpoint_limit` leave behind a
         # checkpoint. A resume needs every class's, so the widest room bounds
         # the anchor; `inf`: some class keeps none at all.
@@ -928,7 +930,7 @@ class BlockManager:
             anchor_backoff_tokens=backoff,
             anchor_grid_tokens=grid,
             hash_block_tokens=hbs,
-            replay_backoff_tokens=replay_backoff,
+            replay_backoff_tokens=replay,
             kv_only_replay=kv_only_replay,
         )
 
@@ -2397,10 +2399,9 @@ class BlockManager:
         if not (seq.has_per_req_cache and start):
             return start
         hbs = self.hash_block_size
-        if hit and self.state.transfer.replays:
-            start -= hbs
-        elif hit and self.state_replay_tokens and seq.replays_hit:
-            start -= self.state_replay_tokens
+        replays = self.state.transfer.replays
+        if hit and (replays or (self.state_replay_tokens and seq.replays_hit)):
+            start -= replay_backoff(replays, self.state_replay_tokens, hbs)
         short = self.min_final_prefill_rows - (seq.num_tokens - start)
         if short > 0:
             start = (start - short) // hbs * hbs

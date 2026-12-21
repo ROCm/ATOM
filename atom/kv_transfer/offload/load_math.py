@@ -32,6 +32,13 @@ def anchor_room(successor_room: float, final_rows: int, end_margin: int) -> int:
     return max(int(successor_room), int(final_rows), int(end_margin))
 
 
+def replay_backoff(replays: bool, state_replay_tokens: int, block: int) -> int:
+    """How far below a hit a replayed state's prefill starts: a hash `block`
+    under a `replay` state transfer, else DeepSeek-V4's bounded
+    `state_replay_tokens` (0 for none)."""
+    return int(block) if replays else int(state_replay_tokens)
+
+
 def anchor_end(prompt: int, room: int, block: int, seq_len: int | None = None) -> int:
     """Where a `prompt`-token prompt's end anchor sits before any grid floor:
     the last hash-block boundary leaving `room` tokens behind it, and at most
