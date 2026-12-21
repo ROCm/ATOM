@@ -112,6 +112,7 @@ def test_worker_exports_checkpoint_weights(tmp_path, layout, error):
             "1",
             "8",
         ],
+        check=False,
         capture_output=True,
         text=True,
         timeout=60,
@@ -147,8 +148,8 @@ def test_worker_exports_checkpoint_weights(tmp_path, layout, error):
 
 
 def _check_colocated_v4_weights(rank, rendezvous, weights_dir):
-    from pathlib import Path
     from datetime import timedelta
+    from pathlib import Path
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -201,7 +202,11 @@ def _check_colocated_v4_weights(rank, rendezvous, weights_dir):
         ({}, 8, None),
         ({"max_model_len": None}, 8, None),
         ({"hf_overrides": {"rms_norm_eps": 1e-3}}, 8, None),
-        ({"hf_overrides": {"max_position_embeddings": 6}}, 8, "exceeds engine context 6"),
+        (
+            {"hf_overrides": {"max_position_embeddings": 6}},
+            8,
+            "exceeds engine context 6",
+        ),
         ({"max_num_batched_tokens": 0}, 8, "max_num_batched_tokens=0 is below"),
         ({"max_model_len": 8, "max_num_batched_tokens": 8}, 8, None),
         ({"max_model_len": 12, "max_num_batched_tokens": 10}, 8, None),
@@ -295,6 +300,7 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
             TEST_REF=str(ref),
             TEST_TRANSFER_LEN=str(requested_len),
         ),
+        check=False,
         capture_output=True,
         text=True,
         timeout=60,
@@ -306,7 +312,9 @@ sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=
     assert ref.read_text() == b
     assert torch.load(out / "lm_head_weight.pt", weights_only=True).item() == 1.0
     exported_norm = torch.load(out / "norm_weight.pt", weights_only=True)
-    assert exported_norm["eps"] == settings.get("hf_overrides", {}).get("rms_norm_eps", 1e-6)
+    assert exported_norm["eps"] == settings.get("hf_overrides", {}).get(
+        "rms_norm_eps", 1e-6
+    )
 
 
 @pytest.mark.parametrize(
@@ -336,6 +344,7 @@ def test_v41_teacher_refuses_before_loading_weights(tmp_path, config):
             "1",
             "8",
         ],
+        check=False,
         capture_output=True,
         text=True,
         timeout=60,
@@ -429,13 +438,8 @@ def test_worker_script_delegates_the_strict_checks_and_stays_prefill_only():
     configured_only = script[
         script.index("\nif aux_layer_ids_arg:\n    from atomrl.transfer") :
     ]
-    assert (
-        'mooncake_config["host_buffer_size"] = calculate_eagle3_buffer_size('
-        in (
-            configured_only[
-                : configured_only.index("\nengine.configure_hidden_states(")
-            ]
-        )
+    assert 'mooncake_config["host_buffer_size"] = calculate_eagle3_buffer_size(' in (
+        configured_only[: configured_only.index("\nengine.configure_hidden_states(")]
     )
 
 

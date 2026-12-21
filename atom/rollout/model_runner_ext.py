@@ -357,7 +357,8 @@ class RLHFModelRunner(
         get_exporter = self._find_model_attr("get_hidden_state_prefill_exporter")
         self._prefill_export = (
             get_exporter(self.config, self.prefill_token_graphs())
-            if get_exporter is not None else None
+            if get_exporter is not None
+            else None
         )
         self._aux_layer_ids = set(aux_layer_ids)
         self._mooncake_store = self._build_hidden_state_store(mooncake_config)
@@ -366,7 +367,9 @@ class RLHFModelRunner(
         self._captured_last_hidden_states: torch.Tensor | None = None
         self._hook_capture_enabled = False
         self._hook_captured_hidden_states: dict[int, torch.Tensor] = {}
-        self._use_hook_capture = self._register_hidden_state_hooks(force_hooks=self._prefill_export is not None)
+        self._use_hook_capture = self._register_hidden_state_hooks(
+            force_hooks=self._prefill_export is not None
+        )
         logger.info(
             f"{self.label}: hidden states extraction enabled, "
             f"aux_layers={sorted(self._aux_layer_ids)}, "
@@ -394,7 +397,9 @@ class RLHFModelRunner(
                     self._hook_capture_enabled = True
                     try:
                         if self._prefill_export is None:
-                            hidden_states = last_hidden = self.model(input_ids, positions)
+                            hidden_states = last_hidden = self.model(
+                                input_ids, positions
+                            )
                         else:
                             forward_model = getattr(self.model, "_orig_mod", self.model)
                             hidden_states, last_hidden = self._prefill_export(

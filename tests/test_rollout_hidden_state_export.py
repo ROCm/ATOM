@@ -170,6 +170,7 @@ def _layer_stack(layer_type, num_layers):
 @pytest.mark.parametrize("prefixed", [True, False])
 def test_v4_teacher_refuses_competing_engine_weights(load, tmp_path, name, prefixed):
     import json
+
     from safetensors.torch import save_file
 
     model = load("atom.models.deepseek_v4").DeepseekV4ForCausalLM
@@ -325,7 +326,9 @@ def test_v4_teacher_follows_forward_residual_layout(
     runner = _runner(rollout, model)
     if shuffled:
         monkeypatch.setattr(
-            runner, "_build_hidden_state_store", lambda _: pytest.fail("unexpected store")
+            runner,
+            "_build_hidden_state_store",
+            lambda _: pytest.fail("unexpected store"),
         )
         with pytest.raises(ValueError, match="shuffled residuals"):
             runner.configure_hidden_states([0], {})

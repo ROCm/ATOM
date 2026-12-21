@@ -35,9 +35,11 @@ def load_native_v4_weights(model_dir: str):
     tensors = {}
     for path in sorted(engine_shards):
         with safe_open(path, framework="pt", device="cpu") as shard:
-            for key in shard.keys():
+            for key in shard.keys():  # noqa: SIM118 - safetensors API
                 if key in mapped or (key in names and path != root / weight_map[key]):
-                    raise ValueError(f"Competing native V4 teacher weight {key} in {path}")
+                    raise ValueError(
+                        f"Competing native V4 teacher weight {key} in {path}"
+                    )
                 if key in names:
                     tensors[key] = shard.get_tensor(key)
     for name in names:
