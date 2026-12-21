@@ -235,7 +235,16 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::ShareCache { .. } => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::ShareCache { block_tokens, .. } => {
+                if *block_tokens == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        field: "share_cache_block_tokens".to_string(),
+                        value: block_tokens.to_string(),
+                        reason: "Must be > 0".to_string(),
+                    });
+                }
+            }
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -1113,15 +1122,22 @@ mod tests {
         assert!(error.contains("agentic places prefill only"), "{error}");
         assert!(pd(PolicyConfig::Random, None, Some(agentic)).is_err());
 
-        let share_cache = PolicyConfig::ShareCache {
+        let blocks = |block_tokens| PolicyConfig::ShareCache {
             request_token_equivalent: 512,
             store_chunk_tokens: 256,
             store_min_load_tokens: 512,
+            block_tokens,
         };
+        let share_cache = blocks(16);
         assert!(pd(PolicyConfig::Random, Some(share_cache.clone()), None).is_ok());
         let error = pd(share_cache.clone(), None, None).unwrap_err().to_string();
         assert!(error.contains("share_cache places prefill only"), "{error}");
         assert!(pd(PolicyConfig::Random, None, Some(share_cache)).is_err());
+        let error = pd(PolicyConfig::Random, Some(blocks(0)), None).unwrap_err();
+        assert!(
+            error.to_string().contains("share_cache_block_tokens"),
+            "{error}"
+        );
     }
 
     #[test]
