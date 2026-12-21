@@ -40,6 +40,7 @@ from atom.model_ops.attentions.deepseek_v41.packed_attention import (
     packed_decode,
     packed_prefill,
 )
+from atom.model_ops.attentions.deepseek_v41.prefill_tile import _prefill_query_tile
 from atom.model_ops.engram.device.staging import EngramStaging
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.mono.runtime.collectives import custom_gather_ok
@@ -676,6 +677,8 @@ def _attend_block(
     else:
         attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
         attending = flat_query
+        if cache.packed:
+            kwargs["query_tile"] = _prefill_query_tile(len(step.requests))
     if step.decode:
         cache.write_window(self.spec.layer_id, window_kv, step)
         if cache.packed and not a8w4:

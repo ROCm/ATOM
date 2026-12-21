@@ -363,6 +363,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
     scope = {
         "sparse_attn_v41_paged_2src": attend,
         "packed_prefill": attend,
+        "_prefill_query_tile": lambda seqs: 1000 + seqs,
         "packed_decode": lambda *args: attend(*args, out=args[0]),
         "join_stream": lambda *args: events.append("join"),
     }
@@ -473,6 +474,8 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
     else:
         assert args[1] == (csa, ring)
         assert args[0].dtype == torch.bfloat16
+        # The caller picks the prefill tile from this call's sequence count.
+        assert kwargs.get("query_tile") == (None if decode else 1001)
     model._use_a8w4_attention.assert_called_once()
     probed_query, probed_cache = model._use_a8w4_attention.call_args.args
     assert (

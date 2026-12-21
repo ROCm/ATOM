@@ -7,8 +7,6 @@ not grow with the full KV history. V4 owns attention arithmetic and dispatch,
 including OPUS prefill rounding. This module owns cache-format adaptation.
 """
 
-from functools import lru_cache
-
 import torch
 
 from atom.model_ops.v4_kernels import (
@@ -17,15 +15,6 @@ from atom.model_ops.v4_kernels import (
 )
 
 from .packed_rows import gather_prefix_rows
-
-
-@lru_cache(maxsize=1)
-def _default_query_tile() -> int:
-    """Queries per prefill chunk: 384 on gfx1250, where it amortizes the per-chunk
-    gather/launch cost on long prompts; 32 (a small scratch) on every other arch."""
-    from aiter.jit.utils.chip_info import get_gfx
-
-    return 384 if get_gfx() == "gfx1250" else 32
 
 
 def packed_prefill(
@@ -40,12 +29,8 @@ def packed_prefill(
     scale,
     *,
     out=None,
-    # Queries per chunk (None: the arch's default); the scratch holds
-    # query_tile * rows_per_query gathered rows.
-    query_tile=None,
+    query_tile=32,
 ):
-    if query_tile is None:
-        query_tile = _default_query_tile()
     if (
         not isinstance(pool, tuple) and pool.dtype != torch.uint8
     ) or indices.dtype != torch.int64:
