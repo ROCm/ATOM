@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: MIT
-
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Two-launch MFMA hyper-connection mix for Qwen3.8 Flash-Next decode.
 
 The kernels come from the FlyDSL HC mix of ROCm/ATOM#2529; the device
-helpers they use are in ``hc_mfma_ops``.
+helpers they use are ATOM's shared FlyDSL ones (``atom.mono.device.ops``).
 
 The served HC step is a deferred combine, a per-stream Gemma norm, the
 ``[down | inject]`` projection, ``scaled_silu``, the up projection and the
 gated mean over the four streams. The native path takes five launches; this
 one takes two:
 
-``down``: one CTA per (output tile, K chunk within one stream; ``mix_fused``
-launches 512-wide chunks, ``DOWN_CHUNK``). It
+``down``: one CTA per (output tile of ``DOWN_O_TILE`` outputs, K chunk of
+``DOWN_CHUNK`` within one stream), ``DOWN_THREADS`` threads. It
 applies the pending combine to its chunk (the tile-0 CTAs store the new
 streams), and feeds ``bf16(x * (1 + w))`` to 16x16x32 bf16 MFMAs. The stream's
 rstd is factored out of the dot product, so a chunk needs no row norm: each
@@ -20,7 +21,8 @@ CTA also stores its chunk's sum of squares. The last CTA of a tile to finish
 fixed order, scales each stream's sum by its rstd, and stores the bf16 gate
 (``scaled_silu``) and the injection logits.
 
-``up``: one CTA per 16 hidden channels, one wave per stream. Each wave
+``up``: one CTA per 16 hidden channels, one wave per stream
+(``UP_THREADS``). Each wave
 projects its 16 up rows for all tokens on the MFMA, rounds to bf16 and
 multiplies the sigmoid by the normed stream; the CTA averages the four
 streams in stream order.
@@ -41,7 +43,8 @@ from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int64, Stream, T
 
-from atom.model_ops.qwen4_exp.ops.hc_mfma_ops import (
+from atom.model_ops.qwen4_exp.flydsl_handles import CompiledLaunches
+from atom.mono.device.ops import (
     CM_DEV,
     hw_exp2,
     hw_rcp,
@@ -59,8 +62,15 @@ WIDTH = HIDDEN * HC
 RANK = 320
 KSTEP = 32  # the MFMA's K
 UP_STEPS = RANK // KSTEP
-MAX_ROWS = 48
+# The most tokens a mix takes: `hyperconnection.HC_MFMA_ROWS_MAX`.
+MAX_ROWS = 36
 MAX_TILES = (MAX_ROWS + 15) // 16
+# The launched configuration (MI355X): `down` in K chunks of 512 (five a
+# stream) by 512 threads, over output tiles of 32; `up` one wave a stream.
+DOWN_CHUNK = 512
+DOWN_THREADS = 512
+DOWN_O_TILE = 32
+UP_THREADS = 64 * HC
 _CURRENT_STREAM = Stream(None)
 
 
@@ -100,32 +110,24 @@ def down_tiles(outputs: int, o_tile: int) -> int:
 
 
 @functools.cache
-def build_down(
-    rows: int,
-    pending: bool,
-    outputs: int,
-    eps: float,
-    chunk: int = 640,
-    threads: int = 256,
-    o_tile: int = 32,
-):
+def build_down(rows: int, pending: bool, outputs: int, eps: float):
     """Kernel ``down`` for ``rows`` tokens; ``outputs`` is 324 (down + inject)
-    or 320. Scratch: ``part`` f32 [chunks, tiles, OT, tiles_t, 64, 4], ``sq``
-    f32 [tiles, chunks, 16 tiles_t], ``count`` i32 [tiles] (zero between
-    launches)."""
+    or 320. Scratch (``_Scratch``): ``part`` f32 [chunks, tiles, OT, tiles_t,
+    64, 4], ``sq`` f32 [tiles, chunks, 16 tiles_t], ``count`` i32 [tiles]
+    (zero between launches)."""
     assert 1 <= rows <= MAX_ROWS and outputs in (RANK, RANK + HC)
-    THREADS = threads
-    WAVES = threads // 64
-    CHUNK = chunk
-    CHUNKS = WIDTH // chunk
-    STREAM_CHUNKS = HIDDEN // chunk
-    DOWN_STEPS = chunk // KSTEP // WAVES
-    assert STREAM_CHUNKS * chunk == HIDDEN and DOWN_STEPS * KSTEP * WAVES == chunk
-    O_TILE = o_tile
-    OT = o_tile // 16
+    THREADS = DOWN_THREADS
+    WAVES = THREADS // 64
+    CHUNK = DOWN_CHUNK
+    CHUNKS = WIDTH // CHUNK
+    STREAM_CHUNKS = HIDDEN // CHUNK
+    DOWN_STEPS = CHUNK // KSTEP // WAVES
+    assert STREAM_CHUNKS * CHUNK == HIDDEN and DOWN_STEPS * KSTEP * WAVES == CHUNK
+    O_TILE = DOWN_O_TILE
+    OT = O_TILE // 16
     tt_n = (rows + 15) // 16
     rp = tt_n * 16
-    tiles = down_tiles(outputs, o_tile)
+    tiles = down_tiles(outputs, O_TILE)
     part_tile = OT * tt_n * 64 * 4  # floats of one (chunk, tile) partial
     groups = OT * tt_n * 64  # vec4 groups of a partial
 
@@ -141,9 +143,9 @@ def build_down(
         p=int(pending),
         o=outputs,
         e=eps,
-        c=chunk,
-        t=threads,
-        n=o_tile,
+        c=CHUNK,
+        t=THREADS,
+        n=O_TILE,
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -417,30 +419,29 @@ def build_down(
 
 
 @functools.cache
-def build_up(rows: int, eps: float, chunk: int = 640, threads: int = 256):
+def build_up(rows: int, eps: float):
     """Kernel ``up``: the gated mean, from the streams ``h``, ``down``'s
-    sums of squares (tile 0's) and gate. With 512 threads two waves split
-    each stream's K, summed in order (low half first)."""
-    assert 1 <= rows <= MAX_ROWS and threads in (256, 512)
-    STREAM_CHUNKS = HIDDEN // chunk
-    halves = threads // 256
-    steps = UP_STEPS // halves
+    sums of squares (tile 0's) and gate."""
+    assert 1 <= rows <= MAX_ROWS
+    THREADS = UP_THREADS
+    CHUNK = DOWN_CHUNK  # the sums of squares are per `down` chunk
+    STREAM_CHUNKS = HIDDEN // CHUNK
     tt_n = (rows + 15) // 16
     rp = tt_n * 16
 
     @fx.struct
     class Smem:
-        red: fx.Array[fx.Float32, 2 * HC * MAX_TILES * 64 * 4, 16]
+        # wave s's gated stream, which the CTA then averages in stream order
+        red: fx.Array[fx.Float32, HC * MAX_TILES * 64 * 4, 16]
 
-    name = kernel_symbol("qwen38_hc_up", r=rows, e=eps, c=chunk, t=threads)
+    name = kernel_symbol("qwen38_hc_up", r=rows, e=eps, c=CHUNK, t=THREADS)
 
-    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def up(h: Int64, norm_w: Int64, sq: Int64, gate: Int64, w_up: Int64, mixed: Int64):
         bid = gpu.block_idx.x
         h0 = bid * 16
         tid = gpu.thread_idx.x
-        lane, wave = tid % 64, tid // 64
-        s, half = wave % HC, wave // HC
+        lane, s = tid % 64, tid // 64  # one wave a stream
         col, kq = lane % 16, lane // 16
         red = fx.SharedAllocator().allocate(Smem).peek().red.ptr
         g_rsrc, w_rsrc = rsrc(gate), rsrc(w_up)
@@ -479,8 +480,8 @@ def build_up(rows: int, eps: float, chunk: int = 640, threads: int = 256):
             for tt in range(tt_n)
         ]
         operands = []
-        for i in range_constexpr(steps):
-            k0 = (half * steps + i) * KSTEP + 8 * kq
+        for i in range_constexpr(UP_STEPS):
+            k0 = i * KSTEP + 8 * kq
             wv = fx.Vector(
                 bo.buffer_load(
                     w_rsrc,
@@ -498,47 +499,29 @@ def build_up(rows: int, eps: float, chunk: int = 640, threads: int = 256):
                 for tt in range(tt_n)
             ]
             operands.append((wv, gv))
-        for i in range_constexpr(steps):
+        for i in range_constexpr(UP_STEPS):
             wv, gv = operands[i]
             for tt in range_constexpr(tt_n):
                 acc[tt] = mfma_bf16(wv, gv[tt], acc[tt])
-        if halves == 2:
-            for tt in range_constexpr(tt_n):
-                fx.ptr_store(acc[tt], red + ((wave * tt_n + tt) * 64 + lane) * 4)
-            gpu.barrier()
-        if half == 0:
-            for tt in range_constexpr(tt_n):
-                up_sum = acc[tt]
-                if halves == 2:
-                    lo_sum, hi_sum = [], []
-                    for e in range_constexpr(4):
-                        lo_sum.append(
-                            fx.ptr_load(red + ((s * tt_n + tt) * 64 + lane) * 4 + e)
-                        )
-                        hi_sum.append(
-                            fx.ptr_load(
-                                red + (((s + HC) * tt_n + tt) * 64 + lane) * 4 + e
-                            )
-                        )
-                    up_sum = [lo_sum[e] + hi_sum[e] for e in range(4)]
-                total = fx.Float32(0.0)
-                for q in range_constexpr(STREAM_CHUNKS):
-                    total = total + sq_parts[tt][q]
-                rstd = hw_rsq(total * fx.Float32(1.0 / HIDDEN) + fx.Float32(eps))
-                xw = x_words[tt]
-                x = []
-                for j in range_constexpr(2):
-                    lo, hi = _unpack(xw[j])
-                    x += [lo, hi]
-                vals = []
-                for e in range_constexpr(4):
-                    normed = _bf(x[e] * rstd * (fx.Float32(1.0) + fx.Float32(nw[e])))
-                    vals.append(_sigmoid(_bf(up_sum[e])) * normed)
-                fx.ptr_store(
-                    fx.Vector.from_elements(vals, fx.Float32),
-                    # slot HC + s: wave s + HC's partial, which only wave s read
-                    red + (((HC + s) * tt_n + tt) * 64 + lane) * 4,
-                )
+        for tt in range_constexpr(tt_n):
+            up_sum = acc[tt]
+            total = fx.Float32(0.0)
+            for q in range_constexpr(STREAM_CHUNKS):
+                total = total + sq_parts[tt][q]
+            rstd = hw_rsq(total * fx.Float32(1.0 / HIDDEN) + fx.Float32(eps))
+            xw = x_words[tt]
+            x = []
+            for j in range_constexpr(2):
+                lo, hi = _unpack(xw[j])
+                x += [lo, hi]
+            vals = []
+            for e in range_constexpr(4):
+                normed = _bf(x[e] * rstd * (fx.Float32(1.0) + fx.Float32(nw[e])))
+                vals.append(_sigmoid(_bf(up_sum[e])) * normed)
+            fx.ptr_store(
+                fx.Vector.from_elements(vals, fx.Float32),
+                red + ((s * tt_n + tt) * 64 + lane) * 4,
+            )
         gpu.barrier()
         if tid < tt_n * 64:
             tt, glane = tid // 64, tid % 64
@@ -547,7 +530,7 @@ def build_up(rows: int, eps: float, chunk: int = 640, threads: int = 256):
             for w in range_constexpr(HC):
                 for e in range_constexpr(4):
                     total[e] = total[e] + fx.ptr_load(
-                        red + (((HC + w) * tt_n + tt) * 64 + glane) * 4 + e
+                        red + ((w * tt_n + tt) * 64 + glane) * 4 + e
                     )
             if token < rows:
                 bo.buffer_store(
@@ -573,28 +556,27 @@ def build_up(rows: int, eps: float, chunk: int = 640, threads: int = 256):
         stream: Stream = _CURRENT_STREAM,
     ):
         up(h, norm_w, sq, gate, w_up, mixed).launch(
-            grid=(HIDDEN // 16, 1, 1), block=(threads, 1, 1), stream=stream
+            grid=(HIDDEN // 16, 1, 1), block=(THREADS, 1, 1), stream=stream
         )
 
     return launch
 
 
-DOWN_CHUNK = 512
-DOWN_THREADS = 512
-DOWN_O_TILE = 32
-UP_THREADS = 256
-
-
 class _Scratch:
+    """``down``'s scratch for its largest launch: ``MAX_ROWS`` tokens and 324
+    outputs, in ``DOWN_CHUNK`` chunks and ``DOWN_O_TILE`` tiles."""
+
     def __init__(self, device: torch.device):
-        most = (WIDTH // 256) * down_tiles(RANK + HC, 16)
+        chunks = WIDTH // DOWN_CHUNK
+        tiles = down_tiles(RANK + HC, DOWN_O_TILE)
+        part_tile = (DOWN_O_TILE // 16) * MAX_TILES * 64 * 4
         self.part = torch.empty(
-            most * MAX_TILES * 64 * 4, dtype=torch.float32, device=device
+            chunks * tiles * part_tile, dtype=torch.float32, device=device
         )
-        self.sq = torch.empty(most * MAX_TILES * 16, dtype=torch.float32, device=device)
-        self.count = torch.zeros(
-            down_tiles(RANK + HC, 16), dtype=torch.int32, device=device
+        self.sq = torch.empty(
+            tiles * chunks * MAX_TILES * 16, dtype=torch.float32, device=device
         )
+        self.count = torch.zeros(tiles, dtype=torch.int32, device=device)
 
 
 @functools.cache
@@ -602,22 +584,14 @@ def _scratch(device: torch.device) -> _Scratch:
     return _Scratch(device)
 
 
-# (launcher, device index) -> FlyDSL compiled handle. Calling a launcher
-# re-traces its Python kernel body into IR every time, even when the binary is
-# cached (~20-25 ms a launcher on MI355X); a handle from `flyc.compile` skips
-# the trace. A handle takes only new pointers and the stream: the launchers
-# here take nothing else (every shape and constant is a `build_*` argument, so
-# a different launcher), and the device is part of the key.
-_HANDLES: dict = {}
+# Keyed by (launcher, device index): a launcher takes only pointers and the
+# stream (every shape and constant is a `build_*` argument, so a different
+# launcher). The first call of a key compiles (or loads FlyDSL's disk cache).
+_launches = CompiledLaunches()
 
 
 def _launch(launch, device: torch.device, stream, *ptrs: int) -> None:
-    key = (launch, device.index)
-    handle = _HANDLES.get(key)
-    if handle is None:  # compiles (or loads the disk cache) and launches once
-        _HANDLES[key] = flyc.compile(launch, *ptrs, stream)
-    else:
-        handle(*ptrs, stream)
+    _launches((launch, device.index), launch, *ptrs, stream)
 
 
 def mix_fused(hc, hyper_input: torch.Tensor, pending=None):
@@ -643,9 +617,7 @@ def mix_fused(hc, hyper_input: torch.Tensor, pending=None):
     )
     stream = torch.cuda.current_stream(device)
     _launch(
-        build_down(
-            rows, has_pending, outputs, eps, DOWN_CHUNK, DOWN_THREADS, DOWN_O_TILE
-        ),
+        build_down(rows, has_pending, outputs, eps),
         device,
         stream,
         hyper_input.data_ptr(),
@@ -661,7 +633,7 @@ def mix_fused(hc, hyper_input: torch.Tensor, pending=None):
         raw_out.data_ptr(),
     )
     _launch(
-        build_up(rows, eps, DOWN_CHUNK, UP_THREADS),
+        build_up(rows, eps),
         device,
         stream,
         h_new.data_ptr(),

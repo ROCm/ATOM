@@ -278,8 +278,16 @@ def test_mtp_fusion_obeys_same_scope(impl, setup, monkeypatch, name, value, alig
         monkeypatch.setattr(impl.mtp, cls, lambda *a, **k: torch.nn.Identity())
 
     def decoder(
-        draft, layer_type, *, prefix, layer_num, quant_config, fuse_shared_expert
+        draft,
+        layer_type,
+        *,
+        prefix,
+        layer_num,
+        quant_config,
+        fuse_shared_expert,
+        drafter,
     ):
+        assert drafter  # the drafter's hyper-connections keep five launches
         layer = torch.nn.Module()
         layer.mlp = impl.qwen.Qwen4ExpSparseMoeBlock(
             draft.hf_config,

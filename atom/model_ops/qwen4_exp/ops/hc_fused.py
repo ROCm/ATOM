@@ -552,10 +552,11 @@ def hc_rows(
 
     Returns (streams, mixed, inject logits or None). Rows re-read the weights,
     which stay cache resident, so this is for small batches. `chunks` is the
-    geometry's `hc_row_chunks`, four or five.
+    geometry's `hc_row_chunks`, four or five. `h` must be contiguous: the
+    outputs are `empty_like(h)` and the kernels store them at h's row stride
+    (every caller's streams are dense: the embeddings' `.repeat` and the
+    mixes' own outputs).
     """
-    if not h.is_contiguous():  # outputs are `empty_like(h)`, stored at h's row stride
-        h = h.contiguous()
     m, width = h.shape
     hidden = width // hc
     nout = w_cat.shape[0]
@@ -622,12 +623,9 @@ def hc_combine_norm(
 ):
     """Deferred combine (optional) + grouped norm; returns (streams, normed).
     The combined streams go to `h_out` (same strides as `h`) when given.
-    `normed` is `empty_like(h)` and the kernels store it at h's row stride, so
-    a non-contiguous `h` (whose `empty_like` is dense) is copied first, and
-    `h_out` then needs the contiguous strides. `block_out` and `raw` may have
-    any row stride, with unit column stride."""
-    if not h.is_contiguous():
-        h = h.contiguous()
+    `h` must be contiguous, as in `hc_rows`: `normed` is `empty_like(h)`,
+    stored at h's row stride. `block_out` and `raw` may have any row stride,
+    with unit column stride."""
     m, width = h.shape
     hidden = width // hc
     combine = block_out is not None

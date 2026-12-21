@@ -51,18 +51,27 @@ HC_ROWS_MAX = 2
 # Up to this many tokens `mix_fused_quant` emits the FP8 activation from the
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
 # GEMM quantizes the BF16 output on its own, and so it does for the MFMA mixes
-# (`HC_MFMA_ROWS` in CUDA-graph forwards), which return no FP8 activation.
+# (up to `HC_MFMA_ROWS_MAX` tokens in CUDA-graph forwards), which return no FP8
+# activation.
 HC_QUANT_ROWS_MAX = 1024
-# Mixes of this many tokens in CUDA-graph forwards take the two FlyDSL MFMA
-# launches of `hc_mfma` (combine + norm + [down | inject] + scaled SiLU, then
-# up + gated mean) instead of five; target model only, see `_use_mfma`.
-HC_MFMA_ROWS = (HC_ROWS_MAX + 1, 36)
+# Mixes of HC_ROWS_MAX + 1 .. this many tokens in CUDA-graph forwards take the
+# two FlyDSL MFMA launches of `hc_mfma` (combine + norm + [down | inject] +
+# scaled SiLU, then up + gated mean) instead of five; target model only, see
+# `_bind_route`. `hc_mfma.MAX_ROWS`, the most its kernels are built for.
+HC_MFMA_ROWS_MAX = 36
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
+
+
+@functools.cache
+def _mfma_target() -> bool:
+    """Whether this process may build MFMA mixes: the switch and the arch,
+    read once (`hc_mfma` is compiled for gfx950)."""
+    return envs.ATOM_QWEN4_EXP_HC_MFMA and get_gfx_runtime() == "gfx950"
 
 
 @functools.cache
@@ -110,9 +119,12 @@ class Qwen4ExpHyperConnection(nn.Module):
         has_block_inject: bool = True,
         eps: float = 1e-6,
         prefix: str = "",
+        drafter: bool = False,
     ) -> None:
+        """`drafter`: a hyper-connection of the MTP drafter, which keeps the
+        five-launch path (`_bind_route`)."""
         super().__init__()
-        self.prefix = prefix
+        self.drafter = drafter
         self.hidden_size = hidden_size
         self.hc_count = hc_count
         self.hc_dim = hc_count * hidden_size
@@ -122,6 +134,10 @@ class Qwen4ExpHyperConnection(nn.Module):
         self.rows_max = HC_ROWS_MAX if self.row_chunks else 0
         if not self.row_chunks:
             _log_no_row_kernel(hidden_size, hc_count)
+        # The MFMA mix's weights (`process_weights_after_loading`), and the
+        # most tokens `_mix_fused` routes off the norm + GEMMs (`_bind_route`).
+        self._mfma = None
+        self.small_rows_max = self.rows_max
         self.hc_norm = Qwen4ExpGroupedRMSNorm(
             self.hc_dim, group_size=hidden_size, eps=eps
         )
@@ -192,8 +208,32 @@ class Qwen4ExpHyperConnection(nn.Module):
             self.block_inject_weight.weight.data = fused[rank:]
         self.fused_w_cat = fused
         self.fused_rank = rank
+        self._bind_route()
+
+    def _bind_route(self) -> None:
+        """The route of a mix by its token count, set once at load:
+
+        - 1 .. `rows_max` (2; 0 without row kernels): `hc_rows`.
+        - `rows_max` + 1 .. `HC_MFMA_ROWS_MAX` (36): `hc_mfma` in CUDA-graph
+          forwards, for a hyper-connection built with `_mfma`; eager forwards
+          take the norm + GEMMs.
+        - Above `small_rows_max`: the norm + GEMMs.
+
+        `_mfma` is built for the target model's hyper-connections of the
+        Qwen3.8-Flash-Next geometry (4 x 2560 BF16 streams, rank 320, which
+        `hc_mfma` is compiled for) on gfx950 with ATOM_QWEN4_EXP_HC_MFMA on.
+        Not for the MTP drafter (`drafter`): its 16-token draft steps at batch
+        16 made the decode step 3.5% slower on MI355X with it.
+        """
         self._mfma = None
-        if self._use_mfma():
+        if (
+            not self.drafter
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and self.fused_rank == 320
+            and self.fused_w_cat.dtype == torch.bfloat16
+            and _mfma_target()
+        ):
             # hc_mfma takes raw pointers: an f32 copy of the norm weight, made
             # by the first mix that takes the MFMA path (`_mix_fused`), so a
             # server whose forwards never take it (eager, the SGLang / RTP-LLM
@@ -206,6 +246,9 @@ class Qwen4ExpHyperConnection(nn.Module):
                     weight=None, variance_epsilon=self.hc_norm.variance_epsilon
                 )
             )
+        self.small_rows_max = (
+            HC_MFMA_ROWS_MAX if self._mfma is not None else self.rows_max
+        )
 
     # The hook refreshes the f32 norm copy where it is, so a weight cache
     # `load` may run it again (`post_load_refusal`).
@@ -220,28 +263,11 @@ class Qwen4ExpHyperConnection(nn.Module):
         refresh the f32 norm-weight copy in place too, since the captured MFMA
         mixes hold its pointer. They read the `[down | inject]` and up weights
         from this module, as the five-launch path does."""
-        mfma = getattr(self, "_mfma", None)
+        mfma = self._mfma
         if mfma is not None and mfma.hc_norm.weight is not None:
             mfma.hc_norm.weight.copy_(self.hc_norm.weight.data)
 
     post_load = after_weight_update
-
-    def _use_mfma(self) -> bool:
-        """`hc_mfma` covers the Qwen3.8-Flash-Next geometry in BF16 on gfx950.
-
-        Target model only: the MTP drafter's mixes (prefix `mtp.`) keep the
-        five-launch path. MI355X, decode micro-benchmark with the drafter on
-        it too: 4-token draft steps gained, 16-token ones lost 3.5% of the
-        decode step."""
-        return (
-            envs.ATOM_QWEN4_EXP_HC_MFMA
-            and not self.prefix.startswith("mtp.")
-            and self.hc_count == 4
-            and self.hidden_size == 2560
-            and self.fused_rank == 320
-            and self.fused_w_cat.dtype == torch.bfloat16
-            and get_gfx_runtime() == "gfx950"
-        )
 
     def mix_fused(
         self,
@@ -253,6 +279,8 @@ class Qwen4ExpHyperConnection(nn.Module):
         `pending` is `(block_output, inject_logits)` from the previous
         hyper-connection. Returns the mixed activation and `(streams,
         inject_logits)`; the logits are None when there is no block injection.
+        `hyper_input` must be contiguous, as every caller's streams are (the
+        `.repeat` of the embeddings and the mixes' own dense outputs).
         """
         mixed, _, residuals = self._mix_fused(hyper_input, pending, None)
         return mixed, residuals
@@ -269,8 +297,9 @@ class Qwen4ExpHyperConnection(nn.Module):
     ]:
         """`mix_fused` that also returns `(fp8, scale)`, the per-token quant of
         the mixed activation, for a per_Token FP8 consumer. None outside
-        (`rows_max`, HC_QUANT_ROWS_MAX] and for the MFMA mixes (`HC_MFMA_ROWS`
-        in CUDA-graph forwards), where that consumer quantizes for itself."""
+        (`rows_max`, HC_QUANT_ROWS_MAX] and for the MFMA mixes (up to
+        `HC_MFMA_ROWS_MAX` tokens in CUDA-graph forwards), where that consumer
+        quantizes for itself."""
         if hyper_input.shape[0] > HC_QUANT_ROWS_MAX:
             quant_dtype = None
         return self._mix_fused(hyper_input, pending, quant_dtype)
@@ -310,52 +339,41 @@ class Qwen4ExpHyperConnection(nn.Module):
         has_inject = self.block_inject_weight is not None
         w_up = self.input_mix_weight_up.weight
         eps = self.hc_norm.variance_epsilon
-        if hyper_input.shape[0] <= self.rows_max:
-            h, mixed, raw = hc_rows(
-                hyper_input,
-                self.hc_norm.weight,
-                self.fused_w_cat,
-                w_up,
-                eps,
-                self.hc_count,
-                has_inject,
-                self.row_chunks,
-                block_out,
-                raw_prev,
-            )
-            return mixed, None, (h, raw)
-        # Only in the cudagraph capture loop (`in_hipgraph`, its warmup forward
-        # included): the MFMA mix was measured end to end in graph forwards,
-        # with eager steps (small prefill extends) on the five launches.
-        # `hc_mfma` calls each launcher through a compiled FlyDSL handle, so a
-        # call costs ~0.04 ms of host time; the first call of each token count
-        # compiles its kernels or loads them from FlyDSL's disk cache.
-        if (
-            self._mfma is not None
-            and HC_MFMA_ROWS[0] <= hyper_input.shape[0] <= HC_MFMA_ROWS[1]
-            and get_forward_context().in_hipgraph
-            and mixed_out is None  # not `mix_fused_rows`, which always passes it
-            and hyper_input.is_contiguous()
-            and self.input_mix_weight_up.weight.is_contiguous()
-            and (
-                pending is None
-                or (block_out.is_contiguous() and raw_prev.is_contiguous())
-            )
-        ):
-            from atom.model_ops.qwen4_exp.ops import hc_mfma
-
-            norm32 = self._mfma.hc_norm
-            if norm32.weight is None:  # the capture loop's first warmup mix
-                norm32.weight = self.hc_norm.weight.data.float().contiguous()
-            weights = _MfmaWeights(
-                hc_norm=norm32,
-                block_inject_weight=self.block_inject_weight,
-                fused_w_cat=self.fused_w_cat,
-                input_mix_weight_up=self.input_mix_weight_up,
-            )
-            # No fused FP8 quant: the consumer GEMM quantizes the BF16 mix.
-            mixed, (h, raw) = hc_mfma.mix_fused(weights, hyper_input, pending)
-            return mixed, None, (h, raw)
+        rows = hyper_input.shape[0]
+        # One check for the GEMM sizes; `small_rows_max` is `rows_max` for a
+        # hyper-connection without `_mfma` (`_bind_route`).
+        if rows <= self.small_rows_max:
+            if rows <= self.rows_max:
+                h, mixed, raw = hc_rows(
+                    hyper_input,
+                    self.hc_norm.weight,
+                    self.fused_w_cat,
+                    w_up,
+                    eps,
+                    self.hc_count,
+                    has_inject,
+                    self.row_chunks,
+                    block_out,
+                    raw_prev,
+                )
+                return mixed, None, (h, raw)
+            # Only in the cudagraph capture loop (`in_hipgraph`, its warmup
+            # forward included): the MFMA mix was measured end to end in graph
+            # forwards, with eager steps (small prefill extends) on the five
+            # launches. `hc_mfma` calls each launcher through a compiled FlyDSL
+            # handle, so a call costs ~0.04 ms of host time; the first call of
+            # each token count compiles its kernels or loads them from
+            # FlyDSL's disk cache.
+            if (
+                get_forward_context().in_hipgraph
+                and mixed_out is None  # not `mix_fused_rows`, which passes it
+                and w_up.is_contiguous()
+                and (
+                    pending is None
+                    or (block_out.is_contiguous() and raw_prev.is_contiguous())
+                )
+            ):
+                return self._mix_mfma(hyper_input, pending)
         h, normed = hc_combine_norm(
             hyper_input,
             self.hc_norm.weight,
@@ -379,6 +397,22 @@ class Qwen4ExpHyperConnection(nn.Module):
             quantized = (mixed_q, mixed_scale)
         raw = d[:, rank : rank + self.hc_count] if has_inject else None
         return mixed, quantized, (h, raw)
+
+    def _mix_mfma(self, hyper_input, pending):
+        from atom.model_ops.qwen4_exp.ops import hc_mfma
+
+        norm32 = self._mfma.hc_norm
+        if norm32.weight is None:  # the capture loop's first warmup mix
+            norm32.weight = self.hc_norm.weight.data.float().contiguous()
+        weights = _MfmaWeights(
+            hc_norm=norm32,
+            block_inject_weight=self.block_inject_weight,
+            fused_w_cat=self.fused_w_cat,
+            input_mix_weight_up=self.input_mix_weight_up,
+        )
+        # No fused FP8 quant: the consumer GEMM quantizes the BF16 mix.
+        mixed, (h, raw) = hc_mfma.mix_fused(weights, hyper_input, pending)
+        return mixed, None, (h, raw)
 
     def apply_pending(
         self, hyper_input: torch.Tensor, pending: tuple[torch.Tensor, torch.Tensor]
