@@ -632,10 +632,10 @@ def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
     ctx = plan.draft_ctx_key(s)
     if ctx is not None:
         jobs.append((check_draft_ctx, (ctx, tap_writer(ctx.taps_from_peers))))
-    head = plan.draft_head_key(s)
-    if head is not None:
-        last = plan.stage_post_keys(s)[-1] if head.layer_pushes else None
-        jobs.append((check_draft_head, (head, last)))
+    for head in (plan.draft_head_key(s), plan.draft_race_key(s)):
+        if head is not None:
+            last = plan.stage_post_keys(s)[-1] if head.layer_pushes else None
+            jobs.append((check_draft_head, (head, last)))
     return jobs
 
 

@@ -85,7 +85,8 @@ BUILDS = {
         {"requests": 2, "positions": 4, "vocab": 1024, "hidden": 2048,
          "rank_r": 128, "tp": 2, "prefetch": 8, "from_state": True,
          "gather_cols": True, "layer_pushes": True, "eps": 1e-5,
-         "confidence": True, "timeline": True, "ep": 2, "moe_tp": 2},
+         "confidence": True, "timeline": True, "ep": 2, "moe_tp": 2,
+         "race": True, "greedy_eps": 1e-5},
     ),
     "dc": (
         dc.build_draft_ctx, dc.ABI,
@@ -182,6 +183,9 @@ def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
     if (build, name) == ("k1", "normed_out"):
         # an indexer layer's normed rows (``AttnPreBuild.normed_out``)
         base = dataclasses.replace(base, feeds_index=True)
+    if (build, name) == ("dh", "greedy_eps"):
+        # the greedy cut is the race's (`DraftHeadBuild.race`)
+        base = dataclasses.replace(base, race=True)
     if (build, name) == ("k1", "embed_in"):
         # layer 0 reads the embedding: it owes no post to fold
         base = dataclasses.replace(base, fold=False)

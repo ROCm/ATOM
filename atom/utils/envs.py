@@ -1142,6 +1142,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_PEER_VERIFY": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_PEER_VERIFY", "1"
     ),
+    # Under ATOM_SPEC_LOSSLESS_RACE, the V4.1 mono draft races its block in its
+    # fused draft head (the tail, LM head, Markov race and confidence head in
+    # one launch; mono/kernels/draft_head.py ``race``) wherever that head
+    # serves the step. On by default; "0" keeps race_sample's launches.
+    # Read when the draft's mono plan is made.
+    "ATOM_SPEC_LOSSLESS_RACE_HEAD": lambda: _flag_env(
+        "ATOM_SPEC_LOSSLESS_RACE_HEAD", "1"
+    ),
+    # Debug: after each fused race head, race_sample's launches race the s it
+    # stored (race_check_block) and tally the ids / lse / q(x) differences,
+    # logged every ATOM_SPEC_LOSSLESS_RACE_CHECK eager blocks. Unset: off.
+    "ATOM_SPEC_LOSSLESS_RACE_CHECK": lambda: _optional_int_env(
+        "ATOM_SPEC_LOSSLESS_RACE_CHECK", min_value=1
+    ),
     # The most verify tokens (requests x (drafts + 1)) that read the shards in
     # place under ATOM_SPEC_LOSSLESS_PEER_VERIFY; a larger verify all-gathers.
     # Unset: peer_logits.PEER_VERIFY_MAX_TOKENS (96). At least 1. The buffer

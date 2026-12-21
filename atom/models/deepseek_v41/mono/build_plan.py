@@ -267,6 +267,10 @@ class StepPlan:
     engram_eps: float | None = None
     draft_ctx_eps: tuple[float, float] | None = None
     draft_head_keys: tuple[dh.DraftHeadBuild, ...] = ()
+    # the draft head's lossless race build (``DraftHeadBuild.race``) at each
+    # request count of ``draft_head_keys`` the race draft takes
+    # (``race_sample.race_max_rows``), where the race is armed
+    draft_race_keys: tuple[dh.DraftHeadBuild, ...] = ()
 
     def tag_space_refusal(self) -> str | None:
         """Why this plan's steps do not fit the mailboxes' static tags
@@ -498,7 +502,7 @@ class StepPlan:
         keys += [self.compress_key(s, ratio) for ratio, _ in self.compress_eps]
         keys += [
             self.lm_head_key(s), self.engram_key(s), self.engram_gate_key(s),
-            self.draft_ctx_key(s), self.draft_head_key(s),
+            self.draft_ctx_key(s), self.draft_head_key(s), self.draft_race_key(s),
         ]  # fmt: skip
         return tuple(key for key in dict.fromkeys(keys) if key is not None)
 
@@ -586,6 +590,16 @@ class StepPlan:
         requests = s // self.block_rows
         return next(
             (key for key in self.draft_head_keys if key.requests == requests), None
+        )
+
+    def draft_race_key(self, s: int) -> dh.DraftHeadBuild | None:
+        """The draft head's race build at s rows (``draft_race_keys``), None
+        where it does not serve the step."""
+        if not self.block_rows or s % self.block_rows:
+            return None
+        requests = s // self.block_rows
+        return next(
+            (key for key in self.draft_race_keys if key.requests == requests), None
         )
 
     def numa(self, s: int) -> str:
@@ -1057,7 +1071,31 @@ def _draft(shapes, width, experts, topk, deploy: Deploy, config) -> StepPlan:
     (``_draft_head_keys``)."""
     pool = deploy_pool(config, deploy)
     plan = _draft_stages(shapes, width, experts, topk, deploy, pool)
-    return replace(plan, draft_head_keys=_draft_head_keys(plan, config))
+    heads = _draft_head_keys(plan, config)
+    return replace(plan, draft_head_keys=heads, draft_race_keys=_draft_race_keys(heads))
+
+
+def _draft_race_keys(heads: tuple) -> tuple:
+    """The race builds of the head builds ``heads`` up to the race draft's
+    batch (``race_sample.race_max_rows``), where the lossless race draft is
+    armed (``ATOM_SPEC_LOSSLESS_SAMPLING`` and ``ATOM_SPEC_LOSSLESS_RACE``);
+    a request count its build refuses left out."""
+    from atom.utils import envs
+
+    if not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and envs.ATOM_SPEC_LOSSLESS_RACE):
+        return ()
+    if not envs.ATOM_SPEC_LOSSLESS_RACE_HEAD:
+        return ()
+    # imported here: the race draft's module imports Triton
+    from atom.model_ops.spec_sampling.draft.race_sample import race_max_rows
+
+    builds = (
+        replace(key, race=True, greedy_eps=SAMPLER_EPS)
+        for key in heads
+        # the bound the race work takes on this shard (`race_work`)
+        if key.requests <= race_max_rows(key.vocab)
+    )
+    return tuple(key for key in builds if key.refusal() is None)
 
 
 def _draft_stages(shapes, width, experts, topk, deploy: Deploy, pool) -> StepPlan:

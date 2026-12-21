@@ -30,6 +30,9 @@ CG_PLANES = HC
 # (``AttnPreBuild.tap_plane``), at most this many
 TAP_PLANES = 3
 SLICE_PART = 4 * (4 + 2) + 1  # ``attn_pre.PART``: the mixes, then the squares
+# pairs a draft head's best takes in MTOP / MRANK at most: a race build's
+# record (``draft_head.REC``: key, id, s, max s, sum exp, a pad)
+HEAD_REC = 6
 
 
 def tapg_pair(plane, tokens: int, t, col):
@@ -135,10 +138,11 @@ def _regions(pk: PeerKey) -> list[tuple[PeerGroup, str, int, WriterGroup]]:
         # a split row's answers in its ``plain_layout`` IXSEL, [token]
         # [source rank] (``index_score.stage_imerge``)
         (G.STEP, "ixrdy", only(split, tokens * a.tp), W.ATTN),
-        # the draft head's (key, id) bests (``draft_head``): its tasks' on
-        # this rank [row][task], every rank's [source rank][row]
-        (G.STEP, "mtop", tokens * BLOCKS * 2, W.SELF),
-        (G.STEP, "mrank", a.tp * tokens * 2, W.ATTN),
+        # the draft head's (key, id) bests (``draft_head``; a race build's
+        # records, ``HEAD_REC`` pairs): its tasks' on this rank [row][task],
+        # every rank's [source rank][row]
+        (G.STEP, "mtop", tokens * BLOCKS * HEAD_REC, W.SELF),
+        (G.STEP, "mrank", a.tp * tokens * HEAD_REC, W.ATTN),
         # the draft head's rows of x landed (``draft_head.tail_row``), a flag
         # a row
         (G.STEP, "hxr", tokens, W.SELF),

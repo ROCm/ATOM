@@ -45,6 +45,20 @@ groups of 16, a wave each); every task resident, each waits on all of them:
 Numerics: the original path (``dspark_markov_argmax_tp``) sums the same exact
 bf16 products in another fp32 order and its base logits come from another
 GEMM's order: ids agree except where two candidates are within that rounding.
+
+``race``: the lossless race draft (``spec_sampling.draft.race_sample``) in
+the same launch. A request's ``s = val / T`` (``val`` as above; T its
+temperature, ``s = val`` where T <= ``greedy_eps``) is stored to the race's
+dense q store (``sstore``, row ``qbase[b] + j``, this rank's shard), and each
+id raced by its key ``s log2(e) - log2(E)`` (``race_key``: E an exponential
+variable of the id's Philox word at the draft's noise counter; ``s`` itself
+for a greedy request), the argmax of which is a draw from softmax(s). The
+pairs the argmax hands on become records (``REC`` words: the key, the id,
+``s`` there, and the shard's max s and sum exp(s - max)), so every rank also
+takes the row's ``lse`` and ``q(x) = exp(s_x - lse)``: after the last
+position CTA r writes row r's one-entry q row, its lse and its raced mark
+(``race_rows``), as ``race_sample._publish`` does. Given the same ``s`` the ids are
+``race_sample``'s bit for bit (``race_sample._race_noise``).
 """
 
 from dataclasses import dataclass, field
@@ -53,6 +67,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.models.deepseek_v41.mono.kernels import col_gather as cg
@@ -63,6 +78,7 @@ from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
     settled8,
 )
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    HEAD_REC,
     HEAD_TAG,
     PeerKey,
     WriterGroup,
@@ -76,16 +92,23 @@ from atom.mono.device.ops import (
     bf2_f32,
     bf16_words,
     butterfly,
+    div_rn,
     hw_exp2,
+    hw_log2,
+    i64_words,
     kernel_symbol,
     launcher,
+    ld_i32,
     mfma_bf16,
     rsrc,
     traced,
+    uniform,
     words4,
     xshfl,
 )
+from atom.mono.device.race import exp_var, philox4x32
 from atom.mono.device.ranks import group_view
+from atom.mono.device.select import u32_lt
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, publish
 from atom.mono.lm_head import argmax as va
@@ -116,13 +139,42 @@ _CURRENT_STREAM = fx.Stream(None)
 # HC], comb [rows, HC, HC] and next pre [rows, HC] mixes (fp32), the final
 # norm's weight [K] (bf16), and [rows, K] the collapsed rows out (bf16); x is
 # then where the normed rows land (device scope). Else 0.
+# ``race``'s arguments (else 0): ``temps`` [requests] fp32 the requests'
+# temperatures, ``seed`` [1] int32 the step's noise seed, ``qbase``
+# [requests] int32 each request's first q row (< 0: none), ``qids`` /
+# ``qprobs`` [q rows, ``qstride``] int32 / fp32 and ``qmeta`` [q rows, 2]
+# int32 the draft's sparse q store, ``lse`` [q rows] fp32 and ``raced`` [q
+# rows] int32 the race store's, ``sstore`` [q rows, vocab] fp32 this rank's
+# shard of s, ``nstride`` a position's noise counter stride
+# (``race_sample``'s ``position_stride``)
 ABI = KernelAbi(
     (
         "x", "w", "w1", "w2", "anchor", "ids", "embeds", "res", "sub", "post",
-        "comb", "pre", "norm_w", "hidden", "cw", "conf", "sym", "peers",
-        "rank", "tl",
+        "comb", "pre", "norm_w", "hidden", "cw", "conf", "temps", "seed",
+        "qbase", "qids", "qprobs", "qmeta", "lse", "raced", "sstore",
+        "nstride", "qstride", "sym", "peers", "rank", "tl",
     )
 )  # fmt: skip
+RACE_ARGS = (
+    "temps",
+    "seed",
+    "qbase",
+    "qids",
+    "qprobs",
+    "qmeta",
+    "lse",
+    "raced",
+    "sstore",
+    "nstride",
+    "qstride",
+)
+# a race record's words (``race``): the key, the id, s at the id, the max s,
+# the sum exp(s - max), a pad (three 16-byte pair puts)
+REC = HEAD_REC
+# LDS words a request's race factors (``race_info``): 1 / T, T, its first q
+# row, greedy
+RACE_INFO = 4
+LN2 = 0.6931471805599453
 # ``timeline`` stamps: the start, the tail rows (``from_state``), the dot, the
 # W2 rows, then per position its W1 rows, its bias and waves' bests, its push,
 # its pick
@@ -164,6 +216,16 @@ class DraftHeadBuild:
     # layout's, every rank's rows
     ep: int = 1
     moe_tp: int = 1
+    # the lossless race draft (module docstring): a request of temperature T
+    # > ``greedy_eps`` races softmax(val / T), its s and q rows stored
+    race: bool = False
+    greedy_eps: float = 0.0
+
+    @property
+    def rec(self) -> int:
+        """LDS / mailbox words a wave's or task's best: a (key, id) pair, a
+        race record (``REC``)."""
+        return REC if self.race else 2
 
     @property
     def peer(self) -> PeerKey:
@@ -194,6 +256,8 @@ class DraftHeadBuild:
             return "gathered columns: the tail's, the model's width, CG's ranks"
         if self.layer_pushes and not self.gather_cols:
             return "the last stage's pushes are gathered columns"
+        if self.race and self.tasks > THREADS:
+            return "race: a task's record a thread of the rank reduce"
         return None
 
     @property
@@ -279,8 +343,9 @@ class DraftHeadBuild:
 
     # LDS words: x's slice (the W2 rows over it, ``w2_lds``); the base
     # logits [row][id of the task]; each request's W1 row; the waves' (key,
-    # id) a request; each request's x_{j-1}; every row's id; the staging
-    # tiles, one a fused block
+    # id) a request (``race``: records); each request's x_{j-1}; every row's
+    # id; ``race``: each request's race factors; the staging tiles, one a
+    # fused block
     def _words(self, kp, fused, w2_lds) -> int:
         x = self.rows * (self.steps // kp * KSTEP // 2 + 4)
         if w2_lds:
@@ -290,7 +355,8 @@ class DraftHeadBuild:
 
     @property
     def _tail(self) -> int:
-        return self.requests * (self.rw + WAVES * 2 + 1) + self.rows
+        info = RACE_INFO if self.race else 0
+        return self.requests * (self.rw + WAVES * self.rec + 1 + info) + self.rows
 
     @property
     def a_base(self) -> int:
@@ -307,12 +373,17 @@ class DraftHeadBuild:
 
     @property
     def a_prev(self) -> int:
-        return self.a_red + self.requests * WAVES * 2
+        return self.a_red + self.requests * WAVES * self.rec
 
     @property
     def a_ids(self) -> int:
         """Every row's picked id, written out at the end (``ids_out``)."""
         return self.a_prev + self.requests
+
+    @property
+    def a_info(self) -> int:
+        """``race``: each request's race factors (``race_info``)."""
+        return self.a_ids + self.rows
 
     @property
     def a_stage(self) -> int:
@@ -635,7 +706,352 @@ def positions(c):
     """The positions in a loop (a position's registers not live into the
     next)."""
     for j in range(c["key"].positions):
-        position(c, j)
+        if const_expr(c["key"].race):
+            race_position(c, j)
+        else:
+            position(c, j)
+
+
+# ---------------------------------------------------------------- the race
+def race_key(s, counter, seed):
+    """The race key of an id of score ``s`` (fp32) at its noise ``counter``
+    (Int64; ``race_sample``'s ``noise_offset + row V + id``): s log2(e) -
+    log2(E), E = ``exp_var`` of the first word of Philox4x32-10 at the
+    counter's two words under the sign-extended ``seed``
+    (``race_sample._race_noise``)."""
+    lo, hi = i64_words(counter)
+    word, _ = philox4x32(lo, hi, seed, seed >> 31)
+    return fmath.fma(
+        fx.Float32(s), fx.Float32(LOG2E), fx.Float32(-hw_log2(exp_var(word)))
+    )
+
+
+def take_s(ka, ia, sa, kb, ib, sb):
+    """``argmax.take`` of two (key, id), the winner's s along."""
+    b = u32_lt(ka, kb) | ((ka == kb) & (ib < ia))
+    return b.select(kb, ka), b.select(ib, ia), b.select(sb, sa)
+
+
+def lse_merge(ma, za, mb, zb):
+    """Two (max s, sum exp(s - max)) as one; (-inf, 0) the empty one.
+    Symmetric bit for bit (max, products, one sum): any butterfly's lanes
+    agree."""
+    m = fx.max(ma, mb)
+    ninf = fx.Float32(float("-inf"))
+    ea = (ma > ninf).select(za * hw_exp2((ma - m) * fx.Float32(LOG2E)), fx.Float32(0.0))
+    eb = (mb > ninf).select(zb * hw_exp2((mb - m) * fx.Float32(LOG2E)), fx.Float32(0.0))
+    return m, fx.Float32(ea) + fx.Float32(eb)
+
+
+def rec_merge(a, b):
+    """Two race records (key, id, s, m, z) as one."""
+    k, i, s = take_s(a[0], a[1], a[2], b[0], b[1], b[2])
+    m, z = lse_merge(a[3], a[4], b[3], b[4])
+    return [k, i, s, m, z]
+
+
+def rec_xshfl(r, off):
+    return [xshfl(v, off) for v in r]
+
+
+def rec_words(r):
+    """A record's mailbox words: three pairs of pairs (``REC``)."""
+    f = lambda v: fx.Float32(v).bitcast(fx.Int32)
+    return [[r[0], r[1]], [f(r[2]), f(r[3])], [f(r[4]), fx.Int32(0)]]
+
+
+def rec_of(got):
+    """A record from its polled pairs (``rec_words``)."""
+    f = lambda w: fx.Int32(w).bitcast(fx.Float32)
+    return [
+        fx.Int32(got[0][0]),
+        fx.Int32(got[0][1]),
+        f(got[1][0]),
+        f(got[1][1]),
+        f(got[2][0]),
+    ]
+
+
+def rec_put(c, a, at, r):
+    for k, words in enumerate(rec_words(r)):
+        c["mb"].put_words(a, at + 2 * k, words)
+
+
+def rec_specs(a, at, live=None):
+    return [(a, at + 2 * k, 2) + (() if live is None else (live,)) for k in range(3)]
+
+
+def lds_rec(c, at):
+    """A record from LDS words ``at`` .. + 4."""
+    lds, ldsf = c["lds"], c["ldsf"]
+    return [
+        fx.Int32(fx.ptr_load(lds + at)),
+        fx.Int32(fx.ptr_load(lds + (at + 1))),
+        fx.ptr_load(ldsf + (at + 2)),
+        fx.ptr_load(ldsf + (at + 3)),
+        fx.ptr_load(ldsf + (at + 4)),
+    ]
+
+
+def lds_rec_put(c, at, r):
+    fx.ptr_store(r[0], c["lds"] + at)
+    fx.ptr_store(r[1], c["lds"] + (at + 1))
+    for k in range_constexpr(2, 5):
+        fx.ptr_store(fx.Float32(r[k]), c["ldsf"] + (at + k))
+
+
+def red_wave_recs(c, at):
+    """The waves' records at LDS ``at`` + w ``REC``, reduced in wave order."""
+    r = lds_rec(c, at)
+    for w in range_constexpr(1, WAVES):
+        r = rec_merge(r, lds_rec(c, at + REC * w))
+    return r
+
+
+@traced
+def race_info(c):
+    """``race``: thread b < requests request b's race factors into LDS
+    ``a_info`` (1 / T, T, its first q row, greedy: T <= ``greedy_eps``)."""
+    p, tid = c["key"], c["tid"]
+    if tid < p.requests:
+        a = c["args"]
+        t = fx.Float32(bo.buffer_load(rsrc(a["temps"]), tid, vec_width=1, dtype=T.f32))
+        greedy = t <= fx.Float32(p.greedy_eps)
+        at = p.a_info + tid * RACE_INFO
+        fx.ptr_store(fx.Float32(1.0) / t, c["ldsf"] + at)
+        fx.ptr_store(t, c["ldsf"] + (at + 1))
+        fx.ptr_store(ld_i32(a["qbase"], tid), c["lds"] + (at + 2))
+        fx.ptr_store(greedy.select(fx.Int32(1), fx.Int32(0)), c["lds"] + (at + 3))
+
+
+def info_of(c, b):
+    """Request b's race factors (``race_info``): (1 / T, T, first q row,
+    greedy)."""
+    at = c["key"].a_info + b * RACE_INFO
+    return (
+        fx.ptr_load(c["ldsf"] + at),
+        fx.ptr_load(c["ldsf"] + (at + 1)),
+        fx.Int32(fx.ptr_load(c["lds"] + (at + 2))),
+        fx.Int32(fx.ptr_load(c["lds"] + (at + 3))) != fx.Int32(0),
+    )
+
+
+@traced
+def s_put(c, at, ss):
+    """A lane's 4 s values to the race store (word ``at``)."""
+    word = fx.Vector.from_elements([fx.Float32(v) for v in ss], fx.Float32)
+    bo.buffer_store(word, c["r_s"], at)
+
+
+@traced
+def race_position(c, j):
+    """``race``: position j of every request given its x_{j-1} (LDS
+    ``a_prev``) -> its x_j there, its s stored, its q row written (module
+    docstring)."""
+    p = c["key"]
+    k0 = 1 + len(TL_HEAD) + j * len(TL_POSITION)
+    w1_rows(c, j)
+    gpu.barrier()
+    c["stamp"](k0)
+    lane = c["lane"]
+    b = fx.min(lane % 16, fx.Int32(p.requests - 1))
+    live = lane % 16 < p.requests
+    rt, t, qb, greedy = info_of(c, b)
+    stores = live & (qb >= fx.Int32(0))
+    row = b * p.positions + j
+    # the noise counter of id 0 of this request and position
+    counter0 = fx.Int64(j) * c["nstride"] + fx.Int64(b) * fx.Int64(p.vocab * p.tp)
+    ninf = fx.Float32(float("-inf"))
+    best, ss_all, oks = None, [], []
+    for blk in range_constexpr(p.blocks):
+        acc = bias(c, w2_quads(c, blk))
+        v0 = blk * VT + c["wave"] * RG + (lane // 16) * 4
+        base = lds_quad(c, p.a_base + row * (VT * p.blocks) + v0).bitcast(fx.Float32)
+        lid0 = c["t"] * (p.blocks * VT) + v0
+        ss = []
+        for e in range_constexpr(4):
+            val = base[e] + acc[e]
+            ss.append(greedy.select(val, div_rn(val, t, rt)))
+        if stores & (lid0 < p.vocab):
+            s_put(c, (qb + j) * p.vocab + lid0, ss)
+        for e in range_constexpr(4):
+            lid = lid0 + e
+            ok = live & (lid < p.vocab)
+            gid = lid + c["first"]
+            key = greedy.select(
+                ss[e], race_key(ss[e], counter0 + fx.Int64(gid), c["seed"])
+            )
+            ke = ok.select(va.value_key(key), fx.Int32(0))
+            ie = ok.select(gid, fx.Int32(va.INT_MAX))
+            if const_expr(best is None):
+                best = (ke, ie, ss[e])
+            else:
+                best = take_s(*best, ke, ie, ss[e])
+            oks.append(ok)
+        ss_all += ss
+    # the lane's (max s, sum exp(s - max)) over its ids
+    m = ninf
+    for s, ok in zip(ss_all, oks):
+        m = ok.select(fx.max(m, s), m)
+    z = fx.Float32(0.0)
+    for s, ok in zip(ss_all, oks):
+        z = z + ok.select(hw_exp2((s - m) * fx.Float32(LOG2E)), fx.Float32(0.0))
+    r = [*best, m, z]
+    # the lanes of a request: xor 16, 32
+    for off in (16, 32):
+        r = rec_merge(r, rec_xshfl(r, off))
+    if lane < p.requests:
+        lds_rec_put(c, p.a_red + (lane * WAVES + c["wave"]) * REC, r)
+    if const_expr(p.confidence):
+        # as ``position``: task 0's ``embeds`` stores drained before its pushes
+        rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    c["stamp"](k0 + 1)
+    race_task_push(c, j)
+    c["stamp"](k0 + 2)
+    race_rank_reduce(c, j)
+    c["stamp"](k0 + 3)
+    race_pick(c, j)
+    gpu.barrier()
+    c["stamp"](k0 + 4)
+
+
+@traced
+def race_task_push(c, j):
+    """Thread b < requests: request b's task record of position j into this
+    rank's MTOP (row (b, j), task t; ``REC`` pairs a record): its (key, id)
+    pair first -- the next position waits on it alone -- then s at the id
+    and the (max s, sum exp) the launch's end reads (``race_rows``)."""
+    enter_stage("dh.task_push")
+    p, tid = c["key"], c["tid"]
+    if tid < p.requests:
+        at = p.a_red + tid * WAVES * REC
+        recs = [lds_rec(c, at + REC * w) for w in range(WAVES)]
+        k, i, s = recs[0][:3]
+        for r in recs[1:]:
+            k, i, s = take_s(k, i, s, r[0], r[1], r[2])
+        pair = ((tid * p.positions + j) * p.tasks + c["t"]) * REC
+        c["mb"].put_words(c["mtop"], pair, [k, i])
+        m, z = recs[0][3], recs[0][4]
+        for r in recs[1:]:
+            m, z = lse_merge(m, z, r[3], r[4])
+        words = rec_words([k, i, s, m, z])
+        c["mb"].put_words(c["mtop"], pair + 2, words[1])
+        c["mb"].put_words(c["mtop"], pair + 4, words[2])
+
+
+@traced
+def race_rank_reduce(c, j):
+    """CTA b < requests: request b's task (key, id) pairs of position j on
+    this rank -> the rank's, to every rank's MRANK (this rank, row (b, j),
+    the record's first pair; its rest at the launch's end, ``race_rows``)."""
+    enter_stage("dh.rank_reduce")
+    p, tid = c["key"], c["tid"]
+    if c["t"] < p.requests:
+        row = c["t"] * p.positions + j
+        fan = [dst.read_base() for dst in c["mrank_fan"]]
+        task = fx.min(tid, fx.Int32(p.tasks - 1))
+        got = c["mb"].poll([(c["mtop"], (row * p.tasks + task) * REC, 2)])
+        kk, ii = va.lane_best(got[0][0], got[0][1])
+        gpu.barrier()  # the area's earlier readers past it
+        if c["lane"] == 0:
+            fx.ptr_store(kk, c["lds"] + (p.a_red + c["wave"] * 2))
+            fx.ptr_store(ii, c["lds"] + (p.a_red + c["wave"] * 2 + 1))
+        gpu.barrier()
+        if tid == 0:
+            kb, ib = va.red_waves(c, p.a_red)
+            at = (c["rank"] * p.rows + row) * REC
+            for dst in fan:
+                c["mb"].put_words(dst, at, [kb, ib])
+
+
+@traced
+def race_pick(c, j):
+    """Every rank's (key, id) of each request (MRANK, lane b tp + src) ->
+    each request's x_j into LDS (``a_prev``, ``a_ids``), the same on every
+    CTA of every rank."""
+    enter_stage("dh.pick")
+    p, tid = c["key"], c["tid"]
+    n, tp = p.requests, p.tp
+    i = fx.min(tid, fx.Int32(n * tp - 1))
+    b = i // tp
+    row = b * p.positions + j
+    got = c["mb"].poll([(c["mrank"], ((i % tp) * p.rows + row) * REC, 2)])
+    kk, ii = got[0][0], got[0][1]
+    for k in range_constexpr(tp.bit_length() - 1):
+        kk, ii = va.take(kk, ii, xshfl(kk, 1 << k), xshfl(ii, 1 << k))
+    if (tid < n * tp) & (tid % tp == 0):
+        fx.ptr_store(ii, c["lds"] + (p.a_prev + b))
+        fx.ptr_store(ii, c["lds"] + (p.a_ids + row))
+
+
+@traced
+def race_rows(c):
+    """``race``, past the last position: CTA r < rows its row r's whole
+    records -- this rank's from its tasks' (MTOP) to every rank's MRANK (the
+    rank record's rest: s at its id, its (max s, sum exp)), then every
+    rank's, from which the row's q row (``race_publish``). Off the
+    positions' path: a position waits on the (key, id) pairs alone."""
+    p, tid = c["key"], c["tid"]
+    # a call on ``p`` in the dynamic ``if`` below would carry it as a state
+    hops = p.tp.bit_length() - 1
+    if c["t"] < p.rows:
+        row = c["t"]
+        enter_stage("dh.rank_reduce")
+        fan = [dst.read_base() for dst in c["mrank_fan"]]
+        mine = tid < p.tasks
+        task = fx.min(tid, fx.Int32(p.tasks - 1))
+        got = c["mb"].poll(rec_specs(c["mtop"], (row * p.tasks + task) * REC, mine))
+        r = rec_of(got)
+        r = [
+            mine.select(r[0], fx.Int32(0)),
+            mine.select(r[1], fx.Int32(va.INT_MAX)),
+            r[2],
+            mine.select(r[3], fx.Float32(float("-inf"))),
+            mine.select(r[4], fx.Float32(0.0)),
+        ]
+        for off in (1, 2, 4, 8, 16, 32):
+            r = rec_merge(r, rec_xshfl(r, off))
+        gpu.barrier()  # the area's earlier readers past it
+        if c["lane"] == 0:
+            lds_rec_put(c, p.a_red + c["wave"] * REC, r)
+        gpu.barrier()
+        if tid == 0:
+            r = red_wave_recs(c, p.a_red)
+            words = rec_words(r)
+            at = (c["rank"] * p.rows + row) * REC
+            for dst in fan:
+                c["mb"].put_words(dst, at + 2, words[1])
+                c["mb"].put_words(dst, at + 4, words[2])
+        gpu.barrier()  # the lead's ``a_red`` reads past it (``confidence``)
+        enter_stage("dh.pick")
+        src = fx.min(tid, fx.Int32(p.tp - 1))
+        got = c["mb"].poll(rec_specs(c["mrank"], (src * p.rows + row) * REC))
+        r = rec_of(got)
+        for k in range_constexpr(hops):
+            r = rec_merge(r, rec_xshfl(r, 1 << k))
+        if tid == 0:
+            race_publish(c, row // p.positions, row % p.positions, r)
+
+
+@traced
+def race_publish(c, b, j, r):
+    """Request b's position j (record ``r``, every rank's): where it has a q
+    row, its one-entry store row (the draft id, q(x)), lse and raced mark --
+    ``race_sample._publish``'s (q(x) = 1, lse = 0 for a greedy request)."""
+    a = c["args"]
+    _, _, qb, greedy = info_of(c, b)
+    if qb >= fx.Int32(0):
+        q_row = qb + j
+        lse = r[3] + hw_log2(r[4]) * fx.Float32(LN2)
+        qx = hw_exp2((r[2] - lse) * fx.Float32(LOG2E))
+        qs = q_row * c["qstride"]
+        bo.buffer_store(r[1], rsrc(a["qids"]), qs)
+        bo.buffer_store(greedy.select(fx.Float32(1.0), qx), rsrc(a["qprobs"]), qs)
+        meta = fx.Vector.from_elements([fx.Int32(1), fx.Int32(0)], fx.Int32)
+        bo.buffer_store(meta, rsrc(a["qmeta"]), q_row * 2)
+        bo.buffer_store(greedy.select(fx.Float32(0.0), lse), rsrc(a["lse"]), q_row)
+        bo.buffer_store(fx.Int32(1), rsrc(a["raced"]), q_row)
 
 
 @traced
@@ -726,6 +1142,8 @@ def build_draft_head(key: DraftHeadBuild):
         marks["gc"] = 1
     if key.layer_pushes:
         marks["lp"] = 1
+    if key.race:
+        marks["rc"] = 1
     name = kernel_symbol(
         "v41_draft_head", b=key.requests, t=key.positions, n=key.vocab,
         fs=int(key.from_state), cf=int(key.confidence), tl=int(key.timeline),
@@ -737,7 +1155,9 @@ def build_draft_head(key: DraftHeadBuild):
         x: Int64, w: Int64, w1: Int64, w2: Int64, anchor: Int64, ids: Int64,
         embeds: Int64, res: Int64, sub: Int64, post: Int64, comb: Int64,
         pre: Int64, norm_w: Int64, hidden: Int64, cw: Int64, conf: Int64,
-        sym: Int64, peers: Int64, rank: Int32, tl: Int64,
+        temps: Int64, seed: Int64, qbase: Int64, qids: Int64, qprobs: Int64,
+        qmeta: Int64, lse: Int64, raced: Int64, sstore: Int64, nstride: Int64,
+        qstride: Int32, sym: Int64, peers: Int64, rank: Int32, tl: Int64,
     ):  # fmt: skip
         tid = fx.thread_idx.x
         smem = fx.SharedAllocator().allocate(Smem).peek()
@@ -763,6 +1183,20 @@ def build_draft_head(key: DraftHeadBuild):
         if const_expr(key.gather_cols):
             c["cg"] = preg(sym, peer, "cg")
             c["cg_fan"] = [preg(base, peer, "cg") for base in bases]
+        if const_expr(key.race):
+            c["args"].update(
+                temps=temps,
+                qbase=qbase,
+                qids=qids,
+                qprobs=qprobs,
+                qmeta=qmeta,
+                lse=lse,
+                raced=raced,
+            )
+            c["seed"] = uniform(ld_i32(seed, 0))
+            c["r_s"] = rsrc(sstore)
+            c["nstride"] = fx.Int64(nstride)
+            c["qstride"] = fx.Int32(qstride)
         c["stamp"] = lambda k: stamp(key.timeline, tls, tid, k)
         stamp_begin(key.timeline, tls, tid, points)
         if const_expr(key.from_state):
@@ -775,10 +1209,14 @@ def build_draft_head(key: DraftHeadBuild):
             gpu.barrier()  # every wave past x
             w2_tile(c)
         anchors(c)
+        if const_expr(key.race):
+            race_info(c)
         gpu.barrier()
         c["stamp"](3)
         positions(c)
         ids_out(c)
+        if const_expr(key.race):
+            race_rows(c)
         if const_expr(key.confidence):
             confidence(c)
         stamp_flush(key.timeline, tls, tl, tid, fx.block_idx.x, points)
@@ -789,13 +1227,16 @@ def build_draft_head(key: DraftHeadBuild):
         x: Int64, w: Int64, w1: Int64, w2: Int64, anchor: Int64, ids: Int64,
         embeds: Int64, res: Int64, sub: Int64, post: Int64, comb: Int64,
         pre: Int64, norm_w: Int64, hidden: Int64, cw: Int64, conf: Int64,
-        sym: Int64, peers: Int64, rank: Int32, tl: Int64,
+        temps: Int64, seed: Int64, qbase: Int64, qids: Int64, qprobs: Int64,
+        qmeta: Int64, lse: Int64, raced: Int64, sstore: Int64, nstride: Int64,
+        qstride: Int32, sym: Int64, peers: Int64, rank: Int32, tl: Int64,
         stream: fx.Stream = _CURRENT_STREAM,
     ):  # fmt: skip
         _ = keyed
         draft_head(
             x, w, w1, w2, anchor, ids, embeds, res, sub, post, comb, pre, norm_w,
-            hidden, cw, conf, sym, peers, rank, tl,
+            hidden, cw, conf, temps, seed, qbase, qids, qprobs, qmeta, lse, raced,
+            sstore, nstride, qstride, sym, peers, rank, tl,
         ).launch(grid=(key.tasks,), block=(THREADS,), stream=stream)  # fmt: skip
 
     ABI.check(draft_head, launch)

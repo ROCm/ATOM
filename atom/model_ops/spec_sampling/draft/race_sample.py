@@ -14,8 +14,11 @@ wrote it, and the verify re-decides only the raced requests.
 q is ``softmax(s)`` over the WHOLE vocab, ``s = logits / T`` -- no reach cut,
 no top-n, no top-k / top-p on the draft side (the verify still filters the
 target: p_f is `Sampler`'s) -- and a token is drawn by the exponential race
-``x = argmax_v (s_v - log E_v)``, ``E_v ~ Exp(1)`` keyed by (seed, position,
-row, global id), which is a draw from ``softmax(s)``. Each TP rank races its
+``x = argmax_v (s_v log2(e) - log2 E_v)``, ``E_v`` an exponential variable
+(`_race_noise`: Philox4x32 at the counter of (seed, position, row, global
+id)), which is a draw from ``softmax(s)``; the fused V4.1 draft head
+(``deepseek_v41/mono/kernels/draft_head``, ``race``) draws the same ids from
+the same s. Each TP rank races its
 own vocab shard; the ranks then exchange one record a row (their best packed
 ``(key, id)``, ``s`` there, and their shard's ``(max s, sum exp(s - max))``),
 from which every rank alike takes the winner, ``lse = log sum exp s`` and
@@ -177,7 +180,8 @@ def race_work(
 def _exp1(r):
     """Exp(1) of a Philox word: U = (r + 1/2) / 2^32, E = -log U, the upper
     half taken as -log1p(-b), b = 1 - U, so E keeps its relative precision
-    where it is small (the race's far tail)."""
+    where it is small (the race's far tail). The ratio verify's noise
+    (``race_verify``); the draft's is `_race_noise`."""
     ru = r.to(tl.uint32, bitcast=True)
     hi = ru >= 0x80000000
     v = (
@@ -188,6 +192,45 @@ def _exp1(r):
         v < 0.00390625, v * (1.0 + v * (0.5 + v * 0.3333333333)), -tl.log(1.0 - v)
     )
     return tl.where(hi, e_hi, e_lo)
+
+
+_LOG2E = tl.constexpr(1.4426950408889634)
+
+
+@triton.jit
+def _exp_var(word):
+    """``atom.mono.device.race.exp_var`` of a Philox word, op for op: E =
+    -log2 U (an exponential variable in log2 units), U = (k + 1/2) 2^-24 for
+    the word's top 24 bits k; the upper half from x = 1 - U (exact), by its
+    series below 2^-5."""
+    kk = ((word >> 8) & 0xFFFFFF).to(tl.int32)
+    up = kk >= (1 << 23)
+    x = (tl.where(up, 0xFFFFFF - kk, kk).to(tl.float32) + 0.5) * 5.9604644775390625e-08
+    lg = -tl.log2(tl.where(up, 1.0 - x, x))
+    ser = tl.fma(
+        x, tl.fma(x, tl.fma(x, tl.fma(x, 0.2, 0.25), 0.3333333333333333), 0.5), 1.0
+    )
+    return tl.where(up & (x < 0.03125), x * ser * _LOG2E, lg)
+
+
+@triton.jit
+def _race_noise(seed, offsets):
+    """-log2(E) of each id's noise at its int64 counter ``offsets``: E =
+    `_exp_var` of the first word of Philox4x32-10 at the counter's (low,
+    high) words under the sign-extended int32 ``seed`` -- the fused draft
+    head's (``draft_head.race_key``), bit for bit."""
+    lo = (offsets & 0xFFFFFFFF).to(tl.uint32)
+    hi = ((offsets >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    zero = lo * 0
+    word, _, _, _ = tl.philox(seed, lo, hi, zero, zero)
+    return -tl.log2(_exp_var(word))
+
+
+@triton.jit
+def _race_keys(s, greedy, seed, offsets):
+    """Each id's race key: ``s`` log2(e) - log2(E) (`_race_noise`), ``s``
+    itself for a greedy row. Its argmax is a draw from softmax(s)."""
+    return tl.where(greedy[:, None], s, tl.fma(s, _LOG2E, _race_noise(seed, offsets)))
 
 
 @triton.jit
@@ -303,6 +346,7 @@ def _race_step(
     BLOCK_V: tl.constexpr,
     BLOCK_K: tl.constexpr,
     VT: tl.constexpr,
+    S_GIVEN: tl.constexpr = False,
 ):
     tile = tl.program_id(0)
     row_tile = tl.program_id(1)
@@ -336,39 +380,40 @@ def _race_step(
                 raced_ptr,
                 stride_q,
             )
-    vals = markov_logits_tile_of(
-        prev,
-        base_ptr,
-        w1_ptr,
-        w2_ptr,
-        base_ptr,
-        tile,
-        offs_row,
-        offs_v,
-        row_mask,
-        v_mask,
-        markov_rank,
-        stride_base_row,
-        stride_w1,
-        0,
-        stride_w2,
-        vocab_offset,
-        BLOCK_ROW,
-        BLOCK_V,
-        BLOCK_K,
-        False,
-    )
     temps = tl.load(temps_ptr + offs_row, mask=row_mask, other=1.0)
     greedy = temps <= _EPS
-    s = vals / tl.where(greedy, 1.0, temps)[:, None]
     base = tl.load(q_row_base_ptr + offs_row, mask=row_mask, other=-1)
     q_row = (base + position).to(tl.int64)
     live = row_mask & (base >= 0)
-    tl.store(
-        s_store_ptr + q_row[:, None] * vocab_shard + offs_v[None, :],
-        s,
-        mask=live[:, None] & v_mask[None, :],
-    )
+    s_at = s_store_ptr + q_row[:, None] * vocab_shard + offs_v[None, :]
+    if S_GIVEN:
+        # `race_check_block`: s as another draft stored it (0 off a q row)
+        s = tl.load(s_at, mask=live[:, None] & v_mask[None, :], other=0.0)
+    else:
+        vals = markov_logits_tile_of(
+            prev,
+            base_ptr,
+            w1_ptr,
+            w2_ptr,
+            base_ptr,
+            tile,
+            offs_row,
+            offs_v,
+            row_mask,
+            v_mask,
+            markov_rank,
+            stride_base_row,
+            stride_w1,
+            0,
+            stride_w2,
+            vocab_offset,
+            BLOCK_ROW,
+            BLOCK_V,
+            BLOCK_K,
+            False,
+        )
+        s = vals / tl.where(greedy, 1.0, temps)[:, None]
+        tl.store(s_at, s, mask=live[:, None] & v_mask[None, :])
     gid = vocab_offset + offs_v
     seed = tl.load(seed_ptr)
     offsets = (
@@ -376,8 +421,7 @@ def _race_step(
         + offs_row[:, None].to(tl.int64) * vocab_size
         + gid[None, :].to(tl.int64)
     )
-    e = _exp1(tl.randint(seed, offsets))
-    key = tl.where(greedy[:, None], s, s - tl.log(e))
+    key = _race_keys(s, greedy, seed, offsets)
     key = tl.where(v_mask[None, :], key, float("-inf"))
     kmax = tl.max(key, axis=1)
     hit = (key == kmax[:, None]) & v_mask[None, :]
@@ -556,8 +600,10 @@ class RaceBlock:
         work,
         vocab_start,
         world,
+        s_given=False,
     ):
         self.num_rows, self.num_draft, self.v_local = base_logits.shape
+        self.s_given = s_given
         self.args = (
             base_logits,
             anchor_ids,
@@ -634,6 +680,7 @@ class RaceBlock:
             BLOCK_V=BLOCK_V,
             BLOCK_K=BLOCK_K,
             VT=triton.next_power_of_2(geo.v_tiles),
+            S_GIVEN=self.s_given,
             num_warps=geo.num_warps,
             num_stages=2,
         )
@@ -686,3 +733,97 @@ def race_mark_rows(work: RaceWork, q_row_base: torch.Tensor, num_draft: int) -> 
         BLOCK_ROW=triton.next_power_of_2(num_rows),
         num_warps=4,
     )
+
+
+class RaceCheck(NamedTuple):
+    """`race_check_block`'s own outputs and tallies, allocated once
+    (`race_check_buffers`)."""
+
+    out: torch.Tensor  # [max_rows, T] int32 the reference ids
+    q_store: tuple  # (ids, probs, meta) like the draft's SparseQStore
+    lse: torch.Tensor  # [q rows] fp32
+    raced: torch.Tensor  # [q rows] int32
+    #: [4] fp32: id mismatches, rows checked, max |lse diff|, max |q(x) diff|
+    stats: torch.Tensor
+
+
+def race_check_buffers(work: RaceWork, q_store, max_rows, num_draft) -> RaceCheck:
+    device = work.store.lse.device
+    return RaceCheck(
+        torch.zeros((max_rows, num_draft), dtype=torch.int32, device=device),
+        tuple(torch.zeros_like(t) for t in q_store),
+        torch.zeros_like(work.store.lse),
+        torch.zeros_like(work.store.raced),
+        torch.zeros(4, dtype=torch.float32, device=device),
+    )
+
+
+def race_check_block(
+    ids: torch.Tensor,  # [B, T] the draft's ids
+    anchor_ids: torch.Tensor,  # [B]
+    markov_w1: torch.Tensor,
+    markov_w2: torch.Tensor,
+    q_store,
+    q_row_base: torch.Tensor,  # [B] int32
+    temperatures: torch.Tensor,
+    seed: torch.Tensor,
+    position_stride: int,
+    work: RaceWork,
+    check: RaceCheck,
+    vocab_start: int,
+    tp_group,
+) -> None:
+    """A debug check of a draft that stored its ``s`` in ``work.store``
+    (the fused V4.1 draft head's race): the race of `race_sample_block` on
+    that ``s`` (``S_GIVEN``), its ids, q rows and lse into ``check``'s
+    buffers, tallied against the draft's (``check.stats``, live rows only).
+    Given the same s the two draw the same ids bit for bit."""
+    bs, num_draft = ids.shape
+    if bs == 0:
+        return
+    v_local = work.store.logits.shape[1]
+    world = 1 if tp_group is None else tp_group.world_size
+    shell = work.store.logits.new_zeros(1).expand(bs, num_draft, v_local)
+    store = RaceStore(work.store.logits, check.lse, check.raced)
+    out = check.out[:bs]
+    block = RaceBlock(
+        shell,
+        anchor_ids,
+        markov_w1,
+        markov_w2,
+        out,
+        check.q_store,
+        q_row_base,
+        temperatures,
+        seed,
+        position_stride,
+        work._replace(store=store),
+        vocab_start,
+        world,
+        s_given=True,
+    )
+    gathered = None
+    for k in range(num_draft):
+        rec = block.step(k, gathered)
+        if tp_group is None:
+            gathered = rec.clone()
+        else:
+            gathered = tp_group.all_gather(
+                rec, dim=0, use_custom=work.custom_all_gather
+            )
+            if gathered.data_ptr() == rec.data_ptr():
+                gathered = gathered.clone()
+    block.last(gathered)
+    live = (q_row_base[:bs] >= 0)[:, None].expand(bs, num_draft)
+    rows = (q_row_base[:bs, None] + torch.arange(num_draft, device=ids.device)).clamp(
+        min=0
+    )
+    rows = rows.long()
+    miss = ((out != ids.to(out.dtype)) & live).sum().float()
+    dlse = torch.where(live, (check.lse[rows] - work.store.lse[rows]).abs(), 0.0)
+    dq = torch.where(live, (check.q_store[1][rows, 0] - q_store[1][rows, 0]).abs(), 0.0)
+    s = check.stats
+    s[0] += miss
+    s[1] += live.sum().float()
+    s[2] = torch.maximum(s[2], dlse.max())
+    s[3] = torch.maximum(s[3], dq.max())
