@@ -55,7 +55,7 @@ def test_qwen38_atom_refit_maps_text_policy_names_to_rollout():
 
 def test_qwen38_rollout_normalizes_checkpoint_namespace():
     model = SimpleNamespace(
-        weights_mapping={
+        hf_to_atom_mapper={
             "model.language_model.": "language_model.model.",
             "lm_head.": "language_model.lm_head.",
         }

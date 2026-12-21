@@ -289,6 +289,13 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     def _normalize_policy_weight_name(self, name: str) -> str:
         """Apply the checkpoint-to-runtime namespace declared by the policy."""
         model = self._sync_target_model()
+        mapper = getattr(model, "hf_to_atom_mapper", None)
+        if isinstance(mapper, dict):
+            for source, target in mapper.items():
+                if source in name:
+                    name = name.replace(source, target)
+        elif callable(getattr(mapper, "_map_name", None)):
+            name = mapper._map_name(name) or name
         for source, target in getattr(model, "weights_mapping", {}).items():
             if source in name:
                 name = name.replace(source, target)
