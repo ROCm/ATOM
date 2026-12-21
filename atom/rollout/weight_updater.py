@@ -551,7 +551,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         if shards is None:
             found = []
             for src_suffix, (tgt_suffix, shard_id) in packed.items():
-                if tgt_suffix not in atom_name or shard_id in found:
+                # None denotes an already-whole checkpoint tensor. It is an
+                # alternative to the split shards, not one more required part.
+                if shard_id is None or tgt_suffix not in atom_name or shard_id in found:
                     continue
                 sent = atom_name.replace(tgt_suffix, src_suffix)
                 if self._resolve_packed_name(sent, param_to_module) == (
@@ -658,7 +660,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
 
         tensor_gpu = tensor.to(device=self.device)
         self._load_into_param(param, weight_loader, tensor_gpu, shard_id)
-        self._sync.credit_part(param, shard_id, whole)
+        if shard_id is None:
+            self._sync.credit(param)
+        else:
+            self._sync.credit_part(param, shard_id, whole)
         return "updated"
 
     def _synced_by_module(
