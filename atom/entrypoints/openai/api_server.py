@@ -59,7 +59,6 @@ from atom.kv_transfer.disaggregation.mooncake.early_answer import (
 from atom.kv_transfer.disaggregation.mooncake.endpoint import DEFAULT_HANDSHAKE_PORT
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
-from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
