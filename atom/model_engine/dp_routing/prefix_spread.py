@@ -70,6 +70,8 @@ class PrefixSpreadRouter:
     # the metrics exporter.
     DECISIONS = PREFIX_DECISIONS
     MOVED_TOKENS = PREFIX_MOVED_TOKENS
+    # Placement keeps a request on its prefix's rank whatever it is credited.
+    KEEPS_PREFIX_RANK = True
     # Index-maintenance counters (`index_counters`), cumulative since the router
     # was built; `reset` does not clear them. Plain integer increments made by the
     # code that already does the work, under `CoreManager`'s lock.

@@ -1752,6 +1752,28 @@ def test_startup_warnings_keep_the_credit_a_rebuilt_state_still_gets(
         assert len(messages) == 1 and warned in messages[0], messages
 
 
+@pytest.mark.parametrize("strategy", ["prefix_spread", "share_cache"])
+def test_the_checkpointing_off_warning_says_what_placement_still_does(caplog, strategy):
+    """`prefix_spread` still keeps a request on its prefix's rank, for no
+    reuse; `share_cache` places by backlog and cost, so it is not told to
+    switch policy."""
+    from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
+    from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+
+    mgr = _make_mgr(2, strategy=strategy)
+    if strategy == "prefix_spread":
+        mgr._prefix_router = PrefixSpreadRouter(32768, _store_tier(), max_seqs=256)
+    else:
+        mgr._prefix_router = ShareCacheRouter(_store_tier(), backlog_req_equiv=0)
+    with caplog.at_level("WARNING", logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": _resume(0)})
+    (message,) = [record.getMessage() for record in caplog.records]
+    assert message.startswith("Shared-prefix DP routing credits no cached prefix")
+    keeps = strategy == "prefix_spread"
+    assert ("least_tokens" in message) is keeps
+    assert ("requests in flight" in message) is not keeps
+
+
 def test_a_manager_without_a_prefix_router_records_the_prefix_resume():
     """`least_tokens` builds no router, yet every engine's READY carries a
     `PrefixResume`: it is kept for the placements that credit a session."""

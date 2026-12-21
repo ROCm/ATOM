@@ -206,7 +206,8 @@ class PrefixCredit:
     ) -> PrefixCredit:
         """This credit under the engines' `resume`, applied once; narrows
         `router`'s tier in place when there is a prefix router, and says at
-        startup what the narrowing turns off."""
+        startup what the narrowing turns off, and what the router's placement
+        still does (`KEEPS_PREFIX_RANK`)."""
         credit = PrefixCredit(resume, self.profile.with_prefix_resume(resume))
         if router is None:
             if session_affinity and not credit.profile.credits_local:
@@ -235,13 +236,19 @@ class PrefixCredit:
                     "on the load"
                 )
         elif before.credits_local and not tier.credits_local:
+            placement = (
+                " Placement still keeps a request on its prefix's rank, for no "
+                "reuse: use --dp-load-balance least_tokens, or turn "
+                "checkpointing on"
+                if router.KEEPS_PREFIX_RANK
+                else " Placement balances on backlog and requests in flight"
+            )
             logger.warning(
                 "Shared-prefix DP routing credits no cached prefix: the "
                 "model's per-request state is resumed only from a checkpoint, "
                 "and state checkpointing is off "
-                "(--state-checkpoint-interval-tokens resolves to 0). Placement "
-                "still keeps a request on its prefix's rank, for no reuse: use "
-                "--dp-load-balance least_tokens, or turn checkpointing on"
+                "(--state-checkpoint-interval-tokens resolves to 0).%s",
+                placement,
             )
         elif before.restores_state and not tier.restores_state:
             logger.warning(

@@ -177,6 +177,8 @@ class ShareCacheRouter(PrefixSpreadRouter):
         "share_cache_cold_total": "Requests placed without a known prefix.",
         "share_cache_stale_total": "Actual reuse reports corrected stale prefix hints.",
     }
+    # The prefix owner only breaks ties of the placement score.
+    KEEPS_PREFIX_RANK = False
 
     def __init__(self, tier, backlog_req_equiv: int | None = None) -> None:
         super().__init__(idle_tokens=0, tier=tier, max_seqs=0)
