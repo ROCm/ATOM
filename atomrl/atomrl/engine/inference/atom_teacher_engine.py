@@ -341,23 +341,22 @@ for k, v in atom_extra.items():
     engine_kwargs[k] = v
 
 if "deepseek_v4" in model_types:
-    from atomrl.engine.inference.atom_teacher_engine import _require_single_step_prefill
     engine_kwargs.setdefault("enable_chunked_prefill", False)
     engine_kwargs.setdefault("enable_prefix_caching", False)
-    _require_single_step_prefill(engine_kwargs, max_seq)
 
 if strict_engine_config:
     from dataclasses import fields as _dc_fields
     from atom.config import Config as _AtomConfig
     from atomrl.engine.inference.atom_teacher_engine import (
         _reject_unknown_engine_settings,
-        _require_single_step_prefill,
     )
     _reject_unknown_engine_settings(
         engine_kwargs,
         {f.name for f in _dc_fields(_AtomConfig)}
         | {"data_parallel_size", "data_parallel_master_port"},
     )
+if strict_engine_config or "deepseek_v4" in model_types:
+    from atomrl.engine.inference.atom_teacher_engine import _require_single_step_prefill
     # Checked before the engine loads the model, which takes minutes.
     _require_single_step_prefill(
         engine_kwargs, engine_kwargs.get("max_model_len", max_seq)

@@ -8,6 +8,7 @@ import dataclasses
 import importlib
 import inspect
 import json
+import os
 import re
 import socket
 import subprocess
@@ -94,6 +95,81 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
     for actual, reference in zip((head, embed, norm["weight"]), expected):
         torch.testing.assert_close(actual, reference)
     assert norm["eps"] == 1e-6
+
+
+def test_native_v4_hub_worker_pins_engine_to_exported_weights(tmp_path):
+    from safetensors.torch import save_file
+
+    cache = tmp_path / "hub"
+    model = cache / "models--fixture--teacher"
+    a, b = "a" * 40, "b" * 40
+    for rev, value in [(a, 1.0), (b, 2.0)]:
+        snapshot = model / "snapshots" / rev
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+        save_file(
+            {
+                name: torch.tensor([value])
+                for name in ("head.weight", "embed.weight", "norm.weight")
+            },
+            snapshot / "model.safetensors",
+        )
+    ref = model / "refs" / "main"
+    ref.parent.mkdir()
+    ref.write_text(a)
+    out = tmp_path / "weights"
+    # Move the default branch after the real config read, before resolving
+    # shards. Stop at the engine constructor and check the path handed to it.
+    startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition(
+        "# ---- Configure hidden states"
+    )
+    assert marker
+    stub = """
+import os, sys, types
+from pathlib import Path
+from transformers import AutoConfig, PretrainedConfig
+read = PretrainedConfig.get_config_dict
+def move(*args, **kw):
+    result = read(*args, **kw)
+    Path(os.environ["TEST_REF"]).write_text("b"*40)
+    return result
+PretrainedConfig.get_config_dict = move
+def config(path, **kw):
+    assert Path(path).name == "a"*40, path
+    return types.SimpleNamespace(model_type="deepseek_v4", num_hidden_layers=6, hidden_size=1)
+AutoConfig.from_pretrained = config
+def engine(path, **kw):
+    assert Path(path).name == "a"*40 and not kw["enable_chunked_prefill"] and not kw["enable_prefix_caching"]
+    assert kw["enforce_eager"]
+sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=engine)
+"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            stub + startup,
+            "-",
+            "-",
+            "fixture/teacher",
+            "1",
+            str(out),
+            "1",
+            "8",
+        ],
+        env=dict(
+            os.environ,
+            HF_HUB_OFFLINE="1",
+            HF_HUB_CACHE=str(cache),
+            TRANSFORMERS_CACHE=str(cache),
+            TEST_REF=str(ref),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert ref.read_text() == b
+    assert torch.load(out / "lm_head_weight.pt", weights_only=True).item() == 1.0
 
 
 @pytest.mark.parametrize(
