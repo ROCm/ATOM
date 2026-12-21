@@ -154,6 +154,26 @@ def test_the_draft_plan_builds_no_run(mods, s):
     assert not any(isinstance(k, mods.lr.RunBuild) for k in draft.kernels(s))
 
 
+@pytest.mark.parametrize("tp", [8, 4])
+def test_a_lossless_off_draft_plan_holds_no_race_head_build(mods, monkeypatch, tp):
+    """``build_plan._draft_race_keys``: ``ATOM_SPEC_LOSSLESS_RACE`` and ``ATOM_SPEC_LOSSLESS_RACE_HEAD`` default on,
+    so with ``ATOM_SPEC_LOSSLESS_SAMPLING`` unset (its default, lossless off) only that switch keeps the race builds
+    out of the draft plan: none is planned or compiled, and the draft head keeps its greedy builds alone.
+    """
+    for name in (
+        "ATOM_SPEC_LOSSLESS_SAMPLING",
+        "ATOM_SPEC_LOSSLESS_RACE",
+        "ATOM_SPEC_LOSSLESS_RACE_HEAD",
+        "ATOM_SPEC_LOSSLESS_RACE_MAX_BS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    draft = _plan(mods, tp, draft=True)
+    assert draft.draft_head_keys and not draft.draft_race_keys
+    s = draft.draft_head_keys[0].requests * draft.block_rows
+    assert draft.draft_race_key(s) is None
+    assert not any(getattr(k, "race", False) for k in draft.kernels(s))
+
+
 # -- kernels and scratch ------------------------------------------------------------------------------------------
 
 
