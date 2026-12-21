@@ -8,6 +8,7 @@ import contextlib
 import multiprocessing.context
 import signal
 
+import pytest
 import torch
 
 if not hasattr(multiprocessing.context, "ForkContext"):
@@ -19,8 +20,16 @@ if not hasattr(signal, "SIGKILL"):
 
 from atomrl.engine.inference.bucketed_weight_transfer import BucketedWeightSender
 
-from atom.rollout import async_engine
-from atom.rollout.async_engine import AsyncLLMEngine
+
+def _atom_async_engine():
+    # The AtomRL-only CPU job does not install ATOM's msgspec dependency.
+    pytest.importorskip("msgspec")
+    try:
+        from atom.rollout import async_engine
+    except ModuleNotFoundError as exc:
+        pytest.skip(f"ATOM runtime dependency {exc.name!r} is unavailable")
+
+    return async_engine
 
 
 def test_sender_puts_scope_version_and_first_draft_manifest_on_control_messages():
@@ -66,7 +75,8 @@ class _Core:
 
 
 def test_async_engine_load_draft_weights_uses_scoped_shm_command_and_manifest():
-    engine = object.__new__(AsyncLLMEngine)
+    async_engine = _atom_async_engine()
+    engine = object.__new__(async_engine.AsyncLLMEngine)
     engine.core_mgr = _Core()
     weights = [
         ("norm.weight", torch.ones(2, dtype=torch.bfloat16)),
@@ -88,7 +98,8 @@ def test_async_engine_load_draft_weights_uses_scoped_shm_command_and_manifest():
 
 
 def test_async_engine_load_draft_weights_uses_scoped_ipc_path(monkeypatch):
-    engine = object.__new__(AsyncLLMEngine)
+    async_engine = _atom_async_engine()
+    engine = object.__new__(async_engine.AsyncLLMEngine)
     engine.core_mgr = object()
     calls = []
     monkeypatch.setattr(
