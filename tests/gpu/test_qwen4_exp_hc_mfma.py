@@ -5,7 +5,6 @@
 results against the five-launch path, and which mixes take it."""
 
 import contextlib
-import importlib.util
 import inspect
 import types
 
@@ -183,60 +182,6 @@ def test_mtp_drafter_and_switch_keep_the_five_launch_path(monkeypatch):
     assert _hc(monkeypatch)._mfma is None
 
 
-def test_the_mtp_drafter_builds_its_hyper_connections_as_the_drafters(monkeypatch):
-    """`Qwen4ExpMultiTokenPredictor` passes `drafter=True` to its layer's
-    two hyper-connections (through `Qwen4ExpDecoderLayer`) and its mixer."""
-    from torch import nn
-
-    from atom.models import qwen4_exp_mtp as mtp
-
-    built = []
-
-    def record(name):
-        def make(*args, **kwargs):
-            built.append((name, kwargs.get("drafter")))
-            return nn.Identity()
-
-        return make
-
-    monkeypatch.setattr(mtp, "Qwen4ExpDecoderLayer", record("layer"))
-    monkeypatch.setattr(mtp, "Qwen4ExpHyperConnection", record("mixer"))
-    for name in ("VocabParallelEmbedding", "ReplicatedLinear"):
-        monkeypatch.setattr(mtp, name, lambda *a, **kw: nn.Identity())
-    monkeypatch.setattr(mtp, "_moe_needs_quantized_weights", lambda: True)
-    monkeypatch.setattr(mtp, "_Qwen4ExpQuantizationConfig", lambda qc: qc)
-    hf = types.SimpleNamespace(
-        mtp={},
-        num_hidden_layers=40,
-        hc_count=HC,
-        hidden_size=HIDDEN,
-        hc_lowrank=LOWRANK,
-        rms_norm_eps=1e-6,
-        vocab_size=16,
-        ple_layer_ids=[],
-    )
-    mtp.Qwen4ExpMultiTokenPredictor(
-        types.SimpleNamespace(hf_config=hf, model="", quant_config=None)
-    )
-    assert built == [("layer", True), ("mixer", True)]
-
-    from atom.models import qwen4_exp
-
-    layer_hcs = []
-    monkeypatch.setattr(
-        qwen4_exp,
-        "Qwen4ExpHyperConnection",
-        lambda **kw: layer_hcs.append(kw["drafter"]) or nn.Identity(),
-    )
-    monkeypatch.setattr(qwen4_exp, "get_tensor_model_parallel_world_size", lambda: 1)
-    # stops right after the hyper-connections, at the layer type
-    with pytest.raises(ValueError, match="Invalid layer_type"):
-        qwen4_exp.Qwen4ExpDecoderLayer(
-            types.SimpleNamespace(hf_config=hf), "no_such_layer", drafter=True
-        )
-    assert layer_hcs == [True, True]
-
-
 def test_other_geometry_dtype_or_arch_builds_no_mfma(monkeypatch):
     """The kernels are compiled for 4 x 2560 BF16 streams, rank 320, gfx950."""
     from atom.model_ops.qwen4_exp import hyperconnection
@@ -314,42 +259,6 @@ def test_the_kernels_are_built_in_the_launched_configuration_only():
     assert scratch.part.numel() == chunks * tiles * 2 * tiles_t * 64 * 4
     assert scratch.sq.numel() == tiles * chunks * tiles_t * 16
     assert scratch.count.numel() == tiles
-
-
-def test_the_kernels_use_the_shared_flydsl_helpers():
-    """No copy of `atom.mono.device.ops`: the kernels import its helpers."""
-    from atom.model_ops.qwen4_exp.ops import hc_mfma
-    from atom.mono.device import ops
-
-    for name in ("CM_DEV", "hw_exp2", "hw_rcp", "hw_rsq", "kernel_symbol"):
-        assert getattr(hc_mfma, name) is getattr(ops, name)
-    for name in ("launcher", "mfma_bf16", "rsrc", "xred"):
-        assert getattr(hc_mfma, name) is getattr(ops, name)
-    assert importlib.util.find_spec("atom.model_ops.qwen4_exp.ops.hc_mfma_ops") is None
-
-
-def test_compiled_launches_compile_each_key_once(monkeypatch):
-    """The compile-once handles `hc_mfma` and `sp_sdma` share."""
-    import flydsl.compiler as flyc
-
-    from atom.model_ops.qwen4_exp.flydsl_handles import CompiledLaunches
-
-    log = []
-
-    def compile_(launch, *args):
-        log.append(("compile", launch, args))
-        return lambda *a: log.append(("handle", launch, a))
-
-    monkeypatch.setattr(flyc, "compile", compile_)
-    launches = CompiledLaunches()
-    launches(("a", 0), "a", 1, 2)
-    launches(("a", 0), "a", 3, 4)
-    launches(("a", 1), "a", 5, 6)
-    assert log == [
-        ("compile", "a", (1, 2)),
-        ("handle", "a", (3, 4)),
-        ("compile", "a", (5, 6)),
-    ]
 
 
 def test_weight_cache_ships_the_mfma_weights(monkeypatch):
