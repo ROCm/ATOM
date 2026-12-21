@@ -4,7 +4,7 @@
 """
 Worker-side and scheduler-side KV cache connectors for disaggregated P/D.
 
-Uses the MoRIIO library for KV cache migration between producer (prefill)
+Uses the MORI-IO library for KV cache migration between producer (prefill)
 and consumer (decode) nodes, via RDMA or same-host XGMI.
 """
 
@@ -209,7 +209,7 @@ class MoRIIOConnector(KVConnectorBase):
         self.moriio_wrapper = MoRIIOWrapper(moriio_engine=self.moriio_engine)
 
         if self.backend == "xgmi":
-            logger.info("MoRIIO backend: XGMI, transfer_mode=%s", self.transfer_mode)
+            logger.info("MORI-IO backend: XGMI, transfer_mode=%s", self.transfer_mode)
             self.moriio_wrapper.set_backend_type(BackendType.XGMI)
         else:
             qp_per_transfer = kv_transfer_config.get("qp_per_transfer", 4)
@@ -420,7 +420,7 @@ class MoRIIOConnector(KVConnectorBase):
             self.layer_name_to_local_kv_cache_metadata[layer_name] = meta_list
 
         logger.info(
-            "MoRIIO chunked registration: %d K chunks + %d V chunks, " "%d blocks/chunk",
+            "MORI-IO chunked registration: %d K chunks + %d V chunks, " "%d blocks/chunk",
             self.num_k_chunks,
             len(meta_list) - self.num_k_chunks,
             self.blocks_per_chunk,
@@ -434,7 +434,7 @@ class MoRIIOConnector(KVConnectorBase):
                     "tensors; use moriio_mode=write"
                 )
             logger.info(
-                "Registered %d per-request state tensors with MoRIIO: %d slots, "
+                "Registered %d per-request state tensors with MORI-IO: %d slots, "
                 "%d bytes per slot",
                 len(self._state_tensors),
                 self._num_state_slots,

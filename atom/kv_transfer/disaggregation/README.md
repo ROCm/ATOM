@@ -180,9 +180,9 @@ curl -s http://<ROUTER_IP>:8000/v1/completions \
 | `MORI_RDMA_TC` | RDMA Traffic Class (DSCP × 4) | `104` |
 | `MORI_RDMA_DEVICES` | Restrict to specific RDMA device(s) | `rdma5` or `rdma0,rdma5` |
 
-## MoRI-IO Backend Selection
+## MORI-IO Backend Selection
 
-The MoRI-IO connector defaults to RDMA. For a same-host deployment, the
+The MORI-IO connector defaults to RDMA. For a same-host deployment, the
 experimental XGMI backend can instead be selected on **both** prefill and
 decode by adding `"moriio_backend":"xgmi"` to `--kv-transfer-config`:
 
