@@ -133,16 +133,16 @@ def test_the_mfma_route_is_bound_for_the_target_geometry_on_gfx950(monkeypatch):
     GEMMs."""
     with atom_without_aiter() as load:
         module = load("atom.model_ops.qwen4_exp.hyperconnection")
+        export = load("atom.model_loader.weight_cache.export")
     monkeypatch.setattr(
         module, "ReplicatedLinear", lambda k, n, **_: torch.nn.Linear(k, n, bias=False)
     )
     target = {"switch": True, "arch": "gfx950"}
-    monkeypatch.setattr(module.envs, "ATOM_QWEN4_EXP_HC_MFMA", target["switch"])
     monkeypatch.setattr(module, "get_gfx_runtime", lambda: target["arch"])
 
     def bound(hidden=2560, hc_count=4, lowrank=320, dtype=torch.bfloat16, **kw):
         module._mfma_target.cache_clear()
-        monkeypatch.setattr(module.envs, "ATOM_QWEN4_EXP_HC_MFMA", target["switch"])
+        monkeypatch.setenv("ATOM_QWEN4_EXP_HC_MFMA", "1" if target["switch"] else "0")
         hc = module.Qwen4ExpHyperConnection(hidden, hc_count, lowrank, **kw)
         hc.to(dtype)
         hc.process_weights_after_loading()
@@ -203,7 +203,31 @@ def test_the_mfma_route_is_bound_for_the_target_geometry_on_gfx950(monkeypatch):
     assert route(8, dense(8)) == "mfma"
     strided = torch.zeros(8, 2 * 2560, dtype=torch.bfloat16)[:, :2560]
     assert route(8, (strided, dense(8)[1])) == "gemms"
+    # inject logits sliced from the five-launch GEMM's output
+    sliced = torch.zeros(8, 2 * 4, dtype=torch.bfloat16)[:, :4]
+    assert route(8, (dense(8)[0], sliced)) == "gemms"
+    up = hc.input_mix_weight_up.weight
+    dense_up = up.data
+    up.data = dense_up.t().contiguous().t()  # same shape, strided
+    assert route(8) == "gemms"
+    up.data = dense_up
+    assert route(8) == "mfma"
     # `mix_fused_rows` passes its output
     assert route(8, mixed_out=torch.zeros(8, 2560, dtype=torch.bfloat16)) == "gemms"
     graph["on"] = False
     assert route(8) == "gemms"
+
+    # A weight sync / weight cache load refreshes the f32 norm copy in place
+    # (the graphs hold its pointer), and only once a mix has made it.
+    assert export.post_load_refusal(hc) is None
+    assert hc.post_load == hc.after_weight_update
+    other.after_weight_update()  # no `_mfma`
+    hc.after_weight_update()  # no copy yet
+    assert hc._mfma.hc_norm.weight is None
+    with torch.inference_mode():
+        copy = torch.zeros(hc.hc_norm.weight.shape, dtype=torch.float32)
+    hc._mfma.hc_norm.weight = copy
+    hc.hc_norm.weight.data.fill_(2)
+    hc.post_load()
+    assert hc._mfma.hc_norm.weight is copy
+    assert torch.equal(copy, torch.full_like(copy, 2))
