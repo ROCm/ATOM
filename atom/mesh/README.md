@@ -214,6 +214,16 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
   --policy cache_aware
 ```
 
+`--policy dp_sticky` (or `--decode-policy dp_sticky` in PD mode) pins each
+session to a DP worker, placing a new session on the worker with the fewest
+in-flight requests. `--dp-sticky-migrate-gap N` (unset: off) also moves an
+established session to the least-loaded worker once its own worker carries N
+or more in-flight requests more, at the cost of the prefix its old worker
+cached; see [session affinity](docs/metrics.md#session-affinity). A
+`dp_sticky` that a worker's `policy` label selects takes the gap only when the
+main `--policy` is `dp_sticky`; under another main policy it never moves
+sessions.
+
 ATOM workers need `--backend atom`, in regular mode as in PD mode. Without it
 the router keys an image chat as it would for SGLang: two chats that differ only
 in an image past `prefix_hash`'s token window, or after a long shared text, get
@@ -446,7 +456,13 @@ reports at `/kv_event_sources`. ATOM and vLLM serve it. Start vLLM with KV event
 on and its stats on (no `--disable-log-stats`): the router reads the block size from
 `vllm:cache_config_info` on `/metrics`. Choose the ports you like (`tcp://*:0` too);
 the router reads them from the server. Keep the wildcard host: vLLM binds only a
-wildcard endpoint and connects out to any other. For example:
+wildcard endpoint and connects out to any other. Give it a `replay_endpoint`: a
+router that joins a rank after its first batch has the earlier batches replayed
+while the engine still keeps them (`buffer_steps`). Otherwise, as without the
+endpoint, it holds only a lower bound of the rank's cache (`trust` `partial`)
+until the rank next clears its cache or restarts. A vLLM rank's first batch
+holds its first events, where ATOM's is its publisher's startup clear. For
+example:
 
 ```bash
 vllm serve <model> --enable-prefix-caching --kv-events-config \
@@ -480,6 +496,16 @@ and the header carries the rank's index among them (0 and 1), which is what that
 server takes. The router asks a worker for its rank count
 where `--backend` says the engine serves it: vLLM's `/metrics`, ATOM's
 `/kv_transfer_info` otherwise.
+
+Of a hybrid model, whose KV cache has several groups (DeepSeek-V4.1 on vLLM has six),
+the router follows the full-attention group: the first group a store names with a
+full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`) and
+blocks of the size the server reports. A store that is left out, as a malformed one or
+one of a LoRA adapter, names none. `/kv_events/sources` shows it as
+`kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
+Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
+server that names no kinds. A rank that starts over, after a restart, a lost connection
+or lost batches, names it anew.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
