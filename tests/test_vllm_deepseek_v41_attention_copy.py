@@ -45,6 +45,8 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # Native fused FP8 decode can share AITER tail plans on its step. The vLLM
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
+# Core's packed prefill picks its query tile by the step's prefill count (gfx1250);
+# not ported on purpose: the plugin keeps the kernel's default tile.
 CORE_FORWARD_DIGEST = "6a3a1507f0418a5e"
 
 
@@ -637,10 +639,10 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
             "atom/model_ops/engram/device/staging.py",
             "EngramStaging",
             ("start", "consume", "join"),
-            # core's `consume` gathers with `custom_gather_ok`, which the plugin's
-            # copy now does too. core's prefill fork passes the UVA side-grid cap (#4402); not
-            # ported on purpose: the plugin forks on decode too and stays
-            # uncapped
+            # core's `consume` gathers with `custom_gather_ok`; not ported on
+            # purpose: the plugin keeps `use_custom=True`. core's prefill fork
+            # passes the UVA side-grid cap (#4402); not ported on purpose: the
+            # plugin forks on decode too and stays uncapped
             "4f2167e0dc655be1",
         ),
     ],
