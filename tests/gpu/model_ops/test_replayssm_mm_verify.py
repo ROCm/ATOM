@@ -10,6 +10,8 @@ agree at BF16 rounding. Every arm spies both kernels' launches, so each asserts 
 kernel ran. The route choice itself (`resolve_replayssm_route`) is pinned clause by
 clause on CPU in tests/model_ops/test_replayssm_launch_config.py."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -176,6 +178,61 @@ def test_unmeasured_shapes_resolve_off_mm_and_run_serial(change, launches):
     assert route == "auto"
     _run(state, inputs, route)
     _ran(launches, "serial")
+
+
+def test_sglang_ring_resolves_mm_and_matches_serial(monkeypatch, launches):
+    # The SGLang plugin's path: its layer-major ring resolves the route when it
+    # is allocated, and the verify runs on that ring's views with that route.
+    from atom.plugin.sglang.attention_backend import gdn_replayssm as plugin
+
+    monkeypatch.setattr(plugin, "install_sglang_replayssm_commit", lambda: None)
+    monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", str(CAP))
+    monkeypatch.delenv("ATOM_REPLAYSSM_ROUTE", raising=False)
+    n = 34
+    state, inputs = _step(n, [(3 * i) % 12 for i in range(n)])
+    slots = state["ckpt"].shape[0]
+    temporal = torch.zeros(2, slots, HV, D, D, device="cuda")
+    pool = SimpleNamespace(
+        mamba_map={5: 1},
+        mamba_pool=SimpleNamespace(mamba_cache=SimpleNamespace(temporal=temporal)),
+    )
+    plugin.reset_replay_runtime_for_tests()
+    try:
+        bk, bu, bg, arrivals, cursor, wait = plugin.prepare_layer(
+            5,
+            pool,
+            num_v_heads=HV,
+            head_k_dim=D,
+            head_v_dim=D,
+            max_query_len=WINDOW,
+            activation=inputs["q"],
+        )
+        route = plugin.replay_runtime().route
+        assert route == "mm"
+        ring = {"ckpt": temporal[1], "buf_k": bk, "buf_u": bu, "buf_g": bg}
+        for name, view in ring.items():
+            view.copy_(state[name])
+        cursor.copy_(inputs["write_pos"])
+        o_ref, ref = _run(state, inputs, "serial")
+        _ran(launches, "serial")
+        ring_inputs = {
+            **inputs,
+            "write_pos": cursor,
+            "flush_arrivals": arrivals,
+            "flush_wait": wait,
+        }
+        o_mm = replay.replayssm_gated_delta_rule(**ring_inputs, **ring, route=route)
+        _ran(launches, "mm")
+    finally:
+        plugin.reset_replay_runtime_for_tests()
+    assert torch.equal(ring["ckpt"], ref["ckpt"])
+    assert torch.equal(ring["buf_g"], ref["buf_g"])
+    k_ref, k_mm = ref["buf_k"].float(), ring["buf_k"].float()
+    assert ((k_mm - k_ref).abs() <= k_ref.abs() * 2.0**-7).all()
+    o_mm = o_mm.float()
+    assert (o_mm - o_ref).abs().max() <= 1e-2 * o_ref.abs().max()
+    u_ref, u_mm = ref["buf_u"].float(), ring["buf_u"].float()
+    assert (u_mm - u_ref).abs().max() <= 1e-2 * u_ref.abs().max()
 
 
 @pytest.mark.parametrize("route", ["serial", "mm"])

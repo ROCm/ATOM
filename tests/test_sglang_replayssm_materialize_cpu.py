@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """CPU routing contracts for the layer-major SGLang ReplaySSM ring."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -211,6 +212,40 @@ def test_replacement_checkpoint_dtype_is_revalidated(routing, plugin):
     assert plugin.replay_runtime().checked_temporal is original
     plugin.reset_replay_runtime_for_tests()
     assert plugin.replay_runtime().ckpt_dtype is None
+
+
+@pytest.mark.parametrize(
+    ("gfx", "heads", "ckpt_dtype", "expected"),
+    [
+        ("gfx950", 48, torch.float32, "mm"),
+        ("gfx942", 48, torch.float32, "auto"),
+        ("gfx950", 24, torch.float32, "auto"),
+        ("gfx950", 48, torch.bfloat16, "auto"),
+    ],
+)
+def test_ring_allocation_resolves_the_route(
+    routing, monkeypatch, plugin, gfx, heads, ckpt_dtype, expected
+):
+    # The ring resolves ATOM_REPLAYSSM_ROUTE once, from the real resolver,
+    # the ring's head geometry and the checkpoint / activation dtypes.
+    monkeypatch.delenv("ATOM_REPLAYSSM_ROUTE", raising=False)
+    replay = sys.modules[plugin.resolve_replayssm_route.__module__]
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+    pool = Pool()
+    pool.mamba_pool.mamba_cache.temporal = torch.zeros(
+        1, 2, heads, 128, 128, dtype=ckpt_dtype
+    )
+    pool.mamba_map = {17: 0}
+    plugin.prepare_layer(
+        17,
+        pool,
+        num_v_heads=heads,
+        head_k_dim=128,
+        head_v_dim=128,
+        max_query_len=4,
+        activation=torch.empty(1, dtype=torch.bfloat16),
+    )
+    assert plugin.replay_runtime().route == expected
 
 
 def test_replacement_device_is_revalidated(routing, plugin):
