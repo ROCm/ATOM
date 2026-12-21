@@ -1,8 +1,8 @@
 use super::{
-    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
-    FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
-    RetryConfig, RouterConfig, RoutingMode, SessionAffinityConfig, TokenizerCacheConfig,
-    VllmKvConnector,
+    AtomPdRankMappingPolicy, AtomPreloadConfig, BackendType, CircuitBreakerConfig, ConfigResult,
+    EncodeConfig, FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig,
+    PreparePoolConfig, RetryConfig, RouterConfig, RoutingMode, SessionAffinityConfig,
+    TokenizerCacheConfig, VllmKvConnector,
 };
 use crate::core::ConnectionMode;
 
@@ -187,6 +187,13 @@ impl RouterConfigBuilder {
     /// sampling `n` above 1, which keeps its Generate call.
     pub fn atom_grpc_session(mut self, enable: bool) -> Self {
         self.config.atom_grpc_session = enable;
+        self
+    }
+
+    /// Has the rank that prefilled an ATOM P/D response load its prompt back from the
+    /// store when the response ends (`--atom-prefill-preload`); None: off.
+    pub fn atom_prefill_preload(mut self, preload: Option<AtomPreloadConfig>) -> Self {
+        self.config.atom_prefill_preload = preload;
         self
     }
 

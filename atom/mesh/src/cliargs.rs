@@ -2,11 +2,11 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 use crate::{
     config::{
-        AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        EncodeConfig, HealthCheckConfig, LeastLoadOrder, MetricsConfig, PolicyConfig, RetryConfig,
-        RouterConfig, RoutingMode, SessionAffinityConfig, SessionParentMode, TokenizerCacheConfig,
-        DEFAULT_SESSION_AFFINITY_MAX_ENTRIES, DEFAULT_SESSION_AFFINITY_TTL_SECS,
-        DEFAULT_SESSION_ID_HEADERS,
+        AtomPdRankMappingPolicy, AtomPreloadConfig, BackendType, CircuitBreakerConfig, ConfigError,
+        ConfigResult, EncodeConfig, HealthCheckConfig, LeastLoadOrder, MetricsConfig, PolicyConfig,
+        RetryConfig, RouterConfig, RoutingMode, SessionAffinityConfig, SessionParentMode,
+        TokenizerCacheConfig, DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+        DEFAULT_SESSION_AFFINITY_TTL_SECS, DEFAULT_SESSION_ID_HEADERS,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -630,6 +630,22 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Backend")]
     pub atom_grpc_session: bool,
 
+    /// When an ATOM P/D response ends, tell the rank that prefilled it to load its
+    /// prompt back from the store into its device cache, so the conversation's next
+    /// turn finds it there (a Preload instruction; needs --atom-grpc-session).
+    /// Experimental
+    #[arg(long, default_value_t = false, help_heading = "Backend")]
+    pub atom_prefill_preload: bool,
+
+    /// The shortest prompt --atom-prefill-preload sends an instruction for, in tokens
+    #[arg(long, default_value_t = 4096, help_heading = "Backend")]
+    pub atom_prefill_preload_min_tokens: usize,
+
+    /// The Preload instructions a worker may have unanswered; a response that ends
+    /// while its worker has that many sends none
+    #[arg(long, default_value_t = 8, help_heading = "Backend")]
+    pub atom_prefill_preload_in_flight: usize,
+
     /// Native vLLM HTTP P/D connector; MoRI-IO uses static READ or WRITE peer metadata.
     #[arg(long, default_value = "mooncake", value_parser = ["mooncake", "moriio-read", "moriio-write"], help_heading = "Backend")]
     pub vllm_kv_connector: String,
@@ -914,6 +930,10 @@ impl CliArgs {
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
             .atom_grpc_session(self.atom_grpc_session)
+            .atom_prefill_preload(self.atom_prefill_preload.then_some(AtomPreloadConfig {
+                min_tokens: self.atom_prefill_preload_min_tokens,
+                in_flight: self.atom_prefill_preload_in_flight,
+            }))
             .build()
     }
 
@@ -1181,6 +1201,50 @@ mod tests {
         ] {
             assert_eq!(config.kv_tier_weights(), TierWeights::default());
         }
+    }
+
+    #[test]
+    fn atom_prefill_preload_reaches_the_router_config() {
+        let preload = |args: &[&str]| {
+            let args = CliArgs::try_parse_from(args).unwrap();
+            args.to_router_config(vec![("grpc://p:1".to_string(), None)])
+                .map(|config| config.atom_prefill_preload)
+        };
+        let pd = [
+            "atomesh",
+            "--pd-disaggregation",
+            "--decode",
+            "grpc://d:1",
+            "--atom-grpc-session",
+        ];
+        assert_eq!(preload(&pd).unwrap(), None);
+        let with = |more: &[&'static str]| [&pd[..], more].concat();
+        assert_eq!(
+            preload(&with(&["--atom-prefill-preload"])).unwrap(),
+            Some(AtomPreloadConfig::default())
+        );
+        let sized = with(&[
+            "--atom-prefill-preload",
+            "--atom-prefill-preload-min-tokens",
+            "512",
+            "--atom-prefill-preload-in-flight",
+            "1",
+        ]);
+        let sized = preload(&sized).unwrap().unwrap();
+        assert_eq!((sized.min_tokens, sized.in_flight), (512, 1));
+        // It is an instruction on a prefill rank's Session.
+        assert!(preload(&["atomesh", "--atom-prefill-preload"]).is_err());
+        let no_session = with(&["--atom-prefill-preload"]);
+        let no_session: Vec<_> = (no_session.into_iter())
+            .filter(|arg| *arg != "--atom-grpc-session")
+            .collect();
+        assert!(preload(&no_session).is_err());
+        let none = with(&[
+            "--atom-prefill-preload",
+            "--atom-prefill-preload-in-flight",
+            "0",
+        ]);
+        assert!(preload(&none).is_err());
     }
 
     #[test]
@@ -1613,6 +1677,9 @@ impl Default for CliArgs {
             tool_call_parser: None,
             backend: Backend::Sglang,
             atom_grpc_session: false,
+            atom_prefill_preload: false,
+            atom_prefill_preload_min_tokens: 4096,
+            atom_prefill_preload_in_flight: 8,
             vllm_kv_connector: "mooncake".to_string(),
             vllm_moriio_peers: None,
             api_key: None,

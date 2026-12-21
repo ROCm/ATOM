@@ -291,6 +291,8 @@ pub mod names {
     pub const ROUTE_CACHE_ESTIMATE_ERROR_RATIO: &str = "mesh_route_cache_estimate_error_ratio";
     pub const KV_EVENTS_DROPPED_PREDICTIONS_TOTAL: &str =
         "mesh_kv_events_dropped_predictions_total";
+    pub const ATOM_PRELOAD_TOTAL: &str = "mesh_atom_preload_total";
+    pub const ATOM_PRELOAD_TOKENS_TOTAL: &str = "mesh_atom_preload_tokens_total";
 
     pub const WORKER_CB_STATE: &str = "mesh_worker_cb_state";
     pub const WORKER_CB_TRANSITIONS_TOTAL: &str = "mesh_worker_cb_transitions_total";
@@ -568,6 +570,18 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::ROUTE_CACHE_ESTIMATE_ERROR_RATIO,
         kind: MetricKind::Histogram,
         help: "Per-request (estimated - actual) cached tokens over prompt tokens by pool",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::ATOM_PRELOAD_TOTAL,
+        kind: MetricKind::Counter,
+        help: "ATOM P/D responses ended under --atom-prefill-preload by what became of the Preload instruction (answered, held, busy, unread, failed)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::ATOM_PRELOAD_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Tokens of the answered Preload instructions by kind (prompt: their prompts; held: what the rank's device cache held of them when it answered)",
         status: MetricStatus::Active,
     },
     MetricSpec {

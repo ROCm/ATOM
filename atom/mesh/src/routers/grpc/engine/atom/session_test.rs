@@ -1242,7 +1242,7 @@ fn packed_ids_in_a_completion_read_back_as_the_json_list_they_stand_for() {
 fn a_hash_chain_counts_in_the_bytes_a_request_holds_unsent() {
     let (commands, _queued) = mpsc::unbounded_channel();
     let (mut session, _) = Session::new(Arc::new(Mutex::new(Routes::default())), commands);
-    session.hash_block_size = 2;
+    session.offers.hash_block_size = 2;
     let prompt = vec![1, 2, 3, 4, 5];
     let (chain, hashes) = hash_chain::prompt_hash_chain(&prompt, 2).unwrap();
     let mut sent = spec("a");
@@ -1426,6 +1426,83 @@ fn a_stream_left_unread_fails_alone_and_is_aborted_once_keeping_its_seq_id() {
     assert!(queued.try_recv().is_err());
 }
 
+/// The next request `call` is sent, alone in its SubmitBatch, and its prompt.
+async fn sent(call: &mut Call) -> (pb::RequestSpec, Vec<u32>) {
+    let message = next(call).await;
+    let Body::Submit(batch) = &message.body else {
+        panic!("expected a SubmitBatch, got {:?}", message.body);
+    };
+    let [spec] = &batch.requests[..] else {
+        panic!("expected one request, got {batch:?}");
+    };
+    let prompt = message.tokens(spec.prompt_token_ids.as_ref()).unwrap();
+    (spec.clone(), prompt)
+}
+
+#[tokio::test]
+async fn a_preload_is_an_instruction_to_the_rank_answered_with_what_its_cache_holds() {
+    let (ranks, mut calls) = instance_with(r#"{"preload": true}"#).await;
+    let sessions = AtomSessions::default();
+    let (mut call, held) = tokio::join!(
+        async {
+            let mut call = accept(&mut calls, PROTOCOL_VERSION).await;
+            let (spec, prompt) = sent(&mut call).await;
+            // The rank it is for, and nothing of a request to generate.
+            assert!(spec.preload);
+            assert_eq!(spec.data_parallel_rank, Some(1));
+            assert_eq!((spec.sampling, spec.kv_transfer_params), (None, None));
+            assert_eq!(prompt, vec![7, 8, 9, 10]);
+            let answer = pb::Completion {
+                num_cached_tokens: 3,
+                ..completion(spec.seq_id, "preload")
+            };
+            call.outbound
+                .send(done(vec![(answer, Vec::new())]))
+                .unwrap();
+            call
+        },
+        sessions.preload(&ranks[1], vec![7, 8, 9, 10]),
+    );
+    assert_eq!(held.unwrap(), Some(3));
+
+    // One the rank refuses fails, as a request it refuses does.
+    let (refused, _) = tokio::join!(sessions.preload(&ranks[0], vec![7, 8]), async {
+        let (spec, _) = sent(&mut call).await;
+        assert_eq!(spec.data_parallel_rank, Some(0));
+        let item = pb::RejectedRequest {
+            seq_id: spec.seq_id,
+            reason: "a Preload instruction carries no grammar".into(),
+            code: Code::Invalid as i32,
+        };
+        let rejected = pb::Rejected { items: vec![item] };
+        call.outbound
+            .send(frames(Body::Rejected(rejected), Vec::new()))
+            .unwrap();
+    });
+    assert!(
+        matches!(refused, Err(EngineError::Http { .. })),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn no_preload_goes_to_an_instance_that_does_not_say_it_reads_one() {
+    for info in ["{}", r#"{"preload": false}"#, r#"{"preload": "true"}"#] {
+        let (ranks, mut calls) = instance_with(info).await;
+        let sessions = AtomSessions::default();
+        let (mut call, held) = tokio::join!(
+            accept(&mut calls, PROTOCOL_VERSION),
+            timeout(HANG, sessions.preload(&ranks[0], vec![7, 8, 9])),
+        );
+        let held = held.expect("the preload waited for an answer");
+        assert_eq!(held.unwrap(), None, "{info}");
+        // The Session is open and has sent nothing: the next request is its first.
+        let _stream = submit(&sessions, &ranks[0], "after", vec![1], true).await;
+        let (spec, _) = sent(&mut call).await;
+        assert_eq!(spec.external_request_id.as_deref(), Some("after"));
+    }
+}
+
 /// Requests through the gRPC routers built from a config with `atom_grpc_session`:
 /// a chat alone, then ATOM pairs in relay and in chunked transfer.
 mod routed {
@@ -1436,6 +1513,7 @@ mod routed {
 
     use super::*;
     use crate::app_context::AppContext;
+    use crate::config::types::AtomPreloadConfig;
     use crate::core::{BasicWorkerBuilder, WorkerType};
     use crate::protocols::chat::ChatCompletionRequest;
     use crate::routers::grpc::{
@@ -1460,14 +1538,19 @@ mod routed {
     }
 
     /// `context` with `--atom-grpc-session`, `workers` registered.
-    fn over_sessions(
+    fn over_sessions(context: Arc<AppContext>, workers: &[&Arc<dyn Worker>]) -> Arc<AppContext> {
+        preloading(context, workers, None)
+    }
+
+    /// `over_sessions`, with `--atom-prefill-preload` as `preload` says.
+    fn preloading(
         mut context: Arc<AppContext>,
         workers: &[&Arc<dyn Worker>],
+        preload: Option<AtomPreloadConfig>,
     ) -> Arc<AppContext> {
-        Arc::get_mut(&mut context)
-            .unwrap()
-            .router_config
-            .atom_grpc_session = true;
+        let config = &mut Arc::get_mut(&mut context).unwrap().router_config;
+        config.atom_grpc_session = true;
+        config.atom_prefill_preload = preload;
         for worker in workers {
             test_mocks::app_context::register_worker(&context, Arc::clone(worker));
         }
@@ -1477,9 +1560,18 @@ mod routed {
     /// A /generate request for prompt [7, 8, 9] with `max_new_tokens` 8 through the
     /// gRPC P/D router over `workers`, under way.
     async fn generate(workers: &[&Arc<dyn Worker>], stream: bool) -> JoinHandle<HttpResponse> {
+        generate_preloading(workers, stream, None).await
+    }
+
+    /// `generate`, with `--atom-prefill-preload` as `preload` says.
+    async fn generate_preloading(
+        workers: &[&Arc<dyn Worker>],
+        stream: bool,
+        preload: Option<AtomPreloadConfig>,
+    ) -> JoinHandle<HttpResponse> {
         let registry = test_mocks::tokenizer_registry_with("m");
         let context = test_mocks::app_context_with_tokenizer_registry(registry);
-        let router = GrpcPDRouter::new(&over_sessions(context, workers))
+        let router = GrpcPDRouter::new(&preloading(context, workers, preload))
             .await
             .unwrap();
         let body = json!({
@@ -2157,6 +2249,84 @@ mod routed {
         let (status, body) = respond(request).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    /// A relay pair under `preload` up to its answer: P's Session call, on which the
+    /// pair's prefill has completed, and the response's status.
+    async fn relay_preloading(preload: AtomPreloadConfig, p_info: &str) -> (Call, StatusCode) {
+        let (p_url, p_fake, mut p_calls) =
+            serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        *p_fake.server_info.lock() = p_info.to_string();
+        let (d_url, _, mut d_calls) = serve("{}").await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = generate_preloading(&[&pw, &dw], false, Some(preload)).await;
+
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        let (p_spec, _, _) = one_request(&mut p_call).await;
+        assert!(!p_spec.preload);
+        let p_done = pb::Completion {
+            kv_transfer_params_output: Some(value(&json!({"remote_host": "10.0.0.1"})).unwrap()),
+            ..completion(p_spec.seq_id, "max_tokens")
+        };
+        p_call.outbound.send(done(vec![(p_done, vec![5])])).unwrap();
+        let mut d_call = accept(&mut d_calls, PROTOCOL_VERSION).await;
+        let (d_spec, _, _) = one_request(&mut d_call).await;
+        d_call
+            .outbound
+            .send(step(&[(d_spec.seq_id, vec![21], 0)]))
+            .unwrap();
+        let d_done = done(vec![(completion(d_spec.seq_id, "stop_21"), Vec::new())]);
+        d_call.outbound.send(d_done).unwrap();
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        (p_call, status)
+    }
+
+    /// Whether `call` is sent nothing more: it ends, the router that held its Session
+    /// gone with the response, or stays silent for a while.
+    async fn quiet(call: &mut Call) -> bool {
+        let wait = Duration::from_millis(200);
+        let next = timeout(wait, call.inbound.message()).await;
+        !matches!(next, Ok(Ok(Some(_))))
+    }
+
+    #[tokio::test]
+    async fn a_pair_s_prefill_rank_is_told_to_preload_its_prompt_once_the_response_ends() {
+        let preload = AtomPreloadConfig {
+            min_tokens: 3,
+            in_flight: 1,
+        };
+        let (mut p_call, _) = relay_preloading(preload, r#"{"preload": true}"#).await;
+        // The pair's prompt, back to the rank that prefilled it; nothing to generate.
+        let (spec, prompt, kv) = one_request(&mut p_call).await;
+        assert!(spec.preload);
+        assert_eq!((prompt, kv), (vec![7, 8, 9], Json::Null));
+        assert_eq!((spec.sampling, spec.external_request_id), (None, None));
+        let answer = pb::Completion {
+            num_cached_tokens: 3,
+            ..completion(spec.seq_id, "preload")
+        };
+        p_call
+            .outbound
+            .send(done(vec![(answer, Vec::new())]))
+            .unwrap();
+        assert!(quiet(&mut p_call).await);
+    }
+
+    #[tokio::test]
+    async fn no_preload_follows_a_prompt_under_the_minimum_or_to_a_rank_that_reads_none() {
+        let long = AtomPreloadConfig {
+            min_tokens: 4,
+            in_flight: 1,
+        };
+        let (mut p_call, _) = relay_preloading(long, r#"{"preload": true}"#).await;
+        assert!(quiet(&mut p_call).await);
+        let any = AtomPreloadConfig {
+            min_tokens: 1,
+            in_flight: 1,
+        };
+        let (mut p_call, _) = relay_preloading(any, "{}").await;
+        assert!(quiet(&mut p_call).await);
     }
 
     #[tokio::test]
