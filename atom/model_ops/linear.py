@@ -293,14 +293,6 @@ def _settle_native_group32(layer) -> None:
             layer.weight_scale.data = native_1x32_scale_layout(
                 layer, layer.weight_scale.data
             )
-        elif layer.weight.dim() == 2 and layer.weight_scale is not None:
-            # A weight the GEMM cannot tile in N runs padded: build that once here (the
-            # layer's own weight stays as it is for every other reader of it).
-            from atom.model_ops.blockscale import padded_preshuffled_group32
-
-            layer.group32_padded = padded_preshuffled_group32(
-                layer.weight.data, layer.weight_scale.data
-            )
 
 
 def fp8_group32_k_pad_align(quant_config, prefix: str) -> int | None:
@@ -1023,7 +1015,6 @@ class LinearBase(nn.Module):
         self.params_dtype = params_dtype
         self.scale_dtype = _quant_scale_dtype(quant_type, quant_config)
         self.native_a8_group_rows = None
-        self.group32_padded = None  # N-padded (weight, scale), built at load
         self.runs_bf16 = False
         source_block = layer_quant_config.weight_block_size
         native_fp8 = params_dtype == torch.float8_e4m3fn and source_block in (
@@ -1793,7 +1784,6 @@ class LinearBase(nn.Module):
                 weight_group_rows=self.native_a8_group_rows,
                 weight_preshuffled=getattr(self.weight, "is_shuffled", False),
                 dtype=otype,
-                padded=self.group32_padded,
             )
             if self.bias is not None:
                 y += self.bias
@@ -1986,7 +1976,6 @@ class LinearBase(nn.Module):
             self.weight.data.narrow(0, start, length), requires_grad=False
         )
         view.weight.is_shuffled = getattr(self.weight, "is_shuffled", False)
-        view.group32_padded = None  # the parent's padding is of its own rows
 
         ws = getattr(self, "weight_scale", None)
         if ws is not None and ws.data.dim() == 2 and ws.data.shape[0] > 1:
