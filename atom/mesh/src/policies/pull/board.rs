@@ -297,6 +297,23 @@ impl PullBoard {
         state.grants.insert(request, grant);
     }
 
+    /// `request` prefills `extra` tokens more than it was granted with: it counts that
+    /// much more against its rank while the rank's figures do not count it.
+    pub(crate) fn raise(&self, request: u64, extra: u64) {
+        let mut state = self.state.lock();
+        let State {
+            instances, grants, ..
+        } = &mut *state;
+        let Some(grant) = grants.get_mut(&request).filter(|grant| grant.pending) else {
+            return;
+        };
+        grant.tokens += extra;
+        let instance = instances.get_mut(&grant.instance);
+        if let Some((tokens, _)) = instance.and_then(|i| i.pending.get_mut(&grant.rank)) {
+            *tokens += extra;
+        }
+    }
+
     /// `request` is about to be sent under the id of `key`.
     pub(crate) fn sent(&self, request: u64, key: u64) {
         let mut state = self.state.lock();

@@ -599,6 +599,28 @@ impl MeshMetrics {
             .record(waited.as_secs_f64());
     }
 
+    /// Count a rank's prefix reuse report by what the pull policy made of it.
+    pub fn record_pull_reuse_report(result: &'static str) {
+        counter!(names::PULL_REUSE_REPORTS_TOTAL, "result" => result).increment(1);
+    }
+
+    /// Count the prompt tokens a grant of the pull policy expected its rank to reuse,
+    /// and those the rank reported it reused, by the grant's branch.
+    pub fn record_pull_reuse_tokens(branch: &'static str, estimated: usize, actual: usize) {
+        for (kind, count) in [
+            (metrics_labels::CACHE_ESTIMATED, estimated),
+            (metrics_labels::CACHE_ACTUAL, actual),
+        ] {
+            counter!(names::PULL_REUSE_TOKENS_TOTAL, "branch" => branch, "kind" => kind)
+                .increment(count as u64);
+        }
+    }
+
+    /// Count prefill tokens the pull policy charged a worker after a grant.
+    pub fn record_pull_raised_tokens(cause: &'static str, tokens: usize) {
+        counter!(names::PULL_RAISED_TOKENS_TOTAL, "cause" => cause).increment(tokens as u64);
+    }
+
     /// Set a rank's figures as the pull policy last read them: what it said it can
     /// take, what was granted to it since, and the backlog it said it has.
     pub fn set_pull_rank(instance: &str, rank: u32, want: u64, granted: u64, backlog: u64) {

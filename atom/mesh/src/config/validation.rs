@@ -241,11 +241,16 @@ impl ConfigValidator {
                 queue_timeout_ms,
                 fallback_window_tokens,
                 lanes,
+                affinity,
             } => {
                 for (field, value) in [
                     ("pull_queue_size", *queue_size as u64),
                     ("pull_queue_timeout_ms", *queue_timeout_ms),
                     ("pull_fallback_window_tokens", *fallback_window_tokens),
+                    (
+                        "pull_scan",
+                        affinity.as_ref().map_or(1, |affinity| affinity.scan as u64),
+                    ),
                 ] {
                     if value == 0 {
                         return Err(ConfigError::InvalidValue {
@@ -262,6 +267,14 @@ impl ConfigValidator {
                         value: format!("{lanes:?}"),
                         reason: "Must be prompt lengths above 0, each above the one before"
                             .to_string(),
+                    });
+                }
+                let load_cost = affinity.as_ref().map_or(0.0, |affinity| affinity.load_cost);
+                if !(load_cost.is_finite() && load_cost >= 0.0) {
+                    return Err(ConfigError::InvalidValue {
+                        field: "pull_load_cost".to_string(),
+                        value: load_cost.to_string(),
+                        reason: "Must be a finite number >= 0".to_string(),
                     });
                 }
             }
@@ -1172,12 +1185,20 @@ mod tests {
         assert!(error.contains("share_cache places prefill only"), "{error}");
         assert!(pd(PolicyConfig::Random, None, Some(share_cache)).is_err());
 
-        let laned = |queue_size, lanes: &[u64]| PolicyConfig::Pull {
+        let affine = |queue_size, lanes: &[u64], load_cost, scan| PolicyConfig::Pull {
             queue_size,
             queue_timeout_ms: 30_000,
             fallback_window_tokens: 32_768,
             lanes: lanes.to_vec(),
+            affinity: Some(Box::new(PullAffinity {
+                load_cost,
+                scan,
+                max_wait_ms: 1000,
+                store_chunk_tokens: 256,
+                store_min_load_tokens: 512,
+            })),
         };
+        let laned = |queue_size, lanes: &[u64]| affine(queue_size, lanes, 0.2, 64);
         let pull = |queue_size| laned(queue_size, &[]);
         assert!(pd(PolicyConfig::Random, Some(pull(4096)), None).is_ok());
         let error = pd(pull(4096), None, None).unwrap_err().to_string();
@@ -1194,6 +1215,15 @@ mod tests {
         for lanes in [&[0, 16384][..], &[65536, 16384], &[16384, 16384]] {
             let error = pd(PolicyConfig::Random, Some(laned(4096, lanes)), None).unwrap_err();
             assert!(error.to_string().contains("pull_lanes"), "{error}");
+        }
+        for (load_cost, scan, field) in [
+            (-0.1, 64, "pull_load_cost"),
+            (f64::NAN, 64, "pull_load_cost"),
+            (0.2, 0, "pull_scan"),
+        ] {
+            let pull = affine(4096, &[], load_cost, scan);
+            let error = pd(PolicyConfig::Random, Some(pull), None).unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
         }
     }
 

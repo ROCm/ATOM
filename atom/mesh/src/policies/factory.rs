@@ -3,10 +3,10 @@
 use std::{sync::Arc, time::Duration};
 
 use super::{
-    AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyConfig,
-    LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, PullConfig,
-    PullPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy, ShareCacheConfig,
-    ShareCachePolicy, TierProfile,
+    AffinityConfig, AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy,
+    DpStickyConfig, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy,
+    PullConfig, PullPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
+    ShareCacheConfig, ShareCachePolicy, TierProfile,
 };
 use crate::config::PolicyConfig;
 
@@ -92,11 +92,22 @@ impl PolicyFactory {
                 queue_timeout_ms,
                 fallback_window_tokens,
                 lanes,
+                affinity,
             } => Arc::new(PullPolicy::new(PullConfig {
                 queue_size: *queue_size,
                 queue_timeout: Duration::from_millis(*queue_timeout_ms),
                 fallback_window_tokens: *fallback_window_tokens,
                 lanes: lanes.clone(),
+                affinity: affinity.as_deref().map(|affinity| AffinityConfig {
+                    load_cost_permille: (affinity.load_cost * 1000.0).round() as u64,
+                    scan: affinity.scan,
+                    max_wait: Duration::from_millis(affinity.max_wait_ms),
+                    tier: TierProfile::mooncake_store(
+                        affinity.store_chunk_tokens,
+                        affinity.store_min_load_tokens,
+                    ),
+                    ..AffinityConfig::default()
+                }),
             })),
         }
     }

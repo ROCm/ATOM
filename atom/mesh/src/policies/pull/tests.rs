@@ -15,6 +15,8 @@ use crate::core::{
     BasicWorkerBuilder, DPAwareWorkerBuilder,
 };
 use crate::kv_events::model::request_key;
+use crate::kv_index::PrefixMatchProvider;
+use crate::policies::TierProfile;
 
 const P: &str = "http://p:8000";
 const Q: &str = "http://q:8000";
@@ -195,7 +197,8 @@ type Selected = (
 );
 
 async fn select(policy: &PullPolicy, workers: &[Arc<dyn Worker>], tokens: usize) -> Selected {
-    let prompt = vec![7u32; tokens];
+    // No two lengths share a prefix.
+    let prompt = vec![tokens as u32; tokens];
     let info = SelectWorkerInfo {
         tokens: Some(&prompt),
         ..Default::default()
@@ -379,7 +382,18 @@ async fn lanes_share_the_tokens_granted_and_a_long_prompt_holds_up_no_short_one(
         // Two lanes, the long one 150 tokens ahead by the prompt under way: the short
         // lane goes until it has passed it, and then the two take turns by tokens, a
         // long prompt for every four short ones.
-        (lanes, vec![50, 51, 52, 200, 53, 54, 55, 56, 201, 57]),
+        (
+            lanes.clone(),
+            vec![50, 51, 52, 200, 53, 54, 55, 56, 201, 57],
+        ),
+        // The same with affinity, for prompts nothing holds.
+        (
+            PullConfig {
+                affinity: Some(patient()),
+                ..lanes
+            },
+            vec![50, 51, 52, 200, 53, 54, 55, 56, 201, 57],
+        ),
     ] {
         // One worker that prefills one request at a time.
         let policy = policy(config);
@@ -565,4 +579,409 @@ async fn a_placement_says_why_the_queue_let_a_request_go() {
     assert_eq!(refused, Err(PlacementError::QueueFull));
     let waited = timeout(HANG, waiting).await.unwrap().unwrap();
     assert_eq!(waited, Err(PlacementError::QueueTimeout));
+}
+
+// -- affinity ----------------------------------------------------------------------------
+
+fn affine(affinity: AffinityConfig) -> PullConfig {
+    PullConfig {
+        affinity: Some(affinity),
+        ..PullConfig::default()
+    }
+}
+
+/// A long wait for the best rank, for the tests that do not look at it.
+fn patient() -> AffinityConfig {
+    AffinityConfig {
+        max_wait: HANG,
+        ..AffinityConfig::default()
+    }
+}
+
+/// `length` tokens no other `seed`'s prompt starts with.
+fn tokens(seed: u32, length: u32) -> Vec<u32> {
+    (0..length).map(|at| seed * 1_000_000 + at).collect()
+}
+
+/// What a selection decided: the worker, the branch, the prefill tokens charged, the
+/// hit ratio estimated on the worker and the longest any candidate offered.
+type Decided = (
+    Option<usize>,
+    &'static str,
+    Option<usize>,
+    Option<f64>,
+    Option<f64>,
+);
+
+async fn pick(
+    policy: &PullPolicy,
+    workers: &[Arc<dyn Worker>],
+    prompt: &[u32],
+) -> (Decided, Option<RouteLease>) {
+    let info = SelectWorkerInfo {
+        tokens: Some(prompt),
+        ..Default::default()
+    };
+    let selecting = policy.select_tracked(workers, &info);
+    let (selected, d, lease) = timeout(HANG, selecting).await.expect("the select hung");
+    let decided = (
+        selected,
+        d.branch,
+        d.prefill_tokens,
+        d.estimated_hit_ratio,
+        d.match_ratio,
+    );
+    (decided, lease)
+}
+
+fn picking(
+    policy: &Arc<PullPolicy>,
+    workers: &[Arc<dyn Worker>],
+    prompt: Vec<u32>,
+) -> JoinHandle<(Decided, Option<RouteLease>)> {
+    let (policy, workers) = (policy.clone(), workers.to_vec());
+    tokio::spawn(async move { pick(&policy, &workers, &prompt).await })
+}
+
+async fn picked(selection: JoinHandle<(Decided, Option<RouteLease>)>) -> (Decided, RouteLease) {
+    let selection = timeout(HANG, selection).await;
+    let (decided, lease) = selection.expect("the selection never ended").unwrap();
+    (decided, lease.expect("a granted request has a lease"))
+}
+
+/// Two ranks of P that pull, and a prompt of 1024 tokens prefilled on rank 0.
+async fn held_on_rank_0(
+    config: AffinityConfig,
+) -> (Arc<PullPolicy>, Vec<Arc<dyn Worker>>, PullLink, RouteLease) {
+    let policy = policy(affine(config));
+    let workers = ranks(P, 2);
+    let link = PullLink::open(policy.board(), P);
+    link.read(0, [(0, said(10_000, 8, 0)), (1, said(10_000, 8, 0))]);
+    // Nothing holds it, and the ranks are equal: the first.
+    let (decided, lease) = pick(&policy, &workers, &tokens(1, 1024)).await;
+    assert_eq!(decided, (Some(0), "cold", Some(1024), Some(0.0), Some(0.0)));
+    let lease = lease.unwrap();
+    assert_eq!(lease.cached_tokens(), None);
+    lease.prefill_complete();
+    (policy, workers, link, lease)
+}
+
+#[tokio::test]
+async fn affinity_grants_a_request_to_the_rank_that_holds_its_prefix() {
+    let (policy, workers, _link, _first) = held_on_rank_0(patient()).await;
+    // Rank 0 prefills the 256 tokens past the prefix. Rank 1 would load the prefix
+    // from the store, and a token loaded costs a fifth of one computed:
+    // 256 against 256 + 1024 / 5.
+    let (decided, lease) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!(
+        decided,
+        (Some(0), "holder", Some(256), Some(0.8), Some(0.8))
+    );
+    // The rank is charged what it prefills, and told the reuse expected of it.
+    assert_eq!(counted(&workers), [(2, 256), (0, 0)]);
+    let lease = lease.unwrap();
+    assert_eq!(lease.cached_tokens(), Some(1024));
+    // A prompt nothing holds goes by what the ranks have ahead: rank 1 has nothing.
+    let (decided, _cold) = pick(&policy, &workers, &tokens(2, 512)).await;
+    assert_eq!(decided, (Some(1), "cold", Some(512), Some(0.0), Some(0.0)));
+    drop(lease);
+}
+
+#[tokio::test]
+async fn affinity_keeps_a_request_for_its_rank_and_grants_the_one_behind_it() {
+    let (policy, workers, link, _first) = held_on_rank_0(patient()).await;
+    // Rank 0 has no room and little ahead: 100 + 256 there, against 256 + 1024 / 5
+    // on rank 1.
+    link.read(0, [(0, said(0, 8, 100)), (1, said(10_000, 8, 0))]);
+    let waiting = picking(&policy, &workers, tokens(1, 1280));
+    settle().await;
+    assert!(!waiting.is_finished());
+    // A prompt nothing holds, behind it: rank 1 takes it at once.
+    let (decided, _cold) = pick(&policy, &workers, &tokens(2, 512)).await;
+    assert_eq!(decided, (Some(1), "cold", Some(512), Some(0.0), Some(0.0)));
+    assert!(!waiting.is_finished());
+    // Rank 0 has room again.
+    link.read(0, [(0, said(10_000, 8, 0)), (1, said(10_000, 8, 512))]);
+    let (decided, _lease) = picked(waiting).await;
+    assert_eq!(
+        decided,
+        (Some(0), "holder", Some(256), Some(0.8), Some(0.8))
+    );
+}
+
+#[tokio::test]
+async fn affinity_moves_a_request_off_a_rank_with_too_much_ahead() {
+    // With a store the workers share, the other rank loads the prefix; without one
+    // it computes the whole prompt.
+    let shared = AffinityConfig::default().tier;
+    for (tier, decided, cached) in [
+        (
+            shared,
+            (Some(1), "hit", Some(256), Some(0.8), Some(0.8)),
+            Some(1024),
+        ),
+        (
+            TierProfile::NONE,
+            (Some(1), "cold", Some(1280), Some(0.0), Some(0.8)),
+            None,
+        ),
+    ] {
+        let config = AffinityConfig { tier, ..patient() };
+        let (policy, workers, link, _first) = held_on_rank_0(config).await;
+        // 5000 + 256 on rank 0, against at most 1280 on rank 1.
+        link.read(0, [(0, said(0, 8, 5000)), (1, said(10_000, 8, 0))]);
+        let (moved, lease) = pick(&policy, &workers, &tokens(1, 1280)).await;
+        assert_eq!(moved, decided);
+        assert_eq!(lease.unwrap().cached_tokens(), cached);
+    }
+}
+
+#[tokio::test]
+async fn affinity_lets_a_request_that_waited_long_enough_go_by_room_alone() {
+    let config = AffinityConfig {
+        max_wait: Duration::from_millis(100),
+        ..AffinityConfig::default()
+    };
+    let (policy, workers, link, _first) = held_on_rank_0(config).await;
+    link.read(0, [(0, said(0, 8, 100)), (1, said(10_000, 8, 0))]);
+    let waiting = picking(&policy, &workers, tokens(1, 1280));
+    settle().await;
+    assert!(!waiting.is_finished());
+    // Rank 0 says nothing new: rank 1, which has room, loads the prefix.
+    let (decided, _lease) = picked(waiting).await;
+    assert_eq!(
+        decided,
+        (Some(1), "overdue", Some(256), Some(0.8), Some(0.8))
+    );
+}
+
+#[tokio::test]
+async fn affinity_charges_a_request_the_prefix_whose_producer_left() {
+    let policy = policy(affine(patient()));
+    let workers = ranks(P, 2);
+    let link = PullLink::open(policy.board(), P);
+    link.read(0, [(0, said(10_000, 8, 0)), (1, said(10_000, 8, 0))]);
+    let (_, first) = pick(&policy, &workers, &tokens(1, 1024)).await;
+    // The prefix is still being prefilled on rank 0: a request that follows it there
+    // reuses it once it is computed (1024 ahead + 256), and no store has it yet for
+    // rank 1 (1280). Equal: the rank that holds it.
+    let (decided, second) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!(
+        decided,
+        (Some(0), "holder", Some(256), Some(0.8), Some(0.8))
+    );
+    assert_eq!(counted(&workers), [(2, 1280), (0, 0)]);
+    // The first leaves before it prefilled it: the second computes it all.
+    drop(first);
+    assert_eq!(counted(&workers), [(1, 1280), (0, 0)]);
+    drop(second);
+    assert_eq!(counted(&workers), [(0, 0), (0, 0)]);
+    // Nothing of it is held anywhere now.
+    let (decided, _lease) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!((decided.1, decided.2), ("cold", Some(1280)));
+}
+
+/// The KV event index's hits by worker URL, and the prompts routed to each worker.
+#[derive(Debug, Default)]
+struct Events {
+    hits: std::sync::Mutex<Vec<(&'static str, u32)>>,
+    routed: std::sync::Mutex<Vec<(usize, String)>>,
+}
+
+impl PrefixMatchProvider for Events {
+    fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        let hits = self.hits.lock().unwrap();
+        let hit = |w: &Arc<dyn Worker>| hits.iter().find(|(url, _)| *url == w.url());
+        workers
+            .iter()
+            .map(|w| hit(w).map(|&(_, hit)| hit))
+            .collect()
+    }
+
+    fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {
+        let routed = (tokens.len(), worker.url().to_string());
+        self.routed.lock().unwrap().push(routed);
+    }
+}
+
+#[tokio::test]
+async fn affinity_reads_the_device_caches_from_kv_events_while_a_request_waits() {
+    // Two workers that do not pull, each bounded to 30 prefill tokens in flight.
+    let config = PullConfig {
+        fallback_window_tokens: 30,
+        ..affine(patient())
+    };
+    let policy = policy(config);
+    let events = Arc::new(Events::default());
+    *events.hits.lock().unwrap() = vec![(P, 0), (Q, 960)];
+    policy.set_kv_events(events.clone());
+    let workers = plain(&[P, Q]);
+    // Q's device cache holds 960 of the 1000 tokens.
+    let (decided, first) = pick(&policy, &workers, &tokens(1, 1000)).await;
+    assert_eq!(
+        decided,
+        (Some(1), "holder", Some(40), Some(0.96), Some(0.96))
+    );
+    // A worker that does not pull is told no reuse.
+    assert_eq!(first.as_ref().unwrap().cached_tokens(), None);
+    assert_eq!(counted(&workers), [(0, 0), (1, 40)]);
+    // The same prompt again: Q is over its window, and the request waits for it.
+    let waiting = picking(&policy, &workers, tokens(1, 1000));
+    settle().await;
+    assert!(!waiting.is_finished());
+    // Meanwhile P's device cache has taken the prompt in: 8 to prefill there, against
+    // 40 ahead and 8 on Q.
+    *events.hits.lock().unwrap() = vec![(P, 992), (Q, 960)];
+    let (decided, _second) = picked(waiting).await;
+    assert_eq!(decided, (Some(0), "hit", Some(8), Some(0.992), Some(0.992)));
+    let routed = events.routed.lock().unwrap().clone();
+    assert_eq!(routed, [(1000, Q.to_string()), (1000, P.to_string())]);
+}
+
+/// The ranks' reuse reports, by worker URL.
+#[derive(Debug, Default)]
+struct Reports {
+    reuse: std::sync::Mutex<Vec<(String, u64, u32)>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Reports {
+    /// The rank of `worker` reused `reused` tokens of the request sent as `id`.
+    fn reused(&self, worker: &Arc<dyn Worker>, id: &str, reused: u32) {
+        let report = (worker.url().to_string(), request_key(id), reused);
+        self.reuse.lock().unwrap().push(report);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl PrefixMatchProvider for Reports {
+    fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        vec![None; workers.len()]
+    }
+
+    fn reuse_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn take_reuse(&self, worker: &str) -> Vec<(u64, u32)> {
+        let mut reuse = self.reuse.lock().unwrap();
+        let (taken, kept) = reuse.drain(..).partition(|(url, ..)| url == worker);
+        *reuse = kept;
+        taken
+            .into_iter()
+            .map(|(_, key, reused)| (key, reused))
+            .collect()
+    }
+}
+
+/// Two ranks of P that pull and report their reuse, a prompt of 1024 tokens prefilled
+/// on rank 0, and its next turn of 1280 granted there on the 1024 it holds, sent as
+/// `turn-2`.
+async fn a_turn_on_the_rank_that_holds_its_prefix() -> (
+    Arc<PullPolicy>,
+    Arc<Reports>,
+    Vec<Arc<dyn Worker>>,
+    PullLink,
+    RouteLease,
+) {
+    let policy = policy(affine(patient()));
+    let reports = Arc::new(Reports::default());
+    policy.set_kv_events(reports.clone());
+    let workers = ranks(P, 2);
+    let link = PullLink::open(policy.board(), P);
+    link.read(0, [(0, said(10_000, 8, 0)), (1, said(10_000, 8, 0))]);
+    let (_, first) = pick(&policy, &workers, &tokens(1, 1024)).await;
+    drop(first.inspect(RouteLease::prefill_complete));
+    let (decided, second) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(0), "holder", Some(256))
+    );
+    let second = second.unwrap();
+    second.sent("turn-2");
+    assert_eq!(counted(&workers), [(1, 256), (0, 0)]);
+    (policy, reports, workers, link, second)
+}
+
+#[tokio::test]
+async fn affinity_keeps_its_record_when_a_rank_reused_what_the_grant_counted_on() {
+    let (policy, reports, workers, link, _second) =
+        a_turn_on_the_rank_that_holds_its_prefix().await;
+    // A report of a request nobody granted, and one of the reuse counted on: an engine
+    // may back off a block.
+    reports.reused(&workers[0], "nobody", 0);
+    reports.reused(&workers[0], "turn-2", 1008);
+    // Rank 0 has too much ahead: rank 1 still loads the prefix from the store.
+    link.read(0, [(0, said(0, 8, 5000)), (1, said(10_000, 8, 0))]);
+    assert_eq!(counted(&workers), [(1, 256), (0, 0)]);
+    let (decided, _third) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(1), "hit", Some(256))
+    );
+}
+
+#[tokio::test]
+async fn affinity_corrects_its_record_and_the_charge_when_a_rank_reused_less() {
+    let (policy, reports, workers, link, second) = a_turn_on_the_rank_that_holds_its_prefix().await;
+    // Rank 0 had evicted the prefix, and loaded nothing of it: the request prefills all
+    // 1280 tokens there, which count against the rank until its figures count them.
+    reports.reused(&workers[0], "turn-2", 0);
+    link.read(0, [(0, said(10_000, 8, 0)), (1, said(10_000, 8, 0))]);
+    assert_eq!(counted(&workers), [(1, 1280), (0, 0)]);
+    assert_eq!(
+        policy.board().room(P, Some(0), Instant::now()),
+        open(8720, 7, 1280)
+    );
+    // A report of the same request again changes nothing.
+    reports.reused(&workers[0], "turn-2", 0);
+    link.read(0, [(0, said(0, 8, 5000)), (1, said(10_000, 8, 0))]);
+    assert_eq!(counted(&workers), [(1, 1280), (0, 0)]);
+    // The store's copy is not counted on either: rank 1 would compute the prompt.
+    let (decided, third) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!(
+        (decided.0, decided.1, decided.2),
+        (Some(1), "cold", Some(1280))
+    );
+    drop((second, third));
+    assert_eq!(counted(&workers), [(0, 0), (0, 0)]);
+}
+
+#[tokio::test]
+async fn affinity_forgets_a_removed_worker() {
+    let policy = policy(affine(patient()));
+    let workers = plain(&[P, Q]);
+    let (decided, lease) = pick(&policy, &workers, &tokens(1, 1024)).await;
+    assert_eq!((decided.0, decided.1), (Some(0), "cold"));
+    lease.unwrap().prefill_complete();
+    let (decided, _) = pick(&policy, &workers, &tokens(1, 1024)).await;
+    assert_eq!((decided.0, decided.1), (Some(0), "holder"));
+    policy.remove_worker_by_url(P);
+    // The index keeps nothing of what only P held.
+    let (decided, _) = pick(&policy, &workers, &tokens(1, 1280)).await;
+    assert_eq!((decided.1, decided.2), ("cold", Some(1280)));
+}
+
+#[tokio::test]
+async fn affinity_reuses_nothing_for_a_prompt_it_cannot_name() {
+    let (policy, workers, _link, _first) = held_on_rank_0(patient()).await;
+    // The same prompt with an image, and one that comes as text.
+    let prompt = tokens(1, 1024);
+    for info in [
+        SelectWorkerInfo {
+            tokens: Some(&prompt),
+            carries_media: true,
+            ..Default::default()
+        },
+        SelectWorkerInfo {
+            request_text: Some("twelve bytes"),
+            ..Default::default()
+        },
+    ] {
+        let (selected, decision, lease) = policy.select_tracked(&workers, &info).await;
+        assert_eq!((selected, decision.branch), (Some(0), "cold"));
+        assert_eq!(decision.match_ratio, None);
+        assert_eq!(lease.unwrap().cached_tokens(), None);
+    }
 }

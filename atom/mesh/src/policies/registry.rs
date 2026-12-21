@@ -53,6 +53,8 @@ fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
         agentic.remove_worker_by_url(worker_url);
     } else if let Some(share_cache) = policy.downcast_ref::<ShareCachePolicy>() {
         share_cache.remove_worker_by_url(worker_url);
+    } else if let Some(pull) = policy.downcast_ref::<PullPolicy>() {
+        pull.remove_worker_by_url(worker_url);
     }
 }
 
@@ -96,6 +98,8 @@ impl PolicyRegistry {
             agentic.set_kv_events(provider.clone());
         } else if let Some(share_cache) = policy.downcast_ref::<ShareCachePolicy>() {
             share_cache.set_kv_events(provider.clone());
+        } else if let Some(pull) = policy.downcast_ref::<PullPolicy>() {
+            pull.set_kv_events(provider.clone());
         }
     }
 

@@ -10,7 +10,11 @@
 //! sent no more than it asked for, less what it was sent since: a request counts from
 //! its grant until the rank's figures count it.
 //!
-//! Cache hits play no part: the policy balances what the ranks compute.
+//! Cache hits play no part: the policy balances what the ranks compute. With
+//! `affinity` they do: a rank that has room takes, of the requests waiting, one whose
+//! prefix it holds ([`affinity`]). What a rank then reports it reused of a request
+//! (`--kv-events`, the engine's `ATOM_KV_EVENTS_REUSE`) corrects that record and the
+//! request's charge.
 //!
 //! An instance whose Session does not pull (no `ATOM_PREFILL_PULL`, a Generate call
 //! instead of the Session, a backend that is not ATOM) is bounded by a window instead:
@@ -28,13 +32,14 @@
 //! Register the workers DP-aware (`--dp-aware`), so that each rank is a worker and the
 //! engine takes the rank the router selected.
 
+mod affinity;
 mod board;
 #[cfg(test)]
 mod tests;
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -43,12 +48,15 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
+pub use self::affinity::AffinityConfig;
+use self::affinity::Prefix;
 pub use self::board::{PullBoard, PullLink, RankRoom, Room};
 use super::{
-    get_healthy_worker_indices, normalize_model_key, LoadBalancingPolicy, RouteDecision,
-    RouteLease, RouteTracker, SelectWorkerInfo, NO_HEALTHY_WORKERS, TEXT_BYTES_PER_TOKEN,
+    get_healthy_worker_indices, normalize_model_key, share_cache::chain_hashes,
+    LoadBalancingPolicy, RouteDecision, RouteLease, RouteTracker, SelectWorkerInfo,
+    NO_HEALTHY_WORKERS, TEXT_BYTES_PER_TOKEN,
 };
-use crate::{core::Worker, observability::metrics::MeshMetrics};
+use crate::{core::Worker, kv_index::PrefixMatchProvider, observability::metrics::MeshMetrics};
 
 /// Branch of a selection refused because the queue was full.
 pub const QUEUE_FULL: &str = "queue_full";
@@ -76,6 +84,9 @@ pub struct PullConfig {
     /// waits in the first lane whose length it does not exceed, the longest ones in a
     /// lane of their own. Default: none, one lane.
     pub lanes: Vec<u64>,
+    /// With it, a rank that has room takes a request whose prefix it holds
+    /// (`--pull-affinity`). Default: none, the queue's head goes by room alone.
+    pub affinity: Option<AffinityConfig>,
 }
 
 impl Default for PullConfig {
@@ -85,6 +96,7 @@ impl Default for PullConfig {
             queue_timeout: Duration::from_secs(30),
             fallback_window_tokens: 32768,
             lanes: Vec::new(),
+            affinity: None,
         }
     }
 }
@@ -98,14 +110,31 @@ struct Waiting {
     /// when a grant is made is passed over.
     candidates: Vec<Arc<dyn Worker>>,
     grant: oneshot::Sender<Granted>,
+    /// With affinity: what the prompt may reuse where.
+    prefix: Option<Prefix>,
 }
 
 /// What a waiting request is told when a rank takes it.
 struct Granted {
     index: usize,
     branch: &'static str,
+    /// Prefill tokens the worker is charged: the prompt less what it reuses.
     tokens: usize,
+    /// With affinity: the prompt tokens the worker reuses, and the longest reuse any
+    /// candidate offered.
+    reuse: Option<(usize, usize)>,
     lease: RouteLease,
+}
+
+/// The waiting request to grant next, and where.
+struct Chosen {
+    lane: usize,
+    ticket: u64,
+    /// The worker's position among the request's candidates.
+    position: usize,
+    /// [`PULLED`] or [`WINDOW`].
+    kind: &'static str,
+    branch: &'static str,
 }
 
 /// A granted request on its worker.
@@ -114,6 +143,14 @@ struct Load {
     tokens: usize,
     /// False once the prefill ended: the tokens are released.
     prefilling: bool,
+    /// The reuse the charge counts on.
+    hit: usize,
+    /// The branch that granted it.
+    branch: &'static str,
+    /// The key of the id it was sent under.
+    key: Option<u64>,
+    /// Whether its rank reported what it reused.
+    reported: bool,
 }
 
 /// The waiting requests of one range of prompt lengths.
@@ -139,6 +176,12 @@ struct ModelState {
     /// Where the next choice starts among a request's candidates, so that equal ranks
     /// take turns.
     cursor: usize,
+    /// With affinity: which worker holds which prefix.
+    affinity: Option<affinity::State>,
+    /// The granted requests by the key of the id each was sent under.
+    keys: HashMap<u64, u64>,
+    /// The ranks' reuse reports read so far (`PrefixMatchProvider::reuse_generation`).
+    reuse_generation: u64,
 }
 
 impl ModelState {
@@ -175,7 +218,89 @@ impl ModelState {
         self.prefill_ended(request);
         if let Some(load) = self.loads.remove(&request) {
             load.worker.decrement_load();
+            if let Some(key) = load.key {
+                if self.keys.get(&key) == Some(&request) {
+                    self.keys.remove(&key);
+                }
+            }
         }
+    }
+
+    /// Charges a request that is still prefilling `extra` tokens more. Whether it did.
+    fn raise(&mut self, request: u64, extra: usize, cause: &'static str) -> bool {
+        let Some(load) = self.loads.get_mut(&request) else {
+            return false;
+        };
+        if !load.prefilling || extra == 0 {
+            return false;
+        }
+        load.worker.charge_prefill_tokens(extra);
+        load.tokens += extra;
+        MeshMetrics::record_pull_raised_tokens(cause, extra);
+        true
+    }
+
+    /// The request is sent under the id of `key`.
+    fn sent(&mut self, request: u64, key: u64) {
+        let Some(load) = self.loads.get_mut(&request) else {
+            return;
+        };
+        if load.key.is_none() {
+            load.key = Some(key);
+            self.keys.insert(key, request);
+        }
+    }
+
+    /// Takes in what the ranks reported of the reuse of the requests granted to them.
+    /// The requests charged more for it, each with the tokens added.
+    fn read_reuse(
+        &mut self,
+        reports: Option<&dyn PrefixMatchProvider>,
+        block_tokens: usize,
+    ) -> Vec<(u64, usize)> {
+        let (Some(reports), Some(index)) = (reports, &self.affinity) else {
+            return Vec::new();
+        };
+        let generation = reports.reuse_generation();
+        if generation == self.reuse_generation {
+            return Vec::new();
+        }
+        self.reuse_generation = generation;
+        let workers = index.workers();
+        let reported: Vec<(u64, u32)> = workers.flat_map(|url| reports.take_reuse(url)).collect();
+        let raised = |(key, reused)| self.reused(key, reused as usize, block_tokens);
+        reported.into_iter().filter_map(raised).collect()
+    }
+
+    /// The request sent under the id of `key` reused `reused` prompt tokens. Less than
+    /// its grant counted on: the record of what the workers hold is corrected, and the
+    /// request is charged what it prefills more, which is returned with it.
+    fn reused(&mut self, key: u64, reused: usize, block_tokens: usize) -> Option<(u64, usize)> {
+        let request = self.keys.get(&key).copied();
+        let Some((request, load)) = request.and_then(|r| Some((r, self.loads.get_mut(&r)?))) else {
+            MeshMetrics::record_pull_reuse_report("unknown");
+            return None;
+        };
+        if std::mem::replace(&mut load.reported, true) {
+            return None;
+        }
+        let (hit, branch) = (load.hit, load.branch);
+        // An engine may back off a block from the hit without a miss.
+        let short = reused + block_tokens < hit;
+        if short {
+            load.hit = reused;
+        }
+        let index = self.affinity.as_mut();
+        let stale = index.is_some_and(|index| index.note_reuse(request, reused));
+        let result = match (stale, short) {
+            (true, _) => "stale",
+            (false, true) => "short",
+            (false, false) => "met",
+        };
+        MeshMetrics::record_pull_reuse_report(result);
+        MeshMetrics::record_pull_reuse_tokens(branch, hit, reused);
+        let extra = hit.saturating_sub(reused);
+        (short && self.raise(request, extra, "reuse")).then_some((request, extra))
     }
 }
 
@@ -187,6 +312,9 @@ struct Model {
     config: PullConfig,
     board: Arc<PullBoard>,
     state: Mutex<ModelState>,
+    /// With affinity: what the ranks report on their KV event streams, when the router
+    /// follows them.
+    reports: Option<Arc<dyn PrefixMatchProvider>>,
     me: Weak<Model>,
 }
 
@@ -208,6 +336,18 @@ fn rank(worker: &dyn Worker) -> Option<u32> {
 }
 
 impl Model {
+    /// Takes in the ranks' reuse reports ([`ModelState::read_reuse`]). A request charged
+    /// more counts that much more against its rank too, until the rank's figures count
+    /// it.
+    fn read_reuse(&self, state: &mut ModelState) {
+        let Some(affinity) = &self.config.affinity else {
+            return;
+        };
+        for (request, extra) in state.read_reuse(self.reports.as_deref(), affinity.block_tokens) {
+            self.board.raise(request, extra as u64);
+        }
+    }
+
     /// The room `worker` has for one more request, and the branch that grants it.
     fn room(&self, worker: &dyn Worker, now: Instant) -> (i64, &'static str) {
         match self.board.room(instance(worker), rank(worker), now) {
@@ -255,9 +395,27 @@ impl Model {
         bounds.partition_point(|&bound| bound < tokens as u64)
     }
 
-    /// Grants the head of the lane whose turn it is while a rank has room for it. A
-    /// head waits for a rank of its own candidates; the requests behind it in its lane
-    /// wait for it, and a lane whose head no rank can take passes its turn.
+    /// The head of the lane whose turn it is, if a rank has room for it. A head waits
+    /// for a rank of its own candidates; the requests behind it in its lane wait for
+    /// it, and a lane whose head no rank can take passes its turn.
+    fn in_turn(&self, state: &mut ModelState, now: Instant) -> Option<Chosen> {
+        let turns = state.turns();
+        let ModelState { lanes, cursor, .. } = state;
+        turns.into_iter().find_map(|lane| {
+            let (&ticket, head) = lanes[lane].queue.first_key_value()?;
+            let (position, kind) = self.choose(head, cursor, now)?;
+            Some(Chosen {
+                lane,
+                ticket,
+                position,
+                kind,
+                branch: kind,
+            })
+        })
+    }
+
+    /// Grants waiting requests while a rank has room for the one whose turn it is:
+    /// [`Self::in_turn`], or with affinity [`Self::by_cost`].
     fn pump(&self) {
         let Some(me) = self.me.upgrade() else {
             return;
@@ -268,51 +426,78 @@ impl Model {
         let mut left = Vec::new();
         {
             let mut state = self.state.lock();
+            self.read_reuse(&mut state);
             loop {
-                let turns = state.turns();
-                let ModelState { lanes, cursor, .. } = &mut *state;
-                let chosen = turns.into_iter().find_map(|lane| {
-                    let (&ticket, head) = lanes[lane].queue.first_key_value()?;
-                    let (position, branch) = self.choose(head, cursor, now)?;
-                    Some((lane, ticket, position, branch))
-                });
-                let Some((lane, ticket, position, branch)) = chosen else {
+                let chosen = match &self.config.affinity {
+                    Some(config) => self.by_cost(&mut state, config, now),
+                    None => self.in_turn(&mut state, now),
+                };
+                let Some(chosen) = chosen else {
                     break;
                 };
-                let Some(waiting) = lanes[lane].queue.remove(&ticket) else {
+                let Some(waiting) = state.lanes[chosen.lane].queue.remove(&chosen.ticket) else {
                     break;
                 };
-                // A request without tokens still takes a turn.
-                state.clock = state.lanes[lane].served;
-                state.lanes[lane].served += waiting.tokens.max(1) as u64;
                 state.waiting -= 1;
-                let worker = &waiting.candidates[position];
                 let request = state.next_request;
                 state.next_request += 1;
-                // Counted before the next head is looked at.
+                // With affinity the worker is charged what it does not reuse, and the
+                // index counts the prefix as being prefilled there.
+                let placed = state
+                    .affinity
+                    .as_mut()
+                    .filter(|_| waiting.prefix.is_some())
+                    .map(|index| index.place(request, &waiting, chosen.position));
+                let reuse = placed.map(|placed| (placed.hit, placed.longest));
+                let hit = placed.map_or(0, |placed| placed.hit);
+                let tokens = waiting.tokens.saturating_sub(hit);
+                let root = waiting
+                    .prefix
+                    .as_ref()
+                    .and_then(|p| p.chain.first().copied());
+                if let (Some(config), Some(root)) = (&self.config.affinity, root) {
+                    // Those of its prefix may now be best where it went.
+                    affinity::ask_again(&mut state, root, config.scan);
+                }
+                // A request without tokens still takes a turn.
+                state.clock = state.lanes[chosen.lane].served;
+                state.lanes[chosen.lane].served += tokens.max(1) as u64;
+                let worker = &waiting.candidates[chosen.position];
+                // Counted before the next request is looked at.
                 self.board.grant(
                     request,
                     instance(worker.as_ref()),
                     rank(worker.as_ref()),
-                    waiting.tokens as u64,
+                    tokens as u64,
                 );
                 worker.increment_load();
-                if waiting.tokens > 0 {
-                    worker.charge_prefill_tokens(waiting.tokens);
+                if tokens > 0 {
+                    worker.charge_prefill_tokens(tokens);
                 }
                 worker.increment_processed();
                 let load = Load {
                     worker: worker.clone(),
-                    tokens: waiting.tokens,
+                    tokens,
                     prefilling: true,
+                    hit,
+                    branch: chosen.branch,
+                    key: None,
+                    reported: false,
                 };
                 state.loads.insert(request, load);
-                MeshMetrics::record_pull_wait(branch, now.saturating_duration_since(waiting.since));
+                let waited = now.saturating_duration_since(waiting.since);
+                MeshMetrics::record_pull_wait(chosen.kind, waited);
+                let mut lease = RouteLease::new(me.clone(), request).counting_load();
+                // A rank that pulls counts a request by the reuse expected of it.
+                if hit > 0 && chosen.kind == PULLED {
+                    lease = lease.with_cached_tokens(hit.min(u32::MAX as usize) as u32);
+                }
                 let granted = Granted {
-                    index: position,
-                    branch,
-                    tokens: waiting.tokens,
-                    lease: RouteLease::new(me.clone(), request).counting_load(),
+                    index: chosen.position,
+                    branch: chosen.branch,
+                    tokens,
+                    reuse,
+                    lease,
                 };
                 if let Err(granted) = waiting.grant.send(granted) {
                     left.push(granted);
@@ -335,6 +520,7 @@ impl Model {
         &self,
         tokens: usize,
         candidates: Vec<Arc<dyn Worker>>,
+        prefix: Option<Prefix>,
     ) -> Option<(usize, u64, oneshot::Receiver<Granted>)> {
         let (grant, granted) = oneshot::channel();
         let lane = self.lane(tokens);
@@ -355,6 +541,7 @@ impl Model {
             since: Instant::now(),
             candidates,
             grant,
+            prefix,
         };
         into.queue.insert(ticket, waiting);
         Some((lane, ticket, granted))
@@ -365,6 +552,27 @@ impl Model {
         let oldest = self.state.lock().oldest();
         if oldest == Some(ticket) {
             self.pump();
+        }
+    }
+
+    /// Whether the request `ticket` of `lane` is among those affinity looks at.
+    fn looked_at(&self, lane: usize, ticket: u64) -> bool {
+        let Some(config) = &self.config.affinity else {
+            return false;
+        };
+        let state = self.state.lock();
+        let before = state.lanes[lane].queue.range(..ticket);
+        before.take(config.scan).count() < config.scan
+    }
+
+    /// What the waiting request's candidates hold of its prompt by their KV events now.
+    fn set_device(&self, lane: usize, ticket: u64, device: Vec<Option<u32>>) {
+        let mut state = self.state.lock();
+        let waiting = state.lanes[lane].queue.get_mut(&ticket);
+        if let Some(prefix) = waiting.and_then(|waiting| waiting.prefix.as_mut()) {
+            if prefix.device.as_ref() != Some(&device) {
+                *prefix = Prefix::new(prefix.chain.clone(), Some(device));
+            }
         }
     }
 
@@ -403,18 +611,40 @@ impl Drop for Withdraw<'_> {
 
 impl RouteTracker for Model {
     fn prefill_complete(&self, request: u64) {
-        self.state.lock().prefill_ended(request);
+        {
+            let mut state = self.state.lock();
+            self.read_reuse(&mut state);
+            if let Some(index) = &mut state.affinity {
+                index.prefill_complete(request);
+            }
+            state.prefill_ended(request);
+        }
         self.board.settle(request);
         self.pump();
     }
 
     fn released(&self, request: u64) {
-        self.state.lock().leave(request);
+        {
+            let mut state = self.state.lock();
+            self.read_reuse(&mut state);
+            // The index hands what the request left unfinished to the requests that
+            // waited for it on its rank, which compute it: each is charged what it
+            // inherits.
+            let index = state.affinity.as_mut();
+            let debts = index.map_or_else(Vec::new, |index| index.release(request));
+            state.leave(request);
+            for debt in debts {
+                if state.raise(debt.request, debt.extra, "inherited") {
+                    self.board.raise(debt.request, debt.extra as u64);
+                }
+            }
+        }
         self.board.release(request);
         self.pump();
     }
 
     fn sent(&self, request: u64, key: u64) {
+        self.state.lock().sent(request, key);
         self.board.sent(request, key);
     }
 }
@@ -425,6 +655,8 @@ pub struct PullPolicy {
     config: PullConfig,
     board: Arc<PullBoard>,
     models: Arc<DashMap<String, Arc<Model>>>,
+    /// With affinity and `--kv-events`: each worker's device cache.
+    kv_events: OnceLock<Arc<dyn PrefixMatchProvider>>,
 }
 
 impl PullPolicy {
@@ -452,6 +684,22 @@ impl PullPolicy {
             config,
             board,
             models,
+            kv_events: OnceLock::new(),
+        }
+    }
+
+    /// Takes each worker's device cache from the KV event index from now on, for
+    /// affinity.
+    pub(crate) fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
+        let _ = self.kv_events.set(provider);
+    }
+
+    /// Forgets a removed worker in every model's prefix index.
+    pub(crate) fn remove_worker_by_url(&self, url: &str) {
+        for model in self.models.iter() {
+            if let Some(index) = &mut model.state.lock().affinity {
+                index.remove_worker(url);
+            }
         }
     }
 
@@ -470,6 +718,15 @@ impl PullPolicy {
             .or_insert_with(|| {
                 let bounds = self.config.lanes.iter().map(u64::to_string);
                 let lanes: Vec<String> = bounds.chain(["inf".to_string()]).collect();
+                let reports = self.kv_events.get().cloned();
+                if self.config.affinity.is_some() && reports.is_none() {
+                    tracing::warn!(
+                        model = key,
+                        "pull: affinity without --kv-events counts on the router's own \
+                         record alone: a prefix a rank evicted, or the store dropped, \
+                         still counts as reused there"
+                    );
+                }
                 Arc::new_cyclic(|me| Model {
                     name: key.to_string(),
                     config: self.config.clone(),
@@ -482,8 +739,12 @@ impl PullPolicy {
                         loads: HashMap::new(),
                         next_request: 0,
                         cursor: 0,
+                        affinity: self.config.affinity.as_ref().map(affinity::State::new),
+                        keys: HashMap::new(),
+                        reuse_generation: 0,
                     }),
                     lanes,
+                    reports: reports.filter(|_| self.config.affinity.is_some()),
                     me: me.clone(),
                 })
             })
@@ -525,8 +786,23 @@ impl LoadBalancingPolicy for PullPolicy {
             (None, Some(text)) => text.len() / TEXT_BYTES_PER_TOKEN,
             (None, None) => 0,
         };
+        // With affinity, what names the prompt's prefix: its tokens, unless it carries
+        // media, which an engine keys its blocks by.
+        let affinity = self.config.affinity.as_ref();
+        let matchable = info.tokens.filter(|tokens| !tokens.is_empty());
+        let matchable = matchable.filter(|_| affinity.is_some() && !info.carries_media);
+        let provider = self.kv_events.get().zip(matchable);
+        let prefix = affinity.map(|affinity| {
+            let chain = matchable.map_or_else(
+                || Arc::from([]),
+                |tokens| chain_hashes(tokens, affinity.block_tokens),
+            );
+            let device = provider.map(|(provider, tokens)| provider.match_workers(tokens, workers));
+            Prefix::new(chain, device)
+        });
         let model = self.model(workers[healthy[0]].as_ref());
-        let Some((lane, ticket, mut granted)) = model.enqueue(tokens, workers.to_vec()) else {
+        let queued = model.enqueue(tokens, workers.to_vec(), prefix);
+        let Some((lane, ticket, mut granted)) = queued else {
             return (None, RouteDecision::branch(QUEUE_FULL), None);
         };
         let _withdraw = Withdraw {
@@ -548,13 +824,29 @@ impl LoadBalancingPolicy for PullPolicy {
                     granted.close();
                     break granted.try_recv().ok();
                 }
-                _ = tick.tick() => model.tick(ticket),
+                _ = tick.tick() => {
+                    // The device caches change while it waits.
+                    if let Some((provider, tokens)) = provider {
+                        if model.looked_at(lane, ticket) {
+                            let device = provider.match_workers(tokens, workers);
+                            model.set_device(lane, ticket, device);
+                        }
+                    }
+                    model.tick(ticket);
+                }
             }
         };
         let Some(taken) = taken else {
             return (None, RouteDecision::branch(QUEUE_TIMEOUT), None);
         };
+        if let Some((provider, tokens)) = provider {
+            provider.on_routed(tokens, workers[taken.index].as_ref());
+        }
+        let ratio = |reused: usize| reused as f64 / tokens.max(1) as f64;
+        let reuse = taken.reuse.filter(|_| matchable.is_some());
         let decision = RouteDecision {
+            match_ratio: reuse.map(|(_, longest)| ratio(longest)),
+            estimated_hit_ratio: reuse.map(|(hit, _)| ratio(hit)),
             prefill_tokens: Some(taken.tokens),
             ..RouteDecision::branch(taken.branch)
         };

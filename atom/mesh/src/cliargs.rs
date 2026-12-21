@@ -3,8 +3,8 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
-        RoutingMode, ShareCacheBacklog, TokenizerCacheConfig,
+        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PullAffinity, RetryConfig,
+        RouterConfig, RoutingMode, ShareCacheBacklog, TokenizerCacheConfig,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -320,6 +320,28 @@ pub struct CliArgs {
     /// equally, so a long prompt does not hold up the short ones behind it
     #[arg(long, value_delimiter = ',', help_heading = "Routing Policy")]
     pub pull_lanes: Vec<u64>,
+
+    /// The pull policy grants a rank that has room a waiting request whose prefix the
+    /// rank holds, rather than the queue's head: each request goes where its prefill
+    /// would end soonest, by the reuse share_cache counts (its --share-cache-store-*
+    /// flags describe the store here too)
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub pull_affinity: bool,
+
+    /// With --pull-affinity: what a prompt token loaded from the store costs, in
+    /// prompt tokens computed
+    #[arg(long, default_value_t = 0.2, help_heading = "Routing Policy")]
+    pub pull_load_cost: f64,
+
+    /// With --pull-affinity: the waiting requests looked at for a grant, the oldest
+    /// of each lane
+    #[arg(long, default_value_t = 64, help_heading = "Routing Policy")]
+    pub pull_scan: usize,
+
+    /// With --pull-affinity: how long a request waits for the rank it is best on
+    /// before it goes to any rank with room, in milliseconds
+    #[arg(long, default_value_t = 1000, help_heading = "Routing Policy")]
+    pub pull_affinity_max_wait_ms: u64,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -708,6 +730,15 @@ impl CliArgs {
                 queue_timeout_ms: self.pull_queue_timeout_ms,
                 fallback_window_tokens: self.pull_fallback_window_tokens,
                 lanes: self.pull_lanes.clone(),
+                affinity: self.pull_affinity.then(|| {
+                    Box::new(PullAffinity {
+                        load_cost: self.pull_load_cost,
+                        scan: self.pull_scan,
+                        max_wait_ms: self.pull_affinity_max_wait_ms,
+                        store_chunk_tokens: self.share_cache_store_chunk_tokens,
+                        store_min_load_tokens: self.share_cache_store_min_load_tokens,
+                    })
+                }),
             },
             _ => PolicyConfig::RoundRobin,
         }
@@ -1351,7 +1382,9 @@ mod tests {
     fn cli_accepts_pull_with_its_queue() {
         let flags = "atomesh --pd-disaggregation --prefill-policy pull \
                      --pull-queue-size 64 --pull-queue-timeout-ms 500 \
-                     --pull-fallback-window-tokens 8192 --pull-lanes 16384,65536";
+                     --pull-fallback-window-tokens 8192 --pull-lanes 16384,65536 \
+                     --pull-affinity --pull-load-cost 0.5 --pull-scan 16 \
+                     --pull-affinity-max-wait-ms 250 --share-cache-store-chunk-tokens 128";
         let cli = Cli::try_parse_from(flags.split_whitespace());
         let args = cli.expect("pull is a prefill policy").router_args;
         let expected = PolicyConfig::Pull {
@@ -1359,6 +1392,13 @@ mod tests {
             queue_timeout_ms: 500,
             fallback_window_tokens: 8192,
             lanes: vec![16384, 65536],
+            affinity: Some(Box::new(PullAffinity {
+                load_cost: 0.5,
+                scan: 16,
+                max_wait_ms: 250,
+                store_chunk_tokens: 128,
+                store_min_load_tokens: 512,
+            })),
         };
         let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
         assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
@@ -1376,6 +1416,17 @@ mod tests {
             default_config.fallback_window_tokens
         );
         assert_eq!(defaults.pull_lanes, default_config.lanes);
+        assert!(!defaults.pull_affinity && default_config.affinity.is_none());
+        let affinity = crate::policies::AffinityConfig::default();
+        assert_eq!(
+            defaults.pull_load_cost * 1000.0,
+            affinity.load_cost_permille as f64
+        );
+        assert_eq!(defaults.pull_scan, affinity.scan);
+        assert_eq!(
+            u128::from(defaults.pull_affinity_max_wait_ms),
+            affinity.max_wait.as_millis()
+        );
     }
 }
 
@@ -1408,6 +1459,10 @@ impl Default for CliArgs {
             pull_queue_timeout_ms: 30_000,
             pull_fallback_window_tokens: 32_768,
             pull_lanes: Vec::new(),
+            pull_affinity: false,
+            pull_load_cost: 0.2,
+            pull_scan: 64,
+            pull_affinity_max_wait_ms: 1000,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,

@@ -392,6 +392,8 @@ impl Default for TokenizerCacheConfig {
 }
 
 /// Routing mode configuration
+// One per router, built at startup: its size costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum RoutingMode {
@@ -499,6 +501,31 @@ impl RoutingMode {
         };
         Duration::from_secs(secs)
     }
+}
+
+/// How `pull` gives a rank the waiting requests whose prefix it holds
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullAffinity {
+    /// What a prompt token loaded from the store costs, in prompt tokens computed
+    /// (default: 0.2)
+    #[serde(default = "default_pull_load_cost")]
+    pub load_cost: f64,
+    /// The waiting requests looked at for a grant, the oldest of each lane
+    /// (default: 64)
+    #[serde(default = "default_pull_scan")]
+    pub scan: usize,
+    /// How long a request waits for the rank it is best on, in milliseconds
+    /// (default: 1000)
+    #[serde(default = "default_pull_affinity_max_wait_ms")]
+    pub max_wait_ms: u64,
+    /// Tokens per chunk of the store the workers share; 0 when they share none
+    /// (default: 256)
+    #[serde(default = "default_share_cache_store_chunk_tokens")]
+    pub store_chunk_tokens: usize,
+    /// Fewest tokens an engine loads from the store rather than recomputes
+    /// (default: 512)
+    #[serde(default = "default_share_cache_store_min_load_tokens")]
+    pub store_min_load_tokens: usize,
 }
 
 /// Policy configuration for routing
@@ -621,6 +648,10 @@ pub enum PolicyConfig {
         /// which share the tokens granted equally (default: none, one lane)
         #[serde(default)]
         lanes: Vec<u64>,
+        /// A rank that has room takes a waiting request whose prefix it holds, each
+        /// request going where its prefill would end soonest (default: none, off)
+        #[serde(default)]
+        affinity: Option<Box<PullAffinity>>,
     },
 }
 
@@ -636,6 +667,20 @@ fn default_pull_queue_timeout_ms() -> u64 {
 
 fn default_pull_fallback_window_tokens() -> u64 {
     crate::policies::PullConfig::default().fallback_window_tokens
+}
+
+fn default_pull_load_cost() -> f64 {
+    crate::policies::AffinityConfig::default().load_cost_permille as f64 / 1000.0
+}
+
+fn default_pull_scan() -> usize {
+    crate::policies::AffinityConfig::default().scan
+}
+
+fn default_pull_affinity_max_wait_ms() -> u64 {
+    crate::policies::AffinityConfig::default()
+        .max_wait
+        .as_millis() as u64
 }
 
 fn default_share_cache_store_chunk_tokens() -> usize {

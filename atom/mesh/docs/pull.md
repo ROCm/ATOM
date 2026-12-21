@@ -8,7 +8,8 @@ of the workers then; a request placed on a rank that turns out slow waits there
 while another rank idles.
 
 Cache hits play no part in the choice: `pull` balances what the prefill ranks
-compute.
+compute. With [`--pull-affinity`](#affinity) they do: a rank that has room
+takes a request whose prefix it holds.
 
 ```text
 request -> queue (per model, first in first out; one lane per prompt length with --pull-lanes)
@@ -65,6 +66,67 @@ A lane with no request waiting is owed nothing for that time: it starts again
 from where the lane last granted stood. A lane whose head no worker can take
 passes its turn.
 
+## Affinity
+
+Without it, a session's next turn goes to whichever rank has the most room, and
+that rank loads the prefix from the store the workers share, or computes it
+again. `--pull-affinity` keeps the late binding and gives every waiting request
+the rank where its prefill would end soonest:
+
+```text
+cost(request, rank) = ahead(rank) + (prompt_tokens - hit) + load_cost * loaded
+
+ahead  = the prefill the rank has not computed: what it said (backlog_tokens),
+         what was granted to it since, and what the requests before this one
+         wait to bring it
+hit    = the prompt tokens the rank reuses: the prefix it holds or is still
+         prefilling, plus what it loads of the rest from the store
+loaded = of hit, the tokens it loads; one costs --pull-load-cost (0.2) of a
+         token computed
+```
+
+`hit` and `loaded` are those of [`share_cache`](share_cache.md): the router's
+own record of the requests it granted, as chained hashes of 16-token blocks,
+with each worker's device cache from `--kv-events` when the router follows
+them, and the store described by `--share-cache-store-chunk-tokens` and
+`--share-cache-store-min-load-tokens`. Of equal ranks, the one that holds the
+prefix, then the one with the most room.
+
+At each grant the router looks at the oldest `--pull-scan` (64) requests of
+each lane, in two passes: first those whose best rank holds their prefix, then
+the others. A request with no prefix anywhere loses nothing by waiting a little
+longer; one moved off its prefix loads or computes it again.
+
+| The request's best rank | What happens | Branch |
+| --- | --- | --- |
+| Holds its prefix and has room | Granted there. | `holder` |
+| Is another rank, which reuses part of it (its own cache, or a load from the store): the holder has too much ahead | Granted there, if it has room. | `hit` |
+| Reuses nothing: no worker holds any of the prompt, or no store has it and the holder has too much ahead | Granted there, if it has room. | `cold` |
+| Has no room | It stays in the queue and counts in that rank's `ahead` for the requests behind it, which go to another rank once enough waits for this one. | |
+| Has had no room for `--pull-affinity-max-wait-ms` (1000) | Granted to the rank with the most room, as without affinity. | `overdue` |
+
+The worker is charged the tokens it does not reuse, and a rank that pulls is
+sent the reuse expected of it (`est_cached_tokens`), by which it counts the
+request until it has scheduled it. A request that leaves before its prefill
+ends takes its prefix out of the record: a request that waited for that prefix
+on the same rank is charged it.
+
+Run it with `--kv-events`. The router's own record cannot tell that a rank
+evicted a prefix or that the store no longer has it; the ranks' KV events can:
+
+| On each prefill instance | The router then |
+| --- | --- |
+| `ATOM_KV_EVENTS_ENABLE=1` | Takes each rank's device cache from its KV events, and keeps its own record for the prefixes still being prefilled. |
+| `ATOM_KV_EVENTS_REUSE=1` | Reads what each request reused when its prefill started. Less than its grant counted on: the rank's finished record and the store's copy past the actual reuse are dropped, and the request is charged the difference (`mesh_pull_raised_tokens_total{cause="reuse"}`). |
+
+`mesh_pull_reuse_tokens_total{branch,kind}` sets the reuse the grants counted
+on (`estimated`) against what the ranks reported (`actual`), by branch, and
+`mesh_pull_reuse_reports_total{result}` counts the reports. Without
+`--kv-events` the router warns once per model and counts on its record alone.
+
+With `--pull-lanes`, the lanes are looked at in their turn, and a lane moves up
+by the tokens its request is charged.
+
 ## A worker that does not pull
 
 A worker whose instance has no Session that pulls is bounded by a window
@@ -82,6 +144,10 @@ Session opens with it.
 | `--pull-queue-timeout-ms` | 30000 | How long a request may wait. Past it, `503 queue_timeout`. |
 | `--pull-fallback-window-tokens` | 32768 | Prefill tokens in flight on a worker that does not pull. |
 | `--pull-lanes` | none (one lane) | Prompt lengths in tokens, increasing, that split the queue into [lanes](#lanes). `--pull-queue-size` bounds the lanes together. |
+| `--pull-affinity` | off | A rank that has room takes a request whose prefix it holds: [affinity](#affinity). |
+| `--pull-load-cost` | 0.2 | With affinity: what a prompt token loaded from the store costs, in tokens computed. 0 counts a load as free, as `share_cache` does. |
+| `--pull-scan` | 64 | With affinity: the waiting requests looked at for a grant, the oldest of each lane. |
+| `--pull-affinity-max-wait-ms` | 1000 | With affinity: how long a request waits for the rank it is best on. |
 
 The router does not retry either answer: the request would queue again behind
 those that came since. A client that goes away while its request waits frees
