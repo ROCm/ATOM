@@ -260,6 +260,25 @@ strict_engine_config = (sys.argv[10] if len(sys.argv) > 10 else "0") == "1"
 os.makedirs(hidden_dir, exist_ok=True)
 
 # ---- Extract weights from checkpoint (CPU only, before engine) ----
+from transformers import PretrainedConfig
+
+raw, _ = PretrainedConfig.get_config_dict(model_path)
+model_types = (raw.get("model_type"), (raw.get("text_config") or {}).get("model_type"))
+if any(t in ("deepseek_v41", "deepseek_v41_text") for t in model_types):
+    raise ValueError(
+        "The native V4.1 ATOM teacher cannot export per-token hidden states: "
+        "distillation requires auxiliary taps and the hc_head-reduced [T, D] "
+        "vector before final normalization."
+    )
+if "deepseek_v4" in model_types and not os.path.isdir(model_path):
+    from huggingface_hub import snapshot_download
+
+    # Use one immutable snapshot for the engine, tokenizer, and teacher weights.
+    model_path = snapshot_download(
+        model_path, revision=raw["_commit_hash"], ignore_patterns=["original/*"],
+        allow_patterns=["*.safetensors", "*.json", "*.py", "*.model", "*.txt",
+                        "*.tiktoken", "*.jinja", "*.spm", "*.vocab", "*.bpe"],
+    )
 hf_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 hf_text = getattr(hf_config, "text_config", hf_config)
 num_layers = hf_text.num_hidden_layers
@@ -271,24 +290,8 @@ st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
 
 lm_head_weight = embed_weight = norm_weight = None
 if getattr(hf_text, "model_type", None) == "deepseek_v4":
-    from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
-    from safetensors import safe_open
-
-    def read_native_weights():
-        root = local_model_dir(model_path)
-        weight_map = safetensors_weight_map(root)
-        names = ("head.weight", "embed.weight", "norm.weight")
-        if not any(name in weight_map for name in names):
-            return None, None, None  # HF-named checkpoint; use the existing loader.
-        weights = []
-        for name in names:
-            if name not in weight_map:
-                raise ValueError(f"Native V4 teacher checkpoint {model_path} is missing {name}")
-            with safe_open(os.path.join(root, weight_map[name]), framework="pt", device="cpu") as shard:
-                weights.append(shard.get_tensor(name))
-        return weights
-
-    lm_head_weight, embed_weight, norm_weight = read_native_weights()
+    from atomrl.engine.inference.teacher_weights import load_native_v4_weights
+    lm_head_weight, embed_weight, norm_weight = load_native_v4_weights(model_path)
 
 for sf in st_files:
     if all(w is not None for w in (lm_head_weight, embed_weight, norm_weight)):
@@ -336,6 +339,12 @@ engine_kwargs = dict(
 )
 for k, v in atom_extra.items():
     engine_kwargs[k] = v
+
+if "deepseek_v4" in model_types:
+    from atomrl.engine.inference.atom_teacher_engine import _require_single_step_prefill
+    engine_kwargs.setdefault("enable_chunked_prefill", False)
+    engine_kwargs.setdefault("enable_prefix_caching", False)
+    _require_single_step_prefill(engine_kwargs, max_seq)
 
 if strict_engine_config:
     from dataclasses import fields as _dc_fields

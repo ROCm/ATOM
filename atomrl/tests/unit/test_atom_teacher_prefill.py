@@ -35,6 +35,7 @@ from atomrl.transfer.mooncake_config import MooncakeConfig
 def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
     from safetensors.torch import save_file
 
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
     native = ("head.weight", "embed.weight", "norm.weight")
     hf = ("lm_head.weight", "model.embed_tokens.weight", "model.norm.weight")
     expected = [torch.full((2, 3), 2.0), torch.full((2, 3), 3.0), torch.ones(3)]
@@ -93,6 +94,41 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout):
     for actual, reference in zip((head, embed, norm["weight"]), expected):
         torch.testing.assert_close(actual, reference)
     assert norm["eps"] == 1e-6
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"model_type": "deepseek_v41"},
+        {"model_type": "wrapper", "text_config": {"model_type": "deepseek_v41_text"}},
+    ],
+)
+def test_v41_teacher_refuses_before_loading_weights(tmp_path, config):
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition(
+        "# ---- Create AsyncLLMEngine"
+    )
+    assert marker
+    output = tmp_path / "weights"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            startup,
+            "-",
+            "-",
+            str(tmp_path),
+            "1",
+            str(output),
+            "1",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode != 0 and "hc_head-reduced [T, D]" in proc.stderr
+    assert not list(output.glob("*.pt"))
 
 
 _SINGLE_STEP = {
@@ -180,8 +216,13 @@ def test_worker_script_delegates_the_strict_checks_and_stays_prefill_only():
     configured_only = script[
         script.index("\nif aux_layer_ids_arg:\n    from atomrl.transfer") :
     ]
-    assert 'mooncake_config["host_buffer_size"] = calculate_eagle3_buffer_size(' in (
-        configured_only[: configured_only.index("\nengine.configure_hidden_states(")]
+    assert (
+        'mooncake_config["host_buffer_size"] = calculate_eagle3_buffer_size('
+        in (
+            configured_only[
+                : configured_only.index("\nengine.configure_hidden_states(")
+            ]
+        )
     )
 
 

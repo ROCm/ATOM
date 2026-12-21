@@ -50,6 +50,10 @@ def _runner(rollout, model=None, rank=0):
     runner.model = torch.nn.Module() if model is None else model
     runner.device = torch.device("cpu")
     runner.gpu_forward_metrics = None
+    runner.config = types.SimpleNamespace(
+        prefill_context_parallel_size=1, enable_tbo=False
+    )
+    runner.prefill_token_graphs = lambda: False
     return runner
 
 
@@ -152,6 +156,185 @@ def _layer_stack(layer_type, num_layers):
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList(layer_type(i) for i in range(num_layers))
     return model
+
+
+def test_hook_export_bypasses_warm_bytecode_only_for_extraction(
+    load, export, monkeypatch
+):
+    decorators = load("atom.utils.decorators")
+
+    monkeypatch.setattr(decorators, "init_backend", lambda config: "eager")
+
+    @decorators.support_torch_compile(dynamic_arg_dims={"rows": 0})
+    class Backbone(torch.nn.Module):
+        def __init__(self, atom_config):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.ReLU()])
+
+        def forward(self, rows):
+            return self.layers[0](rows)
+
+    config = types.SimpleNamespace(
+        compilation_config=decorators.CompilationConfig(level=3, use_cudagraph=False)
+    )
+    backbone = Backbone(atom_config=config)
+
+    class Model(torch.nn.Module):
+        prefill_for_hidden_state_export = load(
+            "atom.models.deepseek_v4"
+        ).DeepseekV4ForCausalLM.prefill_for_hidden_state_export
+
+        def export_last_hidden_states(self, rows):
+            return rows
+
+        def forward(self, input_ids, positions):
+            return self.model(input_ids[:, None].float())
+
+    model = Model()
+    model.model = backbone
+    ids = torch.arange(3)
+    assert model(ids, ids).shape == (3, 1)
+    assert len(backbone.compiled_codes) == 1
+    runner, writes = export(model, [0])
+    runner.forward(_batch())
+    for write in writes:
+        torch.testing.assert_close(
+            write["hidden_states"], write["input_ids"][:, None].float()
+        )
+    assert not backbone.do_not_compile
+    assert not runner._hook_capture_enabled
+
+    def fail(_module, _inputs):
+        raise RuntimeError("injected layer failure")
+
+    backbone.layers[0].register_forward_pre_hook(fail)
+    with pytest.raises(RuntimeError, match="injected layer failure"):
+        runner.forward(_batch())
+    assert not backbone.do_not_compile
+    assert not runner._hook_capture_enabled
+    assert model(ids, ids).shape == (3, 1)
+
+
+@pytest.mark.parametrize(
+    ("tbo", "pcp", "graph"), [(True, 1, False), (False, 2, False), (False, 1, True)]
+)
+def test_v4_capture_checks_prefill_before_store(rollout, monkeypatch, tbo, pcp, graph):
+    class Model(torch.nn.Module):
+        def prefill_for_hidden_state_export(self, forward_model, ids, pos):
+            raise AssertionError("not reached")
+
+    runner = _runner(rollout, Model())
+    runner.config.enable_tbo = tbo
+    runner.config.prefill_context_parallel_size = pcp
+    runner.prefill_token_graphs = lambda: graph
+    monkeypatch.setattr(
+        runner, "_build_hidden_state_store", lambda _: pytest.fail("unexpected store")
+    )
+    with pytest.raises(ValueError, match="Native V4 teacher export"):
+        runner.configure_hidden_states([0], {})
+
+
+@pytest.mark.parametrize("wrapper_kind", ["native", "mono", "level1"])
+def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
+    load, export, wrapper_kind
+):
+    v4 = load("atom.models.deepseek_v4")
+
+    class Head(torch.nn.Module):
+        def hc_head(self, stack, fn, scale, base):
+            assert (fn, scale, base) == (1, 2, 3)
+            return stack[:, 0] + 2 * stack[:, 1]
+
+    class Model(v4.DeepseekV4ForCausalLM):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+            self.model.head = Head()
+            self.model.hc_head_fn, self.model.hc_head_scale, self.model.hc_head_base = (
+                1,
+                2,
+                3,
+            )
+
+        def forward(self, input_ids, positions):
+            rows = self.model.layers[0](input_ids[:, None].float())
+            return torch.stack((rows, rows + 7), dim=1)
+
+    model = Model()
+    if wrapper_kind == "mono":
+        wrapper = load("atom.models.deepseek_v4.mono.dispatch").MonoDecodeModel
+        session = types.SimpleNamespace(
+            builder=types.SimpleNamespace(prepare_mono=lambda: None),
+            adapter=None,
+            engine=types.SimpleNamespace(
+                _capture_selected=None, abort_step=lambda: None
+            ),
+        )
+        model = wrapper(model, session)
+    elif wrapper_kind == "level1":
+        model = torch.compile(model, backend="eager")
+    runner, writes = export(model, [0])
+    native = runner.forward(_batch())
+    assert native.shape == (5, 2, 1)
+    for write in writes:
+        rows = write["input_ids"][:, None].float()
+        torch.testing.assert_close(write["hidden_states"], rows)
+        torch.testing.assert_close(write["last_hidden_states"], rows * 3 + 14)
+
+
+def test_v4_layer_tap_forwards_shuffled_layout_to_native_post(load):
+    v4 = load("atom.models.deepseek_v4")
+    block = object.__new__(v4.Block)
+    torch.nn.Module.__init__(block)
+    residual = torch.arange(24.0).reshape(3, 2, 4)
+
+    def post(out, x, res, weights, comb, *, res_preshuffle=False):
+        assert res_preshuffle
+        out.copy_(res)
+
+    block._mhc_post = post
+    state = v4.HCState(
+        residual,
+        torch.ones(3, 2),
+        torch.eye(2).expand(3, -1, -1),
+        residual[:, 0],
+        res_preshuffle=True,
+    )
+    torch.testing.assert_close(block.aux_hidden_state(state), residual.mean(dim=1))
+
+
+def test_v4_export_reconstructs_the_post_ffn_residual(load, export):
+    v4 = load("atom.models.deepseek_v4")
+
+    class TappedBlock(v4.Block):
+        def __init__(self, _idx):
+            torch.nn.Module.__init__(self)
+            self._mhc_post = None  # Use the block's reference post operator on CPU.
+
+        def forward(self, rows):
+            residual = torch.stack((rows, rows + 4), dim=1)
+            post = rows.new_tensor([1, 3]).expand(len(rows), -1)
+            comb = torch.eye(2).expand(len(rows), -1, -1)
+            return v4.HCState(residual, post, comb, rows + 1)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _layer_stack(TappedBlock, 1)
+
+        def forward(self, input_ids, positions):
+            rows = input_ids[:, None].float()
+            self.model.layers[0](rows)
+            return rows
+
+    runner, writes = export(Model(), [0])
+    runner.forward(_batch())
+    assert len(writes) == 2
+    for write in writes:
+        rows = write["input_ids"][:, None].float()
+        torch.testing.assert_close(write["hidden_states"], 3 * rows + 4)
+        torch.testing.assert_close(write["last_hidden_states"], rows)
 
 
 def _k3_model(load):
@@ -292,3 +475,24 @@ def test_forward_that_leaves_a_tapped_layer_uncaptured_is_refused(load, export):
     with pytest.raises(RuntimeError, match=r"no hidden state from layers \[0\]"):
         runner.forward(_batch())
     assert puts == []
+
+
+def test_dspark_and_rollout_read_the_same_v4_block_output(load, rollout):
+    proposer = load("atom.spec_decode.dspark_proposer").DSparkProposer
+    v4 = load("atom.models.deepseek_v4")
+    block = object.__new__(v4.Block)
+    torch.nn.Module.__init__(block)
+    block._mhc_post = None
+    rows = torch.arange(6.0).view(3, 2)
+    state = v4.HCState(
+        torch.stack((rows, rows + 4), dim=1),
+        rows.new_tensor([1, 3]).expand(3, -1),
+        torch.eye(2).expand(3, -1, -1),
+        rows + 1,
+    )
+    expected = 3 * rows + 4
+    torch.testing.assert_close(proposer._extract_layer_hidden(state, block), expected)
+    runner = _runner(rollout)
+    torch.testing.assert_close(
+        runner._capture_layer_hidden_state(block, state), expected
+    )

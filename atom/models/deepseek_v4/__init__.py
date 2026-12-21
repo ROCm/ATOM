@@ -3852,6 +3852,17 @@ class Block(nn.Module):
             res_preshuffle=hc_state.res_preshuffle,
         )
 
+    def aux_hidden_state(self, state: HCState) -> torch.Tensor:
+        """The post-layer residual used for a target-layer tap, one row per token."""
+        residual = self.hc_post(
+            state.x_prev,
+            state.residual,
+            state.post_mix,
+            state.comb_mix,
+            res_preshuffle=state.res_preshuffle,
+        )
+        return residual.mean(dim=1)
+
     def forward(
         self,
         hc_state: HCState,
@@ -4270,18 +4281,33 @@ class DeepseekV4ForCausalLM(nn.Module):
                     h = h[:n_global]
         return h
 
-    def compute_logits(
-        self,
-        hidden_states: torch.Tensor,  # [num_tokens, hc, dim]  pre-hc_head residual
-    ) -> torch.Tensor:  # [bs, vocab]
-        # Reduce the final unshuffled residual, normalize, then project logits.
-        x = self.model.head.hc_head(
+    def prefill_for_hidden_state_export(self, forward_model, input_ids, positions):
+        """Run the wrapper's prefill with live layer hooks, even after compile warmup."""
+        backbone = self.model
+        if getattr(backbone, "do_not_compile", True):
+            raw = forward_model(input_ids, positions)
+        else:
+            backbone.do_not_compile = True
+            try:
+                raw = forward_model(input_ids, positions)
+            finally:
+                backbone.do_not_compile = False
+        return raw, self.export_last_hidden_states(raw)
+
+    def export_last_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Reduce the mHC streams to the per-token vector before final RMSNorm."""
+        return self.model.head.hc_head(
             hidden_states,
             self.model.hc_head_fn,
             self.model.hc_head_scale,
             self.model.hc_head_base,
         )
-        x = self.model.norm(x)
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,  # [num_tokens, hc, dim]  pre-hc_head residual
+    ) -> torch.Tensor:  # [bs, vocab]
+        x = self.model.norm(self.export_last_hidden_states(hidden_states))
         return self.model.head.get_logits(x)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

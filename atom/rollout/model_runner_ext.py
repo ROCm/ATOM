@@ -218,6 +218,8 @@ class RLHFModelRunner(
         return output
 
     def _model_forward_accepts_capture_arg(self) -> bool:
+        if self._find_model_attr("prefill_for_hidden_state_export") is not None:
+            return False  # The native exporter collects its auxiliary rows with hooks.
         signature = inspect.signature(self.model.forward)
         for param in signature.parameters.values():
             if param.kind == inspect.Parameter.VAR_KEYWORD:
@@ -227,6 +229,7 @@ class RLHFModelRunner(
     def _find_decoder_layers_for_capture(self):
         candidates = (
             ("model.layers", self.model, ("model", "layers")),
+            ("model.model.layers", self.model, ("model", "model", "layers")),
             (
                 "language_model.model.layers",
                 self.model,
@@ -251,7 +254,7 @@ class RLHFModelRunner(
 
     def _find_model_attr(self, name):
         """`name` on the model or a module it wraps (`.model`), or None."""
-        module = self.model
+        module = getattr(self.model, "_orig_mod", self.model)
         for _ in range(8):
             found = getattr(type(module), name, None)
             if found is not None:
@@ -353,6 +356,18 @@ class RLHFModelRunner(
                 f"{self.label}: hidden-state export reads every prefill row; "
                 "launch with --no-decoder-swa-bounded-replay"
             )
+        self._prefill_export = self._find_model_attr("prefill_for_hidden_state_export")
+        if self._prefill_export is not None:
+            if self.config.enable_tbo or self.config.prefill_context_parallel_size > 1:
+                raise ValueError(
+                    "Native V4 teacher export requires unsplit prefill rows: "
+                    "disable TBO and use prefill_context_parallel_size=1"
+                )
+            if self.prefill_token_graphs():
+                raise ValueError(
+                    "Native V4 teacher export requires live layer hooks: "
+                    "disable prefill token graph replay"
+                )
         self._aux_layer_ids = set(aux_layer_ids)
         self._mooncake_store = self._build_hidden_state_store(mooncake_config)
         self._extract_mode = True
@@ -387,7 +402,13 @@ class RLHFModelRunner(
                     self._hook_captured_hidden_states = {}
                     self._hook_capture_enabled = True
                     try:
-                        hidden_states = self.model(input_ids, positions)
+                        if self._prefill_export is None:
+                            hidden_states = last_hidden = self.model(input_ids, positions)
+                        else:
+                            forward_model = getattr(self.model, "_orig_mod", self.model)
+                            hidden_states, last_hidden = self._prefill_export(
+                                forward_model, input_ids, positions
+                            )
                     finally:
                         self._hook_capture_enabled = False
                     captured = self._hook_captured_hidden_states
@@ -402,8 +423,9 @@ class RLHFModelRunner(
                     else:
                         hidden_states = result
                         captured = {}
+                    last_hidden = hidden_states
                 self._captured_hidden_states = captured
-                self._captured_last_hidden_states = hidden_states.detach()
+                self._captured_last_hidden_states = last_hidden.detach()
                 return hidden_states
 
         return super().run_model(input_ids, batch)
