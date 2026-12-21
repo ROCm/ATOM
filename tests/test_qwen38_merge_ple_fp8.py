@@ -152,7 +152,10 @@ def test_merge_refuses_a_non_empty_output_directory(checkpoints):
     assert (out / "c.safetensors").read_text() == "stale"
 
 
-@pytest.mark.parametrize("clash", ["a-nople.safetensors", "ple-fp8-000.safetensors"])
+@pytest.mark.parametrize(
+    "clash",
+    ["a-nople.safetensors", "ple-fp8-000.safetensors", "./ple-fp8-000.safetensors"],
+)
 def test_merge_refuses_a_base_file_named_like_its_output(checkpoints, tmp_path, clash):
     _, src, out, other, _ = checkpoints
     named = tmp_path / "named"
@@ -206,6 +209,7 @@ def test_merge_refuses_non_fp8_rows(checkpoints, tmp_path):
     "scales, match",
     [
         ({}, "expected one n-gram weight_scale"),
+        ({f"{P}.shard_0.weight_scale": torch.ones(1)}, "expected one n-gram"),
         (
             {SCALE: torch.ones(1), f"{P}.shard_0.weight_scale": torch.ones(1)},
             "expected one n-gram weight_scale",

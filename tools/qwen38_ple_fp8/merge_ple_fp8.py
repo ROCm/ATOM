@@ -85,9 +85,11 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
             f"only in --base {sorted(base_shards - src_shards)[:4]}, "
             f"only in --fp8-source {sorted(src_shards - base_shards)[:4]}"
         )
-    if len(src_scales) != 1:
+    # the table's own scale, beside its shards (`...ngram_embedding.weight_scale`)
+    want = sorted({k.rsplit(".shard_", 1)[0] + ".weight_scale" for k in src_shards})
+    if len(want) != 1 or sorted(src_scales) != want:
         raise ValueError(
-            f"{fp8_source}: expected one n-gram weight_scale, got {src_scales}"
+            f"{fp8_source}: expected one n-gram weight_scale {want}, got {src_scales}"
         )
 
     by_file = collections.defaultdict(list)
@@ -100,7 +102,10 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
     ]
     parts = -(-(len(src_shards) + 1) // SHARDS_PER_FILE)
     new_files = [_nople(file) for file in mixed] + [_part(i) for i in range(parts)]
-    clash = sorted(set(new_files) & set(by_file))
+    clash = sorted(
+        {os.path.normpath(file) for file in new_files}
+        & {os.path.normpath(file) for file in by_file}
+    )
     if clash:
         # a linked base file would be overwritten through its hard link
         raise ValueError(f"{base}: holds files named like the tool's output {clash}")
