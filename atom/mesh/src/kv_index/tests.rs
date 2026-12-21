@@ -442,8 +442,9 @@ async fn a_rank_copies_the_run_its_peers_hold_past_its_own_blocks() {
     );
     let other = store(held.lane(), 8, &[0, 1]);
     let copies = |peers: &[&Lane], own: &Lane, device| Copies {
-        peers: peers.iter().map(|&peer| peer.clone()).collect(),
-        own: own.clone(),
+        partition: own.0.clone(),
+        peers: peers.iter().fold(0, |mask, peer| mask | peer.1.bit()),
+        own: own.1.bit(),
         device,
     };
     let asked = [
@@ -500,25 +501,6 @@ async fn a_lane_is_not_given_away_while_its_holder_is_held() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the lane was never freed");
-}
-
-/// A group's lanes are in one partition: their ids would be read in the first lane's.
-#[cfg(debug_assertions)]
-#[tokio::test]
-#[should_panic(expected = "a group's lanes are in one partition")]
-async fn a_group_with_lanes_of_two_partitions_is_refused_in_debug_builds() {
-    let (ttl, runtime) = (Duration::from_secs(120), tokio::runtime::Handle::current());
-    let status = Arc::new(Mutex::new(SourceStatus::default()));
-    let lane = |block_size| {
-        let partition = Partition::start(block_size, ttl, &runtime);
-        partition.hold(status.clone()).unwrap().lane()
-    };
-    let copies = Copies {
-        peers: vec![lane(8)],
-        own: lane(4),
-        device: 0,
-    };
-    match_groups(&[0; 9], &[copies]);
 }
 
 fn resident_bytes() -> u64 {

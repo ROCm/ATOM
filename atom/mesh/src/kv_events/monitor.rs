@@ -409,15 +409,20 @@ impl KvEventMonitor {
             let (Some(device), Some((_, share, holder, _, true))) = (device[i], rank) else {
                 continue;
             };
-            let own = holder.lane();
-            let peers: Vec<Lane> = (ranks.iter())
+            let (partition, own) = holder.lane();
+            let peers = (ranks.iter())
                 .filter(|(_, group, _, donates, _)| *donates && group == share)
                 .map(|(_, _, peer, ..)| peer.lane())
-                .filter(|(partition, id)| Arc::ptr_eq(partition, &own.0) && *id != own.1)
-                .collect();
-            if !peers.is_empty() {
+                .filter(|(other, id)| Arc::ptr_eq(other, &partition) && *id != own)
+                .fold(0, |lanes, (_, id)| lanes | id.bit());
+            if peers != 0 {
                 asked.push(i);
-                copies.push(Copies { peers, own, device });
+                copies.push(Copies {
+                    partition,
+                    peers,
+                    own: own.bit(),
+                    device,
+                });
             }
         }
         if asked.is_empty() {
