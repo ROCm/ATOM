@@ -62,6 +62,10 @@ before them were taken at `dbaffe23ed` plus
   (`causal_conv1d_split_qkv_triton_tile_fn`, ROCm/aiter#3803) and FlashKDA on a
   paged `state_cache`/`out` (`chunk_kimi_delta_attn`,
   [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)).
+- The DSpark block read: aiter's Gluon gate `unified_attention_gluon_supported`
+  ([ROCm/aiter#8478](https://github.com/ROCm/aiter/pull/8478), in aiter main
+  since 2026-12-04). ATOM calls it directly; an older aiter raises
+  `AttributeError` on the first DSpark verify step.
 - Any stage at TP <= 2, such as the P/D prefill below:
   [ROCm/aiter#8297](https://github.com/ROCm/aiter/pull/8297). It re-bases
   each expert of a stacked MXFP4 MoE weight larger than 4 GiB; K3.1's w1 is
