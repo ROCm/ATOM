@@ -5,6 +5,13 @@
 # the interrupt setup, and amdgpu's debugfs firmware / power-state reports.
 # Usage: k31_node_priv.sh <gpu bdf>...
 here=$(cd "$(dirname "$0")" && pwd)
+# SR-IOV VF or plain passthrough? amdgpu forces num_kcq=2 (amdgpu_virt_init_setting)
+# and leaves no HDP remap page (nbio_v7_9_set_reg_remap) only on a VF; dmesg has the
+# guest<->host mailbox / pf2vf messages on a VF.
+echo "K31-DIAG-VIRT num_kcq=$(cat /sys/module/amdgpu/parameters/num_kcq 2>/dev/null)" \
+  "dmesg=[$(dmesg 2>/dev/null | grep -i -E 'sriov|sr-iov|REQ_INIT_DATA|vf2pf|pf2vf|from pf|mailbox|passthrough|virtual display|FLR|unrecoverable' \
+    | tail -12 | cut -c1-150 | tr '\n' '|')]" \
+  "dmesg_lines=$(dmesg 2>/dev/null | wc -l)"
 python3 "$here/k31_pcicfg.py" "$@" 2>&1 | head -64
 irq=$(grep amdgpu /proc/interrupts 2>/dev/null)
 echo "K31-DIAG-IRQ amdgpu_vectors=$(printf '%s' "$irq" | grep -c amdgpu)" \

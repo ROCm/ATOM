@@ -56,7 +56,7 @@ if [ -n "${ATOM_DIAG_MI350X_ONLY:-}${ATOM_DUAL_STREAM_DEVICE_FENCE:-}${ATOM_DIAG
   env | grep -E '^(DEBUG_HIP_|DEBUG_CLR_|AMD_DIRECT_DISPATCH|HIP_|HSA_|ROC_|ATOM_DUAL_STREAM|ATOM_DIAG_COH)' | sed 's/^/K31-DIAG-ARM /' || true
   # Which placement knobs this image's runtime knows (an unknown one is a no-op).
   _libs=$(ls /opt/rocm/lib/libamdhip64.so.* /opt/rocm/lib/libhsa-runtime64.so.* 2>/dev/null | tr '\n' ' ')
-  echo "K31-DIAG-KNOBS $(for _k in HSA_ALLOCATE_QUEUE_DEV_MEM DEBUG_CLR_DEV_SIGNALS DEBUG_CLR_GRAPH_DEV_SIGNALS DEBUG_CLR_AQL_DEV_QUEUE DEBUG_CLR_AQL_BARRIER_OPT ROC_SYSTEM_SCOPE_SIGNAL HIP_FORCE_DEV_KERNARG; do printf '%s=%s ' "$_k" "$(cat $_libs 2>/dev/null | grep -a -c "$_k")"; done)libs=[$_libs]"
+  echo "K31-DIAG-KNOBS $(for _k in HSA_ALLOCATE_QUEUE_DEV_MEM DEBUG_CLR_DEV_SIGNALS DEBUG_CLR_GRAPH_DEV_SIGNALS DEBUG_CLR_AQL_DEV_QUEUE DEBUG_CLR_AQL_BARRIER_OPT ROC_SYSTEM_SCOPE_SIGNAL HIP_FORCE_DEV_KERNARG HSA_NO_SCRATCH_RECLAIM; do printf '%s=%s ' "$_k" "$(cat $_libs 2>/dev/null | grep -a -c "$_k")"; done)libs=[$_libs]"
 fi
 # [Diag] Raw-AQL probe (k31_hwprobe), on both pools before the server starts:
 # replays the in-situ early-pass packet pattern (idle queue, two dependency-free
