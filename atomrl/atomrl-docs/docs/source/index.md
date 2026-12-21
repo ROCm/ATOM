@@ -78,6 +78,7 @@ advance/sddd
 advance/distributed
 fsdp2_loading
 advance/async_training
+advance/mori_pull
 advance/algorithms
 ```
 

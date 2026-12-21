@@ -18,6 +18,7 @@ PHASES = ("gather", "pack", "transfer", "install", "verify", "resume")
 BACKEND_IPC = "ipc"
 BACKEND_RDMA = "rdma"  # the RCCL broadcast, weight_sync.backend: rdma
 BACKEND_SHARED_FOLDER = "shared_folder"
+BACKEND_MORI_PULL = "mori_pull"  # weight_sync.backend: mori_pull
 BACKEND_UNKNOWN = "unknown"
 
 # The keys each weight-sync path merges into _last_weight_sync_metrics, by
@@ -33,6 +34,8 @@ _PHASE_KEYS = {
     "timing/weight_sync_rdma_sender_bcast_s": "transfer",
     "timing/weight_sync_rdma_recv_load_weights_s": "install",
     "timing/weight_sync_rdma_recv_verify_s": "verify",
+    # MORI pull (the whole sync, ``timing/weight_sync_mori_pull_s``, stays in ``raw``)
+    "timing/weight_sync_mori_pull_transfer_s": "transfer",
     # Shared folder
     "timing/weight_sync_export_s": "transfer",
 }
@@ -51,6 +54,8 @@ def weight_sync_backend(metrics: Mapping[str, Any]) -> str:
         return BACKEND_RDMA
     if metrics.get("weight_sync/backend_shared_folder"):
         return BACKEND_SHARED_FOLDER
+    if metrics.get("weight_sync/backend_mori_pull"):
+        return BACKEND_MORI_PULL
     if (
         "timing/weight_sync_gather_s" in metrics
         or "timing/weight_sync_send_s" in metrics
