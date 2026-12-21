@@ -34,8 +34,6 @@ from atom.model_ops.qwen4_exp.ops.gated import (
 )
 from atom.model_ops.qwen4_exp.ops.hc_fused import (
     hc_combine_norm,
-    hc_down_silu,
-    hc_down_silu_fits,
     hc_gated_mean,
     hc_gated_mean_quant,
     hc_row_chunks,
@@ -55,15 +53,8 @@ HC_ROWS_MAX = 2
 HC_QUANT_ROWS_MAX = 1024
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
-from atom.utils import envs
 
 logger = logging.getLogger("atom")
-
-# Rows for which the [down | inject] GEMM runs split-K with the scaled SiLU in
-# its finalize (`hc_down_silu`): hipBLASLt takes ~16 us there on MI355X against
-# ~11 us (M = 136..256); below 128 rows aiter's hgemm is already faster.
-HC_SPLITK_ROWS = (128, 256)
-_HC_SPLITK = envs.ATOM_QWEN4_EXP_HC_SPLITK
 
 
 @functools.cache
@@ -73,24 +64,6 @@ def _log_no_row_kernel(hidden_size: int, hc_count: int) -> None:
         "small batches take norm + GEMMs",
         hc_count,
         hidden_size,
-    )
-
-
-@functools.cache
-def _is_gfx950() -> bool:
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    return get_gfx_runtime() == "gfx950"
-
-
-def use_hc_splitk(rows: int, k: int) -> bool:
-    """Whether a hyper-connection of ``rows`` rows over ``k`` = hc * hidden inputs takes
-    `hc_down_silu` (a K it cannot tile, e.g. hidden 2304 with hc 4, keeps the GEMM)."""
-    return (
-        _HC_SPLITK
-        and HC_SPLITK_ROWS[0] <= rows <= HC_SPLITK_ROWS[1]
-        and hc_down_silu_fits(k)
-        and _is_gfx950()
     )
 
 
@@ -293,11 +266,8 @@ class Qwen4ExpHyperConnection(nn.Module):
             h_out=h_out,
         )
         rank = self.fused_rank
-        if use_hc_splitk(hyper_input.shape[0], normed.shape[1]):
-            d, gate = hc_down_silu(normed, self.fused_w_cat, rank, self.hc_count)
-        else:
-            d = tgemm.mm(normed, self.fused_w_cat, otype=normed.dtype)
-            gate = scaled_silu(d[:, :rank], self.hc_count)
+        d = tgemm.mm(normed, self.fused_w_cat, otype=normed.dtype)
+        gate = scaled_silu(d[:, :rank], self.hc_count)
         up = tgemm.mm(gate, w_up, otype=gate.dtype)
         quantized = None
         if quant_dtype is None:

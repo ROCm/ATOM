@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The gfx950 matrix-product ReplaySSM verify (`_replayssm_mm3_fwd_kernel`) and the
-split-K hyper-connection down GEMM (`hc_down_silu`) against the kernels they replace.
+"""The gfx950 matrix-product ReplaySSM verify (route "mm", `_replayssm_mm3_fwd_kernel`)
+against the serial kernel it replaces.
 
-ReplaySSM: on the same step the checkpoint (flushing slots included) and the g records
-match the serial kernel bit for bit, the k records to one BF16 ulp, and outputs and u
-records agree at BF16 rounding. HC: d and the scaled-SiLU gate match the GEMM + `scaled_silu` pair at BF16
-rounding."""
+On the same step the checkpoint (flushing slots included) and the g records match the
+serial kernel bit for bit, the k records to one BF16 ulp, and outputs and u records
+agree at BF16 rounding. Every arm spies both kernels' launches, so each asserts which
+kernel ran. The route choice itself (`resolve_replayssm_route`) is pinned clause by
+clause on CPU in tests/model_ops/test_replayssm_launch_config.py."""
 
 import pytest
 import torch
@@ -17,12 +18,13 @@ from atom.model_ops.fla_ops import replayssm as replay
 pytestmark = pytest.mark.arch("gfx950")
 
 H, HV, D, CAP = 16, 48, 128, 16  # Qwen3.8-Flash-Next GDN, TP1
+WINDOW = 4  # MTP 3
 
 
-def _step(n, window, cursors, seed=0):
+def _step(n, cursors, seed=0, window=WINDOW):
     g = torch.Generator(device="cuda").manual_seed(seed)
     slots = n + 2
-    lens = [window - (i % 2) if window > 2 else window for i in range(n)]
+    lens = [window - (i % 2) for i in range(n)]  # varlen: full and short windows
     t = sum(lens)
     write_pos = torch.zeros(slots, dtype=torch.int32, device="cuda")
     write_pos[1 : n + 1] = torch.tensor(cursors, dtype=torch.int32, device="cuda")
@@ -57,26 +59,68 @@ def _step(n, window, cursors, seed=0):
     return state, inputs
 
 
-def _run(state, inputs, mm, monkeypatch):
-    monkeypatch.setattr(replay, "_MM_VERIFY", mm)
+@pytest.fixture
+def launches(monkeypatch):
+    """Grids launched per kernel: {"mm": [...], "serial": [...]}."""
+    calls = {"mm": [], "serial": []}
+    for key, name in (
+        ("mm", "_replayssm_mm3_fwd_kernel"),
+        ("serial", "_replayssm_fwd_kernel"),
+    ):
+        kernel = getattr(replay, name)
+
+        class Spy:
+            def __getitem__(self, grid, key=key, kernel=kernel):
+                calls[key].append(grid)
+                return kernel[grid]
+
+        monkeypatch.setattr(replay, name, Spy())
+    return calls
+
+
+def _run(state, inputs, route):
     state = {k: v.clone() for k, v in state.items()}
-    out = replay.replayssm_gated_delta_rule(**inputs, **state)
+    out = replay.replayssm_gated_delta_rule(**inputs, **state, route=route)
     return out.float(), state
 
 
+def _ran(launches, kernel):
+    """Assert exactly one launch, of ``kernel``, since the last check."""
+    other = "serial" if kernel == "mm" else "mm"
+    assert len(launches[kernel]) == 1 and not launches[other], launches
+    launches["mm"].clear()
+    launches["serial"].clear()
+
+
+def test_auto_resolves_to_mm_on_the_measured_shape():
+    state, _ = _step(2, [0, 5])
+    route = replay.resolve_replayssm_route(
+        "auto",
+        max_query_len=WINDOW,
+        num_v_heads=HV,
+        head_k_dim=D,
+        head_v_dim=D,
+        ckpt_dtype=state["ckpt"].dtype,
+        record_dtype=state["buf_k"].dtype,
+    )
+    assert route == "mm"
+
+
 @pytest.mark.parametrize(
-    "n,window,cursors",
+    "n,cursors",
     [
-        (2, 2, [0, 5]),
-        (4, 4, [0, 3, 8, 9]),  # 9: flushes (h + 2T > CAP)
-        (17, 4, [i % 12 for i in range(17)]),
-        (34, 4, [(3 * i) % 12 for i in range(34)]),
+        (3, [0, 5, 9]),
+        (4, [0, 3, 8, 9]),  # 9: flushes (h + 2T > CAP)
+        (17, [i % 12 for i in range(17)]),
+        (34, [(3 * i) % 12 for i in range(34)]),
     ],
 )
-def test_mm_verify_matches_serial(n, window, cursors, monkeypatch):
-    state, inputs = _step(n, window, cursors)
-    o_ref, ref = _run(state, inputs, False, monkeypatch)
-    o_mm, mm = _run(state, inputs, True, monkeypatch)
+def test_mm_verify_matches_serial(n, cursors, launches):
+    state, inputs = _step(n, cursors)
+    o_ref, ref = _run(state, inputs, "serial")
+    _ran(launches, "serial")
+    o_mm, mm = _run(state, inputs, "mm")
+    _ran(launches, "mm")
     assert torch.equal(mm["ckpt"], ref["ckpt"])
     # k records: the l2 norm's fp32 sum runs in another order; at most one BF16 ulp.
     k_ref, k_mm = ref["buf_k"].float(), mm["buf_k"].float()
@@ -88,115 +132,63 @@ def test_mm_verify_matches_serial(n, window, cursors, monkeypatch):
     assert (u_mm - u_ref).abs().max() <= 1e-2 * u_ref.abs().max()
 
 
-def _spy_mm3(monkeypatch):
-    calls = []
-    kernel = replay._replayssm_mm3_fwd_kernel
-    monkeypatch.setattr(
-        replay,
-        "_replayssm_mm3_fwd_kernel",
-        type(
-            "Spy",
-            (),
-            {"__getitem__": lambda self, grid: (calls.append(grid), kernel[grid])[1]},
-        )(),
+@pytest.mark.parametrize("n,cursors", [(1, [3]), (2, [3, 9])])
+def test_mm_route_runs_one_or_two_sequences_on_the_serial_kernel(n, cursors, launches):
+    # MM_MIN_SEQS: at 1-2 sequences the serial kernel is as fast
+    state, inputs = _step(n, cursors)
+    o_ref, ref = _run(state, inputs, "serial")
+    _ran(launches, "serial")
+    o_mm, mm = _run(state, inputs, "mm")
+    _ran(launches, "serial")
+    assert torch.equal(o_mm, o_ref)
+    for name in ref:
+        assert torch.equal(mm[name], ref[name])
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["window5", "headwise_beta", "bf16_ckpt", "fp16_records", "fp32_records"],
+)
+def test_unmeasured_shapes_resolve_off_mm_and_run_serial(change, launches):
+    # the shapes valar-cop asked about, through the resolver into the real entry
+    state, inputs = _step(4, [0, 1, 2, 3], window=5 if change == "window5" else 4)
+    headwise = change == "headwise_beta"
+    if headwise:
+        inputs["beta"] = inputs["beta"][..., None].expand(-1, -1, -1, D).contiguous()
+    if change == "bf16_ckpt":
+        state["ckpt"] = state["ckpt"].to(torch.bfloat16)
+    if change.endswith("_records"):
+        dtype = torch.float16 if change == "fp16_records" else torch.float32
+        state["buf_k"], state["buf_u"] = (
+            state["buf_k"].to(dtype),
+            state["buf_u"].to(dtype),
+        )
+    route = replay.resolve_replayssm_route(
+        "auto",
+        max_query_len=inputs["max_query_len"],
+        num_v_heads=HV,
+        head_k_dim=D,
+        head_v_dim=D,
+        ckpt_dtype=state["ckpt"].dtype,
+        record_dtype=state["buf_k"].dtype,
+        headwise_beta=headwise,
     )
-    return calls
+    assert route == "auto"
+    _run(state, inputs, route)
+    _ran(launches, "serial")
 
 
-def test_mm_verify_single_sequence_keeps_serial(monkeypatch):
-    calls = _spy_mm3(monkeypatch)
-    state, inputs = _step(1, 4, [3])
-    _run(state, inputs, True, monkeypatch)
-    assert not calls
-    state, inputs = _step(2, 4, [3, 4])
-    _run(state, inputs, True, monkeypatch)
-    assert calls
-
-
-def test_mm_verify_only_on_the_auto_route(monkeypatch):
-    calls = _spy_mm3(monkeypatch)
-    state, inputs = _step(4, 4, [0, 3, 8, 9])
-    _run(state, {**inputs, "route": "serial"}, True, monkeypatch)
-    assert not calls
-    _run(state, {**inputs, "route": "auto"}, True, monkeypatch)
-    assert calls
-
-
-def test_mm_verify_keeps_serial_outside_its_shapes(monkeypatch):
-    calls = _spy_mm3(monkeypatch)
-    # a 5-token window: (I + A)^-1 = (I - A)(I + A^2) is exact only up to 4 tokens
-    state, inputs = _step(4, 5, [0, 1, 2, 3])
-    _run(state, inputs, True, monkeypatch)
-    # head-wise beta [1, T, HV, V]
-    state, inputs = _step(4, 4, [0, 3, 8, 9])
-    inputs["beta"] = inputs["beta"][..., None].expand(-1, -1, -1, D).contiguous()
-    _run(state, inputs, True, monkeypatch)
-    # a BF16 checkpoint
-    state, inputs = _step(4, 4, [0, 3, 8, 9])
-    state["ckpt"] = state["ckpt"].to(torch.bfloat16)
-    _run(state, inputs, True, monkeypatch)
-    assert not calls
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-def test_mm_verify_keeps_serial_for_other_record_dtypes(dtype, monkeypatch):
-    calls = _spy_mm3(monkeypatch)
-    state, inputs = _step(4, 4, [0, 3, 8, 9])
-    state["buf_k"], state["buf_u"] = state["buf_k"].to(dtype), state["buf_u"].to(dtype)
-    _run(state, inputs, True, monkeypatch)
-    assert not calls
-
-
-@pytest.mark.parametrize("mm", [False, True])
-def test_mm_verify_zeroes_padded_rows(mm, monkeypatch):
+@pytest.mark.parametrize("route", ["serial", "mm"])
+def test_padded_rows_come_out_zero(route, launches):
     # a padded CUDA-graph batch: entry 1 is idle (PAD_SLOT_ID) and its rows must
     # come out zero whatever the destination held, as the serial kernel writes them
-    state, inputs = _step(4, 4, [0, 3, 8, 9])
+    state, inputs = _step(4, [0, 3, 8, 9])
     inputs["slot_idx"][1] = -1
     t = inputs["q"].shape[1]
     inputs["o"] = torch.full((t, HV, D), float("nan"), device="cuda").to(torch.bfloat16)
-    o, _ = _run(state, inputs, mm, monkeypatch)
+    o, _ = _run(state, inputs, route)
+    _ran(launches, route)
     o = o.reshape(t, HV, D)
     bos, eos = inputs["cu_seqlens"][1].item(), inputs["cu_seqlens"][2].item()
     assert torch.equal(o[bos:eos], torch.zeros_like(o[bos:eos]))
     assert not o.isnan().any()
-
-
-def test_hc_splitk_dispatch_rows(monkeypatch):
-    from atom.model_ops.qwen4_exp import hyperconnection as hcm
-
-    monkeypatch.setattr(hcm, "_HC_SPLITK", True)
-    lo, hi = hcm.HC_SPLITK_ROWS
-    k = 4 * 2560  # Qwen3.8-Flash-Next: hc 4, hidden 2560
-    assert [hcm.use_hc_splitk(r, k) for r in (lo - 1, lo, hi, hi + 1)] == [
-        False,
-        True,
-        True,
-        False,
-    ]
-    # hidden 2304 with hc 4: K = 9216 is no whole number of split-K tiles
-    assert not hcm.use_hc_splitk(136, 4 * 2304)
-    monkeypatch.setattr(hcm, "_HC_SPLITK", False)
-    assert not hcm.use_hc_splitk(lo, k)
-
-
-@pytest.mark.parametrize("rows", [128, 136, 160, 256])
-def test_hc_down_silu_matches_gemm_and_silu(rows):
-    from aiter.tuned_gemm import tgemm
-
-    from atom.model_ops.qwen4_exp.ops.gated import scaled_silu
-    from atom.model_ops.qwen4_exp.ops.hc_fused import hc_down_silu
-
-    torch.manual_seed(rows)
-    hc, hidden, rank = 4, 2560, 320
-    normed = torch.randn(rows, hc * hidden, device="cuda").to(torch.bfloat16)
-    w_cat = (torch.randn(rank + hc, hc * hidden, device="cuda") * 0.01).to(
-        torch.bfloat16
-    )
-    d_ref = tgemm.mm(normed, w_cat, otype=torch.bfloat16)
-    gate_ref = scaled_silu(d_ref[:, :rank], hc)
-    d, gate = hc_down_silu(normed, w_cat, rank, hc)
-    assert d.shape == d_ref.shape and gate.shape == gate_ref.shape
-    tol = 1e-2 * d_ref.float().abs().max()
-    assert (d.float() - d_ref.float()).abs().max() <= tol
-    assert (gate.float() - gate_ref.float()).abs().max() <= tol

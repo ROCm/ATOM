@@ -27,6 +27,7 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_commit,
     replayssm_flush_wait,
     replayssm_materialize,
+    resolve_replayssm_route,
 )
 from atom.utils import envs
 
@@ -44,6 +45,8 @@ class ReplaySSMRuntime:
             int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
         self.flush_wait: str | None = None
+        # `resolve_replayssm_route`, fixed with the ring like the window.
+        self.route: str | None = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
@@ -55,6 +58,7 @@ class ReplaySSMRuntime:
         self.write_pos = None
         self.bufs.clear()
         self.flush_wait = None
+        self.route = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
@@ -174,6 +178,15 @@ def prepare_layer(
                 ),
             )
             _RUNTIME.flush_wait = replayssm_flush_wait()
+            _RUNTIME.route = resolve_replayssm_route(
+                envs.ATOM_REPLAYSSM_ROUTE,
+                max_query_len=max_query_len,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                ckpt_dtype=temporal.dtype,
+                record_dtype=dtype,
+            )
             _RUNTIME.cache_len = cache_len
             _RUNTIME.max_query_len = max_query_len
             _RUNTIME.engaged = True
@@ -181,9 +194,10 @@ def prepare_layer(
                 _LOGGED = True
                 logger.info(
                     "ReplaySSM enabled for SGLang GDN verify: cache_len=%d, "
-                    "route=%s, verify window=%d (1 state slot per request, "
-                    "no per-draft SSM snapshot).",
+                    "route=%s (ATOM_REPLAYSSM_ROUTE=%s), verify window=%d "
+                    "(1 state slot per request, no per-draft SSM snapshot).",
                     cache_len,
+                    _RUNTIME.route,
                     envs.ATOM_REPLAYSSM_ROUTE,
                     max_query_len,
                 )

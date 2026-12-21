@@ -3,6 +3,7 @@
 """Selector policy boundaries; these CPU cases do not measure GPU performance."""
 
 import pytest
+import torch
 from aiter_stub import atom_under_stubs
 
 
@@ -127,3 +128,130 @@ def test_small_verify_rule_uses_runtime_architecture(
 @pytest.mark.parametrize("gfx", ["gfx950", "gfx1250", "gfx1200", "gfx90a"])
 def test_gfx942_bound_does_not_change_other_architectures(replay, monkeypatch, gfx):
     assert _bv(replay, monkeypatch, gfx, 1, HV=24) == (16 if gfx == "gfx950" else 64)
+
+
+# --- route "mm": resolved once per record pool, then one check per call ----------
+
+# The measured shape: Qwen3.8 TP1 GDN, MTP 3, fp32 checkpoint, BF16 records.
+_MM_SHAPE = {
+    "max_query_len": 4,
+    "num_v_heads": 48,
+    "head_k_dim": 128,
+    "head_v_dim": 128,
+    "ckpt_dtype": torch.float32,
+    "record_dtype": torch.bfloat16,
+    "is_kda": False,
+    "headwise_beta": False,
+}
+
+
+def _route(replay, monkeypatch, gfx="gfx950", route="auto", **change):
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+    return replay.resolve_replayssm_route(route, **{**_MM_SHAPE, **change})
+
+
+def test_auto_takes_mm_on_the_measured_gfx950_shape(replay, monkeypatch):
+    assert _route(replay, monkeypatch) == "mm"
+    assert _route(replay, monkeypatch, route="mm") == "mm"
+
+
+@pytest.mark.parametrize("gfx", ["gfx942", "gfx1250", "gfx90a"])
+def test_auto_stays_auto_on_other_architectures(replay, monkeypatch, gfx):
+    assert _route(replay, monkeypatch, gfx) == "auto"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"is_kda": True},
+        {"headwise_beta": True},
+        {"max_query_len": 1},
+        {"max_query_len": 2},
+        {"max_query_len": 3},
+        {"max_query_len": 5},
+        {"num_v_heads": 24},
+        {"num_v_heads": 64},
+        {"num_v_heads": 96},
+        {"head_k_dim": 64},
+        {"head_v_dim": 64},
+        {"ckpt_dtype": torch.bfloat16},
+        {"record_dtype": torch.float16},
+        {"record_dtype": torch.float32},
+    ],
+    ids=lambda c: "-".join(f"{k}={v}" for k, v in c.items()),
+)
+@pytest.mark.parametrize("gfx", ["gfx942", "gfx950", "gfx1250"])
+def test_each_mm_clause_keeps_auto(replay, monkeypatch, gfx, change):
+    assert _route(replay, monkeypatch, gfx, **change) == "auto"
+    with pytest.raises(ValueError, match="route='mm' needs"):
+        _route(replay, monkeypatch, gfx, route="mm", **change)
+
+
+@pytest.mark.parametrize("route", ["serial", "ut"])
+def test_explicit_routes_pass_through(replay, monkeypatch, route):
+    assert _route(replay, monkeypatch, route=route) == route
+
+
+def test_unknown_route_is_rejected(replay, monkeypatch):
+    with pytest.raises(ValueError, match="unknown replayssm route"):
+        _route(replay, monkeypatch, route="fast")
+
+
+@pytest.fixture
+def launches(replay, monkeypatch):
+    """Record which forward kernel `replayssm_gated_delta_rule` launches."""
+    calls = []
+    for name in ("_replayssm_mm3_fwd_kernel", "_replayssm_fwd_kernel"):
+
+        class Spy:
+            def __getitem__(self, grid, name=name):
+                return lambda *args, **kwargs: calls.append(name)
+
+        monkeypatch.setattr(replay, name, Spy())
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(replay.triton, "cdiv", lambda a, b: -(-a // b))
+    return calls
+
+
+def _call(replay, route, n):
+    t = 4 * n
+
+    def rows(*shape):
+        return torch.zeros(1, t, *shape)
+
+    replay.replayssm_gated_delta_rule(
+        q=rows(16, 128),
+        k=rows(16, 128),
+        v=rows(48, 128),
+        g=rows(48),
+        beta=rows(48),
+        ckpt=torch.zeros(n, 48, 128, 128),
+        buf_k=torch.zeros(n, 48, 16, 128, dtype=torch.bfloat16),
+        buf_u=torch.zeros(n, 48, 16, 128, dtype=torch.bfloat16),
+        buf_g=torch.zeros(n, 48, 16),
+        write_pos=torch.zeros(n, dtype=torch.int32),
+        slot_idx=torch.arange(n, dtype=torch.int32),
+        cu_seqlens=torch.arange(0, t + 1, 4, dtype=torch.int32),
+        max_query_len=4,
+        route=route,
+        flush_arrivals=torch.zeros(n, 48, dtype=torch.int32),
+        flush_wait="",
+    )
+
+
+@pytest.mark.parametrize(
+    ("route", "n", "kernel"),
+    [
+        ("mm", 3, "_replayssm_mm3_fwd_kernel"),
+        ("mm", 34, "_replayssm_mm3_fwd_kernel"),
+        # MM_MIN_SEQS: 1-2 sequences are no faster on mm
+        ("mm", 2, "_replayssm_fwd_kernel"),
+        ("mm", 1, "_replayssm_fwd_kernel"),
+        # the call decides nothing: an unresolved "auto" on the mm shape is serial
+        ("auto", 34, "_replayssm_fwd_kernel"),
+        ("serial", 34, "_replayssm_fwd_kernel"),
+    ],
+)
+def test_call_launches_mm_only_for_a_resolved_route(replay, launches, route, n, kernel):
+    _call(replay, route, n)
+    assert launches == [kernel]

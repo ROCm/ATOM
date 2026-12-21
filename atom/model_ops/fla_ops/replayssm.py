@@ -41,8 +41,6 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-from atom.utils import envs
-
 from .op import exp, zero_pad_output
 
 __all__ = [
@@ -55,12 +53,14 @@ __all__ = [
     "replayssm_kda_fused_update",
     "replayssm_materialize",
     "replayssm_sigmoid_gating_delta_rule",
+    "resolve_replayssm_route",
 ]
 
 PAD_SLOT_ID = -1
 
-#: Multi-token verify through `_replayssm_mm3_fwd_kernel` on gfx950.
-_MM_VERIFY = envs.ATOM_REPLAYSSM_MM_VERIFY
+#: `route` values of `replayssm_gated_delta_rule`; "mm" is the gfx950
+#: matrix-product verify, which `resolve_replayssm_route` picks for "auto".
+REPLAYSSM_ROUTES = ("auto", "serial", "ut", "mm")
 
 #: `route="auto"` switches to the UT-transform kernel at or above this verify
 #: window.  See the measurement table in `replayssm_gated_delta_rule`.
@@ -341,11 +341,60 @@ def _replay_tiles_kmajor(
             mask=m_h,
             other=0.0,
         ).to(tl.float32)
-        b_c1 = tl.cumsum(b_g1, axis=0)
-        b_ctot1 = tl.sum(b_g1, axis=0)
-        b_kw = b_kt * exp(b_ctot1 - b_c1)[None, :]
+        b_w, b_ctot1 = _replay_gate_weights(b_g1)
+        b_kw = b_kt * b_w[None, :]
         b_decay = exp(b_ctot1) + tl.zeros([BK], dtype=tl.float32)
     return b_kw, b_u, b_decay
+
+
+@triton.jit
+def _replay_gate_weights(b_g1):
+    """Scalar-gate replay weights of the record gates ``b_g1`` ([BH] fp32, zero
+    past the committed records).
+
+    Returns ``(w [BH], C)``: ``w_j = e^{C - C_j}`` with ``C_j`` the running sum
+    of the gates and ``C`` their total, so the rebuilt state is
+    ``e^C S_0 + sum_j w_j k_j u_j^T``.  The load stays with the caller, which
+    decides where it goes in the kernel's load order.
+    """
+    b_c1 = tl.cumsum(b_g1, axis=0)
+    b_ctot1 = tl.sum(b_g1, axis=0)
+    return exp(b_ctot1 - b_c1), b_ctot1
+
+
+@triton.jit
+def _replay_cursor(write_pos, slot, T_MAX, CAP):
+    """``(h, do_flush, base)`` for a verify step of a live slot.
+
+    ``h`` clamps the prefill sentinel.  In the normal order the commit kernel
+    has already turned -1 into 0, but graph capture wires the buffers up and
+    replays dummy batches without committing; folding nothing and writing from
+    0 is both the right answer and what keeps ``base`` off -1, which would index
+    a record row outside this slot.  ``base`` is where this step's records go.
+    """
+    h = tl.maximum(tl.load(write_pos + slot).to(tl.int32), 0)
+    do_flush = h + 2 * T_MAX > CAP
+    base = tl.where(do_flush, 0, h).to(tl.int64)
+    return h, do_flush, base
+
+
+@triton.jit
+def _replay_store_rows(
+    buf, slot, i_hv, pos, cols, val, mask, stride_slot, stride_pos, stride_hv
+):
+    """Store ``val`` as record rows ``pos`` ([R]) x ``cols`` ([C]) of one (slot, v-head)."""
+    p = buf + slot * stride_slot + pos[:, None] * stride_pos + i_hv * stride_hv
+    p = p + cols[None, :]
+    tl.store(p, val.to(p.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _replay_store_gates(
+    buf_g, slot, i_hv, pos, val, mask, stride_slot, stride_pos, stride_hv
+):
+    """Store the scalar gates ``val`` as records ``pos`` ([R]) of one (slot, v-head)."""
+    p = buf_g + slot * stride_slot + pos * stride_pos + i_hv * stride_hv
+    tl.store(p, val.to(p.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -1254,15 +1303,7 @@ def _replayssm_ut_fwd_kernel(
         zero_pad_output(p_o, T, o_v < V, HV * V)
         return
 
-    h = tl.load(write_pos + slot).to(tl.int32)
-    # Clamp the prefill sentinel.  In the normal order the commit kernel has
-    # already turned -1 into 0, but graph capture wires the buffers up and
-    # replays dummy batches without committing; folding nothing and writing
-    # from 0 is both the right answer and what keeps `base` off -1, which would
-    # index a record row outside this slot.
-    h = tl.maximum(h, 0)
-    do_flush = h + 2 * T_MAX > CAP
-    base = tl.where(do_flush, 0, h).to(tl.int64)
+    h, do_flush, base = _replay_cursor(write_pos, slot, T_MAX, CAP)
 
     o_t = tl.arange(0, BT)
     o_k = tl.arange(0, BK)
@@ -1363,30 +1404,42 @@ def _replayssm_ut_fwd_kernel(
     p_o = o + (bos + o_t)[:, None] * (HV * V) + i_hv * V + o_v[None, :]
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
 
-    p_bu = (
-        buf_u
-        + slot * stride_bufu_slot
-        + (base + o_t)[:, None] * stride_bufu_pos
-        + i_hv * stride_bufu_hv
-        + o_v[None, :]
+    _replay_store_rows(
+        buf_u,
+        slot,
+        i_hv,
+        base + o_t,
+        o_v,
+        b_U,
+        m_tv,
+        stride_bufu_slot,
+        stride_bufu_pos,
+        stride_bufu_hv,
     )
-    tl.store(p_bu, b_U.to(p_bu.dtype.element_ty), mask=m_tv)
     if i_v == 0:
-        p_bk = (
-            buf_k
-            + slot * stride_bufk_slot
-            + (base + o_t)[:, None] * stride_bufk_pos
-            + i_hv * stride_bufk_hv
-            + o_k[None, :]
+        _replay_store_rows(
+            buf_k,
+            slot,
+            i_hv,
+            base + o_t,
+            o_k,
+            b_k,
+            m_tk,
+            stride_bufk_slot,
+            stride_bufk_pos,
+            stride_bufk_hv,
         )
-        tl.store(p_bk, b_k.to(p_bk.dtype.element_ty), mask=m_tk)
-        p_bg = (
-            buf_g
-            + slot * stride_bufg_slot
-            + (base + o_t) * stride_bufg_pos
-            + i_hv * stride_bufg_hv
+        _replay_store_gates(
+            buf_g,
+            slot,
+            i_hv,
+            base + o_t,
+            b_gt,
+            m_t,
+            stride_bufg_slot,
+            stride_bufg_pos,
+            stride_bufg_hv,
         )
-        tl.store(p_bg, b_gt.to(p_bg.dtype.element_ty), mask=m_t)
 
 
 # --------------------------------------------------------------------------- #
@@ -1407,23 +1460,24 @@ def _replayssm_ut_fwd_kernel(
 #
 # with (I + A)^-1 = (I - A)(I + A^2) exactly (A strictly lower, T <= 4); U and
 # O - P come out of one [16, 16] x [16, V] product (k rows: (I + A)^-1, q rows:
-# M (I + A)^-1).  The record products split the fp32 side bf16 hi/lo (k_j and
-# u_j are bf16 and exact); the fp32 checkpoint and the 16x16 products run as
-# fp32 dots.  The small loads are issued before the [K, V] checkpoint tile
-# (vector-memory counters retire in order) and the window algebra runs while
-# that tile is in flight.  One program owns a whole (sequence, v-head) state,
-# so no cross-program record ownership is needed.  gfx950, Qwen3.8 H=16 HV=48
-# K=V=128 T=4, fp32 checkpoint, cold state, a third of the steps flushing, CUDA
-# graph, us serial route (`_serial_launch_config`) -> this: N=2 12.0 -> 11.3,
-# N=4 15.4 -> 11.8, N=16 32.3 -> 23.3, N=34 67.4 -> 41.3, N=80 126.0 -> 83.1;
-# N=1 is even (10.5 / 10.8), so single sequences keep the serial kernel.
+# M (I + A)^-1).  The record products are `_replay_dot` mode 2 (bf16 hi/lo on
+# the fp32 side; k_j and u_j are bf16 and exact); the fp32 checkpoint and the
+# 16x16 products run as fp32 dots.  The small loads are issued before the
+# [K, V] checkpoint tile (vector-memory counters retire in order) and the window
+# algebra runs while that tile is in flight.  One program owns a whole
+# (sequence, v-head) state, so no cross-program record ownership is needed.
+#
+# Route "mm", which `resolve_replayssm_route` picks for "auto" on the measured
+# shape only (`_mm_verify_fits`): gfx950, Qwen3.8 TP1 H=16 HV=48 K=V=128, T=4,
+# fp32 checkpoint, BF16 records.  MI355X, 36 layers of distinct cold state, a
+# third of the slots flushing, CUDA graph, us per call, serial route
+# (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9, N=4 17.9 -> 14.1, N=8
+# 22.4 -> 19.7, N=16 35.5 -> 30.0, N=34 75.0 -> 49.4, N=48 91.5 -> 62.5, N=80
+# 134.3 -> 99.3.  N=2 is 12.0 -> 12.4 and N=1 even, so fewer than 3 sequences
+# run the serial kernel (`MM_MIN_SEQS`).
 
-
-@triton.jit
-def _dot_split(a, b):
-    a_hi = a.to(tl.bfloat16)
-    a_lo = (a - a_hi.to(tl.float32)).to(tl.bfloat16)
-    return tl.dot(a_hi, b) + tl.dot(a_lo, b)
+#: Fewest sequences the "mm" route runs `_replayssm_mm3_fwd_kernel` for.
+MM_MIN_SEQS = 3
 
 
 @triton.jit(do_not_specialize=["N", "T_TOT", "T_MAX", "CAP"])
@@ -1481,9 +1535,7 @@ def _replayssm_mm3_fwd_kernel(
         return
     o_k = tl.arange(0, K)
 
-    h = tl.maximum(tl.load(write_pos + slot).to(tl.int32), 0)
-    do_flush = h + 2 * T_MAX > CAP
-    base = tl.where(do_flush, 0, h).to(tl.int64)
+    h, do_flush, base = _replay_cursor(write_pos, slot, T_MAX, CAP)
 
     o_h = tl.arange(0, BH)
     m_h = o_h < h
@@ -1547,8 +1599,8 @@ def _replayssm_mm3_fwd_kernel(
     G_row = tl.sum(tl.where(o_t[None, :] <= tok[:, None], g_t[None, :], 0.0), axis=1)
     x = xn * exp(G_row)[:, None]
 
-    c_tot = tl.sum(b_g1, axis=0)
-    b_w = tl.where(m_h, exp(c_tot - tl.cumsum(b_g1, axis=0)), 0.0)
+    # rows at or past h: zero gate (weight 1) times a zero record row
+    b_w, c_tot = _replay_gate_weights(b_g1)
     e_c = exp(c_tot)
 
     # ---- window-only matrices (independent of the checkpoint)
@@ -1574,14 +1626,14 @@ def _replayssm_mm3_fwd_kernel(
         0.0,
     )
     c_m = tl.where(is_q[:, None], tl.dot(m_q, inv, input_precision="ieee"), inv)
-    xr = _dot_split(x, tl.trans(b_rk)) * b_w[None, :]
-    p_r = _dot_split(xr, b_ru)
+    xr = _replay_dot(x, tl.trans(b_rk), True, 2) * b_w[None, :]
+    p_r = _replay_dot(xr, b_ru, True, 2)
 
     # ---- P = X S_h = e^C X S_0 + ((X K^T) * w) U
     p = tl.dot(x, b_s0, input_precision="ieee") * e_c + p_r
     if do_flush:
         kw = b_rk.to(tl.float32) * b_w[:, None]
-        b_h = b_s0 * e_c + _dot_split(tl.trans(kw), b_ru)
+        b_h = b_s0 * e_c + _replay_dot(tl.trans(kw), b_ru, True, 2)
         tl.store(p_ckpt, b_h.to(p_ckpt.dtype.element_ty))
 
     b_b = tl.where(is_k[:, None], b_beta[:, None] * (b_vt - p), 0.0)
@@ -1591,32 +1643,118 @@ def _replayssm_mm3_fwd_kernel(
         (p + r_m).to(o.dtype.element_ty),
         mask=(is_q & live)[:, None],
     )
-    tl.store(
-        buf_u
-        + slot * stride_bufu_slot
-        + (base + tok)[:, None] * stride_bufu_pos
-        + i_hv * stride_bufu_hv
-        + o_v[None, :],
-        r_m.to(buf_u.dtype.element_ty),
-        mask=is_k[:, None],
+    # k rows: U is r_m, the record key the normalized k
+    _replay_store_rows(
+        buf_u,
+        slot,
+        i_hv,
+        base + tok,
+        o_v,
+        r_m,
+        is_k[:, None],
+        stride_bufu_slot,
+        stride_bufu_pos,
+        stride_bufu_hv,
     )
-    tl.store(
-        buf_k
-        + slot * stride_bufk_slot
-        + (base + tok)[:, None] * stride_bufk_pos
-        + i_hv * stride_bufk_hv
-        + o_k[None, :],
-        xn.to(buf_k.dtype.element_ty),
-        mask=is_k[:, None],
+    _replay_store_rows(
+        buf_k,
+        slot,
+        i_hv,
+        base + tok,
+        o_k,
+        xn,
+        is_k[:, None],
+        stride_bufk_slot,
+        stride_bufk_pos,
+        stride_bufk_hv,
     )
-    tl.store(
-        buf_g
-        + slot * stride_bufg_slot
-        + (base + o_t) * stride_bufg_pos
-        + i_hv * stride_bufg_hv,
-        g_t.to(buf_g.dtype.element_ty),
-        mask=o_t < T,
+    _replay_store_gates(
+        buf_g,
+        slot,
+        i_hv,
+        base + o_t,
+        g_t,
+        o_t < T,
+        stride_bufg_slot,
+        stride_bufg_pos,
+        stride_bufg_hv,
     )
+
+
+def _mm_verify_fits(
+    max_query_len: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    ckpt_dtype: torch.dtype,
+    record_dtype: torch.dtype,
+    is_kda: bool,
+    headwise_beta: bool,
+) -> bool:
+    """Whether the "mm" verify (`_replayssm_mm3_fwd_kernel`) takes this layer.
+
+    Only the shape it was measured on: gfx950, a scalar gate (GDN) with
+    per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (Qwen3.8
+    TP1), K = V = 128, an fp32 checkpoint and BF16 k / u records (the record
+    products split only the fp32 side).  (I + A)^-1 = (I - A)(I + A^2) is
+    exact only up to 4 tokens.
+    """
+    return (
+        not is_kda
+        and not headwise_beta
+        and max_query_len == 4
+        and num_v_heads == 48
+        and head_k_dim == 128
+        and head_v_dim == 128
+        and ckpt_dtype == torch.float32
+        and record_dtype == torch.bfloat16
+        and get_gfx_runtime() == "gfx950"
+    )
+
+
+def resolve_replayssm_route(
+    route: str,
+    *,
+    max_query_len: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    ckpt_dtype: torch.dtype,
+    record_dtype: torch.dtype,
+    is_kda: bool = False,
+    headwise_beta: bool = False,
+) -> str:
+    """The ``route`` a layer passes to `replayssm_gated_delta_rule`, decided
+    once when its record pool is laid out (fixed verify window, pool dtypes,
+    per-rank head geometry), not per call.
+
+    ``"auto"`` becomes ``"mm"`` where `_mm_verify_fits`, and stays ``"auto"``
+    elsewhere (serial, or UT at long windows, per call).  An explicit ``"mm"``
+    must fit; ``"serial"`` and ``"ut"`` pass through.
+    """
+    if route not in REPLAYSSM_ROUTES:
+        raise ValueError(
+            f"unknown replayssm route {route!r}; expected " + "|".join(REPLAYSSM_ROUTES)
+        )
+    if route not in ("auto", "mm"):
+        return route
+    fits = _mm_verify_fits(
+        max_query_len,
+        num_v_heads,
+        head_k_dim,
+        head_v_dim,
+        ckpt_dtype,
+        record_dtype,
+        is_kda,
+        headwise_beta,
+    )
+    if route == "mm" and not fits:
+        raise ValueError(
+            "replayssm route='mm' needs gfx950, GDN with per-head beta, a "
+            "4-token window, 48 v-heads per rank, K = V = 128, an fp32 "
+            "checkpoint and BF16 records"
+        )
+    return "mm" if fits else "auto"
 
 
 def _serial_launch_config(
@@ -1719,10 +1857,11 @@ def replayssm_gated_delta_rule(
             value passed to :func:`replayssm_commit` in the same step
         route: ``"serial"`` walks tokens one at a time; ``"ut"`` uses the
             chunked delta-rule UT transform (scalar gate, non-headwise beta,
-            multi-token steps only); ``"auto"`` picks ``"ut"`` when eligible.
-            On gfx950 an ``"auto"`` pick of ``"serial"`` runs the matrix-product
-            kernel instead where ``ATOM_REPLAYSSM_MM_VERIFY`` applies; an
-            explicit ``"serial"`` always runs the serial kernel.
+            multi-token steps only); ``"auto"`` picks ``"ut"`` when eligible;
+            ``"mm"`` runs the gfx950 matrix-product verify for at least
+            ``MM_MIN_SEQS`` sequences (fewer: serial).  Pass ``"mm"`` only as
+            returned by :func:`resolve_replayssm_route`, which checks the
+            layer's shape once; nothing is checked per call.
         o: optional contiguous ``[T_tot, HV, V]`` destination (e.g. a slice of
             the layer's output buffer); the kernel writes into it directly
             instead of a fresh tensor, saving the caller a device copy.
@@ -1761,9 +1900,54 @@ def replayssm_gated_delta_rule(
         assert o.shape == (T_tot, HV, V) and o.is_contiguous() and o.dtype == q.dtype
         o = o.unsqueeze(0)
 
-    if route not in ("auto", "serial", "ut"):
-        raise ValueError(f"unknown replayssm route {route!r}; expected auto|serial|ut")
-    requested_route = route
+    if route == "mm":
+        if N >= MM_MIN_SEQS:
+            _replayssm_mm3_fwd_kernel[(N * HV,)](
+                q,
+                k,
+                v,
+                g,
+                beta,
+                o,
+                ckpt,
+                buf_k,
+                buf_u,
+                buf_g,
+                write_pos,
+                slot_idx,
+                cu_seqlens,
+                scale,
+                N,
+                T_tot,
+                max_query_len,
+                cap,
+                H=H,
+                HV=HV,
+                K=K,
+                V=V,
+                BH=max(16, triton.next_power_of_2(cap - max_query_len)),
+                NT=triton.next_power_of_2(max_query_len),
+                stride_ckpt_slot=ckpt.stride(0),
+                stride_bufk_slot=buf_k.stride(0),
+                stride_bufk_pos=buf_k.stride(2),
+                stride_bufk_hv=buf_k.stride(1),
+                stride_bufu_slot=buf_u.stride(0),
+                stride_bufu_pos=buf_u.stride(2),
+                stride_bufu_hv=buf_u.stride(1),
+                stride_bufg_slot=buf_g.stride(0),
+                stride_bufg_pos=buf_g.stride(2),
+                stride_bufg_hv=buf_g.stride(1),
+                stride_beta_tok=beta.stride(1),
+                USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+                num_warps=4,
+                num_stages=1,
+            )
+            return o
+        route = "serial"  # 1-2 sequences: the tuned serial kernel is as fast
+    elif route not in REPLAYSSM_ROUTES:
+        raise ValueError(
+            f"unknown replayssm route {route!r}; expected " + "|".join(REPLAYSSM_ROUTES)
+        )
     ut_eligible = (not is_kda) and beta.ndim != v.ndim and max_query_len > 1
     if route == "auto":
         # Measured crossover on gfx950 (MI355X), Qwen3.5-like shape
@@ -1830,68 +2014,6 @@ def replayssm_gated_delta_rule(
             DOT_MODE=_replay_dot_mode(buf_u.dtype),
             num_warps=4 if BT >= 16 else 2,
             num_stages=2,
-        )
-        return o
-
-    # Only where it was measured: the auto route's serial pick, BF16 records (the
-    # record products split the fp32 side into a bf16 hi/lo pair), and the TP1
-    # head count (HV 48). With fewer v-heads per rank the grid N * HV is small and
-    # the serial kernel's V split fills the GPU better (N = 1 at HV 48 is even).
-    if (
-        route == "serial"
-        and requested_route == "auto"
-        and _MM_VERIFY
-        and not is_kda
-        and beta.ndim != v.ndim
-        and 1 < max_query_len <= 4
-        and N >= 2
-        and HV >= 48
-        and K == 128
-        and V == 128
-        and ckpt.dtype == torch.float32
-        and buf_k.dtype == torch.bfloat16
-        and buf_u.dtype == torch.bfloat16
-        and get_gfx_runtime() == "gfx950"
-    ):
-        _replayssm_mm3_fwd_kernel[(N * HV,)](
-            q,
-            k,
-            v,
-            g,
-            beta,
-            o,
-            ckpt,
-            buf_k,
-            buf_u,
-            buf_g,
-            write_pos,
-            slot_idx,
-            cu_seqlens,
-            scale,
-            N,
-            T_tot,
-            max_query_len,
-            cap,
-            H=H,
-            HV=HV,
-            K=K,
-            V=V,
-            BH=max(16, triton.next_power_of_2(cap - max_query_len)),
-            NT=triton.next_power_of_2(max_query_len),
-            stride_ckpt_slot=ckpt.stride(0),
-            stride_bufk_slot=buf_k.stride(0),
-            stride_bufk_pos=buf_k.stride(2),
-            stride_bufk_hv=buf_k.stride(1),
-            stride_bufu_slot=buf_u.stride(0),
-            stride_bufu_pos=buf_u.stride(2),
-            stride_bufu_hv=buf_u.stride(1),
-            stride_bufg_slot=buf_g.stride(0),
-            stride_bufg_pos=buf_g.stride(2),
-            stride_bufg_hv=buf_g.stride(1),
-            stride_beta_tok=beta.stride(1),
-            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
-            num_warps=4,
-            num_stages=1,
         )
         return o
 
