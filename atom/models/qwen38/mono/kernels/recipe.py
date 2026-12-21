@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Qwen3.8-Flash-Next layer recipes (the Quark checkpoint): the blocks of each layer kind, in dataflow order.
+"""Qwen3.8-Flash-Next layer recipes (Quark MXFP4 / block FP8): the blocks of each layer kind, in dataflow order.
 
 Args (plain memory): ``h_in`` [rows, 4 x 2560] bf16 (the layer input: four residual streams), ``h_out`` [rows, 4 x
 2560] bf16 (the layer output), the blocks' weights and the mixer's caches and states (ATOM's pools, read and written
@@ -21,8 +21,9 @@ in place). Every hand-off inside the layer is a channel:
 
 State args: GDN ``gdn.<conv_pool | ssm_pool | conv_slot | conv_off | ssm_read | ssm_write>``
 (``blocks.gdn``); QSA ``k_cache`` / ``v_cache`` (+ ``k_scale`` / ``v_scale``) / ``rope_positions`` /
-``index_raw`` / ``index_cmp`` (paged on ``block_table``), ``seq_lens``. The routed experts are Mono's A8W4 tensors
-``moe.w13`` / ``moe.w13_scale`` / ``moe.w2`` / ``moe.w2_scale`` (slot E = the shared expert), bound in place.
+``index_raw`` / ``index_cmp`` (paged on ``block_table``), ``seq_lens``. The routed experts ``moe.w13`` /
+``moe.w13_scale`` / ``moe.w2`` / ``moe.w2_scale`` (slot E = the shared expert) are bound in place: Mono's A8W4
+tensors (``QUARK``) or ATOM's block-FP8 tensors extended by the shared expert's slot (``FP8BLOCK``).
 
 Knobs (``schedules.KNOBS``): per block constructor knobs by block name (``in_proj`` / ``out_proj`` / ``qkv`` /
 ``idx_qk`` / ``qkv_idx`` / ``o_proj``: ``Linear``; ``gdn``; ``attn_hc`` / ``mlp_hc``: ``HCIn``; ``moe``: ``router`` /
@@ -31,6 +32,8 @@ Knobs (``schedules.KNOBS``): per block constructor knobs by block name (``in_pro
 
 import copy
 
+# the checkpoint families (``families``: what each one's projections and experts are)
+from atom.models.qwen38.mono.families import FAMILIES, FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels.blocks.base import Channel, Fmt
 from atom.models.qwen38.mono.kernels.blocks.gdn import GDNCore
 from atom.models.qwen38.mono.kernels.blocks.hc import HCIn, HCNames, HCWrite
@@ -54,14 +57,6 @@ QSA_LINEARS = (
     "self_attn.v_proj",
     "self_attn.indexer.index_qk_proj",
 )
-# the quark_attnfp8 checkpoint family: every FP8 projection is ``Linear(weight_format="mxfp8", row_scale=True)`` (E4M3
-# values as stored, the fp32 row scale on the sum); the HC down / up weights are real bf16
-QUARK = "quark_attnfp8"
-# the block-FP8 checkpoint family (``Qwen/Qwen3.8-Flash-Next-FP8``): routed experts E4M3 with 128 x 128 fp32 block
-# scales, read in place from ATOM's ``Fp8MoEMethod`` tensors (``moe.FP8BLK``); every other projection as in QUARK
-# (ATOM's online PTPC FP8 rows). The shared expert is the experts' slot E (``weights.fp8_experts_in_place``).
-FP8BLOCK = "qwen_fp8block"
-FAMILIES = (QUARK, FP8BLOCK)
 FP8_ROWS = {"weight_format": "mxfp8", "row_scale": True}
 # ATOM Qwen's QSA caches (``--kv_cache_dtype fp8 --block-size 64``): fp8 K / V rows with fp32 (token, head) scales,
 # bf16 index caches, pages of 64 tokens; the drafter's caches are bf16 on pages of ``MTP_KV_BLOCK`` tokens
@@ -130,7 +125,8 @@ def _experts_fmt(family: str) -> str:
 def mlp_blocks(ch: Channels, geo: Geometry, knobs: dict, family: str = QUARK) -> list:
     """The MLP half: h1 -> the MLP HC -> MoE (router, gathered gate_up with the fused shared
     expert, gathered down + weighted combine into the streams) -> ``h_out``. The router's select
-    stage is left out (the gathered stages select from its partials). ``family``: the experts' format."""
+    stage is left out (the gathered stages select from its partials). ``family``: the experts' format.
+    """
     moe_knobs = dict(knobs.get("moe", {}))
     moe_knobs["router"] = {"select": False, **moe_knobs.get("router", {})}
     combine = Combine(hc=HCWrite(geo.hc_count, ch.inj_m, out="h_out", channel=ch.h1))

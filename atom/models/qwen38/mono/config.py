@@ -20,6 +20,7 @@ caches.
 import torch
 
 from atom.model_ops.qwen4_exp.qsa_cache_rules import normalize_qsa_cache_formats
+from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels.geometry import REPLAY_MAX
 from atom.mono.plan.shard import Shard
 from atom.mono.runtime.deployment import (
@@ -141,31 +142,55 @@ def _quark_mxfp4(atom_config) -> bool:
     return {"*linear_attn.*", "*self_attn.*"} <= fp8 or (not fp8 and acts == "fp4")
 
 
-# the block-FP8 family's online PTPC targets and what must stay at the checkpoint's precision (``_fp8_block``)
-_FP8_ONLINE_PTPC = (
-    "model.language_model.layers.0.linear_attn.in_proj_qkv",
-    "model.language_model.layers.0.linear_attn.in_proj_z",
-    "model.language_model.layers.0.linear_attn.out_proj",
-    "model.language_model.layers.3.self_attn.q_proj",
-    "model.language_model.layers.3.self_attn.k_proj",
-    "model.language_model.layers.3.self_attn.v_proj",
-    "model.language_model.layers.3.self_attn.o_proj",
+# the block-FP8 family's online PTPC targets and what must stay at the checkpoint's precision (``_fp8_block``):
+# the projections ``weights.load_layer`` quantizes (``weights.ONLINE_PTPC``) and the ones it reads as stored
+_GDN_PTPC = (
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.out_proj",
 )
-_FP8_KEPT = (
-    "model.language_model.layers.0.mlp.experts",
-    "model.language_model.layers.0.mlp.shared_expert.gate_proj",
-    "model.language_model.layers.0.mlp.shared_expert.down_proj",
-    "model.language_model.layers.3.self_attn.indexer.index_qk_proj",
-    "mtp.layers.0.self_attn.q_proj",
-    "mtp.layers.0.mlp.experts",
+_QSA_PTPC = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
 )
+_QSA_KEPT = ("self_attn.indexer.index_qk_proj",)
+_MOE_KEPT = (
+    "mlp.experts",
+    "mlp.shared_expert.gate_proj",
+    "mlp.shared_expert.up_proj",
+    "mlp.shared_expert.down_proj",
+)
+
+
+def _fp8_online_policy() -> list[tuple[str, str]]:
+    """(module, the online quant type ATOM must give it) for every projection Mono serves: each of the 48 target
+    layers (its GDN or QSA projections PTPC, its indexer and experts as stored) and the drafter (all as stored). Every
+    layer is listed: an exclusion naming one layer changes that layer's Native weights, and prefill (Native) and
+    verify (Mono) would then multiply by different ones."""
+    policy = []
+    for layer, kind in enumerate(LAYER_TYPES):
+        prefix = f"model.language_model.layers.{layer}."
+        if kind == "linear_attention":
+            ptpc, kept = _GDN_PTPC, _MOE_KEPT
+        else:
+            ptpc, kept = _QSA_PTPC, _QSA_KEPT + _MOE_KEPT
+        policy += [(prefix + n, "per_Token") for n in ptpc]
+        policy += [(prefix + n, "No") for n in kept]
+    policy += [(f"mtp.layers.0.{n}", "No") for n in _QSA_PTPC + _MOE_KEPT]
+    return policy
 
 
 def _fp8_block(atom_config) -> bool:
     """The block-FP8 checkpoint (``Qwen/Qwen3.8-Flash-Next-FP8``: routed experts E4M3 with 128 x 128 fp32 block
     scales, everything else BF16) served as ATOM's Native FP8 deployment runs it: ``--online_quant_config`` PTPC FP8
-    on the attention and GDN projections, and the experts, shared expert, indexer and drafter left as stored."""
-    from aiter import QuantType
+    on the attention and GDN projections, and the experts, shared expert, indexer and drafter left as stored. The
+    quant types are compared by their aiter ``QuantType`` names: the check runs where aiter does not import (the
+    CPU test lane), and an unserved deployment never needs it."""
+
+    def kind(spec) -> str | None:
+        return getattr(spec.quant_type, "name", None)
 
     quant = getattr(atom_config, "quant_config", None)
     hf_quant = getattr(quant, "hf_quant_config", None) or {}
@@ -179,28 +204,23 @@ def _fp8_block(atom_config) -> bool:
         return False
     if not getattr(quant, "online_quant", False):
         return False
-    experts = quant.get_layer_quant_config(
-        "model.language_model.layers.0.mlp.experts", check_children=True
-    )
-    if experts.quant_type != QuantType.per_1x128:
-        return False
-    for name in _FP8_ONLINE_PTPC:
-        spec = quant.get_layer_quant_config(name, use_online_quant=True)
-        if spec.quant_type != QuantType.per_Token:
-            return False
-    for name in _FP8_KEPT:
-        spec = quant.get_layer_quant_config(
-            name, use_online_quant=True, check_children=True
+    for layer in range(LAYERS):
+        experts = quant.get_layer_quant_config(
+            f"model.language_model.layers.{layer}.mlp.experts", check_children=True
         )
-        if spec.quant_type != QuantType.No:
+        if kind(experts) != "per_1x128":
+            return False
+    for name, want in _fp8_online_policy():
+        spec = quant.get_layer_quant_config(
+            name, use_online_quant=True, check_children=want == "No"
+        )
+        if kind(spec) != want:
             return False
     return True
 
 
 def checkpoint_family(atom_config) -> str | None:
-    """The served checkpoint family (``recipe.FAMILIES``), or None."""
-    from atom.models.qwen38.mono.kernels.recipe import FP8BLOCK, QUARK
-
+    """The served checkpoint family (``families.FAMILIES``), or None."""
     if _quark_mxfp4(atom_config):
         return QUARK
     if _fp8_block(atom_config):

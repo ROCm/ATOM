@@ -98,7 +98,8 @@ class Experts:
       MXFP8 A-operand units, read unchanged) and ``s`` [slots, n_stored / 128, k_stored / 128] fp32 (row-major); gate
       rows ``0 .. n / 2``, up rows ``n / 2 .. n`` (not interleaved).
 
-    ``n`` x ``k`` is the used weight of an expert (``gate_up``: 2 x inter rows; the padding is zero and never read)."""
+    ``n`` x ``k`` is the used weight of an expert (``gate_up``: 2 x inter rows; the padding is zero and never read).
+    """
 
     w: str
     s: str
@@ -238,7 +239,8 @@ class _GPlan:
     rows_all: int = 0  # the step's rows (chunks of ``rows``; 0: one chunk)
     kind: str = "swiglu"  # linear._items' epilogue kind (gate_up)
     wfmt: str = MXFP4  # the experts' format (``Experts.fmt``)
-    gu_sep: bool = False  # FP8BLK gate_up: gate / up stored as halves (the unit's row groups interleave them)
+    # FP8BLK gate_up: gate / up stored as halves (the unit's row groups interleave them)
+    gu_sep: bool = False
 
     @property
     def fp8(self):
@@ -558,7 +560,8 @@ def _tensor_rsrc(k, p):
 
 def _phys_rg(p, rg):
     """The stored row group of the unit's row group ``rg``: FP8BLK gate_up stores gate / up as halves, the units
-    interleave them per 16-row block (even: gate block ``rg / 2``, odd: up block ``rg / 2``)."""
+    interleave them per 16-row block (even: gate block ``rg / 2``, odd: up block ``rg / 2``).
+    """
     if not p.gu_sep:
         return rg
     return (rg % 2) * (p.n_stored // 32) + rg // 2
@@ -583,9 +586,7 @@ def _bs_issue(p, r_s, e, rg, st):
         + (_phys_rg(p, rg) // (BLK // 16)) * (p.k_stored // BLK)
         + st
     )
-    s = fx.Float32(
-        bo.buffer_load(r_s, off, vec_width=1, dtype=T.f32, cache_modifier=0)
-    )
+    s = fx.Float32(bo.buffer_load(r_s, off, vec_width=1, dtype=T.f32, cache_modifier=0))
     # ``_mma`` divides by it: an all-zero block's 0 would turn the chain into NaN
     return fx.max(s, fx.Float32(BS_FLOOR))
 

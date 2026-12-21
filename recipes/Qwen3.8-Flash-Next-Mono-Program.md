@@ -13,7 +13,7 @@ state is written.
 
 | Item | Served configuration |
 | --- | --- |
-| Model | Full 48-layer Qwen3.8-Flash-Next Quark MXFP4 checkpoint (geometry read from its `config.json`) |
+| Model | Full 48-layer Qwen3.8-Flash-Next: the Quark MXFP4 checkpoint, or the block-FP8 checkpoint (`Qwen/Qwen3.8-Flash-Next-FP8`) run with ATOM's `--online_quant_config` PTPC FP8 on the attention and GDN projections (geometry read from its `config.json`) |
 | GPU / parallelism | MI355X / gfx950 with all 256 CUs (not a compute partition), TP1, no EP / DP / PP / CP / TBO, not a plugin, no KV connector but LMCache CPU offload (`lmcache_offload`) |
 | Speculative decode | MTP, 3 draft tokens; either GDN verify: ReplaySSM (ATOM's default under MTP, up to 64 records) or classic (`ATOM_ENABLE_REPLAYSSM=0`) |
 | Caches | `--kv_cache_dtype fp8 --index-cache-dtype bf16 --block-size 64`; FP32 GDN state; BF16 draft caches |
@@ -25,8 +25,10 @@ state is written.
 | Draft head | 1 row: W4 global-certificate screen; 2 / 4 rows: batched W4 screen; 3 rows and others: Native argmax (all return the BF16 head's argmax) |
 | More than 4 requests, prefill, mixed steps | Native target; fallback draft (fused QSA attention, Native BF16 MLP) |
 
-Mono keeps its own padded, interleaved A8W4 copy of every target layer's experts (~1.5 GB a layer) next to
-ATOM's A4W4 tensors, and the BF16 PLE n-gram table in page-locked host memory, read over UVA (`ple.py`; the same
+On the Quark checkpoint Mono keeps its own padded, interleaved A8W4 copy of every target layer's experts (~1.5 GB
+a layer) next to ATOM's A4W4 tensors; on the block-FP8 checkpoint it reads ATOM's own shuffled block-FP8 expert
+tensors in place (aiter's `(16, 16)` shuffle is the MXFP8 unit layout the programs read), extended by one slot for
+the BF16 shared expert quantized to 128 x 128 block FP8 (~5 MB a layer). It keeps and the BF16 PLE n-gram table in page-locked host memory, read over UVA (`ple.py`; the same
 mechanism as #2771, which replaces it once merged): without it the table's ~95 GB of HBM leaves no room for the
 per-request state at `--max-num-seqs 160`.
 

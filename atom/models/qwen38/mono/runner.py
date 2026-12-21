@@ -357,18 +357,20 @@ class TargetRunner:
                 kind = "qsa" if geo.layer_kind(i) == "qsa" else "delta"
                 q = load_layer(i, checkpoint, geo, kind, experts=False, ba_ptpc=not fp8)
                 if fp8:
-                    experts = fp8_experts_in_place(i, checkpoint, geo, _fused_moe(layers[i], i), MoEArgs())
+                    moe = _fused_moe(layers[i], i)
+                    experts = fp8_experts_in_place(i, checkpoint, geo, moe, MoEArgs())
                 else:
                     experts = own_experts(i, checkpoint, geo, MoEArgs())
                 self.layers.append(Layer(q, self.kernels, experts))
                 logger.info("Qwen mono: layer %d (%s) loaded", i, kind)
             for a, b in zip(self.layers, self.layers[1:]):
                 a.next = b
-            logger.info(
-                "Qwen mono: %s for %d layers",
-                "ATOM's block-FP8 experts in place (+ the shared expert's slot)" if fp8 else "own A8W4 expert copies",
-                len(self.layers),
-            )  # fmt: skip
+            where = (
+                "ATOM's block-FP8 experts in place (+ the shared expert's slot)"
+                if fp8
+                else "own A8W4 expert copies"
+            )
+            logger.info("Qwen mono: %s for %d layers", where, len(self.layers))
             rows = SPEC * max(BATCHES)
             width = inner.hc_count * inner.config.hidden_size
             self.io = [

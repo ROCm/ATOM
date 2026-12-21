@@ -18,10 +18,10 @@ import torch
 from safetensors import safe_open
 
 from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
-from atom.mono.runtime.consensus import MonoUnsupported
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
 from atom.models.qwen38.mono.kernels.weights.fp8row import FP8RowWeight
 from atom.models.qwen38.mono.kernels.weights.layer import MXLinear, QuantizedLayer
+from atom.mono.runtime.consensus import MonoUnsupported
 
 PREFIX = "model.language_model."
 MTP_PREFIX = "mtp."
@@ -269,15 +269,15 @@ def load_layer(
 
 def _with_slot(param: torch.nn.Parameter, extra: torch.Tensor) -> torch.Tensor:
     """[E + 1, ...]: ``param``'s E slots then ``extra``; ``param`` becomes the view of the first E (same values,
-    same Parameter object and attributes, so ATOM's Native MoE reads what it read). Returns the whole tensor."""
+    same Parameter object and attributes, so ATOM's Native MoE reads what it read). Returns the whole tensor.
+    """
     e = param.shape[0]
-    out = torch.empty(
-        (e + 1, *param.shape[1:]), dtype=param.dtype, device=param.device
-    )
+    out = torch.empty((e + 1, *param.shape[1:]), dtype=param.dtype, device=param.device)
     out[:e].copy_(param.data)
     out[e].copy_(extra.to(param.dtype))
     param.data = out[:e]
-    if hasattr(param, "is_shuffled"):  # the layout flag the MoE blocks' source check reads
+    # the layout flag the MoE blocks' source check reads
+    if hasattr(param, "is_shuffled"):
         out.is_shuffled = param.is_shuffled
     # Give the old storage back now, whole: left cached, the next layers' (slightly larger) tensors would be split
     # into it and strand the remainders (~0.6 GB a layer, outside both ATOM's peak and the free memory it sizes

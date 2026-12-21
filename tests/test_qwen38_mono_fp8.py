@@ -3,17 +3,18 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8-Flash-Next mono on the block-FP8 checkpoint: which quantization it recognizes as that family, the expert
 weight helpers (block quantization, the shared expert's extra slot) and the bind-time layout checks of ATOM's
-block-FP8 expert tensors. The deployment checks common to both families are tests/test_qwen38_mono.py."""
+block-FP8 expert tensors. The deployment checks common to both families are tests/test_qwen38_mono.py.
+"""
 
 import fnmatch
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter import QuantType
 
 from atom.models.qwen38.mono import config as mono_config
-from atom.models.qwen38.mono.kernels import recipe
+from atom.models.qwen38.mono import families
 from atom.models.qwen38.mono.kernels.weights.source import (
     LayoutError,
     WeightSpec,
@@ -40,9 +41,18 @@ _EXCLUDE = [
 ]
 
 
+class QuantType(Enum):
+    """The members of aiter's ``QuantType`` the check reads (it compares their names: no aiter on the CPU lane)."""
+
+    No = 0
+    per_Token = 2
+    per_1x128 = 3
+
+
 def _fp8_quant(exclude=_EXCLUDE, online=True, block=(128, 128)):
     """The quant config ATOM builds for the checkpoint: experts per_1x128 as stored, online PTPC FP8 on every layer
-    ``exclude`` does not name (``check_children``: a module's own name or any child's)."""
+    ``exclude`` does not name (``check_children``: a module's own name or any child's).
+    """
 
     def get(name, use_online_quant=False, check_children=False):
         if not use_online_quant:
@@ -71,7 +81,7 @@ def _fp8_quant(exclude=_EXCLUDE, online=True, block=(128, 128)):
 
 def test_the_block_fp8_checkpoint_under_atoms_online_ptpc_is_its_family():
     config = SimpleNamespace(quant_config=_fp8_quant())
-    assert mono_config.checkpoint_family(config) == recipe.FP8BLOCK
+    assert mono_config.checkpoint_family(config) == families.FP8BLOCK
 
 
 @pytest.mark.parametrize(
@@ -84,6 +94,9 @@ def test_the_block_fp8_checkpoint_under_atoms_online_ptpc_is_its_family():
         _fp8_quant(exclude=[p for p in _EXCLUDE if p != "*mlp.experts*"]),
         _fp8_quant(exclude=[p for p in _EXCLUDE if p != "*mlp.shared_expert*"]),
         _fp8_quant(exclude=[p for p in _EXCLUDE if p != "mtp.*"]),
+        # one layer's projection kept BF16 by Native: prefill and verify would multiply by different weights
+        _fp8_quant(exclude=_EXCLUDE + ["*layers.1.linear_attn.out_proj"]),
+        _fp8_quant(exclude=_EXCLUDE + ["*layers.47.self_attn.o_proj"]),
     ],
 )
 def test_other_fp8_deployments_are_no_family(quant):
@@ -92,7 +105,8 @@ def test_other_fp8_deployments_are_no_family(quant):
 
 def test_block_quantization_round_trips_within_e4m3():
     torch.manual_seed(0)
-    w = torch.randn(256, 384) * torch.logspace(-3, 1, 384)  # blocks of very different magnitude
+    # blocks of very different magnitude
+    w = torch.randn(256, 384) * torch.logspace(-3, 1, 384)
     w[128:, 256:] = 0  # an all-zero block
     q, s = quant_block_fp8(w.to(torch.bfloat16))
     assert q.dtype == torch.float8_e4m3fn and s.shape == (2, 3)
@@ -125,9 +139,12 @@ def test_block_fp8_expert_layout_checks():
     w = torch.zeros(3, 256, 128, dtype=torch.float8_e4m3fn)
     s = torch.ones(3, 2, 1)
     wspec = WeightSpec(
-        "w13", "aiter.fp8blk.moe", (3, 256, 128), (torch.float8_e4m3fn,),
+        "w13",
+        "aiter.fp8blk.moe",
+        (3, 256, 128),
+        (torch.float8_e4m3fn,),
         attrs=(("is_shuffled", True),),
-    )  # fmt: skip
+    )
     sspec = WeightSpec("s13", "f32.blk.moe", (3, 2, 1), (torch.float32,))
     with pytest.raises(LayoutError, match="is_shuffled"):
         check(w, wspec)  # unshuffled bytes look the same; only the flag tells
