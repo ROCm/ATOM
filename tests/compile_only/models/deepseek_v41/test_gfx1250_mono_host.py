@@ -1,0 +1,534 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The gfx1250 DeepSeek-V4.1 single-launch step's host side on the real aiter stack, without a GPU: the xnack-off
+code-generation choice, the TP the step follows, the deployment gate, device admission, dispatch and round.
+"""
+
+import importlib
+import os
+import sys
+import types
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from gfx1250_mono_host import atom_config, make_host
+
+from atom.mono.runtime import prebuilt_co
+
+ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
+
+
+@pytest.fixture
+def host(monkeypatch):
+    return make_host(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_loader_cache():
+    prebuilt_co._CACHE.clear()
+
+
+# ====================================================================================================
+# xnack-off code generation
+# ====================================================================================================
+
+
+@pytest.fixture
+def xnack():
+    from atom.models.deepseek_v41.mono.gfx1250 import xnack
+
+    return xnack
+
+
+@pytest.fixture
+def device(monkeypatch, xnack):
+    import torch
+
+    def set_arch(arch="gfx1250"):
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda i: SimpleNamespace(gcnArchName=arch),
+        )
+
+    monkeypatch.delenv(ENV, raising=False)
+    set_arch()
+    return set_arch
+
+
+def _param(monkeypatch, tmp_path, text, xnack):
+    p = tmp_path / (
+        "noretry" if text is not None else "absent"
+    )  # None: the file does not exist
+    if text is not None:
+        p.write_text(text)
+    monkeypatch.setattr(xnack, "NORETRY_PARAM", str(p))
+
+
+@pytest.mark.parametrize(
+    "text, off",
+    [
+        ("-1\n", True),
+        ("1\n", True),
+        ("0\n", False),
+        ("garbage\n", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_xnack_off_follows_the_noretry_parameter(
+    monkeypatch, tmp_path, device, xnack, text, off
+):
+    _param(monkeypatch, tmp_path, text, xnack)
+    assert xnack.xnack_off_codegen() is off
+
+
+def test_an_xnack_plus_device_keeps_the_default_codegen(
+    monkeypatch, tmp_path, device, xnack
+):
+    device("gfx1250:xnack+")
+    _param(monkeypatch, tmp_path, "-1\n", xnack)
+    assert xnack.xnack_off_codegen() is False
+
+
+def test_a_stale_setting_is_cleared_where_the_driver_retries(
+    monkeypatch, tmp_path, device, xnack
+):
+    _param(monkeypatch, tmp_path, "0\n", xnack)
+    assert xnack.xnack_off_codegen() is False
+
+
+def test_codegen_sets_the_variable_only_around_the_builds(monkeypatch, xnack):
+    monkeypatch.delenv(ENV, raising=False)
+    with xnack.codegen(True):
+        assert os.environ[ENV] == "0"
+    assert ENV not in os.environ
+    monkeypatch.setenv(ENV, "0")  # a stale setting is cleared inside, restored after
+    with xnack.codegen(False):
+        assert ENV not in os.environ
+    assert os.environ[ENV] == "0"
+
+
+def test_noretry_parameter_reader(monkeypatch, tmp_path, xnack):
+    _param(monkeypatch, tmp_path, " -1 \n", xnack)
+    assert xnack._amdgpu_noretry() == -1
+    _param(monkeypatch, tmp_path, None, xnack)
+    assert xnack._amdgpu_noretry() is None
+
+
+def test_tp_follows_the_serving_config_set_in_atom():
+    import atom.config as atom_config_mod
+
+    abi_name = "atom.models.deepseek_v41.mono.gfx1250.abi"
+    saved = atom_config_mod._current_atom_config
+    try:
+        for tp in (4, 8):
+            atom_config_mod.set_currentatom_config(
+                SimpleNamespace(tensor_parallel_size=tp)
+            )
+            assert importlib.reload(importlib.import_module(abi_name)).TP == tp
+        atom_config_mod._current_atom_config = None
+        assert importlib.reload(importlib.import_module(abi_name)).TP == 4
+    finally:
+        atom_config_mod._current_atom_config = saved
+        importlib.reload(importlib.import_module(abi_name))
+
+
+# ====================================================================================================
+# host side of the single-launch step: deployment gate, device admission, dispatch routing, round
+# ====================================================================================================
+
+
+def test_the_supported_deployments_are_served_and_others_refused(host):
+    config, Dims = host.config, host.Dims
+    for change in (
+        {},
+        {"kv_cache_dtype": "bf16"},
+        {"tensor_parallel_size": 8},
+    ):
+        assert config.config_refusal(atom_config(**change), Dims) is None
+    spec = SimpleNamespace
+    for change, why in (
+        ({"kv_cache_dtype": "fp8"}, "kv cache fp8"),
+        ({"index_cache_dtype": "fp8"}, "index cache fp8"),
+        (
+            {"speculative_config": spec(method="mtp", num_speculative_tokens=5)},
+            "speculative method mtp",
+        ),
+        (
+            {"speculative_config": spec(method="dspark", num_speculative_tokens=3)},
+            "DSpark block size",
+        ),
+        ({"speculative_config": None}, "speculative method None"),
+        ({"enable_expert_parallel": True}, "expert parallel"),
+        ({"pipeline_parallel_size": 2}, "PP > 1"),
+        (
+            {"dspark": spec(confidence_schedule=True, ragged=True)},
+            "DSpark confidence schedule",
+        ),
+        (
+            {"dspark": spec(confidence_schedule=False, ragged=True)},
+            "DSpark ragged verify",
+        ),
+    ):
+        assert why in config.config_refusal(atom_config(**change), Dims)
+
+
+def test_config_refusal_ends_with_the_device(host, monkeypatch):
+    why = "device holds 192 of the step's 256 CTAs"
+    monkeypatch.setattr(host.config, "device_refusal", lambda: why)
+    assert host.config.config_refusal(atom_config(), host.Dims) == why
+    # the deployment's own refusals come first
+    assert "kv cache fp8" in host.config.config_refusal(
+        atom_config(kv_cache_dtype="fp8"), host.Dims
+    )
+
+
+def gate_props(cus=256, arch="gfx1250:sramecc+:xnack-", warp=32):
+    return SimpleNamespace(
+        gcnArchName=arch,
+        multi_processor_count=cus,
+        warp_size=warp,
+        pci_domain_id=4,
+        pci_bus_id=1,
+        pci_device_id=0,
+    )
+
+
+def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel"):
+    """The metadata bytes a code object carries that the gate reads (msgpack str / fixint values after their keys)."""
+    target = f"amdgcn-amd-amdhsa--{isa}:sramecc+:xnack-".encode()
+    sym = f"{symbol}.kd".encode()
+    return (
+        b"\x7fELF"
+        + b"amdhsa.target"
+        + bytes([0xD9, len(target)])
+        + target
+        + b".wavefront_size"
+        + bytes([wave])
+        + b".symbol"
+        + bytes([0xD9, len(sym)])
+        + sym
+    )
+
+
+def resident(per_cu):
+    return lambda elf, symbol, threads, dyn_smem: per_cu
+
+
+def one(elf=None, grid=256, cluster=16):
+    return [(elf or fake_elf(), "step_kernel", grid, 256, 315920, cluster)]
+
+
+def test_a_code_object_names_its_isa_and_wave(host):
+    assert host.gate_query.code_object_target(fake_elf()) == ("gfx1250", 32)
+    assert host.gate_query.code_object_target(fake_elf("gfx1250-strict", 64)) == (
+        "gfx1250-strict",
+        64,
+    )
+    assert host.gate_query.code_object_target(b"\x7fELF") == (None, None)
+    assert host.gate_query.entry_symbol(fake_elf(symbol="k")) == "k"
+
+
+UNSAID = b"\x7fELF.symbol\xa1k"  # a code object whose metadata names no ISA / wave: judged by occupancy alone
+
+
+@pytest.mark.parametrize(
+    "props, elf, per_cu, why",
+    [
+        (gate_props(), None, 1, None),  # a whole GPU
+        (gate_props(cus=192), None, 1, ("192 of the step's 256 CTAs", "handoff")),
+        (
+            gate_props(cus=255),
+            None,
+            1,
+            ("240 of the step's 256",),
+        ),  # 15 whole clusters of 16
+        (gate_props(cus=128), None, 2, None),  # more CTAs a CU make up for fewer CUs
+        (gate_props(cus=128), None, 1, ()),
+        (gate_props(), None, 0, ("0 of the step's 256",)),
+        (
+            gate_props(arch="gfx1250-strict"),
+            None,
+            1,
+            ("built for gfx1250", "gfx1250-strict"),
+        ),  # an A0
+        (gate_props(cus=192, arch="gfx1250-strict"), None, 1, ("gfx1250-strict",)),
+        (
+            gate_props(arch="gfx950:sramecc+:xnack-"),
+            None,
+            1,
+            ("built for gfx1250", "gfx950"),
+        ),
+        (
+            gate_props(arch="gfx1250:sramecc-:xnack+"),
+            None,
+            1,
+            None,
+        ),  # a features suffix is not another ISA
+        (gate_props(warp=64), None, 1, ()),
+        (gate_props(), fake_elf(wave=64), 1, ()),
+        (gate_props(), UNSAID, 1, None),
+        (gate_props(cus=192), UNSAID, 1, ()),
+    ],
+)
+def test_admission(host, props, elf, per_cu, why):
+    got = host.config.admission_refusal(one(elf), props, resident(per_cu))
+    if why is None:
+        assert got is None
+    else:
+        assert got is not None and all(w in got for w in why)
+
+
+def test_every_kernel_is_asked_and_a_load_failure_refuses(host):
+    seen = []
+
+    def per_cu(elf, symbol, threads, dyn_smem):
+        seen.append((symbol, threads, dyn_smem))
+        return 1
+
+    both = one() + [(fake_elf(), "draft_kernel", 256, 256, 1000, 16)]
+    assert host.config.admission_refusal(both, gate_props(), per_cu) is None
+    assert seen == [("step_kernel", 256, 315920), ("draft_kernel", 256, 1000)]
+
+    def fail(*args):
+        raise RuntimeError("hipModuleLoadData: error 209")
+
+    why = host.config.admission_refusal(one(), gate_props(), fail)
+    assert why is not None and "cannot load step_kernel" in why and "209" in why
+
+
+@pytest.mark.parametrize(
+    "gpu, mask, refused",
+    [(True, "0:0-191", True), (True, "  ", False), (False, "0:0-191", False)],
+)
+def test_a_cu_mask_in_the_environment_refuses(host, monkeypatch, gpu, mask, refused):
+    monkeypatch.setattr(host.torch.cuda, "is_available", lambda: gpu)
+    monkeypatch.setenv("HSA_CU_MASK", mask)
+    why = host.real_device_refusal()
+    assert (
+        (why is not None and f"HSA_CU_MASK={mask}" in why) if refused else why is None
+    )
+
+
+class _Lazy:
+    """LazyRunner stand-in: records the widths it was asked to make ready."""
+
+    def __init__(self, create, name):
+        self.asked = []
+        self.runner = object()
+
+    def ready(self, rows):
+        self.asked.append(rows)
+        return True
+
+
+class _Runner:
+    def __init__(self, ok=True):
+        self.ok = ok
+        self.steps, self.forgot = 0, []
+
+    def precheck(self, batch, forward_context):
+        return self.ok
+
+    def run_step(self, input_ids, running_bs, forward_context, batch):
+        self.steps += 1
+
+    def draft_ids(self, bs):
+        return ("kernel", bs)
+
+    def forget_drafts(self, req_ids):
+        self.forgot += list(req_ids)
+
+
+class _Drafter:
+    def __init__(self):
+        self.kv = 0
+
+    def compute_draft_kv(self, *args, **kwargs):
+        self.kv += 1
+
+    def propose(self, *args, next_token_ids, **kwargs):
+        return "production"
+
+
+def _batch(**kw):
+    return SimpleNamespace(
+        **{
+            "structured_requests": None,
+            "any_logprobs": False,
+            "required_channel": None,
+            "total_seqs_num": 8,
+            "req_ids": [f"r{i}" for i in range(8)],
+            **kw,
+        }
+    )
+
+
+@pytest.fixture
+def served(host, monkeypatch):
+    """A SingleStepModel over a stand-in runner, with a drafter; a decode-verify forward context."""
+    nn = host.nn
+
+    class Inner(nn.Module):
+        def forward(self, input_ids, positions, inputs_embeds=None):
+            return ("inner", input_ids, inputs_embeds)
+
+        def compute_logits(self, hidden_states):
+            return hidden_states
+
+    fc = SimpleNamespace(spec_decode_metadata=object())
+    monkeypatch.setattr(host.dispatch, "get_forward_context", lambda: fc)
+    monkeypatch.setattr(host.dispatch, "LazyRunner", _Lazy)
+    drafter = _Drafter()
+    model = host.dispatch.SingleStepModel(Inner(), drafter, atom_config())
+    model._single.runner = _Runner()
+    return SimpleNamespace(
+        model=model, drafter=drafter, runner=model._single.runner, fc=fc
+    )
+
+
+def test_only_whole_request_widths_are_ready_and_the_forward_is_the_production_one(
+    served, host
+):
+    config, model = host.config, served.model
+    for rows in range(config.MAX_ROWS + 7):
+        ok = model.step_ready(rows)
+        assert ok == (
+            0 < rows <= config.MAX_ROWS and rows % config.ROWS_PER_REQ == 0
+        ), rows
+    ids = host.torch.arange(6)
+    assert model(ids, ids)[0] == "inner"
+    assert model.compute_logits(3) == 3
+    model.model.extra = 7
+    assert model.extra == 7
+
+
+def test_a_decode_verify_step_is_served_or_takes_the_production_path(served):
+    m, fc = served.model, served.fc
+    assert m.single_step_runner(_batch(), 48) is served.runner
+    for batch in (
+        _batch(structured_requests=[1]),
+        _batch(any_logprobs=True),
+        _batch(required_channel=0),
+    ):
+        assert m.single_step_runner(batch, 48) is None
+    served.runner.ok = False  # a request shape the kernel refuses
+    assert m.single_step_runner(_batch(), 48) is None
+    served.runner.ok = True
+    fc.spec_decode_metadata = None  # a step without drafts
+    assert m.single_step_runner(_batch(), 48) is None
+
+
+def test_a_served_step_drafts_from_the_kernel_and_a_production_step_from_the_drafter(
+    served,
+):
+    import torch
+
+    m, drafter, runner = served.model, served.drafter, served.runner
+    assert m.step_override(torch.zeros(48), 8, _batch()) is runner
+    assert runner.steps == 1
+    drafter.compute_draft_kv()
+    assert drafter.kv == 0
+    assert drafter.propose(next_token_ids=torch.zeros(8)) == ("kernel", 8)
+    assert runner.forgot == []
+    # a step not 6 rows a request (ragged, or cudagraph padded) is not served
+    assert m.step_override(torch.zeros(42), 8, _batch()) is None
+    assert m.step_override(torch.zeros(48), 7, _batch(total_seqs_num=7)) is None
+    assert runner.steps == 1
+    # a prefill (production forward) keeps the running requests' kernel q
+    m(torch.zeros(3, dtype=torch.long), torch.zeros(3, dtype=torch.long))
+    assert drafter.propose(next_token_ids=torch.zeros(1)) == "production"
+    assert runner.forgot == []
+    # a production decode step (logprobs): its requests' kept q no longer match their drafts
+    batch = _batch(any_logprobs=True, total_seqs_num=1, req_ids=["a", "b"])
+    assert m.step_override(torch.zeros(6), 1, batch) is None
+    drafter.compute_draft_kv()
+    assert drafter.kv == 1
+    assert drafter.propose(next_token_ids=torch.zeros(1)) == "production"
+    assert runner.forgot == ["a"]
+    # a constrained replay declines the drafts served before it
+    batch = _batch(
+        structured_requests=[1], total_seqs_num=1, req_ids=["current", "other"]
+    )
+    assert m.step_override(torch.zeros(48), 8, batch) is None
+    assert drafter.propose(next_token_ids=torch.zeros(1)) == "production"
+    assert runner.forgot == ["a", "current"]
+
+
+def test_install_keeps_the_model_where_the_step_is_off_or_refused(host, monkeypatch):
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    assert not host.gfx1250.enabled()
+    inner = host.nn.Linear(1, 1)
+    out = host.dispatch.install_single_step(
+        inner, atom_config(kv_cache_dtype="fp8"), drafter=None
+    )
+    assert out is inner
+    # an armed lossless drafter: the launch drafts and verifies inside the kernel and publishes no q
+    monkeypatch.setattr(host.dispatch, "refusal", lambda cfg: None)
+    assert (
+        host.dispatch.install_single_step(
+            inner, atom_config(), SimpleNamespace(lossless=object())
+        )
+        is inner
+    )
+
+
+def test_the_single_step_model_settles_through_its_runner(host):
+    model = host.dispatch.SingleStepModel.__new__(host.dispatch.SingleStepModel)
+    calls = []
+    model._single = SimpleNamespace(runner=SimpleNamespace(settle_outputs=calls.append))
+    model.settle_outputs(True)
+    model._single = SimpleNamespace(runner=None)  # no runner yet: nothing to settle
+    model.settle_outputs(False)
+    assert calls == [True]
+
+
+def test_round_does_not_serve_a_cudagraph_padded_step(host):
+    """3 requests under capture sizes [1, 2, 4] run as running_bs = 4 (running_tokens 24) while the step's input_ids hold the 3
+    requests' 18 rows; step_override then takes the production path, so the round must not have laid the step out for the launch
+    alone."""
+    import numpy as np
+
+    from atom.utils.forward_context import RoundService
+
+    # round.py reads two table constants from tables.py, whose import chain needs the GPU build of the quantization kernels:
+    # a stand-in module with the values the step's bounds use
+    stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.tables")
+    stub.BCOLS, stub.ILW = 1 << 14, 1 << 20
+    with mock.patch.dict(sys.modules, {stub.__name__: stub}):
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
+    sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+
+    rnd = object.__new__(SingleStepRound)
+    rnd.hook = SimpleNamespace(ready=lambda rows: 0 < rows <= 24)
+    rnd.device = None
+    rnd.builder = SimpleNamespace(
+        cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16))
+    )
+    batch = SimpleNamespace(
+        any_logprobs=False,
+        is_dummy_run=False,
+        total_seqs_num=3,
+        total_seqs_num_prefill=0,
+        structured_requests=None,
+        required_channel=None,
+        multimodal_data=None,
+        replaying=None,
+        top_ks=np.full(8, -1),
+    )
+    spans = [SimpleNamespace(end=100)] * 3
+    kw = {
+        "max_q_len": 6,
+        "decode": True,
+        "tentative": True,
+        "is_prefill": False,
+        "resumes": None,
+        "image_rows": False,
+    }
+    assert rnd.service(batch, spans, 4, 24, **kw) is RoundService.NONE
+    assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.LEAN
