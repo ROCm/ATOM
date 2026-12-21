@@ -691,7 +691,7 @@ def test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast(
     """Through postprocess, at TP 2 with a drafter: a drafted step the
     rejection sampler verifies by the probability ratio hands its own ids on
     (to the output and the drafter) with no TP broadcast, every rank having
-    verified the same ids (`_ratio_ids_agree`); a drafted step verified any
+    verified the same ids (`RejectionSampler.ids_agree`); a drafted step verified any
     other way (no lossless drafter, or all greedy) still takes rank 0's."""
     broadcasts = not (lossless and not all_greedy)
     metadata = types.SimpleNamespace()

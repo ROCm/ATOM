@@ -215,6 +215,18 @@ class RejectionSampler(nn.Module):
         ids, and the draft publishes the verify's q rows on."""
         return not all_greedy and lossless is not None
 
+    @staticmethod
+    def ids_agree(all_greedy: bool, lossless) -> bool:
+        """Whether `verify` hands every TP rank the same ids for such a step,
+        as a verify head that says so (`VerifyHead.ids_agree`): the runner
+        then broadcasts none. A step verified by the probability ratio
+        (`verifies_by_ratio`): each rank reads the logits bit for bit (the
+        head all-gathers its vocab shards) and the q rows every rank stored
+        alike (`dspark_markov_sample_tp`), with the same Philox step and noise
+        streams, and the verify's kernels count in integers and sum floats in
+        a fixed order -- the reason the spec status is never broadcast."""
+        return RejectionSampler.verifies_by_ratio(all_greedy, lossless)
+
     def verify(
         self,
         metadata: SpecDecodeMetadata,
