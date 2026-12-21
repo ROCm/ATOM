@@ -147,7 +147,8 @@ is specific to one model, and a model that uses neither runs exactly as before.
   (`VerifyHead.ids_agree`) or the step was verified by the probability ratio
   with a TP-sharded DSpark draft (`DSparkLossless.ids_agree`; never under
   PCP/SP), and each request's next id (the next forward's
-  ids, the drafter's anchor) is gathered from the broadcast ids.
+  ids, the drafter's anchor) is gathered from those ids (rank 0's where
+  broadcast).
 - **The deferrable status wait.** An attention builder may say a step consumes
   the previous verify's verdict on the device rather than its host-side status
   (`AttentionMetadataBuilder.consumes_device_verdict`, asked once a step in

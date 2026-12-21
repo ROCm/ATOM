@@ -275,13 +275,6 @@ def _greedy_ids_agree(all_greedy: bool, spec_decode_metadata) -> bool:
     )
 
 
-def _sampler_ids_agree(sampler_ids_agree: bool) -> bool:
-    """Whether the rejection sampler's ids for this step are already the same
-    on every TP rank (``sampler_ids_agree``, its `RejectionSampler.ids_agree`).
-    Not under PCP / SP, whose ranks' logits can differ by a near-tie ULP."""
-    return bool(sampler_ids_agree) and not (pcp_is_enabled() or sp_is_enabled())
-
-
 def _tp_ids_need_broadcast(
     *,
     world_size: int,
@@ -299,12 +292,13 @@ def _tp_ids_need_broadcast(
     broadcast would also wait for the work it queued after them), on a verify
     head's step that says so (``VerifyHead.ids_agree``: picked over every
     rank's vocab shard alike), on an all-greedy step (`_greedy_ids_agree`) and
-    on a step whose rejection sampler says so (`_sampler_ids_agree`)."""
+    on a step whose rejection sampler says so (``sampler_ids_agree``, its
+    `RejectionSampler.ids_agree`, which a PCP / SP run never arms)."""
     ids_agree = (
         served
         or verify_ids_agree
         or _greedy_ids_agree(all_greedy, spec_decode_metadata)
-        or _sampler_ids_agree(sampler_ids_agree)
+        or bool(sampler_ids_agree)
     )
     return world_size > 1 and _needs_id_sync(is_deferred_out, has_drafter, ids_agree)
 
@@ -4264,7 +4258,8 @@ class ModelRunner:
             # The verify head picked every token and verified the drafts on them
             # (`sample_token_ids`: greedy, or samples seeded alike on every
             # rank), as the rejection sampler would. The next ids are gathered
-            # below from the broadcast ids, as on the logits path.
+            # below from those ids (rank 0's where broadcast), as on the logits
+            # path.
             sampled_tokens = verified.token_ids[:bs]
             spec_status = verified.spec_status[:, :bs]
             num_bonus_tokens, num_reject_tokens, anchors = spec_status

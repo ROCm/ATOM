@@ -541,7 +541,6 @@ def test_tp_ids_broadcast_is_skipped_only_where_the_ranks_agree(monkeypatch):
     # under PCP / SP an all-greedy step's ids can differ by a near-tie
     monkeypatch.setattr(mr, "pcp_is_enabled", lambda: True)
     assert mr._tp_ids_need_broadcast(**greedy) is True
-    assert mr._tp_ids_need_broadcast(**ratio) is True
 
 
 def test_settle_target_pcp_split_snapshots_pcp_split(monkeypatch):

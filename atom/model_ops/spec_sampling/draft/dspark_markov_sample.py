@@ -95,7 +95,6 @@ from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
     SamplePeerLayout,
     open_sample_peers,
     replicated_launch_cap,
-    replicated_tokens,
     sample_peer_layout,
 )
 from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
@@ -362,16 +361,15 @@ def across_ranks_args(
     inputs: QSampleInputs,
     work: QSampleWork,
     tp_rank: int,
-    replicated: bool | None = None,
 ):
     """`markov_sample_across_ranks`' launcher and its arguments but the
     stream: the tokens on this ``tp_rank`` of the sample peer buffer's ranks
     (more than one), a rank's plane row of a token one CTA's keys, handing
     off through ``work``'s buffer; its CTAs a token each, at most what the GPU
-    holds at once (`resident_ctas`, for speed alone). ``replicated`` (None:
-    where the batch holds at most `replicated_tokens` tokens): every rank
-    samples every token itself, no q row handed back (its build's doc), up to
-    `replicated_launch_cap` tokens; the same q rows and ids either way."""
+    holds at once (`resident_ctas`, for speed alone). A batch of at most
+    `replicated_launch_cap` tokens takes the replicated build: every rank
+    samples every token itself, no q row handed back (its build's doc); the
+    same q rows and ids either way."""
     tp_size = work.sample_peer_bases.numel()
     assert tp_size > 1, tp_size
     num_plane_ids = inputs.keys.shape[1]
@@ -380,11 +378,9 @@ def across_ranks_args(
     num_tokens = inputs.out.shape[0]
     max_num_tokens = work.staging.shape[0]
     assert num_tokens <= max_num_tokens, num_tokens
-    fits_replicated = num_tokens <= replicated_tokens(max_num_tokens)
-    if replicated is None:
-        # the default: up to `replicated_launch_cap` tokens (its env switch)
-        replicated = fits_replicated and num_tokens <= replicated_launch_cap()
-    assert fits_replicated or not replicated, num_tokens
+    # up to `replicated_launch_cap` tokens (its env switch), never past the
+    # buffer's `replicated_tokens`
+    replicated = num_tokens <= replicated_launch_cap()
     layout = sample_layout(max_num_tokens, num_plane_ids, tp_size)
     if replicated:
         # the build reads its replicated regions through the q rows' offsets
