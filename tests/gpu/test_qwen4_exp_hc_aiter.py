@@ -123,3 +123,32 @@ def test_aiter_mix_matches_norm_and_gemms(
         assert _rel(raw, ref_raw) < 1e-2
     else:
         assert raw is None and ref_raw is None
+
+
+def test_aiter_copies_follow_an_in_place_weight_update(monkeypatch, hyperconnection):
+    aiter_hc = _hc(monkeypatch, hyperconnection, ROWS, True)
+    gemm_hc = _hc(monkeypatch, hyperconnection, 0, True)
+    copies = (aiter_hc.aiter_weights[0], *aiter_hc.aiter_weights[1])
+    # A rollout weight sync writes the parameters in place, then runs post_load.
+    with torch.no_grad():
+        for hc in (aiter_hc, gemm_hc):
+            hc.hc_norm.weight.mul_(1.5)
+            hc.fused_w_cat.mul_(-0.5)
+            hc.input_mix_weight_up.weight.mul_(2.0)
+            hc.post_load()
+    # In place: captured graphs keep reading the same copies.
+    assert [
+        t.data_ptr() for t in (aiter_hc.aiter_weights[0], *aiter_hc.aiter_weights[1])
+    ] == [t.data_ptr() for t in copies]
+    torch.manual_seed(1)
+    m = 8
+    streams = torch.randn(m, HC * HIDDEN, dtype=BF16, device="cuda")
+    pending = (
+        torch.randn(m, HIDDEN, dtype=BF16, device="cuda"),
+        torch.randn(m, HC, dtype=BF16, device="cuda"),
+    )
+    mixed, (h, raw) = aiter_hc.mix_fused(streams, pending)
+    ref_mixed, (ref_h, ref_raw) = gemm_hc.mix_fused(streams, pending)
+    assert _rel(mixed, ref_mixed) < 1e-2
+    assert _rel(h, ref_h) < 1e-2
+    assert _rel(raw, ref_raw) < 1e-2

@@ -342,6 +342,15 @@ class Qwen4ExpHyperConnection(nn.Module):
         mfma = self._mfma
         if mfma is not None and mfma.hc_norm.weight is not None:
             mfma.hc_norm.weight.copy_(self.hc_norm.weight.data)
+        if self.aiter_weights is not None:
+            # aiter's copies too, where its captured mixes read them.
+            (folded, packed), (new_folded, new_packed) = (
+                self.aiter_weights,
+                self._aiter_copies(),
+            )
+            folded.copy_(new_folded)
+            for old, new in zip(packed, new_packed):
+                old.copy_(new)
 
     post_load = after_weight_update
 
