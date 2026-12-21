@@ -16,7 +16,7 @@ state is written.
 | Model | Full 48-layer Qwen3.8-Flash-Next Quark MXFP4 checkpoint (geometry read from its `config.json`) |
 | GPU / parallelism | MI355X / gfx950 with all 256 CUs (not a compute partition), TP1, no EP / DP / PP / CP / TBO, not a plugin, no KV connector but LMCache CPU offload (`lmcache_offload`) |
 | Speculative decode | MTP, 3 draft tokens; either GDN verify: ReplaySSM (ATOM's default under MTP, up to 64 records) or classic (`ATOM_ENABLE_REPLAYSSM=0`) |
-| Caches | `--kv_cache_dtype fp8 --index-cache-dtype bf16 --block-size 64`; FP32 GDN state; BF16 draft caches |
+| Caches | `--kv_cache_dtype fp8 --index-cache-dtype bf16 --block-size 64`; the checkpoint's FP32 GDN state, or a BF16 one (`--hf-overrides '{"mamba_ssm_dtype": "bfloat16"}'`); BF16 draft caches |
 
 | Step | Route |
 | --- | --- |
@@ -48,7 +48,7 @@ python -m atom.entrypoints.openai_server \
 ```
 
 The server log names the outcome: `Qwen mono off: <reason>` for a refused deployment (a warning when only an engine
-switch is off: a GDN state other than fp32, non-BF16 draft caches, more than 64 ReplaySSM records); otherwise
+switch is off: non-BF16 draft caches, more than 64 ReplaySSM records); otherwise
 `Qwen mono: GDN verify ReplaySSM (16 records)` (or `classic`), `Qwen mono draft: layer 48 (bf16) hooked ...
 served [...]` and `Qwen mono: 48 layers ... served [...]`. Every served shape is built at startup; one that does not
 build stops the server (`ATOM_MONO_ENABLE=0` then serves the deployment Native). A Native control run sets
