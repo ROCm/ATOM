@@ -15,7 +15,7 @@ def test_reload_patch_forwards_draft_parameter_filter():
             return []
 
         def _sync_target_model(self):
-            return SimpleNamespace(named_modules=lambda: [])
+            return SimpleNamespace(named_modules=list)
 
     _patch_reload_policy(SimpleNamespace(ReloadPolicyMixin=Policy))
     allowed = {1, 2}
