@@ -26,6 +26,7 @@ import msgspec
 import numpy as np
 import zmq
 from aiter.dist.parallel_state import get_dp_group, get_tp_group
+from packaging.version import InvalidVersion, Version
 
 from atom.config import Config
 from atom.kv_transfer.disaggregation.base import (
@@ -63,6 +64,7 @@ from atom.utils import (
 from atom.utils.network import get_ip
 
 if _MORIIO_AVAILABLE:
+    import mori
     from mori.io import (
         BackendType,
         IOEngine,
@@ -70,6 +72,8 @@ if _MORIIO_AVAILABLE:
         PollCqMode,
         RdmaBackendConfig,
     )
+else:
+    mori = None
 
 logger = logging.getLogger("atom")
 
@@ -159,11 +163,20 @@ class MoRIIOConnector(KVConnectorBase):
                 f"moriio_backend must be 'rdma' or 'xgmi', got {backend!r}"
             )
         self.backend = backend.lower()
-        if self.backend == "xgmi" and not hasattr(BackendType, "XGMI"):
-            raise RuntimeError(
-                "moriio_backend='xgmi' requires MORI v0.1.0 or newer "
-                "with BackendType.XGMI"
-            )
+        if self.backend == "xgmi":
+            mori_version = getattr(mori, "__version__", None)
+            try:
+                installed_version = Version(mori_version)
+            except (InvalidVersion, TypeError) as exc:
+                raise RuntimeError(
+                    "moriio_backend='xgmi' requires MORI >= 1.2.2; "
+                    f"could not determine the loaded MORI version ({mori_version!r})"
+                ) from exc
+            if installed_version < Version("1.2.2") or not hasattr(BackendType, "XGMI"):
+                raise RuntimeError(
+                    "moriio_backend='xgmi' requires MORI >= 1.2.2 with "
+                    f"BackendType.XGMI; loaded MORI version is {mori_version!r}"
+                )
         self.local_ip = get_ip()
 
         self.is_producer = (

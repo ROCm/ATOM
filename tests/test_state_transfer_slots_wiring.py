@@ -453,8 +453,17 @@ def stage(conn, stages):
         conn.note_state_stages(stages)
 
 
-@pytest.mark.parametrize("backend", [None, "rdma", "XGMI"])
-def test_moriio_backend_selection(backend):
+@pytest.mark.parametrize(
+    "backend, mori_version",
+    [
+        (None, None),
+        ("rdma", "0.1.0"),
+        ("XGMI", "1.2.2"),
+        ("XGMI", "1.2.6.dev20261209"),
+        ("XGMI", "1.2.2+local"),
+    ],
+)
+def test_moriio_backend_selection(backend, mori_version):
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
     wrapper = mock.MagicMock()
     backends = types.SimpleNamespace(RDMA=object(), XGMI=object())
@@ -468,6 +477,7 @@ def test_moriio_backend_selection(backend):
         get_dp_group=lambda: group,
         get_ip=lambda: "127.0.0.1",
         MoRIIOWrapper=lambda moriio_engine: wrapper,
+        mori=types.SimpleNamespace(__version__=mori_version),
         BackendType=backends,
         IOEngine=mock.MagicMock(),
         IOEngineConfig=mock.MagicMock(),
@@ -504,7 +514,18 @@ def test_moriio_backend_invalid_fails_before_engine_creation(backend):
         moriio.IOEngine.assert_not_called()
 
 
-def test_moriio_xgmi_requires_supported_mori():
+@pytest.mark.parametrize(
+    "version, has_xgmi",
+    [
+        ("0.1.0", True),
+        ("1.2.1", True),
+        ("1.2.2.dev1", True),
+        ("unknown", True),
+        (None, True),
+        ("1.2.2", False),
+    ],
+)
+def test_moriio_xgmi_requires_supported_mori(version, has_xgmi):
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
     config = types.SimpleNamespace(kv_transfer_config={"moriio_backend": "xgmi"})
     with mock.patch.multiple(
@@ -512,10 +533,11 @@ def test_moriio_xgmi_requires_supported_mori():
         create=True,
         get_tp_group=lambda: group,
         get_dp_group=lambda: group,
-        BackendType=types.SimpleNamespace(RDMA=object()),
+        mori=types.SimpleNamespace(__version__=version),
+        BackendType=types.SimpleNamespace(**({"XGMI": object()} if has_xgmi else {})),
         IOEngine=mock.MagicMock(),
     ):
-        with pytest.raises(RuntimeError, match=r"MORI v0\.1\.0 or newer"):
+        with pytest.raises(RuntimeError, match=r"MORI >= 1\.2\.2"):
             moriio.MoRIIOConnector(config)
         moriio.IOEngine.assert_not_called()
 
@@ -699,6 +721,7 @@ def registered_worker(transfer_slots: int, *, live: int = 6, backend: str = "rdm
         get_dp_group=lambda: group,
         get_ip=lambda: "10.0.0.2",
         MoRIIOWrapper=lambda moriio_engine: wrapper,
+        mori=types.SimpleNamespace(__version__="1.2.2"),
         BackendType=mock.MagicMock(),
         **{name: mock.MagicMock() for name in rdma},
     ):

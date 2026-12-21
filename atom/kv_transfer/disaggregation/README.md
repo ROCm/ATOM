@@ -191,9 +191,10 @@ decode by adding `"moriio_backend":"xgmi"` to `--kv-transfer-config`:
 ```
 
 Use `kv_consumer` and the decode node's own HTTP and handshake ports on the
-decode side. XGMI requires MORI **v0.1.0 or newer** and suitable same-host GPU
-peer access. Validate KV and per-request state transfer for the model and
-environment before relying on it.
+decode side. XGMI requires MORI **v1.2.2 or newer** and suitable same-host GPU
+peer access. The loaded MORI module must report a valid `__version__`; unknown
+or older versions are rejected. Validate KV and per-request state transfer for
+the model and environment before relying on it.
 Each connector uses one backend, and each peer must use the same backend. For
 example, an XGMI prefill can connect to an XGMI decode but rejects an RDMA
 decode; the rejection does not invalidate its other peers. A peer that predates
