@@ -107,3 +107,43 @@ def test_other_fp8_drafter_experts_are_refused(monkeypatch):
     per_channel = _experts((1280, 1))  # one scale a row: not the block-FP8 checkpoint's
     with pytest.raises(MonoUnsupported, match="experts"):
         _draft_fallback(monkeypatch).validate_layer(_draft_layer(per_channel))
+
+
+class _HC:
+    """A hyper-connection mix that passes the rows through."""
+
+    def mix_fused(self, streams, block=None):
+        raw = block[1] if block else streams
+        return (block[0] if block else streams), (streams, raw)
+
+
+class _MoE:
+    """The drafter layer's MoE: one call on the layer, its parts never touched."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, x):
+        self.calls += 1
+        return x + 1
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the one-row expert path read mlp.{name}")
+
+
+def test_one_row_without_one_row_experts_runs_the_layers_moe(monkeypatch):
+    """``prepare_experts`` gives the block-FP8 drafter no one-row experts: a one-row fallback draft step runs the
+    layer's own MoE instead of calling them."""
+    fallback = _draft_fallback(monkeypatch)
+    monkeypatch.setattr(fallback, "_logged", True)
+    monkeypatch.setattr(fallback, "attention", lambda sa, positions, mixed: mixed)
+    mlp = _MoE()
+    layer = SimpleNamespace(
+        attn_hyper_connection=_HC(), mlp_hyper_connection=_HC(), self_attn=None, mlp=mlp
+    )
+    model = SimpleNamespace(
+        layers=[layer], hyper_connection_mixer=_HC(), hc_count=1, hidden_size=8
+    )
+    hidden = torch.zeros(1, 8)
+    _, head = fallback.native(model, None, torch.zeros(1), hidden, None)
+    assert mlp.calls == 1 and torch.equal(head, hidden + 1)

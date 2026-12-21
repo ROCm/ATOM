@@ -124,6 +124,9 @@ _MTP_BUT_INDEXER = (
 )
 
 
+_NO_SHARED = [p for p in _EXCLUDE if p != "*mlp.shared_expert*"]
+
+
 @pytest.mark.parametrize("remap", [False, True])
 @pytest.mark.parametrize(
     "kwargs",
@@ -153,10 +156,23 @@ _MTP_BUT_INDEXER = (
         {"exclude": _EXCLUDE + ["*layers.3.self_attn.qkv_proj"]},
         {"exclude": _EXCLUDE + ["model.language_model.layers.5.linear_attn.in_proj_z"]},
         {"exclude": _EXCLUDE + ["*in_proj_qkvzba"]},
+        # the shared expert kept by its checkpoint names only: Native builds (and asks under) gate_up_proj, which a
+        # regex is not rewritten to, so it quantizes the gate and up projections
+        {"exclude": _NO_SHARED + [r"re:shared_expert\.(gate|up|down)_proj$"]},
     ],
 )
 def test_other_fp8_deployments_are_no_family(kwargs, remap):
     assert _family(_fp8_quant(remap=remap, **kwargs)) is None
+
+
+@pytest.mark.parametrize("remap", [False, True])
+def test_the_shared_expert_kept_by_checkpoint_names_is_served_once_remapped_to_the_built_module(
+    remap,
+):
+    exclude = _NO_SHARED + [f"*shared_expert.{p}_proj" for p in ("gate", "up", "down")]
+    # ``remap_layer_name`` rewrites ``*.gate_proj`` / ``*.up_proj`` to the gate_up_proj Native builds and asks under
+    family = families.FP8BLOCK if remap else None
+    assert _family(_fp8_quant(exclude=exclude, remap=remap)) == family
 
 
 def test_the_drafter_indexer_alone_left_quantized_is_refused_but_named_it_is_served():

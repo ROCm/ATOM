@@ -201,13 +201,15 @@ _FUSED = {
 _TARGET = "model.language_model.layers."
 
 
-def _native_names(name: str) -> list[str]:
+def _native_names(name: str, built: bool = False) -> list[str]:
     """Every name Native may resolve ``name``'s policy under: the checkpoint's, its fused module's, each also spelled
     ``model.layers.N`` (``qwen4_exp._Qwen4ExpQuantizationConfig`` queries both spellings and excludes a module that
-    any of them names)."""
+    any of them names). ``built``: only the module Native builds (the fused one where there is one).
+    """
     head, _, module = name.partition(".layers.")
     layer, _, proj = module.partition(".")
-    names = [name] + [f"{head}.layers.{layer}.{f}" for f in _FUSED.get(proj, ())]
+    fused = [f"{head}.layers.{layer}.{f}" for f in _FUSED.get(proj, ())]
+    names = (fused or [name]) if built else [name] + fused
     if name.startswith(_TARGET):
         names += ["model.layers." + n[len(_TARGET) :] for n in names]
     return names
@@ -257,10 +259,10 @@ def _fp8_block(atom_config) -> bool:
                     a, use_online_quant=True, check_children=kept
                 )
             )
-            for a in names
+            for a in (_native_names(name, built=True) if kept else names)
         ]
-        # Native keeps a projection at source precision when an exclusion names it under any of its names, and
-        # quantizes it only when none does
+        # Native keeps the module it builds (a fused one asks under its own name only) at source precision when an
+        # exclusion names it under either spelling, and quantizes a projection only when no name of it is excluded
         if kept and "No" not in kinds or not kept and set(kinds) != {want}:
             return False
     return True
