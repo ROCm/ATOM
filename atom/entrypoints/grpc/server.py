@@ -237,6 +237,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             raise HTTPException(status_code=502, detail=reason)
         ended = {**output, "finish_reason": done["finish_reason"]}
         ended["kv_transfer_output_meta_info"] = None  # the chunk carried it
+        # `output` is the early answer, which always holds 0: the engine reports
+        # the count on the prefill's outputs.
+        ended["num_cached_tokens"] = early.num_cached_tokens
         await self._write(context, request, _complete(ended))
 
     async def _stream(self, context, request, prompt, params, engine_args) -> None:

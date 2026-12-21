@@ -2485,6 +2485,28 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.has_cached and not self.kv_shuffled
         )
 
+    @functools.cached_property
+    def _has_dense_prefill_layer(self) -> bool:
+        """Whether an MLA layer that forwards under a prefill's metadata is
+        dense, so takes the dense cached-prefix branch even on a sparse step:
+        the target's, or a drafter's that runs as a prefill. A block drafter
+        (DSpark) runs its pass as a decode (`context.is_prefill = False`).
+
+        No MLA layer found answers yes. Scanned once, at the first cached
+        sparse prefill, when the runner's model and drafter are in place."""
+        runner = self.model_runner
+        models = [runner.model]
+        drafter = getattr(runner, "drafter", None)
+        if drafter is not None and not drafter.is_block_drafter:
+            models.append(drafter.model)
+        impls = [
+            module
+            for model in models
+            for module in model.modules()
+            if isinstance(module, MLAAttention)
+        ]
+        return not impls or any(not impl.is_sparse_mla for impl in impls)
+
     def _attach_selection(
         self,
         attn_metadata: AttentionMetaData,
@@ -2760,6 +2782,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 self.block_ratio,
                 attn_metadata.max_seqlen_k,
             )
+
+        # Everything below feeds only the dense cached-prefix branch, which a
+        # sparse forward sends no sparse MLA layer down.
+        if (
+            attn_metadata.has_cached
+            and attn_metadata.run_sparse
+            and not self._has_dense_prefill_layer
+        ):
+            return
 
         # Build chunked-context metadata when enabled AND the cached
         # prefix is large enough to risk OOM in the single-pass path.
