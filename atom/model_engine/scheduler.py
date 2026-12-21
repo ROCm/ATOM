@@ -2117,7 +2117,9 @@ class Scheduler:
                 lookup_skips -= 1
                 if lookup_skips < 0:
                     break
-            if examined >= 4:
+            # Four entries before a walk; past one, the bound above is the
+            # reach, as in Phase 2, which has no such cap.
+            if examined >= 4 and not walked:
                 break
             if self._held_back(seq):
                 continue

@@ -485,3 +485,27 @@ def test_a_shared_prefix_waiter_past_a_walk_is_charged_once(monkeypatch):
     assert sched._prefix_bypass_limit() == 16
     assert sched._can_admit_head_prefill()
     assert small.id in _scheduled_ids(sched)
+
+
+def test_past_a_walk_the_head_probe_is_bounded_by_the_bypass_not_four_entries(
+    monkeypatch,
+):
+    """Before a walk the head probe looks at four entries; past a walked
+    blocked head Phase 2 is bounded only by the bypass bound (16), and so is
+    the probe: four parked loads in flight between an HBM-short head and a
+    fitting request leave both reaching that request."""
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))  # holds 8 of the 10 blocks
+    assert sched.schedule() is not None
+    big, small = _seq(16), _seq(4)
+    sched.add(big)
+    for _ in range(4):  # parked for a load still in flight
+        seq = _seq(4)
+        seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched.waiting.append(seq)
+    sched.add(small)
+    assert sched._prefix_bypass_limit() == 16
+    assert sched._can_admit_head_prefill()
+    assert small.id in _scheduled_ids(sched)
