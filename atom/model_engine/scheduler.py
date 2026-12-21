@@ -35,11 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from atom.config import Config
-from atom.kv_transfer.disaggregation import (
-    KVConnectorFactory,
-    KVConnectorOutput,
-    kv_config_has_producer,
-)
+from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
@@ -1305,35 +1301,6 @@ class Scheduler:
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
-        if (
-            envs.ATOM_SCHED_ANCHOR_TIER_CHUNK
-            # A joint KV load already floors anchors to its own chunk.
-            and not self.block_manager._joint_chunk_tokens
-            # Only a tier that stores state images keeps them on its grid; a
-            # PAGE-only one would cost up to a chunk of recompute for nothing.
-            and self._connector_flag("saves_state_images")
-        ):
-            # The tier's chunk from config, as DP routing reads it.
-            tier_chunk = KVConnectorFactory.offload_chunk_tokens(self.config)
-            if self.block_manager.align_anchor_to_tier_chunk(tier_chunk):
-                logger.info(
-                    "prompt-end checkpoints floored to the CPU tier's %d-token "
-                    "chunk (ATOM_SCHED_ANCHOR_TIER_CHUNK)",
-                    tier_chunk,
-                )
-            elif tier_chunk <= 0:
-                logger.warning(
-                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk could "
-                    "not be read (no offload connector in kv_transfer_config "
-                    "registers one); anchors stay where they are"
-                )
-            else:
-                logger.warning(
-                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the offload tier's chunk (%d "
-                    "tokens) is not a coarser multiple of the hash block; "
-                    "anchors stay where they are",
-                    tier_chunk,
-                )
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,
