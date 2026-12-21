@@ -931,6 +931,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MLA_DCP_DECODE_HEAD_SPLIT": lambda: _flag_env(
         "ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "0"
     ),
+    # DSA models under DCP on gfx950 at 96/128 gathered heads: the fewest decode
+    # rows from which an FP8 step takes the whole-row sparse template. 16 by
+    # default (ROCm/ATOM#3622); Kimi-K3.1's recipe sets 1 (measured there only).
+    "ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8": lambda: (
+        _optional_int_env("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", min_value=1)
+        or 16
+    ),
     # GLM-5.2 (glm_moe_dsa): enable the fused indexer qk-rope + fp8-quant + kv-cache
     # kernel (indexer_qk_rope_quant_and_cache), same path DeepSeek-V3.2 uses. GLM's
     # indexer dims (index_head_dim=128, qk_rope_head_dim=64, per_1x128, neox rope) are

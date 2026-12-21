@@ -118,6 +118,13 @@ python -m atom.entrypoints.openai_server \
   at DCP8 with 4 draft tokens the split saved a further 0.12 to 0.46 ms a step
   at 4 to 8 requests and nothing measurable elsewhere. Neither variable has
   been run in the P/D topology below.
+  With that FP8 KV cache, also set
+  `ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=1`: a decode step of fewer than
+  16 rows (B=1 with 4-7 draft tokens) then takes the whole-row template instead
+  of rebuilding each indexer-owner layer's plan. At DCP8 with
+  `--index-cache-dtype fp4 --index-cache-layout mfma`, the step took 12.46 vs
+  12.95 ms at 8 rows, 12.70 vs 13.09 at 6 and 14.80 vs 15.17 at 12; GSM8K
+  95.45% vs 95.53%.
 - With a speculative method (DSpark or MTP), set
   `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1` and, under DCP,
   `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step skips the dense MLA plan

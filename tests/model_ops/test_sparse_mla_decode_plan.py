@@ -439,15 +439,47 @@ def test_unqualified_builder_keeps_existing_geometry(runtime, native, supported)
     assert all(call[3] is md.work_info_set for call in runtime["calls"])
 
 
-def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
-    floor = methods(
-        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, {"torch": torch}
+def template_floor(fp8_rows=16):
+    """The real floor, its FP8 rows as ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8 reads."""
+    namespace = {
+        "torch": torch,
+        "envs": SimpleNamespace(ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=fp8_rows),
+    }
+    return methods(
+        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, namespace
     )["sparse_dcp_decode_template_min_rows"]
+
+
+@pytest.mark.parametrize("value, rows", [(None, 16), ("16", 16), ("1", 1)])
+def test_fp8_template_floor_is_16_unless_the_switch_sets_it(monkeypatch, value, rows):
+    from atom.utils import envs
+
+    name = "ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8 == rows
+    floor = template_floor(envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8)
+    fp8 = torch.float8_e4m3fn
+    assert floor(SimpleNamespace(arch="gfx950"), 96, fp8, fp8) == rows
+
+
+def test_fp8_template_floor_switch_refuses_zero(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.setenv("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", "0")
+    with pytest.raises(ValueError):
+        envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8
+
+
+def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
+    floor = template_floor()
     gfx950, gfx942 = SimpleNamespace(arch="gfx950"), SimpleNamespace(arch="gfx942")
     bf16, fp8 = torch.bfloat16, torch.float8_e4m3fn
     for heads in (96, 128):
         assert floor(gfx950, heads, bf16, bf16) == 32
-        assert floor(gfx950, heads, fp8, fp8) == 1
+        assert floor(gfx950, heads, fp8, fp8) == 16
     for unqualified in (
         (gfx942, 96, bf16, bf16),
         (gfx950, 64, bf16, bf16),
@@ -469,9 +501,7 @@ def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
 
 
 def test_verify_template_floor_reads_the_captured_width(runtime):
-    runtime["sparse_dcp_decode_template_min_rows"] = methods(
-        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, {"torch": torch}
-    )["sparse_dcp_decode_template_min_rows"]
+    runtime["sparse_dcp_decode_template_min_rows"] = template_floor()
     runtime["get_mla_decode_shape_support"] = lambda *a, **kw: SimpleNamespace(
         arch="gfx950", native=True, supported=True
     )
