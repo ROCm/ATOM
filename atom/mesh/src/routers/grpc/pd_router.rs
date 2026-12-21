@@ -32,6 +32,11 @@ use crate::{
     },
 };
 
+/// Whether an attempt that answered `response` is made again.
+fn retryable(response: &Response) -> bool {
+    is_retryable_status(response.status()) && !error::queue_refused(response)
+}
+
 #[derive(Clone)]
 pub struct GrpcPDRouter {
     worker_registry: Arc<WorkerRegistry>,
@@ -60,7 +65,9 @@ impl GrpcPDRouter {
             let pairs = AtomPairs::new(worker_registry.clone(), mapping);
             let engine = GrpcEngine::with_atom_pairs(pairs);
             let sessions = (ctx.router_config.atom_grpc_session).then(|| worker_registry.clone());
-            pipeline.with_engine(engine.with_atom_session(sessions))
+            // The `pull` prefill policy reads what the ranks say on their Sessions.
+            let pull = ctx.policy_registry.pull_board();
+            pipeline.with_engine(engine.with_atom_session(sessions, pull))
         };
 
         Ok(GrpcPDRouter {
@@ -101,7 +108,7 @@ impl GrpcPDRouter {
                         .await
                 }
             },
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| retryable(res),
             |delay, attempt| {
                 MeshMetrics::record_worker_retry(
                     metrics_labels::WORKER_PREFILL,
@@ -161,7 +168,7 @@ impl GrpcPDRouter {
                         .await
                 }
             },
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| retryable(res),
             |delay, attempt| {
                 MeshMetrics::record_worker_retry(
                     metrics_labels::WORKER_PREFILL,

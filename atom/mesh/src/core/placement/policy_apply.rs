@@ -3,7 +3,9 @@ use std::sync::Arc;
 use super::types::{PlacementError, RequestDescriptor};
 use crate::core::{HashRing, Worker};
 use crate::observability::{metrics::MeshMetrics, route_trace};
-use crate::policies::{LoadBalancingPolicy, RouteDecision, RouteLease, SelectWorkerInfo};
+use crate::policies::{
+    LoadBalancingPolicy, RouteDecision, RouteLease, SelectWorkerInfo, QUEUE_FULL, QUEUE_TIMEOUT,
+};
 
 /// A worker chosen by a policy, with the policy's estimate of the prompt tokens it
 /// still has to prefill and, from a policy that records its placements, the request's
@@ -37,7 +39,12 @@ pub async fn apply_policy(
     // The planner passes the candidates of one pool.
     let pool = candidates[0].worker_type().as_str();
     record_decision(pool, policy.name(), selected.as_ref(), decision);
-    let worker = selected.ok_or(PlacementError::PolicyReturnedNone)?;
+    // A policy that holds requests says why it let one go without a worker.
+    let worker = selected.ok_or(match decision.branch {
+        QUEUE_FULL => PlacementError::QueueFull,
+        QUEUE_TIMEOUT => PlacementError::QueueTimeout,
+        _ => PlacementError::PolicyReturnedNone,
+    })?;
     Ok(PlacedWorker {
         worker,
         prefill_tokens: decision.prefill_tokens,

@@ -23,8 +23,9 @@ use crate::atom_engine::grpc::{
 use crate::atom_engine::wire::PROTOCOL_VERSION;
 use crate::core::worker::{ConnectionMode, RuntimeType};
 use crate::core::{DPAwareWorkerBuilder, WorkerRegistry};
+use crate::policies::Room;
 use crate::routers::grpc::engine::atom::stream::AtomStream;
-use crate::routers::grpc::engine::atom::{request, PACKED_INTS_METADATA};
+use crate::routers::grpc::engine::atom::{request, PACKED_INTS_METADATA, PREFILL_PULL_METADATA};
 use crate::routers::grpc::engine::worker_client_cache::GrpcClient;
 use crate::routers::token_handle::token_chunk::{FinishReason, SeqTiming, TokenChunk};
 
@@ -1099,6 +1100,89 @@ async fn block_ids_go_packed_only_to_an_instance_that_reads_them() {
     }
 }
 
+/// A PrefillPull of rank 1's figures, taken with `read_count` RequestSpecs read.
+fn pull(read_count: u64, tokens: u64, requests: u32, backlog: u64) -> Result<Frames, Status> {
+    let rank = pb::RankPull {
+        data_parallel_rank: 1,
+        want_tokens: tokens,
+        want_requests: requests,
+        backlog_tokens: backlog,
+    };
+    let figures = pb::PrefillPull {
+        ranks: vec![rank],
+        read_count,
+    };
+    frames(Body::PrefillPull(figures), Vec::new())
+}
+
+/// Waits until rank 1 of `url` has `room` on `board`.
+async fn room(board: &PullBoard, url: &str, room: Room) {
+    let reached = async {
+        while board.room(url, Some(1), Instant::now()) != room {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let now = board.room(url, Some(1), Instant::now());
+    let reached = timeout(HANG, reached).await;
+    reached.unwrap_or_else(|_| panic!("rank 1 never had {room:?}; it had {now:?}"));
+}
+
+#[tokio::test]
+async fn a_session_puts_what_its_instance_s_ranks_can_take_on_the_pull_board() {
+    let (ranks, mut calls) = instance_with(r#"{"prefill_pull": true}"#).await;
+    let url = ranks[1].base_url().trim_end_matches('/').to_string();
+    let board = Arc::new(PullBoard::default());
+    let sessions = AtomSessions::default().pulling(Some(board.clone()));
+    // The policy granted "a" to rank 1 before the router sends it.
+    board.grant(7, &url, Some(1), 2);
+    board.sent(7, request_key("a"));
+    assert_eq!(board.room(&url, Some(1), Instant::now()), Room::Unknown);
+
+    let first = sessions.submit(&ranks[1], spec("a"), vec![1, 2], true);
+    let (mut call, a) = opening(&mut calls, PROTOCOL_VERSION, first).await;
+    let _a = a.unwrap();
+    let says = call.metadata.get(PREFILL_PULL_METADATA);
+    assert_eq!(says.map(|v| v.to_str().unwrap()), Some("1"));
+    submitted(&mut call, 1).await;
+    // Figures the instance took before it read "a": the grant comes off them.
+    call.outbound.send(pull(0, 100, 4, 0)).unwrap();
+    let open = |tokens, requests, backlog| Room::Open {
+        tokens,
+        requests,
+        backlog,
+    };
+    room(&board, &url, open(98, 3, 2)).await;
+    // Figures that count "a": nothing comes off.
+    call.outbound.send(pull(1, 98, 3, 2)).unwrap();
+    room(&board, &url, open(98, 3, 2)).await;
+    // The call ends: the ranks say nothing more.
+    drop(call);
+    room(&board, &url, Room::Unknown).await;
+}
+
+#[tokio::test]
+async fn a_session_asks_for_no_prefill_pull_without_a_board_and_keeps_none_unoffered() {
+    // No board: the call does not ask.
+    let (ranks, mut calls) = instance_with(r#"{"prefill_pull": true}"#).await;
+    let sessions = AtomSessions::default();
+    let first = sessions.submit(&ranks[1], spec("a"), vec![1, 2], true);
+    let (call, _a) = opening(&mut calls, PROTOCOL_VERSION, first).await;
+    assert!(call.metadata.get(PREFILL_PULL_METADATA).is_none());
+
+    // A board, and an instance whose ranks report nothing: the call asks, and the
+    // instance stays one that does not pull.
+    let (ranks, mut calls) = instance_with("{}").await;
+    let url = ranks[1].base_url().trim_end_matches('/').to_string();
+    let board = Arc::new(PullBoard::default());
+    let sessions = AtomSessions::default().pulling(Some(board.clone()));
+    let first = sessions.submit(&ranks[1], spec("a"), vec![1, 2], true);
+    let (mut call, a) = opening(&mut calls, PROTOCOL_VERSION, first).await;
+    let _a = a.unwrap();
+    assert!(call.metadata.get(PREFILL_PULL_METADATA).is_some());
+    submitted(&mut call, 1).await;
+    assert_eq!(board.room(&url, Some(1), Instant::now()), Room::Unknown);
+}
+
 #[test]
 fn block_ids_ride_packed_in_the_frames_after_their_prompt() {
     let submit = |id: u64, prompt: Vec<u32>, block: u32, kv: Json| {
@@ -1686,6 +1770,60 @@ mod routed {
         };
         assert_eq!(max_tokens(&spec), Some(8));
         assert_eq!(spec.sampling, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn pull_holds_a_request_in_the_router_until_its_prefill_instance_has_room() {
+        let (p_url, p, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        *p.server_info.lock() = r#"{"prefill_pull": true}"#.to_string();
+        let (d_url, _, _d_calls) = serve("{}").await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let registry = test_mocks::tokenizer_registry_with("m");
+        let context = test_mocks::app_context_with_tokenizer_registry(registry);
+        let policy = Arc::new(crate::policies::PullPolicy::default());
+        context.policy_registry.set_prefill_policy(policy);
+        let router = GrpcPDRouter::new(&over_sessions(context, &[&pw, &dw]))
+            .await
+            .unwrap();
+        let router = Arc::new(router);
+        let generate = |rid: &str, ids: [u32; 3]| {
+            let body = json!({
+                "rid": rid, "input_ids": ids, "stream": true,
+                "sampling_params": {"max_new_tokens": 8},
+            });
+            let body = serde_json::from_value(body).unwrap();
+            let router = router.clone();
+            tokio::spawn(async move { router.route_generate(None, &body, Some("m")).await })
+        };
+
+        // No Session to P yet, so nothing says it pulls: the first request goes under
+        // the window, and opens the Session, which asks for P's figures.
+        let _first = generate("first", [7, 8, 9]);
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        assert!(p_call.metadata.get(PREFILL_PULL_METADATA).is_some());
+        let (_, prompt, _) = one_request(&mut p_call).await;
+        assert_eq!((prompt, pw.load()), (vec![7, 8, 9], 1));
+
+        // P pulls and has said nothing: the second request waits in the router.
+        let _second = generate("second", [4, 5, 6]);
+        let unsent = timeout(Duration::from_millis(300), p_call.inbound.message()).await;
+        assert!(unsent.is_err(), "sent before P had room: {unsent:?}");
+        assert_eq!(pw.load(), 1);
+        // P's figures count the first request, and leave room for one more.
+        p_call.outbound.send(pull(1, 100, 1, 3)).unwrap();
+        let (_, prompt, _) = one_request(&mut p_call).await;
+        assert_eq!((prompt, pw.load()), (vec![4, 5, 6], 2));
+        assert_eq!(pw.prefill_tokens(), 6);
+
+        // Figures taken before P read the second: it has no room left.
+        p_call.outbound.send(pull(1, 100, 1, 3)).unwrap();
+        let _third = generate("third", [1, 2, 3]);
+        let unsent = timeout(Duration::from_millis(300), p_call.inbound.message()).await;
+        assert!(unsent.is_err(), "sent past what P asked for: {unsent:?}");
+        // Figures that count it, with room for one more.
+        p_call.outbound.send(pull(2, 100, 1, 6)).unwrap();
+        let (_, prompt, _) = one_request(&mut p_call).await;
+        assert_eq!((prompt, pw.load()), (vec![1, 2, 3], 3));
     }
 
     #[tokio::test]

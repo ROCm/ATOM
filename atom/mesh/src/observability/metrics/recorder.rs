@@ -583,6 +583,38 @@ impl MeshMetrics {
         counter!(names::SHARE_CACHE_RAISED_TOKENS_TOTAL, "cause" => cause).increment(tokens as u64);
     }
 
+    /// Set the requests waiting in a lane of the pull policy's queue of a model.
+    pub fn set_pull_queue(model: &str, lane: &str, waiting: usize) {
+        gauge!(
+            names::PULL_QUEUE_REQUESTS,
+            "model" => intern_string(model),
+            "lane" => intern_string(lane)
+        )
+        .set(waiting as f64);
+    }
+
+    /// Record how long a request waited in the pull policy's queue before its grant.
+    pub fn record_pull_wait(branch: &'static str, waited: Duration) {
+        histogram!(names::PULL_QUEUE_WAIT_DURATION_SECONDS, "branch" => branch)
+            .record(waited.as_secs_f64());
+    }
+
+    /// Set a rank's figures as the pull policy last read them: what it said it can
+    /// take, what was granted to it since, and the backlog it said it has.
+    pub fn set_pull_rank(instance: &str, rank: u32, want: u64, granted: u64, backlog: u64) {
+        let worker = intern_string(instance);
+        let rank = intern_string(&rank.to_string());
+        for (part, tokens) in [("want", want), ("granted", granted), ("backlog", backlog)] {
+            gauge!(
+                names::PULL_RANK_TOKENS,
+                "worker" => Arc::clone(&worker),
+                "dp_rank" => Arc::clone(&rank),
+                "part" => part
+            )
+            .set(tokens as f64);
+        }
+    }
+
     /// Set in-flight prefill tokens per worker.
     pub fn set_worker_prefill_tokens(worker: &str, tokens: usize) {
         let worker_interned = intern_string(worker);

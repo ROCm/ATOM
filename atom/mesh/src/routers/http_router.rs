@@ -376,7 +376,7 @@ const UNSENT_ERROR_CODES: &[&str] = &[
 /// Decide whether an inference attempt should be retried on another worker.
 pub(super) fn should_retry_inference(route: &str, response: &Response) -> bool {
     let code = extract_error_code_from_response(response);
-    if NON_RETRYABLE_ERROR_CODES.contains(&code) {
+    if NON_RETRYABLE_ERROR_CODES.contains(&code) || error::queue_refused(response) {
         return false;
     }
     // A Responses submission that reached a backend may already have created

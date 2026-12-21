@@ -34,6 +34,8 @@ use crate::atom_engine::wire::{
     Inbound,
 };
 use crate::core::{Worker, WorkerRegistry};
+use crate::kv_events::model::request_key;
+use crate::policies::{PullBoard, PullLink, RankRoom};
 use crate::routers::token_handle::engine_error::EngineError;
 
 /// A Session's seq ids stay below 2^24, the window ATOM maps each Session's ids into:
@@ -73,6 +75,9 @@ pub(crate) struct AtomSessions {
     workers: Option<Arc<WorkerRegistry>>,
     sweep: Duration,
     swept: Mutex<Instant>,
+    /// With it, each Session asks its instance for what its ranks can take
+    /// (`PrefillPull`) and puts the figures there, for the `pull` policy.
+    pull: Option<Arc<PullBoard>>,
 }
 
 impl Default for AtomSessions {
@@ -83,6 +88,7 @@ impl Default for AtomSessions {
             workers: None,
             sweep: SWEEP,
             swept: Mutex::new(Instant::now()),
+            pull: None,
         }
     }
 }
@@ -99,6 +105,14 @@ impl AtomSessions {
         Self {
             workers: Some(workers),
             ..Self::default()
+        }
+    }
+
+    /// Sessions that ask for `PrefillPull` and put what they read on `board`.
+    pub(crate) fn pulling(self, board: Option<Arc<PullBoard>>) -> Self {
+        Self {
+            pull: board,
+            ..self
         }
     }
 
@@ -148,7 +162,9 @@ impl AtomSessions {
                 _ => None,
             };
             joined.unwrap_or_else(|| {
-                let opening = Session::open(url.clone(), self.opening).boxed().shared();
+                let opening = Session::open(url.clone(), self.opening, self.pull.clone())
+                    .boxed()
+                    .shared();
                 let weak = opening.downgrade().expect("an opening not yet polled");
                 slots.insert(url.clone(), Slot::Opening(weak));
                 opening
@@ -230,7 +246,11 @@ impl Session {
     /// Opens the call on a connection and thread of its own, off the router's runtime;
     /// waits up to `bound` for ATOM's Ready, refusing one of another protocol version.
     /// Dropped before it opens, it ends the call and the thread.
-    async fn open(url: String, bound: Duration) -> Result<Self, Arc<EngineError>> {
+    async fn open(
+        url: String,
+        bound: Duration,
+        pull: Option<Arc<PullBoard>>,
+    ) -> Result<Self, Arc<EngineError>> {
         let (commands, queued) = mpsc::unbounded_channel();
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (opened, ready) = oneshot::channel();
@@ -238,7 +258,10 @@ impl Session {
         let (mut session, released) = Self::new(routes, commands);
         thread::Builder::new()
             .name("atom-session".into())
-            .spawn(move || run(url, bound, queued, read_into, aborts, opened, released))
+            .spawn(move || {
+                let instance = Instance { url, bound, pull };
+                run(instance, queued, read_into, aborts, opened, released)
+            })
             .map_err(|e| EngineError::Transport(Status::internal(e.to_string())))?;
         let gone = |_| EngineError::Transport(Status::internal("the Session thread ended"));
         session.hash_block_size = ready.await.map_err(gone).and_then(|opened| opened)?;
@@ -316,18 +339,27 @@ impl Session {
     }
 }
 
+/// The instance a Session opens to, and how.
+struct Instance {
+    url: String,
+    /// How long the opening may take.
+    bound: Duration,
+    /// Where the Session puts what the instance's ranks can take, if it asks for it.
+    pull: Option<Arc<PullBoard>>,
+}
+
 /// The Session's thread: a runtime of its own, which connects, opens the call within
 /// `bound` and reads it until it ends or is `released`; `opened` gets how the opening
 /// went. With no one left to tell, it ends the call.
 fn run(
-    url: String,
-    bound: Duration,
+    instance: Instance,
     queued: mpsc::UnboundedReceiver<Command>,
     routes: Arc<Mutex<Routes>>,
     aborts: mpsc::WeakUnboundedSender<Command>,
     mut opened: oneshot::Sender<Result<u32, EngineError>>,
     released: oneshot::Receiver<()>,
 ) {
+    let Instance { url, bound, pull } = instance;
     let runtime = match runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -337,7 +369,7 @@ fn run(
     };
     runtime.block_on(async move {
         let started = tokio::select! {
-            started = tokio::time::timeout(bound, start(&url, queued, routes.clone())) => {
+            started = tokio::time::timeout(bound, start(&url, queued, routes.clone(), pull)) => {
                 started.unwrap_or_else(|_| Err(EngineError::Transport(Status::deadline_exceeded(
                     format!("ATOM Session: no Ready within {bound:?}"),
                 ))))
@@ -345,9 +377,11 @@ fn run(
             _ = opened.closed() => return,
         };
         match started {
-            Ok((_client, inbound, hash_block_size)) => {
+            Ok((_client, inbound, hash_block_size, pull)) => {
+                // Its ranks say nothing more once the call has ended, however it ends.
+                let pull = Pulling(pull);
                 if opened.send(Ok(hash_block_size)).is_ok() {
-                    read(inbound, routes, aborts, url, released).await;
+                    read(inbound, routes, aborts, url, released, pull.0.as_ref()).await;
                 }
             }
             Err(e) => {
@@ -357,18 +391,31 @@ fn run(
     });
 }
 
+/// A Session's place on the pull board, closed when the Session's thread lets go of it.
+struct Pulling(Option<PullLink>);
+
+impl Drop for Pulling {
+    fn drop(&mut self) {
+        if let Some(link) = &self.0 {
+            link.closed();
+        }
+    }
+}
+
 /// Connects to `url`, opens the call and reads ATOM's Ready; the client keeps the
-/// connection the call runs on. Its last is the instance's hash block size.
+/// connection the call runs on. Then the instance's hash block size and, with `pull`
+/// and an instance whose ranks report what they can take, the Session's place on it.
 async fn start(
     url: &str,
     queued: mpsc::UnboundedReceiver<Command>,
     routes: Arc<Mutex<Routes>>,
-) -> Result<(AtomClient, Streaming<Frames>, u32), EngineError> {
+    pull: Option<Arc<PullBoard>>,
+) -> Result<(AtomClient, Streaming<Frames>, u32, Option<PullLink>), EngineError> {
     let client = AtomClient::connect(url)
         .await
         .map_err(|_| EngineError::ConnectionAcquireFailed(url.to_string()))?;
     let mut inbound = client
-        .session(writer(queued, routes.clone()))
+        .session(writer(queued, routes.clone()), pull.is_some())
         .await
         .map_err(EngineError::Transport)?;
     let first = inbound.message().await.map_err(EngineError::Transport)?;
@@ -377,11 +424,20 @@ async fn start(
             let info = server_info(url, &client).await;
             let packs_ints = info.get("packed_int_lists") == Some(&Json::Bool(true));
             let hash_block_size = hash_block_size(&info);
+            // An instance that sends PrefillPull to a Session that asked, as this one did.
+            let pulls = info.get("prefill_pull") == Some(&Json::Bool(true));
+            let pull = pull
+                .filter(|_| pulls)
+                .map(|board| PullLink::open(board, url.trim_end_matches('/')));
             // Before the Session is handed out, so before any Submit is encoded.
-            routes.lock().packs_ints = packs_ints;
+            {
+                let mut routes = routes.lock();
+                routes.packs_ints = packs_ints;
+                routes.pull = pull.clone();
+            }
             // What this Session sends the instance, for whoever reads a run's logs.
-            info!(url = %url, hash_block_size, packs_ints, "ATOM Session opened");
-            Ok((client, inbound, hash_block_size))
+            info!(url = %url, hash_block_size, packs_ints, pulls = pull.is_some(), "ATOM Session opened");
+            Ok((client, inbound, hash_block_size, pull))
         }
         Some(Err(e)) => Err(refused(&e)),
         _ => Err(refused("the call did not start with Ready")),
@@ -442,10 +498,21 @@ fn writer(
             while let Ok(command) = queued.try_recv() {
                 commands.push(command);
             }
-            let (commands, packs) = {
+            let (commands, packs, pull) = {
                 let mut routes = routes.lock();
-                (routes.take_unsent(commands), routes.packs_ints)
+                let commands = routes.take_unsent(commands);
+                (commands, routes.packs_ints, routes.pull.clone())
             };
+            // The board follows each request to the instance by its place among the
+            // RequestSpecs written, which is the order the instance reads them in.
+            if let Some(pull) = pull {
+                pull.written(commands.iter().filter_map(|command| match command {
+                    Command::Submit(spec, ..) => Some(request_key(
+                        spec.external_request_id.as_deref().unwrap_or(""),
+                    )),
+                    _ => None,
+                }));
+            }
             Some((encode(commands, packs), queued))
         }
     })
@@ -573,6 +640,7 @@ async fn read(
     aborts: mpsc::WeakUnboundedSender<Command>,
     url: String,
     mut released: oneshot::Receiver<()>,
+    pull: Option<&PullLink>,
 ) {
     let status = loop {
         let message = tokio::select! {
@@ -582,7 +650,15 @@ async fn read(
         };
         match message {
             Ok(Some(message)) => {
-                let routed = Inbound::decode(message.frames).and_then(|m| routes.lock().route(&m));
+                let routed = Inbound::decode(message.frames).and_then(|m| match (&m.body, pull) {
+                    // What the ranks can take: no request's output, and read without
+                    // the lock the requests' outputs are routed under.
+                    (Body::PrefillPull(figures), Some(pull)) => {
+                        pull.read(figures.read_count, figures.ranks.iter().map(rank_room));
+                        Ok(Vec::new())
+                    }
+                    _ => routes.lock().route(&m),
+                });
                 match routed {
                     Ok(overflowed) => {
                         let commands = aborts.upgrade();
@@ -601,6 +677,16 @@ async fn read(
     routes.lock().fail(&status);
 }
 
+/// One rank's figures in a PrefillPull, as the pull board keeps them.
+fn rank_room(rank: &pb::RankPull) -> (u32, RankRoom) {
+    let room = RankRoom {
+        tokens: rank.want_tokens,
+        requests: u64::from(rank.want_requests),
+        backlog: rank.backlog_tokens,
+    };
+    (rank.data_parallel_rank, room)
+}
+
 struct Routes {
     /// Requests by seq_id, each from its submit to its last message.
     open: HashMap<u64, Route>,
@@ -615,6 +701,8 @@ struct Routes {
     next_ticket: u64,
     /// The instance reads packed int lists (its server info's `packed_int_lists`).
     packs_ints: bool,
+    /// The Session's place on the pull board, when its instance sends PrefillPull.
+    pull: Option<PullLink>,
 }
 
 impl Default for Routes {
@@ -628,6 +716,7 @@ impl Default for Routes {
             unsent_budget: UNSENT_BYTES,
             next_ticket: 0,
             packs_ints: false,
+            pull: None,
         }
     }
 }

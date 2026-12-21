@@ -68,6 +68,12 @@ pub enum PlacementError {
     NoEncodeWorkers,
     #[error("policy returned None")]
     PolicyReturnedNone,
+    /// The policy holds requests until a worker has room, and holds as many as it may.
+    #[error("the policy's queue is full")]
+    QueueFull,
+    /// The policy held the request as long as it may, and no worker had room.
+    #[error("no worker had room in time")]
+    QueueTimeout,
     #[error("model not found: {model_id}")]
     ModelNotFound { model_id: String },
 }

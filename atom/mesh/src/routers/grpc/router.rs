@@ -58,7 +58,7 @@ impl GrpcRouter {
         let pipeline = {
             let sessions = ctx.router_config.atom_grpc_session;
             let sessions = sessions.then(|| ctx.worker_registry.clone());
-            pipeline.with_engine(GrpcEngine::new().with_atom_session(sessions))
+            pipeline.with_engine(GrpcEngine::new().with_atom_session(sessions, None))
         };
         Ok(Self::with_pipeline(ctx, pipeline))
     }

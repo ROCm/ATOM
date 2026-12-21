@@ -15,6 +15,7 @@ mod dp_sticky;
 mod factory;
 mod power_of_two;
 mod prefix_hash;
+mod pull;
 mod random;
 mod registry;
 mod round_robin;
@@ -28,6 +29,9 @@ pub use dp_sticky::DpStickyConfig;
 pub use factory::PolicyFactory;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
+pub use pull::{
+    PullBoard, PullConfig, PullLink, PullPolicy, RankRoom, Room, QUEUE_FULL, QUEUE_TIMEOUT,
+};
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;

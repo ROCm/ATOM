@@ -236,6 +236,35 @@ impl ConfigValidator {
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
             PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::ShareCache { .. } => {}
+            PolicyConfig::Pull {
+                queue_size,
+                queue_timeout_ms,
+                fallback_window_tokens,
+                lanes,
+            } => {
+                for (field, value) in [
+                    ("pull_queue_size", *queue_size as u64),
+                    ("pull_queue_timeout_ms", *queue_timeout_ms),
+                    ("pull_fallback_window_tokens", *fallback_window_tokens),
+                ] {
+                    if value == 0 {
+                        return Err(ConfigError::InvalidValue {
+                            field: field.to_string(),
+                            value: value.to_string(),
+                            reason: "Must be > 0".to_string(),
+                        });
+                    }
+                }
+                let increasing = lanes.windows(2).all(|pair| pair[0] < pair[1]);
+                if lanes.first() == Some(&0) || !increasing {
+                    return Err(ConfigError::InvalidValue {
+                        field: "pull_lanes".to_string(),
+                        value: format!("{lanes:?}"),
+                        reason: "Must be prompt lengths above 0, each above the one before"
+                            .to_string(),
+                    });
+                }
+            }
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -619,6 +648,25 @@ impl ConfigValidator {
                         ),
                     });
                 }
+
+                // Pull grants what a prefill rank asks for: no other pool's workers ask.
+                let encode_policy = encode.policy.as_ref().unwrap_or(&config.policy);
+                for (pool, policy, placed) in [
+                    ("decode", decode, true),
+                    ("encode", encode_policy, !encode.urls.is_empty()),
+                ] {
+                    if placed && matches!(policy, PolicyConfig::Pull { .. }) {
+                        return Err(ConfigError::IncompatibleConfig {
+                            reason: format!(
+                                "pull places PD prefill only; set the {pool} policy to another policy"
+                            ),
+                        });
+                    }
+                }
+            } else if matches!(config.policy, PolicyConfig::Pull { .. }) {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "pull places PD prefill only; it needs --pd-disaggregation".to_string(),
+                });
             }
         }
 
@@ -1123,6 +1171,30 @@ mod tests {
         let error = pd(share_cache.clone(), None, None).unwrap_err().to_string();
         assert!(error.contains("share_cache places prefill only"), "{error}");
         assert!(pd(PolicyConfig::Random, None, Some(share_cache)).is_err());
+
+        let laned = |queue_size, lanes: &[u64]| PolicyConfig::Pull {
+            queue_size,
+            queue_timeout_ms: 30_000,
+            fallback_window_tokens: 32_768,
+            lanes: lanes.to_vec(),
+        };
+        let pull = |queue_size| laned(queue_size, &[]);
+        assert!(pd(PolicyConfig::Random, Some(pull(4096)), None).is_ok());
+        let error = pd(pull(4096), None, None).unwrap_err().to_string();
+        assert!(error.contains("pull places PD prefill only"), "{error}");
+        assert!(pd(PolicyConfig::Random, None, Some(pull(4096))).is_err());
+        let error = pd(PolicyConfig::Random, Some(pull(0)), None).unwrap_err();
+        assert!(error.to_string().contains("pull_queue_size"), "{error}");
+        assert!(pd(
+            PolicyConfig::Random,
+            Some(laned(4096, &[16384, 65536])),
+            None
+        )
+        .is_ok());
+        for lanes in [&[0, 16384][..], &[65536, 16384], &[16384, 16384]] {
+            let error = pd(PolicyConfig::Random, Some(laned(4096, lanes)), None).unwrap_err();
+            assert!(error.to_string().contains("pull_lanes"), "{error}");
+        }
     }
 
     #[test]
