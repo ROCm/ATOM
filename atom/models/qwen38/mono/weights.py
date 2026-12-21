@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Reading the Qwen3.8-Flash-Next Quark MXFP4 checkpoint for Mono's layer programs.
+"""Reading the Qwen3.8-Flash-Next checkpoints (Quark MXFP4; block FP8) for Mono's layer programs.
 
 ``load_layer`` reads one decoder layer (index ``geo.layers``: the MTP drafter's) into a ``QuantizedLayer``, each
 linear by its stored dtype (``as_linear``): FP8 rows with an fp32 row scale -> ``FP8RowWeight``, MXFP4 -> ``MXLinear``,

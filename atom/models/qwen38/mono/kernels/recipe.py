@@ -59,7 +59,7 @@ QSA_LINEARS = (
 QUARK = "quark_attnfp8"
 # the block-FP8 checkpoint family (``Qwen/Qwen3.8-Flash-Next-FP8``): routed experts E4M3 with 128 x 128 fp32 block
 # scales, read in place from ATOM's ``Fp8MoEMethod`` tensors (``moe.FP8BLK``); every other projection as in QUARK
-# (ATOM's online PTPC FP8 rows). The shared expert is the experts' slot E (``weights.fp8_shared_slot``).
+# (ATOM's online PTPC FP8 rows). The shared expert is the experts' slot E (``weights.fp8_experts_in_place``).
 FP8BLOCK = "qwen_fp8block"
 FAMILIES = (QUARK, FP8BLOCK)
 FP8_ROWS = {"weight_format": "mxfp8", "row_scale": True}
