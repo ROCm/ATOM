@@ -204,16 +204,17 @@ def _flydsl_prefill_metadata(
 def _prefill_front_metadata(
     query_start_loc: torch.Tensor, forward_batch: Any
 ) -> object | None:
-    """Build once per eager batch, outside all GDN layer forwards."""
+    """The eager batch's host lengths; the first layer the front runs builds the
+    schedule from them."""
     if not envs.ATOM_ENABLE_GDN_PREFILL_FRONT:
         return None
     if query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing():
         return None
     lengths = _host_prefill_lengths(forward_batch, query_start_loc.shape[0] - 1)
     # No per-layer D2H fallback: absent scheduler host lengths retain Triton.
-    from atom.model_ops.fla_ops.gdn_prefill_front import build_front_metadata
+    from atom.model_ops.fla_ops.gdn_prefill_front import front_schedule
 
-    return build_front_metadata(query_start_loc, lengths)
+    return front_schedule(query_start_loc, lengths)
 
 
 def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:

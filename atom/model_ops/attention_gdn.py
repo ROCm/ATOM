@@ -319,7 +319,7 @@ class GatedDeltaNet(nn.Module):
                 head_v_dim=self.head_v_dim,
                 bias=self.conv1d.bias,
                 activation=self.activation,
-                metadata=getattr(gdn_metadata, "prefill_front_metadata", None),
+                schedule=getattr(gdn_metadata, "prefill_front_metadata", None),
                 # This caller uses the ordinary one-state-per-request
                 # protocol; it passes no APC/block-write arguments.
                 block_state_updates=False,

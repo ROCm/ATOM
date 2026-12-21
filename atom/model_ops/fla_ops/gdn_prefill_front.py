@@ -3,9 +3,11 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Opt-in GDN prefill front: aiter's FlyDSL conv, split and q/k L2 norm in one launch.
 
-A caller that has the batch's sequence lengths on the host builds the 128-token
-conv schedule once per eager batch (build_front_metadata). Without it, and under
-graph capture, the existing convolution runs.
+A caller that has the batch's sequence lengths on the host passes them once per
+eager batch (front_schedule). The first layer the front runs builds the 128-token
+conv schedule from them and the batch's other layers reuse it, so a batch whose
+layers aiter rejects builds none. Without the lengths, and under graph capture,
+the existing convolution runs.
 Slot values remain the allocator's contract: unique live destinations, no
 destination aliasing another sequence's source, shared read-only sources
 permitted. No per-layer host synchronization.
@@ -63,7 +65,21 @@ def _ops():
     )
 
 
-def build_front_metadata(query_start_loc, lengths):
+class FrontSchedule:
+    """One eager batch's host lengths, and the conv schedule built from them."""
+
+    def __init__(self, query_start_loc, lengths):
+        self.query_start_loc = query_start_loc
+        self.lengths = lengths
+
+    @functools.cached_property
+    def metadata(self):
+        return _ops()[2](
+            self.lengths, query_start_loc=self.query_start_loc, block_sizes=(128,)
+        )
+
+
+def front_schedule(query_start_loc, lengths):
     if (
         not _ENABLED
         or _ops() is None
@@ -76,7 +92,7 @@ def build_front_metadata(query_start_loc, lengths):
         or len(lengths) != query_start_loc.numel() - 1
     ):
         return None
-    return _ops()[2](lengths, query_start_loc=query_start_loc, block_sizes=(128,))
+    return FrontSchedule(query_start_loc, lengths)
 
 
 def try_prefill_front(
@@ -94,7 +110,7 @@ def try_prefill_front(
     head_v_dim,
     bias,
     activation,
-    metadata,
+    schedule,
     block_state_updates,
 ):
     """Return 2-D q/k/v with normalized q/k, or None for the original path.
@@ -104,7 +120,7 @@ def try_prefill_front(
     """
     if (
         not _ENABLED
-        or metadata is None
+        or schedule is None
         or block_state_updates
         or bias is not None
         or not (activation is True or activation in ("silu", "swish"))
@@ -159,7 +175,7 @@ def try_prefill_front(
         query_start_loc,
         num_k_heads,
         num_v_heads,
-        metadata=metadata,
+        metadata=schedule.metadata,
         qkvz_layout="flat",
         cache_indices_in=read_slots,
     )

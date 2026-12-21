@@ -89,7 +89,7 @@ def _forward(data, *, enable_front, use_flydsl):
         pytest.skip("FlyDSL GDN prefill is unavailable in this aiter")
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(front, "_ENABLED", True)
-        front_metadata = front.build_front_metadata(data.starts, LENGTHS)
+        front_metadata = front.front_schedule(data.starts, LENGTHS)
     metadata = NS(
         has_initial_state=data.initial,
         spec_query_start_loc=None,
@@ -214,7 +214,7 @@ def test_fp32_conv_state_keeps_the_triton_conv(monkeypatch):
         head_v_dim=D,
         bias=None,
         activation="silu",
-        metadata=front.build_front_metadata(data.starts, LENGTHS),
+        schedule=front.front_schedule(data.starts, LENGTHS),
         block_state_updates=False,
     )
     assert value is None
