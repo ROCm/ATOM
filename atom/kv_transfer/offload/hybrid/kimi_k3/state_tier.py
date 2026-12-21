@@ -217,6 +217,14 @@ class StateOffloadTier:
                 op.generation,
                 exc_info=True,
             )
+        superseded = int(getattr(op, "supersedes", -1))
+        if stored and superseded >= 0 and superseded != int(op.prefix_hash):
+            demote = getattr(self.codec, "demote", None)
+            if demote is not None:
+                try:
+                    demote(superseded)
+                except Exception:  # deliberately blind: an LRU hint only
+                    logger.debug("state offload: demote failed", exc_info=True)
         # The release here is a backstop for the paths the callback never
         # reached -- a refused allocation never read the units, and a throwing
         # `pack` drained the device first (`StagedTransfer._drain_device`) --

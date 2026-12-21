@@ -80,6 +80,13 @@ class StateOffloadIndex:
             margin = max(16, max_cpu_entries // 32)
             self._hash_cap = max(1, min(self._hash_cap, max_cpu_entries - margin))
         self.hashes_evicted = 0
+        # Completed loads per indexed hash: one restored by more than one
+        # request is a shared prefix and is never demoted as superseded.
+        self._loads_by_hash: dict[int, int] = {}
+        # hash -> the image its storing request resumed from (bounded by
+        # `_hash_cap` plus in-flight stores: trimmed with the hash).
+        self._parent: dict[int, int] = {}
+        self.superseded_demoted = 0
         # req_id -> hash, for loads offered and not yet settled. Keyed by
         # request because that is what comes back, on the same
         # `finished_loading`/`failed_loading` channel a KV load uses.
@@ -153,6 +160,8 @@ class StateOffloadIndex:
         while len(self._hash_lru) > self._hash_cap:
             old, _ = self._hash_lru.popitem(last=False)
             self.hashes.discard(old)
+            self._loads_by_hash.pop(old, None)
+            self._parent.pop(old, None)
             self._drop_touch_state(old)
             self.hashes_evicted += 1
 
@@ -160,9 +169,38 @@ class StateOffloadIndex:
         """Drop a hash whose load failed, so the next request does not retry."""
         self.hashes.discard(h)
         self._hash_lru.pop(h, None)
+        self._loads_by_hash.pop(h, None)
+        self._parent.pop(h, None)
         self._drop_touch_state(h)
         if self.retention is not None:
             self.retention.forgotten(h)
+
+    def note_parent(self, h: int, parent: int) -> None:
+        """`h` is being stored by a request that resumed from `parent`."""
+        self._parent[int(h)] = int(parent)
+        if len(self._parent) > 2 * self._hash_cap + 1024:
+            # Stores that never landed; drop what is no longer indexed.
+            for k in [k for k in self._parent if k not in self.hashes]:
+                del self._parent[k]
+
+    def parent_of(self, h: int) -> int:
+        """The image `h`'s storing request resumed from, or -1."""
+        return self._parent.get(int(h), -1)
+
+    def is_shared(self, h: int) -> bool:
+        """Whether more than one request was restored from `h`."""
+        return self._loads_by_hash.get(int(h), 0) > 1
+
+    def demote(self, h: int) -> bool:
+        """A newer image of the same session landed: make `h` the first this
+        index trims, as the worker codec makes it the first it evicts. Not
+        forgotten -- it is still loadable until it is evicted."""
+        h = int(h)
+        if h not in self._hash_lru or self.is_shared(h):
+            return False
+        self._hash_lru.move_to_end(h, last=False)
+        self.superseded_demoted += 1
+        return True
 
     def _drop_touch_state(self, h: int) -> None:
         self._touch_wanted.discard(h)
@@ -337,6 +375,8 @@ class StateOffloadIndex:
             if self.retention is not None:
                 self.retention.load_landed(self, req_id, h)
             self.loads_completed += 1
+            if h in self.hashes:
+                self._loads_by_hash[h] = self._loads_by_hash.get(h, 0) + 1
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
             if h in self._hash_lru:
@@ -408,6 +448,8 @@ class StateOffloadIndex:
             # far past `indexed` means the state budget is smaller than the
             # reusable working set.
             "hashes_evicted": self.hashes_evicted,
+            # Images demoted because a newer image of the same session landed.
+            "superseded_demoted": self.superseded_demoted,
             # Hit refresh. `touch_misses`: images a touch found gone, which
             # left the index (one a load was already offered on also counts in
             # `loads_failed`). `loads_deferred_for_verify`: admission passes

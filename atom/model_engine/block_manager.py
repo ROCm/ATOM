@@ -5,7 +5,7 @@ import array
 import logging
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from math import inf, isinf
 from time import monotonic
@@ -2516,6 +2516,8 @@ class BlockManager:
             return False
         if not self.state_offload.request_load(seq.id, hit_hash):
             return False
+        if self.paged_state_checkpoints is not None:
+            self.paged_state_checkpoints.note_tier_resume(seq, hit_hash)
         seq.offload_joint.load_hash = hit_hash
         self._state_loads.append((seq.id, hit_hash, seq.state_slot))
         return True
@@ -2602,8 +2604,26 @@ class BlockManager:
             # report the worker's save half will never produce.
             return []
         out = self.paged_state_checkpoints.take_offload_stores(max_inflight)
-        self.state_offload.stores_attempted += len(out)
-        return out
+        # `op.supersedes` arrives as the image this store's request resumed
+        # from (its parent). Retire the parent's own parent instead: the
+        # parent was just resumed from, which is when HBM demotes its
+        # predecessor too. A retired image other requests also resumed from
+        # stays put.
+        index = self.state_offload
+        handed = []
+        for op, units in out:
+            parent = int(op.supersedes)
+            retire = -1
+            if parent >= 0:
+                index.note_parent(int(op.prefix_hash), parent)
+                retire = index.parent_of(parent)
+                if retire in (int(op.prefix_hash), parent) or index.is_shared(retire):
+                    retire = -1
+            if retire != parent:
+                op = replace(op, supersedes=retire)
+            handed.append((op, units))
+        index.stores_attempted += len(handed)
+        return handed
 
     def settle_state_store(self, op, ok: bool, attempted: bool = True) -> None:
         """One store reported. Release the units, and index the hash if it landed.
@@ -2652,6 +2672,11 @@ class BlockManager:
             return
         if ok:
             self.state_offload.stores_completed += 1
+            # Demote first, so the trim this store may cause takes the retired
+            # image -- as the worker codec did before its put.
+            superseded = int(getattr(op, "supersedes", -1))
+            if superseded >= 0 and superseded != int(op.prefix_hash):
+                self.state_offload.demote(superseded)
             self.state_offload.note_stored(int(op.prefix_hash))
         elif attempted:
             self.state_offload.stores_failed += 1
