@@ -303,6 +303,21 @@ def test_a_parameter_no_checkpoint_holds_is_not_owed_by_a_full_sync(path):
         _sync(runner, path, [_dense_checkpoint(names=["o_proj"])], require_full=True)
 
 
+def test_an_explicit_static_prefix_is_not_owed_by_a_full_sync():
+    model = _dense_model()
+    model.visual = nn.Module()
+    model.visual.weight = _param(HIDDEN, HIDDEN)
+    runner = _Runner(
+        model,
+        _config(weight_update_static_prefixes=("visual.",)),
+    )
+
+    _sync(runner, "direct", [_dense_checkpoint()], require_full=True)
+
+    assert runner.model.attn.qkv_proj.weight.eq(1.0).all()
+    assert runner.model.visual.weight.eq(0.0).all()
+
+
 def test_a_tied_parameter_is_owed_under_the_name_it_was_loaded_by():
     model = _dense_model()
     model.head = nn.Module()

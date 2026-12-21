@@ -2570,6 +2570,9 @@ def _dwdp_gfx() -> str:
 class Config:
     model: str
     trust_remote_code: bool = False
+    # Parameters under these module prefixes are checkpoint-loaded but static
+    # for online refits (for example a vision tower beside a text-only policy).
+    weight_update_static_prefixes: tuple[str, ...] = ()
     max_num_batched_tokens: int = 16384
     long_prefill_token_threshold: int = 0
     attn_prefill_chunk_size: int = 16384
@@ -3343,6 +3346,13 @@ class Config:
             )
 
     def __post_init__(self):
+        self.weight_update_static_prefixes = tuple(
+            str(prefix) for prefix in self.weight_update_static_prefixes
+        )
+        if any(not prefix for prefix in self.weight_update_static_prefixes):
+            raise ValueError(
+                "weight_update_static_prefixes cannot contain empty values"
+            )
         if self.sequence_parallel_size < 1:
             raise ValueError("sequence_parallel_size must be at least 1")
         if envs.ATOM_DSV41_A8W4_ATTN not in ("auto", "off"):

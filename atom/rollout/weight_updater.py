@@ -1735,14 +1735,23 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             return self._draft_private_manifest()
         loaded = self._checkpoint_param_names
         if loaded is None:
-            return dict(model.named_parameters())
-        # By object: a tied parameter is loaded under either of its names.
-        held = {
-            id(param)
-            for name, param in model.named_parameters(remove_duplicate=False)
-            if name in loaded
-        }
-        return {n: p for n, p in model.named_parameters() if id(p) in held}
+            params = dict(model.named_parameters())
+        else:
+            # By object: a tied parameter is loaded under either of its names.
+            held = {
+                id(param)
+                for name, param in model.named_parameters(remove_duplicate=False)
+                if name in loaded
+            }
+            params = {n: p for n, p in model.named_parameters() if id(p) in held}
+        static = tuple(getattr(self.config, "weight_update_static_prefixes", ()) or ())
+        if static:
+            params = {
+                name: param
+                for name, param in params.items()
+                if not name.startswith(static)
+            }
+        return params
 
     def _write_batch(
         self,
