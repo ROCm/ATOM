@@ -278,8 +278,16 @@ def test_mtp_fusion_obeys_same_scope(impl, setup, monkeypatch, name, value, alig
         monkeypatch.setattr(impl.mtp, cls, lambda *a, **k: torch.nn.Identity())
 
     def decoder(
-        draft, layer_type, *, prefix, layer_num, quant_config, fuse_shared_expert
+        draft,
+        layer_type,
+        *,
+        prefix,
+        layer_num,
+        quant_config,
+        fuse_shared_expert,
+        drafter,
     ):
+        assert drafter  # the drafter's hyper-connections keep five launches
         layer = torch.nn.Module()
         layer.mlp = impl.qwen.Qwen4ExpSparseMoeBlock(
             draft.hf_config,
@@ -294,3 +302,57 @@ def test_mtp_fusion_obeys_same_scope(impl, setup, monkeypatch, name, value, alig
     assert block.fuse_shared is (alignment == 64)
     assert block.use_gfx942_tuned_moe is (alignment == 64)
     assert block.experts.args["pad_align"] == alignment
+
+
+def test_the_mtp_drafter_builds_its_hyper_connections_as_the_drafters(
+    impl, monkeypatch
+):
+    """`Qwen4ExpMultiTokenPredictor` passes `drafter=True` to its layer's
+    two hyper-connections (through `Qwen4ExpDecoderLayer`) and its mixer."""
+    nn = torch.nn
+    mtp = impl.mtp
+    qwen4_exp = impl.qwen
+
+    built = []
+
+    def record(name):
+        def make(*args, **kwargs):
+            built.append((name, kwargs.get("drafter")))
+            return nn.Identity()
+
+        return make
+
+    monkeypatch.setattr(mtp, "Qwen4ExpDecoderLayer", record("layer"))
+    monkeypatch.setattr(mtp, "Qwen4ExpHyperConnection", record("mixer"))
+    for name in ("VocabParallelEmbedding", "ReplicatedLinear"):
+        monkeypatch.setattr(mtp, name, lambda *a, **kw: nn.Identity())
+    monkeypatch.setattr(mtp, "_moe_needs_quantized_weights", lambda: True)
+    monkeypatch.setattr(mtp, "_Qwen4ExpQuantizationConfig", lambda qc: qc)
+    hf = SimpleNamespace(
+        mtp={},
+        num_hidden_layers=40,
+        hc_count=4,
+        hidden_size=2560,
+        hc_lowrank=320,
+        rms_norm_eps=1e-6,
+        vocab_size=16,
+        ple_layer_ids=[],
+    )
+    mtp.Qwen4ExpMultiTokenPredictor(
+        SimpleNamespace(hf_config=hf, model="", quant_config=None)
+    )
+    assert built == [("layer", True), ("mixer", True)]
+
+    layer_hcs = []
+    monkeypatch.setattr(
+        qwen4_exp,
+        "Qwen4ExpHyperConnection",
+        lambda **kw: layer_hcs.append(kw["drafter"]) or nn.Identity(),
+    )
+    monkeypatch.setattr(qwen4_exp, "get_tensor_model_parallel_world_size", lambda: 1)
+    # stops right after the hyper-connections, at the layer type
+    with pytest.raises(ValueError, match="Invalid layer_type"):
+        qwen4_exp.Qwen4ExpDecoderLayer(
+            SimpleNamespace(hf_config=hf), "no_such_layer", drafter=True
+        )
+    assert layer_hcs == [True, True]

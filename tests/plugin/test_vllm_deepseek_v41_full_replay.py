@@ -434,7 +434,10 @@ def test_profile_to_serving_full_graph_rebinds_real_engram_and_cache(
             )
             proxy = bridge.AtomDeepseekV41ProxyAttention()
             model = SimpleNamespace()
-            proxy._atom_v41_model, proxy._atom_v41_builder = model, builder
+            proxy.atom_v41_owner, proxy._atom_v41_builder = (
+                SimpleNamespace(model=model),
+                builder,
+            )
             placeholder = torch.full((1,), 73, dtype=torch.uint8, device="cuda")
             proxy.kv_cache = placeholder
             layer = bridge.ATOM_DEEPSEEK_V41_PROXY_LAYER_NAME

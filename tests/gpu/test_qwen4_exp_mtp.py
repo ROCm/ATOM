@@ -45,11 +45,14 @@ def test_rtpllm_mtp_hooks_are_instance_scoped_without_rtp_import():
     torch.nn.Module.__init__(ple_layer)
     ple_layer.ple = torch.nn.Identity()
     ple_layer.layer_type = "full_attention"
+    # As `__init__` binds it under a plugin host, where nothing records.
+    ple_layer.may_take_region = False
 
     gdn_layer = Qwen4ExpDecoderLayer.__new__(Qwen4ExpDecoderLayer)
     torch.nn.Module.__init__(gdn_layer)
     gdn_layer.ple = None
     gdn_layer.layer_type = "linear_attention"
+    gdn_layer.may_take_region = False
     gdn_layer.linear_attn = torch.nn.Module()
     gdn_layer.linear_attn.attn = torch.nn.Module()
     gdn = GatedDeltaNet.__new__(GatedDeltaNet)
