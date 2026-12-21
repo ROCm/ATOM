@@ -181,7 +181,7 @@ def prs_with_commit(gh: GitHub, sha: str) -> list[int]:
 def _rotation(ring: list[int], step: int, pass_index: int) -> list[int]:
     """`ring` sorted, then rotated by `step` for each `pass_index`: its first
     `step` are a window that moves by `step`, so over ceil(len(ring) / step)
-    consecutive indices each comes first once."""
+    consecutive indices each is among its first `step` at least once."""
     ring = sorted(ring)
     start = (pass_index * step) % len(ring) if ring else 0
     return ring[start:] + ring[:start]
@@ -197,34 +197,35 @@ def select_for_pass(
     pass_index: int,
 ) -> list[int]:
     """At most `limit` PRs for one scheduled pass, without state kept between
-    passes, from four disjoint kinds: approved PRs missing a Status, the other
-    approved PRs, the other PRs missing a Status, and the rest. Approved PRs
-    and the rest have slots of their own whenever they have PRs, so neither
-    waits on another kind. A window's size does not depend on how many PRs
-    miss a Status, and it moves by that size with `pass_index`.
+    passes, from four disjoint lists: approved PRs missing a Status, the other
+    approved PRs, the other PRs missing a Status, and the rest. Three kinds
+    have slots of their own whenever they have PRs, so none waits on
+    another: the approved PRs that have their Statuses, the PRs missing a
+    Status (approved ones first) and the rest. A window's step depends only
+    on `limit` and its own kind (a kind smaller than its window is taken
+    whole), so it moves the same way whatever the other kinds hold.
     - The rest (`other`): a window of half the pass, so over
-      ceil(len(other) / window) consecutive indices each is taken however
-      many PRs are approved or miss a Status.
-    - Approved PRs: their Statuses decide merges, and one a lost event left
-      out of date would hold an approved PR until the others' window reached
-      it. A window of half the slots the rest leave, plus any of those slots
-      no other PR missing a Status takes. Those missing a Status come first,
-      newest first (evaluating a PR writes its Statuses, so they leave this
-      kind after their pass); the window rotates through the others, so over
-      ceil(len(approved) / window) consecutive indices with no approved PR
-      missing a Status each is taken.
-    - The other PRs missing a Status, newest first: the rest of those slots."""
-    # Half each, so with a limit of 3 or more the approved PRs, the other PRs
-    # missing a Status and the rest each get a slot.
+      ceil(len(other) / window) consecutive indices each is taken.
+    - Approved PRs that have their Statuses: once the Statuses are required,
+      one a lost event left out of date holds an approved PR until a pass
+      takes it. A window of half the other half of the pass, so over
+      ceil(len(approved) / window) consecutive indices each is taken; slots
+      the PRs missing a Status leave take more of them.
+    - PRs missing a Status: the rest of the slots, the approved ones first,
+      each newest first. Evaluating a PR writes its Statuses, so a PR is in
+      this kind for about one pass."""
+    # Half each, so with a limit of 3 or more each of the three kinds gets a
+    # slot.
     window = min(len(other), limit // 2)
     slots = limit - window
-    approved_window = min(len(approved_missing) + len(approved), slots // 2)
-    approved_order = sorted(approved_missing, reverse=True) + _rotation(
-        approved, approved_window, pass_index
+    approved_step = (limit - limit // 2) // 2
+    approved_order = _rotation(approved, approved_step, pass_index)
+    missing_order = sorted(approved_missing, reverse=True) + sorted(
+        missing, reverse=True
     )
-    picked = approved_order[:approved_window]
-    picked += sorted(missing, reverse=True)[: slots - len(picked)]
-    picked += approved_order[approved_window:][: slots - len(picked)]
+    picked = approved_order[:approved_step]
+    picked += missing_order[: slots - len(picked)]
+    picked += approved_order[approved_step:][: slots - len(picked)]
     return picked + _rotation(other, window, pass_index)[:window]
 
 
@@ -235,9 +236,9 @@ def reconcile_targets(gh: GitHub, limit: int, pass_index: int) -> list[int]:
     runs and its dependencies, which this page does not show, so after a lost
     event any Status may be out of date."""
     kinds: dict[tuple[bool, bool], list[int]] = {
-        (is_approved, misses): []
+        (is_approved, is_missing_a_status): []
         for is_approved in (True, False)
-        for misses in (True, False)
+        for is_missing_a_status in (True, False)
     }
     after = None
     while True:

@@ -107,15 +107,17 @@ Defined once and used everywhere:
   between passes: a window of 10 moves through the PRs that are not approved
   (`reviewDecision` is not `APPROVED`) and have their Statuses, by 10 for
   each 10-minute slot of the clock, so over ceil(n / 10) slots each is taken
-  however many others are approved or miss a Status. The approved PRs come
-  first in the slots that window leaves, a window of half those slots (their
-  Statuses decide merges, and one a lost event left out of date would hold
-  an approved PR): any missing a Status first, newest first, then a window
-  that moves the same way; the other PRs missing a Status take the rest,
-  newest first, and slots they leave go to more approved PRs. GitHub may
-  start a scheduled run late or skip it: a slot with no pass leaves its
-  window to a later round, and PRs opening or closing shift the order, so
-  the bound holds over the slots that run, not over wall-clock time. Events
+  however many others are approved or miss a Status. The approved PRs that
+  have their Statuses come first in the other 10, a window of 5 that moves
+  by 5 the same way, so over ceil(n / 5) slots each is taken however many
+  PRs miss a Status (once the Statuses are required, one a lost event left
+  out of date holds an approved PR until a pass takes it). The PRs missing
+  a Status take the rest, the approved ones first, each newest first, and
+  slots they leave go to more approved PRs. GitHub may start a scheduled
+  run late or skip it: a slot with no pass leaves its window to a later
+  round, and PRs opening, closing, being approved or getting their Statuses
+  shift the order, so the bound holds over the slots that run, not over
+  wall-clock time. Events
   can be lost, and a Status depends on what the PR list does not show (the
   PR's text, its runs, its dependencies), so any Status may be out of date:
   this pass is what makes it catch up. A pass's API calls (about 15 a PR)

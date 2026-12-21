@@ -308,8 +308,8 @@ def test_scheduled_pass_takes_approved_then_missing_then_every_other():
         },
     ]
     assert ev.reconcile_targets(FakeGitHub(pages=pages), limit=10, pass_index=0) == [
-        12,
         2,
+        12,
         9,
         8,
         7,
@@ -324,50 +324,73 @@ def test_prs_missing_a_status_come_newest_first_after_the_approved():
     picked = select(4, 0, missing=[30, 10, 20], other=[5, 6])
     assert picked[:2] == [30, 20] and len(picked) == 4
     picked = select(6, 0, approved=[40, 50], missing=[30, 10, 20], other=[5, 6])
-    assert picked[:4] == [40, 50, 30, 20] and len(picked) == 6
+    assert picked == [40, 30, 20, 10, 5, 6]
 
 
 def test_approved_prs_take_the_slots_no_pr_missing_a_status_takes():
     approved = [41, 42, 43, 44]
     assert select(6, 0, approved=approved, other=[5, 6]) == [41, 42, 43, 44, 5, 6]
     picked = select(6, 1, approved=approved, missing=[30], other=[5, 6])
-    assert picked == [43, 44, 30, 41, 5, 6]
+    assert picked == [42, 30, 43, 44, 5, 6]
 
 
-def test_an_approved_pr_missing_a_status_comes_first_newest_first():
+def test_each_window_moves_forward_by_its_size():
+    assert select(4, 1, other=[1, 2, 3, 4, 5, 6]) == [3, 4]
+    assert select(20, 1, approved=range(1, 13), other=range(100, 200))[:5] == [
+        6,
+        7,
+        8,
+        9,
+        10,
+    ]
+
+
+def test_an_approved_pr_missing_a_status_comes_first_of_those_missing_one():
     picked = select(
         6, 0, approved_missing=[60, 70], approved=[41, 42], missing=[30], other=[5, 6]
     )
-    assert picked == [70, 60, 30, 41, 5, 6]
-    # It has the approved window even where it is the only approved PR.
+    assert picked == [41, 70, 60, 30, 5, 6]
     picked = select(6, 0, approved_missing=[60], missing=[30, 31, 32, 33], other=[5, 6])
     assert picked == [60, 33, 32, 31, 5, 6]
-    # However many approved PRs the window rotates through.
-    for pass_index in range(5):
+    approved = range(2000, 2030)
+    for pass_index in range(7):
         picked = select(
             20,
             pass_index,
             approved_missing=[1999],
-            approved=range(2000, 2030),
+            approved=approved,
             missing=range(1000, 1050),
             other=range(1, 100),
         )
-        assert picked[0] == 1999
+        assert picked[5] == 1999
+        # It takes no slot from the approved PRs' window, which moves as
+        # it would without it.
+        without = select(
+            20,
+            pass_index,
+            approved=approved,
+            missing=range(1000, 1050),
+            other=range(1, 100),
+        )
+        assert picked[:5] == without[:5]
 
 
+@pytest.mark.parametrize("approved_missing", [(), range(300, 305)])
 @pytest.mark.parametrize("limit", [3, 4, 20])
-def test_a_pass_of_any_size_takes_every_kind_and_no_more(limit):
+def test_a_pass_of_any_size_takes_every_kind_and_no_more(limit, approved_missing):
     picked = select(
         limit,
         5,
+        approved_missing=approved_missing,
         approved=range(200, 230),
         missing=range(1, 40),
         other=range(100, 130),
     )
     assert len(picked) <= limit
-    assert any(p >= 200 for p in picked)
+    assert any(200 <= p < 230 for p in picked)
     assert any(100 <= p < 130 for p in picked)
-    assert any(p < 100 for p in picked)
+    # PRs missing a Status, the approved ones first.
+    assert any(p < 40 or p >= 300 for p in picked)
 
 
 @pytest.mark.parametrize("text, size", [("", 20), ("3", 3), (" 30 ", 30), ("256", 256)])
@@ -379,7 +402,7 @@ def test_the_pass_size_is_a_number_of_three_or_more(text, size):
     "text", ["0", "1", "2", "-1", "ten", "01", "２", "257"]  # 257: past a matrix's jobs
 )
 def test_a_pass_size_too_small_or_not_a_number_is_refused(text):
-    with pytest.raises(ev.InputError):
+    with pytest.raises(ev.InputError, match="a number from 3 to 256"):
         ev.parse_pass_size(text)
 
 
@@ -416,19 +439,29 @@ def test_every_other_pr_is_reached_within_a_bounded_number_of_passes(
 
 
 @MISSING_PER_PASS
+@pytest.mark.parametrize("approved_missing", [(), (1999,)], ids=["", "one-missing"])
+@pytest.mark.parametrize(
+    "others_per_pass",
+    [lambda p: 99, lambda p: 20 if p % 2 == 0 else 0],
+    ids=["many-others", "others-come-and-go"],
+)
 def test_every_approved_pr_is_reached_within_a_bounded_number_of_passes(
-    missing_per_pass,
+    missing_per_pass, approved_missing, others_per_pass
 ):
     approved = list(range(2000, 2023))
-    others = list(range(1, 100))
     limit = 20
-    # The others take half the pass; the approved window half the rest.
+    # Half the slots the others' half of the pass leaves, however many
+    # others there are and however many PRs miss a Status.
     approved_window = (limit - limit // 2) // 2
     seen: set[int] = set()
     for pass_index in range(-(-len(approved) // approved_window)):
-        missing = range(1000, 1000 + missing_per_pass(pass_index))
         picked = select(
-            limit, pass_index, approved=approved, missing=missing, other=others
+            limit,
+            pass_index,
+            approved_missing=approved_missing,
+            approved=approved,
+            missing=range(1000, 1000 + missing_per_pass(pass_index)),
+            other=range(1, 1 + others_per_pass(pass_index)),
         )
         assert len(picked) <= limit
         seen.update(p for p in picked if p >= 2000)
