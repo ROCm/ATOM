@@ -726,6 +726,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_cached_prefix_grows_with_the_sessions_prompts() {
+        let policy = with_prefix(2, 1_000);
+        let ranks = dp_ranks(2);
+        let session = headers("session");
+        // Placed with a prompt below one unit: the plain gap so far.
+        assert_eq!(send(&policy, &ranks, &session, 500).await, (Some(0), "new"));
+        // Its next turn is 3,500 tokens, which rank 0 caches from then on.
+        assert_eq!(
+            send(&policy, &ranks, &session, 3_500).await,
+            (Some(0), "hit")
+        );
+        // Four above the least: past the gap of 2, within the 5 that three
+        // full thousands make.
+        add_load(&ranks[0], 4);
+        assert_eq!(
+            send(&policy, &ranks, &session, 3_600).await,
+            (Some(0), "hit")
+        );
+        add_load(&ranks[0], 1);
+        assert_eq!(
+            send(&policy, &ranks, &session, 3_700).await,
+            (Some(1), "rebalance")
+        );
+    }
+
+    #[tokio::test]
     async fn a_prefix_below_the_unit_leaves_the_gap_as_it_is() {
         let policy = with_prefix(2, 1_000);
         let ranks = dp_ranks(2);
@@ -802,6 +828,12 @@ mod tests {
         assert_eq!(
             place(&policy, &ranks, &session, "").await,
             (Some(0), "hit", None)
+        );
+        // That request lowered nothing: the next sized one is still weighed
+        // by the 8,000 tokens.
+        assert_eq!(
+            send(&policy, &ranks, &session, 8_000).await,
+            (Some(0), "hit")
         );
     }
 

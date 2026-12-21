@@ -218,8 +218,9 @@ the least-loaded worker (`no_session`). Its branches:
   every T tokens of the prefix its worker caches, taken to be the longest
   prompt the session has sent to that worker since it was placed there (a
   shorter request does not lower it; a session placed again starts from the
-  request that is placed): the longer the prefix a move leaves behind, the
-  larger the difference the session stays through.
+  request that is placed; a prompt that comes without tokens is sized from the
+  routing text at 4 bytes a token): the longer the prefix a move leaves
+  behind, the larger the difference the session stays through.
   `mesh_session_rebalance_prompt_tokens_total` counts the prompt tokens of the
   moved requests, the prefix their old worker's cache held, when the moved
   request is sent. A move whose request is never sent counts nothing only when
