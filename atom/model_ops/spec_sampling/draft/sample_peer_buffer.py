@@ -118,8 +118,7 @@ def owned_tokens(max_num_tokens: int, tp_size: int) -> int:
 
 #: The most tokens a replicated launch (`markov_sample_across_ranks`) takes:
 #: every rank samples each of them itself, a CTA a token, so a batch past a
-#: few would only repeat the owner launch's work on every rank. At 8 the
-#: replicated launch is still the faster (MI355X, TP8: ~1-2 us a launch).
+#: few would only repeat the owner launch's work on every rank.
 REPLICATED_MAX_TOKENS = 8
 
 
