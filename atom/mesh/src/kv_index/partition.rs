@@ -340,7 +340,7 @@ async fn write(
                     table.clear(&mut ops);
                     partition.index.apply(holder, &mut ops);
                 }
-                *partition.lanes.lock() &= !(1 << holder.0);
+                *partition.lanes.lock() &= !holder.bit();
             }
             Write::Predict(lane, tokens) => {
                 partition
@@ -363,7 +363,7 @@ async fn write(
                     ops.extend(blocks.into_keys().map(Op::Remove));
                     partition.predicted.apply(lane, &mut ops);
                 }
-                *partition.predicting.lock() &= !(1 << lane.0);
+                *partition.predicting.lock() &= !lane.bit();
             }
         }
     }

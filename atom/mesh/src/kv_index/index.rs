@@ -41,10 +41,6 @@ fn key(hash: PrefixHash) -> u64 {
     hash.0.max(1)
 }
 
-fn lane(holder: HolderId) -> u64 {
-    1 << holder.0
-}
-
 /// A holder's store or remove of one block, by its prefix hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Op {
@@ -209,7 +205,7 @@ impl PrefixIndex {
     /// the walks half the time.
     pub(super) fn apply(&self, holder: HolderId, ops: &mut Vec<Op>) {
         let _writer = self.writer.lock();
-        let lane = lane(holder);
+        let lane = holder.bit();
         ops.sort_by_key(|op| op.shard());
         for held in ops.chunks(HOLD_OPS) {
             let started = Instant::now();
@@ -257,7 +253,7 @@ impl PrefixIndex {
     pub(super) fn find_matches(&self, prefix: &[PrefixHash], holders: &[HolderId]) -> Vec<u32> {
         let mut open = holders
             .iter()
-            .fold(0, |lanes, &holder| lanes | lane(holder));
+            .fold(0, |lanes, &holder| lanes | holder.bit());
         let mut depth = [prefix.len() as u32; 64];
         self.walk(prefix, |i, held| {
             let mut gone = open & !held;
@@ -329,7 +325,7 @@ impl PrefixIndex {
             let at = i + first as u32;
             open.retain(|&run| {
                 let (holder, start) = runs[run];
-                let holds = at < start || held & lane(holder) != 0;
+                let holds = at < start || held & holder.bit() != 0;
                 len[run] += u32::from(holds && at >= start);
                 holds
             });
@@ -394,10 +390,10 @@ pub(super) fn find_matches(
     for &[on_events, on_predicted] in workers {
         match on_events {
             Some(holder) => {
-                open |= lane(holder);
+                open |= holder.bit();
                 then[holder.0 as usize] = on_predicted;
             }
-            None => predicting |= on_predicted.map_or(0, lane),
+            None => predicting |= on_predicted.map_or(0, HolderId::bit),
         }
     }
     let mut walk = Walk::new(events);
@@ -424,7 +420,7 @@ pub(super) fn find_matches(
             while gone != 0 {
                 let holder = gone.trailing_zeros() as usize;
                 depth[0][holder] = i as u32;
-                predicting |= then[holder].map_or(0, lane);
+                predicting |= then[holder].map_or(0, HolderId::bit);
                 gone &= gone - 1;
             }
         }

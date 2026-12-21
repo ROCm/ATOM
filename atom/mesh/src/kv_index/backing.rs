@@ -102,7 +102,7 @@ impl Drop for Backing {
         let mut ops = Vec::new();
         self.table.get_mut().clear(&mut ops);
         self.stores.index.apply(self.id, &mut ops);
-        *self.stores.lanes.lock() &= !(1 << self.id.0);
+        *self.stores.lanes.lock() &= !self.id.bit();
     }
 }
 
