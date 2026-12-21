@@ -107,14 +107,24 @@ def test_merge_takes_only_the_fp8_table(checkpoints):
     for name, value in other.items():  # the base's, BF16 MTP included
         assert tensors[name].dtype == value.dtype and torch.equal(tensors[name], value)
     # the file without n-gram rows is linked, not a symlink; the shard-only file is gone
-    assert (out / "c.safetensors").exists() and not os.path.islink(
-        out / "c.safetensors"
-    )
+    assert not os.path.islink(out / "c.safetensors")
+    assert os.path.samefile(out / "c.safetensors", base / "c.safetensors")
     assert not (out / "b.safetensors").exists()
     assert (out / "tokenizer.json").exists()
     config = json.loads((out / "config.json").read_text())
     assert config["ple_embedding_dtype"] == "float8_e4m3fn"
     assert config["text_config"]["ple_embedding_dtype"] == "float8_e4m3fn"
+
+
+def test_merge_refuses_a_non_empty_output_directory(checkpoints):
+    base, src, out, _, _ = checkpoints
+    out.mkdir()
+    (out / "c.safetensors").write_text("stale")
+    with pytest.raises(ValueError, match="must be new or empty"):
+        tool.merge(str(base), str(src), str(out))
+    with pytest.raises(ValueError, match="must be new or empty"):
+        tool.merge(str(base), str(src), str(base))
+    assert (out / "c.safetensors").read_text() == "stale"
 
 
 def test_merge_refuses_mismatched_shards(checkpoints):

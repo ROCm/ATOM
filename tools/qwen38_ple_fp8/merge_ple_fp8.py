@@ -24,7 +24,8 @@ except for the n-gram table, which comes from ``--fp8-source``:
         --fp8-source Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \\
         --out Qwen3.8-Flash-Next-Quark-MXFP4-PLEFP8mix
 
-Both checkpoints must have the same n-gram shard names. Needs ``torch`` and
+Both checkpoints must have the same n-gram shard names, and ``--out`` must be
+new or empty. Needs ``torch`` and
 ``safetensors``; reads each FP8 shard once and writes ~48 GiB.
 """
 
@@ -58,6 +59,9 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    if os.path.exists(out) and os.listdir(out):
+        # a stale file of the same name would be kept under the new index
+        raise ValueError(f"{out}: the output directory must be new or empty")
     os.makedirs(out, exist_ok=True)
     base_index = _read_json(os.path.join(base, INDEX))
     base_map = base_index["weight_map"]
@@ -86,9 +90,7 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
     for file, names in sorted(by_file.items()):
         rest = [n for n in names if n not in base_shards]
         if len(rest) == len(names):
-            dst = os.path.join(out, file)
-            if not os.path.exists(dst):
-                _link(os.path.join(base, file), dst)
+            _link(os.path.join(base, file), os.path.join(out, file))
             out_map.update(dict.fromkeys(names, file))
         elif rest:
             name = file.replace(".safetensors", "-nople.safetensors")
@@ -145,7 +147,6 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
             os.path.isfile(path)
             and not file.endswith(".safetensors")
             and file not in ("config.json", INDEX)
-            and not os.path.exists(os.path.join(out, file))
         ):
             _link(path, os.path.join(out, file))
     return out_map
