@@ -31,9 +31,11 @@ def test_pool_allocation_is_counted_by_torch(transport, record_property):
     if torch.cuda.get_allocator_backend() != "native":
         pytest.skip("allocated_bytes accounting requires the native caching allocator")
     if transport == "fabric":
-        pytest.importorskip("mori.umbp_l1")
+        helpers = pytest.importorskip("mori.umbp_l1")
         native = pytest.importorskip("mori_umbp_l1")
-        if getattr(native, "NATIVE_L1_FABRIC_VERSION", None) != 3:
+        try:
+            helpers.require_native_l1_support(native)
+        except RuntimeError:
             pytest.skip("requires the native L1 FABRIC extension")
     device = torch.device("cuda", torch.cuda.current_device())
 

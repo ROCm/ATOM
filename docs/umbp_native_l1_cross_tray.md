@@ -15,9 +15,12 @@ Install the matching MORI Python package and native extension from
 It builds on the merged native L1 support from #1074.
 The base IPC connector alone is insufficient. The deployment needs:
 
-- `mori.umbp_l1.NativeL1Memory` and `mori_umbp_l1` with
-  `NATIVE_L1_FABRIC_VERSION=3`, FABRIC export, and the `commit(timeout_ms=...)`
-  interface;
+- `mori.umbp_l1.NativeL1Memory` and a `mori_umbp_l1` extension that
+  `mori.umbp_l1.require_native_l1_support()` accepts (the two ship together;
+  ATOM reads no MORI version attribute), with FABRIC export and the
+  `commit(timeout_ms=...)` interface; a canonical layout also needs named
+  layout support in the extension and the service, which MORI checks when the
+  layout is bound;
 - MORI's FABRIC allocator library and a PyTorch version supporting
   `torch.cuda.MemPool` and `torch.cuda.use_mem_pool`;
 - FABRIC-capable GPUs in the same supported fabric domain;
