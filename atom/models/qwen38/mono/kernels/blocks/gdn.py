@@ -150,14 +150,14 @@ FLASH_NUMERICS = ("tap_bf16", "sigmoid", "div_sqrt")
 
 
 def check_geometry(geo: GDNGeometry) -> None:
-    """Raise unless the device code supports ``geo`` (k_dim = v_dim = 128, a 4-tap conv, fp32 state)."""
+    """Raise unless the device code supports ``geo`` (k_dim = v_dim = 128, a 4-tap conv, fp32 or bf16 state)."""
     if (geo.k_dim, geo.v_dim, geo.conv_kernel) != (
         KD,
         VD,
         HIST + 1,
-    ) or geo.state_dtype != torch.float32:
+    ) or geo.state_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError(
-            f"GDNCore supports k_dim = v_dim = {KD}, conv_kernel {HIST + 1}, fp32 state; got {geo}"
+            f"GDNCore supports k_dim = v_dim = {KD}, conv_kernel {HIST + 1}, fp32 or bf16 state; got {geo}"
         )
 
 
@@ -178,12 +178,24 @@ def ssm_index(h, kk, v):
     return (h * KD + kk) * VD + v
 
 
-def load_state(base, idx, n, nbytes=None, cm=0):
-    """``n`` fp32 state elements (4 or 8) at a slot base (Int64) + element index
-    (``nbytes``: the resource's size, ``slot_bytes``; ``cm``: the loads' cache policy).
+def load_state(base, idx, n, nbytes=None, cm=0, bf16=False):
+    """``n`` state elements (4 or 8) at a slot base (Int64) + element index, as f32
+    (``nbytes``: the resource's size, ``slot_bytes``; ``cm``: the loads' cache policy;
+    ``bf16``: the pool stores bf16, packed pairs at word ``idx / 2``, ``idx`` even).
     """
     r = rsrc(base, nbytes)
     out = []
+    if bf16:
+        for q in range(0, n, 8):
+            w = min(8, n - q) // 2
+            v = fx.Vector(
+                bo.buffer_load(
+                    r, _dv(idx + q, 2), vec_width=w, dtype=T.i32, cache_modifier=cm
+                )
+            )
+            for e in range(w):
+                out += [bf_lo(v[e]), bf_hi(v[e])]
+        return out
     for q in range(0, n, 4):
         w = min(4, n - q)
         v = fx.Vector(
@@ -193,9 +205,22 @@ def load_state(base, idx, n, nbytes=None, cm=0):
     return out
 
 
-def store_state(base, idx, vals, cm, nbytes=None):
-    """f32 ``vals`` (a multiple of 4) at a slot base + element index."""
+def store_state(base, idx, vals, cm, nbytes=None, bf16=False):
+    """f32 ``vals`` (a multiple of 4) at a slot base + element index (``bf16``: rounded
+    to bf16, RNE, and stored as packed pairs at word ``idx / 2``)."""
     r = rsrc(base, nbytes)
+    if bf16:
+        for q in range(0, len(vals), 8):
+            m = min(8, len(vals) - q) // 2
+            words = fx.Vector.from_elements(
+                [
+                    bf16_pair(vals[q + 2 * e], vals[q + 2 * e + 1]).bitcast(fx.Int32)
+                    for e in range(m)
+                ],
+                fx.Int32,
+            )
+            bo.buffer_store(words, r, _dv(idx + q, 2), cache_modifier=cm)
+        return
     for q in range(0, len(vals), 4):
         words = fx.Vector.from_elements(vals[q : q + 4], fx.Float32).bitcast(fx.Int32)
         bo.buffer_store(words, r, idx + q, cache_modifier=cm)
@@ -306,8 +331,12 @@ class GDNPlan:
         return self.conv
 
     @property
-    def slot_nbytes(self) -> int:  # bytes of one fp32 state slot [v_heads, K, V]
-        return self.vh * KD * VD * 4
+    def state_bf16(self) -> bool:  # the state pool stores bf16 (else fp32)
+        return self.geo.state_dtype == torch.bfloat16
+
+    @property
+    def slot_nbytes(self) -> int:  # bytes of one state slot [v_heads, K, V]
+        return self.vh * KD * VD * (2 if self.state_bf16 else 4)
 
     @property
     def vs(self) -> int:  # V columns per task
@@ -1024,7 +1053,9 @@ def _snapshot_row(c: GDNPlan, k, lane, st, sw, task: _Task, t, ecol):
     nbytes = slot_bytes(slot, c.slot_nbytes)
     for i in range(c.steps):
         st[i] = [_fma(kv[i], ecol[cc], dec * st[i][cc]) for cc in range(c.cw)]
-        store_state(base, ssm_index(task.h, kk0 + i, v0), st[i], STATE_CM, nbytes)
+        store_state(
+            base, ssm_index(task.h, kk0 + i, v0), st[i], STATE_CM, nbytes, c.state_bf16
+        )
 
 
 # ---- phase E (wave 0): gated norm, MXFP8, core puts
@@ -1292,7 +1323,14 @@ def _flush_if(c: GDNPlan, k, flush, st, slot, task: _Task, kk0, v0):
         base = ssm_slot(c, _arg(k, "ssm_pool"), slot)
         nbytes = slot_bytes(slot, c.slot_nbytes)
         for i in range_constexpr(c.steps):
-            store_state(base, ssm_index(task.h, kk0 + i, v0), st[i], STATE_CM, nbytes)
+            store_state(
+                base,
+                ssm_index(task.h, kk0 + i, v0),
+                st[i],
+                STATE_CM,
+                nbytes,
+                c.state_bf16,
+            )
 
 
 def _records(c: GDNPlan, k, lane, slot, base, task: _Task):
@@ -1429,7 +1467,14 @@ def _task(c: GDNPlan, k, task: _Task):
     kk0 = c.kpw * wk + c.steps * g
     nbytes = slot_bytes(rd_ssm, c.slot_nbytes)
     st = [
-        load_state(src, ssm_index(task.h, kk0 + i, v0), c.cw, nbytes, STATE_LD_CM)
+        load_state(
+            src,
+            ssm_index(task.h, kk0 + i, v0),
+            c.cw,
+            nbytes,
+            STATE_LD_CM,
+            c.state_bf16,
+        )
         for i in range(c.steps)
     ]
     if c.replay:

@@ -196,7 +196,9 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
     monkeypatch.setattr(
         dispatch, "local_model_dir", lambda m: str(tmp_path) if m == hub_id else m
     )
-    monkeypatch.setattr(dispatch, "load_geometry", lambda d: seen.append(d) or "geo")
+    monkeypatch.setattr(
+        dispatch, "load_geometry", lambda d, *_: seen.append(d) or "geo"
+    )
 
     class Runner:
         def __init__(self, *args, **kwargs):
@@ -236,7 +238,7 @@ def test_install_refused_by_what_the_loaded_parts_show_leaves_both_models(
     """
 
     monkeypatch.setattr(dispatch, "local_model_dir", lambda m: m)
-    monkeypatch.setattr(dispatch, "load_geometry", lambda d: "geo")
+    monkeypatch.setattr(dispatch, "load_geometry", lambda d, *_: "geo")
 
     class Runner:
         def __init__(self, *args, **kwargs):
@@ -480,3 +482,66 @@ def test_fallback_draft_attention_keeps_the_module_outside_its_arithmetic(
     for: ATOM's module serves it, not an assertion."""
     module = _qsa_module(**fields)
     assert not step_meta.draft_attention_fused(_qsa(1), False, is_draft, 4, module)
+
+
+@pytest.mark.parametrize(
+    "ssm,refused", [("float32", False), ("bfloat16", False), ("float16", True)]
+)
+def test_the_gdn_state_dtypes_mono_serves(native, ssm, refused):
+    """The checkpoint's fp32 state, and a bf16 one (``--hf-overrides
+    '{"mamba_ssm_dtype": "bfloat16"}'``, as SGLang and TokenSpeed serve it)."""
+    hf = SimpleNamespace(**{**_HF, "mamba_ssm_dtype": ssm})
+    why = mono_config.config_refusal(_atom_config(hf_config=hf))
+    if refused:
+        assert why is not None and "GDN state dtype" in why
+    else:
+        assert why is None
+
+
+def _config_json(ssm):
+    """A Qwen3.8-Flash-Next ``config.json`` text config with GDN state ``ssm``."""
+    from atom.models.qwen38.mono.kernels import geometry as geo
+
+    g = geo.G
+    cfg = {key: getattr(g, name) for key, name in geo._FIXED.items()}
+    cfg.update(geo._REQUIRED)
+    cfg.update(
+        num_hidden_layers=g.layers,
+        num_experts=g.experts,
+        layer_types=list(g.layer_types),
+        ple_layer_ids=[i + 1 for i in g.ple_layers],
+        rope_parameters={
+            "partial_rotary_factor": g.rotary_dim / g.head_dim,
+            "rope_theta": g.rope_theta,
+        },
+        mamba_ssm_dtype=ssm,
+    )
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "in_file,served,want",
+    [
+        ("float32", None, torch.float32),
+        ("float32", "bfloat16", torch.bfloat16),
+        ("bfloat16", None, torch.bfloat16),
+    ],
+)
+def test_geometry_takes_the_served_gdn_state_dtype(in_file, served, want):
+    """The state pool ATOM allocates (an --hf-overrides dtype wins over the file's)
+    sets the GDN core's state loads, stores and slot size."""
+    from atom.models.qwen38.mono.kernels.blocks.gdn import GDNPlan
+    from atom.models.qwen38.mono.kernels.geometry import geometry
+
+    geo = geometry(_config_json(in_file), served)
+    assert geo.gdn.state_dtype == want
+    plan = GDNPlan(batch=1, spec=4, splits=1, geo=geo.gdn, ba_k=2560, replay=16)
+    assert plan.state_bf16 == (want == torch.bfloat16)
+    assert plan.slot_nbytes == 48 * 128 * 128 * want.itemsize
+
+
+def test_geometry_refuses_another_gdn_state_dtype():
+    from atom.models.qwen38.mono.kernels.geometry import geometry
+
+    with pytest.raises(ValueError, match="mamba_ssm_dtype"):
+        geometry(_config_json("float16"))

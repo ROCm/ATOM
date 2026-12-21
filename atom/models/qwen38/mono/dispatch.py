@@ -73,7 +73,10 @@ def install_mono_decode(
 
     # (``--model`` may be a hub id: mono reads the checkpoint's files, so resolve its directory once)
     checkpoint = local_model_dir(atom_config.model)
-    geo = load_geometry(checkpoint)
+    # the state dtype ATOM's pool stores (the checkpoint's, or an --hf-overrides one)
+    geo = load_geometry(
+        checkpoint, getattr(atom_config.hf_config, "mamba_ssm_dtype", None)
+    )
     # the GDN verify ATOM picked (ReplaySSM by default under MTP, classic with ATOM_ENABLE_REPLAYSSM=0)
     replay = (
         int(metadata_builder.replayssm_cache_len)

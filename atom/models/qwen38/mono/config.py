@@ -113,7 +113,10 @@ def _shape_checks(hf) -> list[tuple[bool, str]]:
         (getattr(hf, "ngram_size", None) == 3, "PLE ngram size"),
         (getattr(hf, "rms_norm_eps", None) == 1e-6, "RMS epsilon"),
         (getattr(hf, "hidden_act", None) == "silu", "hidden activation"),
-        (getattr(hf, "mamba_ssm_dtype", None) == "float32", "GDN state dtype"),
+        (
+            getattr(hf, "mamba_ssm_dtype", None) in ("float32", "bfloat16"),
+            "GDN state dtype",
+        ),
         (getattr(hf, "norm_topk_prob", True) is True, "router renormalization"),
         (getattr(hf, "output_gate_type", None) == "sigmoid", "QSA output gate"),
     ]
