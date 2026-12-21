@@ -125,6 +125,10 @@ _MTP_BUT_INDEXER = (
 
 
 _NO_SHARED = [p for p in _EXCLUDE if p != "*mlp.shared_expert*"]
+_NO_MTP = [p for p in _EXCLUDE if p != "mtp.*"] + [
+    "mtp.layers.0.mlp*",
+    "mtp.layers.0.self_attn.o_proj",
+]
 
 
 @pytest.mark.parametrize("remap", [False, True])
@@ -159,6 +163,13 @@ _NO_SHARED = [p for p in _EXCLUDE if p != "*mlp.shared_expert*"]
         # the shared expert kept by its checkpoint names only: Native builds (and asks under) gate_up_proj, which a
         # regex is not rewritten to, so it quantizes the gate and up projections
         {"exclude": _NO_SHARED + [r"re:shared_expert\.(gate|up|down)_proj$"]},
+        # the shared expert's / drafter's leaves kept by globs ``remap_layer_name`` does not rewrite (no ``.gate_proj``
+        # / ``.q_proj`` in them) and that miss the fused module Native builds
+        {
+            "exclude": _NO_SHARED
+            + ["*gate_proj", "*down_proj", "*shared_expert?up_proj"]
+        },
+        {"exclude": _NO_MTP + ["mtp*q_proj", "mtp*k_proj", "mtp*attn?v_proj"]},
     ],
 )
 def test_other_fp8_deployments_are_no_family(kwargs, remap):
