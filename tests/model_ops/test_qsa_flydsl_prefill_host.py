@@ -4,6 +4,8 @@
 written at the kernel width, the paged pool read through the slot table, and
 every case the native kernel has to take instead."""
 
+import importlib
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +13,8 @@ import torch
 from aiter_stub import atom_without_aiter
 
 TOKENS = 8
-# aiter's answers on gfx942 (ROCm/aiter#8083), where the CPU job has no aiter.
+# Capability answers come from aiter (ROCm/aiter#8083). The CPU job has no
+# aiter, so its reported widths and selection limit are stubbed here.
 WIDTHS = (1027, 2051, 3075, 4099)
 
 
@@ -89,7 +92,6 @@ def _attend(modules, layer, qsa, query=None, columns=None):
 def flydsl(modules, monkeypatch):
     qa = modules.qsa_attention
     calls = []
-    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
     qa.log_flydsl_fallback.cache_clear()
     qa._log_flydsl_active.cache_clear()
     monkeypatch.setattr(qa, "qsa_sparse_prefill_widths", lambda: WIDTHS)
@@ -160,14 +162,7 @@ def test_aiter_unavailable_falls_back(modules, flydsl, monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         assert _attend(modules, _layer(), _qsa(modules)) is None
     assert flydsl == []
-    assert "does not run on this GPU" in _warnings(caplog)[0]
-
-
-def test_flag_off_falls_back(modules, flydsl, monkeypatch):
-    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "0")
-    qsa = _qsa(modules)
-    assert _attend(modules, _layer(), qsa) is None
-    assert flydsl == [] and not qsa.flydsl_prefill.laid_out
+    assert "no FlyDSL QSA prefill" in _warnings(caplog)[0]
 
 
 def _warnings(caplog):
@@ -187,16 +182,43 @@ def test_each_fallback_reason_is_logged_once(modules, flydsl, monkeypatch, caplo
     assert "budget 1536" in reasons[0] and "graph capture" in reasons[1]
 
 
-def test_unlaid_forward_and_flag_off_log_nothing(modules, flydsl, monkeypatch, caplog):
+@pytest.mark.parametrize("setting", [None, "0"], ids=["unset", "stale-off"])
+def test_removed_attn_env_warning_on_import(monkeypatch, caplog, setting):
+    """Operators see the warning during import, not by calling a helper."""
+    name = "atom.model_ops.qwen4_exp.qsa_attention"
+    if setting is None:
+        monkeypatch.delenv("ATOM_QSA_FLYDSL_ATTN", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", setting)
+    with monkeypatch.context() as fresh:
+        parent = importlib.import_module("atom.model_ops.qwen4_exp")
+        fresh.delitem(sys.modules, name, raising=False)
+        fresh.delattr(parent, "qsa_attention", raising=False)
+        with caplog.at_level("WARNING"), atom_without_aiter() as load:
+            load(name)
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == name and "ATOM_QSA_FLYDSL_ATTN" in r.getMessage()
+    ]
+    assert len(warnings) == (0 if setting is None else 1)
+
+
+def test_removed_attn_env_does_not_disable_prefill(modules, flydsl, monkeypatch):
+    """A stale explicit off setting must not restore the removed native route."""
+    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "0")
+    qsa = _qsa(modules)
+    assert _attend(modules, _layer(), qsa) is not None
+    assert qsa.flydsl_prefill.indices is not None and len(flydsl) == 1
+
+
+def test_unlaid_forward_logs_nothing(modules, flydsl, caplog):
     """A forward the bridge did not lay out (target verify, warmup, ATOM's own
-    runner) is not a fallback, and with the flag off nothing is."""
+    runner) is not a fallback."""
     unlaid = _qsa(modules)
     unlaid.host_lens = None
     with caplog.at_level("WARNING"):
         assert _attend(modules, _layer(), unlaid) is None
-        monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "0")
-        ratio_8 = _layer(indexer=SimpleNamespace(compress_ratio=8, token_topk=2048))
-        assert _attend(modules, ratio_8, _qsa(modules)) is None
     assert _warnings(caplog) == [] and flydsl == []
 
 
