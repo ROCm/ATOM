@@ -3,6 +3,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter, stubbed_aiter
@@ -15,9 +16,11 @@ with stubbed_aiter():
     from atom.model_engine.multimodal_runtime import (
         VisionEmbeddingCache,
         embed_multimodal_batch,
+        multimodal_cache_seed,
     )
     from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
     from atom.model_engine.sequence import Sequence, SequenceStatus
+    from atom.models.deepseek_v41.image_processing import TEXT, image_token_types
     from atom.sampling_params import SamplingParams
 
 
@@ -162,6 +165,53 @@ def test_different_images_do_not_share_published_prefix():
     other = Sequence([77] * 20, 4, multimodal_data=payload(11))
     assert manager.can_allocate(same) > 0
     assert manager.can_allocate(other) == 0
+
+
+def deepseek_v41_media(prompt_len, start=3, *, pixel=0.0):
+    """Media as DeepseekV41ImageProcessor.prepare lays it out: one 2x2-grid
+    image at `start`, TEXT at every other prompt position, no cache_seed."""
+    image = image_token_types(2, 2).numpy().astype(np.int8)
+    types = np.full(prompt_len, TEXT, dtype=np.int8)
+    types[start : start + len(image)] = image
+    return {
+        "pixel_values": torch.full((16, 3, 2, 2), pixel),
+        "image_grid_thw": torch.tensor([[1, 4, 4]]),
+        "token_types": types,
+        "embedding_spans": ((start, len(image)),),
+    }
+
+
+@pytest.mark.parametrize("tensor_types", [False, True])
+def test_a_longer_prompt_over_the_same_image_keeps_its_seed(tensor_types):
+    def seed(data):
+        if tensor_types:
+            data["token_types"] = torch.from_numpy(data["token_types"])
+        return multimodal_cache_seed(data)
+
+    turn = seed(deepseek_v41_media(20))
+    assert seed(deepseek_v41_media(40)) == turn
+    assert seed(deepseek_v41_media(20, pixel=1.0)) != turn
+    assert seed(deepseek_v41_media(20, start=4)) != turn
+    relaid = deepseek_v41_media(20)
+    relaid["token_types"][4], relaid["token_types"][6] = (
+        relaid["token_types"][6],
+        relaid["token_types"][4],
+    )
+    assert seed(relaid) != turn
+
+
+def test_next_turn_of_an_image_conversation_hits_its_prefix():
+    from atom.model_engine.block_manager import BlockManager
+
+    manager = BlockManager(
+        MockConfig(enable_prefix_caching=True, num_kvcache_blocks=100)
+    )
+    first = Sequence([77] * 20, 4, multimodal_data=deepseek_v41_media(20))
+    assert manager.allocate(first, 0)
+    manager.hash_blocks(first, 20)
+    turn = Sequence([77] * 28, 4, multimodal_data=deepseek_v41_media(28))
+    assert turn.cache_seed == first.cache_seed
+    assert manager.can_allocate(turn) == 5
 
 
 def test_prefill_ack_omits_media_and_decode_has_no_payload():
