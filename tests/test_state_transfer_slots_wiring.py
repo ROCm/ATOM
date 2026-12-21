@@ -478,7 +478,9 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
         per_request_state=True,
     )
     mla = types.SimpleNamespace(
-        k_cache=torch.zeros((16, 1, 4), dtype=torch.uint8), v_cache=None
+        k_cache=torch.zeros((16, 1, 4), dtype=torch.uint8),
+        v_cache=None,
+        per_request_state=False,
     )
     conn.register_kv_caches({"layer_0": state, "layer_1": mla})
     conn._handshake_listener_thread.join(timeout=5)

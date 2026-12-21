@@ -293,7 +293,7 @@ class ConnectorSourceTest(unittest.TestCase):
         # Chunked as blocks, a slot-addressed tensor would be pushed to block
         # offsets, and `_kv_layout` refuses the mixed model outright.
         self.assertLess(
-            body.index('getattr(kv_cache, "per_request_state", False)'),
+            body.index("if kv_cache.per_request_state:"),
             body.index("chunk_tensor_for_rdma("),
         )
         self.assertIn("self._register_state(layer_name, kv_cache)", body)
@@ -772,6 +772,7 @@ class WritePathTest(unittest.TestCase):
             caches[name] = types.SimpleNamespace(
                 k_cache=self.torch.zeros((16, 1, 4), dtype=self.torch.uint8),
                 v_cache=None,
+                per_request_state=False,
             )
         return caches
 
@@ -1738,24 +1739,16 @@ class MergeContiguousBlocksTest(unittest.TestCase):
 
 
 class MovesAsRegionsTest(unittest.TestCase):
-    """Which pools register as regions, and which are refused, on the CPU lane."""
+    """Which pools register as regions, and which are refused, on the CPU lane.
+
+    The routing is structural: an all-MHA pool whose PAGE regions reach beyond its
+    K and V moves as regions, and a model's own fields, dtypes and drafts are admitted
+    by its config (``tests/test_minimax_m3_moriio_config.py``), not here.
+    """
 
     @classmethod
     def setUpClass(cls):
-        def constant(name):
-            (node,) = [
-                n
-                for n in ast.parse(CONNECTOR.read_text()).body
-                if ast.unparse(n).startswith(f"{name} = ")
-            ]
-            return frozenset(ast.literal_eval(node.value.args[0]))
-
-        namespace = {
-            "Any": object,
-            "_REGION_MHA_FIELDS": constant("_REGION_MHA_FIELDS"),
-            "_REGION_INDEX_DTYPES": constant("_REGION_INDEX_DTYPES"),
-            "_unit_field": load_function(CONNECTOR, "_unit_field", {"Any": object}),
-        }
+        namespace = {"Any": object}
         cls.regions = staticmethod(
             load_function(CONNECTOR, "_moves_as_regions", namespace)
         )
@@ -1769,126 +1762,96 @@ class MovesAsRegionsTest(unittest.TestCase):
                 None if addr is None else types.SimpleNamespace(data_ptr=lambda: addr)
             )
 
-        return types.SimpleNamespace(k_cache=tensor(k), v_cache=tensor(v), **extra)
+        return types.SimpleNamespace(
+            k_cache=tensor(k),
+            v_cache=tensor(v),
+            **{"per_request_state": False, **extra},
+        )
 
     @staticmethod
-    def tensors(*addrs, index_dtype="torch.float8_e4m3fn", **fields):
-        """PAGE units at `addrs`, with no unit spec, then at each of `fields`'
-        addresses with that `PageUnitSpec.field` in the `mha` namespace, e.g.
-        `index=[500]`, or in another one, e.g. `**{"draft.k_scale": [700]}`.
-        Index units are stored as `index_dtype`, the others as fp32."""
+    def tensors(*addrs):
+        """PAGE regions at each of `addrs`, named `plane_<addr>` by their role."""
         import types
 
-        def page(addr, field=None):
-            namespace, _, name = field.rpartition(".") if field else ("", "", field)
+        def page(addr):
             return types.SimpleNamespace(
                 region=types.SimpleNamespace(
                     base_addr=addr, semantic_role=f"plane_{addr}"
-                ),
-                unit_spec=(
-                    None
-                    if field is None
-                    else types.SimpleNamespace(
-                        namespace=namespace or "mha",
-                        field=name,
-                        dtype=index_dtype if name == "index" else "torch.float32",
-                    )
-                ),
+                )
             )
 
-        return types.SimpleNamespace(
-            pages=tuple(page(a) for a in addrs)
-            + tuple(page(a, f) for f, at in fields.items() for a in at)
-        )
+        return types.SimpleNamespace(pages=tuple(page(a) for a in addrs))
 
-    def test_minimax_m3_layout_moves_as_regions(self):
-        # Two layers' K and V, their fp8 scales, one sparse layer's indexer keys.
+    def test_an_mha_pool_with_planes_beyond_its_kv_moves_as_regions(self):
+        # Two layers' K and V, then their fp8 scale planes and one indexer plane.
         caches = {"l0": self.cache(100, 200), "l1": self.cache(300, 400)}
-        tensors = self.tensors(
-            100, 200, 300, 400, k_scale=[501, 503], v_scale=[502, 504], index=[600]
-        )
+        tensors = self.tensors(100, 200, 300, 400, 501, 502, 503, 504, 600)
         self.assertTrue(self.regions(caches, tensors))
 
-    def test_plain_fp8_mha_scale_planes_are_refused_with_the_remedy(self):
-        # Any other fp8 SHUFFLE pool: region mode was never run on it.
+    def test_an_mha_pool_whose_pages_are_its_k_and_v_keeps_the_block_path(self):
         caches = {"l0": self.cache(100, 200), "l1": self.cache(300, 400)}
-        tensors = self.tensors(
-            100, 200, 300, 400, k_scale=[501, 503], v_scale=[502, 504]
-        )
-        with self.assertRaisesRegex(
-            NotImplementedError, r"plane_501.*--kv_cache_dtype bf16.*moriio_mode=write"
-        ):
-            self.regions(caches, tensors)
+        self.assertFalse(self.regions(caches, self.tensors(100, 200, 300, 400)))
 
-    def test_mha_indexer_keys_without_scale_planes_are_refused(self):
-        # MiniMax-M3 at bf16: its indexer cache stays, so bf16 is no remedy.
-        caches = {"l0": self.cache(100, 200)}
-        with self.assertRaisesRegex(
-            NotImplementedError, r"plane_600.*--kv_cache_dtype fp8"
-        ):
-            self.regions(caches, self.tensors(100, 200, index=[600]))
-
-    def test_m3_layout_with_other_index_dtypes_is_refused(self):
-        # --index-cache-dtype bf16 / fp4 / nvfp4 keep the field names.
-        caches = {"l0": self.cache(100, 200)}
-        for dtype in ("torch.bfloat16", "torch.uint8"):
-            tensors = self.tensors(
-                100, 200, k_scale=[501], v_scale=[502], index=[600], index_dtype=dtype
-            )
-            with self.assertRaisesRegex(
-                NotImplementedError, rf"'{dtype}'.*--index-cache-dtype fp8"
-            ):
-                self.regions(caches, tensors)
-        tensors = self.tensors(
-            100,
-            200,
-            k_scale=[501],
-            v_scale=[502],
-            index=[600],
-            index_dtype="torch.float8_e4m3fnuz",
-        )
-        self.assertTrue(self.regions(caches, tensors))
-
-    def test_a_draft_models_scale_planes_beside_m3_fields_are_refused(self):
-        # M3 with an fp8 Eagle3 draft: the draft's planes share the field names.
-        caches = {"l0": self.cache(100, 200), "d0": self.cache(300, 400)}
-        tensors = self.tensors(
-            100,
-            200,
-            300,
-            400,
-            k_scale=[501],
-            v_scale=[502],
-            index=[600],
-            **{"draft.k_scale": [701], "draft.v_scale": [702]},
-        )
-        with self.assertRaisesRegex(NotImplementedError, r"'draft\.k_scale'") as e:
-            self.regions(caches, tensors)
-        self.assertIn("without a speculative draft", str(e.exception))
-        self.assertNotIn("--kv_cache_dtype", str(e.exception))
-
-    def test_mha_with_an_unknown_plane_beside_m3_fields_is_refused(self):
-        caches = {"l0": self.cache(100, 200)}
-        tensors = self.tensors(100, 200, 700, k_scale=[501], v_scale=[502], index=[600])
-        with self.assertRaisesRegex(NotImplementedError, "plane_700"):
-            self.regions(caches, tensors)
-
-    def test_second_mha_geometry_with_scale_planes_is_refused(self):
-        # MiMo-V2-Flash: two head counts in one block space, each with scales.
+    def test_a_second_mha_geometry_with_planes_moves_as_regions(self):
+        # MiMo-V2-Flash-style: two head counts in one block space. The config, not
+        # this routing, decides whether a model's layout may run over the path.
         caches = {"full": self.cache(100, 200), "swa": self.cache(300, 400)}
-        tensors = self.tensors(
-            100, 200, 300, 400, k_scale=[501, 503], v_scale=[502, 504]
-        )
-        with self.assertRaises(NotImplementedError):
-            self.regions(caches, tensors)
+        tensors = self.tensors(100, 200, 300, 400, 501, 503)
+        self.assertTrue(self.regions(caches, tensors))
 
-    def test_the_indexer_field_is_the_name_the_backend_declares(self):
-        source = (ROOT / "atom/model_ops/attentions/aiter_attention.py").read_text()
-        self.assertIn('EntryField("index", spec.rows', source)
+    def test_a_draft_pool_beside_the_target_moves_as_regions(self):
+        caches = {"l0": self.cache(100, 200), "d0": self.cache(300, 400)}
+        tensors = self.tensors(100, 200, 300, 400, 501, 502)
+        self.assertTrue(self.regions(caches, tensors))
 
-    def test_real_pools_route_by_the_fields_they_publish(self):
-        # The scale planes are named by MhaKvPool.transfer_pages, not by this
-        # file, so renaming one fails here instead of refusing M3 at startup.
+    def test_no_published_pages_keeps_the_block_path(self):
+        caches = {"l0": self.cache(100, 200)}
+        self.assertFalse(self.regions(caches, None))
+        self.assertFalse(self.regions(caches, self.tensors()))
+
+    def test_a_pool_without_paged_layers_moves_as_regions(self):
+        self.assertTrue(self.regions({}, self.tensors(100)))
+        state = {"s0": self.cache(600, 700, per_request_state=True)}
+        self.assertTrue(self.regions(state, self.tensors(600, 700)))
+        self.assertTrue(self.regions(state, None))
+
+    def test_mla_whose_pages_are_its_kv_keeps_the_block_path(self):
+        caches = {"l0": self.cache(100, None), "l1": self.cache(300, None)}
+        self.assertFalse(self.regions(caches, self.tensors(100, 300)))
+
+    def test_mla_with_an_extra_plane_is_refused(self):
+        caches = {"l0": self.cache(100, None)}
+        with self.assertRaisesRegex(NotImplementedError, "plane_500"):
+            self.regions(caches, self.tensors(100, 500))
+        with self.assertRaisesRegex(NotImplementedError, "MLA layers"):
+            self.regions(caches, self.tensors(100, 500))
+
+    def test_per_request_state_beside_kv_pages_keeps_the_block_path(self):
+        caches = {
+            "l0": self.cache(100, 200),
+            "s0": self.cache(600, 700, per_request_state=True),
+        }
+        self.assertFalse(self.regions(caches, self.tensors(100, 200)))
+
+    def test_per_request_state_beside_a_plane_is_refused(self):
+        caches = {
+            "l0": self.cache(100, 200),
+            "s0": self.cache(600, 700, per_request_state=True),
+        }
+        with self.assertRaisesRegex(NotImplementedError, "plane_500"):
+            self.regions(caches, self.tensors(100, 200, 500))
+
+    def test_a_state_tensor_does_not_cover_a_page(self):
+        caches = {
+            "l0": self.cache(100, 200),
+            "s0": self.cache(600, 700, per_request_state=True),
+        }
+        with self.assertRaisesRegex(NotImplementedError, "plane_600"):
+            self.regions(caches, self.tensors(100, 200, 600))
+
+    def test_real_pools_route_by_the_pages_they_publish(self):
+        # The pools' own `transfer_pages` decide the route, so an fp8 pool's scale
+        # planes and an indexer cache beyond K and V are seen here, not by name.
         import types
 
         import torch
@@ -1913,11 +1876,11 @@ class MovesAsRegionsTest(unittest.TestCase):
             for layer in range(geometry["layers"]):
                 k, v = pool.kv_views(layer)
                 caches[f"{namespace}{layer}"] = types.SimpleNamespace(
-                    k_cache=k, v_cache=v
+                    k_cache=k, v_cache=v, per_request_state=False
                 )
             return pool.transfer_pages(
                 namespace,
-                namespace,
+                role_prefix=namespace,
                 layers=list(range(geometry["layers"])),
                 extra=(
                     {"index": (list(range(1, 1 + index_rows)), 128, index_dtype)}
@@ -1934,66 +1897,10 @@ class MovesAsRegionsTest(unittest.TestCase):
             return self.regions(caches, KVTransferTensors(pages=pages))
 
         self.assertTrue(route(fp8, index_dtype=fp8))
-        with self.assertRaisesRegex(NotImplementedError, "k_scale"):
-            route(fp8, index_dtype=None)
-        with self.assertRaisesRegex(
-            NotImplementedError, r"\['index'\].*--kv_cache_dtype fp8"
-        ):
-            route(torch.bfloat16, index_dtype=torch.bfloat16)
+        self.assertTrue(route(fp8, index_dtype=None))
+        self.assertTrue(route(torch.bfloat16, index_dtype=torch.bfloat16))
         self.assertFalse(route(torch.bfloat16, index_dtype=None))
         self.assertTrue(route(fp8, index_dtype=fp8, draft_dtype=torch.bfloat16))
-        with self.assertRaisesRegex(NotImplementedError, "--index-cache-dtype fp8"):
-            route(fp8, index_dtype=torch.uint8)
-        with self.assertRaisesRegex(NotImplementedError, r"'draft\.k_scale'"):
-            route(fp8, index_dtype=fp8, draft_dtype=fp8)
-
-    def test_mha_whose_pages_are_its_k_and_v_keeps_the_block_path(self):
-        caches = {"l0": self.cache(100, 200), "l1": self.cache(300, 400)}
-        self.assertFalse(self.regions(caches, self.tensors(100, 200, 300, 400)))
-
-    def test_mla_whose_pages_are_its_kv_keeps_the_block_path(self):
-        caches = {"l0": self.cache(100, None), "l1": self.cache(300, None)}
-        self.assertFalse(self.regions(caches, self.tensors(100, 300)))
-
-    def test_mla_with_an_indexer_plane_is_refused(self):
-        caches = {"l0": self.cache(100, None)}
-        with self.assertRaisesRegex(NotImplementedError, "plane_500"):
-            self.regions(caches, self.tensors(100, 500))
-        with self.assertRaisesRegex(NotImplementedError, "MLA layers"):
-            self.regions(caches, self.tensors(100, 500, index=[500]))
-
-    def test_per_request_state_beside_kv_pages_keeps_the_block_path(self):
-        caches = {
-            "l0": self.cache(100, 200),
-            "s0": self.cache(600, 700, per_request_state=True),
-        }
-        self.assertFalse(self.regions(caches, self.tensors(100, 200)))
-
-    def test_per_request_state_beside_a_scale_plane_is_refused(self):
-        caches = {
-            "l0": self.cache(100, 200),
-            "s0": self.cache(600, 700, per_request_state=True),
-        }
-        with self.assertRaisesRegex(NotImplementedError, "plane_500"):
-            self.regions(caches, self.tensors(100, 200, 500))
-
-    def test_a_state_tensor_does_not_cover_a_page(self):
-        caches = {
-            "l0": self.cache(100, 200),
-            "s0": self.cache(600, 700, per_request_state=True),
-        }
-        with self.assertRaisesRegex(NotImplementedError, "plane_600"):
-            self.regions(caches, self.tensors(100, 200, 600))
-
-    def test_a_pool_without_paged_layers_moves_as_regions(self):
-        self.assertTrue(self.regions({}, self.tensors(100)))
-        state = {"s0": self.cache(600, 700, per_request_state=True)}
-        self.assertTrue(self.regions(state, None))
-
-    def test_no_published_pages_keeps_the_block_path(self):
-        caches = {"l0": self.cache(100, 200)}
-        self.assertFalse(self.regions(caches, None))
-        self.assertFalse(self.regions(caches, self.tensors()))
 
 
 class RegionPlanTest(unittest.TestCase):

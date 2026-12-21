@@ -125,6 +125,9 @@ class KVConnectorFactory:
     # Whether a backend moves a DSpark draft's KV kept in a dtype of its own beside an
     # NVFP4 target (`topology_moves_own_dtype_draft`). Absent means no.
     _moves_own_dtype_draft: ClassVar[dict[str, bool]] = {}
+    # Whether a backend's MHA PAGE-region path is validated only on the model's
+    # admitted layout (`topology_mha_page_region_restrictors`). Absent means no.
+    _restricts_mha_page_regions: ClassVar[dict[str, bool]] = {}
     # Whether an offload tier stores, or a P/D transport moves, a draft window held
     # as per-request state (`topology_keeps_draft_window_state`). Absent means no.
     _keeps_draft_window_state: ClassVar[dict[str, bool]] = {}
@@ -170,6 +173,7 @@ class KVConnectorFactory:
         lowers_hbm_hit_to_chunk: bool = False,
         moves_nvfp4_pages: bool = False,
         moves_own_dtype_draft: bool = False,
+        restricts_mha_page_regions: bool = False,
         keeps_draft_window_state: bool = False,
         shares_pool: str | None = None,
         worker_class_for: str | None = None,
@@ -204,6 +208,9 @@ class KVConnectorFactory:
                 head runs their layout declares, or whole.
             moves_own_dtype_draft: The backend moves a DSpark draft's KV in a dtype
                 of its own beside an NVFP4 target, its rows as bytes of their own.
+            restricts_mha_page_regions: The backend's MHA PAGE-region path is
+                validated only on the layout a model's config admits
+                (`topology_mha_page_region_restrictors`).
             keeps_draft_window_state: The offload tier stores, or the P/D
                 transport moves, a draft window held as per-request state
                 (`topology_keeps_draft_window_state`).
@@ -249,6 +256,7 @@ class KVConnectorFactory:
         cls._lowers_hbm_hit_to_chunk[name] = bool(lowers_hbm_hit_to_chunk)
         cls._moves_nvfp4_pages[name] = bool(moves_nvfp4_pages)
         cls._moves_own_dtype_draft[name] = bool(moves_own_dtype_draft)
+        cls._restricts_mha_page_regions[name] = bool(restricts_mha_page_regions)
         cls._keeps_draft_window_state[name] = bool(keeps_draft_window_state)
         if chunk_tokens:
             cls._chunk_tokens[name] = chunk_tokens
@@ -549,6 +557,22 @@ class KVConnectorFactory:
         return cls._declaring(cls._moves_own_dtype_draft)
 
     @classmethod
+    def topology_mha_page_region_restrictors(cls, config: Any) -> tuple[str, ...]:
+        """Configured transports declaring `restricts_mha_page_regions`, sorted."""
+        leaves = cls.leaf_connectors(config)
+        if not leaves:
+            return ()
+        return tuple(
+            sorted(
+                {
+                    name
+                    for name, _ in leaves
+                    if cls._restricts_mha_page_regions.get(name, False)
+                }
+            )
+        )
+
+    @classmethod
     def topology_keeps_draft_window_state(cls, config: Any) -> bool:
         """Does every offload tier and P/D transport `config` runs declare
         `keeps_draft_window_state`? True when it runs none; False when the
@@ -679,6 +703,9 @@ KVConnectorFactory.register(
     worker_class="MoRIIOConnector",
     scheduler_module="atom.kv_transfer.disaggregation.moriio.moriio_connector",
     scheduler_class="MoRIIOConnectorScheduler",
+    # Moves an MHA pool's extra PAGE regions structurally (`_moves_as_regions`);
+    # models whose config narrows that path to validated layouts check this flag.
+    restricts_mha_page_regions=True,
 )
 
 KVConnectorFactory.register(
