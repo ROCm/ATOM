@@ -844,6 +844,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole gathered q back to token-major; this removes both. Costs a
     # group-wide q GEMM + W_K bmm per prefill token. Off by default.
     "ATOM_DCP_PREFILL_QREP": lambda: os.getenv("ATOM_DCP_PREFILL_QREP", "0") == "1",
+    # Stable DSA prefill top-k of a wide band (paged rows, eager: at least
+    # 384 rows x 80K columns) through AITER's sampled selector in its stable
+    # mode, which reads the band's logits about once where the one-block
+    # kernel reads a long row twice. The same ids bit for bit (ties to the
+    # smaller column, ascending, -1 past a short row; index logits are
+    # finite). Off by default; the Kimi-K3.1 recipe sets it.
+    "ATOM_DSA_PREFILL_TOPK_SAMPLED": lambda: (
+        os.getenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "0") == "1"
+    ),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
