@@ -17,7 +17,8 @@ lane of the wave has work in is skipped by the whole wave:
    is not above it.
 2. `low_pass`: each key of the cut's high digit (and in the token's reach)
    into bin ``key & 255``; `low_byte_cut` the cut within it, or every key
-   in reach.
+   in reach. `select_top_n` skips it where the first pass counted at most
+   ``cap`` keys and takes every key in reach (`TAKE_ALL_AT_CUT`).
 3. `write_selected_slots`: each thread's keys above the cut and at it
    (`counts_above_and_at_cut`: two packed sums, of ``key_weights`` and of ``key_weights^2``, ``key_weights = min(key +
    1 - cut, 2)``), one block scan, then one walk writing the taken keys at
