@@ -4,10 +4,12 @@
 """Collective helpers of the mono runtime."""
 
 
-def custom_gather_ok(group) -> bool:
-    """Whether ``group``'s custom all-gather can run: its communicator exists, is enabled and has the gather kernel."""
+def custom_gather_ok(group, tensor=None) -> bool:
+    """Whether ``group``'s custom all-gather may take ``tensor``: its communicator
+    exists, is enabled and (aiter's public ``should_custom_ag``) accepts the payload.
+    Without ``tensor`` only the communicator's presence and enabled state are checked."""
     communicator = group.device_communicator
-    if communicator is None or communicator.ca_comm is None:
+    ca = getattr(communicator, "ca_comm", None)
+    if ca is None or ca.disabled:
         return False
-    ca = communicator.ca_comm
-    return not ca.disabled and ca._has_gather_scatter_kernel()
+    return tensor is None or bool(ca.should_custom_ag(tensor))

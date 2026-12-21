@@ -592,7 +592,11 @@ class ParallelLMHead(VocabParallelEmbedding):
         # aiter's custom gather only when this group's communicator has it (it does not
         # across hosts); otherwise fall back to the group's regular all-gather.
         group = get_tp_group()
-        gathered = group.all_gather(packed, dim=0, use_custom=custom_gather_ok(group))
+        gathered = group.all_gather(
+            packed,
+            dim=0,
+            use_custom=custom_gather_ok(group, packed),
+        )
         gathered = gathered.view(self.tp_size, -1, 2)
         winner = gathered[:, :, 0].argmax(dim=0)  # [N] winning rank (ties -> lowest)
         return gathered[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0)
@@ -604,7 +608,8 @@ class ParallelLMHead(VocabParallelEmbedding):
             return logits
         # Custom gather only where the TP group's communicator supports it.
         return tensor_model_parallel_all_gather(
-            logits, use_custom=custom_gather_ok(get_tp_group())
+            logits,
+            use_custom=custom_gather_ok(get_tp_group(), logits),
         )
 
     def _vocab_shard_logits(

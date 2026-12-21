@@ -1059,7 +1059,7 @@ class V41MonoDecodeRunner:
         taps = [buf[lo : lo + n] for buf in self.aux.buffers]
         mine = torch.stack([hidden[0, lo : lo + n], *taps], dim=1)
         every = get_tp_group().all_gather(
-            mine, use_custom=custom_gather_ok(get_tp_group()), dim=0
+            mine, use_custom=custom_gather_ok(get_tp_group(), mine), dim=0
         )
         for k, buf in enumerate(self.aux.buffers):
             buf[:rows].copy_(every[:, k + 1])

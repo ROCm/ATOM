@@ -322,7 +322,7 @@ class EngramStaging:
             out = self._rows(width)[host.layer_ids.index(layer)]
             # Custom gather only where the group's communicator supports it.
             out = host._tp_group.all_gather(
-                out, use_custom=custom_gather_ok(host._tp_group), dim=1
+                out, use_custom=custom_gather_ok(host._tp_group, out), dim=1
             )
             out = out[:, : host.embed_width]
             host.buffers[layer].gpu[:width].copy_(out)

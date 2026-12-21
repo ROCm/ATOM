@@ -2073,13 +2073,13 @@ def test_custom_gather_ok_follows_the_communicator():
     def group(ca):
         return NS(device_communicator=NS(ca_comm=ca))
 
-    kernel = NS(disabled=False, _has_gather_scatter_kernel=lambda: True)
-    assert custom_gather_ok(group(kernel))
-    assert not custom_gather_ok(group(None))
-    assert not custom_gather_ok(NS(device_communicator=None))
-    assert not custom_gather_ok(
-        group(NS(disabled=True, _has_gather_scatter_kernel=lambda: True))
-    )
-    assert not custom_gather_ok(
-        group(NS(disabled=False, _has_gather_scatter_kernel=lambda: False))
-    )
+    def comm(disabled=False, fits=True):
+        return NS(disabled=disabled, should_custom_ag=lambda t: fits)
+
+    payload = object()
+    assert custom_gather_ok(group(comm()), payload)
+    assert custom_gather_ok(group(comm()))
+    assert not custom_gather_ok(group(None), payload)
+    assert not custom_gather_ok(NS(device_communicator=None), payload)
+    assert not custom_gather_ok(group(comm(disabled=True)), payload)
+    assert not custom_gather_ok(group(comm(fits=False)), payload)
