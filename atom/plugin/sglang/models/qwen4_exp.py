@@ -118,8 +118,11 @@ def install_routed_stacked_expert_loader() -> None:
 
 
 def apply_prepare_qwen4_exp_adaptations(atom_config: Any, model_arch: str) -> None:
+    from atom.plugin.sglang.qwen4_exp_fp8_kv import install_qwen4_exp_fp8_kv_pool_patch
+
     del model_arch
     install_routed_stacked_expert_loader()
+    install_qwen4_exp_fp8_kv_pool_patch()
     native = _require_native()
     quant_config = getattr(atom_config, "quant_config", None)
     if quant_config is None:

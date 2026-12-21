@@ -33,6 +33,7 @@ raw index keys so pooling can read them back.
 """
 
 import functools
+import inspect
 import logging
 from types import SimpleNamespace
 
@@ -58,6 +59,7 @@ from atom.model_ops.qwen4_exp.ops.gated import (
     sigmoid_mul_quant,
 )
 from atom.model_ops.qwen4_exp.ops.qsa import (
+    FP8_DTYPE,
     qsa_apply_mrope,
     qsa_cache_row_layout,
     qsa_compress_groups,
@@ -104,7 +106,7 @@ def flydsl_fallback_reason(
     num_kv_heads: int,
     head_dim: int,
     *,
-    kv_bf16: bool,
+    kv_dtype: torch.dtype | None,
 ) -> str | None:
     """Why QSA layers with this indexer, per-rank head shape and KV format
     cannot take the aiter FlyDSL attention, or None if they can. The kernel
@@ -114,11 +116,13 @@ def flydsl_fallback_reason(
     fallback and the SGLang bridge's layout build; the per-call conditions
     (host layout, selection byte span, graph capture, query dtype) stay with
     the layer. `ATOM_QSA_FLYDSL_ATTN` is checked by the callers."""
-    if not kv_bf16:
-        return "the KV cache is not BF16"
+    if kv_dtype not in (torch.bfloat16, FP8_DTYPE):
+        return f"unsupported KV cache dtype {kv_dtype}"
     widths = qsa_sparse_prefill_widths()
     if not widths:
         return "aiter's FlyDSL QSA prefill does not run on this GPU"
+    if kv_dtype == FP8_DTYPE and not _flydsl_accepts_fp8(qsa_sparse_prefill):
+        return "aiter's FlyDSL QSA prefill lacks FP8 KV support (ROCm/aiter#8149)"
     if compress_ratio != 4 or token_topk + 3 not in widths:
         return f"indexer compress ratio {compress_ratio} / budget {token_topk}"
     if num_kv_heads != 1 or num_heads not in (12, 6, 3) or head_dim != 256:
@@ -127,6 +131,15 @@ def flydsl_fallback_reason(
             f"x {head_dim} (needs 12, 6 or 3 q / 1 kv x 256)"
         )
     return None
+
+
+@functools.cache
+def _flydsl_accepts_fp8(kernel) -> bool:
+    try:
+        params = inspect.signature(kernel).parameters
+    except (TypeError, ValueError):
+        return False
+    return {"k_scale", "v_scale", "compute"}.issubset(params)
 
 
 @functools.cache
@@ -141,8 +154,13 @@ def log_flydsl_fallback(reason: str) -> None:
 
 
 @functools.cache
-def _log_flydsl_active() -> None:
-    logger.info("QSA attention runs eager prefill on the aiter FlyDSL kernel")
+def _log_flydsl_active(kv_dtype: torch.dtype, has_prefix: bool) -> None:
+    logger.info(
+        "QSA attention runs eager prefill on the aiter FlyDSL kernel "
+        "(KV dtype=%s, cached prefix=%s)",
+        kv_dtype,
+        has_prefix,
+    )
 
 
 def _flydsl_call_fallback_reason(query, width, qsa) -> str | None:
@@ -188,7 +206,7 @@ class _FlyDSLPrefill:
     )
 
     def __init__(self, key, layer, query, qsa) -> None:
-        ratio, topk, heads, kv_heads, head_dim, kv_bf16 = key[:6]
+        ratio, topk, heads, kv_heads, head_dim, kv_dtype = key[:6]
         self.key = key
         self.rows = query.shape[0]
         self.laid_out = False
@@ -196,15 +214,24 @@ class _FlyDSLPrefill:
         self.indices = None
         if not envs.ATOM_QSA_FLYDSL_ATTN:
             return
-        # The prefixed path reads raw cache rows; the kernel takes BF16 only.
         reason = flydsl_fallback_reason(
-            ratio, topk, heads, kv_heads, head_dim, kv_bf16=kv_bf16
+            ratio, topk, heads, kv_heads, head_dim, kv_dtype=kv_dtype
         )
         if reason is None and qsa.host_lens is None:
             # Not laid out for FlyDSL (target verify, warmup, ATOM's own
             # runner); the SGLang bridge logs its own reasons for skipping.
             return
         self.laid_out = True
+        if (
+            reason is None
+            and kv_dtype == FP8_DTYPE
+            and (
+                qsa.context_slots is None
+                or layer.k_scale_cache is None
+                or layer.v_scale_cache is None
+            )
+        ):
+            reason = "FP8 KV needs a slot table and K/V scales"
         if reason is None:
             selection_width = qsa_selection_widths(
                 layer.compressed_key_cache,
@@ -239,7 +266,7 @@ class _FlyDSLPrefill:
             layer.num_heads,
             layer.num_kv_heads,
             layer.head_dim,
-            layer.k_scale_cache is None,
+            layer.k_cache.dtype,
             query.shape[0],
             query.dtype,
             layer.compressed_key_cache.shape[1],
@@ -732,15 +759,20 @@ class Qwen4ExpAttention(nn.Module):
         if plan.reason is not None:
             log_flydsl_fallback(plan.reason)
             return None
-        _log_flydsl_active()
         kv_slots = qsa.context_slots
         if kv_slots is None:
             k, v = key.contiguous(), value.contiguous()
         else:
-            # With a prefix the kernel reads the context rows in place through
-            # the bridge's slot table.
+            # Prefixed batches and FP8 KV read the paged rows in place.
             k, v = self.k_cache.flatten(0, 1), self.v_cache.flatten(0, 1)
-        return qsa_sparse_prefill(
+        fp8_args = {}
+        if k.dtype == FP8_DTYPE:
+            fp8_args = {
+                "k_scale": self.k_scale_cache.flatten(0, 1),
+                "v_scale": self.v_scale_cache.flatten(0, 1),
+                "compute": "fp8",
+            }
+        output = qsa_sparse_prefill(
             query.contiguous(),
             k,
             v,
@@ -749,7 +781,10 @@ class Qwen4ExpAttention(nn.Module):
             prefix_lens=plan.prefix_lens,
             softmax_scale=self.scaling,
             kv_slots=kv_slots,
+            **fp8_args,
         )
+        _log_flydsl_active(k.dtype, any(plan.prefix_lens))
+        return output
 
     def _profile_attention(self, query, key, value, hidden_states, positions):
         """Exercise real indexer, cache and sparse workspaces before pool sizing.
