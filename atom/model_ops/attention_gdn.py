@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -303,27 +305,27 @@ class GatedDeltaNet(nn.Module):
         # 1.2: Process the remaining part
         prefill_qk_normalized = False
         if gdn_metadata.num_prefills > 0:
-            from atom.model_ops.fla_ops.gdn_prefill_front import try_prefill_front
+            front_qkv = None
+            front_schedule = getattr(gdn_metadata, "prefill_front_metadata", None)
+            if front_schedule is not None:
+                from atom.model_ops.fla_ops.gdn_prefill_front import try_prefill_front
 
-            front_qkv = try_prefill_front(
-                mixed_qkv_non_spec,
-                conv_weights,
-                conv_state,
-                non_spec_state_indices_tensor,
-                non_spec_state_indices_in_tensor,
-                has_initial_state,
-                non_spec_query_start_loc,
-                self.num_k_heads // self.tp_size,
-                self.num_v_heads // self.tp_size,
-                head_k_dim=self.head_k_dim,
-                head_v_dim=self.head_v_dim,
-                bias=self.conv1d.bias,
-                activation=self.activation,
-                schedule=getattr(gdn_metadata, "prefill_front_metadata", None),
-                # This caller uses the ordinary one-state-per-request
-                # protocol; it passes no APC/block-write arguments.
-                block_state_updates=False,
-            )
+                front_qkv = try_prefill_front(
+                    mixed_qkv_non_spec,
+                    conv_weights,
+                    conv_state,
+                    non_spec_state_indices_tensor,
+                    non_spec_state_indices_in_tensor,
+                    has_initial_state,
+                    non_spec_query_start_loc,
+                    self.num_k_heads // self.tp_size,
+                    self.num_v_heads // self.tp_size,
+                    head_k_dim=self.head_k_dim,
+                    head_v_dim=self.head_v_dim,
+                    bias=self.conv1d.bias,
+                    activation=self.activation,
+                    schedule=front_schedule,
+                )
             if front_qkv is not None:
                 query_non_spec, key_non_spec, value_non_spec = front_qkv
                 prefill_qk_normalized = True
@@ -516,11 +518,10 @@ class GatedDeltaNet(nn.Module):
                     flydsl_metadata,
                 )
             if use_flydsl_prefill:
-                # RTP-LLM's prefix-checkpoint wrapper replaces `prefill` with a
-                # fixed signature, so the argument is passed only after the front.
-                normalized = (
-                    {"use_qk_l2norm_in_kernel": False} if prefill_qk_normalized else {}
-                )
+                if prefill_qk_normalized:
+                    # RTP-LLM's prefix-checkpoint wrapper replaces `prefill` with a
+                    # fixed signature, so the argument is passed only after the front.
+                    prefill = functools.partial(prefill, use_qk_l2norm_in_kernel=False)
                 core_attn_out_non_spec, last_recurrent_state, flydsl_h = prefill(
                     query_non_spec,
                     key_non_spec,
@@ -535,7 +536,6 @@ class GatedDeltaNet(nn.Module):
                     ),
                     state_indices=non_spec_state_indices_in_tensor,
                     has_initial_state=has_initial_state,
-                    **normalized,
                 )
                 if gdn_metadata.keep_intermediate_states:
                     from atom.model_ops.fla_ops.chunk import (

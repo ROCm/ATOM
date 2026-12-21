@@ -121,7 +121,6 @@ def _layer(mods, metadata):
         bias=None,
         activation="silu",
         schedule=metadata.prefill_front_metadata,
-        block_state_updates=False,
     )
 
 

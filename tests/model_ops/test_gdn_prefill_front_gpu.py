@@ -87,9 +87,12 @@ def _forward(data, *, enable_front, use_flydsl):
     )
     if use_flydsl and schedule is None:
         pytest.skip("FlyDSL GDN prefill is unavailable in this aiter")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(front, "_ENABLED", True)
-        front_metadata = front.front_schedule(data.starts, LENGTHS)
+    # With the switch off the plugin passes no schedule.
+    front_metadata = None
+    if enable_front:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(front, "_ENABLED", True)
+            front_metadata = front.front_schedule(data.starts, LENGTHS)
     metadata = NS(
         has_initial_state=data.initial,
         spec_query_start_loc=None,
@@ -149,7 +152,6 @@ def _forward(data, *, enable_front, use_flydsl):
     chunk.pop_last_intermediate_states()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(native, "get_forward_context", lambda: ctx)
-        patch.setattr(front, "_ENABLED", enable_front)
         patch.setattr(front, "try_prefill_front", count_front)
         patch.setattr(flydsl, "prefill", count_flydsl)
         patch.setattr(native, "chunk_gated_delta_rule", count_chunk)
@@ -215,7 +217,6 @@ def test_fp32_conv_state_keeps_the_triton_conv(monkeypatch):
         bias=None,
         activation="silu",
         schedule=front.front_schedule(data.starts, LENGTHS),
-        block_state_updates=False,
     )
     assert value is None
     torch.testing.assert_close(data.conv, before, rtol=0, atol=0)

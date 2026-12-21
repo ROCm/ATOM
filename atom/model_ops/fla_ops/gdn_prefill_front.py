@@ -111,18 +111,15 @@ def try_prefill_front(
     bias,
     activation,
     schedule,
-    block_state_updates,
 ):
     """Return 2-D q/k/v with normalized q/k, or None for the original path.
 
-    An admitted launch failure propagates: the kernel may already have updated the
-    state, so retrying the original convolution would apply the step twice.
+    `schedule` is the batch's `front_schedule`. An admitted launch failure
+    propagates: the kernel may already have updated the state, so retrying the
+    original convolution would apply the step twice.
     """
     if (
-        not _ENABLED
-        or schedule is None
-        or block_state_updates
-        or bias is not None
+        bias is not None
         or not (activation is True or activation in ("silu", "swish"))
         or head_k_dim != 128
         or head_v_dim != 128
@@ -130,10 +127,7 @@ def try_prefill_front(
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
-    ops = _ops()
-    if ops is None:
-        return None
-    run, supported, _ = ops
+    run, supported, _ = _ops()
     if not supported(
         qkv, weight, conv_state, num_k_heads, num_v_heads, qkvz_layout="flat"
     ):
