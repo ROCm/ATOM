@@ -22,7 +22,6 @@ from atom.model_ops.engram.device.hashing import (
     engram_snapshot,
 )
 from atom.model_ops.engram.device.uva import UvaGather
-from atom.mono.runtime.collectives import custom_gather_ok
 from atom.utils import envs
 
 logger = logging.getLogger(__name__)
@@ -315,10 +314,7 @@ class EngramStaging:
         torch.cuda.current_stream(host.device).wait_event(self.done[layer])
         if host._tp_group is not None and self.collective is None:
             out = self._rows(width)[host.layer_ids.index(layer)]
-            # Custom gather only where the group's communicator supports it.
-            out = host._tp_group.all_gather(
-                out, use_custom=custom_gather_ok(host._tp_group, out), dim=1
-            )
+            out = host._tp_group.all_gather(out, use_custom=True, dim=1)
             out = out[:, : host.embed_width]
             host.buffers[layer].gpu[:width].copy_(out)
 

@@ -82,7 +82,6 @@ from atom.mono.plan.layout import NUMA_PAGE
 from atom.mono.plan.shard import own_rows
 from atom.mono.runtime.aux_taps import AuxTaps, aux_tap_layer_ids, bind_aux_taps
 from atom.mono.runtime.code_objects import COMPILED_CODE
-from atom.mono.runtime.collectives import custom_gather_ok
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.debug import DIAG_BYTES, given_up_waits, raise_if_given_up
 from atom.mono.runtime.lifecycle import owned_peer_buffer
@@ -1058,9 +1057,7 @@ class V41MonoDecodeRunner:
         lo = self.rank * n
         taps = [buf[lo : lo + n] for buf in self.aux.buffers]
         mine = torch.stack([hidden[0, lo : lo + n], *taps], dim=1)
-        every = get_tp_group().all_gather(
-            mine, use_custom=custom_gather_ok(get_tp_group(), mine), dim=0
-        )
+        every = get_tp_group().all_gather(mine, use_custom=True, dim=0)
         for k, buf in enumerate(self.aux.buffers):
             buf[:rows].copy_(every[:, k + 1])
         return self.hidden_out[:rows].copy_(every[:, 0]).unsqueeze(0)

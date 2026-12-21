@@ -1365,26 +1365,6 @@ def test_fabric_supported_no_library_is_not_an_error(monkeypatch):
     assert hf.fabric_supported() is False
 
 
-def test_custom_gather_ok_follows_the_communicator():
-    from types import SimpleNamespace as NS
-
-    from atom.mono.runtime.collectives import custom_gather_ok
-
-    def group(ca):
-        return NS(device_communicator=NS(ca_comm=ca))
-
-    def comm(disabled=False, fits=True):
-        return NS(disabled=disabled, should_custom_ag=lambda t: fits)
-
-    payload = object()
-    assert custom_gather_ok(group(comm()), payload)
-    assert custom_gather_ok(group(comm()))
-    assert not custom_gather_ok(group(None), payload)
-    assert not custom_gather_ok(NS(device_communicator=None), payload)
-    assert not custom_gather_ok(group(comm(disabled=True)), payload)
-    assert not custom_gather_ok(group(comm(fits=False)), payload)
-
-
 def test_peer_memory_refusals_multinode_needs_fabric_buffers(monkeypatch):
     from types import SimpleNamespace as NS
 

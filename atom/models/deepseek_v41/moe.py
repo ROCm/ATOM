@@ -44,7 +44,6 @@ from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v4 import DeepseekV4Args
 from atom.models.deepseek_v4 import MoE as V4MoE
 from atom.models.deepseek_v41.config import FP4PTPC_RECIPE
-from atom.models.deepseek_v41.narrow_n import pad_narrow_n
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 
 
@@ -86,11 +85,6 @@ class MoE(V4MoE):
         if config.fp4ptpc and not self._fuse_shared_into_routed:
             # Standalone, the per-channel FP8 shared expert has no GEMM at TP4.
             raise ValueError(f"{prefix}: {FP4PTPC_RECIPE}")
-        if not self._fuse_shared_into_routed:
-            # Its gate_up is 576 wide at TP8, which gfx1250's preshuffled group32 GEMM
-            # (128-column tiles) cannot step: it runs N-padded and trimmed (`narrow_n`), a
-            # temporary workaround until the AITER fix for the N tail lands.
-            pad_narrow_n(self.shared_experts.gate_up_proj)
         self.gate.bias_vl = atom_parameter(
             torch.empty(args.n_routed_experts, dtype=torch.float32)
         )
