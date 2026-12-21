@@ -192,7 +192,9 @@ class EngineArgs:
     dynamic_chunking_min_chunk_size: int = 4096
     scheduler_delay_factor: float = 0.0
     prefill_admit_policy: str = "interval"
+    prefill_rearm_target: int = 0
     max_num_seqs: int = 512
+    scheduler_max_num_seqs: int | None = None
     gpu_memory_utilization: float = 0.9
     cudagraph_capture_sizes: str = "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"
     level: int = 3
@@ -868,6 +870,20 @@ class EngineArgs:
             "every rank fills a chunk with fresh requests into free seq slots, "
             "until a rank cannot or KV reaches the high watermark, and re-arms "
             "once the group has no decode.",
+        )
+        parser.add_argument(
+            "--prefill-rearm-target",
+            type=int,
+            default=0,
+            help="Per-rank running decode target for re-arming prefill_ramp "
+            "under --prefill-admit-policy interval with DP > 1 (0 disables).",
+        )
+        parser.add_argument(
+            "--scheduler-max-num-seqs",
+            type=int,
+            default=None,
+            help="Optional cap on concurrently running sequences enforced by "
+            "the scheduler without shrinking --max-num-seqs allocations.",
         )
         parser.add_argument(
             "--mark-trace",

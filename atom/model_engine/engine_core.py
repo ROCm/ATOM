@@ -404,6 +404,7 @@ class EngineCore:
                 max_queue_ms=envs.ATOM_PREFILL_DELAYER_MAX_QUEUE_MS,
                 prefill_decode_interval=envs.ATOM_PREFILL_DECODE_INTERVAL,
                 prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
+                prefill_rearm_target=getattr(config, "prefill_rearm_target", 0),
                 exchange_prefill_costs=self.scheduler.cost_balance,
                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
                 admit_policy=config.prefill_admit_policy,
