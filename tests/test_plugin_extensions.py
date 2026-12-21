@@ -735,7 +735,6 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.model = InnerLM()
             self.atom_config = mod_cfg
             self._metadata_builder = None
-            self._is_standalone_draft = False
             self.is_spec_draft_model = False
             self.is_mtp = False
             self.is_eagle3 = False
@@ -790,7 +789,6 @@ def test_vllm_wrapper_load_weights_replaces_model_and_skips_drafts(monkeypatch):
             self.model = ChildLM()
             self.atom_config = inplace_cfg
             self._metadata_builder = None
-            self._is_standalone_draft = False
             self.is_spec_draft_model = False
             self.is_mtp = False
             self.is_eagle3 = False
