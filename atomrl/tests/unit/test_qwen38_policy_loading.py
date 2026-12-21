@@ -41,11 +41,11 @@ def test_qwen38_atom_refit_maps_text_policy_names_to_rollout():
     assert mapper is not None
     assert (
         mapper("model.layers.7.linear_attn.out_proj.weight", "qwen3_5_text")
-        == "language_model.model.layers.7.linear_attn.out_proj.weight"
+        == "model.language_model.layers.7.linear_attn.out_proj.weight"
     )
     assert (
         mapper("model.embed_tokens.weight", "qwen3_5_text")
-        == "language_model.model.embed_tokens.weight"
+        == "model.language_model.embed_tokens.weight"
     )
-    assert mapper("lm_head.weight", "qwen3_5_text") == "language_model.lm_head.weight"
+    assert mapper("lm_head.weight", "qwen3_5_text") == "lm_head.weight"
     assert mapper("model.layers.0.weight", "qwen3") == "model.layers.0.weight"

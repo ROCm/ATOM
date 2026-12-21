@@ -59,12 +59,9 @@ logger = logging.getLogger(__name__)
 
 
 def _atom_policy_weight_name(name: str, model_type: str) -> str:
-    """Map a text-only HF policy parameter to ATOM's conditional wrapper."""
-    if model_type == "qwen3_5_text":
-        if name.startswith("model."):
-            return f"language_model.{name}"
-        if name.startswith("lm_head."):
-            return f"language_model.{name}"
+    """Restore the checkpoint namespace consumed by ATOM's online loader."""
+    if model_type == "qwen3_5_text" and name.startswith("model."):
+        return f"model.language_model.{name.removeprefix('model.')}"
     return name
 
 
