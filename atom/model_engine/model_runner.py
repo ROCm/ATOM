@@ -1014,6 +1014,11 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # A model that runs a whole decode step itself (`StepOverrideModel`), the step it
+    # served, and its output check; `__init__` binds them, None where there is no such model.
+    _step_override = None
+    _served = None
+    _settle_outputs = None
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
