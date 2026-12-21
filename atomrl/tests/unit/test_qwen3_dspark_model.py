@@ -14,12 +14,49 @@ import torch
 from atomrl.draft_capture import DSparkTeacherBatch
 from atomrl.models import DSparkModel, Qwen3DSparkModel, dspark
 from atomrl.models.dspark_hf_import import load_dspark_from_hf
+from atomrl.models.qwen3_dspark import Qwen3DSparkAttention
 from safetensors.torch import save_file
 
 HIDDEN = 32
 VOCAB = 64
 BLOCK = 3
 TAPS = (1, 3)
+
+
+def test_qwen38_yarn_rope_matches_transformers_reference():
+    from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+    rope_parameters = {
+        "rope_type": "yarn",
+        "factor": 32.0,
+        "original_max_position_embeddings": 8192,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "rope_theta": 10_000_000.0,
+    }
+    reference = Qwen3RotaryEmbedding(
+        Qwen3Config(
+            hidden_size=5120,
+            num_attention_heads=32,
+            head_dim=128,
+            max_position_embeddings=262144,
+            rope_parameters=rope_parameters,
+        )
+    )
+    attention = Qwen3DSparkAttention(
+        hidden_size=5120,
+        num_heads=32,
+        num_kv_heads=8,
+        head_dim=128,
+        rms_norm_eps=1e-6,
+        rope_theta=10_000_000.0,
+        max_position_embeddings=262144,
+        rope_scaling=rope_parameters,
+    )
+
+    torch.testing.assert_close(attention.inv_freq, reference.inv_freq)
+    assert attention.rope_attention_scaling == reference.attention_scaling
 
 
 @pytest.fixture(autouse=True)

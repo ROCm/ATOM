@@ -35,13 +35,13 @@ class Qwen3DSparkAttention(nn.Module):
         rms_norm_eps: float,
         rope_theta: float,
         max_position_embeddings: int,
+        rope_scaling: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         if num_heads % num_kv_heads:
             raise ValueError("Qwen3 DSpark query heads must divide by KV heads")
         if head_dim % 2:
             raise ValueError("Qwen3 DSpark head_dim must be even for RoPE")
-        del max_position_embeddings  # Config compatibility; dynamic RoPE has no cache.
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
@@ -51,9 +51,30 @@ class Qwen3DSparkAttention(nn.Module):
         self.o_proj = nn.Linear(num_heads * head_dim, hidden_size, bias=False)
         self.q_norm = RMSNorm(head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(head_dim, eps=rms_norm_eps)
-        inv_freq = 1.0 / (
-            rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
-        )
+        self.rope_attention_scaling = 1.0
+        rope_type = (rope_scaling or {}).get("rope_type", "default")
+        if rope_type == "default":
+            inv_freq = 1.0 / (
+                rope_theta
+                ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+            )
+        elif rope_type == "yarn":
+            from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+            from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+            rope_config = Qwen3Config(
+                hidden_size=hidden_size,
+                num_attention_heads=num_heads,
+                num_key_value_heads=num_kv_heads,
+                head_dim=head_dim,
+                max_position_embeddings=max_position_embeddings,
+                rope_parameters=rope_scaling,
+            )
+            inv_freq, self.rope_attention_scaling = ROPE_INIT_FUNCTIONS["yarn"](
+                rope_config
+            )
+        else:
+            raise ValueError(f"unsupported Qwen3 DSpark rope_type={rope_type!r}")
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self._softmax_scale = head_dim**-0.5
 
@@ -67,8 +88,8 @@ class Qwen3DSparkAttention(nn.Module):
             raise TypeError("Qwen3 DSpark position_ids must have integer dtype")
         frequencies = position_ids.float().unsqueeze(-1) * self.inv_freq
         angles = torch.cat([frequencies, frequencies], dim=-1).unsqueeze(1)
-        cos = angles.cos().to(dtype=x.dtype)
-        sin = angles.sin().to(dtype=x.dtype)
+        cos = (angles.cos() * self.rope_attention_scaling).to(dtype=x.dtype)
+        sin = (angles.sin() * self.rope_attention_scaling).to(dtype=x.dtype)
         return x * cos + _rotate_half(x) * sin
 
     def forward(
@@ -154,6 +175,7 @@ class Qwen3DSparkDecoderLayer(nn.Module):
         rms_norm_eps: float,
         rope_theta: float,
         max_position_embeddings: int,
+        rope_scaling: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.self_attn = Qwen3DSparkAttention(
@@ -164,6 +186,7 @@ class Qwen3DSparkDecoderLayer(nn.Module):
             rms_norm_eps,
             rope_theta,
             max_position_embeddings,
+            rope_scaling,
         )
         self.mlp = DSparkMLP(hidden_size, intermediate_size)
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
@@ -224,6 +247,7 @@ class Qwen3DSparkModel(DSparkModel):
         ce_label: str = "data",
         loss_chunk_anchors: int = 0,
         require_compiled_flex: bool = False,
+        rope_scaling: dict[str, Any] | None = None,
     ) -> None:
         if not target_layer_ids:
             raise ValueError("Qwen3 DSpark target_layer_ids cannot be empty")
@@ -264,6 +288,7 @@ class Qwen3DSparkModel(DSparkModel):
                     rms_norm_eps,
                     rope_theta,
                     max_position_embeddings,
+                    rope_scaling,
                 )
                 for _ in range(num_layers)
             ]

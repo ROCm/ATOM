@@ -1448,37 +1448,22 @@ def _config_value(config: Any, name: str, default: Any = None) -> Any:
 def _validate_geometry(
     draft_config: Any, policy_config: Any, target_layer_ids: tuple[int, ...]
 ) -> None:
-    for name in (
-        "hidden_size",
-        "vocab_size",
-        "num_attention_heads",
-        "num_key_value_heads",
-    ):
+    policy_geometry = _config_value(policy_config, "text_config", policy_config)
+    for name in ("hidden_size", "vocab_size"):
         draft_value = _config_value(draft_config, name)
-        policy_value = _config_value(policy_config, name)
+        policy_value = _config_value(policy_geometry, name)
         if draft_value != policy_value:
             raise ValueError(
                 f"draft {name}={draft_value} does not match policy {name}={policy_value}"
             )
-    draft_head_dim = _config_value(
-        draft_config,
-        "head_dim",
-        draft_config.hidden_size // draft_config.num_attention_heads,
-    )
-    policy_head_dim = _config_value(
-        policy_config,
-        "head_dim",
-        policy_config.hidden_size // policy_config.num_attention_heads,
-    )
-    if draft_head_dim != policy_head_dim:
-        raise ValueError(
-            f"draft head_dim={draft_head_dim} does not match "
-            f"policy head_dim={policy_head_dim}"
-        )
     architecture = tuple(_config_value(draft_config, "architectures", ()) or ())
-    if architecture != ("Qwen3DSparkModel",):
+    if architecture not in {
+        ("Qwen3DSparkModel",),
+        ("DSparkDraftModel",),
+    }:
         raise ValueError(
-            "draft checkpoint architectures must be exactly ['Qwen3DSparkModel']"
+            "draft checkpoint architectures must be exactly one of "
+            "['Qwen3DSparkModel'] or ['DSparkDraftModel']"
         )
     configured_taps = tuple(
         int(value)
@@ -1489,7 +1474,7 @@ def _validate_geometry(
             f"draft target_layer_ids={configured_taps} do not match "
             f"policy.draft.target_layer_ids={target_layer_ids}"
         )
-    policy_layers = int(policy_config.num_hidden_layers)
+    policy_layers = int(policy_geometry.num_hidden_layers)
     if any(layer < 0 or layer >= policy_layers for layer in target_layer_ids):
         raise ValueError(
             f"draft target_layer_ids must be within policy's {policy_layers} layers"
@@ -1569,26 +1554,38 @@ def build_qwen3_dspark_trainer(
             f"draft mask_token_id={mask_token_id} is outside vocab_size="
             f"{hf_config.vocab_size}"
         )
-    model = model_factory(
-        hidden_dim=int(hf_config.hidden_size),
-        vocab_size=int(hf_config.vocab_size),
-        num_heads=int(hf_config.num_attention_heads),
-        num_kv_heads=int(hf_config.num_key_value_heads),
-        num_layers=int(hf_config.num_hidden_layers),
-        target_layer_ids=target_layer_ids,
-        block_size=int(_config_value(hf_config, "block_size", 7)),
-        ffn_dim=int(hf_config.intermediate_size),
-        head_dim=int(head_dim),
-        rms_norm_eps=float(_config_value(hf_config, "rms_norm_eps", 1e-6)),
-        rope_theta=float(_config_value(hf_config, "rope_theta", 1_000_000.0)),
-        max_position_embeddings=int(
+    checkpoint_block_size = int(_config_value(hf_config, "block_size", 7))
+    model_kwargs = {
+        "hidden_dim": int(hf_config.hidden_size),
+        "vocab_size": int(hf_config.vocab_size),
+        "num_heads": int(hf_config.num_attention_heads),
+        "num_kv_heads": int(hf_config.num_key_value_heads),
+        "num_layers": int(hf_config.num_hidden_layers),
+        "target_layer_ids": target_layer_ids,
+        "block_size": int(
+            _config_value(hf_config, "training_block_size", checkpoint_block_size)
+        ),
+        "ffn_dim": int(hf_config.intermediate_size),
+        "head_dim": int(head_dim),
+        "rms_norm_eps": float(_config_value(hf_config, "rms_norm_eps", 1e-6)),
+        "rope_theta": float(_config_value(hf_config, "rope_theta", 1_000_000.0)),
+        "max_position_embeddings": int(
             _config_value(hf_config, "max_position_embeddings", 40960)
         ),
-        anchor_num=int(draft_config.num_anchors),
-        markov_rank=int(_config_value(hf_config, "markov_rank", 256)),
-        enable_confidence_head=True,
-        mask_token_id=mask_token_id,
-    )
+        "anchor_num": int(draft_config.num_anchors),
+        "markov_rank": int(_config_value(hf_config, "markov_rank", 256)),
+        "enable_confidence_head": True,
+        "mask_token_id": mask_token_id,
+        "require_compiled_flex": bool(
+            _config_value(draft_config, "require_compiled_flex", False)
+        ),
+    }
+    rope_parameters = _config_value(hf_config, "rope_parameters", None)
+    if rope_parameters:
+        rope_scaling = dict(rope_parameters)
+        if rope_scaling.get("rope_type", "default") != "default":
+            model_kwargs["rope_scaling"] = rope_scaling
+    model = model_factory(**model_kwargs)
     checkpoint_loader(model, checkpoint_path)
     model = model.to(device=device, dtype=dtype)
 
