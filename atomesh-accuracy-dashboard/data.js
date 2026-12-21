@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797785667884,
+  "lastUpdate": 1797841717997,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7680,6 +7680,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8916,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50648922416 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1615 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ygan@amd.com",
+            "name": "Pleaplusone",
+            "username": "ganyi1996ppo"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5ed2807345cc07af360f0e91f60a9fde539fac68",
+          "message": "[atomesh] dp_sticky: place new sessions by in-flight load; opt-in --dp-sticky-migrate-gap (#4577)\n\n## Summary\n\nTwo changes to atomesh's `dp_sticky` policy, aimed at DP decode pools\n(P/D with DP-attention decode), where a decode step is set by the rank\nwith the most live rows.\n\n### 1. New sessions are placed by in-flight load (default, no switch)\nUntil now, `dp_sticky` put a new session on the worker with the fewest\nsession bindings. Agentic sessions vary a lot in size, so two ranks with\nthe same binding count can carry very different live loads. We saw exact\nround-robin session counts per rank while the in-flight load per rank\nranged from 3.7 to 7.1. In regular, decode and encode pools (a\nlabel-selected `dp_sticky` and the HTTP E/P/D encode pool built from the\nmain policy included), a new session now goes to the healthy worker with\nthe fewest in-flight requests (`Worker::load`), with ties broken by the\nfewest bindings, and so does every other placement there that goes\nthrough the inner policy: a `rebind` after a failure and an `expired`\nsession returning after the TTL. Prefill pools keep\n`LeastPrefillLoadPolicy` for these placements. With no load anywhere\nthis behaves exactly as before. Sticky hits are unchanged. `inherit`\nkeeps its binding-count bound; since placement no longer levels\nbindings, a subagent whose parent's worker is over that bound is placed\nby load.\n\n### 2. Opt-in decode-load migration: `--dp-sticky-migrate-gap N`\nThis is a router CLI flag. A `dp_sticky` that a worker's `policy` label\nselects takes the same gap when the main `--policy` is `dp_sticky`;\nunder another main policy it never moves sessions (stated in `--help`\nand the README). It is unset by default, which means sessions never\nmove, and 0 or a non-number is rejected at startup. When set, an\nestablished session moves (`rebalance`) at its next request if its\nworker carries at least `N` more in-flight requests than the\nleast-loaded worker it may move to. Workers the session recently failed\non are excluded unless every usable worker is one of them. `inherit`\nsessions are included, because a parent's fan-out piles subagents onto\none rank. The new counter\n`mesh_session_rebalance_prompt_tokens_total{pool}` counts the prompt\ntokens of moved requests, when the moved request is sent, on HTTP\nrouters only (HTTP, HTTP PD and ext_proc): like\n`mesh_session_worker_change_total`, it is counted in the policy's\ndispatch hook, which no gRPC send path calls on main, so with gRPC\nrouters sessions still move but this counter stays 0; a move whose\nrequest is never sent counts nothing only when the session is placed\nagain first (a failure reported on its new worker, or under idx2idx a\nfailed prefill); otherwise it counts, with that request's prompt tokens,\nwhen the session's next request is sent to its new worker. The flag\napplies to decode and regular pools; an encode pool that inherits the\nmain policy never moves sessions. It is documented in `docs/metrics.md`\nand the README.\n\n**Why this stays a flag:** a move gives up the prefix that the old\nworker's cache held, and the moved session re-sends or recomputes it.\nWhether that trade pays off depends on the workload (session length,\nprefix reuse, KV-transfer cost), and the right gap depends on pool size.\nTurning it on by default could hurt deployments that depend on\nprefix-cache locality.\n\n## Measured gain\nAgentic coding workload: 1P (PP4 prefill) + 1 DEP8 decode, 12 MI355X,\nconcurrency 240, 3600 s. The score is tok/s/GPU × p90 interactivity.\n\n| arm | tok/s/GPU | p90 interactivity | tok/s/GPU × ix | vs no change |\n|---|---|---|---|---|\n| no change (fewest-bindings placement, no migration) | 131,390 | 214.9\n| 28.24 M | — |\n| load-first placement | 132,619 | 221.1 | 29.32 M | +3.85% |\n| load-first placement + `--dp-sticky-migrate-gap 4` (this PR's routing\ncode) | 133,049 | 227.2 | 30.23 M | +7.1% |\n\nThe placement-alone arm was measured on an earlier build of the same\nplacement rule.\n\n## Test plan\n- New unit tests in `policies/dp_sticky.rs` (none read the environment):\n  - New sessions go to the fewest in-flight requests by default.\n  - Without a gap, an established session never moves.\n- With a gap, a session moves only once the gap is reached, and stays on\nits new worker.\n  - Inherited sessions move too.\n- The gap is measured only against workers the session may move to\n(`avoid`).\n- The counter increments by the moved prompt tokens with its `pool`\nlabel at dispatch, not when the move is chosen; a move that is never\nsent counts nothing once the session is placed again; a prefill\nrebalance does not touch it.\n  - A huge gap (usize::MAX) cannot overflow into a move.\n  - Request text is extracted only when migration is on.\n- New tests in `cliargs.rs` and `config/validation.rs`: the CLI flag\nparses, and 0 or a non-number is rejected.\n- CI: the ATOMesh non-GPU unit tests and `run_atomesh_test_harness` (the\nlib tests, `routing_tests`, the ext-proc and no-bridge checks, KV\nevents, agentic and the mocker harness).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T15:39:59+08:00",
+          "tree_id": "8742d7a96a3a07c1b53fde2edcfa007ca762c018",
+          "url": "https://github.com/ROCm/ATOM/commit/5ed2807345cc07af360f0e91f60a9fde539fac68"
+        },
+        "date": 1797841717374,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.953,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50753167838 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9477 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8954,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50753167838 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1759 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8961,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50753167838 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.2002 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
