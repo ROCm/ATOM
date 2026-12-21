@@ -869,29 +869,8 @@ class RLTrainer:
         if getattr(self.config, "critic", None) and self.config.critic.enabled:
             from atomrl.workers import CriticWorker
 
-            critic_config_dict = {
-                "critic": {
-                    "model_name": self.config.critic.model_name
-                    or self.config.policy.model_name,
-                    "training_backend": self.config.critic.training_backend,
-                    "learning_rate": self.config.critic.learning_rate,
-                    "weight_decay": self.config.critic.weight_decay,
-                    "max_grad_norm": self.config.critic.max_grad_norm,
-                    "value_clip_ratio": self.config.critic.value_clip_ratio,
-                },
-                "policy": {
-                    "model_name": self.config.critic.model_name
-                    or self.config.policy.model_name,
-                    "training": (
-                        vars(self.config.policy.training)
-                        if hasattr(self.config.policy.training, "__dict__")
-                        else {}
-                    ),
-                    "seed": getattr(self.config, "seed", 42),
-                },
-            }
             self._critic_worker = CriticWorker(
-                self._rank, self._world_size, critic_config_dict
+                self._rank, self._world_size, self._critic_config_dict()
             )
             self._critic_worker.init_model()
             logger.info("[rank %d] CriticWorker initialized.", self._rank)
@@ -1010,6 +989,31 @@ class RLTrainer:
         except (AttributeError, TypeError, ValueError):
             tp = pp = cp = 1
         return max(1, tp * pp * cp)
+
+    def _critic_config_dict(self) -> dict[str, Any]:
+        """The config the trainer builds its ``CriticWorker`` from."""
+        return {
+            "critic": {
+                "model_name": self.config.critic.model_name
+                or self.config.policy.model_name,
+                "training_backend": self.config.critic.training_backend,
+                "learning_rate": self.config.critic.learning_rate,
+                "weight_decay": self.config.critic.weight_decay,
+                "max_grad_norm": self.config.critic.max_grad_norm,
+                "value_clip_ratio": self.config.critic.value_clip_ratio,
+                "allow_log_prob_values": self.config.critic.allow_log_prob_values,
+            },
+            "policy": {
+                "model_name": self.config.critic.model_name
+                or self.config.policy.model_name,
+                "training": (
+                    vars(self.config.policy.training)
+                    if hasattr(self.config.policy.training, "__dict__")
+                    else {}
+                ),
+                "seed": getattr(self.config, "seed", 42),
+            },
+        }
 
     def _setup_ray_vllm_rollout(self, model_name: str, vcfg: Any) -> None:
         """Build verl-style colocated vLLM rollout replicas + client (ray_http)."""
