@@ -439,6 +439,12 @@ def _kup_qpe_persistent_kernel(
         _kv_put(kv_n, kv_p, ks_s, kv_cache_ptr, kv_cache_stride_b, L, R,
                 BLOCK_SIZE, num_warps)  # fmt: skip
 
+    # A partition with no M tile still issues the TDM prologue, but skips
+    # the loop's wait. The KV-only tail can reuse the same LDS as those
+    # outstanding loads. Drain each wave and join the CTA before reuse.
+    gl.amd.gfx1250.tdm.async_wait(0)
+    gl.barrier()
+
     # Tokens past n_local * NUM_CTAS (only when M > #CTAs * tiles per CTA).
     for k in range(n_local, gl.cdiv(M - pid, NUM_CTAS)):
         t = pid + k * NUM_CTAS
@@ -454,8 +460,6 @@ def _kup_qpe_persistent_kernel(
         )
         _kv_put(kv_n, kv_p, t_slot, kv_cache_ptr, kv_cache_stride_b, L, R,
                 BLOCK_SIZE, num_warps)  # fmt: skip
-
-    gl.amd.gfx1250.tdm.async_wait(0)
 
 
 @functools.cache
