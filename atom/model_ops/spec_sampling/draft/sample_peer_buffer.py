@@ -62,12 +62,14 @@ or claim left there carries a launch's tag.
 On one rank, none: nothing there hands off across ranks
 (`open_sample_peers`)."""
 
+import functools
 from typing import NamedTuple
 
 import torch
 
 from atom.model_ops.spec_sampling.draft.unit_plan import THREADS
 from atom.mono.runtime.lifecycle import owned_peer_buffer
+from atom.utils import envs
 
 #: The widest store row: a selected id a thread.
 MAX_NUM_Q_CANDIDATES = THREADS
@@ -122,6 +124,17 @@ def replicated_tokens(max_num_tokens: int) -> int:
     """The most tokens of a batch of up to ``max_num_tokens`` a replicated
     launch takes."""
     return min(max_num_tokens, REPLICATED_MAX_TOKENS)
+
+
+@functools.cache
+def replicated_launch_cap() -> int:
+    """The most tokens a batch hands to the replicated launch by default:
+    `REPLICATED_MAX_TOKENS`, or fewer under
+    ``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` (0: every batch takes the owner
+    launch; the same q rows and ids either way). Read once; the regions stay
+    sized for `replicated_tokens` whatever it says."""
+    cap = envs.ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS
+    return REPLICATED_MAX_TOKENS if cap is None else min(cap, REPLICATED_MAX_TOKENS)
 
 
 def replicated_entries(max_num_tokens: int, tp_size: int) -> int:

@@ -137,3 +137,22 @@ def test_the_schedule_finishes_at_any_grid(tp_size, num_tokens):
             max(1, min(num_tokens, grid + tp_rank % 2)) for tp_rank in range(tp_size)
         ]
         assert _schedule_finishes(tp_size, num_tokens, grids), grids
+
+
+@pytest.mark.parametrize("env, cap", [(None, 8), ("0", 0), ("4", 4), ("99", 8)])
+def test_the_replicated_launch_cap_follows_its_switch(monkeypatch, env, cap):
+    """``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` lowers the default replicated
+    launch's batch (0: owner launches only), never past the buffer's
+    `REPLICATED_MAX_TOKENS`; the regions keep their size."""
+    from atom.model_ops.spec_sampling.draft import sample_peer_buffer as spb
+
+    if env is None:
+        monkeypatch.delenv("ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", env)
+    spb.replicated_launch_cap.cache_clear()
+    try:
+        assert spb.replicated_launch_cap() == cap
+        assert spb.replicated_entries(64, 8) == 2 * spb.REPLICATED_MAX_TOKENS * 8
+    finally:
+        spb.replicated_launch_cap.cache_clear()

@@ -143,7 +143,7 @@ is specific to one model, and a model that uses neither runs exactly as before.
   otherwise, or where it gives None, the logits (`ModelRunner.compute_logits`,
   which an RLHF rollout masks past the true vocabulary, binding no verify head),
   the sampler and the rejection sampler run as before. As on every other step,
-  the output ids are broadcast over TP unless the head's agree
+  the output ids are broadcast over TP unless the head's agree or the step was verified by the probability ratio
   (`VerifyHead.ids_agree`), and each request's next id (the next forward's
   ids, the drafter's anchor) is gathered from the broadcast ids.
 - **The deferrable status wait.** An attention builder may say a step consumes

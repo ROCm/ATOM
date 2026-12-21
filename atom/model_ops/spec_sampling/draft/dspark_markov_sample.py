@@ -30,7 +30,9 @@ launch (`sample_args`, `_planes_and_sample`), which stores the run maxima
 for a fused sampling alone. Over TP ranks it is
 one launch of `markov_sample_across_ranks` (`across_ranks_args`): every rank sends a
 token's owner rank its own n largest keys and head blocks' heads, the owner
-selects and samples the token once and sends every rank its q row, through
+selects and samples the token once and sends every rank its q row (a batch
+of up to `replicated_launch_cap` tokens: every rank gets every token's
+candidates and samples it itself, the same bits, no q row sent back), through
 the sampling's peer buffer (`sample_peer_buffer`,
 `QSampleWork.sample_bytes`), its CTAs at most what the GPU holds at once,
 each taking the tokens a grid apart. The result is the same bits for every
@@ -49,7 +51,8 @@ leading rows of each, so no call carves or allocates.
 
 `dspark_markov_sample_tp` is the same op over a TP-sharded LM head: each rank
 writes its shard's planes, and its blocks' heads and candidates go to each
-token's owner, the owner's q row back to every rank, inside the sampling's
+token's owner, the owner's q row back to every rank (a small batch's
+candidates to every rank, each sampling every token), inside the sampling's
 launch instead of the logits.
 A drafter runs either through `sample_position`.
 """
@@ -90,6 +93,7 @@ from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
     MAX_NUM_Q_CANDIDATES,
     SamplePeerLayout,
     open_sample_peers,
+    replicated_launch_cap,
     replicated_tokens,
     sample_peer_layout,
 )
@@ -365,8 +369,8 @@ def across_ranks_args(
     off through ``work``'s buffer; its CTAs a token each, at most what the GPU
     holds at once (`resident_ctas`, for speed alone). ``replicated`` (None:
     where the batch holds at most `replicated_tokens` tokens): every rank
-    samples every token itself, no q row handed back (its build's doc); the
-    same q rows and ids either way."""
+    samples every token itself, no q row handed back (its build's doc), up to
+    `replicated_launch_cap` tokens; the same q rows and ids either way."""
     tp_size = work.sample_peer_bases.numel()
     assert tp_size > 1, tp_size
     num_plane_ids = inputs.keys.shape[1]
@@ -377,7 +381,8 @@ def across_ranks_args(
     assert num_tokens <= max_num_tokens, num_tokens
     fits_replicated = num_tokens <= replicated_tokens(max_num_tokens)
     if replicated is None:
-        replicated = fits_replicated
+        # the default: up to `replicated_launch_cap` tokens (its env switch)
+        replicated = fits_replicated and num_tokens <= replicated_launch_cap()
     assert fits_replicated or not replicated, num_tokens
     layout = sample_layout(max_num_tokens, num_plane_ids, tp_size)
     if replicated:
