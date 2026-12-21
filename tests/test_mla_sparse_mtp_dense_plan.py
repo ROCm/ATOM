@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A sparse MTP verify step plans the per-token `sparse_mtp_` work its sparse
 layers read; the dense plan next to it is read only by a dense MLA layer
 decoding under the target's metadata. With ATOM_MLA_SKIP_UNREAD_DENSE_PLAN

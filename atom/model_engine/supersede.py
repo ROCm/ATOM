@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: release an earlier turn's PAGE prompt-end
 anchor once a deeper image on the same prompt chain is READY.

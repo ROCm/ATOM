@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The checkpoint split on real FlashKDA and its fp32 token-recurrence tail,
 against the head re-run (`test_kda_ckpt_split` covers both on a CPU stand-in,

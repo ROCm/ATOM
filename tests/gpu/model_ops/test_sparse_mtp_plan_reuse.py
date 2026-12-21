@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """ATOM_MLA_SPARSE_MTP_PLAN_REUSE on the GPU: a reused sparse MTP verify
 template gives the plan buffers, outputs and LSEs that planning every step
 gives, eager and on graph replay. The host logic is checked on CPU in

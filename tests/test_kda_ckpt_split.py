@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Kimi-K3.1's interior checkpoints written by cutting the recurrence at them
 (`kda_ckpt_split`).
