@@ -96,11 +96,10 @@ def _load_native_l1_helpers():
 def _connect(settings: UmbpPoolSettings):
     module = _load_client_module()
     if settings.transport == "fabric":
-        if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 2:
-            raise RuntimeError(
-                "UMBP FABRIC needs the MORI extension with "
-                "NATIVE_L1_FABRIC_VERSION=2"
-            )
+        # MORI decides whether its extension serves FABRIC: the helper and the
+        # extension ship together, and it refuses one that does not match. ATOM
+        # pins no version of its own, which would have to follow every MORI
+        # release (an extension that only added to the interface was refused).
         _, require_native_l1_support = _load_native_l1_helpers()
         module = require_native_l1_support(module)
     return module, module.L1Client(settings.address)
