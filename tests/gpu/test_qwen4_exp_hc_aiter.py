@@ -8,11 +8,6 @@ import types
 
 import pytest
 import torch
-from conftest import gpu_stack_import
-
-pytestmark = pytest.mark.skipif(
-    not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm GPU"
-)
 
 # Qwen4-35B-A3B.
 HIDDEN, HC, LOWRANK = 2048, 4, 256
@@ -22,7 +17,8 @@ BF16 = torch.bfloat16
 
 @pytest.fixture
 def hyperconnection():
-    module = gpu_stack_import("atom.model_ops.qwen4_exp.hyperconnection")
+    from atom.model_ops.qwen4_exp import hyperconnection as module
+
     module._aiter_gr_fits.cache_clear()
     if not module._aiter_gr_fits(HIDDEN, HC, LOWRANK):
         pytest.skip("needs MI308X and an aiter with pack_gr_decode_weights")
@@ -30,7 +26,8 @@ def hyperconnection():
 
 
 def _hc(monkeypatch, module, rows, has_block_inject):
-    linear = gpu_stack_import("atom.model_ops.linear")
+    from atom.model_ops import linear
+
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
     monkeypatch.setenv("ATOM_QWEN4_EXP_AITER_HC_ROWS", str(rows))
@@ -70,8 +67,10 @@ def _rel(a, b):
 def test_aiter_op_only_on_the_mi308x_geometry(
     monkeypatch, gfx, cus, hc, hidden, lowrank, has_op, fits
 ):
-    module = gpu_stack_import("atom.model_ops.qwen4_exp.hyperconnection")
-    chip_info = gpu_stack_import("aiter.jit.utils.chip_info")
+    from aiter.jit.utils import chip_info
+
+    from atom.model_ops.qwen4_exp import hyperconnection as module
+
     monkeypatch.setattr(chip_info, "get_gfx", lambda: gfx)
     monkeypatch.setattr(chip_info, "get_cu_num", lambda: cus)
     monkeypatch.setattr(module, "_aiter_gr", lambda: object() if has_op else None)
