@@ -9,9 +9,8 @@ from pathlib import Path
 
 import pytest
 import torch
-
-safetensors_torch = pytest.importorskip("safetensors.torch")
 from safetensors import safe_open
+from safetensors.torch import save_file
 
 _TOOL = Path(__file__).resolve().parents[1] / "tools/qwen38_ple_fp8/merge_ple_fp8.py"
 _spec = importlib.util.spec_from_file_location("merge_ple_fp8", _TOOL)
@@ -27,9 +26,7 @@ def _write(root: Path, files: dict, config: dict) -> None:
     root.mkdir()
     weight_map = {}
     for file, tensors in files.items():
-        safetensors_torch.save_file(
-            tensors, str(root / file), metadata={"format": "pt"}
-        )
+        save_file(tensors, str(root / file), metadata={"format": "pt"})
         weight_map.update(dict.fromkeys(tensors, file))
     (root / tool.INDEX).write_text(
         json.dumps({"metadata": {}, "weight_map": weight_map})
