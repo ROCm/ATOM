@@ -56,6 +56,10 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
     # `note_scheduled_tokens`). A subclass whose save reads more than the
     # PAGE blocks that forward writes turns it off.
     _supports_same_step_save = True
+    # OFFLOAD_MP_DEFER_DECODE_SAVE needs ATOM's own `Sequence` (its status and
+    # leave reason); decided once in `__init__`, off for stand-ins without it.
+    _supports_defer_decode_save = True
+    _hold_decode_saves = False
 
     def __init__(
         self, config: Any, *, checkpoint_spec: Any = None, images: bool = True
@@ -127,6 +131,15 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         self._step_compute_end: dict[str, int] = {}
         # sids whose save frontier this step's forward extended.
         self._step_extended: set[str] = set()
+        self._hold_decode_saves = bool(
+            envs.OFFLOAD_MP_DEFER_DECODE_SAVE and self._supports_defer_decode_save
+        )
+        if envs.OFFLOAD_MP_DEFER_DECODE_SAVE and not self._hold_decode_saves:
+            logger.info(
+                "LMCache MP: OFFLOAD_MP_DEFER_DECODE_SAVE is off for %s (its "
+                "requests are not ATOM sequences)",
+                type(self).__name__,
+            )
         if envs.OFFLOAD_MP_SAVE_SAME_STEP and not self._same_step_save:
             logger.info(
                 "LMCache MP same-step saves are off for %s (pipeline parallel "
@@ -246,6 +259,62 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             return computed
         self.__dict__.setdefault("_step_extended", set()).add(str(seq.id))
         return reach
+
+    def _defer_decode_save(self, seq: Any) -> bool:
+        """OFFLOAD_MP_DEFER_DECODE_SAVE: a decoding request's save waits for
+        the request to finish. The server's copy then runs between requests
+        instead of under the first decode steps. Until then the request keeps
+        its blocks but not a pin on its checkpoint, and the held save does not
+        keep it from being preempted (`should_defer_free`)."""
+        if not self._holds(seq, SequenceStatus.RUNNING):
+            return False
+        self._perf_bump("save_deferred_steps")
+        return True
+
+    def _holds(self, seq: Any, status: Any) -> bool:
+        """Whether the save loop holds back `seq`'s save while it is in `status`."""
+        return (
+            self._hold_decode_saves
+            and seq.status == status
+            # Held only once earlier forwards computed the prompt: a same-step
+            # save of the last chunk that goes out in its own step is not.
+            and super()._save_computed_tokens(seq) >= int(seq.num_prompt_tokens)
+        )
+
+    def _owes_only_a_held_save(self, seq: Any, status: Any) -> bool:
+        """Whether `seq` (in `status`) owes nothing but its held save: it has
+        not finished, loads nothing, and no save of it is emitted and not yet
+        source-safe."""
+        return (
+            self._holds(seq, status)
+            and not seq.leave_reason
+            and not self._has_active_load(seq)
+            and not any(owner is seq for owner in self._save_operation_owner.values())
+        )
+
+    def should_defer_free(self, seq: Any) -> bool:
+        # A held save reads nothing yet, so it never pins its running request:
+        # the scheduler may preempt it, and the save goes with the blocks
+        # (`release_stalled_save`); the recompute saves the prompt again.
+        if self._owes_only_a_held_save(seq, SequenceStatus.RUNNING):
+            return False
+        return super().should_defer_free(seq)
+
+    def release_stalled_save(self, seq: Any) -> None:
+        super().release_stalled_save(seq)
+        if not self._hold_decode_saves:
+            return
+        # `preempt` marks the request WAITING, then frees its blocks: drop the
+        # held save before the save loop could read them.
+        sid = str(seq.id)
+        entry = self._save_tracker.get(sid)
+        if (
+            entry is not None
+            and entry[0] is seq
+            and self._owes_only_a_held_save(seq, SequenceStatus.WAITING)
+        ):
+            del self._save_tracker[sid]
+            self._forget_save_retries(sid, seq)
 
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
         sid = str(seq.id)

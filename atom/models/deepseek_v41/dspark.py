@@ -54,7 +54,12 @@ from atom.models.deepseek_v4_dspark import (
     DSparkMarkovHead,
     _DSparkInner,
 )
-from atom.models.dspark_draft import DSparkDraftModel, VocabShard, concat_row_shards
+from atom.models.dspark_draft import (
+    ConcatenatedLinears,
+    DSparkDraftModel,
+    VocabShard,
+    concat_linears,
+)
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
@@ -184,8 +189,10 @@ def draft_eplb_slots(moe_quant_config, prefix: str) -> bool:
     """Whether the MoE of the draft layer at ``prefix`` is built under EPLB
     (``enable_eplb``).
 
-    EPLB never places a draft layer (`_eplb_owns_layer`). Without a fused
-    shared expert it then takes no redundant slots: they would only widen its
+    The target's placement never covers a draft layer; ``include_draft_layers``
+    places them on a placement of their own, as a permutation over their
+    slots (`EPLBManager._draft_placement`). Without a fused shared expert a draft
+    layer takes no redundant slots: they would only widen its
     expert layout (the draft's routed experts + R physical experts, 128 + R on
     V4.1-Flash) off the layout MegaMoE's fused routes serve. A fused shared
     expert (e.g. ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4) keeps EPLB's layout, where
@@ -420,6 +427,14 @@ class DeepseekV41DSpark(DSparkDraftModel):
                 )
             except MonoUnsupported as why:
                 logger.warning("V4.1 DSpark: peer embedding off: %s", why)
+        self._noise_row = self.read_noise_row()
+        self._embedding_bound = True
+
+    def read_noise_row(self) -> torch.Tensor:
+        """The noise token's embedding row, read as `_bind_embedding` resolved
+        it: the peer embedding where one was bound, else a sharded table's
+        masked lookup summed over the TP group, else the table's own lookup."""
+        embed = self.embed
         ids = torch.full(
             (1,),
             self.config.dspark_noise_token_id,
@@ -430,15 +445,62 @@ class DeepseekV41DSpark(DSparkDraftModel):
             row = self._embed_peer(
                 ids, embed.weight.new_empty(1, embed.weight.shape[1])
             )
-        elif sharded:
+        elif isinstance(embed, VocabParallelEmbedding) and embed.tp_size > 1:
             row = masked_embedding(
                 ids, embed.weight, embed.vocab_start_idx, embed.vocab_end_idx
             )
             dist.all_reduce(row, group=get_tp_group().device_group)
         else:
             row = embed(ids)
-        self._noise_row = row.flatten()
-        self._embedding_bound = True
+        return row.flatten()
+
+    def built_copy(self, name: str, kind):
+        """The copy ``name`` first use made of the weights (a ``kind``), None
+        where it is not built; any other value would be left stale: an error."""
+        copy = self.__dict__.get(name)
+        if copy is None:
+            return None
+        if not isinstance(copy, kind):
+            raise TypeError(
+                f"draft.{name}: {type(copy).__name__}, not the {kind.__name__} "
+                "a write of the weights makes again; it would stay as it was"
+            )
+        return copy
+
+    def rebuild_weight_copies(self) -> list[str]:
+        """Make again, in the same memory (a captured graph reads them there),
+        the fused context KV and the stacked KV-tail norms where first use built
+        them; -> those made again. Call under inference mode (inference tensors)."""
+        done = []
+        fused = self.built_copy("_context_kv_fused", ConcatenatedLinears)
+        if fused is not None:
+            fresh = concat_linears([a.wkv_shard for a in self.context_layers])
+            if fresh is None:
+                raise RuntimeError(
+                    "draft._context_kv_fused: fused on first use, but "
+                    "concat_linears fuses nothing now"
+                )
+            fused.weight.copy_(fresh.weight)
+            fused.weight_scale.copy_(fresh.weight_scale)
+            done.append("_context_kv_fused")
+        tail = self.built_copy("_draft_kv_tail", tuple)
+        if tail is not None:
+            norms = [a.kv_norm.weight for a in self.context_layers]
+            tail[0].copy_(torch.stack(norms))
+            done.append("_draft_kv_tail")
+        return done
+
+    # The hook rewrites the draft's copies where they are, so a weight cache
+    # `load` may run it again (`post_load_refusal`).
+    post_load_in_place = True
+
+    @torch.inference_mode()
+    def post_load(self) -> None:
+        """Make again, in the same memory, what the draft made of the weights
+        on first use, and its noise row; at a load none of it is built yet."""
+        self.rebuild_weight_copies()
+        if self._noise_row is not None:
+            self._noise_row.copy_(self.read_noise_row())
 
     def target_aux_capture_spec(self, layer_ids, hidden_size, _target_layers=None):
         # Published taps (37, 38, 39) have no Engram. A block pre-hook at an
@@ -524,16 +586,16 @@ class DeepseekV41DSpark(DSparkDraftModel):
                 )
                 cache.write_window(attention.spec.layer_id, keys, step)
             return
-        weight, weight_scale, group_rows, width = fused
+        weight, weight_scale, native_a8_group_rows, output_size_per_linear = fused
         # main_norm lands in bf16 and the GEMM quantizes that, as the original
         # model rounds.
         kv = native_quant_linear(
             self.project_context(taps),
             weight,
             weight_scale,
-            weight_group_rows=group_rows,
+            weight_group_rows=native_a8_group_rows,
             weight_preshuffled=weight.is_shuffled,
-        ).unflatten(-1, (len(layers), width))
+        ).unflatten(-1, (len(layers), output_size_per_linear))
         tail = self._draft_kv_tail_fusion()
         if tail is None:
             # Concatenating the per-stage norms puts the stage axis in front,
@@ -545,7 +607,10 @@ class DeepseekV41DSpark(DSparkDraftModel):
             kv = torch.cat(
                 [
                     rmsnorm2d_fwd_(
-                        kv[..., i, :], a.kv_norm.weight, a.kv_norm.eps, width
+                        kv[..., i, :],
+                        a.kv_norm.weight,
+                        a.kv_norm.eps,
+                        output_size_per_linear,
                     )
                     for i, a in enumerate(layers)
                 ]
@@ -621,9 +686,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if any(getattr(a, "wkv_shard", None) is None for a in layers):
             self._context_kv_fused = None
             return None
-        # One GEMM needs one layout (`concat_row_shards`); BF16 shards have no
+        # One GEMM needs one layout (`concat_linears`); BF16 shards have no
         # FP8 weights to fuse: per-stage path.
-        fused = concat_row_shards([a.wkv_shard for a in layers])
+        fused = concat_linears([a.wkv_shard for a in layers])
         self._context_kv_fused = fused
         return fused
 
@@ -849,7 +914,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
     _head_and_sample = _DSparkInner.head_and_sample
     forward_head = _DSparkInner.forward_head
 
-    # `head_and_sample` draws the block through the bound `draft_sampling`, so
+    # `head_and_sample` samples the block through the bound `draft_sampling`, so
     # `DSparkProposer` may arm lossless sampling here; its drafts are verified
     # as one block.
     supports_lossless_draft = True
@@ -912,22 +977,20 @@ class DeepseekV41DSpark(DSparkDraftModel):
         return out_ids, confidence
 
     def _head_and_sample_q(self, normed, hc_hidden, anchor_ids):
-        """The lossless block: each x_k drawn from, and its q published to,
+        """The lossless block: each x_k sampled from, and its q published to,
         the bound `draft_sampling` (`DSparkMarkovHead.sample_block`). Where the
-        greedy block keeps the LM head sharded (`_sharded_markov_sample`), so
-        does this one: the ranks exchange tile partials, histograms and their
-        share of the stored entries rather than the logits, and store and
-        draw what the whole vocab would (`dspark_markov_sample_tp`)."""
+        greedy block keeps the LM head sharded, so does this one
+        (`lossless_sample_shard`): the ranks exchange their blocks' heads,
+        histograms and their share of the stored entries inside the sampling's
+        launch rather than the logits, and store and sample what the whole
+        vocab would (`dspark_markov_sample_tp`)."""
         B, T, _ = hc_hidden.shape
         head, markov = self.head, self.mtp[-1].markov_head
-        shard = None
-        if self._sharded_markov_sample():
-            base_logits = tgemm.mm(normed, head.weight).view(B, T, -1)  # [B,T,V/tp]
-            shard = VocabShard(
-                head.vocab_start_idx, get_tp_group(), envs.ATOM_USE_CUSTOM_ALL_GATHER
-            )
-        else:
+        shard = self.lossless_sample_shard()
+        if shard is None:
             base_logits = head.get_logits(normed).view(B, T, -1)  # [B, T, V]
+        else:
+            base_logits = tgemm.mm(normed, head.weight).view(B, T, -1)  # [B,T,V/tp]
         out_ids = markov.sample_block(
             base_logits, anchor_ids, self.draft_sampling, shard
         )
@@ -961,6 +1024,15 @@ class DeepseekV41DSpark(DSparkDraftModel):
             and head.bias is None
             and self._fused_markov()
         )
+
+    def lossless_sample_shard(self) -> VocabShard | None:
+        """This rank's slice of the LM head where the greedy block keeps the
+        head sharded (`_sharded_markov_sample`), which the lossless block then
+        samples; else None: both blocks gather the logits."""
+        if not self._sharded_markov_sample():
+            return None
+        tp = get_tp_group()
+        return VocabShard(self.head.vocab_start_idx, tp.rank_in_group, tp.world_size)
 
     def _dp_markov_sample_pad(self, normed, hc_hidden, anchor_ids) -> "int | None":
         """The GEMM row pad of the DP-vocab-sharded greedy block, or None to
@@ -1009,16 +1081,16 @@ class DeepseekV41DSpark(DSparkDraftModel):
         head, last = self.head, self.mtp[-1]
         dp = get_dp_group()
         world, rank = dp.world_size, dp.rank_in_group
-        vshard = head.num_embeddings // world
+        vocab_shard_size = head.num_embeddings // world
         base_logits, anchors = head._dp_gathered_shard_logits(
             normed, dp, pad=pad, payload=anchor_ids
         )
         keep = self.reads_confidence
         out_ids, markov_embeds = _markov_pick_block(
             last.markov_head,
-            base_logits.view(world * B, T, vshard),
+            base_logits.view(world * B, T, vocab_shard_size),
             anchors.reshape(world * B),
-            rank * vshard,
+            rank * vocab_shard_size,
             dp,
             keep_embeds=keep,
         )

@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`DraftQStaging`: what lossless draft staging writes into each row.
 
 What staging owes the kernels: every row the captured block head runs names a
 destination (a slot its own request owns, or -1), every verifying request names
-the rows its drafts were drawn into (or -1), and the draft's temperature and
+the rows its drafts were sampled into (or -1), and the draft's temperature and
 greedy mask and filters follow the target's. Numpy only, so this runs in the
-CPU unit job; `tests/test_spec_lossless_staging.py` covers the proposer wiring
+CPU unit suite; `tests/gpu/test_spec_lossless_staging.py` covers the proposer wiring
 around it.
 """
 
@@ -15,12 +17,12 @@ from unittest import mock
 import numpy as np
 import pytest
 
+from atom.sampling_params import SAMPLER_EPS as EPS
 from atom.spec_decode.draft_q_slots import DraftQSlots
 from atom.spec_decode.draft_q_staging import DraftQStaging
 
 MAX_BS = 4
-T = 3
-EPS = 1e-10  # SAMPLER_EPS
+ROWS_PER_SLOT = 3
 
 
 def staging(slots=2 * MAX_BS):
@@ -30,7 +32,7 @@ def staging(slots=2 * MAX_BS):
         "verify_q_row_base": np.full(MAX_BS, -1, np.int32),
     }
     return (
-        DraftQStaging(DraftQSlots(slots, T), greedy_threshold=EPS, **arrays),
+        DraftQStaging(DraftQSlots(slots, ROWS_PER_SLOT), **arrays),
         SimpleNamespace(**arrays),
     )
 
@@ -57,9 +59,14 @@ def batch(
     )
 
 
-def stage(st, b, *, verifiable=True, verifies=True):
+def stage(st, scheduled_batch, *, verifiable=True, verifies=True):
     """One forward's staging."""
-    return st.stage(b, len(b.req_ids), drafts_verifiable=verifiable, verifies=verifies)
+    return st.stage(
+        scheduled_batch,
+        len(scheduled_batch.req_ids),
+        drafts_verifiable=verifiable,
+        verifies=verifies,
+    )
 
 
 def test_a_verify_finds_the_rows_its_drafts_were_written_to():
@@ -184,7 +191,7 @@ def test_a_request_still_mid_prompt_claims_no_slot():
 
 
 @pytest.mark.parametrize(
-    "b, verifiable, draws_q",
+    "scheduled_batch, verifiable, samples_q",
     [
         (batch(["s", "g"], [1.0, 0.0]), True, True),
         (batch(["g", "h"], [0.0, 0.0]), True, False),
@@ -204,21 +211,23 @@ def test_a_request_still_mid_prompt_claims_no_slot():
         "empty",
     ],
 )
-def test_a_step_draws_q_only_where_some_row_names_a_destination(b, verifiable, draws_q):
-    """`draws_q` is what picks the greedy block: False exactly when no row of
+def test_a_step_samples_q_only_where_some_row_names_a_destination(
+    scheduled_batch, verifiable, samples_q
+):
+    """`samples_q` is what picks the greedy block: False exactly when no row of
     the step was handed a q destination."""
     st, a = staging()
-    stage(st, b, verifiable=verifiable, verifies=False)
-    assert st.draws_q is draws_q
-    assert draws_q is bool((a.q_row_base >= 0).any())
+    stage(st, scheduled_batch, verifiable=verifiable, verifies=False)
+    assert st.samples_q is samples_q
+    assert samples_q is bool((a.q_row_base >= 0).any())
 
 
-def test_clearing_the_destinations_draws_no_q():
+def test_clearing_the_destinations_samples_no_q():
     st, _ = staging()
     stage(st, batch(["a"]))
-    assert st.draws_q
+    assert st.samples_q
     st.clear_destinations()
-    assert not st.draws_q
+    assert not st.samples_q
 
 
 def test_a_smaller_batch_clears_the_larger_ones_pad_rows():
