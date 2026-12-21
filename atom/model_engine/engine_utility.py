@@ -1042,12 +1042,30 @@ class EngineUtilityHandler:
         its retry into. The fence, not residency, is what keeps serving off.
         """
         tags = args.get("tags", ["weights", "kv_cache"])
-        reply = self._utility_on_every_rank(
-            "resume_memory",
-            "resume_memory",
-            tags,
-            timeout=_remaining_timeout(args, 300.0),
+        payload = RpcPayload(
+            request_id=f"resume_memory-{uuid.uuid4().hex}",
+            args=(tags,),
         )
+        try:
+            replies = self.runner_mgr.utility_rpc(
+                "resume_memory", payload, timeout=_remaining_timeout(args, 300.0)
+            )
+        except Exception as exc:
+            logger.exception(f"{self.label}: resume_memory failed")
+            reply = self._error_reply("resume_memory", exc)
+        else:
+            failed = [r for r in replies if not r.ok]
+            if failed:
+                reply = {
+                    "cmd": "resume_memory",
+                    "error": "; ".join(
+                        f"TP rank {r.tp_rank}: {r.error}" for r in failed
+                    ),
+                }
+            else:
+                if self._recapture.note_resume(replies):
+                    self.push_metrics()
+                reply = {"cmd": "resume_memory", "result": True}
         logger.info(f"{self.label}: resume_memory completed, tags={tags}")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply

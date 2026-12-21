@@ -35,7 +35,6 @@ from atom.config import Config, set_current_atom_config
 from atom.distributed.group_agreement import (
     agree_kv_budget,
     group_agree,
-    group_min,
 )
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -5008,6 +5007,10 @@ class ModelRunner:
         else:
             self.capture_profiler = nullcontext()
 
+    def resume_memory(self, tags: list[str] | None = None) -> dict:
+        super().resume_memory(tags=tags)
+        return {"graphs_failed": self._recapture.graphs_failed is not None}
+
     def capture_vote(self) -> None:
         """Cast this rank's recapture vote before a collective (no-op on boot)."""
         self._recapture.voter.vote()
@@ -5109,7 +5112,7 @@ class ModelRunner:
         self._recapture.voter.vote()
         for group in (get_dp_group(), get_pcp_group()):
             if group.world_size > 1:
-                free = self._recapture.min_free_bytes(free, group.cpu_group, group_min)
+                free = self._recapture.min_free_bytes(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
         skip = self._recapture.agree_skip_bucket((free >> 30) < (int(need) >> 30))
         if skip:

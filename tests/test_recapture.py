@@ -488,6 +488,7 @@ def _runner(
         groups_seen=[],
     )
     runner._recapture = recapture_mod.RunnerRecapture()
+    runner._recapture.ca_configured = True
     runner._recapture.owns_shared_kv_pool = True
     runner._cap_torch_allocator = lambda primed=0: runner.capped.append(primed)
 
@@ -1369,6 +1370,7 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
     gib = 1 << 30
 
     state = recapture_mod.RunnerRecapture()
+    state.ca_configured = True
     state.graph_pool_bytes = 4 * gib
     state.pool_resident = True
     state.owns_shared_kv_pool = True
@@ -1377,7 +1379,6 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
         h2d_owner=SimpleNamespace(_state="sealed"),
         attn_metadata_builder=SimpleNamespace(recapture_block_reason=lambda: None),
     )
-    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2 * gib, 100 * gib))
     state.check_can_recapture(runner)
@@ -1391,13 +1392,13 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
     runner.kv_cache = None
     state.check_can_recapture(runner)
 
-    # Shared-pool KV-only sleep (kv_cache=None) and poisoned H2D owner both refuse.
+    # Shared-pool KV-only sleep (kv_cache=None) and unconfigured custom AR both refuse.
     state.owns_shared_kv_pool = True
     with pytest.raises(RuntimeError, match="KV cache is not bound"):
         state.check_can_recapture(runner)
     runner.kv_cache = object()
-    runner.h2d_owner = SimpleNamespace(_state="failed")
-    with pytest.raises(RuntimeError, match="H2D publication owner is in failed state"):
+    state.ca_configured = False
+    with pytest.raises(RuntimeError, match="custom all-reduce was not configured"):
         state.check_can_recapture(runner)
 
 
@@ -1457,6 +1458,15 @@ def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
         "self._recapture.voter.failure_told()",
         "self.capture_profiler",
     ]
+    warmup_calls = [
+        n
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "warmup_exchange"
+    ]
+    assert len(warmup_calls) == 1
+    assert [ast.unparse(arg) for arg in warmup_calls[0].args][2] == "self.capture_vote"
 
 
 # -- F2: TR_HYBRID _skip_token_bucket votes before group_min ---------------------------
@@ -1519,7 +1529,7 @@ def test_tr_hybrid_skip_token_bucket_votes_before_group_min_on_mem_get_info_faul
         "get_pcp_group",
         lambda: SimpleNamespace(world_size=1, cpu_group=None),
     )
-    monkeypatch.setattr(model_runner, "group_min", fake_group_min)
+    monkeypatch.setattr(recapture_mod, "group_min", fake_group_min)
 
     def mem_get_info():
         if threading.current_thread().name == "rank-1":
@@ -2221,7 +2231,7 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
         lambda: SimpleNamespace(world_size=1, cpu_group=None),
     )
     monkeypatch.setattr(
-        model_runner,
+        recapture_mod,
         "group_min",
         lambda val, g: (_ for _ in ()).throw(RuntimeError("dp min broken")),
     )
@@ -2332,6 +2342,65 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     assert icp_out[0]["status"] == "failed" and icp_out[1]["status"] == "failed"
     assert all_to_all_calls == [], "neither rank may enter all_to_all_single"
 
+    # Preflight KeyboardInterrupt when _agree(False) itself fails still propagates KeyboardInterrupt.
+    pre_kb_calls = []
+
+    def pre_kb_agree(ok, g):
+        pre_kb_calls.append(ok)
+        raise RuntimeError("preflight gloo broken")
+
+    pre_kb_world = SimpleNamespace(
+        group="world",
+        group_agree=pre_kb_agree,
+        group_max_each=lambda vals, g: tuple(vals),
+    )
+    r_pre_kb = _runner(model_runner, monkeypatch, world=pre_kb_world)
+    r_pre_kb._recapture.check_can_recapture = lambda _r: (_ for _ in ()).throw(
+        KeyboardInterrupt("ctrl-c preflight broken agree")
+    )
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c preflight broken agree"):
+        model_runner.ModelRunner.recapture_graphs(r_pre_kb)
+    assert pre_kb_calls == [False]
+
+    # KeyboardInterrupt inside each collective (_agree, _max_each, _min) marks
+    # agreement_broken=True so failure_told() never invokes a second collective.
+    for coll_name in ("_agree", "_max_each", "_min"):
+        coll_calls = []
+        monkeypatch.setattr(
+            recapture_mod,
+            "group_agree",
+            lambda ok, g, c=coll_calls: (
+                c.append(("agree", ok)),
+                (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c")),
+            )[1],
+        )
+        monkeypatch.setattr(
+            recapture_mod,
+            "group_max_each",
+            lambda vals, g, c=coll_calls: (
+                c.append(("max_each", vals)),
+                (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c")),
+            )[1],
+        )
+        monkeypatch.setattr(
+            recapture_mod,
+            "group_min",
+            lambda val, g, c=coll_calls: (
+                c.append(("min", val)),
+                (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c")),
+            )[1],
+        )
+        v = recapture_mod.CaptureVoter("world")
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c"), v.failure_told():
+            if coll_name == "_agree":
+                v._agree(True)
+            elif coll_name == "_max_each":
+                v._max_each((0,))
+            else:
+                v._min(10, "dp")
+        assert v.agreement_broken is True
+        assert len(coll_calls) == 1, f"{coll_name} must not re-vote after interrupt"
+
     # Unlisted Exception inside _agree / _max_each converts to _AgreementBroken -> wedged.
     unlisted_coll_world = SimpleNamespace(
         group="world",
@@ -2380,6 +2449,44 @@ def test_pool_resident_not_double_counted_after_failed_recapture_and_wake_restor
     assert runner.graphs_off is False
     assert runner._recapture.pool_resident is True
     assert runner._recapture.graph_pool_bytes == 6 * gib
+
+    # Engine-level degraded fault & Prometheus gauge:
+    # - failed recapture sets graphs_fault='failed' and degraded_engines=1;
+    # - weights-only resume (graphs_failed still True) preserves fault='failed';
+    # - wake that recaptures (graphs_failed=False on all ranks) clears fault & gauge.
+    from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
+
+    h = _handler(_engine(_idle()), _Runners(_rank("failed", error="oom")))
+    h._handle_recapture({"args": {}})
+    assert h.collect_metrics()["graphs_fault"] == "failed"
+
+    def _gauge():
+        mgr = _Mgr()
+        mgr.latest_metrics = {0: h.collect_metrics()}
+        mgr.get_dp_router_statistics = dict
+        eng = _llm(mgr)
+        stats = eng.get_metrics_statistics()
+        exp, _, _ = create_metrics_exporter()
+        exp.update(stats)
+        return stats["graphs_degraded_engines"], exp.render().decode()
+
+    count_fail, text_fail = _gauge()
+    assert count_fail == 1 and "atom:cudagraph_degraded_engines 1.0" in text_fail
+
+    # Weights-only resume: runner still has graphs_failed=True -> engine fault stays.
+    h.runner_mgr = _Runners({"graphs_failed": True}, {"graphs_failed": True})
+    res_w = h._handle_resume_memory({"tags": ["weights"]})
+    assert res_w == {"cmd": "resume_memory", "result": True}
+    assert h.collect_metrics()["graphs_fault"] == "failed"
+    assert _gauge()[0] == 1
+
+    # Full wake where every rank recaptured (graphs_failed=False) -> clears fault & gauge.
+    h.runner_mgr = _Runners({"graphs_failed": False}, {"graphs_failed": False})
+    res_kv = h._handle_resume_memory({"tags": ["weights", "kv_cache"]})
+    assert res_kv == {"cmd": "resume_memory", "result": True}
+    assert h.collect_metrics()["graphs_fault"] == ""
+    count_ok, text_ok = _gauge()
+    assert count_ok == 0 and "atom:cudagraph_degraded_engines 0.0" in text_ok
 
 
 def test_voter_agreement_broken_prevents_revote_on_subsequent_error(monkeypatch):

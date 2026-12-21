@@ -98,8 +98,8 @@ call at a time: a second one while the first runs is a 409.
 ```
 
 `graphs` is `"captured"`, `"eager"` (the runner was started with `enforce_eager`: nothing to
-record), `"failed"`, or `"unchanged"` (in a mixed DP 500 report where one engine refused while a
-peer wedged). Other statuses: 409 `{"detail": reason}` when no graph was dropped (an
+record), `"failed"`, or `"unchanged"` (when no graph was dropped, e.g. a preflight wedge or a
+refused peer in a mixed DP 500 report). Other statuses: 409 `{"detail": reason}` when no graph was dropped (an
 engine cannot drain, DWDP is enabled, a rank is not ready to capture, a restart is required
 already; a held request whose KV was already loaded has given it back by then and recomputes);
 504 the drain missed its deadline (nothing changed); 422 malformed body. **500 with the report

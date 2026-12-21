@@ -65,9 +65,9 @@ class CaptureVoter:
             self.agreement_broken = True
             raise
 
-    def _min(self, value: int, group, min_fn=group_min) -> int:
+    def _min(self, value: int, group) -> int:
         try:
-            return min_fn(value, group)
+            return group_min(value, group)
         except Exception as exc:
             self.agreement_broken = True
             raise _AgreementBroken(f"agreement collective failed: {exc!r}") from exc
@@ -153,29 +153,24 @@ class RunnerRecapture:
             return skip
         return bool(self.voter._max_each((int(skip),))[0])
 
-    def min_free_bytes(self, free: int, group, min_fn=group_min) -> int:
+    def min_free_bytes(self, free: int, group) -> int:
         """Minimum free bytes across *group*; during recapture, mark the
         agreement group broken on failure so `failure_told()` does not issue a
         mismatched `group_agree` against peers advancing to `agree_skip_bucket`."""
         if self.voter.group is None:
-            return min_fn(free, group)
-        return self.voter._min(free, group, min_fn)
+            return group_min(free, group)
+        return self.voter._min(free, group)
 
     def check_can_recapture(self, runner) -> None:
         """Preflight device responsiveness, lifecycle residency, and VRAM
         headroom before dropping graphs."""
-        if not envs.ATOM_ENABLE_RECAPTURE:
+        if not self.ca_configured:
             raise RuntimeError(
-                "ATOM_ENABLE_RECAPTURE is off on worker; restart with "
-                "ATOM_ENABLE_RECAPTURE=1 to enable recapture"
+                "custom all-reduce was not configured for recapture at boot; "
+                "restart with ATOM_ENABLE_RECAPTURE=1 to enable recapture"
             )
         if self.owns_shared_kv_pool and runner.kv_cache is None:
             raise RuntimeError("KV cache is not bound (e.g. engine is sleeping)")
-        if runner.h2d_owner._state in ("active", "failed"):
-            raise RuntimeError(
-                f"H2D publication owner is in {runner.h2d_owner._state} state; "
-                "restart required"
-            )
         free = torch.cuda.mem_get_info()[0]
         needed = self.graph_pool_bytes * 5 // 4
         reclaimable = self.graph_pool_bytes if self.pool_resident else 0
@@ -258,7 +253,7 @@ class RunnerRecapture:
                     voter.failure = exc
                 except BaseException as exc:
                     voter.failure = exc
-                    if voter.group is not None and not voter.agreement_broken:
+                    if voter.group is not None:
                         try:
                             voter._agree(False)
                         except Exception:
@@ -287,9 +282,12 @@ class RunnerRecapture:
                     voter.vote()
                     runner.capture_cudagraph(profile=False)
             except Exception as exc:
-                logger.exception(
-                    f"[{runner.rank_name}] recapture of the CUDA graphs failed"
-                )
+                if dropped:
+                    logger.exception(
+                        f"[{runner.rank_name}] recapture of the CUDA graphs failed"
+                    )
+                else:
+                    logger.exception(f"[{runner.rank_name}] recapture did not start")
                 error_text = repr(exc)
                 agreement_broken = voter.agreement_broken
             finally:
@@ -333,6 +331,19 @@ class UtilityRecapture:
 
     def fault_name(self) -> str:
         return "" if self.fault is None else self.fault[0]
+
+    def note_resume(self, replies: list[RpcResult]) -> bool:
+        """Clear a retryable ``"failed"`` fault after a rollout wake whose
+        runners all resumed with graphs captured (not a weights-only resume)."""
+        if self.fault is None or self.fault[0] != "failed":
+            return False
+        if not replies or not all(
+            r.ok and isinstance(r.value, dict) and r.value.get("graphs_failed") is False
+            for r in replies
+        ):
+            return False
+        self.fault = None
+        return True
 
     def handle(self, handler, args: dict, remaining_timeout_fn) -> tuple[dict, bool]:
         capture_timeout = remaining_timeout_fn(args, DEFAULT_CAPTURE_TIMEOUT_S)
@@ -451,20 +462,7 @@ class EngineRecapture:
         sockets = engine.core_mgr.control_sockets
         return len(sockets) if sockets else engine.data_parallel_size
 
-    def is_wedged(self, engine) -> bool:
-        """Fast-path `/health` check: zero work when recapture is off."""
-        if not envs.ATOM_ENABLE_RECAPTURE:
-            return False
-        if self.wedged_scope is not None:
-            return True
-        return any(
-            s.get("graphs_fault") == "wedged"
-            for s in engine.core_mgr.latest_metrics.copy().values()
-        )
-
     def faults(self, engine) -> list[str]:
-        if not envs.ATOM_ENABLE_RECAPTURE:
-            return []
         if self.wedged_scope is not None:
             return ["wedged"] * self._engine_count(engine)
         return [
