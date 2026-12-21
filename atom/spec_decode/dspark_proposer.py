@@ -715,9 +715,10 @@ class DSparkProposer(Drafter):
             raise ValueError(
                 "DSpark requires dspark_target_layer_ids on the draft config."
             )
+        target_geometry = getattr(config.hf_config, "text_config", config.hf_config)
         return AuxCaptureSpec(
             layer_ids=layer_ids,
-            hidden_size=config.hf_config.hidden_size,
+            hidden_size=target_geometry.hidden_size,
             extract=cls._extract_layer_hidden,
         )
 

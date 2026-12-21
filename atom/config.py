@@ -1403,6 +1403,21 @@ _STANDALONE_DSPARK_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _normalize_specforge_qwen_dspark_config(hf_config: PretrainedConfig) -> bool:
+    """Recognize SpecForge's Qwen GQA DSpark without catching Kimi GQA drafts."""
+    dflash = getattr(hf_config, "dflash_config", None)
+    if not isinstance(dflash, dict):
+        return False
+    if (
+        getattr(hf_config, "model_type", None) != "qwen3"
+        or dflash.get("projector_type") != "dspark"
+        or not getattr(hf_config, "target_layer_ids", None)
+    ):
+        return False
+    hf_config.architectures = ["Qwen3DSparkModel"]
+    return True
+
+
 def _standalone_dspark_field(hf_config: PretrainedConfig, field: str):
     """The value of the first alias of `field` the draft config sets, or None."""
     for alias in _STANDALONE_DSPARK_FIELD_ALIASES[field]:
@@ -1494,9 +1509,10 @@ def _validate_dspark_draft_compatibility(
     arch = (getattr(draft_config, "architectures", None) or [""])[0]
     if arch != "Qwen3DSparkModel":
         return
+    target_geometry = getattr(target_config, "text_config", target_config)
 
     for config_field in ("hidden_size", "vocab_size"):
-        target_value = getattr(target_config, config_field, None)
+        target_value = getattr(target_geometry, config_field, None)
         draft_value = getattr(draft_config, config_field, None)
         if (
             target_value is not None
@@ -1508,7 +1524,7 @@ def _validate_dspark_draft_compatibility(
                 f"the target {config_field} ({target_value})."
             )
 
-    target_layers = getattr(target_config, "num_hidden_layers", None)
+    target_layers = getattr(target_geometry, "num_hidden_layers", None)
     tap_ids = getattr(draft_config, "dspark_target_layer_ids", ())
     if target_layers is not None and any(
         layer_id < 0 or layer_id >= int(target_layers) for layer_id in tap_ids
@@ -1775,8 +1791,11 @@ class SpeculativeConfig:
         arch = (getattr(hf_config, "architectures", None) or [""])[0]
         # The Kimi-K3 DSpark GQA draft (a SpecForge DFlash checkpoint).
         if arch == "DSparkDraftModel":
-            hf_config.architectures = ["K3DSparkGQAModel"]
-            arch = "K3DSparkGQAModel"
+            if _normalize_specforge_qwen_dspark_config(hf_config):
+                arch = "Qwen3DSparkModel"
+            else:
+                hf_config.architectures = ["K3DSparkGQAModel"]
+                arch = "K3DSparkGQAModel"
         if arch in _STANDALONE_DSPARK_ARCHS:
             _normalize_draft_dspark_config(hf_config)
             return
