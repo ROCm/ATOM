@@ -33,7 +33,7 @@ def test_lossless_state_owns_profile_q_rows_and_binds_target(top_k):
     bound = []
     state.bind_target(
         {"temperatures": SimpleNamespace(gpu=torch.ones(2))},
-        SimpleNamespace(bind_dflash2_sampling=bound.append),
+        SimpleNamespace(model=SimpleNamespace(bind_dflash2_sampling=bound.append)),
     )
     assert bound == [state.binding]
     assert state.binding.q_store is state.q_store
