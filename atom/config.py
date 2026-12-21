@@ -2596,8 +2596,8 @@ class Config:
     # Sleep (`release_memory`) normally frees the weights and the KV pool and
     # recaptures the decode CUDA graphs on wake. Set this to keep both
     # allocated instead, so the addresses the graphs captured stay valid and
-    # nothing is recaptured -- recapture is what faults under
-    # PYTORCH_CUDA_ALLOC_CONF=expandable_segments.
+    # nothing is recaptured -- recapture is what faults under expandable
+    # segments.
     #
     # The cost is that sleep no longer returns that memory to the allocator, so
     # a colocated trainer that sleeps the rollout engine to get its memory back

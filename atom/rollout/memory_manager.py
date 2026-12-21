@@ -37,8 +37,7 @@ def sleep_keeps_memory_resident(runner) -> bool:
     reclaim, so it is opt-in (`Config.sleep_keeps_memory_resident`) rather
     than the default for every non-eager deployment. What it buys is that
     nothing a decode graph captured moves, so nothing has to be recaptured --
-    recapture is what faults under
-    PYTORCH_CUDA_ALLOC_CONF=expandable_segments.
+    recapture is what faults under expandable segments.
 
     Both reads go through `getattr`, and `enforce_eager` defaults to True,
     i.e. to releasing: a host that defines neither gets the behaviour every

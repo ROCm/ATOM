@@ -58,23 +58,28 @@ _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
 # 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
 # (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
-# The caching allocator's settings, under every name torch reads them by.
+# The caching allocator's settings, under every name torch reads them by, in
+# the order it tries them: it parses only the first one set (torch 2.10, c10
+# `AcceleratorAllocatorConfig`), on ROCm too.
 ALLOC_CONF_ENVS = (
-    "PYTORCH_ALLOC_CONF",
-    "PYTORCH_HIP_ALLOC_CONF",
     "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+    "PYTORCH_ALLOC_CONF",
 )
 
 
 def expandable_segments() -> bool:
     """Whether the caching allocator maps expandable segments: memory no CUDA
-    IPC handle exports. Spaces around a key or value are tolerated."""
-    for name in ALLOC_CONF_ENVS:
-        for option in os.environ.get(name, "").split(","):
-            key, _, value = option.partition(":")
-            if key.strip() == "expandable_segments" and value.strip().lower() == "true":
-                return True
-    return False
+    IPC handle exports. Read as torch reads it: the first name set, and in it
+    the last ``expandable_segments`` option. Spaces around a key or value are
+    tolerated."""
+    conf = next((os.environ[n] for n in ALLOC_CONF_ENVS if n in os.environ), "")
+    on = False
+    for option in conf.split(","):
+        key, _, value = option.partition(":")
+        if key.strip() == "expandable_segments":
+            on = value.strip().lower() == "true"
+    return on
 
 
 def _apply(values: Mapping[str, str | None]) -> None:

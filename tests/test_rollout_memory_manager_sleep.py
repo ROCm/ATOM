@@ -553,8 +553,8 @@ def test_releasing_under_expandable_segments_names_the_way_out(monkeypatch, capl
 
 @pytest.mark.parametrize("name", ALLOC_CONF_ENVS)
 def test_the_warning_reads_every_allocator_config_name(monkeypatch, caplog, name):
-    """torch reads the allocator settings under three names; ROCm's is the HIP
-    one. Each turns expandable segments on, and an explicit False does not."""
+    """torch reads the allocator settings under three names, the first one
+    set. Each turns expandable segments on, and an explicit False does not."""
     for other in ALLOC_CONF_ENVS:
         monkeypatch.delenv(other, raising=False)
     runner = _Runner(enforce_eager=False, keep_resident=False)

@@ -66,8 +66,8 @@ def _gpu_runtime(n_layers=1):
     rt.schedule = dwdp.SlotSchedule(n_layers)
     rt.stats, rt.waits = False, []
     # The tables above are written on the default stream and read by the peer
-    # copy streams, which do not wait for it; a served peer's weights are
-    # written long before any run.
+    # copy streams, which do not wait for it. `init_dwdp_runtime` synchronizes
+    # the same way after mapping the peers, before the first run.
     torch.cuda.synchronize()
     return rt, layers, fulls, locals_
 
