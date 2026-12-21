@@ -546,10 +546,11 @@ def routing_folds_routed_scale(layer) -> bool:
     layer fuses its shared expert into the routed table, whether routing
     appends the shared column itself (LEGACY_AITER) or the all2all dispatch
     appends it later (LOCAL_REPLICA / EPLB_ROUTED). Decided once per layer at
-    construction (`FusedMoE.routing_folds_routed_scale`) for the routes that go
-    through `_select_logical`, which pass it to the route; MiniMax-M3's block
-    reads it to skip its own scaling in `combine`. TP MegaMoE's `_topk_routes`
-    always folds the factor on its own.
+    construction (`FusedMoE.routing_folds_routed_scale`). Routing that appends
+    the shared column folds on `fuse_shared` alone; only the all2all route
+    (`_select_logical_all2all`) passes this flag. MiniMax-M3's block reads it
+    to skip its own scaling in `combine`. TP MegaMoE's `_topk_routes` always
+    folds the factor on its own.
 
     Only meaningful for non-grouped sigmoid routing. It is also True on fused
     layers that route otherwise (e.g. Qwen3-Next's softmax), where nothing
@@ -580,6 +581,33 @@ def _select_logical(
         e_score_correction_bias=layer.e_score_correction_bias,
         num_routing_experts=num_routing_experts,
         num_fused_shared_experts=num_fused_shared_experts,
+        fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
+        routed_scaling_factor=layer.routed_scaling_factor,
+    )
+
+
+def _select_logical_all2all(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    router_logits: torch.Tensor,
+    num_routing_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_select_logical` for a layer whose all2all dispatch appends the shared
+    column in `place_experts`: no shared column here, but the routed scale is
+    still folded. Kept apart so that no other route passes the extra argument."""
+    return FusedMoE.select_experts(
+        hidden_states=x,
+        router_logits=router_logits,
+        use_grouped_topk=layer.use_grouped_topk,
+        top_k=layer.top_k,
+        renormalize=layer.renormalize,
+        topk_group=layer.topk_group,
+        num_expert_group=layer.num_expert_group,
+        custom_routing_function=layer.custom_routing_function,
+        scoring_func=layer.scoring_func,
+        e_score_correction_bias=layer.e_score_correction_bias,
+        num_routing_experts=num_routing_experts,
+        num_fused_shared_experts=0,
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
         fold_routed_scale=layer.routing_folds_routed_scale,
@@ -2288,14 +2316,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 e_score_correction_bias=layer.e_score_correction_bias,
             )
         layout = layer.expert_layout
+        if layout.uses_all2all_fusion:
+            return _select_logical_all2all(layer, x, router_logits, layout.num_routed)
         return _select_logical(
             layer,
             x,
             router_logits,
             layout.num_routed,
-            # The all2all layouts append the shared column in `place_experts`;
-            # the routed scale is still folded (`routing_folds_routed_scale`).
-            0 if layout.uses_all2all_fusion else layer.num_fused_shared_experts,
+            layer.num_fused_shared_experts,
         )
 
     def place_experts(
@@ -6023,10 +6051,11 @@ class FusedMoE(torch.nn.Module):
         routed_scaling_factor: float = 1.0,
         fold_routed_scale: bool = False,
     ):
-        # fold_routed_scale (`routing_folds_routed_scale`): the non-grouped
-        # sigmoid route folds routed_scaling_factor even when the shared column
-        # is appended later by the dispatch. Grouped top-k always folds it and
-        # softmax never takes it, so neither reads this flag.
+        # fold_routed_scale (`routing_folds_routed_scale`, passed only by
+        # `_select_logical_all2all`): the non-grouped sigmoid route folds
+        # routed_scaling_factor even when the shared column is appended later
+        # by the dispatch. Grouped top-k always folds it and softmax never
+        # takes it, so neither reads this flag.
 
         # custom_routing_function takes precedence (e.g. DeepSeek-V4 hash routing
         # in the first 3 layers, where topk_ids are looked up from a per-token
