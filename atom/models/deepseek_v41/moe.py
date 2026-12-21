@@ -83,7 +83,7 @@ class MoE(V4MoE):
             alt_stream=alt_stream,
             enable_eplb=enable_eplb,
         )
-        if self.shared_experts is not None:
+        if not self._fuse_shared_into_routed:
             # Its gate_up is 576 wide at TP8, which gfx1250's preshuffled group32 GEMM
             # (128-column tiles) cannot step: it runs N-padded and trimmed (`narrow_n`), a
             # temporary workaround until the AITER fix for the N tail lands.
