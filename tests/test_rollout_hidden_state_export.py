@@ -311,15 +311,27 @@ def test_v4_teacher_follows_forward_residual_layout(
         def hc_post(self, x, residual, post, comb, *, res_preshuffle):
             return residual
 
-    backbone = v4.DeepseekV4Model.__new__(v4.DeepseekV4Model)
-    torch.nn.Module.__init__(backbone)
-    backbone._mhc_arch = "gfx1250"
-    backbone.embed = torch.nn.Embedding(4, 2)
-    backbone.hc_mult = 2
-    backbone.layers = torch.nn.ModuleList([Layer()])
-    backbone._configure_residual_layout()
+    monkeypatch.setattr(v4, "get_gfx_runtime", lambda: "gfx1250")
+    monkeypatch.setattr(v4, "Block", lambda *args, **kwargs: Layer())
+    monkeypatch.setattr(
+        v4,
+        "VocabParallelEmbedding",
+        lambda vocab, dim, **kwargs: torch.nn.Embedding(vocab, dim),
+    )
+    monkeypatch.setattr(v4, "ParallelHead", lambda *args: torch.nn.Identity())
+    args = types.SimpleNamespace(
+        max_seq_len=4,
+        norm_eps=1e-6,
+        hc_eps=1e-6,
+        hc_mult=2,
+        vocab_size=4,
+        dim=2,
+        n_layers=1,
+    )
+    config = types.SimpleNamespace(compilation_config=types.SimpleNamespace(level=0))
+    backbone = v4.DeepseekV4Model(atom_config=config, args=args)
     ids = torch.tensor([1, 2])
-    assert backbone.forward(ids, torch.arange(2)).shape == (2, 2, 2)
+    assert backbone(ids, torch.arange(2)).shape == (2, 2, 2)
 
     model = v4.DeepseekV4ForCausalLM.__new__(v4.DeepseekV4ForCausalLM)
     torch.nn.Module.__init__(model)
