@@ -1000,7 +1000,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 seq.offload_loaded_tokens,
                 need,
                 int(self._min_load_tokens),
-                len(list(seq.block_table)),
+                len(seq.block_table),
             )
             loading_sids.add(sid)
             load_operation = self._new_load_operation(seq)

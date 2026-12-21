@@ -215,11 +215,12 @@ def compute_grpo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     adv = (grouped - mean) / std
     adv_flat = adv.reshape(-1)
     batch.tensors["advantages"] = adv_flat
-    logger.debug(
-        "GRPO advantages: mean=%.6f std=%.6f",
-        adv_flat.mean().item(),
-        adv_flat.std().item(),
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "GRPO advantages: mean=%.6f std=%.6f",
+            adv_flat.mean().item(),
+            adv_flat.std().item(),
+        )
     return batch
 
 
@@ -394,10 +395,11 @@ def compute_gae_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     )
     batch.tensors["advantages"] = adv
     batch.tensors["returns"] = ret
-    mb = mask.bool()
-    adv_mean = float((adv * mask_f).sum() / mask_f.sum().clamp(min=1.0))
-    adv_std = float(torch.std(adv[mb])) if int(mask_f.sum()) > 0 else 0.0
-    logger.debug("GAE: adv_mean=%.6f adv_std=%.6f", adv_mean, adv_std)
+    if logger.isEnabledFor(logging.DEBUG):
+        mb = mask.bool()
+        adv_mean = float((adv * mask_f).sum() / mask_f.sum().clamp(min=1.0))
+        adv_std = float(torch.std(adv[mb])) if int(mask_f.sum()) > 0 else 0.0
+        logger.debug("GAE: adv_mean=%.6f adv_std=%.6f", adv_mean, adv_std)
     return batch
 
 
@@ -436,11 +438,12 @@ def compute_reinforce_plus_plus_advantage(
     advantages = _masked_whiten(returns, response_mask_f, distributed=_sharded(batch))
 
     batch.tensors["advantages"] = advantages
-    logger.debug(
-        "REINFORCE++ advantages: mean=%.6f std=%.6f",
-        advantages[response_mask].mean().item() if response_mask.any() else 0.0,
-        advantages[response_mask].std().item() if response_mask.any() else 0.0,
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "REINFORCE++ advantages: mean=%.6f std=%.6f",
+            advantages[response_mask].mean().item() if response_mask.any() else 0.0,
+            advantages[response_mask].std().item() if response_mask.any() else 0.0,
+        )
     return batch
 
 
@@ -488,11 +491,12 @@ def compute_rloo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     )
 
     batch.tensors["advantages"] = advantages
-    logger.debug(
-        "RLOO advantages: mean=%.6f std=%.6f",
-        adv_flat.mean().item(),
-        adv_flat.std().item(),
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "RLOO advantages: mean=%.6f std=%.6f",
+            adv_flat.mean().item(),
+            adv_flat.std().item(),
+        )
     return batch
 
 
