@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from qwen38_mono_helpers import _fwd, _qsa
+from qwen38_mono_helpers import _config_json, _fwd, _qsa
 
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import dispatch, step_meta
@@ -118,6 +118,15 @@ def test_configuration_f_is_served_on_either_verify(native, monkeypatch, replays
     assert mono_config.config_refusal(_atom_config(kv_transfer_config=offload)) is None
 
 
+@pytest.mark.parametrize("value", ["fp16", "bf16"])
+def test_the_kda_state_switch_leaves_mono_on(native, monkeypatch, value):
+    """ATOM_GDN_SSM_DTYPE sets the Kimi / GLM KDA state pool; Qwen3.8's pool (and
+    Mono's state loads / stores) follow mamba_ssm_dtype, so the switch refuses nothing.
+    """
+    monkeypatch.setenv("ATOM_GDN_SSM_DTYPE", value)
+    assert mono_config.config_refusal(_atom_config()) is None
+
+
 @pytest.mark.parametrize(
     "name", ["LMCache_Offload", "LMCacheOffloadConnector", "LMCacheConnectorV1"]
 )
@@ -168,7 +177,6 @@ def test_a_compute_partition_is_refused(native, monkeypatch):
     [
         ("ATOM_MONO_ENABLE", "0", "ATOM_MONO_ENABLE"),
         ("ATOM_REPLAYSSM_CACHE_LEN", "128", "ATOM_REPLAYSSM_CACHE_LEN"),
-        ("ATOM_GDN_SSM_DTYPE", "fp16", "ATOM_GDN_SSM_DTYPE"),
         ("ATOM_QSA_DRAFT_KV_BF16", "0", "draft caches"),
     ],
 )
@@ -498,27 +506,6 @@ def test_the_gdn_state_dtypes_mono_serves(native, ssm, refused):
         assert why is None
 
 
-def _config_json(ssm):
-    """A Qwen3.8-Flash-Next ``config.json`` text config with GDN state ``ssm``."""
-    from atom.models.qwen38.mono.kernels import geometry as geo
-
-    g = geo.G
-    cfg = {key: getattr(g, name) for key, name in geo._FIXED.items()}
-    cfg.update(geo._REQUIRED)
-    cfg.update(
-        num_hidden_layers=g.layers,
-        num_experts=g.experts,
-        layer_types=list(g.layer_types),
-        ple_layer_ids=[i + 1 for i in g.ple_layers],
-        rope_parameters={
-            "partial_rotary_factor": g.rotary_dim / g.head_dim,
-            "rope_theta": g.rope_theta,
-        },
-        mamba_ssm_dtype=ssm,
-    )
-    return cfg
-
-
 @pytest.mark.parametrize(
     "in_file,served,want",
     [
@@ -529,18 +516,12 @@ def _config_json(ssm):
 )
 def test_geometry_takes_the_served_gdn_state_dtype(in_file, served, want):
     """The state pool ATOM allocates (an --hf-overrides dtype wins over the file's)
-    sets the GDN core's state loads, stores and slot size."""
+    is the GDN geometry's state dtype (the GDN core's slot size and state loads /
+    stores follow it: tests/compile_only/test_qwen38_mono_gdn_plan.py)."""
     from atom.models.qwen38.mono.kernels.geometry import geometry
 
     geo = geometry(_config_json(in_file), served)
     assert geo.gdn.state_dtype == want
-    # GDNPlan's module imports FlyDSL, which the CPU lane does not install.
-    pytest.importorskip("flydsl")
-    from atom.models.qwen38.mono.kernels.blocks.gdn import GDNPlan
-
-    plan = GDNPlan(batch=1, spec=4, splits=1, geo=geo.gdn, ba_k=2560, replay=16)
-    assert plan.state_bf16 == (want == torch.bfloat16)
-    assert plan.slot_nbytes == 48 * 128 * 128 * want.itemsize
 
 
 def test_geometry_refuses_another_gdn_state_dtype():

@@ -179,10 +179,6 @@ def _switch_checks() -> list[tuple[bool, str]]:
             f"ATOM_REPLAYSSM_CACHE_LEN={envs.ATOM_REPLAYSSM_CACHE_LEN} (Mono replays up to {REPLAY_MAX} records)",
         ),
         (
-            envs.ATOM_GDN_SSM_DTYPE == "fp32",
-            f"ATOM_GDN_SSM_DTYPE={envs.ATOM_GDN_SSM_DTYPE} (Mono keeps an fp32 GDN state)",
-        ),
-        (
             envs.ATOM_QSA_DRAFT_KV_BF16,
             "the MTP draft caches must stay BF16 (ATOM_QSA_DRAFT_KV_BF16=1)",
         ),
