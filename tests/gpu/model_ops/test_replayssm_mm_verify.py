@@ -150,14 +150,11 @@ def test_mm_route_runs_one_or_two_sequences_on_the_serial_kernel(n, cursors, lau
 
 @pytest.mark.parametrize(
     "change",
-    ["window5", "headwise_beta", "bf16_ckpt", "fp16_records", "fp32_records"],
+    ["window5", "bf16_ckpt", "fp16_records", "fp32_records"],
 )
 def test_unmeasured_shapes_resolve_off_mm_and_run_serial(change, launches):
     # the shapes valar-cop asked about, through the resolver into the real entry
     state, inputs = _step(4, [0, 1, 2, 3], window=5 if change == "window5" else 4)
-    headwise = change == "headwise_beta"
-    if headwise:
-        inputs["beta"] = inputs["beta"][..., None].expand(-1, -1, -1, D).contiguous()
     if change == "bf16_ckpt":
         state["ckpt"] = state["ckpt"].to(torch.bfloat16)
     if change.endswith("_records"):
@@ -175,7 +172,6 @@ def test_unmeasured_shapes_resolve_off_mm_and_run_serial(change, launches):
         ckpt_dtype=state["ckpt"].dtype,
         record_dtype=state["buf_k"].dtype,
         cache_len=CAP,
-        headwise_beta=headwise,
     )
     assert route == "auto"
     _run(state, inputs, route)

@@ -145,7 +145,6 @@ _MM_SHAPE = {
     "record_dtype": torch.bfloat16,
     "cache_len": 16,
     "is_kda": False,
-    "headwise_beta": False,
 }
 
 
@@ -174,7 +173,6 @@ def test_auto_stays_auto_on_other_architectures(replay, monkeypatch, gfx):
     "change",
     [
         {"is_kda": True},
-        {"headwise_beta": True},
         {"max_query_len": 1},
         {"max_query_len": 2},
         {"max_query_len": 3},

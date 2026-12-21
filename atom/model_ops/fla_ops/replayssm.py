@@ -1691,7 +1691,6 @@ def _mm_verify_fits(
     record_dtype: torch.dtype,
     cache_len: int,
     is_kda: bool,
-    headwise_beta: bool,
 ) -> bool:
     """Whether the "mm" verify (`_replayssm_mm3_fwd_kernel`) takes this layer.
 
@@ -1701,10 +1700,14 @@ def _mm_verify_fits(
     products split only the fp32 side) and the default 16-record ring (the
     kernel's record tile is sized from it).  (I + A)^-1 = (I - A)(I + A^2) is
     exact only up to 4 tokens.
+
+    Precondition, not checked here: ``beta`` is one scalar per head, shape
+    ``[T, HV]`` (``beta.ndim != v.ndim``); the kernel has no per-channel
+    (``IS_BETA_HEADWISE``) path.  Every ATOM GDN layer passes that form, from
+    `fused_gdn_gating`, and the route is fixed before any beta is seen.
     """
     return (
         not is_kda
-        and not headwise_beta
         and max_query_len == 4
         and num_v_heads == 48
         and head_k_dim == 128
@@ -1727,7 +1730,6 @@ def resolve_replayssm_route(
     record_dtype: torch.dtype,
     cache_len: int,
     is_kda: bool = False,
-    headwise_beta: bool = False,
     auto_mm: bool = True,
 ) -> str:
     """The ``route`` a layer passes to `replayssm_gated_delta_rule`, decided
@@ -1754,7 +1756,6 @@ def resolve_replayssm_route(
         record_dtype,
         cache_len,
         is_kda,
-        headwise_beta,
     )
     if route == "mm":
         if not fits:
