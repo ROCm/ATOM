@@ -450,6 +450,57 @@ def stage(conn, stages):
         conn.note_state_stages(stages)
 
 
+@pytest.mark.parametrize("backend", [None, "rdma", "XGMI"])
+def test_moriio_backend_selection(backend):
+    group = types.SimpleNamespace(rank_in_group=0, world_size=1)
+    wrapper = mock.MagicMock()
+    backends = types.SimpleNamespace(RDMA=object(), XGMI=object())
+    rdma_config = mock.MagicMock()
+    options = {} if backend is None else {"moriio_backend": backend}
+    config = types.SimpleNamespace(kv_transfer_config=options, kv_cache_block_size=16)
+    with mock.patch.multiple(
+        moriio,
+        create=True,
+        get_tp_group=lambda: group,
+        get_dp_group=lambda: group,
+        get_ip=lambda: "127.0.0.1",
+        MoRIIOWrapper=lambda moriio_engine: wrapper,
+        BackendType=backends,
+        IOEngine=mock.MagicMock(),
+        IOEngineConfig=mock.MagicMock(),
+        RdmaBackendConfig=rdma_config,
+        PollCqMode=mock.MagicMock(),
+    ):
+        conn = moriio.MoRIIOConnector(config)
+    try:
+        if backend == "XGMI":
+            wrapper.set_backend_type.assert_called_once_with(backends.XGMI)
+            rdma_config.assert_not_called()
+        else:
+            wrapper.set_backend_type.assert_called_once_with(
+                backends.RDMA, rdma_config.return_value
+            )
+    finally:
+        conn._handshake_executor.shutdown(wait=True)
+        conn.zmq_context.term()
+
+
+@pytest.mark.parametrize("backend", ["tcp", "", None, 1])
+def test_moriio_backend_invalid_fails_before_engine_creation(backend):
+    group = types.SimpleNamespace(rank_in_group=0, world_size=1)
+    config = types.SimpleNamespace(kv_transfer_config={"moriio_backend": backend})
+    with mock.patch.multiple(
+        moriio,
+        create=True,
+        get_tp_group=lambda: group,
+        get_dp_group=lambda: group,
+        IOEngine=mock.MagicMock(),
+    ):
+        with pytest.raises(ValueError, match="moriio_backend"):
+            moriio.MoRIIOConnector(config)
+        moriio.IOEngine.assert_not_called()
+
+
 def registered_worker(transfer_slots: int, *, live: int = 6):
     """The worker connector from its own `__init__` (RDMA engine, process groups
     and address faked), after `register_kv_caches` of one KDA layer holding

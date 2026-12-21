@@ -2,8 +2,8 @@
 
 Prefill/Decode (P/D) disaggregation runs the prefill and decode phases on
 separate GPU instances. The prefill node computes KV caches and transfers
-them to the decode node via RDMA, so the decode node can skip prefill
-entirely and start generating tokens immediately.
+them to the decode node via RDMA by default, or XGMI on supported same-host
+deployments, so decode can skip prefill and start generating tokens.
 
 Routing between clients and the P/D instances is handled by **atomesh**, a
 lightweight Rust router.
@@ -179,6 +179,21 @@ curl -s http://<ROUTER_IP>:8000/v1/completions \
 | `MORI_RDMA_SL` | RDMA Service Level (must match PFC no-drop priority) | `3` |
 | `MORI_RDMA_TC` | RDMA Traffic Class (DSCP × 4) | `104` |
 | `MORI_RDMA_DEVICES` | Restrict to specific RDMA device(s) | `rdma5` or `rdma0,rdma5` |
+
+## MoRI-IO Backend Selection
+
+The MoRI-IO connector defaults to RDMA. For a same-host deployment, the
+experimental XGMI backend can instead be selected on **both** prefill and
+decode by adding `"moriio_backend":"xgmi"` to `--kv-transfer-config`:
+
+```bash
+--kv-transfer-config '{"kv_role":"kv_producer","kv_connector":"moriio","moriio_backend":"xgmi","http_port":8010,"handshake_port":6301}'
+```
+
+Use `kv_consumer` and the decode node's own HTTP and handshake ports on the
+decode side. XGMI requires suitable same-host GPU peer access; validate KV and
+per-request state transfer for the model and environment before relying on it.
+RDMA tuning parameters below apply only to the default RDMA backend.
 
 ## RDMA Backend Tuning (`kv-transfer-config`)
 

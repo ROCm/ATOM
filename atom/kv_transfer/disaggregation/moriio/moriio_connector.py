@@ -4,8 +4,8 @@
 """
 Worker-side and scheduler-side KV cache connectors for disaggregated P/D.
 
-Uses RDMA-based zero-copy transfers via the MoRIIO library for efficient
-KV cache migration between producer (prefill) and consumer (decode) nodes.
+Uses the MoRIIO library for KV cache migration between producer (prefill)
+and consumer (decode) nodes, via RDMA or same-host XGMI.
 """
 
 from __future__ import annotations
@@ -133,14 +133,14 @@ class MoRIIOConnector(KVConnectorBase):
     Each tensor-parallel worker instantiates one ``MoRIIOConnector``.  It is
     responsible for:
 
-    1. Registering local KV cache tensors for RDMA access.
+    1. Registering local KV cache tensors with the transfer backend.
     2. Performing handshakes with remote engines to exchange memory metadata.
     3. Moving KV cache blocks from the producer to the consumer, in one of two
        modes chosen by the consumer's ``moriio_mode``:
 
-       - ``read`` (default): the consumer pulls the KV with RDMA reads.
+       - ``read`` (default): the consumer pulls the KV with reads.
        - ``write``: the consumer sends the producer its block ids and the
-         producer pushes the KV with RDMA writes, then reports back.
+         producer pushes the KV with writes, then reports back.
 
     4. Tracking transfer completion and notifying the peer when done.
     5. Periodically pinging the proxy for service discovery.
@@ -153,6 +153,12 @@ class MoRIIOConnector(KVConnectorBase):
         self.dp_size = get_dp_group().world_size
 
         kv_transfer_config = config.kv_transfer_config
+        backend = kv_transfer_config.get("moriio_backend", "rdma")
+        if not isinstance(backend, str) or backend.lower() not in ("rdma", "xgmi"):
+            raise ValueError(
+                f"moriio_backend must be 'rdma' or 'xgmi', got {backend!r}"
+            )
+        self.backend = backend.lower()
         self.local_ip = get_ip()
 
         self.is_producer = (
@@ -192,7 +198,7 @@ class MoRIIOConnector(KVConnectorBase):
         self.remote_moriio_metadata: dict[EngineId, MoRIIOAgentMetadata] = {}
         self.kv_caches_base_addr: dict[EngineId, list[int]] = {}
 
-        # RDMA engine and wrapper. The key is unique per process: MoRI keeps
+        # The key is unique per process: MoRI keeps
         # the queue pairs it built for a key, so a peer restarted under the
         # same key could not be reached again.
         self.moriio_engine = IOEngine(
@@ -202,32 +208,36 @@ class MoRIIOConnector(KVConnectorBase):
         )
         self.moriio_wrapper = MoRIIOWrapper(moriio_engine=self.moriio_engine)
 
-        qp_per_transfer = kv_transfer_config.get("qp_per_transfer", 4)
-        post_batch_size = kv_transfer_config.get("post_batch_size", -1)
-        num_worker_threads = kv_transfer_config.get("num_worker_threads", 4)
-        poll_mode = PollCqMode.POLLING
-        enable_notification = kv_transfer_config.get("enable_notification", False)
+        if self.backend == "xgmi":
+            logger.info("MoRIIO backend: XGMI, transfer_mode=%s", self.transfer_mode)
+            self.moriio_wrapper.set_backend_type(BackendType.XGMI)
+        else:
+            qp_per_transfer = kv_transfer_config.get("qp_per_transfer", 4)
+            post_batch_size = kv_transfer_config.get("post_batch_size", -1)
+            num_worker_threads = kv_transfer_config.get("num_worker_threads", 4)
+            poll_mode = PollCqMode.POLLING
+            enable_notification = kv_transfer_config.get("enable_notification", False)
 
-        rdma_cfg = RdmaBackendConfig(
-            qp_per_transfer,
-            post_batch_size,
-            num_worker_threads,
-            poll_mode,
-            enable_notification,
-        )
-        rdma_cfg.max_send_wr = kv_transfer_config.get("max_send_wr", 0)
-        rdma_cfg.max_cqe_num = kv_transfer_config.get("max_cqe_num", 0)
-        rdma_cfg.max_msg_sge = kv_transfer_config.get("max_msg_sge", 0)
-        logger.info(
-            "RdmaBackendConfig: qp_per_transfer=%d, workers=%d, "
-            "poll_mode=%s, notification=%s, transfer_mode=%s",
-            qp_per_transfer,
-            num_worker_threads,
-            poll_mode.name,
-            enable_notification,
-            self.transfer_mode,
-        )
-        self.moriio_wrapper.set_backend_type(BackendType.RDMA, rdma_cfg)
+            rdma_cfg = RdmaBackendConfig(
+                qp_per_transfer,
+                post_batch_size,
+                num_worker_threads,
+                poll_mode,
+                enable_notification,
+            )
+            rdma_cfg.max_send_wr = kv_transfer_config.get("max_send_wr", 0)
+            rdma_cfg.max_cqe_num = kv_transfer_config.get("max_cqe_num", 0)
+            rdma_cfg.max_msg_sge = kv_transfer_config.get("max_msg_sge", 0)
+            logger.info(
+                "RdmaBackendConfig: qp_per_transfer=%d, workers=%d, "
+                "poll_mode=%s, notification=%s, transfer_mode=%s",
+                qp_per_transfer,
+                num_worker_threads,
+                poll_mode.name,
+                enable_notification,
+                self.transfer_mode,
+            )
+            self.moriio_wrapper.set_backend_type(BackendType.RDMA, rdma_cfg)
 
         # Per-layer local metadata (populated in register_kv_caches)
         self.layer_name_to_local_kv_cache_metadata: dict[str, list[bytes]] = {}
@@ -410,7 +420,7 @@ class MoRIIOConnector(KVConnectorBase):
             self.layer_name_to_local_kv_cache_metadata[layer_name] = meta_list
 
         logger.info(
-            "RDMA chunked registration: %d K chunks + %d V chunks, " "%d blocks/chunk",
+            "MoRIIO chunked registration: %d K chunks + %d V chunks, " "%d blocks/chunk",
             self.num_k_chunks,
             len(meta_list) - self.num_k_chunks,
             self.blocks_per_chunk,
@@ -424,7 +434,7 @@ class MoRIIOConnector(KVConnectorBase):
                     "tensors; use moriio_mode=write"
                 )
             logger.info(
-                "Registered %d per-request state tensors for RDMA: %d slots, "
+                "Registered %d per-request state tensors with MoRIIO: %d slots, "
                 "%d bytes per slot",
                 len(self._state_tensors),
                 self._num_state_slots,
