@@ -116,6 +116,19 @@ def test_merge_takes_only_the_fp8_table(checkpoints):
     assert config["text_config"]["ple_embedding_dtype"] == "float8_e4m3fn"
 
 
+def test_merge_copies_when_it_cannot_link(checkpoints, monkeypatch):
+    base, src, out, other, _ = checkpoints
+
+    def cross_device(src_path, dst_path):
+        raise OSError("Invalid cross-device link")
+
+    monkeypatch.setattr(tool.os, "link", cross_device)
+    tool.merge(str(base), str(src), str(out))
+    assert not os.path.samefile(out / "c.safetensors", base / "c.safetensors")
+    assert torch.equal(_load(out)["mtp.fc.weight"], other["mtp.fc.weight"])
+    assert (out / "tokenizer.json").read_text() == "{}"
+
+
 def test_merge_refuses_a_non_empty_output_directory(checkpoints):
     base, src, out, _, _ = checkpoints
     out.mkdir()
