@@ -31,6 +31,8 @@ use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
 use crate::observability::events::{Event, RequestPDSentEvent};
+use crate::observability::metrics::metrics_labels::{WORKER_DECODE, WORKER_PREFILL};
+use crate::observability::route_trace::record_dispatch;
 use crate::policies::LateDecodeBinder;
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
 use crate::routers::grpc::engine::DispatchContext;
@@ -247,6 +249,8 @@ impl AtomPairs {
             decode_url: decode.url(),
         }
         .emit();
+        record_dispatch(WORKER_PREFILL, &prefill);
+        record_dispatch(WORKER_DECODE, decode);
         let opened = self
             .run(calls, &prefill, decode, payload, ctx, prefill_load, &mut decode_load)
             .await
