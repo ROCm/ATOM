@@ -41,6 +41,7 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_compressed_slots,
     qsa_draft_decode_metadata,
 )
+from atom.model_ops.qwen4_exp.qsa_attention import records_token_graphs
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_DRAFT_ROWS,
     QSA_ROWS,
@@ -304,14 +305,9 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill recording, whose regions serve a prefill alone; under TP the
         model's sequence-parallel split (`ATOM_QWEN4_EXP_SP_MIN_TOKENS`) and
         the QSA row sharding are decided by the row count, which the bucket
-        changes; SP and PCP shard the rows the regions count."""
-        config = self.model_runner.config
-        return (
-            config.parallel_config.data_parallel_size == 1
-            and config.tensor_parallel_size == 1
-            and config.sequence_parallel_size == 1
-            and config.prefill_context_parallel_size == 1
-        )
+        changes; SP and PCP shard the rows the regions count. The layers
+        read the same predicate at load (`records_token_graphs`)."""
+        return records_token_graphs(self.model_runner.config)
 
     def build_for_token_graph_capture(self, tokens: int):
         """The base's request-less prefill of ``tokens`` rows for recording

@@ -82,6 +82,22 @@ from atom.utils.region_graph import eager_region, on_scheduled_rows, takes_regio
 logger = logging.getLogger(__name__)
 
 
+def records_token_graphs(atom_config) -> bool:
+    """Whether this deployment records prefill token graphs: one rank of one
+    (DP, TP, SP and PCP 1) on ATOM's own runner, not a plugin host's
+    (`Qwen4ExpMetadataBuilder.supports_token_graph` says why). The QSA and
+    PLE layers bind it at load: where it is False nothing ever records or
+    pads, so they call their host-data work directly, as main did, without
+    asking `takes_region` per forward."""
+    return (
+        not is_plugin_mode()
+        and atom_config.parallel_config.data_parallel_size == 1
+        and atom_config.tensor_parallel_size == 1
+        and atom_config.sequence_parallel_size == 1
+        and atom_config.prefill_context_parallel_size == 1
+    )
+
+
 def qsa_rank_heads(
     num_attention_heads: int, num_key_value_heads: int, tp_size: int
 ) -> tuple[int, int]:
@@ -499,6 +515,9 @@ class Qwen4ExpAttention(nn.Module):
             if self.qsa_row_space == QSA_ROWS:
                 self.kv_format, self.index_format = formats
         self.profile_block_size = getattr(atom_config, "kv_cache_block_size", 64)
+        # False where nothing can record or pad: `forward` then calls the core
+        # directly, as main did (`records_token_graphs`).
+        self.may_take_region = records_token_graphs(atom_config)
 
     def bind_caches(
         self,
@@ -682,7 +701,7 @@ class Qwen4ExpAttention(nn.Module):
             k.view(num_tokens, self.num_kv_heads, self.head_dim),
         )
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        if not takes_region(num_tokens):
+        if not (self.may_take_region and takes_region(num_tokens)):
             # Nothing records and every row is scheduled: the region and the
             # row cut would only call `_core_rows` on these tensors.
             attn_out = self._core_rows(

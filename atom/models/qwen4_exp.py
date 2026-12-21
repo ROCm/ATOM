@@ -44,6 +44,7 @@ from atom.model_ops.qwen4_exp.ple_layer import Qwen4ExpPLELayer
 from atom.model_ops.qwen4_exp.qsa_attention import (
     Qwen4ExpAttention,
     live_ple_delta,
+    records_token_graphs,
 )
 from atom.model_ops.qwen4_exp.sp_sdma import (
     PendingReduceScatter,
@@ -916,6 +917,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.ple",
             )
+        # False where nothing can record or pad: `_apply_ple` then runs the
+        # stateful PLE directly, as main did (`records_token_graphs`).
+        self.may_take_region = records_token_graphs(atom_config)
 
         hc_kwargs = {
             "hidden_size": config.hidden_size,
@@ -1039,7 +1043,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return None
 
     def _apply_ple(self, hidden_states, input_ids):
-        if not takes_region(hidden_states.shape[0]):
+        if not (self.may_take_region and takes_region(hidden_states.shape[0])):
             # Nothing records and every row is scheduled: the stateful PLE
             # on these tensors, as `_ple_region` would run it.
             ple_metadata = get_forward_context().attn_metadata.ple_metadata

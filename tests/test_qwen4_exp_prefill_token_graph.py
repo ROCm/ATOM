@@ -9,11 +9,9 @@ on a prefill padded to a bucket, against the same prefill unpadded.
 
 The builder and the layers are made with ``__new__`` or stand-ins holding only
 what each method reads, so no device is needed: on a host without a usable
-AITER (the CPU job) every test runs against its stand-ins. The model module
-needs the GPU stack, so its pieces are read from source."""
+AITER (the CPU job) every test runs against its stand-ins."""
 
-import ast
-from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +28,7 @@ def m():
         yield SimpleNamespace(
             qsa=load("atom.model_ops.qwen4_exp.qsa_attention"),
             attn=load("atom.model_ops.attentions.qwen4_exp_attn"),
+            model=load("atom.models.qwen4_exp"),
             rg=load("atom.utils.region_graph"),
         )
 
@@ -37,17 +36,38 @@ def m():
 # ---------------------------------------------------------------- builder --
 
 
-def _builder(m, dp=1, tp=1, sp=1, pcp=1, mrope=False):
+def _config(dp=1, tp=1, sp=1, pcp=1):
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=dp),
+        tensor_parallel_size=tp,
+        sequence_parallel_size=sp,
+        prefill_context_parallel_size=pcp,
+        max_num_batched_tokens=BUDGET,
+    )
+
+
+# Each deployment and whether it records prefill token graphs.
+DEPLOYMENTS = [
+    ({}, True),
+    ({"dp": 2}, False),
+    ({"tp": 2}, False),
+    ({"sp": 2}, False),
+    ({"pcp": 2}, False),
+    ({"plugin": True}, False),
+]
+
+
+def _deploy(monkeypatch, m, plugin=False, **sizes):
+    """The config of ``sizes``, under a plugin host when ``plugin``."""
+    monkeypatch.setattr(m.qsa, "is_plugin_mode", lambda: plugin)
+    return _config(**sizes)
+
+
+def _builder(m, config=None, mrope=False):
     cls = m.attn.Qwen4ExpMetadataBuilder
     builder = cls.__new__(cls)
     runner = SimpleNamespace(
-        config=SimpleNamespace(
-            parallel_config=SimpleNamespace(data_parallel_size=dp),
-            tensor_parallel_size=tp,
-            sequence_parallel_size=sp,
-            prefill_context_parallel_size=pcp,
-            max_num_batched_tokens=BUDGET,
-        ),
+        config=config or _config(),
         forward_vars={
             "positions": SimpleNamespace(gpu=torch.arange(1, BUDGET + 1)),
             "input_ids": SimpleNamespace(gpu=torch.arange(1, BUDGET + 1)),
@@ -62,18 +82,13 @@ def _builder(m, dp=1, tp=1, sp=1, pcp=1, mrope=False):
     return builder
 
 
-@pytest.mark.parametrize(
-    "deployment, enabled",
-    [
-        ({}, True),
-        ({"dp": 2}, False),
-        ({"tp": 2}, False),
-        ({"sp": 2}, False),
-        ({"pcp": 2}, False),
-    ],
-)
-def test_token_graphs_are_recorded_on_one_rank_of_one(m, deployment, enabled):
-    assert _builder(m, **deployment).supports_token_graph is enabled
+@pytest.mark.parametrize("deployment, enabled", DEPLOYMENTS)
+def test_token_graphs_are_recorded_on_one_rank_of_one(
+    monkeypatch, m, deployment, enabled
+):
+    config = _deploy(monkeypatch, m, **deployment)
+    assert m.qsa.records_token_graphs(config) is enabled
+    assert _builder(m, config).supports_token_graph is enabled
 
 
 @pytest.mark.parametrize("tokens", [1, 256, BUDGET])
@@ -119,10 +134,11 @@ def test_a_bucket_outside_the_token_budget_is_refused(m, tokens):
 
 def _step(monkeypatch, m, context, **metadata):
     """Make the forward context a step of ``context`` (a namespace or None)
-    with ``metadata`` as its attention metadata, for the QSA module and for
-    the shared scheduled-rows helper alike."""
+    with ``metadata`` as its attention metadata, for the QSA and model
+    modules and for the shared scheduled-rows helper alike."""
     step = SimpleNamespace(attn_metadata=SimpleNamespace(**metadata), context=context)
     monkeypatch.setattr(m.qsa, "get_forward_context", lambda: step)
+    monkeypatch.setattr(m.model, "get_forward_context", lambda: step)
     monkeypatch.setattr(m.rg.forward_context, "get_forward_context", lambda: step)
 
 
@@ -280,22 +296,6 @@ def test_an_unpadded_forward_hands_the_qsa_core_every_row(monkeypatch, m):
 # -------------------------------------------------------------------- PLE --
 
 
-_MODEL = Path(__file__).parents[1] / "atom/models/qwen4_exp.py"
-
-
-def _model_source(*names):
-    """The model module's definitions -- functions, classes and methods --
-    by name, parsed from its source, as it needs the GPU stack to import."""
-    tree = ast.parse(_MODEL.read_text())
-    found = {}
-    defs = (ast.FunctionDef, ast.ClassDef)
-    for node in ast.walk(tree):
-        if isinstance(node, defs) and node.name in names and node.name not in found:
-            found[node.name] = node
-    assert set(found) == set(names)
-    return [found[n] for n in names]
-
-
 class _RecordingPle:
     """A PLE whose stateful path is a per-row function of its inputs."""
 
@@ -351,8 +351,10 @@ class _ForwardLayer:
     q_size, kv_size = H * D, D
     rotary_emb = None
 
-    def __init__(self):
+    def __init__(self, may_take_region=True):
+        self.may_take_region = may_take_region
         self.cores = []
+        self.direct = []
 
     def qkv_proj(self, hidden_states):
         rows = hidden_states.shape[0]
@@ -377,18 +379,10 @@ class _ForwardLayer:
         return torch.ones_like(query)
 
 
-@pytest.mark.parametrize("rows", [None, "shard"])
-@pytest.mark.parametrize("step", ["eager", "padded", "recording"])
-def test_the_qsa_forward_takes_the_eager_region_only_when_it_must(
-    monkeypatch, m, rows, step
-):
-    """A forward that records nothing and pads nothing (every TP/DP/SP/PCP
-    > 1 prefill, a TP1 prefill above the largest bucket, an eager decode)
-    calls `_core_rows` directly, as main did. A recording, or a prefill
-    padded to a bucket, hands `_core` its query, key and value: through
-    `_qsa_core_region` (a token graph's break) on an unsharded forward,
-    directly on a sequence-parallel one, whose sharding the region does not
-    take."""
+def _qsa_forward_step(monkeypatch, m, step):
+    """A ``step`` ("eager", "padded" or "recording") prefill of 8 rows with
+    an 8-row bucket recorded, the QSA forward's kernels as identities and
+    `_qsa_core_region` a spy; returns the spy's calls."""
     monkeypatch.setattr(m.qsa, "qsa_apply_mrope", lambda rope, pos, q, k: (q, k))
     monkeypatch.setattr(m.qsa, "is_per_token_fp8_linear", lambda proj: False)
     monkeypatch.setattr(m.qsa, "sigmoid_mul", lambda x, gate: x)
@@ -402,8 +396,33 @@ def test_the_qsa_forward_takes_the_eager_region_only_when_it_must(
         return layer._core(*args)
 
     monkeypatch.setattr(m.qsa, "_qsa_core_region", spy)
+    return regions
+
+
+def _no_takes_region(monkeypatch, *modules):
+    """Fail the test if a layer bound off token graphs asks `takes_region`."""
+
+    def asked(rows):
+        raise AssertionError("takes_region read on a layer that cannot record")
+
+    for module in modules:
+        monkeypatch.setattr(module, "takes_region", asked)
+
+
+@pytest.mark.parametrize("rows", [None, "shard"])
+@pytest.mark.parametrize("step", ["eager", "padded", "recording"])
+def test_the_qsa_forward_takes_the_eager_region_only_when_it_must(
+    monkeypatch, m, rows, step
+):
+    """A forward that records nothing and pads nothing (a TP1 prefill above
+    the largest bucket or within it unpadded, an eager decode) calls
+    `_core_rows` directly, as main did. A recording, or a prefill padded to
+    a bucket, hands `_core` its query, key and value: through
+    `_qsa_core_region` (a token graph's break) on an unsharded forward,
+    directly on a sequence-parallel one, whose sharding the region does not
+    take."""
+    regions = _qsa_forward_step(monkeypatch, m, step)
     layer = _ForwardLayer()
-    layer.direct = []
     hidden, positions = torch.randn(8, 2 * D), torch.arange(8)
     out = m.qsa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)
 
@@ -435,48 +454,237 @@ def test_the_direct_qsa_core_matches_the_region_path_bit_for_bit(monkeypatch, m)
     assert torch.equal(out_direct, out_region)
 
 
+@pytest.mark.parametrize("rows", [None, "shard"])
+@pytest.mark.parametrize("step", ["eager", "padded", "recording"])
+def test_a_qsa_layer_that_cannot_record_calls_its_core_directly(
+    monkeypatch, m, rows, step
+):
+    """Bound off token graphs at load (TP, DP, SP or PCP > 1, a plugin
+    host), the forward calls `_core_rows` without asking `takes_region`,
+    whatever the step."""
+    regions = _qsa_forward_step(monkeypatch, m, step)
+    _no_takes_region(monkeypatch, m.qsa)
+    layer = _ForwardLayer(may_take_region=False)
+    hidden, positions = torch.randn(8, 2 * D), torch.arange(8)
+    out = m.qsa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)
+
+    assert not regions and not layer.cores
+    (core,) = layer.direct
+    assert core[5] == rows and core[3] is hidden and core[4] is positions
+    assert torch.equal(out, torch.ones(8, H * D))
+
+
+# ---------------------------------------------------------- PLE forward --
+
+
+def _ple_layer(m, may_take_region=True):
+    """A decoder layer holding a recording PLE, with the real `_ple_delta`."""
+    layer = SimpleNamespace(may_take_region=may_take_region, ple=_RecordingPle())
+    layer._ple_delta = lambda hidden_states, input_ids: (
+        m.model.Qwen4ExpDecoderLayer._ple_delta(layer, hidden_states, input_ids)
+    )
+    return layer
+
+
+def _ple_step(monkeypatch, m, step):
+    """A ``step`` ("eager", "padded" or "recording") prefill of 8 rows with
+    PLE metadata and an 8-row bucket recorded, and `_ple_region` wrapped in
+    a spy; returns the metadata and the spy's calls."""
+    metadata = object()
+    live = 5 if step == "padded" else 8
+    _step(monkeypatch, m, _prefill(live), ple_metadata=metadata)
+    _buckets(monkeypatch, m, (8,))
+    monkeypatch.setattr(m.rg, "_recordings", int(step == "recording"))
+    regions = []
+    region = m.model._ple_region
+
+    def spy(layer, *args):
+        regions.append(args)
+        return region(layer, *args)
+
+    monkeypatch.setattr(m.model, "_ple_region", spy)
+    return metadata, regions
+
+
+@pytest.mark.parametrize("step", ["eager", "padded", "recording"])
+def test_the_decoder_layer_adds_the_ple_through_its_region_only_when_it_must(
+    monkeypatch, m, step
+):
+    """`_apply_ple` on an unpadded eager step calls `forward_with_state`
+    directly on its tensors, as main did; a recording or a padded prefill
+    adds `_ple_region`, whose `_ple_delta` runs the scheduled rows
+    (`live_ple_delta`) and leaves the pad rows as they were."""
+    metadata, regions = _ple_step(monkeypatch, m, step)
+    layer = _ple_layer(m)
+    hidden, ids = torch.randn(8, 2 * D), torch.arange(8)
+    out = m.model.Qwen4ExpDecoderLayer._apply_ple(layer, hidden, ids)
+
+    ((rows_hidden, rows_ids, seen),) = layer.ple.calls
+    assert seen is metadata
+    live = 5 if step == "padded" else 8
+    assert len(regions) == (step != "eager")
+    if live == 8:
+        assert rows_hidden is hidden and rows_ids is ids
+    else:
+        assert rows_hidden.shape[0] == rows_ids.shape[0] == live
+    expected = hidden.clone()
+    expected[:live] += hidden[:live] * 3 + ids[:live].reshape(-1, 1)
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.parametrize("step", ["eager", "padded", "recording"])
+def test_a_decoder_layer_that_cannot_record_runs_the_ple_directly(monkeypatch, m, step):
+    """Bound off token graphs at load, `_apply_ple` runs `forward_with_state`
+    on its tensors without asking `takes_region`, whatever the step."""
+    metadata, regions = _ple_step(monkeypatch, m, step)
+    _no_takes_region(monkeypatch, m.model)
+    layer = _ple_layer(m, may_take_region=False)
+    hidden, ids = torch.randn(8, 2 * D), torch.arange(8)
+    out = m.model.Qwen4ExpDecoderLayer._apply_ple(layer, hidden, ids)
+
+    assert not regions
+    ((rows_hidden, rows_ids, seen),) = layer.ple.calls
+    assert rows_hidden is hidden and rows_ids is ids and seen is metadata
+    torch.testing.assert_close(out, hidden * 4 + ids.reshape(-1, 1))
+
+
+class _ProfilingPle:
+    """A PLE whose stateless path records the request starts and n-gram
+    context it is handed; its stateful path must not run."""
+
+    short_conv_dilation = 3
+    ple_embedding = SimpleNamespace(eos_token_id=7)
+    forward_with_state = None
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, hidden_states, input_ids, starts, context):
+        self.calls.append((starts.tolist(), context.tolist()))
+        return torch.ones_like(hidden_states)
+
+
+@pytest.mark.parametrize("may_take_region", [True, False])
+def test_a_forward_without_ple_metadata_runs_the_profiling_ple(
+    monkeypatch, m, may_take_region
+):
+    """A profiling or capture forward has no PLE metadata: the stateless PLE
+    over every row, added to the hidden states."""
+    _step(monkeypatch, m, _prefill(0), ple_metadata=None)
+    _buckets(monkeypatch, m, (8,))
+    monkeypatch.setattr(m.rg, "_recordings", 0)
+    layer = _ple_layer(m, may_take_region)
+    layer.ple = _ProfilingPle()
+    hidden, ids = torch.randn(8, 2 * D), torch.arange(8)
+    out = m.model.Qwen4ExpDecoderLayer._apply_ple(layer, hidden, ids)
+    assert layer.ple.calls == [([0, 8], [[7, 7]])]
+    torch.testing.assert_close(out, hidden + 1)
+
+
+# --------------------------------------------------------- load binding --
+
+
+def _stand_in(*args, **kwargs):
+    return torch.nn.Identity()
+
+
+@pytest.mark.parametrize("deployment, enabled", DEPLOYMENTS)
+def test_the_qsa_layer_binds_at_load_whether_it_can_record(
+    monkeypatch, m, deployment, enabled
+):
+    config = _deploy(monkeypatch, m, **deployment)
+    for name in (
+        "QKVGParallelLinear",
+        "RowParallelLinear",
+        "GemmaRMSNorm",
+        "DualRMSNorm",
+        "build_qwen4_exp_rope",
+        "Qwen4ExpIndexer",
+    ):
+        monkeypatch.setattr(m.qsa, name, _stand_in)
+    monkeypatch.setattr(m.qsa, "qsa_cache_formats", lambda c: ("bf16", "bf16"))
+    monkeypatch.setattr(
+        sys.modules["aiter.dist.parallel_state"],
+        "get_tensor_model_parallel_world_size",
+        lambda: 1,
+        raising=False,
+    )
+    hf_config = SimpleNamespace(
+        hidden_size=2 * D,
+        num_attention_heads=H,
+        num_key_value_heads=1,
+        head_dim=D,
+        indexer_head_dim=D,
+        rms_norm_eps=1e-6,
+        num_hidden_layers=2,
+    )
+    layer = m.qsa.Qwen4ExpAttention(hf_config, config)
+    assert layer.may_take_region is enabled
+
+
+@pytest.mark.parametrize("deployment, enabled", DEPLOYMENTS)
+def test_the_decoder_layer_binds_at_load_whether_it_can_record(
+    monkeypatch, m, deployment, enabled
+):
+    config = _deploy(monkeypatch, m, **deployment)
+    config.max_num_seqs = 4
+    config.hf_config = SimpleNamespace(
+        ple_layer_ids=[1],
+        hidden_size=2 * D,
+        hc_count=4,
+        hc_lowrank=1,
+        rms_norm_eps=1e-6,
+    )
+    for name in (
+        "Qwen4ExpPLELayer",
+        "Qwen4ExpHyperConnection",
+        "Qwen4ExpLinearAttention",
+        "Qwen4ExpSparseMoeBlock",
+    ):
+        monkeypatch.setattr(m.model, name, _stand_in)
+    monkeypatch.setattr(m.model, "get_tensor_model_parallel_world_size", lambda: 1)
+    layer = m.model.Qwen4ExpDecoderLayer(config, "linear_attention")
+    assert layer.ple is not None
+    assert layer.may_take_region is enabled
+
+
 # ------------------------------------------------------------------ model --
 
 
-def _calls(node):
-    return {ast.unparse(n.func) for n in ast.walk(node) if isinstance(n, ast.Call)}
+class _Recorder:
+    """A recording in progress that runs each eager region it is handed."""
+
+    def __init__(self):
+        self.regions = []
+
+    def eager(self, fn, args, kwargs, side, live):
+        self.regions.append(fn.__name__)
+        return fn(*args, **kwargs)
 
 
-def test_the_decoder_layer_adds_the_ple_through_its_eager_region():
-    """The model module needs the GPU stack to import, so its wiring is read
-    from source: `_apply_ple` adds `_ple_region`, which runs `_ple_delta`,
-    which takes the live rows through `live_ple_delta` (tested above)."""
-    apply, delta, region = _model_source("_apply_ple", "_ple_delta", "_ple_region")
-    assert ast.unparse(apply.body[-1]) == (
-        "return hidden_states + _ple_region(self, hidden_states, input_ids)"
-    )
-    # Off a recording and padding, main's direct stateful call, no region.
-    (direct,) = apply.body[:-1]
-    assert ast.unparse(direct.test) == "not takes_region(hidden_states.shape[0])"
-    assert "self.ple.forward_with_state" in _calls(direct)
-    assert "_ple_region" not in _calls(direct)
-    assert "layer._ple_delta" in _calls(region)
-    assert "live_ple_delta" in _calls(delta)
-    # The live rows' delta is what it returns; only a forward without PLE
-    # metadata falls through to the profiling path.
-    taken, guard = delta.body[1:3]
-    assert ast.unparse(taken) == (
-        "delta = live_ple_delta(self.ple, hidden_states, input_ids)"
-    )
-    assert ast.unparse(guard) == "if delta is not None:\n    return delta"
+def test_the_host_data_work_runs_as_eager_regions(monkeypatch, m):
+    """While a forward records, the QSA core and the PLE delta are handed to
+    the recorder as breaks, which a replay runs again on the live step,
+    rather than captured with the step recorded."""
+    recorder = _Recorder()
+    monkeypatch.setattr(m.rg, "_recorder", lambda: recorder)
+    layer = SimpleNamespace(_core=lambda *a: "core", _ple_delta=lambda *a: "ple")
+    assert m.qsa._qsa_core_region(layer, 1, 2, 3, 4, 5) == "core"
+    assert m.model._ple_region(layer, 1, 2) == "ple"
+    assert recorder.regions == ["_qsa_core_region", "_ple_region"]
 
 
-def test_the_model_records_its_prefill_buckets_apart_from_its_decode_ones():
+def test_the_model_records_its_prefill_buckets_apart_from_its_decode_ones(
+    monkeypatch, m
+):
     """A prefill bucket and a decode one can hold the same token count, and
-    the regions branch on the phase."""
-    (model,) = _model_source("Qwen4ExpModel")
-    assert "token_graph(per_phase=True)" in map(ast.unparse, model.decorator_list)
+    the regions branch on the phase: the model's calls run as token graphs
+    keyed per phase."""
+    seen = []
 
+    def run(owner, forward, args, kwargs, per_phase=False):
+        seen.append(per_phase)
 
-def test_the_host_data_layers_are_eager_regions():
-    regions = _model_source("_ple_region")
-    assert "eager_region()" in map(ast.unparse, regions[0].decorator_list)
-    qsa = Path(__file__).parents[1] / "atom/model_ops/qwen4_exp/qsa_attention.py"
-    tree = ast.parse(qsa.read_text())
-    (core,) = [n for n in tree.body if getattr(n, "name", None) == "_qsa_core_region"]
-    assert "eager_region()" in map(ast.unparse, core.decorator_list)
+    monkeypatch.setattr(m.rg, "_run_token_graph", run)
+    m.model.Qwen4ExpModel.__call__(SimpleNamespace(), "input_ids")
+    assert seen == [True]

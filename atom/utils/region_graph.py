@@ -290,7 +290,7 @@ def eager_region(
     Not recording, the method is called directly; a side stream forks exactly
     as `side_stream` does, so a whole-forward graph captures the same fork.
     On the main stream there is nothing to fork (`side_stream(None)` only
-    yields it), so such a call costs no more than the method's own.
+    yields it), so such a call enters no fork context.
     """
 
     def decorate(fn):
@@ -346,12 +346,7 @@ def takes_region(rows: int) -> bool:
         sizes = TokenGraph.captured_sizes("prefill")
     if not sizes or rows > sizes[-1]:
         return False
-    context = forward_context.get_forward_context().context
-    return (
-        context is not None
-        and context.is_prefill
-        and 0 < context.scheduled_tokens < rows
-    )
+    return scheduled_rows(rows) != rows
 
 
 # `atom.distributed.tp_rows._pad_rows`, once `on_scheduled_rows` has padded.
