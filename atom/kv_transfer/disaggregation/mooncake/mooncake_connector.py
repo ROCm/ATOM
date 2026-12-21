@@ -674,7 +674,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 local_swa_block_ids=_swa_ring_ids(req),
             )
 
-        aborted = getattr(self, "_aborted_sends", None)
+        aborted = self._aborted_sends
         if aborted:
             # After this step's saves: a worker applies `reqs_to_save` first,
             # so an abort never precedes the source it retires.
@@ -989,7 +989,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             or str(seq.id) not in self._awaiting_send
         ):
             return False
-        self.__dict__.setdefault("_aborted_sends", set()).add(seq.id)
+        self._aborted_sends.add(seq.id)
         return True
 
     def admission_ready(self, seq: Sequence) -> bool:
@@ -1309,6 +1309,9 @@ class _UnpulledSends:
     # A lower bound on min(idle_since): until it is a timeout old, no source
     # can be due, so a sweep with no abort queued returns without a scan.
     oldest: float = float("inf")
+    # ATOM_PD_SEND_TIMEOUT_S, read once when the worker starts; 0 = no idle
+    # expiry (an explicit abort still retires).
+    timeout: float = 0.0
 
 
 def _pack_unit_layout(pages) -> bytes | None:
@@ -1646,7 +1649,7 @@ class MooncakeConnector(KVConnectorBase):
         self._kv_ready_expired: dict[ReqId, None] = {}
         self._completed_prefills_lock = threading.Lock()
         self._completed_prefills_cv = threading.Condition(self._completed_prefills_lock)
-        self._unpulled_sends = _UnpulledSends()
+        self._unpulled = _UnpulledSends(timeout=envs.ATOM_PD_SEND_TIMEOUT_S)
         self._chunked_prefills: dict[ReqId, ChunkedPrefill] = {}
         self._chunked_local_ids: dict[ReqId, ReqId] = {}
         # Retired transfer id -> whether `pd_source_safe` was reported for it
@@ -2341,14 +2344,6 @@ class MooncakeConnector(KVConnectorBase):
                 state.oldest = min(state.oldest, now)
             self._completed_prefills_cv.notify_all()
 
-    @property
-    def _unpulled(self) -> _UnpulledSends:
-        """`_init_transfer_state` makes it; partial test doubles get it here."""
-        state = self.__dict__.get("_unpulled_sends")
-        if state is None:
-            state = self.__dict__["_unpulled_sends"] = _UnpulledSends()
-        return state
-
     def _begin_send(self, transfer_id: TransferId) -> bool:
         """Count a write of ``transfer_id`` as running; False if it is retired."""
         state = self._unpulled
@@ -2390,15 +2385,24 @@ class MooncakeConnector(KVConnectorBase):
         (``ATOM_PD_FAILED_WRITE_HOLD_S``), so no live request reads its bytes.
 
         It runs every producer step and listener poll, so a call with no abort
-        queued and no source a timeout idle returns in O(1) (`oldest`); only a
-        call that may retire something scans the sources.
+        queued and no source a timeout idle returns in O(1), before the lock
+        (`oldest`, and the timeout read once at start); only a call that may
+        retire something takes the lock and scans the sources. The unlocked
+        check reads a set's size and a float, each written under the lock: a
+        park or an abort it misses is seen by the next call (the next step or
+        listener poll), and `_abort_unpulled_sends` sweeps after its update in
+        the same thread.
         """
-        if not self.is_producer or getattr(self, "pp_size", 1) != 1:
+        if not self.is_producer or self.pp_size != 1:
             return []
         state = self._unpulled
-        if not state.idle_since:
-            return []
-        timeout = envs.ATOM_PD_SEND_TIMEOUT_S
+        timeout = state.timeout
+        if not state.abort_requested:
+            if timeout <= 0 or not state.idle_since:
+                return []
+            now = time.monotonic() if now is None else now
+            if now - state.oldest < timeout:
+                return []
         now = time.monotonic() if now is None else now
         expired: list[TransferId] = []
         with self._completed_prefills_lock:
@@ -3312,7 +3316,7 @@ class MooncakeConnector(KVConnectorBase):
         TP-TP counts the write as running for `_expire_unpulled_sends`, from
         before it looks the source up until it exits, on any outcome.
         """
-        if getattr(self, "pp_size", 1) != 1:
+        if self.pp_size != 1:
             self._serve_transfer(request_data)
             return
         transfer_id = request_data.get("transfer_id", request_data.get("request_id"))

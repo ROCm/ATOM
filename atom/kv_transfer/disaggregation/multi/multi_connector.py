@@ -1019,8 +1019,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def abort_advertised_send(self, seq: Any) -> bool:
         queued = False
         for connector in self._connectors:
-            callback = getattr(connector, "abort_advertised_send", None)
-            if callable(callback) and callback(seq):
+            if connector.abort_advertised_send(seq):
                 queued = True
         return queued
 

@@ -569,6 +569,7 @@ def _listen(monkeypatch, mc, listener, messages):
         # A producer's: each poll also sweeps its unpulled sources.
         conn.is_producer = True
         conn.pp_size = 1
+        conn._unpulled = mc._UnpulledSends()
     monkeypatch.setattr(mc, "zmq_socket_ctx", lambda *_a, **_k: nullcontext(_Socket()))
     with pytest.raises(_Stop):
         listener()

@@ -23,6 +23,7 @@ connector and the real Mooncake worker bookkeeping, RDMA and ZMQ stubbed.
 from __future__ import annotations
 
 import time
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,7 @@ from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 from test_scheduler import _ConnectorNamespace
 
+from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.multi.multi_connector import (
     MultiConnectorScheduler,
 )
@@ -49,6 +51,7 @@ def _connector_scheduler():
     sched = cls.__new__(cls)
     sched.is_producer = True
     sched._awaiting_send = set()
+    sched._aborted_sends = set()
     sched._pending_chunked_admissions = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
@@ -110,10 +113,10 @@ class _Clock:
 class _Rig:
     """Scheduler + Mooncake scheduler connector + one Mooncake worker."""
 
-    def __init__(self, monkeypatch, slots=1):
+    def __init__(self, monkeypatch, slots=1, timeout=TIMEOUT_S):
         from atom.model_engine.kv_block import STATE_SLOT_CLASS
 
-        monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", str(TIMEOUT_S))
+        monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", str(timeout))
         self.clock = _Clock()
         monkeypatch.setattr(mc, "time", self.clock)
         self.sched = Scheduler(
@@ -134,12 +137,8 @@ class _Rig:
             "should_defer_free": mcs.should_defer_free,
             "send_finished": mcs.send_finished,
             "abort_send": mcs.abort_send,
+            "abort_advertised_send": mcs.abort_advertised_send,
         }
-        # Looked up, not required, so the leak (not an AttributeError) is what
-        # these tests report against sources without the fix.
-        abort_advertised = getattr(mcs, "abort_advertised_send", None)
-        if abort_advertised is not None:
-            hooks["abort_advertised_send"] = abort_advertised
         self.sched.kv_connector = _ConnectorNamespace(**hooks)
         self.worker = _worker(monkeypatch)
         self.free_blocks = self._num_free_blocks()
@@ -429,8 +428,46 @@ def test_normal_pull_releases_once_and_never_expires_twice(rig, monkeypatch):
     assert not rig.worker._unpulled.active and not rig.worker._unpulled.idle_since
 
 
-def test_timeout_zero_keeps_the_old_rule(rig, monkeypatch):
-    monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", "0")
+def test_a_partly_served_fan_out_drops_its_count_when_retired(rig, monkeypatch):
+    """D TP > P TP: two decode ranks read one source. One read it and the
+    other never came; retiring the source drops its fan-out count too, so the
+    count map does not keep an entry for every such request."""
+    seq = rig.finish_prefill()
+
+    def first_of_two_reads(request_data):
+        # `_serve_transfer`'s fan-out count after the first of two readers.
+        with rig.worker._transfer_refcount_lock:
+            rig.worker._transfer_refcount[request_data["transfer_id"]] = 1
+
+    monkeypatch.setattr(
+        rig.worker, "_serve_transfer", first_of_two_reads, raising=False
+    )
+    rig.worker._execute_transfer(rig.write_request(seq))
+    rig.poll()
+    rig.assert_held(seq)  # the second reader may still come
+
+    rig.advance(TIMEOUT_S)
+    rig.poll()
+    rig.assert_reclaimed(seq)
+    assert seq.id not in rig.worker._transfer_refcount
+
+
+def test_the_retired_set_keeps_only_the_newest(rig, monkeypatch):
+    """Retired ids are kept to refuse late write requests, up to a cap."""
+    monkeypatch.setattr(mc, "CHUNKED_RETIRED_TRANSFER_LIMIT", 1)
+    first = rig.finish_prefill()
+    rig.advance(TIMEOUT_S)
+    rig.poll()
+    rig.assert_reclaimed(first)
+    second = rig.finish_prefill()
+    rig.advance(TIMEOUT_S)
+    rig.poll()
+    rig.assert_reclaimed(second)
+    assert list(rig.worker._unpulled.retired) == [second.id]
+
+
+def test_timeout_zero_keeps_the_old_rule(monkeypatch):
+    rig = _Rig(monkeypatch, timeout=0)  # read once, when the worker starts
     seq = rig.finish_prefill()
     rig.advance(1e9)
     rig.poll()
@@ -480,7 +517,11 @@ def test_multi_connector_forwards_the_abort_to_the_sub_that_owns_the_send(rig):
     `MultiConnectorScheduler`, whatever the other sub has, and is found only
     when that sub queued the retirement."""
     seq = rig.finish_prefill()
-    offload_sub = SimpleNamespace(is_producer=False)  # no hook: the base default
+    offload_sub = SimpleNamespace(  # the base class's default: keeps the claim
+        abort_advertised_send=partial(
+            KVConnectorSchedulerBase.abort_advertised_send, None
+        )
+    )
     multi = _multi(offload_sub, rig.mc)
     hooks = dict(rig.sched.kv_connector.__dict__)
     hooks["abort_advertised_send"] = multi.abort_advertised_send
@@ -509,7 +550,7 @@ def test_multi_connector_asks_every_sub():
 
     assert _multi(sub(False), sub(True), sub(False)).abort_advertised_send(None)
     assert calls == [False, True, False]
-    assert not _multi(sub(False), SimpleNamespace()).abort_advertised_send(None)
+    assert not _multi(sub(False), sub(False)).abort_advertised_send(None)
 
 
 def test_an_aborted_load_cleanup_keeps_its_own_path(rig):
