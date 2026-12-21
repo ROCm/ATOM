@@ -5840,6 +5840,24 @@ class TestPrefixResume:
         assert bm.prefix_resume.anchor_backoff_tokens == 4 * BLOCK
 
     @pytest.mark.parametrize(
+        "grid,block", [(16, 4), (64, 16), (12, 8), (64, 64), (1, 4)]
+    )
+    def test_the_midstep_bound_is_the_largest_snap(self, grid, block):
+        """`midstep_snap_bound` against the engine's own snap: exactly the most
+        it moves a position on the hash-block grid back, in a forward that
+        starts on that grid."""
+        from atom.kv_transfer.offload.load_math import midstep_snap_bound
+        from atom.model_engine.state_runtime import snap_midstep_position
+
+        span = 4 * grid * block
+        moved = max(
+            pos - snap_midstep_position(pos, start, pos + block, grid)
+            for start in range(0, span, block)
+            for pos in range(start + block, start + span, block)
+        )
+        assert moved == midstep_snap_bound(grid, block)
+
+    @pytest.mark.parametrize(
         "runtime,pool_entries,needs",
         [
             (PAGED_COPY_RUNTIME, {"state": 4}, True),

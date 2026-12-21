@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import islice
-from math import gcd, inf, isinf
+from math import inf, isinf
 from time import monotonic
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -29,6 +29,7 @@ from atom.kv_transfer.offload.load_math import (
     anchor_grid,
     anchor_room,
     chunk_floor,
+    midstep_snap_bound,
     rebuild_boundary,
     replay_backoff,
     tier_load_tokens,
@@ -916,7 +917,7 @@ class BlockManager:
         if self.plans_midstep:
             # A readable forward files the anchor at its own grid position at
             # or below it (`midstep_positions`).
-            backoff += self.midstep_grid - gcd(self.midstep_grid, hbs)
+            backoff += midstep_snap_bound(self.midstep_grid, hbs)
         rebuild_tail = 0
         if self.state_rebuild is not None and self.state_offload is not None:
             rebuild_tail = self.state_rebuild.tokens

@@ -12,6 +12,8 @@ cannot drift apart.
 
 from __future__ import annotations
 
+from math import gcd
+
 
 def chunk_floor(tokens: int, chunk: int) -> int:
     """`tokens` rounded down to a whole number of `chunk`s."""
@@ -55,6 +57,13 @@ def anchor_backoff(room: int, block: int) -> int:
     ending there sits (`anchor_end` moves by whole blocks with the prompt); a
     longer prompt with the same last full block anchors no lower."""
     return -anchor_end(0, room, block)
+
+
+def midstep_snap_bound(grid: int, block: int) -> int:
+    """The most `snap_midstep_position` moves a hash-block-aligned position
+    back in a forward that starts on the hash-block grid: the largest
+    `(pos - start) % grid` over multiples of `block`."""
+    return int(grid) - gcd(int(grid), int(block))
 
 
 def anchor_grid(chunk: int, block: int) -> int:
