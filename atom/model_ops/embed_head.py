@@ -595,7 +595,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         gathered = group.all_gather(
             packed,
             dim=0,
-            use_custom=custom_gather_ok(group, packed),
+            use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
+            and custom_gather_ok(group, packed),
         )
         gathered = gathered.view(self.tp_size, -1, 2)
         winner = gathered[:, :, 0].argmax(dim=0)  # [N] winning rank (ties -> lowest)
@@ -609,7 +610,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         # Custom gather only where the TP group's communicator supports it.
         return tensor_model_parallel_all_gather(
             logits,
-            use_custom=custom_gather_ok(get_tp_group(), logits),
+            use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
+            and custom_gather_ok(get_tp_group(), logits),
         )
 
     def _vocab_shard_logits(
