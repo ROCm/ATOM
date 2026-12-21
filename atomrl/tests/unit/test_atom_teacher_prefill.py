@@ -31,17 +31,19 @@ from atomrl.transfer.mooncake_config import MooncakeConfig
 
 
 @pytest.mark.parametrize(
-    "layout, missing",
+    "layout, error",
     [
         ("native-indexed", None),
         ("native-unindexed", None),
-        ("native-missing-embed", "embed.weight"),
-        ("native-missing-norm", "norm.weight"),
-        ("hf", "head.weight"),
-        ("hf-missing-norm", "head.weight"),
+        ("native-missing-embed", "missing embed.weight"),
+        ("native-missing-norm", "missing norm.weight"),
+        ("hf", "missing head.weight"),
+        ("hf-missing-norm", "missing head.weight"),
+        ("nested-norm", "does not load checkpoint shard shards/extra.safetensors"),
+        ("nested-layer", "does not load checkpoint shard shards/extra.safetensors"),
     ],
 )
-def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, missing):
+def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, error):
     from safetensors.torch import save_file
 
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
@@ -53,23 +55,33 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, missing):
         torch.full((3,), 1.234567, dtype=torch.float32),
     ]
     names = hf if layout.startswith("hf") else native
-    shard = "weights.safetensors"
     tensors = dict(zip(names, expected))
     if names == native:
         tensors.update(
             {"mtp.0." + key: torch.zeros_like(v) for key, v in zip(hf, expected)}
         )
     if layout.startswith("native-missing"):
-        del tensors[missing]
+        key = "embed.weight" if layout == "native-missing-embed" else "norm.weight"
+        del tensors[key]
     elif layout == "hf-missing-norm":
         del tensors["model.norm.weight"]
-    if layout == "native-indexed":
-        (tmp_path / "shards").mkdir()
-        shard = "shards/" + shard
-        (tmp_path / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": dict.fromkeys(tensors, shard)})
+    first = "weights.safetensors"
+    if layout == "native-indexed" or layout.startswith("nested-"):
+        second = "extra.safetensors"
+        if layout.startswith("nested-"):
+            (tmp_path / "shards").mkdir()
+            second = "shards/" + second
+        moved = (
+            {"layers.0.attn_norm.weight": torch.ones(3)}
+            if layout == "nested-layer"
+            else {"norm.weight": tensors.pop("norm.weight")}
         )
-    save_file(tensors, tmp_path / shard)
+        save_file(moved, tmp_path / second)
+        weight_map = dict.fromkeys(tensors, first) | dict.fromkeys(moved, second)
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map})
+        )
+    save_file(tensors, tmp_path / first)
 
     out = tmp_path / "teacher"
     startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition(
@@ -99,8 +111,8 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, missing):
         text=True,
         timeout=60,
     )
-    if missing:
-        assert proc.returncode != 0 and f"missing {missing}" in proc.stderr
+    if error:
+        assert proc.returncode != 0 and error in proc.stderr
         assert not list(out.glob("*.pt"))
         return
     assert proc.returncode == 0, proc.stderr
@@ -110,6 +122,14 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, missing):
     for actual, reference in zip((head, embed, norm["weight"]), expected):
         torch.testing.assert_close(actual, reference.bfloat16())
     assert norm["eps"] == 1e-6
+    # Check what the native model loader actually reads on a cold start.
+    from atom.model_loader.weight_iterator import safetensors_weights_iterator
+
+    engine_weights = dict(
+        safetensors_weights_iterator(str(tmp_path), wants=native.__contains__)
+    )
+    for name, exported in zip(native, (head, embed, norm["weight"])):
+        torch.testing.assert_close(exported, engine_weights[name].bfloat16())
     if layout == "native-indexed":
         torch.multiprocessing.spawn(
             _check_colocated_v4_weights,
