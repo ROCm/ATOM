@@ -3,6 +3,8 @@ import logging
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 from torch.profiler import record_function
 
@@ -24,6 +26,43 @@ from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
+
+_DRAFT_SLOTS_BLOCK = 256
+
+
+@triton.jit
+def _draft_slots_kernel(
+    kv_indices_ptr,
+    kv_indptr_ptr,
+    slot_ptr,
+    scheduled_bs,
+    running_bs,
+    BLOCK: tl.constexpr,
+):
+    """``slot[r] = kv_indices[kv_indptr[r + 1] - 1]`` for a real row, -1 (no KV
+    write) for a pad row past ``scheduled_bs``: what the mid-step's eager
+    subtract, cast, gather and copy write, in one launch."""
+    offs = tl.arange(0, BLOCK)
+    for start in tl.range(0, running_bs, BLOCK):
+        r = start + offs
+        live = r < running_bs
+        real = r < scheduled_bs
+        end = tl.load(kv_indptr_ptr + 1 + r, mask=live & real, other=1)
+        slot = tl.load(kv_indices_ptr + (end - 1), mask=live & real, other=-1)
+        tl.store(slot_ptr + r, slot, mask=live)
+
+
+def draft_slots(kv_indices, kv_indptr, slot_mapping, scheduled_bs, running_bs):
+    """Each draft row's KV write slot into ``slot_mapping[:running_bs]``
+    (``_draft_slots_kernel``)."""
+    _draft_slots_kernel[(1,)](
+        kv_indices,
+        kv_indptr,
+        slot_mapping,
+        scheduled_bs,
+        running_bs,
+        BLOCK=_DRAFT_SLOTS_BLOCK,
+    )
 
 
 def _pcp_active_for_draft_model(draft_model: nn.Module) -> bool:
@@ -579,7 +618,17 @@ class EagleProposer(Drafter):
             # Their WRITES are neutralized below.
             kv_indptr[1 : scheduled_bs + 1] -= torch.cumsum(num_reject_tokens, dim=0)
         if positions.ndim == 1:
-            positions = torch.index_select(positions, 0, last_token_indices)
+            # Straight into the mid-step's staged buffer, so the stage that
+            # follows step 0 has nothing to copy (it skips a source that
+            # already is its buffer).
+            staged = (
+                self.step.buffer("positions", running_bs)
+                if self.step is not None and positions.dtype == torch.int64
+                else None
+            )
+            if staged is not None and staged.data_ptr() == positions.data_ptr():
+                staged = None  # warmup hands the buffer itself in
+            positions = torch.index_select(positions, 0, last_token_indices, out=staged)
         else:
             # MRoPE positions keep the token axis last (e.g.
             # [3, num_tokens] for Qwen3.5), so select columns
@@ -895,7 +944,22 @@ class EagleProposer(Drafter):
                             from_prefill=from_prefill,
                         )
                         builder = self.runner.attn_metadata_builder
-                        if has_flat_kv and "slot_mapping" not in workinfos:
+                        if (
+                            has_flat_kv
+                            and "slot_mapping" not in workinfos
+                            and getattr(builder, "dcp_world_size", 1) == 1
+                            and attn_metadata.slot_mapping.is_contiguous()
+                        ):
+                            # The branch below and the pad-row blanking after
+                            # it, in one launch.
+                            draft_slots(
+                                attn_metadata.kv_indices,
+                                attn_metadata.kv_indptr,
+                                attn_metadata.slot_mapping,
+                                scheduled_bs,
+                                running_bs,
+                            )
+                        elif has_flat_kv and "slot_mapping" not in workinfos:
                             # MLA/MHA path: slot derived from flat kv_indices. Both,
                             # and the slot_mapping written below, are the ones
                             # `_enter_decode_metadata` installed -- no backend
