@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """GDN prefill with the aiter FlyDSL front matches the Triton conv path.
 
 Runs the real GatedDeltaNet.forward prefill (only the request context is a

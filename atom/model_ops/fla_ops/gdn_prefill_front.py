@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Opt-in GDN prefill front: aiter's FlyDSL conv, split and q/k L2 norm in one launch.
 
 A caller that has the batch's sequence lengths on the host builds the 128-token
