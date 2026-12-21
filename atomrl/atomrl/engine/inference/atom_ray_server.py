@@ -589,7 +589,6 @@ class ATOMRayServer:
 
     def _update_weights_from_ipc_sync(self, version: int | None = None) -> None:
         from atom.rollout.weight_sync import rebuild_ipc_handle
-
         from atomrl.engine.inference.bucketed_weight_transfer import (
             check_bucket_version,
         )

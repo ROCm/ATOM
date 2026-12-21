@@ -10,7 +10,6 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import zmq
-
 from atomrl.engine.inference.bucketed_weight_transfer import BucketedWeightSender
 
 
@@ -59,9 +58,9 @@ def _inputs():
 
 
 def _receive(handle, world_size):
-    from atom.rollout.weight_sync import load_weights_via_ipc
-
     from atomrl.engine.inference.atom_ray_server import ATOMRayServer
+
+    from atom.rollout.weight_sync import load_weights_via_ipc
 
     torch.cuda.set_device(0)
     expected = dict(_inputs())

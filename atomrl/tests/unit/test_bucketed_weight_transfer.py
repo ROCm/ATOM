@@ -15,7 +15,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 import zmq
-
 from atomrl.engine.inference import bucketed_weight_transfer as bwt
 from atomrl.engine.inference.bucketed_weight_transfer import (
     BucketedWeightReceiver,
