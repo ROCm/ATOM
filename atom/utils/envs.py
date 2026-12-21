@@ -849,7 +849,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # mode, which reads the band's logits about once where the one-block
     # kernel reads a long row twice. The same ids bit for bit (ties to the
     # smaller column, ascending, -1 past a short row; index logits are
-    # finite). Off by default; the Kimi-K3.1 recipe sets it.
+    # finite). Off by default.
     "ATOM_DSA_PREFILL_TOPK_SAMPLED": lambda: (
         os.getenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "0") == "1"
     ),
