@@ -621,11 +621,12 @@ through the runtime assembler.</p>
 <section id="cli-overrides">
 <h2>CLI overrides<a class="headerlink" href="#cli-overrides" title="Link to this heading">¶</a></h2>
 <p>Any trailing <code class="docutils literal notranslate"><span class="pre">key=value</span></code> arguments passed to <code class="docutils literal notranslate"><span class="pre">AtomRLConfig.from_yaml(...,</span> <span class="pre">overrides=[...])</span></code> use OmegaConf dotlist syntax:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span>--config<span class="w"> </span>configs/grpo_dense_bf16.yaml<span class="w"> </span><span class="se">\</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>atomrl.trainer.main<span class="w"> </span>--config<span class="w"> </span>configs/grpo_dense_bf16.yaml<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>cluster.gpus_per_node<span class="o">=</span><span class="m">8</span><span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>algorithm.name<span class="o">=</span>dapo
 </pre></div>
 </div>
+<p><code class="docutils literal notranslate"><span class="pre">examples/run_grpo.py</span></code> takes the same overrides but accepts only <code class="docutils literal notranslate"><span class="pre">algorithm.name=grpo</span></code>.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>Dataclasses are the source of truth; if a YAML key is misspelled, OmegaConf raises during merge rather than silently falling back.</p>

@@ -275,7 +275,7 @@
         <article role="main" id="furo-main-content">
           <section id="ppo-training">
 <h1>PPO Training<a class="headerlink" href="#ppo-training" title="Link to this heading">¶</a></h1>
-<p>This example demonstrates Proximal Policy Optimization with GAE-Lambda advantages and a value function.</p>
+<p>This example demonstrates Proximal Policy Optimization with GAE-Lambda advantages computed from a critic’s values. The FSDP2 critic has no value head: its values are the model’s token log-probs (see below).</p>
 <section id="when-to-use-ppo">
 <h2>When to Use PPO<a class="headerlink" href="#when-to-use-ppo" title="Link to this heading">¶</a></h2>
 <p>PPO is the right choice when:</p>
@@ -303,6 +303,10 @@
 <span class="w">  </span><span class="nt">max_total_sequence_length</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">512</span>
 <span class="w">  </span><span class="nt">train_micro_batch_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
 
+<span class="nt">critic</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">allow_log_prob_values</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+
 <span class="nt">cluster</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">num_nodes</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
 <span class="w">  </span><span class="nt">gpus_per_node</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8</span>
@@ -311,21 +315,25 @@
 </section>
 <section id="running-ppo">
 <h2>Running PPO<a class="headerlink" href="#running-ppo" title="Link to this heading">¶</a></h2>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span><span class="se">\</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>atomrl.trainer.main<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--config<span class="w"> </span>configs/grpo_dense_bf16.yaml<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>algorithm.name<span class="o">=</span>ppo<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>algorithm.ppo.num_ppo_epochs<span class="o">=</span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
-<span class="w">    </span>algorithm.ppo.num_mini_batches<span class="o">=</span><span class="m">4</span>
+<span class="w">    </span>algorithm.ppo.num_mini_batches<span class="o">=</span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>critic.enabled<span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>critic.allow_log_prob_values<span class="o">=</span><span class="nb">true</span>
 </pre></div>
 </div>
-<p>PPO reuses the same launcher as GRPO — the algorithm is selected via <code class="docutils literal notranslate"><span class="pre">algorithm.name</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">examples/run_grpo.py</span></code> accepts only GRPO, so PPO runs through <code class="docutils literal notranslate"><span class="pre">atomrl.trainer.main</span></code>, which selects the algorithm via <code class="docutils literal notranslate"><span class="pre">algorithm.name</span></code>. <code class="docutils literal notranslate"><span class="pre">critic.enabled=true</span></code> builds the critic. The FSDP2 critic has no value head: its values are the model’s token log-probs, which it uses only with <code class="docutils literal notranslate"><span class="pre">critic.allow_log_prob_values=true</span></code> and refuses without.</p>
 </section>
 <section id="ppo-with-fp8">
 <h2>PPO with FP8<a class="headerlink" href="#ppo-with-fp8" title="Link to this heading">¶</a></h2>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span><span class="se">\</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>atomrl.trainer.main<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--config<span class="w"> </span>configs/grpo_dense_fp8.yaml<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>algorithm.name<span class="o">=</span>ppo<span class="w"> </span><span class="se">\</span>
-<span class="w">    </span>algorithm.ppo.num_ppo_epochs<span class="o">=</span><span class="m">4</span>
+<span class="w">    </span>algorithm.ppo.num_ppo_epochs<span class="o">=</span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>critic.enabled<span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>critic.allow_log_prob_values<span class="o">=</span><span class="nb">true</span>
 </pre></div>
 </div>
 </section>
@@ -349,8 +357,8 @@
 <td><p>Value function fitting returns</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">explained_variance</span></code></p></td>
-<td><p>&gt; 0.5, trending toward 1.0</p></td>
-<td><p>Critic predicting returns well</p></td>
+<td><p>&gt; 0.5, trending toward 1.0, for a critic with a value head</p></td>
+<td><p>Critic predicting returns well; the FSDP2 critic trains its token log-probs toward the returns, but a log-prob is at most 0 and cannot match positive returns, so this stays low</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kl</span></code></p></td>
 <td><p>&lt; 0.1</p></td>

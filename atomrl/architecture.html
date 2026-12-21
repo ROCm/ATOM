@@ -312,7 +312,7 @@
 <td><p>Rule or model-based scoring surfaced as <code class="docutils literal notranslate"><span class="pre">rewards</span></code> tensors</p></td>
 </tr>
 <tr class="row-even"><td><p>Critic</p></td>
-<td><p>Value heads for PPO-style advantage estimation</p></td>
+<td><p>Values for PPO-style advantage estimation; the FSDP2 critic has no value head and uses the model’s token log-probs only with <code class="docutils literal notranslate"><span class="pre">critic.allow_log_prob_values</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p>Hybrid</p></td>
 <td><p>Colocated paths when memory or placement favors fused processes</p></td>
