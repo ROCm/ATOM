@@ -66,8 +66,12 @@ from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
-from atom.model_engine.mixed_budget import max_schedulable_decode_bs
+from atom.model_engine.mixed_budget import (
+    max_schedulable_decode,
+    max_schedulable_decode_bs,
+)
 from atom.model_engine.mixed_profile import (
+    dp_decode_probe_shapes,
     profile_mixed_memory,
     warmup_mixed_cache,
 )
@@ -191,9 +195,9 @@ from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
 from atom.utils.tbo import (
     cut_decode_ubatches,
-    cut_prefill_ubatches,
+    cut_prefill_batch_ubatches,
     decode_bucket_splits,
-    prefill_tbo_vote,
+    prefill_batch_tbo_vote,
 )
 from atom.utils.tbo.ubatch_wrapper import UBatchWrapper
 from atom.utils.tbo.ubatching import DPSyncResult
@@ -1369,8 +1373,51 @@ class ModelRunner:
     def _maybe_warmup(self):
         """Run model warmup. Override point: the rapidserve decode process
         skips warmup since it imports weights/kvcache from prefill later."""
+        self._calibrate_dp_lm_heads()
         self.warmup_model()
         logger.info(f"Model warmup done: {self.config.model}")
+
+    def _calibrate_dp_lm_heads(self):
+        """Measure each DP-sharded decode head's token bound on this machine
+        (`ParallelLMHead.calibrate_dp_head`), unless ATOM_DP_LM_HEAD_MAX_TOKENS
+        set it. Before `warmup_model`: its DP decode probe and the later memory
+        profile (`profile_mixed_memory`) and graph capture all take the head
+        path the bound picks. Every DP rank runs it, in the same module order,
+        with the same ladder (the config's largest decode per rank)."""
+        from atom.model_ops.embed_head import ParallelLMHead, dp_lm_head_ladder
+
+        heads = [
+            m
+            for m in self.model.modules()
+            if isinstance(m, ParallelLMHead) and m.dp_head_calibrate
+        ]
+        if not heads:
+            return
+        decode_bs, width = max_schedulable_decode(self)
+        ladder = dp_lm_head_ladder(decode_bs * width)
+        for head in heads:
+            start = time.perf_counter()
+            bound, table = head.calibrate_dp_head(ladder)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            if get_dp_group().rank_in_group != 0 or get_tp_group().rank_in_group:
+                continue
+            points = ", ".join(f"{m}: {s:.0f}/{r:.0f}" for m, s, r in table)
+            if bound == ladder[-1]:
+                verdict = f"sharded never lost up to the ladder max, bound {bound}"
+            elif bound:
+                verdict = f"bound {bound}"
+            else:
+                verdict = (
+                    "bound 0: sharded loses at 1 token, never shards (pin it "
+                    "with ATOM_DP_LM_HEAD_MODE=default; "
+                    "ATOM_DP_LM_HEAD_MAX_TOKENS=0 means always shard)"
+                )
+            logger.info(
+                f"DP lm_head {head.dp_head_mode} calibration (dp="
+                f"{get_dp_group().world_size}, V={head.num_embeddings}, DP-max us, "
+                f"tokens/rank: sharded/replicated): {points}; {verdict} "
+                f"({elapsed_ms:.0f} ms)"
+            )
 
     def _kv_budget_extra_reserve(self, total_bytes: int) -> int:
         """Extra GPU bytes to hold back from the KV cache budget beyond the
@@ -1801,15 +1848,14 @@ class ModelRunner:
             # prefill, with ordinary DP as well as DP attention. Profile it
             # before KV sizing, including when mixed is off.
             # Dummy attention needs no KV pool; the head and sampler still run.
-            width = 1 + (
-                spec_config.num_speculative_tokens
-                if spec_config and not self.tokenID_processor.is_pd_producer
-                else 0
-            )
-            decode_bs = max_schedulable_decode_bs(
-                self.config.max_num_seqs, self.config.max_num_batched_tokens, width
-            )
-            if decode_bs:
+            # When the largest decode is above the DP-sharded head's token
+            # bound it takes the replicated head, so the largest decode the
+            # sharded head still runs is warmed too: its exchange buffers then
+            # count in the peak KV sizing reads. The bound is set by now
+            # (`_calibrate_dp_lm_heads` runs first, `_maybe_warmup`), and
+            # agreed over PP stages, which must all run the same forwards.
+            # The mixed memory profile runs the same list (one owner).
+            for _, decode_bs, width in dp_decode_probe_shapes(self):
                 decode_seqs = {}
                 for _ in range(decode_bs):
                     seq = Sequence([0] * (width + 1), block_size=self.block_size)
@@ -3062,7 +3108,7 @@ class ModelRunner:
                 and batch.total_tokens_num_prefill // pcp_size >= 2
             )
             return (eligible, eligible, 0, 0)
-        return prefill_tbo_vote(batch.total_tokens_num_prefill)
+        return prefill_batch_tbo_vote(batch)
 
     def _cut_ubatches(
         self, forward_mode: ForwardMode, batch: ScheduledBatch
@@ -3087,10 +3133,8 @@ class ModelRunner:
                 self.config.prefill_context_parallel_size,
             )
         else:
-            ubatch_slices = cut_prefill_ubatches(
-                batch.total_seqs_num_prefill,
-                batch.num_scheduled_tokens,
-                forward_mode.running_tokens,
+            ubatch_slices = cut_prefill_batch_ubatches(
+                batch, forward_mode.running_tokens
             )
         return replace(forward_mode, ubatch_slices=ubatch_slices, pcp_groups=pcp_groups)
 

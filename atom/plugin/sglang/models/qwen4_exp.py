@@ -31,7 +31,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
-from atom.model_loader.loader import WeightsMapper, load_model_in_plugin_mode
+from atom.model_loader.loader import WeightsMapper
 from atom.model_ops.qwen4_exp.sp_sdma import get_sdma_collectives
 from atom.plugin.sglang.attention_backend.attention_gdn import SGLangGDNForwardContext
 from atom.plugin.sglang.qwen4_exp_bridge import (
@@ -261,8 +261,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         self.config = atom_lm.config
         self.atom_config = atom_lm.atom_config
         self.quant_config = quant_config or atom_lm.atom_config.quant_config
-        self.model = atom_lm.model
-        self.lm_head = atom_lm.lm_head
+        self._mirror_atom_lm(atom_lm)
         # Opt-in: the sequence-parallel reduce-scatter / all-gathers over SDMA.
         # Set up here, before SGLang sizes the KV cache (collective over TP).
         if (
@@ -277,9 +276,6 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
                 get_tp_group().cpu_group,
             )
         self.make_empty_intermediate_tensors = atom_lm.make_empty_intermediate_tensors
-        # Register Native vision so ``visual.*`` parameters exist after the
-        # plugin mapper rewrites ``model.visual.`` → ``visual.``.
-        self.visual = getattr(atom_lm, "visual", None)
         self.skip_weight_prefixes = _skip_visual_prefixes(
             list(getattr(atom_lm, "skip_weight_prefixes", ["mtp."])),
             self.visual is not None,
@@ -386,14 +382,33 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         )
         return embeds
 
+    def _mirror_atom_lm(self, atom_lm: nn.Module) -> None:
+        # Register Native submodules (including vision so ``visual.*``
+        # parameters exist after ``model.visual.`` → ``visual.`` remapping).
+        self.model = atom_lm.model
+        self.lm_head = atom_lm.lm_head
+        self.visual = getattr(atom_lm, "visual", None)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         del weights
-        return load_model_in_plugin_mode(
-            model=self,
-            config=self.atom_config,
+        from atom import extensions
+        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
+
+        orig_lm = self._atom_lm
+        loaded, _ = load_and_install_model_in_plugin_mode(
+            self,
+            self.atom_config,
+            install_target=orig_lm,
+            allow_replace=False,
+            install_context=lambda: plugin_runtime_scope(
+                framework="sglang", atom_config=self.atom_config
+            ),
             prefix="",
             weights_mapper=self.hf_to_sglang_mapper,
         )
+        if extensions.loaded_extensions():
+            self._mirror_atom_lm(orig_lm)
+        return loaded
 
     @torch.no_grad()
     def forward(

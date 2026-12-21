@@ -546,6 +546,16 @@ reverse).
   prompt and floored to a chunk, is below `OFFLOAD_MIN_LOAD_TOKENS` -- is not
   looked up at all; its saves then cannot skip chunks the Store already holds,
   and a put of those returns at once without a transfer.
+  With `ATOM_STORE_COEVICT_ORPHANS=1` (opt-in, default off) the lookup asks
+  every chunk key with the lease-free `batch_probe_key` instead, computes the
+  hit the same way, and then leases only every rank's chunks `[0, hit)` (and
+  the state images) with `batch_is_exist`; a key no pool answered in either
+  pass leaves the lookup `None`. When some rank truncated the hit and every
+  pool answered, the objects of chunks past the hit -- which no prompt can
+  load -- are removed (non-force, on a background worker) once that hole was
+  seen at least 35 s earlier by lookups at most 70 s apart; a hole found
+  present again starts over. It needs the `batch_probe_key` and
+  `batch_remove` bindings of the Mooncake build the images pin.
 - With per-NIC pools the scheduler cannot tell which pool a rank writes to, so
   it asks every pool for every key, concurrently: a key is present if any pool
   holds it, and absent if a pool answered and none holds it, so a pool that
@@ -559,7 +569,15 @@ reverse).
   per prefix, never with another layout's bytes. Asking each rank's own pool
   needs the workers' NIC placement in the scheduler (a follow-up).
 - `batch_is_exist` gives each present key a 10 s read lease (master default),
-  and only the lease keeps it from eviction. A request that waits for KV
+  and only the lease keeps it from eviction; ATOM itself removes objects only
+  with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
+  and the state tier's retired images (`ATOM_STORE_STATE_DROP_SUPERSEDED`: a
+  state image a request resumed from, once its newer image is fresh in the
+  Store and no other request of this engine resumed from it; every holding
+  worker removes its part, non-force). The use counts are this engine's own, so
+  the switch is off with more than one DP rank; several servers of the same
+  model and layout on one Store master share the namespace too, and nothing
+  detects that. A request that waits for KV
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
@@ -1778,6 +1796,8 @@ Connector-specific tuning (env):
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
+| `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
+| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per

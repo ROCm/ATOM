@@ -214,6 +214,10 @@ _WALK_HASH_ROUND_MAX = 1024
 # alone, then 16, growing 4x; bounds the lookups past the first miss to ~4x
 # the hit.
 _WALK_LOOKUP_ROUND_MIN = 16
+# Hash blocks `publish_loaded_prefix` hashes per call past the first block
+# (which goes alone) where the prompt chain does not name them: bounds the
+# hashes computed past a conflict to 31 and the token-bytes buffer per call.
+_LOADED_PREFIX_HASH_BATCH = 32
 
 
 @dataclass(slots=True)
@@ -1081,7 +1085,7 @@ class BlockManager:
         Adopted only if it was minted for this block size and seed from these
         prompt tokens (`prompt_fingerprint`), and its first, middle and last
         links rehash equal here (the same hash function). Then trusted whole:
-        walks, `allocate` and `hash_blocks` read it."""
+        walks, `allocate`, `hash_blocks` and `publish_loaded_prefix` read it."""
         shipped = getattr(seq, "prompt_hash_chain", None)
         if shipped is None:
             return []
@@ -2167,9 +2171,15 @@ class BlockManager:
             return True
         if self.paged_state_checkpoints is not None:
             if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
+                self._note_hbm_restore(hit_hash)
                 return True
             return self._request_state_load(seq, hit_hash)
         return self._request_state_load(seq, hit_hash)
+
+    def _note_hbm_restore(self, h: int) -> None:
+        """Tell the state tier index a request resumed from HBM image `h`."""
+        if self.state_offload is not None:
+            self.state_offload.on_restore(h)
 
     def allocate(self, seq: Sequence, num_cached_blocks: int = 0) -> bool:
         """Allocate blocks for `seq`. `num_cached_blocks` is the hit count
@@ -2478,6 +2488,7 @@ class BlockManager:
                 # Queued for the next batch, which gathers the image out of its
                 # PAGE units into the committed slot. What the caller holds is
                 # what it asked for.
+                self._note_hbm_restore(hit_hash)
                 return True
             # HBM does not have it. That used to be an invariant violation and
             # this used to raise -- `can_allocate` had shrunk the hit to a
@@ -2847,6 +2858,18 @@ class BlockManager:
         )
         return None
 
+    def _known_chain(
+        self, seq: Sequence, start: int, parent: int
+    ) -> list[int] | tuple[()]:
+        """The prompt chain (`_prompt_hashes`) `_hash_run` may name blocks from
+        when hashing from block `start` on, chained from `parent`; `()` when it
+        was cached for another seed or its block `start - 1` is not `parent`."""
+        known = self._prompt_hash_chains.get(seq)
+        known = known[1] if known and known[0] == seq.cache_seed else ()
+        if 0 < start <= len(known) and known[start - 1] != parent:
+            return ()
+        return known
+
     def hash_blocks(
         self,
         seq: Sequence,
@@ -2910,19 +2933,18 @@ class BlockManager:
         record = self._event_log is not None
         store_run_parent: int | None = h if h != -1 else None
         store_run_hashes: list[int] = []
-        # Prompt blocks the seq's chain covers (`_prompt_hashes`) are named
-        # from it; only the rest are hashed here.
-        known = self._prompt_hash_chains.get(seq)
-        known = known[1] if known and known[0] == seq.cache_seed else ()
-        if 0 < start <= len(known) and known[start - 1] != h:
-            known = ()
-        if end - start == 1 and start >= len(known):
+        # A completion block: never in the prompt chain (it ends at
+        # `full_prompt_blocks`), so no chain lookup on the per-step path.
+        if end - start == 1 and start >= seq.num_prompt_tokens // hbs:
             # A decode step's block, inline: one slice hashed and kept.
             block = seq.token_ids[start * hbs : end * hbs]
             h = self.compute_hash(block, h)
             self.kv.publish(seq.block_table[start], h, block.tobytes())
             store_run_hashes.append(h)
         elif end > start:
+            # Prompt blocks the seq's chain covers (`_prompt_hashes`) are
+            # named from it; only the rest are hashed here.
+            known = self._known_chain(seq, start, h)
             hashes, tokens = self._hash_run(seq, start, end, h, known)
             table, publish = seq.block_table, self.kv.publish
             for i, run_hash, token_bytes in zip(range(start, end), hashes, tokens):
@@ -3928,11 +3950,25 @@ class BlockManager:
         # than doubled what the load costs the scheduler thread. A block
         # already indexed reports nothing, and the next one starts a run.
         run: BlockStored | None = None
+        # Blocks the seq's prompt chain covers are named from it, as in
+        # `hash_blocks`; only the rest are hashed. Check the first block alone
+        # so a conflict there costs at most one hash, then batches bound the
+        # speculative hashes and temporary buffers on long loads. A batch
+        # boundary does not break the event run or reset the parent hash.
+        known = self._known_chain(seq, start_block, parent_hash)
+        stop = start_block
         for i in range(start_block, end_block):
-            token_ids = self._hash_block_tokens(seq, i)
+            if i == stop:
+                first = i
+                stop = min(
+                    end_block,
+                    i + (1 if i == start_block else _LOADED_PREFIX_HASH_BATCH),
+                )
+                hashes, tokens = self._hash_run(seq, i, stop, parent_hash, known)
+            block_hash = hashes[i - first]
+            token_bytes = tokens[i - first]
             block_id = seq.block_table[i]
             block = self.kv.block(block_id)
-            block_hash = self.compute_hash(token_ids, parent_hash)
             canonical_id = self.kv.lookup(block_hash)
 
             if block.hash not in (-1, block_hash):
@@ -3946,7 +3982,7 @@ class BlockManager:
 
             if canonical_id != -1:
                 canonical = self.kv.block(canonical_id)
-                if canonical.token_bytes != token_ids.tobytes():
+                if canonical.token_bytes != token_bytes:
                     logger.warning(
                         "Hash collision while publishing offload prefix: "
                         "seq=%s block=%d canonical=%d",
@@ -3962,22 +3998,21 @@ class BlockManager:
                 # separates `Block.update` from `BlockPool.publish` here, and it
                 # is safe because `_unindex` only drops an entry that still
                 # points at the block being reused.
-                block.update(block_hash, token_ids)
+                block.update(block_hash, token_bytes)
                 run = None
             else:
-                self.kv.publish(block_id, block_hash, token_ids)
+                self.kv.publish(block_id, block_hash, token_bytes)
                 if log is not None:
                     if run is not None and log[-1] is run:
                         run.block_hashes.append(block_hash)
-                        run.token_ids.extend(token_ids)
+                        run.token_ids.frombytes(token_bytes)
                         if run.extra_keys is not None:
                             run.extra_keys.append(run.extra_keys[0])
                     else:
                         run = _make_block_stored(
                             [block_hash],
-                            # The run grows this fresh slice in place: the
-                            # block keeps its own bytes (`Block.token_bytes`).
-                            token_ids,
+                            # Keep event tokens separate from the prompt.
+                            self._hash_block_tokens(seq, i),
                             parent_hash if parent_hash != -1 else None,
                             hbs,
                             token_offset=i * hbs,
@@ -4176,7 +4211,14 @@ class BlockManager:
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
-            self.paged_state_checkpoints.rerank_checkpoints(seq)
+            resumed, stored = self.paged_state_checkpoints.rerank_checkpoints(seq)
+            if self.state_offload is not None:
+                self.state_offload.on_release(
+                    seq.id,
+                    resumed,
+                    stored,
+                    self.paged_state_checkpoints.restored_more_than_once,
+                )
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
         # publishing it would file a hash over bytes nobody wrote. Before the

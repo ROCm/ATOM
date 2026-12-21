@@ -981,9 +981,6 @@ class CoreManager:
                         break
                     elif request_type == EngineCoreRequestType.STREAM:
                         stream_outputs = data  # List of (seq_id, RequestOutput) tuples
-                        logger.debug(
-                            f"{self.label}: Received STREAM message with {len(stream_outputs)} outputs"
-                        )
                         # Delivered only through the per-seq callbacks below.
                         # These also used to go onto stream_outputs_queue,
                         # which nothing ever read, so every RequestOutput
@@ -994,6 +991,12 @@ class CoreManager:
                         # logger.debug() can drop them, so check the level
                         # once per step rather than twice per chunk.
                         dbg = logger.isEnabledFor(logging.DEBUG)
+                        if dbg:
+                            logger.debug(
+                                "%s: Received STREAM message with %d outputs",
+                                self.label,
+                                len(stream_outputs),
+                            )
                         for seq_id, request_output in stream_outputs:
                             # A sampled token means this sequence's prompt
                             # prefill has completed. Keep the request count
@@ -1284,9 +1287,12 @@ class CoreManager:
 
     def _add_prepared_requests(self, seqs: list[Sequence]):
         tracing.bind_sequences(seqs)
-        logger.debug(
-            f"{self.label}: Add request, sequence ids: {[seq.id for seq in seqs]}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s: Add request, sequence ids: %s",
+                self.label,
+                [seq.id for seq in seqs],
+            )
         hints = None
         if self.pp_size == 1 and self._routable_engine_count > 1:
             # A bad rank hint refuses the batch before a callback is registered.
@@ -1299,7 +1305,7 @@ class CoreManager:
         if self.pp_size > 1 or self._routable_engine_count == 1:
             # Pipeline parallel (dp=1): requests enter only at stage 0, which
             # drives the pipeline downstream. Else the single routable engine.
-            logger.debug(f"{self.label}: Add {len(seqs)} requests to engine 0")
+            logger.debug("%s: Add %d requests to engine 0", self.label, len(seqs))
             try:
                 self._send_request(0, _add_frame(seqs))
             except Exception:
@@ -1600,7 +1606,7 @@ class CoreManager:
             sends = self._drain_pending_locked()
         if not sends:
             return
-        added = []
+        added = [] if logger.isEnabledFor(logging.DEBUG) else None
         failed: list[tuple[int, list]] = []
         send_error: Exception | None = None
         for dp_rank, rank_seqs in sends:
@@ -1608,7 +1614,8 @@ class CoreManager:
                 self._send_request(
                     dp_rank, pickle.dumps((EngineCoreRequestType.ADD, rank_seqs))
                 )
-                added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
+                if added is not None:
+                    added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
             except Exception as exc:
                 logger.exception(
                     "%s: backpressure send to rank%d failed; re-queued %d seq(s)",
@@ -3160,7 +3167,7 @@ class DisaggCoreManager(CoreManager):
     def add_request(self, seqs: list[Sequence]):
         """Fan-out: send every new sequence to BOTH prefill and decode."""
         tracing.bind_sequences(seqs, unsupported="pd")
-        logger.debug(f"{self.label}: fan-out {len(seqs)} seqs to prefill and decode")
+        logger.debug("%s: fan-out %d seqs to prefill and decode", self.label, len(seqs))
         # Register stream callbacks before sending (decode will produce output).
         for seq in seqs:
             if seq.stream_callback is not None:
