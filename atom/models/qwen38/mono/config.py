@@ -232,20 +232,20 @@ def _fp8_block(atom_config) -> bool:
     quant types are compared by their aiter ``QuantType`` names: the check runs where aiter does not import (the
     CPU test lane), and an unserved deployment never needs it."""
 
-    def kind(spec) -> str | None:
-        return getattr(spec.quant_type, "name", None)
+    def kind(spec) -> str:
+        return spec.quant_type.name
 
-    base = getattr(atom_config, "quant_config", None)
-    hf_quant = getattr(base, "hf_quant_config", None) or {}
-    if getattr(base, "quant_method", None) != "fp8":
+    base = atom_config.quant_config
+    if base.quant_method != "fp8":
         return False
+    hf_quant = base.hf_quant_config or {}
     if list(hf_quant.get("weight_block_size") or ()) != [128, 128]:
         return False
     if hf_quant.get("activation_scheme") != "dynamic" or hf_quant.get(
         "weight_per_tensor"
     ):
         return False
-    if not getattr(base, "online_quant", False):
+    if not base.online_quant:
         return False
     # Native's own resolution (exclusions under either spelling first, then the first ordered rule, then the global
     # target), as its modules are built
@@ -267,10 +267,13 @@ def _fp8_block(atom_config) -> bool:
         ):
             return False
         kept = want == "No"
+        # asked as the module Native builds for it asks: the routed experts' FusedMoE container counts an exclusion
+        # naming one of its children (``check_children=True``), a linear only one naming itself or a parent
+        container = name.endswith(".mlp.experts")
         kinds = {
             kind(
                 quant.get_layer_quant_config(
-                    a, use_online_quant=True, check_children=kept
+                    a, use_online_quant=True, check_children=container
                 )
             )
             for a in _native_names(name, built=kept)

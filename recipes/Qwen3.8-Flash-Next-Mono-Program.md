@@ -17,6 +17,7 @@ state is written.
 | GPU / parallelism | MI355X / gfx950 with all 256 CUs (not a compute partition), TP1, no EP / DP / PP / CP / TBO, not a plugin, no KV connector but LMCache CPU offload (`lmcache_offload`) |
 | Speculative decode | MTP, 3 draft tokens; either GDN verify: ReplaySSM (ATOM's default under MTP, up to 64 records) or classic (`ATOM_ENABLE_REPLAYSSM=0`) |
 | Caches | `--kv_cache_dtype fp8 --index-cache-dtype bf16 --block-size 64`; FP32 GDN state; BF16 draft caches |
+| Weight cache | Block-FP8 checkpoint: `ATOM_PRELOAD` off (its experts are extended in place by the shared expert's slot, and the weight-cache daemon would keep every mapped original as well); the Quark checkpoint is served under any `ATOM_PRELOAD` |
 
 | Step | Route |
 | --- | --- |
@@ -52,7 +53,8 @@ python -m atom.entrypoints.openai_server \
 
 The server log names the outcome: `Qwen mono off: <reason>` for a refused deployment (a warning when only an engine
 switch is off: a GDN state other than fp32, non-BF16 draft caches, more than 64 ReplaySSM records); otherwise
-`Qwen mono: GDN verify ReplaySSM (16 records)` (or `classic`), `Qwen mono draft: layer 48 (bf16) hooked ...
+`Qwen mono: GDN verify ReplaySSM (16 records); checkpoint family <family>` (`classic` for the classic verify;
+`<family>` is `quark_attnfp8` or `qwen_fp8block`), `Qwen mono draft: layer 48 (bf16) hooked ...
 served [...]` and `Qwen mono: 48 layers ... served [...]`. Every served shape is built at startup; one that does not
 build stops the server (`ATOM_MONO_ENABLE=0` then serves the deployment Native). A Native control run sets
 `ATOM_MONO_ENABLE=0`.
@@ -63,7 +65,11 @@ build stops the server (`ATOM_MONO_ENABLE=0` then serves the deployment Native).
 
 - Unit tests: `tests/test_qwen38_mono.py` in the CPU suite (deployment refusals, served steps, metadata puts,
   pool and expert layout checks, the fallback draft's attention path) and `tests/gpu/test_qwen38_mono.py` in the
-  GPU suite (the verify prep and draft metadata launches, the PLE table lookup).
+  GPU suite (the verify prep and draft metadata launches, the PLE table lookup). The block-FP8 family:
+  `tests/test_qwen38_mono_fp8.py` in the CPU suite (which quantization configurations are that family, the block
+  quantization helpers, the shared expert's slot, the expert layout checks) and
+  `tests/compile_only/models/test_qwen38_mono_fp8_build.py` in the compile-only suite (its layer programs through the
+  startup resource gate, `TargetRunner`'s weight wiring for each family, the drafter's fallback to ATOM's MoE).
 - Kernels: compile the 16 programs (target `delta` / `qsa` and draft `mtp` S4 / S1, batches 1-4) on MI355X SPX and
   compare normalized ISA, resources and stage lists with the accepted build.
 - Service: same-card Native -> Mono -> Native with fixed prompts; the GPU trace must contain the `flash_delta` and

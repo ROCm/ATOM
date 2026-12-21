@@ -3,7 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8-Flash-Next mono's block-FP8 family at compile time: its delta (GDN + MoE) and QSA layer programs build for
 every served verify batch through the startup resource gate, with no more VGPR spill or scratch than the Quark MXFP4
-family's, and the one-row draft fallback leaves the block-FP8 checkpoint's drafter experts to ATOM's MoE. Compiles on CPU (gfx950 AOT) but needs FlyDSL and
+family's; ``TargetRunner`` wires each family's weights (the block-FP8 one binds ATOM's experts in place and packs every
+layer at construction); and the one-row draft fallback leaves the block-FP8 checkpoint's drafter experts to ATOM's
+MoE. Compiles on CPU (gfx950 AOT) but needs FlyDSL and
 aiter, which the non-GPU CI job does not install; the family's checks and weight helpers are tested there
 (``tests/test_qwen38_mono_fp8.py``)."""
 
@@ -75,6 +77,129 @@ def test_block_fp8_programs_pass_the_startup_gate_with_no_more_spill_than_mxfp4(
         assert not fp8_problems and not mxfp4_problems
     for a, b in zip(fp8, mxfp4, strict=True):
         assert a["vgpr_spill"] <= b["vgpr_spill"] and a["scratch"] <= b["scratch"]
+
+
+class _Wiring:
+    """``TargetRunner.__init__`` run for real with stand-ins for what it calls (``load_layer``, the experts' binders,
+    ``Kernels``, ``Layer``): the calls it makes, in order."""
+
+    WIDTH = 4096  # block-table entries: max_model_len 262144 on 64-token pages
+
+    def __init__(self, monkeypatch, family, fused_shared=False):
+        from atom.models.qwen38.mono import runner
+
+        self.events, self.loads = [], []
+        wiring = self
+
+        class Kernels:
+            def __init__(self, name, kinds, geo, replay=0, family=QUARK):
+                self.family, self.io, self.served = family, set(), set()
+
+            def build(self, batch, spec, width):
+                wiring.events.append(("build", batch, spec, width))
+                self.served.add((batch, spec, width))
+
+            def kernel(self, kind, batch, spec, width):
+                return SimpleNamespace(blocks=(kind, batch, spec, width)), None
+
+        class Layer:
+            def __init__(self, q, kernels, experts=None):
+                self.index, self.kind, self.experts, self.next = (
+                    q.index,
+                    q.kind,
+                    experts,
+                    None,
+                )
+
+            def bind(self, blocks):
+                wiring.events.append(("bind", self.index, blocks))
+
+        def load_layer(index, checkpoint, geo, kind, **kw):
+            self.loads.append(kw)
+            return SimpleNamespace(index=index, kind=kind)
+
+        def in_place(index, checkpoint, geo, moe, args):
+            self.events.append(("fp8_experts_in_place", index, moe))
+            return {"w13": index}
+
+        def own(index, checkpoint, geo, args):
+            self.events.append(("own_experts", index))
+            return {"w13": index}
+
+        monkeypatch.setattr(runner, "Kernels", Kernels)
+        monkeypatch.setattr(runner, "Layer", Layer)
+        monkeypatch.setattr(runner, "load_layer", load_layer)
+        monkeypatch.setattr(runner, "fp8_experts_in_place", in_place)
+        monkeypatch.setattr(runner, "own_experts", own)
+        monkeypatch.setattr(runner, "VerifyPrep", lambda *a, **kw: None)
+        monkeypatch.setattr(runner, "qsa_module", lambda layer: layer.self_attn)
+        monkeypatch.setattr(dual, "available", lambda device=None: True)
+        zeros = torch.zeros  # (no device here: the registered io buffers on the CPU)
+        monkeypatch.setattr(
+            torch, "zeros", lambda *a, device=None, **kw: zeros(*a, **kw)
+        )
+        kinds = ["delta", "delta", "delta", "qsa"]
+        self.layers = [
+            SimpleNamespace(
+                mlp=SimpleNamespace(
+                    experts=f"FusedMoE {i}",
+                    shared_expert=None if fused_shared else object(),
+                ),
+                linear_attn=(
+                    SimpleNamespace(attn=SimpleNamespace(layer_num=i))
+                    if kind == "delta"
+                    else None
+                ),
+                self_attn=object() if kind == "qsa" else None,
+            )
+            for i, kind in enumerate(kinds)
+        ]
+        inner = SimpleNamespace(
+            layers=self.layers, hc_count=4, config=SimpleNamespace(hidden_size=8)
+        )
+        geo = SimpleNamespace(
+            layers=len(kinds), ple_layers=(2,), layer_kind=lambda i: kinds[i]
+        )
+        config = SimpleNamespace(max_model_len=262144, kv_cache_block_size=64)
+        self.runner = runner.TargetRunner(
+            SimpleNamespace(model=inner), config, geo, "ckpt", family=family
+        )
+
+
+def test_the_block_fp8_runner_binds_atoms_experts_and_packs_every_layer_at_construction(
+    monkeypatch,
+):
+    w = _Wiring(monkeypatch, FP8BLOCK)
+    n = len(w.layers)
+    # GDN b / a kept BF16 (not PTPC: ATOM keeps them at source precision), the shared expert a slot of the experts
+    assert w.loads == [{"experts": False, "ba_ptpc": False, "shared_expert": False}] * n
+    assert [e for e in w.events if e[0] == "fp8_experts_in_place"] == [
+        ("fp8_experts_in_place", i, f"FusedMoE {i}") for i in range(n)
+    ]
+    assert not [e for e in w.events if e[0] == "own_experts"]
+    # every served shape built, then every layer bound (packed) before the constructor returns: before ATOM sizes
+    # the KV pool
+    builds = [("build", b, SPEC, w.WIDTH) for b in BATCHES]
+    binds = [
+        ("bind", i, (layer.kind, 1, SPEC, w.WIDTH))
+        for i, layer in enumerate(w.runner.layers)
+    ]
+    assert [e for e in w.events if e[0] in ("build", "bind")] == builds + binds
+
+
+def test_the_quark_runner_keeps_mains_wiring(monkeypatch):
+    w = _Wiring(monkeypatch, QUARK)
+    n = len(w.layers)
+    assert w.loads == [{"experts": False, "ba_ptpc": True, "shared_expert": True}] * n
+    assert [e for e in w.events if e[0] == "own_experts"] == [
+        ("own_experts", i) for i in range(n)
+    ]
+    assert not [e for e in w.events if e[0] in ("fp8_experts_in_place", "bind")]
+
+
+def test_a_fused_shared_expert_is_refused_on_the_block_fp8_checkpoint(monkeypatch):
+    with pytest.raises(MonoUnsupported, match="fused"):
+        _Wiring(monkeypatch, FP8BLOCK, fused_shared=True)
 
 
 def _draft_fallback(monkeypatch):

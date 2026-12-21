@@ -19,6 +19,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from atom.model_loader.block_fp8 import dequant_block_fp8
 from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
 from atom.models.qwen38.mono.kernels.weights.fp8row import FP8RowWeight
@@ -165,21 +166,6 @@ def block_fp8_experts(experts) -> bool:
         and s13.dim() == 3
         and s13.shape[1] * 128 == w13.shape[1]
     )
-
-
-def dequant_block_fp8(
-    weight: torch.Tensor, scale_inv: torch.Tensor, block: int = 128
-) -> torch.Tensor:
-    """A block-FP8 weight [N, K] (E4M3, fp32 ``scale_inv`` [N / block, K / block]) -> bf16(E4M3 x scale), exactly
-    the value the block-FP8 GEMMs multiply by (fp32 product, one rounding)."""
-    n, k = weight.shape
-    s = scale_inv.to(torch.float32)
-    if s.shape != (-(-n // block), -(-k // block)):
-        raise ValueError(
-            f"block scales {tuple(s.shape)} do not tile a [{n}, {k}] weight"
-        )
-    s = s.repeat_interleave(block, 0)[:n].repeat_interleave(block, 1)[:, :k]
-    return (weight.to(torch.float32) * s).to(torch.bfloat16)
 
 
 def quant_block_fp8(

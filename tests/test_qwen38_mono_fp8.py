@@ -15,6 +15,7 @@ import torch
 # ATOM's QuantizationConfig loaded with its AITER / transformers stand-ins (the CPU lane has neither)
 from test_quant_config import BF16, FakeHFConfig, QuantizationConfig
 
+from atom.model_loader.block_fp8 import dequant_block_fp8
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import families
 from atom.models.qwen38.mono.kernels.weights.source import (
@@ -25,7 +26,6 @@ from atom.models.qwen38.mono.kernels.weights.source import (
 from atom.models.qwen38.mono.weights import (
     _with_slot,
     block_fp8_experts,
-    dequant_block_fp8,
     fp8_experts_in_place,
     gdn_ba,
     quant_block_fp8,
@@ -81,18 +81,21 @@ def _fp8_quant(
     block=(128, 128),
     remap=True,
     stored_fp8=(),
+    stored_bf16=(),
     rules=None,
 ):
     """ATOM's ``QuantizationConfig`` for the checkpoint, with ``--online_quant_config`` PTPC FP8 on every layer
     ``exclude`` does not name; ``remap``: after ``remap_layer_name``, as the model is built; ``stored_fp8``: linears
-    the checkpoint would store block FP8 too; ``rules``: ordered per-layer rules in place of the global target.
+    the checkpoint would store block FP8 too; ``stored_bf16``: modules it would store BF16 too; ``rules``: ordered
+    per-layer rules in place of the global target.
     """
+    not_converted = [n for n in _not_converted() if n not in stored_fp8]
     hf_quant = {
         "quant_method": "fp8",
         "activation_scheme": "dynamic",
         "weight_per_tensor": False,
         "act_per_tensor": False,
-        "modules_to_not_convert": [n for n in _not_converted() if n not in stored_fp8],
+        "modules_to_not_convert": not_converted + list(stored_bf16),
     }
     if block is not None:
         hf_quant["weight_block_size"] = list(block)
@@ -131,6 +134,14 @@ _MTP_BUT_INDEXER = (
 )
 
 
+_NO_INDEXER = [p for p in _EXCLUDE if p != "*indexer*"]
+# the target's indexers excluded by module name, layer 3's left out
+_INDEXER_3 = "model.language_model.layers.3.self_attn.indexer.index_qk_proj"
+_QSA_INDEXERS_BUT_3 = _NO_INDEXER + [
+    f"model.language_model.layers.{layer}.self_attn.indexer.index_qk_proj"
+    for layer, kind in enumerate(mono_config.LAYER_TYPES)
+    if kind == "full_attention" and layer != 3
+]
 _NO_SHARED = [p for p in _EXCLUDE if p != "*mlp.shared_expert*"]
 _NO_MTP = [p for p in _EXCLUDE if p != "mtp.*"] + [
     "mtp.layers.0.mlp*",
@@ -179,6 +190,15 @@ _NO_MTP = [p for p in _EXCLUDE if p != "mtp.*"] + [
             + ["*gate_proj", "*down_proj", "*shared_expert?up_proj"]
         },
         {"exclude": _NO_MTP + ["mtp*q_proj", "mtp*k_proj", "mtp*attn?v_proj"]},
+        # a linear's exclusion naming only its ``.weight`` child: Native's linears ask without ``check_children``
+        # (only the experts' FusedMoE container counts a child), so Native quantizes the indexer Mono reads BF16
+        {"exclude": _QSA_INDEXERS_BUT_3 + [f"{_INDEXER_3}.weight"]},
+        {
+            "exclude": _MTP_BUT_INDEXER
+            + ["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"]
+        },
+        # one layer's routed experts stored BF16, not 128 x 128 block FP8 (the programs read block-FP8 experts)
+        {"stored_bf16": ["model.language_model.layers.5.mlp.experts"]},
     ],
 )
 def test_other_fp8_deployments_are_no_family(kwargs, remap):
@@ -200,7 +220,6 @@ _RULES = {
     "model*.layers.*.linear_attn.*": "ptpc_fp8",
     "model*.layers.*.self_attn.[qkvo]*_proj": "ptpc_fp8",
 }
-_NO_INDEXER = [p for p in _EXCLUDE if p != "*indexer*"]
 
 
 @pytest.mark.parametrize("remap", [False, True])
@@ -212,6 +231,12 @@ def test_ordered_rules_resolve_as_native_resolves_them(remap):
     # a rule naming one indexer by Native's own spelling: Native quantizes it under either spelling
     rules = _RULES | {"model.layers.3.self_attn.indexer.index_qk_proj": "ptpc_fp8"}
     assert _family(_fp8_quant(exclude=_NO_INDEXER, rules=rules, remap=remap)) is None
+
+
+@pytest.mark.parametrize("remap", [False, True])
+def test_indexers_excluded_by_module_name_are_served(remap):
+    exclude = _QSA_INDEXERS_BUT_3 + [_INDEXER_3]
+    assert _family(_fp8_quant(exclude=exclude, remap=remap)) == families.FP8BLOCK
 
 
 def test_the_drafter_indexer_alone_left_quantized_is_refused_but_named_it_is_served():
@@ -329,12 +354,23 @@ def _shared(dtype=torch.bfloat16):
     }
 
 
-def _in_place(moe, shared, monkeypatch):
+def _in_place(moe, shared, monkeypatch, shuffle=None):
     from atom.models.qwen38.mono import weights
 
     monkeypatch.setattr(weights, "read_tensors", lambda keys, ckpt, dev: dict(shared))
-    shuffle = lambda w, layout: w
+    shuffle = shuffle or (lambda w, layout: w)
     return fp8_experts_in_place(0, "ckpt", _GEO, moe, _ARGS, shuffle=shuffle)
+
+
+class _RowShuffle:
+    """A recorded stand-in for aiter's ``shuffle_weight``, not the identity: rows reversed."""
+
+    def __init__(self):
+        self.layouts = []
+
+    def __call__(self, w, layout):
+        self.layouts.append(layout)
+        return w.flip(0).contiguous()
 
 
 def test_the_shared_expert_becomes_slot_e_gate_then_up_and_atoms_params_views(
@@ -343,20 +379,25 @@ def test_the_shared_expert_becomes_slot_e_gate_then_up_and_atoms_params_views(
     torch.manual_seed(0)
     moe, shared = _fp8_moe(), _shared()
     before = moe.w13_weight.clone()
-    out = _in_place(moe, shared, monkeypatch)
+    shuffle = _RowShuffle()
+    out = _in_place(moe, shared, monkeypatch, shuffle)
     e = _GEO.experts
     assert out["w13"].shape[0] == out["s13"].shape[0] == e + 1
     assert out["w2"].shape[0] == out["s2"].shape[0] == e + 1
     assert moe.w13_weight.data_ptr() == out["w13"].data_ptr()
     assert torch.equal(moe.w13_weight.float(), before.float())
     assert out["w13"].is_shuffled and out["w2"].is_shuffled
+    # slot E's weights go through the shuffle ATOM's experts went through (aiter's (16, 16) layout), its block
+    # scales do not
+    assert shuffle.layouts == [(16, 16), (16, 16)]
     keys = list(shared)
     gate_up = torch.cat([shared[keys[0]], shared[keys[1]]]).float()
     for w, s, ref in (
         (out["w13"][e], out["s13"][e], gate_up),
         (out["w2"][e], out["s2"][e], shared[keys[2]].float()),
     ):
-        err = (dequant_block_fp8(w, s).float() - ref).abs()
+        # (the stored slot is the shuffled one: un-shuffled, it is the shared expert)
+        err = (dequant_block_fp8(w.flip(0), s).float() - ref).abs()
         assert bool((err <= ref.abs() / 16 + s.max() * 2.0**-9).all())
 
 

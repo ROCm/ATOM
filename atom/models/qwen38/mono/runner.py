@@ -310,13 +310,12 @@ def _fused_moe(layer, index: int):
     """Decoder layer ``layer``'s routed ``FusedMoE`` (its shared expert a separate module: not fused)."""
     from atom.mono.runtime.consensus import MonoUnsupported
 
-    mlp = getattr(layer, "mlp", None)
-    experts = getattr(mlp, "experts", None)
-    if experts is None or getattr(mlp, "shared_expert", None) is None:
+    # (``Qwen4ExpSparseMoeBlock``: ``shared_expert`` is None where the shared expert is fused into the experts)
+    if layer.mlp.shared_expert is None:
         raise MonoUnsupported(
-            f"layer {index}: no routed FusedMoE beside a separate shared expert"
+            f"layer {index}: the shared expert is fused into the routed FusedMoE"
         )
-    return experts
+    return layer.mlp.experts
 
 
 class TargetRunner:

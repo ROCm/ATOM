@@ -152,13 +152,32 @@ def delta_blocks(
     ch = Channels(geo)
     return [
         _hc_in("attn", "h_in", ch, geo, knobs),
-        Linear("in_proj", GDN_LINEARS, ch.xa, ch.gdn_proj.width, BF16Out(ch.gdn_proj),
-               **_fp8(knobs.get("in_proj", {}))),
-        GDNCore("gdn", proj=ch.gdn_proj.name, core=ch.core, geo=geo.gdn, ba=ch.xab, replay=replay,
-                **knobs.get("gdn", {})),
-        Linear("out_proj", ("linear_attn.out_proj",), ch.core, geo.hidden,
-               HCWrite(geo.hc_count, ch.inj_a, publish=ch.h1, arg="h_in"), **_fp8(knobs.get("out_proj", {}))),
-    ] + mlp_blocks(ch, geo, knobs, family)  # fmt: skip
+        Linear(
+            "in_proj",
+            GDN_LINEARS,
+            ch.xa,
+            ch.gdn_proj.width,
+            BF16Out(ch.gdn_proj),
+            **_fp8(knobs.get("in_proj", {})),
+        ),
+        GDNCore(
+            "gdn",
+            proj=ch.gdn_proj.name,
+            core=ch.core,
+            geo=geo.gdn,
+            ba=ch.xab,
+            replay=replay,
+            **knobs.get("gdn", {}),
+        ),
+        Linear(
+            "out_proj",
+            ("linear_attn.out_proj",),
+            ch.core,
+            geo.hidden,
+            HCWrite(geo.hc_count, ch.inj_a, publish=ch.h1, arg="h_in"),
+            **_fp8(knobs.get("out_proj", {})),
+        ),
+    ] + mlp_blocks(ch, geo, knobs, family)
 
 
 def qsa_blocks(
@@ -186,15 +205,52 @@ def qsa_blocks(
     iqk = Channel("iqk", (geo.index_heads + 1) * geo.index_dim, Fmt.BF16)
     return [
         _hc_in("attn", "h_in", ch, geo, knobs),
-        Linear("qkv", QSA_LINEARS[:3], ch.xa, pw, BF16Out(proj), **_fp8(knobs.get("qkv", {}))),
-        Linear("idx_qk", QSA_LINEARS[3:], ch.xab, iqk.width, BF16Out(iqk),
-               **{"weight_format": "bf16", **knobs.get("idx_qk", {})}),
-        QKNormRope(geo.attn, proj=proj.name, proj_width=pw, **tw, **knobs.get("qk", {})),
-        Indexer(geo.indexer, iqk=iqk.name, iqk_width=iqk.width, col=0, rope="idx_rope", **tw, **knobs.get("idx", {})),
-        SparseAttnCore(geo.attn, geo.indexer, proj=proj.name, out=ch.attn, proj_width=pw, **tw, **knobs.get("sa", {})),
-        Linear("o_proj", ("self_attn.o_proj",), ch.attn, geo.hidden,
-               HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1), **_fp8(knobs.get("o_proj", {}))),
-    ] + mlp_blocks(ch, geo, knobs, family)  # fmt: skip
+        Linear(
+            "qkv",
+            QSA_LINEARS[:3],
+            ch.xa,
+            pw,
+            BF16Out(proj),
+            **_fp8(knobs.get("qkv", {})),
+        ),
+        Linear(
+            "idx_qk",
+            QSA_LINEARS[3:],
+            ch.xab,
+            iqk.width,
+            BF16Out(iqk),
+            **{"weight_format": "bf16", **knobs.get("idx_qk", {})},
+        ),
+        QKNormRope(
+            geo.attn, proj=proj.name, proj_width=pw, **tw, **knobs.get("qk", {})
+        ),
+        Indexer(
+            geo.indexer,
+            iqk=iqk.name,
+            iqk_width=iqk.width,
+            col=0,
+            rope="idx_rope",
+            **tw,
+            **knobs.get("idx", {}),
+        ),
+        SparseAttnCore(
+            geo.attn,
+            geo.indexer,
+            proj=proj.name,
+            out=ch.attn,
+            proj_width=pw,
+            **tw,
+            **knobs.get("sa", {}),
+        ),
+        Linear(
+            "o_proj",
+            ("self_attn.o_proj",),
+            ch.attn,
+            geo.hidden,
+            HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1),
+            **_fp8(knobs.get("o_proj", {})),
+        ),
+    ] + mlp_blocks(ch, geo, knobs, family)
 
 
 def mtp_bf16_blocks(geo: Geometry = G, knobs: dict | None = None, table_width: int = 2048, batch: int = 1,

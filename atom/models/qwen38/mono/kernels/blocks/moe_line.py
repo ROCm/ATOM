@@ -260,9 +260,22 @@ class LineMoE(Block):
                      "lg_ks": lg.k_split, "lg_total": lg.total, "rows_all": sc.rows if chunks > 1 else 0}  # fmt: skip
 
         def unit(part, e, x, **kw):
-            return M._GPlan(name=f"{self.name}.{part}", n=e.n, ek=e.k, k=x.width, x=x.name, tslots=e.slots,
-                            n_stored=e.n_stored, k_stored=e.k_stored, w=e.w, s=e.s, wfmt=e.fmt,
-                            gu_sep=e.fmt == M.FP8BLK and e.gate_up, **route, **kw)  # fmt: skip
+            return M._GPlan(
+                name=f"{self.name}.{part}",
+                n=e.n,
+                ek=e.k,
+                k=x.width,
+                x=x.name,
+                tslots=e.slots,
+                n_stored=e.n_stored,
+                k_stored=e.k_stored,
+                w=e.w,
+                s=e.s,
+                wfmt=e.fmt,
+                gu_sep=e.fmt == M.FP8BLK and e.gate_up,
+                **route,
+                **kw,
+            )
 
         gu = unit(
             "gate_up",
