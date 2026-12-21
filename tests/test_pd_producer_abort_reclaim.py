@@ -22,6 +22,7 @@ connector and the real Mooncake worker bookkeeping, RDMA and ZMQ stubbed.
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -91,13 +92,30 @@ def _worker(monkeypatch):
     return worker
 
 
+class _Clock:
+    """`time` as the Mooncake module sees it, with a monotonic clock the test
+    advances. Every idle stamp and expiry check then comes from production
+    code reading this clock; no test edits the worker's timers."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class _Rig:
     """Scheduler + Mooncake scheduler connector + one Mooncake worker."""
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, slots=1):
         from atom.model_engine.kv_block import STATE_SLOT_CLASS
 
         monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", str(TIMEOUT_S))
+        self.clock = _Clock()
+        monkeypatch.setattr(mc, "time", self.clock)
         self.sched = Scheduler(
             MockConfig(
                 max_num_seqs=2,
@@ -105,7 +123,7 @@ class _Rig:
                 max_num_batched_tokens=64,
                 kv_cache_block_size=4,
                 num_kvcache_blocks=32,
-                pool_entries={STATE_SLOT_CLASS: 1},
+                pool_entries={STATE_SLOT_CLASS: slots},
             )
         )
         self.mc = _connector_scheduler()
@@ -153,7 +171,7 @@ class _Rig:
             ),
         )
         assert finished == [seq]
-        assert self.sched.deferred_free_blocks == {seq.id: seq}
+        assert self.sched.deferred_free_blocks.get(seq.id) is seq
         self.dispatch()
         assert seq.id in self.worker._completed_prefills
         return seq
@@ -171,14 +189,8 @@ class _Rig:
         output = self.worker.get_finished()
         self.sched._update_from_kv_xfer_finished(output)
 
-    def age(self, seq, seconds):
-        state = getattr(self.worker, "_unpulled", None)
-        idle_since = state.idle_since if state is not None else {}
-        with self.worker._completed_prefills_lock:
-            if seq.id in idle_since:
-                idle_since[seq.id] -= seconds
-                if state is not None and hasattr(state, "oldest"):
-                    state.oldest = min(state.oldest, idle_since[seq.id])
+    def advance(self, seconds):
+        self.clock.now += seconds
 
     def has_pending_kv_work(self):
         with stubbed_aiter():
@@ -232,11 +244,11 @@ def test_abort_before_pull_frees_blocks_and_state_slot(rig):
 def test_unpulled_send_expires_without_any_abort(rig):
     """D never got the request (the GOAWAY case): no abort reaches P."""
     seq = rig.finish_prefill()
-    rig.age(seq, TIMEOUT_S / 2)
+    rig.advance(TIMEOUT_S / 2)
     rig.poll()
     rig.assert_held(seq)  # inside the window D may still pull
 
-    rig.age(seq, TIMEOUT_S)
+    rig.advance(TIMEOUT_S)
     rig.poll()
     rig.assert_reclaimed(seq)
 
@@ -278,12 +290,12 @@ def test_idle_producer_get_finished_reports_the_expired_send(rig):
     """P idle, D never asked: the engine's `get_finished` poll alone retires the
     source once the timeout passes, and reports it in `finished_sending`."""
     seq = rig.finish_prefill()
-    rig.age(seq, TIMEOUT_S / 2)
+    rig.advance(TIMEOUT_S / 2)
     out = rig.worker.get_finished()
     assert seq.id not in out.finished_sending
     assert seq.id in rig.worker._completed_prefills
 
-    rig.age(seq, TIMEOUT_S)
+    rig.advance(TIMEOUT_S)
     out = rig.worker.get_finished()
     assert out.finished_sending == {seq.id}
     assert seq.id not in rig.worker._completed_prefills
@@ -295,12 +307,12 @@ def test_listener_alone_expires_an_unpulled_send(rig, monkeypatch):
     """The send process path: no `get_finished` runs in that process, so the
     write listener's idle poll loop must retire the source by itself."""
     seq = rig.finish_prefill()
-    rig.age(seq, TIMEOUT_S / 2)
+    rig.advance(TIMEOUT_S / 2)
     _run_listener_idle(rig.worker, monkeypatch)
     with rig.worker._completion_lock:
         assert seq.id not in rig.worker.done_sending  # still in D's window
 
-    rig.age(seq, TIMEOUT_S)
+    rig.advance(TIMEOUT_S)
     _run_listener_idle(rig.worker, monkeypatch)
     # Retired by the listener loop alone, before any `get_finished`.
     with rig.worker._completion_lock:
@@ -320,13 +332,46 @@ def test_d_gone_mid_pull_frees_after_the_failed_write(rig, monkeypatch):
         rig.worker._notify_transfer_result(request_data, success=False)
 
     monkeypatch.setattr(rig.worker, "_serve_transfer", failed_write, raising=False)
+    rig.advance(TIMEOUT_S * 0.75)
     rig.worker._execute_transfer(data)
     rig.poll()
-    rig.assert_held(seq)  # idle counts from the failed write's exit
+    rig.assert_held(seq)
 
-    rig.age(seq, TIMEOUT_S)
+    # Idle counts from the failed write's exit, not from the park: 1.5x the
+    # timeout after the park, 0.75x after the write, D may still pull.
+    rig.advance(TIMEOUT_S * 0.75)
+    rig.poll()
+    rig.assert_held(seq)
+
+    rig.advance(TIMEOUT_S * 0.5)
     rig.poll()
     rig.assert_reclaimed(seq)
+
+
+def test_a_write_exit_restarts_only_its_own_idle_clock(monkeypatch):
+    """Two unpulled sources parked together; a failed write of one restarts
+    that one's clock. The sweep that retires the other keeps it."""
+    rig = _Rig(monkeypatch, slots=2)
+    kept = rig.finish_prefill()
+    other = rig.finish_prefill()
+    monkeypatch.setattr(
+        rig.worker,
+        "_serve_transfer",
+        lambda data: rig.worker._notify_transfer_result(data, success=False),
+        raising=False,
+    )
+    rig.advance(TIMEOUT_S * 0.75)
+    rig.worker._execute_transfer(rig.write_request(kept))
+
+    rig.advance(TIMEOUT_S * 0.5)
+    rig.poll()
+    assert set(rig.sched.deferred_free_blocks) == {kept.id}
+    assert not other.block_table and other.state_slot == -1
+    assert kept.block_table and kept.state_slot >= 0
+
+    rig.advance(TIMEOUT_S * 0.5)
+    rig.poll()
+    rig.assert_reclaimed(kept)
 
 
 def test_abort_during_a_running_write_waits_for_it(rig, monkeypatch):
@@ -387,7 +432,7 @@ def test_normal_pull_releases_once_and_never_expires_twice(rig, monkeypatch):
 def test_timeout_zero_keeps_the_old_rule(rig, monkeypatch):
     monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", "0")
     seq = rig.finish_prefill()
-    rig.age(seq, 1e9)
+    rig.advance(1e9)
     rig.poll()
     rig.assert_held(seq)
     # An explicit abort still retires it.
