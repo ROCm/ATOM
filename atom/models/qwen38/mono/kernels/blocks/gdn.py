@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """``GDNCore``: the gated-delta-net mixer between its two linears (Qwen3.8-Flash-Next).
 
-For a ``GDNGeometry`` (``geo``: k_dim = v_dim = 128, a 4-tap conv, fp32 state; k-head ``h // rep``
+For a ``GDNGeometry`` (``geo``: k_dim = v_dim = 128, a 4-tap conv, fp32 or BF16 state; k-head ``h // rep``
 serves v-head ``h``), per request ``b`` (rows ``b * S .. b * S + S - 1`` of the step,
 consecutive tokens):
 
@@ -29,7 +29,7 @@ Input: the BF16 channel ``proj`` = in_proj_qkv (q | k | v) | z, HF row order.
 State (plain memory, Atom's pools; every address goes through the
 helpers under "state pools" so a layout change touches one place):
 
-- ``ssm_pool`` fp32 [slots, v_heads, K=128, V=128] (V contiguous); ``ssm_read`` int32
+- ``ssm_pool`` fp32 or BF16 [slots, v_heads, K=128, V=128] (V contiguous); ``ssm_read`` int32
   [batch]: each request's state before the step; ``ssm_write`` int32 [rows]: the
   slot receiving the state after each row (an accepted prefix commits by slot);
 - ``conv_pool`` bf16 [slots, 2 + S, conv_dim] (token-major); ``conv_slot`` /
@@ -131,7 +131,7 @@ WAVES = THREADS // WAVE
 GROUP = 32  # MXFP8 group
 ZERO_CODE = 127
 
-# The geometry the device code supports (lane mappings, the 4-tap conv, fp32 state); head counts
+# The geometry the device code supports (lane mappings, the 4-tap conv, fp32 or BF16 state); head counts
 # and eps come from the ``GDNGeometry`` (``GDNPlan.geo``).
 KD = 128  # k_dim
 VD = 128  # v_dim
@@ -1658,7 +1658,7 @@ class GDNCore(Block):
     """The GDN mixer core: ``proj`` (BF16 channel) and ``ba`` (the mixed row's BF16 channel) -> ``core``
     (MXFP8 channel).
 
-    ``geo``: the ``GDNGeometry`` (head counts, fp32 state, eps; ``check_geometry``).
+    ``geo``: the ``GDNGeometry`` (head counts, state dtype, eps; ``check_geometry``).
     ``args``: local arg name -> pointer-table name, for ``ARGS`` (state pools and
     slots, plain memory) and ``WEIGHTS`` + ``BA_WEIGHTS`` (``pack``); defaults ``<name>.<local>``.
     ``retained``: local weight name -> ``QuantizedLayer.retained`` name (default ``RETAINED``).

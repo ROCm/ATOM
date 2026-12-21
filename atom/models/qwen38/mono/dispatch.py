@@ -59,7 +59,7 @@ def install_mono_decode(
     why = config_refusal(atom_config)
     if why is not None:
         if refused_by_switch_only(atom_config):
-            # (an fp32 GDN state, BF16 draft caches or a record capacity Mono builds)
+            # (an fp32 or BF16 GDN state, BF16 draft caches or a record capacity Mono builds)
             logger.warning(
                 "Qwen mono off: %s; the deployment is otherwise one Mono serves", why
             )

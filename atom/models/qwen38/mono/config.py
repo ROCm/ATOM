@@ -11,7 +11,7 @@ is written; a refused deployment runs Native for the whole model.
 
 The GDN programs run the MTP verify ATOM picks: ReplaySSM (its default under MTP: one checkpoint a request plus
 ``(k, u, g)`` records) or the classic verify (``ATOM_ENABLE_REPLAYSSM=0``: the state snapshotted per verify row). The
-kernels assume an fp32 GDN state, FP8 K / V rows with fp32 scales on 64-token pages, BF16 index caches and BF16 draft
+kernels assume an fp32 or BF16 GDN state (fp32 math), FP8 K / V rows with fp32 scales on 64-token pages, BF16 index caches and BF16 draft
 caches.
 """
 

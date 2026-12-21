@@ -1461,15 +1461,15 @@ def _replayssm_ut_fwd_kernel(
 # with (I + A)^-1 = (I - A)(I + A^2) exactly (A strictly lower, T <= 4); U and
 # O - P come out of one [16, 16] x [16, V] product (k rows: (I + A)^-1, q rows:
 # M (I + A)^-1).  The record products are `_replay_dot` mode 2 (bf16 hi/lo on
-# the fp32 side; k_j and u_j are bf16 and exact); the fp32 checkpoint and the
-# 16x16 products run as fp32 dots.  The small loads are issued before the
+# the fp32 side; k_j and u_j are bf16 and exact); an fp32 checkpoint and the
+# 16x16 products run as fp32 dots, a BF16 checkpoint as mode 2 too.  The small loads are issued before the
 # [K, V] checkpoint tile (vector-memory counters retire in order) and the window
 # algebra runs while that tile is in flight.  One program owns a whole
 # (sequence, v-head) state, so no cross-program record ownership is needed.
 #
 # Route "mm", which `resolve_replayssm_route` picks for "auto" on the measured
 # shape only (`_mm_verify_fits`): gfx950, Qwen3.8 TP1 H=16 HV=48 K=V=128, T=4,
-# fp32 checkpoint, BF16 records, 16-record ring; native ATOM serving (the
+# fp32 or BF16 checkpoint, BF16 records, 16-record ring; native ATOM serving (the
 # SGLang plugin takes it only when asked for).  MI355X, 36 layers of distinct
 # cold state, a third of the slots flushing, CUDA graph, us per call, serial route
 # (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9, N=4 17.9 -> 14.1, N=8
@@ -1766,8 +1766,8 @@ def resolve_replayssm_route(
         if not fits:
             raise ValueError(
                 "replayssm route='mm' needs gfx950, GDN with per-head beta, a "
-                "4-token window, 48 v-heads per rank, K = V = 128, an fp32 "
-                "checkpoint, BF16 records and a 16-record ring"
+                "4-token window, 48 v-heads per rank, K = V = 128, an fp32 or "
+                "BF16 checkpoint, BF16 records and a 16-record ring"
             )
         return "mm"
     return "mm" if fits and auto_mm else "auto"

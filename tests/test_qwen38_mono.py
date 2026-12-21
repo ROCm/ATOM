@@ -530,11 +530,14 @@ def _config_json(ssm):
 def test_geometry_takes_the_served_gdn_state_dtype(in_file, served, want):
     """The state pool ATOM allocates (an --hf-overrides dtype wins over the file's)
     sets the GDN core's state loads, stores and slot size."""
-    from atom.models.qwen38.mono.kernels.blocks.gdn import GDNPlan
     from atom.models.qwen38.mono.kernels.geometry import geometry
 
     geo = geometry(_config_json(in_file), served)
     assert geo.gdn.state_dtype == want
+    # GDNPlan's module imports FlyDSL, which the CPU lane does not install.
+    pytest.importorskip("flydsl")
+    from atom.models.qwen38.mono.kernels.blocks.gdn import GDNPlan
+
     plan = GDNPlan(batch=1, spec=4, splits=1, geo=geo.gdn, ba_k=2560, replay=16)
     assert plan.state_bf16 == (want == torch.bfloat16)
     assert plan.slot_nbytes == 48 * 128 * 128 * want.itemsize
