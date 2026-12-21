@@ -34,12 +34,13 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 
 use super::{
-    decode_cache::{cost_pick, CacheLease, DecodeCacheModel, RankCost},
+    decode_cache::{cost_pick, ctx_changed, ctx_terms, CacheLease, DecodeCacheModel, RankCost},
     dp_sticky::{prefill_load, prompt_tokens},
     get_healthy_worker_indices, LateDecodeBinder, LoadBalancingPolicy, RouteDecision,
     SelectWorkerInfo,
 };
 use crate::{
+    config::DpSessionCacheConfig,
     core::Worker,
     observability::metrics::{
         metrics_labels::{
@@ -554,6 +555,8 @@ impl SessionAffinityPolicy {
 impl SessionAffinityPolicy {
     /// The candidates' costs: `rows` and `kv` count every request placed, or at the decode
     /// leg (`late`) only those sent; a warm rank admits up to the stay bar, a cold one a seat.
+    /// The context term, when on, reads every worker's `kv` the same way.
+    #[allow(clippy::too_many_arguments)]
     fn rank_costs(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -561,14 +564,21 @@ impl SessionAffinityPolicy {
         held: &[usize],
         info: &SelectWorkerInfo<'_>,
         late: bool,
-        warm_tokens: usize,
+        cfg: &DpSessionCacheConfig,
+        prompt_len: usize,
     ) -> Vec<RankCost> {
+        let ctx = (cfg.ctx_weight > 0.0).then(|| {
+            let kv: Vec<usize> = (workers.iter())
+                .map(|worker| rank_counts(worker.as_ref(), late).1)
+                .collect();
+            ctx_terms(workers, &kv, prompt_len, cfg)
+        });
         candidates
             .iter()
             .map(|&index| {
                 let worker = workers[index].as_ref();
-                let (unsent, unsent_kv) = if late { worker.unsent() } else { (0, 0) };
-                let admits = if held[index] >= warm_tokens {
+                let (rows, kv) = rank_counts(worker, late);
+                let admits = if held[index] >= cfg.warm_tokens {
                     self.inner.has_room_to_stay(worker, info)
                 } else {
                     self.inner.has_room(worker, info)
@@ -576,9 +586,10 @@ impl SessionAffinityPolicy {
                 RankCost {
                     index,
                     held: held[index],
-                    rows: worker.load().saturating_sub(unsent),
-                    kv: worker.kv_tokens().saturating_sub(unsent_kv),
+                    rows,
+                    kv,
                     admits,
+                    ctx: ctx.as_ref().map_or(0.0, |ctx| ctx[index]),
                 }
             })
             .collect()
@@ -607,8 +618,15 @@ impl SessionAffinityPolicy {
             None => healthy,
         };
         let cfg = cache.config();
-        let costs = self.rank_costs(workers, &candidates, &held, info, late, cfg.warm_tokens);
+        let costs = self.rank_costs(workers, &candidates, &held, info, late, cfg, prompt_len);
         let (pick, overflow) = cost_pick(&costs, cfg.row_tokens, self.lowest_ties)?;
+        // Counted where the pick binds, as the prediction is.
+        if cfg.ctx_weight > 0.0
+            && (late || !self.late_bind)
+            && ctx_changed(&costs, cfg.row_tokens, pick)
+        {
+            MeshMetrics::record_decode_ctx_term_changed();
+        }
         Some((pick, overflow, held))
     }
 
@@ -725,6 +743,14 @@ impl LateDecodeBinder for SessionAffinityPolicy {
         MeshMetrics::record_decode_late_bind(outcome);
         Some(pick)
     }
+}
+
+/// `worker`'s requests and their prompt tokens, as the cost counts them: every request placed
+/// and not ended, or at the decode leg (`late`) only those its engine was sent.
+pub(super) fn rank_counts(worker: &dyn Worker, late: bool) -> (usize, usize) {
+    let (unsent, unsent_kv) = if late { worker.unsent() } else { (0, 0) };
+    let rows = worker.load().saturating_sub(unsent);
+    (rows, worker.kv_tokens().saturating_sub(unsent_kv))
 }
 
 /// The indexes of `workers` not in `avoid`, if one of them is available.
