@@ -2683,17 +2683,13 @@ class BlockManager:
         if ok:
             self.state_offload.stores_completed += 1
             self.state_offload.note_stored(int(op.prefix_hash))
-            # After indexing, as the worker codec demotes after its put, so
-            # both evict the retired image next. The worker cannot see HBM
-            # restores: an image this index refuses to demote (shared, or being
-            # loaded) is touched back to the warm end of the codec's order.
+            # After indexing, so the index trims the retired image next. Only
+            # a demote this index accepts (not shared, no load pending) goes to
+            # the worker codec, on the next step's metadata
+            # (`publish_reorders`); the worker never demotes on its own.
             superseded = int(op.supersedes)
-            if (
-                superseded >= 0
-                and superseded != int(op.prefix_hash)
-                and not self.state_offload.demote(superseded)
-            ):
-                self.state_offload.rewarm(superseded)
+            if superseded >= 0 and superseded != int(op.prefix_hash):
+                self.state_offload.demote(superseded)
         elif attempted:
             self.state_offload.stores_failed += 1
         else:

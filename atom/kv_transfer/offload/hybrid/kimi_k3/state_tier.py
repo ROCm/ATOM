@@ -26,10 +26,6 @@ logger = logging.getLogger(__name__)
 _LOAD_WAIT_WARN_MS = 50.0
 
 
-#: Hashes whose load submissions `StateOffloadTier` remembers.
-_LOADS_SEEN_CAP = 1 << 14
-
-
 class StateOffloadTier:
     """Moves bytes; decides nothing, and holds no index.
 
@@ -89,12 +85,6 @@ class StateOffloadTier:
         self._index_failed: set = set()
         # op -> monotonic at submission, for `oldest_store_age_s`.
         self._store_submitted_at: dict = {}
-        # Loads submitted per hash (queued, running or done), oldest dropped
-        # past `_LOADS_SEEN_CAP`; and, per store naming an image to retire, that
-        # image's count when the store was submitted. A load submitted since
-        # means the engine named it before that request resumed from it.
-        self._loads_seen: OrderedDict[int, int] = OrderedDict()
-        self._supersede_seen: dict = {}
 
     def _register(self, fut) -> None:
         """Add *fut* to the inflight set and attach a callback that removes it
@@ -140,8 +130,6 @@ class StateOffloadTier:
         """
         with self._lock:
             self._store_submitted_at[op] = monotonic()
-            if op.supersedes >= 0:
-                self._supersede_seen[op] = self._loads_seen.get(int(op.supersedes), 0)
         self._register(
             self._store_executor.submit(
                 self._do_store, op, unit_ids, ready_event, deadline
@@ -159,10 +147,6 @@ class StateOffloadTier:
         """
         with self._lock:
             self._loads_unreported.add(req_id)
-            h = int(h)
-            self._loads_seen[h] = self._loads_seen.pop(h, 0) + 1
-            while len(self._loads_seen) > _LOADS_SEEN_CAP:
-                self._loads_seen.popitem(last=False)
         try:
             future = self._load_executor.submit(
                 self._do_load, req_id, h, slot, monotonic(), deadline
@@ -233,29 +217,6 @@ class StateOffloadTier:
                 op.generation,
                 exc_info=True,
             )
-        superseded = int(op.supersedes)
-        # The Mooncake Store codecs have no `demote`: that tier retires
-        # superseded images through its own policy (`SupersededImages`).
-        demote = getattr(self.codec, "demote", None)
-        # Checked and applied under the lock `submit_load` counts under, so no
-        # load is submitted between the check and the demote; one submitted
-        # after it finds the image demoted, and its `get` warms it again.
-        with self._lock:
-            seen = self._supersede_seen.pop(op, None)
-            # Loaded by more than one request on this worker, or by any since
-            # this store was submitted: shared, or the engine's hint is stale.
-            if (
-                stored
-                and demote is not None
-                and seen is not None
-                and seen <= 1
-                and self._loads_seen.get(superseded, 0) == seen
-                and superseded != int(op.prefix_hash)
-            ):
-                try:
-                    demote(superseded)
-                except Exception:  # deliberately blind: `key` can raise; a hint only
-                    logger.debug("state offload: demote failed", exc_info=True)
         # The release here is a backstop for the paths the callback never
         # reached -- a refused allocation never read the units, and a throwing
         # `pack` drained the device first (`StagedTransfer._drain_device`) --

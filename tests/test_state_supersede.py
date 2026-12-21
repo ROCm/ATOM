@@ -34,7 +34,8 @@ def test_supersedes_is_not_part_of_the_operation_identity():
 
 
 class TestIndex:
-    def index(self, cap_entries=None):
+    def index(self, cap_entries=1000):
+        # Capped: only the LMCache tier's index retires superseded images.
         return StateOffloadIndex(max_cpu_entries=cap_entries)
 
     def test_a_demoted_hash_is_trimmed_first(self):
@@ -303,7 +304,7 @@ class TestTakeStateStoresRetiresTheGrandparent:
         [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
         assert out.supersedes == -1 and ix.parent_of(33) == -1
 
-    def test_settle_rewarms_an_image_it_refuses_to_demote(self):
+    def test_settle_sends_no_demote_it_refuses(self):
         ix = StateOffloadIndex(max_cpu_entries=1000, verified_for_s=1.0)
         ix.note_stored(11)
         ix.on_restore(11)
@@ -313,8 +314,9 @@ class TestTakeStateStoresRetiresTheGrandparent:
         bm.paged_state_checkpoints = None
         ix.stores_attempted += 1
         bm.settle_state_store(StateStoreOperationId(33, 1, supersedes=11), ok=True)
-        assert ix.superseded_demoted == 0 and ix.superseded_rewarmed == 1
-        assert 11 in ix.take_touches()
+        conn = _Connector()
+        ix.publish_reorders(conn)
+        assert ix.superseded_demoted == 0 and conn.sent == []
 
     def test_a_disown_forgets_the_tier_resume(self):
         forgotten = []
@@ -343,6 +345,9 @@ class TestTakeStateStoresRetiresTheGrandparent:
         # cap 3: 33 trims the oldest, 22, then 11 goes to the trim end -- the
         # order the codec keeps (put, then demote) -- and the next store takes it.
         assert ix.hashes == {11, 5, 33}
+        conn = _Connector()
+        ix.publish_reorders(conn)
+        assert conn.sent == [([11], [])]
         ix.note_stored(44)
         assert ix.hashes == {5, 33, 44}
 
@@ -353,12 +358,98 @@ class TestTakeStateStoresRetiresTheGrandparent:
         assert not ix.demote(11)
 
 
-class _Codec:
-    """The real `demote` on a codec with only its LRU bookkeeping."""
+class _Connector:
+    """Records what `publish_reorders` hands over; `ok=False` refuses it."""
 
-    def __init__(self, keys):
+    def __init__(self, ok=True):
+        self.ok = ok
+        self.sent = []
+
+    def enqueue_state_reorders(self, demotes, rewarms):
+        self.sent.append((list(demotes), list(rewarms)))
+        return self.ok
+
+
+def _demoted_and_sent(ix, h, conn):
+    """Retire `h` at a store's settle and hand the demote to the workers."""
+    bm = BlockManager.__new__(BlockManager)
+    bm.state_offload = ix
+    bm.paged_state_checkpoints = None
+    ix.stores_attempted += 1
+    bm.settle_state_store(StateStoreOperationId(h + 1000, 1, supersedes=h), ok=True)
+    ix.publish_reorders(conn)
+    assert conn.sent[-1] == ([h], [])
+
+
+class TestEngineSendsTheDecision:
+    """The engine alone decides what is retired (it sees HBM restores and
+    offered loads); the workers only apply what it sends."""
+
+    def test_a_restore_before_the_demote_goes_out_cancels_it(self):
+        ix = StateOffloadIndex(max_cpu_entries=1000)
+        ix.note_stored(11)
+        assert ix.demote(11)
+        ix.on_restore(11)
+        conn = _Connector()
+        ix.publish_reorders(conn)
+        assert conn.sent == []
+        assert ix.superseded_rewarmed == 0
+
+    def test_a_restore_after_the_demote_rewarms_it_even_if_just_touched(self):
+        # The repair must not be throttled like a vote's touch: one dropped
+        # leaves an image in use at the evict end.
+        ix = StateOffloadIndex(max_cpu_entries=1000, verified_for_s=1.0)
+        ix.note_stored(11)
+        conn = _Connector()
+        _demoted_and_sent(ix, 11, conn)
+        ix.want_touch(11)
+        assert ix.take_touches() == [11]  # touched just now
+        ix.on_restore(11)
+        ix.publish_reorders(conn)
+        assert conn.sent[-1] == ([], [11])
+        assert ix.superseded_rewarmed == 1
+        # Back at the warm end of the index too.
+        assert next(reversed(ix._hash_lru)) == 11
+
+    def test_a_rewarm_is_counted_only_once_queued(self):
+        ix = StateOffloadIndex(max_cpu_entries=1000)
+        ix.note_stored(11)
+        _demoted_and_sent(ix, 11, _Connector())
+        ix.on_restore(11)
+        ix.publish_reorders(_Connector(ok=False))
+        assert ix.superseded_rewarmed == 0
+        # A connector that carries none turns the retirement off.
+        assert not ix.retires_superseded
+        ix.note_stored(12)
+        assert not ix.demote(12)
+
+    def test_a_load_offered_after_the_demote_rewarms_it_in_the_same_step(self):
+        ix = StateOffloadIndex(max_cpu_entries=1000)
+        ix.note_stored(11)
+        conn = _Connector()
+        _demoted_and_sent(ix, 11, conn)
+        assert ix.request_load("r", 11)
+        ix.publish_reorders(conn)
+        assert conn.sent[-1] == ([], [11])
+
+    def test_an_undemoted_image_is_not_rewarmed_twice(self):
+        ix = StateOffloadIndex(max_cpu_entries=1000)
+        ix.note_stored(11)
+        conn = _Connector()
+        _demoted_and_sent(ix, 11, conn)
+        ix.on_restore(11)
+        ix.on_restore(11)
+        ix.publish_reorders(conn)
+        ix.publish_reorders(conn)
+        assert conn.sent[1:] == [([], [11])]
+
+
+class _Codec:
+    """The real `demote`/`rewarm` on a codec with only its LRU bookkeeping,
+    and a capped `put` that evicts its front key, as `StateByteCodec.put`."""
+
+    def __init__(self, keys, cap=None):
         import threading
-        from collections import OrderedDict
 
         from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import (
             StateByteCodec,
@@ -366,15 +457,32 @@ class _Codec:
 
         self._cache_keys = OrderedDict((k, None) for k in keys)
         self._cache_lock = threading.Lock()
+        self.cap = cap
         self.key = lambda h: h
         self.demote = StateByteCodec.demote.__get__(self)
+        self.rewarm = StateByteCodec.rewarm.__get__(self)
+        self.tier = None
+
+    def put(self, h, unit_ids, on_source_released=None, deadline=None):
+        with self._cache_lock:
+            while self.cap is not None and len(self._cache_keys) >= self.cap:
+                del self._cache_keys[next(iter(self._cache_keys))]
+            self._cache_keys[h] = None
+        if on_source_released:
+            on_source_released()
+        return True
+
+    def get(self, h, slot, deadline=None):
+        return True
 
 
-def test_codec_demote_moves_the_key_to_the_evict_end():
+def test_codec_demote_and_rewarm_move_the_key():
     codec = _Codec([1, 2, 3])
     assert codec.demote(3)
     assert list(codec._cache_keys) == [3, 1, 2]
-    assert not codec.demote(9)
+    assert codec.rewarm(3)
+    assert list(codec._cache_keys) == [1, 2, 3]
+    assert not codec.demote(9) and not codec.rewarm(9)
 
 
 class _Inline:
@@ -419,8 +527,6 @@ def _tier(monkeypatch, codec):
     tier._done, tier._failed = set(), set()
     tier._source_released = set()
     tier._store_submitted_at = {}
-    tier._loads_seen = OrderedDict()
-    tier._supersede_seen = {}
     tier._indexed, tier._index_failed = set(), set()
     tier._store_executor = _Inline()
     tier._load_executor = _Inline()
@@ -429,61 +535,59 @@ def _tier(monkeypatch, codec):
     return tier
 
 
-class _WorkerCodec:
-    def __init__(self):
-        self.ok = True
-        self.demoted = []
-        self.tier = None
-
-    def put(self, h, unit_ids, on_source_released=None, deadline=None):
-        if on_source_released:
-            on_source_released()
-        return self.ok
-
-    def get(self, h, slot, deadline=None):
-        return True
-
-    def demote(self, h):
-        # Under the lock `submit_load` counts under: no load slips in between
-        # the freshness check and the demote.
-        assert self.tier is None or self.tier._lock.locked()
-        self.demoted.append(h)
-        return True
-
-
-def test_worker_store_demotes_only_after_a_successful_put(monkeypatch):
-    codec = _WorkerCodec()
+def test_a_queued_store_does_not_evict_an_image_restored_meanwhile(monkeypatch):
+    """The card's A4 interleaving: a store naming G as superseded, a second
+    store queued behind it on the one store thread, and G restored from HBM
+    by another request in between. The worker must not move G on the first
+    store's hint, or the second store's capped put evicts it."""
+    # G (11) is not the codec's oldest: only a demote puts it at the front.
+    codec = _Codec([5, 11, 6], cap=4)
     tier = _tier(monkeypatch, codec)
-    tier.submit_store(StateStoreOperationId(33, 1, supersedes=11), (), None)
-    codec.ok = False
-    tier.submit_store(StateStoreOperationId(44, 2, supersedes=22), (), None)
-    codec.ok = True
-    tier.submit_store(StateStoreOperationId(55, 3), (), None)
-    assert codec.demoted == [11]
-    assert tier._supersede_seen == {}
-
-
-def test_worker_drops_a_hint_loaded_since_or_shared(monkeypatch):
-    codec = _WorkerCodec()
-    tier = _tier(monkeypatch, codec)
-    # One earlier load (the session's own resume) is not sharing.
-    tier.submit_load("own", 11, 0)
-    # A load submitted while the store is queued makes the hint stale.
     tier._store_executor = held = _Held()
+    ix = StateOffloadIndex(max_cpu_entries=1000)
+    for h in (5, 11, 6):
+        ix.note_stored(h)
     tier.submit_store(StateStoreOperationId(33, 1, supersedes=11), (), None)
-    tier.submit_load("other", 11, 1)
+    tier.submit_store(StateStoreOperationId(44, 2), (), None)
+    ix.on_restore(11)
+    ix.on_restore(11)  # another request resumed from G: shared
     held.run()
-    assert codec.demoted == []
-    # Loaded twice before the store was submitted: shared.
-    tier._store_executor = _Inline()
-    tier.submit_load("a", 12, 0)
-    tier.submit_load("b", 12, 1)
-    tier.submit_store(StateStoreOperationId(44, 2, supersedes=12), (), None)
-    assert codec.demoted == []
-    # Loaded once, nothing since: demoted.
-    tier.submit_load("c", 13, 0)
-    tier.submit_store(StateStoreOperationId(55, 3, supersedes=13), (), None)
-    assert codec.demoted == [13]
+    assert 11 in codec._cache_keys
+    # Its settle refuses the demote, so nothing moves G later either.
+    bm = BlockManager.__new__(BlockManager)
+    bm.state_offload = ix
+    bm.paged_state_checkpoints = None
+    ix.stores_attempted += 1
+    bm.settle_state_store(StateStoreOperationId(33, 1, supersedes=11), ok=True)
+    conn = _Connector()
+    ix.publish_reorders(conn)
+    assert conn.sent == []
+
+
+def test_the_worker_applies_reorders_before_the_steps_loads():
+    from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
+        KimiK3OffloadConnector,
+    )
+
+    codec = _Codec([1, 2, 3, 4])
+    worker = KimiK3OffloadConnector.__new__(KimiK3OffloadConnector)
+    worker._state_tier = SimpleNamespace(codec=codec)
+    worker._reorder_states(SimpleNamespace(state_demotes=[3, 4], state_rewarms=[1]))
+    assert list(codec._cache_keys) == [4, 3, 2, 1]
+    # A codec without the methods (the Mooncake Store's) is left alone.
+    worker._state_tier = SimpleNamespace(codec=SimpleNamespace())
+    worker._reorder_states(SimpleNamespace(state_demotes=[3], state_rewarms=[1]))
+
+
+def test_the_scheduler_side_carries_reorders_on_the_metadata():
+    from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
+        KimiK3StateScheduling,
+    )
+
+    s = KimiK3StateScheduling.__new__(KimiK3StateScheduling)
+    s._pending_state_demotes, s._pending_state_rewarms = [], []
+    assert s.enqueue_state_reorders([11], [12])
+    assert (s._pending_state_demotes, s._pending_state_rewarms) == ([11], [12])
 
 
 def test_an_external_transfer_lease_names_nothing():

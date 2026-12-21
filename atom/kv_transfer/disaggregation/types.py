@@ -154,8 +154,9 @@ class StateStoreOperationId:
     # part of the identity. The page store sets the image the storing request
     # resumed from; `BlockManager.take_state_stores` swaps in that image's own
     # predecessor, so -- as in `rerank_checkpoints` -- an image is retired only
-    # once its successor has been resumed from. The tier demotes it when this
-    # store lands, so a session keeps about two images instead of one per turn.
+    # once its successor has been resumed from. The engine demotes it when this
+    # store lands (and tells the workers), so a session keeps about two images
+    # instead of one per turn.
     supersedes: int = field(default=-1, compare=False)
 
     def __post_init__(self) -> None:

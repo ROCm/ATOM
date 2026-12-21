@@ -377,6 +377,11 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         callback = getattr(self._impl, "enqueue_state_touches", None)
         return bool(callback(hashes)) if callback is not None else False
 
+    def enqueue_state_reorders(self, demotes, rewarms) -> bool:
+        """Supersede demotes/rewarms for the impl; False when it carries none."""
+        callback = getattr(self._impl, "enqueue_state_reorders", None)
+        return bool(callback(demotes, rewarms)) if callback is not None else False
+
     def take_state_touch_verdicts(self) -> dict:
         """`{hash: resident}` for touches that reached quorum."""
         callback = getattr(self._impl, "take_state_touch_verdicts", None)

@@ -5203,6 +5203,11 @@ class Scheduler:
         offload = getattr(getattr(self, "block_manager", None), "state_offload", None)
         if offload is not None:
             offload.publish_touches(self.kv_connector)
+            # Supersede demotes/rewarms ride the same metadata, applied by the
+            # workers before this step's loads.
+            reorders = getattr(offload, "publish_reorders", None)
+            if reorders is not None:
+                reorders(self.kv_connector)
         take = getattr(getattr(self, "block_manager", None), "take_state_loads", None)
         if take is None:
             return

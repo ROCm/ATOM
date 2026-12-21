@@ -320,12 +320,37 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         # KV submit to run even when arming half-completed -- an arriving KV
         # completion then settles or evicts whatever the arm did file.
         try:
+            self._reorder_states(metadata)
             self._touch_states(metadata)
             self._arm_joint_loads(metadata)
             self._start_state_loads(metadata)
             self._start_state_stores(metadata)
         finally:
             super().start_load_kv(metadata)
+
+    def _reorder_states(self, metadata) -> None:
+        """Apply the engine's supersede decisions to the codec's eviction order:
+        demote the images it retired, then move back the retired ones it found
+        in use again. Inline and before this step's loads and stores, so a load
+        the engine offered in the same step finds its image warm. The worker
+        decides nothing here: only the engine sees HBM restores and offered
+        loads. Codecs without the methods (the Mooncake Store's) skip them."""
+        demotes = getattr(metadata, "state_demotes", None)
+        rewarms = getattr(metadata, "state_rewarms", None)
+        tier = self._state_tier
+        if tier is None or not (demotes or rewarms):
+            return
+        for name, hashes in (("demote", demotes), ("rewarm", rewarms)):
+            apply = getattr(tier.codec, name, None)
+            if apply is None or not hashes:
+                continue
+            for h in hashes:
+                try:
+                    apply(int(h))
+                except Exception:  # an eviction-order hint only
+                    logger.debug(
+                        "kimi_k3 offload: state %s failed", name, exc_info=True
+                    )
 
     def _touch_states(self, metadata) -> None:
         """Refresh the voted state images and record whether each is still
@@ -727,6 +752,8 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._pending_state_loads: list[tuple] = []
         self._pending_state_stores: list[tuple] = []
         self._pending_state_touches: list[StateTouchId] = []
+        self._pending_state_demotes: list[int] = []
+        self._pending_state_rewarms: list[int] = []
         self._touch_generation = 0
         self._state_touch_verdicts: dict[int, bool] = {}
         self._state_touches_unrefreshed = 0
@@ -782,6 +809,13 @@ class KimiK3StateScheduling(StateOffloadFace):
             self._touch_generation += 1
         return True
 
+    def enqueue_state_reorders(self, demotes, rewarms) -> bool:
+        """Queue the engine's supersede demotes and rewarms for the next
+        metadata (`_reorder_states` applies them on each worker)."""
+        self._pending_state_demotes.extend(int(h) for h in demotes)
+        self._pending_state_rewarms.extend(int(h) for h in rewarms)
+        return True
+
     def take_state_touch_verdicts(self) -> dict[int, bool]:
         """`{hash: resident}` from the touches that reached TP quorum."""
         verdicts = self._state_touch_verdicts
@@ -809,6 +843,10 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._pending_state_stores = []
         meta.state_touches = self._pending_state_touches
         self._pending_state_touches = []
+        meta.state_demotes = self._pending_state_demotes
+        self._pending_state_demotes = []
+        meta.state_rewarms = self._pending_state_rewarms
+        self._pending_state_rewarms = []
         return meta
 
     def _may_emit_save(self) -> bool:
@@ -836,6 +874,8 @@ class KimiK3StateScheduling(StateOffloadFace):
             or bool(self._pending_state_loads)
             or bool(self._pending_state_stores)
             or bool(self._pending_state_touches)
+            or bool(self._pending_state_demotes)
+            or bool(self._pending_state_rewarms)
         )
 
     # -- save stall --------------------------------------------------------

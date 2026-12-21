@@ -862,6 +862,15 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             return False
         return bool(c.enqueue_state_touches(hashes))
 
+    def enqueue_state_reorders(self, demotes, rewarms) -> bool:
+        """Supersede demotes/rewarms to the sub hosting the tier; False if
+        none does or it carries none."""
+        c = self._state_tier_sub()
+        enqueue = getattr(c, "enqueue_state_reorders", None)
+        if enqueue is None:
+            return False
+        return bool(enqueue(demotes, rewarms))
+
     def take_state_touch_verdicts(self) -> dict:
         """`{hash: resident}` from the tier sub; empty if none."""
         c = self._state_tier_sub()
