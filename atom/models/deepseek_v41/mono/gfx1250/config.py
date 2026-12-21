@@ -103,7 +103,9 @@ def config_refusal(atom_config, dims) -> str | None:
     drop = ("arch ",)
     shared = [
         c
-        for c in common_refusals(atom_config, dims, SUPPORTED_TP)
+        for c in common_refusals(
+            atom_config, dims, SUPPORTED_TP, fabric_peer_buffers=True
+        )
         if not (isinstance(c[1], str) and c[1].startswith(drop))
     ]
     pair_why = format_pair_refusal(

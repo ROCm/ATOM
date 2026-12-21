@@ -2083,3 +2083,19 @@ def test_custom_gather_ok_follows_the_communicator():
     assert not custom_gather_ok(NS(device_communicator=None), payload)
     assert not custom_gather_ok(group(comm(disabled=True)), payload)
     assert not custom_gather_ok(group(comm(fits=False)), payload)
+
+
+def test_peer_memory_refusals_multinode_needs_fabric_buffers(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from atom.mono.runtime import deployment
+
+    monkeypatch.setattr(deployment, "_fabric_supported", lambda: True)
+    one_node = NS(is_multinode_tp=False)
+    two_nodes = NS(is_multinode_tp=True)
+    assert all(h for h, _ in deployment.peer_memory_refusals(one_node))
+    # IPC-only buffers cannot reach another node, whatever the HIP library exports
+    assert not all(h for h, _ in deployment.peer_memory_refusals(two_nodes))
+    assert all(h for h, _ in deployment.peer_memory_refusals(two_nodes, True))
+    monkeypatch.setattr(deployment, "_fabric_supported", lambda: False)
+    assert not all(h for h, _ in deployment.peer_memory_refusals(two_nodes, True))
