@@ -6,6 +6,7 @@ the tier's LRU cap is spent on images no request will load again (c80 AgentX:
 847 kept, 5696 evicted in 3600 s).
 """
 
+from collections import OrderedDict
 from types import SimpleNamespace
 
 from atom.kv_transfer.disaggregation.types import StateStoreOperationId
@@ -163,6 +164,28 @@ class TestCoordinatorNamesTheResumedImage:
         assert (op.prefix_hash, op.supersedes) == (22, 11)
         assert c._scratch_parent == {}
 
+    def test_a_withdrawn_tier_load_is_forgotten(self):
+        c = self.coordinator()
+        seq = _seq(1)
+        c.note_tier_resume(seq, 11)
+        c.forget_tier_resume(seq)
+        self.store_for(c, seq, 22)
+        [(op, _units)] = c.store.take_offload_stores(max_inflight=4)
+        assert op.supersedes == -1
+
+    def test_an_hbm_restore_replaces_a_tier_resume(self):
+        c = self.coordinator()
+        self.store_for(c, _seq(0), 11)
+        c.store.take_offload_stores(max_inflight=4)
+        seq = _seq(1)
+        c.note_tier_resume(seq, 99)
+        assert c.begin_restore(11, seq)
+        c.take_checkpoint_ops()
+        c.complete_previous_batch()
+        self.store_for(c, seq, 22)
+        [(op, _units)] = c.store.take_offload_stores(max_inflight=4)
+        assert (op.prefix_hash, op.supersedes) == (22, 11)
+
     def test_the_resume_is_forgotten_with_the_request(self):
         c = self.coordinator()
         seq = _seq(1)
@@ -238,7 +261,7 @@ class TestTakeStateStoresRetiresTheGrandparent:
 
     def test_settle_demotes_on_success_only(self):
         ix = StateOffloadIndex(max_cpu_entries=16 + 3)
-        for h in (11, 22, 5):
+        for h in (22, 11, 5):
             ix.note_stored(h)
         bm = BlockManager.__new__(BlockManager)
         bm.state_offload = ix
@@ -249,8 +272,17 @@ class TestTakeStateStoresRetiresTheGrandparent:
         assert ix.superseded_demoted == 0
         bm.settle_state_store(op, ok=True)
         assert ix.superseded_demoted == 1
-        # cap 3: 33 pushed out the demoted 11, not the older 22
-        assert ix.hashes == {22, 5, 33}
+        # cap 3: 33 trims the oldest, 22, then 11 goes to the trim end -- the
+        # order the codec keeps (put, then demote) -- and the next store takes it.
+        assert ix.hashes == {11, 5, 33}
+        ix.note_stored(44)
+        assert ix.hashes == {5, 33, 44}
+
+    def test_an_image_being_loaded_is_not_demoted(self):
+        ix = StateOffloadIndex()
+        ix.note_stored(11)
+        assert ix.request_load("r", 11)
+        assert not ix.demote(11)
 
 
 class _Codec:
@@ -265,11 +297,9 @@ class _Codec:
         )
 
         self._cache_keys = OrderedDict((k, None) for k in keys)
-        self._loads = {}
         self._cache_lock = threading.Lock()
         self.key = lambda h: h
         self.demote = StateByteCodec.demote.__get__(self)
-        self.loads_of = StateByteCodec.loads_of.__get__(self)
 
 
 def test_codec_demote_moves_the_key_to_the_evict_end():
@@ -279,74 +309,108 @@ def test_codec_demote_moves_the_key_to_the_evict_end():
     assert not codec.demote(9)
 
 
-def test_codec_keeps_an_image_loaded_twice_or_since_submit():
-    codec = _Codec([1, 2, 3])
-    codec._loads[1] = 2
-    assert not codec.demote(1)
-    codec._loads[2] = 1
-    assert not codec.demote(2, loads_at_submit=0)
-    assert codec.demote(2, loads_at_submit=1)
-    assert next(iter(codec._cache_keys)) == 2
-    assert codec.loads_of(2) == 1 and codec.loads_of(9) == 0
+class _Inline:
+    """An executor that runs each job as it is submitted."""
+
+    def submit(self, fn, *args):
+        from concurrent.futures import Future
+
+        fut = Future()
+        fn(*args)
+        fut.set_result(None)
+        return fut
 
 
-def test_worker_store_demotes_only_after_a_successful_put():
-    from atom.kv_transfer.offload.hybrid.kimi_k3 import state_tier
+class _Held(_Inline):
+    """An executor that holds its jobs until `run`."""
 
-    calls = []
+    def __init__(self):
+        self.jobs = []
 
-    class Codec:
-        def __init__(self):
-            self.ok = True
-            self.loads = {}
+    def submit(self, fn, *args):
+        self.jobs.append((fn, args))
+        return super().submit(lambda: None)
 
-        def put(self, h, unit_ids, on_source_released=None, deadline=None):
-            if on_source_released:
-                on_source_released()
-            return self.ok
+    def run(self):
+        for fn, args in self.jobs:
+            fn(*args)
+        self.jobs.clear()
 
-        def loads_of(self, h):
-            return self.loads.get(h, 0)
 
-        def demote(self, h, loads_at_submit=None):
-            if self.loads.get(h, 0) > (loads_at_submit or 0):
-                return False
-            calls.append(h)
-            return True
-
-    tier = state_tier.StateOffloadTier.__new__(state_tier.StateOffloadTier)
+def _tier(monkeypatch, codec):
     import threading
 
+    from atom.kv_transfer.offload.hybrid.kimi_k3 import state_tier
+
+    monkeypatch.setattr(state_tier, "wait_save_fence", lambda ev: None)
+    tier = state_tier.StateOffloadTier.__new__(state_tier.StateOffloadTier)
     tier._lock = threading.Lock()
     tier._staging_budget = threading.BoundedSemaphore(1)
+    tier._inflight = set()
+    tier._loads_unreported = set()
+    tier._done, tier._failed = set(), set()
     tier._source_released = set()
     tier._store_submitted_at = {}
-    tier._supersede_loads = {}
-    tier._indexed = set()
-    tier._index_failed = set()
-    tier.codec = Codec()
-    orig = state_tier.wait_save_fence
-    state_tier.wait_save_fence = lambda ev: None
+    tier._loads_seen = OrderedDict()
+    tier._supersede_seen = {}
+    tier._indexed, tier._index_failed = set(), set()
+    tier._store_executor = _Inline()
+    tier._load_executor = _Inline()
+    tier.codec = codec
+    return tier
 
-    def store(op, load_between=False):
-        # What `submit_store` records, then the worker's run of it.
-        tier._supersede_loads[op] = tier.codec.loads_of(op.supersedes)
-        if load_between:
-            tier.codec.loads[op.supersedes] = 1
-        tier._do_store(op, (), None, None)
 
-    try:
-        store(StateStoreOperationId(33, 1, supersedes=11))
-        tier.codec.ok = False
-        store(StateStoreOperationId(44, 2, supersedes=22))
-        tier.codec.ok = True
-        store(StateStoreOperationId(55, 3))
-        # Loaded by another request after the engine named it: kept.
-        store(StateStoreOperationId(66, 4, supersedes=12), load_between=True)
-    finally:
-        state_tier.wait_save_fence = orig
-    assert calls == [11]
-    assert tier._supersede_loads == {}
+class _WorkerCodec:
+    def __init__(self):
+        self.ok = True
+        self.demoted = []
+
+    def put(self, h, unit_ids, on_source_released=None, deadline=None):
+        if on_source_released:
+            on_source_released()
+        return self.ok
+
+    def get(self, h, slot, deadline=None):
+        return True
+
+    def demote(self, h):
+        self.demoted.append(h)
+        return True
+
+
+def test_worker_store_demotes_only_after_a_successful_put(monkeypatch):
+    codec = _WorkerCodec()
+    tier = _tier(monkeypatch, codec)
+    tier.submit_store(StateStoreOperationId(33, 1, supersedes=11), (), None)
+    codec.ok = False
+    tier.submit_store(StateStoreOperationId(44, 2, supersedes=22), (), None)
+    codec.ok = True
+    tier.submit_store(StateStoreOperationId(55, 3), (), None)
+    assert codec.demoted == [11]
+    assert tier._supersede_seen == {}
+
+
+def test_worker_drops_a_hint_loaded_since_or_shared(monkeypatch):
+    codec = _WorkerCodec()
+    tier = _tier(monkeypatch, codec)
+    # One earlier load (the session's own resume) is not sharing.
+    tier.submit_load("own", 11, 0)
+    # A load submitted while the store is queued makes the hint stale.
+    tier._store_executor = held = _Held()
+    tier.submit_store(StateStoreOperationId(33, 1, supersedes=11), (), None)
+    tier.submit_load("other", 11, 1)
+    held.run()
+    assert codec.demoted == []
+    # Loaded twice before the store was submitted: shared.
+    tier._store_executor = _Inline()
+    tier.submit_load("a", 12, 0)
+    tier.submit_load("b", 12, 1)
+    tier.submit_store(StateStoreOperationId(44, 2, supersedes=12), (), None)
+    assert codec.demoted == []
+    # Loaded once, nothing since: demoted.
+    tier.submit_load("c", 13, 0)
+    tier.submit_store(StateStoreOperationId(55, 3, supersedes=13), (), None)
+    assert codec.demoted == [13]
 
 
 def test_an_external_transfer_lease_names_nothing():

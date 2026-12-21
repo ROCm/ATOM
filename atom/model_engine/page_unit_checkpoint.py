@@ -1468,6 +1468,8 @@ class PagedStateCheckpointCoordinator:
         if self.store.begin_restore(h, seq.state_slot) is None:
             return False
         self._resumed_from[id(seq)] = h
+        # Resumed from HBM after all: a tier load it had asked for is gone.
+        self._tier_resumed_from.pop(id(seq), None)
         predecessor = self.store.take_predecessor(h)
         if predecessor not in (-1, h) and self.store.demote(predecessor):
             self.checkpoints_demoted += 1
@@ -1476,6 +1478,10 @@ class PagedStateCheckpointCoordinator:
     def note_tier_resume(self, seq: Sequence, h: int) -> None:
         """`seq` resumes from the CPU tier's image `h`."""
         self._tier_resumed_from[id(seq)] = int(h)
+
+    def forget_tier_resume(self, seq: Sequence) -> None:
+        """`seq`'s tier load was withdrawn or abandoned."""
+        self._tier_resumed_from.pop(id(seq), None)
 
     def _tier_parent(self, seq: Sequence, h: int) -> int:
         """The image (CPU tier, else HBM) `seq` resumed from, which its new

@@ -208,9 +208,10 @@ class StateOffloadIndex:
     def demote(self, h: int) -> bool:
         """A newer image of the same session landed: make `h` the first this
         index trims, as the worker codec makes it the first it evicts. Not
-        forgotten -- it is still loadable until it is evicted."""
+        forgotten -- it is still loadable until it is evicted. Refused while
+        `h` is shared or a load of it is pending."""
         h = int(h)
-        if h not in self._hash_lru or self.is_shared(h):
+        if h not in self._hash_lru or self.is_shared(h) or self.is_loading(h):
             return False
         self._hash_lru.move_to_end(h, last=False)
         self.superseded_demoted += 1

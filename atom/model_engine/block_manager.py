@@ -2086,6 +2086,8 @@ class BlockManager:
             self._state_loads = [e for e in self._state_loads if e[0] != seq.id]
             if self.state_offload is not None:
                 self.state_offload.abandon_load(seq.id)
+            if self.paged_state_checkpoints is not None:
+                self.paged_state_checkpoints.forget_tier_resume(seq)
             seq.offload_joint.load_hash = -1
         if (
             self.paged_state_checkpoints is not None
@@ -2539,6 +2541,8 @@ class BlockManager:
         self._state_loads = [e for e in self._state_loads if e[0] != seq.id]
         if self.state_offload is not None:
             self.state_offload.abandon_load(seq.id)
+        if self.paged_state_checkpoints is not None:
+            self.paged_state_checkpoints.forget_tier_resume(seq)
         seq.offload_joint.load_hash = -1
         disowned = self.disown_claimed_prefix(seq)
         seq.num_cached_tokens = 0
@@ -2676,12 +2680,12 @@ class BlockManager:
             return
         if ok:
             self.state_offload.stores_completed += 1
-            # Demote first, so the trim this store may cause takes the retired
-            # image -- as the worker codec did before its put.
+            self.state_offload.note_stored(int(op.prefix_hash))
+            # After indexing, as the worker codec demotes after its put: the
+            # next eviction takes the retired image, in the same order on both.
             superseded = int(op.supersedes)
             if superseded >= 0 and superseded != int(op.prefix_hash):
                 self.state_offload.demote(superseded)
-            self.state_offload.note_stored(int(op.prefix_hash))
         elif attempted:
             self.state_offload.stores_failed += 1
         else:

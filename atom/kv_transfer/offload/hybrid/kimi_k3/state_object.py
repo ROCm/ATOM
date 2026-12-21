@@ -110,9 +110,6 @@ class StateByteCodec:
         if self._max_entries is not None and self._max_entries < 1:
             raise ValueError("state CPU budget must fit at least one checkpoint")
         self._cache_keys: OrderedDict[Any, None] = OrderedDict()
-        # Landed loads per key in `_cache_keys`, dropped with the key; read by
-        # `demote` so a hint never retires an image another request loaded.
-        self._loads: dict[Any, int] = {}
         self._cache_lock = threading.Lock()
         self._store_lock = threading.Lock()
         # Never hard-code a size: V4 keeps six compressor fields across
@@ -189,7 +186,6 @@ class StateByteCodec:
                         old = next(iter(self._cache_keys))
                         self._storage.remove(old)
                         del self._cache_keys[old]
-                        self._loads.pop(old, None)
             ok = self._put(h, unit_ids, on_source_released)
             if ok:
                 with self._cache_lock:
@@ -197,26 +193,13 @@ class StateByteCodec:
                     self._cache_keys[key] = None
             return ok
 
-    def loads_of(self, h: int) -> int:
-        """Loads of `h` that landed while this codec's cap tracked it."""
-        key = self.key(h)
-        with self._cache_lock:
-            return self._loads.get(key, 0)
-
-    def demote(self, h: int, loads_at_submit: int | None = None) -> bool:
+    def demote(self, h: int) -> bool:
         """A newer image of the same session was stored: make `h` the first
         this codec evicts at its cap. Not removed -- a request that shares the
-        prefix may still load it, which moves it back to the warm end.
-
-        Refused for an image loaded more than once (a shared prefix), or loaded
-        since `loads_at_submit` was read: the engine named it before that load,
-        so the hint is stale."""
+        prefix may still load it, which moves it back to the warm end."""
         key = self.key(h)
         with self._cache_lock:
             if key not in self._cache_keys:
-                return False
-            loads = self._loads.get(key, 0)
-            if loads > 1 or (loads_at_submit is not None and loads > loads_at_submit):
                 return False
             self._cache_keys.move_to_end(key, last=False)
         return True
@@ -253,7 +236,6 @@ class StateByteCodec:
             else:
                 # Evicted by LMCache: it no longer counts against the cap.
                 self._cache_keys.pop(key, None)
-                self._loads.pop(key, None)
         return result
 
     def _refresh(self, key) -> TouchResult:
@@ -365,11 +347,7 @@ class StateByteCodec:
         finally:
             obj.ref_count_down()
         # `get_blocking` does not refresh LMCache's LRU; a resume is a use.
-        key = self.key(h)
-        self._touch_key(key)
-        with self._cache_lock:
-            if key in self._cache_keys:
-                self._loads[key] = self._loads.get(key, 0) + 1
+        self._touch_key(self.key(h))
         return True
 
     @staticmethod
