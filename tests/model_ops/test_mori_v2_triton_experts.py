@@ -7,6 +7,7 @@ checked is ATOM's side -- the Triton-experts branch, how layers share one
 MegaMoE, and the teardown order."""
 
 import enum
+import importlib.util
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -17,7 +18,8 @@ import torch
 from aiter_stub import importable, stubbed_aiter
 
 _FAKE_TRITON = () if importable("triton") else ("triton", "triton.language")
-with stubbed_aiter("aiter.ops.flydsl.moe_common", "aiter.fused_moe", *_FAKE_TRITON):
+_STUBS = ("aiter.ops.flydsl.moe_common", "aiter.fused_moe", *_FAKE_TRITON)
+with stubbed_aiter(*_STUBS):
     from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
 
 TOKENS, TOPK, EPR, WORLD, MAX_TOKENS = 4, 2, 3, 4, 16
@@ -235,6 +237,24 @@ def test_ranks_with_different_settings_are_refused(fresh_state, monkeypatch):
     assert not Mega.built and not fresh_state.manager.sizes
 
 
+def _with_route_rounding(monkeypatch, enabled):
+    # The worker reads the flag once at import. Leave the shared module intact.
+    monkeypatch.setenv("ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16", "1" if enabled else "0")
+    with stubbed_aiter(*_STUBS):
+        module = importlib.util.module_from_spec(mv2.__spec__)
+        mv2.__spec__.loader.exec_module(module)
+    return module
+
+
+def test_mismatched_route_rounding_is_refused(fresh_state, monkeypatch):
+    peer = _with_route_rounding(monkeypatch, not mv2._MEGA_ROUND_ROUTE_WEIGHTS_BF16)
+    remote = peer._launch_settings("interleave")
+    monkeypatch.setattr(mv2, "_gather_from_ep_group", lambda value: [value, remote])
+    with pytest.raises(RuntimeError, match="ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16"):
+        _build(fresh_state)
+    assert not Mega.built and not fresh_state.manager.sizes
+
+
 def test_settings_are_agreed_before_aiter_checks_the_recipe(fresh_state, monkeypatch):
     # A rank whose gate mode aiter refuses must not leave the others waiting.
     def refuse(**fields):
@@ -386,26 +406,61 @@ def test_triton_experts_add_the_shared_output_after_their_combine(monkeypatch):
     assert waited == [ready]
 
 
-def test_megamoe_is_handed_the_shared_output(monkeypatch):
-    waited = _stream_waits(monkeypatch)
+def _recording_kernel(monkeypatch, module=mv2, dispatch=DispatchKind.MORI):
     calls = []
 
     class CallableMega(SimpleNamespace):
-        def __call__(self, *args, **kwargs):
-            calls.append(kwargs)
-            return args[0]
+        def __call__(self, hidden, weights, ids, **kwargs):
+            calls.append((weights, ids, kwargs))
+            return hidden
 
-    mega = CallableMega(**vars(_mega()))
+    mega = CallableMega(**vars(_mega(dispatch)))
+    monkeypatch.setattr(module, "_import_mega_recipe", lambda: API)
     monkeypatch.setattr(
-        mv2.MoriV2ModularKernel, "_assert_recipe_matches", lambda *_args: None
+        module.MoriV2ModularKernel, "_assert_recipe_matches", lambda *_args: None
     )
     monkeypatch.setattr(
-        mv2, "get_forward_context", lambda: SimpleNamespace(context=None)
+        module, "get_forward_context", lambda: SimpleNamespace(context=None)
     )
     prepare_finalize = SimpleNamespace(
         mega=mega, num_dispatchers=lambda: WORLD, combine_wire_for_step=lambda: "bf16"
     )
-    kernel = mv2.MoriV2ModularKernel(prepare_finalize)
+    return module.MoriV2ModularKernel(prepare_finalize), calls
+
+
+@pytest.mark.parametrize("dispatch", [DispatchKind.COMPACT, DispatchKind.MORI])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("layout", ["contiguous", "strided", "empty"])
+def test_route_rounding_after_topk(monkeypatch, dispatch, enabled, layout):
+    module = _with_route_rounding(monkeypatch, enabled)
+    kernel, calls = _recording_kernel(monkeypatch, module, dispatch)
+    # Two half-way values round to opposite even neighbors in BF16.
+    weights = torch.tensor([[0.501953125, 0.505859375], [1.0, 0.0]])
+    bf16_values = torch.tensor([[0.5, 0.5078125], [1.0, 0.0]])
+    ids = torch.tensor([[2, 0], [1, -1]], dtype=torch.int64)
+    if layout == "strided":
+        weights, ids, bf16_values = weights.T, ids.T, bf16_values.T
+    elif layout == "empty":
+        weights, ids, bf16_values = weights[:0], ids[:0], bf16_values[:0]
+    original = weights.clone()
+    w = torch.zeros(EPR, 8, 8)
+    hidden = torch.arange(len(ids) * 8).reshape(len(ids), 8).bfloat16()
+    out = kernel.forward(hidden, w, w, weights, ids)
+    assert out is hidden
+    ((sent, selected, _),) = calls
+    rounded = enabled and dispatch is DispatchKind.COMPACT
+    expected = bf16_values if rounded else original
+    torch.testing.assert_close(sent, expected, rtol=0, atol=0)
+    torch.testing.assert_close(selected, ids.int())
+    assert sent.is_contiguous() and selected.is_contiguous()
+    assert torch.equal(weights, original)
+    if not rounded and layout == "contiguous":
+        assert sent.data_ptr() == weights.data_ptr()
+
+
+def test_megamoe_is_handed_the_shared_output(monkeypatch):
+    waited = _stream_waits(monkeypatch)
+    kernel, calls = _recording_kernel(monkeypatch)
     shared, ready = torch.ones(TOKENS, 8), object()
     for kwargs in ({}, {"shared_add": shared, "shared_ready": ready}):
         kernel.forward(
@@ -417,8 +472,9 @@ def test_megamoe_is_handed_the_shared_output(monkeypatch):
             **kwargs,
         )
     # Always passed: MegaMoE adds it in its combine and waits on the event.
-    assert calls[0]["shared_add"] is None and calls[0]["shared_ready"] is None
-    assert calls[1]["shared_add"] is shared and calls[1]["shared_ready"] is ready
+    (_, _, first), (_, _, second) = calls
+    assert first["shared_add"] is None and first["shared_ready"] is None
+    assert second["shared_add"] is shared and second["shared_ready"] is ready
     assert waited == []
 
 

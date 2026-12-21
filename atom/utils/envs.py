@@ -620,6 +620,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fp8/fp4 MEGA_DISPATCH_WIRE; otherwise it is ignored and dispatch runs on
     # mori.
     "ATOM_MEGA_STAGE1_FUSED": lambda: (os.getenv("ATOM_MEGA_STAGE1_FUSED", "1") == "1"),
+    # Match the older MoRI weight rounding after expert selection.
+    "ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16": lambda: (
+        os.getenv("ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16", "0") == "1"
+    ),
     # Reuse a small MegaMoEV2 instance for native DP-unified small decode/
     # verify/draft forwards on the supported EP8, 48-experts-per-rank layout. Set to 0
     # to keep the configured max_num_batched_tokens capacity for every graph.
