@@ -111,13 +111,16 @@ when `restart_required` is `false` (no engine is `"wedged"`), admission reopens 
 `POST /recapture` again retries capture (success clears the state); when `restart_required` is
 `true`, the drain hold stays even if another engine reported `"ok"` or `"failed"`.
 `atom:cudagraph_degraded_engines` counts the engines that serve eagerly because of it. Sleep /
-wake keeps its own graph handling, as before. A wake captures only when its sleep released
-graphs. A failed `POST /recapture` leaves the runner without graphs, so a later sleep / wake
-does not capture, and the `"failed"` state stays until a `POST /recapture` succeeds. Only after
-a recapture that failed while the engine slept does the wake capture; if it captures on every
-rank, it clears `"failed"` and its `atom:cudagraph_degraded_engines` count. A wake whose capture
-fails sets `enforce_eager` on that runner, which this state does not show and a recapture does
-not undo (ranks that all run eager answer `"eager"`; ranks that disagree refuse, 409).
+wake keeps its own graph handling, as before. A wake captures only when a sleep released graphs
+and the wake leaves both the weights and the KV pool on the GPU. A failed `POST /recapture`
+leaves the runner without graphs, so a later sleep / wake does not capture, and the `"failed"`
+state stays until a `POST /recapture` succeeds. While the KV pool is released, `POST /recapture`
+is refused (409): no graph is dropped and the state stays as it was. The one exception is a
+recapture that failed while only the weights were released (e.g. after `sleep(level=2)` and
+`wake_up(tags=["kv_cache"])`): the wake that brings the weights back captures, and if it captures
+on every rank, it clears `"failed"` and its `atom:cudagraph_degraded_engines` count. A wake whose
+capture fails sets `enforce_eager` on that runner, which this state does not show and a recapture
+does not undo (ranks that all run eager answer `"eager"`; ranks that disagree refuse, 409).
 
 One outcome cannot be recovered in process, and the report says `restart_required: true`:
 

@@ -2454,8 +2454,8 @@ def test_pool_resident_not_double_counted_after_failed_recapture_and_wake_restor
 
     # Engine-level degraded fault & Prometheus gauge:
     # - failed recapture sets graphs_fault='failed' and degraded_engines=1;
-    # - weights-only resume (graphs_failed still True) preserves fault='failed';
-    # - wake that recaptures (graphs_failed=False on all ranks) clears fault & gauge.
+    # - resume where runners still report graphs_failed=True preserves fault='failed';
+    # - resume where every rank captured (graphs_failed=False) clears fault & gauge.
     from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
 
     h = _handler(_engine(_idle()), _Runners(_rank("failed", error="oom")))
@@ -2478,7 +2478,7 @@ def test_pool_resident_not_double_counted_after_failed_recapture_and_wake_restor
     pushed: list[int] = []
     h.push_metrics = lambda: pushed.append(1)
 
-    # Weights-only resume: runner still has graphs_failed=True -> engine fault stays.
+    # Resume without recapture: runners still report graphs_failed=True -> fault stays.
     h.runner_mgr = _Runners({"graphs_failed": True}, {"graphs_failed": True})
     res_w = h._handle_resume_memory({"tags": ["weights"]})
     assert res_w == {"cmd": "resume_memory", "result": True}

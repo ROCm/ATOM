@@ -312,8 +312,9 @@ class UtilityRecapture:
         return "" if self.fault is None else self.fault[0]
 
     def note_resume(self, replies: list[RpcResult]) -> bool:
-        """Clear a retryable ``"failed"`` fault after a rollout wake whose
-        runners all resumed with graphs captured (not a weights-only resume)."""
+        """Clear a retryable ``"failed"`` fault after a rollout wake in which
+        every runner reports its graphs captured again (``graphs_failed``
+        false), whatever the resume tags."""
         if self.fault is None or self.fault[0] != "failed":
             return False
         if not all(not r.value["graphs_failed"] for r in replies):
