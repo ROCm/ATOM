@@ -75,7 +75,11 @@ def drafter(model):
     """A drafter as `DSparkLossless` reads it, at an engine TP above one: the
     engine's TP does not decide the work, the draft's head does."""
     return SimpleNamespace(
-        config=SimpleNamespace(max_num_seqs=MAX_BS, tensor_parallel_size=TP_SIZE),
+        config=SimpleNamespace(
+            max_num_seqs=MAX_BS,
+            tensor_parallel_size=TP_SIZE,
+            torch_dtype=torch.bfloat16,
+        ),
         draft_tokens_per_seq=MTP_K,
         device=torch.device("cpu"),
         model=model,
@@ -463,14 +467,22 @@ def test_race_gathers_by_the_custom_communicator_whatever_the_env(m, monkeypatch
 
 
 @pytest.mark.parametrize("custom", [False, True])
-def test_arm_race_takes_the_gather_race_custom_gather_names(m, monkeypatch, custom):
+def test_arm_race_takes_the_gather_race_custom_gather_names(
+    m, monkeypatch, caplog, custom
+):
     """`_arm_race` sizes the race's work for the drafter's batch on this
     rank's vocab shard and hands it the all-gather `race_custom_gather` names
     for the TP group, then opens the verify's peers over that group and warms
-    the verify up on the race's store."""
+    the verify up on the race's store; a token cap past the race's largest
+    verify is reported, the buffer sized by the race."""
     group = SimpleNamespace(cpu_group=object())
     seen = {}
     monkeypatch.setattr(m.lossless, "get_tp_group", lambda: group)
+    monkeypatch.setattr(m.lossless, "get_gfx_runtime", lambda: "gfx950")
+    # the peer buffer's tokens past any cap: the race's (the cap's own test
+    # is test_peer_verify_gate's)
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS", "1000")
+    caplog.set_level("WARNING")
 
     def gather(tp_group, rows):
         seen["gather"] = (tp_group, rows)
@@ -478,8 +490,13 @@ def test_arm_race_takes_the_gather_race_custom_gather_names(m, monkeypatch, cust
 
     def work(*args, custom_all_gather=False):
         seen["work"] = (args, custom_all_gather)
+        store = m.race.RaceStore(
+            torch.zeros((args[2], args[3])),
+            torch.zeros(args[2]),
+            torch.zeros(args[2], dtype=torch.int32),
+        )
         return SimpleNamespace(
-            store=[], race_rows=args[1], custom_all_gather=custom_all_gather
+            store=store, race_rows=args[1], custom_all_gather=custom_all_gather
         )
 
     class _VerifyWork:
@@ -489,36 +506,59 @@ def test_arm_race_takes_the_gather_race_custom_gather_names(m, monkeypatch, cust
         def open_peers(self, *args):
             seen["peers"] = args
 
-    def warmup(*args):
-        seen["warmup"] = args
+    def warmup(*args, **kw):
+        seen["warmup"] = args, kw
+
+    peers = object()
+
+    def peer_logits(*args):
+        seen["peer_logits"] = args
+        return peers
 
     monkeypatch.setattr(m.lossless, "race_custom_gather", gather)
     monkeypatch.setattr(m.lossless, "race_work", work)
     monkeypatch.setattr(m.lossless, "RaceVerifyWork", _VerifyWork)
     monkeypatch.setattr(m.lossless, "race_verify_warmup", warmup)
+    monkeypatch.setattr(m.lossless, "PeerVerifyLogits", peer_logits)
     lossless = SimpleNamespace(
         q_store=SimpleNamespace(ids=torch.empty(40)), block_verify=True
     )
     armed = drafter(FakeDraftModel())
-    shard = SimpleNamespace(tp_rank=1, tp_size=2)
+    shard = SimpleNamespace(tp_rank=0, tp_size=2)
     m.lossless.DSparkLossless._arm_race(lossless, armed, VOCAB_SIZE, shard)
+    assert "ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS=1000 exceeds" in caplog.text
     assert seen["gather"] == (group, MAX_BS)
     assert seen["work"] == (
         (MTP_K, MAX_BS, 40, VOCAB_SIZE // 2, armed.device),
         custom,
     )
     assert lossless.race_work.custom_all_gather is custom
-    assert lossless.race_tp == (1, 2)
+    assert lossless.race_tp == (0, 2)
     assert seen["verify"] == (MAX_BS * (MTP_K + 1), MTP_K, armed.device)
-    assert seen["peers"] == (group.cpu_group, 1, 2)
-    assert seen["warmup"] == (
-        lossless.race_verify_work,
-        lossless.race_work.store,
-        MTP_K,
-        1,
+    assert seen["peers"] == (group.cpu_group, 0, 2)
+    # the verify's peer logit buffers: the race's rows, this rank's shard
+    assert seen["peer_logits"] == (
+        MAX_BS * (MTP_K + 1),
+        VOCAB_SIZE // 2,
+        0,
         2,
-        True,
+        group.cpu_group,
         armed.device,
+        torch.bfloat16,
+    )
+    # the race pass warmed on the peer buffer's layout too
+    assert lossless.peer_logits is peers
+    assert seen["warmup"] == (
+        (
+            lossless.race_verify_work,
+            lossless.race_work.store,
+            MTP_K,
+            0,
+            2,
+            True,
+            armed.device,
+        ),
+        {"peer_logits": peers},
     )
 
 
@@ -535,6 +575,7 @@ def test_the_ratio_verify_hands_its_verdicts_to_the_drafter(m, monkeypatch):
     lossless = SimpleNamespace(
         verify_inputs=lambda bs, sampling: ratio,
         after_ratio_verify=lambda *args: (order.append("after"), seen.append(args)),
+        peer_logits=None,
     )
     sampler = SimpleNamespace(_ratio_scratch="scratch", _ratio_synthetic_rates=None)
     metadata = SimpleNamespace(
@@ -604,6 +645,7 @@ def test_after_ratio_verify_hands_a_raced_batch_to_the_race_fixup(m, monkeypatch
             records=torch.empty(batch_size * (MTP_K + 1), 5)
         ),
         race_tp=None if case == "race_one_rank" else (3, 8),
+        peer_logits=None,
     )
     lossless.after_ratio_verify = (
         lambda *args: m.lossless.DSparkLossless.after_ratio_verify(lossless, *args)
@@ -639,3 +681,66 @@ def test_after_ratio_verify_hands_a_raced_batch_to_the_race_fixup(m, monkeypatch
         assert args[15](rec) is rec and gathered == [0]
     else:
         assert (args[14], args[15], args[16]) == (0, None, 1)
+
+
+class _Store(list):
+    """A race store as `_arm_race` logs it: no tensors, its logits' shape."""
+
+    logits = torch.empty(0, 4)
+
+
+@pytest.mark.parametrize(
+    "env,tp_size,cap,arch",
+    [
+        ("0", 2, None, "gfx950"),
+        ("1", 1, None, "gfx950"),
+        ("1", 2, "3", "gfx950"),
+        ("1", 2, None, "gfx942"),
+        ("1", 8, None, "gfx1250"),
+    ],
+)
+def test_arm_race_opens_no_peer_logits_when_off_or_on_one_rank(
+    m, monkeypatch, env, tp_size, cap, arch
+):
+    """`ATOM_SPEC_LOSSLESS_PEER_VERIFY=0`, one rank, a token cap below one
+    request's tokens, or a GPU the peer verify has not run on
+    (`PEER_VERIFY_ARCHS`): no peer logit buffer is opened, and the verify
+    keeps the gathered logits."""
+    monkeypatch.setattr(m.lossless, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_PEER_VERIFY", env)
+    if cap is not None:
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS", cap)
+    group = SimpleNamespace(cpu_group=object())
+    monkeypatch.setattr(m.lossless, "get_tp_group", lambda: group)
+    monkeypatch.setattr(m.lossless, "race_custom_gather", lambda *args: False)
+    monkeypatch.setattr(
+        m.lossless,
+        "race_work",
+        lambda *args, custom_all_gather=False: SimpleNamespace(
+            store=_Store(), race_rows=args[1], custom_all_gather=False
+        ),
+    )
+
+    class _VerifyWork:
+        def __init__(self, *args):
+            pass
+
+        def open_peers(self, *args):
+            pass
+
+    opened = []
+    monkeypatch.setattr(m.lossless, "RaceVerifyWork", _VerifyWork)
+    monkeypatch.setattr(m.lossless, "race_verify_warmup", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        m.lossless, "PeerVerifyLogits", lambda *args: opened.append(args)
+    )
+    lossless = SimpleNamespace(
+        q_store=SimpleNamespace(ids=torch.empty(40)),
+        block_verify=True,
+        peer_logits=object(),
+    )
+    shard = SimpleNamespace(tp_rank=0, tp_size=tp_size)
+    m.lossless.DSparkLossless._arm_race(
+        lossless, drafter(FakeDraftModel()), VOCAB_SIZE, shard
+    )
+    assert lossless.peer_logits is None and not opened

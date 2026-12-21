@@ -11,6 +11,7 @@ from aiter.dist.parallel_state import get_tp_group
 from torch import nn
 
 from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
+from atom.model_ops.spec_sampling.verify.peer_logits import shard_view
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
     ratio_verify,
     ratio_verify_scratch,
@@ -176,6 +177,7 @@ class RejectionSampler(nn.Module):
         device,
         block: bool = False,
         vocab_shard_counts: tuple[int, ...] = (1,),
+        peer_logits=None,
     ) -> None:
         """Arm the probability-ratio verify for up to ``max_bs`` requests of
         ``num_spec_steps`` drafts over ``vocab_size`` ids, a token's logits
@@ -190,11 +192,18 @@ class RejectionSampler(nn.Module):
         sampler's forced acceptance, if any
         (`RatioVerifyInputs.synthetic_rates`). No warmup or
         capture forward verifies, so without this the first sampled verify
-        would compile.
+        would compile. ``peer_logits``: the drafter's `PeerVerifyLogits`,
+        whose verifies read the logits in the ranks' peer buffers
+        (``tp_size`` shards: the scratch sized for them, their builds
+        compiled too, and the strided view of that many shards that a
+        gathered verify past the buffer reads, `peer_logits.shard_view`).
         Only a drafter whose logits and vocab the verify takes arms
         (`lossless_unsupported_reason`)."""
+        scratch_counts = vocab_shard_counts
+        if peer_logits is not None:
+            scratch_counts = tuple(sorted({*vocab_shard_counts, peer_logits.tp_size}))
         self._ratio_scratch = ratio_verify_scratch(
-            max_bs, num_spec_steps, vocab_size, device, vocab_shard_counts
+            max_bs, num_spec_steps, vocab_size, device, scratch_counts
         )
         warmup_ratio_verify(
             num_spec_steps,
@@ -203,8 +212,9 @@ class RejectionSampler(nn.Module):
             logits_dtype,
             self._ratio_scratch,
             block,
-            vocab_shard_counts,
+            scratch_counts,
             self._ratio_synthetic_rates,
+            peer_logits=peer_logits,
         )
 
     @staticmethod
@@ -222,7 +232,8 @@ class RejectionSampler(nn.Module):
         as a verify head that says so (`VerifyHead.ids_agree`): the runner
         then broadcasts none. A step verified by the probability ratio
         (`verifies_by_ratio`): each rank reads the logits bit for bit (the
-        head all-gathers its vocab shards) and the q rows every rank stored
+        head all-gathers its vocab shards, or, on the peer verify, every rank
+        reads its peers' shards in place) and the q rows every rank stored
         alike (`dspark_markov_sample_tp`), with the same Philox step and noise
         streams, and the verify's kernels count in integers and sum floats in
         a fixed order -- the reason the spec status is never broadcast. Only
@@ -278,6 +289,10 @@ class RejectionSampler(nn.Module):
             (3, batch_size), dtype=torch.int32, device=logits.device
         )
         ratio = lossless.verify_inputs(batch_size, sampling)
+        # A step past the peer buffer's tokens gathered its logits: verified
+        # per shard as the peer buffer's would be (`shard_view`), the same
+        # bits whichever path the step took.
+        logits = shard_view(logits, lossless.peer_logits)
         ratio_verify(
             output_token_ids,
             verify_outcome,

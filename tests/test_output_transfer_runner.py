@@ -180,7 +180,9 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     ratio_verify = mock.Mock(side_effect=_Reached)
     monkeypatch.setattr(rejection_module, "ratio_verify", ratio_verify)
     lossless = (
-        SimpleNamespace(verify_inputs=mock.Mock(), ids_agree=False) if armed else None
+        SimpleNamespace(verify_inputs=mock.Mock(), peer_logits=None, ids_agree=False)
+        if armed
+        else None
     )
     rejection = runner_module.RejectionSampler()
     rejection.forward = mock.Mock(side_effect=_Reached)
@@ -505,8 +507,12 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
     import numpy as np
 
     top_ks = SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32), np=np.zeros(4))
+    # the drafter's peer logit buffer (`DSparkLossless.peer_logits`), handed on
+    peer = object()
     lossless = (
-        SimpleNamespace(bind_target=mock.Mock(), block_verify=block) if armed else None
+        SimpleNamespace(bind_target=mock.Mock(), block_verify=block, peer_logits=peer)
+        if armed
+        else None
     )
     model = SimpleNamespace(vocab_size=160)
     runner = SimpleNamespace(
@@ -526,7 +532,14 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
     lossless.bind_target.assert_called_once_with(runner.forward_vars, runner.drafter)
     runner.sampler.keep_ties.assert_called_once_with(top_ks.gpu)
     runner.rejection_sampler.arm_ratio.assert_called_once_with(
-        8, 3, 160, torch.bfloat16, "cpu", block=block, vocab_shard_counts=(1,)
+        8,
+        3,
+        160,
+        torch.bfloat16,
+        "cpu",
+        block=block,
+        vocab_shard_counts=(1,),
+        peer_logits=peer,
     )
 
 

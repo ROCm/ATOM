@@ -43,9 +43,12 @@ def stats_symbol(
     geometry: LogitShards,
     slices_per_tile: int,
     fmt: LogitFormat,
+    push: bool = False,
 ) -> str:
     """`softmax_tile_stats_from_logits`' build; ``slices_per_tile`` the waves
-    a tile."""
+    a tile; ``push``: each rank's own shard's tiles, stored into every
+    rank's statistics (`logits.StatsPush`), a build without it named as
+    before."""
     return kernel_symbol(
         "softmax_tile_stats",
         slots_per_req=slots_per_req,
@@ -56,7 +59,15 @@ def stats_symbol(
         has_per_req_top_k=has_per_req_top_k,
         has_per_req_top_p=has_per_req_top_p,
         slices_per_tile=slices_per_tile,
+        **_peer_field(geometry),
+        **({"push": True} if push else {}),
     )
+
+
+def _peer_field(geometry: LogitShards) -> dict:
+    """The symbol field of a build whose shards lie in peer buffers
+    (`LogitShards.peer_tables`): none for any other, named as before."""
+    return {"peer_tables": True} if geometry.peer_tables else {}
 
 
 def renorm_symbol(
@@ -82,6 +93,7 @@ def renorm_symbol(
         has_per_req_top_k=has_per_req_top_k,
         has_per_req_top_p=has_per_req_top_p,
         index_entry_words=num_index_entry_words,
+        **_peer_field(geometry),
     )
 
 
@@ -118,6 +130,7 @@ def chain_speculative_sampling_symbol(
         has_per_req_top_p=has_per_req_top_p,
         index_entry_words=num_index_entry_words,
         **forced,
+        **_peer_field(geometry),
     )
 
 

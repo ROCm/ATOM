@@ -336,6 +336,8 @@ class _Lossless:
     """A drafter's `DSparkLossless` as the verify reads it: its inputs, and
     a top-n drafter's pass after the verify (none: no race armed)."""
 
+    peer_logits = None  # no peer buffer (ATOM_SPEC_LOSSLESS_PEER_VERIFY)
+
     def __init__(self, load):
         self.rv = load("atom.model_ops.spec_sampling.verify.ratio_verify")
         self.store = load("atom.model_ops.spec_sampling.sparse_q_store")
@@ -448,11 +450,15 @@ def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
     rates = rs.acceptance_length_to_rates(GOLDEN_AL[k], k) if forced else None
     sampler = rs.RejectionSampler(rates)
     warmed = []
-    monkeypatch.setattr(rs, "warmup_ratio_verify", lambda *args: warmed.append(args))
+    monkeypatch.setattr(
+        rs, "warmup_ratio_verify", lambda *args, **kw: warmed.append((args, kw))
+    )
     # The scratch's layout asks the GPU target: a stand-in on the CPU job.
     monkeypatch.setattr(rs, "ratio_verify_scratch", lambda *args: object())
     sampler.arm_ratio(MAX_BS, k, VOCAB_SIZE, torch.bfloat16, "cpu")
-    ((steps, vocab_size, _, dtype, scratch, block, shards, synthetic),) = warmed
+    (((steps, vocab_size, _, dtype, scratch, block, shards, synthetic), kw),) = warmed
+    # no peer logit buffer: none of its builds
+    assert kw == {"peer_logits": None}
     assert (steps, vocab_size, dtype, block, shards) == (
         k,
         VOCAB_SIZE,

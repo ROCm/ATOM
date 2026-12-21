@@ -73,8 +73,8 @@ from atom.model_ops.spec_sampling.verify.layout import (
     logit_format,
 )
 from atom.mono.device.halves import ashr2, hi_u, lo_u, splat, sub2
-from atom.mono.device.ops import ld_i32, rsrc, traced
-from atom.mono.device.pointers import raw
+from atom.mono.device.ops import i64_of, ld_i32, rsrc, traced, uniform
+from atom.mono.device.pointers import g_ld, raw
 
 
 class LogitShards(NamedTuple):
@@ -86,6 +86,11 @@ class LogitShards(NamedTuple):
     vocab_shard_size: int
     #: Ids a tile, a power of two.
     tile_size: int
+    #: The shards lie in the TP ranks' peer buffers (`PeerShardLogits`), each
+    #: at its own distance, read from the token's shard table: the vocab
+    #: shard stride is then the elements from a token's first logit to its
+    #: table (`shard_delta`).
+    peer_tables: bool = False
 
     @property
     def tiles_per_vocab_shard(self) -> int:
@@ -105,9 +110,70 @@ class LogitShards(NamedTuple):
         return self.tile_size.bit_length() - 1
 
 
+class StatsPush(NamedTuple):
+    """Where a verify over the ranks' peer buffers leaves its tile
+    statistics when each rank takes its own shard's tiles alone
+    (`peer_logits.PeerVerifyLogits`): it stores them into every rank's
+    ``stats`` (the regions of its verify parity ``half``, each rank's at the
+    same offsets of its buffer, ``peer_bases`` the device address of the
+    ranks' buffer bases, int64 each, this one ``rank``), and the verify
+    waits on ``sync`` (every rank's statistics in) before it reads them."""
+
+    rank: int
+    peer_bases: int
+    stats: object
+    half: int
+    sync: object
+
+
+class PeerShardLogits:
+    """A verify's logits left where each TP rank's LM head wrote its vocab
+    shard: this rank's ``(num_tokens, vocab_shard_size)`` (``local``, in its
+    uncached peer buffer), every peer's at the same place in its own, the
+    ``num_vocab_shards`` ranks' shards read where each token's shard table
+    says (`shard_delta`, ``table_offset`` elements past the token's first
+    logit). Read through the verify's kernels alone: as a tensor it is the
+    rank's own shard. ``push`` (`StatsPush`): the tile statistics are each
+    rank's own shard's, stored into every rank's (the rest of the verify
+    still reads the peers' logits through the tables); None: every rank
+    reads every shard."""
+
+    def __init__(
+        self,
+        local: torch.Tensor,
+        num_vocab_shards: int,
+        table_offset: int,
+        push: StatsPush | None = None,
+    ):
+        assert local.dim() == 2 and local.stride(1) == 1, local.stride()
+        assert -(1 << 31) <= table_offset < 1 << 31, table_offset
+        self.local = local
+        self.num_vocab_shards = num_vocab_shards
+        self.table_offset = table_offset
+        self.push = push
+        self.shape = torch.Size((local.shape[0], num_vocab_shards, local.shape[1]))
+        self.dtype = local.dtype
+        self.device = local.device
+
+    def dim(self) -> int:
+        return 3
+
+    def stride(self, dim: int | None = None):
+        strides = (self.local.stride(0), self.table_offset, 1)
+        return strides if dim is None else strides[dim]
+
+    def data_ptr(self) -> int:
+        return self.local.data_ptr()
+
+
 def logit_shards(logits: torch.Tensor, tile_size: int) -> LogitShards:
     """The geometry of ``logits`` ``(num_tokens, num_vocab_shards,
     vocab_shard_size)``, tiles of ``tile_size`` ids."""
+    if isinstance(logits, PeerShardLogits):
+        assert tile_size > 0 and tile_size & (tile_size - 1) == 0
+        return LogitShards(
+            logits.num_vocab_shards, logits.local.shape[1], tile_size, True
+        )
     assert logits.dim() == 3 and logits.stride(2) == 1, (
         f"verify logits are (num_tokens, num_vocab_shards, vocab_shard_size) "
         f"with unit id stride, got shape {tuple(logits.shape)} strides "
@@ -144,6 +210,9 @@ class LogitLayout(NamedTuple):
     device: int
     #: The logits' element format.
     fmt: LogitFormat
+    #: Each rank's statistics of its own shard, stored into every rank's
+    #: (`PeerShardLogits.push`), or None.
+    push: StatsPush | None = None
 
 
 def logit_layout(logits: torch.Tensor, tile_size: int) -> LogitLayout:
@@ -153,7 +222,8 @@ def logit_layout(logits: torch.Tensor, tile_size: int) -> LogitLayout:
     fmt = logit_format(logits.dtype)
     assert geometry.vocab_shard_size * fmt.bytes < 1 << 31
     assert vocab_shard_stride(logits) < 1 << 31
-    return LogitLayout(geometry, logits.stride(0), logits.device.index, fmt)
+    push = logits.push if isinstance(logits, PeerShardLogits) else None
+    return LogitLayout(geometry, logits.stride(0), logits.device.index, fmt, push)
 
 
 def tile_vocab_shard_and_offset(tile, geometry: LogitShards):
@@ -190,14 +260,57 @@ def shard_resource(shard_base, vocab_shard_size, fmt: LogitFormat):
     return rsrc(shard_base, (vocab_shard_size + 1) // 2 * 4)
 
 
-def logit_offset(token_id, geometry: LogitShards, vocab_shard_stride):
+def shard_table(base, vocab_shard_stride, fmt: LogitFormat):
+    """The address of the shard table of the token whose first logit is at
+    ``base`` (`LogitShards.peer_tables`): ``vocab_shard_stride`` elements
+    past it."""
+    return base + Int64(vocab_shard_stride) * fmt.bytes
+
+
+def shard_delta(
+    base,
+    shard,
+    vocab_shard_stride,
+    geometry: LogitShards,
+    fmt: LogitFormat,
+    is_uniform: bool,
+):
+    """Elements (Int64) from the first logit at ``base`` to shard ``shard``'s
+    of the same token, a peer's (`LogitShards.peer_tables`): entry ``shard``
+    of the token's table (`shard_table`), int64. ``is_uniform``: ``shard``
+    is the wave's one, read once a wave."""
+    table = shard_table(base, vocab_shard_stride, fmt)
+    if const_expr(is_uniform):
+        v = fx.Vector(
+            bo.buffer_load(
+                rsrc(table, geometry.num_vocab_shards * 8),
+                shard * 2,
+                vec_width=2,
+                dtype=T.i32,
+            )
+        )
+        return i64_of(uniform(Int32(v[0])), uniform(Int32(v[1])))
+    return Int64(g_ld(table + Int64(shard) * 8, T.i64, 8))
+
+
+def logit_offset(
+    token_id,
+    geometry: LogitShards,
+    vocab_shard_stride,
+    base=None,
+    fmt: LogitFormat | None = None,
+):
     """Elements (Int64) from a token's first logit to ``token_id``'s;
     ``vocab_shard_stride`` the step's (`vocab_shard_stride`, unread with one
-    shard)."""
+    shard); ``base`` (the token's first logit's address) and ``fmt`` read
+    only where the shards lie in peer buffers (`shard_delta`)."""
     if geometry.num_vocab_shards == 1:
         return Int64(token_id)
     shard = token_id // geometry.vocab_shard_size
     local = token_id - shard * geometry.vocab_shard_size
+    if const_expr(geometry.peer_tables):
+        delta = shard_delta(base, shard, vocab_shard_stride, geometry, fmt, False)
+        return delta + Int64(local)
     return Int64(shard) * Int64(vocab_shard_stride) + Int64(local)
 
 
@@ -289,9 +402,22 @@ def tile_read(base, tile, geometry: LogitShards, vocab_shard_stride, vocab_size,
     shard, local, first = tile_vocab_shard_and_offset(tile, geometry)
     if const_expr(geometry.num_vocab_shards == 1):
         return TileRead(shard_resource(base, vocab_size, fmt), local, vocab_size, first)
-    shard_base = base + Int64(shard) * Int64(vocab_shard_stride) * fmt.bytes
+    if const_expr(geometry.peer_tables):
+        delta = shard_delta(base, shard, vocab_shard_stride, geometry, fmt, True)
+        shard_base = base + delta * fmt.bytes
+    else:
+        shard_base = base + Int64(shard) * Int64(vocab_shard_stride) * fmt.bytes
     size = geometry.vocab_shard_size
     return TileRead(shard_resource(shard_base, size, fmt), local, size, first)
+
+
+def own_tile_read(base, tile, geometry: LogitShards, fmt):
+    """`TileRead` of ``tile`` of this rank's own vocab shard, the token's
+    first logit at ``base`` in the rank's peer buffer (`PeerShardLogits`,
+    its ``local``): read where the rank's LM head wrote it, no table."""
+    _, local, first = tile_vocab_shard_and_offset(tile, geometry)
+    size = geometry.vocab_shard_size
+    return TileRead(shard_resource(base, size, fmt), local, size, first)
 
 
 def load_words(resource, first, count: int, fmt: LogitFormat):

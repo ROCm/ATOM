@@ -38,6 +38,14 @@ then the lane, then inside the lane's run. A run of a wave that passes its
 shard, or every run of a wave that read a NaN, works on stand-ins for those
 ids instead (`_masked_runs_and_keys`); the shard's other runs stay as read.
 
+Over the TP ranks' peer buffers with a `logits.StatsPush` (``push`` builds),
+each rank's grid covers its own vocab shard's tiles alone, read where its LM
+head wrote them (`logits.own_tile_read`), and stores each slot tile's
+results into every rank's regions at the slot tile's place (`_push_deltas`):
+the same tiles, read by the same code, so the same bits as one rank reading
+every shard, at one shard's reads a rank (none across the fabric). The verify
+waits on the ranks' flags (`StatsPush.sync`) before anything reads them.
+
 The file runs past the 800-line soft ceiling: the run layout (`IDS_PER_RUN`,
 `BINS_PER_TILE`), the stand-ins' bit masks and the window count are read both
 by the count and by the kernel's own stages, so a split would import both
@@ -91,6 +99,7 @@ from atom.model_ops.spec_sampling.verify.logits import (
     load_words,
     logit_bits_to_f32,
     logit_key,
+    own_tile_read,
     slot_span_and_logits_base,
     tile_read,
 )
@@ -120,10 +129,11 @@ from atom.mono.device.ops import (
     traced,
     uniform,
     uniform_f32,
+    vector_memory_landed,
     wave_of,
     wave_sum,
 )
-from atom.mono.device.pointers import lds_ptr, raw
+from atom.mono.device.pointers import lds_ptr, raw, scalar_load
 from atom.mono.runtime import launch_replay
 from atom.mono.runtime.code_objects import compute_units, launcher_ctas_per_cu
 from atom.sampling_params import SAMPLER_EPS
@@ -589,25 +599,52 @@ def _count_window(
         _count_runs(hist, runs, keys, top, lane, stand_in, fmt)
 
 
-def _store_counts(hist, counts_out, slot_tile, lane):
+def _store_counts(hist, counts_outs, slot_tile, lane):
     """The wave's window counts, two int16 a word, the `WINDOW` / 2 words
-    over the wave's lanes (four a wave64's lane), four a store."""
+    over the wave's lanes (four a wave64's lane), four a store, into each of
+    ``counts_outs`` (this rank's region, or every rank's)."""
     n = WINDOW // 2 // wave_of(None)
     words = []
     for i in range_constexpr(n):
         at = hist + (2 * n * lane + 2 * i)
         words.append((fx.ptr_load(at) & 0xFFFF) | (fx.ptr_load(at + 1) << 16))
-    for q in range_constexpr(n // 4):
-        bo.buffer_store(
-            fx.Vector.from_elements(words[4 * q : 4 * q + 4], Int32),
-            rsrc(counts_out),
-            slot_tile * (WINDOW // 2) + (n * lane if q == 0 else n * lane + 4 * q),
-        )
+    for counts_out in counts_outs:
+        for q in range_constexpr(n // 4):
+            bo.buffer_store(
+                fx.Vector.from_elements(words[4 * q : 4 * q + 4], Int32),
+                rsrc(counts_out),
+                slot_tile * (WINDOW // 2) + (n * lane if q == 0 else n * lane + 4 * q),
+            )
+
+
+def _pushed(out, delta):
+    """``out``'s region in the rank ``delta`` bytes off (`_push_deltas`), or
+    ``out`` itself (``delta`` None)."""
+    return out if delta is None else out + delta
+
+
+def _push_deltas(peer_bases, rank, num_ranks: int):
+    """Bytes from this rank's peer buffer to each rank's, wave uniform
+    (`logits.StatsPush`): its statistics' regions lie at one offset in every
+    rank's buffer. Scalar loads, waited for where the stores use them."""
+    mine = scalar_load(peer_bases + Int64(rank) * 8, Int64)
+    return [scalar_load(peer_bases + 8 * r, Int64) - mine for r in range(num_ranks)]
 
 
 @traced
 def _tile_results(
-    sm, hist, runs, keys, run_max, low, exactness, slot_tile, first, outs, ctx
+    sm,
+    hist,
+    runs,
+    keys,
+    run_max,
+    low,
+    exactness,
+    slot_tile,
+    first,
+    outs,
+    ctx,
+    push_deltas=None,
 ):
     """The slot tile's results from its waves' runs (`run_words`, ``exactness``
     ``(exact, stand_in)``: where not exact the ``stand_in`` runs their
@@ -618,7 +655,8 @@ def _tile_results(
     needs no barrier; one of ``waves_per_tile`` waves (a wave32 tile, or one
     shared, `slices_per_tile`) meets twice in LDS: for the tile's max key,
     then for the lowest position and each lane's sum (`_pairwise_tree_sum`
-    finishing the run tree), its first wave storing."""
+    finishing the run tree), its first wave storing: into this rank's
+    regions, or with ``push_deltas`` (`_push_deltas`) into every rank's."""
     tile_max_out, tile_argmax_out, tile_exp_sum_out, counts_out = outs
     sampled, scale, counted, lane, wave, part, waves_per_tile, fmt = ctx
     lanes = wave_of(None)
@@ -658,15 +696,29 @@ def _tile_results(
             lane_sums.append(fx.ptr_load(sm.sums.ptr + (lead + i) * lanes + lane))
         total = _pairwise_tree_sum(lane_sums)
     if part == 0:
+        # each rank's region (`_push_deltas`), or this rank's alone
+        deltas = [None] if push_deltas is None else push_deltas
         if counted:
-            _store_counts(hist, counts_out, slot_tile, lane)
+            _store_counts(
+                hist, [_pushed(counts_out, d) for d in deltas], slot_tile, lane
+            )
         if sampled:
             total = wave_sum(total)
         if lane == 0:
-            bo.buffer_store(tile_max, rsrc(tile_max_out), slot_tile)
-            bo.buffer_store(first + pos, rsrc(tile_argmax_out), slot_tile)
-            if sampled:
-                bo.buffer_store(total, rsrc(tile_exp_sum_out), slot_tile)
+            for i in range_constexpr(len(deltas)):
+                d = deltas[i]
+                bo.buffer_store(tile_max, rsrc(_pushed(tile_max_out, d)), slot_tile)
+                bo.buffer_store(
+                    first + pos, rsrc(_pushed(tile_argmax_out, d)), slot_tile
+                )
+                if sampled:
+                    bo.buffer_store(
+                        total, rsrc(_pushed(tile_exp_sum_out, d)), slot_tile
+                    )
+        if const_expr(push_deltas is not None):
+            # landed in every rank's buffer before the wave ends: the flag
+            # kernel after this launch (`StatsPush.sync`) then announces them
+            vector_memory_landed()
 
 
 @functools.cache
@@ -678,8 +730,14 @@ def _build_stats(
     geometry: LogitShards,
     slices_per_tile: int,
     fmt: LogitFormat,
+    push: bool = False,
 ):
     assert slices_per_tile in SLICES_PER_TILE_CHOICES, slices_per_tile
+    # ``push``: the grid covers this rank's shard's tiles alone, read where
+    # its LM head wrote them, the results stored into every rank's regions
+    # (`logits.StatsPush`)
+    assert not push or geometry.peer_tables, geometry
+    tiles_per_shard = geometry.tiles_per_vocab_shard
     # a wave's runs of its tile, its tile's ``waves_per_tile`` waves'
     runs_per_wave = RUNS_PER_TILE // slices_per_tile
     lanes = wave_of(None)
@@ -701,7 +759,10 @@ def _build_stats(
         geometry,
         slices_per_tile,
         fmt,
+        push,
     )
+    # the tiles a slot's CTAs cover
+    grid_tiles = tiles_per_shard if push else None
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def stats(
@@ -720,6 +781,8 @@ def _build_stats(
         vocab_size: Int32,
         num_tiles: Int32,
         vocab_shard_stride: Int32,
+        peer_bases: Int64,
+        rank: Int32,
     ):
         tid = fx.thread_idx.x
         lane = tid % lanes
@@ -730,6 +793,14 @@ def _build_stats(
             fx.block_idx.y * (SLICES_PER_CTA // slices_per_tile)
             + wave // waves_per_tile
         )
+        live_tile = tile < num_tiles
+        push_deltas = None
+        if const_expr(push):
+            # the rank's own shard's tiles: tile ``rank * tiles_per_shard``
+            # on, as every rank's statistics number them
+            live_tile = tile < tiles_per_shard
+            tile = rank * tiles_per_shard + tile
+            push_deltas = _push_deltas(peer_bases, rank, geometry.num_vocab_shards)
         sm = fx.SharedAllocator().allocate(Smem).peek()
         # the request's own reads, issued with its span's: none waits on
         # another (the kernel arguments held here, or LLVM reads them past
@@ -757,8 +828,13 @@ def _build_stats(
             slots_per_req,
             fmt,
         )
-        if (slot_in_req <= num_draft_tokens) & (tile < num_tiles):
-            read = tile_read(base, tile, geometry, vocab_shard_stride, vocab_size, fmt)
+        if (slot_in_req <= num_draft_tokens) & live_tile:
+            if const_expr(push):
+                read = own_tile_read(base, tile, geometry, fmt)
+            else:
+                read = tile_read(
+                    base, tile, geometry, vocab_shard_stride, vocab_size, fmt
+                )
             runs, firsts = run_words(
                 read, lane, part * runs_per_wave, runs_per_wave, fmt
             )
@@ -795,6 +871,7 @@ def _build_stats(
                 read.first,
                 (tile_max_out, tile_argmax_out, tile_exp_sum_out, counts_out),
                 (sampled, scale, counted, lane, wave, part, waves_per_tile, fmt),
+                push_deltas,
             )
 
     @launcher(name)
@@ -815,8 +892,11 @@ def _build_stats(
         num_slots: Int32,
         num_tiles: Int32,
         vocab_shard_stride: Int32,
+        peer_bases: Int64,
+        rank: Int32,
         stream: fx.Stream = _CURRENT_STREAM,
     ):
+        tiles = num_tiles if grid_tiles is None else grid_tiles
         stats(
             logits,
             logits_stride,
@@ -833,10 +913,12 @@ def _build_stats(
             vocab_size,
             num_tiles,
             vocab_shard_stride,
+            peer_bases,
+            rank,
         ).launch(
             grid=(
                 num_slots,
-                (num_tiles * slices_per_tile + SLICES_PER_CTA - 1) // SLICES_PER_CTA,
+                (tiles * slices_per_tile + SLICES_PER_CTA - 1) // SLICES_PER_CTA,
             ),
             block=(THREADS,),
             stream=stream,
@@ -927,7 +1009,17 @@ def stats_launcher(layout: LogitLayout, filters, slots_per_req: int, share: int)
         layout.geometry,
         share,
         layout.fmt,
+        layout.push is not None,
     )
+
+
+def stats_grid_tiles(layout: LogitLayout) -> int:
+    """The tiles of a token a launch over ``layout`` covers: its own shard's
+    where each rank takes its own (`logits.StatsPush`), else every tile."""
+    geometry = layout.geometry
+    if layout.push is not None:
+        return geometry.tiles_per_vocab_shard
+    return geometry.num_tiles
 
 
 def _resident_ctas(layout: LogitLayout, launch, plain: tuple) -> int:
@@ -943,7 +1035,12 @@ def _stats_args(
 ) -> tuple:
     """The statistics launch's arguments over ``num_slots`` slots into
     ``slot_tiles``, alike at every share; ``layout`` the logits' and
-    ``values`` the step's (`ratio_verify`)."""
+    ``values`` the step's (`ratio_verify`). A push's ``slot_tiles`` are its
+    own regions: its stores land at their offset in every rank's buffer."""
+    push = layout.push
+    assert push is None or (
+        slot_tiles.tile_max.data_ptr() == push.stats.tile_max.data_ptr()
+    ), "a push stores into its own regions (logits.StatsPush)"
     geometry = layout.geometry
     arg = VerifyArg
     return (
@@ -966,6 +1063,8 @@ def _stats_args(
         num_slots,
         geometry.num_tiles,
         *step_args(values, arg.VOCAB_SHARD_STRIDE),
+        0 if layout.push is None else layout.push.peer_bases,
+        0 if layout.push is None else layout.push.rank,
     )
 
 
@@ -990,7 +1089,7 @@ def softmax_tile_stats_from_logits(
         return _resident_ctas(layout, launch, plain)
 
     share = slices_per_tile(
-        num_slots, layout.geometry.num_tiles, resident, active_bound_count(filters)
+        num_slots, stats_grid_tiles(layout), resident, active_bound_count(filters)
     )
     launch_replay.launch(
         stats_launcher(layout, filters, slots_per_req, share), *args, stream

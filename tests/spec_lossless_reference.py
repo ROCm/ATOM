@@ -18,7 +18,7 @@ guards.
 from typing import NamedTuple
 
 import torch
-from sharded_logits import all2all_logits
+from sharded_logits import all2all_logits, peer_logits
 
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample,
@@ -425,6 +425,7 @@ def verify(
     num_vocab_shards=1,
     num_padded_tokens=3,
     synthetic=None,
+    peer_rank=None,
     **args,
 ):
     """`ratio_verify` on `verify_batch` arguments: the verify of the store
@@ -435,7 +436,9 @@ def verify(
     ``noise_stream_ids`` None puts every request on stream 0. The logits as the
     LM head lays them, ``num_vocab_shards`` vocab shards, the all2all's
     receive buffer ``num_padded_tokens`` tokens past the step's
-    (`all2all_logits`). ``(output_token_ids, verify_outcome)``."""
+    (`all2all_logits`); ``peer_rank`` set: in the ranks' peer buffers instead,
+    read as that rank's (`peer_logits`). ``(output_token_ids,
+    verify_outcome)``."""
     batch_size = args["cu_num_draft_tokens"].shape[0]
     if noise_stream_ids is None:
         noise_stream_ids = torch.zeros(batch_size, dtype=torch.int64, device=DEV)
@@ -446,7 +449,12 @@ def verify(
         q_row_base = torch.full_like(q_row_base, -1)
     out = torch.empty((batch_size, steps + 1), dtype=torch.int32, device=DEV)
     verify_outcome = torch.empty((3, batch_size), dtype=torch.int32, device=DEV)
-    logits = all2all_logits(args["step_logits"], num_vocab_shards, num_padded_tokens)
+    if peer_rank is None:
+        logits = all2all_logits(
+            args["step_logits"], num_vocab_shards, num_padded_tokens
+        )
+    else:
+        logits = peer_logits(args["step_logits"], num_vocab_shards, peer_rank)
     ratio_verify(
         out,
         verify_outcome,

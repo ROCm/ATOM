@@ -19,7 +19,8 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.distributed.pcp_utils import get_pcp_world_size
 from atom.kv_transfer.disaggregation import kv_config_has_producer
-from atom.model_ops.rejection_sampler import VerifySampling
+from atom.model_engine.token_constraints import has_constraints
+from atom.model_ops.rejection_sampler import RejectionSampler, VerifySampling
 from atom.model_ops.sampler import AITER_TOPK_TOPP_AVAILABLE
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample_work,
@@ -36,6 +37,11 @@ from atom.model_ops.spec_sampling.sparse_q_store import (
     num_q_candidates_for,
 )
 from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
+from atom.model_ops.spec_sampling.verify.peer_logits import (
+    PeerVerifyLogits,
+    peer_verify_max_tokens,
+    peer_verify_unsupported_reason,
+)
 from atom.model_ops.spec_sampling.verify.race_verify import (
     RaceVerifyWork,
     race_verify_fixup,
@@ -287,6 +293,8 @@ class DSparkLossless:
         self.race_work = None
         self.race_verify_work = None
         self.race_tp = None
+        # The verify's logits left in the ranks' peer buffers (`_arm_race`).
+        self.peer_logits = None
         self.staging = DraftQStaging(
             DraftQSlots(q_slots, draft_tokens_per_seq),
             seed=self.seed.np,
@@ -299,9 +307,10 @@ class DSparkLossless:
         shard, confidence_schedule: bool, arch: str | None
     ) -> str | None:
         """Why the race draft cannot arm here (None: it can). Its verify
-        reads the gathered ``[N, 1, V]`` logits of a TP head the draft keeps
-        sharded, and every request verifying all its drafts; and it runs on
-        the GPUs it was validated on (`RACE_ARCHS`, ``arch`` this one)."""
+        reads the logits of a TP head the draft keeps sharded (each rank's
+        shard in place, or their gather viewed per shard: `peer_logits`),
+        and every request verifying all its drafts; and it runs on the GPUs
+        it was validated on (`RACE_ARCHS`, ``arch`` this one)."""
         if shard is None:
             return "a draft that does not keep its LM head TP-sharded"
         if confidence_schedule:
@@ -335,6 +344,44 @@ class DSparkLossless:
         self.race_verify_work.open_peers(
             get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
         )
+        # A verify of a race-sized batch, up to the peer verify's token cap,
+        # reads the ranks' LM-head shards in place (`peer_logits`), every
+        # rank's buffer opened here (collective).
+        self.peer_logits = None
+        race_tokens = self.race_work.race_rows * (steps + 1)
+        peer_tokens = peer_verify_max_tokens(race_tokens, steps + 1)
+        cap = envs.ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS
+        if cap is not None and cap > race_tokens and shard.tp_rank == 0:
+            logger.warning(
+                "ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS=%d exceeds the race's "
+                "largest verify (%d race rows x %d tokens = %d): the peer "
+                "buffer holds %d tokens, and a larger verify all-gathers",
+                cap,
+                self.race_work.race_rows,
+                steps + 1,
+                race_tokens,
+                race_tokens,
+            )
+        wanted = envs.ATOM_SPEC_LOSSLESS_PEER_VERIFY and shard.tp_size > 1
+        # Every rank reads the same GPU kind and env, so all open or none.
+        unsupported = peer_verify_unsupported_reason(get_gfx_runtime())
+        if wanted and peer_tokens and unsupported is not None:
+            if shard.tp_rank == 0:
+                logger.info(
+                    "ATOM_SPEC_LOSSLESS_PEER_VERIFY: %s; the verify all-gathers "
+                    "its logits (the same bits)",
+                    unsupported,
+                )
+        elif wanted and peer_tokens:
+            self.peer_logits = PeerVerifyLogits(
+                peer_tokens,
+                vocab_size // shard.tp_size,
+                shard.tp_rank,
+                shard.tp_size,
+                get_tp_group().cpu_group,
+                drafter.device,
+                drafter.config.torch_dtype,
+            )
         race_verify_warmup(
             self.race_verify_work,
             self.race_work.store,
@@ -343,6 +390,7 @@ class DSparkLossless:
             shard.tp_size,
             self.block_verify,
             drafter.device,
+            peer_logits=self.peer_logits,
         )
         store = self.race_work.store
         mib = sum(t.numel() * t.element_size() for t in store) / 2**20
@@ -389,8 +437,8 @@ class DSparkLossless:
         self.race_work = None
         if race_enabled():
             # Only where its verify reads the layout it was built for: a TP
-            # head the draft keeps sharded (the verify's logits gathered,
-            # ``[N, 1, V]``), every request verifying all its drafts (no
+            # head the draft keeps sharded (the verify reads its shards,
+            # in place or gathered), every request verifying all its drafts (no
             # confidence schedule: q buckets and ragged verifies shorten them).
             unsupported = self.race_unsupported_reason(
                 shard, drafter.uses_confidence_schedule, get_gfx_runtime()
@@ -495,6 +543,30 @@ class DSparkLossless:
             top_ps=sampling.top_ps,
             block=self.block_verify,
         )
+
+    def lm_head_peer_logits(
+        self, batch, num_tokens: int, all_greedy: bool, spec_decode_metadata
+    ) -> "PeerVerifyLogits | None":
+        """The peer buffer (`peer_logits`) this step's LM head leaves each
+        rank's logits in for the verify to read in place, else None: a step
+        verified by the probability ratio (`RejectionSampler.verifies_by_ratio`)
+        of at most the buffer's tokens, its logits read by nothing but the
+        verify (no logprobs, no constraints, no mixed prefill). Read off the
+        scheduled batch alone, so every TP rank answers alike (each waits on
+        the others' flags). `ModelRunner.run_lm_head` asks it before the
+        head runs."""
+        peer = self.peer_logits
+        if (
+            peer is None
+            or not RejectionSampler.verifies_by_ratio(all_greedy, self)
+            or spec_decode_metadata is None
+            or batch.is_mixed
+            or batch.any_logprobs
+            or has_constraints(batch)
+            or not peer.fits(num_tokens)
+        ):
+            return None
+        return peer
 
     def after_ratio_verify(
         self,

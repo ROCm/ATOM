@@ -352,7 +352,7 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
     sampler = rs_mod.RejectionSampler()
     monkeypatch.setattr(sparse_q_store, "NUM_Q_CANDIDATES", 8)
     calls = []
-    monkeypatch.setattr(rs_mod, "warmup_ratio_verify", lambda *a: calls.append(a))
+    monkeypatch.setattr(rs_mod, "warmup_ratio_verify", lambda *a, **kw: calls.append(a))
     sampler.arm_ratio(
         MAX_BS,
         MTP_K,

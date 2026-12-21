@@ -138,7 +138,7 @@ from atom.model_ops.decode_input_ids import (
     NEW_SEQUENCE,
     fill_deferred_decode_ids,
 )
-from atom.model_ops.embed_head import lm_head_vocab_shard_counts
+from atom.model_ops.embed_head import PEER_VERIFY_LOGITS, lm_head_vocab_shard_counts
 from atom.model_ops.eplb import (
     initialize_eplb_runtime,
     reset_eplb_placement,
@@ -2055,6 +2055,8 @@ class ModelRunner:
         if lossless is not None:
             lossless.bind_target(self.forward_vars, self.drafter)
             self.sampler.keep_ties(self.forward_vars["top_ks"].gpu)
+            shard_counts = lm_head_vocab_shard_counts(self.model)
+            peer = lossless.peer_logits
             self.rejection_sampler.arm_ratio(
                 config.max_num_seqs,
                 self.drafter.mtp_k,
@@ -2062,7 +2064,8 @@ class ModelRunner:
                 config.torch_dtype,
                 self.device,
                 block=lossless.block_verify,
-                vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
+                vocab_shard_counts=shard_counts,
+                peer_logits=peer,
             )
         elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             # Without a drafter there is no draft to sample, and a DSpark
@@ -4236,6 +4239,25 @@ class ModelRunner:
             verified = head.sample_token_ids(hidden_states)
             if verified is not None:
                 return LmHeadOutput(verified, None)
+        # Where the drafter's verify reads the logits in place, the head
+        # leaves them there (`DSparkLossless.lm_head_peer_logits`).
+        lossless = _draft_lossless(self)
+        peer = (
+            None
+            if lossless is None
+            else lossless.lm_head_peer_logits(
+                batch,
+                hidden_states.shape[0],
+                all_greedy,
+                get_forward_context().spec_decode_metadata,
+            )
+        )
+        if peer is not None:
+            token = PEER_VERIFY_LOGITS.set(peer)
+            try:
+                return LmHeadOutput(None, self.compute_logits(hidden_states))
+            finally:
+                PEER_VERIFY_LOGITS.reset(token)
         return LmHeadOutput(None, self.compute_logits(hidden_states))
 
     @_profile_runner_stage

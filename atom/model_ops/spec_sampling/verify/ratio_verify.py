@@ -46,6 +46,13 @@ every later step of it is a fire. The inputs' layout (contiguity, dtypes)
 is checked where a step records, not on a fire: a fire's key holds the
 dtypes and strides it was recorded with.
 
+Over the TP ranks' peer buffers with a statistics push (`logits.StatsPush`,
+`peer_logits`), each rank's statistics launch takes its own shard's tiles
+and stores them into every rank's push regions, and the ranks' flag wait
+runs between it and the renorm (a plan of two parts, `VerifyPlan.between`);
+the renorm and the chain then read the push's regions. Each parity's
+regions are their own plans (`_launch_plan_key`).
+
 p is never materialized, and the kernels' work lies in the scratch, carved
 once; the caller hands the outputs. Logits are bf16, fp16 or fp32
 (`layout.logit_format`), each read in its own build: a key a logit value,
@@ -165,10 +172,29 @@ class VerifyScratch(NamedTuple):
 
 class VerifyPlan(NamedTuple):
     """A verify's FlyDSL launches as recorded (`launch_replay`), and whether
-    a fire of them was checked against a second recording."""
+    a fire of them was checked against a second recording. Where each TP
+    rank's statistics are its own shard's (`logits.StatsPush`), the
+    statistics' launch alone, then ``between`` (the ranks' flag wait, a
+    Triton launch), then ``rest`` (the renorm and the chain)."""
 
     launches: launch_replay.LaunchPlan
     checked: bool
+    rest: launch_replay.LaunchPlan | None = None
+    between: object = None
+
+    def fire(self, step_values) -> None:
+        self.launches.fire(step_values)
+        if self.rest is not None:
+            self.between()
+            self.rest.fire(step_values)
+
+    def check(self, recorded: "VerifyPlan", step_values) -> None:
+        """`launch_replay.LaunchPlan.check` of each part."""
+        self.launches.check(recorded.launches, step_values)
+        if (self.rest is None) != (recorded.rest is None):
+            raise RuntimeError("ratio_verify: a plan's parts differ")
+        if self.rest is not None:
+            self.rest.check(recorded.rest, step_values)
 
 
 class RatioVerifyInputs(NamedTuple):
@@ -315,16 +341,37 @@ def ratio_verify(
     plans = ratio.scratch.plans
     plan = plans.get(key)
     if plan is not None and plan.checked:
-        plan.launches.fire(step_values)
+        plan.fire(step_values)
         return
     _check_inputs(logits, batch, slots_per_req)
-    with launch_replay.recording() as recorded:
-        _launch_verify(logits, batch, step_values, launch)
+    recorded = _record_verify(logits, batch, step_values, launch)
     if plan is None:
-        plans[key] = VerifyPlan(recorded.plan(), False)
+        plans[key] = recorded
     else:
-        plan.launches.check(recorded.plan(), step_values)
+        plan.check(recorded, step_values)
         plans[key] = plan._replace(checked=True)
+
+
+def _record_verify(logits, batch: _VerifyBatch, values: StepValues, launch):
+    """The verify's launches, run and recorded as a `VerifyPlan` (unchecked):
+    in one part, or where each rank's statistics are its own shard's
+    (`logits.StatsPush`) the statistics, the ranks' flag wait, then the
+    rest, the rest reading the statistics in the push's regions."""
+    work = batch.ratio.scratch.work
+    layout: LogitLayout = logit_layout(logits, TILE)
+    push = layout.push
+    if push is None:
+        with launch_replay.recording() as recorded:
+            _launch_stats(layout, batch, values, launch, work)
+            _launch_rest(layout, batch, values, launch, work)
+        return VerifyPlan(recorded.plan(), False)
+    work = work._replace(stats=push.stats)
+    with launch_replay.recording() as stats_recorded:
+        _launch_stats(layout, batch, values, launch, work)
+    push.sync()
+    with launch_replay.recording() as rest_recorded:
+        _launch_rest(layout, batch, values, launch, work)
+    return VerifyPlan(stats_recorded.plan(), False, rest_recorded.plan(), push.sync)
 
 
 def _check_inputs(
@@ -403,7 +450,10 @@ def _launch_plan_key(logits: torch.Tensor, batch: _VerifyBatch, launch):
     """
     return (
         batch.cu_num_draft_tokens.shape[0],
-        (logits.dtype, logits.shape[1:], logits.stride(0)),
+        # a peer buffer's shards and a tensor's of one shape are other builds;
+        # a push's statistics lie in its half's regions (`logits.StatsPush`)
+        (logits.dtype, logits.shape[1:], logits.stride(0), type(logits)),
+        _push_half(logits),
         batch.input_ids.dtype,
         filter_variant(batch.filters),
         active_bound_count(batch.filters),
@@ -413,22 +463,29 @@ def _launch_plan_key(logits: torch.Tensor, batch: _VerifyBatch, launch):
     )
 
 
-def _launch_verify(
-    logits: torch.Tensor, batch: _VerifyBatch, values: StepValues, launch
+def _launch_stats(
+    layout: LogitLayout, batch: _VerifyBatch, values: StepValues, launch, work
 ):
-    """The verify's FlyDSL launches (module doc), the tile statistics
-    through the chain; ``launch``: slots_per_req, sync set, block and forced
-    acceptance's rates."""
-    slots_per_req, sync_set, block, synthetic_rates = launch
-    work = batch.ratio.scratch.work
-    # Every launch reads the logits as `logits.logit_shards` says.
-    layout: LogitLayout = logit_layout(logits, TILE)
-    batch_size = batch.cu_num_draft_tokens.shape[0]
-    num_slots = batch_size * slots_per_req
-    num_q_candidates = batch.ratio.q_store.ids.shape[1]
+    """The verify's first launch (module doc), the tile statistics into
+    ``work.stats``; every launch reads the logits as ``layout`` says
+    (`logits.logit_layout`); ``launch``: slots_per_req, sync set, block and
+    forced acceptance's rates."""
+    slots_per_req = launch[0]
+    num_slots = batch.cu_num_draft_tokens.shape[0] * slots_per_req
     softmax_tile_stats_from_logits(
         layout, values, batch.filters, work.stats, num_slots, slots_per_req
     )
+
+
+def _launch_rest(
+    layout: LogitLayout, batch: _VerifyBatch, values: StepValues, launch, work
+):
+    """The verify's launches past the statistics (module doc): the renorm
+    and the chain, over ``work`` (`_launch_stats`)."""
+    slots_per_req, sync_set, block, synthetic_rates = launch
+    batch_size = batch.cu_num_draft_tokens.shape[0]
+    num_slots = batch_size * slots_per_req
+    num_q_candidates = batch.ratio.q_store.ids.shape[1]
     build = RenormBuild(
         batch.filters,
         index_entry_words(batch.input_ids),
@@ -446,6 +503,13 @@ def _launch_verify(
         block,
         synthetic_rates=synthetic_rates,
     )
+
+
+def _push_half(logits) -> int | None:
+    """The verify parity whose regions a push's statistics take
+    (`logits.StatsPush.half`), None without a push."""
+    push = getattr(logits, "push", None)
+    return None if push is None else push.half
 
 
 def filter_variant(filters: RequestFilters) -> RequestFilters:
@@ -485,8 +549,13 @@ def warmup_ratio_verify(
     block: bool = False,
     vocab_shard_counts: tuple[int, ...] = (1,),
     synthetic_rates: tuple[float, ...] | None = None,
+    peer_logits=None,
 ) -> None:
     """Compile every ratio verify build serving can launch, before it does.
+    ``peer_logits`` (a `peer_logits.PeerVerifyLogits`): its verifies' builds
+    too, over its own buffer: their statistics are pushed into every rank's
+    regions and each verify waits on every rank's flags, so with it every TP
+    rank runs the warmup together.
 
     On an empty cache each build would otherwise compile inside the first
     serving step that needs it, seconds per rank, with DP peers waiting in
@@ -503,8 +572,8 @@ def warmup_ratio_verify(
 
     It touches no state: the uniforms use step 0, the store is its own and
     never read (the q row base is -1), and ``scratch`` holds nothing across a
-    verify. It has no collective and takes no input from the device, so
-    every rank runs it alike.
+    verify. Without a peer buffer it has no collective; it takes no input
+    from the device, so every rank runs it alike.
     """
     device = scratch.work.renorm.row_max.device
     for num_vocab_shards in vocab_shard_counts:
@@ -521,6 +590,21 @@ def warmup_ratio_verify(
                 form,
                 synthetic_rates,
             )
+    if peer_logits is not None:
+        for form in warmup_forms(1, device):
+            _warmup_batch(
+                1,
+                num_spec_steps,
+                vocab_size,
+                peer_logits.tp_size,
+                num_q_candidates,
+                logits_dtype,
+                scratch,
+                block,
+                form,
+                synthetic_rates,
+                peer_logits.warmup_logits(num_spec_steps + 1),
+            )
 
 
 def _warmup_batch(
@@ -534,24 +618,26 @@ def _warmup_batch(
     block: bool,
     form: tuple,
     synthetic_rates: tuple[float, ...] | None = None,
+    logits=None,
 ) -> None:
     """`warmup_ratio_verify`'s verify of ``batch_size`` requests in one
     filter ``form`` (`warmup_forms`), its statistics launched at every share
     first (`warmup_every_share`), each token's logits ``num_vocab_shards``
     vocab shards laid as the DP-sharded head's all2all lays them
-    (`ParallelLMHead._dp_sharded_logits`)."""
+    (`ParallelLMHead._dp_sharded_logits`), or ``logits`` where given."""
     device = scratch.work.renorm.row_max.device
     num_tokens = batch_size * num_spec_steps
     store = SparseQStore.allocate(num_tokens, num_q_candidates, device)
-    logits = torch.zeros(
-        (
-            num_vocab_shards,
-            num_tokens + batch_size,
-            vocab_size // num_vocab_shards,
-        ),
-        dtype=logits_dtype,
-        device=device,
-    ).permute(1, 0, 2)
+    if logits is None:
+        logits = torch.zeros(
+            (
+                num_vocab_shards,
+                num_tokens + batch_size,
+                vocab_size // num_vocab_shards,
+            ),
+            dtype=logits_dtype,
+            device=device,
+        ).permute(1, 0, 2)
     req_ordinals = torch.arange(1, batch_size + 1, dtype=torch.int32, device=device)
     top_ks, top_ps = form
     inputs = RatioVerifyInputs(
@@ -575,11 +661,14 @@ def _warmup_batch(
         inputs,
     )
     slots_per_req = num_spec_steps + 1
+    layout = logit_layout(logits, TILE)
     warmup_every_share(
-        logit_layout(logits, TILE),
+        layout,
         _step_arg_values(logits, batch, UNFILTERED_LAUNCH.launch_tag),
         batch.filters,
-        scratch.work.stats,
+        # a push stores into its regions in every rank's buffer, never the
+        # scratch's (`_record_verify`)
+        scratch.work.stats if layout.push is None else layout.push.stats,
         batch_size * slots_per_req,
         slots_per_req,
     )

@@ -580,14 +580,15 @@ def _find_floor(sm, keys: _SlotKeyCounts, top, m, scale, bounds, above, ctx, fmt
 def _uniform_logit_where(token_logits, token_id, is_read, geometry, fmt: LogitFormat):
     """A uniform ``token_id``'s logit of ``fmt`` as f32 where ``is_read``
     (uniform), elsewhere 0 with no access: the load issued either way,
-    through a resource of no extent where not read. ``token_logits`` its
+    through a resource of no extent where not read (over peer shards the
+    token's shard table is still loaded, for the address). ``token_logits`` its
     token's ``(first logit's address, vocab shard stride)``
     (`logits.logit_offset`)."""
     base, vocab_shard_stride = token_logits
     if const_expr(geometry.num_vocab_shards == 1):
         at, index, extent = Int64(0), token_id, geometry.vocab_size * fmt.bytes
     else:
-        at = logit_offset(token_id, geometry, vocab_shard_stride) * fmt.bytes
+        at = logit_offset(token_id, geometry, vocab_shard_stride, base, fmt) * fmt.bytes
         index, extent = Int32(0), fmt.bytes
     logits = rsrc(base + at, is_read.select(Int64(extent), Int64(0)))
     return Float32(bo.buffer_load(logits, index, vec_width=1, dtype=logit_type(fmt)))

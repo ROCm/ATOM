@@ -365,7 +365,14 @@ def _lm_head_runner(monkeypatch, gives, lossless):
         samples_step=lambda batch, spec, num_tokens: asked.append(num_tokens) or True,
         sample_token_ids=lambda hidden: gives,
     )
-    runner.drafter = types.SimpleNamespace(lossless=object() if lossless else None)
+    runner.drafter = types.SimpleNamespace(
+        lossless=(
+            # no peer verify: the head computes the logits
+            types.SimpleNamespace(lm_head_peer_logits=lambda *args: None)
+            if lossless
+            else None
+        )
+    )
     return runner, asked
 
 

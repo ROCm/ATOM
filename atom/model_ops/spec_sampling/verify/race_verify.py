@@ -48,6 +48,7 @@ import triton.language as tl
 
 from atom.model_ops.packed_argmax import EMPTY, EMPTY_K, pack_max_id
 from atom.model_ops.spec_sampling.draft.race_sample import _exp1
+from atom.model_ops.spec_sampling.verify.logits import PeerShardLogits
 from atom.sampling_params import SAMPLER_EPS
 
 BLOCK = 1024
@@ -555,10 +556,14 @@ def race_verify_pass(
         shard * logits.shape[1] if world == 1 else race_store.logits.shape[1] * world
     )
     vocab_offset = tp_rank * race_store.logits.shape[1]
-    # this rank's shard of each token's logits
-    local = logits[:, tp_rank if logits.shape[1] > 1 else 0]
-    if logits.shape[1] == 1 and world > 1:
-        local = local[:, vocab_offset:]
+    # this rank's shard of each token's logits: where its LM head wrote it
+    # when the shards lie in the ranks' peer buffers (`PeerShardLogits`)
+    if isinstance(logits, PeerShardLogits):
+        local = logits.local
+    else:
+        local = logits[:, tp_rank if logits.shape[1] > 1 else 0]
+        if logits.shape[1] == 1 and world > 1:
+            local = local[:, vocab_offset:]
     shard = race_store.logits.shape[1]
     n_blocks = triton.cdiv(shard, BLOCK)
     peer = work.peers is not None and world > 1
@@ -667,11 +672,15 @@ def race_verify_warmup(
     world: int,
     block: bool,
     device,
+    peer_logits=None,
 ) -> None:
     """Compile `_race_pass` and `_race_decide` before serving, every rank
     alike (with and without forced acceptance), so no rank's first verify
-    compiles while its peers spin for its records. One request with no q row
-    (``q_row_base`` -1): nothing is raced, so nothing is written or pulled."""
+    compiles while its peers spin for its records; on the gathered logits'
+    layout and, given the drafter's `peer_logits.PeerVerifyLogits`, on its
+    buffer's (the rank's own shard, at its row stride). One request with no
+    q row (``q_row_base`` -1): nothing is raced, so nothing is written or
+    pulled."""
     spr = num_steps + 1
     vocab = race_store.logits.shape[1] * world
     out = torch.zeros((1, spr), dtype=torch.int32, device=device)
@@ -695,26 +704,30 @@ def race_verify_warmup(
     temps = torch.ones(1, dtype=torch.float32, device=device)
     streams = torch.zeros(1, dtype=torch.int64, device=device)
     gather = None if world == 1 else (lambda rec: rec.repeat(world, 1))
-    for rates in (None, (1.0,) * num_steps):
-        race_verify_fixup(
-            out,
-            outcome,
-            logits,
-            target,
-            bonus,
-            renorm,
-            race_store,
-            no_row,
-            temps,
-            streams,
-            0,
-            block,
-            rates,
-            work,
-            tp_rank,
-            gather,
-            world,
-        )
+    layouts = [logits]
+    if peer_logits is not None:
+        layouts.append(peer_logits.warmup_logits(spr))
+    for step_logits in layouts:
+        for rates in (None, (1.0,) * num_steps):
+            race_verify_fixup(
+                out,
+                outcome,
+                step_logits,
+                target,
+                bonus,
+                renorm,
+                race_store,
+                no_row,
+                temps,
+                streams,
+                0,
+                block,
+                rates,
+                work,
+                tp_rank,
+                gather,
+                world,
+            )
     torch.cuda.synchronize(device)
 
 

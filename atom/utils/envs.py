@@ -1133,6 +1133,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_RACE_MAX_BS": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS", min_value=1
     ),
+    # Under ATOM_SPEC_LOSSLESS_RACE at TP > 1, a race-sized verify reads each
+    # rank's LM-head shard where that rank wrote it (an uncached peer buffer)
+    # instead of all-gathering the logits (verify/peer_logits.py). On by
+    # default on the GPUs it has run on (peer_logits.PEER_VERIFY_ARCHS:
+    # gfx950), the all-gather elsewhere; "0" keeps the all-gather. Read when
+    # the drafter binds its target.
+    "ATOM_SPEC_LOSSLESS_PEER_VERIFY": lambda: _flag_env(
+        "ATOM_SPEC_LOSSLESS_PEER_VERIFY", "1"
+    ),
+    # The most verify tokens (requests x (drafts + 1)) that read the shards in
+    # place under ATOM_SPEC_LOSSLESS_PEER_VERIFY; a larger verify all-gathers.
+    # Unset: peer_logits.PEER_VERIFY_MAX_TOKENS (96). At least 1. The buffer
+    # never holds more than the race's largest verify (its row bound x
+    # (drafts + 1)), whatever this says; a value past it is logged. Read when
+    # the drafter binds its target (the peer buffer is sized by it).
+    "ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS": lambda: _optional_int_env(
+        "ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS", min_value=1
+    ),
     # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (5 words
     # a row) cross the TP ranks by aiter's custom all-gather wherever the TP
     # group's communicator takes them, whatever ATOM_USE_CUSTOM_ALL_GATHER

@@ -68,7 +68,7 @@ def _logit_where(token_logits, token_id, in_count, geometry, fmt: LogitFormat):
     a resource of no extent instead."""
     base, vocab_shard_stride = token_logits
     if const_expr(geometry.num_vocab_shards > 1):
-        offset = logit_offset(token_id, geometry, vocab_shard_stride)
+        offset = logit_offset(token_id, geometry, vocab_shard_stride, base, fmt)
         at = in_count.select(offset, Int64(0))
         logit = Float32(g_ld(base + at * fmt.bytes, logit_type(fmt), fmt.bytes))
         return in_count.select(logit, Float32(0.0))

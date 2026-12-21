@@ -458,7 +458,7 @@ Extends `VocabParallelEmbedding` for the output projection. Key differences:
 
 - **Forward** extracts only the last token per sequence during prefill (via `cu_seqlens_q[1:] - 1`).
 - Uses `tgemm.mm(x, self.weight, self.bias)` for the logit computation (not `F.linear`).
-- Calls `tensor_model_parallel_all_gather()` to gather logits across TP ranks.
+- Calls `tensor_model_parallel_all_gather()` to gather logits across TP ranks, except under a peer verify (`ATOM_SPEC_LOSSLESS_PEER_VERIFY`, `spec_sampling/verify/peer_logits.py`): there the GEMM writes this rank's shard into the peer buffer and the head returns a `PeerShardLogits` for the ratio verify, with no gather.
 - Returns `(num_tokens, num_vocab_shards, vocab_shard_size)`: every path one
   shard of the whole vocabulary (a view), except the DP-sharded head's
   all2all (`ATOM_DP_LM_HEAD_MODE=all2all`), which leaves each peer's vocab

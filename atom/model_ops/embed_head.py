@@ -2,6 +2,8 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
+from contextvars import ContextVar
+
 import torch
 import triton
 import triton.language as tl
@@ -233,6 +235,12 @@ def empty_token_ids(hidden: torch.Tensor) -> torch.Tensor:
     plain ``[N, dim]``.
     """
     return torch.empty(hidden.shape[0], dtype=torch.int32, device=hidden.device)
+
+
+#: Set by the runner around a ratio verify's LM head that reads the logits in
+#: the ranks' peer buffers (`peer_logits.PeerVerifyLogits`): the TP head then
+#: returns its `logits.PeerShardLogits` instead of gathering.
+PEER_VERIFY_LOGITS: ContextVar = ContextVar("peer verify logits", default=None)
 
 
 def dp_shards_vocab(tp_size: int, num_embeddings: int) -> bool:
@@ -481,7 +489,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         `_dp_sharded_logits`); every other path's token is one shard (a
         view). A consumer that needs each token's logits contiguous reshapes
         to ``(num_tokens, vocab_size)``: a view with one shard, a copy past
-        it. Under
+        it. Under a peer verify (``PEER_VERIFY_LOGITS`` set by the runner,
+        `peer_logits`) the TP head gathers nothing: its GEMM writes this
+        rank's shard into the peer buffer and it returns the buffer's
+        `logits.PeerShardLogits` for the verify. Under
         ``ATOM_DP_LM_HEAD_MODE=argmax`` a decode the DP-sharded head serves
         is fp32 greedy ids ``(num_tokens,)`` instead."""
         if not is_plugin_mode():
@@ -503,6 +514,11 @@ class ParallelLMHead(VocabParallelEmbedding):
                 return self._dp_sharded_logits(x, self.dp_head_mode)
             if sp_is_enabled() and not self.num_embeddings % get_pcp_group().world_size:
                 return self._sp_sharded_logits(x).unsqueeze(1)
+            peer = PEER_VERIFY_LOGITS.get()
+            if peer is not None and self.tp_size > 1:
+                # A ratio verify that reads each rank's shard in place
+                # (`peer_logits`): no gather.
+                return peer.logits(self, x)
         return self.gather_logits(self.local_logits(x)).unsqueeze(1)
 
     def compute_argmax_token(
