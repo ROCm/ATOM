@@ -76,6 +76,9 @@ def proposer(
     monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: "gfx950")
     prop = DSparkProposer.__new__(DSparkProposer)
     prop._fused_meta = False  # the generic block metadata path
+    # no confidence schedule (`uses_confidence_schedule`, read where the race
+    # arms; this stand-in's whole-vocab draft then takes the top-n draft)
+    prop._confidence_schedule = False
     prop.config = SimpleNamespace(
         max_num_seqs=MAX_BS,
         pipeline_parallel_size=pp,

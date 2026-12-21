@@ -25,11 +25,22 @@ from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample_work,
     sampled_weights_unsupported,
 )
+from atom.model_ops.spec_sampling.draft.race_sample import (
+    RACE_ARCHS,
+    race_custom_gather,
+    race_enabled,
+    race_work,
+)
 from atom.model_ops.spec_sampling.sparse_q_store import (
     SparseQStore,
     num_q_candidates_for,
 )
 from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
+from atom.model_ops.spec_sampling.verify.race_verify import (
+    RaceVerifyWork,
+    race_verify_fixup,
+    race_verify_warmup,
+)
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
     RatioVerifyInputs,
     supports_logits_dtype,
@@ -273,12 +284,79 @@ class DSparkLossless:
         # Verify a sampled request's drafts as one block, where the flavor
         # says so (`DSparkDraftModel.lossless_block_verify`).
         self.block_verify = bool(drafter.model.lossless_block_verify)
+        self.race_work = None
+        self.race_verify_work = None
+        self.race_tp = None
         self.staging = DraftQStaging(
             DraftQSlots(q_slots, draft_tokens_per_seq),
             seed=self.seed.np,
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,
         )
+
+    @staticmethod
+    def race_unsupported_reason(
+        shard, confidence_schedule: bool, arch: str | None
+    ) -> str | None:
+        """Why the race draft cannot arm here (None: it can). Its verify
+        reads the gathered ``[N, 1, V]`` logits of a TP head the draft keeps
+        sharded, and every request verifying all its drafts; and it runs on
+        the GPUs it was validated on (`RACE_ARCHS`, ``arch`` this one)."""
+        if shard is None:
+            return "a draft that does not keep its LM head TP-sharded"
+        if confidence_schedule:
+            return "the DSpark confidence scheduler"
+        if arch not in RACE_ARCHS:
+            return (
+                f"this GPU ({arch}): it is validated on "
+                f"{', '.join(RACE_ARCHS)} only"
+            )
+        return None
+
+    def _arm_race(self, drafter, vocab_size: int, shard) -> None:
+        """The race draft's work and its verify's, this rank's vocab shard;
+        the verify's peer buffer opened over the TP group (collective)."""
+        max_bs = drafter.config.max_num_seqs
+        steps = drafter.draft_tokens_per_seq
+        self.race_work = race_work(
+            steps,
+            max_bs,
+            self.q_store.ids.shape[0],
+            vocab_size // shard.tp_size,
+            drafter.device,
+            custom_all_gather=race_custom_gather(get_tp_group(), max_bs),
+        )
+        self.race_tp = (shard.tp_rank, shard.tp_size)
+        self.race_verify_work = RaceVerifyWork(
+            max_bs * (steps + 1), steps, drafter.device
+        )
+        # The verify's records cross ranks in its own launches (the draft's
+        # by an all-gather a position).
+        self.race_verify_work.open_peers(
+            get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
+        )
+        race_verify_warmup(
+            self.race_verify_work,
+            self.race_work.store,
+            steps,
+            shard.tp_rank,
+            shard.tp_size,
+            self.block_verify,
+            drafter.device,
+        )
+        store = self.race_work.store
+        mib = sum(t.numel() * t.element_size() for t in store) / 2**20
+        if shard.tp_rank == 0:
+            logger.info(
+                "ATOM_SPEC_LOSSLESS_RACE: race draft armed for blocks of up to "
+                "%d rows; its dense q store holds %d q rows x %d vocab (%.1f "
+                "MiB a rank; records by %s all-gather)",
+                self.race_work.race_rows,
+                store.logits.shape[0],
+                store.logits.shape[1],
+                mib,
+                "aiter's custom" if self.race_work.custom_all_gather else "RCCL",
+            )
 
     def bind_target(self, forward_vars, drafter) -> None:
         """Bind ``drafter``'s loaded model to its `DraftSampling`: the work of
@@ -305,6 +383,28 @@ class DSparkLossless:
             work = dspark_markov_sample_work(
                 *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
             )
+        # The race draft (on by default, ``ATOM_SPEC_LOSSLESS_RACE``): q
+        # dense, its store this rank's shard of each q row's logits; the
+        # verify reads it (`race_verify`).
+        self.race_work = None
+        if race_enabled():
+            # Only where its verify reads the layout it was built for: a TP
+            # head the draft keeps sharded (the verify's logits gathered,
+            # ``[N, 1, V]``), every request verifying all its drafts (no
+            # confidence schedule: q buckets and ragged verifies shorten them).
+            unsupported = self.race_unsupported_reason(
+                shard, drafter.uses_confidence_schedule, get_gfx_runtime()
+            )
+            if unsupported is not None:
+                # Not an operator error: the default draft for this layout.
+                if drafter.runner.rank == 0:
+                    logger.info(
+                        "ATOM_SPEC_LOSSLESS_RACE: the race draft does not "
+                        "apply with %s; the top-n lossless draft runs",
+                        unsupported,
+                    )
+            else:
+                self._arm_race(drafter, vocab_size, shard)
         model.draft_sampling = DraftSampling(
             q_store=self.q_store,
             q_row_base=self.q_row_base.gpu,
@@ -313,6 +413,7 @@ class DSparkLossless:
             temperatures=forward_vars["temperatures"].gpu,
             top_k=forward_vars["top_ks"].gpu,
             top_p=forward_vars["top_ps"].gpu,
+            race=self.race_work,
         )
         if drafter.runner.rank == 0:
             num_draft_tokens, num_q_candidates = self.q_store.ids.shape
@@ -393,6 +494,53 @@ class DSparkLossless:
             top_ks=sampling.top_ks,
             top_ps=sampling.top_ps,
             block=self.block_verify,
+        )
+
+    def after_ratio_verify(
+        self,
+        metadata,
+        logits: torch.Tensor,
+        ratio: RatioVerifyInputs,
+        scratch,
+        synthetic_rates,
+        output_token_ids: torch.Tensor,
+        verify_outcome: torch.Tensor,
+    ) -> None:
+        """After `ratio_verify` (`RejectionSampler._verify_by_ratio`), the
+        race draft's requests re-decided from its dense q (`race_verify_fixup`:
+        their stop and token, every TP rank alike), in place in
+        ``output_token_ids`` / ``verify_outcome``. Nothing where the race is
+        not armed. Every batch, whatever its size: a verify can hold requests
+        a race block drafted (a small block after a prefill, a batch that grew
+        since its draft) beside the top-n draft's, and each request's
+        `RaceStore.raced` flag, not the batch, says which it is. ``scratch``
+        and ``synthetic_rates`` are the verifier's (`RejectionSampler.arm_ratio`)."""
+        if self.race_work is None:
+            return
+        batch_size, spr = output_token_ids.shape
+        # Opened in `_arm_race`, with the draft's, every rank at once.
+        work = self.race_verify_work
+        assert work.records.shape[0] >= batch_size * spr
+        tp = self.race_tp
+        group = get_tp_group() if tp is not None else None
+        race_verify_fixup(
+            output_token_ids,
+            verify_outcome,
+            logits,
+            metadata.target_logits_indices,
+            metadata.bonus_logits_indices,
+            scratch.work.renorm,
+            self.race_work.store,
+            ratio.q_row_base,
+            ratio.temperatures,
+            ratio.noise_stream_ids,
+            ratio.step,
+            ratio.block,
+            synthetic_rates,
+            work,
+            0 if tp is None else tp[0],
+            None if group is None else (lambda rec: group.all_gather(rec, dim=0)),
+            1 if tp is None else tp[1],
         )
 
     def clear_destinations(self) -> None:

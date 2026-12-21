@@ -64,7 +64,8 @@ class DraftSampling:
     """
 
     #: [slots * T, K] -- q, the distribution each draft token was sampled from
-    #: (its top K entries; see `SparseQStore`), one block of T rows per live
+    #: (its top K entries; see `SparseQStore`; a race-drafted row holds the
+    #: draft's one entry, its q dense in `race`), one block of T rows per live
     #: request. Read a step later by the accept kernel, so it outlives the pass
     #: and cannot live in the graph's private pool.
     q_store: "SparseQStore"
@@ -90,6 +91,10 @@ class DraftSampling:
     #: [max_bs] fp32, the request's top-p, over the unfiltered q and
     #: intersected with top-k (aiter's rule); 1.0 is off.
     top_p: torch.Tensor
+    #: The race draft's work (`race_sample.RaceWork`) where it is armed
+    #: (``ATOM_SPEC_LOSSLESS_RACE``): a block of up to `race_max_rows` rows
+    #: samples by `race_sample_block` instead of `sample_position`, q dense.
+    race: object = None
 
 
 class VocabShard(NamedTuple):
@@ -319,6 +324,9 @@ class DSparkMarkovHead(nn.Module):
             x_k      <- argmax(logits_k)                      (``sampling`` None)
             x_k      <- sampled from the top of softmax(logits_k / T),
                         that q stored at q_store[base + k]     (lossless)
+            x_k      <- raced over all of softmax(logits_k / T), the one
+                        entry (x_k, q(x_k)) at q_store[base + k] and the
+                        dense logits / T at sampling.race      (race, small B)
 
         Kimi-K3's loop: one for greedy and lossless, so the column convention
         and the noise counters cannot drift apart. V4, V4.1 and MiniMax-M3.1
@@ -352,6 +360,40 @@ class DSparkMarkovHead(nn.Module):
             position_stride = sampling.q_row_base.shape[0] * vocab
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
         out_ids[:, 0] = anchor_ids
+        race = None if sampling is None else sampling.race
+        if race is not None:
+            from atom.model_ops.spec_sampling.draft.race_sample import (
+                race_mark_rows,
+            )
+
+            if bs > race.race_rows:
+                # Past the race's batch: the top-n draft below, its rows
+                # marked so for the verify (a recording holds one side).
+                race_mark_rows(race, sampling.q_row_base[:bs], num_draft)
+                race = None
+        if race is not None:
+            from aiter.dist.parallel_state import get_tp_group
+
+            from atom.model_ops.spec_sampling.draft.race_sample import (
+                race_sample_block,
+            )
+
+            race_sample_block(
+                base_logits,
+                out_ids[:, 0],
+                self.markov_w1.weight,
+                self.markov_w2.weight,
+                out_ids[:, 1:],
+                sampling.q_store,
+                sampling.q_row_base[:bs],
+                sampling.temperatures[:bs],
+                sampling.seed,
+                position_stride,
+                sampling.race,
+                0 if shard is None else shard.vocab_start_idx,
+                None if shard is None else get_tp_group(),
+            )
+            return out_ids[:, 1:]
         for k in range(num_draft):
             if sampling is None:
                 # Greedy: temperature/sampling is applied by the target's

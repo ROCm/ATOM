@@ -333,7 +333,8 @@ def _metadata(batch_size, k):
 
 
 class _Lossless:
-    """A drafter's `DSparkLossless` as the verify reads it: its inputs."""
+    """A drafter's `DSparkLossless` as the verify reads it: its inputs, and
+    a top-n drafter's pass after the verify (none: no race armed)."""
 
     def __init__(self, load):
         self.rv = load("atom.model_ops.spec_sampling.verify.ratio_verify")
@@ -349,6 +350,9 @@ class _Lossless:
             top_ks=sampling.top_ks,
             top_ps=sampling.top_ps,
         )
+
+    def after_ratio_verify(self, *args):
+        pass
 
 
 def _sampling(rs, temperatures):

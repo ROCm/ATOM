@@ -125,6 +125,7 @@ def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch)
         top_p=per_req,
         seed=None,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     calls = []
     # The op's own parameters, as its fake (which torch requires to match) has
@@ -164,6 +165,7 @@ def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
         top_p=per_req,
         seed=None,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     shard = VocabShard(vocab_size // world, 1, world)
     calls = []
@@ -191,6 +193,66 @@ def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
     )
     assert torch.equal(drafts, anchors[:, None] + torch.arange(1, steps + 1))
     assert calls == [(k, k * max_bs * vocab_size, shard[:2]) for k in range(steps)]
+
+
+def test_a_sampled_block_races_only_up_to_the_races_rows(monkeypatch):
+    """With the race armed (`DraftSampling.race`), `sample_block` hands a
+    block of up to ``race.race_rows`` rows to `race_sample_block` (the shard's
+    start and the TP group with it) and none to the top-n op; a larger block
+    takes the top-n op, its rows marked so first (`race_mark_rows`), for the
+    verify to keep their chain verdicts."""
+    from aiter.dist import parallel_state
+
+    import atom.model_ops.spec_sampling.draft.race_sample as race_mod
+    from atom.models.dspark_draft import VocabShard
+
+    max_bs, steps, vocab_size, world = 4, 2, 12, 3
+    head = DSparkMarkovHead(vocab_size=vocab_size, rank=2)
+    per_req = torch.zeros(max_bs)
+    race = types.SimpleNamespace(race_rows=2)
+    sampling = types.SimpleNamespace(
+        q_store=(None, None, None),
+        q_row_base=torch.arange(max_bs, dtype=torch.int32) * steps,
+        temperatures=per_req,
+        top_k=per_req,
+        top_p=per_req,
+        seed=None,
+        work=(None,) * len(MarkovWork._fields),
+        race=race,
+    )
+    shard = VocabShard(vocab_size // world, 1, world)
+    group = object()
+    raced, marked, top_n = [], [], []
+
+    def race_sample_block(*args):
+        # (base, anchors, w1, w2, out, store, q_row_base, temps, seed,
+        #  position stride, race work, vocab start, TP group)
+        raced.append((args[0].shape[0], args[10], args[11], args[12]))
+        args[4].copy_(args[1][:, None] + torch.arange(1, steps + 1))
+
+    def race_mark_rows(work, q_row_base, num_draft):
+        marked.append((work, q_row_base.tolist(), num_draft))
+
+    signature = inspect.signature(dspark_markov_sample_mod.dspark_markov_sample_tp)
+
+    def sample_tp(*args):
+        a = signature.bind(*args).arguments
+        top_n.append(a["base_logits"].shape[0])
+        a["out"].copy_(a["prev_ids"] + 1)
+
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+    monkeypatch.setattr(race_mod, "race_sample_block", race_sample_block)
+    monkeypatch.setattr(race_mod, "race_mark_rows", race_mark_rows)
+    monkeypatch.setattr(dspark_markov_sample_mod, "dspark_markov_sample_tp", sample_tp)
+    for bs in (2, 3):
+        anchors = torch.arange(bs) * 4
+        drafts = head.sample_block(
+            torch.randn(bs, steps, vocab_size // world), anchors, sampling, shard
+        )
+        assert torch.equal(drafts, anchors[:, None] + torch.arange(1, steps + 1))
+    assert raced == [(2, race, shard.vocab_start_idx, group)]
+    assert marked == [(race, [0, 2, 4], steps)]
+    assert top_n == [3] * steps
 
 
 def test_speculative_config_detects_dspark():

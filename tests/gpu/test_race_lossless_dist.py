@@ -1,0 +1,411 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The race draft (`race_sample`) and its verify (`ratio_verify`, then
+`race_verify_fixup`) against laws computed here in plain torch from the
+inputs alone -- never from what the kernels stored:
+
+- the draft: its ids follow ``softmax((base + W1[prev] W2^T) / T)``
+  (chi-square), and what it stores (``s``, ``lse``, ``q(x)``) is that row;
+- the verify, first token: the token emitted first follows the target's
+  ``p_f`` (`filtered_p`), with and without top-k / top-p, token and block rule;
+- the verify, three chained positions: each emitted token follows ``p_f``
+  given the one before it, and the block rule's mean accepted length equals,
+  within its standard error, that of a dense-q torch reference of the race
+  draft and the block rule (`_reference_chain`, its own random numbers).
+
+The TP ranks of the draft are emulated in one process (each rank's launch,
+the records concatenated as the all-gather would); the verify is one rank's
+or, likewise, ``WORLD`` ranks' (each rank's vocab shard of the dense q and
+of the gathered logits, its records concatenated rank-major as the
+all-gather path takes them; the peer-buffer exchange itself is
+`test_race_verify_tp.py`'s).
+Chi-square: bins expected below 5 pooled; a law holds where
+``z = (chi2 - dof) / sqrt(2 dof) < 4``."""
+
+import math
+
+import pytest
+import torch
+from spec_lossless_reference import DEV, MARKOV_RANK, filtered_p, tables, verify_batch
+
+from atom.model_ops.spec_sampling.draft.race_sample import (
+    RaceBlock,
+    RaceStore,
+    race_work,
+)
+from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+from atom.model_ops.spec_sampling.verify.race_verify import (
+    RaceVerifyWork,
+    race_verify_decide,
+    race_verify_fixup,
+    race_verify_pass,
+)
+from atom.model_ops.spec_sampling.verify.ratio_verify import (
+    RatioVerifyInputs,
+    ratio_verify,
+    ratio_verify_scratch,
+)
+
+Z_MAX = 4.0
+WORLD = 2
+
+
+def _z(counts, expected):
+    """z of the chi-square of integer ``counts`` against ``expected`` counts;
+    inf where a count falls where nothing is expected."""
+    counts, expected = counts.double(), expected.double()
+    small = expected < 5
+    obs = torch.cat((counts[~small], counts[small].sum().view(1)))
+    exp = torch.cat((expected[~small], expected[small].sum().view(1)))
+    keep = exp > 0
+    if float(obs[~keep].sum()) > 0:
+        return float("inf")
+    chi2 = float(((obs - exp)[keep] ** 2 / exp[keep]).sum())
+    dof = max(int(keep.sum()) - 1, 1)
+    return (chi2 - dof) / math.sqrt(2 * dof)
+
+
+def _markov_logits(base, prev, w1, w2):
+    """``base + W1[prev] W2^T`` in fp32 (the draft's logits before T)."""
+    return base.float() + w1[prev].float() @ w2.float().T
+
+
+class _Drawn:
+    """One raced position over ``WORLD`` emulated ranks."""
+
+    def __init__(self, base, prev, w1, w2, temps, seed):
+        n, vocab = base.shape
+        shard = vocab // WORLD
+        seed = torch.tensor([seed & 0x7FFFFFFF], dtype=torch.int32, device=DEV)
+        row_base = torch.arange(n, dtype=torch.int32, device=DEV)
+        ranks = []
+        for r in range(WORLD):
+            out = torch.full((n, 1), -1, dtype=torch.int64, device=DEV)
+            store = SparseQStore.allocate(n, 1, DEV)
+            work = race_work(1, n, n, shard, DEV)
+            own = base[:, r * shard : (r + 1) * shard].contiguous().view(n, 1, shard)
+            block = RaceBlock(
+                own,
+                prev,
+                w1,
+                w2,
+                out,
+                store,
+                row_base,
+                temps,
+                seed,
+                0,
+                work,
+                r * shard,
+                WORLD,
+            )
+            ranks.append((block, out, store, work))
+        gathered = torch.cat([block.step(0, None) for block, *_ in ranks], 0)
+        for block, *_ in ranks:
+            block.last(gathered)
+        torch.cuda.synchronize()
+        _, out, store, work = ranks[0]
+        for _, other_out, other_store, other_work in ranks[1:]:
+            assert torch.equal(other_out, out), "ranks drew different ids"
+            assert torch.equal(other_store.probs, store.probs)
+            assert torch.equal(other_work.store.lse, work.store.lse)
+        self.ids = out[:, 0].clone()
+        #: the one-entry store rows (x, q(x)) the ratio verify reads
+        self.one = store
+        #: the whole row's s and lse, the ranks' shards side by side
+        self.s = torch.cat([w.store.logits for *_, w in ranks], 1)
+        self.lse = work.store.lse.clone()
+
+
+def _stack(drawn, field):
+    """Position j's rows of every request as one request-major tensor."""
+    return torch.stack([getattr(d, field) for d in drawn], 1).flatten(0, 1)
+
+
+def _verify(drawn, drafts, target, temps, step, block, top_k=None, top_p=None, world=1):
+    """`ratio_verify` on the raced positions' one-entry rows, then the race
+    fix-up from their dense q: ``(out, accepted)``. Over ``world`` emulated
+    TP ranks, each holding its vocab shard of the dense q (as served: the
+    shard of the gathered logits, the vocab offset, the records gathered
+    rank-major, then every rank deciding alike); world 1 is one rank."""
+    steps = len(drawn)
+    batch_size = temps.shape[0]
+    vocab = target.shape[1]
+    one = SparseQStore(
+        *(
+            torch.stack([getattr(d.one, f) for d in drawn], 1).flatten(0, 1)
+            for f in ("ids", "probs", "meta")
+        )
+    )
+    s = _stack(drawn, "s")
+    lse = _stack(drawn, "lse").contiguous()
+    shard = vocab // world
+    batch = verify_batch(drafts.to(torch.int32), steps, target, temps)
+    logits = batch["step_logits"].view(-1, 1, vocab)
+    ranks = []
+    for r in range(world):
+        store = RaceStore(
+            s[:, r * shard : (r + 1) * shard].contiguous(),
+            lse,
+            torch.ones(batch_size * steps, dtype=torch.int32, device=DEV),
+        )
+        scratch = ratio_verify_scratch(batch_size, steps, vocab, DEV)
+        out = torch.empty((batch_size, steps + 1), dtype=torch.int32, device=DEV)
+        outcome = torch.empty((3, batch_size), dtype=torch.int32, device=DEV)
+        ratio_verify(
+            out,
+            outcome,
+            batch["cu_num_draft_tokens"],
+            batch["input_ids"],
+            logits,
+            RatioVerifyInputs(
+                q_store=one,
+                q_row_base=batch["q_row_base"],
+                step=step,
+                noise_stream_ids=batch["noise_stream_ids"],
+                temperatures=temps,
+                top_ks=top_k,
+                top_ps=top_p,
+                scratch=scratch,
+                block=block,
+                synthetic_rates=None,
+            ),
+            steps,
+        )
+        work = RaceVerifyWork(batch_size * (steps + 1), steps, DEV)
+        ranks.append((out, outcome, scratch, store, work))
+    if world == 1:
+        out, outcome, scratch, store, work = ranks[0]
+        race_verify_fixup(
+            out,
+            outcome,
+            logits,
+            batch["target_logits_indices"],
+            batch["bonus_logits_indices"],
+            scratch.work.renorm,
+            store,
+            batch["q_row_base"],
+            temps,
+            batch["noise_stream_ids"],
+            step,
+            block,
+            None,
+            work,
+            0,
+            None,
+            1,
+        )
+        torch.cuda.synchronize()
+        return out, outcome[0]
+    # `race_verify_fixup` a rank at a time: every rank's pass, the records
+    # gathered (rank-major, as the TP all-gather), then every rank's decide
+    records = []
+    for r, (out, _, scratch, store, work) in enumerate(ranks):
+        work.verifies += 1
+        rec = race_verify_pass(
+            out,
+            logits,
+            batch["target_logits_indices"],
+            batch["bonus_logits_indices"],
+            scratch.work.renorm,
+            store,
+            batch["q_row_base"],
+            temps,
+            batch["noise_stream_ids"],
+            step,
+            block,
+            work,
+            r,
+            world,
+        )
+        records.append(rec.clone())
+    gathered = torch.cat(records, 0)
+    for out, outcome, scratch, store, work in ranks:
+        race_verify_decide(
+            gathered,
+            out,
+            outcome,
+            scratch.work.renorm,
+            temps,
+            batch["q_row_base"],
+            store.raced,
+            batch["noise_stream_ids"],
+            step,
+            block,
+            None,
+            work,
+            world,
+        )
+    torch.cuda.synchronize()
+    out, outcome = ranks[0][:2]
+    for other_out, other_outcome, *_ in ranks[1:]:
+        assert torch.equal(other_out, out), "ranks decided different tokens"
+        assert torch.equal(other_outcome, outcome)
+    return out, outcome[0]
+
+
+def _one_row(n, vocab, temperature, seed):
+    base, prev, w1, w2 = tables(1, vocab, MARKOV_RANK, seed=seed)
+    base = (base.float() * 3).to(torch.bfloat16)
+    temps = torch.full((n,), temperature, device=DEV)
+    return base.expand(n, -1).contiguous(), prev.expand(n).contiguous(), w1, w2, temps
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.6])
+def test_race_draws_and_stores_softmax_of_the_markov_logits(temperature):
+    n, vocab = 40000, 2048
+    base, prev, w1, w2, temps = _one_row(n, vocab, temperature, 101)
+    drawn = _Drawn(base, prev, w1, w2, temps, 7)
+    s = (_markov_logits(base[:1], prev[:1], w1, w2) / temperature).double()[0]
+    q = torch.softmax(s, -1)
+    torch.testing.assert_close(
+        drawn.s[0].double(), s, atol=2e-3 / temperature, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        drawn.lse.double(), torch.logsumexp(s, 0).expand(n), atol=2e-3, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        drawn.one.probs[:, 0].double(), q[drawn.ids], atol=0, rtol=5e-3
+    )
+    counts = torch.bincount(drawn.ids, minlength=vocab)
+    assert _z(counts, q * n) < Z_MAX
+
+
+@pytest.mark.parametrize("world", [1, WORLD])
+@pytest.mark.parametrize("block", [False, True])
+@pytest.mark.parametrize("top_k, top_p", [(-1, 1.0), (50, 0.8)])
+def test_race_verify_emits_the_targets_filtered_p_first(block, top_k, top_p, world):
+    n, vocab = 40000, 2048
+    base, prev, w1, w2, temps = _one_row(n, vocab, 1.0, 103)
+    torch.manual_seed(104)
+    target = base[0].float() + torch.randn(vocab, device=DEV)
+    target[torch.rand(vocab, device=DEV) < 0.3] = float("-inf")
+    target = target.to(torch.bfloat16)
+    filters = (None, None)
+    if top_k > 0 or top_p < 1:
+        filters = (
+            torch.full((n,), top_k, dtype=torch.int32, device=DEV),
+            torch.full((n,), top_p, device=DEV),
+        )
+    drawn = _Drawn(base, prev, w1, w2, temps, 11)
+    out, accepted = _verify(
+        [drawn],
+        drawn.ids,
+        target.expand(n, -1),
+        temps,
+        19,
+        block,
+        *filters,
+        world=world,
+    )
+    p_f = filtered_p(
+        target.view(1, -1), 1.0, *[None if f is None else f[:1] for f in filters]
+    ).p_f[0]
+    counts = torch.bincount(out[:, 0].long(), minlength=vocab)
+    assert _z(counts, p_f * n) < Z_MAX
+    assert 0 < float(accepted.float().mean()) < 1
+
+
+def _chain_tables(vocab, seed, noise):
+    """The draft's tables and, for every previous id, the target's logits:
+    the draft's own plus N(0, noise^2)."""
+    base, _, w1, w2 = tables(1, vocab, MARKOV_RANK, seed=seed)
+    base = (base.float() * 2).to(torch.bfloat16)
+    draft = _markov_logits(
+        base.expand(vocab, -1), torch.arange(vocab, device=DEV), w1, w2
+    )
+    torch.manual_seed(seed + 1)
+    target = (draft + torch.randn(vocab, vocab, device=DEV) * noise).to(torch.bfloat16)
+    return base, w1, w2, target
+
+
+def _kernel_chain(n, vocab, steps, block, seed, anchor=3, noise=0.5, world=1):
+    base, w1, w2, table = _chain_tables(vocab, seed, noise)
+    temps = torch.ones(n, device=DEV)
+    prev = torch.full((n,), anchor, dtype=torch.int64, device=DEV)
+    drawn, scored = [], []
+    for k in range(steps):
+        scored.append(table[prev])
+        d = _Drawn(
+            base.expand(n, -1).contiguous(), prev, w1, w2, temps, seed * 1000003 + k
+        )
+        drawn.append(d)
+        prev = d.ids
+    drafts = torch.stack([d.ids for d in drawn], 1).view(-1)
+    target = torch.stack(scored, 1).view(n * steps, vocab)
+    out, accepted = _verify(drawn, drafts, target, temps, 29, block, world=world)
+    return table, out, accepted
+
+
+def _reference_chain(n, vocab, steps, seed, rng_seed, anchor=3, noise=0.5):
+    """The race draft and the block rule in dense-q torch, on torch's own
+    random numbers: accepted drafts a request."""
+    base, w1, w2, table = _chain_tables(vocab, seed, noise)
+    gen = torch.Generator(device=DEV).manual_seed(rng_seed)
+
+    def exp1(shape):
+        u = 1.0 - torch.rand(shape, generator=gen, device=DEV, dtype=torch.float64)
+        return -torch.log(u)
+
+    prev = torch.full((n,), anchor, dtype=torch.int64, device=DEV)
+    drafts, q, p_f = [], [], []
+    for _ in range(steps):
+        s = _markov_logits(base.expand(n, -1), prev, w1, w2).double()
+        x = (s - torch.log(exp1(s.shape))).argmax(-1)
+        q.append(torch.softmax(s, -1))
+        p_f.append(torch.softmax(table[prev].double(), -1))
+        drafts.append(x)
+        prev = x
+    rows = torch.arange(n, device=DEV)
+    w = torch.ones(n, dtype=torch.float64, device=DEV)
+    weights = []
+    for j in range(steps):
+        ratio = p_f[j][rows, drafts[j]] / q[j][rows, drafts[j]]
+        w = torch.minimum(w * ratio, torch.ones_like(w))
+        weights.append(w)
+    coins = torch.rand(n, steps, generator=gen, device=DEV, dtype=torch.float64)
+    tau = torch.zeros(n, dtype=torch.int64, device=DEV)
+    for j in range(steps):
+        wj = weights[j]
+        if j + 1 < steps:
+            # the residual mass at the next position (its p_f given x_j)
+            mass = (wj[:, None] * p_f[j + 1] - q[j + 1]).clamp_min(0).sum(-1)
+            denom = mass + 1.0 - wj
+            h = torch.where(denom > 0, mass / denom.clamp_min(1e-300), 1.0)
+        else:
+            h = wj
+        tau = torch.where(coins[:, j] <= h, torch.full_like(tau, j + 1), tau)
+    return tau
+
+
+@pytest.mark.parametrize("world", [1, WORLD])
+def test_race_chain_follows_the_target_and_the_block_rules_acceptance(world):
+    n, vocab, steps, seed = 30000, 1024, 3, 79
+    table, out, accepted = _kernel_chain(n, vocab, steps, True, seed, world=world)
+    cond = torch.softmax(table.float(), -1)
+    prior = torch.full((n,), 3, dtype=torch.int64, device=DEV)
+    for k in range(steps):
+        reached = accepted >= k
+        given = prior[reached] if k == 0 else out[reached, k - 1].long()
+        expected = cond[given].double().sum(0)
+        counts = torch.bincount(out[reached, k].long(), minlength=vocab)
+        assert _z(counts, expected) < Z_MAX, f"position {k}"
+    tau = _reference_chain(n, vocab, steps, seed, rng_seed=seed + 1000)
+    got, want = accepted.double(), tau.double()
+    se = math.hypot(float(got.std()), float(want.std())) / math.sqrt(n)
+    assert abs(float(got.mean()) - float(want.mean())) < Z_MAX * se
+
+
+@pytest.mark.parametrize("world", [1, WORLD])
+def test_race_chain_follows_the_target_under_the_token_rule(world):
+    n, vocab, steps = 30000, 1024, 3
+    table, out, accepted = _kernel_chain(n, vocab, steps, False, 83, world=world)
+    cond = torch.softmax(table.float(), -1)
+    prior = torch.full((n,), 3, dtype=torch.int64, device=DEV)
+    for k in range(steps):
+        reached = accepted >= k
+        given = prior[reached] if k == 0 else out[reached, k - 1].long()
+        expected = cond[given].double().sum(0)
+        counts = torch.bincount(out[reached, k].long(), minlength=vocab)
+        assert _z(counts, expected) < Z_MAX, f"position {k}"

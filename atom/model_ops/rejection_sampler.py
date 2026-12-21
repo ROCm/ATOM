@@ -293,6 +293,18 @@ class RejectionSampler(nn.Module):
             ),
             metadata.num_spec_steps,
         )
+        # The drafter's own pass over the verify's verdicts (its race draft's
+        # re-decision, `DSparkLossless.after_ratio_verify`; a no-op where it
+        # drafts top-n only), on the same inputs and this sampler's regions.
+        lossless.after_ratio_verify(
+            metadata,
+            logits,
+            ratio,
+            self._ratio_scratch,
+            self._ratio_synthetic_rates,
+            output_token_ids,
+            verify_outcome,
+        )
         return output_token_ids, verify_outcome
 
     def _verify_by_match(
