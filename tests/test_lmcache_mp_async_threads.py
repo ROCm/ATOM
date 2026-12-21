@@ -671,6 +671,85 @@ def test_idle_build_does_not_reuse_the_previous_steps_note():
     assert _saves(sched.build_connector_meta()) == []
 
 
+def test_deferred_decode_save_leaves_a_same_step_prefill_save_alone():
+    """`OFFLOAD_MP_DEFER_DECODE_SAVE` holds the save of a request whose prompt
+    earlier forwards computed, not the same-step save of its last chunk."""
+    sched = _same_step_scheduler()
+    sched._hold_decode_saves = True  # what `__init__` sets with the switch on
+    seq = _prefill_seq()
+    seq.status = SequenceStatus.RUNNING
+    sched.update_state_after_alloc(seq)
+    sched.note_scheduled_tokens({seq.id: seq}, [16])  # the whole prompt
+    (save,) = _saves(sched.build_connector_meta())
+    assert save.is_last_prefill and save.after_forward
+    assert sched._perf_counters["save_deferred_steps"] == 0
+
+    decoding = _prefill_seq(sid=8)
+    decoding.status = SequenceStatus.RUNNING
+    decoding.num_cached_tokens = 16
+    sched.update_state_after_alloc(decoding)
+    sched.note_scheduled_tokens({decoding.id: decoding}, [1])  # a decode step
+    assert _saves(sched.build_connector_meta()) == []
+    assert sched._perf_counters["save_deferred_steps"] == 1
+
+
+def test_a_held_decode_save_never_blocks_preemption():
+    """A request holding its save (`OFFLOAD_MP_DEFER_DECODE_SAVE`) whose next
+    decode needs a block the pool lacks is preempted, not refused every step
+    (an engine hang); the held save goes with its blocks."""
+    from conftest import MockConfig
+    from test_scheduler import _OffloadMixinStub
+
+    from atom.kv_transfer.offload.mp import connector as mp_connector
+    from atom.model_engine.scheduler import Scheduler
+    from atom.model_engine.sequence import Sequence
+
+    mp = _same_step_scheduler()
+    mp._same_step_save = False
+    mp._hold_decode_saves = True  # what `__init__` sets with the switch on
+    shell = mp_connector.LMCacheMPConnectorScheduler.__new__(
+        mp_connector.LMCacheMPConnectorScheduler
+    )
+    shell._impl = mp
+    sched = Scheduler(MockConfig(num_kvcache_blocks=1, kv_cache_block_size=4))
+    seq = Sequence([11, 12, 13, 14], 4)
+    sched.add(seq)
+    sched.schedule()  # prefill: the prompt fills the pool
+    seq.num_cached_tokens = seq.num_prompt_tokens
+    seq.append_token(15)
+    mp.update_state_after_alloc(seq)
+    assert _saves(mp.build_connector_meta()) == []  # held while it decodes
+
+    class _Connector(_OffloadMixinStub):
+        _do_load = False
+
+        def should_defer_free(self, s):
+            return shell.should_defer_free(s)
+
+        def release_stalled_save(self, s):
+            shell.release_stalled_save(s)
+
+        def build_connector_meta(self):
+            return None
+
+    sched.kv_connector = _Connector()
+    sched.schedule()  # the decode needs a second block
+    assert seq.status == SequenceStatus.WAITING
+    assert str(seq.id) not in mp._save_tracker  # no save reads freed blocks
+
+
+def test_the_vllm_plugin_keeps_the_decode_save_switch_off(monkeypatch):
+    """The plugin's requests (`SeqView`) carry no ATOM status or leave reason:
+    its MP scheduler leaves the switch off rather than read them."""
+    plugin = pytest.importorskip("atom.plugin.vllm.kv_transfer.plugin_schedulers")
+    monkeypatch.setenv("OFFLOAD_MP_DEFER_DECODE_SAVE", "1")
+    monkeypatch.setattr(
+        mp_scheduler, "_make_scheduler_adapter", lambda *a, **k: _Adapter(_Client(0))
+    )
+    assert mp_scheduler.LMCacheMPConnectorScheduler(_config())._hold_decode_saves
+    assert not plugin.PluginMPScheduler(_config())._hold_decode_saves
+
+
 def test_note_is_ignored_when_same_step_saves_are_off():
     sched = _same_step_scheduler()
     sched._same_step_save = False
