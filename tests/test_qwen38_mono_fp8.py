@@ -22,7 +22,9 @@ from atom.models.qwen38.mono.kernels.weights.source import (
 )
 from atom.models.qwen38.mono.weights import (
     _with_slot,
+    block_fp8_experts,
     dequant_block_fp8,
+    gdn_ba,
     quant_block_fp8,
 )
 
@@ -97,6 +99,13 @@ def test_the_block_fp8_checkpoint_under_atoms_online_ptpc_is_its_family():
         # one layer's projection kept BF16 by Native: prefill and verify would multiply by different weights
         _fp8_quant(exclude=_EXCLUDE + ["*layers.1.linear_attn.out_proj"]),
         _fp8_quant(exclude=_EXCLUDE + ["*layers.47.self_attn.o_proj"]),
+        # ... named as Native's modules resolve it: the ``model.layers.N`` spelling, a fused module (an exclusion of
+        # ``q_proj`` after ``remap_layer_name``), the packed GDN input projection
+        _fp8_quant(exclude=_EXCLUDE + ["model.layers.1.linear_attn.out_proj"]),
+        _fp8_quant(
+            exclude=_EXCLUDE + ["model.language_model.layers.47.self_attn.qkv_proj"]
+        ),
+        _fp8_quant(exclude=_EXCLUDE + ["*in_proj_qkvzba"]),
     ],
 )
 def test_other_fp8_deployments_are_no_family(quant):
@@ -154,3 +163,29 @@ def test_block_fp8_expert_layout_checks():
     s[-1, 1, 0] = 0
     with pytest.raises(LayoutError, match="finite and positive"):
         check(s, sspec)
+
+
+def test_gdn_b_a_kept_bf16_where_atom_keeps_them_and_dequantized_where_stored_fp8():
+    w = torch.randn(32, 64).to(torch.bfloat16)
+    # the block-FP8 checkpoint: ATOM leaves b / a at source precision under online PTPC
+    assert gdn_ba(w, None, ptpc=False) is w
+    q = (torch.randn(32, 64) * 8).to(torch.float8_e4m3fn)
+    s = torch.rand(32) + 0.5
+    for ptpc in (False, True):  # a stored FP8 b / a is dequantized either way
+        out = gdn_ba(q, s, ptpc=ptpc)
+        assert out.dtype == torch.bfloat16
+        assert torch.equal(out, (q.float() * s[:, None]).to(torch.bfloat16))
+
+
+def test_block_fp8_experts_are_recognized_by_their_block_scales():
+    def experts(w13, w2, s13):
+        return SimpleNamespace(w13_weight=w13, w2_weight=w2, w13_weight_scale=s13)
+
+    fp8 = torch.zeros(4, 256, 128, dtype=torch.float8_e4m3fn)
+    blocks = torch.ones(4, 2, 1)
+    assert block_fp8_experts(experts(fp8, fp8, blocks))
+    assert not block_fp8_experts(experts(fp8, fp8, None))
+    assert not block_fp8_experts(experts(fp8, fp8, torch.ones(4, 256)))  # per-row
+    assert not block_fp8_experts(experts(fp8, fp8, torch.ones(4, 4, 1)))  # other blocks
+    bf16 = fp8.to(torch.bfloat16)
+    assert not block_fp8_experts(experts(bf16, bf16, blocks))

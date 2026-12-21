@@ -25,6 +25,7 @@ from atom.models.qwen38.mono.draft_experts import NativeExperts
 from atom.models.qwen38.mono.kernels import qsa_index
 from atom.models.qwen38.mono.kernels.qsa_epilogue import qsa_norm_rope_cache
 from atom.models.qwen38.mono.step_meta import draft_attention_fused
+from atom.models.qwen38.mono.weights import block_fp8_experts
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils.forward_context import get_forward_context
 
@@ -97,7 +98,7 @@ def prepare_experts(model) -> NativeExperts | None:
     layer = model.layers[0]
     validate_layer(layer)
     ex = layer.mlp.experts
-    if _block_fp8(ex):
+    if block_fp8_experts(ex):
         logger.info("Qwen mono fallback draft: block-FP8 experts on ATOM's MoE")
         return None
     assert ex.top_k == 10 and ex.renormalize and ex.scoring_func == "softmax"
@@ -182,18 +183,6 @@ def compact_forward(layer, positions, hidden):
     return hc.apply_pending(streams, (layer.mlp(mixed), raw))
 
 
-def _block_fp8(experts) -> bool:
-    """The block-FP8 checkpoint's drafter experts: E4M3 with fp32 128 x 128 block scales."""
-    w13, s13 = experts.w13_weight, getattr(experts, "w13_weight_scale", None)
-    return (
-        w13.dtype == experts.w2_weight.dtype == torch.float8_e4m3fn
-        and s13 is not None
-        and s13.dtype == torch.float32
-        and s13.dim() == 3
-        and s13.shape[1] * 128 == w13.shape[1]
-    )
-
-
 def validate_layer(layer):
     assert layer.tp_size == 1 and layer.ple is None and not layer.fused_hc
     assert layer.layer_type in ("full_attention", "qwen_sparse_attention")
@@ -201,7 +190,7 @@ def validate_layer(layer):
     quant = layer._attn_input_quant_dtype()
     w13, w2 = layer.mlp.experts.w13_weight, layer.mlp.experts.w2_weight
     bf16 = w13.dtype == w2.dtype == torch.bfloat16
-    if quant is not None or not (bf16 or _block_fp8(layer.mlp.experts)):
+    if quant is not None or not (bf16 or block_fp8_experts(layer.mlp.experts)):
         raise MonoUnsupported(
             f"draft layer attention input {quant}, experts {w13.dtype} / {w2.dtype}"
         )

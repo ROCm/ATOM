@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Reading the Qwen3.8-Flash-Next Quark MXFP4 checkpoint for Mono's layer programs.
+"""Reading the Qwen3.8-Flash-Next checkpoints (Quark MXFP4, block FP8) for Mono's layer programs.
 
 ``load_layer`` reads one decoder layer (index ``geo.layers``: the MTP drafter's) into a ``QuantizedLayer``, each
 linear by its stored dtype (``as_linear``): FP8 rows with an fp32 row scale -> ``FP8RowWeight``, MXFP4 -> ``MXLinear``,
 BF16 -> the tensor. ATOM quantizes the target's attention and GDN projections online (PTPC FP8,
 ``aiter.get_hip_quant``; the indexer projection and ``mtp.*`` stay BF16): ``load_layer`` does the same (``_ptpc_fp8``),
-bit for bit. GDN ``in_proj_b`` / ``in_proj_a`` are retained as ``bf16(E4M3 x scale)`` for GDNCore's bf16 b / a path.
-The PLE layer is loaded as a delta layer: its PLE block runs Native. ``own_experts`` builds Mono's A8W4 copy of a target
-layer's experts (ATOM's TP1 A4W4 tensors keep the intermediate unpadded).
+bit for bit. GDN ``in_proj_b`` / ``in_proj_a`` are retained as GDNCore's bf16 b / a (``gdn_ba``): ``bf16(E4M3 x
+scale)`` where ATOM runs them FP8, as stored where it keeps them BF16 (the block-FP8 checkpoint).
+The PLE layer is loaded as a delta layer: its PLE block runs Native. Target experts: ``own_experts`` builds Mono's
+A8W4 copy for the Quark checkpoint (ATOM's TP1 A4W4 tensors keep the intermediate unpadded); for the block-FP8 one
+``fp8_experts_in_place`` binds ATOM's own tensors, plus the shared expert as one more block-FP8 slot.
 """
 
 from functools import lru_cache
@@ -139,6 +141,32 @@ def dequant_ba(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return FP8RowWeight.from_checkpoint(weight, scale).dequantize().to(torch.bfloat16)
 
 
+def gdn_ba(
+    weight: torch.Tensor, scale: torch.Tensor | None, ptpc: bool
+) -> torch.Tensor:
+    """GDN b / a as Native multiplies by it (GDNCore's ``ba_w``, bf16 [N, K]): stored FP8 per-channel, dequantized;
+    stored BF16, PTPC-quantized first when ATOM quantizes it online (``ptpc``; the Quark checkpoint), else as stored
+    (the block-FP8 checkpoint: ATOM keeps b / a at source precision under online PTPC).
+    """
+    if scale is None and weight.dtype == torch.bfloat16:
+        if not ptpc:
+            return weight
+        weight, scale = _ptpc_fp8(weight)
+    return dequant_ba(weight, scale)
+
+
+def block_fp8_experts(experts) -> bool:
+    """ATOM's MoE holds the block-FP8 checkpoint's experts: E4M3 with fp32 128 x 128 block scales."""
+    w13, s13 = experts.w13_weight, getattr(experts, "w13_weight_scale", None)
+    return (
+        w13.dtype == experts.w2_weight.dtype == torch.float8_e4m3fn
+        and s13 is not None
+        and s13.dtype == torch.float32
+        and s13.dim() == 3
+        and s13.shape[1] * 128 == w13.shape[1]
+    )
+
+
 def dequant_block_fp8(
     weight: torch.Tensor, scale_inv: torch.Tensor, block: int = 128
 ) -> torch.Tensor:
@@ -254,12 +282,7 @@ def load_layer(
     for n in GDN_BA:
         if n in retained:
             scale = raw.get(f"{prefix}{n}.weight_scale")
-            if scale is None and retained[n].dtype == torch.bfloat16:
-                if not ba_ptpc:  # (kept at source precision, as ATOM does)
-                    continue
-                # ATOM quantizes b / a online too
-                retained[n], scale = _ptpc_fp8(retained[n])
-            retained[n] = dequant_ba(retained[n], scale)
+            retained[n] = gdn_ba(retained[n], scale, ba_ptpc)
     if "linear_attn.conv1d" in retained:
         conv = retained["linear_attn.conv1d"]
         # [C, 1, K] -> [C, K]

@@ -182,6 +182,37 @@ def _fp8_online_policy() -> list[tuple[str, str]]:
     return policy
 
 
+# the fused modules Native builds from a checkpoint projection (``remap_layer_name`` rewrites the exclusions to them)
+_FUSED = {
+    "self_attn.q_proj": ("self_attn.qkv_proj",),
+    "self_attn.k_proj": ("self_attn.qkv_proj",),
+    "self_attn.v_proj": ("self_attn.qkv_proj",),
+    "linear_attn.in_proj_qkv": (
+        "linear_attn.in_proj_qkvz",
+        "linear_attn.in_proj_qkvzba",
+    ),
+    "linear_attn.in_proj_z": (
+        "linear_attn.in_proj_qkvz",
+        "linear_attn.in_proj_qkvzba",
+    ),
+    "mlp.shared_expert.gate_proj": ("mlp.shared_expert.gate_up_proj",),
+    "mlp.shared_expert.up_proj": ("mlp.shared_expert.gate_up_proj",),
+}
+_TARGET = "model.language_model.layers."
+
+
+def _native_names(name: str) -> list[str]:
+    """Every name Native may resolve ``name``'s policy under: the checkpoint's, its fused module's, each also spelled
+    ``model.layers.N`` (``qwen4_exp._Qwen4ExpQuantizationConfig`` queries both spellings). The policy is the same
+    under all of them only if no exclusion or layer rule names one of them alone."""
+    head, _, module = name.partition(".layers.")
+    layer, _, proj = module.partition(".")
+    names = [name] + [f"{head}.layers.{layer}.{f}" for f in _FUSED.get(proj, ())]
+    if name.startswith(_TARGET):
+        names += ["model.layers." + n[len(_TARGET) :] for n in names]
+    return names
+
+
 def _fp8_block(atom_config) -> bool:
     """The block-FP8 checkpoint (``Qwen/Qwen3.8-Flash-Next-FP8``: routed experts E4M3 with 128 x 128 fp32 block
     scales, everything else BF16) served as ATOM's Native FP8 deployment runs it: ``--online_quant_config`` PTPC FP8
@@ -211,11 +242,12 @@ def _fp8_block(atom_config) -> bool:
         if kind(experts) != "per_1x128":
             return False
     for name, want in _fp8_online_policy():
-        spec = quant.get_layer_quant_config(
-            name, use_online_quant=True, check_children=want == "No"
-        )
-        if kind(spec) != want:
-            return False
+        for alias in _native_names(name):
+            spec = quant.get_layer_quant_config(
+                alias, use_online_quant=True, check_children=want == "No"
+            )
+            if kind(spec) != want:
+                return False
     return True
 
 
