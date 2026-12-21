@@ -19,6 +19,7 @@ The scripts drive the launch kit of the `rocm/fw-bringup:gfx1250-minimax-m3-2026
 | `stop_umbp.sh` | both | stops this container's processes, then gives the huge pages back |
 | `ana_u.sh` | both | per-minute UMBP and ATOM time series |
 | `window_metrics.py` | anywhere | the run's scores, from the AIPerf export |
+| `cmake_opts.txt` | build host | the CMake options of our MORI builds in the image: the values of the image's own `/opt/mori-umbp/build` |
 
 These runs used UMBP servers built from ROCm/mori `zejchen/m31-umbp-c200-1217l`:
 - decode: commit `ea624ba4`;
