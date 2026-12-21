@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from aiter_stub import atom_without_aiter
 
 ROWS, KEYS = (4, 3), (1000, 20000)  # a short request, and one past 16384 keys
@@ -119,3 +120,55 @@ def test_the_builder_decides_the_flag_once(mods, monkeypatch):
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "0")
     assert _dense(_plan(builder))
     assert not _dense(_plan(_builder(mods.mla)))
+
+
+def _score_with_plan(score, monkeypatch, requests, *, stable, dense_ok=True):
+    """`score_topk` on a plan whose first pass lists `requests`; which of the
+    dense and the packed scorer ran."""
+    ran = []
+    monkeypatch.setattr(
+        score,
+        "_score_concat_passes_dense",
+        lambda *a: ran.append("dense") or dense_ok,
+    )
+    monkeypatch.setattr(score, "_score_concat_passes", lambda *a: ran.append("packed"))
+    monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP_CHECK", "0")
+    rows = SimpleNamespace(
+        split=SimpleNamespace(stripe=False),
+        passes=(SimpleNamespace(requests=requests),),
+        out_rows=4,
+    )
+    out = torch.empty(4, 8, dtype=torch.int32)
+    score.score_topk(
+        None, torch.empty(4, 1), None, rows, topk=8, stable=stable, out=out
+    )
+    return ran
+
+
+DENSE_PLAN = ((0, 4, 0, 20000),)
+
+
+def test_a_stable_top_k_never_takes_the_dense_path(mods, monkeypatch):
+    """TP > 1 asks for a stable top-k; the dense one is not stable, so the
+    packed path runs even when the plan lists requests."""
+    assert _score_with_plan(mods.score, monkeypatch, DENSE_PLAN, stable=True) == [
+        "packed"
+    ]
+
+
+def test_a_dense_plan_takes_the_dense_path(mods, monkeypatch):
+    assert _score_with_plan(mods.score, monkeypatch, DENSE_PLAN, stable=False) == [
+        "dense"
+    ]
+
+
+def test_a_packed_plan_never_calls_the_dense_path(mods, monkeypatch):
+    """The default plan lists no requests: the dense code is not called."""
+    assert _score_with_plan(mods.score, monkeypatch, (), stable=False) == ["packed"]
+
+
+def test_a_dense_step_the_scorer_declines_falls_back_to_packed(mods, monkeypatch):
+    ran = _score_with_plan(
+        mods.score, monkeypatch, DENSE_PLAN, stable=False, dense_ok=False
+    )
+    assert ran == ["dense", "packed"]

@@ -34,7 +34,6 @@ from aiter.ops.fp8_mqa_logits import is_supported as _hip_fp8_mqa_supported
 from aiter.ops.topk import (
     top_k_per_row_decode,
     top_k_per_row_prefill,
-    top_k_per_row_prefill_uses_sampled,
     topk_sampled_workspace_size,
 )
 from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
@@ -401,6 +400,10 @@ def _score_concat_passes_dense(query, weights, cache, rows, topk, out) -> bool:
     the step was not planned dense."""
     if not _dense_eligible(query, weights, rows):
         return False
+    # Imported here so that the default path loads on an aiter without
+    # ROCm/aiter#9884, which adds it and `min_row_len=` / `workspace=` below.
+    from aiter.ops.topk import top_k_per_row_prefill_uses_sampled
+
     min_keys = envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS
     flat = rows.workspace.packed_logits()
     device = query.device

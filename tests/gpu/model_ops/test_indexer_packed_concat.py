@@ -430,7 +430,7 @@ def test_dense_hip_band_without_scratch_room_takes_per_row_top_k(monkeypatch):
     monkeypatch.setenv("ATOM_DSA_PREFILL_DENSE_HIP", "1")
     monkeypatch.delenv("AITER_DISABLE_TOPK_SAMPLED", raising=False)
     keys, topk = 131072, 2048
-    assert score.top_k_per_row_prefill_uses_sampled(
+    assert aiter_topk.top_k_per_row_prefill_uses_sampled(
         1, keys, topk, min_row_len=keys, device=0
     )
     step = _wide_step(1, keys, keys + 64)
