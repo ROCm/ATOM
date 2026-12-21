@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797865549447,
+  "lastUpdate": 1797872437198,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7764,6 +7764,46 @@ window.BENCHMARK_DATA = {
             "value": 0.9022,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50819093808 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612180811 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1759 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ZhangLirong",
+            "username": "ZhangLirong-amd",
+            "email": "lirzhang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "1456b7227dd65e38cdab073959a12af697595e6e",
+          "message": "[Perf][Spec] Cut lossless draft sampling latency at small batches (TP) (#4657)\n\n## Motivation\n\n`ATOM_SPEC_LOSSLESS_SAMPLING=1` (#4618) costs ~7-9% ITL at low concurrency on DSv4.1-Flash TP8 (MI355X). A trace waterfall at c1 puts ~154 us/step of the ~173 us/step on the sampled draft path: 5 positions x (`markov_logits_and_tile_stats` ~5 us + `markov_sample_across_ranks` ~25 us). The post-verify TP broadcast of the sampled ids adds ~8 us of GPU time and ~40 us of host time per step.\n\n## Changes\n\nAll three are bit-exact. Outputs and q stores match the current code bit for bit.\n\n1. **`markov_sample_across_ranks` replicated build.** Applies to batches of up to `REPLICATED_MAX_TOKENS` (8) tokens, by default on gfx950 (the GPUs it was timed on); see *Replicated launch* below.\n   - Every rank pushes its candidates of a token into every rank's buffer.\n   - Every rank then samples every token itself, from the same candidates in the same order. The q row and drafted id are therefore the owner launch's, bit for bit.\n   - This removes the owner's q-row push into every rank, its flag round trip, and the store phase.\n   - The new regions are double buffered by launch parity, because a rank may push launch L+1 while a peer still reads launch L. They are separate from the owner launch's regions, so a batch may change form between launches.\n2. **`select_top_n` skips the second radix pass when it cannot change the result.** If the first pass counted at most `cap` keys, every key in reach is among them. In that case the kernel takes them all (cut = reach, `TAKE_ALL_AT_CUT`). The second pass's cut would select the same set, so the slots are identical.\n3. **`model_runner` skips the TP id broadcast on steps verified by the probability ratio whose draft was sampled through the vocab-sharded op.** The ratio verify's inputs (gathered logits, the q rows every rank stores alike through `dspark_markov_sample_tp`, the same Philox streams) are bitwise identical on every TP rank, so the ranks already agree. The sampler says so (`RejectionSampler.ids_agree`, from `DSparkLossless.ids_agree`, set where the draft samples through the sharded op), as a verify head does (`VerifyHead.ids_agree`), and postprocess consumes that one flag. A draft that samples gathered logits on each rank (Kimi-K3 DSpark) is not shown to agree and keeps the broadcast. Not applied under PCP / SP.\n\nSkipping the unused confidence head is complementary and is proposed separately in #4633.\n\n## Results\n\nSetup:\n- MI355X, DSv4.1-Flash, TP8 aggregated Mono, DSpark 5 drafts, `ATOM_SPEC_LOSSLESS_SAMPLING=1` on both arms.\n- Forced AL 3.51, T=1, ISL 8000.\n- Same node and image, arms run back to back, two 300 s windows each.\n- Metric: engine ITL median, ms.\n\n| conc | main | this PR | PR vs main |\n|---|---|---|---|\n| c1 | 0.7270 / 0.7281 | 0.7181 / 0.7154 | **-1.5%** |\n| c8 | 1.5093 / 1.5205 | 1.4941 / 1.5107 | **-0.8%** |\n\n## Correctness\n\n- **Bitwise, main vs PR:** `out` plus the q store (ids / probs / meta) over 5 positions, 25 cases: n = 1/2/4/8; T=1 at three logit scales; greedy; mixed top-k / top-p / greedy / no-destination. All identical. Also identical between the replicated and owner forms, and across all 8 ranks.\n- **GPU tests:** `tests/gpu/test_dspark_markov_sample_tp.py` (TP2/4/8, plus new small-width cases that alternate replicated and owner launches over both halves), `tests/gpu/test_dspark_markov_sample.py`, `test_markov_cut_rule`, and `test_sample_task_claims`. `tests/test_markov_sample_layout.py` and the symbol tests check the peer-buffer layout. `tests/gpu/test_pcp_ops.py` checks when postprocess broadcasts the ids, including a ratio-verified step.\n- **Postprocess handoff:** `tests/test_postprocess_width.py::test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast` drives `ModelRunner.postprocess` at TP 2 with a drafter through the rejection sampler: a ratio-verified step of a sharded draft hands on the verify's own ids with no TP broadcast; a step with no lossless drafter, an all-greedy one, or one drafted over gathered logits still takes rank 0's.\n\n## Replicated launch: default and switch\n\n`ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS` caps the number of tokens the replicated launch takes.\n- `0` means owner launches only.\n- A set value applies on any GPU and is clamped to `REPLICATED_MAX_TOKENS` (8).\n- Unset, the cap is 8 on gfx950 (`REPLICATED_LAUNCH_ARCHS`, the GPUs it was timed on). On any other GPU every batch takes the owner launch, which gives the same q rows and ids, and this is logged once.\n\nThe replicated launch is its own FlyDSL build of `markov_sample_across_ranks`. It runs two phases instead of three: every rank pushes its candidates to every rank and samples every token itself, so no q row is handed back. It has no arch-specific code, and the compile-only test builds it for every target.\n\nTP4 / TP2 timing on MI355X: DSv4.1 with DSpark and lossless sampling on, acceptance forced to 3.51, engine ITL median in ms over two 120 s windows. R is the default; O is the switch at `0`.\n\n| | R (default) | O (owner only) | Δ |\n|---|---|---|---|\n| TP4 c1 | 0.8452 / 0.8450 | 0.8408 / 0.8460 | +0.2% (noise) |\n| TP4 c8 | 1.9780 / 1.9863 | 1.9945 / 1.9721 | −0.1% |\n| TP2 c1 | 1.1257 / 1.1126 | 1.1255 / 1.1227 | −0.4% |\n| TP2 c8 | 3.1953 / 3.2577 | 3.2980 / 3.3686 | −3.2% |\n\n`tests/compile_only/test_replicated_launch_dispatch.py` checks the dispatch itself (`across_ranks_args`, with no GPU and no kernel run). It covers the build and the peer-buffer regions picked at the default cap, past the buffer, with the switch at 0, and on both sides of a lowered cap of 4. `tests/test_markov_sample_layout.py` checks the cap itself on gfx950, gfx942 and an unknown GPU, with and without the switch.\n\n## Remaining gap\n\nEach draft position still costs ~28 us. Inside `markov_sample_across_ranks`, two serial single-CTA radix selections take ~6.5 us each, and the candidate push takes ~3 us. Closing the rest of the gap needs a redesign, for example a multi-CTA per-rank selection or folding the logits kernel into the selection launch. That is out of scope for this PR.",
+          "timestamp": "2026-12-21T15:13:25Z",
+          "url": "https://github.com/ROCm/ATOM/commit/1456b7227dd65e38cdab073959a12af697595e6e"
+        },
+        "date": 1797872436325,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9447,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50842760827 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9409 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8976,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50842760827 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1531 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8931,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50842760827 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1251 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
