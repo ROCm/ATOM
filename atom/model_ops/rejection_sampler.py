@@ -45,7 +45,8 @@ else:
 # unconditional rates the config carries.
 _SYNTHETIC_COND_CACHE: dict[tuple[tuple[float, ...], torch.device], torch.Tensor] = {}
 # Base seed for the per-step synthetic RNG. The forced accept/reject sample MUST be
-# identical on every TP rank: sampled_tokens is broadcast from rank 0 while
+# identical on every TP rank: sampled_tokens is broadcast from rank 0 (unless
+# `RejectionSampler.ids_agree` says every rank already holds the same ids) while
 # num_bonus_tokens stays local, so a per-rank torch.rand would desync the two and
 # make the anchor gather read a rejected (-1) column -> the draft model then
 # embeds an invalid id (HSA out-of-bounds). A dedicated device generator re-seeded
