@@ -588,7 +588,7 @@ def test_the_warmup_of_an_unindexed_cuda_device_is_that_of_the_current_gpu(
         nvfp4_mla._warm_nvfp4_ops("cuda")
 
 
-class _TailFormat:
+class _TailFormat(Nvfp4MlaFormat):
     """The NVFP4 format's builder side: request r's tail row is 40 + r, a
     padding row the scratch row. Records what the builder hands it."""
 
@@ -694,6 +694,7 @@ def test_dp_decode_warmup_before_nvfp4_cache_allocation(monkeypatch):
     var["cu_seqlens_q"].np[:4] = [0, 1, 2, 3]
     md, _ = builder.prepare_decode(batch, 3, 3, 1)
     assert counts["positions"] == 3 and "nvfp4_tail_slots" not in counts
+    assert builder.kv_format is fmt
     assert md.kv_format_step is None and not finished
 
     # With a pool the same dummy rows, including graph padding, need scratch.

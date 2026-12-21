@@ -3673,12 +3673,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         group,
     ):
         kv_format = self.kv_format
-        if kv_format is not None and kv_format.cache is None:
-            if not batch.is_dummy_run:
-                raise RuntimeError("NVFP4 MLA decode requires an allocated KV cache")
-            # DP warmup profiles the decode head before KV sizing. Once the
-            # pool exists, even dummy rows need the cache's scratch row.
-            kv_format = None
+        if kv_format is not None:
+            kv_format = kv_format.for_decode(is_dummy_run=batch.is_dummy_run)
 
         self._check_metadata_writable(
             "mla_csr", "mla_sparse", "seq_metadata", "positions"
