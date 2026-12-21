@@ -309,3 +309,60 @@ def test_situ_launch_passes_inf_as_nan(monkeypatch, saturates):
     activations.situ_and_mul_fp8_e8m0_quant(torch.zeros(4, 512), 4.0, 25.0, True)
     (launch,) = kernel.launches
     assert launch["INF_AS_NAN"] is saturates
+
+
+# plugin mode: an effective_layer_quant member of another aiter import matches
+# only by value, so each quant-fusion gate tests its consumer's type through
+# _quant_is (RMSNorm, which the norm gates feed, dispatches by value too)
+@pytest.mark.parametrize(
+    "cls, target",
+    [
+        ("KimiFullAttention", "fuse_sigmoid_mul_quant"),
+        ("KimiFullAttention", "fuse_input_norm_quant"),
+        ("KimiMLP", "_fuse_act_quant"),
+        ("KimiKDAAttention", "fuse_f_a_quant"),
+        ("KimiKDAAttention", "o_norm_fuses_quant"),
+        ("KimiKDAAttention", "fuse_input_norm_quant"),
+        ("KimiSparseMoeBlock", "fp4_triton_active"),
+        ("KimiSparseMoeBlock", "fuse_routed_triton_mxfp4_quant"),
+        ("KimiSparseMoeBlock", "fuse_routed_norm_quant"),
+        ("KimiDecoderLayer", "fuse_ffn_norm_quant"),
+    ],
+)
+def test_fusion_gates_compare_quant_type_by_value(cls, target):
+    fn = _method(cls, "__init__")
+    gates = [
+        n.value
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Assign)
+        and any(
+            _is_self_attr(t, target) or getattr(t, "id", None) == target
+            for t in n.targets
+        )
+    ]
+    # the gate's test (a constant False branch aside) goes through _quant_is
+    tested = [g for g in gates if not isinstance(g, ast.Constant)]
+    assert tested and all(_calls(g, "_quant_is") for g in tested)
+    # no QuantType member compared with == / in
+    assert not any(
+        isinstance(n, ast.Compare)
+        and any(
+            getattr(getattr(c, "value", None), "id", None) == "QuantType"
+            or any(
+                getattr(getattr(e, "value", None), "id", None) == "QuantType"
+                for e in getattr(c, "elts", [])
+            )
+            for c in n.comparators
+        )
+        for g in tested
+        for n in ast.walk(g)
+    )
+
+
+def test_quant_is_matches_by_value():
+    QuantType = kimi.QuantType
+    foreign = types.SimpleNamespace(value=QuantType.per_Token.value)
+    assert foreign != QuantType.per_Token
+    assert kimi._quant_is(foreign, QuantType.per_Token)
+    assert kimi._quant_is(foreign, QuantType.per_1x128, QuantType.per_Token)
+    assert not kimi._quant_is(foreign, QuantType.per_1x128)
