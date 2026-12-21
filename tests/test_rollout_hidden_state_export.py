@@ -111,6 +111,14 @@ def _batch():
     )
 
 
+def _assert_batch_writes(writes):
+    rows = [(item["key"], item["input_ids"].tolist()) for item in writes]
+    assert sorted(rows) == [
+        ("long", [5, 6, 8]),
+        ("short", [10, 12]),
+    ]
+
+
 @pytest.fixture
 def export(rollout, monkeypatch):
     """Run the real hooks and the write path on the CPU.
@@ -229,6 +237,7 @@ def test_hook_export_bypasses_warm_bytecode_only_for_extraction(
     assert len(backbone.compiled_codes) == 1
     runner, writes = export(model, [0])
     runner.forward(_batch())
+    _assert_batch_writes(writes)
     for write in writes:
         torch.testing.assert_close(
             write["hidden_states"], write["input_ids"][:, None].float()
@@ -310,6 +319,7 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
     runner, writes = export(model, [0])
     native = runner.forward(_batch())
     assert native.shape == (5, 2, 1)
+    _assert_batch_writes(writes)
     for write in writes:
         rows = write["input_ids"][:, None].float()
         torch.testing.assert_close(write["hidden_states"], rows)

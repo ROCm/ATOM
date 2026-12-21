@@ -39,20 +39,23 @@ from atomrl.transfer.mooncake_config import MooncakeConfig
         ("native-missing-embed", "missing embed.weight"),
         ("native-missing-norm", "missing norm.weight"),
         ("hf", "missing head.weight"),
+        ("hf-qwen3", None),
         ("hf-missing-norm", "missing head.weight"),
         ("nested-norm", "does not load checkpoint shard shards/extra.safetensors"),
         ("nested-layer", "does not load checkpoint shard shards/extra.safetensors"),
     ],
 )
-def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, error):
+def test_worker_exports_checkpoint_weights(tmp_path, layout, error):
     from safetensors.torch import save_file
 
-    (tmp_path / "config.json").write_text(
-        json.dumps({
-            "model_type": "deepseek_v4", "num_hidden_layers": 4,
-            "hidden_size": 3, "rms_norm_eps": 1e-6,
-        })
-    )
+    model_type = "qwen3" if layout == "hf-qwen3" else "deepseek_v4"
+    config = {
+        "model_type": model_type,
+        "num_hidden_layers": 4,
+        "hidden_size": 3,
+        "rms_norm_eps": 1e-6,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
     native = ("head.weight", "embed.weight", "norm.weight")
     hf = ("lm_head.weight", "model.embed_tokens.weight", "model.norm.weight")
     expected = [
@@ -121,9 +124,12 @@ def test_v4_worker_exports_checkpoint_weights(tmp_path, layout, error):
     head = torch.load(out / "lm_head_weight.pt", weights_only=True)
     embed = torch.load(out / "embed_weight.pt", weights_only=True)
     norm = torch.load(out / "norm_weight.pt", weights_only=True)
-    for actual, reference in zip((head, embed, norm["weight"]), expected):
-        torch.testing.assert_close(actual, reference.bfloat16())
     assert norm["eps"] == 1e-6
+    for actual, reference in zip((head, embed, norm["weight"]), expected):
+        target = reference if model_type == "qwen3" else reference.bfloat16()
+        torch.testing.assert_close(actual, target)
+    if model_type == "qwen3":
+        return
     # Check what the native model loader actually reads on a cold start.
     from atom.model_loader.weight_iterator import safetensors_weights_iterator
 
