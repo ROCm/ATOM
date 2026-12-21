@@ -26,7 +26,6 @@ from __future__ import annotations
 import numpy as np
 
 from atom.model_engine.model_hooks import DecodeRound
-from atom.models.deepseek_v41.mono.gfx1250.abi import dims as _DIMS
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, ROWS_PER_REQ
 from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ILW
 from atom.utils.forward_context import RoundService
@@ -91,12 +90,12 @@ class SingleStepRound(DecodeRound):
         ):
             return False
         # the index capacity: a device-round step the launch then declines cannot fall back (its layout has no plans for the
-        # production path: ``service`` raises), so the bound is part of the decision here. A decode step's span ends at most
-        # ROWS_PER_REQ rows past the sequence's token count (the verify rows; the device advance only moves it lower).
+        # production path: ``service`` raises), so the bound is part of the decision here, at every TP (ILW is the TP's: TP4
+        # 524288, a 524207-token prompt's decode crosses it within 14 steps). A decode step's span ends at most ROWS_PER_REQ
+        # rows past the sequence's token count (the verify rows; the device advance only moves it lower). Declined here, the
+        # forward is no device-round step: the runner takes the previous verdict on the host and the production path runs.
         ctx = getattr(batch, "context_lens", None)
-        if (
-            ctx is not None and _DIMS.TP == 8
-        ):  # (TP4 keeps the device round's decision: it checks the bound in _serves)
+        if ctx is not None:
             end = int(np.max(ctx[:n])) + ROWS_PER_REQ
             block = self.builder.cache.geometry.block_size
             if end > ILW or -(-end // block) > BCOLS:

@@ -592,3 +592,68 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
     }
     assert rnd.service(batch, spans, 4, 24, **kw) is RoundService.NONE
     assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.LEAN
+
+
+def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
+    """A device-round step past the index bound (TP4: ILW 524288; a 524207-token prompt's decode crosses it) is decided before
+    the layout: the forward is no device-round step (the runner takes the previous verdict on the host), the round serves
+    nothing, and ``service`` does not raise."""
+    import numpy as np
+
+    from atom.utils.forward_context import RoundService
+
+    stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.tables")
+    stub.BCOLS, stub.ILW = 524288 // 16, 524288
+    with mock.patch.dict(sys.modules, {stub.__name__: stub}):
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
+    sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+
+    state = SimpleNamespace(on=False, first=False, advance_from="anchors")
+
+    def consumes(batch, max_q_len):
+        state.on = True
+        return True
+
+    rnd = object.__new__(SingleStepRound)
+    rnd.hook = SimpleNamespace(ready=lambda rows: True)
+    rnd.model = SimpleNamespace(single_runner=object())
+    rnd.device = SimpleNamespace(state=state, consumes=consumes)
+    rnd.builder = SimpleNamespace(
+        cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16))
+    )
+
+    def batch(context):
+        return SimpleNamespace(
+            any_logprobs=False,
+            is_dummy_run=False,
+            total_seqs_num=2,
+            total_seqs_num_prefill=0,
+            structured_requests=None,
+            required_channel=None,
+            multimodal_data=None,
+            replaying=None,
+            top_ks=np.full(8, -1),
+            context_lens=np.array([100, context]),
+        )
+
+    kw = {
+        "max_q_len": 6,
+        "decode": True,
+        "tentative": True,
+        "is_prefill": False,
+        "resumes": None,
+        "image_rows": False,
+    }
+    spans = [SimpleNamespace(end=524288)] * 2
+
+    # inside the bound: the device round stays on and serves
+    assert rnd.consumes_device_verdict(batch(524288 - 6), 6)
+    assert rnd.service(batch(524288 - 6), spans, 2, 12, **kw) is RoundService.DEVICE
+
+    # one row past it: no device-round step, the production path
+    state.advance_from = "anchors"
+    assert not rnd.consumes_device_verdict(batch(524288 - 5), 6)
+    assert not state.on and not state.first and state.advance_from is None
+    spans = [SimpleNamespace(end=524288 + 1)] * 2
+    assert rnd.service(batch(524288 - 5), spans, 2, 12, **kw) is RoundService.NONE
