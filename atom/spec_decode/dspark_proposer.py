@@ -837,6 +837,9 @@ class DSparkProposer(Drafter):
         `next_token_ids` is unused: DSpark drafts from aux hidden states.
         """
         del next_token_ids
+        # Some target runners retain the batch dimension on prefill positions
+        # ([1, N]); draft KV writers consume one flat row per token.
+        positions = positions.reshape(-1)
         # A step the model's decode round served wrote its context rows inside
         # the target forward (`AttentionMetaData.served_by_round`).
         metadata = get_forward_context().attn_metadata
