@@ -76,11 +76,16 @@ def _not_converted() -> list[str]:
 
 
 def _fp8_quant(
-    exclude=_EXCLUDE, online=True, block=(128, 128), remap=True, stored_fp8=()
+    exclude=_EXCLUDE,
+    online=True,
+    block=(128, 128),
+    remap=True,
+    stored_fp8=(),
+    rules=None,
 ):
     """ATOM's ``QuantizationConfig`` for the checkpoint, with ``--online_quant_config`` PTPC FP8 on every layer
     ``exclude`` does not name; ``remap``: after ``remap_layer_name``, as the model is built; ``stored_fp8``: linears
-    the checkpoint would store block FP8 too.
+    the checkpoint would store block FP8 too; ``rules``: ordered per-layer rules in place of the global target.
     """
     hf_quant = {
         "quant_method": "fp8",
@@ -94,6 +99,8 @@ def _fp8_quant(
     online_config = None
     if online:
         online_config = {"global_quant_config": "ptpc_fp8", "exclude_layer": exclude}
+        if rules is not None:
+            online_config = {"layer_quant_config": rules, "exclude_layer": exclude}
     quant = QuantizationConfig(
         FakeHFConfig(torch_dtype=BF16, quantization_config=hf_quant),
         online_quant_config=online_config,
@@ -144,6 +151,8 @@ _NO_MTP = [p for p in _EXCLUDE if p != "mtp.*"] + [
         },
         {"stored_fp8": ["model.language_model.layers.0.mlp.shared_expert.down_proj"]},
         {"stored_fp8": ["mtp.layers.0.self_attn.o_proj"]},
+        # q stored block FP8 beside BF16 k / v: Native's fused qkv_proj, excluded after remapping, does not show it
+        {"stored_fp8": ["model.language_model.layers.3.self_attn.q_proj"]},
         {"block": None},  # per-tensor / per-channel FP8 experts
         {"block": (64, 64)},
         # the experts, the shared expert or the drafter quantized online: other bytes than the checkpoint's
@@ -184,6 +193,25 @@ def test_the_shared_expert_kept_by_checkpoint_names_is_served_once_remapped_to_t
     # ``remap_layer_name`` rewrites ``*.gate_proj`` / ``*.up_proj`` to the gate_up_proj Native builds and asks under
     family = families.FP8BLOCK if remap else None
     assert _family(_fp8_quant(exclude=exclude, remap=remap)) == family
+
+
+# no global target: PTPC by ordered rules on the GDN and attention projections, the indexers left unmatched
+_RULES = {
+    "model*.layers.*.linear_attn.*": "ptpc_fp8",
+    "model*.layers.*.self_attn.[qkvo]*_proj": "ptpc_fp8",
+}
+_NO_INDEXER = [p for p in _EXCLUDE if p != "*indexer*"]
+
+
+@pytest.mark.parametrize("remap", [False, True])
+def test_ordered_rules_resolve_as_native_resolves_them(remap):
+    # unmatched, the indexers stay as stored
+    assert _family(_fp8_quant(exclude=_NO_INDEXER, rules=_RULES, remap=remap)) == (
+        families.FP8BLOCK
+    )
+    # a rule naming one indexer by Native's own spelling: Native quantizes it under either spelling
+    rules = _RULES | {"model.layers.3.self_attn.indexer.index_qk_proj": "ptpc_fp8"}
+    assert _family(_fp8_quant(exclude=_NO_INDEXER, rules=rules, remap=remap)) is None
 
 
 def test_the_drafter_indexer_alone_left_quantized_is_refused_but_named_it_is_served():

@@ -401,12 +401,13 @@ class TargetRunner:
                     self._qsa_layers[i] = qsa_module(layers[i])
             for b in BATCHES:
                 self.kernels.build(b, SPEC, self.width)
-        # Bind (pack) every layer's weights now, either family, before ATOM sizes the KV pool from the free memory:
-        # the first served step would otherwise allocate them after the pool took it all (ATOM's warm-up before the
-        # sizing is a prefill, which Mono never serves).
-        for layer in self.layers:
-            lk, _ = self.kernels.kernel(layer.kind, 1, SPEC, self.width)
-            layer.bind(lk.blocks)
+        if fp8:
+            # Bind (pack) every layer's weights now, before ATOM sizes the KV pool from the free memory: the first
+            # served step would otherwise allocate them after the pool took it all (ATOM's warm-up before the sizing
+            # is a prefill, which Mono never serves). The Quark family keeps binding on its first step, as before.
+            for layer in self.layers:
+                lk, _ = self.kernels.kernel(layer.kind, 1, SPEC, self.width)
+                layer.bind(lk.blocks)
         logger.info("Qwen mono: %d layers, batches %s, table width %d, served %s",
                     len(self.layers), BATCHES, self.width, sorted(self.kernels.served))  # fmt: skip
 

@@ -17,9 +17,12 @@ kernels assume an fp32 GDN state, FP8 K / V rows with fp32 scales on 64-token pa
 caches.
 """
 
+import fnmatch
+
 import torch
 
 from atom.model_ops.qwen4_exp.qsa_cache_rules import normalize_qsa_cache_formats
+from atom.models.qwen4_exp_quant import Qwen4ExpQuantizationConfig
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels.geometry import REPLAY_MAX
 from atom.mono.plan.shard import Shard
@@ -198,21 +201,28 @@ _FUSED = {
     "mlp.shared_expert.gate_proj": ("mlp.shared_expert.gate_up_proj",),
     "mlp.shared_expert.up_proj": ("mlp.shared_expert.gate_up_proj",),
 }
-_TARGET = "model.language_model.layers."
+_TARGET = "model.language_model."
 
 
 def _native_names(name: str, built: bool = False) -> list[str]:
-    """Every name Native may resolve ``name``'s policy under: the checkpoint's, its fused module's, each also spelled
-    ``model.layers.N`` (``qwen4_exp._Qwen4ExpQuantizationConfig`` queries both spellings and excludes a module that
-    any of them names). ``built``: only the module Native builds (the fused one where there is one).
-    """
+    """The modules Native may resolve ``name``'s policy under, spelled as Native's modules are (``model.layers.N``;
+    ``Qwen4ExpQuantizationConfig`` adds the checkpoint spelling to each query): the projection and its fused module.
+    ``built``: only the module Native builds (the fused one where there is one)."""
+    if name.startswith(_TARGET):
+        name = "model." + name[len(_TARGET) :]
     head, _, module = name.partition(".layers.")
     layer, _, proj = module.partition(".")
     fused = [f"{head}.layers.{layer}.{f}" for f in _FUSED.get(proj, ())]
-    names = (fused or [name]) if built else [name] + fused
-    if name.startswith(_TARGET):
-        names += ["model.layers." + n[len(_TARGET) :] for n in names]
-    return names
+    return (fused or [name]) if built else [name] + fused
+
+
+def _stored_unquantized(name: str, not_converted) -> bool:
+    """The checkpoint stores ``name`` (its own tensor, not a fused module's) unquantized: its
+    ``modules_to_not_convert`` names it or a module holding it."""
+    return any(
+        name == m or name.startswith(m + ".") or ("*" in m and fnmatch.fnmatch(name, m))
+        for m in not_converted
+    )
 
 
 def _fp8_block(atom_config) -> bool:
@@ -225,9 +235,9 @@ def _fp8_block(atom_config) -> bool:
     def kind(spec) -> str | None:
         return getattr(spec.quant_type, "name", None)
 
-    quant = getattr(atom_config, "quant_config", None)
-    hf_quant = getattr(quant, "hf_quant_config", None) or {}
-    if getattr(quant, "quant_method", None) != "fp8":
+    base = getattr(atom_config, "quant_config", None)
+    hf_quant = getattr(base, "hf_quant_config", None) or {}
+    if getattr(base, "quant_method", None) != "fp8":
         return False
     if list(hf_quant.get("weight_block_size") or ()) != [128, 128]:
         return False
@@ -235,35 +245,39 @@ def _fp8_block(atom_config) -> bool:
         "weight_per_tensor"
     ):
         return False
-    if not getattr(quant, "online_quant", False):
+    if not getattr(base, "online_quant", False):
         return False
+    # Native's own resolution (exclusions under either spelling first, then the first ordered rule, then the global
+    # target), as its modules are built
+    quant = Qwen4ExpQuantizationConfig(base)
     for layer in range(LAYERS):
         experts = quant.get_layer_quant_config(
-            f"model.language_model.layers.{layer}.mlp.experts", check_children=True
+            f"model.layers.{layer}.mlp.experts", check_children=True
         )
         if kind(experts) != "per_1x128":
             return False
+    not_converted = list(
+        hf_quant.get("modules_to_not_convert") or hf_quant.get("ignored_layers") or ()
+    )
     for name, want in _fp8_online_policy():
-        names = _native_names(name)
         # Mono reads every projection but the routed experts from the checkpoint as BF16 (``weights.load_layer``):
-        # stored unquantized, as Native finds it under any of its names
-        stored = [
-            kind(quant.get_layer_quant_config(a, check_children=True)) for a in names
-        ]
-        if not name.endswith(".mlp.experts") and "No" not in stored:
+        # the checkpoint's own tensor stored unquantized, not a fused module Native finds excluded
+        if not name.endswith(".mlp.experts") and not _stored_unquantized(
+            name, not_converted
+        ):
             return False
         kept = want == "No"
-        kinds = [
+        kinds = {
             kind(
                 quant.get_layer_quant_config(
                     a, use_online_quant=True, check_children=kept
                 )
             )
-            for a in (_native_names(name, built=True) if kept else names)
-        ]
-        # Native keeps the module it builds (a fused one asks under its own name only) at source precision when an
-        # exclusion names it under either spelling, and quantizes a projection only when no name of it is excluded
-        if kept and "No" not in kinds or not kept and set(kinds) != {want}:
+            for a in _native_names(name, built=kept)
+        }
+        # Native keeps the module it builds (a fused one asks under its own name only) at source precision; a
+        # quantized projection must be quantized under every name it may be resolved by
+        if kinds != {want}:
             return False
     return True
 
@@ -301,6 +315,12 @@ def _deployment_checks(atom_config) -> list[tuple[bool, str]]:
         (
             checkpoint_family(atom_config) is not None,
             "neither the Quark MXFP4 checkpoint nor the block-FP8 one with online PTPC attention",
+        ),
+        (
+            envs.ATOM_PRELOAD == "off" or checkpoint_family(atom_config) != FP8BLOCK,
+            # the block-FP8 experts are extended in place (the shared expert's slot): the daemon would keep every
+            # mapped original as well
+            f"ATOM_PRELOAD={envs.ATOM_PRELOAD} with the block-FP8 checkpoint",
         ),
         (atom_config.torch_dtype == torch.bfloat16, "activation dtype is not BF16"),
         *_shape_checks(atom_config.hf_config),

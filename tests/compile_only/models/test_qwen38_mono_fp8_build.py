@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8-Flash-Next mono's block-FP8 family at compile time: its delta (GDN + MoE) and QSA layer programs build for
-every served verify batch with no more VGPR spill or scratch than the Quark MXFP4 family's, and the one-row draft fallback
-leaves the block-FP8 checkpoint's drafter experts to ATOM's MoE. Compiles on CPU (gfx950 AOT) but needs FlyDSL and
+every served verify batch through the startup resource gate, with no more VGPR spill or scratch than the Quark MXFP4
+family's, and the one-row draft fallback leaves the block-FP8 checkpoint's drafter experts to ATOM's MoE. Compiles on CPU (gfx950 AOT) but needs FlyDSL and
 aiter, which the non-GPU CI job does not install; the family's checks and weight helpers are tested there
 (``tests/test_qwen38_mono_fp8.py``)."""
 
@@ -14,8 +14,13 @@ import torch
 
 from atom.models.qwen38.mono.config import BATCHES, SPEC
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
-from atom.models.qwen38.mono.kernels import recipe
-from atom.models.qwen38.mono.kernels.compile import compile_traced, resources
+from atom.models.qwen38.mono.kernels import dual, recipe
+from atom.models.qwen38.mono.kernels.compile import (
+    ResourceError,
+    compile_traced,
+    gate,
+    resources,
+)
 from atom.models.qwen38.mono.kernels.emit import build
 from atom.models.qwen38.mono.kernels.geometry import G
 from atom.models.qwen38.mono.kernels.program import Scenario, plan
@@ -25,6 +30,8 @@ REPLAY = 16  # ReplaySSM's default record cap (ATOM_REPLAYSSM_CACHE_LEN)
 
 
 def _resources(kind, batch, family):
+    """Every compiled resource entry of the program MI355X builds, each through the startup resource gate
+    (``MonoKernel``)."""
     _, prog = recipe.compose_layer(
         kind,
         Scenario(batch, SPEC),
@@ -36,20 +43,38 @@ def _resources(kind, batch, family):
     plan(prog)
     launcher = build(prog)
     compile_traced(launcher, prog)
-    return resources(launcher, prog.target.arch)[0]
+    every = resources(launcher, prog.target.arch)
+    problems = []
+    for res in every:
+        try:
+            gate(res, prog.target.lds_bytes, sgpr_spill_ok=prog.sgpr_spill_ok)
+        except ResourceError as e:
+            problems.append(str(e))
+    return every, problems
+
+
+# The CPU (gfx950 AOT) build of delta B4 spills 1 VGPR to 8 B of scratch in both families; the build on the device,
+# which the startup gate checks, passes for both (every served deployment builds B1-B4 before it serves)
+_CPU_AOT_SPILLS = {("delta", 4)}
 
 
 @pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("kind", ["delta", "qsa"])
-def test_block_fp8_programs_build_with_no_more_spill_than_mxfp4(
+def test_block_fp8_programs_pass_the_startup_gate_with_no_more_spill_than_mxfp4(
     kind, batch, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
-    fp8 = _resources(kind, batch, FP8BLOCK)
-    mxfp4 = _resources(kind, batch, QUARK)
-    # (an SGPR spill goes to a VGPR lane, not to scratch: delta B3 spills 2 where the MXFP4 program spills none)
-    assert fp8["vgpr_spill"] <= mxfp4["vgpr_spill"]
-    assert fp8["scratch"] <= mxfp4["scratch"]
+    # the dual-copy programs MI355X builds where its home rule holds (``dual.available``: no device here)
+    monkeypatch.setattr(dual, "available", lambda device=None: True)
+    fp8, fp8_problems = _resources(kind, batch, FP8BLOCK)
+    mxfp4, mxfp4_problems = _resources(kind, batch, QUARK)
+    # (an SGPR spill goes to a VGPR lane, not to scratch, and the gate admits it where ``sgpr_spill_ok``)
+    if (kind, batch) in _CPU_AOT_SPILLS:
+        assert fp8_problems and fp8_problems == mxfp4_problems
+    else:
+        assert not fp8_problems and not mxfp4_problems
+    for a, b in zip(fp8, mxfp4, strict=True):
+        assert a["vgpr_spill"] <= b["vgpr_spill"] and a["scratch"] <= b["scratch"]
 
 
 def _draft_fallback(monkeypatch):

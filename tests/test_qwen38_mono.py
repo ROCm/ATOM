@@ -158,6 +158,20 @@ def test_other_deployments_are_refused(native, overrides, reason):
     assert not mono_config.refused_by_switch_only(config)
 
 
+@pytest.mark.parametrize("family", ["qwen_fp8block", None])
+def test_the_block_fp8_checkpoint_is_refused_under_the_weight_cache(
+    native, monkeypatch, family
+):
+    """The block-FP8 experts are extended in place: under ATOM_PRELOAD the daemon would keep every mapped original as
+    well. The Quark checkpoint is served there."""
+    monkeypatch.setenv("ATOM_PRELOAD", "1")
+    if family:
+        monkeypatch.setattr(mono_config, "checkpoint_family", lambda c: family)
+        assert "ATOM_PRELOAD" in mono_config.config_refusal(_atom_config())
+    else:
+        assert mono_config.config_refusal(_atom_config()) is None
+
+
 def test_a_compute_partition_is_refused(native, monkeypatch):
     monkeypatch.setattr(deployment, "_cu_count", lambda: 128)
     assert "128 CUs" in mono_config.config_refusal(_atom_config())
