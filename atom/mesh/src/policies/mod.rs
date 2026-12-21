@@ -11,6 +11,9 @@ use crate::core::{HashRing, Worker};
 
 mod agentic;
 mod cache_aware;
+mod decode_cache;
+#[cfg(test)]
+mod dp_session_off_trace;
 mod dp_sticky;
 mod factory;
 mod power_of_two;
@@ -23,6 +26,7 @@ pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
 pub use cache_aware::CacheAwarePolicy;
+pub use decode_cache::{CacheLease, DecodeCacheModel};
 pub use dp_sticky::DpStickyConfig;
 pub use factory::PolicyFactory;
 pub use power_of_two::PowerOfTwoPolicy;
@@ -182,6 +186,12 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// This is useful for policies that maintain state (e.g., round-robin counters).
     fn reset(&self) {
         // Default: no-op for stateless policies
+    }
+
+    /// The decode cache model's lease of the prompt `tokens` on `worker`, a decode the
+    /// router reserved, claimed there. None without a model.
+    fn decode_lease(&self, _tokens: &[u32], _worker: &Arc<dyn Worker>) -> Option<CacheLease> {
+        None
     }
 
     /// Get as Any for downcasting

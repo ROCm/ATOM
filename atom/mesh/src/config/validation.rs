@@ -235,7 +235,10 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::DpSession { .. } => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::DpSession { cache, .. } => {
+                Self::validate_dp_session_cache(cache.as_deref())?
+            }
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -337,6 +340,32 @@ impl ConfigValidator {
                     });
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn validate_dp_session_cache(cache: Option<&DpSessionCacheConfig>) -> ConfigResult<()> {
+        let Some(cache) = cache else {
+            return Ok(());
+        };
+        for (field, value) in [
+            ("dp_session_cache_unit_tokens", cache.unit_tokens),
+            ("dp_session_cache_row_tokens", cache.row_tokens),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: value.to_string(),
+                    reason: "Must be greater than zero".to_string(),
+                });
+            }
+        }
+        if !(cache.pool_scale.is_finite() && cache.pool_scale > 0.0) {
+            return Err(ConfigError::InvalidValue {
+                field: "dp_session_cache_pool_scale".to_string(),
+                value: cache.pool_scale.to_string(),
+                reason: "Must be a finite number > 0".to_string(),
+            });
         }
         Ok(())
     }
@@ -787,6 +816,40 @@ mod tests {
             assert!(error.to_string().contains("prepare_pool."), "{error}");
         }
         RouterConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn dp_session_cache_model_values_must_be_positive() {
+        let dp = |cache: Option<DpSessionCacheConfig>| PolicyConfig::DpSession {
+            sent_room: true,
+            stay_slack: 4,
+            cache: cache.map(Box::new),
+        };
+        let config = |policy: PolicyConfig| RouterConfig {
+            policy,
+            ..Default::default()
+        };
+        config(dp(Some(DpSessionCacheConfig::default())))
+            .validate()
+            .unwrap();
+        config(dp(None)).validate().unwrap();
+        for bad in [
+            DpSessionCacheConfig {
+                unit_tokens: 0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                row_tokens: 0,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                pool_scale: f64::NAN,
+                ..Default::default()
+            },
+        ] {
+            let error = config(dp(Some(bad))).validate().unwrap_err().to_string();
+            assert!(error.contains("dp_session_cache_"), "{error}");
+        }
     }
 
     #[test]

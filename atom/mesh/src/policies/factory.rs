@@ -40,7 +40,17 @@ impl PolicyFactory {
             PolicyConfig::DpSession {
                 sent_room,
                 stay_slack,
+                cache: None,
             } => Arc::new(SessionAffinityPolicy::dp_session(*sent_room, *stay_slack)),
+            PolicyConfig::DpSession {
+                sent_room,
+                stay_slack,
+                cache,
+            } => Arc::new(SessionAffinityPolicy::dp_session_with(
+                *sent_room,
+                *stay_slack,
+                cache.as_deref().copied(),
+            )),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
                 cache_threshold,
