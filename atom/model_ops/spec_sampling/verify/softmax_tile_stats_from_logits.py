@@ -8,11 +8,14 @@ A tile's runs split over `slices_per_tile` slices (`LANES_PER_SLICE` lanes: a
 wave64, two wave32s), the CTA's `SLICES_PER_CTA` slices over consecutive tiles
 of a slot's token logits, the token's logits read
 straight from the step's logits (`logits.slot_span_and_logits_base`), no
-gathered copy. A token's logits lie as `logits.LogitShards` says (whole, or
-the vocab shards the pure-DP head's exchange left), its tiles cut per shard
-and read through `logits.tile_read`. A tile is `TILE` ids, the same in every
-batch; a lane holds `RUNS_PER_TILE` runs of `IDS_PER_RUN` consecutive ids of it,
-so every sum here runs in one order whatever else the batch holds. Per slot
+gathered copy. A token's logits lie as `logits.LogitShards` says (whole; the
+vocab shards the pure-DP head's exchange left; a gathered TP head's logits as
+their per-shard view while the drafter has a peer buffer,
+`peer_logits.shard_view`; or the TP ranks' peer buffers), its tiles cut
+per shard and read through `logits.tile_read`. A tile is `TILE` ids, the
+same in every batch; a lane holds `RUNS_PER_TILE` runs of `IDS_PER_RUN`
+consecutive ids of it, so every sum here runs in one order whatever else the
+batch holds. Per slot
 tile (a slot's tile) it leaves:
 
 - the tile's raw max (NaN passed over) and the lowest id holding it;

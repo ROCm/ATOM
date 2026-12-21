@@ -17,6 +17,9 @@ sizes:
   shards (`embed_head.lm_head_vocab_shard_counts`): every filter variant
   (`warmup_forms`), the tile statistics at every share
   (`SLICES_PER_TILE_CHOICES`), the renorm, the chain by token and by block;
+  on a target the peer verify runs on (`peer_logits.PEER_VERIFY_ARCHS`) the
+  same over TP 2 / 4 / 8 ranks' peer buffers (`LogitShards.peer_tables`),
+  the statistics each rank's own shard's, pushed (``push``);
 - the DSpark draft's, of int32 ids (the proposer's ``anchor_ids``) and bf16
   logits and Markov tables, for each drafter (DeepSeek-V4.1, Kimi-K3,
   Kimi-K3.1): the Markov planes at every CTA width the target's LDS holds
@@ -57,6 +60,7 @@ from atom.model_ops.spec_sampling.verify import chain_speculative_sampling_from_
 from atom.model_ops.spec_sampling.verify import softmax_tile_stats_from_logits as stats
 from atom.model_ops.spec_sampling.verify.layout import TILE, logit_format
 from atom.model_ops.spec_sampling.verify.logits import LogitShards
+from atom.model_ops.spec_sampling.verify.peer_logits import PEER_VERIFY_ARCHS
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
     filter_variant,
     warmup_forms,
@@ -75,6 +79,8 @@ VERIFY_VOCAB_SIZE = 129280
 SLOTS_PER_REQ = 6
 #: A token's logits whole, and over a DP8 head's vocab shards.
 VOCAB_SHARD_COUNTS = (1, 8)
+#: The TP sizes a peer verify reads the ranks' shards over.
+PEER_TP_SIZES = (2, 4, 8)
 #: Words an input id (int32).
 NUM_INDEX_ENTRY_WORDS = 1
 #: The drafters' (vocab_size, markov_rank): DeepSeek-V4.1, Kimi-K3, Kimi-K3.1.
@@ -91,9 +97,17 @@ NUM_COMPUTE_UNITS = 256
 
 
 def _geometries():
-    """A verified token's logits at each of `VOCAB_SHARD_COUNTS`."""
+    """A verified token's logits at each of `VOCAB_SHARD_COUNTS`; on a
+    target of `PEER_VERIFY_ARCHS` alone (this process's, `target.arch`)
+    also left in `PEER_TP_SIZES` ranks' peer buffers
+    (`LogitShards.peer_tables`)."""
     for num_vocab_shards in VOCAB_SHARD_COUNTS:
         yield LogitShards(num_vocab_shards, VERIFY_VOCAB_SIZE // num_vocab_shards, TILE)
+    if target.arch() in PEER_VERIFY_ARCHS:
+        for tp_size in PEER_TP_SIZES:
+            yield LogitShards(
+                tp_size, VERIFY_VOCAB_SIZE // tp_size, TILE, peer_tables=True
+            )
 
 
 def _renorm_key(geometry, filters):
@@ -109,11 +123,18 @@ def _renorm_key(geometry, filters):
 
 
 def _stats_builds(*filters):
-    """The tile statistics' launchers of a filter variant, at every share."""
+    """The tile statistics' launchers of a filter variant, at every share;
+    over the peer buffers each rank's own shard's, pushed to every rank, as
+    `PeerVerifyLogits` hands them (`logits.StatsPush`)."""
     for geometry in _geometries():
         for share in stats.SLICES_PER_TILE_CHOICES:
             yield stats._build_stats(
-                SLOTS_PER_REQ, *filters, geometry, share, LOGIT_FORMAT
+                SLOTS_PER_REQ,
+                *filters,
+                geometry,
+                share,
+                LOGIT_FORMAT,
+                push=geometry.peer_tables,
             )
 
 

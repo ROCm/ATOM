@@ -35,13 +35,14 @@ All of them, the chain too, run from a `VerifyPlan` (`launch_replay`):
 recorded on a form's first step, checked on its second, then fired with
 each step's own values (`_step_arg_values`, by `launch_keys.VerifyArg`),
 keyed by all else they read (`_launch_plan_key`). Of the key, only the
-batch's request count, its filters' variant and how many of them bound
+batch's request count, its filters' variant, how many of them bound, the
+logits' type (a peer buffer's or a tensor, `peer_logits`) and a push's half
 change from step to step (with the sync set, two a key): the request count
 sizes the grids and the helpers, and with the bound count picks the
 statistics' share (`slices_per_tile`), so both stay in the key, and a
 scratch's plans (`VerifyScratch.plans`, the verifier's, kept as long as it
-is) are as many as the (request count, filter variant, bound count) forms
-its steps bring. Each form costs its two recordings and two checks once;
+is) are as many as the (request count, filter variant, bound count, logits
+type, push half) forms its steps bring. Each form costs its two recordings and two checks once;
 every later step of it is a fire. The inputs' layout (contiguity, dtypes)
 is checked where a step records, not on a fire: a fire's key holds the
 dtypes and strides it was recorded with.

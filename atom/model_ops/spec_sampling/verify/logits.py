@@ -16,7 +16,11 @@ exchange received it, ``num_vocab_shards`` the DP size, so no step copies
 them into ``(num_tokens, vocab_size)`` first. A token's shard ``s`` starts
 ``s * vocab_shard_stride`` elements past its first logit, a step argument
 (`launch_keys.VerifyArg.VOCAB_SHARD_STRIDE`): the receive buffer's peers lie
-the step's padded tokens apart. A shard is read through its own buffer
+the step's padded tokens apart. Over the TP ranks' peer buffers
+(`PeerShardLogits`, `LogitShards.peer_tables`) shard ``s`` lies entry ``s``
+of the token's int64 shard table elements past its first logit
+(`shard_delta`), the table ``vocab_shard_stride`` elements past that logit
+(`shard_table`). A shard is read through its own buffer
 resource or a lane's own 64-bit address, never one resource over the
 token's logits, so its shards may lie any distance apart.
 

@@ -6,10 +6,12 @@
 the drafter's gate (`DSparkLossless.lm_head_peer_logits`), which every TP
 rank must answer alike from the batch; the step's LM head call that asks it
 and hands the buffer to the head (`ModelRunner.run_lm_head`); the TP head's branch
-(`ParallelLMHead.forward`); and the sampler's arming of the peer builds
-(`RejectionSampler.arm_ratio`). The verify over the peer buffers is
-tests/gpu/test_peer_verify_logits.py's."""
+(`ParallelLMHead.forward`); the sampler's arming of the peer builds
+(`RejectionSampler.arm_ratio`); and the order a pushed verify's plan records
+and fires its parts in (`ratio_verify._record_verify`, `VerifyPlan.fire`).
+The verify over the peer buffers is tests/gpu/test_peer_verify_logits.py's."""
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -328,3 +330,116 @@ def test_the_race_warmup_builds_the_peer_layout_too(load, monkeypatch):
         assert all(logits.shape == (6, 1, 16 * 8) for logits in seen[:2])
         assert seen[2:] == ([] if buffer is None else [peer_view] * 2)
     assert warmed == [6]
+
+
+def _stub_verify_launches(rv, monkeypatch, push):
+    """`ratio_verify`'s launches and recordings stubbed: a recording a list
+    of the launches made inside it, its plan's fire their replay; every
+    launch, fire and ``push.sync`` noted in the returned events, a launch
+    with the statistics regions its work held and whether a recording was
+    open. The logits' layout has ``push``."""
+    events, open_recordings = [], []
+
+    class _Plan:
+        def __init__(self, launches):
+            self.launches = launches
+
+        def fire(self, values):
+            events.extend(("fire", name, stats) for name, stats in self.launches)
+
+    class _Recording:
+        def __init__(self):
+            self.launches = []
+
+        def plan(self):
+            return _Plan(list(self.launches))
+
+    @contextmanager
+    def recording():
+        rec = _Recording()
+        open_recordings.append(rec)
+        try:
+            yield rec
+        finally:
+            open_recordings.pop()
+
+    def launcher(name):
+        def launch(layout, batch, values, launch, work):
+            assert layout.push is push and values == "values" and launch == "launch"
+            assert work.renorm == "renorm" and work.floor == "floor"
+            events.append((name, work.stats, bool(open_recordings)))
+            open_recordings[-1].launches.append((name, work.stats))
+
+        return launch
+
+    monkeypatch.setattr(rv, "launch_replay", SimpleNamespace(recording=recording))
+    monkeypatch.setattr(
+        rv, "logit_layout", lambda logits, tile: SimpleNamespace(push=push)
+    )
+    monkeypatch.setattr(rv, "_launch_stats", launcher("stats"))
+    monkeypatch.setattr(rv, "_launch_rest", launcher("rest"))
+    if push is not None:
+        push.sync = lambda: events.append(("sync", bool(open_recordings)))
+    return events
+
+
+def _verify_batch(rv, scratch_stats):
+    """A batch whose scratch's work holds ``scratch_stats``."""
+    work = rv.VerifyWork(scratch_stats, "renorm", "floor", "sync words")
+    return SimpleNamespace(ratio=SimpleNamespace(scratch=SimpleNamespace(work=work)))
+
+
+def test_a_pushed_verify_records_its_statistics_then_the_wait_then_the_rest(
+    load, monkeypatch
+):
+    """`_record_verify` over logits with a statistics push: the statistics
+    recorded alone, the ranks' flag wait (``push.sync``) outside any
+    recording, then the renorm and the chain recorded apart; both parts over
+    the push's regions, never the scratch's. The plan holds the two parts
+    with the wait between, and `VerifyPlan.fire` replays the statistics,
+    waits, then replays the rest: no rank reads a peer's statistics before
+    they are in."""
+    rv = load("atom.model_ops.spec_sampling.verify.ratio_verify")
+    scratch_stats, push_stats = object(), object()
+    push = SimpleNamespace(stats=push_stats)
+    events = _stub_verify_launches(rv, monkeypatch, push)
+
+    plan = rv._record_verify(
+        "logits", _verify_batch(rv, scratch_stats), "values", "launch"
+    )
+    assert events == [
+        ("stats", push_stats, True),
+        ("sync", False),
+        ("rest", push_stats, True),
+    ]
+    assert plan.launches.launches == [("stats", push_stats)]
+    assert plan.rest.launches == [("rest", push_stats)]
+    assert plan.between is push.sync and not plan.checked
+
+    events.clear()
+    plan.fire("values")
+    assert events == [
+        ("fire", "stats", push_stats),
+        ("sync", False),
+        ("fire", "rest", push_stats),
+    ]
+
+
+def test_a_verify_without_a_push_records_one_part_and_fires_it_once(load, monkeypatch):
+    """`_record_verify` without a push: the statistics and the rest in one
+    recording over the scratch's regions, no wait, a plan of one part; its
+    fire replays them once."""
+    rv = load("atom.model_ops.spec_sampling.verify.ratio_verify")
+    scratch_stats = object()
+    events = _stub_verify_launches(rv, monkeypatch, None)
+
+    plan = rv._record_verify(
+        "logits", _verify_batch(rv, scratch_stats), "values", "launch"
+    )
+    assert events == [("stats", scratch_stats, True), ("rest", scratch_stats, True)]
+    assert plan.launches.launches == [("stats", scratch_stats), ("rest", scratch_stats)]
+    assert plan.rest is None and plan.between is None and not plan.checked
+
+    events.clear()
+    plan.fire("values")
+    assert events == [("fire", "stats", scratch_stats), ("fire", "rest", scratch_stats)]
