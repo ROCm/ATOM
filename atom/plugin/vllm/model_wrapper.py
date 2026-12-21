@@ -1089,7 +1089,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             callable(getattr(model, "set_aux_hidden_state_layers", None))
             and callable(getattr(model, "get_eagle3_aux_hidden_state_layers", None))
         ):
-            raise RuntimeError(
+            raise TypeError(
                 f"Model {self.model_arch} cannot serve as an EAGLE3 target: it "
                 "does not expose the ATOM server-mode aux-hidden-state interface "
                 "(set_aux_hidden_state_layers / get_eagle3_aux_hidden_state_layers)."
