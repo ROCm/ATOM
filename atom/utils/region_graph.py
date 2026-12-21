@@ -58,10 +58,14 @@ __all__ = [
     "release_eager_cache",
     "retain_eager_cache",
     "scheduled_rows",
+    "takes_region",
     "token_graph",
 ]
 
 _local = threading.local()
+# Recordings under way in this process, on any thread (`_record_segments`):
+# a module global, so `takes_region` reads it without a thread-local lookup.
+_recordings = 0
 
 
 def _recorder() -> "_Recorder | None":
@@ -254,8 +258,10 @@ def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segment
     one), after a warmup run of the same shapes."""
     if _recorder() is not None:
         raise RuntimeError("recordings do not nest")
+    global _recordings
     recorder = _Recorder(pool)
     _local.recorder = recorder
+    _recordings += 1
     try:
         recorder.begin()
         output = fn(*args, **kwargs)
@@ -265,6 +271,7 @@ def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segment
         raise
     finally:
         _local.recorder = None
+        _recordings -= 1
 
 
 def eager_region(
@@ -316,6 +323,35 @@ def scheduled_rows(rows: int) -> int:
         return rows
     scheduled = context.scheduled_tokens
     return scheduled if 0 < scheduled < rows else rows
+
+
+def takes_region(rows: int) -> bool:
+    """Whether a forward over ``rows`` rows must run its host-data work
+    through the work's `eager_region` and `on_scheduled_rows`: a token graph
+    is being recorded, or the step is a prefill padded past its scheduled
+    tokens (`scheduled_rows`). Otherwise both reduce to calling the work on
+    the arguments as they are, so the caller may call it directly. A replay
+    calls a recorded region itself, so this is read only on forwards that
+    run their Python: recordings and eager steps.
+
+    Cheapest answers first, as it runs once per layer: a prefill pads only
+    to a recorded prefill bucket (`ForwardMode._pad_to_token_graph`), so
+    with none recorded (TP, DP, SP or PCP > 1, a plugin) or above the
+    largest one, the step's context is not read. Under torch.compile it
+    answers True, so a compiled forward keeps the region path."""
+    if _recordings or torch.compiler.is_compiling():
+        return True
+    sizes = TokenGraph._sizes.get("prefill")
+    if sizes is None:
+        sizes = TokenGraph.captured_sizes("prefill")
+    if not sizes or rows > sizes[-1]:
+        return False
+    context = forward_context.get_forward_context().context
+    return (
+        context is not None
+        and context.is_prefill
+        and 0 < context.scheduled_tokens < rows
+    )
 
 
 # `atom.distributed.tp_rows._pad_rows`, once `on_scheduled_rows` has padded.

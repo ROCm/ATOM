@@ -145,6 +145,78 @@ def test_a_padded_prefill_counts_its_scheduled_rows(monkeypatch, m, context, exp
     assert m.rg.scheduled_rows(8) == expected
 
 
+def _buckets(monkeypatch, m, sizes):
+    """Make ``sizes`` the recorded prefill buckets (`captured_sizes`)."""
+    monkeypatch.setattr(m.rg.TokenGraph, "_sizes", {"prefill": sizes})
+
+
+@pytest.mark.parametrize(
+    "context, recording, compiling, expected",
+    [
+        (_prefill(8), False, False, False),  # an unpadded eager prefill
+        (_prefill(5, is_prefill=False), False, False, False),  # an eager decode
+        (_prefill(0), False, False, False),  # a capture's warmup forward
+        (None, False, False, False),  # off a step (a plugin's profile run)
+        (_prefill(5), False, False, True),  # a padded prefill run eagerly
+        (_prefill(8), True, False, True),  # a recording
+        (_prefill(8), False, True, True),  # a compiled forward keeps its trace
+    ],
+)
+def test_only_a_recording_or_a_padded_prefill_takes_the_region(
+    monkeypatch, m, context, recording, compiling, expected
+):
+    """`takes_region` is False exactly where `eager_region` and
+    `on_scheduled_rows` would both just call the work on its arguments."""
+    _step(monkeypatch, m, context)
+    _buckets(monkeypatch, m, (4, 8))
+    monkeypatch.setattr(m.rg, "_recordings", int(recording))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    assert m.rg.takes_region(8) is expected
+    if not (recording or compiling):
+        assert expected == (m.rg.scheduled_rows(8) != 8)
+
+
+@pytest.mark.parametrize("sizes", [(), (4,)])
+def test_rows_no_recorded_bucket_holds_are_never_padded(monkeypatch, m, sizes):
+    """With no prefill bucket recorded (TP, DP, SP or PCP > 1, a plugin), or
+    above the largest one, a step cannot be padded to one, so the step's
+    context is not read: not even one that would count fewer rows."""
+    _step(monkeypatch, m, None)
+    monkeypatch.setattr(m.rg.forward_context, "get_forward_context", None)
+    _buckets(monkeypatch, m, sizes)
+    monkeypatch.setattr(m.rg, "_recordings", 0)
+    assert m.rg.takes_region(8) is False
+
+
+def test_a_recording_counts_while_it_runs(m):
+    """`_record_segments` holds `_recordings` up for exactly its forward,
+    also when the forward raises."""
+    seen = []
+
+    def forward():
+        seen.append(m.rg._recordings)
+        raise RuntimeError("stop")
+
+    class Recorder:
+        def __init__(self, pool):
+            pass
+
+        def begin(self):
+            pass
+
+        def abort(self):
+            pass
+
+    real = m.rg._Recorder
+    m.rg._Recorder = Recorder
+    try:
+        with pytest.raises(RuntimeError, match="stop"):
+            m.rg._record_segments(forward)
+    finally:
+        m.rg._Recorder = real
+    assert seen == [1] and m.rg._recordings == 0
+
+
 # --------------------------------------------------------------- QSA core --
 
 
@@ -300,33 +372,67 @@ class _ForwardLayer:
         self.cores.append((query, key, value, hidden_states, positions, rows))
         return torch.ones_like(query)
 
+    def _core_rows(self, query, key, value, hidden_states, positions, rows=None):
+        self.direct.append((query, key, value, hidden_states, positions, rows))
+        return torch.ones_like(query)
+
 
 @pytest.mark.parametrize("rows", [None, "shard"])
-def test_the_qsa_forward_runs_its_core_through_the_eager_region(monkeypatch, m, rows):
-    """`forward` hands `_core` its query, key and value: through
+@pytest.mark.parametrize("step", ["eager", "padded", "recording"])
+def test_the_qsa_forward_takes_the_eager_region_only_when_it_must(
+    monkeypatch, m, rows, step
+):
+    """A forward that records nothing and pads nothing (every TP/DP/SP/PCP
+    > 1 prefill, a TP1 prefill above the largest bucket, an eager decode)
+    calls `_core_rows` directly, as main did. A recording, or a prefill
+    padded to a bucket, hands `_core` its query, key and value: through
     `_qsa_core_region` (a token graph's break) on an unsharded forward,
     directly on a sequence-parallel one, whose sharding the region does not
     take."""
     monkeypatch.setattr(m.qsa, "qsa_apply_mrope", lambda rope, pos, q, k: (q, k))
     monkeypatch.setattr(m.qsa, "is_per_token_fp8_linear", lambda proj: False)
     monkeypatch.setattr(m.qsa, "sigmoid_mul", lambda x, gate: x)
+    _step(monkeypatch, m, _prefill(5 if step == "padded" else 8))
+    _buckets(monkeypatch, m, (8,))
+    monkeypatch.setattr(m.rg, "_recordings", int(step == "recording"))
     regions = []
-    region = m.qsa._qsa_core_region
 
-    def spy(*args):
+    def spy(layer, *args):
         regions.append(args)
-        return region(*args)
+        return layer._core(*args)
 
     monkeypatch.setattr(m.qsa, "_qsa_core_region", spy)
     layer = _ForwardLayer()
+    layer.direct = []
     hidden, positions = torch.randn(8, 2 * D), torch.arange(8)
     out = m.qsa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)
 
-    (core,) = layer.cores
-    assert len(regions) == (rows is None)
+    if step == "eager":
+        assert not regions and not layer.cores
+        (core,) = layer.direct
+    else:
+        assert not layer.direct
+        assert len(regions) == (rows is None)
+        (core,) = layer.cores
     assert core[5] == rows and core[3] is hidden and core[4] is positions
     assert core[0].shape == (8, H, D) and core[1].shape == core[2].shape == (8, 1, D)
     assert torch.equal(out, torch.ones(8, H * D))
+
+
+def test_the_direct_qsa_core_matches_the_region_path_bit_for_bit(monkeypatch, m):
+    """On an unpadded eager forward the direct call and the region path
+    (`_qsa_core_region` -> `_core` -> `on_scheduled_rows`) hand `_core_rows`
+    the very same tensors, so their outputs are identical."""
+    _step(monkeypatch, m, _prefill(8))
+    monkeypatch.setattr(m.rg, "_recorder", lambda: None)
+    inputs = _core_inputs(8, mrope=True)
+    direct, region = _RecordingCore(), _RecordingCore()
+    out_direct = direct._core_rows(*inputs)
+    region._core = lambda *a: m.qsa.Qwen4ExpAttention._core(region, *a)
+    out_region = m.qsa._qsa_core_region(region, *inputs)
+    ((d,), (r,)) = direct.calls, region.calls
+    assert all(a is b for a, b in zip(d, r))
+    assert torch.equal(out_direct, out_region)
 
 
 # ------------------------------------------------------------------ model --
@@ -344,6 +450,11 @@ def test_the_decoder_layer_adds_the_ple_through_its_eager_region():
     assert ast.unparse(apply.body[-1]) == (
         "return hidden_states + _ple_region(self, hidden_states, input_ids)"
     )
+    # Off a recording and padding, main's direct stateful call, no region.
+    (direct,) = apply.body[:-1]
+    assert ast.unparse(direct.test) == "not takes_region(hidden_states.shape[0])"
+    assert "self.ple.forward_with_state" in _calls(direct)
+    assert "_ple_region" not in _calls(direct)
     assert "layer._ple_delta" in _calls(region)
     assert "live_ple_delta" in _calls(delta)
     # The live rows' delta is what it returns; only a forward without PLE

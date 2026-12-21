@@ -77,7 +77,7 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region, on_scheduled_rows
+from atom.utils.region_graph import eager_region, on_scheduled_rows, takes_region
 
 logger = logging.getLogger(__name__)
 
@@ -682,7 +682,13 @@ class Qwen4ExpAttention(nn.Module):
             k.view(num_tokens, self.num_kv_heads, self.head_dim),
         )
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        if rows is None:
+        if not takes_region(num_tokens):
+            # Nothing records and every row is scheduled: the region and the
+            # row cut would only call `_core_rows` on these tensors.
+            attn_out = self._core_rows(
+                query, key, value, hidden_states, positions, rows
+            )
+        elif rows is None:
             attn_out = _qsa_core_region(
                 self, query, key, value, hidden_states, positions
             )

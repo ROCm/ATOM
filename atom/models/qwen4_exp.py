@@ -64,7 +64,7 @@ from atom.models.utils import (
 from atom.quant_spec import LayerQuantConfig, will_online_requant
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region, token_graph
+from atom.utils.region_graph import eager_region, takes_region, token_graph
 
 
 def qwen4_exp_packed_modules_mapping(
@@ -1039,6 +1039,14 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return None
 
     def _apply_ple(self, hidden_states, input_ids):
+        if not takes_region(hidden_states.shape[0]):
+            # Nothing records and every row is scheduled: the stateful PLE
+            # on these tensors, as `_ple_region` would run it.
+            ple_metadata = get_forward_context().attn_metadata.ple_metadata
+            if ple_metadata is not None:
+                return hidden_states + self.ple.forward_with_state(
+                    hidden_states, input_ids, ple_metadata
+                )
         return hidden_states + _ple_region(self, hidden_states, input_ids)
 
     def _ple_delta(self, hidden_states, input_ids):
