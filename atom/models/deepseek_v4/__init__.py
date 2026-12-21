@@ -3854,12 +3854,13 @@ class Block(nn.Module):
 
     def aux_hidden_state(self, state: HCState) -> torch.Tensor:
         """The post-layer residual used for a target-layer tap, one row per token."""
+        if state.res_preshuffle:
+            raise ValueError("V4 layer taps do not support shuffled residuals")
         residual = self.hc_post(
             state.x_prev,
             state.residual,
             state.post_mix,
             state.comb_mix,
-            res_preshuffle=state.res_preshuffle,
         )
         return residual.mean(dim=1)
 
@@ -4010,9 +4011,6 @@ class DeepseekV4Model(nn.Module):
         self.hc_eps = args.hc_eps
         self.hc_mult = args.hc_mult
         self._mhc_arch = get_gfx_runtime()
-        self.enable_res_preshuffle = hasattr(
-            aiter, "mhc_res_shuffle_enabled"
-        ) and aiter.mhc_res_shuffle_enabled(1, self._mhc_arch)
 
         # VocabParallelEmbedding shards along vocab dim. At TP=1 weight shape
         # equals nn.Embedding's [vocab_size, dim] so dummy state_dicts load
@@ -4044,6 +4042,7 @@ class DeepseekV4Model(nn.Module):
                 for layer_id in range(args.n_layers)
             ]
         )
+        self._configure_residual_layout()
         self.norm = RMSNorm(args.dim, self.norm_eps)
         self.head = ParallelHead(args.vocab_size, args.dim, self.norm_eps, self.hc_eps)
 
@@ -4057,12 +4056,13 @@ class DeepseekV4Model(nn.Module):
         self.hc_head_base = atom_parameter(torch.empty(hc_mult, dtype=torch.float32))
         self.hc_head_scale = atom_parameter(torch.empty(1, dtype=torch.float32))
 
-    @property
-    def uses_preshuffled_residuals(self) -> bool:
-        return (
-            self.enable_res_preshuffle
+    def _configure_residual_layout(self) -> None:
+        self._mhc_res_repeat = getattr(aiter, "mhc_res_repeat", None)
+        self.uses_preshuffled_residuals = (
+            self._mhc_res_repeat is not None
             and self.layers[0]._mhc_fused_post_pre is not None
-            and hasattr(aiter, "mhc_res_repeat")
+            and hasattr(aiter, "mhc_res_shuffle_enabled")
+            and aiter.mhc_res_shuffle_enabled(1, self._mhc_arch)
         )
 
     def process_weights_after_loading(self):
@@ -4101,10 +4101,10 @@ class DeepseekV4Model(nn.Module):
         # Keep this static: concrete-M gating is handled inside AITER custom ops.
         # Checking h.size(0) here would specialize the compiled graph to warmup M.
         res_preshuffle = self.uses_preshuffled_residuals
-        if hasattr(aiter, "mhc_res_repeat"):
+        if self._mhc_res_repeat is not None:
             # Aiter writes either the ordinary repeated residual or the shuffled
             # gfx1250 layout directly, without materializing repeat + shuffle.
-            h = aiter.mhc_res_repeat(h, self.hc_mult, res_preshuffle)
+            h = self._mhc_res_repeat(h, self.hc_mult, res_preshuffle)
         else:
             # Older AITER versions only support the ordinary residual layout.
             h = h.unsqueeze(-2).repeat(1, self.hc_mult, 1)

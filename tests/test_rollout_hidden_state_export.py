@@ -291,7 +291,7 @@ def test_v4_teacher_follows_forward_residual_layout(
     load, rollout, monkeypatch, policy, fused_post_pre, native_repeat, shuffled
 ):
     v4 = load("atom.models.deepseek_v4")
-    ops = types.SimpleNamespace()
+    ops = types.SimpleNamespace(mhc_res_shuffle_enabled=lambda *_: policy)
     if native_repeat:
 
         def repeat(h, hc_mult, res_preshuffle):
@@ -313,10 +313,11 @@ def test_v4_teacher_follows_forward_residual_layout(
 
     backbone = v4.DeepseekV4Model.__new__(v4.DeepseekV4Model)
     torch.nn.Module.__init__(backbone)
-    backbone.enable_res_preshuffle = policy
+    backbone._mhc_arch = "gfx1250"
     backbone.embed = torch.nn.Embedding(4, 2)
     backbone.hc_mult = 2
     backbone.layers = torch.nn.ModuleList([Layer()])
+    backbone._configure_residual_layout()
     ids = torch.tensor([1, 2])
     assert backbone.forward(ids, torch.arange(2)).shape == (2, 2, 2)
 
@@ -404,25 +405,29 @@ def test_v4_export_returns_native_stack_and_stores_one_pre_norm_row_per_id(
         torch.testing.assert_close(write["last_hidden_states"], rows * 3 + 14)
 
 
-def test_v4_layer_tap_forwards_shuffled_layout_to_native_post(load):
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_v4_dspark_tap_checks_actual_residual_layout(load, shuffled):
     v4 = load("atom.models.deepseek_v4")
+    proposer = load("atom.spec_decode.dspark_proposer").DSparkProposer
     block = object.__new__(v4.Block)
     torch.nn.Module.__init__(block)
+    block._mhc_post = None
     residual = torch.arange(24.0).reshape(3, 2, 4)
-
-    def post(out, x, res, weights, comb, *, res_preshuffle=False):
-        assert res_preshuffle
-        out.copy_(res)
-
-    block._mhc_post = post
     state = v4.HCState(
         residual,
         torch.ones(3, 2),
         torch.eye(2).expand(3, -1, -1),
         residual[:, 0],
-        res_preshuffle=True,
+        res_preshuffle=shuffled,
     )
-    torch.testing.assert_close(block.aux_hidden_state(state), residual.mean(dim=1))
+    if shuffled:
+        with pytest.raises(ValueError, match="shuffled residuals"):
+            proposer._extract_layer_hidden(state, block)
+    else:
+        torch.testing.assert_close(
+            proposer._extract_layer_hidden(state, block),
+            residual.mean(dim=1) + residual[:, 0],
+        )
 
 
 def test_v4_export_reconstructs_the_post_ffn_residual(load, export):
