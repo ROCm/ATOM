@@ -1403,7 +1403,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # op on MFMA-packed weight copies (needs aiter's pack_gr_decode_weights)
     # instead of norm + GEMMs. 0 disables.
     "ATOM_QWEN4_EXP_AITER_HC_ROWS": lambda: _nonnegative_int_env(
-        "ATOM_QWEN4_EXP_AITER_HC_ROWS", 0
+        "ATOM_QWEN4_EXP_AITER_HC_ROWS", 16
     ),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (

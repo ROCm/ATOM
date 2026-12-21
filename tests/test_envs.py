@@ -205,6 +205,9 @@ class TestEnvsDefaults:
     def test_use_flydsl_fp8_prefill_attn_default(self):
         assert _get_envs().ATOM_USE_FLYDSL_FP8_PREFILL_ATTN is False
 
+    def test_qwen4_exp_aiter_hc_rows_default(self):
+        assert _get_envs().ATOM_QWEN4_EXP_AITER_HC_ROWS == 16
+
     def test_unknown_attr_raises(self):
         with pytest.raises(AttributeError):
             _ = _get_envs().ATOM_NONEXISTENT_VAR
