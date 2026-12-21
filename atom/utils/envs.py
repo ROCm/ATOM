@@ -351,7 +351,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "ATOM_STORE_SAVE_BATCH_CHUNKS": lambda: _int_env("ATOM_STORE_SAVE_BATCH_CHUNKS", 0),
     # KV-store loads: 0 waits for each window's unpack before the next get;
-    # 1 overlaps them and waits once per load; 2 reports the load at enqueue.
+    # 1 overlaps them and waits once per load.
     "ATOM_STORE_LOAD_PIPELINE": lambda: _int_env("ATOM_STORE_LOAD_PIPELINE", 0),
     # --- Data Parallelism ---
     "ATOM_DP_RANK": lambda: int(os.getenv("ATOM_DP_RANK", "0")),

@@ -473,7 +473,8 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         """Why this worker may not load from its Store now; None when it may.
 
         Its own verdict holds for good (`_distrust_store`). The Store's taint
-        marker is looked for right before every get and after a load's last
+        marker is looked for right before every get (before a load's first
+        get only with ATOM_STORE_LOAD_PIPELINE=1) and after a load's last
         get, never trusted from an earlier look: another client may have
         marked the Store a moment ago. Once seen it holds for good too, and a
         look that gets no answer refuses this load only.

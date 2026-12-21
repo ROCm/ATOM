@@ -4890,15 +4890,14 @@ def _free_load_slots(worker):
     return len(worker._pool._free["load"])
 
 
-@pytest.mark.parametrize("mode", [1, 2])
 def test_pipelined_load_queues_unpacks_and_settles_their_slots(
-    cluster, make_in_place_worker, monkeypatch, mode
+    cluster, make_in_place_worker, monkeypatch
 ):
     worker, gpu, codec, stream, events = _pipelined_in_place_worker(
-        make_in_place_worker, monkeypatch, mode
+        make_in_place_worker, monkeypatch, 1
     )
     # A quarter of the region per window: three queued while the fourth is got.
-    assert worker._queued_unpack_limit(worker._pool) == 3
+    assert worker._loads.limit(worker._pool) == 3
     worker._do_save_req(_save_req(42, 40))
     codec.calls.clear()
     destination = list(range(100, 110))
@@ -4910,12 +4909,9 @@ def test_pipelined_load_queues_unpacks_and_settles_their_slots(
     unpacks = [call[1] for call in codec.calls if call[0] == "unpack"]
     assert unpacks == [[102, 103, 104, 105], [106, 107, 108, 109]]
     assert len(events) == 2  # one event per queued unpack, no fence per window
-    if mode == 1:  # reported once the device ran both
-        assert stream.synchronized - synced == 2
-        assert not worker._pending_unpacks() and _free_load_slots(worker) == 8
-    else:  # reported at enqueue; the slots wait
-        assert stream.synchronized == synced
-        assert len(worker._pending_unpacks()) == 2 and _free_load_slots(worker) == 4
+    # Reported once the device ran both.
+    assert stream.synchronized - synced == 2
+    assert not worker._loads.pending() and _free_load_slots(worker) == 8
     for chunk in range(1, 5):
         for half in range(2):
             source = 2 * chunk + half
@@ -4928,23 +4924,18 @@ def test_pipelined_load_queues_unpacks_and_settles_their_slots(
         )
         worker._do_load_req(again)
         assert worker.get_finished().finished_loading == {again.load_operation}
-        assert len(worker._pending_unpacks()) <= 4
-    pool = worker._pool
-    before = len(pool_mod._UNSETTLED_ALLOCATIONS)
-    worker.close()  # settles what is still queued before the pool closes
-    assert len(pool_mod._UNSETTLED_ALLOCATIONS) == before
-    assert all(not slot.leased for slot in pool._slots["load"])
+        assert not worker._loads.pending()
+    assert all(not slot.leased for slot in worker._pool._slots["load"])
 
 
-@pytest.mark.parametrize("mode", [1, 2])
 @pytest.mark.parametrize("load_slots", [1, 2, 3])
 def test_pipelined_load_on_a_small_region_never_waits_on_its_own_slots(
-    cluster, make_in_place_worker, monkeypatch, mode, load_slots
+    cluster, make_in_place_worker, monkeypatch, load_slots
 ):
     # A region of fewer than four slots makes one-slot windows; a thread that
     # queued four of them would wait for a slot it holds itself.
     worker, _gpu, _codec, _stream, events = _pipelined_in_place_worker(
-        make_in_place_worker, monkeypatch, mode, load_slots=load_slots
+        make_in_place_worker, monkeypatch, 1, load_slots=load_slots
     )
     worker._do_save_req(_save_req(45, 40))
     load = _load_req(45, hbm=8, lmc=40, block_ids=list(range(100, 110)))
@@ -4953,7 +4944,7 @@ def test_pipelined_load_on_a_small_region_never_waits_on_its_own_slots(
     loader.join(10)
     assert not loader.is_alive(), "the load waited on its own queued slots"
     assert len(events) == 4  # four one-slot windows, each queued
-    assert len(worker._pending_unpacks()) <= load_slots
+    assert not worker._loads.pending()
     assert worker.get_finished().finished_loading == {load.load_operation}
 
 
@@ -4964,18 +4955,14 @@ def test_queued_unpack_limit_is_the_threads_share_of_the_region(
     pool = worker._pool
     for threads, limit in ((1, 3), (2, 1), (3, 0), (8, 0)):
         monkeypatch.setattr(worker, "load_workers", threads)
-        assert worker._queued_unpack_limit(pool) == limit
-    monkeypatch.setattr(worker, "_load_pipeline", 0)
-    monkeypatch.setattr(worker, "load_workers", 1)
-    assert worker._queued_unpack_limit(pool) == 0
+        assert worker._loads.limit(pool) == limit
 
 
-@pytest.mark.parametrize("mode", [1, 2])
 def test_pipelined_load_that_fails_settles_its_queued_unpacks_first(
-    cluster, make_in_place_worker, monkeypatch, mode
+    cluster, make_in_place_worker, monkeypatch
 ):
     worker, _gpu, _codec, _stream, events = _pipelined_in_place_worker(
-        make_in_place_worker, monkeypatch, mode
+        make_in_place_worker, monkeypatch, 1
     )
     worker._do_save_req(_save_req(43, 40))
     store = worker._client._store
@@ -4993,15 +4980,63 @@ def test_pipelined_load_that_fails_settles_its_queued_unpacks_first(
     worker._do_load_req(load)
     assert len(gets) == 2 and len(events) == 1
     assert all(event.done for event in events)  # waited for before the report
-    assert not worker._pending_unpacks() and _free_load_slots(worker) == 8
+    assert not worker._loads.pending() and _free_load_slots(worker) == 8
     assert worker.get_finished().failed_loading == {load.load_operation}
+
+
+def test_pipelined_load_whose_unpack_raises_settles_its_queued_unpacks(
+    cluster, make_in_place_worker, monkeypatch
+):
+    worker, _gpu, codec, _stream, events = _pipelined_in_place_worker(
+        make_in_place_worker, monkeypatch, 1
+    )
+    worker._do_save_req(_save_req(46, 40))
+    unpack = codec.chunk_major_device_buffer_to_gpu_prepared
+    unpacks = []
+
+    def second_unpack_raises(*args, **kwargs):
+        unpacks.append(args)
+        if len(unpacks) == 2:
+            raise RuntimeError("unpack failed")
+        return unpack(*args, **kwargs)
+
+    codec.chunk_major_device_buffer_to_gpu_prepared = second_unpack_raises
+    load = _load_req(46, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    with pytest.raises(RuntimeError, match="unpack failed"):
+        worker._do_load_req(load)
+    # The first window's unpack was queued when the second raised: waited
+    # for and its slots returned before the error left the load.
+    assert len(events) == 1 and events[0].done
+    assert not worker._loads.pending() and _free_load_slots(worker) == 8
+
+
+@pytest.mark.parametrize("load_workers, warned", [(1, False), (3, True)])
+def test_pipelined_load_warns_at_registration_when_nothing_can_queue(
+    cluster, one_rank, monkeypatch, caplog, load_workers, warned
+):
+    monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", "1")
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    monkeypatch.setattr(worker, "load_workers", load_workers)
+    try:
+        with caplog.at_level(logging.WARNING, logger="atom"):
+            worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        assert (worker._loads.limit(worker._pool) == 0) == warned
+        assert (
+            any(
+                "share of the load region holds one window" in r.getMessage()
+                for r in caplog.records
+            )
+            == warned
+        )
+    finally:
+        worker.close()
 
 
 @pytest.mark.parametrize("mode", [0, 1])
 def test_load_looks_for_the_marker_per_get_unless_pipelined(
     cluster, make_in_place_worker, monkeypatch, mode
 ):
-    worker, _gpu, _codec, _stream, _events = _pipelined_in_place_worker(
+    worker, _gpu, _codec, _stream, events = _pipelined_in_place_worker(
         make_in_place_worker, monkeypatch, mode
     )
     worker._do_save_req(_save_req(44, 40))
@@ -5023,30 +5058,15 @@ def test_load_looks_for_the_marker_per_get_unless_pipelined(
     assert gets() - gets0 == 2
     assert looks() - looks0 == (3 if mode == 0 else 2)
     assert worker.get_finished().finished_loading == {load.load_operation}
+    if mode == 0:  # main's loop: a fence per window, no event, no queue
+        assert events == [] and not hasattr(worker._loads, "pending")
 
 
-@pytest.mark.parametrize("raw", ["3", "-1"])
+@pytest.mark.parametrize("raw", ["2", "3", "-1"])
 def test_load_pipeline_refuses_an_unknown_mode(cluster, monkeypatch, raw):
     monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", raw)
-    with pytest.raises(ValueError, match="ATOM_STORE_LOAD_PIPELINE needs 0, 1 or 2"):
+    with pytest.raises(ValueError, match="ATOM_STORE_LOAD_PIPELINE needs 0 or 1"):
         MooncakeStoreOffloadConnector(_config())
-
-
-def test_load_reported_at_enqueue_needs_the_forward_stream(cluster, monkeypatch):
-    monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", "2")
-    monkeypatch.setattr(
-        MooncakeStoreOffloadConnector, "STAGES_ON_FORWARD_STREAM", False
-    )
-    with pytest.raises(ValueError, match="needs copies on the forward stream"):
-        MooncakeStoreOffloadConnector(_config())
-    monkeypatch.setattr(MooncakeStoreOffloadConnector, "STAGES_ON_FORWARD_STREAM", True)
-    worker = MooncakeStoreOffloadConnector(_config())
-    first, second = object(), object()
-    worker.set_forward_stream(first)
-    worker.set_forward_stream(first)
-    with pytest.raises(RuntimeError, match="needs one forward stream"):
-        worker.set_forward_stream(second)
-    worker.close()
 
 
 class _UnreadBlock:

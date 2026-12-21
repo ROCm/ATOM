@@ -2,16 +2,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Pipelined Store loads (``ATOM_STORE_LOAD_PIPELINE``) on real HIP streams.
+"""Pipelined Store loads (``ATOM_STORE_LOAD_PIPELINE=1``) on real HIP streams.
 
 The worker is the real one -- dense codec, block GPU connector, a transfer
 pool in HBM, in-place unpacks on the forward stream -- with the Store faked:
 a put keeps a slot's bytes in device memory, and a get writes them back into
 a slot from a stream of its own, unordered with the forward stream, as the
-Store's transport does. The forward stream is held busy while loads run, so a
-load reported at enqueue (mode 2) is reported before its unpacks ran.
-
-Skipped without a ROCm or CUDA GPU and Triton.
+Store's transport does. The forward stream is held busy while loads run, so
+every unpack is still queued when its load's next get runs.
 """
 
 from __future__ import annotations
@@ -19,9 +17,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from aiter_stub import importable
-
-torch = pytest.importorskip("torch")
+import torch
 
 from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
@@ -31,24 +27,6 @@ from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
-
-
-def _skip_reason() -> str:
-    if not (
-        hasattr(torch, "cuda")
-        and torch.cuda.is_available()
-        and (
-            getattr(torch.version, "hip", None) or getattr(torch.version, "cuda", None)
-        )
-    ):
-        return "a ROCm or CUDA GPU is required"
-    if not importable("triton"):
-        return "Triton is required for the dense staging kernels"
-    return ""
-
-
-_SKIP_REASON = _skip_reason()
-pytestmark = pytest.mark.skipif(bool(_SKIP_REASON), reason=_SKIP_REASON)
 
 BLOCK = 16
 CHUNK = 256
@@ -131,11 +109,10 @@ class _FakeStore:
         pool.release(slots)
 
     def get(self, client, names, slots):
-        for pending in self.worker._all_pending_unpacks:
-            for queued, done, _owner in pending:
-                ids = {slot.index for slot in queued}
-                if not done.query():
-                    self.overwritten += [s.index for s in slots if s.index in ids]
+        for queued, done, _owner in self.worker._loads.pending():
+            ids = {slot.index for slot in queued}
+            if not done.query():
+                self.overwritten += [s.index for s in slots if s.index in ids]
         with torch.cuda.stream(self.stream):
             for name, slot in zip(names, slots):
                 slot.tensor.copy_(self.objects[name])
@@ -234,11 +211,8 @@ def _load(req_id, destination, hashes):
 
 
 @pytest.mark.parametrize("layout", ["m3", "dense"])
-@pytest.mark.parametrize("mode", [1, 2])
-def test_queued_unpacks_land_before_readers_and_before_slot_reuse(
-    monkeypatch, mode, layout
-):
-    monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", str(mode))
+def test_queued_unpacks_land_before_readers_and_before_slot_reuse(monkeypatch, layout):
+    monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", "1")
     monkeypatch.setattr(
         store_worker_mod,
         "_tp_group",
@@ -273,7 +247,7 @@ def test_queued_unpacks_land_before_readers_and_before_slot_reuse(
         window = pool.window("load", 1)
         a_windows = -(-A_CHUNKS // window)
         # A's windows all queue; B needs more slots than the region has left.
-        assert worker._queued_unpack_limit(pool) + 1 >= a_windows
+        assert worker._loads.limit(pool) + 1 >= a_windows
         assert A_CHUNKS + B_CHUNKS > pool.usable("load")
         tokens = torch.randint(0, 150_000, ((A_CHUNKS + B_CHUNKS) * CHUNK,)).tolist()
         a_hashes = keys.chunk_hash_chain(tokens[: A_CHUNKS * CHUNK], CHUNK)
@@ -295,15 +269,8 @@ def test_queued_unpacks_land_before_readers_and_before_slot_reuse(
         a = _load("a", A_DESTINATION, a_hashes)
         worker._do_load_req(a)
         assert worker.get_finished().finished_loading == {a.load_operation}
-        queued = [done for _slots, done, _owner in worker._pending_unpacks()]
-        if mode == 1:  # reported once the device ran them
-            assert queued == []
-        elif layout == "m3":  # reported at enqueue: before the device ran them
-            assert len(queued) == a_windows
-            assert not any(done.query() for done in queued)
-        # The dense codec's block-id upload is a blocking copy on the forward
-        # stream: its unpacks are queued only once the stream has drained, so
-        # only the ordering below is checked for it.
+        # Reported once the device ran them.
+        assert not worker._loads.pending()
         # B's gets need A's slots back: they wait for A's unpacks.
         b = _load("b", B_DESTINATION, b_hashes)
         worker._do_load_req(b)

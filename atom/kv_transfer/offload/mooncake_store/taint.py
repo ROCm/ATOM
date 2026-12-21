@@ -17,7 +17,8 @@ object is hard-pinned, so eviction never takes it, carries a replica on every
 segment it can (a segment that unmounts takes its own objects with it, and the
 marker lives on in the others), and is created by the master alone, with no
 transfer, so it gets there while the fabric is stalled. Every worker looks for
-it at startup, before every get and after a load's last get
+it at startup, before every get (before a load's first get only with
+``ATOM_STORE_LOAD_PIPELINE=1``) and after a load's last get
 (``MooncakeStoreOffloadConnector``), and
 every scheduler lookup asks for it with the chunks (``_StoreLookup``); a
 process that has seen it never trusts that Store again, and one that cannot
