@@ -107,6 +107,12 @@ self.fc = ColumnParallelLinear(in_size, out_size, quant_config=quant_config)
 self.fc = ColumnParallelLinear(in_size, out_size, quant_config=quant_config, prefix=f"{prefix}.fc")
 ```
 
+**Weight cache and `load`** — With `ATOM_PRELOAD=1` a daemon shares the loaded weights with the servers, and `POST /model_weight/load` writes another checkpoint into them in place. The rules are in [docs/weight_contract.md](../../docs/weight_contract.md):
+- In `__init__`, make nothing from a Parameter: on a cache hit it is on the meta device.
+- Keep what loading makes on the model, and lay a weight out for its kernel (a shuffle) at loading: a server does not write a weight it was handed.
+- A copy a server makes of a weight after the load is made again, in the same memory, in the module's `post_load()`; its class then says `post_load_in_place = True`, and a test of the hook is yours to write.
+- A model that gets mono kernels follows ["Mono kernels and other readers of weights"](../../docs/weight_contract.md#mono-kernels-and-other-readers-of-weights) there, and until then keeps the refusals it has.
+
 ### 6. Adding MTP (Speculative Decoding) Support
 
 If the model has native MTP layers in its checkpoint:

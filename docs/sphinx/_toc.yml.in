@@ -35,6 +35,8 @@ subtrees:
         title: Forced acceptance length
       - file: weight_cache
         title: Weight cache
+      - file: weight_contract
+        title: Weight contract
       - file: scheduling_kv_cache_guide
         title: Scheduling and KV cache
       - file: distributed_guide
