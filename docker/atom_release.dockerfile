@@ -501,6 +501,9 @@ RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, arch=${PYTORCH
     # common.txt pins prometheus_client<=0.24.1, downgrading ATOM's required
     # >=0.25; restore ATOM's pin (lmcache only uses it for optional metrics).
     "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
+    # cufile-python (from common.txt) ships a top-level `tests` package that
+    # shadows ATOM's tests/.
+    rm -rf "$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/tests" && \
     "${VENV_PYTHON}" -c "import torch; \
       torch.cuda.is_available = lambda: True; \
       import lmcache, lmcache.cuda_ops; \
