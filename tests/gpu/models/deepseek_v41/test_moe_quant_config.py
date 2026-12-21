@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Model-owned MoE quantization, including engine online overrides."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -104,6 +105,8 @@ def test_fp4ptpc_refuses_an_unfused_shared_expert(
     def unfused(self, *args, **kwargs):
         record(self, *args, **kwargs)
         self._fuse_shared_into_routed = False
+        # an unfused layer has its own shared expert
+        self.shared_experts = SimpleNamespace(gate_up_proj=None)
 
     monkeypatch.setattr(V4MoE, "__init__", unfused)
     build_v41("offline")  # The native checkpoint's is its own module.
