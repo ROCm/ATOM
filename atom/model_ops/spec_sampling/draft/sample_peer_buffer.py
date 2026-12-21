@@ -136,14 +136,11 @@ def replicated_tokens(max_num_tokens: int) -> int:
 REPLICATED_LAUNCH_ARCHS = ("gfx950",)
 
 
-def _runtime_arch() -> str | None:
-    """The GPU this process runs on (None where it cannot tell)."""
-    try:
-        from aiter.jit.utils.chip_info import get_gfx_runtime
+def _runtime_arch() -> str:
+    """The GPU this process runs on."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        return get_gfx_runtime()
-    except Exception:  # noqa: BLE001
-        return None
+    return get_gfx_runtime()
 
 
 @functools.cache

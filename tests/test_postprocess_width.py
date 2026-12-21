@@ -681,19 +681,25 @@ def test_a_step_the_model_rejects_hands_nothing_out(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "lossless, all_greedy",
-    [(True, False), (False, False), (True, True)],
-    ids=["ratio-verified", "no-lossless-drafter", "all-greedy"],
+    "lossless, all_greedy, sharded",
+    [
+        (True, False, True),
+        (True, False, False),
+        (False, False, True),
+        (True, True, True),
+    ],
+    ids=["ratio-verified", "gathered-draft", "no-lossless-drafter", "all-greedy"],
 )
 def test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast(
-    monkeypatch, lossless, all_greedy
+    monkeypatch, lossless, all_greedy, sharded
 ):
     """Through postprocess, at TP 2 with a drafter: a drafted step the
     rejection sampler verifies by the probability ratio hands its own ids on
     (to the output and the drafter) with no TP broadcast, every rank having
     verified the same ids (`RejectionSampler.ids_agree`); a drafted step verified any
-    other way (no lossless drafter, or all greedy) still takes rank 0's."""
-    broadcasts = not (lossless and not all_greedy)
+    other way (no lossless drafter, or all greedy), or drafted over gathered
+    logits (no `DSparkLossless.ids_agree`), still takes rank 0's."""
+    broadcasts = not (lossless and not all_greedy and sharded)
     metadata = types.SimpleNamespace()
     monkeypatch.setattr(
         mod,
@@ -714,7 +720,9 @@ def test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast(
     bs, k = 2, 3
     runner = _runner({})
     runner._pp_last_async_out = False
-    runner.drafter = types.SimpleNamespace(lossless=object() if lossless else None)
+    runner.drafter = types.SimpleNamespace(
+        lossless=types.SimpleNamespace(ids_agree=sharded) if lossless else None
+    )
     verified = torch.arange(bs * (k + 1), dtype=torch.int32).view(bs, k + 1)
     asked = {}
 

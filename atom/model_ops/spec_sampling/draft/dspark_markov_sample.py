@@ -52,7 +52,8 @@ leading rows of each, so no call carves or allocates.
 `dspark_markov_sample_tp` is the same op over a TP-sharded LM head: each rank
 writes its shard's planes, and its blocks' heads and candidates go to each
 token's owner, the owner's q row back to every rank (a small batch's
-candidates to every rank, each sampling every token), inside the sampling's
+candidates to every rank, each sampling every token, up to
+`replicated_launch_cap` tokens: gfx950's default), inside the sampling's
 launch instead of the logits.
 A drafter runs either through `sample_position`.
 """
@@ -422,7 +423,8 @@ def sample_args(
     (``inputs`` this rank's planes and statistics): the same q and sampled
     ids on every rank. On one GPU one `q_select_and_sample` launch
     (`one_gpu_sample_args`); over TP ranks, ``across_ranks``
-    (`across_ranks_args`): a batch of at most `replicated_tokens` tokens
+    (`across_ranks_args`): a batch of at most `replicated_launch_cap`
+    tokens (`REPLICATED_MAX_TOKENS` on gfx950 by default, none elsewhere)
     sampled on every rank, each rank every token; a larger one each token
     on its owner rank."""
     if work.sample_peer_bases.numel() == 1:

@@ -224,8 +224,12 @@ class RejectionSampler(nn.Module):
         head all-gathers its vocab shards) and the q rows every rank stored
         alike (`dspark_markov_sample_tp`), with the same Philox step and noise
         streams, and the verify's kernels count in integers and sum floats in
-        a fixed order -- the reason the spec status is never broadcast."""
-        return RejectionSampler.verifies_by_ratio(all_greedy, lossless)
+        a fixed order -- the reason the spec status is never broadcast. Only
+        where the draft says its ranks agree (`DSparkLossless.ids_agree`: the
+        sharded op); a draft over gathered logits keeps the broadcast."""
+        return RejectionSampler.verifies_by_ratio(all_greedy, lossless) and bool(
+            lossless.ids_agree
+        )
 
     def verify(
         self,
