@@ -423,6 +423,24 @@ async fn a_followed_request_holds_its_prefix_only_once_prefilled() {
 }
 
 #[tokio::test]
+async fn a_hit_is_whole_blocks_of_the_configured_size() {
+    let workers = workers();
+    let tokens: Vec<u32> = (0..300).collect();
+    let info = prompt(&tokens);
+    // The engine reuses whole hash blocks: of 300 tokens, 288 at 16 a block and 256 at 128.
+    for (block_tokens, missed) in [(16, 12), (128, 44)] {
+        let policy = ShareCachePolicy::new(ShareCacheConfig {
+            block_tokens,
+            ..ShareCacheConfig::default()
+        });
+        let cold = (Some(0), "cold", Some(0.0), Some(300));
+        assert_eq!(decide(&policy, &workers, &info).await, cold);
+        let (worker, branch, _, miss) = decide(&policy, &workers, &info).await;
+        assert_eq!((worker, branch, miss), (Some(0), "hit", Some(missed)));
+    }
+}
+
+#[tokio::test]
 async fn a_request_nothing_follows_counts_as_prefilled() {
     let workers = workers();
     let policy = ShareCachePolicy::default();
