@@ -47,12 +47,23 @@ def _same(a, b):
 
 
 # Chunks across `hc_rows` (<= 2 rows), both `hc_combine_norm` kernels (below
-# and above 256 rows) and the tiled `hc_gated_mean`.
+# and above 256 rows) and the tiled `hc_gated_mean` (the Gluon up mix of 160+
+# rows is switched off here; tests/gpu/test_qwen4_exp_hc_up_gluon.py covers it).
 BOUNDS = [0, 2, 3, 200, 457, 1700, 3001]
 
 
+@pytest.fixture
+def no_gluon_up(monkeypatch):
+    from atom.model_ops.qwen4_exp import hyperconnection
+
+    monkeypatch.setenv("ATOM_QWEN4_EXP_HC_UP_GLUON", "0")
+    hyperconnection._up_gluon.cache_clear()
+    yield
+    hyperconnection._up_gluon.cache_clear()
+
+
 @pytest.mark.parametrize("combine", [False, True])
-def test_mix_fused_rows_writes_its_rows(monkeypatch, combine):
+def test_mix_fused_rows_writes_its_rows(monkeypatch, no_gluon_up, combine):
     hc = _hc(monkeypatch)
     t = BOUNDS[-1]
     streams = torch.randn(t, HC * HIDDEN, dtype=BF16, device="cuda")

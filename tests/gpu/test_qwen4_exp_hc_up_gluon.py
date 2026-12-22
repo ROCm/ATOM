@@ -77,15 +77,15 @@ def test_hc_mix_up_rejects_unsupported_operands():
     assert not hc_mix_up_fits(act[:, :288], w_up[:, :288].contiguous(), normed, HC)
 
 
-def _hc(monkeypatch):
+def _hc(monkeypatch, hidden=HIDDEN, lowrank=LOWRANK, dtype=BF16):
     from atom.model_ops import linear
     from atom.model_ops.qwen4_exp import hyperconnection
 
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
     torch.manual_seed(0)
-    hc = hyperconnection.Qwen4ExpHyperConnection(HIDDEN, HC, LOWRANK).to(
-        device="cuda", dtype=BF16
+    hc = hyperconnection.Qwen4ExpHyperConnection(hidden, HC, lowrank).to(
+        device="cuda", dtype=dtype
     )
     with torch.no_grad():
         hc.hc_norm.weight.normal_(0, 0.1)
@@ -154,3 +154,30 @@ def test_mix_fused_dispatch(monkeypatch, calls):
         streams[:rows], (block_out[:rows], raw_prev[:rows]), torch.float8_e4m3fn
     )
     assert quantized is None  # the consumer GEMM quantizes the BF16 mix
+
+
+@pytest.mark.parametrize(
+    "hidden,lowrank,dtype",
+    [(HIDDEN, LOWRANK, torch.float16), (2048, 256, BF16)],
+    ids=["fp16", "2048x256"],
+)
+def test_mix_fused_keeps_two_launches_off_the_tested_geometry(
+    monkeypatch, calls, hidden, lowrank, dtype
+):
+    """With the switch on, mixes of `HC_UP_GLUON_ROWS_MIN`+ rows whose operands
+    `hc_mix_up_fits` rejects (another dtype or geometry) keep `tgemm.mm` +
+    `hc_gated_mean`, bit for bit as with the switch off."""
+    from atom.model_ops.qwen4_exp.hyperconnection import HC_UP_GLUON_ROWS_MIN
+
+    hc = _hc(monkeypatch, hidden=hidden, lowrank=lowrank, dtype=dtype)
+    rows = HC_UP_GLUON_ROWS_MIN + 40
+    streams = torch.randn(rows, HC * hidden, dtype=dtype, device="cuda")
+    block_out = torch.randn(rows, hidden, dtype=dtype, device="cuda")
+    raw_prev = torch.randn(rows, HC, dtype=dtype, device="cuda")
+    _switch(monkeypatch, False)
+    want, (want_h, want_raw) = hc.mix_fused(streams, (block_out, raw_prev))
+    _switch(monkeypatch, True)
+    got, (h, raw) = hc.mix_fused(streams, (block_out, raw_prev))
+    assert not calls
+    assert torch.equal(got, want)
+    assert torch.equal(h, want_h) and torch.equal(raw, want_raw)
