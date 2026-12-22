@@ -425,6 +425,9 @@ async fn untrusted_models_and_prompts_without_tokens_place_as_dp_session_does() 
         place(&policy, &ranks, &child, &prompt(6, 9_000)).await,
         (0, "inherit")
     );
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let content = by_content();
     let info = SelectWorkerInfo {
         headers: Some(&parent),
@@ -432,7 +435,12 @@ async fn untrusted_models_and_prompts_without_tokens_place_as_dp_session_does() 
     };
     let (selected, decision) = content.select_with_decision(&ranks, &info).await;
     assert_eq!((selected, decision.branch), (Some(0), "new"));
-    assert_eq!(decision.estimated_hit_ratio, None);
+    // Without the prompt's tokens the model decides nothing.
+    let rendered = metrics.render();
+    assert!(
+        !rendered.contains("mesh_decode_cache_prompt_tokens_total"),
+        "{rendered}"
+    );
 }
 
 #[tokio::test]
