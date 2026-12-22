@@ -136,6 +136,33 @@ def _e8m0_moe(t, spec):
     _moe_units(t, spec, e, spec.shape[0] // e, spec.shape[1] * 32, "scales")
 
 
+@layout("aiter.fp8blk.moe")
+def _fp8blk_moe(t, spec):
+    """ATOM's block-FP8 experts (``Fp8MoEMethod`` per_1x128, shuffled by aiter's ``shuffle_weight(layout=(16, 16))``,
+    ``is_shuffled``): [E, N, K] E4M3, N and K multiples of 128. The shuffle is a permutation within 16 x 32 tiles, so
+    the bytes alone do not tell it; the attribute does (``WeightSpec.attrs``)."""
+    if t.dim() != 3 or t.shape[1] % 128 or t.shape[2] % 128:
+        raise LayoutError(
+            f"{spec.arg}: {spec.layout} is [E, N, K] with N and K multiples of 128, got {tuple(t.shape)}"
+        )
+
+
+@layout("f32.blk.moe")
+def _f32_blk_moe(t, spec):
+    """The block-FP8 experts' scales [E, N / 128, K / 128] fp32 (row-major): the first and last experts' are finite
+    and positive (a scale of 0 or garbage means the layout is not this one)."""
+    if t.dim() != 3:
+        raise LayoutError(
+            f"{spec.arg}: {spec.layout} is [E, N / 128, K / 128], got {tuple(t.shape)}"
+        )
+    for x in sorted({0, t.shape[0] - 1}):
+        s = t[x]
+        if not bool(torch.isfinite(s).all() & (s > 0).all()):
+            raise LayoutError(
+                f"{spec.arg}: expert {x}'s block scales are not all finite and positive"
+            )
+
+
 def _moe_units(t, spec, e, n_stored, k_stored, what):
     """The used units of the first and the last expert hold data, the padding is zero."""
     from atom.models.qwen38.mono.kernels.weights import aiter_moe
