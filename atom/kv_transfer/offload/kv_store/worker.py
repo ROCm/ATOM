@@ -167,6 +167,9 @@ _SAVE_PROFILE_LINE = (
 _DEFER_UNPACK_MAX_FRAC = envs.ATOM_STORE_DEFER_UNPACK_MAX_FRAC
 # Poll period of a load waiting for deferred windows' events.
 _DEFER_UNPACK_POLL_S = 0.002
+# Poll period of a pipelined load short of slots with no queued unpack of its
+# own, between looks at every load thread's (`_acquire_queued_load_slots`).
+_QUEUED_UNPACK_POLL_S = 0.002
 # With OFFLOAD_PROFILE (or the deferred unpack): time every Nth in-place unpack
 # kernel on the GPU with a pair of timing events; 0 times none.
 _UNPACK_GPU_TIMING_EVERY = envs.ATOM_STORE_UNPACK_GPU_TIMING_EVERY
@@ -646,8 +649,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 "ATOM_STORE_LOAD_PIPELINE and ATOM_STORE_DEFER_UNPACK cannot be "
                 "set together"
             )
-        # Every load thread's queued unpacks, for `close` to settle.
+        # Every load thread's queued unpacks, for `close` to settle and for a
+        # thread short of slots to return those that ran
+        # (`_release_ran_unpacks`). The lock guards every change to any of
+        # those queues: their own thread's and another's alike.
         self._all_pending_unpacks: list[deque] = []
+        self._pending_unpacks_lock = threading.Lock()
         if self._sender is not None:  # the serial path keeps `_do_save_req` as is
             self._do_save_req = self._do_save_pipelined
         # ATOM_STORE_STRIDED_PACK: saves into padded slots pack where they lie
@@ -2122,8 +2129,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             block_ids=req.block_ids,
                         )
             except BaseException:
-                self._settle_unpacks(pool, 0)
-                self._release_once_device_idle(pool, slots)
+                try:
+                    self._settle_unpacks(pool, 0)
+                finally:
+                    # Whatever the queued ones did: this window's slots are
+                    # released once the device is idle, or quarantined.
+                    self._release_once_device_idle(pool, slots)
                 raise
             unpack_ms += (time.perf_counter() - t_unpack0) * 1000
             if deferred:
@@ -2137,7 +2148,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             else:
                 # Queued on the forward's stream; the slots return once its
                 # last run did.
-                self._pending_unpacks().append((slots, *ticket))
+                pending = self._pending_unpacks()
+                with self._pending_unpacks_lock:
+                    pending.append((slots, *ticket))
             loaded_chunks += len(window)
         if self._load_pipeline == 1 or failure is not None:
             # Reported once the device ran every unpack. With 2 the load is
@@ -2374,9 +2387,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Unpacks one load thread may leave queued while it gets its next
         window: the windows of its share of the load region's usable slots,
         less the one it acquires; 0 when not pipelined. Mode 2 keeps to it
-        (`_do_load_req`): its queued slots outlive the load, and only its
-        thread returns them, at its next load, so an idle thread then holds
-        no more than its share and another never waits on its slots."""
+        (`_do_load_req`): its queued slots outlive the load, so an idle
+        thread holds no more than its share. They come back at its next load,
+        or sooner, once they ran, through another thread short of slots
+        (`_release_ran_unpacks`): a quarantine can shrink the region below
+        what idle threads hold."""
         if not self._load_pipeline:
             return 0
         window = pool.window("load", self.load_workers)
@@ -2387,14 +2402,18 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self, pool: TransferSlotPool, n: int
     ) -> tuple[list[Slot], float]:
         """``n`` load slots for a pipelined load, and the milliseconds spent
-        waiting for its queued unpacks.
+        waiting for them: for queued unpacks, and for the pool.
 
         The stream is waited for only when the region has no ``n`` slots
         free: then for this thread's oldest queued unpack, whose slots come
         back once it ran, and again until the window fits. It never waits on
-        the pool while its own queued unpacks hold slots, which only this
-        thread returns; with none queued it waits for the pool, whose other
-        holders return theirs as the device runs their unpacks.
+        the pool while its own queued unpacks hold slots. With none of its own
+        queued, the slots are held by other threads' windows, which come back
+        as those loads go on, and by their queued unpacks: an idle thread's
+        (mode 2 leaves its share queued after a load) would come back only at
+        its next load, so it never parks on the pool either: it returns every
+        thread's unpacks that ran, tries, and waits a poll period (or for a
+        release) before it looks again.
         """
         pending = self._pending_unpacks()
         waited = 0.0
@@ -2403,7 +2422,41 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             if slots is not None:
                 return slots, waited
             waited += self._settle_unpacks(pool, len(pending) - 1)
-        return pool.acquire("load", n), waited
+        t0 = time.perf_counter()
+        tried = None  # the release mark of the last failed try
+        while True:
+            self._release_ran_unpacks(pool)
+            mark = pool.releases
+            # A try sorts the free slots: only again once something changed.
+            if tried != mark:
+                slots = pool.try_acquire("load", n)
+                if slots is not None:
+                    return slots, waited + (time.perf_counter() - t0) * 1000
+                tried = mark
+            pool.wait_for_release(_QUEUED_UNPACK_POLL_S, since=mark)
+
+    def _release_ran_unpacks(self, pool: TransferSlotPool) -> int:
+        """Return the slots of every load thread's queued unpacks the device
+        ran, each queue's oldest first, without waiting; how many returned.
+        An unpack that cannot be asked is left to its own thread, whose wait
+        quarantines its slots (`_settle_unpacks`)."""
+        with self._stats_lock:
+            queues = list(self._all_pending_unpacks)
+        ran = []
+        with self._pending_unpacks_lock:
+            for pending in queues:
+                try:
+                    while pending and pending[0][1].query():
+                        ran.append(pending.popleft())
+                except Exception:  # its thread's wait reports it
+                    logger.debug(
+                        "%s: a queued unpack could not be asked; left to its thread",
+                        self.LABEL,
+                        exc_info=True,
+                    )
+        for slots, _done, _owner in ran:
+            pool.release(slots)
+        return len(ran)
 
     def _pending_unpacks(self) -> deque:
         """This load thread's queued unpacks: ``(slots, event, owner)``, oldest first."""
@@ -2422,24 +2475,40 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
         An event that cannot be waited on leaves its slots quarantined. The
         wait is a host wait (`_wait_on_host`), polled under
-        ATOM_HOST_WAIT_POLL_US like the fenced unpack's.
+        ATOM_HOST_WAIT_POLL_US like the fenced unpack's. Another thread may
+        return an unpack of ``pending`` that ran meanwhile
+        (`_release_ran_unpacks`): each one is taken off under the lock, by
+        whichever thread finds it first.
         """
         pending = self._pending_unpacks() if pending is None else pending
+        lock = self._pending_unpacks_lock
         waited = 0.0
-        while pending:
-            slots, done, _owner = pending[0]
-            if len(pending) <= keep and not done.query():
+        while True:
+            with lock:
+                if not pending:
+                    break
+                entry = pending[0]
+                beyond = len(pending) > keep
+            slots, done, _owner = entry
+            if not beyond and not done.query():
                 break
             t0 = time.perf_counter()
             try:
                 _wait_on_host(done)
             except Exception:  # the slots stay out of use
                 logger.exception("%s: a queued unpack did not fence", self.LABEL)
+                unfenced = True
+            else:
+                unfenced = False
+            waited += (time.perf_counter() - t0) * 1000
+            with lock:
+                if not pending or pending[0] is not entry:
+                    continue  # another thread found it ran and returned it
+                pending.popleft()
+            if unfenced:
                 pool.quarantine(slots, reason="a queued unpack did not fence")
             else:
                 pool.release(slots)
-            waited += (time.perf_counter() - t0) * 1000
-            pending.popleft()
         return waited
 
     # -- the deferred unpack (`ATOM_STORE_DEFER_UNPACK`) ----------------------

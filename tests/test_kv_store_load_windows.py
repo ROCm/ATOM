@@ -585,6 +585,157 @@ def test_a_pipelined_load_never_waits_on_the_pool_while_its_unpacks_hold_slots(
     pool.release(held)
 
 
+def _unique_load(req_id, chunks, blocks):
+    """A load of ``chunks`` chunks into ``blocks``, under chunk hashes no other
+    load of the test shares."""
+    load = offload._load_req(req_id, hbm=8, lmc=8 * chunks, block_ids=blocks)
+    load.chunk_hashes = offload._hashes(8 * chunks, offset=100000 * req_id)
+    return load
+
+
+def _an_idle_thread_holds_its_share(cluster, make_in_place_worker, monkeypatch):
+    """Mode 2, two load threads, 8 slots (window 2, share 4): thread B's load
+    leaves its share queued (two windows), then B idles. Every free slot is
+    quarantined, as raising gets do: what A needs is B's queued unpacks'."""
+    monkeypatch.setenv("OFFLOAD_LOAD_WORKERS", "2")
+    worker, _gpu, codec, device = _worker(
+        make_in_place_worker,
+        monkeypatch,
+        "reported_at_enqueue",
+        padded=False,
+        load_slots=8,
+    )
+    pool = worker._pool
+    assert pool.window("load", 2) == 2 and worker._queued_unpack_limit(pool) == 1
+    load_b = _unique_load(7001, 9, list(range(100, 118)))
+    objects_b = _store_chunks(cluster, load_b, range(1, 9), worker._chunk_bytes)
+    thread_b = threading.Thread(target=worker._do_load_req, args=(load_b,), daemon=True)
+    thread_b.start()
+    thread_b.join(5)
+    held_by_b = [slots for queue in worker._all_pending_unpacks for slots, *_ in queue]
+    assert sum(map(len, held_by_b)) == 4
+    free = pool.try_acquire("load", len(pool._free["load"]))
+    pool.quarantine(free, reason="two raising gets")
+    assert pool.usable("load") == 4 and not pool._free["load"]
+    load_a = _unique_load(7002, 3, list(range(200, 206)))
+    objects_a = _store_chunks(cluster, load_a, range(1, 3), worker._chunk_bytes)
+    return worker, codec, device, (load_a, objects_a), (load_b, objects_b)
+
+
+def test_a_load_short_of_slots_returns_an_idle_threads_unpacks_that_ran(
+    cluster, make_in_place_worker, monkeypatch
+):
+    """Before, A parked on the pool for good: only B's next load (or close)
+    returned B's queued slots, though their unpacks had run."""
+    worker, codec, device, (load_a, objects_a), (load_b, objects_b) = (
+        _an_idle_thread_holds_its_share(cluster, make_in_place_worker, monkeypatch)
+    )
+    device.run()  # B's unpacks ran: nothing reads their slots any more
+    thread_a = threading.Thread(target=worker._do_load_req, args=(load_a,), daemon=True)
+    thread_a.start()
+    thread_a.join(5)
+    assert not thread_a.is_alive(), "A waited for slots only B's next load returns"
+    assert worker.get_finished().finished_loading == {
+        load_a.load_operation,
+        load_b.load_operation,
+    }
+    device.run()
+    _assert_loaded(codec, load_a, objects_a)
+    _assert_loaded(codec, load_b, objects_b)
+    assert device.reused == []
+
+
+def test_a_load_short_of_slots_waits_for_an_idle_threads_unpacks_to_run(
+    cluster, make_in_place_worker, monkeypatch
+):
+    """B's queued unpacks have not run yet: A waits for the device, without
+    taking a slot they still read, and goes on once they ran."""
+    worker, codec, device, (load_a, objects_a), (load_b, objects_b) = (
+        _an_idle_thread_holds_its_share(cluster, make_in_place_worker, monkeypatch)
+    )
+    thread_a = threading.Thread(target=worker._do_load_req, args=(load_a,), daemon=True)
+    thread_a.start()
+    thread_a.join(0.2)
+    assert thread_a.is_alive()  # nothing ran: no slot to take
+    device.run()
+    thread_a.join(5)
+    assert not thread_a.is_alive()
+    assert worker.get_finished().finished_loading == {
+        load_a.load_operation,
+        load_b.load_operation,
+    }
+    device.run()
+    _assert_loaded(codec, load_a, objects_a)
+    _assert_loaded(codec, load_b, objects_b)
+    assert device.reused == []
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("mode", ["pipelined", "reported_at_enqueue", "deferred"])
+def test_two_load_threads_with_gets_that_raise_never_hang(
+    cluster, make_in_place_worker, monkeypatch, mode, seed
+):
+    """Two threads of loads with their own chunks and blocks; some gets raise
+    and quarantine their window's slots, shrinking the region under queued
+    unpacks. Every load ends in one terminal, none hangs, every slot comes
+    back or stays quarantined, and the loads that succeed hold their bytes."""
+    monkeypatch.setenv("OFFLOAD_LOAD_WORKERS", "2")
+    rng = random.Random(seed)
+    lock = threading.Lock()
+    worker, _gpu, codec, device = _worker(
+        make_in_place_worker, monkeypatch, mode, padded=False, load_slots=24
+    )
+    device.auto = True
+    get = worker._get_chunks
+
+    def flaky(client, keys, slots):
+        with lock:
+            roll = rng.random()
+        if roll < 0.08:
+            raise RuntimeError("a get raised")
+        return get(client, keys, slots)
+
+    monkeypatch.setattr(worker, "_get_chunks", flaky)
+    loads = []
+    for n in range(14):
+        chunks = rng.randrange(2, 20)
+        blocks = rng.sample(range(10000 * n, 10000 * (n + 1)), 2 * chunks)
+        load = _unique_load(1 + n + 100 * seed, chunks, blocks)
+        objects = _store_chunks(
+            cluster, load, range(1, chunks), worker._chunk_bytes, seed=n
+        )
+        loads.append((load, objects))
+
+    def run(mine):
+        for load, _objects in mine:
+            worker._guard("load", worker._do_load_req, load)
+
+    threads = [
+        threading.Thread(target=run, args=(loads[i::2],), daemon=True) for i in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+    assert not any(thread.is_alive() for thread in threads), "a load hung"
+    assert device.reused == []
+    out = worker.get_finished()
+    ops = {load.load_operation for load, _objects in loads}
+    assert out.finished_loading | out.failed_loading == ops
+    assert not out.finished_loading & out.failed_loading
+    device.auto = False
+    device.run()
+    for load, objects in loads:
+        if load.load_operation in out.finished_loading:
+            _assert_loaded(codec, load, objects)
+    if mode == "deferred":
+        worker._reap_deferred()
+    for queue in worker._all_pending_unpacks:
+        worker._settle_unpacks(worker._pool, 0, queue)
+    pool = worker._pool
+    assert len(pool._free["load"]) + pool.quarantined("load") == 24
+
+
 # --- the old staging copy as the reference -----------------------------------------
 
 
