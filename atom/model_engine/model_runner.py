@@ -1443,6 +1443,24 @@ class ModelRunner:
         setups that share the GPU with another process."""
         return 0
 
+    def _transient_workspace_bytes(self) -> int:
+        """The largest `transient_workspace_bytes(max_rows, max_seq_len)` a
+        module of the model reports: scratch it allocates and frees within
+        one forward, up to sizes the warmup forwards need not reach. Layers
+        run one at a time, so the largest one counts, not the sum."""
+        modules = getattr(self.model, "modules", None)
+        if modules is None:
+            return 0
+        config = self.config
+        largest = 0
+        for module in modules():
+            fn = getattr(module, "transient_workspace_bytes", None)
+            if callable(fn):
+                largest = max(
+                    largest, fn(config.max_num_batched_tokens, config.max_model_len)
+                )
+        return largest
+
     def _setup_device_and_distributed(self, rank: int, config: Config):
         self.device = init_model_env(config, rank)
 
@@ -2621,6 +2639,15 @@ class ModelRunner:
         # Physical clamp: never exceed what's actually free on the GPU.
         # Subclasses may reserve extra headroom (override point).
         extra_reserve = self._kv_budget_extra_reserve(total)
+        # Scratch a layer allocates and frees inside a forward at sizes warmup
+        # does not reach (the QSA indexer's logits at a long context).
+        transient = self._transient_workspace_bytes()
+        if transient:
+            logger.info(
+                "Reserving %.2fGB for transient layer workspace",
+                transient / (1 << 30),
+            )
+        extra_reserve += transient
         available_for_kv_budget -= extra_reserve
         # GPU buffers the KV connector allocates after the KV cache is sized.
         connector_bytes = KVConnectorFactory.kv_budget_reserve_bytes(config)
@@ -2641,6 +2668,7 @@ class ModelRunner:
         )
         # `free` is agreed above, so every rank raises here or none does.
         free_for_kv = KVConnectorFactory.connector_headroom(free, connector_bytes)
+        free_for_kv = max(free_for_kv - transient, 0)
         available_for_kv = min(available_for_kv_budget, free_for_kv)
 
         torch.set_default_device(None)

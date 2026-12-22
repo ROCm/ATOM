@@ -1705,9 +1705,24 @@ def _stacked_decode_tiles(key_fmt: int) -> tuple[int, int, int, int | None]:
     return _STACKED_DECODE_TILES[key_fmt]
 
 
-# Cap on the FP32 logits buffer; scoring is chunked over query rows to respect
-# it, because `columns` grows with the paged-cache capacity.
-DEFAULT_LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
+# Cap on the FP32 logits buffer (ATOM_QSA_LOGITS_WORKSPACE_MB); scoring is
+# chunked over query rows to respect it, because `columns` grows with the
+# paged-cache capacity. The buffer is a transient allocation of one selection
+# call; `ModelRunner` holds `logits_workspace_reserve` of it back from the KV
+# cache budget, since warmup's prompts reach a fraction of it.
+DEFAULT_LOGITS_WORKSPACE_BYTES = envs.ATOM_QSA_LOGITS_WORKSPACE_MB * 1024 * 1024
+
+
+def logits_workspace_reserve(
+    max_rows: int, max_seq_len: int, compress_ratio: int
+) -> int:
+    """Most bytes one selection call's FP32 logits buffer takes: at most
+    ``max_rows`` query rows of `qsa_selection_widths`' scored columns at
+    ``max_seq_len``, within `DEFAULT_LOGITS_WORKSPACE_BYTES`."""
+    reachable = -(-max(int(max_seq_len), 1) // compress_ratio)
+    columns = 1 << (reachable - 1).bit_length()
+    return min(DEFAULT_LOGITS_WORKSPACE_BYTES, max(int(max_rows), 1) * columns * 4)
+
 
 _SCORING_BLOCK_N = 32
 _SCORING_COLUMN_PROGRAMS = 64

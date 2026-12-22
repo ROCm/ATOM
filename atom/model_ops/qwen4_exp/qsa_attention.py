@@ -58,6 +58,7 @@ from atom.model_ops.qwen4_exp.ops.gated import (
     sigmoid_mul_quant,
 )
 from atom.model_ops.qwen4_exp.ops.qsa import (
+    logits_workspace_reserve,
     qsa_apply_mrope,
     qsa_cache_row_layout,
     qsa_compress_groups,
@@ -384,6 +385,11 @@ class Qwen4ExpIndexer(nn.Module):
             q.view(-1, self.index_n_heads, self.index_head_dim),
         )
         return q, token_k.reshape(-1, 1, self.index_head_dim)
+
+    def transient_workspace_bytes(self, max_rows: int, max_seq_len: int) -> int:
+        """The selection's FP32 logits buffer at most (`ModelRunner` keeps it
+        out of the KV cache budget)."""
+        return logits_workspace_reserve(max_rows, max_seq_len, self.compress_ratio)
 
     def normalize_compressed_keys(
         self,
