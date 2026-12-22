@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import types
+from concurrent.futures import Future
 from unittest import mock
 
 import pytest
@@ -2028,19 +2029,33 @@ def _launch(runner):
     runner.launch(torch.zeros(6, dtype=torch.int32), context, batch=None)
 
 
+class _EndsFuture(contextlib.AbstractContextManager):
+    """Ends ``future`` with what the block raised, or None."""
+
+    def __init__(self, future):
+        self.future = future
+
+    def __exit__(self, kind, raised, traceback):
+        if raised is None:
+            self.future.set_result(None)
+        else:
+            self.future.set_exception(raised)
+        return True  # the future holds it
+
+
 def _in_thread(call, *args):
-    """``call(*args)`` started on its own thread; the list receives what it raised."""
-    raised = []
+    """``call(*args)`` started on its own daemon thread (a hung call never holds
+    the process back, as an executor's worker would); the future ends with what
+    it raised."""
+    future = Future()
 
     def run():
-        try:
+        with _EndsFuture(future):
             call(*args)
-        except BaseException as ex:  # noqa: BLE001 - handed to the test
-            raised.append(ex)
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    return thread, raised
+    return thread, future
 
 
 def test_a_launch_woken_by_the_watch_threads_stop_issues_nothing_and_waits(
@@ -2062,15 +2077,15 @@ def test_a_launch_woken_by_the_watch_threads_stop_issues_nothing_and_waits(
         assert stream.draining.wait(5)  # the watch thread's drain has begun
 
     runner.verify_ready.synchronize = wait_for_the_previous_launch
-    main, raised = _in_thread(_launch, runner)
+    main, launched = _in_thread(_launch, runner)
     main.join(0.3)
-    assert main.is_alive() and not raised  # behind the first drain
+    assert main.is_alive() and not launched.done()  # behind the first drain
     assert stream.issued == []
     stream.idle.set()
     main.join(5)
     watch[0][0].join(5)
-    assert not main.is_alive() and not watch[0][1]
-    assert "nothing more is launched" in str(raised[0])
+    assert not main.is_alive() and watch[0][1].exception(0) is None
+    assert "nothing more is launched" in str(launched.exception(0))
     assert stream.issued == [] and stream.drains == [0, 0]
 
 
@@ -2084,9 +2099,9 @@ def test_a_stop_during_a_launch_is_drained_again_behind_what_it_queued(
     runner = _stoppable_runner(runner_mod, monkeypatch, stream)
 
     def issue(rows, part, fn, args):
-        watch, raised = _in_thread(runner._stop_run, "watch")
+        watch, stopped = _in_thread(runner._stop_run, "watch")
         watch.join(5)
-        assert not watch.is_alive() and not raised
+        assert not watch.is_alive() and stopped.exception(0) is None
         stream.issued.append(fn)
         runner._stop_host[0] = 1  # the STOP the readout then sees
 
@@ -2120,9 +2135,9 @@ def test_a_stop_from_inside_its_own_stop_returns(runner_mod, monkeypatch):
         return [0] * 18
 
     monkeypatch.setattr(runner_mod, "_stop_area_live", read)
-    thread, raised = _in_thread(runner._stop_run, "test")
+    thread, stopped = _in_thread(runner._stop_run, "test")
     thread.join(5)
-    assert not thread.is_alive() and not raised
+    assert not thread.is_alive() and stopped.exception(0) is None
     assert stream.drains == [0]
 
 
