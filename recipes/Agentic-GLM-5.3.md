@@ -20,14 +20,12 @@ otherwise:
 
 - `amd/GLM-5.3-Quark-MXFP4-AttnFP8` (attention weights are block FP8 as shipped;
   no online re-quantization)
-- parallelism per point: TP8 on 8x MI355X (`gfx950`) for C1, C2 and C4; TP8
-  plus decode context parallel 8 (DCP8) for C16 to C64; C8 is not decided yet
-  (TP8 with mono or TP8 + DCP8, set by a same-node A/B); the optional C8 TP4
-  point runs on four GPUs without plugin_poc
+- parallelism per point: TP8 on 8x MI355X (`gfx950`) for C1 to C8; TP8 plus
+  decode context parallel 8 (DCP8) for C16 to C64; the optional C8 TP4 point
+  runs on four GPUs without plugin_poc
 - FP8 KV cache, FP4 index cache, 64-token blocks, native prefix caching
 - MTP with three draft tokens, forced acceptance length 2.94 (the InferenceX
-  golden AL for GLM-5.3 at depth 3) for performance runs; the DCP8 points may
-  move to five draft tokens (section 2)
+  golden AL for GLM-5.3 at depth 3) for performance runs, at every point
 - the AgentX workload: public dataset `semianalysis_cc_traces_weka_062126`,
   3,600 s per point
 - the SGLang reference numbers in section 5 are its FP4 submissions, except at
@@ -38,8 +36,8 @@ otherwise:
 | Point | plugin_poc recipe | What it serves | `ATOM_MONO_ENABLE` |
 |---|---|---|---|
 | C1 | `recipes/glm53/tp8-c1` | GLM mono decode for every MoE layer and the MTP draft layer (block-FP8 attention read as stored), plus AITER's adaptive top-k for the DSA indexer decode | `1` |
-| C2, C4 (and C8 if the A/B picks TP8 with mono; not decided yet) | `recipes/glm53/tp8-c2` | the same as C1 for the steps with one or two requests; steps with more requests run ATOM's own decode | `1` |
-| C16, C24, C32, C48, C64 (and C8 if the A/B picks DCP8; not decided yet) | `recipes/glm53/tp8-c24` | the adaptive top-k only; mono is off because it does not serve decode context parallel | `0` |
+| C2, C4, C8 | `recipes/glm53/tp8-c2` | the same as C1 for the steps with one or two requests; steps with more requests run ATOM's own decode | `1` |
+| C16, C24, C32, C48, C64 | `recipes/glm53/tp8-c24` | the adaptive top-k only; mono is off because it does not serve decode context parallel | `0` |
 | C8 TP4 (optional) | none: plugin_poc is not loaded (`ATOM_EXTENSIONS` unset) | nothing; ATOM main alone | `0` |
 
 A plugin_poc recipe name names a deployment, not a concurrency: `tp8-c2` is
@@ -103,7 +101,7 @@ Start a fresh server for each concurrency point.
 | C1 | TP8 | 1 | `[1]` | 0.95 | on |
 | C2 | TP8 | 4 | `[1,2,4]` | 0.95 | on |
 | C4 | TP8 | 8 | `[1,2,4,8]` | 0.95 | on |
-| C8 | not decided yet: TP8 or TP8 + DCP8 | 16 | `[1,2,4,8,12,16]` | 0.95 (TP8) or 0.90 (DCP8) | on (TP8) or off (DCP8) |
+| C8 | TP8 | 16 | `[1,2,4,8,12,16]` | 0.95 | on |
 | C16 | TP8 + DCP8 | 32 | `[1,2,4,8,12,...,32]` (step 4) | 0.90 | off |
 | C24 | TP8 + DCP8 | 48 | `[1,2,4,8,12,...,48]` (step 4) | 0.90 | off |
 | C32 | TP8 + DCP8 | 64 | `[1,2,4,8,12,...,64]` (step 4) | 0.90 | off |
@@ -116,8 +114,10 @@ Start a fresh server for each concurrency point.
 Shared by all points: `--kv_cache_dtype fp8 --index_cache_dtype fp4
 --block-size 64 --enable_prefix_caching --max-num-batched-tokens 16384
 --method mtp --num-speculative-tokens 3 --spec-decode-acceptance-length 2.94`.
-Not decided yet: the DCP8 points may move to five draft tokens (forced AL
-3.48) if the C16 A/B picks it.
+C8 runs TP8 with mono rather than TP8 + DCP8, and the DCP8 points keep three
+draft tokens rather than five. Both were set by same-node A/Bs at C8 and C16
+(900 s each; the numbers are in the pull request); C32 to C64 follow the C16
+result without their own A/B.
 
 The DCP8 points run at memory utilization 0.90, not 0.95: at 0.95, 4 of 7
 hour-long C24 runs stalled or ran out of memory in the indexer top-k
@@ -153,10 +153,8 @@ case "${TP}:${CONC}" in
     CUDAGRAPH_CAPTURE_SIZES='[1,2,4,8]'; GPU_MEM_UTIL=0.95
     ;;
   8:8)
-    # Not decided yet: TP8 with mono (tp8-c2, 0.95, no DCP) or TP8 + DCP8 (below), set by a same-node A/B.
-    RECIPE=tp8-c24; ATOM_MONO_ENABLE=0; MAX_NUM_SEQS=16
-    CUDAGRAPH_CAPTURE_SIZES='[1,2,4,8,12,16]'; GPU_MEM_UTIL=0.90
-    DCP_SIZE=8
+    RECIPE=tp8-c2; ATOM_MONO_ENABLE=1; MAX_NUM_SEQS=16
+    CUDAGRAPH_CAPTURE_SIZES='[1,2,4,8,12,16]'; GPU_MEM_UTIL=0.95
     ;;
   8:16)
     RECIPE=tp8-c24; ATOM_MONO_ENABLE=0; MAX_NUM_SEQS=32
@@ -233,7 +231,7 @@ Check the server log before using a number:
 - every TP8 point: one `extensions: loaded plugin_poc` line per TP rank (8).
   Without them the server ran ATOM alone, with no error. The optional TP4 point
   has none (plugin_poc is not loaded there on purpose).
-- C1, C2 and C4 (and C8 if it runs with mono): `glm53-mono: GLM mono decode
+- C1, C2, C4 and C8: `glm53-mono: GLM mono decode
   installed` on each rank and a `GLM-5.2 MonoKernel on: atom::glm53_mono_...`
   line, with no `MonoKernel off` or `fallback` line. A line naming
   `atom::glm5_mono_` means ATOM's own mono served, not the plugin's.
@@ -246,8 +244,6 @@ Check the server log before using a number:
 draft and the target verification still run. 2.94 is depth 3 of the InferenceX
 golden AL file `glm-5.3-nvfp4__mtp__native__default-default.yaml`. This mode is
 **performance-only**: remove the flag for GSM8K or any other accuracy run.
-If the DCP8 points move to five draft tokens, their forced AL is 3.48,
-depth 5 of the same file.
 
 ## 3. Run the AgentX Benchmark
 
@@ -256,7 +252,7 @@ The numbers below were taken with the InferenceX AgentX client
 above. Set `TP` and `DCP_SIZE` as for the server point (`DCP_SIZE=8` at the
 DCP8 points, `TP=4` at the TP4 point); the client records them in the result
 file, and they are part of the output directory and result file name, so the
-two C8 deployments and the TP4 C8 point do not overwrite each other.
+TP8 and TP4 C8 points do not overwrite each other.
 
 ```bash
 export CONC=${CONC:-1}
@@ -339,12 +335,12 @@ and log expectations have not been checked by a measured run.
 | C1 | TP8, mono, MTP3 | 391.96 | 176.55 | 3,021 | 463.66 (TP8) | -15.5% | 369.56 (TP8) |
 | C2 | TP8, mono, MTP3 | 309.87 | 174.26 | 3,131 | 354.15 (TP8) | -12.5% | 339.42 (TP8) |
 | C4 | TP8, mono, MTP3 | not measured yet (to be run) | not measured yet | not measured yet | 285.79 (TP8) | - | 306.34 (TP8) |
-| C8 | TP8 with mono or TP8 + DCP8 (A/B to decide), MTP3 | not measured yet (to be run) | not measured yet | not measured yet | 118.88 (TP4) | - | 174.54 (TP4) |
-| C16 | TP8 + DCP8, MTP3 or MTP5 (A/B to decide) | not measured yet (to be run) | not measured yet | not measured yet | 59.14 (TP4) | - | 81.44 (TP4 + DCP4) |
+| C8 | TP8, mono, MTP3 | not measured yet (to be run) | not measured yet | not measured yet | 118.88 (TP4) | - | 174.54 (TP4) |
+| C16 | TP8 + DCP8, MTP3 | not measured yet (to be run) | not measured yet | not measured yet | 59.14 (TP4) | - | 81.44 (TP4 + DCP4) |
 | C24 | TP8 + DCP8, MTP3 | 73.76 | 58.93 | 17,656 | 40.60 (TP8 + DCP4, FP8, 2026-12-01) | +81.7% | 59.62 (TP4 + DCP4) |
-| C32 | TP8 + DCP8, MTP3 or MTP5 (A/B to decide) | not measured yet (to be run) | not measured yet | not measured yet | - | - | 47.31 (TP4 + DCP4) |
-| C48 | TP8 + DCP8, MTP3 or MTP5 (A/B to decide) | not measured yet (to be run) | not measured yet | not measured yet | - | - | 29.77 (TP4 + DCP4) |
-| C64 | TP8 + DCP8, MTP3 or MTP5 (A/B to decide) | not measured yet (to be run) | not measured yet | not measured yet | - | - | - |
+| C32 | TP8 + DCP8, MTP3 | not measured yet (to be run) | not measured yet | not measured yet | - | - | 47.31 (TP4 + DCP4) |
+| C48 | TP8 + DCP8, MTP3 | not measured yet (to be run) | not measured yet | not measured yet | - | - | 29.77 (TP4 + DCP4) |
+| C64 | TP8 + DCP8, MTP3 | not measured yet (to be run) | not measured yet | not measured yet | - | - | - |
 | C8 (optional) | TP4, MTP3, no plugin_poc | not measured yet (to be run) | not measured yet | not measured yet | 118.88 (TP4) | - | 174.54 (TP4) |
 
 - The SGLang and tokenspeed columns are the public InferenceX single-node
