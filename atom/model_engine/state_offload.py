@@ -125,14 +125,21 @@ class StateOffloadIndex:
         self.touch_misses = 0
         self.loads_deferred_for_verify = 0
         self.verify_holds_expired = 0
+        # A tier's own retention policy, told of landed loads, landed stores,
+        # HBM restores, released requests and forgotten hashes (`load_landed`,
+        # `stored`, `restored`, `released`, `forgotten`), and asked for its
+        # counters (`stats`); None for a tier without one.
+        self.retention = None
 
     # ------------------------------- stores -------------------------------- #
-    def note_stored(self, h: int) -> None:
+    def note_stored(self, h: int, *, found: bool = False) -> None:
         """A store landed in LMCache and the hash is now worth voting for.
 
         Called from the report the worker sends back, never at submission: a
         hash advertised before its bytes exist parks the next request over that
-        prefix against a `get` that must miss.
+        prefix against a `get` that must miss. ``found``: the image was found
+        by a lookup, not stored by this engine; it is indexed the same way but
+        is no store event for the tier's retention policy.
         """
         h = int(h)
         self.hashes.add(h)
@@ -141,6 +148,8 @@ class StateOffloadIndex:
         self._hash_lru.pop(h, None)
         self._hash_lru[h] = None
         self._mark_verified(h)
+        if self.retention is not None and not found:
+            self.retention.stored(self, h)
         while len(self._hash_lru) > self._hash_cap:
             old, _ = self._hash_lru.popitem(last=False)
             self.hashes.discard(old)
@@ -152,6 +161,8 @@ class StateOffloadIndex:
         self.hashes.discard(h)
         self._hash_lru.pop(h, None)
         self._drop_touch_state(h)
+        if self.retention is not None:
+            self.retention.forgotten(h)
 
     def _drop_touch_state(self, h: int) -> None:
         self._touch_wanted.discard(h)
@@ -323,6 +334,8 @@ class StateOffloadIndex:
         """
         h = self.pending_loads.pop(req_id, None)
         if h is not None:
+            if self.retention is not None:
+                self.retention.load_landed(self, req_id, h)
             self.loads_completed += 1
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
@@ -350,6 +363,21 @@ class StateOffloadIndex:
         a loadable hash sends the next request back to a full recompute.
         """
         self.pending_loads.pop(req_id, None)
+
+    # ------------------------------ retention ------------------------------ #
+    def on_restore(self, h: int) -> None:
+        """A request resumed from HBM image `h`. Passed on to the tier's
+        retention policy, if it has one."""
+        if self.retention is not None:
+            self.retention.restored(self, int(h))
+
+    def on_release(self, req_id, resumed: int, stored, is_shared) -> None:
+        """`req_id`'s blocks are released: `resumed` is the HBM image it
+        resumed from (-1 for none), `stored` the images it left in HBM, and
+        `is_shared(h)` whether HBM saw `h` restored by more than one request.
+        Passed on to the tier's retention policy, if it has one."""
+        if self.retention is not None:
+            self.retention.released(self, req_id, resumed, stored, is_shared)
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line.
@@ -390,6 +418,8 @@ class StateOffloadIndex:
             "touch_misses": self.touch_misses,
             "loads_deferred_for_verify": self.loads_deferred_for_verify,
             "verify_holds_expired": self.verify_holds_expired,
+            # The tier's retention policy, if any (`retention.stats`).
+            **(self.retention.stats() if self.retention is not None else {}),
         }
 
 

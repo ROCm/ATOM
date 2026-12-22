@@ -2,7 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Selector policy boundaries; these CPU cases do not measure GPU performance."""
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 from aiter_stub import atom_under_stubs
 
 
@@ -127,3 +130,204 @@ def test_small_verify_rule_uses_runtime_architecture(
 @pytest.mark.parametrize("gfx", ["gfx950", "gfx1250", "gfx1200", "gfx90a"])
 def test_gfx942_bound_does_not_change_other_architectures(replay, monkeypatch, gfx):
     assert _bv(replay, monkeypatch, gfx, 1, HV=24) == (16 if gfx == "gfx950" else 64)
+
+
+# --- route "mm": resolved once per record pool, then one check per call ----------
+
+# The measured shape: Qwen3.8 TP1 GDN, MTP 3, fp32 checkpoint, BF16 records,
+# the default 16-record ring.
+_MM_SHAPE = {
+    "max_query_len": 4,
+    "num_v_heads": 48,
+    "head_k_dim": 128,
+    "head_v_dim": 128,
+    "ckpt_dtype": torch.float32,
+    "record_dtype": torch.bfloat16,
+    "cache_len": 16,
+    "is_kda": False,
+}
+
+
+def _route(replay, monkeypatch, gfx="gfx950", route="auto", **change):
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+    return replay.resolve_replayssm_route(route, **{**_MM_SHAPE, **change})
+
+
+def test_auto_takes_mm_on_the_measured_gfx950_shape(replay, monkeypatch):
+    assert _route(replay, monkeypatch) == "mm"
+    assert _route(replay, monkeypatch, route="mm") == "mm"
+
+
+def test_auto_mm_off_keeps_auto_but_honours_an_explicit_mm(replay, monkeypatch):
+    # The SGLang ring resolves with auto_mm=False: no serving run there yet.
+    assert _route(replay, monkeypatch, auto_mm=False) == "auto"
+    assert _route(replay, monkeypatch, route="mm", auto_mm=False) == "mm"
+
+
+@pytest.mark.parametrize("gfx", ["gfx942", "gfx1250", "gfx90a"])
+def test_auto_stays_auto_on_other_architectures(replay, monkeypatch, gfx):
+    assert _route(replay, monkeypatch, gfx) == "auto"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"is_kda": True},
+        {"max_query_len": 1},
+        {"max_query_len": 2},
+        {"max_query_len": 3},
+        {"max_query_len": 5},
+        {"num_v_heads": 24},
+        {"num_v_heads": 64},
+        {"num_v_heads": 96},
+        {"head_k_dim": 64},
+        {"head_v_dim": 64},
+        {"ckpt_dtype": torch.bfloat16},
+        {"record_dtype": torch.float16},
+        {"record_dtype": torch.float32},
+        {"cache_len": 8},
+        {"cache_len": 32},
+    ],
+    ids=lambda c: "-".join(f"{k}={v}" for k, v in c.items()),
+)
+@pytest.mark.parametrize("gfx", ["gfx942", "gfx950", "gfx1250"])
+def test_each_mm_clause_keeps_auto(replay, monkeypatch, gfx, change):
+    assert _route(replay, monkeypatch, gfx, **change) == "auto"
+    with pytest.raises(ValueError, match="route='mm' needs"):
+        _route(replay, monkeypatch, gfx, route="mm", **change)
+
+
+@pytest.mark.parametrize("route", ["serial", "ut"])
+def test_explicit_routes_pass_through(replay, monkeypatch, route):
+    assert _route(replay, monkeypatch, route=route) == route
+
+
+def test_unknown_route_is_rejected(replay, monkeypatch):
+    with pytest.raises(ValueError, match="unknown replayssm route"):
+        _route(replay, monkeypatch, route="fast")
+
+
+@pytest.mark.parametrize(
+    ("builder_cls", "gfx", "hf", "tp", "cache_len", "expected"),
+    [
+        # Qwen3.8: the real Qwen4Exp builder, whose fp32 checkpoint comes from
+        # the checkpoint's mamba_ssm_dtype.
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 1, 16, "mm"),
+        ("qwen4_exp", "gfx950", {}, 1, 16, "mm"),  # float32 is the default
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "bfloat16"}, 1, 16, "auto"),
+        ("qwen4_exp", "gfx942", {"mamba_ssm_dtype": "float32"}, 1, 16, "auto"),
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 2, 16, "auto"),
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 1, 32, "auto"),
+        # The base GDN builder keeps the state at the model dtype (BF16).
+        ("gdn", "gfx950", {"model_type": "qwen3_next"}, 1, 16, "auto"),
+        ("gdn", "gfx950", {"model_type": "kimi_linear"}, 1, 16, "auto"),
+    ],
+)
+def test_native_record_pool_resolves_the_route(
+    monkeypatch, builder_cls, gfx, hf, tp, cache_len, expected
+):
+    """The native builder fixes the route when it allocates the record pool,
+    from its own state dtypes, the per-rank head count and the ring length."""
+    monkeypatch.delenv("ATOM_REPLAYSSM_ROUTE", raising=False)
+    monkeypatch.delenv("ATOM_GDN_SSM_DTYPE", raising=False)
+    with atom_under_stubs() as load:
+        gdn = load("atom.model_ops.attentions.gdn_attn")
+        replay = load("atom.model_ops.fla_ops.replayssm")
+        if builder_cls == "qwen4_exp":
+            qwen = load("atom.model_ops.attentions.qwen4_exp_attn")
+            cls = qwen.Qwen4ExpMetadataBuilder
+            hf = {"ple_layer_ids": [], **hf}
+        else:
+            cls = gdn.GDNAttentionMetadataBuilder
+        monkeypatch.setattr(replay, "get_gfx_runtime", lambda: gfx)
+        monkeypatch.setattr(gdn, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
+        monkeypatch.setattr(gdn, "replayssm_flush_wait", lambda: "wait")
+        zeros = torch.zeros
+        monkeypatch.setattr(
+            torch, "zeros", lambda *a, device=None, **kw: zeros(*a, **kw)
+        )
+        builder = object.__new__(cls)
+        builder.replayssm_route = "auto"
+        builder.replayssm_max_query_len = 4
+        builder.model_runner = SimpleNamespace(
+            config=SimpleNamespace(
+                torch_dtype=torch.bfloat16,
+                hf_config=SimpleNamespace(
+                    linear_num_value_heads=48,
+                    linear_key_head_dim=128,
+                    linear_value_head_dim=128,
+                    **hf,
+                ),
+            )
+        )
+        hv = 48 // tp
+        builder._state_shape_for_runner = lambda: ((3, 8), (hv, 128, 128))
+        builder.num_state_layers = lambda: 1
+        builder._replayssm_buffer_shapes = lambda: (
+            (hv, cache_len, 128),
+            (hv, cache_len, 128),
+            (hv, cache_len),
+        )
+        builder._assert_checkpoint_geometry_still_holds = lambda: None
+        builder.allocate_per_req_cache({gdn.STATE_SLOT_CLASS: 2})
+        assert builder.replayssm_route == expected
+
+
+@pytest.fixture
+def launches(replay, monkeypatch):
+    """Record which forward kernel `replayssm_gated_delta_rule` launches."""
+    calls = []
+    for name in ("_replayssm_mm3_fwd_kernel", "_replayssm_fwd_kernel"):
+
+        class Spy:
+            def __getitem__(self, grid, name=name):
+                return lambda *args, **kwargs: calls.append(name)
+
+        monkeypatch.setattr(replay, name, Spy())
+    monkeypatch.setattr(replay, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(replay.triton, "cdiv", lambda a, b: -(-a // b))
+    return calls
+
+
+def _call(replay, route, n):
+    t = 4 * n
+
+    def rows(*shape):
+        return torch.zeros(1, t, *shape)
+
+    replay.replayssm_gated_delta_rule(
+        q=rows(16, 128),
+        k=rows(16, 128),
+        v=rows(48, 128),
+        g=rows(48),
+        beta=rows(48),
+        ckpt=torch.zeros(n, 48, 128, 128),
+        buf_k=torch.zeros(n, 48, 16, 128, dtype=torch.bfloat16),
+        buf_u=torch.zeros(n, 48, 16, 128, dtype=torch.bfloat16),
+        buf_g=torch.zeros(n, 48, 16),
+        write_pos=torch.zeros(n, dtype=torch.int32),
+        slot_idx=torch.arange(n, dtype=torch.int32),
+        cu_seqlens=torch.arange(0, t + 1, 4, dtype=torch.int32),
+        max_query_len=4,
+        route=route,
+        flush_arrivals=torch.zeros(n, 48, dtype=torch.int32),
+        flush_wait="",
+    )
+
+
+@pytest.mark.parametrize(
+    ("route", "n", "kernel"),
+    [
+        ("mm", 3, "_replayssm_mm3_fwd_kernel"),
+        ("mm", 34, "_replayssm_mm3_fwd_kernel"),
+        # MM_MIN_SEQS: 1-2 sequences are no faster on mm
+        ("mm", 2, "_replayssm_fwd_kernel"),
+        ("mm", 1, "_replayssm_fwd_kernel"),
+        # the call decides nothing: an unresolved "auto" on the mm shape is serial
+        ("auto", 34, "_replayssm_fwd_kernel"),
+        ("serial", 34, "_replayssm_fwd_kernel"),
+    ],
+)
+def test_call_launches_mm_only_for_a_resolved_route(replay, launches, route, n, kernel):
+    _call(replay, route, n)
+    assert launches == [kernel]

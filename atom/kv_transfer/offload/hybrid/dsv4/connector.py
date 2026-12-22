@@ -2380,7 +2380,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
                 seq.offload_loaded_tokens,
                 need,
                 int(self._min_load_tokens),
-                len(list(seq.block_table)),
+                len(seq.block_table),
             )
             loading_sids.add(sid)
             load_operation = LoadOperationId(seq.id, self._load_nonce)
