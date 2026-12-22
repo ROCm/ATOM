@@ -9,7 +9,7 @@ import importlib.util
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -19,6 +19,7 @@ from transformers import AutoConfig, GenerationConfig, PretrainedConfig
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.multi.multi_connector import validate_multi_config
+from atom.model_config.deepseek_v3 import prepare_deepseek_v3_mtp
 from atom.model_engine import per_request_state
 from atom.model_engine.capabilities import pcp_group_size_of
 from atom.model_engine.mixed_budget import prefill_floor
@@ -1556,6 +1557,11 @@ class SpeculativeConfig:
         "glm5_next_text": "glm5_next_mtp",
     }
 
+    # A model can preserve checkpoint metadata before the draft rewrite.
+    _MTP_PREPARE: ClassVar[dict[str, Callable[[PretrainedConfig], None]]] = {
+        "deepseek_v3": prepare_deepseek_v3_mtp,
+    }
+
     # mtp_model_type → (n_predict_attr, architecture)
     _MTP_CONFIG: ClassVar[dict[str, tuple[str, str]]] = {
         "deepseek_mtp": ("num_nextn_predict_layers", "DeepSeekMTPModel"),
@@ -1758,17 +1764,9 @@ class SpeculativeConfig:
         # Step 1: resolve model_type → mtp model_type
         mtp_type = SpeculativeConfig._MTP_TYPE_MAP.get(hf_config.model_type)
         if mtp_type is not None:
-            # V3, V3.2 and GLM map to the same draft. Keep their identity
-            # when replacing both fields, including on a repeated override
-            # after Transformers restores the config class's model_type.
-            if (
-                mtp_type == "deepseek_mtp"
-                and arch != SpeculativeConfig._MTP_CONFIG[mtp_type][1]
-            ):
-                hf_config.mtp_source = (
-                    hf_config.model_type,
-                    list(getattr(hf_config, "architectures", None) or ()),
-                )
+            prepare = SpeculativeConfig._MTP_PREPARE.get(hf_config.model_type)
+            if prepare is not None:
+                prepare(hf_config)
             hf_config.model_type = mtp_type
 
         # Step 2: apply MTP-specific config overrides

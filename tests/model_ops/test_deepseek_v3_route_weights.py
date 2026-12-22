@@ -262,9 +262,83 @@ def test_v3_draft_keeps_its_config_when_reading_original_identity(atom_modules):
     assert eligible(config)
     assert config.model_type == "deepseek_mtp"
     assert config.architectures == ["DeepSeekMTPModel"]
+    assert config.mtp_source == ("deepseek_v3", ["DeepseekV3ForCausalLM"])
     # Transformers writes the class model_type rather than the override.
     draft = DeepseekV3Config.from_dict(config.to_dict())
     assert eligible(draft)
     SpeculativeConfig.hf_config_override(draft)
     assert eligible(draft)
     assert draft.architectures == ["DeepSeekMTPModel"]
+
+
+@pytest.mark.parametrize("rounded", [False, True])
+def test_biased_grouped_topk_selects_aiter_entry(atom_modules, monkeypatch, rounded):
+    from atom.model_ops import topK
+
+    logits = torch.zeros(3, 8, dtype=torch.bfloat16)
+    bias = logits.new_zeros(8)
+    count = torch.tensor([2], dtype=torch.int32)
+    called = []
+
+    def store(gating, correction, weights, ids, groups, selected, norm, scale, valid):
+        assert gating is logits and correction is bias and valid is count
+        assert (groups, selected, norm, scale) == (2, 1, True, 2.5)
+        assert weights.shape == ids.shape == (3, 2)
+        assert weights.dtype == torch.float32 and ids.dtype == torch.int32
+        called.append((weights, ids))
+
+    def wrong_entry(*args):
+        pytest.fail("wrong AITER writeback precision")
+
+    monkeypatch.setattr(
+        topK.aiter,
+        "biased_grouped_topk",
+        wrong_entry if rounded else store,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        topK.aiter,
+        "biased_grouped_topk_bf16_round",
+        store if rounded else wrong_entry,
+        raising=False,
+    )
+    kwargs = {"round_bf16_weights": True} if rounded else {}
+    weights, ids = topK.rocm_aiter_biased_grouped_topk_impl(
+        logits, bias, 2, 1, True, 2, 2.5, num_valid_rows=count, **kwargs
+    )
+    assert len(called) == 1
+    assert weights is called[0][0] and ids is called[0][1]
+
+
+@pytest.mark.parametrize("model_type", ["mimo_v2", "mimo_v2_flash"])
+def test_mimo_keeps_its_draft_rewrite(atom_modules, model_type):
+    from atom.config import SpeculativeConfig
+
+    config = SimpleNamespace(
+        model_type=model_type, architectures=["MiMoV2FlashForCausalLM"]
+    )
+    config.update = vars(config).update
+    SpeculativeConfig.hf_config_override(config)
+    assert config.model_type == "mimo_v2_mtp"
+    assert config.architectures == ["MiMoV2FlashMTPModel"]
+    assert config.n_predict == config.num_nextn_predict_layers == 3
+    assert "mtp_source" not in vars(config)
+
+
+@pytest.mark.parametrize(
+    "model_type, architecture",
+    [
+        ("deepseek_v32", "DeepseekV32ForCausalLM"),
+        ("glm_moe_dsa", "GlmMoeDsaForCausalLM"),
+        ("deepseek_v3", "DeepseekV4ForCausalLM"),
+        ("deepseek_v3", "DeepSeekMTPModel"),
+    ],
+)
+def test_unrelated_drafts_get_no_v3_source(atom_modules, model_type, architecture):
+    from atom.config import SpeculativeConfig
+
+    config = SimpleNamespace(model_type=model_type, architectures=[architecture])
+    config.update = vars(config).update
+    SpeculativeConfig.hf_config_override(config)
+    assert config.architectures == ["DeepSeekMTPModel"]
+    assert "mtp_source" not in vars(config)

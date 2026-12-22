@@ -24,7 +24,6 @@
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
 import logging
-from copy import copy
 from functools import partial
 from typing import ClassVar
 
@@ -67,6 +66,7 @@ from atom.distributed.pcp_utils import (
     pcp_pad_len,
     pcp_round_robin_split,
 )
+from atom.model_config.deepseek_v3 import deepseek_v3_source
 
 # Side-effect import: registers `torch.ops.aiter.maybe_dual_stream_forward`,
 # shared with deepseek_v4. DeepseekV2MoE.forward dispatches via this op when
@@ -1144,13 +1144,9 @@ def is_deepseek_v3_moe_config(config: PretrainedConfig) -> bool:
     selected = getattr(config, "topk_group", None) or 0
     if not 0 < selected < groups:
         return False
-    if "DeepSeekMTPModel" in (getattr(config, "architectures", None) or ()):
-        source = getattr(config, "mtp_source", None)
-        if source is None:
-            return False
-        # Consult the source identity without changing the draft's config.
-        config = copy(config)
-        config.model_type, config.architectures = source
+    config = deepseek_v3_source(config)
+    if config is None:
+        return False
     return _is_deepseek_dense_mla_config(config) and (
         "DeepseekV3ForCausalLM" in (getattr(config, "architectures", None) or ())
     )
