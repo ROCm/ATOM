@@ -1405,9 +1405,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # >= 8192 groups wide: index scoring and top-k with the Gluon kernels
     # (qsa_indexer_gluon_gfx950.py); 0 keeps the previous scorers + aiter top-k.
     "ATOM_QSA_GLUON_INDEXER": lambda: _flag_env("ATOM_QSA_GLUON_INDEXER", "1"),
-    # Qwen QSA: cap (MiB) on the FP32 index-logits buffer of one selection
-    # call; scoring is chunked over query rows to stay within it. The KV
-    # cache budget holds back what the engine's shapes can use of it.
+    # Qwen QSA under ATOM's own engine: cap (MiB) on the FP32 index-logits
+    # buffer of one selection call; scoring is chunked over query rows to stay
+    # within it. The KV cache budget holds back what the engine's shapes can
+    # use of it. The SGLang / RTP-LLM plugins hold nothing back and keep 128.
     "ATOM_QSA_LOGITS_WORKSPACE_MB": lambda: max(
         1, int(os.getenv("ATOM_QSA_LOGITS_WORKSPACE_MB", "1024"))
     ),

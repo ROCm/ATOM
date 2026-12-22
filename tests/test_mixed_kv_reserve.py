@@ -1719,6 +1719,7 @@ def _budgeted_runner(
         runner_module.KVConnectorFactory, "kv_budget_reserve_bytes", lambda config: 0
     )
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.model = torch.nn.Module()
     runner.device = "cpu"
     runner.block_size = 4
     runner.pool_plan = PoolPlan.empty()
@@ -1895,20 +1896,37 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     assert seen == [(6.0, 12 << 30, 5 << 30)]
 
 
-def test_transient_workspace_is_the_largest_module_report(runner_module):
-    """The KV budget holds back the largest scratch one module reports (layers
-    run one at a time), and nothing for a runner without a model yet."""
-    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
-    runner.config = SimpleNamespace(max_num_batched_tokens=8192, max_model_len=131072)
-    assert runner._transient_workspace_bytes() == 0
+class _WorkspaceLayer(torch.nn.Module):
+    def __init__(self, nbytes):
+        super().__init__()
+        self.nbytes = nbytes
+        self.asked = []
 
-    class Layer(torch.nn.Module):
-        def __init__(self, scale):
-            super().__init__()
-            self.scale = scale
+    def reserve_transient_workspace(self, max_rows, max_seq_len):
+        self.asked.append((max_rows, max_seq_len))
+        return self.nbytes
 
-        def transient_workspace_bytes(self, rows, seq_len):
-            return rows * seq_len // self.scale
 
-    runner.model = torch.nn.Sequential(Layer(4), Layer(2), torch.nn.Linear(1, 1))
-    assert runner._transient_workspace_bytes() == 8192 * 131072 // 2
+def test_transient_layer_workspace_comes_out_of_the_kv_budget(
+    monkeypatch, caplog, runner_module
+):
+    """The largest workspace one layer reports (layers run one at a time) is
+    held back from both the budget and the free memory the cache may take."""
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    gib = 1 << 30
+    layers = [_WorkspaceLayer(2 * gib), _WorkspaceLayer(gib)]
+    runner.model = torch.nn.Sequential(*layers, torch.nn.Linear(1, 1))
+    runner.config.max_num_batched_tokens = 16384
+    with caplog.at_level("INFO", logger="atom"):
+        result = runner.get_num_blocks()
+    # 60 blocks of 1 GiB without a workspace (the test above).
+    assert result["num_kvcache_blocks"] == 58
+    assert "Reserving 2.00GB for transient layer workspace" in caplog.text
+    limits = (runner.config.max_num_batched_tokens, runner.config.max_model_len)
+    assert [layer.asked for layer in layers] == [[limits], [limits]]

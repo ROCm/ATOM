@@ -58,6 +58,8 @@ from atom.model_ops.qwen4_exp.ops.gated import (
     sigmoid_mul_quant,
 )
 from atom.model_ops.qwen4_exp.ops.qsa import (
+    DEFAULT_LOGITS_WORKSPACE_BYTES,
+    RESERVED_LOGITS_WORKSPACE_BYTES,
     logits_workspace_reserve,
     qsa_apply_mrope,
     qsa_cache_row_layout,
@@ -326,6 +328,10 @@ def canonical_rope_positions(positions: torch.Tensor) -> torch.Tensor:
 class Qwen4ExpIndexer(nn.Module):
     """Replicated index Q/K projection plus the QSA selection contract."""
 
+    # Cap on one selection call's logits buffer; `reserve_transient_workspace`
+    # raises it on hosts that hold the larger one back from the KV budget.
+    logits_workspace_bytes = DEFAULT_LOGITS_WORKSPACE_BYTES
+
     def __init__(
         self,
         config,
@@ -386,9 +392,12 @@ class Qwen4ExpIndexer(nn.Module):
         )
         return q, token_k.reshape(-1, 1, self.index_head_dim)
 
-    def transient_workspace_bytes(self, max_rows: int, max_seq_len: int) -> int:
-        """The selection's FP32 logits buffer at most (`ModelRunner` keeps it
-        out of the KV cache budget)."""
+    def reserve_transient_workspace(self, max_rows: int, max_seq_len: int) -> int:
+        """For a host that holds the returned bytes back from its KV cache
+        budget (`ModelRunner`): raises this layer's logits cap to
+        ATOM_QSA_LOGITS_WORKSPACE_MB and returns the most the selection's FP32
+        logits buffer then takes."""
+        self.logits_workspace_bytes = RESERVED_LOGITS_WORKSPACE_BYTES
         return logits_workspace_reserve(max_rows, max_seq_len, self.compress_ratio)
 
     def normalize_compressed_keys(
@@ -648,6 +657,7 @@ class Qwen4ExpAttention(nn.Module):
                 self.indexer.token_topk,
                 self.indexer.compress_ratio,
                 out=out,
+                logits_workspace_bytes=self.indexer.logits_workspace_bytes,
                 max_seq_len=qsa.max_seq_len,
                 allow_flydsl=allow_flydsl,
                 compressed_k_scale=self.compressed_key_scale,
@@ -662,6 +672,7 @@ class Qwen4ExpAttention(nn.Module):
             qsa.seq_lens,
             self.indexer.token_topk,
             self.indexer.compress_ratio,
+            logits_workspace_bytes=self.indexer.logits_workspace_bytes,
             max_seq_len=qsa.max_seq_len,
             allow_flydsl=allow_flydsl,
             compressed_k_scale=self.compressed_key_scale,

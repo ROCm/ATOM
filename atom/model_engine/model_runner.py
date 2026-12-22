@@ -1443,18 +1443,16 @@ class ModelRunner:
         setups that share the GPU with another process."""
         return 0
 
-    def _transient_workspace_bytes(self) -> int:
-        """The largest `transient_workspace_bytes(max_rows, max_seq_len)` a
+    def _reserve_transient_workspace(self) -> int:
+        """The largest `reserve_transient_workspace(max_rows, max_seq_len)` a
         module of the model reports: scratch it allocates and frees within
-        one forward, up to sizes the warmup forwards need not reach. Layers
-        run one at a time, so the largest one counts, not the sum."""
-        modules = getattr(getattr(self, "model", None), "modules", None)
-        if modules is None:
-            return 0
+        one forward, up to sizes the warmup forwards need not reach (the QSA
+        indexer's logits at a long context). Layers run one at a time, so the
+        largest one counts, not the sum."""
         config = self.config
         largest = 0
-        for module in modules():
-            fn = getattr(module, "transient_workspace_bytes", None)
+        for module in self.model.modules():
+            fn = getattr(module, "reserve_transient_workspace", None)
             if callable(fn):
                 largest = max(
                     largest, fn(config.max_num_batched_tokens, config.max_model_len)
@@ -2641,7 +2639,7 @@ class ModelRunner:
         extra_reserve = self._kv_budget_extra_reserve(total)
         # Scratch a layer allocates and frees inside a forward at sizes warmup
         # does not reach (the QSA indexer's logits at a long context).
-        transient = self._transient_workspace_bytes()
+        transient = self._reserve_transient_workspace()
         if transient:
             logger.info(
                 "Reserving %.2fGB for transient layer workspace",
