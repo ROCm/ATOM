@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797930408512,
+  "lastUpdate": 1797942895232,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7888,6 +7888,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8984,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51007466826 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1676 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zufa.yu@amd.com",
+            "name": "zufayu",
+            "username": "zufayu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a9847bd7d0ea6658f698879be4adae06be9d9ab0",
+          "message": "build: retire the ROCm 7.2.4 Dockerfile and its LMCache wheel tooling (#4734)\n\ndocker-release never built `docker/Dockerfile`, before or after #3534,\nso it is not a way back either: going back to 7.2.4 means reverting\n#3534.\n\nSince #3534 every release image builds from\n`docker/atom_release.dockerfile` on ROCm 10.3, so the ROCm 7.2.4 tooling\nhas no users left:\n\n- `docker/Dockerfile`: the ROCm 7.2.4 image. No workflow builds it.\n- `.github/workflows/lmcache-rocm-wheel.yaml`,\n`.github/scripts/bump_lmcache_wheel_pin.py` and its test: built LMCache\nfor the 7.2.4 image's torch 2.10 ABI and pinned the wheel in\n`docker/Dockerfile`. The 10.3 image compiles LMCache from source.\n- The two Mesh READMEs no longer point at `docker/Dockerfile`; the CI\ngate test drops its assertions about the deleted workflow.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: zufayu <zufayu@amd.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T19:37:07+08:00",
+          "tree_id": "24103cf4cfcd5f5d7ef4ebac6b8c5359484c9d14",
+          "url": "https://github.com/ROCm/ATOM/commit/a9847bd7d0ea6658f698879be4adae06be9d9ab0"
+        },
+        "date": 1797942894426,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9454,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51047606853 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9386 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8893,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51047606853 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1994 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8893,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51047606853 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1797 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
