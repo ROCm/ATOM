@@ -306,11 +306,16 @@ def _pools(fp8, cached):
     kv = torch.zeros(PAGES, 64, 2, 256, device="cuda").to(
         torch.float8_e4m3fn if fp8 else torch.bfloat16
     )
+    from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
+
     scale = torch.ones(PAGES, 64, 2, device="cuda") if fp8 else None
-    index = torch.zeros(PAGES, 64, 1, 128, dtype=torch.bfloat16, device="cuda")
+    raw = torch.zeros(
+        PAGES, qsa_raw_rows(64), 1, 128, dtype=torch.bfloat16, device="cuda"
+    )
+    compressed = torch.zeros(PAGES, 16, 1, 128, dtype=torch.bfloat16, device="cuda")
     rope = torch.full((PAGES, 64, 1, 3), UNWRITTEN, dtype=torch.int64, device="cuda")
     return SimpleNamespace(k_cache=kv, v_cache=kv.clone(), k_scale_cache=scale, v_scale_cache=scale,
-                           raw_key_cache=index, compressed_key_cache=index[:, :16].contiguous(),
+                           raw_key_cache=raw, compressed_key_cache=compressed,
                            rope_position_cache=rope if cached else None)  # fmt: skip
 
 

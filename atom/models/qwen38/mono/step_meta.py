@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 import torch
 
+from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
 from atom.models.qwen38.mono.config import SPEC
 
 FP8_TABLE = (torch.float8_e4m3fn, torch.uint8)
@@ -200,7 +201,7 @@ class GDNPools:
 @dataclass
 class QSAPools:
     """One QSA layer's paged caches (one block table): ``k``, ``v`` [blocks, bs, kv_heads, head_dim] (bf16, or fp8
-    with fp32 ``k_scale`` / ``v_scale`` [blocks, bs, kv_heads]), ``index_raw`` [blocks, bs, 1, index_dim],
+    with fp32 ``k_scale`` / ``v_scale`` [blocks, bs, kv_heads]), ``index_raw`` [blocks, qsa_raw_rows(bs), 1, index_dim],
     ``index_cmp`` [blocks, bs / compress, 1, index_dim] (bf16), and with a multimodal config the RoPE positions
     ``rope_positions`` [blocks, bs, 1, 3] (int64)."""
 
@@ -219,7 +220,7 @@ class QSAPools:
         want = {
             "k": (n, bs, g.kv_heads, g.head_dim),
             "v": (n, bs, g.kv_heads, g.head_dim),
-            "index_raw": (n, bs, 1, g.index_dim),
+            "index_raw": (n, qsa_raw_rows(bs), 1, g.index_dim),
             "index_cmp": (n, bs // g.index_compress, 1, g.index_dim),
         }
         fp8 = self.k.dtype in FP8_TABLE

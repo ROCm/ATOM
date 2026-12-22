@@ -46,24 +46,30 @@ def test_quantized_fields_and_bf16_draft_rows():
         "v": (12, (64, 2, 256), fp8),
         "k_scale": (12, (64, 2), torch.float32),
         "v_scale": (12, (64, 2), torch.float32),
-        "index_raw": (12, (64, 1, 128), torch.bfloat16),
+        # The raw index keys keep a 16-row window a page (ATOM_QSA_RAW_WINDOW).
+        "index_raw": (12, (16, 1, 128), torch.bfloat16),
         "index_compressed": (12, (16, 1, 64), torch.uint8),
         "index_compressed_scale": (12, (16, 1, 4), torch.uint8),
         "k_draft": (1, (64, 2, 256), torch.bfloat16),
         "v_draft": (1, (64, 2, 256), torch.bfloat16),
-        "index_raw_draft": (1, (64, 1, 128), torch.bfloat16),
+        "index_raw_draft": (1, (16, 1, 128), torch.bfloat16),
         "index_compressed_draft": (1, (16, 1, 128), torch.bfloat16),
     }
     assert {n: (f.layers, f.shape, f.dtype) for n, f in fields.items()} == expected
 
 
-def test_fp8_pool_fits_more_blocks():
+def test_fp8_pool_fits_more_blocks(monkeypatch):
     bf16 = _builder("bf16", None, 0, rope=True)
     bf16.row_counts = lambda: {"qsa": 13}
     # Block bytes of Qwen3.8-Flash-Next's 12 target + 1 draft QSA layers, as
-    # served (multimodal, so mRoPE positions are cached).
+    # served (multimodal, so mRoPE positions are cached). A 16-token page is
+    # no larger than the raw-key window, so it keeps every token's raw key.
     assert bf16._page_bytes() == 497664
     assert _builder("fp8", "fp8", 1, rope=True)._page_bytes() == 298240
+    # On 64-token pages the raw keys keep a 16-row window:
+    # 13 layers x 48 rows x 128 x 2 bytes less than whole pages.
+    assert _builder("fp8", "bf16", 1, 64, rope=True)._page_bytes() == 1056256
+    monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", "0")
     assert _builder("fp8", "bf16", 1, 64, rope=True)._page_bytes() == 1216000
 
 

@@ -15,6 +15,7 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     qsa_cache_formats,
     qsa_page_segments,
     qsa_paged_layout_id,
+    qsa_raw_rows,
     qsa_row_space,
 )
 from atom.model_ops.qwen4_exp.qsa_kv_transfer import check_kv_transfer
@@ -196,6 +197,35 @@ def test_the_layout_id_tells_page_fields_apart(other):
     assert qsa_paged_layout_id("base", "kv", [("k", *_KV)], _PLE) != (
         qsa_paged_layout_id("base", "kv", other, _PLE)
     )
+
+
+@pytest.mark.parametrize(
+    "window, block_size, rows",
+    [
+        (None, 64, 16),  # the default window
+        ("16", 64, 16),
+        ("32", 64, 32),
+        ("16", 128, 16),
+        ("0", 64, 64),  # off: one row a token
+        ("16", 16, 16),  # a page no larger than the window keeps every token
+        ("64", 64, 64),
+        ("128", 64, 64),
+        ("32", 48, 48),  # a page the window does not tile keeps every token
+    ],
+)
+def test_the_raw_key_window_rows_a_page(monkeypatch, window, block_size, rows):
+    if window is None:
+        monkeypatch.delenv("ATOM_QSA_RAW_WINDOW", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
+    assert qsa_raw_rows(block_size) == rows
+
+
+@pytest.mark.parametrize("window", ["8", "24", "48"])
+def test_the_raw_key_window_must_be_a_power_of_two_of_at_least_16(monkeypatch, window):
+    monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
+    with pytest.raises(ValueError, match="ATOM_QSA_RAW_WINDOW"):
+        qsa_raw_rows(64)
 
 
 def test_the_layout_id_tells_the_ssm_storage_and_the_ple_planes_apart():

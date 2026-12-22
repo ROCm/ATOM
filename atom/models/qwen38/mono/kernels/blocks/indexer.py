@@ -184,6 +184,8 @@ class _Cfg:
     positions: str = "rope_positions"
     # the RoPE table's row ``i`` is position ``i + rope_shift`` (``recipe.rope_tables``)
     rope_shift: int = 0
+    # rows a page of ``index_raw`` keeps (``qsa_cache_rules.qsa_raw_rows``; 0: ``blk``): token ``t`` in row ``t % raw_rows``
+    raw_rows: int = 0
 
     @property
     def rows(self) -> int:
@@ -392,7 +394,8 @@ def _cmp_addr(k, c: _Cfg, page, block, j):
 
 def _raw_addr(k, c: _Cfg, page, token, word):
     """64-bit address of i32 ``word`` of ``token``'s raw key."""
-    row = fx.max(page, 0) * c.blk + token % c.blk
+    rows_per_page = c.raw_rows or c.blk
+    row = fx.max(page, 0) * rows_per_page + token % rows_per_page
     return fx.Int64(k.args[c.raw]) + fx.Int64(row) * (DIM * 2) + fx.Int64(word * 4)
 
 
@@ -1047,11 +1050,13 @@ class Indexer(Block):
         k_norm: str = "self_attn.indexer.k_layernorm",
         kv_block: int = 0,
         rope_shift: int = 0,
+        raw_rows: int = 0,
     ):
         check_geometry(geo)
         self.geo = geo
         self.blk = kv_block  # tokens a page of the caches
         self.rope_shift = rope_shift
+        self.raw_rows = 0 if raw_rows in (0, kv_block) else raw_rows
         if not kv_block or self.blk % geo.compress:
             raise ValueError(
                 f"Indexer: kv_block {kv_block} must be a positive multiple of compress {geo.compress}"
@@ -1094,6 +1099,7 @@ class Indexer(Block):
             sel=self.sel.name,
             prefix=self.prefix,
             rope_shift=self.rope_shift,
+            raw_rows=self.raw_rows,
             **self.names,
         )
         c = replace(c, spans=default_spans(sc, c.tiles))

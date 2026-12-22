@@ -346,16 +346,26 @@ def test_pools_refuse_another_layout_or_dtype():
 
     blocks, bs = 3, 64
     kv = torch.zeros(blocks, bs, 2, 256, dtype=torch.bfloat16)
-    raw = torch.zeros(blocks, bs, 1, 128, dtype=torch.bfloat16)
+    raw = torch.zeros(blocks, step_meta.qsa_raw_rows(bs), 1, 128, dtype=torch.bfloat16)
     cmp = torch.zeros(blocks, bs // 4, 1, 128, dtype=torch.bfloat16)
     step_meta.QSAPools(G, kv, kv.clone(), raw, cmp)
+    if raw.shape[1] != bs:
+        # A raw cache of whole pages is not the windowed one the kernels address.
+        with pytest.raises(ValueError, match="index_raw"):
+            step_meta.QSAPools(
+                G,
+                kv,
+                kv.clone(),
+                torch.zeros(blocks, bs, 1, 128, dtype=torch.bfloat16),
+                cmp,
+            )
     fp8 = kv.to(torch.float8_e4m3fn)
     with pytest.raises(ValueError, match="fp32 k_scale"):
         step_meta.QSAPools(G, fp8, fp8.clone(), raw, cmp)
     scale = torch.ones(blocks, bs, 2)
     step_meta.QSAPools(G, fp8, fp8.clone(), raw, cmp, scale, scale.clone())
     with pytest.raises(ValueError, match="index_cmp"):
-        step_meta.QSAPools(G, kv, kv.clone(), raw, raw)
+        step_meta.QSAPools(G, kv, kv.clone(), raw, cmp[:, :8].contiguous())
     rope = torch.zeros(blocks, bs, 1, 3, dtype=torch.int64)
     step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, rope_positions=rope)
     with pytest.raises(ValueError, match="rope_positions"):

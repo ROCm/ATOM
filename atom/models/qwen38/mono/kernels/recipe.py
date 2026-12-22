@@ -31,6 +31,7 @@ Knobs (``schedules.KNOBS``): per block constructor knobs by block name (``in_pro
 
 import copy
 
+from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
 from atom.models.qwen38.mono.kernels.blocks.base import Channel, Fmt
 from atom.models.qwen38.mono.kernels.blocks.gdn import GDNCore
 from atom.models.qwen38.mono.kernels.blocks.hc import HCIn, HCNames, HCWrite
@@ -59,7 +60,8 @@ QSA_LINEARS = (
 QUARK = "quark_attnfp8"
 FP8_ROWS = {"weight_format": "mxfp8", "row_scale": True}
 # ATOM Qwen's QSA caches (``--kv_cache_dtype fp8 --block-size 64``): fp8 K / V rows with fp32 (token, head) scales,
-# bf16 index caches, pages of 64 tokens; the drafter's caches are bf16 on pages of ``MTP_KV_BLOCK`` tokens
+# bf16 index caches, pages of 64 tokens (the raw index keys a window of ``qsa_raw_rows`` rows a page); the drafter's
+# caches are bf16 on pages of ``MTP_KV_BLOCK`` tokens
 QSA_KV = {"fp8": True, "fp8_row": True, "kv_block": 64}
 MTP_KV_BLOCK = 64
 # the next layer's attention-HC down weight (``attn_hc.dw``, ~6.5 MB) touched into the Infinity Cache from this
@@ -167,7 +169,8 @@ def qsa_blocks(
     tw = {"table_width": table_width}
     kv = QSA_KV
     knobs = {**knobs, "qk": {**kv, **knobs.get("qk", {})}, "sa": {**kv, **knobs.get("sa", {})},
-             "idx": {"kv_block": kv["kv_block"], **knobs.get("idx", {})}}  # fmt: skip
+             "idx": {"kv_block": kv["kv_block"], "raw_rows": qsa_raw_rows(kv["kv_block"]),
+                     **knobs.get("idx", {})}}  # fmt: skip
     pw = 2 * geo.q_width + 2 * geo.kv_width
     proj = Channel("proj", pw, Fmt.BF16)
     iqk = Channel("iqk", (geo.index_heads + 1) * geo.index_dim, Fmt.BF16)
@@ -233,7 +236,7 @@ def mtp_bf16_blocks(geo: Geometry = G, knobs: dict | None = None, table_width: i
         Linear("qkv_idx", QSA_LINEARS, ch.xab, pw, BF16Out(ch.qsa_proj), **{**bf, **knobs.get("qkv_idx", {})}),
         QKNormRope(geo.attn, proj=ch.qsa_proj.name, proj_width=pw, kv_block=kvb, **tw),
         Indexer(geo.indexer, iqk=ch.qsa_proj.name, iqk_width=pw, col=icol, rope="idx_rope", kv_block=kvb,
-                rope_shift=ROPE_OFFSET["mtp"], **tw),
+                rope_shift=ROPE_OFFSET["mtp"], raw_rows=qsa_raw_rows(kvb), **tw),
         SparseAttnCore(geo.attn, geo.indexer, proj=ch.qsa_proj.name, out=attn, proj_width=pw, kv_block=kvb, **tw),
         Linear("o_proj", ("self_attn.o_proj",), attn, geo.hidden,
                HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1), **{**bf, **knobs.get("o_proj", {})}),

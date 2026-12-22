@@ -703,6 +703,130 @@ def _qsa_store_rows_kernel(
 _qsa_store_rows = fast_launch(_qsa_store_rows_kernel, by_specialization=True)
 
 
+@triton.jit
+def _qsa_store_window_rows_kernel(
+    cache_ptr,
+    slot_mapping_ptr,
+    token_to_request_ptr,
+    positions_ptr,
+    values_ptr,
+    stride_cache_slot,
+    stride_cache_head,
+    stride_cache_dim,
+    stride_value_row,
+    stride_value_head,
+    stride_value_dim,
+    num_rows,
+    num_slots,
+    rows_per_page,
+    page_size,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    """`_qsa_store_rows_kernel` for a windowed raw cache, the row's window
+    slot computed in place. A row is kept when its slot is valid and the row
+    `rows_per_page` later belongs to another request (or is past the step), so
+    each request keeps its newest `rows_per_page` rows of the step (a
+    request's rows are contiguous). Its slot is `(slot // page_size) *
+    rows_per_page + position % rows_per_page`."""
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    dims = tl.arange(0, BLOCK_D)
+
+    slot = tl.load(slot_mapping_ptr + row).to(tl.int64)
+    request = tl.load(token_to_request_ptr + row)
+    later_row = row + rows_per_page
+    later_request = tl.load(
+        token_to_request_ptr + later_row, mask=later_row < num_rows, other=-2
+    )
+    if (slot < 0) | (later_request == request):
+        return
+    position = tl.load(positions_ptr + row).to(tl.int64)
+    window_slot = (slot // page_size) * rows_per_page + position % rows_per_page
+    if window_slot >= num_slots:
+        return
+
+    values = tl.load(
+        values_ptr
+        + row * stride_value_row
+        + head * stride_value_head
+        + dims * stride_value_dim,
+        mask=dims < HEAD_DIM,
+        other=0,
+    )
+    tl.store(
+        cache_ptr
+        + window_slot * stride_cache_slot
+        + head * stride_cache_head
+        + dims * stride_cache_dim,
+        values,
+        mask=dims < HEAD_DIM,
+    )
+
+
+_qsa_store_window_rows = fast_launch(
+    _qsa_store_window_rows_kernel, by_specialization=True
+)
+
+
+def qsa_store_window_rows(
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    token_to_request: torch.Tensor,
+    positions: torch.Tensor,
+    page_size: int,
+    values: torch.Tensor,
+) -> None:
+    """Store this step's raw index keys `values [rows, heads, dim]` into a
+    windowed raw cache `[pages, rows_per_page, heads, dim]`
+    (`qsa_cache_rules.qsa_raw_rows`) in one launch: token `t` of page `p`
+    (`slot_mapping`, on `page_size`-token pages) goes to row `t %
+    rows_per_page` of page `p`, and of a request's rows in the step only its
+    newest `rows_per_page` are written (rows of a request are contiguous)."""
+    if cache.ndim != 4 or values.ndim != 3:
+        raise ValueError(
+            "cache must be [pages, rows_per_page, heads, dim], values [rows, heads, dim]"
+        )
+    if values.shape[1] != cache.shape[2] or values.shape[2] != cache.shape[3]:
+        raise ValueError("values and cache disagree on heads/dim")
+    rows = values.shape[0]
+    if rows == 0:
+        return
+    if (
+        slot_mapping.shape[0] < rows
+        or token_to_request.shape[0] < rows
+        or positions.shape[-1] < rows
+    ):
+        raise ValueError("slot mapping is shorter than the value rows")
+    rows_per_page = cache.shape[1]
+    if page_size % rows_per_page:
+        raise ValueError("the cache's rows a page must divide page_size")
+    flat = cache.view(cache.shape[0] * rows_per_page, cache.shape[2], cache.shape[3])
+    head_dim = values.shape[2]
+    _qsa_store_window_rows[(rows, values.shape[1])](
+        flat,
+        slot_mapping,
+        token_to_request,
+        positions,
+        values,
+        flat.stride(0),
+        flat.stride(1),
+        flat.stride(2),
+        values.stride(0),
+        values.stride(1),
+        values.stride(2),
+        rows,
+        flat.shape[0],
+        rows_per_page,
+        page_size,
+        NUM_HEADS=values.shape[1],
+        HEAD_DIM=head_dim,
+        BLOCK_D=triton.next_power_of_2(head_dim),
+        num_warps=4,
+    )
+
+
 def qsa_store_rows(
     cache: torch.Tensor,
     slots: torch.Tensor,
@@ -750,6 +874,7 @@ def qsa_store_rows(
 @triton.jit
 def _qsa_compress_groups_kernel(
     raw_cache_ptr,
+    step_raw_key_ptr,
     position_cache_ptr,
     page_table_ptr,
     token_to_request_ptr,
@@ -760,6 +885,8 @@ def _qsa_compress_groups_kernel(
     stride_raw_page,
     stride_raw_token,
     stride_raw_dim,
+    stride_step_row,
+    stride_step_dim,
     stride_position_page,
     stride_position_token,
     stride_position_axis,
@@ -779,8 +906,14 @@ def _qsa_compress_groups_kernel(
     BLOCK_D: tl.constexpr,
     LOAD_POSITIONS: tl.constexpr,
     ROPE_POSITION_OFFSET: tl.constexpr,
+    RAW_ROWS_PER_PAGE: tl.constexpr,
+    HAS_STEP_RAW_KEY: tl.constexpr,
 ) -> None:
-    """Mean-pool the group that ends at each token, reading the paged raw cache."""
+    """Mean-pool the group that ends at each token, reading the paged raw cache
+    (``RAW_ROWS_PER_PAGE`` rows a page: token ``t`` in row ``t %
+    RAW_ROWS_PER_PAGE``) and, with ``HAS_STEP_RAW_KEY``, the group's rows that
+    this step itself carries from ``step_raw_key`` (the row ``k`` rows before
+    this one, when it is the same request's position ``k`` earlier)."""
     row = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
 
@@ -813,14 +946,38 @@ def _qsa_compress_groups_kernel(
                 other=-1,
             )
             valid &= (physical_page >= 0) & (physical_page < num_pages)
-            accumulator += tl.load(
-                raw_cache_ptr
-                + tl.maximum(physical_page, 0).to(tl.int64) * stride_raw_page
-                + page_offset * stride_raw_token
-                + dims * stride_raw_dim,
-                mask=valid & (dims < HEAD_DIM),
-                other=0.0,
-            ).to(tl.float32)
+            if HAS_STEP_RAW_KEY:
+                step_row = tl.maximum(row - (COMPRESS_RATIO - 1 - offset), 0)
+                in_step = (
+                    (row >= COMPRESS_RATIO - 1 - offset)
+                    & (tl.load(token_to_request_ptr + step_row) == request)
+                    & (tl.load(logical_positions_ptr + step_row) == position)
+                )
+                cached = tl.load(
+                    raw_cache_ptr
+                    + tl.maximum(physical_page, 0).to(tl.int64) * stride_raw_page
+                    + (position % RAW_ROWS_PER_PAGE) * stride_raw_token
+                    + dims * stride_raw_dim,
+                    mask=valid & (in_step == 0) & (dims < HEAD_DIM),
+                    other=0.0,
+                ).to(tl.float32)
+                stepped = tl.load(
+                    step_raw_key_ptr
+                    + step_row.to(tl.int64) * stride_step_row
+                    + dims * stride_step_dim,
+                    mask=in_step & (dims < HEAD_DIM),
+                    other=0.0,
+                ).to(tl.float32)
+                accumulator += tl.where(in_step, stepped, cached)
+            else:
+                accumulator += tl.load(
+                    raw_cache_ptr
+                    + tl.maximum(physical_page, 0).to(tl.int64) * stride_raw_page
+                    + (position % RAW_ROWS_PER_PAGE) * stride_raw_token
+                    + dims * stride_raw_dim,
+                    mask=valid & (dims < HEAD_DIM),
+                    other=0.0,
+                ).to(tl.float32)
 
     tl.store(
         pooled_ptr + row * stride_pooled_row + dims * stride_pooled_dim,
@@ -878,8 +1035,17 @@ def qsa_compress_groups(
     compress_ratio: int,
     position_cache: torch.Tensor | None = None,
     rope_position_offset: int = 0,
+    page_size: int | None = None,
+    step_raw_key: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pool the group closed by each token; return `(pooled, first_positions)`.
+
+    `page_size` is the tokens a page of the block table holds; it defaults to
+    the raw cache's rows a page. A windowed raw cache (fewer rows a page,
+    `qsa_cache_rules.qsa_raw_rows`) keeps token `t` in row `t %
+    rows_per_page` and has not yet received this step's rows, so those are
+    read from `step_raw_key` `[rows, 1, head_dim]` (the step's raw keys, row
+    for row), the earlier steps' from the cache.
 
     `pooled` is `[rows, 1, head_dim]` in the raw cache's dtype and is only
     meaningful where `compressed_slots >= 0`; the caller stores it back under
@@ -915,8 +1081,17 @@ def qsa_compress_groups(
         position_cache = raw_key_cache
         position_strides = (0, 0, 0)
 
+    page_size = page_size or raw_key_cache.shape[1]
+    rows_per_page = raw_key_cache.shape[1]
+    if page_size % rows_per_page:
+        raise ValueError("the raw cache's rows a page must divide page_size")
+    has_step_raw_key = step_raw_key is not None
+    if has_step_raw_key and step_raw_key.shape[0] < rows:
+        raise ValueError("step_raw_key has fewer rows than token_to_request")
+    step_source = step_raw_key if has_step_raw_key else raw_key_cache
     _qsa_compress_groups[(rows,)](
         raw_key_cache,
+        step_source,
         position_cache,
         page_table,
         token_to_request,
@@ -927,6 +1102,8 @@ def qsa_compress_groups(
         raw_key_cache.stride(0),
         raw_key_cache.stride(1),
         raw_key_cache.stride(3),
+        step_source.stride(0) if has_step_raw_key else 0,
+        step_source.stride(-1) if has_step_raw_key else 0,
         *position_strides,
         page_table.stride(0),
         page_table.stride(1),
@@ -937,13 +1114,15 @@ def qsa_compress_groups(
         rows,
         raw_key_cache.shape[0],
         page_table.shape[0],
-        PAGE_SIZE=raw_key_cache.shape[1],
+        PAGE_SIZE=page_size,
         PAGE_TABLE_WIDTH=_table_width_bucket(page_table.shape[1]),
         COMPRESS_RATIO=compress_ratio,
         HEAD_DIM=head_dim,
         BLOCK_D=triton.next_power_of_2(head_dim),
         LOAD_POSITIONS=load_positions,
         ROPE_POSITION_OFFSET=0 if load_positions else rope_position_offset,
+        RAW_ROWS_PER_PAGE=rows_per_page,
+        HAS_STEP_RAW_KEY=has_step_raw_key,
         num_warps=4,
     )
     return pooled, first_positions

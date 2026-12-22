@@ -68,6 +68,7 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_sparse_paged_gqa,
     qsa_store_quantized_rows,
     qsa_store_rows,
+    qsa_store_window_rows,
 )
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_ROWS,
@@ -597,7 +598,13 @@ class Qwen4ExpAttention(nn.Module):
         its leading columns; the returned selection is then a view of it.
         """
         index_q, raw_key = self.indexer.project_qk(hidden_states, positions)
-        qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
+        # Tokens a page: the compressed cache keeps one row a group of them.
+        page = self.compressed_key_cache.shape[1] * self.indexer.compress_ratio
+        # A raw cache with fewer rows a page keeps a window of each page
+        # (`qsa_cache_rules.qsa_raw_rows`).
+        windowed = self.raw_key_cache.shape[1] != page
+        if not windowed:
+            qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
         if self.rope_position_cache is not None:
             qsa_store_rows(
                 self.rope_position_cache,
@@ -615,7 +622,22 @@ class Qwen4ExpAttention(nn.Module):
             position_cache=self.rope_position_cache,
             # Draft RoPE is one ahead of its logical cache slots.
             rope_position_offset=int(get_forward_context().context.is_draft),
+            page_size=page,
+            step_raw_key=raw_key if windowed else None,
         )
+        if windowed:
+            # Stored after the pooling, which read this step's rows from
+            # `raw_key` and the earlier steps' from the window. A long prefill
+            # chunk's rows share window rows: only each request's newest
+            # window rows of the step are kept.
+            qsa_store_window_rows(
+                self.raw_key_cache,
+                qsa.slot_mapping,
+                qsa.token_to_req,
+                qsa.logical_positions,
+                page,
+                raw_key,
+            )
         normalized = self.indexer.normalize_compressed_keys(pooled, first_positions)
         if self.compressed_key_scale is None:
             qsa_store_rows(
