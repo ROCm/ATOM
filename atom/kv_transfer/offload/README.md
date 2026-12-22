@@ -118,7 +118,7 @@ Four rules carry the module:
 | `page_codec.py` | `pure_page_codec`: complete PAGE-only geometry (one tensor view per region, no SLOT state) and the `DSV4PageSlotCodec` shared by M3 and V4.1. |
 | `capabilities.py` | `publishes_native_state`, `copies_paged_state`, and `replays_state`: lightweight state-transfer capability checks, independent of Torch and byte codecs. |
 | `tier.py` | `OffloadTierProfile`: shared tier loadability and minimum-transfer contract consumed by the connector factory and DP routing. |
-| `load_math.py` | Pure functions for how many tokens a tier moves (`loadable_hit`, `tier_load_tokens`), used by the offload scheduler and by DP routing's `OffloadTierProfile`. |
+| `load_math.py` | Pure functions for how many tokens a tier moves (`loadable_hit`, `load_start`, `tier_load_tokens`) and where a prefill resumes a per-request state (`anchor_room`, `anchor_end`, `anchor_backoff`, `midstep_snap_bound`, `anchor_grid`, `anchor_floor`, `rebuild_boundary`, `replay_backoff`), used by the offload scheduler and `BlockManager` and by DP routing's `OffloadTierProfile`. |
 | `mp/token_shipping.py` | Incremental token shipping: the scheduler sends each transfer only the tokens past what the workers hold; the worker shell rebuilds the prefix. |
 | `mp/metadata.py` | MP-specific shipped/resolved token types and drop-only step metadata; shared metadata keeps plain token lists. |
 | `mp/transfer_thread.py` | The transfer thread: submits off the forward thread under `OFFLOAD_MP_TRANSFER_THREAD`, and also polls for a worker built with `transfers_off_step`; `_ProducerFences`, the reused producer events. |

@@ -707,6 +707,7 @@ mod tests {
             &self,
             _tokens: &[u32],
             workers: &[Arc<dyn Worker>],
+            _: &TierWeights,
         ) -> Vec<Option<TieredHit>> {
             vec![None; workers.len()]
         }
@@ -766,7 +767,10 @@ mod tests {
         registry.set_prefill_policy(pool(SessionAffinityScope::Prefill));
         // Before the tiers are set, a policy has none, and no weights.
         assert_eq!(weights(registry.get_default_policy()), None);
-        let want = TierWeights { stored: 0.25 };
+        let want = TierWeights {
+            shared: 0.5,
+            stored: 0.25,
+        };
         registry.set_kv_tiers(KvTiers::new(Arc::new(NoHits), None, want));
         registry.set_decode_policy(pool(SessionAffinityScope::Decode));
         for policy in [
@@ -788,9 +792,11 @@ mod tests {
             &self,
             tokens: &[u32],
             workers: &[Arc<dyn Worker>],
+            _: &TierWeights,
         ) -> Vec<Option<TieredHit>> {
             let all = TieredHit {
                 device: tokens.len() as u32,
+                shared: 0,
                 stored: Some(0),
             };
             vec![Some(all); workers.len()]
