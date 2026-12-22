@@ -15,6 +15,7 @@ pub mod policies;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod reasoning;
+mod recapture;
 pub use openai_protocol as protocols;
 pub use reasoning_parser;
 pub mod routers;

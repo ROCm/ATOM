@@ -186,6 +186,7 @@ def test_memory_guard_skips_a_bucket_any_pcp_rank_cannot_fit(monkeypatch, model_
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     runner = SimpleNamespace(
         rank=0,
+        capture_vote=lambda: None,  # the boot capture: no vote
         config=SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_size=1),
             hf_config=SimpleNamespace(hidden_size=6144),
