@@ -20,6 +20,9 @@ from atom.model_ops.layernorm import DualRMSNorm, GemmaRMSNorm
 from atom.model_ops.qwen4_exp import qsa_attention
 from atom.model_ops.qwen4_exp.ops import qsa
 
+# The fusions run on gfx950 only (`qsa_prologue_arch_supported`).
+pytestmark = pytest.mark.arch("gfx950")
+
 HEAD_DIM = 256
 INDEX_DIM = 128
 PAGE_SIZE = 64
