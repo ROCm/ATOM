@@ -207,3 +207,33 @@ def test_segment_gather_matches_the_view_gather_byte_for_byte():
         torch.cuda.synchronize(device)
         assert torch.equal(got, want)
         assert torch.equal(got, torch.cat(segments))
+
+
+def test_segment_scatter_matches_the_view_scatter_byte_for_byte():
+    """`fused_unpack_segments`, a queued Store state load's scatter, is
+    `fused_unpack_chunk_major`'s kernel over device addresses: the segments
+    must come out identical, on a stream nobody host-waits until the end."""
+    import pytest
+
+    if not (_REAL_TRITON and torch.cuda.is_available()):
+        pytest.skip("needs Triton and a GPU")
+    staging = importlib.import_module(_MODULE_NAME)
+    device = torch.device("cuda", 0)
+    sizes = [7, 1024, 1500, 3, 4096, 2049]
+    prepared = staging.prepare_segment_gather(sizes, device)
+    stream = torch.cuda.Stream(device)
+    gen = torch.Generator().manual_seed(3)
+    blob = torch.randint(0, 256, (sum(sizes),), dtype=torch.uint8, generator=gen)
+    blob = blob.to(device)
+    want = [torch.zeros(n, dtype=torch.uint8, device=device) for n in sizes]
+    got = [torch.zeros_like(t) for t in want]
+    staging.fused_unpack_chunk_major(blob, want, sizes, [1], [0])
+    torch.cuda.synchronize(device)
+    with torch.cuda.stream(stream):
+        ptrs = torch.tensor([t.data_ptr() for t in got], dtype=torch.int64)
+        ptr_device = ptrs.pin_memory().to(device, non_blocking=True)
+        staging.fused_unpack_segments(prepared, ptr_device, blob)
+    stream.synchronize()
+    for a, b in zip(got, want, strict=True):
+        assert torch.equal(a, b)
+    assert torch.equal(torch.cat(got), blob)

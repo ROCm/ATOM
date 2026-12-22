@@ -10,6 +10,7 @@ of `test_mooncake_store_offload`, and the state gather as a CPU copy."""
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 import time
@@ -699,6 +700,58 @@ def test_with_every_lane_retired_nothing_waits_for_one(k3_worker, monkeypatch):
     assert not codec.put(1, [0, 1], on_source_released=lambda: released.append(1))
     assert not codec.get(1, 0)
     assert released == [1] and len(store.calls) == calls
+
+
+def test_the_tier_warms_its_transfers_once_built(k3_worker, monkeypatch):
+    """Before the first store or load: their builds held the GIL on the tier's
+    threads, against the stage's forward thread."""
+    from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
+        KimiK3OffloadConnector,
+    )
+
+    warmed = []
+    monkeypatch.setattr(
+        KimiK3OffloadConnector,
+        "_warm_state_transfers",
+        staticmethod(lambda *args: warmed.append(args)),
+    )
+    worker, backend, _store = k3_worker()
+    [(codec, warmed_backend, spec, entry_bytes)] = warmed
+    assert codec is worker._state_tier.codec and warmed_backend is backend
+    assert spec is backend.model_runner.state_runtime.checkpoint_spec
+    assert entry_bytes == codec.entry_bytes
+
+
+@pytest.mark.parametrize(
+    "device, fails", [("cuda", False), ("cuda", True), ("cpu", False)]
+)
+def test_a_warm_up_runs_on_the_device_and_never_fails_the_tier(device, fails, caplog):
+    from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
+        KimiK3OffloadConnector,
+    )
+
+    calls = []
+
+    class Staged:
+        def __init__(self):
+            self.device = torch.device(device)
+
+        def warm(self, backend, unit_ids, nbytes):
+            calls.append((backend, list(unit_ids), nbytes))
+            if fails:
+                raise RuntimeError("no kernel")
+
+    spec = SimpleNamespace(units_per_checkpoint=3)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        KimiK3OffloadConnector._warm_state_transfers(
+            SimpleNamespace(_staged=Staged()), "backend", spec, 96
+        )
+        # A stage holding none of the state has nothing to warm.
+        KimiK3OffloadConnector._warm_state_transfers(
+            store_k3.NullStateCodec(), "backend", spec, 0
+        )
+    assert calls == ([] if device == "cpu" else [("backend", [0, 1, 2], 96)])
+    assert ("could not be warmed" in caplog.text) is fails
 
 
 def _state_meta(dispatched_at, *, stores=(), loads=()):
