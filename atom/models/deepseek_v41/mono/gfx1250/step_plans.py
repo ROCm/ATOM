@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A served step's per-ratio visible counts and compress / write plans, on the device from the step's positions.
 
 The host builds both from its own positions (``metadata`` ``visible``: ``(position + 1) // ratio``;

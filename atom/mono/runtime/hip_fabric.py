@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """HIP VMM memory shared through fabric handles: peer memory across hosts.
 
 Sequence: hipMemCreate (fabric) -> hipMemExportToShareableHandle (64 bytes, sent to every rank) ->

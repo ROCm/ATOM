@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A served step's inputs: the host checks (``precheck``), the step tables' host-to-device refills and the device
 preparation the launch's graph captures (``_host_inputs`` / ``_device_inputs``), and each target row's sampling
 parameters (``_sampling``). ``SingleStepRunner`` inherits them."""

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The one deployment the single-launch step is written for, and why a deployment cannot run it.
 
 TP4 (and TP8 where the manifest has objects for it), DSpark with a block of 5 (a verify of 6 rows a request), 1 to 16 requests (6 to 96 rows a step, 16 widths), the 40

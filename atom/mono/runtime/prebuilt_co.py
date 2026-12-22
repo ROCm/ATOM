@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Prebuilt code objects (FlyDSL ``export_to_c`` ``.o``) and the metadata that describes them.
 
 A package that ships no kernel source runs a mono step from objects built ahead of time. Each object's metadata records what

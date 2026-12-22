@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which code generation the step kernel's FlyDSL builds use for xnack (LLVM reads it from the environment at each
 compile: set only around those builds, ``codegen``)."""
 

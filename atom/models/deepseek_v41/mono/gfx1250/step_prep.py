@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A served step's per-row preparation in one launch (``StepInputs._device_inputs``): the copies of the step's
 positions / ids / batch ids / slots / window rows into the step tables, the draft context's RoPE rows (gathered by
 position), the page tables (a fixed ``BCOLS`` columns a request) and the scratch the launch counts or maxes into
