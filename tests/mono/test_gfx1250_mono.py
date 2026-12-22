@@ -11,17 +11,24 @@
 
 FlyDSL, aiter and the GPU are stubbed or not needed: modules are loaded by path where their package chain needs the full runtime.
 The host side on the real stack is tests/compile_only/models/deepseek_v41/test_gfx1250_mono_host.py, the GPU part tests/gpu/models/deepseek_v41/test_gfx1250_mono_gpu.py.
+- ``peer_memory``: ``PeerView``'s fabric exchange and close, over a stub ``FabricRuntime`` and a fake gather;
+- ``dispatch.install_single_step`` (the installed path) and the worker's NUMA-balancing opt-out (syscalls stubbed);
+- ``weights.draft``: the two LM head layouts, against an independent unpacking.
 """
 
 import hashlib
 import importlib
 import importlib.util
+import io
+import itertools
 import json
 import os
 import sys
 import types
+from unittest import mock
 
 import pytest
+import torch
 
 from atom.mono.runtime import hip_fabric as hf
 from atom.mono.runtime import prebuilt_co
@@ -1400,3 +1407,294 @@ def test_peer_memory_refusals_multinode_needs_fabric_buffers(monkeypatch):
     assert all(h for h, _ in deployment.peer_memory_refusals(two_nodes, True))
     monkeypatch.setattr(deployment, "_fabric_supported", lambda: False)
     assert not all(h for h, _ in deployment.peer_memory_refusals(two_nodes, True))
+
+
+# ====================================================================================================
+# peer_memory: the fabric exchange (ranks on several hosts)
+# ====================================================================================================
+
+
+class _Fabric:
+    """``FabricRuntime`` stand-in for rank 0 of 3: peer ``r``'s handle maps at ``0x1000 * (r + 1)``."""
+
+    def __init__(self, fail_allocate=False, fail_open=None):
+        self.fail_allocate, self.fail_open, self.closed = fail_allocate, fail_open, []
+
+    def allocate(self, nbytes):
+        if self.fail_allocate:
+            raise RuntimeError("out of fabric memory")
+        return hf.FabricMapping(va=0x1000, size=nbytes, mem_handle=1)
+
+    def export_handle(self, mapping):
+        return b"rank0"
+
+    def open_handle(self, handle, size):
+        if handle == self.fail_open:
+            raise RuntimeError("import refused")
+        return hf.FabricMapping(
+            va=0x1000 * (int(handle[-1:]) + 1), size=size, mem_handle=2
+        )
+
+    def close_mapping(self, mapping):
+        self.closed.append(mapping.va)
+
+
+def _fabric_view(monkeypatch, fabric, alloc_error=None, open_error=None):
+    """``PeerView`` over ``fabric``; ``alloc_error`` / ``open_error`` are what peer rank 2 reports in the two gathers."""
+    import torch.distributed as dist
+
+    from atom.mono.runtime import peer_memory
+
+    cuda = types.SimpleNamespace(current_device=lambda: 0, synchronize=lambda d: None)
+    host_torch = types.SimpleNamespace(
+        cuda=cuda,
+        device=lambda *a: torch.device("cpu"),
+        tensor=torch.tensor,
+        int64=torch.int64,
+    )
+    monkeypatch.setattr(peer_memory, "torch", host_torch)
+    monkeypatch.setattr(peer_memory, "FabricRuntime", lambda: fabric)
+    rounds = []
+
+    def gather(out, obj, group=None):
+        rounds.append(obj)
+        if len(rounds) == 1:  # (local error, (handle, size))
+            out[:] = [obj, (None, (b"rank1", 64)), (alloc_error, (b"rank2", 64))]
+        else:  # local open error
+            out[:] = [obj, None, open_error]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(dist, "barrier", lambda group=None: None)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    return peer_memory.PeerView(
+        None, rank=0, npes=3, group="g", transport="fabric", fabric_nbytes=64
+    )
+
+
+def test_fabric_peer_view_maps_every_peer_and_close_unmaps_them(monkeypatch):
+    fabric = _Fabric()
+    view = _fabric_view(monkeypatch, fabric)
+    assert view.addresses.tolist() == [0x1000, 0x2000, 0x3000]
+    assert fabric.closed == []
+    view.close()
+    view.close()
+    assert fabric.closed == [0x2000, 0x3000]  # the remote ones, once each
+
+
+@pytest.mark.parametrize(
+    "fail, peer, why, closed",
+    [
+        (
+            {"fail_allocate": True},
+            {},
+            "allocation/export failed: rank 0: RuntimeError: out of fabric memory",
+            [],
+        ),
+        (
+            {},
+            {"alloc_error": "OSError: no heap"},
+            "allocation/export failed: rank 2: OSError: no heap",
+            [],
+        ),
+        (
+            {"fail_open": b"rank2"},
+            {},
+            "open failed: rank 0: RuntimeError: import refused",
+            [0x2000],
+        ),
+        (
+            {},
+            {"open_error": "OSError: no route"},
+            "open failed: rank 2: OSError: no route",
+            [0x2000, 0x3000],
+        ),
+    ],
+)
+def test_a_fabric_failure_on_any_rank_refuses_and_unmaps(
+    monkeypatch, fail, peer, why, closed
+):
+    fabric = _Fabric(**fail)
+    with pytest.raises(MonoUnsupported) as refused:
+        _fabric_view(monkeypatch, fabric, **peer)
+    assert str(refused.value) == f"peer memory fabric {why}"
+    assert fabric.closed == closed
+
+
+# ====================================================================================================
+# dispatch: the installed step, and the worker's NUMA-balancing opt-out
+# ====================================================================================================
+
+
+def test_install_wraps_opts_out_of_numa_and_installs_the_decode_round(monkeypatch):
+    from atom.models.deepseek_v41.mono.gfx1250 import dispatch
+
+    class Round:  # the real one's module imports Triton
+        def __init__(self, hook, builder):
+            self.hook, self.builder = hook, builder
+
+    stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.round")
+    stub.SingleStepRound = Round
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    monkeypatch.setattr(dispatch, "refusal", lambda cfg, drafter: None)
+    opted, rounds = [], []
+    monkeypatch.setattr(dispatch, "opt_out_of_numa_balancing", opted.append)
+    model = torch.nn.Linear(1, 1)
+    builder = types.SimpleNamespace(use_decode_round=rounds.append)
+
+    wrapped = dispatch.install_single_step(model, object(), None, builder)
+
+    assert isinstance(wrapped, dispatch.SingleStepModel) and wrapped.model is model
+    assert wrapped._builder is builder
+    assert opted == ["gfx1250 single step"]
+    (installed,) = rounds
+    assert isinstance(installed, Round)
+    assert installed.hook is wrapped and installed.builder is builder
+
+
+@pytest.fixture
+def numa(monkeypatch):
+    """The opt-out on a balancing x86_64 host; ``run(policy)`` with the thread's memory policy, the syscalls recorded."""
+    from atom.models.deepseek_v41.mono.gfx1250 import numa_opt_out
+
+    host = types.SimpleNamespace(balancing="1\n", arch="x86_64", errno=0, calls=[])
+    monkeypatch.setattr(numa_opt_out.platform, "machine", lambda: host.arch)
+    monkeypatch.setattr(
+        numa_opt_out,
+        "open",
+        lambda path: io.StringIO(host.balancing),
+        raising=False,
+    )
+    monkeypatch.setattr(numa_opt_out.ctypes, "get_errno", lambda: host.errno)
+
+    def run(policy=0):
+        def syscall(nr, *args):
+            host.calls.append(nr)
+            if host.errno:
+                return -1
+            if nr == 239:  # get_mempolicy writes the mode through its first argument
+                args[0]._obj.value = policy
+            else:
+                host.calls.append(args[0].value)
+            return 0
+
+        monkeypatch.setattr(
+            numa_opt_out.ctypes,
+            "CDLL",
+            lambda *a, **k: types.SimpleNamespace(syscall=syscall),
+        )
+        return numa_opt_out.opt_out_of_numa_balancing("test")
+
+    host.run = run
+    return host
+
+
+def test_numa_opt_out_sets_local_over_the_default_policy_only(numa):
+    assert numa.run(policy=0) is True
+    assert numa.calls == [239, 238, 4]  # get, set, MPOL_LOCAL
+    numa.calls.clear()
+    assert numa.run(policy=2) is False  # an operator's policy is kept
+    assert numa.calls == [239]
+
+
+@pytest.mark.parametrize("change", [{"balancing": "0\n"}, {"arch": "riscv64"}])
+def test_numa_opt_out_is_a_no_op_without_balancing_or_on_another_arch(numa, change):
+    vars(numa).update(change)
+    assert numa.run() is False
+    assert numa.calls == []
+
+
+def test_numa_opt_out_refused_by_seccomp_only_warns(numa, caplog):
+    numa.errno = 1
+    with caplog.at_level("WARNING", logger="atom"):
+        assert numa.run() is False
+    assert "CAP_SYS_NICE" in caplog.text
+
+
+# ====================================================================================================
+# weights.draft: the LM head layouts
+# ====================================================================================================
+
+
+@pytest.fixture
+def draft():
+    # (its one import from ``planes``, whose chain needs aiter, is not used by the head layouts)
+    planes = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.weights.planes")
+    planes.checkpoint_weight = None
+    name = "atom.models.deepseek_v41.mono.gfx1250.weights.draft"
+    with mock.patch.dict(sys.modules, {planes.__name__: planes}):
+        sys.modules.pop(name, None)
+        yield importlib.import_module(name)
+
+
+def _head_shard(v, h):
+    """``[v][h]`` bf16 whose 32-column blocks span many binades, with the blocks a code or a clamp can get wrong."""
+    g = torch.Generator().manual_seed(0)
+    scale = 2.0 ** torch.randint(-12, 8, (v, h // 32), generator=g).float()
+    w = torch.randn(v, h, generator=g) * scale.repeat_interleave(32, 1)
+    w[3] = 0.0  # a zero row
+    w[5, 0:32] = 1e-3
+    w[5, 7] = -3e4  # one large value among small ones
+    w[6, 32:64] = 0.0
+    w[6, 40] = 448.0  # exactly the top of code 127
+    w[6, 64:96] = -896.0  # exactly the top of code 128
+    return w.bfloat16()
+
+
+def _unpack_head(packed, v, h):
+    """``_tile_head``'s docstring read back: the values ``[v][h]`` and each element's code."""
+    tiles = packed.reshape(v // 16, h // 128, 2112)
+    q = torch.zeros(v, h, dtype=torch.uint8)
+    code = torch.zeros(v, h, dtype=torch.int32)
+    for t in range(v // 16):
+        for s in range(h // 128):
+            b = tiles[t, s]
+            for lane in range(32):
+                for c in range(4):
+                    col = s * 128 + lane // 16 * 16 + c * 32
+                    at = lane * 64 + c * 16
+                    q[t * 16 + lane % 16, col : col + 16] = b[at : at + 16]
+            for row in range(16):
+                for block in range(4):
+                    col = s * 128 + block * 32
+                    code[t * 16 + row, col : col + 32] = int(b[2048 + row * 4 + block])
+    value = q.view(torch.float8_e4m3fn).float()
+    return value * torch.exp2((code - 127).float()), code
+
+
+def test_tile_head_dequantizes_to_the_head_within_e4m3_rounding(draft):
+    v, h = 32, 256
+    w = _head_shard(v, h)
+    out = torch.full((v // 16, h // 128 * 2112), 0xAA, dtype=torch.uint8)
+    packed = draft._tile_head(w, out=out)
+    assert packed is out and torch.equal(packed, draft._tile_head(w))
+    got, code = _unpack_head(packed, v, h)
+    x = w.float()
+    unit = torch.exp2((code - 127).float())
+    # E4M3: half an ulp is |x| / 16 for normals, 2^-10 units below them
+    assert ((got - x).abs() <= torch.maximum(x.abs() / 16, unit / 1024)).all()
+    # the smallest code that holds its block: the scaled maximum is in (224, 448]
+    amax = x.reshape(v, h // 32, 32).abs().amax(-1).clamp_min(1e-10)
+    top = amax / unit.reshape(v, h // 32, 32)[..., 0]
+    assert ((top > 224) & (top <= 448)).all()
+    assert (got[3] == 0).all()
+    assert got[5, 7] == pytest.approx(-3e4, rel=1 / 16)
+    assert got[6, 40] == 448 and (got[6, 64:96] == -896).all()
+
+
+def test_tile_head_past_one_tile_chunk(draft):
+    v, h = 16 * 257, 128
+    w = torch.randn(v, h, generator=torch.Generator().manual_seed(1)).bfloat16()
+    assert torch.equal(draft._tile_head(w)[256:], draft._tile_head(w[256 * 16 :]))
+    assert torch.equal(
+        draft._tile_head_bf16(w)[256:], draft._tile_head_bf16(w[256 * 16 :])
+    )
+
+
+def test_tile_head_bf16_is_a_reshape_of_the_head(draft):
+    v, h = 32, 64
+    w = torch.arange(v * h).reshape(v, h).bfloat16()
+    out = draft._tile_head_bf16(w)
+    assert out.shape == (v // 16, h // 32, 2, 16, 16)
+    for t, k, half in itertools.product(range(v // 16), range(h // 32), range(2)):
+        col = k * 32 + half * 16
+        assert torch.equal(out[t, k, half], w[t * 16 : t * 16 + 16, col : col + 16])

@@ -85,16 +85,16 @@ def test_mono_dispatch_routes_to_the_single_launch_when_enabled(host, monkeypatc
     seen = {}
 
     def install(model, cfg, drafter, metadata_builder=None):
-        seen["args"] = (model, cfg, drafter)
+        seen["args"] = (model, cfg, drafter, metadata_builder)
         return "single"
 
     monkeypatch.setattr(host.dispatch, "install_single_step", install)
-    cfg = atom_config()
+    cfg, builder = atom_config(), object()
     assert (
-        mono_dispatch.install_mono_decode("m", cfg, "d", metadata_builder=None)
+        mono_dispatch.install_mono_decode("m", cfg, "d", metadata_builder=builder)
         == "single"
     )
-    assert seen["args"] == ("m", cfg, "d")
+    assert seen["args"] == ("m", cfg, "d", builder)
 
 
 def test_sampling_columns_take_the_runners_greedy_test_and_clamp(host):
