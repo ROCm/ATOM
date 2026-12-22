@@ -1138,9 +1138,15 @@ def test_a_padded_kda_split_makes_the_kernel_calls_forward_impl_makes(
 
     layer = _kda_layer(model, split_calls, fused)
     split_cache = _kda_step(monkeypatch, model, layer, metadata, split_calls)
+    recurrences = []
+    project_out = layer._project_out
+    layer._project_out = lambda out, g: recurrences.append(out) or project_out(out, g)
     # Whatever the pad rows hold reaches no real row.
     hidden[rows:] = float("nan")
     split = layer._forward_prefill_split(hidden, scale)
+    # The recurrence's pad rows are zeros, whatever the kernel left there.
+    assert recurrences[0].shape[0] == bucket
+    assert not recurrences[0][rows:].any()
 
     assert split.shape == (bucket, HIDDEN)
     assert eager.abs().sum() > 0
