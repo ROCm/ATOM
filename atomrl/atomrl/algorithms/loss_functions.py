@@ -346,9 +346,19 @@ def value_loss(
         clip_ratio: Epsilon for clipping ``values`` around ``old_values``.
         mask: Optional mask for token-level values.
 
+    The three tensors are cast to their common dtype first: a critic without
+    a value head gives bf16 values against float32 returns, and
+    ``F.mse_loss`` on mixed dtypes fails in the backward.
+
     Returns:
         Scalar MSE-style clipped value loss.
     """
+    dtype = torch.promote_types(
+        torch.promote_types(values.dtype, old_values.dtype), returns.dtype
+    )
+    values = values.to(dtype)
+    old_values = old_values.to(dtype)
+    returns = returns.to(dtype)
     values_clipped = old_values + torch.clamp(
         values - old_values, -clip_ratio, clip_ratio
     )

@@ -334,7 +334,7 @@ PY
 > **Never resume from an incomplete checkpoint.** A checkpoint missing the large
 > `optim_parameter_state_*` shards loads without error but produces NaN on the next
 > optimizer step — the FP32 master weights and Adam moments are missing.
-> See [Multi-node RDMA](05-multinode-rdma.md#44-checkpoint-corruption-history) for a
+> See [Multi-node RDMA](05-multinode-rdma.md#checkpoint-corruption-history) for a
 > detailed incident record.
 
 ---

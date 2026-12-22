@@ -276,6 +276,27 @@ def test_kv_work_started_by_landing_owed_output_is_drained_first():
     assert events[-1] == "poll" and not sched.running
 
 
+def test_the_wait_completes_the_last_checkpoint_copies():
+    """No `schedule()` runs while the change waits: a save held for a store
+    the last forward began (ATOM_SCHED_SAVE_PENDING_CKPT) is pending until
+    that copy completes, so the wait completes it before each drain."""
+    sched, _ = _running(0)
+    engine = _engine(sched)
+    events, landed = [], []
+
+    def complete():
+        events.append("complete")
+        landed.append(True)
+
+    sched.block_manager.complete_previous_checkpoint_batch = complete
+    engine.has_pending_kv_work = lambda: not landed
+    engine._advance_idle_kv_transfer = lambda dispatch_new=True: events.append(
+        "advance"
+    )
+    engine.prepare_kv_change(weights=False, deadline=time.monotonic() + 5)
+    assert events == ["complete", "advance"]
+
+
 def test_refused_while_remote_kv_is_parked(monkeypatch):
     sched, seqs = _running(2)
     sched._num_parked_remote_kv = 1
