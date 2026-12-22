@@ -169,9 +169,9 @@ ATOM_MESH_BUILD=1 ATOM_MESH_FEATURES=ext-proc python -m pip install -e .
 ```
 
 `ATOM_MESH_FEATURES` accepts Cargo's comma- or space-separated feature list and
-defaults to empty. Both `docker/Dockerfile` and `docker/atom_release.dockerfile`
-accept `--build-arg ATOM_MESH_FEATURES=ext-proc` for the same opt-in. The build
-image must provide `protoc` either way, for `smg-grpc-client`.
+defaults to empty. `docker/atom_release.dockerfile` accepts
+`--build-arg ATOM_MESH_FEATURES=ext-proc` for the same opt-in. The build image
+must provide `protoc`, for `smg-grpc-client`.
 
 ## Usage
 

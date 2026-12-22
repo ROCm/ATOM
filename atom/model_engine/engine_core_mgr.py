@@ -28,6 +28,7 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.capabilities import (
     WEIGHT_RELOAD_FEATURE,
     pcp_group_size_of,
@@ -45,6 +46,7 @@ from atom.model_engine.collective_rpc import (
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.policies import (
     LoadPolicy,
+    PrefixCredit,
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
@@ -338,6 +340,9 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # What a cached prefix is credited by, narrowed by the engines' READY
+    # (`_narrow_prefix_credit`); immutable, replaced rather than changed.
+    _prefix_credit = PrefixCredit()
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
@@ -463,8 +468,11 @@ class CoreManager:
         self._dp_session_owners: dict[str, int] = {}
         # Last prompt length observed for each sticky session.  A later turn on
         # the same owner normally reuses the old prompt, so only its positive
-        # growth is new prefill debt.  Keeping this small scalar per session
-        # avoids charging the complete cached conversation on every turn.
+        # growth is new prefill debt -- plus, for a state resumed only at a
+        # checkpoint or replayed below the hit, what a resume cannot restore
+        # of it (`_resumable_local`).
+        # Keeping this small scalar per session avoids charging the complete
+        # cached conversation on every turn.
         self._dp_session_prompt_tokens: dict[str, int] = {}
         self._dp_route_counters = {
             "affinity_new_total": 0,
@@ -850,11 +858,15 @@ class CoreManager:
 
     def _record_ready_payload(self, data) -> None:
         """Fold one rank's READY facts into the manager's view of capacity,
-        and of the weight syncs some engine cannot take."""
+        of the weight syncs some engine cannot take, and of the prefix credit
+        its placements may give."""
         if not data:
             return
         for feature, reason in data.get("weight_syncs_unavailable", {}).items():
             self._weight_syncs_unavailable.setdefault(feature, reason)
+        resume = data.get("prefix_resume")
+        if resume is not None:
+            self._narrow_prefix_credit(resume)
         reported = data.get("max_pool_tokens")
         if reported is None:
             return
@@ -862,6 +874,30 @@ class CoreManager:
             self.max_pool_tokens = reported
         else:
             self.max_pool_tokens = min(self.max_pool_tokens, reported)
+
+    def _narrow_prefix_credit(self, resume: PrefixResume) -> None:
+        """Hand the engines' `PrefixResume` to DP routing
+        (`PrefixCredit.narrowed`), once: every rank must report the same."""
+        reported = self._prefix_credit.resume
+        if reported is not None:
+            if resume != reported:
+                raise ValueError(
+                    "DP ranks disagree on what resuming a cached prefix needs "
+                    f"({reported} vs {resume}); DP routing needs one "
+                    "configuration on every rank"
+                )
+            return
+        self._prefix_credit = self._prefix_credit.narrowed(
+            resume,
+            self._prefix_router,
+            session_affinity=self._dp_session_affinity_enabled,
+            prefix_owner=self._session_policy is not SessionPolicy,
+        )
+
+    def _resumable_local(self, tokens: int) -> int:
+        """`PrefixCredit.resumable_local`, read per placement so a session
+        policy built before READY sees the narrowing."""
+        return self._prefix_credit.resumable_local(tokens)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
@@ -1326,8 +1362,6 @@ class CoreManager:
             # of recomputing it.
             sharing = KVConnectorFactory.pool_sharing(config)
             if sharing and sharing.get("loads"):
-                from atom.kv_transfer.offload.tier import OffloadTierProfile
-
                 tier = OffloadTierProfile(
                     loads=True, min_load_tokens=0, load_chunk_tokens=1
                 )
@@ -1860,6 +1894,7 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
+                    resumable_local=self._resumable_local,
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)
