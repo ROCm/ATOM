@@ -350,9 +350,14 @@ It replaces the target forward, the sampler, the rejection sampler and the
 DSpark proposer of a served step
 (`atom/models/deepseek_v41/mono/gfx1250/`).
 
-- **Deployment.** TP4, DSpark with 5 speculative tokens, FP4 or BF16 KV
-  cache, FP4 index cache (`--index-cache-dtype fp4`), 1 to 16 requests (6 to
-  96 verify rows a step), no DSpark confidence schedule or ragged verify.
+- **Deployment.** TP4 (1 to 16 requests, 6 to 96 verify rows a step) and TP8
+  (one request, 6 rows), DSpark with 5 speculative tokens, FP4 index cache
+  (`--index-cache-dtype fp4`), no DSpark confidence schedule or ragged verify.
+  Prebuilt objects ship for the KV formats a width is served in: at TP4 the FP4
+  KV cache has all 16 widths (6, 12, ..., 96 rows) and the BF16 KV cache has
+  6 rows only; at TP8 the BF16 KV cache has 6 rows only. A step of any other
+  width or KV format takes the native path (mono stays on for the covered
+  widths).
   The prebuilt objects need xnack-off code generation: the amdgpu module's
   `noretry` must be non-zero (and readable) and the device must not report
   xnack+. A host where it is 0 or unreadable finds no object and serves the
