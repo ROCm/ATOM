@@ -2428,7 +2428,7 @@ class KimiKDAAttention(nn.Module):
         # requires x.stride(1)==1 (feature-contiguous, which the slice preserves).
         mixed_qkv = fused_in[..., : 3 * lp]
         out_gate = fused_in[..., 3 * lp : 4 * lp]
-        # beta is widened to fp32 inside _run_kda (see the note there): the KDA
+        # beta is widened to fp32 inside _chunk_kda (see the note there): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
         beta = fused_in[..., 4 * lp : 4 * lp + nlh]
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
