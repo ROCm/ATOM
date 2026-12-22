@@ -258,60 +258,73 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         self._lookup_unpin(lookup_id)
 
     # -- copy daemon thread ----------------------------------------------
-    def _source_group_safe(self, identity: SaveSourceGroupId) -> None:
-        """Publish one locally source-safe PAGE staging group for TP quorum."""
-
+    def _file_save_reports(self, *, finished_saving=(), completions=()) -> None:
+        """File save reports together: kept for this worker's next poll
+        (`get_finished`). The one seam every save report goes through."""
         with self._lock:
-            self._connector_completions.add(
+            self._done_save.update(finished_saving)
+            self._connector_completions.update(completions)
+
+    def _source_group_safe(self, identity: SaveSourceGroupId) -> None:
+        """Publish one locally source-safe PAGE staging group for TP quorum.
+
+        Only early block release reads them; without it nothing is sent.
+        """
+        if not getattr(self, "_early_release", False):
+            return
+        self._file_save_reports(
+            completions=(
+                ConnectorCompletion(DENSE_PAGE_SOURCE_SAFE_CHANNEL, identity, True),
+            )
+        )
+
+    @staticmethod
+    def _store_terminal_completions(
+        operation: SaveOperationId, succeeded: bool
+    ) -> list[ConnectorCompletion]:
+        # Reported independently of the P/D send: this terminal is what
+        # dispatches the next chunk. The store channel carries store
+        # success/failure and lease cleanup.
+        completions = [
+            ConnectorCompletion(DENSE_PAGE_STORE_CHANNEL, operation, succeeded)
+        ]
+        if succeeded:
+            completions.append(
                 ConnectorCompletion(
-                    DENSE_PAGE_SOURCE_SAFE_CHANNEL,
-                    identity,
-                    True,
+                    DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL, operation, True
                 )
             )
+        return completions
 
     def _record_store_terminal(self, req: LMCacheReqMeta, succeeded: bool) -> None:
         operation = req.save_operation
         if getattr(self, "_early_release", False) and isinstance(
             operation, SaveOperationId
         ):
-            with self._lock:
-                # Reported independently of the P/D send: this terminal is
-                # what dispatches the next chunk. The dedicated channel below
-                # carries store success/failure and lease cleanup.
-                self._done_save.add(operation)
-                self._connector_completions.add(
-                    ConnectorCompletion(
-                        DENSE_PAGE_STORE_CHANNEL,
-                        operation,
-                        succeeded,
-                    )
-                )
-                if succeeded:
-                    self._connector_completions.add(
-                        ConnectorCompletion(
-                            DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL, operation, True
-                        )
-                    )
+            self._file_save_reports(
+                finished_saving=(operation,),
+                completions=self._store_terminal_completions(operation, succeeded),
+            )
             return
-        with self._lock:
-            self._done_save.add(self._save_completion_id(req))
+        self._file_save_reports(finished_saving=(self._save_completion_id(req),))
 
     def _record_save_failure(self, req, *, source_quiescent=False) -> None:
-        if (
-            source_quiescent
-            and getattr(self, "_early_release", False)
-            and isinstance(req.save_operation, SaveOperationId)
+        operation = req.save_operation
+        if not (
+            getattr(self, "_early_release", False)
+            and isinstance(operation, SaveOperationId)
         ):
-            with self._lock:
-                self._connector_completions.add(
-                    ConnectorCompletion(
-                        DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL,
-                        req.save_operation,
-                        True,
-                    )
+            self._record_store_terminal(req, False)
+            return
+        completions = self._store_terminal_completions(operation, False)
+        if source_quiescent:
+            completions.append(
+                ConnectorCompletion(
+                    DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL, operation, True
                 )
-        self._record_store_terminal(req, False)
+            )
+        # One report: the quiescent claim never trails the failure it qualifies.
+        self._file_save_reports(finished_saving=(operation,), completions=completions)
 
     def _do_load_req(self, req: LMCacheReqMeta) -> None:
         ls = req.load_spec

@@ -796,7 +796,7 @@ def _pushing_loader(cluster, worker, load):
     )
     worker._rank, worker._world = 0, 1
     worker._chunk_bytes = CHUNK_BYTES
-    worker._load_terminal_pusher = pusher = _Pusher()
+    worker._terminal_pusher = pusher = _Pusher()
     objects = cluster.objects.setdefault(MASTER, {})
     for index in range(int(load.load_spec.lmcache_cached_tokens) // CHUNK):
         key = _key(load.chunk_hashes, index, namespace=worker._namespace)

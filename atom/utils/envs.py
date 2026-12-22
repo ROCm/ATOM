@@ -395,6 +395,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_KV_OFFLOAD_EXTRA_CONFIG", ""
     ),
     "ATOM_STORE_SAVE_BATCH_CHUNKS": lambda: _int_env("ATOM_STORE_SAVE_BATCH_CHUNKS", 0),
+    # On by default: where PP stages push their load terminals to the head
+    # (one rank a stage, `stages_push_load_terminals`), a KV-store worker's save
+    # reports go there too instead of waiting for the stage's next KV poll.
+    "ATOM_STORE_PUSH_SAVE_REPORTS": lambda: _flag_env(
+        "ATOM_STORE_PUSH_SAVE_REPORTS", "1"
+    ),
     # --- Data Parallelism ---
     "ATOM_DP_RANK": lambda: int(os.getenv("ATOM_DP_RANK", "0")),
     "ATOM_DP_RANK_LOCAL": lambda: int(os.getenv("ATOM_DP_RANK_LOCAL", "0")),

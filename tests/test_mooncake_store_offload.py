@@ -3642,7 +3642,7 @@ def test_load_of_another_layout_fails(cluster, make_worker):
 
 
 class _Pusher:
-    """Stands in for `PPKVStatusPusher`: what a load thread sent the PP head."""
+    """Stands in for `PPKVStatusPusher`: what a stage's threads sent the PP head."""
 
     def __init__(self, takes=True):
         self.takes = takes  # False: the head's pipe is full
@@ -3662,7 +3662,7 @@ def test_a_pushed_load_terminal_is_not_reported_again(cluster, make_worker):
     worker, gpu = make_worker(load_slots=8)
     worker._do_save_req(_save_req(36, 40))
     worker.get_finished()
-    worker._load_terminal_pusher = pusher = _Pusher()
+    worker._terminal_pusher = pusher = _Pusher()
     request = _load_req(36, hbm=0, lmc=40, block_ids=list(range(100, 110)))
     worker._do_load_req(request)
     assert [gpu.kv[block] for block in range(100, 110)] == [
@@ -3677,7 +3677,6 @@ def test_a_pushed_load_terminal_is_not_reported_again(cluster, make_worker):
 @pytest.mark.parametrize("refused", [True, False])
 def test_a_pushed_load_failure_keeps_its_error_blocks(cluster, make_worker, refused):
     worker, _ = make_worker(load_slots=8)
-    worker._load_terminal_pusher = pusher = _Pusher()
     if refused:  # HBM prefix not on a chunk: refused before any get
         request = _load_req(37, hbm=4, lmc=24, block_ids=list(range(8)))
         unfilled = set(range(1, 6))
@@ -3686,6 +3685,8 @@ def test_a_pushed_load_failure_keeps_its_error_blocks(cluster, make_worker, refu
         request = _load_req(37, hbm=8, lmc=40, block_ids=list(range(100, 110)))
         del cluster.objects[MASTER][_key(request.chunk_hashes, 3)]
         unfilled = set(range(102, 110))
+    worker.get_finished()
+    worker._terminal_pusher = pusher = _Pusher()
     worker._do_load_req(request)
     assert [o.failed_loading for o in pusher.sent] == [{request.load_operation}]
     assert [o.finished_loading for o in pusher.sent] == [set()]
@@ -3695,17 +3696,154 @@ def test_a_pushed_load_failure_keeps_its_error_blocks(cluster, make_worker, refu
 
 def test_a_load_with_nothing_to_load_is_pushed_too(cluster, make_worker):
     worker, _ = make_worker()
-    worker._load_terminal_pusher = pusher = _Pusher()
+    worker._terminal_pusher = pusher = _Pusher()
     request = _load_req(38, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
     worker._do_load_req(request)
     assert [o.finished_loading for o in pusher.sent] == [{request.load_operation}]
     assert worker.get_finished().finished_loading == set()
 
 
+def test_save_reports_go_to_the_pp_head_where_stages_push(cluster, make_worker):
+    worker, _ = make_worker(save_slots=8)
+    worker._terminal_pusher = pusher = _Pusher()
+    request = _save_req(85, 16)
+    worker._do_save_req(request)
+    pushed = set().union(*(o.finished_saving for o in pusher.sent))
+    assert pushed == {request.save_operation}
+    channels = set().union(*(o.connector_completions for o in pusher.sent))
+    assert _store(request.save_operation) in channels
+    output = worker.get_finished()  # not reported a second time
+    assert output.finished_saving == set() and not output.connector_completions
+
+
+def test_a_window_of_chunks_goes_to_the_head_as_one_report(
+    cluster, make_in_place_worker
+):
+    """Each pushed report is a message the head unpickles and aggregates on its
+    scheduler thread: a window's chunks go together, not one a chunk."""
+    worker, _gpu, _codec, _stream = make_in_place_worker(save_slots=8)
+    worker._terminal_pusher = pusher = _Pusher()
+    request = _save_req(87, 40)  # windows of two chunks: 3-4, 1-2, 0
+    operation = request.save_operation
+    worker._do_save_req(request)
+    safe = [
+        {
+            c
+            for c in o.connector_completions
+            if c.channel == DENSE_PAGE_SOURCE_SAFE_CHANNEL
+        }
+        for o in pusher.sent
+    ]
+    assert safe == [
+        {_safe(operation, 3), _safe(operation, 4)},
+        {_safe(operation, 1), _safe(operation, 2)},
+        {_safe(operation, 0)},
+        set(),
+    ]
+    assert pusher.sent[-1].finished_saving == {operation}
+    assert pusher.sent[-1].connector_completions == {
+        _store(operation),
+        _quiescent(operation),
+    }
+
+
+def test_a_failure_and_its_unread_chunks_are_one_report(
+    cluster, make_worker, save_mode
+):
+    worker, _ = make_worker(save_slots=8)
+    worker._terminal_pusher = pusher = _Pusher()
+    request = _save_req(88, 24)  # windows of two chunks: 1-2, then 0
+    operation = request.save_operation
+    store = cluster.store_of(MASTER)
+    store.put_codes[_key(request.chunk_hashes, 2)] = store_client.NO_AVAILABLE_HANDLE
+    worker._do_save_req(request)
+    [report] = [o for o in pusher.sent if o.finished_saving]
+    # The failure, its quiescent claim and the chunks it never read go to the
+    # head together, none trailing another; the chunks it read were reported
+    # as they were read.
+    terminal = {_store(operation, False), _quiescent(operation)}
+    assert report.finished_saving == {operation}
+    assert terminal <= report.connector_completions
+    assert {c.channel for c in report.connector_completions - terminal} <= {
+        DENSE_PAGE_SOURCE_SAFE_CHANNEL
+    }
+    if save_mode == "serial":  # chunk 0 was never read; pipelined, it was
+        assert _safe(operation, 0) in report.connector_completions
+    reported = set().union(*(o.connector_completions for o in pusher.sent))
+    assert {_safe(operation, i) for i in range(3)} <= reported
+
+
+def test_save_reports_stay_for_the_poll_when_pushing_is_off(
+    cluster, make_worker, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_PUSH_SAVE_REPORTS", "0")
+    worker, _ = make_worker(save_slots=8)
+    worker._terminal_pusher = pusher = _Pusher()
+    request = _save_req(89, 16)
+    worker._do_save_req(request)
+    assert pusher.sent == []
+    assert worker.get_finished().finished_saving == {request.save_operation}
+    # Load terminals are pushed all the same.
+    load = _load_req(89, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
+    worker._do_load_req(load)
+    assert [o.finished_loading for o in pusher.sent] == [{load.load_operation}]
+
+
+class _RaisingPusher(_Pusher):
+    def try_send(self, output):
+        raise zmq.ZMQError(zmq.ENOTSOCK)
+
+
+def test_a_push_that_raises_leaves_the_report_to_the_poll(cluster, make_worker):
+    worker, _ = make_worker(save_slots=8)
+    worker._terminal_pusher = _RaisingPusher()
+    request = _save_req(90, 16)
+    worker._do_save_req(request)
+    output = worker.get_finished()
+    assert output.finished_saving == {request.save_operation}
+    assert _store(request.save_operation) in output.connector_completions
+
+
+def test_a_worker_without_early_release_reports_no_source_safe_groups(
+    cluster, make_worker
+):
+    worker, _ = make_worker(save_slots=8)
+    worker._early_release = False  # as on a layout with a state tier
+    request = _save_req(86, 24)
+    worker._do_save_req(request)
+    output = worker.get_finished()
+    assert output.finished_saving == {request.save_operation}
+    assert not any(
+        c.channel == DENSE_PAGE_SOURCE_SAFE_CHANNEL
+        for c in output.connector_completions
+    )
+
+
+def test_pushed_and_polled_save_reports_meet_at_the_head(cluster, make_worker):
+    """The head's aggregator takes a stage's pushed report and another's polled
+    one for the same save alike: the save is done once every stage reported."""
+    head = PPKVAggregator(pp_size=2)
+    pushing, _ = make_worker(save_slots=8)
+    polling, _ = make_worker(save_slots=8)
+    pushing._terminal_pusher = pusher = _Pusher()
+    request = _save_req(91, 16)
+    operation = request.save_operation
+    pushing._do_save_req(copy.deepcopy(request))
+    polling._do_save_req(copy.deepcopy(request))
+    done = KVConnectorOutput()
+    for output in pusher.sent:
+        done = head.ingest(1, output)
+    assert operation not in done.finished_saving  # stage 0 has not reported
+    done = head.ingest(0, polling.get_finished())
+    assert operation in done.finished_saving
+    assert _store(operation) in done.connector_completions
+    assert not head.has_pending()
+
+
 @pytest.mark.parametrize("ok", [True, False])
 def test_a_terminal_the_head_pipe_refuses_goes_to_the_poll(cluster, make_worker, ok):
     worker, _ = make_worker()
-    worker._load_terminal_pusher = pusher = _Pusher(takes=False)
+    worker._terminal_pusher = pusher = _Pusher(takes=False)
     # Nothing to load, or an HBM prefix not on a chunk: refused before any get.
     request = _load_req(39, hbm=16 if ok else 4, lmc=16 if ok else 24, block_ids=[0])
     worker._do_load_req(request)
@@ -3737,7 +3875,7 @@ def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tm
     )
     try:
         worker.register_kv_caches(_kv_caches(), num_blocks=8)
-        pusher = worker._load_terminal_pusher
+        pusher = worker._terminal_pusher
         request = _load_req(40, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
         worker._do_load_req(request)
         got = []
@@ -3748,11 +3886,21 @@ def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tm
         assert [(r, o.finished_loading) for r, o in got] == [
             (1, {request.load_operation})
         ]
+        # A save's report takes the same socket, past the stage's poll.
+        save = _save_req(40, 16, skip=16)  # nothing left to save: one terminal
+        worker._do_save_req(save)
+        got = []
+        for _ in range(50):
+            got += head.recv_kv_status(timeout_ms=100)
+            if got:
+                break
+        assert [(r, o.finished_saving) for r, o in got] == [(1, {save.save_operation})]
+        assert worker.get_finished().finished_saving == set()
     finally:
         worker.close()
         head.close()
         ctx.term()
-    assert worker._load_terminal_pusher is None and pusher._sock.closed
+    assert worker._terminal_pusher is None and pusher._sock.closed
 
 
 @pytest.mark.parametrize(
@@ -3764,7 +3912,7 @@ def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tm
         (2, 1, 2, False),
     ],
 )
-def test_the_load_terminal_pusher_opens_only_for_one_rank_a_stage(
+def test_the_terminal_pusher_opens_only_for_one_rank_a_stage(
     monkeypatch, pp, tp, pcp, opens
 ):
     opened = []
@@ -3784,7 +3932,7 @@ def test_the_load_terminal_pusher_opens_only_for_one_rank_a_stage(
         )
     )
     try:
-        pusher = worker._open_load_terminal_pusher()
+        pusher = worker._open_terminal_pusher()
         assert (pusher is not None) is opens
         assert opened == ([(1, "ipc:///dev/null/kv")] if opens else [])
     finally:
@@ -4517,6 +4665,33 @@ def test_registration_warms_the_copies_on_its_pool(cluster, one_rank, monkeypatc
     try:
         worker.register_kv_caches(_kv_caches(), num_blocks=8)
         assert warmed == [(worker._pool, worker._gpu_connector)]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("early_release", [True, False])
+def test_registration_records_source_safe_events_only_for_early_release(
+    cluster, one_rank, monkeypatch, early_release
+):
+    """Without early block release no scheduler reads per-chunk source-safe
+    groups: the staged path then records no event and polls none."""
+    built = []
+    real = store_worker_mod.BlockGPUConnector
+
+    def capture(*args, **kwargs):
+        built.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store_worker_mod, "BlockGPUConnector", capture)
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    worker._early_release = early_release
+    try:
+        worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [kwargs] = built
+        callback = kwargs["source_safe_callback"]
+        assert (callback == worker._source_group_safe) is early_release
+        assert (callback is None) is not early_release
+        assert kwargs["source_safe_batch"] == worker._batched_save_reports
     finally:
         worker.close()
 

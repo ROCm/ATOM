@@ -4,6 +4,7 @@
 
 import threading
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from atom.kv_transfer.disaggregation.types import (
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._block_gpu_connector import (
     BlockGPUConnector,
+    _SourceSafeEventPoller,
     _TransferChunk,
     _TransferGroup,
 )
@@ -195,6 +197,64 @@ class TestSourceSafeBoundary:
             SaveSourceGroupId(operation, ((0, 8),)),
             SaveSourceGroupId(operation, ((8, 16),)),
         ]
+
+    def test_one_groups_source_safe_reports_are_filed_together(self):
+        """Its owner (the KV-store worker, which pushes reports to the PP
+        head) gets one group's identities inside one batch."""
+        codec = SimpleNamespace(device=torch.device("cpu"), bytes_per_block=4)
+        order = []
+
+        class _Batch:
+            def __enter__(self):
+                order.append("batch")
+
+            def __exit__(self, *exc):
+                order.append("filed")
+                return False
+
+        connector = BlockGPUConnector(
+            codec,
+            4,
+            chunk_size=8,
+            source_safe_callback=lambda identity: order.append(identity.ranges),
+            source_safe_batch=_Batch,
+        )
+        memory_obj = SimpleNamespace()
+        group = _TransferGroup(
+            chunks=[
+                _TransferChunk(memory_obj, 0, 8, [10, 11], torch.empty(0), 8),
+                _TransferChunk(memory_obj, 8, 16, [12, 13], torch.empty(0), 8),
+            ],
+            nbytes=16,
+        )
+        with connector.track_save_source(SaveOperationId("r", 9)):
+            connector._queue_source_safe_group(group, None)
+        assert order == ["batch", ((0, 8),), ((8, 16),), "filed"]
+
+    def test_the_event_poller_files_one_events_identities_together(self, monkeypatch):
+        monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
+        order = []
+        done = threading.Event()
+
+        class _Batch:
+            def __enter__(self):
+                order.append("batch")
+
+            def __exit__(self, *exc):
+                order.append("filed")
+                done.set()
+                return False
+
+        poller = _SourceSafeEventPoller(
+            torch.device("cpu"), lambda identity: order.append(identity), _Batch
+        )
+        try:
+            ran = SimpleNamespace(query=lambda: True)
+            poller.submit(ran, ("a", "b"))
+            assert done.wait(5.0)
+        finally:
+            poller.close()
+        assert order == ["batch", "a", "b", "filed"]
 
     def test_save_staging_is_tail_to_head_with_exact_object_range_mapping(
         self, monkeypatch

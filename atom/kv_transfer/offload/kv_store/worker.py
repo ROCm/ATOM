@@ -32,10 +32,13 @@ Completion protocol, per worker and operation:
 * A chunk the store already holds when a save reaches its window is neither
   read nor put: it is source-safe at once and counts as stored, so a save
   whose every chunk was held ends in a success like any other.
-* A load ends in exactly one of done or failed, all-or-nothing. Where PP
-  stages push (``stages_push_load_terminals``), that terminal goes to the PP
-  head's kv_status socket as it lands, or to this stage's poll when the head's
-  pipe is full; a load that raises still reports through the poll (``_guard``).
+* A load ends in exactly one of done or failed, all-or-nothing.
+* Where PP stages push (``stages_push_load_terminals``), load terminals and
+  save reports go to the PP head's kv_status socket as they land, or to this
+  stage's poll when the head's pipe is full (``ATOM_STORE_PUSH_SAVE_REPORTS=0``
+  keeps save reports on the poll); a load that raises still reports through
+  the poll (``_guard``). The reports a save files at once -- the chunks of a
+  window, a failure and its unread chunks -- go as one report.
 * A slot returns to the pool only once no GPU or store access can still reach
   it. One a store transfer or a GPU copy may still reach is quarantined for
   good, and the pool's memory then outlives the worker (``pool.close``).
@@ -58,6 +61,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from typing import Any
 
@@ -231,8 +235,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._gpu_connector: BlockGPUConnector | None = None
         self._namespace: str | None = None
         self._world = 1
-        # Where load terminals go instead of this stage's KV poll, if anywhere.
-        self._load_terminal_pusher: PPKVStatusPusher | None = None
+        # Where load terminals and save reports go instead of this stage's KV
+        # poll, if anywhere.
+        self._terminal_pusher: PPKVStatusPusher | None = None
+        # Save reports go there too unless ATOM_STORE_PUSH_SAVE_REPORTS=0.
+        self._push_save_reports = envs.ATOM_STORE_PUSH_SAVE_REPORTS
+        # Per thread: the save reports being gathered into one
+        # (`_batched_save_reports`), or None.
+        self._report_tls = threading.local()
         self._chunk_bytes = 0
         self._stats_lock = threading.Lock()
         # Whether one-run windows are copied in place; see `register_kv_caches`.
@@ -426,8 +436,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 executor.shutdown(wait=False)
             drained = self._sender.close()
         super().close()
-        # The load threads are joined: no terminal is still on its way out.
-        pusher, self._load_terminal_pusher = self._load_terminal_pusher, None
+        # The save and load threads are joined: no report is on its way out.
+        pusher, self._terminal_pusher = self._terminal_pusher, None
         if pusher is not None:
             pusher.close()
         if not drained and not self._sender.close():
@@ -471,7 +481,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         rank, world = pp_aware_rank_and_world(self._config, _tp_group())
         self._rank = rank
         self._world = world
-        self._load_terminal_pusher = self._open_load_terminal_pusher()
+        self._terminal_pusher = self._open_terminal_pusher()
         # Scheduler blocks, threaded from the model runner. MLA stores its KV
         # token-major, so the codec cannot infer the count from shape[0].
         # The dense codec reads kv_caches. M3 and V4.1 read the PAGE region map.
@@ -486,7 +496,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self.block_size,
             chunk_size=self.chunk_size,
             virtual_block_size=self.virtual_block_size,
-            source_safe_callback=self._source_group_safe,
+            # Only early block release reads per-chunk source-safe groups;
+            # without it the staged path records no event to report them.
+            source_safe_callback=(
+                self._source_group_safe
+                if getattr(self, "_early_release", False)
+                else None
+            ),
+            source_safe_batch=self._batched_save_reports,
             max_staging_bytes=_staging_buffer_bound(),
             # Staged on the forward's stream unless the backend opts out
             # (`STAGES_ON_FORWARD_STREAM`).
@@ -975,27 +992,96 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         Quiescent, and every chunk it never read is source-safe on this
         worker: the other stages report their chunks as their copies finish,
         and a stage that stopped early must report the same set, or those
-        groups never reach their all-stage quorum.
+        groups never reach their all-stage quorum. One report.
         """
-        self._chunks_source_safe(req.save_operation, unread)
-        self._record_save_failure(req, source_quiescent=True)
+        with self._batched_save_reports():
+            self._chunks_source_safe(req.save_operation, unread)
+            self._record_save_failure(req, source_quiescent=True)
 
     def _chunks_source_safe(
         self, operation: SaveOperationId, indices: Iterable[int]
     ) -> None:
-        """Report chunks ``indices`` of a save source-safe, one group each."""
+        """Report chunks ``indices`` of a save source-safe, one group each, in
+        one report."""
         chunk = self.chunk_size
-        for index in indices:
-            self._source_group_safe(
-                SaveSourceGroupId(operation, ((index * chunk, (index + 1) * chunk),))
-            )
+        with self._batched_save_reports():
+            for index in indices:
+                self._source_group_safe(
+                    SaveSourceGroupId(
+                        operation, ((index * chunk, (index + 1) * chunk),)
+                    )
+                )
 
-    def _open_load_terminal_pusher(self) -> PPKVStatusPusher | None:
-        """A PUSH to the PP head's kv_status socket, where stages push (else None)."""
+    def _open_terminal_pusher(self) -> PPKVStatusPusher | None:
+        """A PUSH to the PP head's kv_status socket, where stages push (else None).
+
+        A stage there is one rank, so its own report is the stage's: its load
+        terminals and save reports skip the stage's poll.
+        """
         if not stages_push_load_terminals(self._config):
             return None
         pc = self._config.parallel_config
         return PPKVStatusPusher(pc.pipeline_parallel_rank, pc.pp_kv_status_addr)
+
+    @contextmanager
+    def _batched_save_reports(self) -> Iterator[None]:
+        """Gather the save reports this thread files inside into one report.
+
+        Pushed, each report is a message the PP head unpickles and aggregates
+        on its scheduler thread: a window's chunks, or a failure with its
+        unread chunks, go as one message, not one a chunk. Nested, the
+        outermost files them.
+        """
+        tls = self._report_tls
+        if getattr(tls, "batch", None) is not None:
+            yield
+            return
+        batch = tls.batch = ([], [])
+        try:
+            yield
+        finally:
+            tls.batch = None
+            finished_saving, completions = batch
+            if finished_saving or completions:
+                self._file_save_reports(
+                    finished_saving=finished_saving, completions=completions
+                )
+
+    def _file_save_reports(self, *, finished_saving=(), completions=()) -> None:
+        """Save reports: pushed to the PP head when a pusher is open and takes
+        them, else kept for this stage's next KV poll (`get_finished`)."""
+        batch = getattr(self._report_tls, "batch", None)
+        if batch is not None:
+            batch[0].extend(finished_saving)
+            batch[1].extend(completions)
+            return
+        finished_saving, completions = set(finished_saving), set(completions)
+        pusher = self._terminal_pusher if self._push_save_reports else None
+        if pusher is not None and self._push(
+            pusher,
+            KVConnectorOutput(
+                finished_saving=finished_saving, connector_completions=completions
+            ),
+        ):
+            return
+        super()._file_save_reports(
+            finished_saving=finished_saving, completions=completions
+        )
+
+    def _push(self, pusher: PPKVStatusPusher, output: KVConnectorOutput) -> bool:
+        """Whether the PP head's pipe took ``output``; a push that raises (a
+        pusher closing under it) leaves it to the poll, as a full pipe does."""
+        try:
+            return pusher.try_send(output)
+        except Exception as exc:  # noqa: BLE001  # the poll still reports it
+            self._warn_rate_limited(
+                "report:push_failed",
+                "%s: a report could not be pushed to the PP head (%r); it goes "
+                "to this stage's poll",
+                self.LABEL,
+                exc,
+            )
+            return False
 
     def _report_load_terminal(self, req: LMCacheReqMeta, ok: bool) -> None:
         """A load's one terminal: pushed to the PP head when a pusher is open and
@@ -1004,14 +1090,17 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         with self._lock:
             if not ok:
                 self._record_load_error_blocks(req)
-            pusher = self._load_terminal_pusher
+            pusher = self._terminal_pusher
             if (
                 pusher is not None
                 and self._pushes_load_terminal(completion)
-                and pusher.try_send(
-                    KVConnectorOutput(finished_loading={completion})
-                    if ok
-                    else KVConnectorOutput(failed_loading={completion})
+                and self._push(
+                    pusher,
+                    (
+                        KVConnectorOutput(finished_loading={completion})
+                        if ok
+                        else KVConnectorOutput(failed_loading={completion})
+                    ),
                 )
             ):
                 return

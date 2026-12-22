@@ -603,6 +603,15 @@ reverse).
 - Every load ends in exactly one done or failed, all-or-nothing: any key whose
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
+- Under PP with one rank a stage (`stages_push_load_terminals`), a stage's
+  load terminals and its save reports go straight to the PP head's kv_status
+  socket as they land (`PPKVStatusPusher`), instead of waiting for the
+  stage's next KV poll (after its next forward, or 100 ms idle); a report the
+  head's pipe does not take goes to the poll. What a save files at once is one
+  message: a window's source-safe chunks, or a failure with its unread chunks
+  and its quiescent claim. `ATOM_STORE_PUSH_SAVE_REPORTS=0` keeps save reports
+  on the poll. Without early block release (a state tier) a worker reports no
+  per-chunk source-safe groups: nothing reads them.
 - A slot returns to the pool only when no GPU or NIC access can still reach
   it. Mooncake leaves RDMA work posted only when a batch runs out its
   hard-coded 60 s wait: any result of a call that returned sooner -- a
