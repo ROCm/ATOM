@@ -80,3 +80,35 @@ def test_paired_tiles_read_pages_within_the_table_row():
     paired = qsa_gluon_paged_gqa_gfx950(*args, *tail, **scales, paired_tiles=True)
     single = qsa_gluon_paged_gqa_gfx950(*args, *tail, **scales, paired_tiles=False)
     assert torch.equal(paired, single)
+
+
+@pytest.mark.arch("gfx950")
+@pytest.mark.parametrize("page", [16, 64])  # kv_cache_block_size
+def test_paired_tiles_bound_page_reads_by_the_real_table_width(page):
+    """A table width that is not a power of two (63 columns, bucketed to 64):
+    selections on page 63 lie inside TABLE_WIDTH but past the table's real
+    columns. The paired reads are clamped to the real width, so they are
+    dropped; bounding them by TABLE_WIDTH would read the next request's first
+    page. The single-tile path masks against TABLE_WIDTH, so its reference run
+    gets those selections as -1."""
+    q, k, v, idx, table, token_to_req = _attn_case(
+        2100, 3, 63 * page, 257, 0.02, (12, 1), seed=11, page=page
+    )
+    table_width = qsa._table_width_bucket(table.shape[1])
+    assert (table.shape[1], table_width) == (63, 64)
+    assert _num_splits(q.shape[0], idx.shape[1], get_cu_num()) == 1
+    past_table = 63 * page + torch.arange(page, device="cuda", dtype=torch.int32)
+    idx[:, :page] = past_table
+    ref_idx = idx.clone()
+    ref_idx[:, :page] = -1
+    k, k_scale = _fp8_rows(k)
+    v, v_scale = _fp8_rows(v)
+    tail = (token_to_req, 256**-0.5, table_width, get_cu_num())
+    scales = {"k_scale": k_scale, "v_scale": v_scale}
+    paired = qsa_gluon_paged_gqa_gfx950(
+        q, k, v, idx, table, *tail, **scales, paired_tiles=True
+    )
+    single = qsa_gluon_paged_gqa_gfx950(
+        q, k, v, ref_idx, table, *tail, **scales, paired_tiles=False
+    )
+    assert torch.equal(paired, single)
