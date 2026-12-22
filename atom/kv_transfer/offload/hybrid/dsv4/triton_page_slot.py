@@ -159,6 +159,8 @@ def _gather_region_items_kernel(
     tile_valid_bytes,
     output_buffer_offset,
     bytes_per_item,
+    chunk_stride,
+    ITEMS_PER_CHUNK: tl.constexpr,
     REVERSE: tl.constexpr,
     TILE: tl.constexpr,
 ):
@@ -180,10 +182,14 @@ def _gather_region_items_kernel(
     source = (unit_base + tl.load(tile_unit_offset + tile_id).to(tl.int64) + lanes).to(
         tl.pointer_type(tl.uint8)
     )
+    # Chunk-major output: ITEMS_PER_CHUNK items a chunk, chunks `chunk_stride`
+    # bytes apart (a padded Store slot run). One item a chunk at the item
+    # stride is the dense layout, whose addresses these are too.
     target = (
         output
         + output_buffer_offset
-        + item_pos.to(tl.int64) * bytes_per_item
+        + (item_pos.to(tl.int64) // ITEMS_PER_CHUNK) * chunk_stride
+        + (item_pos.to(tl.int64) % ITEMS_PER_CHUNK) * bytes_per_item
         + tl.load(tile_output_offset + tile_id).to(tl.int64)
         + lanes
     )
@@ -235,6 +241,41 @@ def _scatter_region_items_kernel(
         tl.pointer_type(tl.uint8)
     )
     tl.store(target, tl.load(source, mask=mask), mask=mask)
+
+
+def _launch_args(
+    plan: _DeviceRegionPlan,
+    item_ids: torch.Tensor,
+    buffer: torch.Tensor,
+    buffer_offset: int,
+    items_per_chunk: int,
+    chunk_stride_bytes: int | None,
+) -> tuple[tuple, dict]:
+    """A gather's or scatter's kernel arguments, made in one place: what a
+    launch is specialized on follows from them alone."""
+    stride = plan.bytes_per_item if chunk_stride_bytes is None else chunk_stride_bytes
+    args = (
+        buffer,
+        item_ids,
+        plan.region_base,
+        plan.region_total_bytes,
+        plan.region_unit_bytes,
+        plan.tile_region,
+        plan.tile_unit_offset,
+        plan.tile_output_offset,
+        plan.tile_valid_bytes,
+        buffer_offset,
+        plan.bytes_per_item,
+        # A runtime argument: a new stride is no new specialization.
+        stride,
+    )
+    kwargs = {
+        "ITEMS_PER_CHUNK": items_per_chunk,
+        "REVERSE": plan.reverse,
+        "TILE": TILE_BYTES,
+        "num_warps": 8,
+    }
+    return args, kwargs
 
 
 def _validate_launch(
@@ -308,8 +349,14 @@ def _gather_region_items_unchecked(
     buffer_offset: int,
     stream: torch.cuda.Stream | None,
     prepared_item_ids: torch.Tensor | None = None,
+    items_per_chunk: int = 1,
+    chunk_stride_bytes: int | None = None,
 ) -> None:
-    """Launch a gather whose plan, ids, buffer, offset, and stream are validated."""
+    """Launch a gather whose plan, ids, buffer, offset, and stream are validated.
+
+    With ``chunk_stride_bytes`` the buffer is chunk-major with that stride,
+    ``items_per_chunk`` items a chunk: the padding between chunks is not written.
+    """
 
     ids = item_ids
     offset = buffer_offset
@@ -322,22 +369,10 @@ def _gather_region_items_unchecked(
             else prepared_item_ids
         )
         grid = (len(ids), plan.tiles_per_item)
-        _gather_region_items_kernel[grid](
-            dst,
-            item_ids_d,
-            plan.region_base,
-            plan.region_total_bytes,
-            plan.region_unit_bytes,
-            plan.tile_region,
-            plan.tile_unit_offset,
-            plan.tile_output_offset,
-            plan.tile_valid_bytes,
-            offset,
-            plan.bytes_per_item,
-            REVERSE=plan.reverse,
-            TILE=TILE_BYTES,
-            num_warps=8,
+        args, kwargs = _launch_args(
+            plan, item_ids_d, dst, offset, items_per_chunk, chunk_stride_bytes
         )
+        _gather_region_items_kernel[grid](*args, **kwargs)
 
 
 def scatter_region_items(
@@ -386,24 +421,10 @@ def _scatter_region_items_unchecked(
             else prepared_item_ids
         )
         grid = (len(ids), plan.tiles_per_item)
-        _scatter_region_items_kernel[grid](
-            src,
-            item_ids_d,
-            plan.region_base,
-            plan.region_total_bytes,
-            plan.region_unit_bytes,
-            plan.tile_region,
-            plan.tile_unit_offset,
-            plan.tile_output_offset,
-            plan.tile_valid_bytes,
-            offset,
-            plan.bytes_per_item,
-            (plan.bytes_per_item if chunk_stride_bytes is None else chunk_stride_bytes),
-            ITEMS_PER_CHUNK=items_per_chunk,
-            REVERSE=plan.reverse,
-            TILE=TILE_BYTES,
-            num_warps=8,
+        args, kwargs = _launch_args(
+            plan, item_ids_d, src, offset, items_per_chunk, chunk_stride_bytes
         )
+        _scatter_region_items_kernel[grid](*args, **kwargs)
 
 
 __all__ = [
