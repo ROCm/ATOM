@@ -176,7 +176,7 @@ does not count as waiting.
 | `state_slots` | The request needs per-request state slots and the pool has none free (`can_allocate` refuses them first). |
 | `kv_blocks` | The KV pages do not fit, including the pages held for the decode reserve (`reserved_decode_blocks`) and the private pages a receive into a cached prefix needs; or `allocate` refused. |
 | `max_num_seqs` | Running requests, or the prefill rows of this pass, reached `max_num_seqs`. |
-| `load_parked_cap` | A request needing an external KV load would take a seat: running plus parked loads reached `max_num_seqs`. |
+| `load_parked_cap` | A request needing an external KV load would take a seat: running plus parked loads reached `max_num_seqs`. Or, set aside: every load lane of the offload tier is held (`ATOM_MAX_PARKED_LOADS`, opt-in), so its gate seconds are the time a request that needs a load waited for a lane. |
 | `token_budget` | The pass's prefill token budget is spent, or the next chunk does not fit it (an atomic prefill, a replay below its resume point, or the dynamic chunk limit). |
 | `cost_limit` | The DP prefill cost balance binds below the token budget. |
 | `decode_reserve` | The decode reserve left no prefill budget, or P/D admission (`pd_admission`) deferred a receive for its `bytes` or `free_kv` limit (also counted in `atom:pd_admission_deferred`). |

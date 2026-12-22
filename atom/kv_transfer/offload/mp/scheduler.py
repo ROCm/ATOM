@@ -57,6 +57,10 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
     # PAGE blocks that forward writes turns it off.
     _supports_same_step_save = True
 
+    def load_lanes(self) -> None:
+        """None: the LMCache server queues and runs the loads, so the lanes
+        are its own; parked loads stay bounded by the scheduler's seats."""
+
     def __init__(
         self, config: Any, *, checkpoint_spec: Any = None, images: bool = True
     ) -> None:

@@ -11,6 +11,7 @@ import time
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
+    LoadLanes,
     LoadOperationId,
     SaveCompletionId,
     SaveOperationId,
@@ -40,6 +41,95 @@ logger = logging.getLogger("atom")
 DENSE_PAGE_SOURCE_SAFE_CHANNEL = "dense.page.source_safe"
 DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL = "dense.page.source_quiescent"
 DENSE_PAGE_STORE_CHANNEL = "dense.page.store"
+
+
+class _LaneHolds:
+    """The load lanes' holds over time, under the scheduler's bound.
+
+    Sampled whenever the holders are counted under it
+    (`ChunkedOffloadSchedulerBase._load_lane_holders`: each admission check
+    of the bound, each metadata build, each statistics read), so a hold runs
+    from the pass that first saw it to the one that saw it gone -- its load
+    queued, dispatched and terminal on every stage, and the pass after.
+
+    `totals`, cumulative, in milliseconds (difference two reads for a
+    window): `sampled_ms` the time sampled; `held_ms` the lanes counted held
+    over it (/ `sampled_ms`: the time-average), `full_ms` the time they
+    reached the bound, `blocks_ms` the KV blocks the holders own; `hold_n`,
+    `hold_ms` and `hold_max_ms` the holds that ended; `stale` the holds
+    stopped counting (`ChunkedOffloadSchedulerBase._LANE_HOLD_STALE_S`),
+    looked for once a second.
+    """
+
+    _STALE_CHECK_S = 1.0
+
+    def __init__(self, now: float) -> None:
+        self.since: dict[str, float] = {}
+        self.stale: set[str] = set()
+        self.at = now
+        self.stale_check_at = now
+        self.counted = 0
+        self.blocks = 0
+        self.full = False
+        self.totals = dict.fromkeys(
+            (
+                "sampled_ms",
+                "held_ms",
+                "full_ms",
+                "blocks_ms",
+                "hold_n",
+                "hold_ms",
+                "hold_max_ms",
+                "stale",
+            ),
+            0.0,
+        )
+
+    def sample(
+        self, now: float, holders: set, blocks_of, limit: int, stale_s: float
+    ) -> int:
+        """The holders counted against `limit` now, less those held past
+        `stale_s`, each warned about once; the time since the last sample is
+        charged to what that one saw. The scheduler asks at every turn of its
+        admission loop, mostly with the holders unchanged: they are walked only
+        when they change, and for staleness once a second."""
+        totals = self.totals
+        elapsed = max(0.0, now - self.at) * 1e3
+        self.at = now
+        totals["sampled_ms"] += elapsed
+        totals["held_ms"] += self.counted * elapsed
+        totals["blocks_ms"] += self.blocks * elapsed
+        if self.full:
+            totals["full_ms"] += elapsed
+        since = self.since
+        if since.keys() != holders:
+            for sid in [sid for sid in since if sid not in holders]:
+                held = (now - since.pop(sid)) * 1e3
+                self.stale.discard(sid)
+                totals["hold_n"] += 1
+                totals["hold_ms"] += held
+                totals["hold_max_ms"] = max(totals["hold_max_ms"], held)
+            for sid in holders:
+                since.setdefault(sid, now)
+            # A holder's table is whole from its admission on.
+            self.blocks = sum(blocks_of(sid) for sid in holders)
+        if now >= self.stale_check_at:
+            self.stale_check_at = now + self._STALE_CHECK_S
+            for sid, start in since.items():
+                if now - start > stale_s and sid not in self.stale:
+                    self.stale.add(sid)
+                    totals["stale"] += 1
+                    logger.warning(
+                        "load lane held %.0f s by request %s without a terminal "
+                        "report from every PP stage; no longer counted against "
+                        "the bound of %d parked loads (ATOM_MAX_PARKED_LOADS)",
+                        now - start,
+                        sid,
+                        limit,
+                    )
+        self.counted = len(since) - len(self.stale)
+        self.full = self.counted >= limit
+        return self.counted
 
 
 class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBase):
@@ -741,8 +831,17 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self, seq, ls: LoadSpec
     ) -> tuple[bool, str, int, int, int, int]:
         hbm = int(getattr(seq, "num_cached_tokens", ls.hbm_cached_tokens))
-        lmc = int(ls.lmcache_cached_tokens)
         ls.hbm_cached_tokens = hbm
+        return self._load_decision(seq, ls, hbm, getattr(seq, "offload_joint", None))
+
+    def _load_decision(
+        self, seq, ls: LoadSpec, hbm: int, joint
+    ) -> tuple[bool, str, int, int, int, int]:
+        """`_decide_load_after_alloc` as a function of what it decides on: the
+        load spec, the HBM prefix `hbm` the request keeps and its joint
+        boundary `joint` (a hybrid layout's rule reads it), changing nothing;
+        so `load_takes_lane` asks it before `allocate`."""
+        lmc = int(ls.lmcache_cached_tokens)
         chunk = int(self.chunk_size or 256)
         need = lmc - hbm
         if lmc <= hbm:
@@ -941,6 +1040,9 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         _perf_t0 = time.perf_counter()
         self._reconcile_lookups_each_step()
         meta = self._step_meta_type()
+        if self._parked_load_limit:
+            # Every build samples the lanes' holds, admission or not.
+            self._load_lane_holders()
 
         # Loads
         logger.debug("[OFFLOAD-BUILD] reqs_need_recv=%d", len(self._reqs_need_recv))
@@ -1225,7 +1327,128 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 max(0, int(hit) - int(self._tier_lookup_start(seq)))
                 for seq, hit in results.values()
             )
+        if self._parked_load_limit:
+            # The lanes held now and the bound the scheduler parks loads to,
+            # then how they were held (`_LaneHolds`).
+            statistics["load_lanes_in_flight"] = self._load_lane_holders()
+            statistics["load_lanes_limit"] = self._parked_load_limit
+            holds = self._lane_holds
+            statistics["load_lanes_blocks"] = holds.blocks
+            for key, value in holds.totals.items():
+                statistics[f"load_lanes_{key}"] = int(value)
         return statistics
+
+    # -- load lanes (`Scheduler._parked_load_limit`) ----------------------
+    # The scheduler's bound on parked loads, once it binds one; 0: none.
+    _parked_load_limit = 0
+    # A lane held this long is presumed lost -- a terminal report dropped on
+    # its way back, or a hand-off never resumed -- and stops counting against
+    # the bound, with a warning, so that it cannot keep a lane for good. Far
+    # past any load the lanes serve: 12-22, a p90 of 0.6 s, and a queue of 100
+    # parked loads under arm C cleared in about 13 s.
+    _LANE_HOLD_STALE_S = 60.0
+    # The clock the holds are timed on.
+    _lane_clock = staticmethod(time.monotonic)
+
+    def load_lanes(self) -> LoadLanes | None:
+        """The workers' load lanes, and the requests holding one.
+
+        Every PP stage's worker runs a load whole on one thread of its load
+        executor, `OFFLOAD_LOAD_WORKERS` wide (`_init_worker_common`): the
+        windows of one load follow each other, pipelined or not
+        (`ATOM_STORE_LOAD_PIPELINE` overlaps a load's gets and unpacks, not
+        two loads), so that many loads run at once per stage and the rest
+        wait in the executor's FIFO. Each load runs on every stage, which take
+        it with a batch in dispatch order.
+
+        A request holds a lane from its admission with a load
+        (`update_state_after_alloc`, so a park counts in its own pass) until
+        the load is terminal on every stage or cancelled: queued for dispatch,
+        waiting for its handoff prefill, or dispatched. None where nothing
+        loads (a save-only role).
+        """
+        if not self._do_load:
+            return None
+        # Read once: the scheduler asks at every turn of its admission loop.
+        shape = self.__dict__.get("_lane_shape")
+        if shape is None:
+            shape = self._lane_shape = (
+                envs.OFFLOAD_LOAD_WORKERS,
+                int(getattr(self._config, "pipeline_parallel_size", 1) or 1),
+            )
+        return LoadLanes(
+            width=shape[0], depth=shape[1], in_flight=self._load_lane_holders()
+        )
+
+    def _load_lane_holders(self) -> int:
+        """The requests holding a lane now. Under a bound, less those held
+        past `_LANE_HOLD_STALE_S`, and the holds are timed (`_LaneHolds`)."""
+        # `_pending_loads` holds the loads a build leaves parked on their lease
+        # renewal (`ATOM_STORE_ASYNC_RENEW` only), between its two halves --
+        # where the build's own `[OFFLOAD-PERF]` line reads this.
+        holders = set().union(
+            self._reqs_need_recv,
+            self.__dict__.get("_pending_loads", ()),
+            self._handoff_loads,
+            self._active_load_operations,
+        )
+        if not self._parked_load_limit:
+            return len(holders)
+        return self._lane_holds.sample(
+            self._lane_clock(),
+            holders,
+            self._lane_hold_blocks,
+            self._parked_load_limit,
+            self._LANE_HOLD_STALE_S,
+        )
+
+    @property
+    def _lane_holds(self) -> _LaneHolds:
+        """The holds under the bound; created on first use, like
+        `_detached_lookups`."""
+        holds = self.__dict__.get("_lane_holds_state")
+        if holds is None:
+            holds = self._lane_holds_state = _LaneHolds(self._lane_clock())
+        return holds
+
+    def _lane_hold_blocks(self, sid: str) -> int:
+        """The KV blocks the request holding lane `sid` owns."""
+        active = self._active_load_operations.get(sid)
+        if active is not None:
+            seq = active[0]
+        else:
+            seq = self._reqs_need_recv.get(sid)
+            if seq is None:
+                seq = self._load_lifecycles.get(sid)
+        return len(getattr(seq, "block_table", None) or ())
+
+    def bind_parked_load_limit(self, limit: int) -> None:
+        self._parked_load_limit = int(limit)
+
+    def load_takes_lane(self, seq, num_hbm_tokens: int, joint=None) -> bool:
+        """Whether admitting `seq` with `num_hbm_tokens` of HBM prefix would
+        have the load its lookup armed hold a lane: the decision
+        `should_park_for_load_after_alloc` takes once `allocate` has run
+        (`_load_decision`), taken now and changing nothing. The load runs, or
+        an unaligned prefix hands off to it (`_unaligned_handoff_applies`),
+        both holding a lane; a prefix that covers the tier's hit, or leaves
+        less of it than a load is worth, loads nothing. `joint`: the joint
+        boundary `record_allocation` would commit
+        (`BlockManager.preview_allocation`); None reads the request's own."""
+        if not self._do_load:
+            return False
+        ls = self._load_specs.get(str(seq.id))
+        if ls is None:
+            return False
+        if joint is None:
+            joint = getattr(seq, "offload_joint", None)
+        loads, reason, hbm, lmc, _, chunk = self._load_decision(
+            seq, ls, int(num_hbm_tokens), joint
+        )
+        return loads or (
+            reason == "unaligned_hbm_prefill"
+            and self._unaligned_handoff_applies(hbm, lmc, chunk)
+        )
 
     def should_defer_free(self, seq) -> bool:
         if self._has_active_load(seq):

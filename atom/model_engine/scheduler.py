@@ -940,6 +940,9 @@ class Scheduler:
     pd_admission: PdAdmissionController | None = None
     # ATOM_PREFILL_SHORT_LANE as `__init__` settles it; 0 keeps nothing back.
     _short_lane = 0.0
+    # Bound on the requests holding an offload tier's load lane, as `__init__`
+    # settles it (`_derive_parked_load_limit`); 0: the seats alone bound them.
+    _parked_load_limit = 0
     # How many heads of the waiting queue `_short_lane_reserve` looks at.
     _SHORT_LANE_HEADS = 16
 
@@ -1191,6 +1194,7 @@ class Scheduler:
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
+        self._parked_load_limit = self._derive_parked_load_limit(is_pd_producer)
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,
@@ -1914,9 +1918,15 @@ class Scheduler:
         Walks the queue in its order (`_order_waiting`), a bounded number of
         heads. One that Phase 2 would pass over -- not waiting for admission,
         its copy from another pool in flight, held at the connector's
-        admission gate -- is skipped. The walk ends at the first request that
-        already holds blocks, does not fit the pool now, or has more left than
-        the share still has: the queue behind it is no shorter.
+        admission gate, waiting for a load lane while every lane is held -- is
+        skipped. The walk ends at the first request that already holds blocks,
+        does not fit the pool now, or has more left than the share still has:
+        the queue behind it is no shorter.
+
+        A request waiting for a load lane, once one is free, parks for its load
+        and computes nothing in the pass, whatever it has left or however long
+        it waited; but Phase 2 admits it only with room for a chunk, so one
+        aligned chunk unit is kept for it, not its share.
 
         0 with no free slot for Phase 2 to admit into, and where the pass is
         not sized by the token budget alone: under a prefill delayer, whose
@@ -1935,8 +1945,11 @@ class Scheduler:
         tier_probe = getattr(conn, "tier_probe", None)
         admission_ready = getattr(conn, "admission_ready", None)
         copies = bm.copies_shared_prefixes
+        lanes_full = self._lanes_full()
         now = time.time()
         reserve = 0
+        # Room for a waiter to park in (`_wait_for_load_lane`), once a lane is free.
+        park_room = 0
         bm.copies_suppressed = self._order_probes_start_no_copy()
         try:
             for seq in itertools.islice(self.waiting, 0, self._SHORT_LANE_HEADS):
@@ -1944,7 +1957,14 @@ class Scheduler:
                     continue
                 if copies and bm.shared_prefix_in_flight(seq):
                     continue
+                if lanes_full and seq.lane_wait_since is not None:
+                    continue
                 if callable(admission_ready) and not admission_ready(seq):
+                    continue
+                if seq.lane_wait_since is not None:
+                    if bm.can_allocate_memoized(seq) < 0:
+                        break
+                    park_room = self._chunk_alignment()
                     continue
                 order_class, left = self._order_class(seq, now, tier_probe)
                 if order_class == 1:
@@ -1960,7 +1980,7 @@ class Scheduler:
                 reserve += left
         finally:
             bm.copies_suppressed = False
-        return reserve
+        return min(cap, max(reserve, park_room))
 
     def _partial_prefill_chunk(
         self,
@@ -2040,6 +2060,7 @@ class Scheduler:
         lookup_skips = self._prefix_bypass_limit()
         copies = self._early_pool_copy and self.block_manager.copies_shared_prefixes
         mid_copy = False
+        lanes_full = self._lanes_full()
         for seq in self.waiting:
             if examined >= 4:
                 break
@@ -2057,6 +2078,10 @@ class Scheduler:
                 continue
             if seq.status == SequenceStatus.ABORTED:
                 examined += 1
+                continue
+            if lanes_full and seq.lane_wait_since is not None:
+                # Phase 2 walks past it while every load lane is held, without
+                # counting it, so neither does this probe.
                 continue
             if self.block_manager.shared_prefix_pending(seq):
                 # Phase 2 parks it among the prefix waiters until its prefix
@@ -2429,7 +2454,7 @@ class Scheduler:
     def has_forward_work(self) -> bool:
         """Whether a scheduling pass on this rank may produce a batch now.
 
-        `is_finished` with four kinds of waiting taken out, none of which a
+        `is_finished` with five kinds of waiting taken out, none of which a
         forward advances (`ATOM_DP_IDLE_WHEN_BLOCKED`):
         - `deferred_free_blocks`: finished requests whose KV a peer (D) or the
           tier still reads; the idle drain polls them;
@@ -2439,7 +2464,10 @@ class Scheduler:
           pages (`admission_ready`, as Phase 2 checks it);
         - a waiting request Phase 2 would pass over for its in-flight tier
           lookup (`_head_waits_on_tier_lookup`), for at most
-          `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here.
+          `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here;
+        - a request waiting for a load lane while every lane is held
+          (`_parked_load_limit`): Phase 2 walks past it, and the loads holding
+          the lanes land without a forward, as `_still_loading` ones do.
         Sends this rank's waiting lookups first (`prefetch_lookups`, as
         `_schedule` does), so a fresh request blocks on its lookup instead of
         costing a pass, and starts the connector's defer window when it first
@@ -2471,8 +2499,9 @@ class Scheduler:
         admission_ready = getattr(conn, "admission_ready", None)
         now = time.monotonic()
         live = set()
+        lanes_full = self._lanes_full()
         # Phase 2's order: rejection first, then the load, the P/D admission
-        # gate and the lookup.
+        # gate, the load lanes and the lookup.
         for seq in self.waiting:
             if seq.status == SequenceStatus.ABORTED:
                 return True  # reclaimed by a pass
@@ -2490,6 +2519,8 @@ class Scheduler:
                 continue
             if loading:
                 return True  # landed or failed: a pass resumes or recomputes it
+            if lanes_full and seq.lane_wait_since is not None:
+                continue  # walked past until a load lane frees
             if self._head_waits_on_tier_lookup(seq):
                 first = blocked_since.get(seq.id)
                 if first is None:
@@ -3283,7 +3314,8 @@ class Scheduler:
         prefix_waiters: deque[Sequence] = deque()
         prefix_bypass_left = self._prefix_bypass_limit()
         # Early-loading requests held in `prefix_waiters` (they keep their place
-        # but bound nothing: they are not waiting on a lookup).
+        # but bound nothing: they are not waiting on a lookup), and requests
+        # set aside for a load lane while every lane is held.
         early_waiting = 0
         # Where admission stopped, and why waiters were set aside, in order.
         stop_reason = None
@@ -3296,13 +3328,18 @@ class Scheduler:
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
         ):
+            # Every load lane is held (`_parked_load_limit`). Read each turn: an
+            # admission may take a lane, an abort or a take-back free one.
+            lanes_full = self._lanes_full()
             if len(prefix_waiters) > early_waiting:
                 # A lookup waiter is parked, so each further head spends the
-                # bypass budget -- except an early load in flight, which is
+                # bypass budget -- except an early load in flight, or a request
+                # waiting for a load lane while every lane is held, which are
                 # walked past for free, as `_can_admit_head_prefill` does.
                 head = self.waiting[0]
                 if not (
-                    head.id in self._early_load.entries and self._still_loading(head)
+                    (head.id in self._early_load.entries and self._still_loading(head))
+                    or (lanes_full and head.lane_wait_since is not None)
                 ):
                     if prefix_bypass_left == 0:
                         stop_reason = next(
@@ -3361,6 +3398,15 @@ class Scheduler:
                 # it lands) and let the requests behind it go first.
                 prefix_waiters.append(seq)
                 early_waiting += 1
+                continue
+
+            if lanes_full and seq.lane_wait_since is not None:
+                # Set aside for a load lane by an earlier pass, and every lane
+                # is still held: walked past before any probe or query, so the
+                # work behind any number of such waiters is reached.
+                prefix_waiters.append(seq)
+                early_waiting += 1
+                _note_if_waiting(set_aside_reasons, seq, "load_parked_cap")
                 continue
 
             # Its prefix is still being copied in from another rank's pool:
@@ -3557,6 +3603,21 @@ class Scheduler:
                     stop_reason = "kv_blocks"
                     break
                 num_cached_blocks = hbm_probe.num_cached_blocks
+            if (
+                needs_remote_load
+                and lanes_full
+                and self._load_takes_lane(seq, hbm_probe)
+            ):
+                # Every load lane is held: parked now, this load would wait in
+                # the workers' queue on blocks that evict cached prefixes. It
+                # waits here instead, in its place, holding nothing; work behind
+                # it that needs no lane is still admitted, and spends no bypass
+                # for it. Asked on the HBM prefix it would keep: the lookup said
+                # "load" before any HBM probe, and a prefix this producer
+                # computed (and saved) covers the tier's hit -- no lane then.
+                self._wait_for_load_lane(seq, prefix_waiters, set_aside_reasons)
+                early_waiting += 1
+                continue
             if (
                 seq.replay_kv_load
                 and not needs_remote_load
@@ -3850,15 +3911,18 @@ class Scheduler:
         self._report_gates(self._waiting_head(), (counted, *set_aside_reasons))
 
         if self._num_parked_remote_kv > 0 and self._schedule_tick % 1000 == 0:
+            # With the lane bound on, the lanes held of it.
+            lanes = self.kv_connector.load_lanes() if self._parked_load_limit else None
             logger.info(
                 "PD backpressure: parked=%d, waiting=%d, running=%d, "
-                "resident=%d/%d, kv_usage=%.2f",
+                "resident=%d/%d, kv_usage=%.2f%s",
                 self._num_parked_remote_kv,
                 len(self.waiting),
                 len(self.running),
                 len(self.running) + self._num_parked_remote_kv,
                 self.max_num_seqs,
                 self._kv_usage(),
+                f", lanes={lanes.in_flight}/{self._parked_load_limit}" if lanes else "",
             )
 
         if self._schedule_tick % 100 == 0:
@@ -4608,7 +4672,8 @@ class Scheduler:
         ranked by size, the prompt tokens it has left to compute (else 0).
 
         0: aborted, or an offload resume. 1: waited
-        ATOM_PREFILL_ORDER_MAX_WAIT_S or longer. 2: ranked by what is left.
+        ATOM_PREFILL_ORDER_MAX_WAIT_S or longer. 2: ranked by what is left; a
+        request waiting for a load lane (`_wait_for_load_lane`) as nothing.
         3: does not fit the pool right now."""
         if seq.status == SequenceStatus.ABORTED or self._is_offload_prefill_resume(seq):
             return (0, 0)
@@ -4618,6 +4683,14 @@ class Scheduler:
         cached_blocks = bm.can_allocate_memoized(seq)
         if cached_blocks < 0:
             return (3, 0)
+        if self._parked_load_limit and seq.lane_wait_since is not None:
+            # First of the requests ranked by size: once a lane frees it parks
+            # for its load and computes nothing here. By its place among the
+            # other waiters, which keep the order they were set aside in, so
+            # the next lane to free goes to the one waiting longest. Only once
+            # it fits: one that does not would stop admission at its pages
+            # (`kv_blocks`) ahead of work that fits, so it goes last like any.
+            return (2, 0)
         hbm = cached_blocks * bm.hash_block_size
         cached = max(
             hbm,
@@ -5240,6 +5313,7 @@ class Scheduler:
     ) -> tuple[int, int]:
         num_seqs_prefill += 1
         self._early_load.note_prefill(seq.id)
+        self._end_lane_wait(seq)
         self._record_cache_reuse(seq)
         self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
@@ -5873,6 +5947,12 @@ class Scheduler:
         chunk = int(self.kv_connector.chunk_size or 0)
         hbs = bm.hash_block_size
         parked = 0
+        # A request admission set aside for a load lane takes the next lane to
+        # free, before any early load (`_parked_load_limit`).
+        lane_waits = self._parked_load_limit and any(
+            seq.lane_wait_since is not None and seq.status == SequenceStatus.WAITING
+            for seq in self.waiting
+        )
         for seq in list(itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN)):
             if parked >= self._EARLY_LOAD_PER_TICK:
                 break
@@ -5882,6 +5962,10 @@ class Scheduler:
                 # The last slot is the head's: Phase 2 parks the head there, so
                 # early loads behind it can never fill every slot first.
                 state.skip(seq.id, "seq_slots")
+                break
+            if lane_waits or self._lanes_full(spare=1):
+                # Likewise the last load lane.
+                state.skip(seq.id, "load_lanes")
                 break
             hbm_probe, probed_tier_kv, detachable = self._admission_probe(seq)
             if detachable:
@@ -6033,6 +6117,7 @@ class Scheduler:
         skipped_waiting_requests.append(seq)
         seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
         self._count_inflight_load(seq)
+        self._end_lane_wait(seq)
 
     def _count_inflight_load(self, seq: Sequence) -> None:
         if not getattr(seq, "_counted_as_inflight_load", False):
@@ -6049,6 +6134,105 @@ class Scheduler:
                 metrics.finish_kv_wait(seq.id, succeeded=False)
             self._num_parked_remote_kv -= 1
             seq._counted_as_inflight_load = False
+
+    # -- load lanes ---------------------------------------------------------
+    def _derive_parked_load_limit(self, is_producer: bool) -> int:
+        """How many requests may hold an offload tier's load lane at once,
+        admitted with a load not yet terminal on every stage (`load_lanes`);
+        0 for no bound beyond the seats.
+
+        On a P/D producer every remote load is a tier load, and the lanes, not
+        the seats, bound how fast they run: a load admitted past them waits in
+        the workers' queue on its destination blocks, which evict cached
+        prefixes, and lands no sooner. A lane is held from the park to the
+        terminal on the last stage -- about the next head pass, the transit to
+        that stage and the load itself -- so the bound is twice the lanes,
+        2 x width x depth, to keep them busy across that refill (a replay of
+        the 12-22 loads, arriving past the lanes' rate, kept 0.93 of their
+        rate with a pass every 0.25 s, 0.99 every 0.15 s).
+
+        Off unless ATOM_MAX_PARKED_LOADS asks: "auto" derives it on a P/D
+        producer, N > 0 sets it on any engine whose tier counts its lanes;
+        unset, 0 or -1 keep the seats alone. A bound asked where it cannot
+        apply is logged, not silently dropped.
+        """
+        asked = envs.ATOM_MAX_PARKED_LOADS
+        if not asked:
+            return 0
+        derive = asked == "auto"
+        lanes_of = getattr(self.kv_connector, "load_lanes", None)
+        lanes = lanes_of() if callable(lanes_of) else None
+        if lanes is None or (derive and not is_producer):
+            logger.info(
+                "ATOM_MAX_PARKED_LOADS=%s ignored: %s",
+                asked,
+                (
+                    "no offload tier that counts its load lanes"
+                    if lanes is None
+                    else '"auto" bounds a P/D producer only'
+                ),
+            )
+            return 0
+        limit = 2 * lanes.width * lanes.depth if derive else int(asked)
+        logger.info(
+            "load lanes width=%d depth=%d L=%d %s",
+            lanes.width,
+            lanes.depth,
+            limit,
+            "derived" if derive else "set",
+        )
+        bind = getattr(self.kv_connector, "bind_parked_load_limit", None)
+        if callable(bind):
+            bind(limit)
+        return limit
+
+    def _lanes_full(self, spare: int = 0) -> bool:
+        """Whether the requests holding a load lane reach the bound less
+        `spare` (an early load leaves the last lane to admission)."""
+        if not self._parked_load_limit:
+            return False
+        lanes = self.kv_connector.load_lanes()
+        return lanes is not None and (
+            lanes.in_flight >= self._parked_load_limit - spare
+        )
+
+    def _load_takes_lane(self, seq: Sequence, probe: AdmissionProbe) -> bool:
+        """Whether admitting `seq` on `probe` would have the load its lookup
+        armed hold a lane: the connector's own decision after `allocate`
+        (`KVConnectorSchedulerBase.load_takes_lane`), taken now on what
+        admission would leave it -- the HBM prefix `allocate` keeps and the
+        joint boundary `record_allocation` commits
+        (`BlockManager.preview_allocation`) -- and committing nothing.
+
+        The lookup answers "load" before any HBM probe (the tier's hit past
+        `num_cached_tokens`, 0 then), so a request whose prefix this producer
+        computed, and saved, is asked as one whatever HBM holds; once
+        allocated, most of them load nothing (12-22: 35-75% of the lookups'
+        loads). A connector that cannot tell gates every load it armed."""
+        takes_lane = getattr(self.kv_connector, "load_takes_lane", None)
+        if not callable(takes_lane):
+            return True
+        hbm_tokens, joint = self.block_manager.preview_allocation(seq, probe)
+        return bool(takes_lane(seq, hbm_tokens, joint))
+
+    def _wait_for_load_lane(
+        self,
+        seq: Sequence,
+        prefix_waiters: deque[Sequence],
+        set_aside_reasons: dict[str, None],
+    ) -> None:
+        """Admission sets `seq` aside, in its place, until a load lane frees;
+        the first time it is stamped, so later passes walk past it unprobed
+        while every lane stays held."""
+        if seq.lane_wait_since is None:
+            seq.lane_wait_since = time.monotonic()
+        prefix_waiters.append(seq)
+        _note_if_waiting(set_aside_reasons, seq, "load_parked_cap")
+
+    def _end_lane_wait(self, seq: Sequence) -> None:
+        """`seq` parks or prefills: it waits for no load lane any more."""
+        if self._parked_load_limit and seq.lane_wait_since is not None:
+            seq.lane_wait_since = None
 
     def _adjust_prefill_chunk_after_alloc(self, seq: Sequence, chunk: int) -> int:
         if self.kv_connector is not None and hasattr(
@@ -6219,6 +6403,13 @@ class Scheduler:
         # tracker now so the connector's save loop cannot later read these
         # surrendered blocks (the mutator half of `should_defer_free`'s escape).
         self._connector_release_stalled_save(seq)
+        if self._parked_load_limit:
+            # Nor does it cancel a load not yet dispatched: a hand-off's, armed
+            # for when this prefill reaches its chunk boundary, would hold its
+            # lane while the request waits again, and hold the request's own
+            # re-admission behind it. A load the workers own makes the request
+            # unpreemptable (`should_defer_free`); re-admission asks again.
+            self.kv_connector.cancel_pending_load(seq)
         self.block_manager.deallocate(seq)
         pos = self._behind_settled_resumes()
         self.waiting.insert(pos, seq)

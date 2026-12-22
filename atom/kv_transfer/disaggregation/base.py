@@ -21,7 +21,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnectorOutput
+from atom.kv_transfer.disaggregation.types import (
+    ConnectorMetadata,
+    KVConnectorOutput,
+    LoadLanes,
+)
 
 if TYPE_CHECKING:
     from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
@@ -191,6 +195,27 @@ class KVConnectorSchedulerBase(ABC):
         """Take back an admission the scheduler withdraws before any dispatch;
         by default that is cancelling the pending load."""
         self.cancel_pending_load(seq)
+
+    def load_lanes(self) -> LoadLanes | None:
+        """The load lanes of this connector's offload tier and the requests
+        holding one, or None: no tier, or one whose lanes the scheduler cannot
+        count (a P/D receive, a server that queues its own loads). The
+        scheduler bounds the loads it parks by them
+        (`Scheduler._parked_load_limit`); with None, by its seats alone."""
+        return None
+
+    def bind_parked_load_limit(self, limit: int) -> None:
+        """The bound on parked loads the scheduler derived from `load_lanes`,
+        for this connector's statistics; never asked where those are None."""
+
+    def load_takes_lane(self, seq: Any, num_hbm_tokens: int, joint: Any = None) -> bool:
+        """Whether admitting `seq` with `num_hbm_tokens` of HBM prefix (and
+        `joint`, the joint boundary `record_allocation` would commit) would
+        have the load its lookup armed hold one of `load_lanes`, decided as
+        after `allocate` and changing nothing. Asked only while every lane is
+        held; True by default, so a tier that cannot tell gates every load its
+        lookup armed."""
+        return True
 
     def close(self) -> None:
         """Release threads or sockets the connector holds at engine shutdown."""

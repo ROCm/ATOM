@@ -1044,6 +1044,16 @@ class OffloadSchedulerMixin(ABC):
             self._save_tracker[sid][0] = seq
             self._save_tracker[sid][1] = saved
 
+    def _unaligned_handoff_applies(self, hbm: int, lmc: int, chunk: int) -> bool:
+        """Whether an HBM prefix `hbm` off the chunk grid hands off to the
+        tier's load (`_maybe_start_unaligned_handoff`): a prefill to the next
+        chunk boundary, then the load from there, when what the tier holds
+        clears the minimum load."""
+        boundary = ((hbm + chunk - 1) // chunk) * chunk
+        return boundary > hbm and bool(
+            tier_load_tokens(hbm, lmc, chunk, int(self._min_load_tokens))
+        )
+
     def _maybe_start_unaligned_handoff(
         self,
         seq,
@@ -1055,7 +1065,7 @@ class OffloadSchedulerMixin(ABC):
         boundary = ((hbm + chunk - 1) // chunk) * chunk
         remaining_after_boundary = lmc - boundary
         min_load = int(self._min_load_tokens)
-        if boundary <= hbm or not tier_load_tokens(hbm, lmc, chunk, min_load):
+        if not self._unaligned_handoff_applies(hbm, lmc, chunk):
             return False
 
         sid = str(seq.id)

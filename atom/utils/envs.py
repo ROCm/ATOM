@@ -158,6 +158,16 @@ def _int_env(name: str, default: int) -> int:
     return default if value is None else value
 
 
+def _max_parked_loads_env() -> int | str:
+    """ATOM_MAX_PARKED_LOADS: "auto", a bound N > 0, or 0 for none (unset,
+    empty, "0" or "-1"). Anything else raises."""
+    raw = (os.getenv("ATOM_MAX_PARKED_LOADS") or "").strip().lower()
+    if raw == "auto":
+        return "auto"
+    value = _optional_int_env("ATOM_MAX_PARKED_LOADS", min_value=-1)
+    return max(0, value or 0)
+
+
 def _pp_layer_partition_mode() -> str:
     """ATOM_PP_LAYER_PARTITION, refused when it names no mode."""
     from atom.models.pp_partition import PARTITION_MODES
@@ -2276,6 +2286,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_SHORT_LANE": lambda: _finite_float_env(
         "ATOM_PREFILL_SHORT_LANE", 0.0, allow_zero=True
     ),
+    # Opt-in. Bound on the requests an engine admits with an offload tier load
+    # not yet terminal (`Scheduler._parked_load_limit`): "auto" derives it on a
+    # P/D producer from the tier's load lanes (2 x load threads x PP stages);
+    # N > 0 bounds at N on any engine whose tier counts its lanes; unset, 0 or
+    # -1: seats alone.
+    "ATOM_MAX_PARKED_LOADS": _max_parked_loads_env,
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
