@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Row-parallel DSA prefill on the device: the KV write of a row-parallel
-step (`MLAAttention._dsa_row_parallel_prefill`) runs the "q" transport's
+step (`dsa_row_parallel.prefill`) runs the "q" transport's
 writer with a one-head query stand-in, and must leave the KV cache byte for
 byte as the "q" transport's call with every query head does. The wiring is
 checked in tests/test_dsa_row_parallel_prefill.py."""

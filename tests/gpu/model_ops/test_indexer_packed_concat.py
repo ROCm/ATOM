@@ -14,7 +14,7 @@ from aiter import cp_gather_indexer_k_quant_cache, indexer_k_quant_and_cache
 import atom.model_ops.attentions.aiter_mla as mla
 from atom.model_ops.dcp_ops import dcp_local_index, dcp_owner_rank
 from atom.model_ops.indexer import score
-from atom.model_ops.indexer.rows import IndexCache
+from atom.model_ops.indexer.rows import IndexCache, RowSplit
 from atom.model_ops.indexer.workspace import ConcatKeyWorkspace
 from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace
 
@@ -85,7 +85,10 @@ def _rows(builder, var, table, starts, pcp, prefix, dcp=False):
         cu_seqlens_k=torch.tensor(CU_K, device="cuda"),
         cu_seqlen_ks=starts,
     )
-    builder._finish_prefill_index_rows(meta, 2, staged, 1282, prefix, gathers)
+    split = RowSplit.of(staged.rows, builder.dcp_rank, builder.dcp_world_size)
+    builder._finish_prefill_index_rows(
+        meta, 2, staged, 1282, prefix, split, gathers=gathers
+    )
     return meta.index_rows
 
 
