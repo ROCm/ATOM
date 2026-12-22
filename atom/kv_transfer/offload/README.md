@@ -735,12 +735,13 @@ path, except that `ATOM_STORE_SAVE_BATCH_CHUNKS` 1-64 needs
 pre-load lease renewal off the scheduler thread; see the lease paragraph above.
 `ATOM_STORE_LOAD_PIPELINE` (default 0, serial windows) pipelines a load's
 in-place windows: `1` starts the next get while the unpacks it queued on the
-forward stream run, and waits once before it reports the load; `2` reports it
-once the last unpack is queued (forward-stream backends only, one forward
-stream). A load thread keeps at most its share of the load region queued, so
-with 3 or more load threads, or under 2 usable slots per thread, it queues
-none and mode `1` changes nothing; the worker warns at registration. See
-`docs/environment_variables.md` for the profile fields.
+forward stream run, waits for the stream only when the load region has no
+slots for its next window, and waits once before it reports the load; `2`
+reports it once the last unpack is queued (forward-stream backends only, one
+forward stream). Under `2` a load thread keeps at most its share of the load
+region queued, since those slots outlive the load: with 3 or more load
+threads, or under 2 usable slots per thread, it queues none; the worker warns
+at registration. See `docs/environment_variables.md` for the profile fields.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).

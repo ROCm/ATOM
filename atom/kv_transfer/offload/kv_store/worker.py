@@ -750,7 +750,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # saves into padded slots still stage. The fused kernel exists only on
         # the GPU.
         self._in_place = self._codec.has_fused_chunk_major_staging
-        if self._load_pipeline and self._queued_unpack_limit(pool) == 0:
+        if self._load_pipeline == 2 and self._queued_unpack_limit(pool) == 0:
             logger.warning(
                 "%s: ATOM_STORE_LOAD_PIPELINE=%d with %d load threads: a "
                 "thread's share of the load region holds one window, so its "
@@ -1237,12 +1237,25 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 if refusal is not None:
                     failure, detail = "store_distrusted", refusal
                     break
-            settle_ms += self._settle_unpacks(pool, self._queued_unpack_limit(pool))
+            # Pipelined, the unpacks the device ran return here and the rest
+            # stay queued: the stream is waited for only when the region has
+            # no slots for the window (`_acquire_queued_load_slots`). Mode 2
+            # also keeps to its share: its queued slots outlive the load.
+            pending = len(self._pending_unpacks()) if self._load_pipeline else 0
+            keep = (
+                self._queued_unpack_limit(pool) if self._load_pipeline == 2 else pending
+            )
+            settle_ms += self._settle_unpacks(pool, keep)
             try:
                 if self._defer_unpack:
                     # Never parked on the pool while deferred windows hold
                     # its slots: those come back only when someone reaps.
                     slots = self._acquire_load_slots(pool, len(window))
+                elif self._load_pipeline:
+                    slots, waited_ms = self._acquire_queued_load_slots(
+                        pool, len(window)
+                    )
+                    settle_ms += waited_ms
                 else:
                     slots = pool.acquire("load", len(window))
             except SlotPoolExhausted as exc:
@@ -1534,13 +1547,37 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     def _queued_unpack_limit(self, pool: TransferSlotPool) -> int:
         """Unpacks one load thread may leave queued while it gets its next
         window: the windows of its share of the load region's usable slots,
-        less the one it acquires. The threads then never wait on slots they
-        hold themselves or on each other's; 0 when not pipelined."""
+        less the one it acquires; 0 when not pipelined. Mode 2 keeps to it
+        (`_do_load_req`): its queued slots outlive the load, and only its
+        thread returns them, at its next load, so an idle thread then holds
+        no more than its share and another never waits on its slots."""
         if not self._load_pipeline:
             return 0
         window = pool.window("load", self.load_workers)
         share = pool.usable("load") // self.load_workers
         return max(0, share // window - 1)
+
+    def _acquire_queued_load_slots(
+        self, pool: TransferSlotPool, n: int
+    ) -> tuple[list[Slot], float]:
+        """``n`` load slots for a pipelined load, and the milliseconds spent
+        waiting for its queued unpacks.
+
+        The stream is waited for only when the region has no ``n`` slots
+        free: then for this thread's oldest queued unpack, whose slots come
+        back once it ran, and again until the window fits. It never waits on
+        the pool while its own queued unpacks hold slots, which only this
+        thread returns; with none queued it waits for the pool, whose other
+        holders return theirs as the device runs their unpacks.
+        """
+        pending = self._pending_unpacks()
+        waited = 0.0
+        while pending:
+            slots = pool.try_acquire("load", n)
+            if slots is not None:
+                return slots, waited
+            waited += self._settle_unpacks(pool, len(pending) - 1)
+        return pool.acquire("load", n), waited
 
     def _pending_unpacks(self) -> deque:
         """This load thread's queued unpacks: ``(slots, event, owner)``, oldest first."""
