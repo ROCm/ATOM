@@ -518,3 +518,63 @@ def test_otel_version_environment(monkeypatch):
     assert _get_envs().ATOM_TRACE_VERSION == "unknown"
     monkeypatch.setenv("ATOM_TRACE_VERSION", "build-test")
     assert _get_envs().ATOM_TRACE_VERSION == "build-test"
+
+
+# Host CPU hygiene (from the P/D fork): every knob defaults off.
+_HOST_CPU_KNOBS = [
+    ("ATOM_HIP_BLOCKING_SYNC", False),
+    ("ATOM_HOST_WAIT_POLL_US", 0),
+    ("ATOM_GATE_WAIT_POLL_US", 0),
+    ("ATOM_HEAD_SWITCH_INTERVAL", 0.0),
+    ("ATOM_WORKER_TORCH_THREADS", ""),
+]
+
+
+@pytest.mark.parametrize(("name", "default"), _HOST_CPU_KNOBS)
+def test_unset_host_cpu_knob_reads_as_its_default(monkeypatch, name, default):
+    monkeypatch.delenv(name, raising=False)
+    assert getattr(_get_envs(), name) == default
+
+
+@pytest.mark.parametrize(("name", "default"), _HOST_CPU_KNOBS)
+def test_empty_host_cpu_knob_reads_as_its_default(monkeypatch, name, default):
+    monkeypatch.setenv(name, "")
+    assert getattr(_get_envs(), name) == default
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "expected"),
+    [
+        ("ATOM_HIP_BLOCKING_SYNC", "1", True),
+        ("ATOM_HIP_BLOCKING_SYNC", "off", False),
+        ("ATOM_HOST_WAIT_POLL_US", "500", 500),
+        ("ATOM_GATE_WAIT_POLL_US", " 500 ", 500),
+        ("ATOM_HEAD_SWITCH_INTERVAL", "0.001", 0.001),
+        ("ATOM_WORKER_TORCH_THREADS", " 4 ", "4"),
+    ],
+)
+def test_host_cpu_knob_reads_its_value(monkeypatch, name, value, expected):
+    monkeypatch.setenv(name, value)
+    assert getattr(_get_envs(), name) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ATOM_HOST_WAIT_POLL_US", "500us"),
+        ("ATOM_GATE_WAIT_POLL_US", "0.5"),
+        ("ATOM_HEAD_SWITCH_INTERVAL", "1ms"),
+        ("ATOM_HEAD_SWITCH_INTERVAL", "nan"),
+        ("ATOM_HEAD_SWITCH_INTERVAL", "-1"),
+    ],
+)
+def test_malformed_host_cpu_knob_names_the_variable(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        getattr(_get_envs(), name)
+
+
+def test_host_cpu_knobs_are_documented():
+    doc = (Path(__file__).parents[1] / "docs" / "environment_variables.md").read_text()
+    assert [name for name, _ in _HOST_CPU_KNOBS if f"**{name}**" not in doc] == []
+    assert "**OMP_WAIT_POLICY**" in doc

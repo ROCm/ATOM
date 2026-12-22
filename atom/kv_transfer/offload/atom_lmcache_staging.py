@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 
+from atom.utils.host_wait import wait_event
+
 
 def memory_object_as_uint8(memory_obj: Any, nbytes: int) -> torch.Tensor:
     """The leading `nbytes` of a LMCache MemoryObj as a flat uint8 view.
@@ -120,10 +122,13 @@ def fence_submitted_work(stream) -> None:
 
     Keep the host wait: a device wait on a side stream can deadlock with
     persistent compute kernels. Recovery still fences whole affected streams.
+    Every Store save and load fence is this one (the staged pipeline's and the
+    in-place copies'), so its wait is the one ATOM_HOST_WAIT_POLL_US turns
+    from a spinning `synchronize()` into a sleeping poll (`wait_event`).
     """
     completion = torch.cuda.Event(blocking=False)
     completion.record(stream)
-    completion.synchronize()
+    wait_event(completion)
 
 
 def run_staged_pipeline(

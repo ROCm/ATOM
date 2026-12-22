@@ -40,6 +40,7 @@ from atom.kv_transfer.offload.load_math import (
     tier_load_tokens,
 )
 from atom.utils import envs
+from atom.utils.host_wait import wait_event
 
 logger = logging.getLogger("atom")
 _VALID_KV_ROLES = {"offload", "kv_both", "kv_producer", "kv_consumer"}
@@ -152,14 +153,15 @@ def record_save_fence() -> torch.cuda.Event:
 
 
 def wait_save_fence(event) -> None:
-    """Block the save thread until the writes behind `event` have run.
+    """Block the save thread until the writes behind `event` have run; a
+    sleeping poll under ATOM_HOST_WAIT_POLL_US (`wait_event`).
 
     Fails closed on ``None``: a save without its fence must fail rather than read
     a source nothing ordered.
     """
     if event is None:
         raise ValueError("a save was handed no producer fence")
-    event.synchronize()
+    wait_event(event)
 
 
 class SaveLifecycle:

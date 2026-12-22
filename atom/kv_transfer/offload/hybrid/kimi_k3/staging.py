@@ -22,6 +22,7 @@ from atom.kv_transfer.offload.atom_lmcache_staging import (
     _ThreadTransferState,
     memory_object_as_uint8,
 )
+from atom.utils.host_wait import wait_stream
 
 # ---------------------------------------------------------------------------
 # StagedTransfer
@@ -224,7 +225,7 @@ class StagedTransfer:
                     with state.stream_ctx(state.pack_stream):
                         launch(dst_tensor)
                     if state.pack_stream is not None:
-                        state.pack_stream.synchronize()
+                        wait_stream(state.pack_stream)
                 except Exception:
                     self._drain_device()
                     raise
@@ -297,7 +298,7 @@ class StagedTransfer:
                             src_tensor, segments, seg_bytes, [1], [0]
                         )
                     if state.pack_stream is not None:
-                        state.pack_stream.synchronize()
+                        wait_stream(state.pack_stream)
                 except Exception:
                     self._drain_device()
                     raise
@@ -350,13 +351,15 @@ class StagedTransfer:
         the buffer is free and the caller may observe the bytes on return.
 
         Unlike `run_staged_pipeline`, this path does not hand a `free_event`
-        to a later consumer -- `producer.synchronize()` is the whole fence -- so
-        it deliberately leaves the shared buffer's `free_event`/
-        `free_event_valid` untouched.
+        to a later consumer -- the host wait on `producer` is the whole fence
+        (`wait_stream`: `synchronize()`, or a sleeping poll of an event recorded
+        on it under ATOM_HOST_WAIT_POLL_US) -- so it deliberately leaves the
+        shared buffer's `free_event`/`free_event_valid` untouched. The streams
+        are this thread's own (`thread_state`), so nothing else queues on them.
 
         No-op when `producer` is None (non-CUDA: `_ThreadTransferState` has no
         streams), matching `_handoff` -- the copies already completed
         synchronously, so there is nothing to drain."""
         if producer is None:
             return
-        producer.synchronize()
+        wait_stream(producer)

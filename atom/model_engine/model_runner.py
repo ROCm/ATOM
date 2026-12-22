@@ -186,6 +186,7 @@ from atom.utils.forward_context import (
 )
 from atom.utils.gc_utils import freeze_gc_heap
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
+from atom.utils.host_wait import wait_event
 from atom.utils.region_graph import ReqGraph, TokenGraph
 from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
@@ -1040,6 +1041,15 @@ def _forward_cpu_groups():
     )
 
 
+def _stage_gate_poll_us(config) -> int:
+    """How often a PP stage's forward_vars slot gate polls its event, in us
+    (ATOM_GATE_WAIT_POLL_US); 0, `synchronize()`, without PP, whose single
+    slot gates only the previous forward's uploads."""
+    if config.pipeline_parallel_size <= 1:
+        return 0
+    return envs.ATOM_GATE_WAIT_POLL_US
+
+
 def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
     """Whether any scheduled request samples greedily, read on the CPU.
 
@@ -1064,6 +1074,10 @@ class ModelRunner:
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
+    # A PP stage's forward_vars slot gate polls its event this often (us)
+    # instead of synchronizing (ATOM_GATE_WAIT_POLL_US, read once at start;
+    # `_gate_staging_reuse`); 0 without PP.
+    _gate_wait_poll_us: int = 0
 
     # Bytes of the paged KV pool a connector allocated outside the torch
     # allocator (`KVConnectorFactory.allocate_kv_pool`), which the allocation
@@ -1332,6 +1346,9 @@ class ModelRunner:
             if isinstance(self.model, StepOverrideModel)
             else None
         )
+        # Read once here, so the gate costs no env read per forward and a
+        # malformed value fails the start.
+        self._gate_wait_poll_us = _stage_gate_poll_us(config)
         self._init_forward_vars_ring()
         self._init_h2d_publication()
         if config.enable_mixed_prefill_decode:
@@ -2205,8 +2222,14 @@ class ModelRunner:
 
         The publication owner uses the existing single-slot or PP slot event,
         then opens one ledger epoch before any producer writes host metadata.
+
+        Under PP the wait polls the slot's event every
+        ``_gate_wait_poll_us`` (ATOM_GATE_WAIT_POLL_US) instead of spinning in
+        ``synchronize()``: the stage's host then prepares the next forward up
+        to one interval after the slot's previous forward finished, while the
+        GPU still runs the forwards queued since.
         """
-        self.h2d_owner.begin()
+        self.h2d_owner.begin(poll_us=self._gate_wait_poll_us)
 
     @_profile_runner_stage
     def _mark_staging_h2d_enqueued(self):
@@ -4786,11 +4809,13 @@ class ModelRunner:
         return True
 
     def pp_collect_output(self) -> ScheduledBatchOutput:
-        """The oldest deferred last-stage output, once its copy has landed."""
+        """The oldest deferred last-stage output, once its copy has landed.
+        Called after the next forward is launched, so its wait is a sleeping
+        poll under ATOM_HOST_WAIT_POLL_US (`wait_event`)."""
         req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
         metrics = getattr(self, "pp_stage_metrics", None)
         with metrics.timed("out_wait") if metrics is not None else nullcontext():
-            done.synchronize()
+            wait_event(done)
         bs = len(req_ids)
         return ScheduledBatchOutput(
             req_ids=req_ids,
