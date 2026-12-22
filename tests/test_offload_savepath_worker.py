@@ -513,6 +513,41 @@ def test_a_failed_piece_ends_the_save_in_one_terminal_after_the_last(
     assert _leased(worker, "save") == 0
 
 
+def test_slots_taken_as_the_put_thread_fails_the_save_go_back(
+    cluster, make_in_place_worker, monkeypatch
+):
+    """The put thread can fail a save (`_settle_piece`, `_put_piece`) between
+    the forward thread's look at `save.failure` and its next piece's
+    `acquire_run`: the slots that piece took have nothing enqueued on them and
+    go back, or each such race would lease a window of slots for good."""
+    worker, device, _codec = _forward_worker(
+        make_in_place_worker, monkeypatch, save_slots=8
+    )
+    terminals = _terminal_counts(worker, monkeypatch)
+    pool = worker._pool
+    window = pool.window("save", worker.save_workers)  # 2 of 8 slots
+    request = offload._save_req(9001, 3 * window * offload.CHUNK)  # 3 pieces
+    acquire = pool.acquire_run
+    taken = []
+
+    def acquire_as_the_put_thread_fails_the_save(region, n):
+        slots = acquire(region, n)
+        taken.append(len(slots or ()))
+        if len(taken) == 2:
+            worker._waiting_saves[0].fail("put_failed", "injected")
+        return slots
+
+    monkeypatch.setattr(pool, "acquire_run", acquire_as_the_put_thread_fails_the_save)
+    worker.start_load_kv(_meta(request))
+    assert taken == [2, 2] and device.ops == ["pack 8-11"]
+    device.run_all()
+    merged = _collect(worker, lambda m: m.saving)
+    assert merged.saving == {request.save_operation}
+    assert terminals == {request.save_operation: 1}
+    assert offload._store(request.save_operation, False) in merged.channels
+    assert _leased(worker, "save") == 0
+
+
 def test_pack_gpu_ms_is_the_packs_gpu_time_not_the_host_lead(
     cluster, make_in_place_worker, monkeypatch, caplog
 ):

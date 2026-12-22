@@ -1202,6 +1202,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 except SlotPoolExhausted as exc:
                     save.fail("pool_exhausted", str(exc))
             if save.failure is not None:
+                # The put thread may have failed the save since the look above
+                # (`_settle_piece`, `_put_piece`): slots taken meanwhile have
+                # nothing enqueued on them, and no job would return them.
+                if slots:
+                    pool.release(slots)
                 self._leave_unpacked(save)
                 return True
             if slots is None:
