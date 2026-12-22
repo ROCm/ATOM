@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Native GDN layer: a pure speculative-decode step under ReplaySSM takes its
+gates from the conv launch (ATOM_GDN_FUSED_GATE, on by default).
+
+The layer runs the real conv and gating kernels at Qwen3.8-Flash-Next's TP1
+shape (16 k-heads, 48 v-heads, head dim 128, conv width 4, MTP 3 windows of 4
+tokens); only the ReplaySSM recurrence is a stand-in that records its inputs.
+With the fused gate the recurrence gets bit-identical q / k / v / g / beta,
+the conv state is bit-identical, and `fused_gdn_gating` is not launched.
+"""
+
+from types import SimpleNamespace
+
+import torch
+
+from atom.model_ops import attention_gdn as gdn
+
+HK, HV, D = 16, 48, 128
+WIDTH = 4
+WINDOW = 4
+NUM_SEQS = 9
+NUM_SLOTS = NUM_SEQS + 4
+CONV_DIM = 2 * HK * D + HV * D
+DEV = "cuda"
+
+
+def _gdn_layer():
+    torch.manual_seed(0)
+    layer = gdn.GatedDeltaNet.__new__(gdn.GatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    for name, value in {
+        "layer_num": 0,
+        "tp_size": 1,
+        "num_k_heads": HK,
+        "num_v_heads": HV,
+        "head_k_dim": D,
+        "head_v_dim": D,
+        "key_dim": HK * D,
+        "value_dim": HV * D,
+        "A_log": torch.randn(HV, device=DEV, dtype=torch.float32),
+        "dt_bias": torch.randn(HV, device=DEV, dtype=torch.bfloat16),
+        "allow_aiter_flydsl": False,
+        "activation": "silu",
+        "conv1d": SimpleNamespace(
+            weight=torch.randn(CONV_DIM, 1, WIDTH, device=DEV, dtype=torch.bfloat16),
+            bias=None,
+        ),
+        "gdn_flydsl_policy": None,
+    }.items():
+        setattr(layer, name, value)
+    return layer
+
+
+def _spec_step(monkeypatch, layer, fused):
+    monkeypatch.setenv("ATOM_GDN_FUSED_GATE", "1" if fused else "0")
+    torch.manual_seed(1)
+    num_tokens = NUM_SEQS * WINDOW
+    # Slices of wider rows, as the input projections hand them over.
+    mixed_qkv = torch.randn(num_tokens, CONV_DIM + 64, device=DEV).bfloat16()[
+        :, :CONV_DIM
+    ]
+    ba = torch.randn(num_tokens, 2 * HV + 16, device=DEV).bfloat16()
+    b, a = ba[:, :HV], ba[:, HV : 2 * HV]
+    state_len = WIDTH - 1 + WINDOW - 1
+    conv_state = torch.randn(
+        NUM_SLOTS, CONV_DIM, state_len, device=DEV, dtype=torch.bfloat16
+    )
+    slots = torch.arange(2, NUM_SEQS + 2, device=DEV, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        replayssm=True,
+        has_initial_state=None,
+        spec_query_start_loc=torch.arange(
+            0, (NUM_SEQS + 1) * WINDOW, WINDOW, device=DEV, dtype=torch.int32
+        ),
+        non_spec_query_start_loc=None,
+        spec_sequence_masks=torch.ones(NUM_SEQS, device=DEV, dtype=torch.bool),
+        spec_token_indx=None,
+        non_spec_token_indx=None,
+        spec_state_indices_tensor=slots[:, None],
+        spec_state_indices_in_tensor=None,
+        non_spec_state_indices_tensor=None,
+        non_spec_state_indices_in_tensor=None,
+        num_actual_tokens=num_tokens,
+        num_accepted_tokens=torch.randint(
+            1, WINDOW + 1, (NUM_SEQS,), device=DEV, dtype=torch.int32
+        ),
+        num_prefills=0,
+        num_decodes=0,
+        num_spec_decodes=NUM_SEQS,
+        replayssm_max_query_len=WINDOW,
+        replayssm_route="serial",
+        replayssm_fork_slots=None,
+        write_pos=torch.zeros(NUM_SLOTS, device=DEV, dtype=torch.int32),
+        slot_idx=slots,
+    )
+    cache = SimpleNamespace(
+        k_cache=conv_state,
+        v_cache=None,
+        replay_buf_k=None,
+        replay_buf_u=None,
+        replay_buf_g=None,
+        replay_flush_arrivals=None,
+        replay_flush_wait=None,
+    )
+    context = SimpleNamespace(
+        attn_metadata=SimpleNamespace(gdn_metadata=metadata),
+        kv_cache_data={"layer_0": cache},
+    )
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
+
+    recorded = {}
+
+    def replayssm(*, q, k, v, g, beta, o, **kwargs):
+        recorded.update(q=q.clone(), k=k.clone(), v=v.clone(), g=g, beta=beta)
+        o.zero_()
+        return o.unsqueeze(0)
+
+    gating_calls = []
+    separate_gating = gdn.fused_gdn_gating
+
+    def gating(*args, **kwargs):
+        gating_calls.append(args)
+        return separate_gating(*args, **kwargs)
+
+    monkeypatch.setattr(gdn, "replayssm_gated_delta_rule", replayssm)
+    monkeypatch.setattr(gdn, "fused_gdn_gating", gating)
+    core_attn_out = torch.empty(num_tokens + 3, HV, D, device=DEV, dtype=torch.bfloat16)
+    layer(mixed_qkv, b, a, core_attn_out, "layer_0")
+    torch.cuda.synchronize()
+    return recorded, conv_state, len(gating_calls)
+
+
+def test_fused_gate_is_bit_identical_to_the_separate_launch(monkeypatch):
+    layer = _gdn_layer()
+    separate, separate_state, separate_launches = _spec_step(monkeypatch, layer, False)
+    fused, fused_state, fused_launches = _spec_step(monkeypatch, layer, True)
+
+    assert separate_launches == 1 and fused_launches == 0
+    assert torch.equal(fused_state, separate_state)
+    for name in ("q", "k", "v", "g", "beta"):
+        want, got = separate[name], fused[name]
+        assert got.dtype == want.dtype and got.shape == want.shape, name
+        assert torch.equal(got, want), name
