@@ -42,6 +42,7 @@ def m():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
             lossless=load("atom.spec_decode.dspark_lossless"),
+            staging=load("atom.spec_decode.draft_q_staging"),
             draft=load("atom.models.dspark_draft"),
             v41=load("atom.models.deepseek_v41.dspark"),
             k3=load("atom.models.kimi_k3_dspark"),
@@ -275,6 +276,7 @@ def stage(m, armed, batch, *, verifies):
         group,
         drafts_verifiable=True,
         verifies=verifies,
+        running_bs=len(batch.req_ids),
     )
     return {name: group.counts[group.indices[name]] for name in LOSSLESS}
 
@@ -419,18 +421,28 @@ def test_race_work_is_sized_by_the_race_not_the_batch(m, monkeypatch):
     assert work.store.row_stats.shape == (2 * 3 * MTP_K, 2)
 
 
-def test_race_bound_scales_with_the_vocab_shard(m, monkeypatch):
-    """Unset, the row bound is `RACE_MAX_ROWS` on the shard it was measured
-    on (DSv4.1 at TP8) and shrinks with a wider shard, never past 16 rows on
-    a narrower one nor under 1; ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` wins."""
+def test_race_bound_is_race_max_rows_unless_set(m, monkeypatch):
+    """Unset, the row bound is `RACE_MAX_ROWS` (the race arms on no shard
+    wider than the one it was measured on, so nothing scales it);
+    ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` wins."""
     race = m.race
     monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", raising=False)
-    vocab = 8 * race.RACE_REF_SHARD
-    rows = {tp: race.race_max_rows(vocab // tp) for tp in (1, 2, 4, 8, 16)}
-    assert rows == {1: 2, 2: 4, 4: 8, 8: race.RACE_MAX_ROWS, 16: race.RACE_MAX_ROWS}
-    assert race.race_max_rows(1 << 30) == 1
+    assert race.race_max_rows() == race.RACE_MAX_ROWS == 16
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", "24")
-    assert race.race_max_rows(vocab // 2) == 24
+    assert race.race_max_rows() == 24
+
+
+def test_host_and_draft_race_a_block_by_one_predicate(m):
+    """The host's staging and the draft head decide "this block races" by
+    the same function over the same bound: a block of ``running_bs`` rows
+    races exactly where ``running_bs <= race_rows``."""
+    predicate = m.staging.race_takes_block
+    assert m.draft.race_takes_block is predicate
+    assert "race_takes_block" in inspect.getsource(m.staging.DraftQStaging)
+    assert "race_takes_block(" in inspect.getsource(
+        m.draft.DSparkMarkovHead.sample_block
+    )
+    assert predicate(16, 16) and not predicate(17, 16)
 
 
 @pytest.mark.parametrize("env", [None, "1", "0", ""])
@@ -496,7 +508,7 @@ def test_arm_race_sizes_the_race_by_its_rows_and_opens_its_verify(
     group = SimpleNamespace(cpu_group=object())
     seen = {}
     monkeypatch.setattr(lossless_mod, "get_tp_group", lambda: group)
-    monkeypatch.setattr(lossless_mod, "race_max_rows", lambda shard: 3)
+    monkeypatch.setattr(lossless_mod, "race_max_rows", lambda: 3)
 
     def gather(tp_group, rows):
         seen["gather"] = (tp_group, rows)
@@ -544,7 +556,7 @@ def test_arm_race_sizes_the_race_by_its_rows_and_opens_its_verify(
     assert lossless.staging.races
     race_slots = lossless.staging._race.slots
     assert (race_slots.num_slots, race_slots.rows_per_slot) == (slots, MTP_K)
-    assert lossless.staging._race.max_rows == 3
+    assert lossless.staging._race.race_rows == lossless.race_work.race_rows == 3
     assert seen["verify"] == (
         MAX_BS * (MTP_K + 1),
         MTP_K,

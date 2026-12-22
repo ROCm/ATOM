@@ -1131,9 +1131,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the drafter binds its target (DSparkLossless.bind_target, after load). See race_sample.py.
     "ATOM_SPEC_LOSSLESS_RACE": lambda: _flag_env("ATOM_SPEC_LOSSLESS_RACE", "1"),
     # The most rows a block races under ATOM_SPEC_LOSSLESS_RACE; a larger block
-    # takes the top-n draft. Unset: race_sample.race_max_rows (16 rows on a
-    # 16160-id vocab shard, DSv4.1 at TP8, fewer on a wider shard); at least 1
-    # (ATOM_SPEC_LOSSLESS_RACE=0 races nothing).
+    # takes the top-n draft. Unset: race_sample.RACE_MAX_ROWS (16 rows,
+    # measured on DSv4.1's 16160-id vocab shard at TP8, the widest shard the
+    # race arms on); at least 1 (ATOM_SPEC_LOSSLESS_RACE=0 races nothing).
     "ATOM_SPEC_LOSSLESS_RACE_MAX_BS": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS", min_value=1
     ),

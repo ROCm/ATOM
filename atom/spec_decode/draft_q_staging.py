@@ -17,6 +17,14 @@ from atom.sampling_params import is_greedy
 from atom.spec_decode.draft_q_slots import DraftQSlots
 
 
+def race_takes_block(running_bs: int, race_rows: int) -> bool:
+    """Whether the race draft takes a draft block of ``running_bs`` rows: the
+    one decision, over the one bound (`RaceWork.race_rows`), that the host's
+    staging (`DraftQStaging.stage`) and the draft head
+    (`DSparkMarkovHead.sample_block`) both take."""
+    return running_bs <= race_rows
+
+
 class StagedRows(NamedTuple):
     """How many leading rows of each staged buffer to publish (None: none)."""
 
@@ -29,11 +37,11 @@ class StagedRows(NamedTuple):
 
 class _RaceStaging(NamedTuple):
     """The race draft's host state: its slot map (a slot a raced request's
-    ``rows_per_slot`` race rows), the most rows a block races, and the
-    staged row bases."""
+    ``rows_per_slot`` race rows), the most rows a block races (the race
+    work's own `RaceWork.race_rows`), and the staged row bases."""
 
     slots: DraftQSlots
-    max_rows: int
+    race_rows: int
     row_base: np.ndarray
     verify_row_base: np.ndarray
 
@@ -74,16 +82,25 @@ class DraftQStaging:
         self._race = None
         # Whether each q slot's last draft was raced (with the race armed).
         self._q_slot_raced = None
+        # Some q slot may be marked raced: False only once a step past the
+        # race's bound saw no mark left, so the host's race bookkeeping costs
+        # nothing while no raced draft is outstanding.
+        self._has_raced_slots = False
+        # Leading race destination rows that may still name a race slot.
+        self._race_dest_hi = 0
         # Some request of the staged verify was raced.
         self._verify_races = False
 
-    def arm_race(self, slots: DraftQSlots, max_rows: int, row_base, verify_row_base):
-        """Stage the race draft too: a block of at most ``max_rows`` rows
-        races, each of its sampled requests claiming a slot of ``slots``
-        (``rows_per_slot`` race rows), written into ``row_base``; a verify
-        reads each request's from ``verify_row_base``."""
-        self._race = _RaceStaging(slots, max_rows, row_base, verify_row_base)
+    def arm_race(self, slots: DraftQSlots, race_rows: int, row_base, verify_row_base):
+        """Stage the race draft too: a block `race_takes_block` over
+        ``race_rows`` (the race work's `RaceWork.race_rows`) races, each of
+        its sampled requests claiming a slot of ``slots`` (``rows_per_slot``
+        race rows), written into ``row_base``; a verify reads each request's
+        from ``verify_row_base``."""
+        self._race = _RaceStaging(slots, race_rows, row_base, verify_row_base)
         self._q_slot_raced = np.zeros(self.slots.num_slots, dtype=bool)
+        self._has_raced_slots = False
+        self._race_dest_hi = 0
         row_base[:] = -1
         verify_row_base[:] = -1
 
@@ -106,7 +123,7 @@ class DraftQStaging:
         *,
         drafts_verifiable: bool,
         verifies: bool,
-        running_bs: int | None = None,
+        running_bs: int,
     ):
         """Stage one step and return the rows to publish (`StagedRows`).
 
@@ -123,9 +140,17 @@ class DraftQStaging:
         step's bases, which nothing reads.
 
         ``running_bs``: the rows the step's draft block runs (the forward's
-        `ForwardMode.running_bs`; ``bs`` where not given). With the race
-        armed, the block races where it is at most the race's rows, as the
-        draft head decides on the same number (`DSparkMarkovHead.sample_block`).
+        `ForwardMode.running_bs`; required, never inferred from ``bs``). With
+        the race armed, the block races where `race_takes_block` says so, the
+        decision the draft head takes on the same number
+        (`DSparkMarkovHead.sample_block`).
+
+        With the race armed, its bookkeeping (the q slots' raced marks, the
+        race slot lookups and race row writes) runs only while some raced
+        draft is outstanding or the block races; past the race's bound with
+        none outstanding it does nothing. A row base nobody reads this step
+        is not published (None): the draft's race rows where the block does
+        not race, the verify's where `verify_races` is False.
         """
         # The Philox key. A plain SPMD counter, so every TP rank reaches the
         # same number without exchanging it.
@@ -135,12 +160,14 @@ class DraftQStaging:
         req_ids = batch.req_ids[:bs]
         race = self._race
         self._verify_races = False
+        # The race row bases' published rows (None: none, nothing changed).
+        race_rows = None
         # Verify bases before claims: a claim may hand a slot to a new request,
         # and a request's verify must still read the slot its drafts came from.
         verify_rows = None
         if verifies:
             self.slots.verify_bases(req_ids, self._verify)
-            if race is not None:
+            if race is not None and self._has_raced_slots:
                 self._verify_race_bases(req_ids, bs)
             verify_rows = bs or None
         # Every row the block runs must name a destination, the pad rows up to
@@ -161,23 +188,24 @@ class DraftQStaging:
             skip = skip if skip.any() else None
             self.slots.claim_bases(req_ids, self._dest, skip)
             if race is not None:
-                self._claim_race_rows(req_ids, bs, skip, running_bs)
+                race_rows = self._claim_race_rows(req_ids, bs, skip, running_bs)
             self._dest[bs:hi] = -1
             self._dest_hi = bs
             self._samples_q = skip is None or not skip.all()
         else:
             self._dest[:hi] = -1
             if race is not None:
-                race.row_base[:hi] = -1
+                race_rows = max(hi, self._race_dest_hi)
+                race.row_base[:race_rows] = -1
+                self._race_dest_hi = 0
             self._dest_hi = 0
             self._samples_q = False
-        dest_rows = hi or None
         return StagedRows(
             seed=1,
-            q_row_base=dest_rows,
+            q_row_base=hi or None,
             verify_q_row_base=verify_rows,
-            race_row_base=None if race is None else dest_rows,
-            verify_race_row_base=None if race is None else verify_rows,
+            race_row_base=race_rows or None,
+            verify_race_row_base=verify_rows if self._verify_races else None,
         )
 
     def _verify_race_bases(self, req_ids, bs: int) -> None:
@@ -186,7 +214,8 @@ class DraftQStaging:
         slot expired since gets no q row either, as its one-entry q row alone
         is not the q it was drawn from (the verify then rejects its first
         draft and samples the target alone); one the top-n draft drew, or with
-        no q row, gets no race row."""
+        no q row, gets no race row. Called only while some q slot may be
+        marked raced (`_has_raced_slots`)."""
         race = self._race
         race_base = race.verify_row_base[:bs]
         q_base = self._verify[:bs]
@@ -194,31 +223,40 @@ class DraftQStaging:
         raced = np.zeros(bs, dtype=bool)
         raced[has_q] = self._q_slot_raced[q_base[has_q] // self.slots.rows_per_slot]
         if not raced.any():
-            # every draft of the verify is top-n: no race slot to look up
-            race_base[:] = -1
+            # every draft of the verify is top-n: no race slot to look up,
+            # and no race row is published (`verify_races` stays False)
             return
         race.slots.verify_bases(req_ids, race.verify_row_base)
         q_base[raced & (race_base < 0)] = -1
         race_base[~raced] = -1
         self._verify_races = bool((race_base >= 0).any())
 
-    def _claim_race_rows(self, req_ids, bs: int, skip, running_bs) -> None:
-        """The race destinations of a drafting step: where its block races,
-        every request that claimed a q slot claims a race slot too; else none
-        does. Each claimed q slot records which draft wrote it. A block past
-        the race's bound touches no race slot: one its requests still hold
-        is read by no verify (their q slots say top-n) and expires like any."""
+    def _claim_race_rows(self, req_ids, bs: int, skip, running_bs: int) -> None:
+        """The race destinations of a drafting step: where its block races
+        (`race_takes_block`), every request that claimed a q slot claims a
+        race slot too, and its q slot is marked raced. A block past the
+        race's bound touches no race slot and writes no race row (the draft
+        reads none); it clears the marks of the q slots it claimed, and only
+        while some mark may be set. A race slot its requests still hold is
+        read by no verify (their q slots say top-n) and expires like any."""
         race = self._race
-        block_races = (bs if running_bs is None else running_bs) <= race.max_rows
-        q_base = self._dest[:bs]
-        claimed = q_base >= 0
-        self._q_slot_raced[q_base[claimed] // self.slots.rows_per_slot] = block_races
-        hi = max(bs, self._dest_hi)
-        if block_races:
+        if race_takes_block(running_bs, race.race_rows):
+            q_base = self._dest[:bs]
+            self._q_slot_raced[q_base[q_base >= 0] // self.slots.rows_per_slot] = True
+            self._has_raced_slots = True
             race.slots.claim_bases(req_ids, race.row_base, skip)
-        else:
-            race.row_base[:bs] = -1
-        race.row_base[bs:hi] = -1
+            # Pad rows up to `running_bs` must name no race slot: clear back
+            # down to wherever the last raced block's claims reached, on the
+            # host and, by publishing that far, on the device.
+            race_hi = max(bs, self._race_dest_hi)
+            race.row_base[bs:race_hi] = -1
+            self._race_dest_hi = bs
+            return max(race_hi, self._dest_hi)
+        if self._has_raced_slots:
+            q_base = self._dest[:bs]
+            self._q_slot_raced[q_base[q_base >= 0] // self.slots.rows_per_slot] = False
+            self._has_raced_slots = bool(self._q_slot_raced.any())
+        return None
 
     @property
     def samples_q(self) -> bool:
@@ -251,5 +289,6 @@ class DraftQStaging:
         self._dest[:] = -1
         if self._race is not None:
             self._race.row_base[:] = -1
+            self._race_dest_hi = 0
         self._dest_hi = 0
         self._samples_q = False
