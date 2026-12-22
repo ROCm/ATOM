@@ -248,7 +248,7 @@ def test_a_row_without_race_rows_writes_its_q_row_but_no_race_rows():
         def all_gather(self, x, dim=0, use_custom=False):
             return x.clone()
 
-    _, _, probs, _, stats, logits = _block(
+    ids_skip, _, probs, _, stats, logits = _block(
         base, w1, w2, anchor, temps, [7], 0, 1, work, _One()
     )[0]
     skipped = slice(STEPS, 2 * STEPS)  # row 1's rows (its race base is -1)
@@ -257,3 +257,12 @@ def test_a_row_without_race_rows_writes_its_q_row_but_no_race_rows():
         rows = slice(row * STEPS, (row + 1) * STEPS)
         assert not (logits[rows] == 123.0).any()
     assert (probs[:, 0] > 0).all(), "every row stores its q(x)"
+    # the same block with every row's race rows staged: the ids and q(x) a
+    # row stores do not depend on whether it has race rows
+    all_rows = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
+    full = race_work(STEPS, num_rows, num_rows * STEPS, VOCAB, all_rows, DEV)
+    ids_full, _, probs_full, _, _, _ = _block(
+        base, w1, w2, anchor, temps, [7], 0, 1, full, _One()
+    )[0]
+    assert torch.equal(ids_skip, ids_full)
+    assert torch.equal(probs, probs_full), "q(x) of a row with no race row"

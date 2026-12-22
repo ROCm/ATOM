@@ -71,8 +71,8 @@ from atom.utils import envs
 REC = 8
 _REC = tl.constexpr(REC)
 #: Words of a tile's statistics a row: max ``l``, ``sum exp((l - max) / T)``,
-#: its best key (relative to that max) and that id.
-TILE_STATS = 4
+#: its best key (relative to that max), that id and ``l`` there.
+TILE_STATS = 5
 _TILE_STATS = tl.constexpr(TILE_STATS)
 _EPS = tl.constexpr(SAMPLER_EPS)
 _NO_ID = tl.constexpr(2147483647)
@@ -104,11 +104,11 @@ def race_max_rows(vocab_shard: int) -> int:
     ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` where set, else `RACE_MAX_ROWS` scaled
     by the shard's width, so a block's dense logits (``rows x vocab_shard``
     written, then read by the verify) never exceed the size the crossover
-    was measured at: 16 rows at TP8, 8 at TP4, 4 at TP2 on DSv4.1, never
-    more than 16 on a narrower shard. A bound only: every request is
-    verified by the draft that drew it, so it moves speed, not the
-    distribution. The race arms only on shards no wider than
-    `RACE_REF_SHARD` (`DSparkLossless.race_unsupported_reason`)."""
+    was measured at; the race arms only on shards no wider than
+    `RACE_REF_SHARD` (`DSparkLossless.race_unsupported_reason`), so served
+    it is 16 rows (DSv4.1 at TP8), never more on a narrower shard. A bound
+    only: every request is verified by the draft that drew it, so it moves
+    speed, not the distribution."""
     rows = envs.ATOM_SPEC_LOSSLESS_RACE_MAX_BS
     if rows is not None:
         return rows
@@ -415,12 +415,16 @@ def _race_step(
     tile_key = tl.max(key, axis=1)
     hit = (key == tile_key[:, None]) & v_mask[None, :]
     tile_id = tl.min(tl.where(hit, gid[None, :], _NO_ID), axis=1)
+    # ``l`` at the tile's winner, carried with it: a row with no race row
+    # (nothing stored) still publishes its q(x) from it
+    tile_logit = tl.sum(tl.where(gid[None, :] == tile_id[:, None], vals, 0.0), axis=1)
     tile_z = tl.sum(tl.where(v_mask[None, :], tl.exp(rel), 0.0), axis=1)
     ts = tile_stats_ptr + (offs_row * v_tiles + tile) * _TILE_STATS
     tl.store(ts, tile_max, mask=row_mask)
     tl.store(ts + 1, tile_z, mask=row_mask)
     tl.store(ts + 2, tile_key, mask=row_mask)
     tl.store(ts + 3, tile_id.to(tl.float32, bitcast=True), mask=row_mask)
+    tl.store(ts + 4, tile_logit, mask=row_mask)
     # the row tile's last program reduces its tiles into this rank's record
     arrived = tl.atomic_add(counter_ptr + row_tile, 1, sem="acq_rel", scope="gpu")
     if arrived == v_tiles - 1:
@@ -435,6 +439,7 @@ def _race_step(
         tid = tl.load(tsp + 3, mask=tmask, other=0.0, cache_modifier=".cg").to(
             tl.int32, bitcast=True
         )
+        tlogit = tl.load(tsp + 4, mask=tmask, other=0.0, cache_modifier=".cg")
         rank_max = tl.max(tm, axis=1)
         shift = tl.where(tmask, (tm - rank_max[:, None]) / temps[:, None], 0.0)
         rank_z = tl.sum(tl.where(tmask, tz * tl.exp(shift), 0.0), axis=1)
@@ -443,12 +448,9 @@ def _race_step(
         best = tl.max(packed, axis=1)
         rank_key = tl.max(adjusted, axis=1)
         best_id = unpack_id(best)
-        local = tl.where(best == EMPTY_K, 0, best_id - vocab_offset)
-        logit_best = tl.load(
-            logits_store_ptr + race_row * vocab_shard + local,
-            mask=raced,
-            other=0.0,
-            cache_modifier=".cg",
+        # ids are distinct over the tiles: one tile holds the best
+        logit_best = tl.max(
+            tl.where(packed == best[:, None], tlogit, float("-inf")), axis=1
         )
         rec = record_ptr + offs_row * _REC
         tl.store(rec, rank_key, mask=row_mask)
