@@ -305,28 +305,19 @@ jobs:
           echo "========== Showing release output below =========="
           cat atom_release_output.txt
 
-          echo ""
-          echo "========== Comparing output with golden outputs =========="
-          # Skipped until a ROCm 10 baseline is committed; set
-          # GOLDEN_IS_AUTHORITATIVE=1 then.
-          GOLDEN=".github/workflows/golden_outputs/Meta-Llama-3-8B-Instruct_golden_output.txt"
-          if [ "${GOLDEN_IS_AUTHORITATIVE:-0}" != "1" ]; then
-            echo "Golden comparison skipped: no ROCm 10 baseline yet."
-            echo "To enable: write ${GOLDEN} from a known-good run, then set GOLDEN_IS_AUTHORITATIVE=1."
-          elif [ ! -f "${GOLDEN}" ]; then
-            echo "No golden output: ${GOLDEN}"
-            echo "Generate it on CI hardware from a known-good run:"
-            echo "  docker exec <container> python3 -m atom.examples.simple_inference \\"
-            echo "    --model meta-llama/Meta-Llama-3-8B-Instruct --temperature 0 \\"
-            echo "    | grep -E '^Prompt: |^Completion:' > ${GOLDEN}"
-            exit 1
-          # Ignore whitespace and EOL differences in the diff
-          elif diff -u -B -w --strip-trailing-cr atom_release_output.txt "${GOLDEN}"; then
-            echo "Output matches golden outputs."
-          else
-            echo "Output does not match golden outputs."
-            exit 1
-          fi
+          # Recorded on MI355 at temperature 0. A new aiter can move a token in the long
+          # completions, so only the two short exact answers gate the image.
+          GOLDEN=.github/workflows/golden_outputs/Meta-Llama-3-8B-Instruct_golden_output.txt
+          echo "========== Comparing with the golden output =========="
+          diff -u -B -w --strip-trailing-cr "${GOLDEN}" atom_release_output.txt \
+            || echo "::warning::The smoke output differs from the golden (diff above)"
+          for answer in 'prime numbers within 100:' '1 + 2 + 3 = 6'; do
+            expected=$(grep -F 'Completion:' "${GOLDEN}" | grep -F "${answer}")
+            if ! grep -qxF "${expected}" atom_release_output.txt; then
+              echo "::error::Wrong answer; expected: ${expected}"
+              exit 1
+            fi
+          done
 
       - name: Re-login to Docker Hub before push
         # The initial login happens before a ~1h image build, so its auth token
