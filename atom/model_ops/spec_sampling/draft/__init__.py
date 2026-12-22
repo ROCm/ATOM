@@ -16,7 +16,8 @@ of its Markov logits' softmax, and exactly the q it was sampled from stored
 - `q_sample_device`: the second launch's steps around the selection (the
   row's head, the weights, top-p, the store and the race).
 - `markov_sample_across_ranks`: the second launch over TP ranks, each
-  token selected and sampled on its owner rank.
+  token selected and sampled on its owner rank (a small batch's on every
+  rank, the replicated launch, by default on gfx950 only).
 - `sample_peer_buffer`: the peer buffer that launch hands each token's
   candidates and q row over, and its layout.
 - `unit_plan`: a token's units (its plane row's shards) and the

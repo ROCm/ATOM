@@ -84,6 +84,7 @@ def ple_plugin_modules():
     stub_replay.replayssm_prefill = lambda *a, **kw: None
     stub_replay.replayssm_ring_slot_bytes = lambda *a, **kw: 0
     stub_replay.replayssm_verify = lambda *a, **kw: None
+    stub_replay.resolve_replayssm_route = lambda route, **kw: route
     sys.modules["atom.model_ops.fla_ops.replayssm"] = stub_replay
 
     try:

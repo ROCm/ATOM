@@ -36,6 +36,9 @@ SWITCHES = {
 
 
 def _sched(monkeypatch, rows=None, long_rows=8, max_skips=None, **overrides):
+    # The other order's switches: startup refuses them beside these.
+    monkeypatch.delenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", raising=False)
+    monkeypatch.delenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", raising=False)
     for name, value in zip(SWITCHES, (rows, long_rows, max_skips)):
         if value is None:
             monkeypatch.delenv(name, raising=False)

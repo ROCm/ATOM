@@ -450,6 +450,9 @@ class MuseSparkLMHead(ParallelLMHead):
     """fp32 logits (the reference accumulates and softcaps in fp32), laid out
     as `ParallelLMHead.forward`'s: ``(num_tokens, 1, vocab_size)``."""
 
+    # this forward never takes the DP-sharded head: no bound, no calibration
+    dp_sharded_dispatch = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
         context = forward_context.context

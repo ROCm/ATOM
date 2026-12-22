@@ -32,6 +32,7 @@ def _sc(cfg: dict | None) -> ScoreCentering:
 
 def _engine(chunk=0):
     e = object.__new__(MegatronBaseEngine)
+    e.engine_config = {}
     e._vocab_size = None  # set by initialize()
     e._logprob_chunk_size = chunk
     return e
