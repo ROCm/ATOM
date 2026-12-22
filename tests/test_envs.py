@@ -22,7 +22,6 @@ _ATOM_ENV_VARS = [
     "ATOM_USE_TRITON_MXFP4_BMM",
     "ATOM_USE_V4_PREFILL_ASM_FOR_DECODE",
     "ATOM_MHC_USE_BF16",
-    "ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16",
     "ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION",
     "ATOM_ENABLE_DS_INPUT_RMSNORM_QUANT_FUSION",
     "ATOM_ENABLE_DS_QKNORM_QUANT_FUSION",
@@ -128,14 +127,6 @@ class TestEnvsDefaults:
 
     def test_dp_base_port_default(self):
         assert _get_envs().ATOM_DP_BASE_PORT == 0
-
-    @pytest.mark.parametrize(
-        "value, expected", [(None, False), ("0", False), ("1", True)]
-    )
-    def test_mega_round_route_weights_bf16(self, monkeypatch, value, expected):
-        if value is not None:
-            monkeypatch.setenv("ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16", value)
-        assert _get_envs().ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16 is expected
 
     def test_mhc_use_bf16_default(self):
         assert _get_envs().ATOM_MHC_USE_BF16 is True

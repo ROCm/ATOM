@@ -7,7 +7,6 @@ checked is ATOM's side -- the Triton-experts branch, how layers share one
 MegaMoE, and the teardown order."""
 
 import enum
-import importlib.util
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -18,8 +17,7 @@ import torch
 from aiter_stub import importable, stubbed_aiter
 
 _FAKE_TRITON = () if importable("triton") else ("triton", "triton.language")
-_STUBS = ("aiter.ops.flydsl.moe_common", "aiter.fused_moe", *_FAKE_TRITON)
-with stubbed_aiter(*_STUBS):
+with stubbed_aiter("aiter.ops.flydsl.moe_common", "aiter.fused_moe", *_FAKE_TRITON):
     from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
 
 TOKENS, TOPK, EPR, WORLD, MAX_TOKENS = 4, 2, 3, 4, 16
@@ -114,7 +112,6 @@ class Mega:
     def from_recipe(cls, recipe, geometry, communicator, situ_beta, situ_linear_beta):
         mega = cls()
         mega.recipe, mega.geometry, mega.communicator = recipe, geometry, communicator
-        mega.max_tokens_per_rank = geometry.max_tokens_per_rank
         mega.close = communicator.log.call(f"mega{len(cls.built)}.close")
         cls.built.append(mega)
         return mega
@@ -132,10 +129,6 @@ class Manager:
 
 @pytest.fixture(autouse=True)
 def fresh_state(monkeypatch):
-    return _transport_state(monkeypatch, mv2)
-
-
-def _transport_state(monkeypatch, module):
     log = Log()
     own = []
     gathered = []
@@ -150,26 +143,24 @@ def _transport_state(monkeypatch, module):
         return [value] * WORLD
 
     monkeypatch.setattr(
-        module, "Communicator", SimpleNamespace(get_unique_id=lambda: "uid", init=init)
+        mv2, "Communicator", SimpleNamespace(get_unique_id=lambda: "uid", init=init)
     )
-    monkeypatch.setattr(module, "_broadcast_from_ep_group", lambda value, src: value)
-    monkeypatch.setattr(module, "_import_mega_recipe", lambda: API)
-    monkeypatch.setattr(module, "_import_mega", lambda: Mega)
-    monkeypatch.setattr(module, "_gather_from_ep_group", gather)
-    monkeypatch.setattr(module, "_MEGA_TRANSPORTS", {})
-    monkeypatch.setattr(module, "_OWN_COMMUNICATORS", [])
-    monkeypatch.setattr(module, "_BORROWED_COMMUNICATOR", None)
-    monkeypatch.setattr(module, "_SETTINGS_AGREED", False)
+    monkeypatch.setattr(mv2, "_broadcast_from_ep_group", lambda value, src: value)
+    monkeypatch.setattr(mv2, "_import_mega_recipe", lambda: API)
+    monkeypatch.setattr(mv2, "_import_mega", lambda: Mega)
+    monkeypatch.setattr(mv2, "_gather_from_ep_group", gather)
+    monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {})
+    monkeypatch.setattr(mv2, "_OWN_COMMUNICATORS", [])
+    monkeypatch.setattr(mv2, "_BORROWED_COMMUNICATOR", None)
+    monkeypatch.setattr(mv2, "_SETTINGS_AGREED", False)
     monkeypatch.setattr(Mega, "built", [])
-    return SimpleNamespace(
-        module=module, log=log, own=own, gathered=gathered, manager=Manager(log)
-    )
+    return SimpleNamespace(log=log, own=own, gathered=gathered, manager=Manager(log))
 
 
 def _build(
     state, max_tokens=MAX_TOKENS, situ_beta=None, activation="silu", combine_wire="fp4"
 ):
-    return state.module.init_mega_transport(
+    return mv2.init_mega_transport(
         ep_rank=0,
         ep_size=WORLD,
         ep_src_global_rank=0,
@@ -240,24 +231,6 @@ def test_ranks_with_different_settings_are_refused(fresh_state, monkeypatch):
         mv2, "_gather_from_ep_group", lambda value: [value, ("other",) + value[1:]]
     )
     with pytest.raises(RuntimeError, match="same on every EP rank"):
-        _build(fresh_state)
-    assert not Mega.built and not fresh_state.manager.sizes
-
-
-def _with_route_rounding(monkeypatch, enabled):
-    # The worker reads the flag once at import. Leave the shared module intact.
-    monkeypatch.setenv("ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16", "1" if enabled else "0")
-    with stubbed_aiter(*_STUBS):
-        module = importlib.util.module_from_spec(mv2.__spec__)
-        mv2.__spec__.loader.exec_module(module)
-    return module
-
-
-def test_mismatched_route_rounding_is_refused(fresh_state, monkeypatch):
-    peer = _with_route_rounding(monkeypatch, not mv2._MEGA_ROUND_ROUTE_WEIGHTS_BF16)
-    remote = peer._launch_settings("interleave")
-    monkeypatch.setattr(mv2, "_gather_from_ep_group", lambda value: [value, remote])
-    with pytest.raises(RuntimeError, match="ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16"):
         _build(fresh_state)
     assert not Mega.built and not fresh_state.manager.sizes
 
@@ -413,79 +386,26 @@ def test_triton_experts_add_the_shared_output_after_their_combine(monkeypatch):
     assert waited == [ready]
 
 
-def _recording_kernel(monkeypatch, state):
-    module = state.module
+def test_megamoe_is_handed_the_shared_output(monkeypatch):
+    waited = _stream_waits(monkeypatch)
     calls = []
 
-    class CallableMega(Mega):
-        def __call__(self, hidden, weights, ids, **kwargs):
-            calls.append((weights, ids, kwargs))
-            return hidden
+    class CallableMega(SimpleNamespace):
+        def __call__(self, *args, **kwargs):
+            calls.append(kwargs)
+            return args[0]
 
-    monkeypatch.setattr(module, "_import_mega", lambda: CallableMega)
-    mega = _build(state)
+    mega = CallableMega(**vars(_mega()))
     monkeypatch.setattr(
-        module.MoriV2ModularKernel, "_assert_recipe_matches", lambda *_args: None
+        mv2.MoriV2ModularKernel, "_assert_recipe_matches", lambda *_args: None
     )
     monkeypatch.setattr(
-        module, "get_forward_context", lambda: SimpleNamespace(context=None)
+        mv2, "get_forward_context", lambda: SimpleNamespace(context=None)
     )
     prepare_finalize = SimpleNamespace(
         mega=mega, num_dispatchers=lambda: WORLD, combine_wire_for_step=lambda: "bf16"
     )
-    return module.MoriV2ModularKernel(prepare_finalize), calls
-
-
-@pytest.mark.parametrize(
-    "wire,stage1,stage2,dispatch",
-    [
-        ("fp4", "1", "1", DispatchKind.COMPACT),
-        ("fp8", "1", "1", DispatchKind.COMPACT),
-        ("bf16", "1", "1", DispatchKind.MORI),
-        ("fp4", "0", "1", DispatchKind.MORI),
-        ("fp4", "1", "0", DispatchKind.MORI),
-    ],
-)
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("layout", ["contiguous", "strided", "empty"])
-def test_route_rounding_after_topk(
-    monkeypatch, wire, stage1, stage2, dispatch, enabled, layout
-):
-    monkeypatch.delenv("MEGA_WIRE", raising=False)
-    monkeypatch.setenv("MEGA_DISPATCH_WIRE", wire)
-    monkeypatch.setenv("ATOM_MEGA_STAGE1_FUSED", stage1)
-    monkeypatch.setenv("ATOM_MEGA_STAGE2_FUSED", stage2)
-    module = _with_route_rounding(monkeypatch, enabled)
-    state = _transport_state(monkeypatch, module)
-    kernel, calls = _recording_kernel(monkeypatch, state)
-    assert kernel.prepare_finalize.mega.recipe.dispatch is dispatch
-    # Two half-way values round to opposite even neighbors in BF16.
-    weights = torch.tensor([[0.501953125, 0.505859375], [1.0, 0.0]])
-    bf16_values = torch.tensor([[0.5, 0.5078125], [1.0, 0.0]])
-    ids = torch.tensor([[2, 0], [1, -1]], dtype=torch.int64)
-    if layout == "strided":
-        weights, ids, bf16_values = weights.T, ids.T, bf16_values.T
-    elif layout == "empty":
-        weights, ids, bf16_values = weights[:0], ids[:0], bf16_values[:0]
-    original = weights.clone()
-    w = torch.zeros(EPR, 8, 8)
-    hidden = torch.arange(len(ids) * 8).reshape(len(ids), 8).bfloat16()
-    out = kernel.forward(hidden, w, w, weights, ids)
-    assert out is hidden
-    ((sent, selected, _),) = calls
-    rounded = enabled and dispatch is DispatchKind.COMPACT
-    expected = bf16_values if rounded else original
-    torch.testing.assert_close(sent, expected, rtol=0, atol=0)
-    torch.testing.assert_close(selected, ids.int())
-    assert sent.is_contiguous() and selected.is_contiguous()
-    assert torch.equal(weights, original)
-    if not rounded and layout == "contiguous":
-        assert sent.data_ptr() == weights.data_ptr()
-
-
-def test_megamoe_is_handed_the_shared_output(fresh_state, monkeypatch):
-    waited = _stream_waits(monkeypatch)
-    kernel, calls = _recording_kernel(monkeypatch, fresh_state)
+    kernel = mv2.MoriV2ModularKernel(prepare_finalize)
     shared, ready = torch.ones(TOKENS, 8), object()
     for kwargs in ({}, {"shared_add": shared, "shared_ready": ready}):
         kernel.forward(
@@ -497,9 +417,8 @@ def test_megamoe_is_handed_the_shared_output(fresh_state, monkeypatch):
             **kwargs,
         )
     # Always passed: MegaMoE adds it in its combine and waits on the event.
-    (_, _, first), (_, _, second) = calls
-    assert first["shared_add"] is None and first["shared_ready"] is None
-    assert second["shared_add"] is shared and second["shared_ready"] is ready
+    assert calls[0]["shared_add"] is None and calls[0]["shared_ready"] is None
+    assert calls[1]["shared_add"] is shared and calls[1]["shared_ready"] is ready
     assert waited == []
 
 

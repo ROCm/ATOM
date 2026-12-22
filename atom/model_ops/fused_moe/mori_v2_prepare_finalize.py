@@ -140,7 +140,6 @@ if _MEGA_COMBINE_WIRE not in _COMBINE_WIRES:
         f"got {_MEGA_COMBINE_WIRE!r}"
     )
 _MEGA_DECODE_COMBINE_QUANT = envs.ATOM_MEGA_DECODE_COMBINE_QUANT
-_MEGA_ROUND_ROUTE_WEIGHTS_BF16 = envs.ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16
 
 # aiter's stage2_fused: the gemm2-fused combine, or mori's combine over
 # fused_moe's rows. Which combine wires each offers is aiter's to check.
@@ -267,14 +266,13 @@ def _broadcast_from_ep_group(value: Any, src: int) -> Any:
 
 def _launch_settings(gate_mode: Any) -> tuple:
     """What each rank reads from its own environment: the dispatch and combine
-    formats, combine wire, routing weight rounding and gate mode."""
+    formats, each step's combine wire, and the gate mode ($ATOM_MOE_GU_ITLV)."""
     return (
         _MEGA_DISPATCH_WIRE,
         _MEGA_STAGE1_FUSED,
         _MEGA_STAGE2_FUSED,
         _MEGA_COMBINE_WIRE,
         _MEGA_DECODE_COMBINE_QUANT,
-        _MEGA_ROUND_ROUTE_WEIGHTS_BF16,
         gate_mode,
     )
 
@@ -294,8 +292,7 @@ def _check_settings_agree(gate_mode: Any) -> None:
     if any(settings != gathered[0] for settings in gathered):
         raise RuntimeError(
             "MEGA_DISPATCH_WIRE, ATOM_MEGA_STAGE1_FUSED, ATOM_MEGA_STAGE2_FUSED, "
-            "ATOM_MEGA_COMBINE_WIRE, ATOM_MEGA_DECODE_COMBINE_QUANT, "
-            "ATOM_MEGA_ROUND_ROUTE_WEIGHTS_BF16 and "
+            "ATOM_MEGA_COMBINE_WIRE, ATOM_MEGA_DECODE_COMBINE_QUANT and "
             "ATOM_MOE_GU_ITLV must be the same on every EP rank; per rank: "
             f"{gathered}"
         )
@@ -457,9 +454,6 @@ def init_mega_transport(
     )
     # What it was built with, for _check_same_situ on the layers that follow.
     mega._atom_situ_betas = (situ_beta, situ_linear_beta)
-    # Every layer shares this recipe. Resolve the opt-in once per transport.
-    compact_dispatch, _ = _mega_kinds(mega)
-    mega._atom_round_route_bf16 = _MEGA_ROUND_ROUTE_WEIGHTS_BF16 and compact_dispatch
     # Peer-region stride in the flat symmetric VA. triton_mega_moe needs it to
     # address the combine staging window, and MegaMoE does not keep it.
     #
@@ -477,7 +471,7 @@ def init_mega_transport(
         "[MegaMoEGfx1250] Created: ep_rank=%d ep_size=%d hidden=%d inter=%d "
         "experts=%d topk=%d M=%d dispatch=%s wire=%s combine=%s "
         "combine_wires=%s act=%s gate=%s quant=%s pad=(%d,%d) swiglu_limit=%s "
-        "force_a8w4=%s per_rank_vmm=%.2fGiB round_route_bf16=%s",
+        "force_a8w4=%s per_rank_vmm=%.2fGiB",
         geometry.rank,
         geometry.world_size,
         geometry.model_dim,
@@ -498,7 +492,6 @@ def init_mega_transport(
         # The other half of the wire pair: logged together so a mismatch reads.
         os.environ.get("AITER_FORCE_A8W4", "0"),
         per_rank_vmm / (1 << 30),
-        mega._atom_round_route_bf16,
     )
     return mega
 
@@ -826,10 +819,6 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         ), "mori does not support apply_router_weight_on_input=True now."
         self._assert_recipe_matches(mega, kwargs)
 
-        # MoRI rounded selected weights to BF16. Compact dispatch takes FP32
-        # weights, so opt in to that rounding before the usual conversion.
-        if mega._atom_round_route_bf16:
-            topk_weights = topk_weights.to(torch.bfloat16)
         ids = topk_ids.to(torch.int32).contiguous()
         return mega(
             hidden_states.contiguous(),
