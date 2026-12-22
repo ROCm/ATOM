@@ -1680,6 +1680,8 @@ def _pp_head(monkeypatch, connector, scheduler=None):
             kv_connector=connector,
             block_manager=SimpleNamespace(enable_prefix_caching=True),
             _update_from_kv_xfer_finished=connector.process_completions,
+            # ROCm/ATOM#4369: the PP head samples the deferred-free legs each poll.
+            sample_deferred_legs=lambda: None,
         )
 
     def core_init(self, _config, *_args):
