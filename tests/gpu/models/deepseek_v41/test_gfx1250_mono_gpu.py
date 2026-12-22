@@ -230,6 +230,7 @@ def test_the_launch_watch_starts_after_every_width_and_holds_the_runner_weakly(
         monkeypatch, lambda self, rows: events.append((rows, len(started)))
     )
     runner = build()
+    assert runner.served_widths == frozenset(runner.builds)
     assert events == [(6, 0), (12, 0)]  # no thread while a width is being prepared
     (watch,) = started
     assert watch["target"] is runner_mod._launch_watch and watch["daemon"]

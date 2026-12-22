@@ -906,3 +906,14 @@ def test_the_step_shape_is_one_check_before_and_after_the_layout(host):
     assert step_shape_refusal(batch(1, top_k=5), 16) == "top_k"
     for requests in (0, host.config.MAX_REQUESTS + 1):
         assert step_shape_refusal(batch(1, requests), 16).startswith("request count")
+
+
+def test_round_reads_the_widths_the_runner_recorded(host):
+    """Empty without a runner, else the runner's set; no width is prepared to answer."""
+    hook_class = _round_class().__init__.__globals__["_Hook"]
+    widths = frozenset({6, 12})
+    model = SimpleNamespace(single_runner=None)
+    hook = hook_class(model)
+    assert hook.served_widths == frozenset()
+    model.single_runner = SimpleNamespace(served_widths=widths)
+    assert hook.served_widths is widths

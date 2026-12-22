@@ -528,6 +528,7 @@ class SingleStepRunner(StepInputs):
         for rows in range(ROWS_PER_REQ, buffers.T_MAX + 1, ROWS_PER_REQ):
             if rows in self._widths:  # (any other width is declined at its step)
                 self.prepare(rows)
+        self.served_widths = frozenset(self.builds)  # the decode round reads it a step
         logger.info(
             "V4.1 single-launch step: %d widths built in %.1f s (rank %d)",
             len(self.builds),

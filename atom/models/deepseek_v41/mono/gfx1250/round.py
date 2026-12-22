@@ -56,8 +56,9 @@ class _Hook:
         return self.model.single_runner is not None and self.model.step_ready(rows)
 
     @property
-    def served_widths(self):
-        return {w for w in self.split if self.ready(w)}
+    def served_widths(self) -> frozenset:
+        runner = self.model.single_runner
+        return frozenset() if runner is None else runner.served_widths
 
     @property
     def pos(self):
