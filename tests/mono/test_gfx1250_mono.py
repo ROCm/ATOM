@@ -2106,3 +2106,92 @@ def test_a_peer_view_takes_a_named_transport_only():
         pytest.raises(ValueError, match="'ipc' or 'fabric'"),
     ):
         peer_memory.PeerView(None, transport=None)
+
+
+# ====================================================================================================
+# poll_watch: the token ids of a step whose STOP word is set are never handed out
+# ====================================================================================================
+
+
+class _SlotEvent:
+    """A CUDA event stand-in that counts its waits."""
+
+    def __init__(self):
+        self.waits = 0
+
+    def record(self):
+        pass
+
+    def synchronize(self):
+        self.waits += 1
+
+
+def _stop_words(generation=0, rank=0, site=0):
+    """The STOP area (int32 [16]): [0] the STOP word, [4 + rank] the site + 1 that rank stopped at."""
+    words = torch.zeros(16, dtype=torch.int32)
+    words[0] = generation
+    if generation:
+        words[4 + rank] = site + 1
+    return words
+
+
+@pytest.fixture
+def poll_watch():
+    return _load_by_path(
+        "_gfx1250_poll_watch_under_test", os.path.join(GFX1250_DIR, "poll_watch.py")
+    )
+
+
+def _guard(poll_watch, num_slots=4):
+    slots = [
+        (torch.zeros(16, dtype=torch.int32), _SlotEvent()) for _ in range(num_slots)
+    ]
+    return poll_watch.OutputGuard(2, slots)
+
+
+@pytest.mark.parametrize("next_served", [False, True])
+def test_a_deferred_step_that_timed_out_raises_at_the_hand_out_of_its_ids(
+    poll_watch, next_served
+):
+    guard = _guard(poll_watch)
+    guard.handed_out(deferred=True)  # forward 0: nothing handed out yet
+    guard.start(_stop_words(3, rank=1, site=6))  # forward 1 timed out a poll
+    guard.handed_out(deferred=True)  # forward 1 hands out forward 0's ids
+    if next_served:  # a clean forward 2 does not mask forward 1's reading
+        guard.start(_stop_words())
+    with pytest.raises(poll_watch.StepTimeout, match="generation 0x3, rank 2.*1: 6"):
+        guard.handed_out(deferred=True)  # forward 1's ids
+
+
+def test_without_deferral_the_step_that_just_ran_is_settled_at_its_hand_out(
+    poll_watch,
+):
+    guard = _guard(poll_watch)
+    guard.start(_stop_words(3))
+    with pytest.raises(poll_watch.StepTimeout):
+        guard.handed_out(deferred=False)
+
+
+def test_a_full_ring_settles_its_oldest_reading(poll_watch):
+    guard = _guard(poll_watch, num_slots=2)
+    events = [event for _, event in guard.free]
+    for _ in range(3):
+        guard.start(_stop_words())  # the third finds no free slot
+    assert [event.waits for event in events] == [1, 0]
+    assert len(guard.pending) == 2
+
+    guard = _guard(poll_watch, num_slots=1)
+    guard.start(_stop_words(3))
+    with pytest.raises(poll_watch.StepTimeout):
+        guard.start(_stop_words())
+
+
+def test_a_clean_run_never_raises_and_no_reading_is_waited_for_early(poll_watch):
+    guard = _guard(poll_watch)
+    events = [event for _, event in guard.free]
+    for _ in range(6):
+        guard.start(_stop_words())
+        guard.handed_out(deferred=True)
+    # a step's reading is waited for at the hand-out after its own: the newest one is still pending
+    assert len(guard.pending) == 1
+    assert sum(event.waits for event in events) == 5
