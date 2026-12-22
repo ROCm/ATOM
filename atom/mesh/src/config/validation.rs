@@ -419,6 +419,21 @@ impl ConfigValidator {
                         .to_string(),
             });
         }
+        // At the decode leg the request itself is still unsent on its planned rank; a room
+        // that counted it would charge that rank for it twice.
+        if decode
+            && matches!(
+                config.mode.get_decode_policy(main),
+                PolicyConfig::DpSession {
+                    sent_room: false,
+                    ..
+                }
+            )
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-late-bind needs --dp-session-sent-room".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -934,6 +949,13 @@ mod tests {
         let mut idx2idx = pd(None, dp(model, true));
         idx2idx.atom_pd_rank_mapping_policy = AtomPdRankMappingPolicy::Idx2Idx;
         assert!(refused(idx2idx).contains("no prefill rank mapping"));
+        let counting_unsent = PolicyConfig::DpSession {
+            sent_room: false,
+            stay_slack: 4,
+            cache: model.map(Box::new),
+            late_bind: true,
+        };
+        assert!(refused(pd(None, counting_unsent)).contains("--dp-session-sent-room"));
         let on_prefill = pd(Some(dp(model, true)), dp(None, false));
         assert!(refused(on_prefill).contains("decode pool"));
         let mut http_model = pd(None, dp(model, false));

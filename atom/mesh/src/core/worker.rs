@@ -1220,18 +1220,8 @@ impl WorkerLoadGuard {
 
     /// The same load, prefill, KV and unsent charges on `worker` instead.
     pub fn moved_to(mut self, worker: Arc<dyn Worker>) -> Self {
-        let (tokens, kv_tokens, unsent) = (self.prefill_tokens, self.kv_tokens, self.unsent);
-        let lease = self.lease.take();
-        drop(self);
-        let moved = Self::new(worker, None)
-            .with_prefill_tokens(tokens)
-            .with_kv_tokens(kv_tokens)
-            .with_lease(lease);
-        if unsent {
-            moved.unsent()
-        } else {
-            moved
-        }
+        self.retarget(worker);
+        self
     }
 
     /// Release the prefill charge while the request keeps counting as load.
