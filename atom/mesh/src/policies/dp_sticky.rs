@@ -288,11 +288,10 @@ impl RankRoomPolicy {
         } else {
             (0, 0)
         };
-        Self::capacity(worker, MAX_NUM_SEQS_LABEL)
-            .is_none_or(|seats| worker.load().saturating_sub(unsent) < seats + past_seats)
-            && Self::capacity(worker, MAX_POOL_TOKENS_LABEL).is_none_or(|pool| {
-                worker.kv_tokens().saturating_sub(unsent_kv) + prompt_tokens <= pool
-            })
+        Self::capacity(worker, MAX_NUM_SEQS_LABEL).is_none_or(|seats| {
+            worker.load().saturating_sub(unsent) < seats.saturating_add(past_seats)
+        }) && Self::capacity(worker, MAX_POOL_TOKENS_LABEL)
+            .is_none_or(|pool| worker.kv_tokens().saturating_sub(unsent_kv) + prompt_tokens <= pool)
     }
 
     fn prompt_tokens(info: &SelectWorkerInfo<'_>) -> usize {

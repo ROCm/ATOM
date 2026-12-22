@@ -299,9 +299,9 @@ pub struct CliArgs {
     pub dp_sticky_rebalance_slack: u64,
 
     /// dp_session: a decode rank's room (max_num_seqs, max_pool_tokens) counts only the
-    /// requests sent to its engine, not those still prefilling (vLLM: with
-    /// ATOMESH_VLLM_PD_PULL_AFTER_PREFILL); the least-loaded pick still counts every
-    /// request placed on the rank
+    /// requests sent to its engine, not those still prefilling (gRPC vLLM Mooncake with
+    /// ATOMESH_VLLM_PD_PULL_AFTER_PREFILL only; elsewhere every request is counted); the
+    /// least-loaded pick still counts every request placed on the rank
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_session_sent_room: bool,
 
