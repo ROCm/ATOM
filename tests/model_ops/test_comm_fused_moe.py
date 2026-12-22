@@ -1624,13 +1624,18 @@ def test_m31_experts_built_from_the_text_config_take_mega_a4w4(
     assert moe_ops.MegaMxfp4MoEMethod.mega_quant(layer.moe_config) == "a4w4"
 
 
-def test_mega_slots_follow_weight_creation_order(monkeypatch, atom_modules):
-    """Loading MXFP4 and converting to it online must share one slot sequence."""
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("finish_order", [(0, 2), (2, 0)])
+def test_mega_slots_follow_layer_construction(
+    monkeypatch, atom_modules, streaming, finish_order
+):
+    """Ranks that finish quantizing the same layers in opposite orders agree on slots."""
+    from atom.model_loader.online_quant_streaming import OnlineQuantStreamer
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega
 
     moe = atom_modules.moe
     monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
-    monkeypatch.setenv("ATOM_ONLINE_QUANT_STREAMING", "0")
+    monkeypatch.setenv("ATOM_ONLINE_QUANT_STREAMING", str(int(streaming)))
     parallel = _moe_parallel(monkeypatch, atom_modules, tp=1, dp=2, ep=True)
     monkeypatch.setattr(moe.FusedMoEParallelConfig, "make", lambda *_: parallel)
     monkeypatch.setattr(moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
@@ -1673,15 +1678,26 @@ def test_mega_slots_follow_weight_creation_order(monkeypatch, atom_modules):
             ),
         )
 
-    pending = build(9, online=True)
-    first = build(4)
-    assert not hasattr(pending, "mega_slot")
-    # Skip GPU conversion but let the online switch allocate its target weights.
-    monkeypatch.setattr(pending, "_online_quant_row_local_batched", lambda **kw: None)
-    pending._online_quant()
-    last = build(2)
-    assert isinstance(pending.quant_method, moe.MegaMxfp4MoEMethod)
-    assert [first.mega_slot, pending.mega_slot, last.mega_slot] == [0, 1, 2]
+    layers = [build(9, online=True), build(4), build(2, online=True)]
+    assert [layer.mega_slot for layer in layers] == [0, 1, 2]
+
+    streamer = OnlineQuantStreamer.maybe_create(
+        torch.nn.ModuleList(layers), load_dummy=None
+    )
+    assert (streamer is not None) == streaming
+    for index in finish_order:
+        layer = layers[index]
+        monkeypatch.setattr(layer, "_online_quant_row_local_batched", lambda **kw: None)
+        if streaming:
+            # Run the worker's finalizer in a controlled order, without a timing race.
+            assert layer.w13_weight.is_meta
+            streamer._finalize(layer)
+        else:
+            layer.process_weights_after_loading()
+        assert isinstance(layer.quant_method, moe.MegaMxfp4MoEMethod)
+
+    assert [layer.mega_slot for layer in layers] == [0, 1, 2]
+    assert mega._mega_layer_slots() == len(layers)
 
 
 def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(

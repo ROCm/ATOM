@@ -11,8 +11,8 @@ lives inside aiter, so there is no ``ATOM_FLYDSL_KERNELS_PATH`` and no
 Layers with the same configuration share a ``MegaMoEV2`` instance. Every
 rank passes the same ``max_tokens``, the largest row count across EP ranks
 including padding. AITER uses it to select a fused small- or large-input
-route. Each target and draft layer gets its own large-input state slot
-in build order (``register_mega_layer``).
+route. ``FusedMoE`` reserves a large-input state slot for each Mega layer
+during model construction, before the loader can quantize layers in parallel.
 
 Weight prep uses aiter's own shuffles (``aiter.ops.shuffle``):
   w1/w1_scale: ``shuffle_weight_a16w4(., 16, gate_up=True)`` /
@@ -56,8 +56,7 @@ logger = logging.getLogger("atom")
 
 _MEGA_CACHE: dict = {}
 _MEGA_BUILD_DBG = False
-# The large-input protocol slot of each MoE layer built with the Mega method,
-# by layer prefix, in build order (register_mega_layer).
+# Layer prefix -> large-input state slot, assigned by FusedMoE.__init__.
 _MEGA_LAYER_SLOTS: dict[str, int] = {}
 
 
@@ -76,16 +75,11 @@ def _pcp_merged_rows(rows: int, pcp_merge: bool) -> int:
 
 
 def register_mega_layer(layer) -> None:
-    """Give a MoE layer built with the Mega method its large-input protocol
-    slot, ``layer.mega_slot``: the next one, in build order.
+    """Reserve the layer's slot in model construction order on all EP ranks.
 
-    The layer prefix is unique in a process (FusedMoE refuses a duplicate), so
-    every MoE layer -- target, MTP or DSpark draft -- owns one slot, kept for
-    the process lifetime; a layer built again under its prefix (a weight-cache
-    build that was dropped) keeps the slot it had. Every rank builds the same
-    layers in the same order, so a layer holds the same slot on every rank.
-    The target and draft models are built before the first forward builds an
-    instance (``_mega_layer_slots``).
+    AITER indexes peer state by slot. Register target and draft layers here
+    before streaming workers can complete weight loading in rank-local order.
+    Rebuilding a layer with the same prefix reuses its slot.
     """
     layer.mega_slot = _MEGA_LAYER_SLOTS.setdefault(layer.prefix, len(_MEGA_LAYER_SLOTS))
 
@@ -434,7 +428,7 @@ def mega_route(
     return MegaRoute(mtpr, key_args)
 
 
-def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool, tbo_rows: int | None) -> int:
+def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     """This call's max rows over the EP ranks, identical on every rank: the
     ``max_tokens`` from which AITER picks the fused route.
 
@@ -451,10 +445,6 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool, tbo_rows: int | None) ->
     forward's positions, capped at ``mtpr`` (MRoPE positions count three per
     row). ``mtpr`` where no row count is known (no context) or
     every rank's is 0: the capacity bounds every rank's rows.
-
-    PCP normally reports the whole step. A split PCP micro-batch reports
-    only its local shard, but the MoE input already contains the padded
-    group gathered by every PCP rank.
     """
     context = fc.context
     if context is None:
@@ -463,8 +453,6 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool, tbo_rows: int | None) ->
     if is_plugin_mode():
         if context.running_tokens_across_dp:
             rows = min(max(int(r) for r in context.running_tokens_across_dp), mtpr)
-    elif pcp_merge and tbo_rows is not None and context.pcp_split:
-        return tbo_rows or mtpr
     elif context.running_tokens_are_unified:
         rows = int(context.running_tokens)
     elif context.running_tokens_across_dp:
@@ -680,12 +668,10 @@ def run_mega_moe(
     from atom.utils.forward_context import get_forward_context
     from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
 
-    tbo = tbo_active()
     max_tokens = _max_tokens_hint(
         get_forward_context(),
         mtpr=mtpr,
         pcp_merge=layer.moe_parallel_config.pcp_merge,
-        tbo_rows=run_tokens if tbo else None,
     )
     if mega.large_m_available:
         # The weights are bound above; select this layer's protocol slot.
@@ -714,7 +700,7 @@ def run_mega_moe(
                 ),
             )
 
-    if not tbo:
+    if not tbo_active():
         return forward()
     # The fused kernels keep every CTA resident and wait on the peer ranks, so
     # under TBO each launch runs alone, with no comm-stream work of the other

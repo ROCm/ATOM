@@ -11,7 +11,6 @@ these tests do not claim to validate GPU collectives or graph replay numerics.
 import sys
 from types import ModuleType, SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
@@ -20,7 +19,6 @@ with atom_without_aiter() as _load:
     mega = _load("atom.model_ops.fused_moe.flydsl_mega_experts")
     modular_kernel = _load("atom.model_ops.fused_moe.modular_kernel")
     moe = _load("atom.model_ops.moe")
-    pcp_utils = _load("atom.distributed.pcp_utils")
 
 LARGE_CAPACITY = 16384
 SMALL_ROWS = 32
@@ -36,7 +34,6 @@ def _context(rows, **overrides):
         "running_tokens_are_unified": True,
         "running_tokens_across_dp": None,
         "is_prefill": False,
-        "pcp_split": False,
         "is_dummy_run": False,
         "is_draft": False,
     }
@@ -45,8 +42,7 @@ def _context(rows, **overrides):
 
 
 def _layer(value=0, layer_id=0, *, pcp_merge=False, top_k=6, prefix=None):
-    """A Mega MoE layer as MegaMxfp4MoEMethod.create_weights leaves it:
-    registered, so it holds its large-input slot."""
+    """A Mega layer with the state slot reserved by FusedMoE.__init__."""
     layer = SimpleNamespace(
         layer_id=layer_id,
         prefix=prefix or f"model.layers.{layer_id}.ffn.experts",
@@ -379,8 +375,8 @@ def test_cached_instance_rebinds_layer_weights_without_breaking_eplb_aliases(
 
 
 def test_each_layer_selects_the_slot_it_was_built_with(runtime):
-    # Target layers and the draft layers after them each own the slot of
-    # their build order, whatever order they first run in and however often.
+    # Forward order and repeated calls do not change the slots assigned at
+    # layer construction.
     ids = (2, 0, N_LAYERS + N_DRAFT - 1, N_LAYERS, 1)
     layers = [_layer(value, layer_id) for value, layer_id in enumerate(ids)]
     for layer in layers + layers:
@@ -392,7 +388,7 @@ def test_each_layer_selects_the_slot_it_was_built_with(runtime):
     assert _events(runtime, "slot") == list(ids) * 2
 
 
-def test_build_order_slots_match_layer_id_slots(monkeypatch):
+def test_construction_order_slots_match_sequential_layer_ids(monkeypatch):
     # A model that numbers its Mega layers (DeepSeek-V2/V3/R1, V4 and V4.1
     # with their MTP or DSpark draft layers after the target's) builds them
     # in layer-id order: every layer gets the slot its layer id selected,
@@ -428,7 +424,7 @@ def test_slots_cover_the_layers_built_and_no_more(runtime, monkeypatch):
 
 def test_a_layer_without_a_layer_id_owns_a_large_input_slot(runtime, monkeypatch):
     # Models that pass no layer_id (Qwen3, MiniMax, the DeepSeek-V3/R1 MTP
-    # block) take the large-input route at the slot of their build order.
+    # block) use the slots assigned at layer construction.
     monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
     layers = [
         _layer(value, layer_id=None, prefix=f"model.layers.{i}.mlp.experts")
@@ -460,25 +456,6 @@ def test_pcp_merge_hints_the_gathered_padded_rows(runtime, pcp, prefill_rows):
     runtime.run(context, rows=prefill_rows, layer=layer)
 
     assert _events(runtime, "hint") == [padded, padded]
-
-
-@pytest.mark.parametrize("pcp", [2, 4, 8])
-def test_pcp_merge_hints_each_gathered_tbo_micro_batch(runtime, pcp):
-    runtime.pcp = pcp
-    runtime.tbo = True
-    layer = _layer(pcp_merge=True)
-    slices, groups = pcp_utils.cut_pcp_prefill_ubatches(np.array([5001, 4999]), 2, pcp)
-    for i, ubatch in enumerate(slices):
-        runtime.ubatch = i
-        # The micro-batch context counts local rows. MoE gathers equal shards.
-        local = ubatch.running_tokens
-        context = _context(
-            local, is_prefill=True, pcp_split=True, running_tokens_across_dp=(local,)
-        )
-        runtime.run(context, rows=pcp * local, world=pcp, layer=layer)
-
-    assert _events(runtime, "hint") == [group.pad_total for group in groups]
-    assert _events(runtime, "exclusive") == [0, 1]
 
 
 def test_unpadded_hint_is_refused_by_the_route_bounds(runtime):

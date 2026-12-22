@@ -2904,13 +2904,6 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         V4.1-Flash hung in decode-graph warm-up and serving)."""
         return False
 
-    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
-        from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
-
-        # The large-input route gives each MoE layer its own protocol slot.
-        register_mega_layer(layer)
-        super().create_weights(layer, *args, **kwargs)
-
     def _process_weight_layout_after_loading(self, layer) -> None:
         from atom.model_ops.fused_moe.flydsl_mega_experts import (
             build_mega_weights,
@@ -4295,6 +4288,16 @@ class FusedMoE(torch.nn.Module):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
         self.layer_name = prefix
+        # Streaming workers can finish online quantization in a different order
+        # on each rank. Reserve peer-visible slots during model construction.
+        if (
+            isinstance(self.quant_method, MegaMxfp4MoEMethod)
+            or self._online_quant_method_cls() is MegaMxfp4MoEMethod
+        ):
+            from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
+
+            register_mega_layer(self)
+
         # Interleave the synthetic logits across the token-shard (DP) axis only
         # when DP-attention actually shards tokens per DP group; otherwise every
         # device sees the same tokens and must share one table (dp_size=1).

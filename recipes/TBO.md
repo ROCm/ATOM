@@ -31,10 +31,6 @@ prefill TBO (`--enable-tbo prefill`) and decode TBO (`--enable-tbo all`).
 Each MegaMoE launch runs alone. The compute stream waits for outstanding
 communication, and the communication stream waits for the kernel to finish.
 
-With prefill context parallelism (`-pcp N`, N > 1), use `-tp 1` and
-`--enable-tbo prefill` with PCP MoE merge enabled (the default). Each
-micro-batch gathers its padded rows across the PCP group before MoE.
-
 ### Pure TP
 
 Without DP attention, `--enable-tbo prefill` overlaps each ubatch's TP all-reduce with the other ubatch's compute. It covers models whose all-reduces are a `RowParallelLinear` reduce or a fused all-reduce + RMSNorm, except models whose config refuses it: DeepSeek-V4.1 (prefill TBO needs DP attention), GLM-5.3-Flash, and linear-attention hybrids (GDN / KDA), which refuse TBO in every mode.
