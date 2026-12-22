@@ -103,8 +103,8 @@ def test_prefill_window_fusion_policy(
 
 @pytest.mark.parametrize("device", ["cpu"])
 def test_replay_bounds_pad_to_the_step_width(device):
-    """One rule for every cache: bounds upload only when a request recomputes
-    rows below where it resumed, one row per batch row, padding included."""
+    """One rule for every cache: bounds upload only when a prefill request has
+    a nonzero floor, one row per batch row, padding included."""
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 

@@ -125,8 +125,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     # the step staged before the previous verify's status, until it is taken
     # (`take_spec_status`)
     _unsettled: _Unsettled | None = None
-    # Set by `__init__`; off for a builder that skips it.
-    _prefill_window_fusion = False
 
     # Reuse V4's publisher and staging contract, including fixed addresses and
     # running_bs padding. Only pool-slot -> physical-row geometry differs.

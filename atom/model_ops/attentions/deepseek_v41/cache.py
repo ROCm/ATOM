@@ -574,8 +574,8 @@ class PagedAttentionCache:
     def publish_replay_layout(self, step, running_bs, floors=None):
         """`step.swa_replay_start` and `swa_cached_until` from its host
         `request_floors` and `request_cached_until`, indexed by the step's own
-        batch rows: the fixed zeros unless a request recomputes rows below
-        where it resumed. ``floors``: the floors already published at fixed
+        batch rows: the fixed zeros unless a prefill request has a nonzero
+        floor. ``floors``: the floors already published at fixed
         addresses, a bounded-replay tail's, whose rows no ring holds."""
         zeros = self._replay_start_zeros(running_bs)
         step.swa_replay_start = step.swa_cached_until = zeros
