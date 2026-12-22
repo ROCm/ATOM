@@ -36,6 +36,7 @@ from atom.entrypoints.openai.tool_parser.registry import PARSERS_BY_NAME
 from atom.model_engine import prefix_hash
 from atom.model_engine.engine_core_mgr import CoreManager
 from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
+from atom.model_engine.recapture import EngineRecapture
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.sampling_params import RequiredChannel
@@ -57,10 +58,12 @@ class FakeEngine:
             preprocess_fanout=self.preprocess_fanout,
         )
         self.aborted, self.made = [], []
+        self._recapture = EngineRecapture()
         self.core_mgr = SimpleNamespace(
             add_request=self.add_request,
             abort_request=self.abort_request,
             max_pool_tokens=None,
+            latest_metrics={},
         )
         self.running = {}  # submitted seqs no step has ended
         self.grammars = []  # the SamplingParams each structured request prepared
