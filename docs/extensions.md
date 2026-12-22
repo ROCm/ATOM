@@ -63,6 +63,12 @@ hooks ask for are listed in the module's docstring (MiniMax-M3's gfx1250 decode 
 and the DSpark draft launches). An extension that provides kernels sets a compile cache
 factor (below) from a digest of their sources: they run inside traced and captured ops.
 
+The optional `minimax_m3.gfx1250.sparse_pa` module supplies `pa_decode_m31` for
+plan-free NVFP4 cluster decode. ATOM provides the same arguments, plan and scratch
+as for aiter. An implementation must handle unsupported shapes by delegating to
+aiter before launching any work. Without a registered, importable module ATOM
+keeps aiter. Errors after dispatch propagate; a second launch is not attempted.
+
 ## Keys
 
 The compile cache (`Config.compute_hash`) is keyed on an extension: it adds

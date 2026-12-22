@@ -17,6 +17,8 @@ The names the hooks ask for:
 * ``minimax_m3.gfx1250.pa_exchange``: the NVFP4 sparse attention that runs the
   indexer-CP exchange in its prologue (``indexer_cp_attention``, which raises without
   it: ATOM_M3_CP_PA_EXCHANGE=1 asks for it);
+* ``minimax_m3.gfx1250.sparse_pa``: optional ``pa_decode_m31`` for plan-free
+  NVFP4 decode, using the same buffers and launch arguments as aiter;
 * ``minimax_m3.gfx1250.dmf`` / ``minimax_m3.gfx1250.kernels.dmf``: a dense layer's
   post-attention launch, wrapper and kernel (``dense_mf``);
 * ``minimax_m3.gfx1250.moe_tail_ar`` / ``minimax_m3.gfx1250.kernels.moe_tail_ar``:
@@ -30,6 +32,7 @@ The names the hooks ask for:
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from types import ModuleType
 
 _MODULES: dict[str, str] = {}  # the name a hook asks for -> the importable module
@@ -55,3 +58,14 @@ def load(name: str) -> ModuleType:
     if module is None:
         raise ImportError(f"no extension provides {name!r} (docs/extensions.md)")
     return importlib.import_module(module)
+
+
+def resolve(name: str, entry: str, fallback: Callable) -> Callable:
+    """Select an optional launch before dispatch. Never retry a failed launch."""
+    if not registered(name):
+        return fallback
+    try:
+        module = load(name)
+    except ImportError:
+        return fallback
+    return getattr(module, entry)

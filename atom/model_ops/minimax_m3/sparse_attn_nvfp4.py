@@ -437,6 +437,14 @@ def _flydsl_attention(
     exp_sums, max_logits, partials = _flydsl_plan_scratch(
         plan, 1, group, head_dim, q.dtype, q.device, plan_cache_owner=plan_cache_owner
     )
+    if fused and partitions > 1:
+        # The extension owns shape selection, not the plan or the scratch.
+        # A planned direct call must keep aiter's original launch.
+        from atom.model_ops import ext_kernels
+
+        pa_decode_m31 = ext_kernels.resolve(
+            "minimax_m3.gfx1250.sparse_pa", "pa_decode_m31", pa_decode_m31
+        )
     (pa_decode_m31 if fused else pa_decode)(
         out_view,
         q_view,
