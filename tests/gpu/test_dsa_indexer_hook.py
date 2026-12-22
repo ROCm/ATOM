@@ -340,8 +340,6 @@ def test_runner_buffers_cover_every_reachable_layout(
     ],
 )
 def test_dual_grid_device_guard(monkeypatch, arch, cus, expected):
-    from atom.mono.dsa_indexer import kernel
-
     for name in ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -350,9 +348,9 @@ def test_dual_grid_device_guard(monkeypatch, arch, cus, expected):
         "get_device_properties",
         lambda _: SimpleNamespace(gcnArchName=arch, multi_processor_count=cus),
     )
-    assert kernel.dual_score_device() == expected
+    assert bind.dual_score_device() == expected
     monkeypatch.setenv("ROC_GLOBAL_CU_MASK", "0:0-127")
-    assert not kernel.dual_score_device()
+    assert not bind.dual_score_device()
 
 
 def test_binding_rejects_wrong_scale_shape_and_type():
