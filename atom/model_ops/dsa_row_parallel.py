@@ -38,12 +38,13 @@ projection are the "q" transport's.
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
-from atom.model_ops.indexer.rows import RowSplit
-from atom.utils.decorators import mark_trace
+if TYPE_CHECKING:
+    from atom.model_ops.indexer.rows import RowSplit
 
 logger = logging.getLogger("atom")
 
@@ -146,7 +147,7 @@ class DsaRowParallel:
     ``kv_base`` of ``sparse_kv_indices``."""
 
     num_tokens: int
-    split: RowSplit
+    split: "RowSplit"
     kv: object  # dcp_ops.DcpSparsePrefillKV
     kv_base: int
     kv_indptr: torch.Tensor  # int32 [end - first + 1]
@@ -189,7 +190,6 @@ def rows_to_heads(projected: torch.Tensor, num_rows: int, cp_group) -> torch.Ten
     return torch.nn.functional.pad(out, (0, 0, 0, num_rows - out.shape[0]))
 
 
-@mark_trace(prefix="dsa_row_parallel_prefill", torch_compile=False)
 def prefill(layer, q, k_nope, k_rope, positions, q_scale, kv_cache, attn_metadata):
     """``layer``'s row-parallel DSA prefill step (the step's
     ``dcp_sparse_prefill_kv`` is a `DsaRowParallel`): this rank's rows, all

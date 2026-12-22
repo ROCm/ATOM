@@ -819,6 +819,11 @@ def mla_decode_is_persistent(
     )
 
 
+@mark_trace(prefix="dsa_row_parallel_prefill", torch_compile=False)
+def _dsa_row_parallel_prefill(*args):
+    return dsa_row_parallel.prefill(*args)
+
+
 class MLAAttention(nn.Module):
     # (heads, padded heads, floor) already logged, so each decode width logs once.
     _decode_widths_logged: ClassVar[set[tuple[int, int, int]]] = set()
@@ -4048,7 +4053,7 @@ class MLAAttention(nn.Module):
             ):
                 # The step's third DCP sparse prefill transport: it projects
                 # this rank's rows from q itself.
-                return dsa_row_parallel.prefill(
+                return _dsa_row_parallel_prefill(
                     self, q, k_nope, k_rope, positions, q_scale, kv_cache, attn_metadata
                 )
             # DCP Query Replication (QREP): decode produces the full group-head
