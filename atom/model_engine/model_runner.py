@@ -1459,9 +1459,8 @@ class ModelRunner:
         target are asked once."""
         config = self.config
         models = [self.model]
-        draft_model = getattr(getattr(self, "drafter", None), "model", None)
-        if isinstance(draft_model, torch.nn.Module):
-            models.append(draft_model)
+        if hasattr(self, "drafter"):
+            models.append(self.drafter.model)
         largest = 0
         seen = set()
         for model in models:

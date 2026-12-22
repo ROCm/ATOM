@@ -1737,7 +1737,9 @@ def _budgeted_runner(
         kv_transfer_config=kv_transfer_config,
         enable_dwdp=False,
     )
-    runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
+    runner.drafter = SimpleNamespace(
+        uses_confidence_schedule=True, mtp_k=7, model=torch.nn.Module()
+    )
     runner._tr_hybrid_active = lambda: False
     runner._dspark_capture_q_buckets = lambda q: [1, 2, 4, 8]
     runner._sub_pool_specs = lambda: [page_pool(gib)] + (
@@ -1976,8 +1978,8 @@ def test_transient_layer_workspace_asks_the_drafter(monkeypatch, runner_module):
     assert runner._reserve_transient_workspace() == 3 * gib
     limits = (16384, runner.config.max_model_len)
     assert [layer.asked for layer in (shared, target, draft)] == [[limits]] * 3
-    # A drafter without a model (or none at all) adds nothing.
-    runner.drafter = SimpleNamespace()
+    # A PP stage or a run without speculation has no drafter: nothing added.
+    del runner.drafter
     assert runner._reserve_transient_workspace() == 2 * gib
 
 
