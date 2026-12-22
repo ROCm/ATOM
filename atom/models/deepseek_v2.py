@@ -50,7 +50,12 @@ from aiter.rotary_embedding import get_rope
 from torch import nn
 from transformers import PretrainedConfig
 
-from atom.config import Config, QuantizationConfig, get_current_atom_config
+from atom.config import (
+    Config,
+    QuantizationConfig,
+    get_current_atom_config,
+    is_deepseek_v3_moe_config,
+)
 from atom.distributed.pcp_utils import (
     get_pcp_world_size,
     pcp_allgather_rerange,
@@ -77,6 +82,7 @@ from atom.model_ops.embed_head import (
     ReplicatedEmbedding,
     VocabParallelEmbedding,
 )
+from atom.model_ops.fused_moe.route_weights import round_route_weights_bf16_
 
 # Side-effect import: registers `torch.ops.aiter.sparse_attn_indexer`, the op
 # `Indexer.forward_impl` runs.
@@ -1132,7 +1138,7 @@ def _finalize_v3_route_weights(
     # DeepSeek-V3 Gate returns weights.type_as(x) after normalization and
     # scaling. Round at that point, retaining the FP32 buffer AITER consumes.
     if hidden_states.dtype == torch.bfloat16:
-        weights.copy_(weights.to(torch.bfloat16))
+        round_route_weights_bf16_(weights)
 
 
 class DeepseekV2MoE(nn.Module):
@@ -1201,15 +1207,10 @@ class DeepseekV2MoE(nn.Module):
             config=config,
         )
 
-        # R1 uses V3 with dense MLA. Sparse V3.2 and other model families
-        # can also load through the V3 config class.
-        architectures = getattr(config, "architectures", None) or ()
         if (
-            getattr(config, "model_type", None) == "deepseek_v3"
-            and "DeepseekV3ForCausalLM" in architectures
-            and getattr(config, "index_topk", None) is None
+            self.router_dtype is None
             and config.topk_method == "noaux_tc"
-            and self.router_dtype is None
+            and is_deepseek_v3_moe_config(config)
         ):
             self.experts.finalize_route_weights = _finalize_v3_route_weights
 

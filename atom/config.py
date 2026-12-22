@@ -1090,6 +1090,16 @@ def _is_deepseek_dense_mla_config(hf_config: PretrainedConfig) -> bool:
     )
 
 
+def is_deepseek_v3_moe_config(hf_config: PretrainedConfig) -> bool:
+    """DeepSeek-V3/R1, including its NextN block, without V3-schema aliases."""
+    if getattr(hf_config, "model_type", None) == "deepseek_mtp":
+        return getattr(hf_config, "is_deepseek_v3_mtp", False)
+    architectures = getattr(hf_config, "architectures", None) or ()
+    return _is_deepseek_dense_mla_config(hf_config) and (
+        "DeepseekV3ForCausalLM" in architectures
+    )
+
+
 _MINIMAX_M3_MLP_LAYER_TYPES = {"dense": 0, "sparse": 1}
 
 
@@ -1757,6 +1767,10 @@ class SpeculativeConfig:
 
         # Step 1: resolve model_type → mtp model_type
         mtp_type = SpeculativeConfig._MTP_TYPE_MAP.get(hf_config.model_type)
+        if mtp_type == "deepseek_mtp" and is_deepseek_v3_moe_config(hf_config):
+            # SGLang builds NextN with this config. V3, V3.2 and GLM share
+            # both identifiers below, so remember the family before rewriting.
+            hf_config.is_deepseek_v3_mtp = True
         if mtp_type is not None:
             hf_config.model_type = mtp_type
 

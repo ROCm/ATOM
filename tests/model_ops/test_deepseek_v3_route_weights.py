@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V3 / R1 rounds the routed weights at the model's gate boundary."""
 
 from types import SimpleNamespace
@@ -8,11 +10,12 @@ import torch
 from conftest import atom_config_double
 
 
-def _experts(atom_modules, monkeypatch, *, shared=False, **overrides):
+def _experts(atom_modules, monkeypatch, *, shared=False, mtp=False, **overrides):
     moe, v2 = atom_modules.moe, atom_modules.deepseek_v2
     config = SimpleNamespace(
         model_type="deepseek_v3",
         architectures=["DeepseekV3ForCausalLM"],
+        kv_lora_rank=8,
         hidden_act="silu",
         hidden_size=16,
         moe_intermediate_size=16,
@@ -27,6 +30,14 @@ def _experts(atom_modules, monkeypatch, *, shared=False, **overrides):
         routed_scaling_factor=2.5,
     )
     vars(config).update(overrides)
+    if mtp:
+        from atom.config import SpeculativeConfig
+
+        # SGLang NextN builds the MoE from the rewritten config.
+        config.update = vars(config).update
+        SpeculativeConfig.hf_config_override(config)
+        assert config.model_type == "deepseek_mtp"
+        assert config.architectures == ["DeepSeekMTPModel"]
     monkeypatch.setattr(v2, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(v2, "ReplicatedLinear", lambda *a, **k: torch.nn.Module())
     monkeypatch.setattr(
@@ -66,11 +77,14 @@ def _experts(atom_modules, monkeypatch, *, shared=False, **overrides):
 @pytest.mark.parametrize(
     "method", ["UnquantizedFusedMoEMethod", "Mxfp4MoEMethod", "MegaMxfp4MoEMethod"]
 )
+@pytest.mark.parametrize("mtp", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_v3_rounds_after_grouped_topk(atom_modules, monkeypatch, method, shared, dtype):
+def test_v3_rounds_after_grouped_topk(
+    atom_modules, monkeypatch, method, shared, dtype, mtp
+):
     moe = atom_modules.moe
-    layer = _experts(atom_modules, monkeypatch, shared=shared)
+    layer = _experts(atom_modules, monkeypatch, shared=shared, mtp=mtp)
     # The router does not need quantized expert matrices.
     if method != "UnquantizedFusedMoEMethod":
         layer.quant_method = object.__new__(getattr(moe, method))
@@ -119,6 +133,12 @@ def test_v3_rounds_after_grouped_topk(atom_modules, monkeypatch, method, shared,
         {"index_topk": 2048},
         {"architectures": None},
         {"topk_method": "greedy"},
+        {"mtp": True, "model_type": "glm_moe_dsa"},
+        {"mtp": True, "model_type": "deepseek_v32", "index_topk": 2048},
+        {"mtp": True, "index_topk": 2048},
+        {"mtp": True, "moe_router_dtype": "float32"},
+        {"mtp": True, "architectures": ["KimiK2ForCausalLM"]},
+        {"model_type": "deepseek_mtp", "architectures": ["DeepSeekMTPModel"]},
     ],
 )
 def test_other_routers_keep_fp32_weights(atom_modules, monkeypatch, config):
