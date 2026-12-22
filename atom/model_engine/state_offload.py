@@ -109,9 +109,11 @@ class StateOffloadIndex:
         self.retires_superseded = max_cpu_entries is not None and max_cpu_entries > 0
         # Images a per-path cap (`ATOM_STATE_CHECKPOINTS_PER_PATH`) put past
         # its limit, oldest first, each retired by the next store that lands
-        # (`next_retirement`). Bounded; an image dropped from a full queue is
-        # just kept.
+        # (`next_retirement`), and the image each store in flight retires,
+        # keyed by `(prefix_hash, generation)` (`take_retirement`). Bounded;
+        # an image dropped from either is just kept.
         self._retire_queue: OrderedDict[int, None] = OrderedDict()
+        self._retiring: OrderedDict[tuple[int, int], int] = OrderedDict()
         self.path_cap_queued = 0
         self.path_cap_retired = 0
         # req_id -> hash, for loads offered and not yet settled. Keyed by
@@ -274,10 +276,12 @@ class StateOffloadIndex:
         self.path_cap_queued += 1
         return True
 
-    def next_retirement(self, storing: int) -> int:
-        """The oldest queued image still worth retiring, as the `supersedes` of
-        the store of `storing`, or -1. Shared, loading and no longer indexed
-        images, and `storing` itself, are dropped from the queue."""
+    def next_retirement(self, op) -> int:
+        """The oldest queued image still worth retiring, for the state store
+        `op` to retire when it lands (`take_retirement`), or -1. Shared,
+        loading and no longer indexed images, and `op`'s own, are dropped from
+        the queue."""
+        storing = int(op.prefix_hash)
         while self._retire_queue and self.retires_superseded:
             h, _ = self._retire_queue.popitem(last=False)
             if (
@@ -286,9 +290,18 @@ class StateOffloadIndex:
                 and not self.is_shared(h)
                 and not self.is_loading(h)
             ):
-                self.path_cap_retired += 1
+                self._retiring[(storing, int(op.generation))] = h
+                if len(self._retiring) > _RETIRE_QUEUE_CAP:
+                    self._retiring.popitem(last=False)
                 return h
         return -1
+
+    def take_retirement(self, op) -> int:
+        """The image `next_retirement` gave the state store `op`, or -1.
+        Forgotten either way: `op` has reported."""
+        if not self._retiring:
+            return -1
+        return self._retiring.pop((int(op.prefix_hash), int(op.generation)), -1)
 
     def _undemote(self, h: int) -> None:
         """A request resumes from, or loads, an image this index demoted: back

@@ -83,6 +83,30 @@ class TestPromptOnlyPublish:
         bm.hash_blocks(seq, seq.num_tokens - seq.num_cached_tokens)
         assert bm.can_allocate(seq_factory(prompt + generated)) == 2
 
+    def test_decode_files_no_checkpoint_under_a_prompt_block(
+        self, monkeypatch, seq_factory
+    ):
+        # A prefill that forwarded only the tail past a hit named no block, so
+        # the first decode registers the prompt's blocks. Its state is past
+        # them: whatever it hashes, it must not checkpoint there.
+        bm = _bm(monkeypatch, prompt_only=True)
+        seq = seq_factory(list(range(10)))
+        bm.allocate(seq, bm.can_allocate(seq))
+        for token in (100, 101, 102):
+            seq.append_token(token)
+            bm.may_append(seq)
+        asked = []
+        real = bm.checkpointers_at
+
+        def spy(seq, pos, next_forward_tokens=None, *args, **kwargs):
+            asked.append((pos, next_forward_tokens))
+            return real(seq, pos, next_forward_tokens, *args, **kwargs)
+
+        monkeypatch.setattr(bm, "checkpointers_at", spy)
+        bm.hash_decode_blocks(seq, 12, next_forward_tokens=1, snapshot_step=0)
+        assert seq.num_hashed_tokens == 2 * BS
+        assert asked == [(2 * BS, 0)]
+
 
 class _Store:
     """The HBM store's surface `_cap_path_images` reads."""
@@ -106,7 +130,10 @@ def _capped_manager(cap, chain, store, index):
     bm = BlockManager.__new__(BlockManager)
     bm.state_images_per_path = cap
     bm.paged_state_checkpoints = SimpleNamespace(
-        store=store, take_offload_stores=lambda max_inflight: []
+        store=store,
+        take_offload_stores=lambda max_inflight: [],
+        was_reclaimed=lambda op: False,
+        settle_offload_store=lambda op: None,
     )
     bm.state_offload = index
     bm.full_prompt_chain = lambda seq: list(chain)
@@ -148,7 +175,7 @@ class TestStateImagesPerPath:
         ]
         out = [op.supersedes for op, _ in bm.take_state_stores(4)]
         assert out == [2, 1, -1]
-        assert index.path_cap_retired == 2
+        assert list(index._retiring.values()) == [2, 1]
 
     def test_own_images_in_flight_count_against_the_cap(self):
         # 4 is this request's own store, not yet indexed: it is kept, so 3 is
@@ -188,12 +215,29 @@ class TestStateImagesPerPath:
         bm._cap_path_images(_SEQ, ())
         assert not index._retire_queue
 
+    def test_a_landing_store_demotes_its_retirement(self):
+        # Midstep stores carry no parent: the retirement must not wait on one.
+        index = _capped_index((1, 2, 3))
+        bm = _capped_manager(1, (1, 2, 3), _Store(held=()), index)
+        bm._cap_path_images(_SEQ, ())
+        ops = [StateStoreOperationId(h, 1) for h in (50, 51)]
+        bm.paged_state_checkpoints.take_offload_stores = lambda max_inflight: [
+            (op, ()) for op in ops
+        ]
+        landed, failed = (op for op, _ in bm.take_state_stores(4))
+        assert (landed.supersedes, failed.supersedes) == (2, 1)
+        bm.settle_state_store(landed, ok=True)
+        bm.settle_state_store(failed, ok=False)
+        assert list(index._demote_wanted) == [2]
+        assert index.path_cap_retired == 1
+        assert not index._retiring
+
     def test_a_store_never_retires_its_own_image(self):
         index = _capped_index((1, 2))
         assert not index.queue_retirement(9)  # not in the tier
         assert index.queue_retirement(1) and index.queue_retirement(2)
-        assert index.next_retirement(1) == 2
-        assert index.next_retirement(3) == -1
+        assert index.next_retirement(StateStoreOperationId(1, 1)) == 2
+        assert index.next_retirement(StateStoreOperationId(3, 1)) == -1
 
     def test_without_paged_checkpoints_the_cap_is_off(self, monkeypatch):
         monkeypatch.setenv("ATOM_STATE_CHECKPOINTS_PER_PATH", "2")

@@ -2671,7 +2671,7 @@ class BlockManager:
                 # The per-path cap's queue (`_cap_path_images`): what the
                 # parent chain above found nothing for, which is every store
                 # filed midstep (it carries no parent).
-                retire = index.next_retirement(int(op.prefix_hash))
+                retire = index.next_retirement(op)
             if retire != parent:
                 op = replace(op, supersedes=retire)
             handed.append((op, units))
@@ -2708,6 +2708,9 @@ class BlockManager:
             self.paged_state_checkpoints.settle_offload_store(op)
         if self.state_offload is None:
             return
+        # The per-path cap's retirement for this store (`take_state_stores`),
+        # taken whatever the outcome: the store has reported.
+        cap_retire = self.state_offload.take_retirement(op)
         if ok and reclaimed:
             # The stale reclaimer took this store's units back before it
             # reported, and nothing can say whether the worker had stopped
@@ -2735,7 +2738,12 @@ class BlockManager:
             # and then the grandparent is still the session's tier fallback.
             superseded = int(op.supersedes)
             parent = self.state_offload.parent_of(int(op.prefix_hash))
-            if (
+            if cap_retire >= 0:
+                # The per-path cap kept the path's deeper images
+                # (`_cap_path_images`), so no parent has to be in the tier.
+                if self.state_offload.demote(cap_retire):
+                    self.state_offload.path_cap_retired += 1
+            elif (
                 superseded >= 0
                 and superseded != int(op.prefix_hash)
                 and parent in self.state_offload.hashes
@@ -3074,9 +3082,15 @@ class BlockManager:
             return
         base = seq.num_hashed_tokens
         if self.publishes_prompt_only:
-            # Generated blocks are never published (see `hash_blocks`).
+            # Generated blocks are never published (see `hash_blocks`). What
+            # can be left below the cap is a prompt block the prefill did not
+            # name (it forwarded only the tail past a hit): registered here,
+            # never checkpointed, since the state is past that position.
             hbs = self.hash_block_size
-            committed_kv_len = min(committed_kv_len, seq.num_prompt_tokens // hbs * hbs)
+            prompt_end = seq.num_prompt_tokens // hbs * hbs
+            if committed_kv_len > prompt_end:
+                committed_kv_len = prompt_end
+                next_forward_tokens = 0
         if committed_kv_len > base:
             self.hash_blocks(
                 seq,
