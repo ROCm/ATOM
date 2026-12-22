@@ -374,7 +374,9 @@ DSpark proposer of a served step
   kind in the log (`not served (...)`). These are:
   - prefill;
   - steps with structured output, logprobs or top-k;
-  - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`).
+  - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`);
+  - a width or KV format with no prebuilt object (BF16 KV above 6 rows, more
+    than 16 requests at TP4, more than one at TP8).
 - **Objects.** The step is a set of prebuilt code objects
   (`gfx1250/prebuilt/`); nothing is built at run time.
 
