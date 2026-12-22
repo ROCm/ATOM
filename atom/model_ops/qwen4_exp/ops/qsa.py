@@ -27,6 +27,9 @@ Source provenance:
   LightSeek Foundation (full notice in those files).
 """
 
+import functools
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -43,8 +46,11 @@ from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
 from atom.model_ops.qwen4_exp.ops.qsa_split_k import reduce_split_k, split_k_buffers
 from atom.utils import envs
 
+logger = logging.getLogger("atom")
+
 try:  # gfx950 Gluon kernels; a Triton without their Gluon API keeps Triton.
     from atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 import (
+        GLUON_RUNTIME_OK,
         gluon_qsa_supports,
         qsa_gluon_paged_gqa_gfx950,
     )
@@ -54,7 +60,15 @@ try:  # gfx950 Gluon kernels; a Triton without their Gluon API keeps Triton.
         qsa_gluon_block_topk_gfx950,
         qsa_gluon_select_groups_gfx950,
     )
-except (ImportError, AttributeError):
+
+    # Why the Gluon kernels cannot run here ("" when they can).
+    _GLUON_UNAVAILABLE = (
+        ""
+        if GLUON_RUNTIME_OK
+        else "Triton's Gluon lacks cdna4.buffer / cdna4.async_copy"
+    )
+except (ImportError, AttributeError) as exc:
+    _GLUON_UNAVAILABLE = f"the Gluon modules do not import ({exc!r})"
     GLUON_INDEXER_MIN_COLUMNS = 0
     qsa_gluon_paged_gqa_gfx950 = qsa_gluon_block_topk_gfx950 = None
     qsa_gluon_select_groups_gfx950 = None
@@ -356,6 +370,26 @@ def _is_gfx1250() -> bool:
 
 def _is_gfx950() -> bool:
     return get_gfx_runtime() == "gfx950"
+
+
+@functools.cache
+def _warn_gluon_unavailable() -> None:
+    logger.warning(
+        "ATOM_QSA_GLUON_ATTN / ATOM_QSA_GLUON_INDEXER: %s; the existing QSA "
+        "kernels run instead",
+        _GLUON_UNAVAILABLE,
+    )
+
+
+def _gluon_on_gfx950() -> bool:
+    """gfx950 with a Triton the Gluon kernels run on; otherwise says once why not
+    (callers check their switch first, so only a switch that asks for Gluon logs)."""
+    if not _is_gfx950():
+        return False
+    if _GLUON_UNAVAILABLE:
+        _warn_gluon_unavailable()
+        return False
+    return True
 
 
 def _prev_pow2(n: int) -> int:
@@ -2119,7 +2153,7 @@ def qsa_select_paged_groups(
         envs.ATOM_QSA_GLUON_INDEXER
         and rows > 0
         and columns >= GLUON_INDEXER_MIN_COLUMNS
-        and _is_gfx950()
+        and _gluon_on_gfx950()
         and gluon_indexer_supports(
             q, compressed_k_cache, compressed_k_scale, page_table, block_topk
         )
@@ -2561,7 +2595,7 @@ def qsa_sparse_paged_gqa(
         envs.ATOM_QSA_GLUON_ATTN
         and kv_splits is None
         and q.shape[0] > 0
-        and _is_gfx950()
+        and _gluon_on_gfx950()
         and gluon_qsa_supports(
             q,
             k_cache,

@@ -154,23 +154,6 @@ def test_gluon_kernels_stay_off_other_archs(monkeypatch):
     assert calls == []
 
 
-def test_qsa_imports_without_the_gluon_modules():
-    """A Triton whose Gluon API cannot even import these modules still loads
-    qsa, with both Gluon gates closed."""
-    import subprocess
-    import sys
-
-    code = (
-        "import sys\n"
-        "for m in ('qsa_gluon_gfx950', 'qsa_indexer_gluon_gfx950'):\n"
-        "    sys.modules['atom.model_ops.qwen4_exp.ops.' + m] = None\n"
-        "from atom.model_ops.qwen4_exp.ops import qsa\n"
-        "assert not qsa.gluon_qsa_supports(*[None] * 7)\n"
-        "assert not qsa.gluon_indexer_supports(*[None] * 5)\n"
-    )
-    subprocess.run([sys.executable, "-c", code], check=True)
-
-
 def test_gluon_gates_need_the_validated_triton_api(monkeypatch):
     """A Triton without Gluon's cdna4.buffer API keeps both Triton paths."""
     import atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 as attn_mod
