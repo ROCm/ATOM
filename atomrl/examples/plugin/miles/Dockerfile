@@ -35,7 +35,7 @@ RUN pip install --no-build-isolation --no-deps -e /workspace/ATOM && \
     LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation -e /workspace/ATOM/atomrl
 
 RUN python3 -c "\
-from atomrl.plugin.miles.hooks import custom_megatron_init, custom_update_weight_post_write; \
+from atomrl.plugin.miles.hooks import custom_megatron_init; \
 from atomrl.plugin.miles.lifecycle import setup_atom_manager; \
 print('AtomRL miles plugin import smoke: OK')"
 

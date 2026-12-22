@@ -17,7 +17,11 @@ import torch
 from torch import nn
 
 from atom.model_loader.weight_utils import local_model_dir
-from atom.models.qwen38.mono.config import config_refusal, refused_by_switch_only
+from atom.models.qwen38.mono.config import (
+    checkpoint_family,
+    config_refusal,
+    refused_by_switch_only,
+)
 from atom.models.qwen38.mono.kernels.geometry import load_geometry
 from atom.mono.runtime.consensus import MonoUnsupported
 
@@ -87,7 +91,14 @@ def install_mono_decode(
         if drafter is not None and isinstance(drafter.model, Qwen4ExpMTP):
             runner = DraftRunner(drafter.model.model, atom_config, geo, checkpoint)
             draft = MonoDraftModel(drafter.model, runner)
-        target = TargetRunner(model, atom_config, geo, checkpoint, replay=replay)
+        target = TargetRunner(
+            model,
+            atom_config,
+            geo,
+            checkpoint,
+            replay=replay,
+            family=checkpoint_family(atom_config),
+        )
     except MonoUnsupported as why:
         logger.warning("Qwen mono off: %s", why)
         return model
