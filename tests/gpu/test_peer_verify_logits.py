@@ -461,7 +461,8 @@ def test_each_ranks_own_statistics_pushed_verify_what_a_gather_verifies(
 
 def test_the_race_pass_reads_the_ranks_own_shard():
     """`race_verify_pass` given peer logits reads ``local``, the rank's own
-    shard, at its row stride."""
+    shard, at its row stride; given the gathered ``(num_tokens, 1,
+    vocab_size)`` logits, the rank's shard of them."""
     from sharded_logits import peer_logits
 
     from atom.model_ops.spec_sampling.verify import race_verify as rv
@@ -482,32 +483,38 @@ def test_the_race_pass_reads_the_ranks_own_shard():
     real = rv._race_pass
     rv._race_pass = _Spy()
     try:
-        rs = RaceStore(
+        race_store = RaceStore(
             torch.zeros(5, VOCAB // 8, device=DEV),
-            torch.zeros(5, device=DEV),
-            torch.zeros(5, dtype=torch.int32, device=DEV),
+            torch.zeros(5, 2, device=DEV),
         )
-        work = rv.RaceVerifyWork(6, STEPS, DEV)
+        work = rv.RaceVerifyWork(6, STEPS, VOCAB // 8, DEV)
         out = torch.zeros(1, STEPS + 1, dtype=torch.int32, device=DEV)
-        rv.race_verify_pass(
-            out,
-            view,
-            None,
-            None,
-            rv.RenormedRows(*([None] * 7)),
-            rs,
-            None,
-            None,
-            None,
-            0,
-            False,
-            work,
-            3,
-            8,
-        )
+        gathered = logits.view(6, 1, VOCAB)
+        for step_logits in (view, gathered):
+            rv.race_verify_pass(
+                out,
+                step_logits,
+                None,
+                None,
+                rv.RenormedRows(*([None] * 7)),
+                race_store,
+                None,
+                None,
+                None,
+                0,
+                False,
+                work,
+                3,
+                8,
+            )
+            if step_logits is view:
+                assert seen["local"] is view.local
     finally:
         rv._race_pass = real
-    assert seen["local"] is view.local
+    # the gathered logits: this rank's shard of each token, at the same stride
+    local = seen["local"]
+    assert local.data_ptr() == gathered[:, 0, 3 * (VOCAB // 8) :].data_ptr()
+    assert local.stride(0) == VOCAB
 
 
 def test_all2all_and_peer_helpers_lay_the_same_shards():

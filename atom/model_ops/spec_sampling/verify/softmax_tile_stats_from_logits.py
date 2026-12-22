@@ -1067,7 +1067,7 @@ def _stats_args(
         geometry.num_tiles,
         *step_args(values, arg.VOCAB_SHARD_STRIDE),
         0 if layout.push is None else layout.push.peer_bases,
-        0 if layout.push is None else layout.push.rank,
+        0 if layout.push is None else layout.push.tp_rank,
     )
 
 

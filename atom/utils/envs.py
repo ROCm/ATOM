@@ -1133,12 +1133,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_RACE_MAX_BS": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS", min_value=1
     ),
-    # Under ATOM_SPEC_LOSSLESS_RACE at TP > 1, a race-sized verify reads each
-    # rank's LM-head shard where that rank wrote it (an uncached peer buffer)
-    # instead of all-gathering the logits (verify/peer_logits.py). On by
-    # default on the GPUs it has run on (peer_logits.PEER_VERIFY_ARCHS:
-    # gfx950), the all-gather elsewhere; "0" keeps the all-gather. Read when
-    # the drafter binds its target.
+    # Where ATOM_SPEC_LOSSLESS_RACE arms (TP-sharded, so TP > 1), a race-sized
+    # verify reads each rank's LM-head shard where that rank wrote it (an
+    # uncached peer buffer) instead of all-gathering the logits
+    # (verify/peer_logits.py). On by default on the GPUs it has run on
+    # (peer_logits.PEER_VERIFY_ARCHS: gfx950), the all-gather elsewhere; "0"
+    # keeps the all-gather. Read when the drafter binds its target.
     "ATOM_SPEC_LOSSLESS_PEER_VERIFY": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_PEER_VERIFY", "1"
     ),

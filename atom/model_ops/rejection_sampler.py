@@ -295,13 +295,12 @@ class RejectionSampler(nn.Module):
         # A step past the peer buffer's tokens gathered its logits: verified
         # per shard as the peer buffer's would be (`shard_view`), the same
         # bits whichever path the step took.
-        logits = shard_view(logits, lossless.peer_logits)
         ratio_verify(
             output_token_ids,
             verify_outcome,
             cu_num_draft_tokens,
             metadata.input_ids,
-            logits,
+            shard_view(logits, lossless.peer_logits),
             # The verify's partials go to the work regions this sampler owns
             # (`arm_ratio`), its accept decision this sampler's forced
             # acceptance where it has one.
@@ -313,7 +312,9 @@ class RejectionSampler(nn.Module):
         )
         # The drafter's own pass over the verify's verdicts (its race draft's
         # re-decision, `DSparkLossless.after_ratio_verify`; a no-op where it
-        # drafts top-n only), on the same inputs and this sampler's regions.
+        # drafts top-n only), on the same inputs and this sampler's regions;
+        # the logits as the head left them (the race reads this rank's shard
+        # of the gathered logits or its own in the peer buffer).
         lossless.after_ratio_verify(
             metadata,
             logits,
