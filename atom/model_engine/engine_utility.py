@@ -42,6 +42,7 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
         "update_weights_shm",
         "update_weights_ipc",
         "update_weights_from_disk",
+        "update_weights_from_distributed",
         RECEIVE_WEIGHTS_RDMA_CMD,
     }
 )
@@ -221,6 +222,7 @@ class EngineUtilityHandler:
         "update_weights_shm": "_handle_update_weights_shm",
         "update_weights_ipc": "_handle_update_weights_ipc",
         "update_weights_from_disk": "_handle_update_weights_from_disk",
+        "update_weights_from_distributed": "_handle_update_weights_from_distributed",
         RECEIVE_WEIGHTS_RDMA_CMD: "_handle_receive_weights_rdma",
         DISCARD_WEIGHT_SYNC_CMD: "_handle_discard_failed_weight_sync",
         FINISH_WEIGHT_SYNC_CMD: "_handle_finish_weight_sync",
@@ -535,11 +537,10 @@ class EngineUtilityHandler:
     def _refuse(self, cmd: str, args, reason: str) -> dict:
         """Answer *cmd* with *reason*, writing nothing of it.
 
-        A weight stream is still taken in and discarded, so this lasts as
-        long as the stream does; see ``_drain_refused_stream``.
+        What a trainer is already broadcasting is still taken in and
+        discarded, so this lasts as long as that does; see ``_drain_refused``.
         """
-        if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
-            self._drain_refused_stream(args, reason)
+        self._drain_refused(cmd, args, reason)
         reply = {
             "cmd": cmd,
             "error": f"refused: {reason}",
@@ -554,6 +555,41 @@ class EngineUtilityHandler:
         finally:
             self.output_queue.request_id = None
         return reply
+
+    def _drain_refused(self, cmd: str, args, reason: str) -> None:
+        """Have the runners take in and discard what a refused *cmd* is
+        being sent by a trainer, if it is: a weight stream, or a trainer's
+        chunk of tensors."""
+        if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
+            self._drain_refused_stream(args, reason)
+        elif cmd == "update_weights_from_distributed":
+            self._drain_refused_chunk(args, reason)
+
+    def _drain_refused_chunk(self, args, reason: str) -> None:
+        """Take in and discard the tensors *args* names: the trainer is
+        already broadcasting them, and would wait in its first broadcast until
+        its group timed out."""
+        payload = RpcPayload(
+            request_id=f"update_weights_from_distributed-refused-{uuid.uuid4().hex}",
+            args=(
+                args.get("names", []),
+                args.get("dtypes", []),
+                args.get("shapes", []),
+                args.get("group_name"),
+            ),
+            kwargs={"refusal": reason},
+        )
+        try:
+            self.runner_mgr.utility_rpc(
+                "update_weights_from_distributed",
+                payload,
+                timeout=_remaining_timeout(args, _DIRECT_UPDATE_TIMEOUT_S),
+            )
+        except Exception:  # the refusal is what is answered
+            logger.exception(
+                f"{self.label}: a refused update_weights_from_distributed was "
+                f"not drained"
+            )
 
     def _drain_refused_stream(self, args, reason: str) -> None:
         """Take in and discard the weight stream *args* names: its trainer is
@@ -791,8 +827,7 @@ class EngineUtilityHandler:
                 f"weight sync {self._sync_id!r} already failed, so this update "
                 f"cannot complete it: {self._weight_sync_failure}"
             )
-            if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
-                self._drain_refused_stream(args, error)
+            self._drain_refused(cmd, args, error)
             return {"cmd": cmd, "error": error, "refused_before_writing": True}
         payload = RpcPayload(
             request_id=f"{cmd}-{uuid.uuid4().hex}",
@@ -973,6 +1008,20 @@ class EngineUtilityHandler:
             "update_weights_from_disk",
             args,
             args.get("model_path"),
+        )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_update_weights_from_distributed(self, args: dict) -> dict:
+        """Receive the named tensors from the trainer's group on every TP rank."""
+        reply = self._update_on_every_rank(
+            "update_weights_from_distributed",
+            "update_weights_from_distributed",
+            args,
+            args.get("names", []),
+            args.get("dtypes", []),
+            args.get("shapes", []),
+            args.get("group_name"),
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
