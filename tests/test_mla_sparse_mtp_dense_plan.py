@@ -7,6 +7,8 @@ decoding under the target's metadata. With ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
 (off by default; the Kimi-K3.1 recipe sets it) the builder skips that plan when no such layer exists.
 """
 
+import importlib.util
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -145,3 +147,17 @@ def test_both_verify_plan_switches_default_off(monkeypatch):
     for name in ("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "ATOM_MLA_SPARSE_MTP_PLAN_REUSE"):
         monkeypatch.delenv(name, raising=False)
         assert getattr(envs, name) is False
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+@pytest.mark.parametrize("name", ["SKIP_UNREAD_DENSE_PLAN", "SPARSE_MTP_PLAN_REUSE"])
+def test_the_builder_module_reads_each_switch_at_import(monkeypatch, name, flag):
+    """The tests above set the module constants directly; this one imports the
+    builder's module afresh under the switch and reads the constant back."""
+    monkeypatch.setenv(f"ATOM_MLA_{name}", flag)
+    probe = f"{aiter_mla.__package__}._aiter_mla_switch_probe"
+    spec = importlib.util.spec_from_file_location(probe, aiter_mla.__file__)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, probe, module)
+    spec.loader.exec_module(module)
+    assert getattr(module, name) is (flag == "1")

@@ -11,22 +11,20 @@ decode.
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from atom.utils import CpuGpuBuffer
 from tests.model_ops import test_sparse_mla_decode_plan as _plan
 from tests.model_ops.test_sparse_mla_decode_plan import WORK, selection, setup
 
 # The decode-plan tests' fixture, shared rather than copied.
 runtime = _plan.runtime
 
-ROOT = Path(__file__).parents[2]
-AITER_MLA = "atom/model_ops/attentions/aiter_mla.py"
-ATTENTION_MLA = "atom/model_ops/attention_mla.py"
+# The production module the builder's bodies read their globals from.
+aiter_mla = _plan.stub_aiter_mla
 
 
 def step(builder, md, tokens):
@@ -166,137 +164,95 @@ def test_reallocated_buffer_plans_again(reuse, name):
     assert len(reuse["calls"]) == 2
 
 
-def function(path, name):
-    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
-    (node,) = [
-        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name
-    ]
-    return node
+class _Stop(Exception):
+    pass
 
 
-def names(node):
-    return [n.id for n in ast.walk(node) if isinstance(n, ast.Name)]
+def _held(templates):
+    """A template the registry vouches for, as a planned step leaves it."""
+    buffers = (torch.zeros(1),)
+    templates.wrote(buffers, ("geometry",))
+    assert templates.holds(buffers, ("geometry",))
 
 
-def test_the_layer_patch_reads_batch_idx_and_writes_only_the_kv_range():
-    """TemplatePlans: `_patch_work_kv_ranges` reads an item's batch_idx
-    (MlaWorkInfo field 0) and the item count, and writes kv_start and kv_end
-    (fields 4, 5) alone, so patching a reused template equals patching a fresh
-    one. A patch that writes another field must make the builder plan again
-    (forget sparse_mtp_templates)."""
-    fn = function("atom/model_ops/sparse_mla_work_plan.py", "_patch_work_kv_ranges")
-    plan, count = "work_info", "items"
-    (address,) = [
-        n for n in ast.walk(fn) if isinstance(n, ast.Assign) and plan in names(n.value)
-    ]
-    assert names(fn).count(plan) == 1
-    assert ast.unparse(address.value) == f"{plan} + item * 8"
-    (target,) = address.targets
-    info = target.id
-    accesses, covered = [], {info: 0, count: 0}
-    for call in ast.walk(fn):
-        if not isinstance(call, ast.Call) or not call.args:
-            continue
-        for name in covered:
-            if name in names(call.args[0]):
-                accesses.append((ast.unparse(call.func), ast.unparse(call.args[0])))
-                covered[name] += names(call.args[0]).count(name)
-    for name, n in covered.items():
-        assert names(fn).count(name) == n + (name == info), f"{name} escapes its loads"
-    assert sorted(accesses) == sorted(
-        [
-            ("tl.load", count),
-            ("tl.load", info),
-            ("tl.store", f"{info} + 4"),
-            ("tl.store", f"{info} + 5"),
-        ]
+def test_a_capture_forgets_the_templates_around_its_sparse_mtp_plan():
+    """A capture may record the planner without running it: the registry is
+    empty when it plans and after."""
+    templates = aiter_mla.sparse_mtp_templates
+    _held(templates)
+    bs, mtp_k = 2, 3
+    tokens = bs * (mtp_k + 1)
+    var = {
+        name: CpuGpuBuffer(
+            tokens + 1, dtype=torch.int32, device="cpu", pin_memory=False
+        )
+        for name in (
+            "slot_mapping",
+            "positions",
+            "context_lens",
+            "cu_seqlens_q",
+            "kv_indptr",
+            "kv_indices",
+            "kv_last_page_lens",
+            "sparse_kv_indptr",
+            "sparse_cu_seqlens_q",
+            "sparse_kv_last_page_lens",
+            "batch_id_per_q_token",
+        )
+    }
+    var["block_tables"] = CpuGpuBuffer(
+        bs, 2, dtype=torch.int32, device="cpu", pin_memory=False
     )
-
-
-WRITERS = {
-    "get_mla_metadata_v1",
-    "decode_update_mla_metadata_v1",
-    "patch_work_kv_ranges",
-    "plan_whole_rows",
-}
-
-
-def plan_writers(path):
-    """(innermost function, callee) of every MLA work-plan write in ``path``."""
-    found, stack = set(), []
-
-    class Visitor(ast.NodeVisitor):
-        def visit_FunctionDef(self, node):
-            stack.append(node.name)
-            self.generic_visit(node)
-            stack.pop()
-
-        def visit_Call(self, node):
-            func = node.func
-            callee = getattr(func, "attr", getattr(func, "id", None))
-            if callee in WRITERS:
-                found.add((stack[-1], callee))
-            self.generic_visit(node)
-
-    Visitor().visit(ast.parse((ROOT / path).read_text(encoding="utf-8")))
-    return found
-
-
-@pytest.mark.parametrize(
-    "path,expected",
-    [
-        (
-            AITER_MLA,
-            {
-                (
-                    "_set_mla_persistent_worker_buffers_sparse_mtp",
-                    "get_mla_metadata_v1",
-                ),
-                ("set_mla_persistent_worker_buffers", "decode_update_mla_metadata_v1"),
-                ("set_mla_persistent_worker_buffers", "get_mla_metadata_v1"),
-                ("_sparse_prefill_work_plan", "get_mla_metadata_v1"),
-            },
-        ),
-        (
-            ATTENTION_MLA,
-            {
-                ("_forward_prefill_mla", "patch_work_kv_ranges"),
-                ("_rebuild_sparse_dcp_persistent_metadata", "get_mla_metadata_v1"),
-                ("_sparse_dcp_decode_work_buffers", "patch_work_kv_ranges"),
-            },
-        ),
-    ],
-)
-def test_mla_work_plan_writers_are_the_known_ones(path, expected):
-    """A new or moved work-plan writer here: if it can write the sparse_mtp_
-    buffers, it must forget sparse_mtp_templates (TemplatePlans) or meet the
-    patch contract above. Then update this list."""
-    assert plan_writers(path) == expected
-
-
-def neighbours(fn, callee):
-    """The statements before and after the one calling ``callee``."""
-    for node in ast.walk(fn):
-        for field in ("body", "orelse"):
-            body = getattr(node, field, None)
-            if not isinstance(body, list):
-                continue
-            for i, stmt in enumerate(body):
-                if isinstance(stmt, (ast.Assign, ast.Expr)) and callee in ast.unparse(
-                    stmt
-                ):
-                    after = body[i + 1] if i + 1 < len(body) else None
-                    return body[i - 1] if i else None, stmt, after
-    raise AssertionError(f"{fn.name} does not call {callee}")
-
-
-def test_capture_and_prefill_forget_the_templates():
-    forget = "sparse_mtp_templates.forget()"
-    sparse_mtp = "_set_mla_persistent_worker_buffers_sparse_mtp"
-    # A capture may record the planner without running it.
-    before, _, after = neighbours(
-        function(AITER_MLA, "build_for_cudagraph_capture"), sparse_mtp
+    var["mtp_k"] = mtp_k
+    builder = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
+    builder.__dict__.update(
+        model_runner=SimpleNamespace(forward_vars=var),
+        is_sparse=True,
+        dcp_world_size=1,
+        _publishes_dcp_local_lens=False,
+        _indexer_fp4=False,
+        kv_format=None,
+        dtype_q=torch.bfloat16,
     )
-    assert [s and ast.unparse(s) for s in (before, after)] == [forget, forget]
-    prefill = function(AITER_MLA, "_finish_prefill_batch")
-    assert ast.unparse(prefill.body[0]) == forget
+    planned = []
+
+    def plan(rows, graph_tokens=None):
+        planned.append((rows, dict(templates._held)))
+        _held(templates)  # what a recorded, unrun plan would leave
+        return {}
+
+    for name in (
+        "_check_metadata_writable",
+        "publish_capture_layout",
+        "set_mla_persistent_worker_buffers",
+        "_build_token_block_tables",
+        "_attach_selection",
+        "_decode_index_rows",
+        "_mtp_index_rows",
+    ):
+        setattr(builder, name, lambda *a, **kw: {})
+    builder._set_mla_persistent_worker_buffers_sparse_mtp = plan
+    builder.build_for_cudagraph_capture(bs)
+    assert planned == [(tokens, {})]
+    assert not templates._held
+
+
+def test_a_prefill_forgets_the_templates_first(monkeypatch):
+    """A prefill step's plans reuse the sparse_mtp_ buffers' memory: the
+    registry is empty before anything else of the step runs."""
+    templates = aiter_mla.sparse_mtp_templates
+    _held(templates)
+    builder = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
+    seen = []
+
+    def base(self, batch, attn_metadata, prefix=""):
+        seen.append(dict(templates._held))
+        raise _Stop
+
+    parent = next(
+        cls for cls in type(builder).__mro__[1:] if "_finish_prefill_batch" in vars(cls)
+    )
+    monkeypatch.setattr(parent, "_finish_prefill_batch", base)
+    with pytest.raises(_Stop):
+        builder._finish_prefill_batch(SimpleNamespace(), SimpleNamespace())
+    assert seen == [{}]

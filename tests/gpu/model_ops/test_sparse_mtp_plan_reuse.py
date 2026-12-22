@@ -141,3 +141,29 @@ def test_reused_template_is_bit_identical(dtype_name, monkeypatch):
     for want, got in zip(fresh, reused, strict=True):
         for a, b in zip(want, got, strict=True):
             assert same_bits(a, b)
+
+
+@pytest.mark.parametrize("head_groups", [1, 2])
+def test_the_layer_patch_writes_only_the_kv_range_of_counted_items(head_groups):
+    """TemplatePlans: `patch_work_kv_ranges` reads an item's batch_idx
+    (MlaWorkInfo field 0) and the plan's item count, and writes kv_start and
+    kv_end (fields 4, 5) alone, so patching a reused template equals patching
+    a fresh one."""
+    from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges
+
+    rows, items = 40, 29
+    gen = torch.Generator(device="cuda").manual_seed(head_groups)
+    info = torch.randint(-(2**30), 2**30, (rows + 8, 8), generator=gen, device="cuda")
+    info = info.int()
+    # Each counted item names a row (shuffled), as a planner's would.
+    info[:items, 0] = torch.randperm(rows, generator=gen, device="cuda")[:items].int()
+    counts = torch.randint(0, 50, (rows // head_groups,), generator=gen, device="cuda")
+    kv_indptr = 7 + torch.cat([counts.new_zeros(1), counts.cumsum(0)]).int()
+    work_indptr = torch.tensor([0, 3, items], dtype=torch.int32, device="cuda")
+    want = info.clone()
+    row = want[:items, 0].long() // head_groups
+    want[:items, 4] = kv_indptr[row] - kv_indptr[0]
+    want[:items, 5] = kv_indptr[row + 1] - kv_indptr[0]
+    patch_work_kv_ranges(info, work_indptr, kv_indptr, rows, head_groups)
+    torch.cuda.synchronize()
+    assert torch.equal(info, want)
