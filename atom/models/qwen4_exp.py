@@ -897,7 +897,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         quant_config=None,
         fused_hc: bool = False,
         fuse_shared_expert: bool = False,
+        drafter: bool = False,
     ) -> None:
+        """`drafter`: the MTP drafter's layer (`Qwen4ExpHyperConnection`)."""
         super().__init__()
         config = atom_config.hf_config
         self.fused_hc = fused_hc
@@ -926,6 +928,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             "hc_count": config.hc_count,
             "hc_lowrank": config.hc_lowrank,
             "eps": config.rms_norm_eps,
+            "drafter": drafter,
         }
         self.attn_hyper_connection = Qwen4ExpHyperConnection(
             **hc_kwargs, prefix=f"{prefix}.attn_hyper_connection"
@@ -1195,7 +1198,8 @@ class Qwen4ExpModel(nn.Module):
 
     def _sequence_parallel(self, num_tokens: int) -> _SequenceParallel | None:
         """Up to `HC_QUANT_ROWS_MAX` tokens the unsharded attention HC emits
-        the FP8 projection input itself (`mix_fused_quant`); a sharded layer
+        the FP8 projection input itself (`mix_fused_quant`; not the graph
+        steps of up to `HC_MFMA_ROWS_MAX` tokens, which never shard); a sharded layer
         leaves that quantization to the projection, which the unsharded path
         only does above `HC_QUANT_ROWS_MAX`. Sharding only above it keeps the
         two paths on the same quantization, whatever the env threshold. With

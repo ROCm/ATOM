@@ -174,6 +174,13 @@ class DSparkLossless:
     buffers and `DraftSampling`, and its host `DraftQStaging`. The verify's
     own state is `RejectionSampler`'s."""
 
+    #: Whether every TP rank stores the same q rows and draws the same ids:
+    #: a draft sampled through the vocab-sharded op (`dspark_markov_sample_tp`,
+    #: its cross-rank launch hands every rank the owner's q row), set by
+    #: `bind_target`. A draft that samples gathered logits on each rank is not
+    #: shown to agree, so its verified ids are broadcast.
+    ids_agree = False
+
     @classmethod
     def arm(cls, drafter) -> "DSparkLossless | None":
         """Arm lossless sampling for ``drafter`` (allocate its q store and
@@ -286,6 +293,7 @@ class DSparkLossless:
         model = drafter.model
         vocab_size = int(model.vocab_size)
         shard = model.lossless_sample_shard()
+        self.ids_agree = shard is not None
         # The draft's own work: the verify reads q from the store, not from it.
         args = (self, drafter.config.max_num_seqs, vocab_size, drafter.device)
         if shard is None:

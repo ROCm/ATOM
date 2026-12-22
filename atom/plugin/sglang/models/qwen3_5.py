@@ -475,15 +475,25 @@ class _Qwen3_5ConditionalGenerationSglangBase:
         weights_mapper: WeightsMapper | None = None,
         load_fused_expert_weights_fn=None,
     ) -> set[str]:
-        from atom.model_loader.loader import load_model_in_plugin_mode
+        from atom import extensions
+        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
 
-        return load_model_in_plugin_mode(
-            model=self,
-            config=self.atom_config,
+        loaded, _ = load_and_install_model_in_plugin_mode(
+            self,
+            self.atom_config,
+            install_target=self.model._atom_lm,
+            allow_replace=False,
+            install_context=lambda: plugin_runtime_scope(
+                framework="sglang", atom_config=self.atom_config
+            ),
             prefix="",
             weights_mapper=weights_mapper,
             load_fused_expert_weights_fn=load_fused_expert_weights_fn,
         )
+        if extensions.loaded_extensions():
+            self.model.model = self.model._atom_lm.model
+            self.lm_head = self.model._atom_lm.lm_head
+        return loaded
 
     @property
     def disable_fused_shared_loading(self) -> bool:

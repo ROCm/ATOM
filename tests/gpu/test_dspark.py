@@ -945,6 +945,7 @@ def _proposer_with_graph_bs(
         vocab_size=1024, window_size=window, supports_block_graph=True
     )
     p.runner = types.SimpleNamespace(
+        capture_vote=lambda: None,
         capture_sizes=list(_GRAPH_BS),
         attn_metadata_builder=types.SimpleNamespace(
             row_ids=torch.arange(p.config.max_num_seqs + 1, dtype=torch.int32)
@@ -1330,7 +1331,7 @@ def test_the_warm_marks_its_context_as_a_draft(monkeypatch):
     """A capture bakes every Python branch taken while it is made.
 
     `is_draft` gates the aux-capture hook away from the draft's own forward
-    (`Drafter._make_aux_hook`), and the draft shares the target's embedding --
+    (`install_aux_taps`), and the draft shares the target's embedding --
     so a warm that leaves it False records that hook copying the draft's own
     embedding over the buffer it exists to protect, on every replay after.
     """
