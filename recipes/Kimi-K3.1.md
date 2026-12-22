@@ -34,7 +34,9 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
 
 ## AITER requirements
 
-Validated with AITER `main` at `dbaffe23ed` plus
+Needs AITER `main` with [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)
+(`0832c584e`) or later (the KDA prefill below). The results under Validated
+scope were taken at `dbaffe23ed` plus
 [ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067). K3.1 relies on:
 
 - Custom all-reduce summing ranks in a fixed order on every reduce path
