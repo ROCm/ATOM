@@ -270,8 +270,8 @@ Key entry points:
   `kernels/geometry_config.py` hold its launch geometry and its own `LayerConfig`.
   What is NOT GLM-5.2's sits in `atom/mono/`: the storage vocabulary and host-side
   weight preparation in `mono/weights/` (`config` the enum vocabulary and
-  `LayerConfig`, `formats` MX conversion, `packing`, `layer` the `LayerWeights`
-  ABI), ATOM's MXFP4 index arithmetic in `plan/tiles.py`, and the HIP IPC wrapper
+  `LayerConfig`, `formats` MX conversion, `mx` the group-32 MXFP8 codec,
+  `packing`, `layer` the `LayerWeights` ABI), ATOM's MXFP4 index arithmetic in `plan/tiles.py`, and the HIP IPC wrapper
   in `runtime/hip_ipc.py`. `runtime/peer_memory.py` now holds BOTH peer-buffer
   implementations side by side — `PeerBuffer` (aiter's heap) and
   `SymmetricPeerBuffer` (HIP directly, GLM-5.2's) — because they are different
@@ -298,6 +298,10 @@ Key entry points:
   `hi_compose.py` / `hi_dispatch.py`, its verify head (`HiVerifyHead`: the
   in-graph verify, `round/post_verify.py`) and its decode round in
   `round/` (`HiRound`)
+- DeepSeek-V4.1 gfx1250 single-launch step: the prebuilt code objects in
+  `deepseek_v41/mono/gfx1250/prebuilt/`, loaded by
+  `atom/mono/runtime/prebuilt_co.py` and offered to `ModelRunner` through
+  `atom/mono/runtime/step_override.py`; CPU test `tests/mono/test_gfx1250_mono.py`
 - Diffusion: `atom/diffusion/` — framework at the top level (`pipeline.py`,
   `attention.py`, `ulysses.py`), engine in `engine/`, server in `entrypoints/`,
   and one package per model in `models/<family>/`. Extras: `pip install -e ".[diffusion]"`
