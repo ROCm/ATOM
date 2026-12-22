@@ -28,6 +28,7 @@ class _Layer(SimpleNamespace):
     # Hashed by identity like the nn.Module it stands in for (EPLB keys its
     # placement table by layer).
     __hash__ = object.__hash__
+    grouped_topk_fn = staticmethod(FusedMoE.grouped_topk_fn)
     shared_dispatch_base = FusedMoE.shared_dispatch_base
     shared_expert_weight = FusedMoE.shared_expert_weight
     to_dispatch_space = FusedMoE.to_dispatch_space
