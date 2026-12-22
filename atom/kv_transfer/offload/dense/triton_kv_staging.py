@@ -742,6 +742,43 @@ def fused_pack_segments(prepared: PreparedSegmentGather, ptrs, device_buf) -> No
     )
 
 
+def fused_unpack_segments(
+    prepared: PreparedSegmentGather, ptr_device: torch.Tensor, device_buf
+) -> None:
+    """`fused_pack_segments`' mirror on the current stream: scatter `device_buf`
+    over the segments at `ptr_device`, which the caller keeps until it ran.
+
+    Unlike the pack, the addresses come in a device tensor of the caller's
+    (the prepared pinned buffer is shared, and a scatter left queued on a
+    stream nobody waits on would have it overwritten by the next one)."""
+    if not device_buf.is_cuda or device_buf.device != prepared.device:
+        raise ValueError("device_buf must be on the gather's CUDA/HIP device")
+    if device_buf.dtype != torch.uint8 or not device_buf.is_contiguous():
+        raise TypeError("device_buf must be contiguous uint8")
+    if int(device_buf.numel()) < prepared.nbytes:
+        raise ValueError("device_buf is smaller than the scattered segments")
+    if int(ptr_device.numel()) != prepared.num_segments:
+        raise ValueError(
+            f"scatter prepared for {prepared.num_segments} segments got "
+            f"{int(ptr_device.numel())} addresses"
+        )
+    _unpack_chunk_major_kernel[(prepared.num_tiles,)](
+        device_buf,
+        ptr_device,
+        prepared.segment_block_bytes,
+        prepared.segment_prefix_bytes,
+        prepared.chunk_block_counts,
+        prepared.chunk_block_offsets,
+        prepared.chunk_output_bases,
+        prepared.block_ids,
+        prepared.tile_job,
+        prepared.tile_pos,
+        NUM_SEGMENTS=prepared.num_segments,
+        BLOCK_BYTES=_BLOCK_BYTES,
+        num_warps=_NUM_WARPS,
+    )
+
+
 def fused_unpack_chunk_major(
     device_buf,
     segment_tensors,

@@ -29,6 +29,13 @@ from atom.utils.host_wait import wait_stream
 # ---------------------------------------------------------------------------
 
 
+class _DeviceBuffer:
+    """A device tensor where a transfer expects a MemoryObj."""
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self.tensor = tensor
+
+
 class StagedTransfer:
     """Bounded GPU staging buffer, D2H/H2D, and the producer event.
 
@@ -59,6 +66,14 @@ class StagedTransfer:
     Do not delete the KV `save_ready_event` believing this class covers it:
     without it the gather reads the staging entry's previous occupant, which is
     silent corruption.
+
+    A load's scatter has two forms. `unpack` runs it on `pack_stream` and
+    synchronizes before returning. `scatter_on` (the Mooncake Store's state
+    loads) queues it on the stream its caller names -- the forward's -- and
+    waits for nothing: the caller keeps the source bytes until an event
+    behind it completed, and orders the slot's readers after it
+    (`StoreStateCodec.get`). Both kernels and their metadata are built ahead
+    of serving by `warm`.
     """
 
     def __init__(
@@ -72,6 +87,10 @@ class StagedTransfer:
         self._staging_buffer_bytes = int(staging_buffer_bytes)
         self._release_after_transfer = release_after_transfer
         self._tls = threading.local()
+        # `scatter_on`'s size-derived metadata, built by `warm` (any thread
+        # reads it): none is built mid-serving.
+        self._scatter_geometries: dict[tuple, Any] = {}
+        self._scatter_lock = threading.Lock()
 
     def _use_cuda(self) -> bool:
         return self.device.type == "cuda"
@@ -326,6 +345,72 @@ class StagedTransfer:
                 raise
             finally:
                 self.release_buffer_if_requested(staging_buffer)
+
+    def scatter_on(self, src: torch.Tensor, segments: list[torch.Tensor], stream):
+        """`unpack`'s scatter of the device bytes `src` over `segments`, queued
+        on `stream` with no host wait: nothing here synchronizes.
+
+        The metadata that follows from the segments' sizes is built once
+        (`warm`); a call uploads only the segments' addresses, through pinned
+        memory, on `stream`. Returns what must outlive the kernel: keep it, and
+        `src`, until an event recorded on `stream` after this call has
+        completed. The caller orders whatever reads `segments` after that
+        event (the same stream, or a wait on it)."""
+        from atom.kv_transfer.offload.dense.triton_kv_staging import (
+            fused_unpack_segments,
+        )
+
+        segments = list(segments)
+        prepared = self._scatter_geometry(self._segment_block_bytes(segments))
+        ptr_host = torch.tensor([int(s.data_ptr()) for s in segments])
+        stream_ctx = _NullCtx() if stream is None else torch.cuda.stream(stream)
+        with self._device_ctx(), stream_ctx:
+            if self._use_cuda():
+                ptr_host = ptr_host.pin_memory()
+            ptr_device = ptr_host.to(self.device, non_blocking=True)
+            fused_unpack_segments(prepared, ptr_device, src)
+        return ptr_host, ptr_device
+
+    def _scatter_geometry(self, sizes: list[int]):
+        from atom.kv_transfer.offload.dense.triton_kv_staging import (
+            prepare_segment_gather,
+        )
+
+        key = tuple(sizes)
+        with self._scatter_lock:
+            prepared = self._scatter_geometries.get(key)
+            if prepared is None:
+                with self._device_ctx():
+                    prepared = prepare_segment_gather(sizes, self.device)
+                self._scatter_geometries[key] = prepared
+        return prepared
+
+    def warm(self, backend, unit_ids, nbytes: int) -> None:
+        """Build and load the gather a store of ``unit_ids``' image takes and
+        the scatter a load into a slot takes, before either runs: built at
+        their first use, each held the GIL on a tier thread against the
+        forward thread. Both are keyed on their segment count, which the
+        geometry fixes. A store's gather only reads the units; slot 0's state
+        goes through the scatter unchanged (copied into the buffer first by
+        plain copies, which build nothing)."""
+        buf = torch.empty(int(nbytes), dtype=torch.uint8, device=self.device)
+        blob = _DeviceBuffer(buf)
+        segments = getattr(backend, "page_unit_segments", None)
+        if callable(segments):
+            self.pack_segments(*segments(unit_ids), blob)
+        else:
+            self.pack(backend.page_unit_views(unit_ids), blob)
+        views = backend.state_entry_views(0)
+        at = 0
+        for view in views:  # the packed order, by plain copies: no other build
+            n = int(view.numel()) * view.element_size()
+            buf[at : at + n].copy_(view.reshape(-1).view(torch.uint8))
+            at += n
+        # On the copies' stream, behind them; the kernel is `unpack`'s too.
+        stream = torch.cuda.current_stream(buf.device) if buf.is_cuda else None
+        self.scatter_on(buf, views, stream)
+        if stream is not None:
+            stream.synchronize()
 
     @staticmethod
     def _handoff(state: _ThreadTransferState, producer, consumer) -> None:

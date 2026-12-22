@@ -246,6 +246,9 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         codec = self._make_state_codec(
             backend, spec, entry_bytes, layout_id, rank, world
         )
+        if codec is None:  # refused, and said why
+            return
+        self._warm_state_transfers(codec, backend, spec, entry_bytes)
         # No index here: StateOffloadIndex lives in the engine process; both
         # directions report and the engine applies.
         self._state_tier = StateOffloadTier(codec)
@@ -257,6 +260,24 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             codec._max_entries,
             layout_id,
         )
+
+    @staticmethod
+    def _warm_state_transfers(codec, backend, spec, entry_bytes) -> None:
+        """Build and load the state tier's gather and scatter now, before the
+        first store or load (`StagedTransfer.warm`): built at first use, each
+        held the GIL on a tier thread against the forward thread. A failure is
+        logged and the tier comes up; its transfers then build at first use."""
+        staged = getattr(codec, "_staged", None)
+        if staged is None or staged.device.type != "cuda":
+            return
+        try:
+            staged.warm(backend, range(spec.units_per_checkpoint), entry_bytes)
+        except Exception:  # serving builds them, at first use
+            logger.warning(
+                "kimi_k3 offload: the state transfer kernels could not be "
+                "warmed; each builds at its first transfer",
+                exc_info=True,
+            )
 
     def _state_transfer_deadline(self, metadata) -> float | None:
         """When this step's state stores must stop reading their units and its
@@ -428,8 +449,10 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         """Hand this step's state loads to the tier's executor.
 
         No producer fence, unlike the save path: a load writes the entry, the
-        owning request is parked so no forward touches it, and unpack
-        synchronizes the producing stream before it returns.
+        owning request is parked so no forward touches it, and the codec's
+        write lands before the forward that resumes it (an unpack that
+        synchronizes, or a scatter queued on the forward's stream before the
+        load reports: `StoreStateCodec.get`).
         """
         loads = getattr(metadata, "state_loads", None)
         if not loads:

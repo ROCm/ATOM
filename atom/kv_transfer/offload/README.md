@@ -130,7 +130,7 @@ Four rules carry the module:
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
 | `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
-| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
+| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect; a load's scatter queued on the forward's stream), `StoreImageProbe` (image keys asked in the KV lookup and renewed with a joint load's chunks), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
@@ -163,6 +163,25 @@ its KV saves stop at, counted from the scheduler's stamp (`state_dispatched_at`)
 past it the engine may have handed the store's units, or an aborted request's
 load slot, to another request. A joint park waits the Store's
 `save_abandon_timeout_s`, past every load's deadline.
+
+A store packs its image into the codec's store lane and puts it from there. A
+load gets its image into one of `STATE_LOAD_LANES` (4) load lanes and queues
+the scatter into the request's slot on the forward's stream (the KV worker's
+`_forward_stream`), with no host wait: it reports once queued, and the
+request's next forward is enqueued behind it on that stream, after the report.
+A lane comes back once an event behind its scatter completed; a load that
+finds none free polls the oldest queued scatter's event (at most
+`LANE_WAIT_S`, then it fails into a recompute). A runner that moves the
+forwards to another stream (`set_forward_stream`) has the new stream wait for
+every scatter still queued; without a forward stream (a backend staging on
+side streams) a load waits for its own scatter, as before. Failures fail
+closed, with nothing written into the slot: a get that is not the whole image,
+a taint mark before or during the get, the deadline. A raising get retires its
+lane; a raising scatter frees it once the device is idle. The gather a store
+takes and the scatter a load takes are built and loaded when the tier is built
+(`StagedTransfer.warm`), not at their first use on a tier thread. Under
+`ATOM_STATE_IMAGE_VERIFY` a draft window's Store load is compared, behind its
+scatter, with the sums its ring had when the runner stored it.
 
 ## LMCache Multiprocess (`lmcache_mp`)
 
@@ -574,10 +593,15 @@ reverse), fenced on the host.
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
-  their leases right before the get. The load goes ahead whatever that
+  their leases right before the get. Beside the state tier the same call
+  also asks for a joint load's state image, every holder's key
+  (`MooncakeStoreStateScheduler._renew_before_load`), so the image's lease
+  is renewed with its chunks; an image found gone is counted
+  (`renew_images_lost`, warned once a minute). The load goes ahead whatever that
   answers -- the engine parked the request when it admitted it, and only the
   load's report wakes it -- so a prefix evicted meanwhile fails the get like
-  any other miss. With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the
+  any other miss (a lost image fails its state get, and the joint park the
+  pair). With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the
   renewal runs on the renewal executor instead of blocking the scheduler
   (which otherwise waits up to 1 s) and the load stays parked, retried each
   step, until the renewal finishes or 1 s after its submission (a renewal

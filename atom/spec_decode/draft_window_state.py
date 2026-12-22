@@ -8,8 +8,10 @@ checkpoints in the target's PAGE units; a P/D transfer moves a ring as a slot.""
 from __future__ import annotations
 
 import logging
+import threading
 from collections import OrderedDict
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -93,6 +95,14 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._verify_mismatches = None
         self.images_unverified = 0
         self._verify_batches = 0
+        # The same for images a state tier loads straight into a slot
+        # (`verify_loaded_image`, on the tier's load thread): loads checked,
+        # on the device those whose ring disagreed, loads of an image never
+        # summed here.
+        self._load_verify_lock = threading.Lock()
+        self.loads_verified = 0
+        self._load_mismatches = None
+        self.loads_unverified = 0
 
     @property
     def has_pool(self) -> bool:
@@ -435,10 +445,48 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         if self._verify_batches % _VERIFY_REPORT_BATCHES == 0:
             logger.info(
                 "draft window images: %d restores disagreed with their image, "
-                "%d restored without sums here",
+                "%d restored without sums here; %d of %d state tier loads "
+                "disagreed, %d loaded without sums here",
                 self.image_mismatches,
                 self.images_unverified,
+                self.load_mismatches,
+                self.loads_verified,
+                self.loads_unverified,
             )
+
+    def verify_loaded_image(self, prefix_hash: int, slot: int, stream) -> None:
+        """ATOM_STATE_IMAGE_VERIFY: compare a ring a state tier loaded into
+        `slot` with its image's sums as stored, on the device, behind the
+        load's scatter: on `stream`, where the tier queued it (None: the
+        thread's current stream, after a load that waited for its scatter).
+        Called on the tier's load thread; a no-op without the flag."""
+        if not self._verify or not self.has_pool:
+            return
+        want = self._image_sums.get(int(prefix_hash))
+        if want is None:
+            with self._load_verify_lock:
+                self.loads_unverified += 1
+            return
+        with nullcontext() if stream is None else torch.cuda.stream(stream):
+            if stream is not None and want.is_cuda:
+                # Summed on the forwards' stream: kept from reuse until read.
+                want.record_stream(stream)
+            disagrees = torch.ne(self._image_sums_of(slot), want).any()
+            with self._load_verify_lock:
+                if self._load_mismatches is None:
+                    self._load_mismatches = torch.zeros(
+                        (), dtype=torch.int64, device=want.device
+                    )
+                self._load_mismatches += disagrees
+                self.loads_verified += 1
+
+    @property
+    def load_mismatches(self) -> int:
+        """State tier loads whose ring disagreed with its image (reads the
+        device)."""
+        with self._load_verify_lock:
+            mismatches = self._load_mismatches
+        return 0 if mismatches is None else int(mismatches.item())
 
     @property
     def image_mismatches(self) -> int:

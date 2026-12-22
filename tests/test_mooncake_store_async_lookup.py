@@ -347,6 +347,32 @@ def test_async_renewal_is_served_ahead_of_queued_lookups(monkeypatch):
         lookup.close()
 
 
+def test_a_renewal_hands_a_joint_loads_image_keys_to_the_backend():
+    """With them only: a backend that renews chunks alone keeps its signature."""
+    renewed = []
+
+    class Backend(LookupClient):
+        def renew(self, seq, start, end, images=None):
+            renewed.append((start, end, images))
+            return 7
+
+    class ChunksOnly(LookupClient):
+        def renew(self, seq, start, end):
+            renewed.append((start, end))
+            return 3
+
+    for backend, images, want in (
+        (Backend(), ("img/1", "img/2"), (0, 256, ("img/1", "img/2"))),
+        (ChunksOnly(), (), (0, 256)),
+    ):
+        lookup = AsyncStoreLookup(backend)
+        try:
+            assert lookup.renew(SimpleNamespace(id=1), 0, 256, images) in (7, 3)
+            assert renewed[-1] == want
+        finally:
+            lookup.close()
+
+
 def test_close_does_not_wait_for_a_hung_query():
     import threading
 

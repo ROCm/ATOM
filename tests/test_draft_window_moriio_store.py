@@ -38,11 +38,12 @@ from test_draft_window_state import _builder
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     MASTER,
     METADATA,
+    FakeStream,
     _config,
     aiter_arch,
     cluster,
 )
-from test_mooncake_store_state_tier import CpuStaged
+from test_mooncake_store_state_tier import CpuStaged, QueuedDone
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.multi.multi_connector import (
@@ -379,6 +380,113 @@ def test_a_ring_image_goes_out_of_the_target_units_and_into_another_slot(
     ):
         assert torch.equal(got, want)
     assert not any(view.any() for view in ring.state_entry_views(1))
+
+
+def _store_image(ring, units, *, prefix_hash=-1):
+    """Slot 0's ring, random, copied into the target's PAGE `units` as the
+    runner's store copy does (`execute_paged_state_copies`); returns it."""
+    import atom.spec_decode.draft_window_state as dws
+
+    spec = ring.model_runner.state_runtime.checkpoint_spec
+    generator = torch.Generator().manual_seed(0)
+    for view in ring.state_entry_views(0):
+        view.copy_(torch.randint(0, 256, view.shape, generator=generator).byte())
+
+    def launch(descriptor, plan):
+        for src, dst, size in descriptor.tolist():
+            ctypes.memmove(dst, src, size)
+
+    original = dws.launch_copy_descriptor
+    dws.launch_copy_descriptor = launch
+    try:
+        ring.execute_paged_state_copies(
+            [
+                SimpleNamespace(
+                    src_slot=0,
+                    unit_ids=tuple(units),
+                    total_bytes=spec.op_bytes,
+                    layout_id=spec.layout_id,
+                    prefix_hash=prefix_hash,
+                )
+            ],
+            [],
+        )
+    finally:
+        dws.launch_copy_descriptor = original
+    return torch.cat([v.clone() for v in ring.state_entry_views(0)])
+
+
+def _scatter_queued(worker, monkeypatch, *, ran=True):
+    """The forward's stream for `worker`'s state loads, and their events."""
+    worker._forward_stream = FakeStream()
+    monkeypatch.setattr(
+        store_tier.StoreStateCodec,
+        "_record_done",
+        staticmethod(lambda _s: QueuedDone(ran)),
+    )
+    return worker._forward_stream
+
+
+def test_a_ring_image_loads_through_a_scatter_queued_on_the_forward_stream(
+    stage_worker, cluster, monkeypatch
+):
+    """The last stage's load as it runs on P: the image gets into a load lane
+    and its scatter is queued on the forward's stream; the ring it writes is
+    the source slot's byte for byte, and no other slot's."""
+    ring, _memory = _ring_stage()
+    _store_image(ring, [4, 7])
+    worker = stage_worker(1, ring, "atomkv1-m31")
+    stream = _scatter_queued(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [4, 7])
+    assert codec.get(0xABC, 2)
+    assert codec._staged.scattered == [stream] and stream.synchronized == 0
+    for got, want in zip(
+        ring.state_entry_views(2), ring.state_entry_views(0), strict=True
+    ):
+        assert torch.equal(got, want)
+    assert not any(view.any() for view in ring.state_entry_views(1))
+    assert codec.queued_scatters() == 1
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_the_image_check_covers_a_store_load(
+    stage_worker, cluster, monkeypatch, corrupt
+):
+    """`ATOM_STATE_IMAGE_VERIFY` sums a ring as the runner stores it; a Store
+    load queued on the forward's stream is compared with those sums behind
+    its scatter, and an image the Store returned changed is counted."""
+    monkeypatch.setenv("ATOM_STATE_IMAGE_VERIFY", "1")
+    ring, _memory = _ring_stage()
+    assert ring._verify
+    _store_image(ring, [4, 7], prefix_hash=0xABC)
+    worker = stage_worker(1, ring, "atomkv1-m31")
+    _scatter_queued(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [4, 7])
+    if corrupt:
+        objects = cluster.objects[MASTER]
+        image = bytearray(objects[codec.key(0xABC)])
+        image[-1] ^= 0xFF
+        objects[codec.key(0xABC)] = bytes(image)
+    assert codec.get(0xABC, 2)
+    assert ring.loads_verified == 1 and ring.load_mismatches == int(corrupt)
+    # An image this process never summed is counted apart.
+    assert codec.put(0xDEF, [4, 7]) and codec.get(0xDEF, 1)
+    assert ring.loads_verified == 1 and ring.loads_unverified == 1
+
+
+def test_without_the_image_check_a_store_load_is_not_summed(
+    stage_worker, cluster, monkeypatch
+):
+    monkeypatch.delenv("ATOM_STATE_IMAGE_VERIFY", raising=False)
+    ring, _memory = _ring_stage()
+    _store_image(ring, [4, 7], prefix_hash=0xABC)
+    worker = stage_worker(1, ring, "atomkv1-m31")
+    _scatter_queued(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [4, 7]) and codec.get(0xABC, 2)
+    assert ring.loads_verified == ring.loads_unverified == 0
 
 
 # --- P's saves -----------------------------------------------------------------
