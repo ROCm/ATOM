@@ -1,8 +1,17 @@
-# GRPOPerf：在 MI355X 上跑 NeMo-RL v0.8 性能表的 GRPO 场景
+# GRPOPerf：在 MI355X 上跑 NeMo-RL v0.8 的 GRPO 性能场景
 
 用 AtomRL（Megatron native 训练 + ATOM 生成）在 2 x 8 MI355X 上跑
 按 NeMo-RL v0.8 配方的 8 个 GRPO 性能场景（Qwen3-30B-A3B 用 NeMo-RL 定义的场景，Qwen3-8B 用它 Qwen3-32B 配方的设置），
 指标按 NeMo-RL 的公式重算。[English](README.md)
+
+**报告。** MI355X 上的最终测量（四种精度的完整四张表，Qwen3-8B 到 Qwen3-235B-A22B、8 到 64 卡）、
+方法和图，见 [report/report.zh.md](report/report.zh.md)（[English](report/report.en.md)）。
+从跑通到这次测量的每项优化和修掉的问题，带数据证据：[report/performance_journey.zh.md](report/performance_journey.zh.md)
+（[English](report/performance_journey.en.md)）；按训练策略搜索技能
+（[`.claude/skills/atomrl-strategy-search/`](../../.claude/skills/atomrl-strategy-search/SKILL.md)）的报告格式写的本次搜索，
+每行都有复现命令：[report/strategy_report.zh.md](report/strategy_report.zh.md)（[English](report/strategy_report.en.md)）。
+每次运行怎么检查（NeMo-RL 的 `token_mult_prob_error` 门槛）和收敛结果：[report/correctness.zh.md](report/correctness.zh.md)（[English](report/correctness.en.md)）。
+下面的结果是这个例子的第一次测量，早于报告里包含的那些加速。
 
 ## 例子
 
