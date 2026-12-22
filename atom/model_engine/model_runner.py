@@ -1112,7 +1112,8 @@ class ModelRunner:
         # Decode request buckets `capture_cudagraph` records; None until it
         # has (and whenever it never does).
         self.req_graph: ReqGraph | None = None
-        # The activation peak `get_num_blocks` profiled, for the torch cap;
+        # The activation peak `get_num_blocks` profiled plus the transient
+        # layer workspace it reserves, for the torch cap;
         # 0: none profiled (a RapidServe decode runner returns before it).
         self.profiled_activation_bytes = 0
         # Whether it recorded every bucket that splits (`decode_bucket_splits`)

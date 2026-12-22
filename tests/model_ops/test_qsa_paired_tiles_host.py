@@ -130,10 +130,8 @@ def test_paired_schedule_launch_keywords(modules, monkeypatch, case, paired):
     """Only an FP8 call asked for paired tiles, with no split and a non-empty
     block table, launches PAIRED_TILES at two waves per SIMD."""
     launcher = modules.qsa.qsa_gluon_paged_gqa_gfx950
-    if launcher is None:
-        pytest.skip(
-            "this Triton has no Gluon CDNA4 API; the kernel module is not loaded"
-        )
+    # The CPU job's stand-ins and a GPU host's Triton 3.9 both load it.
+    assert launcher is not None
     mod = sys.modules[launcher.__module__]
     # The CPU job loads Triton as a stand-in: give the host-side math real ints.
     monkeypatch.setattr(
