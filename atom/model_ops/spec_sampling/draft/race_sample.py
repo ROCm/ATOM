@@ -105,7 +105,8 @@ def race_max_rows(vocab_shard: int) -> int:
     was measured at: 16 rows at TP8, 8 at TP4, 4 at TP2 on DSv4.1, never
     more than 16 on a narrower shard. A bound only: every request is
     verified by the draft that drew it, so it moves speed, not the
-    distribution."""
+    distribution. The race arms only on shards no wider than
+    `RACE_REF_SHARD` (`DSparkLossless.race_unsupported_reason`)."""
     rows = envs.ATOM_SPEC_LOSSLESS_RACE_MAX_BS
     if rows is not None:
         return rows

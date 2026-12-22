@@ -27,6 +27,7 @@ from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
 )
 from atom.model_ops.spec_sampling.draft.race_sample import (
     RACE_ARCHS,
+    RACE_REF_SHARD,
     race_custom_gather,
     race_enabled,
     race_max_rows,
@@ -310,15 +311,28 @@ class DSparkLossless:
 
     @staticmethod
     def race_unsupported_reason(
-        shard, confidence_schedule: bool, arch: str | None, num_spec_steps: int
+        shard,
+        confidence_schedule: bool,
+        arch: str | None,
+        num_spec_steps: int,
+        vocab_size: int,
     ) -> str | None:
         """Why the race draft cannot arm here (None: it can). Its verify
         reads the gathered ``[N, 1, V]`` logits of a TP head the draft keeps
         sharded, every request verifying all its drafts, at most
-        ``RACE_VERIFY_SLOTS`` slots (drafts + bonus) a request; and it runs on
-        the GPUs it was validated on (`RACE_ARCHS`, ``arch`` this one)."""
+        ``RACE_VERIFY_SLOTS`` slots (drafts + bonus) a request; it pays only
+        on a vocab shard no wider than `RACE_REF_SHARD` ids (DeepSeek-V4.1 at
+        TP8: at TP4 and TP2 its c1 ITL was level or slower than the top-n
+        draft's); and it runs on the GPUs it was validated on (`RACE_ARCHS`,
+        ``arch`` this one)."""
         if shard is None:
             return "a draft that does not keep its LM head TP-sharded"
+        vocab_shard = vocab_size // shard.tp_size
+        if vocab_shard > RACE_REF_SHARD:
+            return (
+                f"a {vocab_shard}-id vocab shard: it pays on shards of at most "
+                f"{RACE_REF_SHARD} ids"
+            )
         if confidence_schedule:
             return "the DSpark confidence scheduler"
         if num_spec_steps + 1 > RACE_VERIFY_SLOTS:
@@ -429,6 +443,7 @@ class DSparkLossless:
                 drafter.uses_confidence_schedule,
                 get_gfx_runtime(),
                 drafter.draft_tokens_per_seq,
+                vocab_size,
             )
             if unsupported is not None:
                 # Not an operator error: the default draft for this layout.

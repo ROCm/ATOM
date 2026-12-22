@@ -317,16 +317,22 @@ def test_race_arms_only_on_a_sharded_head_without_confidence_scheduling(m):
     scheduler (q buckets, ragged verifies) keep the top-n draft."""
     reason = m.lossless.DSparkLossless.race_unsupported_reason
     shard = SimpleNamespace(tp_rank=0, tp_size=8, vocab_start_idx=0)
-    assert reason(shard, False, "gfx950", 5) is None
-    assert "sharded" in reason(None, False, "gfx950", 5)
-    assert "confidence" in reason(shard, True, "gfx950", 5)
+    vocab = 8 * m.race.RACE_REF_SHARD  # DeepSeek-V4.1's, at TP8
+    assert reason(shard, False, "gfx950", 5, vocab) is None
+    assert "sharded" in reason(None, False, "gfx950", 5, vocab)
+    assert "confidence" in reason(shard, True, "gfx950", 5, vocab)
     # only on the GPUs it was validated on
-    assert "gfx942" in reason(shard, False, "gfx942", 5)
-    assert reason(shard, False, None, 5) is not None
+    assert "gfx942" in reason(shard, False, "gfx942", 5, vocab)
+    assert reason(shard, False, None, 5, vocab) is not None
     # at most the verify's slots a request (drafts + bonus); wider blocks
     # keep the top-n draft rather than fail at arm
-    assert reason(shard, False, "gfx950", 63) is None
-    assert "64 drafts" in reason(shard, False, "gfx950", 64)
+    assert reason(shard, False, "gfx950", 63, vocab) is None
+    assert "64 drafts" in reason(shard, False, "gfx950", 64, vocab)
+    # only on a shard no wider than the one it pays on: TP4 and TP2 keep the
+    # top-n draft
+    for tp in (2, 4):
+        wide = SimpleNamespace(tp_rank=0, tp_size=tp, vocab_start_idx=0)
+        assert "vocab shard" in reason(wide, False, "gfx950", 5, vocab)
 
 
 @pytest.mark.parametrize(
