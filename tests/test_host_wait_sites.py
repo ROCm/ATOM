@@ -321,6 +321,23 @@ def test_the_runner_start_reads_the_gate_poll_before_the_ring(runner_module):
     assert lines["_stage_gate_poll_us"] < lines["_init_forward_vars_ring"]
 
 
+def test_the_runner_start_keeps_the_gate_poll_it_read(runner_module):
+    """What `_stage_gate_poll_us` reads lands on the runner, where the gate
+    reads it (`_gate_staging_reuse`): a bare call would leave the class's 0
+    and the gate would never poll, with every gate test above still green."""
+    tree = ast.parse(
+        textwrap.dedent(inspect.getsource(runner_module.ModelRunner.__init__))
+    )
+    targets = [
+        ast.unparse(node.targets[0])
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and getattr(node.value.func, "id", None) == "_stage_gate_poll_us"
+    ]
+    assert targets == ["self._gate_wait_poll_us"]
+
+
 def _gated_runner(runner_module, completion, poll_us):
     owner = PublicationOwner("cpu", completion)
     runner = SimpleNamespace(h2d_owner=owner, _gate_wait_poll_us=poll_us)

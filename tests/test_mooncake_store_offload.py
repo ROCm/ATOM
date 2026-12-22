@@ -6312,6 +6312,37 @@ def test_deferred_windows_keep_to_their_share_of_the_load_region(
     assert worker._pool.free_count("load") == 4
 
 
+def test_windows_that_ran_during_a_get_leave_the_deferred_share_first(
+    cluster, make_in_place_worker, deferred_events, monkeypatch
+):
+    """Deferred windows whose kernels ran while a get was out hold no share of
+    the region: the next window is deferred, not fenced behind the forward."""
+    worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=4)
+    worker._do_save_req(_save_req(1, 40))
+    worker._do_save_req(_save_req(2, 16))
+    _defer(worker, stream)
+    first = _load_req(1, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    worker._do_load_req(first)
+    assert len(worker._deferred) == 3 and worker._unpack_stats.over_cap == 1
+    get = worker._get_chunks
+
+    def get_while_they_run(*args):
+        for event in deferred_events:
+            event.done = True
+        return get(*args)
+
+    monkeypatch.setattr(worker, "_get_chunks", get_while_they_run)
+    synced = stream.synchronized
+    second = _load_req(2, hbm=8, lmc=16, block_ids=list(range(300, 304)))
+    worker._do_load_req(second)
+    assert worker._unpack_stats.over_cap == 1
+    assert len(worker._deferred) == 1 and stream.synchronized == synced
+    assert worker.get_finished().finished_loading == {
+        first.load_operation,
+        second.load_operation,
+    }
+
+
 def test_a_full_load_region_takes_any_finished_window_not_the_oldest(
     cluster, make_in_place_worker, deferred_events, monkeypatch
 ):

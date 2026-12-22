@@ -1018,6 +1018,18 @@ def test_a_load_past_its_deadline_after_the_get_scatters_nothing(
     assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
 
 
+def test_a_retired_store_lane_leaves_another_for_the_images(k3_worker):
+    """A put that gave up with RDMA possibly posted retires its lane for good:
+    with a spare, stores go on (with one lane, none would be stored again)."""
+    worker, _backend, _store = k3_worker()
+    codec = worker._state_tier.codec
+    assert store_k3.STATE_LANES >= 2
+    codec._retire(codec._take_lane(), "a put gave up")
+    assert not codec._exhausted()
+    assert codec.put(0xA1, [3, 4])
+    assert codec.get(0xA1, 1)
+
+
 def test_a_load_past_its_deadline_after_the_taint_look_scatters_nothing(
     k3_worker, monkeypatch
 ):

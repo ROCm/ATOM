@@ -58,8 +58,10 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 #: The lanes `StateOffloadTier`'s store thread packs into and puts from: it
-#: runs one store at a time.
-STATE_LANES = 1
+#: runs one store at a time, and the second is a spare: a put that gave up
+#: with RDMA work possibly posted retires its lane for good, and stores go on
+#: in the other (with one, the process would store no image any more).
+STATE_LANES = 2
 #: The lanes a load gets its image into. A lane comes back once the scatter
 #: queued from it on the forward's stream has run, so this many loads can sit
 #: queued behind the forwards before the next waits for the oldest of them.

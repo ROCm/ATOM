@@ -120,10 +120,8 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
 from atom.utils import envs
 
-try:  # a host wait that need not spin a core, where this tree has one
-    from atom.utils.host_wait import wait_event as _wait_event
-except ImportError:
-    _wait_event = None
+# A host wait that need not spin a core (ATOM_HOST_WAIT_POLL_US).
+from atom.utils.host_wait import wait_event as _wait_event
 
 logger = logging.getLogger("atom")
 
@@ -184,14 +182,10 @@ def _timeable(stream: Any) -> bool:
 
 def _wait_on_host(event: Any) -> None:
     """Wait on the host until ``event`` completed, as a copy thread does for
-    its own GPU work: `atom.utils.host_wait.wait_event` where this tree has
-    it (it polls with sleeps under ATOM_HOST_WAIT_POLL_US, else it is the
-    `synchronize()` it replaces), else `event.synchronize()`, which spins a
-    core for the wait under HIP's defaults."""
-    if _wait_event is None:
-        event.synchronize()
-    else:
-        _wait_event(event)
+    its own GPU work: `atom.utils.host_wait.wait_event`, which polls with
+    sleeps under ATOM_HOST_WAIT_POLL_US, else is the `synchronize()` it
+    replaces (that spins a core for the wait under HIP's defaults)."""
+    _wait_event(event)
 
 
 @dataclass(eq=False)
@@ -2584,6 +2578,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 torch.cuda.Event(enable_timing=True),
                 torch.cuda.Event(enable_timing=True),
             )
+        # Windows that ran since the last reap hold no share of the region.
+        self._reap_deferred()
         with self._deferred_lock:
             # Checked and taken under one lock: the share holds across threads.
             if sum(len(entry.slots) for entry in self._deferred) + len(slots) > cap:

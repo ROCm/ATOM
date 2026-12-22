@@ -4845,8 +4845,11 @@ class ModelRunner:
 
     def pp_collect_output(self) -> ScheduledBatchOutput:
         """The oldest deferred last-stage output, once its copy has landed.
-        Called after the next forward is launched, so its wait is a sleeping
-        poll under ATOM_HOST_WAIT_POLL_US (`wait_event`)."""
+
+        On the last stage's forward thread, by RPC from its loop: usually
+        after the next forward is launched, but on an idle or held loop with
+        nothing launched behind it, its wait is the batch's report time. A
+        sleeping poll under ATOM_HOST_WAIT_POLL_US (`wait_event`)."""
         req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
         metrics = getattr(self, "pp_stage_metrics", None)
         with metrics.timed("out_wait") if metrics is not None else nullcontext():

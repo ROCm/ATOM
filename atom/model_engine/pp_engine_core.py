@@ -122,7 +122,9 @@ class PPEngineCoreProc(EngineCore):
         if self.pp_last_async_out and not ipc:
             logger.info(
                 "PP stage %d/%d: the last stage reports sampled ids after "
-                "launching the next forward over NCCL (ATOM_PP_LAST_ASYNC_OUT)",
+                "launching the next forward over NCCL (ATOM_PP_LAST_ASYNC_OUT), "
+                "for steps without logprobs, constraints or a drafter that "
+                "proposes",
                 self.pp_rank,
                 self.pp_size,
             )

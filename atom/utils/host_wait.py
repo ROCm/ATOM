@@ -94,7 +94,11 @@ def setup_worker_host_waits() -> None:
             "host waits on GPU work: background waits %s, PP stage gate %s, "
             "HIP blocking sync %s",
             f"poll every {poll_us} us" if poll_us > 0 else "synchronize()",
-            f"polls every {gate_us} us" if gate_us > 0 else "synchronize()",
+            (
+                f"polls every {gate_us} us (PP stages only)"
+                if gate_us > 0
+                else "synchronize()"
+            ),
             "on" if blocking else "off",
         )
     if blocking:
