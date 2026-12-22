@@ -52,8 +52,8 @@ def _gluon_prefill_ok(q, k, v, ckpt, gdn_metadata):
     """The Gluon module (see `_gluon_prefill_target`) where this prefill's
     non-spec rows take its `chunk_gated_delta_rule_gfx950`, else None.
 
-    Only where the metadata builder planned it (`prefill_chunk_counts`, set by
-    Qwen4Exp's native prefill). The walk stores no per-chunk `h`, so a step
+    Only where the metadata builder planned it (`prefill_chunk_counts`; any
+    builder may set it, Qwen4Exp's does). The walk stores no per-chunk `h`, so a step
     that publishes every chunk-boundary state, or whose interior checkpoint
     targets read that `h` instead of planned snapshots, keeps the Triton
     kernel."""
