@@ -290,13 +290,9 @@ class SingleStepRunner(StepInputs):
         if cache is None:
             cache = get_forward_context().attn_metadata.cache
         window = cache.geometry.window(0, cache.num_pages)
-        # the step is the prebuilt objects (prebuilt/: .co + .json each, index.json): this package ships no kernel source. The constants the
-        # host tables share with them are the manifest's (abi); any mismatch of manifest, toolchain or build key refuses
-        # mono here (MonoUnsupported: the native path serves)
-        if prebuilt_co.source_present(__package__ + ".kernels"):
-            raise MonoUnsupported(
-                "a kernels/ source tree is present: this runner runs prebuilt objects only"
-            )
+        # the step is the prebuilt objects (prebuilt/: .co + .json each, index.json). The constants the host tables share
+        # with them are the manifest's (abi); any mismatch of manifest, toolchain or build key refuses mono here
+        # (MonoUnsupported: the native path serves)
         self.K = abi.K
         self._co = prebuilt_co.load_manifest(abi.PREBUILT_DIR)
         abi.constants()
@@ -403,15 +399,14 @@ class SingleStepRunner(StepInputs):
         # the STOP word (+0) and, from +16, one word a rank: the site + 1 that rank's poll_fail stopped the step at (device.poll_fail writes it on every rank's buffer)
         self._stop = self.peer.storage[STOP_OFF : STOP_OFF + 64].view(torch.int32)
         self._stop.zero_()
-        IXO = getattr(
-            self.K["step"], "IXR_OFF", None
-        )  # (idx-dedup) the rank split's exchange area: zeroed once (no stale tag of another process can match)
-        if IXO is not None:
-            if IXO + IXR_BYTES > RECV_BYTES:
-                raise MonoUnsupported(
-                    "receive buffer too small for the indexer exchange area"
-                )
-            self.peer.storage[IXO : IXO + IXR_BYTES].zero_()
+        IXO = self.K[
+            "step"
+        ].IXR_OFF  # (idx-dedup) the rank split's exchange area: zeroed once (no stale tag of another process can match)
+        if IXO + IXR_BYTES > RECV_BYTES:
+            raise MonoUnsupported(
+                "receive buffer too small for the indexer exchange area"
+            )
+        self.peer.storage[IXO : IXO + IXR_BYTES].zero_()
         self._stop_host = torch.zeros(16, dtype=torch.int32, pin_memory=True)
         # (the output guard) a ring of pinned readings of the STOP area, one a served step, kept until that step's ids are handed out
         # (``settle_outputs``): a step that timed out hands no token out
@@ -488,7 +483,7 @@ class SingleStepRunner(StepInputs):
         self.builds = {}
         self._widths = abi.format_widths(
             self.kv_fp4
-        )  # the widths the manifest has objects for in this KV format (None: all)
+        )  # the widths the manifest has objects for in this KV format
         self._declined_logged = False
         # the step's device preparation and first launch are captured as one graph a width (``launch``): the ~20 small
         # preparation operations cost ~0.3 ms of host time and GPU gaps a step otherwise
@@ -541,9 +536,7 @@ class SingleStepRunner(StepInputs):
         # is made at startup (``SingleStepModel.startup``), so this is before the first request.
         t0 = time.perf_counter()
         for rows in range(ROWS_PER_REQ, buffers.T_MAX + 1, ROWS_PER_REQ):
-            if (
-                self._widths is None or rows in self._widths
-            ):  # (a width the format has no object for is declined at its step)
+            if rows in self._widths:  # (any other width is declined at its step)
                 self.prepare(rows)
         logger.info(
             "V4.1 single-launch step: %d widths built in %.1f s (rank %d)",
@@ -562,7 +555,7 @@ class SingleStepRunner(StepInputs):
     def prepare(self, rows: int) -> bool:
         if rows % 6 or not 0 < rows <= MAX_STEP_ROWS:
             return False
-        if self._widths is not None and rows not in self._widths:
+        if rows not in self._widths:
             # declined, step by step (the native path serves it; mono stays on for the covered widths): same on every rank (the manifest's)
             if not self._declined_logged:
                 self._declined_logged = True

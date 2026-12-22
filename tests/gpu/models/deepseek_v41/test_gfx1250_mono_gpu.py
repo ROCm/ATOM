@@ -4,8 +4,6 @@
 """The gfx1250 DeepSeek-V4.1 single-launch step's host side where its modules need a GPU: aiter's blockscale
 GEMM, the mono dispatch and the step's sampling columns."""
 
-import importlib
-import importlib.util
 import threading
 from types import SimpleNamespace
 from unittest import mock
@@ -167,7 +165,7 @@ def build_runner(monkeypatch, prepare):
 
     kernels = {
         "attention": SimpleNamespace(KG_RING=1, CTAS=256),
-        "step": SimpleNamespace(stop_off=lambda: 0),
+        "step": SimpleNamespace(stop_off=lambda: 0, IXR_OFF=0),
         "sample": SimpleNamespace(
             OUT_SLOT_ROW=1 << 20, COM_T0=0, COM_EXIT=1, COM_NEXIT=256
         ),
@@ -183,13 +181,15 @@ def build_runner(monkeypatch, prepare):
 
     stand_ins = {
         "torch": device,
-        "abi": mock.MagicMock(K=kernels, **{"format_widths.return_value": None}),
+        "abi": mock.MagicMock(
+            K=kernels, **{"format_widths.return_value": frozenset({6, 12})}
+        ),
         "buffers": SimpleNamespace(
             T_MAX=12,
             check_catalog=lambda k: [],
             scratch_bytes=lambda k, layers: {"outh": 0},
         ),
-        "prebuilt_co": mock.Mock(**{"source_present.return_value": False}),
+        "prebuilt_co": mock.Mock(),
         "xnack": mock.Mock(),
         "get_tensor_model_parallel_world_size": lambda: runner_mod.TP,
         "get_tensor_model_parallel_rank": lambda: 0,
@@ -259,21 +259,6 @@ def test_a_width_refused_at_startup_starts_no_watch_and_keeps_no_runner(monkeypa
         build()
     gc.collect()
     assert not started and refs[0]() is None
-
-
-def test_the_step_is_not_planned_where_the_gfx1250_package_is_absent(monkeypatch):
-    from atom.model_ops.attentions.deepseek_v41 import backend
-
-    real = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, *a: (
-            None if name == "atom.models.deepseek_v41.mono.gfx1250" else real(name, *a)
-        ),
-    )
-    runner = SimpleNamespace(config=SimpleNamespace(), drafter=None)
-    assert backend._single_step_planned(runner) is False
 
 
 @pytest.mark.parametrize("planned", [True, False])
@@ -361,7 +346,7 @@ def _preparing_runner(monkeypatch, why):
         "cluster": [16, 1, 1],
     }
     runner = object.__new__(runner_mod.SingleStepRunner)
-    runner._widths, runner.builds, runner._fast = None, {}, {}
+    runner._widths, runner.builds, runner._fast = frozenset({6}), {}, {}
     runner.index_fp4 = runner.kv_fp4 = runner._xnack_off = True
     runner.rank = 0
     runner._agreed_refuse = agreed

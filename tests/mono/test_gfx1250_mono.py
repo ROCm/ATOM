@@ -189,7 +189,7 @@ def test_manifest_parse(tmp_path):
     assert prebuilt_co.load_manifest(str(tmp_path)) is man
 
 
-def _tp_manifest(tmp_path, tps, block_tps=None, by_tp=True):
+def _tp_manifest(tmp_path, tps, block_tps=None):
     """A manifest with one step object a TP in ``tps`` and an abi block a TP in ``block_tps`` (default: ``tps``)."""
     block_tps = tps if block_tps is None else block_tps
     objs = [_entry(f"o{t}", {**LDR_KEY, "tp": t}) for t in tps]
@@ -197,16 +197,7 @@ def _tp_manifest(tmp_path, tps, block_tps=None, by_tp=True):
         _entry("prep", {"part": "prep", "prep_key": "k"})
     )  # (a prep object has no tp)
     blocks = {str(t): {"tp": t, "dims": {"TP": t}} for t in block_tps}
-    ac = {"by_tp": blocks} if by_tp else blocks[str(block_tps[0])]
-    return _manifest(tmp_path, objects=objs, abi_constants=ac)
-
-
-def test_single_block_serves_its_tp_only(tmp_path):
-    man = _tp_manifest(tmp_path, [4], by_tp=False)
-    assert man.tps() == [4]
-    assert man.has_tp(4) and not man.has_tp(8)
-    assert man.abi_block(4) == {"tp": 4, "dims": {"TP": 4}}
-    assert man.abi_block(8) is None
+    return _manifest(tmp_path, objects=objs, abi_constants={"by_tp": blocks})
 
 
 def test_by_tp_blocks(tmp_path):
@@ -474,23 +465,6 @@ def test_load_failure_refused(tmp_path, fake_hip, call):
         man.load(man.find(**LDR_KEY))
 
 
-def test_source_present(monkeypatch):
-    assert prebuilt_co.source_present("json")
-    assert not prebuilt_co.source_present("no_such_pkg_1217")
-    assert not prebuilt_co.source_present("no_such_pkg_1217.sub")
-    assert not prebuilt_co.source_present("")
-
-
-def test_a_kernels_directory_without_source_is_no_source_tree(tmp_path, monkeypatch):
-    """What an update leaves of a removed package: its directory with ``__pycache__`` alone."""
-    (tmp_path / "left_1222" / "__pycache__").mkdir(parents=True)
-    (tmp_path / "kept_1222").mkdir()
-    (tmp_path / "kept_1222" / "__init__.py").write_text("")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    assert not prebuilt_co.source_present("left_1222")
-    assert prebuilt_co.source_present("kept_1222")
-
-
 def _stems(d):
     return sorted(os.path.splitext(f)[0] for f in os.listdir(d) if f.endswith(".co"))
 
@@ -625,7 +599,6 @@ def test_loader_reads_no_environment(tmp_path, monkeypatch):
     ent = man.find(**LDR_KEY)
     man.gate(ent)
     man.load(ent)
-    prebuilt_co.source_present("json")
     assert seen == []
 
 
@@ -693,7 +666,11 @@ ABI_BLOCK = {
     "device": {"RECV_OFF": 64},
     "rows": {"RECV_HALF": 4096},
     "kernels": {
-        "step": {"STOP_OFF": 128, "plog_extra_by_rows": {"6": 3, "12": 5}},
+        "step": {
+            "STOP_OFF": 128,
+            "IXR_OFF": 17,
+            "plog_extra_by_rows": {"6": 3, "12": 5},
+        },
         "tail": {"TAIL_N": 9},
     },
     "plan": {
@@ -737,8 +714,9 @@ def _write_manifest(tmp_path, block, tps=None):
         "toolchain": {"flydsl_version": "9.9"},
         "target": {"arch": "gfx1250"},
     }
-    if block is not None:
-        index["abi_constants"] = block
+    if block:  # one TP's block, or an already keyed ``by_tp`` table
+        keyed = block if "by_tp" in block else {"by_tp": {str(block["tp"]): block}}
+        index["abi_constants"] = keyed
     (tmp_path / "index.json").write_text(json.dumps(index))
 
 
@@ -783,7 +761,7 @@ def test_step_derived_forms(abi):
     step = abi.K["step"]
     assert step.stop_off() == 128 and step.stop_off(6) == 128
     assert step.plog_extra(12) == 5 and step.plog_extra("6") == 3
-    assert step.IXR_OFF is None
+    assert step.IXR_OFF == 17
     with pytest.raises(MonoUnsupported, match="plog_extra_by_rows"):
         step.plog_extra(7)
     # past the widest listed width (a TP8 table lists only 6 rows): its entry
@@ -795,12 +773,6 @@ def test_step_plog_extra_single_width(tmp_path, monkeypatch):
     block["kernels"]["step"]["plog_extra_by_rows"] = {"6": 3}
     step = _load(tmp_path, monkeypatch, block).K["step"]
     assert step.plog_extra(6) == 3 and step.plog_extra(48) == 3
-
-
-def test_step_ixr_off_present(tmp_path, monkeypatch):
-    block = json.loads(json.dumps(ABI_BLOCK))
-    block["kernels"]["step"]["IXR_OFF"] = 17
-    assert _load(tmp_path, monkeypatch, block).K["step"].IXR_OFF == 17
 
 
 def test_missing_constant_refused(abi):
@@ -1198,9 +1170,11 @@ def test_format_widths_declared(tmp_path, monkeypatch):
     assert abi.format_widths(True) == frozenset(WIDTHS)
 
 
-def test_format_widths_absent_means_every_width(tmp_path, monkeypatch):
+def test_block_without_a_width_table_is_refused(tmp_path, monkeypatch):
     d = _rr_write(tmp_path, _rankrt_objects(), _blocks_wbf(None))
-    assert _rr_abi(monkeypatch, 4, d).format_widths(False) is None
+    abi = _rr_abi(monkeypatch, 4, d)
+    with pytest.raises(MonoUnsupported, match="no step widths for KV bf16"):
+        abi.format_widths(False)
 
 
 def test_format_without_declared_widths_is_refused(tmp_path, monkeypatch):

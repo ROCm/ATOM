@@ -9,8 +9,8 @@ exposes them under the names the host uses: ``dims`` (model / deployment dimensi
 constants), ``device`` (receive-buffer offsets), ``WP`` (the build knobs the host reads) and ``RECV_HALF``.
 
 Importing it never fails; the first constant read does, with ``MonoUnsupported`` when the manifest is missing or was built
-for another TP (the deployment then serves the native path). A manifest holds one ``abi_constants`` block a TP (``by_tp``)
-or a single block (TP4 only); the block read is the running deployment's.
+for another TP (the deployment then serves the native path). A manifest holds one ``abi_constants`` block a TP (``by_tp``);
+the block read is the running deployment's.
 """
 
 from __future__ import annotations
@@ -133,12 +133,6 @@ class _Step:
             return lambda rows=None: self._ns.STOP_OFF
         if name == "plog_extra":
             return self._plog_extra
-        if name == "IXR_OFF":
-            try:
-                return self._ns.IXR_OFF
-            except MonoUnsupported:
-                constants()  # a missing manifest still refuses; only the absent key reads as None
-                return None
         return getattr(self._ns, name)
 
 
@@ -201,19 +195,17 @@ def _rs_shape(
     )
 
 
-def format_widths(kv_fp4: bool) -> frozenset | None:
-    """The step widths (rows) the manifest has objects for in this KV format, from the abi block's ``widths_by_format`` (``{"bf16": [6], "fp4": [6, 12,
-    ...]}``, written by the exporter); None when the manifest declares no table (every width). A width outside the set is declined by the
-    runner (the native path serves that step); a format the table names no widths for is refused.
+def format_widths(kv_fp4: bool) -> frozenset:
+    """The step widths (rows) the manifest has objects for in this KV format, from the abi block's ``widths_by_format``
+    (``{"bf16": [6], "fp4": [6, 12, ...]}``, written by the exporter). A width outside the set is declined by the runner
+    (the native path serves that step); a format the table names no widths for is refused.
     """
     return _format_widths(constants(), kv_fp4)
 
 
-def _format_widths(block: dict, kv_fp4: bool) -> frozenset | None:
-    table = block.get("widths_by_format")
-    if table is None:
-        return None
+def _format_widths(block: dict, kv_fp4: bool) -> frozenset:
     fmt = "fp4" if kv_fp4 else "bf16"
+    table = block.get("widths_by_format") or {}
     widths = frozenset(int(w) for w in (table.get(fmt) or ()))
     if not widths:
         raise MonoUnsupported(

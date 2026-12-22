@@ -21,7 +21,7 @@ count in the index catches a truncated checkout.
 
 - ``load_manifest(directory)``: reads ``index.json`` and every object ``.json`` (schema, kind, name, digest, target and launch
   block, the abi reference is an int TP), refuses a directory with an unpaired file;
-- ``Manifest.abi_block(tp)`` / ``tps()`` / ``has_tp(tp)``: ``abi_constants`` is one block (``{"tp": 4, ...}``) or one block a TP
+- ``Manifest.abi_block(tp)`` / ``tps()`` / ``has_tp(tp)``: ``abi_constants`` holds one block a TP
   (``{"by_tp": {"4": {"tp": 4, ...}, "8": {...}}}``); a TP is served only if its block exists and at least one object
   carries ``build_key.tp`` == that TP;
 - ``Manifest.prep_scope(tp)``: the extra lookup field of a prep object (``tp``, when the prep objects carry one);
@@ -37,7 +37,6 @@ from __future__ import annotations
 import ctypes
 import functools
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -52,17 +51,6 @@ DIGEST_LEN = 10
 _STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 # a kernel parameter's type in the ``launch`` block -> its struct code
 _PARAM = {"int64": "q", "int32": "i", "float": "f"}
-
-
-def source_present(package: str) -> bool:
-    """Whether ``package`` (the kernel source package of a model) is importable: a tree with the kernel source builds from it,
-    one without runs the prebuilt objects. A directory left with no source (its ``__pycache__`` after an update) is a
-    namespace package, which has no ``origin``: not a source tree."""
-    try:
-        spec = importlib.util.find_spec(package)
-    except (ImportError, ValueError):
-        return False
-    return spec is not None and spec.origin is not None
 
 
 class _LaunchAttribute(ctypes.Structure):
@@ -203,10 +191,8 @@ class Manifest:
         self.objects = objects
 
     def abi_block(self, tp: int) -> dict | None:
-        """The ``abi_constants`` block of ``tp`` (one block a TP under ``by_tp``, or the single legacy block), or None."""
-        ac = self.abi_constants
-        by_tp = ac.get("by_tp")
-        block = by_tp.get(str(tp)) if isinstance(by_tp, dict) else ac
+        """The ``abi_constants`` block of ``tp`` (one block a TP under ``by_tp``), or None."""
+        block = (self.abi_constants.get("by_tp") or {}).get(str(tp))
         if not isinstance(block, dict) or not block or int(block.get("tp", 0)) != tp:
             return None
         return block
