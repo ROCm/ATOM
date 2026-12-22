@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import importlib
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -260,6 +261,32 @@ def _generate_eval(
     return base_types.RolloutFnEvalOutput(data=results)
 
 
+def _resolve_manager(args: Any) -> Any:
+    manager = getattr(args, "_atomrl_atom_manager", None)
+    if manager is not None:
+        return manager
+    from atomrl.plugin import _atom_service
+
+    if _atom_service.atom_rollout_enabled():
+        return _atom_service.service_manager()
+    raise RuntimeError(
+        "no ATOM rollout manager: set ATOMRL_PLUGIN_ROLLOUT=atom with the AtomRL "
+        "Megatron init hook, or attach args._atomrl_atom_manager"
+    )
+
+
+def _sample_groups(data_source: Any, count: int) -> list[list[Any]]:
+    getter = getattr(data_source, "get_samples", data_source)
+    return list(getter(count))
+
+
+def _keep_group(filter_fn: Any, args: Any, group: list[Any]) -> bool:
+    if filter_fn is None:
+        return True
+    output = filter_fn(args, group)
+    return bool(getattr(output, "keep", output))
+
+
 def generate_rollout(
     framework: str,
     args: Any,
@@ -269,11 +296,7 @@ def generate_rollout(
     evaluation: bool = False,
 ):
     """Generate framework-native samples with public ATOM manager APIs."""
-    manager = getattr(args, "_atomrl_atom_manager", None)
-    if manager is None:
-        raise RuntimeError(
-            "args._atomrl_atom_manager is not set; call setup_atom_manager first"
-        )
+    manager = _resolve_manager(args)
 
     base_types = importlib.import_module(f"{framework}.rollout.base_types")
     processing = importlib.import_module(f"{framework}.utils.processing_utils")
@@ -301,77 +324,88 @@ def generate_rollout(
     if not servers:
         raise RuntimeError("ATOM manager has no rollout servers")
 
-    manager.wake_all(tags=["weights", "kv_cache"])
-    try:
-        sample_groups = data_source.get_samples(batch_size)
-        results = [[] for _ in sample_groups]
-        plans = []
-        sample_index = 0
-        for group_index, group in enumerate(sample_groups):
-            for sample in group:
-                prompt_ids = _prompt_token_ids(sample, tokenizer)
-                sample_rollout_id = (
-                    sample.index if framework in {"miles", "slime"} else rollout_id
-                )
-                server = servers[sample_index % len(servers)]
-                sample_index += 1
-                plans.append(
-                    (
-                        group_index,
-                        sample,
-                        prompt_ids,
-                        sample_rollout_id,
-                        server,
-                    )
-                )
+    sampling_params = {
+        "max_tokens": max_tokens,
+        "temperature": getattr(args, "rollout_temperature", 1.0),
+        "top_p": getattr(args, "rollout_top_p", 1.0),
+        "top_k": getattr(args, "rollout_top_k", -1),
+        "logprobs": 0,
+    }
+    max_in_flight = max(
+        1,
+        len(servers) * int(getattr(manager, "max_concurrency", 1)),
+    )
+    filter_path = getattr(args, "dynamic_sampling_filter_path", None)
+    filter_fn = _load_function(framework, filter_path) if filter_path else None
+    request_size = int(getattr(args, "over_sampling_batch_size", None) or batch_size)
+    max_rounds = int(os.environ.get("ATOMRL_PLUGIN_MAX_SAMPLING_ROUNDS", "10"))
 
-        sampling_params = {
-            "max_tokens": max_tokens,
-            "temperature": getattr(args, "rollout_temperature", 1.0),
-            "top_p": getattr(args, "rollout_top_p", 1.0),
-            "top_k": getattr(args, "rollout_top_k", -1),
-            "logprobs": 0,
-        }
-        max_in_flight = max(
-            1,
-            len(servers) * int(getattr(manager, "max_concurrency", 1)),
-        )
+    def generate_groups(sample_groups: list[list[Any]]) -> list[list[Any]]:
+        plans = []
+        for group_index, group in enumerate(sample_groups):
+            if not group:
+                continue
+            prompt_ids = _prompt_token_ids(group[0], tokenizer)
+            plans.append((group_index, prompt_ids, servers[group_index % len(servers)]))
+        results: list[list[Any]] = [[] for _ in sample_groups]
         for offset in range(0, len(plans), max_in_flight):
             batch = plans[offset : offset + max_in_flight]
             refs = [
                 server.generate_group.remote(
                     prompt=prompt_ids,
-                    num_generations=1,
+                    num_generations=len(sample_groups[group_index]),
                     sampling_params=sampling_params.copy(),
                 )
-                for _, _, prompt_ids, _, server in batch
+                for group_index, prompt_ids, server in batch
             ]
-            grouped_outputs = ray.get(refs)
-            for (
-                group_index,
-                sample,
-                prompt_ids,
-                sample_rollout_id,
-                _,
-            ), outputs in zip(batch, grouped_outputs, strict=True):
-                if len(outputs) != 1:
+            for (group_index, prompt_ids, _), outputs in zip(
+                batch, ray.get(refs), strict=True
+            ):
+                group = sample_groups[group_index]
+                if len(outputs) != len(group):
                     raise RuntimeError(
-                        "ATOM generate_group(num_generations=1) returned "
-                        f"{len(outputs)} outputs"
+                        f"ATOM generate_group(num_generations={len(group)}) "
+                        f"returned {len(outputs)} outputs"
                     )
-                results[group_index].append(
+                results[group_index] = [
                     _apply_output(
                         sample,
-                        outputs[0],
+                        output,
                         prompt_ids=prompt_ids,
                         tokenizer=tokenizer,
                         max_tokens=max_tokens,
-                        rollout_id=sample_rollout_id,
+                        rollout_id=sample.index,
                     )
-                )
-
+                    for sample, output in zip(group, outputs, strict=True)
+                ]
         async_utils = importlib.import_module(f"{framework}.utils.async_utils")
         async_utils.run(_score_samples(framework, args, results))
-        return base_types.RolloutFnTrainOutput(samples=results)
+        return results
+
+    manager.wake_all(tags=["weights", "kv_cache"])
+    try:
+        kept: list[list[Any]] = []
+        for _ in range(max_rounds if filter_fn is not None else 1):
+            wanted = request_size if filter_fn is not None else batch_size - len(kept)
+            for group in generate_groups(_sample_groups(data_source, wanted)):
+                if len(kept) < batch_size and _keep_group(filter_fn, args, group):
+                    kept.append(group)
+            if len(kept) >= batch_size:
+                break
+        if filter_fn is not None and len(kept) < batch_size:
+            raise RuntimeError(
+                f"dynamic sampling kept {len(kept)} of {batch_size} groups after "
+                f"{max_rounds} rounds; raise ATOMRL_PLUGIN_MAX_SAMPLING_ROUNDS"
+            )
+        return base_types.RolloutFnTrainOutput(samples=kept)
     finally:
         manager.sleep_all()
+
+
+def _load_function(framework: str, path: Any) -> Any:
+    # miles wraps function paths in a ``CustomFunctionConfig``.
+    path = getattr(path, "path", path)
+    module_name, _, attr = path.rpartition(".")
+    if not module_name:
+        raise ValueError(f"{framework} function path {path!r} has no module")
+    return getattr(importlib.import_module(module_name), attr)
