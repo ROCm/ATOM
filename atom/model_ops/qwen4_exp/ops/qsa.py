@@ -1711,20 +1711,28 @@ def _stacked_decode_tiles(key_fmt: int) -> tuple[int, int, int, int | None]:
 # nothing back for it (the SGLang / RTP-LLM plugins) keep the default; ATOM's
 # `ModelRunner` holds `logits_workspace_reserve` back from the KV cache budget
 # (warmup's prompts reach a fraction of it) and raises the layers' cap to
-# RESERVED_LOGITS_WORKSPACE_BYTES (ATOM_QSA_LOGITS_WORKSPACE_MB).
+# `reserved_logits_workspace_bytes()` (ATOM_QSA_LOGITS_WORKSPACE_MB).
 DEFAULT_LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
-RESERVED_LOGITS_WORKSPACE_BYTES = envs.ATOM_QSA_LOGITS_WORKSPACE_MB * 1024 * 1024
+
+
+def reserved_logits_workspace_bytes() -> int:
+    """The logits cap of a host that reserves it: ATOM_QSA_LOGITS_WORKSPACE_MB,
+    read when called, as the other QSA switches are."""
+    return envs.ATOM_QSA_LOGITS_WORKSPACE_MB * 1024 * 1024
 
 
 def logits_workspace_reserve(
     max_rows: int, max_seq_len: int, compress_ratio: int
 ) -> int:
-    """Most bytes one selection call's FP32 logits buffer takes: at most
-    ``max_rows`` query rows of `qsa_selection_widths`' scored columns at
-    ``max_seq_len``, within `RESERVED_LOGITS_WORKSPACE_BYTES`."""
+    """Most bytes one selection call's FP32 logits buffer takes under the
+    `reserved_logits_workspace_bytes()` cap: the rows of one chunk (as many
+    of ``max_rows`` as fit in the cap, and always at least one) times
+    `qsa_selection_widths`' scored columns at ``max_seq_len``. A single row
+    wider than the cap is scored whole, so then the reserve exceeds the cap."""
     reachable = -(-max(int(max_seq_len), 1) // compress_ratio)
-    columns = 1 << (reachable - 1).bit_length()
-    return min(RESERVED_LOGITS_WORKSPACE_BYTES, max(int(max_rows), 1) * columns * 4)
+    row_bytes = (1 << (reachable - 1).bit_length()) * 4
+    rows_per_chunk = max(1, reserved_logits_workspace_bytes() // row_bytes)
+    return min(max(int(max_rows), 1), rows_per_chunk) * row_bytes
 
 
 _SCORING_BLOCK_N = 32

@@ -59,7 +59,6 @@ from atom.model_ops.qwen4_exp.ops.gated import (
 )
 from atom.model_ops.qwen4_exp.ops.qsa import (
     DEFAULT_LOGITS_WORKSPACE_BYTES,
-    RESERVED_LOGITS_WORKSPACE_BYTES,
     logits_workspace_reserve,
     qsa_apply_mrope,
     qsa_cache_row_layout,
@@ -71,6 +70,7 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_sparse_paged_gqa,
     qsa_store_quantized_rows,
     qsa_store_rows,
+    reserved_logits_workspace_bytes,
 )
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_ROWS,
@@ -397,7 +397,7 @@ class Qwen4ExpIndexer(nn.Module):
         budget (`ModelRunner`): raises this layer's logits cap to
         ATOM_QSA_LOGITS_WORKSPACE_MB and returns the most the selection's FP32
         logits buffer then takes."""
-        self.logits_workspace_bytes = RESERVED_LOGITS_WORKSPACE_BYTES
+        self.logits_workspace_bytes = reserved_logits_workspace_bytes()
         return logits_workspace_reserve(max_rows, max_seq_len, self.compress_ratio)
 
     def normalize_compressed_keys(

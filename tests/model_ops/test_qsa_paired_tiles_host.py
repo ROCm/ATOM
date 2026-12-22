@@ -83,13 +83,27 @@ def test_logits_workspace_reserve(modules):
     qsa = modules.qsa
     # Hosts that reserve nothing keep 128 MiB; ATOM's runner reserves 1 GiB.
     assert qsa.DEFAULT_LOGITS_WORKSPACE_BYTES == 128 << 20
-    cap = qsa.RESERVED_LOGITS_WORKSPACE_BYTES
+    cap = qsa.reserved_logits_workspace_bytes()
     assert cap == 1024 << 20  # ATOM_QSA_LOGITS_WORKSPACE_MB default
     # 16k rows at 128k context (32768 scored columns) would take 2 GiB.
     assert qsa.logits_workspace_reserve(16384, 131072, 4) == cap
     # Short contexts and small batches need less: rows x pow2 columns x 4 B.
     assert qsa.logits_workspace_reserve(256, 8192, 4) == 256 * 2048 * 4
     assert qsa.logits_workspace_reserve(256, 8193, 4) == 256 * 4096 * 4
+
+
+def test_logits_workspace_reserve_follows_the_chunks(modules, monkeypatch):
+    """The cap is read per call, and the reserve is what one chunk of rows
+    allocates: whole rows within the cap, or one row wider than it."""
+    qsa = modules.qsa
+    monkeypatch.setenv("ATOM_QSA_LOGITS_WORKSPACE_MB", "3")
+    assert qsa.reserved_logits_workspace_bytes() == 3 << 20
+    # 2048 columns (8 KiB a row): 384 rows fit in 3 MiB.
+    assert qsa.logits_workspace_reserve(1000, 8192, 4) == 384 * 2048 * 4
+    # 3 MiB is not a whole number of 2 MiB rows: one row a chunk.
+    assert qsa.logits_workspace_reserve(4, 2 << 20, 4) == 2 << 20
+    # One 4 MiB row (2^20 columns) is scored whole, past the 3 MiB cap.
+    assert qsa.logits_workspace_reserve(4, 4 << 20, 4) == 4 << 20
 
 
 def test_the_indexer_raises_its_cap_only_when_reserved(modules):
@@ -103,7 +117,7 @@ def test_the_indexer_raises_its_cap_only_when_reserved(modules):
     )
     reserved = Qwen4ExpIndexer.reserve_transient_workspace(indexer, 8192, 131072)
     assert reserved == qsa.logits_workspace_reserve(8192, 131072, 4)
-    assert indexer.logits_workspace_bytes == qsa.RESERVED_LOGITS_WORKSPACE_BYTES
+    assert indexer.logits_workspace_bytes == qsa.reserved_logits_workspace_bytes()
 
 
 class _Launches:
