@@ -1061,6 +1061,7 @@ def test_admission_state_is_exported_from_the_metrics_snapshot(build):
     from atom.metrics.exporter import _AtomMetricsCollector
     from atom.model_engine.engine_utility import EngineUtilityHandler
     from atom.model_engine.llm_engine import LLMEngine
+    from atom.model_engine.recapture import EngineRecapture
 
     sched, request = build()
     handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
@@ -1069,10 +1070,11 @@ def test_admission_state_is_exported_from_the_metrics_snapshot(build):
     def exported():
         """The admission series a scrape serves, through the engine's DP aggregation."""
         engine = SimpleNamespace(
+            _recapture=EngineRecapture(),
             core_mgr=SimpleNamespace(
                 latest_metrics={0: handler.collect_metrics()},
                 get_dp_router_statistics=dict,
-            )
+            ),
         )
         snapshot = LLMEngine.get_metrics_statistics(engine)
         return {

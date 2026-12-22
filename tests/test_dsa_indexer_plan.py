@@ -7,6 +7,7 @@ No Torch, AITER or FlyDSL imports: planning coverage runs without the GPU stack.
 """
 
 import math
+import re
 from dataclasses import replace
 from itertools import pairwise
 
@@ -301,6 +302,15 @@ def test_kernel_symbols_keep_boolean_and_negative_parameter_rendering():
         kernel_symbol("index", s=1, debug=True, rank=-1)
         == f"_ZN4atom{len(stem)}{stem}E"
     )
+
+
+def test_kernel_symbols_render_a_decimal_point_as_a_word_character():
+    """A float such as eps 1e-4 renders ``0.0001``; ``launcher`` reads the name
+    back as one word."""
+    stem = "norm_e0_0001_t1e_06"
+    symbol = kernel_symbol("norm", e=1e-4, t=1e-6)
+    assert symbol == f"_ZN4atom{len(stem)}{stem}E"
+    assert re.fullmatch(r"_ZN4atom\d+(\w+)E", symbol)[1] == stem
 
 
 def test_score_grid_builds_have_distinct_symbol_parameters():

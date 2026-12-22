@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from atomrl.algorithms.advantage_estimators import _response_mask_from_batch
 from atomrl.algorithms.base_algorithm import BaseAlgorithm
 from atomrl.algorithms.loss_functions import (
     policy_gradient_loss,
@@ -37,7 +38,9 @@ class PPOAlgorithm(BaseAlgorithm):
         adv = batch.tensors["advantages"]
         values = batch.tensors["values"]
         rets = batch.tensors["returns"]
-        mask = batch.tensors.get("attention_mask")
+        # The log-probs, advantages, values and returns are response-aligned
+        # ([B, S-1]); attention_mask is [B, S].
+        mask = _response_mask_from_batch(batch, adv.shape[-1])
         if mask is None:
             mask_t = torch.ones_like(adv)
         else:
