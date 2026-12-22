@@ -50,7 +50,7 @@ def _layer(**over):
     )
     layer = SimpleNamespace(
         rotary_emb=rope,
-        qrep_enabled=True,
+        _absorb_q_pack_enabled=True,
         kv_cache_dtype="fp8",
         kv_shuffled=False,
         use_seg_mla=False,
@@ -58,7 +58,8 @@ def _layer(**over):
         qk_rope_head_dim=PE,
         kv_lora_rank=L,
         _fused_q_head_pad=False,
-        _absorb_into_q_out=lambda kv_cache, dtype_q: True,
+        # The writer was picked from the absorb decision; a step does not ask it.
+        _absorb_into_q_out=lambda *a: pytest.fail("absorb gate asked per step"),
         W_K_qrep=torch.empty(H, L, P, dtype=torch.bfloat16),
         _q_scale=torch.ones(1),
         _k_scale=torch.ones(1),
@@ -71,34 +72,29 @@ def _layer(**over):
     "change,selected",
     [
         ({}, True),
+        # BF16 absorb, no FP4 BMM, QREP, unshuffled KV, gfx950 and the shape
+        # checks: `MLAAttention._absorb_q_pack_enabled` (test_mla_prefill_wiring).
+        ({"_absorb_q_pack_enabled": False}, False),
         ({"rotary_emb": object()}, False),
-        ({"qrep_enabled": False}, False),
-        ({"kv_shuffled": True}, False),
         ({"use_seg_mla": True}, False),
+        ({"_fused_q_head_pad": True}, False),
         ({"qk_rope_head_dim": 48}, False),
         ({"qk_rope_head_dim": 1}, False),
         ({"kv_cache_dtype": "auto"}, False),
-        ("no_bf16_absorb", False),
-        ("fp4_bmm", False),
-        ("not_gfx950", False),
     ],
 )
-def test_selected_only_for_a_supported_nope_qrep_layer(
+def test_selected_from_the_absorb_decision_for_a_nope_layer(
     kernel, monkeypatch, change, selected
 ):
-    arch = "gfx942" if change == "not_gfx950" else "gfx950"
-    monkeypatch.setattr(W, "_runs_on_gfx950", lambda: arch == "gfx950")
-    monkeypatch.setenv("ATOM_MLA_KV_SHUFFLED", "0")
-    monkeypatch.setenv(
-        "ATOM_MLA_ABSORB_BF16", "0" if change == "no_bf16_absorb" else "1"
-    )
-    monkeypatch.setenv("ATOM_USE_TRITON_MXFP4_BMM", "1" if change == "fp4_bmm" else "0")
-    layer = _layer(**change) if isinstance(change, dict) else _layer()
-    writer = W.select_decode_q_writer(layer)
+    # Everything the absorb decision reads from the environment says yes; the
+    # layer's own decision is what picks the tail.
+    monkeypatch.setenv("ATOM_MLA_ABSORB_BF16", "1")
+    monkeypatch.setenv("ATOM_USE_TRITON_MXFP4_BMM", "0")
+    writer = W.select_decode_q_writer(_layer(**change))
     assert isinstance(writer, W.NopeQTail) == selected
 
 
-def _step(layer, use_qrep=True, slots=T, positions=T, cache_dtype=FP8):
+def _step(layer, use_qrep=True, slots=T, positions=T, cache_dtype=FP8, cache_rows=64):
     def project(x, **kw):
         assert kw == {"x_scale": "scale", "group": True, "k_up_proj": False}
         q = torch.randn(T, H, P + PE, dtype=torch.bfloat16)
@@ -115,7 +111,7 @@ def _step(layer, use_qrep=True, slots=T, positions=T, cache_dtype=FP8):
         k_nope=torch.empty(T, 1, L, dtype=torch.bfloat16),
         k_rope=torch.empty(T, 1, PE, dtype=torch.bfloat16),
         positions=torch.arange(positions),
-        kv_cache=torch.empty(64, L + PE, dtype=cache_dtype),
+        kv_cache=torch.empty(cache_rows, L + PE, dtype=cache_dtype),
         attn_metadata=md,
         use_qrep=use_qrep,
     )
@@ -147,19 +143,16 @@ def test_eligible_step_writes_q_out_and_cache_in_one_launch(
 
 
 @pytest.mark.parametrize(
-    "case", ["no_qrep", "no_absorb", "head_pad", "bf16_cache", "slots", "positions"]
+    "case", ["no_qrep", "empty_cache", "bf16_cache", "slots", "positions"]
 )
 def test_any_other_step_keeps_the_default_path(kernel, case):
-    layer = _layer(
-        _absorb_into_q_out=lambda *a: case != "no_absorb",
-        _fused_q_head_pad=case == "head_pad",
-    )
     out = _step(
-        layer,
+        _layer(),
         use_qrep=case != "no_qrep",
         slots=T + 3 if case == "slots" else T,
         positions=T + 1 if case == "positions" else T,
         cache_dtype=torch.bfloat16 if case == "bf16_cache" else FP8,
+        cache_rows=0 if case == "empty_cache" else 64,
     )
     assert out is None and not kernel
 

@@ -249,7 +249,10 @@ def absorb():
     for name in names:
         setattr(layer, name, MethodType(namespace[name], layer))
     namespace.update(
-        _runs_on_gfx950=lambda: True, is_rocm_aiter_fp4bmm_enabled=lambda: False
+        _runs_on_gfx950=lambda: True,
+        is_rocm_aiter_fp4bmm_enabled=lambda: False,
+        # Records the absorb decision the writer is picked from.
+        select_decode_q_writer=lambda layer: ("writer", layer._absorb_q_pack_enabled),
     )
     return layer, namespace
 
@@ -292,6 +295,8 @@ def test_absorb_fixed_gate_is_cached_and_live_cache_dtype_still_gates(
     cache = torch.empty(0 if empty else 1)
     assert layer._absorb_into_q_out(cache, dtype) is expected
     assert layer._absorb_into_q_out(cache, dtype) is expected
+    # The decode q writer is picked once, from that same decision.
+    assert layer._decode_q_writer == ("writer", layer._absorb_q_pack_enabled)
 
 
 def test_weight_processing_initializes_the_cached_absorb_route(absorb):

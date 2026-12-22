@@ -4,7 +4,7 @@
 """MLA decode q writers: strategies that write the decode query straight into
 the RoPE/cache kernel's q_out instead of a separate K-up buffer.
 
-`select_decode_q_writer` picks one per layer at init (None keeps the default
+`select_decode_q_writer` picks one per layer after its weights load (None keeps the default
 path); `MLAAttention.forward_impl` calls its `prepare` each step.
 """
 
@@ -15,7 +15,6 @@ import torch
 from aiter.ops.triton.fusions.fused_kv_cache import q_nope_prestored_supported
 from aiter.ops.triton.utils._triton import arch_info
 
-from atom.distributed.dcp_utils import _runs_on_gfx950
 from atom.model_ops.mla_fused import kup_qpe_static_reason, kup_qpe_step_reason
 from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 from atom.utils import envs
@@ -205,9 +204,10 @@ class NopeQTail:
     place of the W_K BMM and `fused_qk_rope_concat_and_cache_mla`. Byte for
     byte the same q_out and cache: the absorb rounds to BF16 first in both,
     and the rope is the identity (AITER ropes only owned rows, which NoPE
-    makes moot). A step without the BF16 absorb into an FP8 q_out
-    (`MLAAttention._absorb_into_q_out`) returns None and keeps the default
-    path."""
+    makes moot). `select_decode_q_writer` picks it from the layer's absorb
+    decision; a step it cannot take (no QREP, an empty cache, a q dtype other
+    than the cache's, a row count off the step's) returns None and keeps the
+    default path."""
 
     _logged = False
 
@@ -222,8 +222,9 @@ class NopeQTail:
     def eligible(layer, q, positions, kv_cache, attn_metadata, use_qrep) -> bool:
         return (
             use_qrep
-            and not layer._fused_q_head_pad
-            and layer._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
+            # The per-step half of `MLAAttention._absorb_into_q_out`; over the
+            # FP8 cache, a dtype_q equal to its dtype is the FP8 q_out.
+            and kv_cache.numel() > 0
             and kv_cache.dtype == attn_metadata.dtype_q
             and attn_metadata.slot_mapping.numel() == q.shape[0]
             and positions.numel() == q.shape[0]
@@ -275,27 +276,22 @@ class NopeQTail:
 
 
 def select_decode_q_writer(layer):
-    """The decode q writer for `layer`, decided once at init; None keeps the
-    default path. BF16 absorb without FP4 BMM is what
+    """The decode q writer for `layer`, decided once after its weights load
+    (`MLAAttention._configure_dcp_prefill_routes`); None keeps the default
+    path. BF16 absorb without FP4 BMM is what
     `MLAAttention.process_weights_after_loading` turns into an unscaled W_K;
     aiter's query decides which archs take a prestored q_nope."""
     if (
-        layer.qrep_enabled
+        # The static half of `MLAAttention._absorb_into_q_out`: a BF16 W_K_qrep
+        # absorb on gfx950 over an unshuffled cache, with its shape checks.
+        layer._absorb_q_pack_enabled
         and isinstance(layer.rotary_emb, NoPositionalRotaryEmbedding)
-        # The fixed half of `MLAAttention._absorb_into_q_out`: a BF16 absorb
-        # into an FP8 q_out over an FP8 cache.
-        and envs.ATOM_MLA_ABSORB_BF16
-        and not envs.ATOM_USE_TRITON_MXFP4_BMM
         and layer.kv_cache_dtype == "fp8"
-        and not layer.kv_shuffled
         and not layer.use_seg_mla
+        and not layer._fused_q_head_pad
         # AITER's op takes a power-of-two rope width of at least 2.
         and layer.qk_rope_head_dim >= 2
         and layer.qk_rope_head_dim & (layer.qk_rope_head_dim - 1) == 0
-        # Where its byte test runs, and where the absorb it needs is enabled
-        # (`MLAAttention._configure_dcp_prefill_routes`); elsewhere the writers
-        # below decide, as before.
-        and _runs_on_gfx950()
     ):
         return NopeQTail()
     fuse = envs.ATOM_MLA_FUSED_KUP_QPE

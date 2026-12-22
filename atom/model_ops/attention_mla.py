@@ -1065,7 +1065,6 @@ class MLAAttention(nn.Module):
         self.qrep_enabled = qrep_enabled_for_layer(
             wants_qrep, self.q_proj, self.qrep_num_heads, self.qk_head_dim
         )
-        self._decode_q_writer = select_decode_q_writer(self)
         self.dcp_prefill_qrep = envs.ATOM_DCP_PREFILL_QREP
         # Keyed on type(self), not the MLAAttention base class: subclasses
         # (SGLangATOMGLM52MLAAttention, the vLLM plugin's AttentionForVllmMLA)
@@ -1629,6 +1628,8 @@ class MLAAttention(nn.Module):
             and self.qk_nope_head_dim <= 256
             and self.kv_lora_rank % 64 == 0
         )
+        # After the absorb decision: the NoPE q tail takes exactly that one.
+        self._decode_q_writer = select_decode_q_writer(self)
         head_major = (
             self.pbm_enabled
             and self.W_V_dcp_scale is None

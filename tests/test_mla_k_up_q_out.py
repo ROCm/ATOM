@@ -81,7 +81,7 @@ def test_forward_selects_prestored_only_for_supported_decode(
     # Shuffled KV already rules out segmented MLA, head padding and DCP>1.
     layer.kv_shuffled = case not in ("unshuffled", "prefill")
     layer._decode_q_writer = writers["select_decode_q_writer"](layer)
-    # Chosen once at init; forward does not decide it again.
+    # Chosen once after the weights load; forward does not decide it again.
     writers["select_decode_q_writer"] = lambda layer: pytest.fail("chosen twice")
 
     # Observe the real dispatch independently from projection arithmetic.
@@ -157,10 +157,20 @@ def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch)
     assert select(layer) is None  # no BF16 absorb: W_K keeps its scale
 
 
-def test_init_binds_the_selected_writer(native, monkeypatch):
+def test_weight_load_binds_the_selected_writer(native, monkeypatch):
+    """Chosen after the weights load, from the absorb decision, not at init."""
     writer = object()
-    monkeypatch.setattr(attention_mla, "select_decode_q_writer", lambda layer: writer)
-    assert _layer(native)._decode_q_writer is writer
+    seen = []
+
+    def select(layer):
+        seen.append(layer._absorb_q_pack_enabled)
+        return writer
+
+    monkeypatch.setattr(attention_mla, "select_decode_q_writer", select)
+    layer = _layer(native)
+    assert layer._decode_q_writer is None and not seen
+    layer._configure_dcp_prefill_routes()
+    assert layer._decode_q_writer is writer and seen == [False]
 
 
 def test_prestored_prepare_passes_scale_group_and_q_dtype(projection):

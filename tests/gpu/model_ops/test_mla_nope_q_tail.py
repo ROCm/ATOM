@@ -74,8 +74,6 @@ def test_nope_q_tail_matches_the_default_path_byte_for_byte(tokens, q_scale):
         W_K_qrep=w_k,
         _q_scale=qs,
         _k_scale=ks,
-        _fused_q_head_pad=False,
-        _absorb_into_q_out=lambda kv_cache, dtype_q: True,
         _q_proj_and_k_up_proj=lambda x, **kw: (q_nope, q_pe),
     )
     kv = cache()
