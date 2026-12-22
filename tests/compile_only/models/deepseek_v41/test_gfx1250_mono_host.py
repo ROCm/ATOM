@@ -661,6 +661,39 @@ def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
     assert rnd.service(batch(524288 - 5), spans, 2, 12, **kw) is RoundService.NONE
 
 
+def _round_class():
+    """``SingleStepRound`` imported with the tables module stubbed (as above)."""
+    stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.tables")
+    stub.BCOLS, stub.ILW = 524288 // 16, 524288
+    with mock.patch.dict(sys.modules, {stub.__name__: stub}):
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
+    sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+    return SingleStepRound
+
+
+def test_round_lays_out_with_the_runners_advances(host):
+    """The device round's ``laid_out`` gets the runner's ``advances`` as the in-launch check (the launch's preparation advances
+    the positions itself); with no runner yet it gets None; with no device round nothing is laid out.
+    """
+    calls = []
+    device = SimpleNamespace(
+        laid_out=lambda metadata, in_launch: calls.append((metadata, in_launch))
+    )
+    runner = SimpleNamespace(advances=lambda anchors, requests: True)
+    rnd = object.__new__(_round_class())
+    rnd.model = SimpleNamespace(single_runner=runner)
+    rnd.device = device
+    rnd.laid_out("md")
+    assert calls == [("md", runner.advances)]
+    rnd.model = SimpleNamespace(single_runner=None)
+    rnd.laid_out("md2")
+    assert calls[-1] == ("md2", None)
+    rnd.device = None
+    rnd.laid_out("md3")
+    assert len(calls) == 2
+
+
 # ====================================================================================================
 # Engram's TP reassembly and the peer embedding under the single-launch step
 # ====================================================================================================
