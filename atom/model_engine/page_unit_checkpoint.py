@@ -372,6 +372,14 @@ class PageUnitCheckpointStore:
     def contains_or_pending(self, prefix_hash: int) -> bool:
         return self.contains(prefix_hash) or prefix_hash in self._pending_by_hash
 
+    def pending_id(self, prefix_hash: int) -> int:
+        """The checkpoint a store begun at `prefix_hash` fills, -1 for none."""
+        return self._pending_by_hash.get(prefix_hash, -1)
+
+    def offloading_ids(self) -> set[int]:
+        """The checkpoints an offload store is dispatched against."""
+        return {pin.checkpoint_id for pin in self._offload_pins.values()}
+
     def _new_identity(self) -> int:
         checkpoint_id = self._next_checkpoint_id
         self._next_checkpoint_id += 1

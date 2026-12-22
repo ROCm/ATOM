@@ -121,6 +121,21 @@ def test_a_deeper_image_on_the_same_chain_releases_the_interior_one():
     assert c.store.pool.num_free == free0 - c.store.units_per_checkpoint
 
 
+def test_a_superseded_image_is_released_through_unindex(monkeypatch):
+    """The policy releases through the store's own `unindex`, the path every
+    other release takes, rather than a copy of it."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    drop_superseded(c, lambda s: chain)
+    unindexed = []
+    unindex = c.store.unindex
+    monkeypatch.setattr(c.store, "unindex", lambda h: unindexed.append(h) or unindex(h))
+    land(c, seq(), 11)
+    land(c, seq(), 13)
+    assert unindexed == [11]
+    assert not c.store.contains(11)
+
+
 def test_another_branch_keeps_its_image():
     c = coordinator()
     chains = {"a": [10, 11, 12, 13], "b": [10, 21, 22, 23]}

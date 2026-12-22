@@ -9,19 +9,15 @@ on `PageUnitCheckpointStore.policy`; off, that is None and neither the store
 nor `PagedStateCheckpointCoordinator` does anything here. The coordinator calls
 `on_boundary_store_begun`/`on_store_begun` when it begins a store; the store
 calls `on_ready`, `on_offload_settled`, `on_offload_reclaimed` and `on_release`
-at those points of a record's life. Releasing an image goes through the store's
-own index, LRU and `_release_record`.
+at those points of a record's life. Releasing an image is the store's own
+`unindex`.
 """
 
 from __future__ import annotations
 
 from weakref import WeakKeyDictionary
 
-from atom.model_engine.page_unit_checkpoint import (
-    EVICTING,
-    READY,
-    PageUnitCheckpointStore,
-)
+from atom.model_engine.page_unit_checkpoint import READY, PageUnitCheckpointStore
 
 # The `checkpoint_fates` keys `stats` adds, summed across ranks by `LLMEngine`.
 SUPERSEDE_STATS = (
@@ -141,7 +137,7 @@ class SupersedePolicy:
         `prefix_hash` supersedes (those `pos` places below `cut`), acted on
         once that store is READY, and whether the image is a prompt-end
         anchor (the only kind released)."""
-        checkpoint_id = self.store._pending_by_hash.get(prefix_hash, -1)
+        checkpoint_id = self.store.pending_id(prefix_hash)
         if checkpoint_id < 0:
             return
         if anchor:
@@ -193,7 +189,7 @@ class SupersedePolicy:
         """
         pos, cut = superseded
         hit = False
-        offloading = {pin.checkpoint_id for pin in self.store._offload_pins.values()}
+        offloading = self.store.offloading_ids()
         for prefix_hash, checkpoint_id in list(self.store.hash_to_checkpoint.items()):
             if (
                 checkpoint_id == keep
@@ -212,27 +208,18 @@ class SupersedePolicy:
         self.supersede_landings += hit
 
     def _supersede_one(self, prefix_hash: int, checkpoint_id: int) -> None:
-        record = self.store.records[checkpoint_id]
-        self.store._note_change(prefix_hash)
-        del self.store.hash_to_checkpoint[prefix_hash]
-        record.state = EVICTING
-        self.store._lru.pop(checkpoint_id, None)
+        # Pinned by a restore: `unindex` hides it now and its units come back
+        # when the pin drops (`_release_restore_pin`).
+        self.superseded_deferred += self.store.records[checkpoint_id].pin_count > 0
         self.superseded += 1
-        if record.pin_count == 0:
-            self.store._release_record(checkpoint_id)
-        else:
-            # A restore is reading it: no new resume may find it, and its units
-            # come back when the restore pin drops (`_release_restore_pin`).
-            self.superseded_deferred += 1
+        self.store.unindex(prefix_hash)
 
     def on_offload_settled(self, checkpoint_id: int) -> None:
         """Supersede a checkpoint held back for its offload store, once no store
         of it is dispatched any more."""
         if checkpoint_id not in self._supersede_after_offload:
             return
-        if any(
-            p.checkpoint_id == checkpoint_id for p in self.store._offload_pins.values()
-        ):
+        if checkpoint_id in self.store.offloading_ids():
             return
         self._supersede_after_offload.discard(checkpoint_id)
         record = self.store.records.get(checkpoint_id)
