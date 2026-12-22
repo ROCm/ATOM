@@ -370,6 +370,12 @@ DSpark proposer of a served step
   ~223 MB (213 MiB) at TP8 (sized for 48 rows, a 1M index bound), a peer receive
   buffer of ~154 MiB (161 MB) at TP4 for 96 rows or 50 MiB (52 MB) at TP8, and the
   shared experts' FP8 planes (~0.4 GB).
+- **Host memory.** On a ROCm runtime older than 10.3, start ATOM with
+  `HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0`: without them,
+  migrations of paged host memory evicted the GPU queues on gfx1250 (stalls,
+  and hangs of the persistent kernel). ATOM sets neither, and ROCm 10.3 must
+  run without them (see `HSA_USERPTR_FOR_PAGED_MEM` in
+  [environment_variables.md](../docs/environment_variables.md)).
 - **Steps it does not serve** take the production path; it says why once per
   kind in the log (`not served (...)`). These are:
   - prefill;

@@ -663,6 +663,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # H2D publication retains their fixed addresses across sleep/wake.
         self.cache = self.copies = None
 
+    def recapture_block_reason(self) -> str | None:
+        if self.cache is None:
+            return "KV cache is not bound (e.g. engine is sleeping)"
+        return None
+
     def close(self):
         if self.engram is not None:
             self.engram.close()

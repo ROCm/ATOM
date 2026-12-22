@@ -183,7 +183,9 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     )
     ratio_verify = mock.Mock(side_effect=_Reached)
     monkeypatch.setattr(rejection_module, "ratio_verify", ratio_verify)
-    lossless = SimpleNamespace(verify_inputs=mock.Mock()) if armed else None
+    lossless = (
+        SimpleNamespace(verify_inputs=mock.Mock(), ids_agree=False) if armed else None
+    )
     rejection = runner_module.RejectionSampler()
     rejection.forward = mock.Mock(side_effect=_Reached)
     runner = SimpleNamespace(

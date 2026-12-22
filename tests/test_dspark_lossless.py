@@ -178,7 +178,9 @@ def test_v41_lossless_block_samples_by_the_same_answer(m, monkeypatch, tp_size):
 def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch, shard):
     """Nothing is allocated before the draft is loaded, when its head and so
     its op are unknown; bound, the work is the op's: one rank's for the whole
-    vocab whatever the engine's TP, the TP group's for a shard."""
+    vocab whatever the engine's TP, the TP group's for a shard. The bound state says whether the
+    ranks' ids agree (`DSparkLossless.ids_agree`): only a draft sampled
+    through the sharded op, never one over gathered logits."""
     real = m.lossless.dspark_markov_sample_work
     calls = []
     work = SimpleNamespace(nbytes=0)
@@ -203,7 +205,9 @@ def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch,
     armed = drafter(model)
     lossless = m.lossless.DSparkLossless(armed)
     assert not calls and model.draft_sampling is None
+    assert lossless.ids_agree is False
     lossless.bind_target(target_vars(m), armed)
+    assert lossless.ids_agree is (shard is not None)
     (args,) = calls
     assert args["owner"] is lossless
     assert (args["max_num_tokens"], args["vocab_size"]) == (MAX_BS, VOCAB_SIZE)
