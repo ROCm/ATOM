@@ -3,6 +3,7 @@
 
 from functools import lru_cache
 
+import aiter
 import torch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
@@ -373,9 +374,14 @@ def rocm_aiter_biased_grouped_topk_impl(
     routed_scaling_factor: float = 1.0,  # mul to topk_weights
     num_fused_shared_experts: int = 0,
     num_valid_rows: torch.Tensor | None = None,
+    round_bf16_weights: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
-    from aiter import biased_grouped_topk
+    biased_grouped_topk = (
+        aiter.biased_grouped_topk_bf16_round
+        if round_bf16_weights
+        else aiter.biased_grouped_topk
+    )
 
     token = gating_output.shape[0]
     device = gating_output.device
@@ -412,6 +418,7 @@ def rocm_aiter_biased_grouped_topk_fake(
     routed_scaling_factor: float = 1.0,  # mul to topk_weights
     num_fused_shared_experts: int = 0,
     num_valid_rows: torch.Tensor | None = None,
+    round_bf16_weights: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     token = gating_output.shape[0]
     device = gating_output.device
@@ -586,6 +593,7 @@ def rocm_aiter_grouped_topk(
     num_fused_shared_experts: int = 0,
     routed_scaling_factor: float = 1.0,
     num_valid_rows: torch.Tensor | None = None,
+    round_bf16_weights: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if e_score_correction_bias is not None:
         return torch.ops.aiter.rocm_aiter_biased_grouped_topk_impl(
@@ -598,8 +606,11 @@ def rocm_aiter_grouped_topk(
             routed_scaling_factor,
             num_fused_shared_experts,
             num_valid_rows,
+            round_bf16_weights and hidden_states.dtype == torch.bfloat16,
         )
     else:
+        if round_bf16_weights:
+            raise ValueError("BF16 route weights require a correction bias")
         assert scoring_func == "softmax" or scoring_func == "sigmoid"
         return torch.ops.aiter.rocm_aiter_grouped_topk_impl(
             gating_output,

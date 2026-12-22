@@ -25,7 +25,7 @@ class _FakeMoELayer(SimpleNamespace):
     # as for the nn.Module layers it stands in for; SimpleNamespace's
     # field-wise __eq__ would leave it unhashable.
     __hash__ = object.__hash__
-    finalize_route_weights = FusedMoE.finalize_route_weights
+    grouped_topk_fn = staticmethod(FusedMoE.grouped_topk_fn)
     shared_dispatch_base = FusedMoE.shared_dispatch_base
     shared_expert_weight = FusedMoE.shared_expert_weight
 

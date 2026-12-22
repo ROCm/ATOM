@@ -24,6 +24,8 @@
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
 import logging
+from copy import copy
+from functools import partial
 from typing import ClassVar
 
 import torch
@@ -53,8 +55,8 @@ from transformers import PretrainedConfig
 from atom.config import (
     Config,
     QuantizationConfig,
+    _is_deepseek_dense_mla_config,
     get_current_atom_config,
-    is_deepseek_v3_moe_config,
 )
 from atom.distributed.pcp_utils import (
     get_pcp_world_size,
@@ -82,7 +84,6 @@ from atom.model_ops.embed_head import (
     ReplicatedEmbedding,
     VocabParallelEmbedding,
 )
-from atom.model_ops.fused_moe.route_weights import round_route_weights_bf16_
 
 # Side-effect import: registers `torch.ops.aiter.sparse_attn_indexer`, the op
 # `Indexer.forward_impl` runs.
@@ -106,7 +107,10 @@ from atom.model_ops.sparse_indexer_fp4 import (
     assert_fp4_indexer_supported,
     sparse_indexer_fp4_enabled,
 )
-from atom.model_ops.topK import is_rocm_aiter_fusion_shared_expert_enabled
+from atom.model_ops.topK import (
+    is_rocm_aiter_fusion_shared_expert_enabled,
+    rocm_aiter_grouped_topk,
+)
 from atom.model_ops.utils import MXFP4_QUANT_BLOCK_SIZE, atom_parameter
 from atom.models.utils import (
     IntermediateTensors,
@@ -1132,15 +1136,24 @@ class DeepseekV2MLP(nn.Module):
         return x
 
 
-def _finalize_v3_route_weights(
-    hidden_states: torch.Tensor, weights: torch.Tensor
-) -> None:
-    # DeepSeek-V3 Gate returns weights.type_as(x) after normalization and
-    # scaling. Keep AITER's FP32 buffer and match the BF16 checkpoint.
-    # Leave FP16 unchanged. Rounding that path would change its existing
-    # numerics and has not been validated with an FP16 checkpoint.
-    if hidden_states.dtype == torch.bfloat16:
-        round_route_weights_bf16_(weights)
+def is_deepseek_v3_moe_config(config: PretrainedConfig) -> bool:
+    """DeepSeek-V3/R1 with group-limited routing, including NextN."""
+    # Kimi-K2 can share V3's identifiers after a config round trip, but
+    # selects its only group. V3/R1 select a strict subset of groups.
+    groups = getattr(config, "n_group", None) or 0
+    selected = getattr(config, "topk_group", None) or 0
+    if not 0 < selected < groups:
+        return False
+    if "DeepSeekMTPModel" in (getattr(config, "architectures", None) or ()):
+        source = getattr(config, "mtp_source", None)
+        if source is None:
+            return False
+        # Consult the source identity without changing the draft's config.
+        config = copy(config)
+        config.model_type, config.architectures = source
+    return _is_deepseek_dense_mla_config(config) and (
+        "DeepseekV3ForCausalLM" in (getattr(config, "architectures", None) or ())
+    )
 
 
 class DeepseekV2MoE(nn.Module):
@@ -1212,9 +1225,15 @@ class DeepseekV2MoE(nn.Module):
         if (
             self.router_dtype is None
             and config.topk_method == "noaux_tc"
+            and config.norm_topk_prob
             and is_deepseek_v3_moe_config(config)
         ):
-            self.experts.finalize_route_weights = _finalize_v3_route_weights
+            # V3 Gate returns weights.type_as(x) after scaling. Request BF16
+            # precision in the existing FP32 buffer. Leave FP16 inputs alone
+            # until the model has been validated with an FP16 checkpoint.
+            self.experts.grouped_topk_fn = partial(
+                rocm_aiter_grouped_topk, round_bf16_weights=True
+            )
 
         # Dual-stream support: parallelize shared expert and routed expert
         # computation using a separate CUDA stream. Registered as a custom op

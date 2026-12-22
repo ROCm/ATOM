@@ -1,52 +1,100 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Route rounding preserves the FP32 buffer and neighboring metadata."""
+"""Precision applies only to the selected experts of the current microbatch."""
 
+from functools import partial
+
+import aiter
 import pytest
 import torch
 
-from atom.model_ops.fused_moe.route_weights import round_route_weights_bf16_
+from atom.model_ops import topK
+from atom.model_ops.moe import FusedMoE
+from atom.utils import forward_context as fc
 
 
-@pytest.mark.parametrize("num_tokens", [0, 1, 31, 32, 33, 2048, 12288])
 @pytest.mark.parametrize("suffix", [0, 1, 2])
-def test_round_route_weights(num_tokens, suffix):
-    # An offset microbatch in a slab with optional shared and EP columns.
-    slab = torch.randn(num_tokens + 2, 8 + suffix, device="cuda", dtype=torch.float32)
-    routed = slab[1:-1, :8]
-    if num_tokens:
-        routed[0, :4] = torch.tensor(
-            [1.00390625, 1.49609375, 0.0, -0.0], device="cuda", dtype=torch.float32
-        )
-    expected = slab.clone()
-    expected[1:-1, :8] = routed.bfloat16().float()
-    round_route_weights_bf16_(routed)
-    assert torch.equal(slab.view(torch.int32), expected.view(torch.int32))
+@pytest.mark.parametrize("rounded", [False, True])
+def test_grouped_route_precision(monkeypatch, suffix, rounded):
+    """Check the default and opt-in routers against the original FP32 scores.
 
-
-def test_round_route_weights_strided_columns():
-    slab = torch.randn(37, 20, device="cuda", dtype=torch.float32)
-    routed = slab[1:-1, 1:17:2]
-    routed[0, :3] = torch.tensor(
-        [float("inf"), -float("inf"), float("nan")], device="cuda"
+    One trailing column is a shared expert. The second is the EP sentinel.
+    The scheduled count and logits both change across graph replays.
+    """
+    rows, offset = 64, 3
+    torch.manual_seed(4567)
+    x = torch.empty((rows, 16), device="cuda", dtype=torch.bfloat16)
+    logits = x.new_empty((rows, 256)).normal_()
+    bias = x.new_empty(256).normal_(std=0.02)
+    count = torch.tensor([rows], dtype=torch.int32, device="cuda")
+    context = fc.Context(
+        positions=torch.arange(rows, device="cuda"),
+        running_tokens=rows,
+        ubatch_token_offset=offset,
+        scheduled_tokens_gpu=count,
     )
-    expected = slab.clone()
-    expected[1:-1, 1:17:2] = routed.bfloat16().float()
-    round_route_weights_bf16_(routed)
-    torch.testing.assert_close(slab, expected, rtol=0, atol=0, equal_nan=True)
+    monkeypatch.setattr(fc, "_forward_context", fc.ForwardContext(context=context))
+    if suffix:
+        monkeypatch.setattr(topK, "aiter_topK_meta_data", None)
+        # Use the production layout without caching this test's allocation.
+        topK.init_aiter_topK_meta_data.__wrapped__(
+            256, 1, 8, 0, 4, 0.1234567, rows + offset + 2, is_EP=suffix == 2
+        )
+        slab, ids = topK.aiter_topK_meta_data
+        slab[:, :8].fill_(-1.0)
+        ids[:, :8].fill_(-77)
+        expected, expected_ids = slab.clone(), ids.clone()
 
+    router = {}
+    if rounded:
+        router["grouped_topk_fn"] = partial(
+            topK.rocm_aiter_grouped_topk, round_bf16_weights=True
+        )
 
-def test_round_route_weights_replay():
-    slab = torch.randn(67, 10, device="cuda", dtype=torch.float32)
-    routed = slab[1:-1, :8]
-    round_route_weights_bf16_(routed)
+    def route():
+        return FusedMoE.select_experts(
+            hidden_states=x,
+            router_logits=logits,
+            top_k=8,
+            use_grouped_topk=True,
+            renormalize=True,
+            num_expert_group=8,
+            topk_group=4,
+            scoring_func="sigmoid",
+            e_score_correction_bias=bias,
+            num_fused_shared_experts=int(suffix > 0),
+            routed_scaling_factor=2.5,
+            **router,
+        )
+
+    ref = torch.empty((rows, 8), device="cuda", dtype=torch.float32)
+    selected = torch.empty_like(ref, dtype=torch.int32)
+    aiter.biased_grouped_topk(logits, bias, ref, selected, 8, 4, True, 2.5, count)
+    route()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        round_route_weights_bf16_(routed)
-    for _ in range(3):
-        slab.normal_()
-        expected = slab.clone()
-        expected[1:-1, :8] = routed.bfloat16().float()
+        weights, indices = route()
+    assert weights.dtype == torch.float32 and indices.dtype == torch.int32
+    assert weights.shape == indices.shape == (rows, 8 + suffix)
+    if suffix:
+        assert weights.data_ptr() == slab[offset].data_ptr()
+        assert indices.data_ptr() == ids[offset].data_ptr()
+
+    for valid in (rows, 13, 0, rows - 1):
+        count.fill_(valid)
+        logits.normal_()
         graph.replay()
-        assert torch.equal(slab.view(torch.int32), expected.view(torch.int32))
+        aiter.biased_grouped_topk(logits, bias, ref, selected, 8, 4, True, 2.5, count)
+        assert (indices[valid:, :8] == -1).all()
+        assert (weights[valid:, :8] == 0).all()
+        if valid:
+            assert (ref != ref.bfloat16().float()).any()
+        want = ref.bfloat16().float() if rounded else ref
+        assert torch.equal(weights[:, :8].view(torch.int32), want.view(torch.int32))
+        assert torch.equal(indices[:, :8], selected)
+        if suffix:
+            expected[offset : offset + rows, :8] = want
+            expected_ids[offset : offset + rows, :8] = selected
+            assert torch.equal(slab.view(torch.int32), expected.view(torch.int32))
+            assert torch.equal(ids, expected_ids)

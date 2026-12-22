@@ -125,15 +125,21 @@ def test_v3_rounds_after_grouped_topk(
     logits = torch.empty(3, 8, dtype=x.dtype)
     count = torch.tensor(2, dtype=torch.int32)
 
-    def select(**kwargs):
-        assert kwargs["gating_output"] is logits
-        assert kwargs["num_valid_rows"] is count
-        assert kwargs["renormalize"] and kwargs["routed_scaling_factor"] == 2.5
-        assert kwargs["num_fused_shared_experts"] == int(shared)
+    def select(
+        gating, bias, groups, selected_groups, norm, k, scale, fused, valid, rounded
+    ):
+        assert gating is logits and bias is layer.e_score_correction_bias
+        assert (groups, selected_groups, norm, k, scale) == (2, 1, True, 2, 2.5)
+        assert valid is count and fused == int(shared)
+        assert rounded is (dtype == torch.bfloat16)
+        if rounded:
+            weights[:, :k] = weights[:, :k].bfloat16()
         return weights, ids
 
     monkeypatch.setattr(moe, "pass_scheduled_tokens_gpu", lambda _: count)
-    monkeypatch.setattr(moe, "grouped_topk", select)
+    monkeypatch.setattr(
+        torch.ops.aiter, "rocm_aiter_biased_grouped_topk_impl", select, raising=False
+    )
     out, selected, placed = layer._route(x, logits, may_place=not shared)
     assert not placed and out is weights and selected is ids
     assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
@@ -160,12 +166,15 @@ _KIMI_K2 = {
         {"moe_router_dtype": "float32"},
         {"architectures": ["DeepseekV4ForCausalLM"]},
         {**_KIMI_K2, "model_type": "kimi_k2"},
+        pytest.param({"topk_group": 2}, id="all_groups"),
+        pytest.param({"topk_group": 2, "mtp": True}, id="all_groups_mtp"),
         pytest.param(_KIMI_K2, id="kimi_k2_v3_schema"),
         pytest.param({**_KIMI_K2, "mtp": True}, id="kimi_k2_v3_schema_mtp"),
         {"architectures": ["DeepseekV32ForCausalLM"]},
         {"index_topk": 2048},
         {"architectures": None},
         {"topk_method": "greedy"},
+        {"norm_topk_prob": False},
         {"mtp": True, "model_type": "glm_moe_dsa"},
         {"mtp": True, "model_type": "deepseek_v32", "index_topk": 2048},
         {"mtp": True, "index_topk": 2048},
@@ -181,9 +190,81 @@ def test_other_routers_keep_fp32_weights(atom_modules, monkeypatch, config):
     ids = torch.arange(layer.top_k, dtype=torch.int32).unsqueeze(0)
     expected = weights.clone()
     monkeypatch.setattr(moe, "pass_scheduled_tokens_gpu", lambda _: None)
-    monkeypatch.setattr(moe, "grouped_topk", lambda **kw: (weights, ids))
+
+    def select(*args):
+        # The biased op carries the precision choice as its last argument.
+        if layer.e_score_correction_bias is not None:
+            assert args[-1] is False
+        return weights, ids
+
+    op = (
+        "rocm_aiter_grouped_topk_impl"
+        if layer.e_score_correction_bias is None
+        else "rocm_aiter_biased_grouped_topk_impl"
+    )
+    monkeypatch.setattr(torch.ops.aiter, op, select, raising=False)
     x = torch.empty(1, 16, dtype=torch.bfloat16)
     logits = x.new_empty(1, layer.global_num_experts)
     out, selected, _ = layer._route(x, logits, may_place=True)
     assert out is weights and selected is ids
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    "groups, expected",
+    [
+        ({"n_group": 2, "topk_group": 1}, True),
+        ({"n_group": 2, "topk_group": 0}, False),
+        ({"n_group": 2}, False),
+        ({"topk_group": 1}, False),
+        ({"n_group": 2, "topk_group": 3}, False),
+    ],
+)
+def test_v3_group_limits_before_and_after_mtp_rewrite(atom_modules, groups, expected):
+    from atom.config import SpeculativeConfig
+
+    config = SimpleNamespace(
+        model_type="deepseek_v3",
+        architectures=["DeepseekV3ForCausalLM"],
+        kv_lora_rank=8,
+        **groups,
+    )
+    config.update = vars(config).update
+    eligible = atom_modules.deepseek_v2.is_deepseek_v3_moe_config
+    # Incomplete group counts can be seen during config normalization.
+    # Do not forward them to a native grouped Top-K call.
+    assert eligible(config) is expected
+    for _ in range(2):
+        SpeculativeConfig.hf_config_override(config)
+        assert config.model_type == "deepseek_mtp"
+        assert eligible(config) is expected
+
+
+def test_rounded_grouped_topk_requires_a_bias(atom_modules):
+    x = torch.zeros((2, 8), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="correction bias"):
+        atom_modules.moe.grouped_topk(
+            x, x, 2, True, 2, 1, scoring_func="sigmoid", round_bf16_weights=True
+        )
+
+
+def test_v3_draft_keeps_its_config_when_reading_original_identity(atom_modules):
+    from transformers import DeepseekV3Config
+
+    from atom.config import SpeculativeConfig
+
+    config = DeepseekV3Config(
+        architectures=["DeepseekV3ForCausalLM"], n_group=8, topk_group=4
+    )
+    eligible = atom_modules.deepseek_v2.is_deepseek_v3_moe_config
+    assert eligible(config)
+    SpeculativeConfig.hf_config_override(config)
+    assert eligible(config)
+    assert config.model_type == "deepseek_mtp"
+    assert config.architectures == ["DeepSeekMTPModel"]
+    # Transformers writes the class model_type rather than the override.
+    draft = DeepseekV3Config.from_dict(config.to_dict())
+    assert eligible(draft)
+    SpeculativeConfig.hf_config_override(draft)
+    assert eligible(draft)
+    assert draft.architectures == ["DeepSeekMTPModel"]
