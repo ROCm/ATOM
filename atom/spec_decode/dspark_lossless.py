@@ -95,9 +95,7 @@ def lossless_unsupported_reason(drafter) -> str | None:
     if unsupported is not None:
         # Checked once here so the sampled op never has to fail mid-serve.
         return f"cannot run the fused sampled draft ({unsupported})."
-    if kv_config_has_producer(config.kv_transfer_config) or (
-        config.enable_rapidserve and not config.disagg_is_decode
-    ):
+    if _verifies_nothing(config):
         # A P/D producer drafts only for handoff and never verifies; the
         # consumer has no q for a handed-off request.
         return (
@@ -122,6 +120,32 @@ def lossless_unsupported_reason(drafter) -> str | None:
             "distribution they were sampled from is not."
         )
     return None
+
+
+def _verifies_nothing(config) -> bool:
+    """A P/D producer (prefill) engine, which drafts only for handoff."""
+    return kv_config_has_producer(config.kv_transfer_config) or (
+        config.enable_rapidserve and not config.disagg_is_decode
+    )
+
+
+def _refuse_greedy_fallback_under_forced_acceptance(drafter, reason: str) -> None:
+    """Under forced acceptance the engine admits requests with their own
+    sampling only because the flag promises the sampled draft
+    (`SpeculativeConfig.synthetic_forces_greedy`); a drafter that falls back
+    to the greedy pair would verify those sampled requests by exact match,
+    a step neither forced run measures. Refuse instead of falling back."""
+    if drafter.speculative_config.synthetic_acceptance_rates is None:
+        return
+    if _verifies_nothing(drafter.config):
+        # A P/D producer drafts for handoff only: no verify to misjudge.
+        return
+    raise ValueError(
+        "ATOM_SPEC_LOSSLESS_SAMPLING with --spec-decode-acceptance-length "
+        f"needs the sampled draft, but lossless sampling {reason} Unset "
+        "ATOM_SPEC_LOSSLESS_SAMPLING to force acceptance on the greedy pair "
+        "(requests admitted greedy)."
+    )
 
 
 def _sampling_buffer(
@@ -150,6 +174,13 @@ class DSparkLossless:
     buffers and `DraftSampling`, and its host `DraftQStaging`. The verify's
     own state is `RejectionSampler`'s."""
 
+    #: Whether every TP rank stores the same q rows and draws the same ids:
+    #: a draft sampled through the vocab-sharded op (`dspark_markov_sample_tp`,
+    #: its cross-rank launch hands every rank the owner's q row), set by
+    #: `bind_target`. A draft that samples gathered logits on each rank is not
+    #: shown to agree, so its verified ids are broadcast.
+    ids_agree = False
+
     @classmethod
     def arm(cls, drafter) -> "DSparkLossless | None":
         """Arm lossless sampling for ``drafter`` (allocate its q store and
@@ -160,6 +191,11 @@ class DSparkLossless:
             return None
         if not drafter.model.supports_lossless_draft:
             # Not ported to this flavor yet, which is not an operator error.
+            _refuse_greedy_fallback_under_forced_acceptance(
+                drafter,
+                f"is not available: {type(drafter.model).__name__} has no "
+                "sampled draft.",
+            )
             logger.warning(
                 "ATOM_SPEC_LOSSLESS_SAMPLING is set but %s has no sampled "
                 "draft. Keeping greedy proposal with exact-match acceptance.",
@@ -168,6 +204,7 @@ class DSparkLossless:
             return None
         reason = lossless_unsupported_reason(drafter)
         if reason is not None:
+            _refuse_greedy_fallback_under_forced_acceptance(drafter, reason)
             logger.warning(
                 "ATOM_SPEC_LOSSLESS_SAMPLING %s Falling back to greedy proposal "
                 "with exact-match acceptance.",
@@ -191,14 +228,9 @@ class DSparkLossless:
                 "by construction and the probability-ratio rule is exact, so "
                 "there is no defensible way to apply both. Turn one off."
             )
-        if drafter.speculative_config.synthetic_acceptance_rates is not None:
-            # The synthetic accept pattern replaces every verify, so the q the
-            # sampled draft stores would never be read.
-            raise ValueError(
-                "ATOM_SPEC_LOSSLESS_SAMPLING and synthetic_acceptance_rates are "
-                "mutually exclusive: synthetic acceptance replaces the verify, "
-                "so the probability-ratio rule would never run. Turn one off."
-            )
+        # Forced acceptance (``synthetic_acceptance_rates``) arms too: the
+        # sampled draft and the whole ratio verify run, only its accept
+        # decision following the rates (`RejectionSampler.verify`).
         return cls(drafter)
 
     def __init__(self, drafter):
@@ -261,6 +293,7 @@ class DSparkLossless:
         model = drafter.model
         vocab_size = int(model.vocab_size)
         shard = model.lossless_sample_shard()
+        self.ids_agree = shard is not None
         # The draft's own work: the verify reads q from the store, not from it.
         args = (self, drafter.config.max_num_seqs, vocab_size, drafter.device)
         if shard is None:
@@ -300,6 +333,16 @@ class DSparkLossless:
                     else f"1 of {shard.tp_size} vocab shards"
                 ),
             )
+            if drafter.speculative_config.synthetic_acceptance_rates is not None:
+                # Forced acceptance keeps the sampled draft and the whole
+                # probability-ratio verify; only the accept decision follows
+                # the rates (`chain_speculative_sampling_from_renorm`).
+                logger.info(
+                    "Lossless speculative sampling under forced acceptance: "
+                    "requests keep their sampling, the draft samples and the "
+                    "ratio verify runs; the accepted count follows the "
+                    "configured rates."
+                )
 
     def stage(
         self,

@@ -1094,6 +1094,12 @@ def _dcp_mailbox_merge(cp_attn_out, cp_attn_lse, cp_group, owned_counts, quant_d
     return out if quant_dtype is None else (out, None)
 
 
+def reset_dcp_mailbox_launches() -> None:
+    """Clear per-capture mailbox launch counts before starting or after aborting
+    a graph capture so a failed capture never poisons a later recapture."""
+    _MAILBOX_LAUNCHES.clear()
+
+
 def check_dcp_mailbox_launches() -> None:
     """Raise unless every rank of each mailbox group captured the same number
     of mailbox merges. A launch pairs with the same launch on every peer, so a

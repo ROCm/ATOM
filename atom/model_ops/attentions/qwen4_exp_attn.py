@@ -41,6 +41,7 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_compressed_slots,
     qsa_draft_decode_metadata,
 )
+from atom.model_ops.qwen4_exp.qsa_attention import records_token_graphs
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_DRAFT_ROWS,
     QSA_ROWS,
@@ -289,6 +290,48 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         self.model_runner.forward_vars["ple_has_initial_state"] = CpuGpuBuffer(
             self.max_bs, dtype=torch.bool, device=self.device, publication_group="ple"
         )
+
+    @property
+    def supports_token_graph(self) -> bool:
+        """A prefill may pad to a recorded token-graph bucket: every launch
+        outside the model's eager regions is sized by the token count alone,
+        and the regions run the live rows only -- the GDN recurrence through
+        `num_actual_tokens`, the QSA core and the PLE through the step's
+        scheduled tokens (`on_scheduled_rows`). Pad rows run the
+        per-token layers (projections, hyper-connections, MoE) on legal ids
+        and zero positions; nothing reads them back.
+
+        Only on one rank of one: under DP a decoding peer would replay the
+        prefill recording, whose regions serve a prefill alone; under TP the
+        model's sequence-parallel split (`ATOM_QWEN4_EXP_SP_MIN_TOKENS`) and
+        the QSA row sharding are decided by the row count, which the bucket
+        changes; SP and PCP shard the rows the regions count. The layers
+        read the same predicate at load (`records_token_graphs`)."""
+        return records_token_graphs(self.model_runner.config)
+
+    def build_for_token_graph_capture(self, tokens: int):
+        """The base's request-less prefill of ``tokens`` rows for recording
+        that token-graph bucket, with this model's own: no GDN, QSA or PLE
+        metadata, so each region runs its profiling path on scratch state and
+        touches no cache (a replay runs the regions on the live step); the
+        MRoPE plane, zeroed, as the positions when the model takes one; and
+        zero ids."""
+        attn_metadata, context = super().build_for_token_graph_capture(tokens)
+        runner = self.model_runner
+        if runner.use_mrope:
+            context.positions = runner._mrope_positions_view(tokens)
+            context.positions.zero_()
+        # The capture's warmup forward runs every layer on these ids, and the
+        # recording runs the regions on them: the embedding, the PLE's n-gram
+        # hash and its convolution window all read them. The buffer holds
+        # whatever the last forward left there (a profiling run's, a live
+        # step's), so zero, a legal id for each table, keeps what the bucket
+        # records on independent of that.
+        runner.forward_vars["input_ids"].gpu[:tokens].zero_()
+        attn_metadata.gdn_metadata = None
+        attn_metadata.qsa_metadata = None
+        attn_metadata.ple_metadata = None
+        return attn_metadata, context
 
     def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
         # Published with either phase's attention metadata.
