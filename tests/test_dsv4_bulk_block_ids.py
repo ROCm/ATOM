@@ -154,14 +154,15 @@ def test_one_upload_preserves_group_order_and_kernel_arguments(
 ):
     # The same block may occur in different groups. Within a group, chunk order
     # and block order are the byte-layout contract, including a shorter tail.
+    # The third group starts on a 16-byte boundary: one never-read 0 pads it.
     owner = _prepare(contract, [[[6, 4], [2]], [], [[4], [0]]])
-    assert contract.uploads == [(6, 4, 2, 4, 0)]
+    assert contract.uploads == [(6, 4, 2, 0, 4, 0)]
     assert owner.group_count == 3
     assert owner.upload_count == 1
     payload = _buffer(12)
     for index in range(owner.group_count):
         getattr(contract.codec, method)(payload, owner, index, stream=contract.stream)
-    assert contract.uploads == [(6, 4, 2, 4, 0)]
+    assert contract.uploads == [(6, 4, 2, 0, 4, 0)]
     assert [call[0] for call in contract.launches] == [direction, direction]
     assert [call[1] for call in contract.launches] == [(3, 1), (2, 1)]
     assert [call[2][1].tolist() for call in contract.launches] == [[6, 4, 2], [4, 0]]
@@ -181,6 +182,37 @@ def test_one_upload_preserves_group_order_and_kernel_arguments(
         )
     with pytest.raises(FrozenInstanceError):
         owner._device_ids = None
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        # A load's window cut into runs of slots, one group a run: odd lengths.
+        [[[7]], [[3], [5], [1]], [[0], [2]], [[6]]],
+        [[[7], [3], [5]], [], [[1]], [[0], [2], [4]], [[6]]],
+    ],
+)
+def test_every_groups_ids_start_on_a_16_byte_boundary(contract, groups):
+    """Triton specializes a launch on its pointers' 16-byte alignment: every
+    group's IDs start where the first group's do, modulo 16 bytes, so no group
+    builds another kernel variant; each launch still reads exactly its IDs."""
+    owner = _prepare(contract, groups)
+    assert owner.upload_count == 1
+    for index in range(owner.group_count):
+        contract.codec.chunk_major_device_buffer_to_gpu_prepared(
+            _buffer(16), owner, index, stream=contract.stream
+        )
+    expected = [[block for chunk in group for block in chunk] for group in groups]
+    launched = [call[2][1] for call in contract.launches]
+    assert [ids.tolist() for ids in launched] == [ids for ids in expected if ids]
+    base = owner._device_ids.data_ptr()
+    assert base % 16 == 0
+    assert all((ids.data_ptr() - base) % 16 == 0 for ids in launched)
+    # Nothing past the IDs of its own group, and no group padded in front.
+    assert [grid for _, grid, _, _ in contract.launches] == [
+        (len(ids), 1) for ids in expected if ids
+    ]
+    assert launched[0].data_ptr() == base
 
 
 @pytest.mark.parametrize("groups", [[], [[], []]])

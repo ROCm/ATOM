@@ -158,6 +158,8 @@ class TransferSlotPool:
         self._exhausted: set[str] = set()
         self._cond = threading.Condition()
         self._closed = False
+        # Bumped by every release and quarantine; see `wait_for_release`.
+        self._releases = 0
 
     def holding(self) -> threading.Condition:
         """The pool's lock, re-entrant: no slot is acquired while it is held."""
@@ -179,6 +181,12 @@ class TransferSlotPool:
         region = self._region(region)
         with self._cond:
             return self._quarantined[region]
+
+    def free_count(self, region: str) -> int:
+        """Slots of the region free right now: a snapshot (stats and tests)."""
+        region = self._region(region)
+        with self._cond:
+            return len(self._free[region])
 
     def window(self, region: str, n_threads: int) -> int:
         """Slots one of ``n_threads`` threads may hold at once in ``region``.
@@ -259,6 +267,59 @@ class TransferSlotPool:
                 slot.leased = True
             return slots
 
+    def try_acquire(
+        self, region: str, n: int, *, run_only: bool = False
+    ) -> list[Slot] | None:
+        """``acquire`` without the wait: None unless ``n`` slots are free now,
+        and with ``run_only`` unless ``n`` consecutive ones are. For a caller
+        whose own leases (the deferred unpack's) are what it waits for, so it
+        returns them itself between tries (`wait_for_release`).
+
+        Raises as ``acquire`` does.
+        """
+        region = self._region(region)
+        n = int(n)
+        if n <= 0 or n > self._capacity[region]:
+            raise ValueError(
+                f"cannot acquire {n} slots of the {self._capacity[region]}-slot "
+                f"{region} region"
+            )
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("the transfer pool is closed")
+            quarantined = self._quarantined[region]
+            usable = self._capacity[region] - quarantined
+            if n > usable:
+                raise SlotPoolExhausted(
+                    f"the {region} region has {usable} usable slots of "
+                    f"{self._capacity[region]} ({quarantined} quarantined); "
+                    f"{n} requested"
+                )
+            if len(self._free[region]) < n:
+                return None
+            slots = self._take_locked(region, n, run_only=run_only)
+            if slots is None:
+                return None
+            for slot in slots:
+                slot.leased = True
+            return slots
+
+    @property
+    def releases(self) -> int:
+        """Releases and quarantines so far: a mark for `wait_for_release`."""
+        with self._cond:
+            return self._releases
+
+    def wait_for_release(self, timeout: float, since: int | None = None) -> bool:
+        """Wait at most ``timeout`` seconds for a release or quarantine after
+        mark ``since`` (``releases``; now if None); True if one came (or the
+        pool closed)."""
+        with self._cond:
+            releases = self._releases if since is None else since
+            return self._cond.wait_for(
+                lambda: self._releases != releases or self._closed, timeout
+            )
+
     def contiguous_view(self, slots: list[Slot]) -> torch.Tensor | None:
         """``slots`` as one chunk-major buffer, or None when they are not one.
 
@@ -285,16 +346,32 @@ class TransferSlotPool:
             ):
                 return None
         for previous, slot in pairwise(slots):
-            if (
-                slot.region != first.region
-                or slot.index != previous.index + 1
-                or slot.ptr != previous.ptr + self.slot_stride
-            ):
+            if not self._follows(previous, slot):
                 return None
         offset = first.ptr - self.base_ptr
         return self._buffer[
             offset : offset + (len(slots) - 1) * self.slot_stride + self.chunk_bytes
         ]
+
+    def runs(self, slots: list[Slot]) -> list[list[Slot]]:
+        """``slots`` in their order, cut wherever a slot does not follow the one
+        before it: the fewest pieces ``strided_view`` takes whole. A load
+        unpacks a window of scattered slots in place a piece at a time."""
+        pieces: list[list[Slot]] = []
+        for slot in slots:
+            if pieces and self._follows(pieces[-1][-1], slot):
+                pieces[-1].append(slot)
+            else:
+                pieces.append([slot])
+        return pieces
+
+    def _follows(self, previous: Slot, slot: Slot) -> bool:
+        """Whether ``slot`` lies right after ``previous`` in one region."""
+        return (
+            slot.region == previous.region
+            and slot.index == previous.index + 1
+            and slot.ptr == previous.ptr + self.slot_stride
+        )
 
     def release(self, slots: list[Slot]) -> None:
         """Return slots no GPU or store access can still touch."""
@@ -305,6 +382,7 @@ class TransferSlotPool:
                 self._require_leased(slot)
                 slot.leased = False
                 self._free[slot.region].append(slot)
+            self._releases += 1
             self._cond.notify_all()
 
     def quarantine(
@@ -335,6 +413,7 @@ class TransferSlotPool:
                 and region not in self._exhausted
             ]
             self._exhausted.update(exhausted)
+            self._releases += 1
             self._cond.notify_all()
         logger.warning(
             "%s: quarantined %d transfer slot(s) for good "
@@ -400,20 +479,24 @@ class TransferSlotPool:
             raise ValueError(f"unknown transfer pool region {region!r}")
         return region
 
-    def _take_locked(self, region: str, n: int, *, one_run: bool = False) -> list[Slot]:
+    def _take_locked(
+        self, region: str, n: int, *, one_run: bool = False, run_only: bool = False
+    ) -> list[Slot] | None:
         """``n`` free slots of ``region`` in index order, one run if there is one.
 
         The lowest run of ``n`` consecutive slots, so a window is one buffer:
         ``contiguous_view`` when slots are unpadded, or ``strided_view`` (the
         run including inter-slot padding) for a codec that restores padded
         slots in place. Only a region that quarantine or other windows have
-        broken up hands out scattered slots, and those go through the staging
-        copy instead. With ``one_run`` it hands out the longest free run
-        instead, fewer than ``n`` slots.
+        broken up hands out scattered slots: a load unpacks them in place a
+        run at a time (``runs``) where its codec can, a save stages them. With
+        ``one_run`` it hands out the longest free run instead, fewer than
+        ``n`` slots (``acquire_run``); with ``run_only`` it hands out none
+        (None).
         """
         free = self._free[region]
         ordered = sorted(free, key=lambda slot: slot.index)
-        chosen = ordered[:n]
+        chosen = None if run_only else ordered[:n]
         longest: list[Slot] = []
         run_start = 0
         for position in range(1, len(ordered) + 1):
@@ -430,6 +513,8 @@ class TransferSlotPool:
         else:
             if one_run:
                 chosen = longest
+        if chosen is None:
+            return None
         taken = {slot.index for slot in chosen}
         self._free[region] = deque(slot for slot in free if slot.index not in taken)
         return chosen
