@@ -40,12 +40,15 @@ _BREAK = {
     ),
     # Gluon imports but lacks a name the modules read at load: AttributeError.
     "no_cdna4": (
-        "from triton.experimental.gluon.language import amd\n" "del amd.cdna4\n"
+        "from triton.experimental.gluon.language import amd\n"
+        "if hasattr(amd, 'cdna4'):\n"
+        "    del amd.cdna4\n"
     ),
     # The modules import, but Gluon's CDNA4 API is older (GLUON_RUNTIME_OK False).
     "no_buffer": (
         "from triton.experimental.gluon.language.amd import cdna4\n"
-        "del cdna4.buffer\n"
+        "if hasattr(cdna4, 'buffer'):  # Triton 3.8.0+git4cff872c has none\n"
+        "    del cdna4.buffer\n"
     ),
 }
 
