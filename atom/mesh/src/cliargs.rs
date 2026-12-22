@@ -368,7 +368,8 @@ pub struct CliArgs {
     pub prefill_policy: Option<String>,
 
     /// Specific policy for decode nodes in PD mode; dp_session pins a session to one
-    /// rank of a DP-attention decode (with --dp-aware) while the rank has room
+    /// rank of a DP-attention decode (with --dp-aware) while the rank has room (its
+    /// KV bound, max_pool_tokens, counts only on the gRPC P/D pipeline)
     #[arg(
         long,
         value_parser = ["random", "round_robin", "dp_sticky", "dp_session", "cache_aware", "power_of_two", "prefix_hash", "agentic"],

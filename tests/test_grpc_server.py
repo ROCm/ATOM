@@ -771,6 +771,21 @@ def test_server_info_offers_no_packed_int_lists_when_they_are_off(serve, monkeyp
     assert json.loads(info.server_info_json)["packed_int_lists"] is False
 
 
+
+def test_server_info_body_carries_each_ranks_capacity(monkeypatch):
+    """A router's dp_session bounds each DP rank by these."""
+    cfg = SimpleNamespace(
+        tensor_parallel_size=1,
+        max_num_seqs=24,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+    )
+    pool = SimpleNamespace(max_pool_tokens=2_684_096)
+    engine = SimpleNamespace(config=cfg, core_mgr=pool)
+    monkeypatch.setattr(api_server, "engine", engine)
+    body = api_server.server_info_body()
+    assert (body["max_num_seqs"], body["max_pool_tokens"]) == (24, 2_684_096)
+
+
 def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
     """Runs `request`'s Generate, `act`s once `until` holds, and expects the call
     to end with `ending`; its context."""
