@@ -145,6 +145,16 @@ _QSA_INDEXERS_BUT_3 = _NO_INDEXER + [
     if kind == "full_attention" and layer != 3
 ]
 _NO_SHARED = [p for p in _EXCLUDE if p != "*mlp.shared_expert*"]
+# every layer's routed experts excluded by module name but layer 5's, excluded only through one expert's child
+_EXPERTS_BUT_5_BY_CHILD = (
+    [p for p in _EXCLUDE if p != "*mlp.experts*"]
+    + [
+        f"model.language_model.layers.{layer}.mlp.experts"
+        for layer in range(len(mono_config.LAYER_TYPES))
+        if layer != 5
+    ]
+    + ["model.language_model.layers.5.mlp.experts.0.gate_proj"]
+)
 _NO_MTP = [p for p in _EXCLUDE if p != "mtp.*"] + [
     "mtp.layers.0.mlp*",
     "mtp.layers.0.self_attn.o_proj",
@@ -202,6 +212,9 @@ _NO_MTP = [p for p in _EXCLUDE if p != "mtp.*"] + [
             "exclude": _MTP_BUT_INDEXER
             + ["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"]
         },
+        # one layer's experts excluded online only through a child: FusedMoE asks its online policy without
+        # ``check_children``, so Native re-quantizes layer 5's experts PTPC
+        {"exclude": _EXPERTS_BUT_5_BY_CHILD},
         # one layer's routed experts stored BF16, not 128 x 128 block FP8 (the programs read block-FP8 experts)
         {"stored_bf16": ["model.language_model.layers.5.mlp.experts"]},
     ],
@@ -241,6 +254,15 @@ def test_ordered_rules_resolve_as_native_resolves_them(remap):
 @pytest.mark.parametrize("remap", [False, True])
 def test_indexers_excluded_by_module_name_are_served(remap):
     exclude = _QSA_INDEXERS_BUT_3 + [_INDEXER_3]
+    assert _family(_fp8_quant(exclude=exclude, remap=remap)) == families.FP8BLOCK
+
+
+@pytest.mark.parametrize("remap", [False, True])
+def test_experts_excluded_online_by_module_name_are_served(remap):
+    # the refused case's list with layer 5's experts named as the module FusedMoE asks under
+    exclude = _EXPERTS_BUT_5_BY_CHILD[:-1] + [
+        "model.language_model.layers.5.mlp.experts"
+    ]
     assert _family(_fp8_quant(exclude=exclude, remap=remap)) == families.FP8BLOCK
 
 

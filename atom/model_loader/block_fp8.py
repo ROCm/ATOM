@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Block-FP8 weights dequantized at load time, in torch only (no aiter / Triton import): usable where a model keeps a
 block-FP8 checkpoint tensor as BF16, and in the CPU test lane."""
 

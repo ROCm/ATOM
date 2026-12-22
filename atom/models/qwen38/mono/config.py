@@ -267,15 +267,11 @@ def _fp8_block(atom_config) -> bool:
         ):
             return False
         kept = want == "No"
-        # asked as the module Native builds for it asks: the routed experts' FusedMoE container counts an exclusion
-        # naming one of its children (``check_children=True``), a linear only one naming itself or a parent
-        container = name.endswith(".mlp.experts")
+        # the online policy asked as Native's modules ask it, without ``check_children``: a linear
+        # (``online_quantize_weight``) and the routed experts' FusedMoE (``_online_quant``) alike count only an exclusion
+        # naming the module itself or a parent (the experts' source lookup above counts children; this one does not)
         kinds = {
-            kind(
-                quant.get_layer_quant_config(
-                    a, use_online_quant=True, check_children=container
-                )
-            )
+            kind(quant.get_layer_quant_config(a, use_online_quant=True))
             for a in _native_names(name, built=kept)
         }
         # Native keeps the module it builds (a fused one asks under its own name only) at source precision; a
