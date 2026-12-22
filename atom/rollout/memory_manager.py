@@ -2,10 +2,10 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
-import os
 
 import torch
 
+from atom.process_env import expandable_segments
 from atom.utils.forward_context import set_kv_cache_data
 from atom.utils.graph_holders import release_registered_graphs
 
@@ -37,8 +37,7 @@ def sleep_keeps_memory_resident(runner) -> bool:
     reclaim, so it is opt-in (`Config.sleep_keeps_memory_resident`) rather
     than the default for every non-eager deployment. What it buys is that
     nothing a decode graph captured moves, so nothing has to be recaptured --
-    recapture is what faults under
-    PYTORCH_CUDA_ALLOC_CONF=expandable_segments.
+    recapture is what faults under expandable segments.
 
     Both reads go through `getattr`, and `enforce_eager` defaults to True,
     i.e. to releasing: a host that defines neither gets the behaviour every
@@ -133,13 +132,13 @@ def _warn_if_recapture_will_fault(runner) -> None:
     `_recapture_cudagraphs_if_needed` only gets to speak once the recapture has
     already gone wrong, and by then it has pinned the runner to eager.
     """
-    if "expandable_segments" not in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
+    if not expandable_segments():
         return
     if getattr(getattr(runner, "config", None), "sleep_keeps_memory_resident", False):
         return
     logger.warning(
-        f"{runner.label}: released CUDA graphs for sleep with "
-        f"PYTORCH_CUDA_ALLOC_CONF=expandable_segments set. Recapture on wake "
+        f"{runner.label}: released CUDA graphs for sleep with the caching "
+        f"allocator on expandable_segments. Recapture on wake "
         f"is what faults under expandable segments; set "
         f"Config.sleep_keeps_memory_resident=True to keep the weights and the "
         f"KV pool -- and so the graphs -- valid across sleep instead."

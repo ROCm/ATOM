@@ -95,16 +95,37 @@ def _experts(atom_modules, monkeypatch, *, shared=False, mtp=False, **overrides)
 
 
 @pytest.mark.parametrize(
-    "method", ["UnquantizedFusedMoEMethod", "Mxfp4MoEMethod", "MegaMxfp4MoEMethod"]
+    "method, layout",
+    [
+        ("UnquantizedFusedMoEMethod", "none"),
+        ("UnquantizedFusedMoEMethod", "prefilled"),
+        ("Mxfp4MoEMethod", "none"),
+        ("Mxfp4MoEMethod", "prefilled"),
+        ("Mxfp4MoEMethod", "all2all"),
+        ("MegaMxfp4MoEMethod", "none"),
+        ("MegaMxfp4MoEMethod", "prefilled"),
+        ("MegaMxfp4MoEMethod", "all2all"),
+    ],
 )
 @pytest.mark.parametrize("mtp", [False, True])
-@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_v3_rounds_after_grouped_topk(
-    atom_modules, monkeypatch, method, shared, dtype, mtp
+    atom_modules, monkeypatch, method, layout, dtype, mtp
 ):
     moe = atom_modules.moe
-    layer = _experts(atom_modules, monkeypatch, shared=shared, mtp=mtp)
+    layer = _experts(atom_modules, monkeypatch, shared=layout != "none", mtp=mtp)
+    if layout == "all2all":
+        # Dispatch appends the shared expert after logical selection.
+        layer.expert_layout = moe.MoEExpertLayout.make(
+            num_routed=8,
+            num_fused_shared_experts=1,
+            num_configured_redundant=0,
+            ep_size=2,
+            use_all2all=True,
+            eplb_enabled=False,
+        )
+        assert layer.routing_folds_routed_scale
+    prefilled = layout == "prefilled"
     # The router does not need quantized expert matrices.
     if method != "UnquantizedFusedMoEMethod":
         layer.quant_method = object.__new__(getattr(moe, method))
@@ -113,7 +134,7 @@ def test_v3_rounds_after_grouped_topk(
         [[1.00390625, 1.49609375], [0.4568542, 2.0431458], [0.0, -0.0]]
     )
     ids = torch.tensor([[1, 0], [7, 6], [-1, -1]], dtype=torch.int32)
-    if shared:
+    if prefilled:
         # Prefilled shared and EP sentinel columns belong to the dispatch layout.
         weights = torch.cat((weights, torch.full((3, 2), 0.1234567)), dim=1)
         ids = torch.cat((ids, torch.tensor([[8, -1]] * 3, dtype=torch.int32)), dim=1)
@@ -130,7 +151,7 @@ def test_v3_rounds_after_grouped_topk(
     ):
         assert gating is logits and bias is layer.e_score_correction_bias
         assert (groups, selected_groups, norm, k, scale) == (2, 1, True, 2, 2.5)
-        assert valid is count and fused == int(shared)
+        assert valid is count and fused == int(prefilled)
         assert rounded is (dtype == torch.bfloat16)
         if rounded:
             weights[:, :k] = weights[:, :k].bfloat16()
@@ -140,7 +161,7 @@ def test_v3_rounds_after_grouped_topk(
     monkeypatch.setattr(
         torch.ops.aiter, "rocm_aiter_biased_grouped_topk_impl", select, raising=False
     )
-    out, selected, placed = layer._route(x, logits, may_place=not shared)
+    out, selected, placed = layer._route(x, logits, may_place=not prefilled)
     assert not placed and out is weights and selected is ids
     assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
     assert torch.equal(selected, original_ids)
