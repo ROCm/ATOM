@@ -37,8 +37,9 @@ rules is HTTP 400 before generation.
   MiniMax-M3) sees a transparent image over white where the color under its
   fully transparent pixels is gone (it has some, all zero, as most tools
   save them); otherwise it sees the image with its alpha dropped, scaled or
-  not, as its reference processor shows it. An RGB or 16-bit
-  color key is ignored, as the references ignore it. Kimi-K3 composites
+  not, as its reference processor shows it. These models ignore an RGB or
+  16-bit color key, as their references do; Kimi-K3 applies a 16-bit gray
+  one (turned to alpha before scaling), not an RGB one. Kimi-K3 composites
   transparency over its own chessboard, and its scaled images keep their
   alpha as Pillow scales it, premultiplied; for the others a transparent
   image is read as above before it is scaled.

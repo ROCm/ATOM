@@ -285,7 +285,8 @@ def test_the_format_is_read_from_the_bytes():
 
 
 def test_an_image_keeps_its_mode():
-    """Color conversion is the processor's, which may use the alpha channel."""
+    """The loader keeps the decoded mode: color conversion comes later
+    (``over_white``, or Kimi-K3's processor)."""
     [image] = _load(_image(_data_url(_encoded(mode="RGBA"))))
     assert image.mode == "RGBA"
 
