@@ -41,7 +41,7 @@ def test_every_q_sample_build_has_its_own_symbol():
 
 
 def test_every_across_ranks_build_has_its_own_symbol():
-    builds = list(itertools.product(FLAGS, PLANE_KEYS, TP_SIZES))
+    builds = list(itertools.product(FLAGS, PLANE_KEYS, TP_SIZES, (0, 8)))
     symbols = {across_ranks_symbol(*build) for build in builds}
     assert len(symbols) == len(builds)
 
