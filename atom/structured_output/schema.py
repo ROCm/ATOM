@@ -146,11 +146,13 @@ def recursion_budget():
     return [_RECURSION_BUDGET]
 
 
-def local_ref_path(ref) -> list[str] | None:
+def ref_segments(ref) -> list[str] | None:
     """The segments a local ``$ref`` (``#`` or ``#/a/b``) names from the root,
     or None for any other ref (an ``$anchor``, another document). RFC 6901
     section 6: the fragment is percent-decoded before it is read as a
-    pointer, so `#%2F$defs%2FN` is `#/$defs/N`."""
+    pointer, so `#%2F$defs%2FN` is `#/$defs/N`. The one ref parse: the
+    recursion check, the canonical copy and both tool grammars read refs by
+    it."""
     if not isinstance(ref, str) or not ref.startswith("#"):
         return None
     pointer = unquote(ref[1:])
@@ -163,18 +165,33 @@ def local_ref_path(ref) -> list[str] | None:
     ]
 
 
-def _pointer(ref, root):
-    """What a local ``$ref`` (``#`` or ``#/a/b``) names in ``root``, or None."""
-    if isinstance(ref, str) and len(ref) > 4096:
-        return None  # shortcut: a longer ref reads as unresolved, so as ending
-    path = local_ref_path(ref)
-    if path is None:
-        return None  # an $anchor: unresolved, so read as ending
+def index_key(part: str) -> str:
+    """A ref segment as an array index is read: one spelled `01` or `+1` is
+    index 1, as llguidance reads it (`node_at` and the canonical copy's trie
+    both key by this; a name so spelled shares the trie entry, which only
+    keeps a collapse from happening). Any other segment is itself."""
+    if re.fullmatch(r"\+?[0-9]+", part):  # no int(): it refuses 4,301 digits
+        return part.lstrip("+").lstrip("0") or "0"
+    return part
+
+
+def node_at(path: list[str], root, lists: bool = True):
+    """The node ``path`` (`ref_segments`) names from ``root``, or None. Across
+    arrays too where ``lists``, an index read by `index_key`: what both
+    llguidance and `referencing` read, read alike; `-1` or `1_0`, which only
+    `referencing` reads, names nothing here."""
     node = root
     for part in path:
-        if not isinstance(node, dict) or part not in node:
-            return None  # into a list too: unresolved, so read as ending
-        node = node[part]
+        key = index_key(part)
+        if isinstance(node, list):
+            index = lists and key.isascii() and key.isdigit()
+            if not index or len(key) > len(str(len(node))) or int(key) >= len(node):
+                return None
+            node = node[int(key)]
+        elif isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return None
     return node
 
 
@@ -242,7 +259,10 @@ def _unending_recursion(schema, budget):
                 if isinstance(value, list):
                     pending += value
             elif key == "$ref" and isinstance(value, str) and value not in targets:
-                targets[value] = _pointer(value, schema)
+                # shortcut: a ref past 4 KiB, to an $anchor or through an array
+                # index reads as ending (unresolved), as before.
+                path = ref_segments(value) if len(value) <= 4096 else None
+                targets[value] = None if path is None else node_at(path, schema, False)
                 pending.append(targets[value])
     if not targets:
         return None
@@ -372,8 +392,8 @@ def canonical_tool_parameters(schema):
         elif isinstance(node, dict):
             # Every local ref, of any length or spelling, as the grammar follows it.
             at = pointed
-            for part in local_ref_path(node.get("$ref")) or ():
-                at = at.setdefault(_index_key(part), {})
+            for part in ref_segments(node.get("$ref")) or ():
+                at = at.setdefault(index_key(part), {})
             stack.extend(node.values())
     return _canonical(schema, pointed, collapse=True, root=True)
 
@@ -448,17 +468,8 @@ def _canonical(schema, at: dict | None, collapse: bool, root: bool = False):
 def _trie_at(at: dict | None, *keys: str) -> dict | None:
     """The refs' trie ``keys`` below ``at``, or None where no ref reaches."""
     for key in keys:
-        at = at.get(_index_key(key)) if at else None
+        at = at.get(index_key(key)) if at else None
     return at or None
-
-
-def _index_key(part: str) -> str:
-    """A ref segment as the trie keys it: an index spelled `01` or `+1` is
-    index 1, as the grammar compiler reads it (a key so spelled shares its
-    entry, which only keeps a collapse from happening)."""
-    if re.fullmatch(r"\+?[0-9]+", part):  # no int(): it refuses 4,301 digits
-        return part.lstrip("+").lstrip("0") or "0"
-    return part
 
 
 def _pattern(validator, pattern, instance, schema):

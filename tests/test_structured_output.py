@@ -1043,7 +1043,7 @@ def test_a_ref_into_a_literal_carries_what_its_target_refers_to(controller, targ
 
 
 def test_a_pointer_crosses_arrays_by_their_indices_only():
-    from atom.structured_output.dsml_grammar import node_at
+    from atom.structured_output.schema import node_at
 
     root = {"a": [{"b": 1}, {"b": 2}]}
     assert node_at(["a", "1", "b"], root) == 2

@@ -1157,6 +1157,11 @@ _ENDING = {
         },
     },
     "ref_into_a_list": {"allOf": [{}], "properties": {"a": {"$ref": "#/allOf/²"}}},
+    # Through an array index the check does not follow a ref: it reads as ending.
+    "ref_through_an_index": {
+        **_obj(["n"], n={"$ref": "#/$defs/L/anyOf/0"}),
+        "$defs": {"Loop": _LOOP, "L": {"anyOf": [_LOOP]}},
+    },
     "false_property": {
         **_obj(["a", "b"], a=_ref("A"), b=False),
         "$defs": {"A": _STR},
@@ -1332,6 +1337,13 @@ class TestToolParametersWithUnendingRecursion:
             {"type": "array", "minItems": "1", "items": _ref("A")},
             {"type": [{}], "required": ["n"], "properties": {"n": _ref("A")}},
             {"type": "object", "required": [["n"]], "properties": {"n": _ref("A")}},
+            # A map, a list or a schema keyword in another shape.
+            {"properties": ["x"]},
+            {"allOf": None},
+            {"anyOf": {"a": _ref("A")}},
+            {"$defs": [_ref("A")]},
+            {"items": [_ref("A")]},
+            {"required": {"n": 1}, "properties": {"n": _ref("A")}},
         ],
     )
     def test_a_malformed_schema_is_never_a_server_error(self, malformed):

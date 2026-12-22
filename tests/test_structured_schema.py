@@ -671,7 +671,7 @@ def test_canonical_tool_parameters_reads_a_long_ref_once():
 
 
 def test_canonical_tool_parameters_reads_a_percent_encoded_ref():
-    # `#%2F$defs%2FL%2FanyOf%2F0` is `#/$defs/L/anyOf/0`, as `_pointer` reads it.
+    # `#%2F$defs%2FL%2FanyOf%2F0` is `#/$defs/L/anyOf/0`, as `ref_segments` reads it.
     schema = {
         "properties": {"v": {"$ref": "#%2F$defs%2FL%2FanyOf%2F0"}},
         "$defs": {"L": {"anyOf": [{"type": "integer"}]}},

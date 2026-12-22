@@ -22,9 +22,8 @@ import json
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import unquote
 
-from .schema import canonical_defs
+from .schema import canonical_defs, node_at, ref_segments
 
 q = json.dumps
 
@@ -344,36 +343,6 @@ def _raw_alternative(schema: Any, defs: dict) -> str | list[str] | None:
             return "any"
         values += _string_values(branch) or []
     return list(dict.fromkeys(values)) or None
-
-
-def ref_segments(ref: str) -> list[str]:
-    """The JSON Pointer of a local ``#/a/b`` ref, percent-decoded before it is
-    split, as a URI fragment is (`Scalar%2FanyOf` is a path into `Scalar`)."""
-    return [
-        part.replace("~1", "/").replace("~0", "~")
-        for part in unquote(ref[2:]).split("/")
-    ]
-
-
-def node_at(path: list[str], root: Any) -> Any:
-    """The node ``path`` (`ref_segments`) names from ``root``, across arrays
-    too, or None. An index is read as llguidance reads it (an optional `+`,
-    then ASCII digits, leading zeros allowed): what both it and `referencing`
-    read, read alike; `-1` or `1_0`, which only `referencing` reads, names
-    nothing here."""
-    node = root
-    for part in path:
-        digits = part.lstrip("+").lstrip("0") or "0"  # no int(): it caps digits
-        index = re.fullmatch(r"\+?[0-9]+", part) is not None
-        if isinstance(node, list) and index and len(digits) <= len(str(len(node))):
-            if int(digits) >= len(node):
-                return None
-            node = node[int(digits)]
-        elif isinstance(node, dict) and part in node:
-            node = node[part]
-        else:
-            return None
-    return node
 
 
 def reached_defs(

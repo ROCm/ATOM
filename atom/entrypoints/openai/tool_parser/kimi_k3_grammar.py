@@ -39,11 +39,9 @@ from atom.structured_output.dsml_grammar import (
     _LITERALS,
     _MIN_GRAMMAR_CHARS,
     _NAME_MAPS,
-    node_at,
     reached_defs,
-    ref_segments,
 )
-from atom.structured_output.schema import UnsupportedSchema
+from atom.structured_output.schema import UnsupportedSchema, node_at, ref_segments
 
 # The XTML `type` attribute values (`_xtml_type` in encoding_k3.py).
 XTML_TYPES = ("string", "number", "boolean", "null", "array", "object")
