@@ -40,18 +40,31 @@ from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
     qsa_gfx1250_supports,
     qsa_sparse_paged_gqa_gfx1250,
 )
-from atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 import (
-    gluon_qsa_supports,
-    qsa_gluon_paged_gqa_gfx950,
-)
-from atom.model_ops.qwen4_exp.ops.qsa_indexer_gluon_gfx950 import (
-    GLUON_INDEXER_MIN_COLUMNS,
-    gluon_indexer_supports,
-    qsa_gluon_block_topk_gfx950,
-    qsa_gluon_select_groups_gfx950,
-)
 from atom.model_ops.qwen4_exp.ops.qsa_split_k import reduce_split_k, split_k_buffers
 from atom.utils import envs
+
+try:  # gfx950 Gluon kernels; a Triton without their Gluon API keeps Triton.
+    from atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 import (
+        gluon_qsa_supports,
+        qsa_gluon_paged_gqa_gfx950,
+    )
+    from atom.model_ops.qwen4_exp.ops.qsa_indexer_gluon_gfx950 import (
+        GLUON_INDEXER_MIN_COLUMNS,
+        gluon_indexer_supports,
+        qsa_gluon_block_topk_gfx950,
+        qsa_gluon_select_groups_gfx950,
+    )
+except (ImportError, AttributeError):
+    GLUON_INDEXER_MIN_COLUMNS = 0
+    qsa_gluon_paged_gqa_gfx950 = qsa_gluon_block_topk_gfx950 = None
+    qsa_gluon_select_groups_gfx950 = None
+
+    def gluon_qsa_supports(*_args) -> bool:
+        return False
+
+    def gluon_indexer_supports(*_args) -> bool:
+        return False
+
 
 # Quantized cache rows. FP8 rows carry one FP32 scale (row amax / FP8 max), so
 # any magnitude is representable and nothing saturates. FP4 rows are MXFP4:

@@ -134,6 +134,43 @@ def test_gluon_attention_rejects_unsupported_layouts():
     assert not gluon_qsa_supports(q, k[:0], v[:0], idx, table, None, None)  # no pages
 
 
+def test_gluon_kernels_stay_off_other_archs(monkeypatch):
+    """Off gfx950 (here reported as gfx942) neither Gluon launcher runs."""
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "1")
+    monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", "1")
+    calls = []
+    for name in (
+        "qsa_gluon_paged_gqa_gfx950",
+        "qsa_gluon_select_groups_gfx950",
+        "qsa_gluon_block_topk_gfx950",
+    ):
+        monkeypatch.setattr(qsa, name, lambda *a, _n=name, **k: calls.append(_n))
+    monkeypatch.setattr(qsa, "get_gfx_runtime", lambda: "gfx942")
+    q, k, v, idx, table, token_to_req = _attn_case(8, 2, 256, 259, 0.0, (12, 1), 6)
+    qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req)
+    for rows in (4, 1):
+        case = _index_case(rows, 64, [40003, 19990], padded_rows=0)
+        qsa.qsa_select_paged_groups(*case, 2048, compress_ratio=RATIO)
+    assert calls == []
+
+
+def test_qsa_imports_without_the_gluon_modules():
+    """A Triton whose Gluon API cannot even import these modules still loads
+    qsa, with both Gluon gates closed."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys\n"
+        "for m in ('qsa_gluon_gfx950', 'qsa_indexer_gluon_gfx950'):\n"
+        "    sys.modules['atom.model_ops.qwen4_exp.ops.' + m] = None\n"
+        "from atom.model_ops.qwen4_exp.ops import qsa\n"
+        "assert not qsa.gluon_qsa_supports(*[None] * 7)\n"
+        "assert not qsa.gluon_indexer_supports(*[None] * 5)\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
 def test_gluon_gates_need_the_validated_triton_api(monkeypatch):
     """A Triton without Gluon's cdna4.buffer API keeps both Triton paths."""
     import atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 as attn_mod
