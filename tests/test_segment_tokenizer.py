@@ -829,3 +829,142 @@ def test_hashing_encoding_and_assembly_run_outside_the_lock(tok, monkeypatch):
 
 def test_verification_window_is_bounded():
     assert 0 < seg_mod._VERIFY_FIRST <= 16
+
+
+# -- long text between added tokens, cut into chunks -------------------------
+
+# Qwen2 / Qwen3's pre-tokenizer: this split, then byte-level without its own.
+_QWEN_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_CHUNK_TEXTS = {
+    "cjk": "中文 字符 混合 文本，句子 结束。日本語 の ひらがな と カタカナ 한국어 단어 ",
+    "code": "def f(x):\n    return x + 1  # add one\n\tif a and b: print('ok')\n",
+    "unicode": "Ünïcödé wörds ça va naïve café e\u0301 a\u0301b über 😀 emoji ½ ① Ⅻ ",
+    "mixed": "alpha beta 12345 don't stop  two  spaces\nhello, world! مرحبا بالعالم ",
+}
+
+
+def _chunk_tokenizer(pre):
+    """A byte-level BPE trained on the chunk texts, so merges cross the
+    letters a cut sits between."""
+    rng = random.Random(9)
+    corpus = [
+        "".join(rng.sample(list(_CHUNK_TEXTS.values()), 4)) + _text(rng, 20)
+        for _ in range(100)
+    ]
+    backend = Tokenizer(models.BPE(unk_token="[UNK]"))
+    backend.pre_tokenizer = pre
+    backend.train_from_iterator(
+        corpus,
+        trainers.BpeTrainer(
+            vocab_size=600,
+            special_tokens=["[UNK]"],
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        ),
+    )
+    backend.add_special_tokens([AddedToken(t, special=True) for t in SPECIALS])
+    return transformers.PreTrainedTokenizerFast(tokenizer_object=backend)
+
+
+_CHUNK_PRE_TOKENIZERS = {
+    "gpt2": lambda: pre_tokenizers.ByteLevel(add_prefix_space=False),
+    "qwen": lambda: pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                tokenizers.Regex(_QWEN_SPLIT), behavior="isolated", invert=False
+            ),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    ),
+}
+
+
+@pytest.fixture(scope="module", params=sorted(_CHUNK_PRE_TOKENIZERS))
+def chunk_tok(request):
+    return _chunk_tokenizer(_CHUNK_PRE_TOKENIZERS[request.param]())
+
+
+def _long(kind, n_chars, seed):
+    rng = random.Random(seed)
+    texts = list(_CHUNK_TEXTS.values()) if kind == "all" else [_CHUNK_TEXTS[kind]]
+    out = []
+    while sum(map(len, out)) < n_chars:
+        out.append(rng.choice(texts))
+        out.append(_text(rng, rng.randint(1, 6)) + " ")
+    return "".join(out)
+
+
+def test_chunk_cuts_sit_between_letters_and_n_apart():
+    text = _long("all", 20_000, 0)
+    n = 512
+    cuts = seg_mod._chunk_cuts(text, n)
+    assert len(cuts) > 10
+    for i, cut in enumerate(cuts):
+        assert text[cut] == " "
+        assert text[cut - 1].isalpha() and text[cut + 1].isalpha()
+        assert cut >= (i + 1) * n
+    pieces = seg_mod._chunked([(text, False), ("<|User|>", True)], n)
+    assert "".join(p for p, _ in pieces) == text + "<|User|>"
+    assert pieces[-1] == ("<|User|>", True)
+
+
+@pytest.mark.parametrize("kind", [*_CHUNK_TEXTS, "all"])
+@pytest.mark.parametrize("chunk_chars", [16, 512, 16384])
+def test_chunked_prompts_match_the_plain_encoder(
+    chunk_tok, monkeypatch, kind, chunk_chars
+):
+    """CJK, code, Unicode and long mixed text, cut every few characters up
+    to the default size, with the check against the plain encoder off."""
+    monkeypatch.setenv("ATOM_TOKENIZE_CHUNK_CHARS", str(chunk_chars))
+    seg = SegmentTokenizer.maybe_create(chunk_tok, 10**8)
+    assert seg is not None and seg._chunk_chars == chunk_chars
+    seg._verified = seg_mod._VERIFY_FIRST
+    for seed in range(3):
+        body = _long(kind, max(4 * chunk_chars, 3000), seed)
+        prompt = "<|begin|>" + body + "<|User|>" + body[: len(body) // 3]
+        assert len(seg_mod._chunk_cuts(body, chunk_chars)) >= 2
+        assert seg.encode(prompt) == chunk_tok.encode(prompt), (kind, seed)
+    assert seg.enabled
+
+
+def test_a_shared_long_text_is_encoded_once(chunk_tok, monkeypatch):
+    """A raw-text prompt with no added token: the next prompt sharing its
+    start encodes only its last chunks."""
+    monkeypatch.setenv("ATOM_TOKENIZE_CHUNK_CHARS", "1024")
+    seg = SegmentTokenizer.maybe_create(chunk_tok, 10**8)
+    doc = _long("all", 60_000, 1)
+    assert seg.encode(doc) == chunk_tok.encode(doc)
+    reused, fresh = seg._stats[0], seg._stats[1]
+    later = doc + _long("all", 2_000, 2)
+    assert seg.encode(later) == chunk_tok.encode(later)
+    reused, fresh = seg._stats[0] - reused, seg._stats[1] - fresh
+    assert reused > 10 * fresh
+
+
+def test_chunking_off(chunk_tok, monkeypatch):
+    monkeypatch.setenv("ATOM_TOKENIZE_CHUNK_CHARS", "0")
+    seg = SegmentTokenizer.maybe_create(chunk_tok, 10**8)
+    assert seg is not None and seg._chunk_chars == 0
+    doc = _long("all", 20_000, 3)
+    assert seg.encode(doc) == chunk_tok.encode(doc)
+
+
+def test_a_pre_tokenizer_joining_words_turns_chunking_off(monkeypatch):
+    """A piece that spans `<letter> <letter>` would differ cut there: the
+    probes see it and keep the cache, without chunks."""
+    monkeypatch.setenv("ATOM_TOKENIZE_CHUNK_CHARS", "16384")
+    pre = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                tokenizers.Regex(r"\p{L}+ \p{L}+"), behavior="isolated", invert=False
+            ),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    tok = _chunk_tokenizer(pre)
+    seg = SegmentTokenizer.maybe_create(tok, 10**8)
+    assert seg is not None and seg._chunk_chars == 0
+    doc = _long("all", 40_000, 4)
+    assert seg.encode(doc) == tok.encode(doc)

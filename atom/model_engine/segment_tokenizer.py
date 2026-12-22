@@ -12,14 +12,16 @@ in order:
    added token both share -- a turn's generation prompt is rewritten once it
    is answered, so the shared part usually ends a little before the stored
    one, and the later prompt then replaces it.
-2. Everything else, split at added tokens (`segment_split`): each text
-   segment's ids are cached by content, and missing ones are encoded in one
-   parallel batch. This also serves edits in the middle, shared system
-   prompts and tool schemas, and forks.
+2. Everything else, split at added tokens (`segment_split`), and long text
+   between two of them into chunks (`_chunked`): each piece's ids are cached
+   by content, and missing ones are encoded in one parallel batch. This also
+   serves edits in the middle, shared system prompts and tool schemas, long
+   shared documents, and forks.
 
-Both cut only at added tokens, which keeps them exact; the conditions are in
-`segment_split`. The first prompts are also compared with the plain encoder,
-and any difference turns the cache off for good.
+Both cut at added tokens, which keeps them exact; the conditions are in
+`segment_split`. Chunks are cut at a space between two letters, kept only if
+probes encode the same cut and whole. The first prompts are also compared
+with the plain encoder, and any difference turns the cache off for good.
 
 The result is still a list over the whole prompt, so a request costs time
 linear in its length (splitting the uncovered part, copying ids); what goes
@@ -31,6 +33,7 @@ splitting, encoding, comparing and assembling ids all run outside it.
 
 import hashlib
 import logging
+import re
 import sys
 import threading
 import time
@@ -41,6 +44,7 @@ import numpy as np
 from atom.model_engine.byte_lru import ByteLRU
 from atom.model_engine.prefix_block_hashes import PrefixBlockHashes, extend_block_hashes
 from atom.model_engine.segment_split import AddedTokenSplitter
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -63,6 +67,52 @@ _PREFIX_KEY_CHARS = 16_384
 _PREFIX_BUCKET = 256
 # Characters compared per step when looking for where two prompts diverge.
 _COMPARE_CHUNK = 1 << 16
+# Long text segments (between added tokens) are also cut into chunks of about
+# ATOM_TOKENIZE_CHUNK_CHARS characters, at a space between two letters. Each
+# chunk is cached by content like a segment, so a long shared text with no
+# added token in it (a raw-text prompt, a big document or tool output) is not
+# re-encoded on every request, and the missing chunks are encoded in one
+# parallel batch. Cuts sit at fixed offsets within the segment, so chunks
+# wholly inside a shared start are identical. Exact for pre-tokenizers that
+# never join "<letter>" and " <letter>" into one piece (GPT-2 / Qwen style);
+# checked on probes when the cache is built (`_chunk_probes_match`), and the
+# first prompts are still compared with the plain encoder.
+_SAFE_CUT = re.compile(r"(?<=[^\W\d_]) (?=[^\W\d_])")
+
+
+def _chunk_cuts(piece: str, n: int) -> list[int]:
+    """Cut positions (each a space with a letter on both sides) at or after
+    every multiple of `n`; a cut is the start of the next chunk."""
+    cuts = []
+    target = n
+    size = len(piece)
+    while target < size - 1:
+        m = _SAFE_CUT.search(piece, target)
+        while m is not None and not (
+            piece[m.start() - 1].isalpha() and piece[m.start() + 1].isalpha()
+        ):
+            m = _SAFE_CUT.search(piece, m.start() + 1)
+        if m is None:
+            break
+        cut = m.start()
+        cuts.append(cut)
+        target = max(target + n, cut + 1)
+    return cuts
+
+
+def _chunked(parts, n: int):
+    """`parts` with every text piece longer than `n` cut by `_chunk_cuts`."""
+    out = []
+    for piece, extracted in parts:
+        if extracted or len(piece) <= n:
+            out.append((piece, extracted))
+            continue
+        prev = 0
+        for cut in _chunk_cuts(piece, n):
+            out.append((piece[prev:cut], False))
+            prev = cut
+        out.append((piece[prev:], False))
+    return out
 
 
 class _Prefix(NamedTuple):
@@ -128,6 +178,12 @@ class SegmentTokenizer:
         if not self.enabled:
             logger.info("segment tokenizer: off (added tokens are not plain splits)")
         self._prefix_ok = self._split.prefix_cuts_stable()
+        self._chunk_chars = envs.ATOM_TOKENIZE_CHUNK_CHARS if self.enabled else 0
+        if self._chunk_chars and not self._chunk_probes_match():
+            logger.info("segment tokenizer: chunking off (probes differ)")
+            self._chunk_chars = 0
+        if self._chunk_chars:
+            logger.info("segment tokenizer: chunking at %d chars", self._chunk_chars)
         self._lock = threading.Lock()
         # Segments (key: content hash) and stored prompts (key: ("p", n))
         # share one byte budget.
@@ -156,6 +212,26 @@ class SegmentTokenizer:
             logger.warning("segment tokenizer: off", exc_info=True)
             return None
         return seg if seg.enabled else None
+
+    def _chunk_probes_match(self) -> bool:
+        """Chunked encoding equals plain encoding on a few mixed texts, cut
+        every few characters (many cuts per probe)."""
+        backend = self._split.backend
+        probes = (
+            "alpha beta gamma delta's x1 y2 don't stop  two  spaces\nnew line",
+            "Ünïcödé wörds ça va naïve café résumé e\u0301 a\u0301b über alles",
+            "中文 字符 混合 English words ひらがな テキスト 한국어 단어 مرحبا بالعالم",
+            "code: def f(x): return x+1 # comment\n\tindented line and more words",
+            "numbers 123 456 ½ ¾ ① words after numbers and Ⅻ roman numerals",
+        )
+        for text in probes:
+            for n in (3, 5, 8):
+                ids = []
+                for piece, _ in _chunked([(text, False)], n):
+                    ids.extend(backend.encode(piece, add_special_tokens=False).ids)
+                if ids != backend.encode(text, add_special_tokens=False).ids:
+                    return False
+        return True
 
     # -- public ------------------------------------------------------------
 
@@ -224,6 +300,8 @@ class SegmentTokenizer:
         start = 0 if base is None else int(base.cut_chars[k])
 
         parts = split.parts(prompt[start:])
+        if self._chunk_chars:
+            parts = _chunked(parts, self._chunk_chars)
         keys = [
             None if extracted else hashlib.blake2b(p.encode(), digest_size=16).digest()
             for p, extracted in parts

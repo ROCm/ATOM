@@ -1289,6 +1289,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # across requests (`segment_tokenizer.SegmentTokenizer`): segment ids and
     # stored prompts together, counted by the bytes they retain. 0 turns it off.
     "ATOM_TOKENIZE_CACHE_MB": lambda: int(os.getenv("ATOM_TOKENIZE_CACHE_MB", "512")),
+    # That cache also cuts text between two added tokens into chunks of about
+    # this many characters (at a space between two letters), each cached by
+    # content, so a long shared text with no added token in it is not
+    # re-encoded. Kept only if startup probes encode the same cut and whole.
+    # 0 turns chunking off.
+    "ATOM_TOKENIZE_CHUNK_CHARS": lambda: _nonnegative_int_env(
+        "ATOM_TOKENIZE_CHUNK_CHARS", 16384
+    ),
     # Keep the prompt block-hash chain (frontend prefix hashing) with each
     # tokenizer-cached prefix and extend it on the next turn instead of
     # rehashing the whole prompt. Content hashes only: KV residency is still
