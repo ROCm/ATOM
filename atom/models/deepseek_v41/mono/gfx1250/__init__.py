@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""DeepSeek V4.1 decode as one FlyDSL launch a step on gfx1250 (TP4): the 40 target layers, the DSpark draft's three
+# Copyright (c) 2026 ATOM Project Contributors
+"""DeepSeek V4.1 decode as one FlyDSL launch a step on gfx1250 (TP4 and TP8): the 40 target layers, the DSpark draft's three
 stages and the step tail in a single persistent kernel.
 
 Switched like the gfx950 mono decode: on (``ATOM_MONO_ENABLE``, default 1) on a gfx1250 device for the deployment it is
