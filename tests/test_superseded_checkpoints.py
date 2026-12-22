@@ -247,6 +247,25 @@ def test_the_filed_anchor_hash_outlives_the_free(monkeypatch, seq_factory):
     assert policy._anchor_hash[s] == anchor
 
 
+def test_a_store_filed_as_its_chunk_is_scheduled_at_the_prompt_end_is_the_anchor(
+    monkeypatch,
+):
+    """`BlockManager.checkpoint_when_scheduled` hands the policy the store's
+    position: a chunk ending at `checkpoint_end_pos` files the prompt-end
+    anchor."""
+    from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config, stateful_seq
+
+    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
+    bm = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
+    paged = bm.paged_state_checkpoints
+    monkeypatch.setattr(bm, "checkpointers_at", lambda seq, pos: [paged])
+    s = stateful_seq(list(range(1, 22)))
+    s.state_slot = 0
+    s.checkpoint_end_pos = 3 * bm.hash_block_size
+    assert bm.checkpoint_when_scheduled(s, s.checkpoint_end_pos)
+    assert paged.store.policy._anchor_hash[s] == bm.full_prompt_chain(s)[2]
+
+
 def test_the_kind_is_decided_when_the_store_is_queued():
     """A boundary store is filed as the prompt-end anchor when it is queued: a
     free that clears `checkpoint_end_pos` before the drain begins it does not
