@@ -747,6 +747,42 @@ async fn late_binding_proposes_at_plan_time_and_fixes_the_rank_at_the_decode_leg
     assert_eq!(none, None);
 }
 
+/// A planned rank gone unavailable is not offered: the binder still picks among the
+/// ranks it was given, and with no model to pick by, it keeps none.
+#[tokio::test]
+async fn a_planned_rank_no_longer_offered_still_gets_a_pick() {
+    let (policy, ranks) = (by_content(true), ranks(3, 32, 10_000_000));
+    let tokens = prompt(11, 2_000);
+    let session = headers("gone", None);
+    let mut lease = policy.decode_lease(&tokens, &ranks[0]).unwrap();
+    let binder = policy.late_binder().unwrap();
+    let offered = &ranks[1..];
+    let pick = binder
+        .rebind(
+            offered,
+            &ranks[0],
+            &tokens,
+            Some(&session),
+            Some(&mut lease),
+        )
+        .await;
+    assert!(matches!(pick, Some(0 | 1)), "{pick:?}");
+    assert_eq!(lease.rank(), Some(pick.unwrap() + 1));
+    let untrusted = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), true);
+    let mut lease = untrusted.decode_lease(&tokens, &ranks[0]).unwrap();
+    let binder = untrusted.late_binder().unwrap();
+    let none = binder
+        .rebind(
+            offered,
+            &ranks[0],
+            &tokens,
+            Some(&session),
+            Some(&mut lease),
+        )
+        .await;
+    assert_eq!(none, None);
+}
+
 #[tokio::test]
 async fn an_untrusted_late_binder_keeps_the_planned_rank_and_claims_it() {
     let policy = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), true);
