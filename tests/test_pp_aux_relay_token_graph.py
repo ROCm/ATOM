@@ -26,6 +26,7 @@ def m():
         yield types.SimpleNamespace(
             relay=load("atom.spec_decode.pp_aux_relay"),
             drafter=load("atom.spec_decode.drafter"),
+            aux_capture=load("atom.spec_decode.aux_capture"),
             utils=load("atom.models.utils"),
             runner=load("atom.model_engine.model_runner"),
             tg=load("atom.model_engine.pp_prefill_token_graphs"),
@@ -55,7 +56,10 @@ def _step(m, mode):
         is_draft=False, ubatch_token_offset=0, ubatch_token_order=None
     )
     fc = types.SimpleNamespace(context=ctx, tr_graph=mode)
-    with (mock.patch.object(m.drafter, "get_forward_context", return_value=fc),):
+    with (
+        mock.patch.object(m.drafter, "get_forward_context", return_value=fc),
+        mock.patch.object(m.aux_capture, "get_forward_context", return_value=fc),
+    ):
         yield
 
 

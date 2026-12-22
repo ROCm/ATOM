@@ -263,6 +263,7 @@ def test_the_runner_pads_an_eager_pp_prefill_to_its_recorded_bucket(monkeypatch)
                 enable_dwdp=True, enable_tbo=False, enable_tbo_decode=False
             ),
             enforce_eager=True,
+            graphs_off=True,
             pp_token_graphs=graphs,
             attn_metadata_builder=types.SimpleNamespace(
                 step_needs_eager=lambda batch: False

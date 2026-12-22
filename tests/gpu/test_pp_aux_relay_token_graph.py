@@ -19,6 +19,7 @@ import torch
 from torch import nn
 
 from atom.models.utils import PPMissingLayer
+from atom.spec_decode import aux_capture as aux_capture_mod
 from atom.spec_decode import drafter as drafter_mod
 from atom.spec_decode import pp_aux_relay as relay_mod
 from atom.utils import forward_context as fc_mod
@@ -84,6 +85,7 @@ def step():
     with (
         mock.patch.object(fc_mod, "get_forward_context", return_value=fc),
         mock.patch.object(drafter_mod, "get_forward_context", return_value=fc),
+        mock.patch.object(aux_capture_mod, "get_forward_context", return_value=fc),
     ):
         yield fc
 
