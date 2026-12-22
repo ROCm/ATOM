@@ -166,7 +166,7 @@ impl Pipeline {
             Ok(t) => t,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
-        let stream = match self.dispatch(&mut payload, &resp_ctx).await {
+        let stream = match self.dispatch(&mut payload, &resp_ctx, &components).await {
             Ok(dispatched) => dispatched,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
@@ -221,7 +221,7 @@ impl Pipeline {
                 Ok(t) => t,
                 Err(e) => return self.record_generate_err(&model_for_metric, start, e),
             };
-        let stream = match self.dispatch(&mut payload, &resp_ctx).await {
+        let stream = match self.dispatch(&mut payload, &resp_ctx, &components).await {
             Ok(dispatched) => dispatched,
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
         };
@@ -259,7 +259,7 @@ impl Pipeline {
         }
 
         let (mut payload, resp_ctx) = prepare::prepare_chat(req, headers, model_id, &components)?;
-        let stream = self.dispatch(&mut payload, &resp_ctx).await?;
+        let stream = self.dispatch(&mut payload, &resp_ctx, &components).await?;
 
         render::chat_aggregator::process_typed(stream, resp_ctx).await
     }
@@ -269,12 +269,25 @@ impl Pipeline {
         &self,
         payload: &mut GenerationPayload,
         ctx: &ResponseContext,
+        components: &AppContext,
     ) -> Result<TokenHandle, Response> {
         // The selection's cache estimate lives as long as the attempt: the dispatch reads
         // it for the cached tokens the engine will report (`route_trace::estimate`).
         let attempt = async {
             let placement = self.plan_for(payload, ctx).await?;
             let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+            // Non-streaming: held only while the rank's KV event can release it, as the first
+            // chunk comes after the whole decode.
+            if let (PlanLoads::Single(load), PlacementPlan::Single { worker, .. }, false) =
+                (&loads, &placement, ctx.original.is_streaming())
+            {
+                let charge = load.prefill_charge();
+                if !components.kv_event_monitor.as_ref().is_some_and(|monitor| {
+                    monitor.watch_prefill(worker.url(), &payload.token_ids, &charge)
+                }) {
+                    charge.release();
+                }
+            }
             self.engine
                 .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
                 .await

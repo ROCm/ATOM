@@ -12,7 +12,7 @@ use crate::{
     },
     observability::metrics::metrics_labels::WORKER_REGULAR,
     policies::LoadBalancingPolicy,
-    routers::ingress::{dp_ranked, DpRanked, IngressRouting},
+    routers::ingress::{dp_ranked, DpRanked, IngressRouting, RoutingTokens},
 };
 
 use super::{
@@ -195,6 +195,21 @@ impl EndpointRouter {
         };
         let load = WorkerLoadGuard::new(worker.clone(), Some(&request.headers))
             .with_prefill_tokens(prefill_tokens);
+        // Non-streaming: held only while the rank's KV event can release it, as the first
+        // response body comes after the whole decode.
+        let charge = load.prefill_charge();
+        if !input.stream
+            && !self
+                .app
+                .kv_event_monitor
+                .as_ref()
+                .zip(input.tokens.as_ref().and_then(RoutingTokens::engine_ids))
+                .is_some_and(|(monitor, tokens)| {
+                    monitor.watch_prefill(worker.url(), tokens, &charge)
+                })
+        {
+            charge.release();
+        }
         let address = match resolved.get(worker.url()) {
             Some(address) => *address,
             None => Self::address(worker.as_ref()).await?,

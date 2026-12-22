@@ -22,11 +22,19 @@ with no extra bonus, as in the engine's `least_tokens` DP balancer.
 | `request_token_equivalent` | `--agentic-request-token-equivalent` (512). Keep it equal to the engine's `ATOM_DP_LB_REQ_EQUIV`. |
 
 The selected worker is charged its `uncached_tokens`, released when its P/D
-prefill response completes or at a streaming response's first chunk: the first
-HTTP frame, the first ext-proc response body message, or the first gRPC engine
-chunk. A cancelled or failed request releases it when its load guard drops.
-Non-streaming single-worker requests, on every path, are not charged, so their
-prefills weigh only through `inflight_requests`. Under
+prefill response completes or at a single-worker response's first chunk: the
+first HTTP frame, the first ext-proc response body message, or the first gRPC
+engine chunk. A non-streaming single-worker request stays charged only on an
+ATOM backend (`--backend atom`), for a single prompt (not a `/v1/completions`
+prompt array or a `/generate` batch) without media whose routing tokens are its
+`input_ids`, the gRPC engine's, or encoded with the special tokens (as `agentic`,
+and `cache_aware` with `--kv-events`, encode them; `prefix_hash` alone encodes
+without them), with a full block, where the selected rank's KV events
+(`--kv-events`) are followed; it is released when the rank stores the last full
+block. Everything else, vLLM and SGLang backends included, is not
+charged, as its first chunk comes only after decoding, and its prefill weighs
+only through `inflight_requests`. A cancelled or failed request releases it
+when its load guard drops. Under
 idx2idx the planner selects decode first, so `agentic` chooses among the
 prefill workers on its rank. For a request the index can match, `agentic`
 predicts the selected worker's blocks (`on_routed`) and reports an estimated

@@ -299,6 +299,209 @@ async fn streaming_prefill_charge_is_released_at_first_response_body() {
     fixture.runtime.shutdown().await.unwrap();
 }
 
+/// Publishes ATOM's batch of `events` at rank 0, as an engine with an empty topic does.
+async fn publish(publisher: &mut zeromq::PubSocket, seq: u64, events: serde_json::Value) {
+    use zeromq::SocketSend;
+    let batch = rmpv::ext::to_value(serde_json::json!([1.0, events, 0])).unwrap();
+    let mut payload = Vec::new();
+    rmpv::encode::write_value(&mut payload, &batch).unwrap();
+    let mut message = zeromq::ZmqMessage::from(bytes::Bytes::new());
+    message.push_back(bytes::Bytes::copy_from_slice(&seq.to_be_bytes()));
+    message.push_back(payload.into());
+    publisher.send(message).await.unwrap();
+}
+
+/// A publisher of KV events at rank 0 of the fixture's worker, once the monitor follows it.
+async fn followed(fixture: &Fixture) -> zeromq::PubSocket {
+    use zeromq::Socket;
+    let mut publisher = zeromq::PubSocket::new();
+    let endpoint = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let monitor = fixture.app.kv_event_monitor.clone().unwrap();
+    let source = mesh::kv_events::KvEventSource {
+        endpoint: endpoint.to_string(),
+        block_size: 4,
+        ..Default::default()
+    };
+    monitor.attach(fixture.worker.url(), "test-model", "regular", 0, source);
+    // What is published before the subscription reaches the publisher is lost.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while monitor.sources()[0].batches == 0 {
+            let clear = serde_json::json!([{"type": "AllBlocksCleared"}]);
+            publish(&mut publisher, 0, clear).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    publisher
+}
+
+#[tokio::test]
+async fn non_streaming_prefill_is_released_by_the_kv_event_or_the_first_response_body() {
+    let fixture = Fixture::new(RouterConfig {
+        policy: mesh::config::PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 120,
+            max_tree_size: 1 << 20,
+        },
+        kv_events: true,
+        backend: mesh::config::BackendType::Atom,
+        ..Default::default()
+    })
+    .await;
+    let tokenizer: Arc<dyn mesh::tokenizer::traits::Tokenizer> =
+        Arc::new(mesh::tokenizer::MockTokenizer::new());
+    fixture
+        .app
+        .tokenizer_registry
+        .load("mock-id", "test-model", "mock", || async { Ok(tokenizer) })
+        .await
+        .unwrap();
+    let mut publisher = followed(&fixture).await;
+    // A text prompt is watched on the ids ingress encodes it to, with the special tokens.
+    let text = "Hello world test token system user assistant .";
+    let encoded = mesh::tokenizer::traits::Encoder::encode(
+        &mesh::tokenizer::MockTokenizer::new(),
+        text,
+        true,
+    )
+    .unwrap();
+    let encoded = encoded.token_ids().to_vec();
+    for (seq, (body, prompt, event)) in [
+        (
+            serde_json::json!({"input_ids": (1..=8).collect::<Vec<u32>>()}),
+            (1..=8).collect::<Vec<u32>>(),
+            false,
+        ),
+        (
+            serde_json::json!({"input_ids": (11..=18).collect::<Vec<u32>>()}),
+            (11..=18).collect(),
+            true,
+        ),
+        (serde_json::json!({"text": text}), encoded, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = body;
+        body["model"] = serde_json::json!("test-model");
+        let mut stream = fixture.open().await;
+        stream.request_headers("/generate").await;
+        stream.body(body.to_string().as_bytes(), true).await;
+        assert!(matches!(stream.recv().await, Response::RequestHeaders(_)));
+        assert!(matches!(stream.recv().await, Response::RequestBody(_)));
+        assert_eq!(fixture.worker.prefill_tokens(), 8, "{body}");
+        if event {
+            // Each block hashed as its last token.
+            let hashes: Vec<u32> = prompt.chunks(4).map(|block| block[3]).collect();
+            let stored = serde_json::json!([{"type": "BlockStored", "block_hashes": hashes,
+                "token_ids": prompt, "block_size": 4, "medium": "GPU"}]);
+            publish(&mut publisher, seq as u64, stored).await;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while fixture.worker.prefill_tokens() != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        stream.response_headers(false).await;
+        // Released by the event before the response; without it, by the first body.
+        assert_eq!(
+            fixture.worker.prefill_tokens(),
+            if event { 0 } else { 8 },
+            "{body}"
+        );
+        stream.response_body(b"{}", true).await;
+        fixture.unloaded().await;
+        assert_eq!(fixture.worker.prefill_tokens(), 0);
+    }
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+/// Without a watch to release it at the KV event, a non-streaming request is not charged,
+/// as its first response body comes only after the whole decode: with `--kv-events` off,
+/// on with the worker's rank not followed, or followed with routing tokens other than the
+/// ones the engine stores (`prefix_hash` encodes the prompt without the special tokens; the
+/// engine marks a media prompt's blocks, which the index drops), on a backend other than
+/// ATOM, or for a batch of prompts.
+#[tokio::test]
+async fn non_streaming_prefill_without_a_kv_event_watch_is_not_charged() {
+    use mesh::config::BackendType;
+    let agentic = mesh::config::PolicyConfig::Agentic {
+        request_token_equivalent: 512,
+        eviction_interval_secs: 120,
+        max_tree_size: 1 << 20,
+    };
+    let prefix_hash = mesh::config::PolicyConfig::PrefixHash {
+        prefix_token_count: 4,
+        load_factor: 1.25,
+    };
+    let input_ids =
+        serde_json::json!({"model": "test-model", "input_ids": (1..=8).collect::<Vec<u32>>()});
+    let text = serde_json::json!({"model": "test-model", "text": "Hello world test token Hello world test token"});
+    let media = serde_json::json!({"model": "test-model",
+        "input_ids": (1..=8).collect::<Vec<u32>>(), "image_data": "x.png"});
+    let prompts = serde_json::json!({"model": "test-model",
+        "prompt": ["Hello world test token", "Hello world test token"]});
+    let (atom, vllm) = (BackendType::Atom, BackendType::Vllm);
+    let generate = "/generate";
+    for (policy, kv_events, follow, backend, path, body) in [
+        (
+            agentic.clone(),
+            false,
+            false,
+            atom,
+            generate,
+            input_ids.clone(),
+        ),
+        (agentic.clone(), true, false, atom, generate, input_ids),
+        (
+            prefix_hash.clone(),
+            true,
+            true,
+            atom,
+            generate,
+            text.clone(),
+        ),
+        (prefix_hash, true, true, atom, generate, media),
+        // Only ATOM's encoding is verified; a batch's joined prompts are stored one by one.
+        (agentic.clone(), true, true, vllm, generate, text),
+        (agentic, true, true, atom, "/v1/completions", prompts),
+    ] {
+        let fixture = Fixture::new(RouterConfig {
+            policy,
+            kv_events,
+            backend,
+            ..Default::default()
+        })
+        .await;
+        let tokenizer: Arc<dyn mesh::tokenizer::traits::Tokenizer> =
+            Arc::new(mesh::tokenizer::MockTokenizer::new());
+        fixture
+            .app
+            .tokenizer_registry
+            .load("mock-id", "test-model", "mock", || async { Ok(tokenizer) })
+            .await
+            .unwrap();
+        let _publisher = match follow {
+            true => Some(followed(&fixture).await),
+            false => None,
+        };
+        let mut stream = fixture.open().await;
+        stream.request_headers(path).await;
+        stream.body(body.to_string().as_bytes(), true).await;
+        assert!(matches!(stream.recv().await, Response::RequestHeaders(_)));
+        assert!(matches!(stream.recv().await, Response::RequestBody(_)));
+        let in_flight = (fixture.worker.prefill_tokens(), fixture.worker.load());
+        assert_eq!(in_flight, (0, 1), "{kv_events} {backend:?} {body}");
+        stream.response_headers(false).await;
+        stream.response_body(b"{}", true).await;
+        fixture.unloaded().await;
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn trailers_finish_request_and_response_without_body_eos() {
     let fixture = Fixture::new(RouterConfig::default()).await;
