@@ -17,7 +17,7 @@ NEW_SHA = "d" * 64
 
 
 def dockerfiles(root):
-    paths = [root / "docker/Dockerfile", root / "docker/atom_release.dockerfile"]
+    paths = [root / "docker/Dockerfile", root / "docker/second.dockerfile"]
     paths[0].parent.mkdir()
     for path in paths:
         path.write_text(
@@ -29,6 +29,7 @@ def dockerfiles(root):
 
 
 def run_bump(root, *files, image=NEW_IMAGE, sha256=NEW_SHA):
+    files = files or ("docker/Dockerfile", "docker/second.dockerfile")
     return subprocess.run(
         [sys.executable, str(SCRIPT), "--image", image, "--sha256", sha256, *files],
         cwd=root,
@@ -73,11 +74,11 @@ def test_missing_later_file_preserves_the_first_file(tmp_path):
     assert ": pinned " not in result.stdout
 
 
-@pytest.mark.parametrize("explicit_files", [False, True], ids=["defaults", "explicit"])
-def test_valid_bump_changes_only_pins_and_is_idempotent(tmp_path, explicit_files):
+@pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
+def test_valid_bump_changes_only_pins_and_is_idempotent(tmp_path, reverse):
     paths = dockerfiles(tmp_path)
     before = [path.read_text() for path in paths]
-    files = [str(path) for path in reversed(paths)] if explicit_files else []
+    files = [str(path) for path in (reversed(paths) if reverse else paths)]
     expected = [
         text.replace(OLD_IMAGE, NEW_IMAGE).replace(OLD_SHA, NEW_SHA) for text in before
     ]

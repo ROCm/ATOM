@@ -327,12 +327,20 @@ def test_the_launches_beside_the_layers_come_from_the_config(flash_config):
     eps = float(flash_config.rms_norm_eps)
     rq = drafts + 1
     vocab = flash_config.vocab_size // deploy.tp
-    rows = lk.launch_rows(plan.max_rows, deploy.tp, vocab)
+    rows = lk.max_num_tokens_per_launch(plan.max_rows, deploy.tp, vocab)
     assert [key.rows for key in plan.lm_head_keys] == [
         s for s in range(rq, rows + 1, rq) if plan.lm_head_key(s) is not None
     ]
     assert plan.lm_head_keys and all(
-        (k.vocab, k.hidden, k.tp, k.max_rows, k.eps, k.rq, k.norm)
+        (
+            k.vocab,
+            k.hidden,
+            k.tp_size,
+            k.max_num_tokens,
+            k.eps,
+            k.num_tokens_per_req,
+            k.norm,
+        )
         == (vocab, flash_config.hidden_size, deploy.tp, rows, eps, rq, True)
         for k in plan.lm_head_keys
     )

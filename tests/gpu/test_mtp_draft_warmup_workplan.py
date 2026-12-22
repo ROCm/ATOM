@@ -186,6 +186,7 @@ def _warmup_all_sizes(warmup_draft_graphs, capture_sizes=(4, 2, 1)):
     pass_ = _AdvancingPass(var)
     proposer = object.__new__(EagleProposer)
     proposer.runner = types.SimpleNamespace(
+        capture_vote=lambda: None,
         forward_vars=var,
         capture_sizes=list(capture_sizes),
         rank=0,
@@ -193,7 +194,8 @@ def _warmup_all_sizes(warmup_draft_graphs, capture_sizes=(4, 2, 1)):
     )
     proposer.draft_graphs = (pass_,)
     proposer.config = types.SimpleNamespace(
-        parallel_config=types.SimpleNamespace(data_parallel_size=1)
+        parallel_config=types.SimpleNamespace(data_parallel_size=1),
+        enable_dwdp=False,
     )
 
     def build_context(bs):
