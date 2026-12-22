@@ -66,7 +66,7 @@ skipped after a failed prefill adds none.
 | `mesh_route_branch_total` | Counter, decisions | `pool`, `policy`, `branch` (see [Branches](#branches)) | Every selection, including one in a pool without candidates. |
 | `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
-| `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
+| `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `full`, `rank_mapping` | A `dp_sticky` or `dp_session` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers send a request, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
@@ -114,6 +114,10 @@ Defaults are the CLI defaults.
 | | `no_tokens` | The request has no tokens: no worker. | |
 | `dp_sticky` | `hit`, `new`, `inherit`, `rebind`, `expired`, `rebalance` | See [session affinity](#session-affinity). | |
 | | `no_session` | No `x-session-id` header: the least-loaded worker (in a prefill pool, the least prefill load). | |
+| `dp_session` | `hit`, `new`, `inherit`, `rebind`, `expired` | As `dp_sticky`, on DP ranks with room for the request (`max_num_seqs`, and on the gRPC P/D pipeline `max_pool_tokens`); a new session goes to the least-loaded rank with room. See [session affinity](#session-affinity). | |
+| | `full` | The session's rank has no room: the least-loaded rank with room. | |
+| | `overflow` | No other rank has room: the session stays on its rank. | |
+| | `no_session` | No session header: the least-loaded rank with room. | |
 | `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless the stores the worker reads were asked and none answered |
 | | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |
 | | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |

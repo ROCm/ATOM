@@ -771,7 +771,6 @@ def test_server_info_offers_no_packed_int_lists_when_they_are_off(serve, monkeyp
     assert json.loads(info.server_info_json)["packed_int_lists"] is False
 
 
-
 def test_server_info_body_carries_each_ranks_capacity(monkeypatch):
     """A router's dp_session bounds each DP rank by these."""
     cfg = SimpleNamespace(
