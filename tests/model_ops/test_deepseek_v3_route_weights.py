@@ -194,6 +194,7 @@ _KIMI_K2 = {
         {"architectures": ["DeepseekV32ForCausalLM"]},
         {"index_topk": 2048},
         {"architectures": None},
+        pytest.param({"mtp": True, "architectures": None}, id="mtp_null_architectures"),
         {"topk_method": "greedy"},
         {"norm_topk_prob": False},
         {"mtp": True, "model_type": "glm_moe_dsa"},
@@ -348,18 +349,23 @@ def test_mimo_keeps_its_draft_rewrite(atom_modules, model_type):
 
 
 @pytest.mark.parametrize(
-    "model_type, architecture",
+    "source",
     [
-        ("deepseek_v32", "DeepseekV32ForCausalLM"),
-        ("glm_moe_dsa", "GlmMoeDsaForCausalLM"),
-        ("deepseek_v3", "DeepseekV4ForCausalLM"),
-        ("deepseek_v3", "DeepSeekMTPModel"),
+        {"model_type": "deepseek_v32", "architectures": ["DeepseekV32ForCausalLM"]},
+        {"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]},
+        {"model_type": "deepseek_v3", "architectures": ["DeepseekV4ForCausalLM"]},
+        {"model_type": "deepseek_v3", "architectures": ["DeepSeekMTPModel"]},
+        pytest.param({"model_type": "deepseek_v3"}, id="missing_architectures"),
+        pytest.param(
+            {"model_type": "deepseek_v3", "architectures": None},
+            id="null_architectures",
+        ),
     ],
 )
-def test_unrelated_drafts_get_no_v3_source(atom_modules, model_type, architecture):
+def test_unrelated_drafts_get_no_v3_source(atom_modules, source):
     from atom.config import SpeculativeConfig
 
-    config = SimpleNamespace(model_type=model_type, architectures=[architecture])
+    config = SimpleNamespace(**source)
     config.update = vars(config).update
     SpeculativeConfig.hf_config_override(config)
     assert config.architectures == ["DeepSeekMTPModel"]
