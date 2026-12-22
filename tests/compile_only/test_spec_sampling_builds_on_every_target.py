@@ -192,6 +192,8 @@ def _across_builds(vocab_size):
     for tp_size in ACROSS_TP_SIZES:
         keys = keys_per_thread(planes.plane_ids(vocab_size // tp_size))
         yield build_across_ranks(False, keys, tp_size)
+        # a small batch's (`sample_peer_buffer.replicated_tokens`)
+        yield build_across_ranks(False, keys, tp_size, True)
 
 
 #: Each process's launchers, by the name its group leads with.

@@ -945,6 +945,7 @@ def _proposer_with_graph_bs(
         vocab_size=1024, window_size=window, supports_block_graph=True
     )
     p.runner = types.SimpleNamespace(
+        capture_vote=lambda: None,
         capture_sizes=list(_GRAPH_BS),
         attn_metadata_builder=types.SimpleNamespace(
             row_ids=torch.arange(p.config.max_num_seqs + 1, dtype=torch.int32)

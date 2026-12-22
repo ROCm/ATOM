@@ -458,8 +458,10 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
     monkeypatch, runner_module, previous_sizes
 ):
     from atom.distributed import indexer_cp
+    from atom.model_engine.recapture import RunnerRecapture
 
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner._recapture = RunnerRecapture()
     runner.device = "cpu"
     runner.config = SimpleNamespace(
         capture_sizes=[1, 2, 4],
@@ -524,8 +526,10 @@ def test_a_capture_forgets_an_earlier_primed_cache(monkeypatch, runner_module):
     """A capture that fails before priming leaves no primed cache from the
     last one for the cap a failed recapture sets again."""
     from atom.distributed import indexer_cp
+    from atom.model_engine.recapture import RunnerRecapture
 
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner._recapture = RunnerRecapture()
     runner.device, runner.config = "cpu", SimpleNamespace(max_num_seqs=1)
     runner.primed_cache_bytes = 99
     monkeypatch.setattr(runner_module.torch_reserved_cap, "lift", lambda: None)
@@ -545,9 +549,16 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     monkeypatch, runner_module, primed, diagnostics
 ):
     from atom.distributed import indexer_cp
+    from atom.model_engine.recapture import RunnerRecapture
     from atom.utils import region_graph
 
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner._recapture = RunnerRecapture()
+    runner.enforce_eager = False
+    # Simulate a prior failed recapture: a successful capture_cudagraph (e.g.
+    # rollout wake) must clear graphs_failed and restore graphs_off = False.
+    runner._recapture.graphs_failed = "prior oom"
+    runner.graphs_off = True
     runner.device, runner.rank = "cpu", 0
     runner.rank_name = "rank_0"
     runner.state_checksum = Mock()
@@ -642,6 +653,9 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner.capture_profiler = nullcontext()
 
     runner.capture_cudagraph()
+    assert runner._recapture.graphs_failed is None and runner.graphs_off is False
+    assert runner._recapture.pool_resident is True
+    assert isinstance(runner._recapture.graph_pool_bytes, int)
     runner.warmup_kv_cache.assert_called_once_with()
     # The torch cap, lifted while capturing, then set: the profiled peak, less
     # the primed cache capture left free.
