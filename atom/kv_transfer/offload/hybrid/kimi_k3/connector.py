@@ -821,7 +821,7 @@ class KimiK3StateScheduling(StateOffloadFace):
         cap = self._max_pending_saves
         return (
             not self._save_stalled
-            and (cap is None or len(self._save_inflight) < cap)
+            and (cap is None or self._saves_in_flight_count() < cap)
             and super()._may_emit_save()
         )
 
@@ -855,9 +855,12 @@ class KimiK3StateScheduling(StateOffloadFace):
         so this needs no hook inside the base class's save loop.
         """
         now = time.monotonic()
-        # A long prefill can emit many consecutive saves for the same request.
-        # Age the exact operation, not the request across completed generations.
+        # A long prefill can emit many consecutive saves for the same request,
+        # several of them in flight at once on a store keyed per chunk. Age
+        # each exact operation, not the request across completed generations.
         inflight = set(self._save_inflight.values())
+        for followers in self._save_followers.values():
+            inflight.update(followers)
         for operation in inflight - set(self._save_inflight_since):
             self._save_inflight_since[operation] = now
         for operation in set(self._save_inflight_since) - inflight:
@@ -876,15 +879,15 @@ class KimiK3StateScheduling(StateOffloadFace):
                 "kimi_k3 offload: no save completed in %.0fs (%d in flight); "
                 "releasing the blocks of requests whose save was never sent.",
                 now - oldest,
-                len(self._save_inflight),
+                self._saves_in_flight_count(),
             )
 
     def abandon_save(self, req_id) -> None:
         """Drop a reclaimed save, then recompute the stall latch.
 
         K3 ages saves off `_save_inflight` (`_refresh_save_stall`). Once the
-        base drops the inflight entry, re-run the refresh so the age index sheds
-        the abandoned sid (its `_save_inflight_since` sweep) and the stall latch
+        base drops the request's saves in flight, re-run the refresh so the age
+        index sheds them (its `_save_inflight_since` sweep) and the stall latch
         clears -- otherwise `_save_stalled` stays stuck True on a save that is
         already gone.
         """

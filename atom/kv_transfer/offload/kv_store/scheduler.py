@@ -187,6 +187,9 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
     # Workers publish one source-safe group per chunk once its GPU pack is
     # done (the block GPU connector), separately from the store terminal.
     _supports_early_block_release = True
+    # One object per chunk and rank: a request's saves go out batch by batch,
+    # each behind the forward that computed it, not one after another.
+    _overlapping_saves = True
     # How logs name the backend.
     LABEL = "KV store offload"
 
@@ -214,8 +217,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             lookup_client=lookup_client,
         )
         # Unbounded unless asked for, in the connector config or through
-        # OFFLOAD_MAX_PENDING_SAVES: one save per request is in flight at most
-        # either way.
+        # OFFLOAD_MAX_PENDING_SAVES, which counts saves, several per request.
         self._max_pending_saves = (
             max_pending_saves(kvc, envs.OFFLOAD_COPY_WORKERS)
             if max_pending_saves_configured(kvc)
@@ -282,7 +284,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         if time.monotonic() < self._saves_paused_until:
             return False
         cap = self._max_pending_saves
-        return cap is None or len(self._save_inflight) < cap
+        return cap is None or self._saves_in_flight_count() < cap
 
     def _store_finished(self, operation: SaveOperationId, *, succeeded: bool) -> None:
         if succeeded:

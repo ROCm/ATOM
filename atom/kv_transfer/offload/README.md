@@ -587,6 +587,13 @@ reverse).
 
 ### Completion protocol and failure handling
 
+- The scheduler emits one save per dispatched batch, however many of the
+  request's earlier ones are in flight (`_overlapping_saves`): each covers
+  chunks no earlier one does and completes on its own operation id, the
+  request's blocks stay deferred until its last one reports, and an abandon
+  drops them all. A save from below the newest one's end -- a retry, or a
+  range a failed load reopened -- waits until none of the request's saves is
+  in flight, so no two overlap.
 - Every save ends in exactly one store terminal per worker. A failure after
   all of its GPU reads have finished (a failed put, no usable slot, the source
   read deadline below) also reports the source quiescent and every chunk it
