@@ -16,18 +16,19 @@ HQ, HV, D = 16, 48, 128
 BF16 = torch.bfloat16
 
 
-def _inputs(lengths, seed=0, with_state=True):
+def _inputs(lengths, seed=0, with_state=True, heads=(HQ, HV)):
+    hq, hv = heads
     g = torch.Generator(device="cuda").manual_seed(seed)
     t = sum(lengths)
-    q = torch.randn(1, t, HQ, D, generator=g, device="cuda").to(BF16)
-    k = torch.randn(1, t, HQ, D, generator=g, device="cuda").to(BF16)
-    v = torch.randn(1, t, HV, D, generator=g, device="cuda").to(BF16)
+    q = torch.randn(1, t, hq, D, generator=g, device="cuda").to(BF16)
+    k = torch.randn(1, t, hq, D, generator=g, device="cuda").to(BF16)
+    v = torch.randn(1, t, hv, D, generator=g, device="cuda").to(BF16)
     gate = -torch.nn.functional.softplus(
-        torch.randn(1, t, HV, generator=g, device="cuda") - 2
+        torch.randn(1, t, hv, generator=g, device="cuda") - 2
     )
-    beta = torch.sigmoid(torch.randn(1, t, HV, generator=g, device="cuda")).to(BF16)
+    beta = torch.sigmoid(torch.randn(1, t, hv, generator=g, device="cuda")).to(BF16)
     cu = torch.tensor([0, *lengths], device="cuda").cumsum(0).to(torch.int32)
-    state = torch.randn(len(lengths), HV, D, D, generator=g, device="cuda") * 0.1
+    state = torch.randn(len(lengths), hv, D, D, generator=g, device="cuda") * 0.1
     if not with_state:
         state.zero_()
     return q, k, v, gate, beta, state, cu
@@ -104,6 +105,59 @@ def test_matches_triton_chunk_kernel(lengths, plan):
     _close(got_state, want_state, "final state")
 
 
+@pytest.mark.parametrize("heads", [(8, 24), (4, 12)], ids=["tp2", "tp4"])
+@pytest.mark.parametrize(
+    "lengths", [[1, 100, 3000], [3000, 8192, 700], [16384], [37] * 40], ids=str
+)
+def test_tp_head_counts_match_triton(lengths, heads):
+    """Qwen3.8-Flash-Next's per-rank heads at TP2 and TP4, every walk plan."""
+    from atom.model_ops.fla_ops.gdn_prefill_gluon_gfx950 import (
+        chunk_gated_delta_rule_gfx950,
+    )
+
+    q, k, v, gate, beta, state, cu = _inputs(lengths, seed=3, heads=heads)
+    want_o, want_state = _triton(q, k, v, gate, beta, state, cu)
+    got_o, got_state = chunk_gated_delta_rule_gfx950(
+        q, k, v, gate, beta, state, cu, seq_chunks=_chunks(lengths)
+    )
+    _close(got_o, want_o, "output")
+    _close(got_state, want_state, "final state")
+
+
+def test_split_walk_scratch_covers_only_the_split_sequences():
+    """One 8192-token prompt beside 63 of 128 tokens (per-sequence groups):
+    the group buffers take rows for the long prompt's groups 1.. only, so the
+    call's peak is its fixed workspace plus ~23 MiB, not groups x 64
+    sequences x 48 heads of 160 KiB (~1.9 GiB)."""
+    from atom.model_ops.fla_ops.gdn_prefill_gluon_gfx950 import (
+        chunk_gated_delta_rule_gfx950,
+    )
+
+    lengths = [8192] + [128] * 63
+    q, k, v, gate, beta, state, cu = _inputs(lengths, seed=5)
+    want_o, want_state = _triton(q, k, v, gate, beta, state, cu)
+    o = torch.empty_like(v)
+    chunk_gated_delta_rule_gfx950(
+        q, k, v, gate, beta, state, cu, seq_chunks=_chunks(lengths), o=o
+    )  # compile outside the measurement
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    got_o, got_state = chunk_gated_delta_rule_gfx950(
+        q, k, v, gate, beta, state, cu, seq_chunks=_chunks(lengths), o=o
+    )
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - before
+    t = sum(lengths)
+    # qn, kn, w, u, aqk (BF16), gcum, the final state and the chunk indices.
+    fixed = 2 * t * D * (2 * HQ + 2 * HV + 64 * HV // D) + 4 * t * HV
+    fixed += 4 * len(lengths) * HV * D * D + 8 * t
+    print(f"peak {peak / 2**20:.1f} MiB, fixed {fixed / 2**20:.1f} MiB")
+    assert peak < fixed + 48 * 2**20, (peak, fixed)
+    _close(got_o, want_o, "output")
+    _close(got_state, want_state, "final state")
+
+
 def test_zero_initial_state_and_fresh_output():
     from atom.model_ops.fla_ops.gdn_prefill_gluon_gfx950 import (
         chunk_gated_delta_rule_gfx950,
@@ -162,6 +216,11 @@ def test_supports_rejects_other_shapes():
     assert not supports(q[..., :64], k[..., :64], v)
     assert not supports(q, k, v[:, :, :40])  # 40 value heads over 16 key heads
     assert not supports(q[0], k[0], v[0])
+    # Only the per-rank head counts it is tested for (TP1, TP2, TP4).
+    assert supports(q[:, :, :8], k[:, :, :8], v[:, :, :24])
+    assert supports(q[:, :, :4], k[:, :, :4], v[:, :, :12])
+    assert not supports(q[:, :, :2], k[:, :, :2], v[:, :, :6])
+    assert not supports(q[:, :, :8], k[:, :, :8], v[:, :, :16])
 
 
 def test_dispatch_gate(monkeypatch):
@@ -187,6 +246,9 @@ def test_dispatch_gate(monkeypatch):
         assert ok(ckpt={"interior_host": [False]})  # end targets only
         assert not ok(ckpt={"interior_host": [True]})  # reads the narrowed h
         assert ok(ckpt={"interior_host": [True], "snap_idx": None})
+        # Metadata built elsewhere (no `prefill_chunk_counts` field at all).
+        bare = types.SimpleNamespace(keep_intermediate_states=False)
+        assert attention_gdn._gluon_prefill_ok(q, k, v, None, bare) is None
         assert not attention_gdn._gluon_prefill_ok(
             q.float(),
             k.float(),
@@ -201,3 +263,170 @@ def test_dispatch_gate(monkeypatch):
         assert not ok()
     finally:
         attention_gdn._gluon_prefill_target.cache_clear()
+
+
+# GatedDeltaNet.forward on a Qwen4Exp-style prefill step: two sequences, the
+# first resuming from slot 2 into slot 4, the second cold (masked initial
+# state) in slot 1; checkpoint slots follow. The convolution is a stand-in
+# returning fixed q / k / v, so the two arms differ only in the prefill kernel.
+_LENGTHS = (3000, 700)
+_READS, _WRITES, _LIVE = (2, 1), (4, 1), (True, False)
+# (row, offset, is_end): interior targets on the 64-token grid, then the ends.
+_INTERIOR = ((0, 640, 0), (0, 1920, 0), (1, 320, 0))
+_ENDS = ((0, 3000, 1), (1, 700, 1))
+_CONV_LEN = 3
+
+
+def _forward(monkeypatch, heads, mode, gluon_arm):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from atom.model_ops import attention_gdn as gdn
+    from atom.model_ops.fla_ops.index import prepare_chunk_offsets
+    from atom.model_ops.gdn_midstep_snapshots import interior_state_snapshots
+
+    hq, hv = heads
+    t = sum(_LENGTHS)
+    conv_dim = 2 * hq * D + hv * D
+    gen = torch.Generator(device="cuda").manual_seed(21)
+
+    def rnd(*shape, dtype=BF16):
+        return torch.randn(*shape, generator=gen, device="cuda").to(dtype)
+
+    q, k, v = rnd(t, hq * D), rnd(t, hq * D), rnd(t, hv * D)
+    a, b = rnd(t, hv), rnd(t, hv)
+    mixed_qkv = rnd(t, conv_dim)
+    targets = {"none": (), "end": _ENDS, "interior": _INTERIOR + _ENDS}[mode]
+    slots = 6 + len(targets)
+    pool = rnd(slots, hv, D, D, dtype=torch.float32) * 0.1
+    original = pool.clone()
+    conv_state = torch.zeros(slots, conv_dim, _CONV_LEN, dtype=BF16, device="cuda")
+
+    layer = gdn.GatedDeltaNet.__new__(gdn.GatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    for name, value in {
+        "layer_num": 0,
+        "tp_size": 1,
+        "num_k_heads": hq,
+        "num_v_heads": hv,
+        "head_k_dim": D,
+        "head_v_dim": D,
+        "key_dim": hq * D,
+        "value_dim": hv * D,
+        "A_log": torch.log(torch.linspace(1, 16, hv, device="cuda")),
+        "dt_bias": torch.zeros(hv, device="cuda", dtype=BF16),
+        "allow_aiter_flydsl": False,
+        "activation": "silu",
+        "conv1d": SimpleNamespace(
+            weight=torch.zeros(conv_dim, 1, 4, device="cuda"), bias=None
+        ),
+        "gdn_flydsl_policy": None,
+    }.items():
+        setattr(layer, name, value)
+
+    def ix(vals, dtype=torch.int32):
+        return torch.tensor(vals, dtype=dtype, device="cuda")
+
+    cu = ix([0, _LENGTHS[0], t])
+    live = ix(_LIVE, torch.bool)
+    ckpt = None
+    if targets:
+        rows = ix([r for r, _o, _e in targets])
+        offs = ix([o for _r, o, _e in targets])
+        ckpt = {
+            "rows": rows,
+            "slots": ix(list(range(6, slots))),
+            "offs": offs,
+            "is_end": ix([e for _r, _o, e in targets]),
+            "runtime": ix([_WRITES[r] for r, _o, _e in targets]),
+            "interior_host": [not e for _r, _o, e in targets],
+        }
+    chunk_offsets = prepare_chunk_offsets(cu, 64)
+    if mode == "interior":
+        ckpt["snap_idx"], ckpt["h_rows"], ckpt["num_snaps"] = interior_state_snapshots(
+            ckpt["rows"],
+            ckpt["offs"],
+            ckpt["interior_host"],
+            chunk_offsets,
+            t // 64 + len(_LENGTHS) + 1,
+            64,
+        )
+    metadata = SimpleNamespace(
+        replayssm=False,
+        has_initial_state=live,
+        no_initial_state=~live,
+        spec_query_start_loc=None,
+        non_spec_query_start_loc=cu,
+        spec_sequence_masks=None,
+        spec_token_indx=None,
+        non_spec_token_indx=None,
+        spec_state_indices_tensor=None,
+        spec_state_indices_in_tensor=None,
+        non_spec_state_indices_tensor=ix(_WRITES),
+        non_spec_state_indices_in_tensor=ix(_READS),
+        non_spec_state_indices_i64=ix(_WRITES, torch.long),
+        non_spec_state_indices_in_i64=ix(_READS, torch.long),
+        num_actual_tokens=t,
+        num_accepted_tokens=None,
+        num_prefills=len(_LENGTHS),
+        num_decodes=0,
+        ssm_checkpoints=ckpt,
+        ssm_chunk_offsets=chunk_offsets,
+        ssm_conv_state_len=_CONV_LEN,
+        keep_intermediate_states=False,
+        prefill_chunk_counts=_chunks(_LENGTHS),
+    )
+    cache = SimpleNamespace(k_cache=conv_state, v_cache=pool)
+    context = SimpleNamespace(
+        attn_metadata=SimpleNamespace(gdn_metadata=metadata),
+        kv_cache_data={"layer_0": cache},
+    )
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
+    monkeypatch.setattr(gdn, "causal_conv1d_fn", lambda *_a, **_k: (q, k, v))
+    triton_spy = Mock(wraps=gdn.chunk_gated_delta_rule)
+    monkeypatch.setattr(gdn, "chunk_gated_delta_rule", triton_spy)
+    gdn._gluon_prefill_target.cache_clear()
+    gluon = gdn._gluon_prefill_target()
+    assert gluon is not None
+    gluon_spy = Mock(wraps=gluon.chunk_gated_delta_rule_gfx950)
+    monkeypatch.setattr(gluon, "chunk_gated_delta_rule_gfx950", gluon_spy)
+    if not gluon_arm:
+        monkeypatch.setattr(gdn, "_gluon_prefill_target", lambda: None)
+    out = torch.zeros(t + 2, hv, D, dtype=BF16, device="cuda")
+    result = layer(mixed_qkv, b, a, out, "layer_0")
+    assert gluon_spy.call_count == int(gluon_arm)
+    assert triton_spy.call_count == int(not gluon_arm)
+    if gluon_arm:
+        kwargs = gluon_spy.call_args.kwargs
+        initial = gluon_spy.call_args.args[5]
+        # The cold row starts from zeros, the live one from its read slot.
+        assert not initial[1].any()
+        assert torch.equal(initial[0], original[_READS[0]])
+        snapshots = kwargs["snapshots"]
+        if mode == "interior":
+            snap_idx, starts, h_vk = snapshots
+            assert snap_idx is ckpt["snap_idx"] and starts is chunk_offsets
+            assert h_vk.shape == (len(_INTERIOR), hv, D, D)
+        else:
+            assert snapshots is None
+    assert not result[t:].any()
+    return result[:t], pool, conv_state, original
+
+
+@pytest.mark.parametrize("mode", ["none", "end", "interior"])
+@pytest.mark.parametrize("heads", [(16, 48), (8, 24)], ids=["tp1", "tp2"])
+def test_layer_forward_matches_the_triton_prefill(monkeypatch, heads, mode):
+    """The Gluon branch of `GatedDeltaNet.forward`: masked initial states, the
+    pool scatter, and the checkpoints. Interior targets read the K-last
+    snapshots through their transpose (a missing transpose fails here: K == V,
+    so only the values tell), end targets the runtime slot (`h` is then a
+    placeholder)."""
+    with monkeypatch.context() as patch:
+        want, want_pool, want_conv, original = _forward(patch, heads, mode, False)
+    got, got_pool, got_conv, _ = _forward(monkeypatch, heads, mode, True)
+    _close(got, want, "layer output")
+    for slot in (*_WRITES, *range(6, got_pool.shape[0])):
+        _close(got_pool[slot], want_pool[slot], f"pool slot {slot}")
+    for slot in (0, 2, 3, 5):
+        assert torch.equal(got_pool[slot], original[slot]), slot
+    assert torch.equal(got_conv, want_conv)

@@ -63,6 +63,8 @@ import torch
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
+from atom.model_ops.fla_ops.index import prepare_chunk_indices
+
 cdna4 = gl.amd.cdna4
 
 
@@ -804,10 +806,11 @@ def gluon_gdn_chunk_prefill_gfx950(
                 initial_state + plane, io_offsets, mask=mask, other=0.0
             ).to(gl.float32)
         else:
+            slot = _group_slots_base(
+                sequence, cu_seqlens, num_groups, chunks_per_group, BT
+            )
             state = cdna4.buffer_load(
-                group_entry
-                + (group * gl.num_programs(1)).to(gl.int64) * (V * K)
-                + plane,
+                group_entry + ((slot + group - 1) * HV + head).to(gl.int64) * (V * K),
                 offsets,
                 mask=mask,
                 other=0.0,
@@ -863,6 +866,27 @@ def _seq_groups(num_chunks, num_groups, chunks_per_group):
     return groups
 
 
+@gluon.jit
+def _group_slots_base(sequence, cu_seqlens, num_groups, chunks_per_group, BT):
+    """First row, in ``HV`` planes, of ``sequence``'s groups 1.. in the packed
+    group buffers (`_group_slots`): group ``g >= 1`` of a sequence is row
+    ``base + g - 1``. Group 0 starts from the initial state and has no row, so
+    a sequence walked in one group takes none."""
+    if chunks_per_group > 0:
+        base = sequence * 0
+        for s in range(sequence):
+            length = gl.load(cu_seqlens + s + 1) - gl.load(cu_seqlens + s)
+            base += (
+                _seq_groups(
+                    gl.cdiv(length.to(gl.int32), BT), num_groups, chunks_per_group
+                )
+                - 1
+            )
+    else:
+        base = sequence * (num_groups - 1)
+    return base
+
+
 @gluon.jit(
     launch_metadata=_prefill_launch_metadata,
     do_not_specialize=("num_groups", "chunks_per_group"),
@@ -913,9 +937,8 @@ def gluon_gdn_chunk_prefill_summary_gfx950(
         return
     chunk_lo, chunk_hi = _walk_group_chunks(num_chunks, seq_groups, group)
     offsets, mask, rows, keys = _state_rows(value0, K, V, BV, NW)
-    planes = gl.num_programs(1)
     plane = sequence_head.to(gl.int64) * (V * K)
-    group_plane = (group * planes).to(gl.int64) * (V * K) + plane
+    slot = _group_slots_base(sequence, cu_seqlens, num_groups, chunks_per_group, BT)
     if group == 0:
         # ATOM: the walk's group 0 reads the initial state itself, so it is
         # not copied into group_entry[0].
@@ -958,15 +981,17 @@ def gluon_gdn_chunk_prefill_summary_gfx950(
         False,
         False,
     )
+    # Group 0 yields group 1's entry; group g >= 1 its own B and M.
+    row = ((slot + gl.maximum(group, 1) - 1) * HV + head).to(gl.int64)
     if group == 0:
-        dest = group_entry + planes.to(gl.int64) * (V * K) + group_plane
+        dest = group_entry + row * (V * K)
     else:
-        dest = group_b + group_plane
+        dest = group_b + row * (V * K)
     cdna4.buffer_store(state, dest, offsets, mask=mask)
     if group != 0:
         cdna4.buffer_store(
             state.to(group_m.dtype.element_ty),
-            group_m + (group * planes + sequence_head).to(gl.int64) * (K * K),
+            group_m + row * (K * K),
             offsets - V * K,
             mask=(rows[:, None] >= V) & (keys[None, :] < K),
         )
@@ -1005,34 +1030,40 @@ def gluon_gdn_chunk_prefill_chain_gfx950(
     )
     value0 = gl.program_id(0) * BV
     sequence_head = gl.program_id(1)
-    planes = gl.num_programs(1)
+    sequence = sequence_head // HV
+    head = sequence_head % HV
+    begin = gl.load(cu_seqlens + sequence).to(gl.int32)
+    length = gl.load(cu_seqlens + sequence + 1).to(gl.int32) - begin
+    seq_groups = _seq_groups(gl.cdiv(length, BT), num_groups, chunks_per_group)
+    if seq_groups <= 2:
+        # Group 1's entry comes from the summary of group 0; nothing to chain.
+        return
     rows = value0 + gl.arange(0, BV, layout=gl.SliceLayout(1, layout))
     keys = gl.arange(0, K, layout=gl.SliceLayout(0, layout))
     state_offsets = rows[:, None] * K + keys[None, :]
     m_rows = gl.arange(0, K, layout=gl.SliceLayout(1, m_copy))
     m_cols = gl.arange(0, K, layout=gl.SliceLayout(0, m_copy))
     m_offsets = m_rows[:, None] * K + m_cols[None, :]
-    plane = (planes + sequence_head).to(gl.int64)
+    # Group g >= 1 is row (base + g - 1) * HV + head of the packed buffers.
+    base = _group_slots_base(sequence, cu_seqlens, num_groups, chunks_per_group, BT)
+    plane = (base * HV + head).to(gl.int64)
+    stride = HV
     state = cdna4.buffer_load(group_entry + plane * (V * K), state_offsets)
     cdna4.async_copy.buffer_load_to_shared(
         m_ring.index(0), group_m + plane * (K * K), m_offsets
     )
     cdna4.async_copy.commit_group()
     offset = cdna4.buffer_load(group_b + plane * (V * K), state_offsets)
-    sequence = sequence_head // HV
-    begin = gl.load(cu_seqlens + sequence).to(gl.int32)
-    length = gl.load(cu_seqlens + sequence + 1).to(gl.int32) - begin
-    seq_groups = _seq_groups(gl.cdiv(length, BT), num_groups, chunks_per_group)
     for group in range(1, seq_groups - 1):
         slot = (group - 1) % 2
-        plane = (group * planes + sequence_head).to(gl.int64)
+        plane = ((base + group - 1) * HV + head).to(gl.int64)
         cdna4.async_copy.wait_group(0)
         cdna4.async_copy.buffer_load_to_shared(
-            m_ring.index(1 - slot), group_m + (plane + planes) * (K * K), m_offsets
+            m_ring.index(1 - slot), group_m + (plane + stride) * (K * K), m_offsets
         )
         cdna4.async_copy.commit_group()
         next_offset = cdna4.buffer_load(
-            group_b + (plane + planes) * (V * K), state_offsets
+            group_b + (plane + stride) * (V * K), state_offsets
         )
         state = cdna4.mfma(
             gl.convert_layout(state.to(gl.bfloat16), a_op),
@@ -1040,7 +1071,7 @@ def gluon_gdn_chunk_prefill_chain_gfx950(
             offset,
         )
         cdna4.buffer_store(
-            state, group_entry + (plane + planes) * (V * K), state_offsets
+            state, group_entry + (plane + stride) * (V * K), state_offsets
         )
         offset = next_offset
     cdna4.async_copy.wait_group(0)
@@ -1346,12 +1377,16 @@ def _launch_state_walk(
         )
         walk(block, initial_state)
         return
+    # ATOM: packed per sequence (`_group_slots_base`): rows only for groups
+    # 1.. of the sequences that split, not groups x every plane (an 8192-token
+    # prompt beside 63 short ones at 48 heads would take ~1.9 GiB that way).
+    slots = summary_group_planes if cpg > 0 else planes * (groups - 1)
     group_entry = torch.empty(
-        (groups, planes, value_dim, key_dim), dtype=torch.float32, device=device
+        (slots, value_dim, key_dim), dtype=torch.float32, device=device
     )
     group_b = torch.empty_like(group_entry)
     group_m = torch.empty(
-        (groups, planes, key_dim, key_dim), dtype=torch.bfloat16, device=device
+        (slots, key_dim, key_dim), dtype=torch.bfloat16, device=device
     )
     summary_planes = summary_group_planes if cpg > 0 else planes * (groups - 1)
     summary_block = summary_blocks[1 if 2 * summary_planes <= cus else 0]
@@ -1414,8 +1449,6 @@ def chunk_gated_delta_rule_gfx950(
     ``snap_idx[j] >= 0`` into row ``snap_idx[j]`` of the K-last ``h_vk``
     ``[rows, HV, V, K]`` (``interior_state_snapshots``' plan).
     """
-    from atom.model_ops.fla_ops.index import prepare_chunk_indices
-
     if scale is None:
         scale = k.shape[-1] ** -0.5
     chunk_indices = prepare_chunk_indices(cu_seqlens, GDN_CHUNK_PREFILL_CHUNK_SIZE)
@@ -1440,9 +1473,14 @@ def chunk_gated_delta_rule_gfx950(
     return (o if o is not None else out), final
 
 
+# (key heads, value heads) per rank it is tested for: Qwen3.8-Flash-Next's
+# 16 / 48 at TP1, 8 / 24 at TP2 and 4 / 12 at TP4.
+SUPPORTED_HEADS = ((16, 48), (8, 24), (4, 12))
+
+
 def supports(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
     """Packed BF16 ``[1, T, H, 128]`` queries / keys and ``[1, T, HV, 128]``
-    values, ``HV`` a multiple of ``H``."""
+    values, ``(H, HV)`` one of `SUPPORTED_HEADS`."""
     return (
         q.ndim == 4
         and q.shape[0] == 1
@@ -1452,7 +1490,7 @@ def supports(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
         and q.dtype == k.dtype == v.dtype == torch.bfloat16
         and q.shape[-1] == GDN_CHUNK_PREFILL_KEY_DIM
         and v.shape[-1] == GDN_CHUNK_PREFILL_VALUE_DIM
-        and v.shape[2] % q.shape[2] == 0
+        and (q.shape[2], v.shape[2]) in SUPPORTED_HEADS
     )
 
 
@@ -1460,6 +1498,7 @@ __all__ = [
     "GDN_CHUNK_PREFILL_CHUNK_SIZE",
     "GDN_CHUNK_PREFILL_KEY_DIM",
     "GDN_CHUNK_PREFILL_VALUE_DIM",
+    "SUPPORTED_HEADS",
     "chunk_gated_delta_rule_gfx950",
     "launch_gluon_gdn_chunk_prefill_gfx950",
     "supports",

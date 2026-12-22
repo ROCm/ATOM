@@ -29,41 +29,46 @@ from atom.utils.forward_context import ForwardContext, get_forward_context
 
 
 @functools.cache
-def _gluon_prefill_target() -> bool:
-    """Whether prefills may take the gfx950 Gluon chunk prefill: the switch, a
-    prefill backend other than `triton`, and the arch, read once."""
+def _gluon_prefill_target():
+    """`gdn_prefill_gluon_gfx950` where prefills may take the gfx950 Gluon
+    chunk prefill (the switch, a prefill backend other than `triton`, and the
+    arch), else None; read and imported once."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     from atom.model_ops.fla_ops.gdn_flydsl import backend
 
-    return (
+    if not (
         envs.ATOM_QWEN4_EXP_GDN_PREFILL_GLUON
         and backend("prefill") != "triton"
         and get_gfx_runtime() == "gfx950"
-    )
+    ):
+        return None
+    from atom.model_ops.fla_ops import gdn_prefill_gluon_gfx950
+
+    return gdn_prefill_gluon_gfx950
 
 
-def _gluon_prefill_ok(q, k, v, ckpt, gdn_metadata) -> bool:
-    """Whether this prefill's non-spec rows take `chunk_gated_delta_rule_gfx950`.
+def _gluon_prefill_ok(q, k, v, ckpt, gdn_metadata):
+    """The Gluon module (see `_gluon_prefill_target`) where this prefill's
+    non-spec rows take its `chunk_gated_delta_rule_gfx950`, else None.
 
     Only where the metadata builder planned it (`prefill_chunk_counts`, set by
     Qwen4Exp's native prefill). The walk stores no per-chunk `h`, so a step
     that publishes every chunk-boundary state, or whose interior checkpoint
     targets read that `h` instead of planned snapshots, keeps the Triton
     kernel."""
-    if gdn_metadata.prefill_chunk_counts is None or not _gluon_prefill_target():
-        return False
-    if gdn_metadata.keep_intermediate_states:
-        return False
+    if getattr(gdn_metadata, "prefill_chunk_counts", None) is None:
+        return None
+    gluon = _gluon_prefill_target()
+    if gluon is None or gdn_metadata.keep_intermediate_states:
+        return None
     if (
         ckpt is not None
         and "snap_idx" not in ckpt
         and any(ckpt.get("interior_host", (True,)))
     ):
-        return False
-    from atom.model_ops.fla_ops.gdn_prefill_gluon_gfx950 import supports
-
-    return supports(q, k, v)
+        return None
+    return gluon if gluon.supports(q, k, v) else None
 
 
 @triton.jit
@@ -554,13 +559,11 @@ class GatedDeltaNet(nn.Module):
                     )
 
                     publish_intermediate_states(flydsl_h)
-            elif _gluon_prefill_ok(
-                query_non_spec, key_non_spec, value_non_spec, ckpt, gdn_metadata
-            ):
-                from atom.model_ops.fla_ops.gdn_prefill_gluon_gfx950 import (
-                    chunk_gated_delta_rule_gfx950,
+            elif (
+                gluon := _gluon_prefill_ok(
+                    query_non_spec, key_non_spec, value_non_spec, ckpt, gdn_metadata
                 )
-
+            ) is not None:
                 initial_state = ssm_state.index_select(
                     0, gdn_metadata.non_spec_state_indices_in_i64
                 )
@@ -585,7 +588,7 @@ class GatedDeltaNet(nn.Module):
                     gluon_h = ssm_state[:1]
                 wrote_core_attn_out = spec_sequence_masks is None
                 core_attn_out_non_spec, last_recurrent_state = (
-                    chunk_gated_delta_rule_gfx950(
+                    gluon.chunk_gated_delta_rule_gfx950(
                         query_non_spec,
                         key_non_spec,
                         value_non_spec,
