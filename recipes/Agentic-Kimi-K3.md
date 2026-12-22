@@ -105,6 +105,11 @@ Two things about the container decide whether the numbers above are
 reproducible at all. Both fail quietly rather than loudly, so they are worth
 checking before the first run.
 
+aiter must include [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)
+(`0832c584e`) or later: the KDA layer binds
+`causal_conv1d_split_qkv_triton_tile_fn` and passes `chunk_kimi_delta_attn` its
+`state_cache` / `out` keywords. An older aiter fails at model construction.
+
 ### triton must be 3.7.x
 
 ```bash
