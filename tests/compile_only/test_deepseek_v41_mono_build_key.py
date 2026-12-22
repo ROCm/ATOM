@@ -228,3 +228,25 @@ def test_a_head_task_is_one_race_tile():
     from atom.model_ops.dspark_markov_stage1 import BLOCK_V
 
     assert dh.VT == BLOCK_V
+
+
+def test_a_race_head_build_is_refused_where_it_cannot_race():
+    """A race build races one `race_sample` tile a task and sits outside DP
+    attention's layout: a shard of two VT blocks a task (DSv4.1 at TP2) and a
+    DP attention key are refused; the same keys without the race are not
+    refused for it."""
+    common = {"requests": 4, "positions": 5, "hidden": 4096, "rank_r": 256}
+    two_blocks = dict(vocab=64640, tp=2, **common)
+    dp_attention = dict(vocab=16160, tp=1, moe_tp=2, **common)
+    race_tp8 = dh.DraftHeadBuild(vocab=16160, tp=8, race=True, **common)
+    assert race_tp8.blocks == 1 and race_tp8.refusal() is None
+    key = dh.DraftHeadBuild(race=True, **two_blocks)
+    assert key.blocks == 2
+    assert (
+        key.refusal() == "race: a task one race tile (race_sample's BLOCK_V = VT ids)"
+    )
+    assert dh.DraftHeadBuild(**two_blocks).refusal() is None
+    key = dh.DraftHeadBuild(race=True, **dp_attention)
+    assert key.peer.dp_attention
+    assert key.refusal() == "race: its records' rest past every tagged region, not DP's"
+    assert dh.DraftHeadBuild(**dp_attention).refusal() is None
