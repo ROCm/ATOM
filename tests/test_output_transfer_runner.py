@@ -36,7 +36,6 @@ def isolated_topology(monkeypatch):
     # group queries would return mocks.
     monkeypatch.setattr(runner_module, "sp_is_enabled", lambda: False)
     monkeypatch.setattr(runner_module, "pcp_is_enabled", lambda: False)
-    monkeypatch.setattr(runner_module, "dcp_is_enabled", lambda: False)
     monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: 1)
 
 
@@ -53,15 +52,13 @@ def sampling_group(buffers):
 
 @pytest.mark.parametrize("verified", [False, True])
 @pytest.mark.parametrize("pcp_size", [1, 2])
-@pytest.mark.parametrize("dcp", [False, True])
 def test_postprocess_submits_prefill_or_final_broadcast_counts(
-    monkeypatch, verified, pcp_size, dcp
+    monkeypatch, verified, pcp_size
 ):
     """Packing must use the post-broadcast verdict, not stale local counts.
 
-    PCP and DCP ranks can each reach a different accept count; every rank
-    takes rank 0's (a DCP rank whose context drifts deadlocks the Mono DSA
-    indexer)."""
+    PCP ranks can each reach a different accept count; every rank takes rank
+    0's. TP ranks broadcast only the ids."""
     bs = 2
     verdict = torch.tensor([[1, 2], [4, 3], [91, 92]], dtype=torch.int32)
     broadcast_verdict = torch.tensor([[2, 1], [3, 4], [93, 94]], dtype=torch.int32)
@@ -85,10 +82,6 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
             assert src == 0
             if value is verdict:
                 return broadcast_verdict
-            if dcp and value.numel() == sampled.numel() + verdict.numel():
-                return torch.cat(
-                    (sampled.contiguous().view(-1), broadcast_verdict.view(-1))
-                )
             return value
 
         return SimpleNamespace(
@@ -108,7 +101,6 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
 
     monkeypatch.setattr(runner_module, "get_tp_group", tp_group)
     monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: pcp_size)
-    monkeypatch.setattr(runner_module, "dcp_is_enabled", lambda: dcp)
     monkeypatch.setattr(runner_module, "get_pcp_group", rank0_group)
 
     class StatusSubmitted(Exception):
@@ -125,7 +117,6 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         spec_status_queue=SimpleNamespace(send=send_status),
     )
     runner = SimpleNamespace(
-        dcp_verdict_sync=dcp,
         tokenID_processor=processor,
         sampler=mock.Mock(return_value=sampled[:, 0]),
         rejection_sampler=SimpleNamespace(
@@ -159,16 +150,16 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
             hidden_states=None,
         )
     send_status.assert_called_once()
-    # One TP broadcast per verify step: the DCP verdict sync carries the ids, so
-    # the ids-only broadcast must not run again. An all-greedy prefill has none.
+    # One TP broadcast per verify step, the ids alone; the spec status is not
+    # broadcast over TP. An all-greedy prefill has none.
     if verified:
-        ids_and_verdict = sampled.numel() + verdict.numel()
-        assert tp_broadcasts == [ids_and_verdict if dcp else sampled.numel()]
+        assert tp_broadcasts == [sampled.numel()]
     else:
         assert tp_broadcasts == []
     counts = send_status.call_args.args[0]
     if verified:
-        expected = broadcast_verdict if pcp_size > 1 or dcp else verdict
+        expected = broadcast_verdict if pcp_size > 1 else verdict
+        assert counts.data_ptr() == expected.data_ptr()
         torch.testing.assert_close(counts, expected[:2])
     else:
         torch.testing.assert_close(counts, torch.zeros((2, bs), dtype=torch.int32))
@@ -226,7 +217,6 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     rejection = runner_module.RejectionSampler()
     rejection.forward = mock.Mock(side_effect=_Reached)
     runner = SimpleNamespace(
-        dcp_verdict_sync=False,
         tokenID_processor=SimpleNamespace(zero_spec_counts=torch.zeros(8)),
         sampler=mock.Mock(side_effect=None if verified else _Reached),
         rejection_sampler=rejection,

@@ -35,9 +35,7 @@ from atom.config import (
     Config,
     set_current_atom_config,
     spec_uses_block_drafter,
-    tp_verdict_sync_needed,
 )
-from atom.distributed.dcp_utils import dcp_is_enabled
 from atom.distributed.group_agreement import agree_kv_budget, group_agree
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -281,26 +279,6 @@ def _needs_id_sync(
     (``ids_agree``: every rank of the group holds the same ids). Shared by the
     PCP and TP broadcasts so the two conditions cannot drift."""
     return not ids_agree and (is_deferred_out or has_drafter)
-
-
-def _sync_tp_verdict(group, sampled_tokens, spec_status):
-    """Broadcast one ordered verifier result: ids followed by every status row.
-
-    Keeping the result in one tensor makes it impossible to pair a rank's local
-    sampled ids with rank 0's acceptance counts. The profiler span is also the
-    per-step instrumentation for measuring this capability's synchronization
-    cost.
-    """
-    tensors = (sampled_tokens, *spec_status)
-    sizes = tuple(t.numel() for t in tensors)
-    packed = torch.cat([t.contiguous().view(-1) for t in tensors])
-    with record_function("tp_verdict_sync"):
-        packed = group.broadcast(packed, src=0)
-    fields = packed.split(sizes)
-    restored = tuple(
-        field.view_as(original) for field, original in zip(fields, tensors)
-    )
-    return restored[0], torch.stack(restored[1:])
 
 
 def _greedy_ids_agree(all_greedy: bool, spec_decode_metadata) -> bool:
@@ -1239,7 +1217,6 @@ class ModelRunner:
             self.num_spec_tokens,
         )
         self.sampler = sampler_from_config(config)
-        self.dcp_verdict_sync = False
         # Each `RequiredChannel` a batch has carried, as the kernels read it.
         self._device_channels: dict[RequiredChannel, DeviceChannel] = {}
         self.arange_np = np.arange(
@@ -1280,9 +1257,6 @@ class ModelRunner:
             # Bind both widths: schedulers consume emitted S, while the draft
             # model, collectives, and graph publications consume query rows Q.
             self.tokenID_processor.bind_drafter_widths(self.drafter)
-            self.dcp_verdict_sync = tp_verdict_sync_needed(
-                self.config.speculative_config, dcp_is_enabled()
-            )
             # NOTE: aux-hidden-state capture is armed AFTER the optional TBO wrap
             # below, so the drafter's capture hook lands on the object whose
             # forward returns the final (concatenated) output. See arm_aux_capture.
@@ -4500,7 +4474,6 @@ class ModelRunner:
                 logits, batch, spec_decode_metadata, rows=logprob_rows
             )
         constraints = TokenConstraints.apply(self, batch, logits, spec_decode_metadata)
-        tp_verdict_synced = False
         if spec_decode_metadata is None:
             # The LM head emitted one token's logits per token the step
             # FORWARDED, which a decode keeps at `running_bs` for the draft
@@ -4563,19 +4536,10 @@ class ModelRunner:
                 _draft_lossless(self),
             )
             # PCP ranks decode redundantly but not bit-identically, so their
-            # accept counts can differ: take rank 0's spec status. Separately,
-            # rank-local verdict divergence was observed on about 1% of Kimi
-            # DFlash2 steps under DCP; its numerical trigger is not established,
-            # so those TP ranks take rank 0's ids and status together
-            # (`tp_verdict_sync_needed`). Otherwise ids are synced below.
-            if hasattr(self, "drafter"):
-                if get_pcp_world_size() > 1:
-                    spec_status = get_pcp_group().broadcast(spec_status, src=0)
-                if self.dcp_verdict_sync:
-                    sampled_tokens, spec_status = _sync_tp_verdict(
-                        get_tp_group(), sampled_tokens, spec_status
-                    )
-                    tp_verdict_synced = True
+            # accept counts can differ: take rank 0's spec status. TP ranks'
+            # ids are synced below.
+            if hasattr(self, "drafter") and get_pcp_world_size() > 1:
+                spec_status = get_pcp_group().broadcast(spec_status, src=0)
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
             # Only a mixed step's verdict needs re-expressing in token indices; a
             # pure step keeps postprocess free of the mixed path entirely.
@@ -4594,9 +4558,8 @@ class ModelRunner:
             )
 
         # Drafter input must agree across TP ranks. Ids only: the spec status is
-        # taken as deterministic on TP ranks' bit-identical inputs, except under
-        # the DCP verdict sync above, which already broadcast ids and status.
-        if not tp_verdict_synced and _tp_ids_need_broadcast(
+        # taken as deterministic on TP ranks' bit-identical inputs.
+        if _tp_ids_need_broadcast(
             world_size=get_tp_group().world_size,
             is_deferred_out=self.tokenID_processor.is_deferred_out,
             has_drafter=hasattr(self, "drafter"),

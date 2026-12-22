@@ -1150,9 +1150,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
 ):
     from atom.model_ops import rejection_sampler
 
-    monkeypatch.setattr(runner_module, "dcp_is_enabled", lambda: False)
     runner = profile_runner_cls.__new__(profile_runner_cls)
-    runner.dcp_verdict_sync = False
     runner._true_vocab_size = 0
     runner._pp_ipc_rx = None
     runner._settle_outputs = None

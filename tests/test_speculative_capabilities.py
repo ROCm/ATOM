@@ -9,11 +9,7 @@ from aiter_stub import atom_under_stubs
 from dflash2_profile_fixtures import dflash2_profile_configs
 from transformers import PretrainedConfig
 
-from atom.config import (
-    SpeculativeConfig,
-    spec_uses_block_drafter,
-    tp_verdict_sync_needed,
-)
+from atom.config import SpeculativeConfig, spec_uses_block_drafter
 from atom.spec_decode.block_drafter import (
     DFLASH2_BLOCK_DRAFTER,
     DSPARK_BLOCK_DRAFTER,
@@ -64,11 +60,6 @@ def test_non_block_and_absent_profiles_are_not_block_drafters():
     assert not spec_uses_block_drafter(None)
 
 
-def test_only_dflash2_requests_tp_verdict_sync():
-    assert DFLASH2_BLOCK_DRAFTER.needs_tp_verdict_sync
-    assert not DSPARK_BLOCK_DRAFTER.needs_tp_verdict_sync
-
-
 @pytest.mark.parametrize(
     "method, profile, proposer_class",
     [
@@ -87,10 +78,3 @@ def test_real_config_registers_profile_and_proposer(method, profile, proposer_cl
         assert factory.drafter_class(
             SimpleNamespace(speculative_config=spec)
         ) is getattr(proposer, proposer_class)
-
-
-@pytest.mark.parametrize("dcp", [False, True])
-@pytest.mark.parametrize("method", ["dflash", "dspark", "mtp", "eagle3"])
-def test_only_dcp_dflash2_syncs_the_tp_verdict(method, dcp):
-    expected = dcp and method == "dflash"
-    assert tp_verdict_sync_needed(_real_spec(method), dcp) is expected
