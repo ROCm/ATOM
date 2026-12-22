@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Who projects the Qwen4Exp hidden states to logits under SGLang, on CPU.
 
 SGLang multiplies a plain ``lm_head`` itself. ``sglang_logits_head`` makes it call
