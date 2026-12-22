@@ -290,9 +290,7 @@ def test_a_plugin_bridge_hints_every_ranks_rows(runtime, monkeypatch):
     # this rank's rows, which AITER refuses. The rows table its
     # set_forward_context gathers holds every rank's rows.
     monkeypatch.setattr(mega, "is_plugin_mode", lambda: True)
-    prefill = _context(
-        4, is_prefill=True, running_tokens_across_dp=(SMALL_ROWS + 1, 7)
-    )
+    prefill = _context(4, is_prefill=True, running_tokens_across_dp=(SMALL_ROWS + 1, 7))
     runtime.run(prefill, rows=7)
     runtime.run(_context(64, running_tokens_across_dp=(64, 64)), rows=64)
     runtime.run(_context(64, running_tokens_across_dp=(3 * LARGE_CAPACITY,)), rows=1)
