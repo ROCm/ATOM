@@ -507,6 +507,13 @@ class SingleStepRunner(StepInputs):
         # launch itself) does not return, so a hung step says whether the HOST is stuck (in which call) or its kernel is (the host is then
         # past them, in the STOP wait). Two attribute writes a call; nothing else on the path.
         self._blk = (0.0, "", 0)
+        # a stop is final (``_stopsafe``): ``launch`` and ``launch_draft`` read ``_stopsafe_on`` and issue nothing once
+        # it is set. The first caller of ``_stopsafe`` (``_stopping_thread``) stops and drains; ``_stop_drained`` is set
+        # when its drain is over
+        self._stopsafe_on = False
+        self._stop_claim = threading.Lock()
+        self._stopping_thread = None
+        self._stop_drained = threading.Event()
         # ModelRunner's output D2H waits for it (its ``forward_done_event`` on a served step; marked as this runner's)
         self.verify_ready = torch.cuda.Event()
         # the stream the verdict's copies run on: ModelRunner's output D2H waits for it, not for the draft launch
@@ -764,6 +771,8 @@ class SingleStepRunner(StepInputs):
         (ModelRunner's sampled-id and status D2H on its copy stream, ``verify_outputs``' copies): queued after the draft,
         a copy stream that shares the main stream's hardware queue ran them -- and every later operation -- after the
         draft (profiler: +30 us a step between the draft's end and the next target)."""
+        if self._stopsafe_on:
+            self._refuse_stopped()
         p = self._draft_pending
         if p is None:
             return
@@ -813,8 +822,9 @@ class SingleStepRunner(StepInputs):
             since
             and what in _STOPSAFE_WATCH
             and now - since >= LAUNCH_WATCHDOG_S
-            and not getattr(self, "_stopsafe_on", False)
+            and not self._stopsafe_on
         ):
+            self._stopsafe_on = True  # before the report: a main thread that wakes meanwhile issues nothing
             # the main thread waits in an unbounded event wait behind a launch that does not return (the
             # _wait_stop_ready watchdog is never reached from there): name the sites from the live STOP area, set STOP, drain
             with torch.cuda.device(
@@ -833,14 +843,74 @@ class SingleStepRunner(StepInputs):
         still use -- nothing more is launched, this rank's STOP word is set if no device wait set it (a side-stream copy beside the running
         kernel: the queued launches' STOP-aware waits end at their next cold round), and the launches' stream is drained, bounded by
         STOP_DRAIN_S. Not drained: os._exit (after the diagnostic hold, see STOP_DRAIN_S) instead of a teardown that frees memory under the
-        running kernel. Once a process; never while a graph captures."""
-        if (
-            getattr(self, "_stopsafe_on", False)
-            or torch.cuda.is_current_stream_capturing()
-        ):
+        running kernel. A later call waits for the first one's drain and drains what was queued since (``_drain_again``).
+        Nothing while a graph captures."""
+        if torch.cuda.is_current_stream_capturing():
             return
         self._stopsafe_on = True
         self._draft_pending = None
+        with self._stop_claim:
+            first = self._stopping_thread is None
+            if first:
+                self._stopping_thread = threading.get_ident()
+        if not first:
+            self._drain_again(why)
+            return
+        try:
+            self._stop_and_drain(why)
+        finally:
+            self._stop_drained.set()
+
+    def _drain_again(self, why) -> None:
+        """A stop after the first: wait for the first one's drain (bounded: its reads and its STOP write have no bound of
+        their own), then drain the launches' stream for anything queued since. Either running out ends the process, as an
+        undrained first stop does."""
+        if not self._stop_drained.is_set():
+            if self._stopping_thread == threading.get_ident():
+                return  # called from inside this thread's own stop, which goes on to drain
+            if not self._stop_drained.wait(2 * STOP_DRAIN_S):
+                logger.critical(
+                    "V4.1 stopsafe (rank %d, %s): the first stop has not finished its drain after %d s; the process exits "
+                    "without freeing the buffers the kernel may still use",
+                    self.rank,
+                    why,
+                    2 * STOP_DRAIN_S,
+                )
+                _flush_logs()
+                os._exit(70)
+        with torch.cuda.device(self._stop.device):
+            drained = self._drain_launches(time.perf_counter())
+        if not drained:
+            logger.critical(
+                "V4.1 stopsafe (rank %d, %s): work queued after the first drain is NOT DRAINED after %d s; the process "
+                "exits without freeing the buffers the kernel still uses",
+                self.rank,
+                why,
+                STOP_DRAIN_S,
+            )
+            _flush_logs()
+            os._exit(70)
+
+    def _drain_launches(self, t0: float) -> bool:
+        """Whether what is queued on the launches' stream now has run by ``t0 + STOP_DRAIN_S`` (an event query)."""
+        st = getattr(self, "_lstream", None) or torch.cuda.current_stream()
+        ev = torch.cuda.Event()
+        ev.record(st)
+        while not ev.query():
+            if time.perf_counter() - t0 > STOP_DRAIN_S:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def _refuse_stopped(self) -> None:
+        """A launch asked for after a stop: wait for the stop's drain (and drain again), then raise."""
+        self._stopsafe("a launch after a stop")
+        raise RuntimeError(
+            f"V4.1 single-launch step: the run has stopped (rank {self.rank}): nothing more is launched"
+        )
+
+    def _stop_and_drain(self, why) -> None:
+        """The first stop (``_stopsafe``): STOP set, the launches' stream drained, else the process ends."""
         t0 = time.perf_counter()
         with torch.cuda.device(self._stop.device):
             words = _stop_area_live(self)
@@ -871,14 +941,7 @@ class SingleStepRunner(StepInputs):
                 words[16],
                 STOP_DRAIN_S,
             )
-            st = getattr(self, "_lstream", None) or torch.cuda.current_stream()
-            ev = torch.cuda.Event()
-            ev.record(st)
-            while not ev.query():
-                if time.perf_counter() - t0 > STOP_DRAIN_S:
-                    break
-                time.sleep(0.05)
-            else:
+            if self._drain_launches(t0):
                 logger.error(
                     "V4.1 stopsafe (rank %d): the launches' stream drained %.1f s after the failure",
                     self.rank,
@@ -969,6 +1032,8 @@ class SingleStepRunner(StepInputs):
             )
             self.verify_ready.synchronize()
             self._blk = (0.0, "", 0)
+        if self._stopsafe_on:  # (the watch thread stops a launch this wait was behind)
+            self._refuse_stopped()
         rows = input_ids.numel()
         if pre is not None:
             if isinstance(pre, BaseException):

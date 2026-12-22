@@ -16,6 +16,7 @@ The host side on the real stack is tests/compile_only/models/deepseek_v41/test_g
 - ``weights.draft``: the two LM head layouts, against an independent unpacking.
 """
 
+import contextlib
 import ctypes
 import hashlib
 import importlib
@@ -26,6 +27,8 @@ import json
 import os
 import struct
 import sys
+import threading
+import time
 import types
 from unittest import mock
 
@@ -1784,3 +1787,269 @@ def test_tile_head_bf16_is_a_reshape_of_the_head(draft):
     for t, k, half in itertools.product(range(v // 16), range(h // 32), range(2)):
         col = k * 32 + half * 16
         assert torch.equal(out[t, k, half], w[t * 16 : t * 16 + 16, col : col + 16])
+
+
+# ====================================================================================================
+# runner: a stop is final
+# ====================================================================================================
+
+GFX1250 = "atom.models.deepseek_v41.mono.gfx1250"
+GFX1250_DIR = os.path.join(os.path.dirname(__file__), "..", "..", *GFX1250.split("."))
+
+
+def _load_by_path(name, filename):
+    spec = importlib.util.spec_from_file_location(name, filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def runner_mod(monkeypatch):
+    """``gfx1250/runner.py`` over stand-ins for every module that needs aiter, the manifest or a GPU."""
+
+    def stub(name, **attrs):
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
+
+    for name in ("aiter", "aiter.dist"):
+        stub(name, __path__=[])
+    stub(
+        "aiter.dist.parallel_state",
+        get_tensor_model_parallel_rank=None,
+        get_tensor_model_parallel_world_size=None,
+        get_tp_group=None,
+    )
+    stub("atom.model_engine.output_transfer", attach_host_mirror=None)
+    stub(
+        "atom.model_ops.engram.device.staging",
+        EngramStagedRows=type("EngramStagedRows", (), {}),
+        EngramStaging=None,
+    )
+    abi = stub(
+        f"{GFX1250}.abi",
+        TP=4,
+        dims=types.SimpleNamespace(TP=4, SERVE_MAX_ROWS=96),
+        recv_half=lambda: 0,
+    )
+    stub(
+        GFX1250,
+        __path__=[],
+        abi=abi,
+        buffers=stub(f"{GFX1250}.buffers"),
+        xnack=stub(f"{GFX1250}.xnack"),
+    )
+    stub(
+        f"{GFX1250}.config",
+        MAX_REQUESTS=16,
+        NDR=3,
+        NL=40,
+        ROWS_PER_REQ=6,
+        admission_refusal=None,
+    )
+    stub(f"{GFX1250}.device_query", entry_symbol=None)
+    stub(f"{GFX1250}.inputs", StepInputs=object, sim_acc_words=None)
+    stub(f"{GFX1250}.tables", StepTables=None)
+    stub("atom.mono.runtime.peer_memory", SymmetricPeerBuffer=None)
+    stub(
+        "atom.utils.forward_context",
+        RoundService=types.SimpleNamespace(DEVICE="device"),
+        get_forward_context=None,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        f"{GFX1250}.poll_watch",
+        _load_by_path(
+            f"{GFX1250}.poll_watch", os.path.join(GFX1250_DIR, "poll_watch.py")
+        ),
+    )
+    mod = _load_by_path(
+        "_gfx1250_runner_under_test", os.path.join(GFX1250_DIR, "runner.py")
+    )
+    monkeypatch.setattr(mod, "_stop_area_live", lambda runner: [0] * 18)
+    monkeypatch.setattr(mod, "_poll_expiry_report", lambda *a, **k: None)
+    return mod
+
+
+class _LaunchStream:
+    """The launches' stream: ``issued`` what was queued on it, ``idle`` set once it has run, ``drains`` the number of
+    launches each drain's event was recorded behind."""
+
+    def __init__(self):
+        self.issued, self.drains, self.idle = [], [], threading.Event()
+        self.draining = threading.Event()
+
+
+def _stoppable_runner(mod, monkeypatch, stream):
+    """A runner with what ``launch`` (TP4: deferred readout), ``launch_draft`` and ``_stopsafe`` read."""
+
+    class DrainEvent:
+        def record(self, st=None):
+            stream.drains.append(len(stream.issued))
+
+        def query(self):
+            stream.draining.set()
+            return stream.idle.is_set()
+
+    nothing = lambda *a, **k: None
+    cuda = types.SimpleNamespace(
+        is_current_stream_capturing=lambda: False,
+        current_stream=lambda: stream,
+        device=lambda *a: contextlib.nullcontext(),
+        stream=lambda *a: contextlib.nullcontext(),
+        Stream=lambda: types.SimpleNamespace(synchronize=nothing),
+        Event=DrainEvent,
+    )
+    host_torch = types.SimpleNamespace(
+        cuda=cuda,
+        int32=torch.int32,
+        tensor=lambda *a, **k: types.SimpleNamespace(pin_memory=nothing),
+    )
+    monkeypatch.setattr(mod, "torch", host_torch)
+
+    class Stop:
+        device = None
+
+        def __getitem__(self, index):
+            return types.SimpleNamespace(copy_=nothing)
+
+    r = object.__new__(mod.SingleStepRunner)
+    r.rank, r._stop, r._lstream = 0, Stop(), stream
+    r._stopsafe_on, r._stopping_thread = False, None
+    r._stop_claim, r._stop_drained = threading.Lock(), threading.Event()
+    r._blk, r._draft_pending, r._out_slot = (0.0, "", 0), None, 1
+    r.verify_ready = types.SimpleNamespace(synchronize=nothing)
+    r._istep_hoist = lambda *a: (None, None, "key")
+    r._sampling_publish = r._device_inputs = r._wait_stop_ready = nothing
+    r._fast, r._graphs, r._seen = {6: ("target", "draft")}, {}, {}
+    r._eng_rows = r._eng_staged = None
+    r._adv_next = r._ts_owed = False
+    r._ev_verify = types.SimpleNamespace(record=nothing)
+    r._qrow_next = 0
+    r._stop_host = torch.zeros(16, dtype=torch.int32)
+    r._launch_args = lambda: ()
+    r._call_launcher = lambda rows, part, fn, args: stream.issued.append(fn)
+    return r
+
+
+def _launch(runner):
+    context = types.SimpleNamespace(
+        attn_metadata=types.SimpleNamespace(served_by_round=None)
+    )
+    runner.launch(torch.zeros(6, dtype=torch.int32), context, batch=None)
+
+
+def _in_thread(call, *args):
+    """``call(*args)`` started on its own thread; the list receives what it raised."""
+    raised = []
+
+    def run():
+        try:
+            call(*args)
+        except BaseException as ex:  # noqa: BLE001 - handed to the test
+            raised.append(ex)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, raised
+
+
+def test_a_launch_woken_by_the_watch_threads_stop_issues_nothing_and_waits(
+    runner_mod, monkeypatch
+):
+    """TP4: the main thread waits for the previous launch, the watch thread stops and drains; the woken launch queues
+    nothing and raises only once that drain is over."""
+    stream = _LaunchStream()
+    runner = _stoppable_runner(runner_mod, monkeypatch, stream)
+    watch = []
+
+    def wait_for_the_previous_launch():
+        runner._blk = (time.perf_counter() - 100, runner_mod._STOPSAFE_WATCH[0], 6)
+        watch.append(_in_thread(runner._blocked_watch, 0.0))
+        assert stream.draining.wait(5)  # the watch thread's drain has begun
+
+    runner.verify_ready.synchronize = wait_for_the_previous_launch
+    main, raised = _in_thread(_launch, runner)
+    main.join(0.3)
+    assert main.is_alive() and not raised  # behind the first drain
+    assert stream.issued == []
+    stream.idle.set()
+    main.join(5)
+    watch[0][0].join(5)
+    assert not main.is_alive() and not watch[0][1]
+    assert "nothing more is launched" in str(raised[0])
+    assert stream.issued == [] and stream.drains == [0, 0]
+
+
+def test_a_stop_during_a_launch_is_drained_again_behind_what_it_queued(
+    runner_mod, monkeypatch
+):
+    """The watch thread's stop lands after the launch passed its check: the deferred readout's own stop drains again,
+    behind the launch just issued, and no draft follows."""
+    stream = _LaunchStream()
+    stream.idle.set()
+    runner = _stoppable_runner(runner_mod, monkeypatch, stream)
+
+    def issue(rows, part, fn, args):
+        watch, raised = _in_thread(runner._stopsafe, "watch")
+        watch.join(5)
+        assert not watch.is_alive() and not raised
+        stream.issued.append(fn)
+        runner._stop_host[0] = 1  # the STOP the readout then sees
+
+    runner._call_launcher = issue
+    with pytest.raises(RuntimeError, match="a device poll timed out"):
+        _launch(runner)
+    assert stream.issued == ["target"] and stream.drains == [0, 1]
+    assert runner._draft_pending is None
+
+
+def test_no_launch_and_no_draft_after_a_stop(runner_mod, monkeypatch):
+    stream = _LaunchStream()
+    stream.idle.set()
+    runner = _stoppable_runner(runner_mod, monkeypatch, stream)
+    runner._stopsafe("test")
+    runner._draft_pending = ("draft", (), 6)
+    with pytest.raises(RuntimeError, match="nothing more is launched"):
+        runner.launch_draft()
+    with pytest.raises(RuntimeError, match="nothing more is launched"):
+        _launch(runner)
+    assert stream.issued == []
+
+
+def test_a_stop_from_inside_its_own_stop_returns(runner_mod, monkeypatch):
+    stream = _LaunchStream()
+    stream.idle.set()
+    runner = _stoppable_runner(runner_mod, monkeypatch, stream)
+
+    def read(r):
+        r._stopsafe("from inside the stop")
+        return [0] * 18
+
+    monkeypatch.setattr(runner_mod, "_stop_area_live", read)
+    thread, raised = _in_thread(runner._stopsafe, "test")
+    thread.join(5)
+    assert not thread.is_alive() and not raised
+    assert stream.drains == [0]
+
+
+@pytest.mark.parametrize("first_finishes", [False, True])
+def test_a_second_stop_ends_the_process_rather_than_wait_or_tear_down(
+    runner_mod, monkeypatch, first_finishes
+):
+    """The first stop never finishes, or what was queued since never drains: the process exits, bounded."""
+    stream = _LaunchStream()
+    runner = _stoppable_runner(runner_mod, monkeypatch, stream)
+    runner._stopping_thread = -1  # another thread's stop
+    if first_finishes:
+        runner._stop_drained.set()
+    monkeypatch.setattr(runner_mod, "STOP_DRAIN_S", 0.1)
+
+    def leave(code):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(runner_mod, "os", types.SimpleNamespace(_exit=leave))
+    with pytest.raises(SystemExit):
+        runner._stopsafe("second")

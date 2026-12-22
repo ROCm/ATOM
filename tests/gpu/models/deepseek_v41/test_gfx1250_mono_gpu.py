@@ -6,6 +6,7 @@ GEMM, the mono dispatch and the step's sampling columns."""
 
 import importlib
 import importlib.util
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -198,7 +199,9 @@ def build_runner(monkeypatch, prepare):
         "OutputGuard": mock.Mock(),
         "StepTables": mock.MagicMock(),
         "_base_model": lambda model: model,
-        "threading": SimpleNamespace(Thread=thread),
+        "threading": SimpleNamespace(
+            Thread=thread, Lock=threading.Lock, Event=threading.Event
+        ),
     }
     for name, value in stand_ins.items():
         monkeypatch.setattr(runner_mod, name, value)
