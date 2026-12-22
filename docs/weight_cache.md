@@ -55,6 +55,10 @@ later, is its own as without the cache, and a `load` writes none of it (see
 - tables an attention backend reads when it is built (DeepSeek-V4.1's Engram
   tables): they stay as read at launch.
 
+What a model's, a hook's and a kernel's code must do for weights that are
+shared this way and written by a `load` is in
+[weight_contract.md](weight_contract.md).
+
 A launch goes without the cache, with a warning, and loads from disk:
 
 - with `--fake-eplb`, `--enable-dwdp`, pipeline parallelism, sequence parallelism

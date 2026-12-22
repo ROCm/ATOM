@@ -361,6 +361,8 @@ For MoE models, add `get_expert_mapping()` to delegate to `FusedMoE.make_expert_
 
 If the checkpoint uses non-standard weight names (like GPT-OSS), define a `weights_mapping` class attribute to rename them at load time.
 
+A weight cache daemon shares the loaded weights between servers, and a `load` writes them in place: [weight_contract.md](weight_contract.md) says what `__init__`, loading and `post_load()` must do for that.
+
 ## Model-specific optimizations
 
 ### Llama: fused RMSNorm+Quant and SiLU+Mul+Quant

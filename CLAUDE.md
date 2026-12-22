@@ -302,7 +302,9 @@ Key entry points:
   (the runtime in `deepseek_v41/mono/hi/`), the host hook in `hi_runner.py` /
   `hi_compose.py` / `hi_dispatch.py`, its verify head (`HiVerifyHead`: the
   in-graph verify, `round/post_verify.py`) and its decode round in
-  `round/` (`HiRound`)
+  `round/` (`HiRound`). What a mono path owes the weights it reads, which a
+  weight cache daemon shares and a `load` writes in place:
+  "Mono kernels and other readers of weights" in `docs/weight_contract.md`
 - Diffusion: `atom/diffusion/` — framework at the top level (`pipeline.py`,
   `attention.py`, `ulysses.py`), engine in `engine/`, server in `entrypoints/`,
   and one package per model in `models/<family>/`. Extras: `pip install -e ".[diffusion]"`
@@ -357,6 +359,7 @@ Key entry points:
 | Dynamic chunked pipeline parallel | `docs/dynamic_chunking_guide.md` |
 | Metrics & observability | `docs/metrics_guide.md` |
 | Weight cache (`ATOM_PRELOAD`, `/model_weight/*`) | `docs/weight_cache.md` |
+| Weight contract (weights that are shared and written in place) | `docs/weight_contract.md` |
 | ATOMesh multimodal images and E/P/D (design) | `docs/atomesh_multimodal_epd.md` |
 | CI/PR workflow | `/ci-pr-guide` |
 | Performance benchmark | `/benchmark-guide` |
