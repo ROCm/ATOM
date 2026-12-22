@@ -159,6 +159,11 @@ DSpark, and at DEP4 (EP + DP attention). On gfx1250 its FP8 linears, the grouped
 - FP8 index scoring: `flydsl_fp8_paged_mqa_logits`, over the same packed,
   preshuffled 8-row-page cache.
 
+gfx1250 needs a newer AITER than the pin above, one with
+[#10032](https://github.com/ROCm/aiter/pull/10032): its mxfp8_32 GEMM takes an N
+that is a multiple of 32 but not of 128, and its all-gather falls back when the
+custom communicator is unusable.
+
 What differs from gfx950:
 
 - **The per-layer mono kernels are gfx950-only** (wave64, `permlane32`). On
@@ -169,18 +174,23 @@ What differs from gfx950:
   `ATOM_MONO_ENABLE=0`, or a deployment it refuses, DSpark's draft passes and
   verify steps take the original, unfused path.
 - **The router GEMV** (bf16 MFMA) is gfx950-only; gfx1250 uses the regular gate.
-- **FP4 index interface (hardware validation pending).** With
+- **FP4 index interface.** With
   `--index-cache-dtype fp4`, gfx1250 uses natural query/cache rows with AITER's
   H32 OPUS MQA API, including full-layer and candidate tables and packed logits.
   Requires AITER [#7128](https://github.com/ROCm/aiter/pull/7128) and
-  [#6952](https://github.com/ROCm/aiter/pull/6952). gfx1250 correctness, model E2E
-  and performance remain unvalidated. On gfx950, FP4 defaults to the OPUS
+  [#6952](https://github.com/ROCm/aiter/pull/6952). The single-launch step needs
+  this format. On the original path (TP4, DSpark, FP4 KV) GSM8K is 0.966 (T=0,
+  1319 questions). On gfx950, FP4 defaults to the OPUS
   scorer with MFMA cache layout; set `ATOM_V4_UNIFIED_MQA=flydsl` before
   startup to use the FlyDSL scorer and its page-8 layout.
 - **`--level 0`.** A first `--level 3` start can stall while ranks compile and
   autotune at different times.
 
-TP4 (add `--method dspark --num-speculative-tokens 5` for DSpark):
+TP4. For DSpark with the
+[single-launch step](#gfx1250-single-launch-decode-step), add
+`--method dspark --num-speculative-tokens 5` and use
+`--kv_cache_dtype fp4 --index-cache-dtype fp4`; with the FP8 index below, DSpark
+takes the original path:
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 ATOM_DISABLE_MMAP=true \
