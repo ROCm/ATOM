@@ -15,6 +15,10 @@ and the bounds to that machinery.
 
 from __future__ import annotations
 
+import itertools
+import os
+import random
+
 import pytest
 import test_mooncake_store_offload as offload
 import test_mooncake_store_state_tier as state_tier
@@ -208,7 +212,8 @@ def test_of_two_failures_held_for_quiescence_the_lower_retries_both(
     store_scheduler,
 ):
     """`_block_retry`: the lower failure's retry covers the higher one, whose
-    own quiescence then retries nothing and is not kept."""
+    own quiescence (its source-safe groups, or its report) then retries
+    nothing and is not kept."""
     scheduler = store_scheduler(offload._config("kv_producer"))
     seq = offload._seq(100, 24)
     sid = str(seq.id)
@@ -222,6 +227,11 @@ def test_of_two_failures_held_for_quiescence_the_lower_retries_both(
     assert scheduler._save_retry_blocked[sid] == ops[1]
     assert ops[2] not in scheduler._save_previous_frontier
     _stored(scheduler, ops[0])
+    # Every chunk of ops[2] source-safe, then its quiescent report.
+    scheduler.process_completions(
+        KVConnectorOutput(connector_completions={offload._safe(ops[2], 2)})
+    )
+    assert ops[2] not in scheduler._save_quiescent
     _quiesced(scheduler, ops[2])
     assert ops[2] not in scheduler._save_quiescent
     assert scheduler.build_connector_meta().requests == []  # ops[1] may still read
@@ -291,3 +301,199 @@ def test_a_stale_lease_reclaim_retires_every_save_it_owned(store_scheduler):
     assert scheduler.get_statistics()["saves_pending"] == 0
     assert not scheduler.should_defer_free(seq)
     assert not scheduler.has_pending_work()
+
+
+# --- a replay of random interleavings ----------------------------------------
+
+
+def _in_flight_ranges(pending):
+    """sid -> [(start chunk, end chunk, operation)] of the saves in flight."""
+    by_sid = {}
+    for operation, (sid, start, end, phase) in pending.items():
+        if phase == "in_flight":
+            by_sid.setdefault(sid, []).append((start, end, operation))
+    return by_sid
+
+
+def _check_in_flight(scheduler, seqs, pending):
+    """No two saves of a request in flight overlap; the scheduler's view of
+    them is the replay's; the request is held while any is."""
+    by_sid = _in_flight_ranges(pending)
+    for sid, ranges in by_sid.items():
+        ranges.sort()
+        for (_, end, _), (start, _, _) in itertools.pairwise(ranges):
+            assert end <= start, ("overlapping saves", sid, ranges)
+        assert set(scheduler._saves_in_flight(sid)) == {op for *_, op in ranges}
+        assert scheduler.should_defer_free(seqs[sid])
+        assert sid in scheduler._save_emitted_end
+    for sid, followers in scheduler._save_followers.items():
+        assert followers and sid in scheduler._save_inflight
+    assert set(scheduler._save_emitted_end) <= set(scheduler._save_inflight)
+    assert scheduler._saves_in_flight_count() == sum(map(len, by_sid.values()))
+
+
+def _replay(scheduler, rng, events, *, early_release=True):
+    """Random batches, request ends (an abort mid-prompt too), abandons and
+    store reports (stored; failed and quiescent; failed with its quiescence
+    later), checked after each scheduler pass; then the store recovers. Every
+    computed prompt chunk of every request not abandoned is stored at least
+    once, and nothing is left over.
+
+    An abandon drops the request's saves in flight; their reports may still
+    come, late, and are delivered like any other (they must change nothing).
+    Without early release (a state tier) a save's one terminal is its
+    `finished_saving`, which the worker also sends for a failure, and nothing
+    is retried: every report there is taken as stored.
+    """
+    seqs, stored, pending = {}, {}, {}
+    finished, released, abandoned = set(), set(), set()
+
+    def build():
+        scheduler._saves_paused_until = 0.0  # the Store's pause: its own tests'
+        for request in scheduler.build_connector_meta().requests:
+            start = request.save_spec.skip_leading_tokens // CHUNK
+            end = len(request.chunk_hashes) // DIGEST_BYTES
+            pending[request.save_operation] = (
+                str(request.req_id),
+                start,
+                end,
+                "in_flight",
+            )
+        _check_in_flight(scheduler, seqs, pending)
+
+    def report(operation, outcome):
+        if not early_release:
+            sid, start, end, phase = pending.pop(operation)
+            if phase == "in_flight":
+                stored[sid].update(range(start, end))
+            scheduler.process_completions(
+                KVConnectorOutput(finished_saving={operation})
+            )
+            return
+        sid, start, end, phase = pending.pop(operation)
+        # Each chunk's source-safe group, before the terminal or after it (the
+        # aggregators quorum the channels apart).
+        safe = {offload._safe(operation, index) for index in range(start, end)}
+        safe_first = rng.random() < 0.5
+        if safe_first:  # an unquiesced failure's groups, if any, come first
+            scheduler.process_completions(KVConnectorOutput(connector_completions=safe))
+        saving, completions = {operation}, {offload._quiescent(operation)}
+        if phase == "unquiesced":
+            saving = set()
+        elif outcome == "stored":
+            completions.add(offload._store(operation, True))
+            if phase == "in_flight":  # not a late one, which stores nothing kept
+                stored[sid].update(range(start, end))
+        elif outcome == "failed":
+            completions.add(offload._store(operation, False))
+        else:  # failed while its source may still be read; quiescent later
+            completions = {offload._store(operation, False)}
+            pending[operation] = (sid, start, end, "unquiesced")
+        scheduler.process_completions(
+            KVConnectorOutput(finished_saving=saving, connector_completions=completions)
+        )
+        if phase != "unquiesced" and not safe_first:
+            scheduler.process_completions(KVConnectorOutput(connector_completions=safe))
+
+    def release_settled():
+        for sid in finished - released:
+            if not scheduler.should_defer_free(seqs[sid]):
+                scheduler.source_blocks_released(seqs[sid])
+                released.add(sid)
+
+    for _ in range(events):
+        draw = rng.random()
+        live = sorted(set(seqs) - finished)
+        if draw < 0.12 or not live:
+            seq = offload._seq(
+                1000 + len(seqs), rng.choice((8, 16, 40, 64)), offset=100 * len(seqs)
+            )
+            scheduler.update_state_after_alloc(seq)
+            seqs[str(seq.id)], stored[str(seq.id)] = seq, set()
+        elif draw < 0.45:
+            seq = seqs[rng.choice(live)]
+            seq.num_cached_tokens = min(
+                seq.num_prompt_tokens, seq.num_cached_tokens + rng.choice((4, 8, 16))
+            )
+        elif draw < 0.55:
+            seq = seqs[rng.choice(live)]
+            if seq.num_cached_tokens >= seq.num_prompt_tokens or rng.random() < 0.2:
+                scheduler.request_finished(seq)
+                finished.add(str(seq.id))
+        elif draw < 0.9 and pending:
+            outcome = rng.choices(("stored", "failed", "unquiesced"), (14, 3, 3))[0]
+            report(rng.choice(sorted(pending, key=str)), outcome)
+            if not early_release:  # the K3 stall clock ages every save in flight
+                scheduler._refresh_save_stall()
+                assert set(scheduler._save_inflight_since) == {
+                    op for op, v in pending.items() if v[3] == "in_flight"
+                }
+        elif draw < 0.91:
+            sid = rng.choice(live)
+            scheduler.abandon_save(seqs[sid].id)
+            for operation, (owner, start, end, phase) in list(pending.items()):
+                if owner == sid and phase == "in_flight":
+                    pending[operation] = (owner, start, end, "late")
+            finished.add(sid)
+            abandoned.add(sid)
+        build()
+        release_settled()
+
+    for sid, seq in seqs.items():  # the rest computes; the store recovers
+        if sid not in finished:
+            seq.num_cached_tokens = seq.num_prompt_tokens
+    for _ in range(10 * events):
+        build()
+        if not pending:
+            break
+        report(next(iter(pending)), "stored")
+    assert not pending, "the saves never drained"
+    for sid, seq in seqs.items():
+        if sid not in finished:
+            scheduler.request_finished(seq)
+            finished.add(sid)
+    release_settled()
+    assert released == finished == set(seqs)
+    for sid in set(seqs) - abandoned:
+        chunks = set(range(seqs[sid].num_cached_tokens // CHUNK))
+        assert chunks <= stored[sid], (sid, sorted(chunks - stored[sid]))
+    for table in (
+        scheduler._save_inflight,
+        scheduler._save_followers,
+        scheduler._save_emitted_end,
+        scheduler._save_tracker,
+        scheduler._save_previous_frontier,
+        scheduler._save_previous_owner,
+        scheduler._save_quiescent,
+        scheduler._save_retry_blocked,
+        scheduler._save_operation_blocks,
+        scheduler._failed_save_retries,
+        scheduler._save_progress,
+    ):
+        assert not table, table
+    assert scheduler.get_statistics()["saves_pending"] == 0
+    assert not scheduler.has_pending_work()
+
+
+_REPLAY_SEEDS = int(os.environ.get("ATOM_TEST_SAVE_REPLAY_SEEDS", "12"))
+
+
+@pytest.mark.parametrize("seed", range(_REPLAY_SEEDS))
+@pytest.mark.parametrize("tier", ["kv_store", "state_tier"])
+def test_random_interleavings_store_every_chunk_and_leave_nothing(
+    store_scheduler, monkeypatch, seed, tier
+):
+    monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "1000")
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    if tier == "kv_store":
+        scheduler = store_scheduler(offload._config("kv_producer"))
+    else:
+        scheduler = store_scheduler(
+            state_tier._k3_config("kv_producer", pp=2), MooncakeStoreStateScheduler
+        )
+    _replay(
+        scheduler,
+        random.Random(seed),
+        events=300,
+        early_release=scheduler._early_release,
+    )
