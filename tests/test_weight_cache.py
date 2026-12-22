@@ -977,6 +977,68 @@ def test_a_load_that_changes_the_environment_is_not_shared(monkeypatch):
     assert rec.export["unshippable"] == [reason]
 
 
+def test_a_snapshot_reads_container_subclasses_without_their_overrides(monkeypatch):
+    """A snapshot reads a dict/list/tuple/set subclass through the built-in
+    type, never through its overrides: atom.plugin.register's lazy model table
+    imports every model from items(), so a snapshot that called it would
+    change state itself and the next snapshot would see the change."""
+    calls, registered = [], {}
+
+    def side_effect(name):
+        calls.append(name)
+        registered[len(registered)] = name  # as an import's kernel binding
+
+    def recording(base, names):
+        def method(name):
+            def call(self, *args):
+                side_effect(f"{base.__name__}.{name}")
+                return getattr(base, name)(self, *args)
+
+            return call
+
+        return type(f"Lazy{base.__name__}", (base,), {n: method(n) for n in names})
+
+    reads = ["__iter__", "__len__", "__getitem__", "__contains__"]
+    LazyDict = recording(dict, reads + ["items", "values", "keys", "get"])
+    mod = types.ModuleType("atom._wc_test_lazy_table")
+    mod.MODELS = LazyDict({"A": "pkg.a:A", "B": "pkg.b:B"})
+    mod.NESTED = {"models": LazyDict({"C": "pkg.c:C"})}
+    mod.ROWS = recording(list, reads)([1, (2, 3)])
+    mod.PAIR = recording(tuple, reads)(("x", 1))
+    mod.NAMES = recording(frozenset, reads)({"y"})
+    mod.REGISTERED = registered
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    before = export.process_snapshot()
+    after = export.process_snapshot()
+    assert calls == [] and registered == {}
+    ours = [k for k in before["state"] if k[1] == mod.__name__]
+    assert len(ours) == 6
+    assert all(before["state"][k] == after["state"][k] for k in ours)
+    key = ("global", mod.__name__, "MODELS")
+    dict.__setitem__(mod.MODELS, "D", "pkg.d:D")  # its contents still count
+    assert export.process_snapshot()["state"][key] != after["state"][key]
+    assert calls == []
+
+
+def test_a_snapshot_does_not_import_the_lazy_model_table():
+    """The CI flake behind test_a_load_that_changes_the_environment_is_not_shared:
+    with atom.plugin.register imported, reading its model table imported
+    every model, whose mono kernels registered into
+    atom.mono.runtime.kernels._BINDINGS, so a load looked unshippable."""
+    with atom_without_aiter() as load_module:
+        kernels = load_module("atom.mono.runtime.kernels")
+        register = load_module("atom.plugin.register")
+        table = register._ATOM_SUPPORTED_MODELS
+        stored = dict(dict.items(table))
+        bindings = dict(kernels._BINDINGS)
+        before = export.process_snapshot()
+        after = export.process_snapshot()
+        assert dict(dict.items(table)) == stored
+        assert kernels._BINDINGS == bindings
+        exp = export.process_export([before, after])
+    assert not [u for u in exp["unshippable"] if "_BINDINGS" in u]
+
+
 def test_config_written_during_load_is_refused():
     config = SimpleNamespace(hf_config=SimpleNamespace(rope_theta=1.0), block_size=16)
     before = export.process_snapshot(config)
