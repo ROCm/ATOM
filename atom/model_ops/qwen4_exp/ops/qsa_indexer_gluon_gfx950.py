@@ -87,6 +87,8 @@ _FP32_LOWEST = gl.constexpr(-3.4028234663852886e38)
 # Below this many scored columns the Triton scorers and aiter's top-k are as
 # fast (TokenSpeed's kernels pay for their histogram pass).
 GLUON_INDEXER_MIN_COLUMNS = 8192
+# The widest block top-k whose candidate list fits in LDS (`gluon_indexer_supports`).
+GLUON_INDEXER_MAX_TOPK = 8192
 
 
 def _compile_options() -> dict:
@@ -771,8 +773,9 @@ def _qsa_block_topk_select_kernel(
 def gluon_indexer_supports(
     q, compressed_k_cache, compressed_k_scale, page_table, block_topk
 ) -> bool:
-    """BF16 keys and queries, 16-byte aligned rows and pages, at most 16 index
-    heads, a power-of-two page of at least 4 rows and a power-of-two top-k."""
+    """BF16 keys and queries of head dim 128, 16-byte aligned rows and pages, at
+    most 16 index heads, a power-of-two page of at least 4 rows and a power-of-two
+    top-k."""
     if compressed_k_scale is not None or compressed_k_cache.dtype != torch.bfloat16:
         return False
     if q.dtype != torch.bfloat16 or q.ndim != 3 or q.stride(2) != 1:
@@ -782,7 +785,7 @@ def gluon_indexer_supports(
     head_dim = q.shape[2]
     page_size = compressed_k_cache.shape[1]
     if (
-        head_dim % 8
+        head_dim != 128
         or head_dim != compressed_k_cache.shape[3]
         or compressed_k_cache.stride(3) != 1
         or compressed_k_cache.stride(0) % 8
@@ -796,7 +799,11 @@ def gluon_indexer_supports(
         return False
     if page_table.ndim != 2 or page_table.stride(1) != 1:
         return False
-    return 16 <= block_topk < 1 << 16 and not block_topk & (block_topk - 1)
+    # The top-k keeps 2 * block_topk candidates (scores and ids) in LDS beside
+    # its 16 KB histogram: 8192 (144 KB) is the widest that fits gfx950's 160 KB.
+    return 16 <= block_topk <= GLUON_INDEXER_MAX_TOPK and not block_topk & (
+        block_topk - 1
+    )
 
 
 def _score_tile(num_rows: int, num_heads: int) -> dict:

@@ -57,6 +57,7 @@ cdna4 = gl.amd.cdna4
 
 _LOG2E = 1.4426950408889634
 _BLOCK_N = 16
+GLUON_ATTN_MAX_WIDTH = 8192
 _MAX_SPLITS = 32
 
 
@@ -605,7 +606,7 @@ def gluon_qsa_supports(
     _, page, heads, dim = k_cache.shape
     if v_cache.shape != k_cache.shape or q.shape[2] != dim or q.shape[1] % heads:
         return False
-    if q.shape[1] // heads > 16 or dim not in (64, 128, 256):
+    if q.shape[1] // heads > 16 or dim != 256:
         return False
     if k_cache.dtype == torch.bfloat16:
         if k_scale is not None or v_cache.dtype != torch.bfloat16:
@@ -637,7 +638,9 @@ def gluon_qsa_supports(
         return False
     if block_table.stride(1) != 1 or block_table.dtype not in (torch.int32,):
         return False
-    return logical_indices.shape[1] >= 16
+    # The selected slots sit in LDS (4 B each, head + power-of-two tail) beside
+    # the K/V tiles: 8192 keeps them at 32 KB.
+    return 16 <= logical_indices.shape[1] <= GLUON_ATTN_MAX_WIDTH
 
 
 def qsa_gluon_paged_gqa_gfx950(

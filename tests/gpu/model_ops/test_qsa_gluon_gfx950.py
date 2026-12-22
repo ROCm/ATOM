@@ -63,6 +63,9 @@ _ATTN_CASES = [
     (8, 2, 100, 103, 0.1, (12, 1)),  # short context, head + tail widths
     (4, 1, 30, 31, 0.0, (24, 2)),  # selection narrower than one tile
     (2100, 1, 4096, 2051, 0.0, (12, 1)),  # prefill chunk, no split
+    (64, 16, 8192, 2051, 0.02, (6, 1)),  # TP2: 6 query heads, masked MFMA rows
+    (64, 16, 8192, 2051, 0.02, (3, 1)),  # TP4: 3 query heads
+    (2100, 1, 4096, 2051, 0.0, (3, 1)),  # TP4 prefill chunk
 ]
 
 
@@ -120,6 +123,11 @@ def test_gluon_attention_rejects_unsupported_layouts():
     q40 = torch.randn(8, 40, 256, device="cuda").to(torch.bfloat16)  # group 20
     assert not gluon_qsa_supports(q40, k, v, idx, table, None, None)
     assert not gluon_qsa_supports(q, k, v, idx[:, :8], table, None, None)
+    wide = torch.zeros(8, 8193, dtype=torch.int32, device="cuda")  # slots LDS
+    assert not gluon_qsa_supports(q, k, v, wide, table, None, None)
+    assert gluon_qsa_supports(q, k, v, wide[:, :8192], table, None, None)
+    q128, k128, v128 = (x[..., :128].contiguous() for x in (q, k, v))
+    assert not gluon_qsa_supports(q128, k128, v128, idx, table, None, None)
 
 
 # -- index scoring and top-k --------------------------------------------------
@@ -127,7 +135,9 @@ def test_gluon_attention_rejects_unsupported_layouts():
 INDEX_HEADS, INDEX_DIM, RATIO = 4, 128, 4
 
 
-def _index_case(rows_per_request, page_size, contexts, padded_rows=3, seed=0):
+def _index_case(
+    rows_per_request, page_size, contexts, padded_rows=3, seed=0, heads=INDEX_HEADS
+):
     g = torch.Generator(device="cuda").manual_seed(seed)
     width = max(-(-(ctx // RATIO) // page_size) for ctx in contexts) + 2
     pages = len(contexts) * width + 5
@@ -145,7 +155,7 @@ def _index_case(rows_per_request, page_size, contexts, padded_rows=3, seed=0):
     requests += [-1] * padded_rows
     positions += [0] * padded_rows
     num_rows = len(requests)
-    q = torch.randn(num_rows, INDEX_HEADS, INDEX_DIM, generator=g, device="cuda")
+    q = torch.randn(num_rows, heads, INDEX_DIM, generator=g, device="cuda")
     q = q.to(torch.bfloat16)
     token_to_request = torch.tensor(requests, dtype=torch.int32, device="cuda")
     query_positions = torch.tensor(positions, dtype=torch.int64, device="cuda")
@@ -187,9 +197,10 @@ def _assert_same_selection(got, want, scores):
             assert scores[row, group] == threshold, f"row {row}, group {group}"
 
 
+@pytest.mark.parametrize("heads", [1, 4, 16])  # 16: the most the gate admits
 @pytest.mark.parametrize("page_size", [16, 64])
-def test_gluon_block_scores_match_reference(page_size):
-    case = _index_case(4, page_size, [40003, 37, 19990, 8, 65536, 515])
+def test_gluon_block_scores_match_reference(page_size, heads):
+    case = _index_case(4, page_size, [40003, 37, 19990, 8, 65536, 515], heads=heads)
     q, keys, table = case[:3]
     assert gluon_indexer_supports(q, keys, None, table, 512)
     ref, visible = _reference_scores(*case)
@@ -204,9 +215,12 @@ def test_gluon_block_scores_match_reference(page_size):
     torch.testing.assert_close(logits[seen], ref[seen], rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("heads", [4, 16])
 @pytest.mark.parametrize("rows_per_request", [1, 4])
-@pytest.mark.parametrize("block_topk", [512, 2048])
-def test_gluon_selection_matches_portable(monkeypatch, rows_per_request, block_topk):
+@pytest.mark.parametrize("block_topk", [512, 2048, 8192])
+def test_gluon_selection_matches_portable(
+    monkeypatch, rows_per_request, block_topk, heads
+):
     page_size = 64
     # One row per request and no padded rows: the Triton scorer feeds the
     # Gluon top-k; otherwise both are the Gluon kernels.
@@ -215,6 +229,7 @@ def test_gluon_selection_matches_portable(monkeypatch, rows_per_request, block_t
         page_size,
         [40003, 37, 19990, 8, 65536, 515],
         padded_rows=0 if rows_per_request == 1 else 3,
+        heads=heads,
     )
     ref, _ = _reference_scores(*case)
     token_topk = block_topk * RATIO
@@ -258,5 +273,9 @@ def test_gluon_indexer_rejects_quantized_and_odd_topk():
     q, keys, table = case[:3]
     assert not gluon_indexer_supports(q, keys, torch.ones(1), table, 512)
     assert not gluon_indexer_supports(q, keys, None, table, 384)
+    assert gluon_indexer_supports(q, keys, None, table, 8192)
+    assert not gluon_indexer_supports(q, keys, None, table, 16384)  # LDS
     small_pages = keys.view(-1, 2, 1, INDEX_DIM)
     assert not gluon_indexer_supports(q, small_pages, None, table, 512)
+    q64, keys64 = q[..., :64].contiguous(), keys[..., :64].contiguous()
+    assert not gluon_indexer_supports(q64, keys64, None, table, 512)
