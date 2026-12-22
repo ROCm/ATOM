@@ -390,6 +390,12 @@ def test_a_deployment_is_admitted_by_its_own_step_objects(host, monkeypatch):
         code_object=lambda ent: ent["name"],
     )
     monkeypatch.setattr(host.config._query, "entry_symbol", lambda elf: f"sym-{elf}")
+    scratch = {}
+    monkeypatch.setattr(
+        host.config,
+        "elf_refusal",
+        lambda elfs: next((scratch[e] for e in elfs if e in scratch), None),
+    )
     asked = []
     monkeypatch.setattr(
         host.config, "admission_refusal", lambda binaries, props: asked.extend(binaries)
@@ -399,6 +405,15 @@ def test_a_deployment_is_admitted_by_its_own_step_objects(host, monkeypatch):
         ("t6", "sym-t6", 256, 512, 1000, 16),
         ("d6", "sym-d6", 256, 512, 1000, 16),
     ]
+
+    # another deployment's object that addresses scratch says nothing about this one; its own refuses it, unasked
+    asked.clear()
+    scratch["bf16"] = "bf16 needs 12 B of scratch a lane"
+    assert host.config.step_objects_refusal(manifest, 4, True, "props") is None
+    asked.clear()
+    scratch["d6"] = "d6 needs 12 B of scratch a lane"
+    assert host.config.step_objects_refusal(manifest, 4, True, "props") == scratch["d6"]
+    assert asked == []
 
 
 @pytest.mark.parametrize("name", ["HSA_CU_MASK", "ROC_GLOBAL_CU_MASK", "HIP_CU_MASK"])

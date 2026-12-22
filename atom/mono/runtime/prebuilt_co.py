@@ -252,9 +252,7 @@ class Manifest:
     def gate(self, entry: dict) -> None:
         gate = entry.get("gate") or {}
         verdict = gate.get("build_gate")
-        # Recorded, not computed here: the gfx1250 step's target and draft objects spill registers to scratch, which
-        # ``build_gate.elf_refusal`` refuses. The exporter marks those as shipped anyway; an unmarked one is refused.
-        if verdict != "pass" and not gate.get("production_allows"):
+        if verdict != "pass":
             raise MonoUnsupported(
                 f"prebuilt object {entry.get('name')}: build gate {verdict!r}"
             )

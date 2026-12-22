@@ -13,6 +13,7 @@ one reason and takes the native path.
 
 from atom.models.deepseek_v41.mono.gfx1250 import abi as _abi
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as _query
+from atom.mono.runtime.build_gate import elf_refusal
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.deployment import (
     common_refusals,
@@ -87,8 +88,8 @@ def admission_refusal(
 
 
 def step_objects_refusal(manifest, tp: int, kv_fp4: bool, props) -> str | None:
-    """Why this device cannot run the target and draft objects of one deployment (``admission_refusal`` of each, every
-    width), or None."""
+    """Why this device cannot run the target and draft objects of one deployment, every width, or None: an object
+    that addresses scratch (``build_gate.elf_refusal``, on its own metadata), then ``admission_refusal`` of each."""
     binaries = []
     for entry in manifest.objects:
         key, launch = entry["build_key"], entry["launch"]
@@ -109,7 +110,9 @@ def step_objects_refusal(manifest, tp: int, kv_fp4: bool, props) -> str | None:
                 launch["cluster"][0],
             )
         )
-    return admission_refusal(binaries, props)
+    return elf_refusal([elf for elf, *_ in binaries]) or admission_refusal(
+        binaries, props
+    )
 
 
 def format_pair_refusal(kv_dtype, index_dtype, index_layout="natural") -> str | None:
