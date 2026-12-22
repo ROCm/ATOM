@@ -53,8 +53,8 @@ def env(modules, monkeypatch):
         *, model_dim, inter_dim, act, swiglu_limit, weights=None, device=None
     ):
         state.limits.append((model_dim, inter_dim, act, swiglu_limit, weights, device))
-        if act != "silu" or swiglu_limit <= 0:
-            return "the clamped SiLU-mul only"
+        if swiglu_limit <= 0:
+            return "shared_in requires a positive clamp"
         return None if weights is None else state.weight_violation
 
     weights.shared_in_limit_violation = shared_in_limit_violation
@@ -245,19 +245,11 @@ def test_weights_aiter_cannot_tell_apart_are_not_attached(modules, env, gate_up,
     assert layer._shared_in_expert is None
 
 
-@pytest.mark.parametrize(
-    "layer", [{"swiglu_limit": 0.0}, {"swiglu_limit": 7.0, "act": "swigluoai"}]
-)
-def test_a_layer_past_aiters_limits_is_not_attached(modules, env, monkeypatch, layer):
-    """AITER's limits (``shared_in_limit_violation``; e.g. the unclamped SiLU)
-    are asked at construction, of the routed dims, activation and clamp."""
-    layer = dict(layer)
-    act = layer.pop("act", "silu")
-    monkeypatch.setattr(modules.mega, "mega_act", lambda layer: act)
-    fused = _layer(modules, **layer)
-    assert not _attach(modules, fused, _Expert(modules))
-    assert fused._shared_in_expert is None
-    assert env.limits == [(64, 32, act, layer["swiglu_limit"], None, None)]
+def test_zero_clamp_prevents_attachment_at_construction(modules, env):
+    layer = _layer(modules, swiglu_limit=0.0)
+    assert not _attach(modules, layer, _Expert(modules))
+    assert layer._shared_in_expert is None
+    assert env.limits == [(64, 32, "silu", 0.0, None, None)]
 
 
 @pytest.mark.parametrize("violation", [None, "down holds 4096 x 1 B"])
@@ -382,28 +374,57 @@ def test_moe_init_hands_every_condition_to_one_attach_call(
     assert kwargs == {"tp_size": 1, **expected}
 
 
-def test_an_attached_layer_never_runs_its_shared_expert_itself(modules):
-    """The routed call returns routed + shared: the forward neither calls the
-    shared expert nor adds a shared output."""
+@pytest.mark.parametrize(
+    "violation", [None, "invalid down weight"], ids=["accept", "reject"]
+)
+def test_post_load_check_controls_v4_shared_expert(
+    modules, env, monkeypatch, violation
+):
+    """The loaded weights decide whether V4 runs the shared MLP separately."""
+    layer = _layer(
+        modules,
+        w13_weight=torch.zeros(1, dtype=torch.uint8),
+        w2_weight=torch.zeros(1, dtype=torch.uint8),
+        w13_bias=None,
+        w2_bias=None,
+    )
+    expert = _Expert(modules)
+    assert _attach(modules, layer, expert)
+
+    # Skip GPU packing, but go through the same post-load dispatch as the loader.
+    monkeypatch.setattr(modules.mega, "build_mega_weights", lambda layer: None)
+    method = layer.quant_method
+    method.static_input_scales = False
+    method.hidden_size = layer.hidden_size
+    method.intermediate_size = layer.intermediate_size_per_partition
+    env.limits.clear()
+    env.weight_violation = violation
+    method.process_weights_after_loading(layer)
+    assert len(env.limits) == 1
+    assert layer._shared_in_expert is (expert if violation is None else None)
+
     moe = modules.deepseek_v4.MoE.__new__(modules.deepseek_v4.MoE)
     torch.nn.Module.__init__(moe)
-    x, routed, combined = torch.randn(4, 8), torch.randn(4, 8), torch.randn(4, 8)
-    shared_expert = MagicMock(side_effect=AssertionError("ran"))
-    experts = MagicMock()
-    experts._shared_in_expert = shared_expert
-    for name, value in {
-        "prefix": "model.layers.3.ffn",
-        "shared_experts": shared_expert,
-        "experts": experts,
-        "routed_expert_forward": MagicMock(return_value=(routed, False)),
-        "combine_outputs": MagicMock(return_value=combined),
-    }.items():
-        object.__setattr__(moe, name, value)
+    moe.prefix = "model.layers.3.ffn"
+    moe.tp_size = 1
+    moe.experts = layer
+    moe.shared_experts = expert
+    layer.combine_accepts_shared = MagicMock(return_value=False)
+    x = torch.ones(4, layer.hidden_size)
+    routed = torch.full_like(x, 3.0)
+    moe.routed_expert_forward = MagicMock(return_value=(routed, False))
+    moe.combine_outputs = MagicMock(wraps=moe.combine_outputs)
 
-    assert modules.deepseek_v4.MoE.single_stream_moe_forward(moe, x) is combined
-    shared_expert.assert_not_called()
-    moe.routed_expert_forward.assert_called_once_with(x)
-    moe.combine_outputs.assert_called_once_with(
-        routed, None, prefix="model.layers.3.ffn.combine_outputs"
-    )
-    experts.combine_accepts_shared.assert_not_called()
+    output = moe.single_stream_moe_forward(x)
+    if violation is None:
+        assert expert.calls == []
+        moe.routed_expert_forward.assert_called_once_with(x)
+        layer.combine_accepts_shared.assert_not_called()
+        moe.combine_outputs.assert_called_once_with(
+            routed, None, prefix=f"{moe.prefix}.combine_outputs"
+        )
+        torch.testing.assert_close(output, routed)
+    else:
+        assert expert.calls == [x.shape[0]]
+        moe.routed_expert_forward.assert_called_once()
+        torch.testing.assert_close(output, routed + 2 * x)
