@@ -1309,7 +1309,8 @@ class SingleStepRunner(StepInputs):
         rejected drafts, anchor row)`` -- the kernel's verify (tail), in place: the step's slot of the 2-slot pair the
         verify writes (the next launch writes the other; the one after reuses this, by when the host received every copy
         of it). Produced on the caller's stream: its readers there need no wait. The output stream waits for the target
-        launch (``verify_ready``), takes the STOP word and the stamps. ModelRunner copies both tensors to the host (D2H) as for any model.
+        launch (``verify_ready``), takes the STOP word and the stamps. Both tensors carry a host mirror (``attach_host_mirror``: the
+        pinned copy the step writes, readable once ``host_ready`` has completed): ModelRunner reads that instead of copying them D2H.
         """
         SPF = self.K["sample"]
         sl = self._out_slot
