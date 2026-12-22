@@ -25,7 +25,7 @@ import pytest
 from atom.config import KVEventsConfig
 from atom.kv_transfer.disaggregation.factory import OffloadTierProfile
 from atom.kv_transfer.offload.tier import PrefixResume
-from atom.model_engine.dp_routing.policies import SessionPolicy
+from atom.model_engine.dp_routing.policies import PrefixCredit, SessionPolicy
 from atom.model_engine.dp_routing.prefix_owner import (
     PrefixOwnerSessionPolicy,
     session_policy,
@@ -349,7 +349,7 @@ def test_a_moved_session_keeps_the_prefix_its_new_rank_holds(
     charged the whole prompt."""
     mgr = _mgr(monkeypatch)
     mgr._session_migrate_margin = 0.1
-    mgr._move_tier = _STORE
+    mgr._prefix_credit = PrefixCredit(move_tier=_STORE)
     first = _Seq(1, 256, session="s")
     assert _route(mgr, first, explicit_rank=0) == 0
     _finish(mgr, first)
@@ -538,7 +538,7 @@ def test_a_moved_session_is_credited_what_a_resume_restores_of_its_new_ranks_pre
     mgr = _mgr(monkeypatch)
     mgr._session_migrate_margin = 0.1
     if store:
-        mgr._move_tier = _STORE
+        mgr._prefix_credit = PrefixCredit(move_tier=_STORE)
     first = _Seq(1, 256, session="s")
     assert _route(mgr, first, explicit_rank=0) == 0
     _finish(mgr, first)

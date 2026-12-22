@@ -308,10 +308,11 @@ class _AtomMetricsCollector:
                 "atom:dp_queued_prefill_tokens",
                 (
                     "Current estimated uncached prefill-token debt per "
-                    "data-parallel rank; later sticky turns charge only positive "
-                    "prompt growth, plus, for a state resumed only at a "
-                    "checkpoint or replayed below the hit, the part of the "
-                    "previous prompt a resume cannot restore."
+                    "data-parallel rank; later sticky turns charge only what no "
+                    "longer matches the session's previous prompt, plus, for a "
+                    "state resumed only at a checkpoint or replayed below the "
+                    "hit, the part of the matching prompt a resume cannot "
+                    "restore."
                 ),
                 dp_router.get("queued_prefill_tokens_per_rank", []),
             ),

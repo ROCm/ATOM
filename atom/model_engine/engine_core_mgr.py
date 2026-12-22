@@ -50,9 +50,7 @@ from atom.model_engine.dp_routing.policies import (
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
-    narrowed_move_tier,
     session_move_tier,
-    tier_move_credit,
 )
 from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
@@ -352,10 +350,6 @@ class CoreManager:
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
-    # The offload tier a moved session's history loads from, narrowed by the
-    # engines' READY like the prefix credit (`_narrow_prefix_credit`); None
-    # when no Store set the margin (`session_move_tier`).
-    _move_tier = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -508,10 +502,12 @@ class CoreManager:
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
         )
-        self._move_tier = session_move_tier(
-            config,
-            self._session_migrate_margin if self._dp_session_affinity_enabled else None,
-        )
+        # A Store's move tier, narrowed by READY with the rest of the credit;
+        # sessions move only under session affinity.
+        margin = self._session_migrate_margin
+        if not self._dp_session_affinity_enabled:
+            margin = None
+        self._prefix_credit = PrefixCredit(move_tier=session_move_tier(config, margin))
         self._session_policy = session_policy(
             config,
             session_affinity=self._dp_session_affinity_enabled,
@@ -907,8 +903,6 @@ class CoreManager:
             session_affinity=self._dp_session_affinity_enabled,
             prefix_owner=self._session_policy is not SessionPolicy,
         )
-        if self._move_tier is not None:
-            self._move_tier = narrowed_move_tier(self._move_tier, resume)
 
     def _resumable_local(self, tokens: int) -> int:
         """`PrefixCredit.resumable_local`, read per placement so a session
@@ -916,9 +910,9 @@ class CoreManager:
         return self._prefix_credit.resumable_local(tokens)
 
     def _move_credit(self, held: int, history: int, prompt: int) -> int:
-        """`tier_move_credit` through `_move_tier`, read per placement so a
-        session policy built before READY sees the narrowing."""
-        return tier_move_credit(self._move_tier, held, history, prompt)
+        """`PrefixCredit.move_credit`, read per placement like
+        `_resumable_local`."""
+        return self._prefix_credit.move_credit(held, history, prompt)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
@@ -1917,7 +1911,9 @@ class CoreManager:
                     margin=margin if migrate else 0.1,
                     resumable_local=self._resumable_local,
                     moved_credit=(
-                        None if self._move_tier is None else self._move_credit
+                        None
+                        if self._prefix_credit.move_tier is None
+                        else self._move_credit
                     ),
                 )
         elif policy is None or type(policy) is not LoadPolicy:

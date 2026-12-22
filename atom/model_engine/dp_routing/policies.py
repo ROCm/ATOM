@@ -85,8 +85,9 @@ def session_move_tier(config: Any, margin: float | None) -> OffloadTierProfile |
     credited so, a routing estimate: only blocks in the pool's shared part
     copy; an offload Store that set the margin loads what its tier serves. A
     Store offers a margin only for a role that loads, so its tier loads
-    (`mooncake_store.config.pool_sharing`). The manager narrows the profile by
-    the engines' READY (`narrowed_move_tier`)."""
+    (`mooncake_store.config.pool_sharing`). The manager keeps it as
+    `PrefixCredit.move_tier`, narrowed by the engines' READY
+    (`narrowed_move_tier`)."""
     if margin is None:
         return None
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -336,14 +337,21 @@ class ShareCachePolicy(PrefixPolicy):
 class PrefixCredit:
     """The engines' `PrefixResume` and a tier-less profile narrowed by it, which
     a session's history is credited through (`resumable_local`). The prefix
-    router credits through its own tier, narrowed by `narrowed` too."""
+    router credits through its own tier, narrowed by `narrowed` too, and so
+    does a session moved off a crowded owner, through `move_tier`: the Store
+    tier its history loads from (`session_move_tier`), None without one."""
 
     resume: PrefixResume | None = None
     profile: OffloadTierProfile = field(default_factory=OffloadTierProfile)
+    move_tier: OffloadTierProfile | None = None
 
     def resumable_local(self, tokens: int) -> int:
         """The part of `tokens` of a rank's own history a resume restores."""
         return self.profile.resumable_local(tokens)
+
+    def move_credit(self, held: int, history: int, prompt: int) -> int:
+        """`tier_move_credit` through `move_tier`."""
+        return tier_move_credit(self.move_tier, held, history, prompt)
 
     def narrowed(
         self,
@@ -357,7 +365,12 @@ class PrefixCredit:
         `router`'s tier in place when there is a prefix router, and says at
         startup what the narrowing turns off, and what the router's placement
         still does (`KEEPS_PREFIX_RANK`)."""
-        credit = PrefixCredit(resume, self.profile.with_prefix_resume(resume))
+        move_tier = self.move_tier
+        if move_tier is not None:
+            move_tier = narrowed_move_tier(move_tier, resume)
+        credit = PrefixCredit(
+            resume, self.profile.with_prefix_resume(resume), move_tier
+        )
         if router is None:
             if session_affinity and not credit.profile.credits_local:
                 owner = (

@@ -542,7 +542,7 @@ def test_a_moved_session_is_credited_through_the_store_tier(
 
         assert mgr._session_policy is SessionPolicy
         if margin is None or not affinity:
-            assert mgr._move_tier is None
+            assert mgr._prefix_credit.move_tier is None
         else:
             credit = mgr._move_credit
             from atom.kv_transfer.offload.mooncake_store.config import (
@@ -602,7 +602,7 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
     )
     try:
         assert mgr._session_migrate_margin == 0.2
-        assert mgr._move_tier is None
+        assert mgr._prefix_credit.move_tier is None
     finally:
         mgr.close()
         mgr.ctx.term()

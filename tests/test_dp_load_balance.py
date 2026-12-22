@@ -20,6 +20,7 @@ from wait_helpers import WAIT_S
 
 from atom.kv_transfer.offload.tier import OffloadTierProfile
 from atom.model_engine.dp_routing.backlog import BacklogLedger
+from atom.model_engine.dp_routing.policies import PrefixCredit
 from atom.model_engine.engine_core_mgr import (
     DP_LB_STRATEGIES,
     CoreManager,
@@ -1620,7 +1621,7 @@ def test_a_moved_session_is_credited_only_up_to_a_restorable_state(resume, queue
     narrowed by READY, which here arrives after the session policy is built."""
     mgr = _make_mgr(2, session_affinity=True)
     mgr._session_migrate_margin = 0.25
-    mgr._move_tier = _store_tier()
+    mgr._prefix_credit = PrefixCredit(move_tier=_store_tier())
     (owner,) = _route(mgr, [_chain_seq(1, 8192, session="s")])
     for _rank in range(2):
         mgr._record_ready_payload({"prefix_resume": resume})
@@ -1649,7 +1650,7 @@ def test_session_moves_warn_at_startup_when_no_store_load_can_restore_the_state(
 ):
     mgr = _make_mgr(2, session_affinity=True)
     mgr._session_migrate_margin = 0.25
-    mgr._move_tier = _store_tier()
+    mgr._prefix_credit = PrefixCredit(move_tier=_store_tier())
     with caplog.at_level("WARNING", logger="atom"):
         mgr._record_ready_payload({"prefix_resume": resume})
     lines = [r.getMessage() for r in caplog.records]
@@ -3019,7 +3020,7 @@ def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
     mgr._session_migrate_margin = 0.25
     if tier:
         # As `session_move_tier` reads it for a Store that set the margin.
-        mgr._move_tier = _MOVE_STORE
+        mgr._prefix_credit = PrefixCredit(move_tier=_MOVE_STORE)
     (owner,) = _route(mgr, [_FakeSeq("s-0", history, dp_session_id="s")])
     emptiest = (owner + 1) % 4
     mgr._rank_reqs = [
@@ -3052,7 +3053,7 @@ def test_a_moved_session_is_credited_the_history_its_prompt_still_starts_with(
     mgr = _make_mgr(4, session_affinity=True)
     mgr._session_migrate_margin = 0.25
     if tier:
-        mgr._move_tier = _MOVE_STORE
+        mgr._prefix_credit = PrefixCredit(move_tier=_MOVE_STORE)
     (owner,) = _route(mgr, [_chain_seq("s-0", history, session="s")])
     emptiest = (owner + 1) % 4
     mgr._rank_reqs = [
