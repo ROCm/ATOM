@@ -65,9 +65,40 @@ def test_paired_tiles_read_pages_within_the_table_row():
     args = (q, k, v, idx, table, token_to_req, 256**-0.5)
     tail = (qsa._table_width_bucket(table.shape[1]), get_cu_num())
     scales = {"k_scale": k_scale, "v_scale": v_scale}
-    paired = qsa_gluon_paged_gqa_gfx950(*args, *tail, **scales)
+    paired = qsa_gluon_paged_gqa_gfx950(*args, *tail, **scales, paired_tiles=True)
     single = qsa_gluon_paged_gqa_gfx950(*args, *tail, **scales, paired_tiles=False)
     assert torch.equal(paired, single)
+
+
+@pytest.mark.parametrize("paired_tiles", [None, False, True])
+def test_only_prefill_callers_ask_for_paired_tiles(monkeypatch, paired_tiles):
+    """`qsa_sparse_paged_gqa` passes `paired_tiles` through and defaults to
+    the single-tile schedule (decode, MTP verify, the mono draft)."""
+    seen = []
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["paired_tiles"])
+        return args[0]
+
+    monkeypatch.setattr(qsa.envs, "ATOM_QSA_GLUON_ATTN", True)
+    monkeypatch.setattr(qsa, "_is_gfx950", lambda: True)
+    monkeypatch.setattr(qsa, "_is_gfx1250", lambda: False)
+    monkeypatch.setattr(qsa, "gluon_qsa_supports", lambda *a: True)
+    monkeypatch.setattr(qsa, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(qsa, "qsa_gluon_paged_gqa_gfx950", spy)
+    q = torch.zeros(2, 16, 256, dtype=torch.bfloat16)
+    cache = torch.zeros(4, 16, 1, 256, dtype=torch.bfloat16)
+    kwargs = {} if paired_tiles is None else {"paired_tiles": paired_tiles}
+    qsa.qsa_sparse_paged_gqa(
+        q,
+        cache,
+        cache,
+        torch.zeros(2, 16, dtype=torch.int32),
+        torch.zeros(1, 4, dtype=torch.int32),
+        torch.zeros(2, dtype=torch.int32),
+        **kwargs,
+    )
+    assert seen == [bool(paired_tiles)]
 
 
 def test_logits_workspace_reserve():

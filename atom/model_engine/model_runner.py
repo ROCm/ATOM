@@ -1448,7 +1448,7 @@ class ModelRunner:
         module of the model reports: scratch it allocates and frees within
         one forward, up to sizes the warmup forwards need not reach. Layers
         run one at a time, so the largest one counts, not the sum."""
-        modules = getattr(self.model, "modules", None)
+        modules = getattr(getattr(self, "model", None), "modules", None)
         if modules is None:
             return 0
         config = self.config

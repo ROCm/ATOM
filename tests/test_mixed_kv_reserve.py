@@ -1893,3 +1893,22 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     runner._cap_torch_allocator(5 << 30)
     assert seen == [(6.0, 12 << 30, 5 << 30)]
+
+
+def test_transient_workspace_is_the_largest_module_report(runner_module):
+    """The KV budget holds back the largest scratch one module reports (layers
+    run one at a time), and nothing for a runner without a model yet."""
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(max_num_batched_tokens=8192, max_model_len=131072)
+    assert runner._transient_workspace_bytes() == 0
+
+    class Layer(torch.nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.scale = scale
+
+        def transient_workspace_bytes(self, rows, seq_len):
+            return rows * seq_len // self.scale
+
+    runner.model = torch.nn.Sequential(Layer(4), Layer(2), torch.nn.Linear(1, 1))
+    assert runner._transient_workspace_bytes() == 8192 * 131072 // 2

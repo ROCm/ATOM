@@ -581,6 +581,7 @@ class Qwen4ExpAttention(nn.Module):
             num_decode_requests=decode_reqs,
             k_scale=self.k_scale_cache,
             v_scale=self.v_scale_cache,
+            paired_tiles=get_forward_context().context.is_prefill,
         )
 
     def _select_tokens(

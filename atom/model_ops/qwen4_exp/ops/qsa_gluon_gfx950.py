@@ -832,10 +832,10 @@ def qsa_gluon_paged_gqa_gfx950(
     num_cu,
     k_scale=None,
     v_scale=None,
-    paired_tiles=True,
+    paired_tiles=False,
 ) -> torch.Tensor:
-    """Calls that need no split with an FP8 cache take the paired-tile
-    schedule (`paired_tiles`; one workgroup per row and KV head): two tiles a
+    """With `paired_tiles` (prefill callers), calls that need no split with an
+    FP8 cache take the paired-tile schedule (one workgroup per row and KV head): two tiles a
     trip on two register sets, scales gathered one per lane, page reads
     clamped into the table instead of masked, at two waves per SIMD. Same
     arithmetic in the same order, so the output is bit-identical to the

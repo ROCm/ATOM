@@ -2546,10 +2546,13 @@ def qsa_sparse_paged_gqa(
     num_decode_requests: int | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    paired_tiles: bool = False,
 ) -> torch.Tensor:
     """Grouped-query attention restricted to `logical_indices` (-1 = padding).
 
     FP8 K/V come with `k_scale` / `v_scale`, FP32 `[pages, page, heads]`.
+    `paired_tiles` (prefill steps) lets the gfx950 Gluon kernel take its
+    paired-tile schedule; the output is bit-identical either way.
     """
     if q.ndim != 3:
         raise ValueError("q must be [tokens, query_heads, head_dim]")
@@ -2633,6 +2636,7 @@ def qsa_sparse_paged_gqa(
             get_cu_num(),
             k_scale=k_scale if kv_fp8 else None,
             v_scale=v_scale if kv_fp8 else None,
+            paired_tiles=paired_tiles,
         )
     # Split-K reduction requires contiguous output head dimensions.
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
