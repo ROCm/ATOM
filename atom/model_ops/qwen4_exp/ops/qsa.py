@@ -804,6 +804,8 @@ def qsa_store_window_rows(
         raise ValueError("the cache's rows a page must divide page_size")
     flat = cache.view(cache.shape[0] * rows_per_page, cache.shape[2], cache.shape[3])
     head_dim = values.shape[2]
+    # The grid and warps of `qsa_store_rows`, which this replaces for a
+    # windowed cache: one (row, head) a program.
     _qsa_store_window_rows[(rows, values.shape[1])](
         flat,
         slot_mapping,
@@ -1056,7 +1058,7 @@ def qsa_compress_groups(
     not the logical positions used to address and group keys.
     """
     if raw_key_cache.ndim != 4 or raw_key_cache.shape[2] != 1:
-        raise ValueError("raw_key_cache must be [pages, page_size, 1, head_dim]")
+        raise ValueError("raw_key_cache must be [pages, rows_per_page, 1, head_dim]")
     if compress_ratio <= 0:
         raise ValueError("compress_ratio must be positive")
     rows = int(token_to_request.shape[0])

@@ -121,17 +121,18 @@ def qsa_paged_layout_id(
     )
 
 
-def qsa_raw_rows(block_size: int) -> int:
+def qsa_raw_rows(block_size: int, num_spec: int = 0) -> int:
     """Rows a page of `block_size` tokens keeps in the raw index-key cache
     (`ATOM_QSA_RAW_WINDOW`; 0, or a window of at least the page: every token).
 
     A raw key is read only to pool the compression group it belongs to, so once
     that group closes its row is dead. With a window, a page keeps `window`
     rows and token `t` lives in row `t % window`: a request's newest `window`
-    rows stay resident, which covers its open group (at most 3 earlier rows)
-    plus a verify or draft step's rows (at most 7 later). A full page (the
-    prefix cache's unit) ends on a group boundary, so no cached page needs its
-    raw rows again.
+    rows stay resident. A step reads its open group's rows (at most 3) from the
+    cache and writes up to `num_spec + 1` rows that a rejected draft rolls
+    back, so the window must hold `num_spec + 4` rows; a narrower one keeps
+    every token. A full page (the prefix cache's unit) ends on a group
+    boundary, so no cached page needs its raw rows again.
     """
     window = envs.ATOM_QSA_RAW_WINDOW
     if window <= 0:
@@ -140,7 +141,8 @@ def qsa_raw_rows(block_size: int) -> int:
         raise ValueError(
             f"ATOM_QSA_RAW_WINDOW={window}: 0, or a power of two of at least 16"
         )
-    if window >= block_size or block_size % window:
-        # A page the window does not tile keeps every token.
+    if window >= block_size or block_size % window or window < num_spec + 4:
+        # A page the window does not tile, or a speculative step the window
+        # cannot hold beside its open group, keeps every token.
         return block_size
     return window

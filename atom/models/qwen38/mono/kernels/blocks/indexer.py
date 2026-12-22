@@ -17,8 +17,9 @@ score, equal scores to the lower block, in rank order. The incomplete block's to
 ``compress * cb .. L`` are implied by the position (the consumer appends them).
 
 The indexer also owns its three caches (Atom's, paged on the KV block table, ``kv_block`` tokens a
-page): it appends each step row's raw key to ``index_raw`` [pages, kv_block, 1, head_dim] (and at
-the same slot its RoPE position ``L + rope_off[b] + rope_shift``, on all three MRoPE axes, to
+page): it appends each step row's raw key to ``index_raw`` [pages, raw_rows, 1, head_dim] (a window
+of ``qsa_cache_rules.qsa_raw_rows`` rows a page, token ``t`` in row ``t % raw_rows``) (and at
+the token's own slot its RoPE position ``L + rope_off[b] + rope_shift``, on all three MRoPE axes, to
 ``rope_positions`` [pages, kv_block, 1, 3] int64; a text-only pool has none, address 0) and the
 key of a block a row completes (``4 b + 3 == L``) to ``index_cmp`` [pages, kv_block / compress, 1,
 head_dim], as Atom's ``Qwen4ExpAttention._select_tokens`` does. Nothing in the launch reads

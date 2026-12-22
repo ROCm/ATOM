@@ -449,7 +449,7 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
                 EntryField(
                     f"index_raw{sfx}",
                     layers,
-                    (qsa_raw_rows(block), 1, self._index_head_dim),
+                    (qsa_raw_rows(block, self.num_spec), 1, self._index_head_dim),
                     torch.bfloat16,
                 ),
                 EntryField(

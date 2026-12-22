@@ -200,25 +200,31 @@ def test_the_layout_id_tells_page_fields_apart(other):
 
 
 @pytest.mark.parametrize(
-    "window, block_size, rows",
+    "window, block_size, num_spec, rows",
     [
-        (None, 64, 16),  # the default window
-        ("16", 64, 16),
-        ("32", 64, 32),
-        ("16", 128, 16),
-        ("0", 64, 64),  # off: one row a token
-        ("16", 16, 16),  # a page no larger than the window keeps every token
-        ("64", 64, 64),
-        ("128", 64, 64),
-        ("32", 48, 48),  # a page the window does not tile keeps every token
+        (None, 64, 3, 16),  # the default window, MTP 3
+        ("16", 64, 0, 16),
+        ("32", 64, 3, 32),
+        ("16", 128, 3, 16),
+        ("0", 64, 3, 64),  # off: one row a token
+        ("16", 16, 0, 16),  # a page no larger than the window keeps every token
+        ("64", 64, 0, 64),
+        ("128", 64, 0, 64),
+        ("32", 48, 0, 48),  # a page the window does not tile keeps every token
+        # The window holds a step's num_spec + 1 rows beside its open group's 3.
+        ("16", 64, 12, 16),
+        ("16", 64, 13, 64),
+        ("32", 64, 13, 32),
     ],
 )
-def test_the_raw_key_window_rows_a_page(monkeypatch, window, block_size, rows):
+def test_the_raw_key_window_rows_a_page(
+    monkeypatch, window, block_size, num_spec, rows
+):
     if window is None:
         monkeypatch.delenv("ATOM_QSA_RAW_WINDOW", raising=False)
     else:
         monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
-    assert qsa_raw_rows(block_size) == rows
+    assert qsa_raw_rows(block_size, num_spec) == rows
 
 
 @pytest.mark.parametrize("window", ["8", "24", "48"])

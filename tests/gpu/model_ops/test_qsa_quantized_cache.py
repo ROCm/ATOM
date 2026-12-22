@@ -13,10 +13,11 @@ from atom.model_ops.qwen4_exp.ops import qsa
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def _builder(kv, index, draft_rows, block=16, rope=False):
+def _builder(kv, index, draft_rows, block=16, rope=False, num_spec=3):
     from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpMetadataBuilder
 
     builder = object.__new__(Qwen4ExpMetadataBuilder)
+    builder.num_spec = num_spec
     hf = SimpleNamespace(head_dim=256, indexer_head_dim=128, indexer_compress_ratio=4)
     config = SimpleNamespace(kv_cache_dtype=kv, index_cache_dtype=index, hf_config=hf)
     builder.model_runner = SimpleNamespace(config=config, _get_num_kv_heads=lambda: 2)
@@ -69,6 +70,9 @@ def test_fp8_pool_fits_more_blocks(monkeypatch):
     # On 64-token pages the raw keys keep a 16-row window:
     # 13 layers x 48 rows x 128 x 2 bytes less than whole pages.
     assert _builder("fp8", "bf16", 1, 64, rope=True)._page_bytes() == 1056256
+    # A speculative step the window cannot hold keeps whole pages.
+    whole = _builder("fp8", "bf16", 1, 64, rope=True, num_spec=13)._page_bytes()
+    assert whole == 1216000
     monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", "0")
     assert _builder("fp8", "bf16", 1, 64, rope=True)._page_bytes() == 1216000
 

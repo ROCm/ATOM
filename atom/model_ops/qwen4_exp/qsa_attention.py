@@ -13,9 +13,11 @@ sparse approximation.
 Three paged caches per layer, all riding the SAME block table as the main pool:
 
   * `k_cache` / `v_cache` -- the ordinary BF16 K/V, one row per token;
-  * `raw_key_cache` -- the indexer's key BEFORE normalization, one row per
-    token. It has to be cached raw because a group's mean must be taken over
-    raw keys, and a group can straddle a prefill chunk boundary;
+  * `raw_key_cache` -- the indexer's key BEFORE normalization. It has to be
+    cached raw because a group's mean must be taken over raw keys, and a
+    group can straddle a prefill chunk boundary. Only an open group reads it,
+    so a page keeps a window of `qsa_raw_rows` rows (token `t` in row
+    `t % rows`), or one row per token with the window off;
   * `compressed_key_cache` -- the pooled, normalized, rotated group key, one
     row per COMPLETE group, i.e. `block_size / compress_ratio` rows per block.
 
@@ -73,6 +75,7 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_ROWS,
     qsa_cache_formats,
+    qsa_raw_rows,
     qsa_row_space,
 )
 from atom.plugin.prepare import is_plugin_mode
@@ -883,7 +886,9 @@ class Qwen4ExpAttention(nn.Module):
         self.bind_caches(
             k_cache,
             v_cache,
-            query.new_zeros((pages, block, 1, self.indexer.index_head_dim)),
+            query.new_zeros(
+                (pages, qsa_raw_rows(block), 1, self.indexer.index_head_dim)
+            ),
             compressed,
             torch.zeros((pages, block, 1, 3), device=device, dtype=torch.int64),
             k_scale_cache=k_scale,
