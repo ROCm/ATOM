@@ -1497,6 +1497,11 @@ class PagedStateCheckpointCoordinator:
         if sup != -1:
             self.store.set_tier_supersedes(h, sup)
 
+    def images_stored_by(self, seq: Sequence) -> tuple[int, ...]:
+        """The images `seq` has filed so far (in HBM, or still being copied
+        there), oldest first; `rerank_checkpoints` forgets them."""
+        return tuple(self._stored_by.get(id(seq), ()))
+
     def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
         """Re-rank `seq`'s checkpoints as its blocks are released, and return
         `(resumed, stored)`: the HBM image it resumed from (-1 for none) and

@@ -742,6 +742,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),
+    # Publish only a request's prompt blocks to the prefix cache: its generated
+    # blocks (and any checkpoint past the prompt's last full block) go back
+    # vacant. For traffic whose next turn does not resend the model's output.
+    # Off by default.
+    "ATOM_PREFIX_CACHE_PROMPT_ONLY": lambda: _flag_env(
+        "ATOM_PREFIX_CACHE_PROMPT_ONLY", "0"
+    ),
+    # At a request's teardown keep at most this many state images on its prompt
+    # chain in each tier (HBM, CPU state tier), the deepest ones; older ones
+    # are demoted (HBM) or retired by the next stores that land (CPU tier).
+    # 0 (default) keeps every image.
+    "ATOM_STATE_CHECKPOINTS_PER_PATH": lambda: _nonnegative_int_env(
+        "ATOM_STATE_CHECKPOINTS_PER_PATH", 0
+    ),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is
     # larger. A chat template rewrites the tail of an assistant turn when the
