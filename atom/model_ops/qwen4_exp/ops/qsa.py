@@ -841,6 +841,16 @@ def _qsa_norm_rope_kernel(
     tl.store(dst + dims, result.to(dst_ptr.dtype.element_ty), mask=dmask)
 
 
+def _check_rope_positions(positions: torch.Tensor, tokens: int) -> None:
+    """The positions `qsa_apply_mrope` accepts, for the fused launches."""
+    if positions.ndim not in (1, 2) or (
+        positions.ndim == 2 and positions.shape[0] not in (1, 3)
+    ):
+        raise ValueError("QSA positions must be [tokens], [1, tokens] or [3, tokens]")
+    if positions.shape[-1] < tokens:
+        raise ValueError("QSA positions are shorter than the rows")
+
+
 def qsa_norm_rope(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -856,12 +866,26 @@ def qsa_norm_rope(
     ``[pages, page, heads, dim]`` and ``slots`` the rows written straight into
     the cache (as `qsa_store_rows`, skipping negative slots) and None
     returned."""
+    if x.ndim != 3:
+        raise ValueError("x must be [rows, heads, dim]")
     rows, heads, dim = x.shape
     store = cache is not None
     if x.stride(-1) != 1:
         raise ValueError("x must have a unit inner stride")
+    if weight.shape != (dim,):
+        raise ValueError("the norm weight must be [dim]")
+    _check_rope_positions(positions, rows)
     if store and (slots is None or slots.shape[0] < rows):
         raise ValueError("a cache store needs a slot for every row")
+    if store and (
+        cache.ndim != 4
+        or cache.shape[2] != heads
+        or cache.shape[3] != dim
+        or cache.stride(-1) != 1
+    ):
+        raise ValueError(
+            "cache must be [pages, page, heads, dim] like x, contiguous in dim"
+        )
     if store:
         flat = cache.view(
             cache.shape[0] * cache.shape[1], cache.shape[2], cache.shape[3]
@@ -950,9 +974,38 @@ def qsa_gqa_prologue_fp8(
     q ``[tokens, q_heads * dim]`` and k ``[tokens, kv_heads * dim]`` with unit
     inner strides (packed token strides allowed); v ``[tokens, kv_heads, dim]``.
     """
+    if q.ndim != 2 or k.ndim != 2 or v.ndim != 3:
+        raise ValueError("q / k must be [tokens, heads * dim], v [tokens, heads, dim]")
     tokens = q.shape[0]
     kv_heads, dim = v.shape[1], v.shape[2]
     heads = q.shape[1] // dim
+    if (
+        q.shape[1] != heads * dim
+        or tuple(k.shape) != (tokens, kv_heads * dim)
+        or v.shape[0] != tokens
+    ):
+        raise ValueError("q, k and v disagree on tokens, heads or head_dim")
+    if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
+        raise ValueError("q, k and v must be contiguous in the head dim")
+    if q_weight.shape != (dim,) or k_weight.shape != (dim,):
+        raise ValueError("the Q / K norm weights must be [head_dim]")
+    if (
+        _cache_format(k_cache, k_scale) != _FMT_FP8
+        or _cache_format(v_cache, v_scale) != _FMT_FP8
+    ):
+        raise ValueError("the fused prologue writes an FP8 K/V cache")
+    if (
+        k_cache.ndim != 4
+        or tuple(k_cache.shape[2:]) != (kv_heads, dim)
+        or k_cache.stride(-1) != 1
+        or v_cache.shape != k_cache.shape
+    ):
+        raise ValueError(
+            "K/V caches must be [pages, page, kv_heads, dim], dim-contiguous"
+        )
+    if k_scale.shape != k_cache.shape[:3] or v_scale.shape != k_scale.shape:
+        raise ValueError("K/V scales must be [pages, page, kv_heads]")
+    _check_rope_positions(positions, tokens)
     out_q = torch.empty(tokens, heads, dim, dtype=q.dtype, device=q.device)
     if tokens == 0:
         return out_q

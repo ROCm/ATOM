@@ -89,11 +89,16 @@ def _assert_norm_close(got, want):
     assert ((got - want).abs() <= step)[differ].all()
 
 
-def _assert_bytes_close(got, want):
-    """FP8 rows (or scales) of keys that may differ by `_assert_norm_close`:
-    rare bytes differ."""
-    differ = _bits(got) != _bits(want)
-    assert differ.float().mean().item() <= RARE
+def _assert_fp8_keys_close(cache, scale, want_cache, want_scale):
+    """FP8 key rows of keys that may differ by `_assert_norm_close`: rare bytes
+    differ, and a dequantized element by at most one FP8 step (an eighth of
+    its row's largest)."""
+    assert (_bits(cache) != _bits(want_cache)).float().mean().item() <= RARE
+    assert (_bits(scale) != _bits(want_scale)).float().mean().item() <= RARE
+    got = cache.float() * scale[..., None]
+    want = want_cache.float() * want_scale[..., None]
+    step = want.abs().amax(dim=-1, keepdim=True) * 2.0**-3
+    assert ((got - want).abs() <= step).all()
 
 
 @pytest.mark.parametrize("heads, kv_heads", [(24, 2), (6, 1)])
@@ -117,7 +122,8 @@ def test_gqa_prologue_matches_norm_rope_and_fp8_store(
     value = v.view(tokens, kv_heads, HEAD_DIM)
     positions = _positions(tokens, multimodal)
     slots = torch.randperm(pages * PAGE_SIZE, device="cuda")[:tokens]
-    slots[tokens // 2 :: 5] = -1  # padded rows
+    # Padded rows, past the first, so every shape writes the cache.
+    slots[1 + tokens // 2 :: 5] = -1
     k_cache, k_scale = _fp8_caches(pages, kv_heads)
     v_cache, v_scale = _fp8_caches(pages, kv_heads)
     assert qsa.qsa_gqa_prologue_supported(rope, k_cache, k_scale, q_norm)
@@ -152,8 +158,7 @@ def test_gqa_prologue_matches_norm_rope_and_fp8_store(
         v_scale,
     )
     _assert_norm_close(query, want_query)
-    _assert_bytes_close(k_cache, want_k)
-    _assert_bytes_close(k_scale, want_k_scale)
+    _assert_fp8_keys_close(k_cache, k_scale, want_k, want_k_scale)
     # V is stored as it comes, without a norm.
     assert torch.equal(_bits(v_cache), _bits(want_v))
     assert torch.equal(_bits(v_scale), _bits(want_v_scale))
