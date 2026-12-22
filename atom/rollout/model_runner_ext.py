@@ -63,6 +63,13 @@ class RLHFModelRunner(
         super().__init__(rank, config)
         self._check_true_vocab_size(config)
 
+    def resume_memory(self, tags: list[str] | None = None) -> dict[str, bool]:
+        """Resume released GPU memory and report whether CUDA graphs are still
+        in a retryable failed-capture state so the engine utility handler can
+        clear its degraded fault when wake re-captures every rank's graphs."""
+        super().resume_memory(tags=tags)
+        return {"graphs_failed": self._recapture.graphs_failed is not None}
+
     def _check_true_vocab_size(self, config) -> None:
         """Refuse a value that would mask nothing, rather than mask nothing.
 

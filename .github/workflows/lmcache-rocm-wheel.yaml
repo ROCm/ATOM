@@ -521,7 +521,7 @@ jobs:
               echo "- **Build image**: see the build run's summary"
             fi
             echo
-            echo "Pin in docker/Dockerfile and docker/atom_release.dockerfile:"
+            echo "Pin in docker/Dockerfile:"
             echo
             echo '```'
             echo "ARG LMCACHE_WHEEL_IMAGE=\"${IMAGE}\""
@@ -599,7 +599,7 @@ jobs:
           # after a failure below replaces what the previous attempt pushed.
           git push --force origin "${branch}"
           {
-            echo "Pins the LMCache wheel image \`${IMAGE}\` in docker/Dockerfile and docker/atom_release.dockerfile."
+            echo "Pins the LMCache wheel image \`${IMAGE}\` in docker/Dockerfile."
             echo
             echo "- LMCache commit: [${LMCACHE_COMMIT}](https://github.com/LMCache/LMCache/commit/${LMCACHE_COMMIT})"
             echo "- Version: \`${VERSION}\`"
