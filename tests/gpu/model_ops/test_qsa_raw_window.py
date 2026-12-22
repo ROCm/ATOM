@@ -244,3 +244,58 @@ def test_indexer_selection_with_a_window_matches_whole_pages(monkeypatch, is_dra
             layers[1].compressed_key_cache.view(torch.int16),
         )
         start += count
+
+
+@pytest.mark.parametrize("query_length", [1, 4])
+@torch.inference_mode()
+def test_mono_draft_index_prepare_with_a_window_matches_whole_pages(query_length):
+    """The mono fallback draft's index preparation (`qsa_index.prepare`) over
+    draft steps that wrap the window and redo rejected rows: the index query
+    and the compressed keys match a raw cache of every token."""
+    from atom.models.qwen38.mono.kernels import qsa_index
+
+    torch.manual_seed(7)
+    pages = 8
+    indexer = _indexer()
+    modules = [
+        SimpleNamespace(
+            indexer=indexer,
+            k_cache=torch.empty(pages, PAGE_SIZE, 1, 1, device="cuda"),
+            raw_key_cache=_keys(pages, rows),
+            rope_position_cache=torch.zeros(
+                pages, PAGE_SIZE, 1, 3, device="cuda", dtype=torch.int64
+            ),
+            compressed_key_cache=_keys(pages, PAGE_SIZE // COMPRESS_RATIO),
+        )
+        for rows in (PAGE_SIZE, 16)
+    ]
+    table = torch.randperm(pages, device="cuda").to(torch.int32)[None]
+    start = 0
+    # The next step starts after the rows the verify accepted.
+    for accepted in (4, 4, 2, 3, 1, 4, 4, 4, 2, 4, 4, 3, 4, 4, 4, 1, 4, 4, 4, 4, 4, 4):
+        logical = torch.arange(start, start + query_length, device="cuda")
+        slots = table[0, logical // PAGE_SIZE].long() * PAGE_SIZE + logical % PAGE_SIZE
+        compressed = torch.empty_like(slots)
+        qsa.qsa_compressed_slots(slots, logical, COMPRESS_RATIO, compressed)
+        meta = SimpleNamespace(
+            block_tables=table,
+            token_to_req=torch.zeros(query_length, device="cuda", dtype=torch.int32),
+            logical_positions=logical,
+            slot_mapping=slots,
+            compressed_slot_mapping=compressed,
+        )
+        hidden = torch.randn(
+            query_length, 5 * HEAD_DIM, device="cuda", dtype=torch.bfloat16
+        )
+        positions = logical[None].expand(3, -1).contiguous()
+        got = [
+            qsa_index.prepare(m, hidden, positions, meta, query_length=query_length)
+            for m in modules
+        ]
+        assert torch.equal(got[0].view(torch.int16), got[1].view(torch.int16))
+        assert torch.equal(
+            modules[0].compressed_key_cache.view(torch.int16),
+            modules[1].compressed_key_cache.view(torch.int16),
+        ), f"step at {start}"
+        start += min(accepted, query_length)
+    assert start > 16  # the window wrapped
