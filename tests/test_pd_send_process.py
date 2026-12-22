@@ -38,6 +38,7 @@ from test_mha_landing import (  # noqa: F401 - host_gather, host_streams: autous
     host_streams,
     mc,
 )
+from wait_helpers import WAIT_S, wait_until
 
 from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -215,14 +216,17 @@ def prepare(
     fault=None,
     ready=("xfer-a",),
     keep=16,
-    deadline_s=60,
+    deadline_s=None,
     slots=(),
 ):
     """A write request for ``_execute_transfer``, in process or in the send
-    process's connector; ``go()`` runs it and returns what it did."""
+    process's connector; ``go()`` runs it and returns what it did. It has no
+    transfer deadline unless ``deadline_s`` (or a deadline ``fault``) gives
+    one, so only a test about the deadline depends on the wall clock."""
     h.recv.pool.zero_()  # only what lands is compared
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))
-    h.req.update(src_block_ids=list(SRC), _deadline=time.monotonic() + deadline_s)
+    deadline = None if deadline_s is None else time.monotonic() + deadline_s
+    h.req.update(src_block_ids=list(SRC), _deadline=deadline)
     prefill = {"block_ids": list(SRC), "slot_index": -1, "swa_block_ids": []}
     # Only a TP-TP stage keeps saved prefills; a PP stage writes from the request.
     saved = {"xfer-a": prefill} if len(h.partition) == 1 else {}
@@ -449,7 +453,7 @@ def test_a_request_before_ready_waits_then_sends(monkeypatch):
     time.sleep(0.3)
     assert worker.is_alive() and not h.writes
     h.c._ready.mark(["xfer-a"])
-    worker.join(10)
+    worker.join(WAIT_S)
     assert not worker.is_alive()
     assert result["done"] == [write_done(LAST[0], True, h.req["_landed_slots"])]
     h.check(SRC, DST)
@@ -457,7 +461,18 @@ def test_a_request_before_ready_waits_then_sends(monkeypatch):
 
 @pytest.mark.parametrize("why", ["never", "evicted", "deadline"])
 def test_a_request_whose_ready_never_comes_fails_closed_with_no_write(why, monkeypatch):
-    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 60 if why == "deadline" else 0.2)
+    # Without a deadline, only the lookup timeout (or the eviction) ends the
+    # wait. With one, the wait gets the deadline's time left, not the lookup
+    # timeout: what it is handed, not how long it took.
+    lookup_s = WAIT_S if why == "deadline" else 0.2
+    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", lookup_s)
+    waits, ready_wait = [], sp.ReadyTable.wait
+
+    def wait(table, transfer_id, timeout_s):
+        waits.append(timeout_s)
+        return ready_wait(table, transfer_id, timeout_s)
+
+    monkeypatch.setattr(sp.ReadyTable, "wait", wait)
     kwargs = {
         "never": {"ready": ()},
         # The newest two READYs stay: this request's was the oldest of three.
@@ -465,9 +480,8 @@ def test_a_request_whose_ready_never_comes_fails_closed_with_no_write(why, monke
         "deadline": {"ready": (), "deadline_s": 0.2},
     }[why]
     h = Harness(LAST, 0)
-    started = time.monotonic()
     got = full_transfer(h, monkeypatch, child=True, **kwargs)
-    assert time.monotonic() - started < 10
+    assert waits and max(waits) <= 0.2, waits
     assert not got["writes"] and not got["ready"]
     assert got["done"] == [write_done(LAST[0], False, [])]
     assert got["credits"]["cpu:1"][1] == [], "no landing slot taken"
@@ -485,7 +499,7 @@ def test_a_duplicate_ready_is_one_entry_and_a_dropped_one_can_return():
     table.mark(["c"])
     assert table.wait("c", 0)
     threading.Timer(0.05, table.mark, (["late"],)).start()
-    assert table.wait("late", 5)
+    assert table.wait("late", WAIT_S)
 
 
 def test_the_stage_messages_mark_ready_and_cache_saved_until_stop(monkeypatch):
@@ -537,10 +551,14 @@ def test_the_stage_reports_a_done_once_and_stops_its_send_process(
 ):
     stage = send_stage()
     stage._send_process = link_to(children.bound_then_done, monkeypatch)
-    deadline = time.monotonic() + 30
     finished = set()
-    while not finished and time.monotonic() < deadline:
+
+    def reported():
+        nonlocal finished
         finished = stage.get_finished().finished_sending
+        return bool(finished)
+
+    wait_until(reported, "the stage's done report")
     assert finished == {"xfer-a"}
     assert not stage.get_finished().finished_sending
     stage.close()
@@ -809,12 +827,9 @@ def test_the_stage_raises_once_its_send_process_dies_or_fails(
 ):
     stage = send_stage()
     stage._send_process = link_to(child, monkeypatch)
-    deadline = time.monotonic() + 30
     try:
         with pytest.raises(RuntimeError, match=message):
-            while time.monotonic() < deadline:
-                stage.get_finished()
-                time.sleep(0.05)
+            wait_until(lambda: stage.get_finished() and False, "the stage's error")
     finally:
         stage._send_process.proc.kill()
 
@@ -868,8 +883,8 @@ def test_the_send_process_dies_with_its_stage(spawnable, monkeypatch, tmp_path):
         child = psutil.Process(int(marker.read_text()))
         assert child.ppid() == stage.pid
         os.kill(stage.pid, signal.SIGKILL)  # no close() and no atexit: PDEATHSIG
-        stage.join(10)
-        deadline = time.monotonic() + 10
+        stage.join(WAIT_S)
+        deadline = time.monotonic() + WAIT_S
         while not gone(child):
             if time.monotonic() > deadline:
                 child.kill()
@@ -1071,10 +1086,8 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
     try:
         request = dict(h.req, src_block_ids=list(SRC))
         decode.send_multipart([mc.MSG_WRITE_REQUEST, msgpack.dumps(request)])
-        deadline = time.monotonic() + 60
-        while not write_dones and time.monotonic() < deadline:
-            time.sleep(0.05)
-        landed = write_dones[0]["landed_slots"] if write_dones else None
+        wait_until(lambda: write_dones, "the write-done")
+        landed = write_dones[0]["landed_slots"]
         assert landed and write_dones == [write_done(FIRST[0], True, landed)]
         assert sent
         h.check(SRC, DST)

@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-import inspect
+import json
 import sys
 from collections import UserDict
 from contextlib import nullcontext
@@ -600,18 +600,6 @@ def test_actor_grpo_loss_applies_rollout_importance_weights(worker_type) -> None
 
 
 @pytest.mark.parametrize("worker_type", [AtomActorWorker])
-def test_actor_legacy_grpo_loss_applies_rollout_importance_weights(
-    worker_type,
-) -> None:
-    source = inspect.getsource(worker_type._policy_loss_fn)
-    grpo_branch = source.split("elif algo_name == AlgorithmName.GRPO.value:", 1)[
-        1
-    ].split("\n        else:", 1)[0]
-
-    assert "rollout_is_weights=ris" in grpo_branch
-
-
-@pytest.mark.parametrize("worker_type", [AtomActorWorker])
 def test_actor_grpo_reports_sum_of_global_microbatch_contributions(
     worker_type,
 ) -> None:
@@ -643,3 +631,281 @@ def test_actor_grpo_reports_sum_of_global_microbatch_contributions(
     metrics = worker.update_policy(batch)
 
     assert metrics["loss"] == pytest.approx(0.5)
+
+
+def test_megatron_native_memory_and_fusion_options_reach_engine_config() -> None:
+    # The engine config is built from a list of keys; a key missing there is
+    # dropped without a word, as these were the first time they were set.
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    options = {
+        "reference_weights_on_cpu": True,
+        "release_grads_between_updates": True,
+        "apply_rope_fusion": True,
+        "bias_activation_fusion": True,
+        "ddp_bucket_size": 40_000_000,
+        "overlap_grad_reduce": True,
+    }
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": options}, {}
+    )
+
+    assert {k: engine_config[k] for k in options} == options
+
+
+@pytest.mark.parametrize("backend", ["megatron", "megatron_lumen_dsv4"])
+def test_actor_keeps_grad_overlap_off_without_last_backward_sync(backend) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    config = worker._build_engine_config(
+        backend, {"megatron_cfg": {"overlap_grad_reduce": True}}, {}
+    )
+    assert not config.get("overlap_grad_reduce", False)
+    assert config["grad_reduce_in_fp32"] is False
+
+
+@pytest.mark.parametrize("backend", ["megatron_native", "megatron-native"])
+def test_actor_preserves_native_fp32_reduction_unless_overridden(backend) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    default = worker._build_engine_config(backend, {}, {})
+    explicit = worker._build_engine_config(
+        backend, {"megatron_cfg": {"grad_reduce_in_fp32": False}}, {}
+    )
+    assert default["grad_reduce_in_fp32"] is True
+    assert explicit["grad_reduce_in_fp32"] is False
+
+
+def test_megatron_native_nonfinite_guards_reach_engine_config() -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    options = {"skip_nonfinite_grad": True, "mask_nonfinite_rollout_logprobs": True}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": options}, {}
+    )
+    default = worker._build_engine_config("megatron_native", {"megatron_cfg": {}}, {})
+
+    assert {k: engine_config[k] for k in options} == options
+    assert not any(default[k] for k in options)
+
+
+@pytest.mark.parametrize("backend", ["megatron", "megatron_lumen_dsv4"])
+def test_non_native_reports_unsupported_options(backend, caplog):
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    options = {
+        "reference_weights_on_cpu": True,
+        "release_grads_between_updates": True,
+        "apply_rope_fusion": True,
+        "bias_activation_fusion": True,
+        "ddp_bucket_size": 8192,
+        "skip_nonfinite_grad": True,
+        "mask_nonfinite_rollout_logprobs": True,
+    }
+    worker._build_engine_config(backend, {"megatron_cfg": options}, {})
+    assert backend in caplog.text
+    for key in options:
+        assert key in caplog.text
+
+
+@pytest.mark.parametrize(
+    "custom_family,fp8", [(False, None), (True, None), (False, "e4m3")]
+)
+def test_native_initialization_and_grad_lifetime(
+    monkeypatch, tmp_path, caplog, custom_family, fp8
+):
+    from dataclasses import replace
+
+    from atomrl.engine.training import megatron_native_engine as native
+    from atomrl.engine.training import megatron_te_gemm_compat, model_specs
+
+    # Use the real actor -> engine configuration path and stop at Core's
+    # constructor boundaries. This test also runs on hosts without Megatron.
+    def core(path, **symbols):
+        monkeypatch.setitem(
+            sys.modules, "megatron.core" + path, SimpleNamespace(**symbols)
+        )
+
+    mpu = SimpleNamespace(
+        is_initialized=lambda: True,
+        is_pipeline_first_stage=lambda: True,
+        is_pipeline_last_stage=lambda: False,
+    )
+    core("", parallel_state=mpu)
+    core(".tensor_parallel.random", model_parallel_cuda_manual_seed=lambda seed: None)
+    core(
+        ".transformer.transformer_config",
+        TransformerConfig=lambda **kw: SimpleNamespace(**{"fp8": None, **kw}),
+    )
+    core(
+        ".models.gpt.gpt_layer_specs",
+        get_gpt_decoder_block_spec=None,
+        get_gpt_layer_with_transformer_engine_spec=lambda **kwargs: None,
+    )
+    model = torch.nn.Module()
+    monkeypatch.setattr(model, "cuda", lambda: model)
+    core(".models.gpt.gpt_model", GPTModel=lambda **kwargs: model)
+    grads = torch.ones(4)
+
+    def ddp(**kwargs):
+        return SimpleNamespace(
+            buffers=[SimpleNamespace(grad_data=grads)],
+            expert_parallel_buffers=[],
+            **kwargs,
+        )
+
+    core(
+        ".distributed",
+        DistributedDataParallel=ddp,
+        DistributedDataParallelConfig=SimpleNamespace,
+    )
+    core(
+        ".optimizer",
+        OptimizerConfig=SimpleNamespace,
+        get_megatron_optimizer=lambda *a, **kw: None,
+    )
+    core(".optimizer_param_scheduler", OptimizerParamScheduler=lambda *a, **kw: None)
+    monkeypatch.setattr(megatron_te_gemm_compat, "install", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(native, "load_hf_safetensors", lambda path: {})
+    monkeypatch.setattr(native, "_allow_rocm_te_recipes", lambda: None)
+    # Where Megatron and TE are installed, an earlier test may have imported
+    # them, and the FP8 recipe check would then read this fake config.
+    core(".fp8_utils", get_fp8_recipe=lambda config: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformer_engine.pytorch.quantization",
+        SimpleNamespace(check_recipe_support=lambda recipe: None),
+    )
+    if custom_family:
+        spec = replace(
+            model_specs.QWEN3_DENSE,
+            name="custom_gpt",
+            build_config=lambda *a, **kw: SimpleNamespace(fp8=None),
+        )
+        monkeypatch.setattr(native.MODEL_REGISTRY, "resolve", lambda *a: spec)
+    hf = {
+        "model_type": "qwen3",
+        "num_hidden_layers": 6,
+        "hidden_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "intermediate_size": 256,
+        "vocab_size": 256,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(hf))
+    options = {
+        "pipeline_model_parallel_size": 3,
+        "num_layers_in_first_pipeline_stage": 1,
+        "num_layers_in_last_pipeline_stage": 3,
+        "apply_rope_fusion": True,
+        "bias_activation_fusion": True,
+        "ddp_bucket_size": 1024,
+        "overlap_grad_reduce": True,
+        "grad_reduce_in_fp32": False,
+        "release_grads_between_updates": True,
+    }
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {
+        "quantization": {"training": {"fp8": fp8, "fp8_recipe": "tensorwise"}}
+    }
+
+    def new_engine(options):
+        engine = object.__new__(native.MegatronNativeEngine)
+        engine.model_name = str(tmp_path)
+        engine.engine_config = worker._build_engine_config(
+            "megatron_native", {"megatron_cfg": options}, {}
+        )
+        engine.optimizer_config = {}
+        engine._rank = lambda: 1
+        engine._shard_hf_for_mp = lambda *a: {}
+        return engine
+
+    if custom_family:
+        # A family that builds its own TransformerConfig refuses the fusions.
+        with pytest.raises(ValueError, match="custom_gpt"):
+            new_engine(options).initialize()
+        for key in ("apply_rope_fusion", "bias_activation_fusion"):
+            del options[key]
+    engine = new_engine(options)
+    engine.initialize()
+    ddp_cfg = engine._ddp.ddp_config
+    assert ddp_cfg.overlap_grad_reduce and not ddp_cfg.grad_reduce_in_fp32
+    assert ddp_cfg.bucket_size == 1024
+    cfg = engine._ddp.config
+    if custom_family:
+        assert "custom_gpt" in caplog.text
+        for key in (
+            "num_layers_in_first_pipeline_stage",
+            "num_layers_in_last_pipeline_stage",
+        ):
+            assert key in caplog.text
+    else:
+        assert cfg.apply_rope_fusion and cfg.bias_activation_fusion
+        assert cfg.num_layers_in_first_pipeline_stage == 1
+        assert cfg.num_layers_in_last_pipeline_stage == 3
+    assert cfg.fp8 == fp8
+
+    def update(fail):
+        assert grads.untyped_storage().nbytes() == 16
+        assert torch.count_nonzero(grads) == 0
+        grads.fill_(1)
+        model._fp8_workspaces = {"cache": True}
+        if fail:
+            raise RuntimeError("update failed")
+        return 42
+
+    engine._update_policy = update
+    assert grads.untyped_storage().nbytes() == 0
+    assert engine.engine_update_policy(False) == 42
+    assert grads.untyped_storage().nbytes() == 0
+    assert model._fp8_workspaces
+    with pytest.raises(RuntimeError, match="update failed"):
+        engine.engine_update_policy(True)
+    assert grads.untyped_storage().nbytes() == 0
+    # The FP8 copies go only when the actor gives memory back to a rollout.
+    assert model._fp8_workspaces
+    core(
+        ".models.common.embeddings.rotary_pos_embedding",
+        RotaryEmbedding=type("RotaryEmbedding", (), {}),
+    )
+    engine.release_runtime_caches()
+    assert bool(model._fp8_workspaces) == (fp8 is None)
+
+
+def test_actor_releases_engine_caches_before_allocator_cleanup(monkeypatch):
+    import gc
+
+    from atomrl.engine.training.fsdp_engine import FSDP2Engine
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+    from atomrl.engine.training.megatron_engine import MegatronEngine
+
+    calls = []
+    worker = object.__new__(AtomActorWorker)
+    rotary = type(
+        "RotaryEmbedding",
+        (),
+        {"forward": SimpleNamespace(cache_clear=lambda: calls.append("rope"))},
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.models.common.embeddings.rotary_pos_embedding",
+        SimpleNamespace(RotaryEmbedding=rotary),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("empty"))
+    monkeypatch.setattr(gc, "collect", lambda: calls.append("gc"))
+    for cls in (FSDP2Engine, MegatronEngine, MegatronBaseEngine):
+        calls.clear()
+        worker._engine = object.__new__(cls)
+        worker.free_cached_memory(release_runtime_caches=True)
+        expected = [] if cls is FSDP2Engine else ["rope"]
+        assert calls == [*expected, "gc", "empty"]
+        # Without release_grads_between_updates the trainer does not ask for
+        # the engine's caches, and they stay.
+        calls.clear()
+        worker.free_cached_memory()
+        assert calls == ["gc", "empty"]

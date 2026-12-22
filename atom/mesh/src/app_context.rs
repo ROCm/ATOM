@@ -12,18 +12,18 @@ use parking_lot::RwLock;
 use reqwest::Client;
 
 use crate::{
-    config::RouterConfig,
+    config::{RouterConfig, SessionSettings},
     core::{
         model_profile::{ModelProfile, ModelProfiles},
         prepare_pool::PrepareHandle,
         steps::WorkflowEngines,
-        JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
+        BackendProfile, JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
     },
     kv_events::KvEventMonitor,
     kv_storage::StorageSources,
     middleware::TokenBucket,
     observability::inflight_tracker::InFlightRequestTracker,
-    policies::PolicyRegistry,
+    policies::{KvTiers, PolicyRegistry},
     reasoning_parser::ParserFactory as ReasoningParserFactory,
     routers::{
         atom_bridge::AtomBridgeRuntime,
@@ -54,6 +54,9 @@ pub struct AppContext {
     pub prepare_pool: PrepareHandle,
     pub client: Client,
     pub router_config: RouterConfig,
+    /// What `router_config.backend` means for a worker's load, DP size, KV event block
+    /// size and DP rank: read here, not from the backend, by whoever needs one of them.
+    pub backend_profile: BackendProfile,
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub admission: Arc<crate::core::admission::AdmissionController>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
@@ -332,11 +335,13 @@ impl AppContextBuilder {
             let port = router_config.mooncake_admin_port;
             Arc::new(StorageSources::new(port, deadline, client.clone()))
         });
+        // The policies read the index and ask the stores themselves, at the tier weights
+        // of the config this context is built with: bound here, so a config set after the
+        // registry was made, or a registry made without one, routes by the same weights.
         if let Some(monitor) = &kv_event_monitor {
-            if let Some(storage) = &kv_storage {
-                monitor.read_stores(storage.clone(), router_config.kv_storage_weight);
-            }
-            policy_registry.set_kv_events(monitor.clone());
+            let weights = router_config.kv_tier_weights();
+            let tiers = KvTiers::new(monitor.clone(), kv_storage.clone(), weights);
+            policy_registry.set_kv_tiers(tiers);
         }
         let tokenize_limits = TokenizeLimits::new(&router_config);
         Ok(AppContext {
@@ -345,6 +350,7 @@ impl AppContextBuilder {
                 .ok_or(AppContextBuildError("prepare_pool"))?,
             admission,
             client,
+            backend_profile: BackendProfile::of(router_config.backend),
             router_config,
             rate_limiter: self.rate_limiter,
             tokenizer_registry: self
@@ -473,7 +479,19 @@ impl AppContextBuilder {
 
     /// Create policy registry
     fn with_policy_registry(mut self, config: &RouterConfig) -> Self {
-        self.policy_registry = Some(Arc::new(PolicyRegistry::new(config.policy.clone())));
+        let settings = config.session_settings();
+        // Warn only when the operator changed the keys that gRPC turns off.
+        let configured = config.session_affinity.settings().keys;
+        if settings.keys != configured && configured != SessionSettings::default().keys {
+            tracing::warn!(
+                "session affinity settings are not supported with gRPC workers; \
+                 dp_sticky keys on x-session-id"
+            );
+        }
+        self.policy_registry = Some(Arc::new(PolicyRegistry::with_session_affinity(
+            config.policy.clone(),
+            settings,
+        )));
         self
     }
 
@@ -501,7 +519,8 @@ impl AppContextBuilder {
                 .expect("policy_registry must be set")
                 .clone(),
             client.clone(),
-            config.worker_startup_check_interval_secs,
+            BackendProfile::of(config.backend),
+            config.load_sample_interval_secs(),
         )));
         self
     }
@@ -522,5 +541,118 @@ impl AppContextBuilder {
 impl Default for AppContextBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::{
+        config::types::PolicyConfig,
+        core::{prepare_pool::PreparePoolRuntime, BasicWorkerBuilder, Worker},
+        kv_index::PrefixMatchProvider,
+        policies::{
+            store_testing::{report, serve, Pool},
+            SelectWorkerInfo,
+        },
+    };
+
+    const A: &str = "http://a:8000";
+    const B: &str = "http://b:8000";
+
+    /// The worker the context's default policy sends a 100-token prompt to, of two at equal
+    /// load: A, whose device cache holds its first 64 tokens (the prompts routed to a worker
+    /// are predicted in blocks of 16), and B, whose engine will load 90 of them from the
+    /// store only it reads.
+    async fn placed(context: &AppContext) -> &'static str {
+        let workers: Vec<Arc<dyn Worker>> = [A, B]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let tokens: Vec<u32> = (0..100).collect();
+        let monitor = context.kv_event_monitor.as_ref().unwrap();
+        // The index knows a worker by a prompt routed to it: A by this one's first 64
+        // tokens, B by another, so its device cache holds none of this one.
+        let other: Vec<u32> = (1000..1016).collect();
+        for (url, worker, routed) in [(A, &workers[0], &tokens[..64]), (B, &workers[1], &other)] {
+            monitor.register(url);
+            monitor.on_routed(routed, worker.as_ref());
+        }
+        let on_device = || {
+            let hits = monitor.tiered_hits(&tokens, &workers);
+            hits.iter()
+                .map(|hit| hit.map(|hit| hit.device))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..200 {
+            if on_device() == [Some(64), Some(0)] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(on_device(), [Some(64), Some(0)]);
+        let stores = context.kv_storage.as_ref().unwrap();
+        stores.add(B, "model", &report(10, 40));
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let policy = context.policy_registry.get_default_policy();
+        let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+        assert_eq!(decision.branch, "kv_affinity");
+        [A, B][selected.unwrap()]
+    }
+
+    /// A context routes by the store weight of the config it is built with: one set on the
+    /// builder after its registry was made from another, and one the registry it was given
+    /// was made without. At weight 1 B's 90 loaded tokens beat A's 64 on the device, at 0
+    /// the store is not asked and A's 64 stand alone.
+    #[tokio::test]
+    async fn a_context_routes_by_the_store_weight_of_the_config_it_is_built_with() {
+        let pool = Arc::new(Pool::default());
+        pool.held.store(9, Ordering::Relaxed);
+        let port = serve(pool.clone()).await;
+        let policy = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 100,
+        };
+        let config = |weight: f64| RouterConfig {
+            policy: policy.clone(),
+            kv_events: true,
+            kv_storage_weight: weight,
+            mooncake_admin_port: port,
+            // The store answers within the test, however busy the host: a lookup past its
+            // deadline counts for nothing, and A would stand alone.
+            kv_storage_deadline_ms: 10_000,
+            ..Default::default()
+        };
+        let pool_config = config(0.0).resolved_prepare_pool().unwrap();
+        let runtime = PreparePoolRuntime::new(pool_config).unwrap();
+        let builder = |made_with: f64| {
+            let (config, handle) = (config(made_with), runtime.handle());
+            async move {
+                let builder = AppContextBuilder::from_config(config, 5).await;
+                builder.unwrap().prepare_pool(handle)
+            }
+        };
+
+        // The config replaced after the builder made its registry.
+        let replaced = builder(0.0).await.router_config(config(1.0));
+        assert_eq!(placed(&replaced.build().unwrap()).await, B);
+        assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
+        let replaced = builder(1.0).await.router_config(config(0.0));
+        assert_eq!(placed(&replaced.build().unwrap()).await, A);
+        assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
+
+        // A registry made without the router's config, handed to the builder.
+        let registry = Arc::new(PolicyRegistry::new(policy.clone()));
+        let injected = builder(1.0).await.policy_registry(registry);
+        assert_eq!(placed(&injected.build().unwrap()).await, B);
+        assert_eq!(pool.asked.load(Ordering::Relaxed), 2);
     }
 }

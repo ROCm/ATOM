@@ -32,10 +32,11 @@ def gemv_staging(s: int, qlen: int, w8: bool) -> dict:
     its weights FP8 (``w8``) or bf16 (``KdaPreBuild.gemv_unit`` / ``x_ahead``):
     from three token groups on, a column group a unit with x four units ahead;
     else two groups a unit with x one ahead; at a shape where that spills, its
-    ``LEAN_STAGING``."""
-    lean = LEAN_STAGING.get((s, qlen, w8))
-    if lean is not None:
-        return dict(lean)
+    ``LEAN_STAGING``; at the shape ``AHEAD_STAGING`` was measured at, the
+    weights ahead."""
+    staging = LEAN_STAGING.get((s, qlen, w8), AHEAD_STAGING.get((s, qlen)))
+    if staging is not None:
+        return dict(staging)
     return {"gemv_unit": 1, "x_ahead": 4} if groups(s) >= 3 else {}
 
 
@@ -46,8 +47,22 @@ def gemv_staging(s: int, qlen: int, w8: bool) -> dict:
 # pools, with and without ReplaySSM, every AttnRes block count of Kimi-K3.1's
 # KDA layers (1 .. 8, with and without a block write). There the default spills
 # on bf16 weights and not on FP8 ones, so FP8 keeps it, as does every other
-# shape.
+# shape but ``AHEAD_STAGING``'s.
 LEAN_STAGING = {
     (25, 5, False): {"gemv_unit": 1},
     (45, 5, False): {"gemv_unit": 1, "x_ahead": 3},
+}
+
+
+# (rows, qlen) -> the staging with the weights two column groups ahead
+# (``KdaPreBuild.w_ahead``), bf16 and FP8 weights: K4 batch 4, two token groups,
+# the second of four rows. A wave's loads complete in issue order (vmcnt), so
+# an x load issued after a unit's weights, stored (waited for) ``x_ahead`` - 1
+# units on, waits for them too: the weights stay in flight their two column
+# groups (2 G units) only with x 2 G - 1 = 3 ahead; more only costs VGPRs.
+# Measured at this shape only: K1 -6.8% on bf16 planes (T0, same sums), -3.2%
+# on FP8 planes (3 of 3 paired rounds). At 17 and 19 rows the build spills (as
+# the default does there, gfx950 AOT, qlen 1), at 18 only this one does.
+AHEAD_STAGING = {
+    (20, 5): {"gemv_unit": 1, "w_ahead": 2, "x_ahead": 3},
 }

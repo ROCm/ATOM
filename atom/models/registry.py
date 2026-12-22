@@ -68,6 +68,9 @@ mono_decode_installers = {
         "atom.models.minimax_m3.mono.dispatch.install_mono_decode"
     ),
 }
+# Snapshot of ATOM's built-in installers before any extension's `load()` runs,
+# so plugin mode only invokes entries an extension registered or replaced.
+_BUILTIN_MONO_DECODE_INSTALLERS = dict(mono_decode_installers)
 # Speculative methods each architecture serves under pipeline_parallel_size > 1
 # (its drafts verified per stage, its drafter's aux taps relayed across stages).
 # Each one's drafter shares the target's embedding: the first stage builds it,

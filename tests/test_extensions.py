@@ -181,9 +181,10 @@ def _body(func):
 def test_the_processes_that_run_extended_code_load_the_extensions():
     runner = _function("model_engine/model_runner.py", "ModelRunner.__init__")
     assert ast.unparse(_body(runner)[0]) == "extensions.load_extensions()"
-    # Nothing else loads them: `load()` runs at the top of `ModelRunner.__init__` before
-    # model construction, while the API server, engine core, and weight-cache daemon stay
-    # extension-agnostic (extensions are controlled from outside ATOM over HTTP).
+    # Nothing else in native ATOM serving loads them: `load()` runs at the top of
+    # `ModelRunner.__init__` before model construction, while the API server, engine
+    # core, and weight-cache daemon stay extension-agnostic (plugin-mode processes load
+    # them in `atom/plugin/`).
     for path in (
         "entrypoints/openai/api_server.py",
         "model_engine/engine_core.py",

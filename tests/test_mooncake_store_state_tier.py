@@ -35,6 +35,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     aiter_arch,
     cluster,
 )
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.types import (
@@ -263,9 +264,9 @@ def test_state_keys_are_per_worker_and_groups_per_checkpoint():
 # --- images found by key ------------------------------------------------------
 
 
-def _bind_state(scheduler, *, can_load=True, holders=()):
+def _bind_state(scheduler, *, can_load=True, can_store=True, holders=()):
     """Bind `scheduler` to an engine with copy checkpoints and a state index."""
-    index = state_offload.StateOffloadIndex(can_load=can_load)
+    index = state_offload.StateOffloadIndex(can_load=can_load, can_store=can_store)
     spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=holders)
     coordinator = SimpleNamespace(store=SimpleNamespace(spec=spec))
     scheduler.bind_block_manager(
@@ -499,8 +500,10 @@ def test_a_steps_touches_ask_the_store_once(k3_worker):
     assert codec.put(1, [0, 1]) and codec.put(2, [2, 3])
     touches = [StateTouchId(h, i) for i, h in enumerate((1, 2, 3))]
     asked = sum(1 for call in store.calls if call[0] == "exists")
-    worker._touch_states(SimpleNamespace(state_touches=touches))
-    worker._touch_inflight[1].result(timeout=5)
+    worker._touch_states(
+        SimpleNamespace(state_touches=touches, state_removes=[], state_stores=[])
+    )
+    worker._touch_inflight[1].result(timeout=WAIT_S)
     assert sum(1 for call in store.calls if call[0] == "exists") == asked + 1
     assert _touch_verdicts(worker) == dict(zip(touches, (True, True, False)))
 
@@ -515,18 +518,24 @@ def test_a_hung_store_master_never_holds_the_step_thread(k3_worker, monkeypatch)
 
     def touch_many(hashes):
         asked.append(list(hashes))
-        master.wait(timeout=10)
+        master.wait(timeout=WAIT_S)
         return [TouchResult.PRESENT] * len(hashes)
 
     monkeypatch.setattr(codec, "touch_many", touch_many)
     first, second, third = (StateTouchId(h, h) for h in (1, 2, 3))
-    worker._touch_states(SimpleNamespace(state_touches=[first]))
-    worker._touch_states(SimpleNamespace(state_touches=[second, third]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[first], state_removes=[], state_stores=[])
+    )
+    worker._touch_states(
+        SimpleNamespace(
+            state_touches=[second, third], state_removes=[], state_stores=[]
+        )
+    )
     assert _touch_verdicts(worker) == {}  # the step went on without a verdict
     master.set()
-    worker._touch_inflight[1].result(timeout=5)
+    worker._touch_inflight[1].result(timeout=WAIT_S)
     assert _touch_verdicts(worker) == {first: True}
-    worker._touch_inflight[1].result(timeout=5)
+    worker._touch_inflight[1].result(timeout=WAIT_S)
     assert _touch_verdicts(worker) == {second: True, third: True}
     assert asked == [[1], [2, 3]]
 
@@ -538,14 +547,20 @@ def test_a_hung_master_holds_one_queued_touch_per_hash(k3_worker, monkeypatch):
     master = threading.Event()
 
     def touch_many(hashes):
-        master.wait(timeout=10)
+        master.wait(timeout=WAIT_S)
         return [TouchResult.PRESENT] * len(hashes)
 
     monkeypatch.setattr(worker._state_tier.codec, "touch_many", touch_many)
-    worker._touch_states(SimpleNamespace(state_touches=[StateTouchId(9, 0)]))
+    worker._touch_states(
+        SimpleNamespace(
+            state_touches=[StateTouchId(9, 0)], state_removes=[], state_stores=[]
+        )
+    )
     repeats = [StateTouchId(h, g) for g in range(1, 50) for h in (1, 2)]
     for touch in repeats:
-        worker._touch_states(SimpleNamespace(state_touches=[touch]))
+        worker._touch_states(
+            SimpleNamespace(state_touches=[touch], state_removes=[], state_stores=[])
+        )
     assert sorted(t.prefix_hash for t in worker._touch_queue) == [1, 2]
     assert _touch_verdicts(worker) == dict.fromkeys(repeats[2:], True)
     master.set()
@@ -555,27 +570,36 @@ def test_closing_under_a_hung_touch_returns_and_keeps_the_client_open(
     k3_worker, monkeypatch
 ):
     worker, _backend, store = k3_worker()
-    inside, master = threading.Event(), threading.Event()
+    inside, master, returned = threading.Event(), threading.Event(), threading.Event()
 
     def touch_many(hashes):
         inside.set()
-        master.wait(timeout=10)
+        master.wait(timeout=WAIT_S)
+        returned.set()
         return [TouchResult.PRESENT] * len(hashes)
 
     monkeypatch.setattr(worker._state_tier.codec, "touch_many", touch_many)
-    worker._touch_states(SimpleNamespace(state_touches=[StateTouchId(1, 1)]))
-    assert inside.wait(timeout=5)
-    started = time.monotonic()
+    worker._touch_states(
+        SimpleNamespace(
+            state_touches=[StateTouchId(1, 1)], state_removes=[], state_stores=[]
+        )
+    )
+    assert inside.wait(timeout=WAIT_S)
     worker.close()
-    assert time.monotonic() - started < 2 and not store.closed
+    # close() came back while the touch was still hung on the master.
+    assert not returned.is_set() and not store.closed
     assert worker._taint_marker is None  # the worker's own users stopped first
     master.set()
 
 
 def test_closing_after_a_finished_touch_closes_the_client(k3_worker):
     worker, _backend, store = k3_worker()
-    worker._touch_states(SimpleNamespace(state_touches=[StateTouchId(1, 1)]))
-    worker._touch_inflight[1].result(timeout=5)
+    worker._touch_states(
+        SimpleNamespace(
+            state_touches=[StateTouchId(1, 1)], state_removes=[], state_stores=[]
+        )
+    )
+    worker._touch_inflight[1].result(timeout=WAIT_S)
     worker.close()
     assert store.closed
 
@@ -598,9 +622,11 @@ def test_only_an_absent_answer_drops_an_image(k3_worker, monkeypatch):
 
     monkeypatch.setattr(codec, "touch_many", unreachable)
     touch = StateTouchId(1, 1)
-    worker._touch_states(SimpleNamespace(state_touches=[touch]))
+    worker._touch_states(
+        SimpleNamespace(state_touches=[touch], state_removes=[], state_stores=[])
+    )
     with pytest.raises(RuntimeError):
-        worker._touch_inflight[1].result(timeout=5)
+        worker._touch_inflight[1].result(timeout=WAIT_S)
     assert _touch_verdicts(worker) == {touch: True}
 
 
@@ -660,8 +686,15 @@ def test_a_store_waiting_past_its_deadline_for_a_lane_returns_it_unread(
     lanes = [codec._take_lane() for _ in range(store_k3.STATE_LANES)]
     packed = []
     monkeypatch.setattr(codec._staged, "pack_units", lambda *a: packed.append(a))
-    threading.Timer(0.2, lambda: [codec._free.put(lane) for lane in lanes]).start()
-    assert not codec.put(1, [0, 1], deadline=time.monotonic() + 0.05)
+    deadline = time.monotonic() + 0.05
+
+    def free_past_the_deadline():
+        wait_until(lambda: time.monotonic() > deadline, "the deadline passed")
+        for lane in lanes:
+            codec._free.put(lane)
+
+    threading.Thread(target=free_past_the_deadline, daemon=True).start()
+    assert not codec.put(1, [0, 1], deadline=deadline)
     assert not packed and not any(call[0] == "put" for call in store.calls)
     assert codec._free.qsize() == store_k3.STATE_LANES
 
@@ -805,10 +838,10 @@ def _pushing_loader(cluster, worker, load):
 
 
 def _wait_kv_terminal(worker, pusher, completion):
-    deadline = time.monotonic() + 30
-    while not pusher.sent and completion not in worker._done_load:
-        assert time.monotonic() < deadline, "the KV leg never reported"
-        time.sleep(0.01)
+    wait_until(
+        lambda: pusher.sent or completion in worker._done_load,
+        "the KV leg's report",
+    )
 
 
 def _poll(worker, rounds):
@@ -819,6 +852,22 @@ def _poll(worker, rounds):
         failed |= out.failed_loading
         time.sleep(0.01)
     return done, failed
+
+
+def _poll_until_reported(worker, operation):
+    """`_poll` until `operation` is reported, then `_poll` on to catch a second
+    report of it."""
+    done, failed = set(), set()
+
+    def reported():
+        out = worker.get_finished()
+        done.update(out.finished_loading)
+        failed.update(out.failed_loading)
+        return operation in done | failed
+
+    wait_until(reported, f"{operation}'s report")
+    later_done, later_failed = _poll(worker, 10)
+    return done | later_done, failed | later_failed
 
 
 def test_a_kv_only_load_terminal_is_pushed_to_the_pp_head(cluster, k3_worker):
@@ -862,7 +911,7 @@ def test_a_joint_loads_kv_terminal_waits_on_the_poll_for_its_state_leg(
     assert load.load_operation not in done | failed
     gate.set()
     worker._state_tier.drain()
-    done, failed = _poll(worker, 40)
+    done, failed = _poll_until_reported(worker, load.load_operation)
     assert pusher.sent == []
     if state_ok:
         assert load.load_operation in done and load.load_operation not in failed
@@ -900,7 +949,7 @@ def test_a_park_waits_for_a_state_get_that_outlasts_its_window(
     assert worker._joint_park.waits_for(load.load_operation)
     gate.set()
     worker._state_tier.drain()
-    done, failed = _poll(worker, 40)
+    done, failed = _poll_until_reported(worker, load.load_operation)
     assert load.load_operation in failed and load.load_operation not in done
     assert pusher.sent == [] and worker._state_tier.loads_unreported() == set()
 
@@ -1180,3 +1229,346 @@ def test_a_segment_gather_is_built_on_the_stream_that_reads_it(monkeypatch):
     transfer.pack_segments([1, 2], sizes, None)
     transfer.pack_segments([3, 4], sizes, None)  # cached: built once
     assert events == [("enter", "pack"), ("prepare",), ("exit", "pack")]
+
+
+# --- ATOM_STORE_STATE_DROP_SUPERSEDED --------------------------------------------
+
+
+def test_superseded_images_need_the_switch_and_a_storing_engine(cluster, monkeypatch):
+    monkeypatch.delenv("ATOM_STORE_STATE_DROP_SUPERSEDED", raising=False)
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        assert _bind_state(scheduler).retention is None
+        assert scheduler.build_connector_meta().state_removes == []
+    finally:
+        scheduler.close()
+
+
+def test_retired_images_ride_the_metadata_once_and_leave_discovery(
+    cluster, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        index = _bind_state(scheduler)
+        policy = index.retention
+        assert isinstance(policy, store_k3.SupersededImages)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
+        index.note_stored(chain[5])
+        index.on_release("r1", chain[5], (chain[7],), lambda h: False)
+        assert not scheduler.has_pending_work()
+        index.note_stored(chain[7])
+        assert scheduler.has_pending_work()
+        assert scheduler.build_connector_meta().state_removes == [chain[5]]
+        assert scheduler.build_connector_meta().state_removes == []
+        # A retired image is neither asked by the lookup nor found again.
+        probe = scheduler._lookup_client.backend.image_probe
+        hashes, _keys = probe.keys(seq)
+        assert chain[5] not in hashes and chain[7] in hashes
+    finally:
+        scheduler.close()
+
+
+def test_a_worker_removes_superseded_images_in_one_batch(k3_worker):
+    worker, _backend, store = k3_worker()
+    codec = worker._state_tier.codec
+    assert codec.put(1, [0, 1]) and codec.put(2, [2, 3])
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[1, 3], state_stores=[])
+    )
+    # The counters move in the completion callback, after `done()` turns true.
+    wait_until(
+        lambda: worker.state_images_removed == 1
+        and worker.state_image_removes_refused == 1,  # 3 was never stored
+        WAIT_S,
+    )
+    assert codec.key(1) not in store.objects and codec.key(2) in store.objects
+
+
+def test_one_remove_batch_is_out_at_a_time_and_keeps_the_client_open(k3_worker):
+    from concurrent.futures import Future
+
+    worker, _backend, _store = k3_worker()
+    pending = Future()
+    worker._remove_inflight = pending
+    assert not worker._store_calls_done()
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[5, 6, 5], state_stores=[])
+    )
+    # Queued behind the batch still out, coalesced, not submitted.
+    assert worker._remove_inflight is pending
+    assert list(worker._remove_queue) == [5, 6]
+    pending.set_result([0])
+    assert worker._store_calls_done()
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[], state_stores=[])
+    )
+    assert worker._remove_inflight is not pending and not worker._remove_queue
+
+
+def test_the_remove_queue_is_bounded(k3_worker, monkeypatch):
+    from concurrent.futures import Future
+
+    monkeypatch.setattr(store_k3, "_REMOVE_QUEUE_CAP", 2)
+    worker, _backend, _store = k3_worker()
+    worker._remove_inflight = Future()
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[1, 2, 3], state_stores=[])
+    )
+    assert list(worker._remove_queue) == [1, 2]
+    assert worker.state_image_removes_dropped == 1
+    worker._remove_inflight.set_result([])
+
+
+def test_a_producer_that_cannot_load_still_retires_superseded_images(
+    cluster, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        index = _bind_state(scheduler, can_load=False)
+        assert scheduler._lookup_client.backend.image_probe is None
+        assert isinstance(index.retention, store_k3.SupersededImages)
+    finally:
+        scheduler.close()
+
+
+def test_a_finished_remove_batch_sends_the_queued_one_without_another_step(
+    k3_worker,
+):
+    from concurrent.futures import Future
+
+    worker, _backend, store = k3_worker()
+    codec = worker._state_tier.codec
+    assert codec.put(7, [0, 1])
+    first = Future()
+    worker._remove_inflight = first
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[7], state_stores=[])
+    )
+    assert list(worker._remove_queue) == [7]
+    first.add_done_callback(worker._note_removes)
+    first.set_result([0])  # the batch out finishes; no metadata follows
+    wait_until(lambda: codec.key(7) not in store.objects, WAIT_S)
+    assert not worker._remove_queue
+
+
+def test_a_state_store_drops_its_queued_removal(k3_worker):
+    from concurrent.futures import Future
+
+    worker, _backend, _store = k3_worker()
+    worker._remove_inflight = Future()
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[7, 8], state_stores=[])
+    )
+    op = SimpleNamespace(prefix_hash=7)
+    worker._remove_states(
+        SimpleNamespace(state_touches=[], state_removes=[], state_stores=[(op, [0])])
+    )
+    assert list(worker._remove_queue) == [8]
+    worker._remove_inflight.set_result([])
+
+
+def test_a_load_only_engine_gets_no_retention_policy(cluster, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        index = _bind_state(scheduler, can_store=False)
+        assert index.retention is None and scheduler._superseded is None
+    finally:
+        scheduler.close()
+
+
+def test_a_retired_image_found_by_a_lookup_is_not_adopted(
+    cluster, k3_worker, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        index = _bind_state(scheduler)
+        policy = index.retention
+        worker, _backend, _store = k3_worker(namespace=scheduler._namespace)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(kv, b"kv"))
+        chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
+        assert worker._state_tier.codec.put(chain[7], [0, 1])
+        policy.retired[chain[7]] = None
+        # Asked anyway (the probe's skip set is bypassed) and found present:
+        # the found-image path must still not adopt it.
+        scheduler._lookup_client.backend.image_probe.skip = {}
+        _completed_match(scheduler, seq)
+        assert not index.could_serve(chain[7])
+    finally:
+        scheduler.close()
+
+
+def test_images_a_lookup_finds_are_no_store_events_for_retention(
+    cluster, k3_worker, monkeypatch
+):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        index = _bind_state(scheduler)
+        policy = index.retention
+        worker, _backend, _store = k3_worker(namespace=scheduler._namespace)
+        codec = worker._state_tier.codec
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(kv, b"kv"))
+        chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
+        old, new = chain[5], chain[7]
+        index.note_stored(old)
+        index.on_release("r1", old, (new,), lambda h: False)  # old waits on new
+        # Another server stored both images; this engine's lookup finds them.
+        assert codec.put(old, [0, 1]) and codec.put(new, [2, 3])
+        _completed_match(scheduler, seq)
+        assert index.could_serve(new)  # adopted for voting
+        # Neither finding new nor finding old is a store this engine saw land.
+        assert index.could_serve(old) and policy.take_removes() == []
+        index.note_stored(new)  # new's store lands here
+        assert not index.could_serve(old) and policy.take_removes() == [old]
+    finally:
+        scheduler.close()
+
+
+def test_the_remove_thread_starts_only_with_a_removal(k3_worker):
+    worker, _backend, _store = k3_worker()
+    worker._touch_states(
+        SimpleNamespace(state_touches=[], state_removes=[], state_stores=[])
+    )
+    assert worker._remove_executor is None
+    worker.close()
+    worker._remove_queue[5] = None
+    worker._send_removes()  # after close: no thread is started
+    assert worker._remove_executor is None
+
+
+def test_superseded_images_stay_off_when_dp_ranks_share_the_store(
+    cluster, monkeypatch, caplog
+):
+    import logging
+
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=2)
+        with caplog.at_level(logging.WARNING, logger="atom"):
+            index = _bind_state(scheduler)
+        assert index.retention is None and scheduler._superseded is None
+        assert "DP ranks share the Store namespace" in caplog.text
+    finally:
+        scheduler.close()
+
+
+def test_retention_counters_reach_the_stats_lines(k3_worker, caplog, monkeypatch):
+    import logging
+
+    index = state_offload.StateOffloadIndex()
+    policy = index.retention = store_k3.SupersededImages()
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), lambda h: False)
+    index.note_stored(9)
+    assert index.stats()["images_retired"] == 1  # the `state checkpoints:` line
+    assert policy.take_removes() == [4]
+    worker, _backend, _store = k3_worker()
+    worker.state_images_removed, worker.state_image_removes_refused = 2, 1
+    worker._next_stats_log_at = 0.0
+    # The fixture builds no KV pool or rank; the line needs both.
+    monkeypatch.setattr(
+        worker,
+        "_pool",
+        SimpleNamespace(quarantined=lambda kind: 0, close=lambda: None),
+        raising=False,
+    )
+    monkeypatch.setattr(worker, "_rank", 0, raising=False)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker._maybe_log_store_stats()
+    assert (
+        "state_images_removed=2 state_image_removes_refused=1 "
+        "state_image_removes_dropped=0" in caplog.text
+    )
+
+
+def test_a_refused_remove_thread_is_logged_once_and_never_leaves_the_step(
+    k3_worker, monkeypatch, caplog
+):
+    import logging
+
+    def refuse(name, limit=None):
+        raise RuntimeError("can't start new thread")
+
+    worker, _backend, _store = k3_worker()
+    monkeypatch.setattr(store_k3, "DaemonExecutor", refuse)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        for _ in range(2):
+            worker._touch_states(
+                SimpleNamespace(state_touches=[], state_removes=[1], state_stores=[])
+            )
+    assert caplog.text.count("no thread for state-image removals") == 1
+    assert worker._removes_closed and worker._remove_executor is None
+
+
+def _stats_ready_worker(k3_worker, monkeypatch):
+    worker, _backend, _store = k3_worker()
+    # The fixture builds no KV pool or rank; the line needs both.
+    monkeypatch.setattr(
+        worker,
+        "_pool",
+        SimpleNamespace(quarantined=lambda kind: 0, close=lambda: None),
+        raising=False,
+    )
+    monkeypatch.setattr(worker, "_rank", 0, raising=False)
+    worker._next_stats_log_at = 0.0
+    return worker
+
+
+def test_no_removal_stats_line_while_the_counters_are_zero(
+    k3_worker, caplog, monkeypatch
+):
+    import logging
+
+    worker = _stats_ready_worker(k3_worker, monkeypatch)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker._maybe_log_store_stats()
+    assert "[OFFLOAD-STORE-STATS] rank=0 puts=" in caplog.text  # the base line
+    assert "state_images_removed=" not in caplog.text
+
+
+def test_the_removal_stats_line_keeps_the_base_cadence(k3_worker, caplog, monkeypatch):
+    import logging
+
+    worker = _stats_ready_worker(k3_worker, monkeypatch)
+    worker.state_images_removed = 1
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker._maybe_log_store_stats()
+        worker._maybe_log_store_stats()  # within the interval
+    assert caplog.text.count("state_images_removed=1") == 1
+
+
+def test_a_step_whose_only_work_is_a_retired_image_reaches_the_worker(
+    cluster, monkeypatch
+):
+    from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
+
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        index = _bind_state(scheduler)
+        index.note_stored(4)
+        index.on_release("r1", 4, (9,), lambda h: False)
+        index.note_stored(9)  # 4 retired: the only pending work
+        meta = scheduler.build_connector_meta()
+        assert meta.state_removes == [4]
+        assert connector_metadata_has_work(meta)
+    finally:
+        scheduler.close()

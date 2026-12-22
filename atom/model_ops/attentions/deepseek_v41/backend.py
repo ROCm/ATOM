@@ -294,10 +294,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.device,
             )
 
-    @property
-    def keeps_checkpoint_state(self) -> bool:
-        return self.engram is not None  # its tables, read when it was built
-
     step_planners = ()
     _decoder_replays = False
     # The model's decode round (`use_decode_round`), None for a model without
@@ -647,6 +643,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # ubatch indptrs are persistent, already counted in the KV budget.
         # H2D publication retains their fixed addresses across sleep/wake.
         self.cache = self.copies = None
+
+    def recapture_block_reason(self) -> str | None:
+        if self.cache is None:
+            return "KV cache is not bound (e.g. engine is sleeping)"
+        return None
 
     def close(self):
         if self.engram is not None:

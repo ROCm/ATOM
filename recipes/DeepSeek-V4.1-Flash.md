@@ -11,8 +11,12 @@ including FP4PTPC and BF16 projection configurations, retain
 the device (gfx942 today), they attend with a BF16 query over the MXFP8
 planes, and the SGLang bridge refuses FP8 KV. See the [execution details](../docs/deepseek_v41_performance.md#cache-format-and-attention-boundary).
 With FP4 KV,
-`ATOM_DSV41_A8W4_ATTN=auto` (the default) uses native A8W4 on supported
-gfx950 configurations, as selected by AITER's V4.1 capability API. Setting
+`ATOM_DSV41_A8W4_ATTN=auto` (the default) uses AITER's V4.1 capability API
+to select native A8W4. On eligible gfx950 configurations, OPUS takes
+prequantized MXFP8 Q and returns BF16. On eligible gfx1250 configurations,
+fused ASM takes raw BF16 Q and writes inverse-rotated MXFP8 output.
+`ATOM_DSV41_A8W4_NORM_ROPE=1` (the default) folds KV RoPE and quantization
+into the dual RMSNorm where supported. Setting
 `ATOM_DSV41_A8W4_ATTN=off`, or using a query/backend that cannot run A8W4,
 selects the BF16 adapter. BF16 KV uses the original V4 BF16 attention.
 Chat, tool and reasoning-effort protocol integration is complete, and native

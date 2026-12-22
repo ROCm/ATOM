@@ -113,13 +113,13 @@ class AttentionBackend(ABC):
 class AttentionMetadataBuilder(ABC, Generic[T]):
     """Abstract class for attention metadata builders."""
 
-    # Whether the builder keeps state it read from the checkpoint itself: a
-    # write of other weights in place (a weight cache `load`) leaves it.
-    keeps_checkpoint_state = False
-
     #: The builder holding the per-request state when this one does not: a
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
+
+    def recapture_block_reason(self) -> str | None:
+        """Return a reason if this builder's state cannot be recaptured in place."""
+        return None
 
     @abstractmethod
     def __init__(self, block_size: int) -> None:

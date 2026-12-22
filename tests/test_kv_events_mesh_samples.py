@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """ATOMesh's KV event decoder is tested on the batches in
 atom/mesh/tests/fixtures/kv_events/samples.jsonl. This test publishes them again
@@ -11,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,6 +19,7 @@ from unittest import mock
 import msgspec
 import numpy as np
 import zmq
+from wait_helpers import WAIT_S, wait_until
 
 from atom.distributed import kv_events
 from atom.model_engine.block_manager import BlockManager
@@ -58,15 +59,13 @@ NOTES = {
 
 def _replay(pub, endpoint: str, rank: int, count: int) -> list[bytes]:
     """Every payload `pub` keeps for replay, in seq order."""
-    deadline = time.monotonic() + 30
-    while pub.stats["sent"] < count and time.monotonic() < deadline:
-        time.sleep(0.01)
+    wait_until(lambda: pub.stats["sent"] >= count, f"{endpoint} to send {count}")
     dealer = zmq.Context.instance().socket(zmq.DEALER)
     try:
         dealer.connect(kv_events.offset_endpoint(f"{endpoint}-replay", rank))
         dealer.send_multipart([b"", (0).to_bytes(8, "big")])
         payloads = []
-        while dealer.poll(timeout=5000):
+        while dealer.poll(timeout=int(WAIT_S * 1000)):
             _, _, seq, payload = dealer.recv_multipart()
             if seq == kv_events.REPLAY_DONE:
                 assert len(payloads) == count
