@@ -160,8 +160,9 @@ enum Hits {
 ///
 /// A request the KV event index can match takes its hits from the KV tiers: what each
 /// worker's device cache holds, and, where a store counts (`--kv-storage-weight`), what
-/// its engine will load from the store it reads, counted at that weight. The worker
-/// selected is charged what it computes, the prompt less both. Others (without tokens,
+/// its engine will load from the store it reads, counted at that weight; what it would
+/// copy in from its share group is not counted. The worker selected is charged what it
+/// computes, the prompt less both. Others (without tokens,
 /// with media, or with no candidate's events indexed) take their hits from a text tree
 /// of the requests this policy placed, which only credits the healthy candidate holding
 /// the longest text match.
@@ -383,9 +384,11 @@ impl LoadBalancingPolicy for AgenticPolicy {
     }
 
     /// Credits cache hits from the KV tiers from now on: what the index knows of each
-    /// worker's device cache, and what the stores hold where a token of them counts.
+    /// worker's device cache, and what the stores hold where a token of them counts. A
+    /// worker's share group counts for nothing here: `--kv-share-weight` does not change
+    /// where the policy places a request.
     fn set_kv_tiers(&self, tiers: &KvTiers) {
-        let _ = self.kv_tiers.set(tiers.clone());
+        let _ = self.kv_tiers.set(tiers.without_shared());
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -518,11 +521,12 @@ mod tests {
     }
 
     /// The KV event index's hits by worker URL (unlisted workers are not indexed),
-    /// recording the prompts routed to each worker.
+    /// recording the prompts routed to each worker and the weights it is asked at.
     #[derive(Debug, Default)]
     struct Index {
         hits: Vec<(&'static str, u32)>,
         routed: std::sync::Mutex<Vec<(usize, String)>>,
+        asked: std::sync::Mutex<Vec<TierWeights>>,
     }
 
     impl PrefixMatchProvider for Index {
@@ -530,10 +534,13 @@ mod tests {
             &self,
             _tokens: &[u32],
             workers: &[Arc<dyn Worker>],
+            weights: &TierWeights,
         ) -> Vec<Option<TieredHit>> {
+            self.asked.lock().unwrap().push(*weights);
             let hit = |w: &Arc<dyn Worker>| self.hits.iter().find(|(url, _)| *url == w.url());
             let on_device = |&(_, device): &(&str, u32)| TieredHit {
                 device,
+                shared: 0,
                 stored: Some(0),
             };
             workers.iter().map(|w| hit(w).map(on_device)).collect()
@@ -586,7 +593,10 @@ mod tests {
     ) -> AgenticPolicy {
         let policy = agentic(512, None);
         let stores = stores(pool.clone(), readers, chunk, chunk).await;
-        let weights = TierWeights { stored: weight };
+        let weights = TierWeights {
+            shared: 0.0,
+            stored: weight,
+        };
         policy.set_kv_tiers(&KvTiers::new(index.clone(), Some(stores), weights));
         policy
     }
@@ -646,6 +656,32 @@ mod tests {
         workers[1].set_healthy(false);
         let none = (None, NO_HEALTHY_WORKERS, None, None);
         assert_eq!(decide(&policy, &workers, &info).await, none);
+    }
+
+    /// A worker's share group counts for nothing, whatever `--kv-share-weight` is: the
+    /// index is asked at a share weight of 0, and at the store's own.
+    #[tokio::test]
+    async fn a_share_group_counts_for_nothing() {
+        let workers = workers();
+        let index = index(vec![(A, 20), (B, 60)]);
+        let policy = agentic(512, None);
+        let bound = TierWeights {
+            shared: 1.0,
+            stored: 0.5,
+        };
+        policy.set_kv_tiers(&KvTiers::new(index.clone(), None, bound));
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let hit = (Some(1), "hit", Some(0.6), Some(40));
+        assert_eq!(decide(&policy, &workers, &info).await, hit);
+        let want = TierWeights {
+            shared: 0.0,
+            stored: 0.5,
+        };
+        assert_eq!(*index.asked.lock().unwrap(), [want]);
     }
 
     /// What a worker's engine will load from the store it reads counts at the store's

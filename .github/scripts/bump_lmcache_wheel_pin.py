@@ -15,7 +15,7 @@ import re
 import sys
 from pathlib import Path
 
-DEFAULT_FILES = ["docker/Dockerfile", "docker/atom_release.dockerfile"]
+DEFAULT_FILES = ["docker/Dockerfile"]
 
 
 def main() -> int:

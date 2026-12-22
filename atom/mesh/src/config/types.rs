@@ -337,6 +337,10 @@ pub struct RouterConfig {
     /// device; 0 asks no store.
     #[serde(default)]
     pub kv_storage_weight: f64,
+    /// What a token a worker copies in from its share group counts for in routing, against
+    /// one on its device; 0, the default, ignores share groups.
+    #[serde(default)]
+    pub kv_share_weight: f64,
     pub api_key: Option<String>,
     pub metrics: Option<MetricsConfig>,
     pub log_dir: Option<String>,
@@ -672,6 +676,11 @@ pub enum PolicyConfig {
         /// before the session moves (default: 0)
         #[serde(default)]
         rebalance_slack: u64,
+        /// Move an established decode or regular session at its next request when
+        /// its worker carries at least this many in-flight requests more than the
+        /// least-loaded one (default: unset, never)
+        #[serde(default)]
+        migrate_gap: Option<usize>,
     },
 
     #[serde(rename = "cache_aware")]
@@ -767,6 +776,7 @@ impl PolicyConfig {
             request_token_equivalent: defaults.request_token_equivalent,
             rebalance_factor: defaults.rebalance_factor,
             rebalance_slack: defaults.rebalance_slack,
+            migrate_gap: None,
         }
     }
 
@@ -931,6 +941,7 @@ impl Default for RouterConfig {
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
             kv_storage_sources: Vec::new(),
             kv_storage_weight: 0.0,
+            kv_share_weight: 0.0,
             api_key: None,
             metrics: None,
             log_dir: None,
@@ -1141,10 +1152,11 @@ impl RouterConfig {
         matches!(self.backend, BackendType::Atom) && self.atom_pd_concurrent
     }
 
-    /// What `kv_storage_weight` counts the tier below a worker's device cache for, as
-    /// the `KvTiers` of the context built from this config hold it.
+    /// What `kv_share_weight` and `kv_storage_weight` count the tiers below a worker's
+    /// device cache for, as the `KvTiers` of the context built from this config hold them.
     pub fn kv_tier_weights(&self) -> TierWeights {
         TierWeights {
+            shared: self.kv_share_weight,
             stored: self.kv_storage_weight,
         }
     }
@@ -1615,7 +1627,7 @@ mod tests {
         let json = serde_json::to_string(&dp_sticky).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0}"#
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0,"migrate_gap":null}"#
         );
         // A config written before dp_sticky had settings takes their defaults.
         let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();

@@ -280,7 +280,14 @@ def test_replayssm_verify_passes_the_layer_choice(mods, monkeypatch, flag):
 
     monkeypatch.setattr(layer, "_spec_conv_qkv", spec_conv_qkv)
     monkeypatch.setattr(plugin, "prepare_layer", lambda *args, **kwargs: (None,) * 6)
-    monkeypatch.setattr(plugin, "replayssm_gated_delta_rule", lambda **kwargs: None)
+    # The verify route is the one the ring resolved when it was allocated.
+    routes = []
+    monkeypatch.setattr(plugin, "replay_runtime", lambda: SimpleNamespace(route="mm"))
+    monkeypatch.setattr(
+        plugin,
+        "replayssm_gated_delta_rule",
+        lambda **kwargs: routes.append(kwargs["route"]),
+    )
     layer._verify_replayssm(
         req_to_token_pool=None,
         ssm_states=None,
@@ -288,3 +295,4 @@ def test_replayssm_verify_passes_the_layer_choice(mods, monkeypatch, flag):
         **_front_inputs(layer),
     )
     assert seen == [flag == "1"]
+    assert routes == ["mm"]
