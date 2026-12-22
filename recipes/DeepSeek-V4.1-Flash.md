@@ -367,8 +367,9 @@ DSpark proposer of a served step
   production MoE keeps them (no second copy). Its own buffers a rank: scratch
   of ~324 MB (309 MiB) at TP4 for 96 rows (a 512K index bound; the 145 MiB
   selection-level buffer is the largest, then ~20 MB for the MoE histogram), or
-  ~223 MB (213 MiB) at TP8 (sized for 48 rows, a 1M index bound), ~28 MB peer
-  receive and the shared experts' FP8 planes (~0.4 GB).
+  ~223 MB (213 MiB) at TP8 (sized for 48 rows, a 1M index bound), a peer receive
+  buffer of ~154 MiB (161 MB) at TP4 for 96 rows or 50 MiB (52 MB) at TP8, and the
+  shared experts' FP8 planes (~0.4 GB).
 - **Steps it does not serve** take the production path; it says why once per
   kind in the log (`not served (...)`). These are:
   - prefill;
