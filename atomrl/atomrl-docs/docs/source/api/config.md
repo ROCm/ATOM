@@ -143,10 +143,12 @@ OmegaConf merges the structured schema with the YAML file, so missing keys keep 
 Any trailing `key=value` arguments passed to `AtomRLConfig.from_yaml(..., overrides=[...])` use OmegaConf dotlist syntax:
 
 ```bash
-python examples/run_grpo.py --config configs/grpo_dense_bf16.yaml \
+python -m atomrl.trainer.main --config configs/grpo_dense_bf16.yaml \
   cluster.gpus_per_node=8 \
   algorithm.name=dapo
 ```
+
+`examples/run_grpo.py` takes the same overrides but accepts only `algorithm.name=grpo`.
 
 ```{note}
 Dataclasses are the source of truth; if a YAML key is misspelled, OmegaConf raises during merge rather than silently falling back.
