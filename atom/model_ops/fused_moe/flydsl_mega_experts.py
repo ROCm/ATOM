@@ -443,10 +443,12 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     capture compiles the kernels and allocates the workspaces the capture
     launches.
 
-    ``mtpr`` where no row count is known (no context, or a plugin bridge,
-    whose ``running_tokens`` may count requests rather than rows:
-    ``running_tokens_from_bs`` on a prefill) or every rank's is 0: the
-    capacity bounds every rank's rows.
+    A plugin bridge's ``running_tokens`` may count requests rather than rows
+    (``running_tokens_from_bs`` on a prefill), so there the max of every
+    rank's rows, which every bridge hands ``set_forward_context`` from its
+    forward's positions, capped at ``mtpr`` (MRoPE positions count three per
+    row). ``mtpr`` where no row count is known (no context) or
+    every rank's is 0: the capacity bounds every rank's rows.
 
     ``pcp_merge``: every PCP rank runs the experts over the same rows, which a
     split pass gathers from the PCP shards of the step's rows padded to a PCP
@@ -454,10 +456,13 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     step's rows already, so every rank hints it whatever its own pass.
     """
     context = fc.context
-    if context is None or is_plugin_mode():
+    if context is None:
         return mtpr
     rows = 0
-    if context.running_tokens_are_unified:
+    if is_plugin_mode():
+        if context.running_tokens_across_dp:
+            rows = min(max(int(r) for r in context.running_tokens_across_dp), mtpr)
+    elif context.running_tokens_are_unified:
         rows = int(context.running_tokens)
     elif context.running_tokens_across_dp:
         rows = max(int(r) for r in context.running_tokens_across_dp)
