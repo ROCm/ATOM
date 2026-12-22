@@ -2692,8 +2692,16 @@ class BlockManager:
             # a demote this index accepts (not shared, no load pending) goes to
             # the worker codec, on the next step's metadata
             # (`publish_reorders`); the worker never demotes on its own.
+            # Checked again here: the parent may have left the index since
+            # hand-out (a touch found it gone, or this very store trimmed it),
+            # and then the grandparent is still the session's tier fallback.
             superseded = int(op.supersedes)
-            if superseded >= 0 and superseded != int(op.prefix_hash):
+            parent = self.state_offload.parent_of(int(op.prefix_hash))
+            if (
+                superseded >= 0
+                and superseded != int(op.prefix_hash)
+                and parent in self.state_offload.hashes
+            ):
                 self.state_offload.demote(superseded)
         elif attempted:
             self.state_offload.stores_failed += 1

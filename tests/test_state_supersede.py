@@ -309,6 +309,21 @@ class TestTakeStateStoresRetiresTheGrandparent:
         [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
         assert out.supersedes == 11
 
+    def test_a_parent_gone_by_the_settle_keeps_the_grandparent(self):
+        ix = StateOffloadIndex(max_cpu_entries=1000)
+        for h in (11, 22):
+            ix.note_stored(h)
+        ix.note_parent(22, 11)
+        op = StateStoreOperationId(33, 1, supersedes=22)
+        bm = self.manager(ix, [(op, ())])
+        [(out, _)] = bm.take_state_stores(4)
+        assert out.supersedes == 11
+        ix.forget(22)  # a touch found it gone before 33 landed
+        bm.paged_state_checkpoints = None
+        bm.settle_state_store(out, ok=True)
+        assert 11 not in ix._demoted
+        assert ix.superseded_demoted == 0
+
     def test_an_uncapped_index_retires_nothing(self):
         ix = StateOffloadIndex()  # the Mooncake Store's: no cap
         for h in (11, 22):
@@ -350,6 +365,7 @@ class TestTakeStateStoresRetiresTheGrandparent:
         bm = BlockManager.__new__(BlockManager)
         bm.state_offload = ix
         bm.paged_state_checkpoints = None
+        ix.note_parent(33, 5)  # 33's request resumed from 5, still indexed
         op = StateStoreOperationId(33, 1, supersedes=11)
         ix.stores_attempted += 1
         bm.settle_state_store(op, ok=False)
@@ -389,6 +405,8 @@ def _demoted_and_sent(ix, h, conn):
     bm = BlockManager.__new__(BlockManager)
     bm.state_offload = ix
     bm.paged_state_checkpoints = None
+    ix.note_stored(h + 500)  # the parent, in the tier
+    ix.note_parent(h + 1000, h + 500)
     ix.stores_attempted += 1
     bm.settle_state_store(StateStoreOperationId(h + 1000, 1, supersedes=h), ok=True)
     ix.publish_reorders(conn)
@@ -680,6 +698,7 @@ def test_the_engines_reorders_reach_the_codec_before_the_steps_loads(monkeypatch
     bm.state_offload = ix
     bm.paged_state_checkpoints = None
     ix.stores_attempted += 1
+    ix.note_parent(1011, 13)  # resumed from 13, in the tier
     bm.settle_state_store(StateStoreOperationId(1011, 1, supersedes=11), ok=True)
 
     # Scheduler side: the K3 state scheduling behind the offload connector.
