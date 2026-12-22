@@ -12,11 +12,8 @@ import torch
 
 from atom.models.deepseek_v41.mono.gfx1250.abi import TP
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, ROWS_PER_REQ
-from atom.models.deepseek_v41.mono.gfx1250.step_plans import fill_step_plans
-from atom.models.deepseek_v41.mono.gfx1250.step_prep import prep_step
 from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ENG_W, ILW
 from atom.models.deepseek_v41.mono.gfx1250.tables import T as T_MAX
-from atom.models.deepseek_v41.mono.step_meta import write_step_meta
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.sampling_params import SAMPLER_EPS, is_greedy
 
@@ -230,76 +227,11 @@ class StepInputs:
         cache, step = md.cache, md.step
         rows = input_ids.numel()
         req = rows // 6
-        S = self.tables.step
         geom = cache.geometry
         window = geom.window(0, cache.num_pages)
-        if self.tables.idx and self.tables.comp:
-            # the sampling parameters, the step metadata, the plans and the per-row copies / fills: one launch
-            # (the prep kernel; the values of the four below)
-            self._prep_one(input_ids, step, geom, window, rows, req)
-            return
-        S["sparam"].copy_(self._sp_pin, non_blocking=True)
-        write_step_meta(
-            step,
-            geom,
-            window,
-            S["kvw"][:rows],
-            S["kmeta"][: rows * 4].view(rows, 4),
-            {},
-            (0, rows),
-        )
-        if self.tables.idx and self.tables.comp:
-            # the visible counts and the compress / write plans from the step's positions, on the device (the
-            # host's arithmetic, ``step_plans``): they hold on a step whose positions the device advanced
-            fill_step_plans(
-                step.positions[:rows],
-                ROWS_PER_REQ,
-                (1, 2),
-                geom.speculative_tokens,
-                {r: S[f"ibound{r}"] for r in (1, 2)},
-                {r: S[f"cplan{r}"] for r in (1, 2)},
-                {r: S[f"wplan{r}"] for r in (1, 2)},
-                T_MAX,
-            )
-        elif self.tables.idx:
-            for r in (1, 2):
-                S[f"ibound{r}"][:rows].copy_(step.visible[r][:rows])
-        # every other per-row copy, the draft context's RoPE rows, the page tables (a fixed BCOLS columns: past the
-        # step's reach never read) and the scratch the launch counts / maxes into: one launch (``step_prep``)
-        prep_step(
-            positions=step.positions,
-            input_ids=input_ids.view(-1),
-            batch_ids=step.batch_ids,
-            # each request's state slot (the draft context's rows): not its batch position once requests have finished
-            slots=step.slots,
-            kvw=S["kvw"],
-            rope=self._ctx_rope,
-            block_tables=step.block_tables,
-            out={
-                "rpos": S["rpos"],
-                "first_pos": self.first_positions,
-                "tids": S["tids"],
-                "dids": S["dids"],
-                "dgeom_slots": S["dgeom"][8:],
-                "ctx_kvw": S["ctx_kvw"],
-                "ctx_cos": S["ctx_rcos"],
-                "ctx_sin": S["ctx_rsin"],
-                "ibat": S["ibat"] if self.tables.idx else S["tids"],
-                "btab": S["btab"] if self.tables.idx else S["tids"],
-                "slots": S["slots"] if self.tables.comp else S["tids"],
-            },
-            rows=rows,
-            req=req,
-            rows_per_request=ROWS_PER_REQ,
-            bcols=BCOLS,
-            idx=bool(self.tables.idx),
-            comp=bool(self.tables.comp),
-            cnt=self.scratch["cnt"].view(torch.int32),
-            ss=self.scratch["ss"].view(torch.int32),
-            # Markov's per-(position, request) global argmax is an atomic max: it must restart from INT64_MIN every
-            # step (as the fixture does), else the drafts keep earlier steps' winners
-            mbest=self.scratch["mbest"].view(torch.int64),
-        )
+        # the sampling parameters, the step metadata, the plans and the per-row copies / fills: one launch (the prep
+        # kernel)
+        self._prep_one(input_ids, step, geom, window, rows, req)
 
     def _ctx_rope_rows(self):
         """f32 copies of the draft's RoPE rows, made once (a gather a step otherwise)."""

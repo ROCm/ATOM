@@ -6,7 +6,7 @@
 single launch certainly serves.
 
 The launch derives every input that depends on the previous verdict from the step's positions on the device (the
-visible counts and the compress / write plans: ``step_plans``; the window rows, key metadata and RoPE rows already
+visible counts and the compress / write plans: the prep kernel; the window rows, key metadata and RoPE rows already
 were). So on a step the launch serves:
 
 - ``LEAN``: the builder skips the host's compress plans and step planners (nothing the launch runs reads them);
