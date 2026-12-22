@@ -4504,6 +4504,23 @@ def test_pure_page_codec_still_refuses_live_pd_slot():
         )
 
 
+def test_registration_warms_the_copies_on_its_pool(cluster, one_rank, monkeypatch):
+    """Before the first save or load: their first builds and loads would hold
+    the GIL on the thread that copies, against the forward thread."""
+    warmed = []
+    monkeypatch.setattr(
+        MooncakeStoreOffloadConnector,
+        "_warm_copies",
+        lambda self, pool, gpu: warmed.append((pool, gpu)),
+    )
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        assert warmed == [(worker._pool, worker._gpu_connector)]
+    finally:
+        worker.close()
+
+
 def test_registration_builds_the_pool_and_probes_the_store(cluster, one_rank):
     worker = MooncakeStoreOffloadConnector(_registering_config())
     try:
@@ -4976,6 +4993,28 @@ def test_pool_hands_out_a_window_as_one_run(cluster):
     scattered = pool.acquire("save", 2)
     assert [slot.index for slot in scattered] == [3, 4]
     assert pool.contiguous_view(scattered) is not None
+    pool.close()
+
+
+def test_the_pool_hands_out_one_run_of_at_most_n_slots(cluster):
+    pool = TransferSlotPool(
+        device="cpu",
+        chunk_bytes=PAGE_CHUNK_BYTES,
+        save_bytes=8 * PAGE_CHUNK_BYTES,
+        load_bytes=PAGE_CHUNK_BYTES,
+        client=_client(),
+    )
+    slots = pool.acquire("save", 8)
+    pool.release([slots[index] for index in (1, 2, 4, 5, 6)])  # runs 1-2, 4-6
+    assert [slot.index for slot in pool.acquire_run("save", 2)] == [1, 2]
+    # No run of five: the longest one, without waiting.
+    assert [slot.index for slot in pool.acquire_run("save", 5)] == [4, 5, 6]
+    assert pool.acquire_run("save", 1) is None
+    with pytest.raises(ValueError):
+        pool.acquire_run("save", 0)
+    pool.quarantine([slot for slot in slots if slot.leased], reason="test")
+    with pytest.raises(SlotPoolExhausted):
+        pool.acquire_run("save", 1)
     pool.close()
 
 
@@ -5550,7 +5589,10 @@ class _SegmentStore:
 
     def mount_segment(self, ptr, nbytes, protocol):
         self.calls.append(("mount", ptr, nbytes, protocol))
-        return {"ret": self.mount_rc, "segment_ids": ["seg-1"] if not self.mount_rc else []}
+        return {
+            "ret": self.mount_rc,
+            "segment_ids": ["seg-1"] if not self.mount_rc else [],
+        }
 
     def get_hostname(self):
         return "10.0.0.2:15000"

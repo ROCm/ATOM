@@ -800,6 +800,35 @@ class DSV4PageSlotCodec:
             chunk_stride_bytes=chunk_stride_bytes,
         )
 
+    def warm_page_copies(
+        self,
+        buffer: torch.Tensor,
+        *,
+        items_per_chunk: int = 1,
+        chunk_stride_bytes: int | None = None,
+    ) -> bool:
+        """Build and load the PAGE gather and scatter a copy through ``buffer``
+        of this chunk geometry takes, without running either; False where this
+        codec has none to build."""
+        triton_page_slot = self._triton_page_slot
+        if triton_page_slot is None or self._page is None:
+            return False
+        with (
+            torch.cuda.device(self.device)
+            if self.device.index is not None
+            else _NullCtx()
+        ):
+            plan = self._region_plan(DSV4PayloadKind.PAGE, stream=None)
+            for gather in (True, False):
+                triton_page_slot.warm_region_items(
+                    plan,
+                    buffer,
+                    gather=gather,
+                    items_per_chunk=items_per_chunk,
+                    chunk_stride_bytes=chunk_stride_bytes,
+                )
+        return True
+
     def gather_slot(
         self,
         group: int,

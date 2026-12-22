@@ -159,6 +159,25 @@ def _stream_chunks(
             lookup_ms = None
 
 
+def page_copy_variants(
+    *,
+    in_place: bool,
+    strided: bool,
+    slot_stride: int,
+    chunk_bytes: int,
+    blocks_per_chunk: int,
+) -> list[tuple[str, int, int | None]]:
+    """``(buffer, items per chunk, chunk stride)`` of each PAGE copy a transfer
+    can take: staged through the block GPU connector's buffer (slots that are no
+    run), and in place in a run of Store slots, contiguous or padded."""
+    variants = [("staging", 1, None)]
+    if in_place and slot_stride == chunk_bytes:
+        variants.append(("pool", 1, None))
+    elif in_place and strided:
+        variants.append(("pool", blocks_per_chunk, slot_stride))
+    return variants
+
+
 def _head_first_windows(start: int, end: int, size: int) -> list[range]:
     """``[start, end)`` in windows of ``size`` chunks, the lowest first."""
     return [range(low, min(end, low + size)) for low in range(start, end, size)]
@@ -513,6 +532,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # saves into padded slots still stage. The fused kernel exists only on
         # the GPU.
         self._in_place = self._codec.has_fused_chunk_major_staging
+        self._warm_copies(pool, gpu_connector)
         self._next_stats_log_at = time.monotonic() + _STATS_LOG_INTERVAL_S
         logger.info(
             "%s worker rank=%d world=%d: namespace=%s %s "
@@ -536,6 +556,69 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self.save_workers,
             self.load_workers,
         )
+
+    def _warm_copies(self, pool: TransferSlotPool, gpu_connector: Any) -> None:
+        """Build and load each PAGE copy kernel this pool's chunk geometry takes
+        before the first save or load: a first build or load holds the GIL on
+        the thread that copies, against the forward thread.
+
+        What a copy is specialized on follows from the pool's geometry: a slot
+        run of the pool, or a buffer of the staging size, with the items per
+        chunk and the chunk stride the transfer passes. Nothing is launched. A
+        failure is logged, and each copy then builds at its first transfer.
+        """
+        codec = self._codec
+        warm = getattr(codec, "warm_page_copies", None)
+        if warm is None or getattr(codec.device, "type", None) != "cuda":
+            return
+        variants = page_copy_variants(
+            in_place=self._in_place,
+            strided=bool(
+                getattr(codec, "supports_strided_pack", False)
+                or getattr(codec, "supports_strided_restore", False)
+            ),
+            slot_stride=pool.slot_stride,
+            chunk_bytes=pool.chunk_bytes,
+            blocks_per_chunk=self.chunk_size // self.virtual_block_size,
+        )
+        t0 = time.perf_counter()
+        slots = None
+        warmed = []
+        try:
+            slots = pool.acquire_run("save", 1)
+            for kind, per_chunk, stride in variants:
+                if kind == "pool" and slots is None:
+                    continue
+                # The buffer a copy passes: a slot run, or one of the staging size.
+                buffer = (
+                    pool.strided_view(slots)
+                    if kind == "pool"
+                    else torch.empty(
+                        gpu_connector.gpu_staging_buffer_bytes,
+                        dtype=torch.uint8,
+                        device=pool.device,
+                    )
+                )
+                if warm(buffer, items_per_chunk=per_chunk, chunk_stride_bytes=stride):
+                    warmed.append(f"{kind}(items={per_chunk}, stride={stride})")
+        except Exception:  # serving builds them at first use
+            logger.warning(
+                "%s: the copy kernels could not be warmed; each builds at its "
+                "first transfer",
+                self.LABEL,
+                exc_info=True,
+            )
+        else:
+            if warmed:
+                logger.info(
+                    "%s: PAGE copy kernels built and loaded for %s in %.0f ms",
+                    self.LABEL,
+                    ", ".join(warmed),
+                    (time.perf_counter() - t0) * 1000,
+                )
+        finally:
+            if slots:
+                pool.release(slots)
 
     # -- per-step (RPC thread): only enqueue, never copy ------------------
     def start_load_kv(self, metadata) -> None:

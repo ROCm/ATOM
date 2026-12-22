@@ -251,8 +251,8 @@ def _launch_args(
     items_per_chunk: int,
     chunk_stride_bytes: int | None,
 ) -> tuple[tuple, dict]:
-    """A gather's or scatter's kernel arguments, made in one place: what a
-    launch is specialized on follows from them alone."""
+    """A gather's or scatter's kernel arguments: a launch and its warmup
+    (`warm_region_items`) take them from here alike, so their keys cannot drift."""
     stride = plan.bytes_per_item if chunk_stride_bytes is None else chunk_stride_bytes
     args = (
         buffer,
@@ -276,6 +276,26 @@ def _launch_args(
         "num_warps": 8,
     }
     return args, kwargs
+
+
+def warm_region_items(
+    plan: _DeviceRegionPlan,
+    buffer: torch.Tensor,
+    *,
+    gather: bool,
+    items_per_chunk: int = 1,
+    chunk_stride_bytes: int | None = None,
+) -> None:
+    """Build and load the gather (or scatter) a copy of ``plan`` through
+    ``buffer`` of this chunk geometry takes, without running it."""
+    kernel = _gather_region_items_kernel if gather else _scatter_region_items_kernel
+    ids = torch.zeros(1, dtype=torch.int64, device=buffer.device)
+    args, kwargs = _launch_args(
+        plan, ids, buffer, 0, items_per_chunk, chunk_stride_bytes
+    )
+    # `warmup` builds without a launch; loading the binary is what a first
+    # launch would also do, holding the GIL on the thread that launched it.
+    kernel.warmup(*args, grid=(1, plan.tiles_per_item), **kwargs)._init_handles()
 
 
 def _validate_launch(
@@ -432,4 +452,5 @@ __all__ = [
     "build_region_plan",
     "gather_region_items",
     "scatter_region_items",
+    "warm_region_items",
 ]
