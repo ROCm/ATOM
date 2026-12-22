@@ -22,10 +22,14 @@ AITER_WHEEL_DOWNLOAD_MODE="${AITER_WHEEL_DOWNLOAD_MODE:-resolve}"
 AITER_WHEEL_OUTPUT_DIR="${AITER_WHEEL_OUTPUT_DIR:-aiter-whl}"
 AITER_ROCM="${AITER_ROCM:-}"
 BASE_IMAGE="${ATOM_BASE_IMAGE:-${ATOM_BASE_NIGHTLY_IMAGE:-}}"
-if [ -z "$AITER_ROCM" ] && [ -n "$BASE_IMAGE" ]; then
-  base_rocm=$(docker buildx imagetools inspect "$BASE_IMAGE" \
-    --format '{{index .Image.Config.Labels "com.amd.rocm.version"}}' 2>/dev/null || true)
-  echo "Base image ${BASE_IMAGE}: ROCm ${base_rocm:-unknown}"
+if [ "$AITER_WHEEL_DOWNLOAD_MODE" = resolve ] && [ -z "$AITER_ROCM" ] && [ -n "$BASE_IMAGE" ]; then
+  # An image without the label predates it, so it is a ROCm 7 image.
+  if ! base_rocm=$(timeout 120 docker buildx imagetools inspect "$BASE_IMAGE" \
+    --format '{{with .Image.Config.Labels}}{{index . "com.amd.rocm.version"}}{{end}}'); then
+    echo "ERROR: cannot read the ROCm label of ${BASE_IMAGE}; set AITER_ROCM to choose the wheel" >&2
+    exit 1
+  fi
+  echo "Base image ${BASE_IMAGE}: ROCm ${base_rocm:-unlabeled}"
   case "$base_rocm" in
     ""|7.*) ;;
     *) AITER_ROCM=$(echo "$base_rocm" | cut -d. -f1-2) ;;
