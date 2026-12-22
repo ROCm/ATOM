@@ -4,8 +4,9 @@
 """The race draft's Triton noise (``race_sample._race_noise`` /
 ``_race_keys``) against a torch oracle written from the spec:
 Philox4x32-10 at the counter's (low, high) words under the sign-extended
-seed, ``race.exp_var`` of its first word, the key ``fma(s, log2 e, -log2
-E)``; and the race's argmax a draw from softmax(s)."""
+seed, ``race.exp_var`` of its first word, the key ``fma(-log2 E, ln 2,
+rel)`` on ``rel = (l - m) / T`` (``rel`` itself greedy); and the race's
+argmax a draw from softmax(rel)."""
 
 import math
 
@@ -20,6 +21,7 @@ M0, M1 = 0xD2511F53, 0xCD9E8D57
 W0, W1 = 0x9E3779B9, 0xBB67AE85
 MASK = 0xFFFFFFFF
 LOG2E = 1.4426950408889634
+LN2 = 0.6931471805599453
 
 
 def mulhilo(a, m: int):
@@ -62,13 +64,13 @@ def exp_var(word):
     return torch.where(up & (x < 2.0**-5), x * ser * LOG2E, lg)
 
 
-def oracle_keys(s, greedy, seed, offsets):
+def oracle_keys(rel, greedy, seed, offsets):
     k0 = seed & MASK
     k1 = MASK if seed < 0 else 0
     word = philox4x32(offsets & MASK, (offsets >> 32) & MASK, k0, k1)
     noise = -torch.log2(exp_var(word))
-    keys = fma32(s, torch.full_like(s, LOG2E), noise)
-    return torch.where(greedy[:, None], s, keys)
+    keys = fma32(noise, torch.full_like(rel, LN2), rel)
+    return torch.where(greedy[:, None], rel, keys)
 
 
 @triton.jit
@@ -86,7 +88,9 @@ def _keys_kernel(s_ptr, off_ptr, greedy_ptr, seed_ptr, out_ptr, V: tl.constexpr)
 def test_race_keys_match_the_oracle_bit_for_bit(seed):
     rows, V = 6, 4096
     g = torch.Generator(device="cpu").manual_seed(seed & 0xFFFF)
-    s = (torch.randn(rows, V, generator=g) * 6).cuda()
+    # rel <= 0: each row on its max, as the race keys it
+    s = torch.randn(rows, V, generator=g) * 6
+    s = (s - s.max(dim=1, keepdim=True).values).cuda()
     # counters past 2^32: both words in play
     offsets = (
         torch.randint(0, 2**40, (rows, 1), generator=g) + torch.arange(V)[None, :]

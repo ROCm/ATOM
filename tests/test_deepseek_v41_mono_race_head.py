@@ -44,15 +44,18 @@ def dispatch(monkeypatch):
         yield load("atom.models.deepseek_v41.mono.dispatch")
 
 
-def _sampling(race_rows=4, q_rows=24):
+def _sampling(race_rows=4, q_rows=24, num_race_rows=12):
     """A `DraftSampling` as the race head reads it."""
     store = SimpleNamespace(
-        lse=torch.zeros(q_rows),
-        raced=torch.zeros(q_rows, dtype=torch.int32),
-        logits=torch.zeros(q_rows, 8),
+        row_stats=torch.zeros(num_race_rows, 2),
+        logits=torch.zeros(num_race_rows, 8),
     )
     return SimpleNamespace(
-        race=SimpleNamespace(race_rows=race_rows, store=store),
+        race=SimpleNamespace(
+            race_rows=race_rows,
+            store=store,
+            row_base=torch.zeros(8, dtype=torch.int32),
+        ),
         q_store=(
             torch.zeros(q_rows, 3, dtype=torch.int32),
             torch.zeros(q_rows, 3),
@@ -79,9 +82,9 @@ def test_the_race_head_takes_a_block_its_build_and_the_race_serve(
     dr, monkeypatch, case
 ):
     """A block of up to the race's rows whose request count has a race build
-    launches it with the race's arguments; any other, or a race store whose s
-    word offsets pass int32 (``RACE_S_STORE_WORDS``): None, the model's
-    sampler."""
+    launches it with the race's arguments; any other, or a race store whose
+    logits' word offsets pass int32 (``RACE_LOGITS_WORDS``): None, the
+    model's sampler."""
     key = SimpleNamespace(vocab=64, tp=8)
     keys = {2 * WIDTH: key, 6 * WIDTH: key}
     launched = []
@@ -102,7 +105,7 @@ def test_the_race_head_takes_a_block_its_build_and_the_race_serve(
         anchors = torch.zeros(2, dtype=torch.int64)
     elif case == "store past int32 offsets":
         words = sampling.race.store.logits.numel()
-        monkeypatch.setattr(dr, "RACE_S_STORE_WORDS", words - 1)
+        monkeypatch.setattr(dr, "RACE_LOGITS_WORDS", words - 1)
     got = dr.DraftMonoRunner.race_head(me, anchors, sampling)
     if case != "taken":
         assert got is None and not launched
@@ -114,7 +117,12 @@ def test_the_race_head_takes_a_block_its_build_and_the_race_serve(
     assert extra["qids"] == q_ids.data_ptr() and extra["qstride"] == 3
     assert extra["qprobs"] == q_probs.data_ptr()
     assert extra["qmeta"] == q_meta.data_ptr()
-    assert extra["sstore"] == sampling.race.store.logits.data_ptr()
+    race = sampling.race
+    assert extra["race_logits"] == race.store.logits.data_ptr()
+    assert extra["row_stats"] == race.store.row_stats.data_ptr()
+    # the race rows: the race's own slot map's, not the q rows
+    assert extra["race_base"] == race.row_base.data_ptr()
+    assert extra["qbase"] == sampling.q_row_base.data_ptr()
     # race_sample's position stride: every q row's whole vocab
     assert extra["nstride"] == 8 * 64 * 8
 

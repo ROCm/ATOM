@@ -347,9 +347,10 @@ class MonoDraftModel(nn.Module):
         return self.model.head_and_sample(out, anchor_ids, num_draft, greedy=greedy)
 
     def _check_race(self, ids, anchor_ids, sampling) -> None:
-        """``ATOM_SPEC_LOSSLESS_RACE_CHECK``: race_sample's race of the s the
-        fused head stored (``race_sample.race_check_block``), its ids, lse and
-        q(x) tallied against the head's; the tallies logged every that many
+        """``ATOM_SPEC_LOSSLESS_RACE_CHECK``: race_sample's race of the logits
+        the fused head stored at its race rows
+        (``race_sample.race_check_block``), its ids, ``(M, log Z)`` and q(x)
+        tallied against the head's there; the tallies logged every that many
         blocks. Eager only: a block run inside a recording is not checked
         (no buffers, launches or collective recorded into the graph)."""
         if torch.cuda.is_current_stream_capturing():
@@ -386,13 +387,14 @@ class MonoDraftModel(nn.Module):
         )
         self._race_checked += 1
         if self._race_checked % self._race_check == 0:
-            miss, n, dlse, dq = self._race_check_bufs.stats.tolist()
+            miss, n, dmax, dlogz, dq = self._race_check_bufs.stats.tolist()
             logger.info(
-                "race head check: %d / %d ids differ, max |lse diff| %.3g, "
-                "max |q(x) diff| %.3g (%d blocks)",
+                "race head check: %d / %d ids differ, max |M diff| %.3g, "
+                "max |log Z diff| %.3g, max |q(x) diff| %.3g (%d blocks)",
                 int(miss),
                 int(n),
-                dlse,
+                dmax,
+                dlogz,
                 dq,
                 self._race_checked,
             )

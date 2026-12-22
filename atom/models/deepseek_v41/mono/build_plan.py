@@ -298,8 +298,11 @@ class StepPlan:
 
     def peer_key(self, s: int) -> PeerKey:
         """An s-row step's peer layout (``peer_layout``), every launch's: the
-        runner's buffer and what the step zeroes of it."""
-        return PeerKey.of(s, self.tp, self.ep, self.moe_tp)
+        runner's buffer and what the step zeroes of it; the race records'
+        rest (``PeerKey.race_head``) only where the plan holds race builds."""
+        return PeerKey.of(
+            s, self.tp, self.ep, self.moe_tp, race_head=bool(self.draft_race_keys)
+        )
 
     def tok_par(self, s: int) -> bool:
         """Whether an s-row step runs token parallel (``tok_par_from``); never
@@ -1091,18 +1094,23 @@ def _draft_race_keys(heads: tuple) -> tuple:
 
 def race_head_keys(heads: tuple) -> tuple:
     """The race builds of the head builds ``heads`` up to the race draft's
-    batch (``race_sample.race_max_rows``), whatever arms them
+    batch (``race_sample.race_max_rows``) on a vocab shard the race arms on
+    (at most ``race_sample.RACE_REF_SHARD`` ids, as
+    ``DSparkLossless.race_unsupported_reason``), whatever arms them
     (``_draft_race_keys``, the served plan's; ``contract.deployed_jobs``
     checks them in every deployment); a request count its build refuses
     left out."""
     # imported here: the race draft's module imports Triton
-    from atom.model_ops.spec_sampling.draft.race_sample import race_max_rows
+    from atom.model_ops.spec_sampling.draft.race_sample import (
+        RACE_REF_SHARD,
+        race_max_rows,
+    )
 
     builds = (
         replace(key, race=True, greedy_eps=SAMPLER_EPS)
         for key in heads
         # the bound the race work takes on this shard (`race_work`)
-        if key.requests <= race_max_rows(key.vocab)
+        if key.vocab <= RACE_REF_SHARD and key.requests <= race_max_rows(key.vocab)
     )
     return tuple(key for key in builds if key.refusal() is None)
 

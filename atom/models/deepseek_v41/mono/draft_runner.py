@@ -49,11 +49,11 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 
-#: The race head stores each position's s at an int32 word offset of the race
-#: store (``draft_head.s_put``, a buffer store): a store of more words than
-#: this (q rows x the vocab shard, its byte offsets past 2 GiB) races on
-#: race_sample's int64 path instead (``race_head``).
-RACE_S_STORE_WORDS = 2**31 // 4
+#: The race head stores each position's logits at an int32 word offset of the
+#: race store (``draft_head.logits_put``, a buffer store): a store of more
+#: words than this (race rows x the vocab shard, its byte offsets past 2 GiB)
+#: races on race_sample's int64 path instead (``race_head``).
+RACE_LOGITS_WORDS = 2**31 // 4
 
 
 class DraftMonoRunner(V41MonoDecodeRunner):
@@ -231,11 +231,12 @@ class DraftMonoRunner(V41MonoDecodeRunner):
     def race_head(self, anchor_ids, sampling):
         """``head`` with the block raced (``DraftHeadBuild.race``): the ids
         drawn from ``sampling``'s (``DraftSampling``) temperatures and seed,
-        each position's s, lse, raced mark and one-entry q row written into
-        its race store and q store as ``race_sample.race_sample_block``
-        does. None where no race build serves the step or the race does not
-        take the block (past ``race_rows``, or a race store past
-        ``RACE_S_STORE_WORDS``): the caller takes the model's."""
+        each position's logits and (M, log Z) at its race rows and its
+        one-entry q row written into its race store and q store as
+        ``race_sample.race_sample_block`` does. None where no race build
+        serves the step or the race does not take the block (past
+        ``race_rows``, or a race store past ``RACE_LOGITS_WORDS``): the
+        caller takes the model's."""
         race = sampling.race
         requests = anchor_ids.numel()
         rows = requests * self.width
@@ -245,7 +246,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             or race is None
             or requests > race.race_rows
             or anchor_ids.dtype != torch.int32
-            or race.store.logits.numel() > RACE_S_STORE_WORDS
+            or race.store.logits.numel() > RACE_LOGITS_WORDS
         ):
             return None
         q_ids, q_probs, q_meta = sampling.q_store
@@ -257,9 +258,9 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             "qids": p(q_ids),
             "qprobs": p(q_probs),
             "qmeta": p(q_meta),
-            "lse": p(race.store.lse),
-            "raced": p(race.store.raced),
-            "sstore": p(race.store.logits),
+            "race_base": p(race.row_base),
+            "row_stats": p(race.store.row_stats),
+            "race_logits": p(race.store.logits),
             # ``DSparkMarkovHead.sample_block``'s noise counter stride
             "nstride": sampling.q_row_base.shape[0] * key.vocab * key.tp,
             "qstride": q_ids.stride(0),

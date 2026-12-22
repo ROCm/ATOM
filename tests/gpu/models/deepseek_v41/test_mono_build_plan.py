@@ -193,17 +193,24 @@ def test_the_race_head_builds_stop_at_the_shards_race_bound(
 ):
     """Unset, ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` is the race work's bound on
     the head's vocab shard (`race_sample.race_max_rows`): no race head build
-    past it, at every TP the head builds at."""
+    past it; and none at all on a shard the race does not arm on (past
+    `race_sample.RACE_REF_SHARD` ids: TP4 and TP2)."""
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE", raising=False)
     monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", raising=False)
-    from atom.model_ops.spec_sampling.draft.race_sample import race_max_rows
+    from atom.model_ops.spec_sampling.draft.race_sample import (
+        RACE_REF_SHARD,
+        race_max_rows,
+    )
 
     plan = bp.of_draft_config(
         flash_config, bp.Deploy(tp=tp, kv_fp8=True, embed_peer=True)
     )
     assert plan.draft_head_keys
     assert race_max_rows(plan.draft_head_keys[0].vocab) == rows
+    if plan.draft_head_keys[0].vocab > RACE_REF_SHARD:
+        assert tp < 8 and plan.draft_race_keys == ()
+        return
     raced = [
         replace(key, race=True, greedy_eps=SAMPLER_EPS)
         for key in plan.draft_head_keys
