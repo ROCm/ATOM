@@ -598,7 +598,7 @@ def _select_logical(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The layer's routing over `num_routing_experts` logical experts,
     `num_fused_shared_experts` shared columns widened in."""
-    return FusedMoE.select_experts(
+    return layer.select_experts(
         hidden_states=x,
         router_logits=router_logits,
         use_grouped_topk=layer.use_grouped_topk,
@@ -613,7 +613,6 @@ def _select_logical(
         num_fused_shared_experts=num_fused_shared_experts,
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
-        grouped_topk_fn=layer.grouped_topk_fn,
     )
 
 
@@ -627,7 +626,7 @@ def _select_logical_all2all(
     column in `place_experts`: no shared column here, but the routed scale is
     still folded. Kept apart so that no other route pays for the extra
     argument on every call; keep the two argument lists in step."""
-    return FusedMoE.select_experts(
+    return layer.select_experts(
         hidden_states=x,
         router_logits=router_logits,
         use_grouped_topk=layer.use_grouped_topk,
@@ -643,7 +642,6 @@ def _select_logical_all2all(
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
         fold_routed_scale=layer.routing_folds_routed_scale,
-        grouped_topk_fn=layer.grouped_topk_fn,
     )
 
 
@@ -3972,9 +3970,6 @@ class FusedMoE(torch.nn.Module):
 
     # Set in __init__ for a shared expert staged into its fused slot.
     shared_expert_staging: SharedExpertStaging | None = None
-    # Models can specialize grouped selection before gathering or placing
-    # the logical experts. Both layouts use the same router.
-    grouped_topk_fn = staticmethod(grouped_topk)
     # Set by a model that routes and places a step in one launch (V4.1's
     # `FusedRoute`): logits -> placed `(weights, ids)`, or None for a step it
     # does not take. Used where no gather comes between routing and placement.

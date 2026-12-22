@@ -1227,8 +1227,13 @@ class DeepseekV2MoE(nn.Module):
             # V3 Gate returns weights.type_as(x) after scaling. Request BF16
             # precision in the existing FP32 buffer. Leave FP16 inputs alone
             # until the model has been validated with an FP16 checkpoint.
-            self.experts.grouped_topk_fn = partial(
-                rocm_aiter_grouped_topk, round_bf16_weights=True
+            # Bind only these layers so both logical layouts keep their
+            # usual call signature on every other model.
+            self.experts.select_experts = partial(
+                self.experts.select_experts,
+                grouped_topk_fn=partial(
+                    rocm_aiter_grouped_topk, round_bf16_weights=True
+                ),
             )
 
         # Dual-stream support: parallelize shared expert and routed expert

@@ -25,7 +25,7 @@ class _FakeMoELayer(SimpleNamespace):
     # as for the nn.Module layers it stands in for; SimpleNamespace's
     # field-wise __eq__ would leave it unhashable.
     __hash__ = object.__hash__
-    grouped_topk_fn = staticmethod(FusedMoE.grouped_topk_fn)
+    select_experts = staticmethod(FusedMoE.select_experts)
     shared_dispatch_base = FusedMoE.shared_dispatch_base
     shared_expert_weight = FusedMoE.shared_expert_weight
 
@@ -107,7 +107,7 @@ def test_select_experts_keeps_shared_out_of_router_and_eplb(monkeypatch):
         captured["eplb_mapped"] = gathered
         return received_ids
 
-    monkeypatch.setattr(FusedMoE, "select_experts", fake_select_experts)
+    monkeypatch.setattr(layer, "select_experts", fake_select_experts)
     # moe.py binds the name at import: patch it where it is called.
     monkeypatch.setattr(moe_module, "eplb_map_and_record_fused", fake_map_and_record)
     monkeypatch.setattr(
@@ -155,7 +155,7 @@ def test_eplb_appends_unscaled_shared_weight(monkeypatch):
             torch.tensor([[0, 4], [-1, -1]], dtype=torch.int32),
         )
 
-    monkeypatch.setattr(FusedMoE, "select_experts", fake_select_experts)
+    monkeypatch.setattr(layer, "select_experts", fake_select_experts)
     # The CPU twin of the Triton kernel; the layer is not placed
     # (`_PLACED_LAYERS`), so no remap: only the shared expert is appended.
     monkeypatch.setattr(eplb_module, "_EPLB_HAS_TRITON", False)

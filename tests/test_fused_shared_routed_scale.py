@@ -18,7 +18,7 @@ def moe_mod():
 def _layer(moe_mod, scoring_func, all2all):
     return SimpleNamespace(
         use_grouped_topk=False,
-        grouped_topk_fn=moe_mod.FusedMoE.grouped_topk_fn,
+        select_experts=moe_mod.FusedMoE.select_experts,
         top_k=4,
         renormalize=True,
         topk_group=None,
@@ -82,6 +82,7 @@ def test_all2all_route_differs_only_by_the_fold(monkeypatch, moe_mod):
     moe_mod._select_logical(layer, logits, logits, 128, 0)
     moe_mod._select_logical_all2all(layer, logits, logits, 128)
     plain, all2all = calls
+    assert "grouped_topk_fn" not in plain
     assert "fold_routed_scale" not in plain
     assert all2all.pop("fold_routed_scale") is True
     assert all2all.keys() == plain.keys()

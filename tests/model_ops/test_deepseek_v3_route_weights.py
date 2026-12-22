@@ -207,6 +207,7 @@ _KIMI_K2 = {
 def test_other_routers_keep_fp32_weights(atom_modules, monkeypatch, config):
     moe = atom_modules.moe
     layer = _experts(atom_modules, monkeypatch, **config)
+    assert layer.select_experts is moe.FusedMoE.select_experts
     weights = torch.full((1, layer.top_k), 1.00390625)
     ids = torch.arange(layer.top_k, dtype=torch.int32).unsqueeze(0)
     expected = weights.clone()
