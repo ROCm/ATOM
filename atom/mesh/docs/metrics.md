@@ -72,6 +72,13 @@ skipped after a failed prefill adds none.
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
 | `mesh_route_cache_estimate_error_ratio` | Histogram, ratio -1 to 1 | `pool` | Same requests: (estimated - actual) / prompt tokens. |
+| `mesh_decode_cache_predicted_tokens_total` | Counter, tokens | none | `--dp-session-cache-model`: prompt tokens the model said the chosen decode rank caches, at each decision it placed. |
+| `mesh_decode_cache_prompt_tokens_total` | Counter, tokens | none | The same decisions' prompt tokens; predicted / prompt is the modelled hit share. |
+| `mesh_decode_cache_untrusted_total` | Counter, decisions | none | A decision placed without the model, as a candidate decode instance is not trusted yet (a rank has not claimed its capacity). |
+| `mesh_decode_cache_resets_total` | Counter, resets | `worker` | A decode rank's model reset after claims over-committed it past its capacity. |
+| `mesh_decode_cache_free_units` | Gauge, units | `worker`, `dp_rank` | A rank's free units (never used or evictable), at its last claim. |
+| `mesh_decode_cache_held_units` | Gauge, units | `worker`, `dp_rank` | Units in-flight requests hold on a rank, at its last claim. |
+| `mesh_decode_cache_horizon_seconds` | Gauge, seconds | `worker`, `dp_rank` | Seconds since the rank's next evicted unit was freed, at its last claim. |
 | `mesh_kv_events_dropped_predictions_total` | Counter, prompts | `model`, `pool` | `--kv-events`: a prompt routed to a worker is left out of the KV index's predictions, as the writer of its partition is behind. The first drop in a partition also logs a warning. |
 | `mesh_kv_storage_lookups_total` | Counter, lookups | `source` (a store of `/kv_storage/sources`), `result`: `hit`, `miss`, `skipped`, `timeout`, `error`, `breaker_open`, `overloaded`, `unreadable` | `--kv-storage-weight` above 0: a request asks a store its candidate workers read what it holds of the prompt (see [below](#store-lookups)). |
 | `mesh_kv_storage_lookup_duration_seconds` | Histogram, seconds | `source` | The same, for each lookup sent to the store's pools: from its first request to its last answer, or to `--kv-storage-deadline-ms`. |
@@ -119,7 +126,7 @@ Defaults are the CLI defaults.
 | | `full` | The session's rank has no room: the least-loaded rank with room. | |
 | | `overflow` | No other rank has room: a bound session stays on its rank; a new session, or a request without one, goes to the least-loaded healthy rank. | |
 | | `no_session` | No session header: the least-loaded rank with room. | |
-| | `moved`, `cold` | `--dp-session-cache-model`: the cost placement put the session on another rank than its bound one, which held a warm (`moved`) or cold (`cold`) prefix of the prompt. | ratio (modelled cached share) |
+| | `moved`, `cold` | `--dp-session-cache-model`: the cost placement put the session on another rank than its bound one, which held a warm (`moved`) or cold (`cold`) prefix of the prompt. | |
 | `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless the stores the worker reads were asked and none answered |
 | | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |
 | | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |
