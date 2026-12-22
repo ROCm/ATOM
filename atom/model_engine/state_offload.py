@@ -170,6 +170,9 @@ class StateOffloadIndex:
         # A fresh image of a demoted hash is warm again: drop a demote not yet
         # sent, or rewarm the codec if it was.
         self._undemote(h)
+        # ...and one the index trimmed after demoting it still has its demote
+        # queued: a fresh image must not be sent to the codec's evict end.
+        self._demote_wanted.pop(h, None)
         # Reinsert at the young end whether or not it was already present, so a
         # re-stored prefix is treated as freshly used, then trim the cold end.
         self._hash_lru.pop(h, None)

@@ -459,6 +459,20 @@ class TestEngineSendsTheDecision:
         assert conn.sent[-1] == ([], [22])
         assert next(reversed(ix._hash_lru)) == 22
 
+    def test_a_re_store_after_a_trim_drops_the_queued_demote(self):
+        # Demoted, then trimmed by the index's cap before the demote went out,
+        # then stored again: the fresh image must not reach the evict end.
+        ix = StateOffloadIndex(max_cpu_entries=16 + 2)  # margin 16 -> cap 2
+        for h in (21, 22):
+            ix.note_stored(h)
+        assert ix.demote(22)
+        ix.note_stored(23)  # trims 22 first
+        assert 22 not in ix.hashes
+        ix.note_stored(22)
+        conn = _Connector()
+        ix.publish_reorders(conn)
+        assert all(22 not in demotes for demotes, _ in conn.sent)
+
     def test_an_undemoted_image_is_not_rewarmed_twice(self):
         ix = StateOffloadIndex(max_cpu_entries=1000)
         ix.note_stored(11)
