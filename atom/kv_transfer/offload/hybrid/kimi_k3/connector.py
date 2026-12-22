@@ -25,6 +25,7 @@ from atom.kv_transfer.offload._offload_common import (
     _SAVE_ABANDON_MARGIN_S,
     StateOffloadFace,
     max_pending_saves,
+    max_pending_saves_configured,
     offload_save_abandon_timeout_s,
     pp_aware_rank_and_world,
     record_save_fence,
@@ -730,20 +731,19 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._touch_generation = 0
         self._state_touch_verdicts: dict[int, bool] = {}
         self._state_touches_unrefreshed = 0
-        # A finished request whose save is queued keeps its blocks pinned
-        # (`should_defer_free`), so the queue depth is also how much of the pool
-        # a slow backend can hold. Same knob and default the DSV4 layout bounds
-        # its worker queue with, read from the other end. The default scales
-        # with the pipeline depth only for a layout whose state tier spans the
-        # stages; only that one has been run with the scaled default under PP.
+        # A state store pins its units from hand-over until stored; the default
+        # bound scales with PP only where the state tier spans the stages.
+        kvc = getattr(config, "kv_transfer_config", None) or {}
         pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
         if not state_tier_spans_pipeline(offcfg.select_offload_layout(config)):
             pp_size = 1
-        self._max_pending_saves = max_pending_saves(
-            getattr(config, "kv_transfer_config", None) or {},
-            envs.OFFLOAD_COPY_WORKERS,
-            pp_size=pp_size,
+        self._max_pending_state_stores = max_pending_saves(
+            kvc, envs.OFFLOAD_COPY_WORKERS, pp_size=pp_size
         )
+        # Without early release an unsent KV save pins its request as long as a
+        # sent one (`should_defer_free`), so KV saves are capped only on request.
+        capped = self._early_release or max_pending_saves_configured(kvc)
+        self._max_pending_saves = self._max_pending_state_stores if capped else None
         self._save_inflight_since: dict[object, float] = {}
         self._save_stalled = False
         self._warned_save_stalled = False
@@ -811,12 +811,17 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._pending_state_touches = []
         return meta
 
+    @property
+    def max_pending_saves(self) -> int:
+        """The state stores' bound, read by `Scheduler._state_store_pending_cap`."""
+        return self._max_pending_state_stores
+
     def _may_emit_save(self) -> bool:
-        """Nothing new goes out while the backend is stalled, and never more
-        than `OFFLOAD_MAX_PENDING_SAVES` requests pinned at once."""
+        """Nothing new goes out while the backend is stalled, nor past a set cap."""
+        cap = self._max_pending_saves
         return (
             not self._save_stalled
-            and len(self._save_inflight) < self._max_pending_saves
+            and (cap is None or len(self._save_inflight) < cap)
             and super()._may_emit_save()
         )
 

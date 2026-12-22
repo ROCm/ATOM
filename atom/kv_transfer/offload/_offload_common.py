@@ -607,8 +607,9 @@ class OffloadSchedulerMixin(ABC):
     # shell -- the failure mode that let DSV4 ship without abandon_save, and
     # later without the `source_blocks_released` terminal that is its only exit
     # for a request whose save completed normally. The
-    # bodies differ by layout (dense keeps one save per request; DSV4 keeps a
-    # set plus a SLOT sidecar), so each impl supplies its own; the contract
+    # bodies differ by layout (the chunked base keeps a request's oldest save
+    # in flight, and its later ones where saves may overlap; DSV4 keeps a set
+    # plus a SLOT sidecar), so each impl supplies its own; the contract
     # detail lives on those concrete overrides.
     @abstractmethod
     def save_finished(self, req_id) -> None: ...
@@ -808,8 +809,8 @@ class OffloadSchedulerMixin(ABC):
         a `kv_connector_extra_config` `"max_pending_saves"` override, else the
         `OFFLOAD_MAX_PENDING_SAVES` setting, else the default derived from
         `OFFLOAD_COPY_WORKERS`. The state leg
-        (`Scheduler._state_store_pending_cap`) shares this exact number with the
-        KV leg's `_may_emit_save` so both legs pin the same slice of the pool.
+        (`Scheduler._state_store_pending_cap`) reads it; a state tier answers
+        its stores' own bound instead (`KimiK3StateScheduling`).
         None when the connector does not bound its save queue (`_may_emit_save`
         always True, as on dense) -- the scheduler then falls back to the env
         reader. Exposed so the scheduler never reaches through the delegating
@@ -1263,6 +1264,12 @@ def max_pending_saves(kvc, save_workers: int, pp_size: int = 1) -> int:
     if capacity <= 0:
         raise ValueError("max pending saves must be a positive integer")
     return capacity
+
+
+def max_pending_saves_configured(kvc) -> bool:
+    """Whether the connector config or `OFFLOAD_MAX_PENDING_SAVES` sets the bound."""
+    extra = (kvc or {}).get("kv_connector_extra_config", kvc or {}) or {}
+    return "max_pending_saves" in extra or envs.OFFLOAD_MAX_PENDING_SAVES is not None
 
 
 # Seconds added on top of LMCache's own pin timeout before the engine reclaims a

@@ -4594,11 +4594,10 @@ class TestStalledOffloadSaveReclaim:
 
 
 class TestStateStorePendingCap:
-    """`_state_store_pending_cap`: the state leg reads the KV leg's save bound.
+    """`_state_store_pending_cap`: the state leg reads the connector's bound.
 
-    It must share the connector's real `max_pending_saves` so both legs pin the
-    same slice of the pool -- and read it off the *public* accessor, never by
-    reaching through the delegating shell's `_impl` (review finding §2b).
+    It reads it off the *public* `max_pending_saves`, never by reaching through
+    the delegating shell's `_impl` (review finding §2b).
     """
 
     @staticmethod

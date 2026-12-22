@@ -152,11 +152,8 @@ _MAX_PENDING_OFFLOAD: int | None = None
 def _offload_max_pending_saves() -> int:
     """How many offload transfers may be outstanding at once, engine-side.
 
-    Shared with the KV leg's `OFFLOAD_MAX_PENDING_SAVES` rather than given a
-    knob of its own: a KV save and a state store both hold the bytes they are
-    reading out of the same pool while they run, so the queue depth is one
-    question about one resource. Two independent numbers would let an operator
-    raise one and unknowingly double what a slow backend can pin.
+    The state leg's bound behind a connector that sets none: the operator's
+    `OFFLOAD_MAX_PENDING_SAVES`, which the KV leg reads too, else 2.
     """
     global _MAX_PENDING_OFFLOAD
     if _MAX_PENDING_OFFLOAD is not None:
@@ -5440,8 +5437,9 @@ class Scheduler:
         Read off the connector's public `max_pending_saves` -- the canonical
         `_offload_common.max_pending_saves` value it computed from the
         process-wide `OFFLOAD_MAX_PENDING_SAVES` setting and
-        `OFFLOAD_COPY_WORKERS`, and the exact bound the KV leg's
-        `_may_emit_save` enforces. Falls back to the env reader for a connector
+        `OFFLOAD_COPY_WORKERS`; a state tier answers its stores' own bound
+        there (`KimiK3StateScheduling`), apart from the cap its KV saves take
+        only when one is set. Falls back to the env reader for a connector
         (or test double) that never bounded its save queue (`max_pending_saves`
         is None, as on dense) and, under `kv_connector: multi`, reaches the
         bound through the state-tier sub -- `MultiConnectorScheduler` bounds
@@ -5468,10 +5466,9 @@ class Scheduler:
 
         Beside `_publish_state_loads` and on the same schedule, so one pass
         makes one decision about the tier. The cap is the connector's public
-        `max_pending_saves` (see `_state_store_pending_cap`) -- the same bound
-        the KV leg's `_may_emit_save` enforces, and for the same reason: each
-        outstanding transfer holds the bytes it is reading out of the pool, so
-        the queue depth is also how much of the pool a slow backend can pin.
+        `max_pending_saves` (see `_state_store_pending_cap`): each store holds
+        its units from hand-over until it reports, so the queue depth is how
+        much of the pool a slow backend can pin.
 
         `take_state_stores` pins as it hands over, so anything the connector
         will not carry has to be settled here rather than left to the
