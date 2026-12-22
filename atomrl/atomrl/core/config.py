@@ -46,6 +46,9 @@ class FSDPEngineConfig:
     # Opt-in stub body for tests and offline development: when set, the engine
     # builds _TinyLM with this arch instead of loading ``local_path``.
     tiny_lm: dict | None = None
+    # Load FSDP2 actor shards from a shared checkpoint directory created by
+    # atomrl.dcp_weights. If unset, rank 0 loads the Hugging Face weights.
+    dcp_path: str | None = None
 
 
 @dataclass
@@ -172,9 +175,9 @@ class RayControllerConfig:
     enabled: bool = False
     fuse_actor_ref: bool = False
     # Reference log-probs from the actors themselves: each keeps its shard of
-    # the initial weights on the GPU and swaps them in for a forward through the
-    # policy's own model, layout and packed log-prob path, as NeMo-RL does (it
-    # keeps them on the host). No reference workers start. megatron_native only.
+    # the initial weights on the GPU by default. Set
+    # policy.training.megatron_cfg.reference_weights_on_cpu for pinned host
+    # storage between forwards. No reference workers start. megatron_native only.
     ref_in_actor: bool = False
     actor: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     ref: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
@@ -266,6 +269,29 @@ class MegatronConfig:
     use_distributed_optimizer: bool = True
     # MILES numerical-alignment knobs for BF16 training.
     grad_reduce_in_fp32: bool = True
+    # Hold the actor's reference weights in pinned host memory instead of on the GPU
+    # (controller.ray.ref_in_actor), swapped in for each reference forward.
+    reference_weights_on_cpu: bool = False
+    # megatron_native only. Release DDP gradients for colocated rollout,
+    # then restore and zero them before the next update. Before the rollout is
+    # set up and before each weight sync to it, also empty the actors' allocator
+    # cache and drop their rotary tables and FP8 weight copies.
+    release_grads_between_updates: bool = False
+    # megatron_native: skip an update whose gradient is not finite on some rank
+    # (BF16 has no loss scaler, so Megatron would apply it), holding the LR schedule.
+    skip_nonfinite_grad: bool = False
+    # megatron_native: drop response tokens whose rollout log-prob is not finite
+    # from the loss, the in-loss importance weights and token_mult_prob_error.
+    # Needs the ray_http rollout with policy.generation.vllm_cfg.calculate_log_probs.
+    mask_nonfinite_rollout_logprobs: bool = False
+    # megatron_native only. Elements per bucket when gradient reduction overlaps.
+    ddp_bucket_size: int | None = None
+    # megatron_native only. Start bucket reductions in the last backward.
+    overlap_grad_reduce: bool = False
+    # megatron_native only, for families using the generic TransformerConfig.
+    # Enable fused RoPE and fused SwiGLU respectively.
+    apply_rope_fusion: bool = False
+    bias_activation_fusion: bool = False
     attention_softmax_in_fp32: bool = True
     # Activation recomputation (gradient checkpointing) for long sequences.
     recompute_granularity: str | None = None  # None | "full" | "selective"
@@ -312,6 +338,21 @@ class MegatronConfig:
     num_layers_in_last_pipeline_stage: int | None = None
     # R3 routing replay (MoE only)
     moe_enable_routing_replay: bool = False
+
+
+# The MegatronConfig options only megatron_native implements. The actor worker
+# passes them to the engine and warns when another backend is given them, and
+# the trainer refuses them off that path (trainer/option_paths.py).
+MEGATRON_NATIVE_ONLY_OPTIONS = (
+    "reference_weights_on_cpu",
+    "release_grads_between_updates",
+    "skip_nonfinite_grad",
+    "mask_nonfinite_rollout_logprobs",
+    "ddp_bucket_size",
+    "overlap_grad_reduce",
+    "apply_rope_fusion",
+    "bias_activation_fusion",
+)
 
 
 @dataclass
@@ -486,6 +527,16 @@ class PolicyConfig:
     wsd_decay_style: str = "cosine"
     balance_batch: bool = False  # seqlen-balanced partitioning across DP ranks
 
+    def __post_init__(self) -> None:
+        # Spell the backends one way, as the engine registry does, so every
+        # check of them, score centering's among them, accepts Megatron-Native,
+        # FSDP2, its alias fsdp, or VLLM alike.
+        backend = getattr(self.training_backend, "value", self.training_backend)
+        backend = str(backend).strip().lower().replace("-", "_")
+        self.training_backend = "fsdp2" if backend == "fsdp" else backend
+        generation = getattr(self.generation_backend, "value", self.generation_backend)
+        self.generation_backend = str(generation).strip().lower()
+
 
 @dataclass
 class GRPOConfig:
@@ -585,6 +636,30 @@ class SpecDistillConfig:
     aux_hidden_state_layer_ids: list[int] | None = None
     anchor_num: int = 512
     spec_length: int = 5
+    # How teacher extraction and draft training share the cluster. None trains
+    # against a teacher on the same node. "streaming_disaggregated" is for
+    # teachers that need a whole node's GPUs for tensor parallelism: the
+    # teacher runs on its own nodes and streams hidden states to the trainer.
+    sequential_mode: str | None = None
+    # Streaming mode. Ray assigns one whole batch to each teacher replica in
+    # round-robin order; the tensors travel through Mooncake.
+    teacher_replicas: int = 1
+    teacher_actor_prefix: str = "kimi-k3-sddd-teacher"
+    stream_prefetch_batches: int = 8
+    # The launcher exports this file and passes its path; there is no default
+    # location for the trainer to pick up a file from.
+    teacher_weights_path: str = ""
+    # DSpark loss weights
+    ce_loss_alpha: float = 0.1
+    l1_loss_alpha: float = 0.9
+    confidence_loss_alpha: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.sequential_mode not in {None, "streaming_disaggregated"}:
+            raise ValueError(
+                f"Unsupported spec_distill.sequential_mode {self.sequential_mode!r}; "
+                "leave it unset or choose 'streaming_disaggregated'."
+            )
 
 
 @dataclass
@@ -648,6 +723,19 @@ class DraftModelConfig:
     max_window_layers: int | None = None
     dtype: str = "float16"
     resume_from: str | None = None
+    # MLA dimensions (DSpark)
+    q_lora_rank: int = 1536
+    kv_lora_rank: int = 512
+    qk_nope_head_dim: int = 128
+    qk_rope_head_dim: int = 64
+    v_head_dim: int = 128
+    # DSpark-specific
+    markov_rank: int = 0
+    markov_head_type: str = "vanilla"
+    enable_confidence_head: bool = False
+    confidence_head_with_markov: bool = False
+    mask_token_id: int | None = None
+    block_size: int = 7
 
 
 @dataclass
@@ -799,6 +887,22 @@ class AlgorithmConfig:
             f"{sorted([*carries, AlgorithmName.OPD.value, AlgorithmName.SPEC_DISTILL.value])}"
         )
 
+    def __post_init__(self) -> None:
+        if self.spec_distill.draft_type != "dspark":
+            return
+        # A DSpark draft has no fallback for these: each has to match the
+        # config.json the draft is served with.
+        unset = [
+            name
+            for name in ("num_layers", "num_heads", "ffn_dim", "mask_token_id")
+            if getattr(self.draft, name) is None
+        ]
+        if unset:
+            raise ValueError(
+                "draft_type 'dspark' needs algorithm.draft."
+                + ", algorithm.draft.".join(unset)
+            )
+
 
 @dataclass
 class RolloutQuantConfig:
@@ -938,6 +1042,13 @@ class DatasetConfig:
     min_loss_tokens: int = 0
     num_preprocess_workers: int = 16
     cache_dir: str = "/dev/shm/atomrl_cache"
+    # Drop samples that do not fit the window instead of truncating them.
+    # Truncation ends a conversation mid-response with no terminator, so the
+    # draft learns to continue text the teacher would never have produced.
+    drop_overlong: bool = False
+    # Passed to the Kimi K3 chat template. Non-thinking keeps the response
+    # inside a small window; with thinking on, the reasoning can fill it.
+    thinking: bool = True
 
 
 @dataclass
@@ -952,6 +1063,11 @@ class EvalConfig:
     temperature: float = 0.0
     top_p: float = 1.0
     top_k: int = -1
+    # Fixed eval slices, each an entry of {path, prefix}. The slice implied by
+    # ``num_samples`` is the tail of whatever dataset this run trains on, so it
+    # moves with the training set and its metrics are not comparable across
+    # runs. A slice listed here stays the same from run to run.
+    extra_slices: list = field(default_factory=list)
 
 
 @dataclass
@@ -966,6 +1082,10 @@ class CriticConfig:
     max_grad_norm: float = 1.0
     value_clip_ratio: float = 0.2
     num_critic_epochs: int = 1
+    # No FSDP2 value model is registered, so the FSDP2 critic has no value
+    # head: its values are the model's token log-probs. The critic refuses
+    # them unless this is set.
+    allow_log_prob_values: bool = False
 
 
 @dataclass

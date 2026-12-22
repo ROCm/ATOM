@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """MiniMax-H3 layout: canvas/latent geometry, the packed sequence it
 produces, and the conditioning noise applied to it.
@@ -441,8 +442,8 @@ def test_coefficient_one_is_an_exact_passthrough():
     assert out is rows
 
 
-def test_output_is_the_exact_lerp_of_clean_and_the_seeded_draw():
-    """Pin the recipe itself: a*clean + (1-a)*noise, noise drawn at
+def test_output_is_the_exact_lerp_of_clean_and_the_seeded_sample():
+    """Pin the recipe itself: a*clean + (1-a)*noise, noise sampled at
     target_latent_t + num_conditions frames and sliced to the condition."""
     rows = clean_rows()
     a, seed, target_t = 0.75, 1101, 8
@@ -461,8 +462,8 @@ def test_output_is_the_exact_lerp_of_clean_and_the_seeded_draw():
     assert torch.allclose(out, expected, atol=0, rtol=0)
 
 
-def test_draw_length_depends_on_the_target_not_the_condition():
-    """Slicing a longer draw is not the same sample as drawing the short one."""
+def test_noise_sample_length_depends_on_the_target_not_the_condition():
+    """Slicing a longer sample is not the same sample as sampling the short one."""
     rows = clean_rows()
     short = imgvid_cond_noise_aug_rows(
         rows,
@@ -482,7 +483,7 @@ def test_draw_length_depends_on_the_target_not_the_condition():
 
 
 def test_condition_count_feeds_back_into_every_condition_s_noise():
-    """Adding a second anchor changes the first one's noise -- the draw length
+    """Adding a second anchor changes the first one's noise -- the sample length
     is target_latent_t + len(conditions)."""
     one = imgvid_cond_noise_aug_rows(
         clean_rows(),

@@ -87,7 +87,7 @@ def normalize_chat_tools(tools: Any) -> Any:
     return normalized
 
 
-def _tool_parser_for_request(parser_cls, tools):
+def tool_parser_for_request(parser_cls, tools):
     """Return the parser this request actually needs.
 
     A no-tools request cannot produce a dispatchable tool call. Disable parsers
@@ -101,6 +101,18 @@ def _tool_parser_for_request(parser_cls, tools):
         not parser_cls.opens_region(marker) for marker in parser_cls.START_MARKERS
     )
     return parser_cls if consumes_channel_framing else None
+
+
+def tool_call_openers(parser_cls) -> tuple[str, ...]:
+    """The markers that hand a stream to the tool parser ``parser_cls``."""
+    if parser_cls is None:
+        return ()
+    return tuple(m for m in parser_cls.START_MARKERS if parser_cls.opens_region(m))
+
+
+# The answer's last characters are held for as long as a stop could be, and
+# every token is searched for each: both grow with the stops' length.
+MAX_STOP_CHARS = 1024
 
 
 def resolve_thinking(
@@ -371,6 +383,7 @@ def create_chat_chunk(
 
 def _chat_deltas(reader, parser, text, finished, finish_reason):
     segments = reader.process(text)
+    finished = finished or reader.hit_stop  # nothing after a stop string is read
     if finished:
         segments.extend(reader.flush(stopped=ended_by_stop(finish_reason)))
     for field, value in segments:
@@ -509,7 +522,7 @@ async def stream_chat_response(
     reasoning_filter = reasoning.stream()
     tool_parser = ToolCallStreamParser(
         tools=tools,
-        parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+        parser_cls=tool_parser_for_request(tool_parser_cls, tools),
         suppress_calls=forbids_tool_calls(tool_choice),
     )
     has_tool_calls = False
@@ -521,6 +534,7 @@ async def stream_chat_response(
     # finally aborts the still-running seq; normal completion flips it to False.
     pending = [] if any_logprobs else None
     aborted = True
+    cut = False
     try:
         role_sent = False
         while True:
@@ -568,6 +582,10 @@ async def stream_chat_response(
                         yield make_chunk(request_id, model, delta=delta)
                     else:
                         pending.append(delta)
+                if reasoning_filter.hit_stop:
+                    # The answer reached a client stop string: the seq is
+                    # aborted in `finally` unless the engine had ended it.
+                    engine_finish_reason, cut, done = "stop_sequence", not done, True
                 if pending is not None:
                     for frame in _logprob_frames(
                         pending,
@@ -598,7 +616,7 @@ async def stream_chat_response(
                 yield STREAM_DONE_MESSAGE
                 return
 
-        aborted = False
+        aborted = cut
 
         # Final chunks
         finish_reason = openai_stop_reason_with_calls(
@@ -663,7 +681,7 @@ def _build_chat_choice(
     content, tool_calls = parse_tool_calls(
         content_with_tools,
         tools,
-        parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+        parser_cls=tool_parser_for_request(tool_parser_cls, tools),
         suppress_calls=forbids_tool_calls(tool_choice),
     )
 
@@ -866,7 +884,7 @@ async def stream_chat_response_fanout(
     tool_parsers = [
         ToolCallStreamParser(
             tools=tools,
-            parser_cls=_tool_parser_for_request(tool_parser_cls, tools),
+            parser_cls=tool_parser_for_request(tool_parser_cls, tools),
             suppress_calls=forbids_tool_calls(tool_choice),
         )
         for _ in range(n)
@@ -946,6 +964,10 @@ async def stream_chat_response_fanout(
                         yield make_chunk(request_id, model, delta=delta, index=idx)
                     else:
                         pending[idx].append(delta)
+                if reasoning_filters[idx].hit_stop:
+                    if not done:  # reached a client stop string: end this sibling
+                        cleanup_stream(seq_ids[idx], aborted=True)
+                    engine_finish_reasons[idx], done = "stop_sequence", True
                 if pending is not None:
                     for frame in _logprob_frames(
                         pending[idx],

@@ -48,28 +48,48 @@ defaults:
 
 examples:
   - id: verl-plugin-qwen3-8b-vllm
-    title: "verl 0.9.1 GRPO on Qwen3-8B with the AtomRL FSDP2 engine, vLLM rollout"
+    title: "verl 0.10.0 GRPO on Qwen3-8B with the AtomRL FSDP2 engine, vLLM rollout"
     image: verl-plugin
     command: >-
       cd {atomrl} && CONFIG=examples/plugin/verl/qwen3_8b_grpo_fp8.yaml STEPS={steps}
       LOG={log}.verl bash examples/plugin/verl/run.sh
 
-  - id: vime-plugin-qwen3-8b
-    title: "vime RL on Qwen3-8B with the AtomRL Megatron bridge"
+  # The four smokes below port
+  # examples/DAPO/configs/dapo_qwen3moe_a3b_ray_vllm_verlref_4k_smoke.yaml onto
+  # each host, with AtomRL as the actor, ATOM as the rollout engine, and the
+  # host's weight sync ending in an ATOM reload.
+  - id: verl-plugin-dapo-qwen3moe-a3b-atom-verlref-4k-smoke
+    title: "verl 0.10.0 DAPO on Qwen3-30B-A3B: AtomRL FSDP2 actor, ATOM rollout and weight sync"
+    image: verl-plugin
+    requires: &moe_data
+      - models/Qwen3-30B-A3B-Base
+      - data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet
+    prepare: &moe_prepare python3 {examples}/DAPO/tools/prepare_data.py --data-root {data_root} --models Qwen3-8B-Base Qwen3-30B-A3B-Base
+    command: >-
+      cd {atomrl} && ATOMRL_FP32_MOE_ROUTER=0
+      CONFIG=examples/plugin/verl/dapo_qwen3moe_a3b_atom_verlref_4k_smoke.yaml
+      STEPS={steps} LOG={log}.verl bash examples/plugin/verl/run.sh
+
+  - id: vime-plugin-dapo-qwen3moe-a3b-atom-verlref-4k-smoke
+    title: "vime DAPO on Qwen3-30B-A3B: AtomRL Megatron actor, ATOM rollout and weight sync"
     image: vime-plugin
+    requires: *moe_data
+    prepare: *moe_prepare
     command: cd {atomrl} && STEPS={steps} LOG={log}.vime bash examples/plugin/vime/run.sh
-    notes: The pinned vime-test image sets VIME_ROOT=/workspace/vime.
+    notes: vime is pinned to a29de73749b3f3a9da521b4db0789c7b73c5b735; the image sets VIME_ROOT=/workspace/vime.
 
-  - id: miles-plugin-qwen3-8b
-    title: "miles RL on Qwen3-8B with AtomRL Megatron/Lumen hooks"
+  - id: miles-plugin-dapo-qwen3moe-a3b-atom-verlref-4k-smoke
+    title: "miles DAPO on Qwen3-30B-A3B: AtomRL Megatron actor, ATOM rollout and weight sync"
     image: miles-plugin
+    requires: *moe_data
+    prepare: *moe_prepare
     command: cd {atomrl} && STEPS={steps} LOG={log}.miles bash examples/plugin/miles/run.sh
-    notes: miles is pinned to fe7037f561910f26ac4eccf9082bc5f4410488f8.
+    notes: miles is pinned to 54279916cbd05d4e914fc4c2b2adde21eaae8b83 with its Megatron-LM miles-main at e82afba.
 
-  - id: slime-plugin-contract
-    title: "slime pinned install and AtomRL plugin contract"
+  - id: slime-plugin-dapo-qwen3moe-a3b-atom-verlref-4k-smoke
+    title: "slime DAPO on Qwen3-30B-A3B: AtomRL Megatron actor, ATOM rollout and weight sync"
     image: slime-plugin
-    requires: []
-    prepare:
-    command: cd {atomrl} && bash examples/plugin/slime/run.sh
-    notes: slime is pinned to 79aa41a884ab0bf65222c94418f6357d3c31192b; no training result is claimed.
+    requires: *moe_data
+    prepare: *moe_prepare
+    command: cd {atomrl} && STEPS={steps} LOG={log}.slime bash examples/plugin/slime/run.sh
+    notes: slime is pinned to 8ec3d9edd9d19ac08e989770dad502f9e3d4db89.

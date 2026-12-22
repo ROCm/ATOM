@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU and device arithmetic for DSA selection and short-step ownership."""
 
 from dataclasses import dataclass
@@ -58,8 +59,6 @@ WIDE_RADIX = Radix((7, 7, 7, 7, 4))
 SHORT_WIDE_RADIX = Radix((6, 6, 6, 6, 6, 2))
 SHORT_VERIFY_CTX = 8192
 SPLIT_MIN = 262144
-COUNT_BITS = 22
-ARRIVED = 1 << COUNT_BITS
 # a packed histogram pair (``IxBuild.packed_hist``): PACK bins' counts of
 # PACK_BITS each, then the launch's tag in the high PACK_TAG_BITS
 PACK = 3

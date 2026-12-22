@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Unit tests for helpers in ``atom.entrypoints.openai.api_server`` that do
 not require a GPU or a running engine.
@@ -149,15 +150,48 @@ def _boom(*_args, **_kwargs):
 def test_health_reports_worker_readiness(monkeypatch, state, expected):
     from fastapi.testclient import TestClient
 
+    from atom.model_engine.recapture import EngineRecapture
+
     value = (
         None
         if state is None
-        else SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: state))
+        else SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(is_healthy=lambda: state, latest_metrics={}),
+        )
     )
     monkeypatch.setattr(api_server, "engine", value)
     # No lifespan: this test supplies the engine and does not load a model.
     response = TestClient(api_server.app).get("/health")
     assert response.status_code == expected
+
+
+@pytest.mark.parametrize(
+    "faults,expected", [(["", "wedged"], 503), (["failed", ""], 200)]
+)
+def test_health_is_unavailable_while_a_recapture_left_an_engine_wedged(
+    monkeypatch, faults, expected
+):
+    """Wedged engines are held and need a restart; ones that serve eagerly still serve."""
+    from fastapi.testclient import TestClient
+
+    from atom.model_engine.recapture import EngineRecapture
+
+    monkeypatch.setenv("ATOM_ENABLE_RECAPTURE", "1")
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(
+                is_healthy=lambda: True,
+                latest_metrics={i: {"graphs_fault": f} for i, f in enumerate(faults)},
+            ),
+        ),
+    )
+    response = TestClient(api_server.app).get("/health")
+    assert response.status_code == expected
+    assert ("wedged" in response.text) == (expected == 503)
 
 
 class TestMultimodalInputs:
@@ -279,6 +313,14 @@ class TestCoerceN:
     def test_n_collapses_to_one_under_greedy_sampling(self):
         # temperature==0 => greedy, so n>1 would produce identical siblings.
         assert api_server._coerce_n(4, 0.0) == 1
+
+    @pytest.mark.parametrize("temperature", [1e-12, 1e-10])
+    def test_n_collapses_to_one_at_or_below_the_greedy_temperature(self, temperature):
+        # (0, SAMPLER_EPS] is greedy wherever it is judged (`is_greedy`).
+        assert api_server._coerce_n(4, temperature) == 1
+
+    def test_n_passes_through_just_above_the_greedy_temperature(self):
+        assert api_server._coerce_n(4, 1e-6) == 4
 
     def test_n_collapses_to_one_when_temperature_missing(self):
         assert api_server._coerce_n(4, None) == 1
@@ -1165,6 +1207,7 @@ def test_engine_routes_are_the_management_endpoints():
         "/start_profile",
         "/stop_profile",
         "/offload/lookups",
+        "/recapture",
     }
 
 
@@ -1354,10 +1397,15 @@ def test_worker_relays_engine_routes_to_the_hub_over_its_unix_socket(
 def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
     from fastapi.testclient import TestClient
 
+    from atom.model_engine.recapture import EngineRecapture
+
     monkeypatch.setattr(
         api_server,
         "engine",
-        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
+        SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(is_healthy=lambda: True, latest_metrics={}),
+        ),
     )
     dead = []
     monkeypatch.setattr(
@@ -1373,10 +1421,15 @@ def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
 def test_health_is_unavailable_once_the_weights_are_lost(monkeypatch):
     from fastapi.testclient import TestClient
 
+    from atom.model_engine.recapture import EngineRecapture
+
     monkeypatch.setattr(
         api_server,
         "engine",
-        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
+        SimpleNamespace(
+            _recapture=EngineRecapture(),
+            core_mgr=SimpleNamespace(is_healthy=lambda: True, latest_metrics={}),
+        ),
     )
     lost = []
     session = api_server.weight_session

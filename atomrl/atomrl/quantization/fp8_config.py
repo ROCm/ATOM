@@ -120,6 +120,8 @@ def megatron_fp8_kwargs(cfg: FP8Config, num_layers: int, pp_size: int = 1) -> di
                 "fp8_recipe='delayed' cannot keep first/last layers in BF16 "
                 "(Megatron rejects the combination); use blockwise or tensorwise."
             )
+        # Core checks a global layer range at each end and applies this
+        # same bound even when first/last pipeline stages differ in size.
         per_stage = max(1, num_layers // max(1, pp_size))
         for name, v in (
             ("num_first_layers_in_bf16", start),
@@ -127,8 +129,9 @@ def megatron_fp8_kwargs(cfg: FP8Config, num_layers: int, pp_size: int = 1) -> di
         ):
             if v > per_stage:
                 raise ValueError(
-                    f"{name}={v} exceeds layers per pipeline stage ({per_stage}); "
-                    f"num_layers={num_layers} pp={pp_size}"
+                    f"{name}={v} exceeds Megatron Core's BF16 limit of {per_stage} "
+                    f"layers at each end (num_layers={num_layers} // pp={pp_size}). "
+                    "This limit also applies to uneven pipeline splits."
                 )
         kwargs.update(
             first_last_layers_bf16=True,

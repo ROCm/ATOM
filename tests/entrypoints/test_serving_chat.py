@@ -994,3 +994,334 @@ class TestFixedSamplingParams:
         with pytest.raises(ValueError, match=f"{name} must be"):
             self._check(monkeypatch, "1", **fields)
         self._check(monkeypatch, "0", **fields)
+
+
+class TestStopStringsEndTheAnswer:
+    """Chat `stop` is matched on the answer after the reasoning reader, on
+    every delivery path: the reasoning keeps its stop strings, the answer is
+    cut before the first one and the request ends there with `stop`."""
+
+    CHUNKS = ("say <block>no</bl", "ock></think><block>no</bl", "ock> and more")
+
+    @staticmethod
+    def _one_a_step(texts, tag=None, reason="eos"):
+        """A collector handing out one chunk per read, the last one finished:
+        a stop that never hits ends the stream instead of hanging it."""
+        from types import SimpleNamespace
+
+        chunks = iter(
+            [{"text": t, "token_ids": [1], "finished": False} for t in texts]
+            + [
+                {
+                    "text": " tail",
+                    "token_ids": [1],
+                    "finished": True,
+                    "finish_reason": reason,
+                }
+            ]
+        )
+
+        def get():
+            chunk = next(chunks)
+            return asyncio.sleep(0, chunk if tag is None else (tag, chunk))
+
+        return SimpleNamespace(get=get)
+
+    @staticmethod
+    def _deltas(frames):
+        payloads = [
+            json.loads(f[6:])
+            for frame in frames
+            for f in frame.split("\n\n")
+            if f.startswith("data: {")
+        ]
+        text = {"reasoning_content": "", "content": ""}
+        reasons = []
+        for p in payloads:
+            for choice in p["choices"]:
+                for field in text:
+                    text[field] += choice["delta"].get(field) or ""
+                reasons.append(choice["finish_reason"])
+        return text, [r for r in reasons if r]
+
+    def _stream(self, chunks, stops, fanout, reason="eos"):
+        """The deltas, finish reasons and `cleanup_stream` calls of seq 7."""
+        cleaned = []
+
+        async def run():
+            collector = self._one_a_step(chunks, 0 if fanout else None, reason)
+            common = {
+                "request_id": "req-stop",
+                "model": "model",
+                "num_prompt_tokens": 1,
+                "cleanup_stream": lambda seq_id, aborted=False: cleaned.append(
+                    (seq_id, aborted)
+                ),
+                "cleanup_request": lambda *a: None,
+                "reasoning": ReasoningChannel(starts_open=True, stops=stops),
+            }
+            if fanout:
+                gen = stream_chat_response_fanout(
+                    shared_collector=collector, seq_ids=[7], **common
+                )
+            else:
+                gen = stream_chat_response(
+                    stream_collector=collector, seq_id=7, **common
+                )
+            return [frame async for frame in gen]
+
+        return (*self._deltas(asyncio.run(run())), cleaned)
+
+    @pytest.mark.parametrize("fanout", [False, True])
+    def test_stream(self, fanout):
+        text, reasons, cleaned = self._stream(self.CHUNKS, ("</block>",), fanout)
+        assert text == {
+            "reasoning_content": "say <block>no</block>",
+            "content": "<block>no",
+        }
+        assert reasons == ["stop"]
+        assert (7, True) in cleaned  # the engine seq is aborted at the stop
+
+    @pytest.mark.parametrize("reason", ["eos", "max_tokens"])
+    @pytest.mark.parametrize("fanout", [False, True])
+    def test_a_stop_in_the_last_output_aborts_nothing(self, fanout, reason):
+        """The engine had ended the seq: no abort follows its stop, which
+        names the finish even when the engine ran out of tokens there."""
+        text, reasons, cleaned = self._stream(self.CHUNKS, ("tail",), fanout, reason)
+        assert text["content"] == "<block>no</block> and more "
+        assert reasons == ["stop"]
+        assert (7, True) not in cleaned
+
+    def test_the_stop_check_reads_the_synthetic_text(self, monkeypatch):
+        """Under forced acceptance the response carries synthetic text: the
+        seq ends at a stop in that text, never in the model's own."""
+        from types import SimpleNamespace
+
+        from atom.entrypoints.openai.streaming_dispatch import SYNTHETIC_TOKEN_TEXT
+
+        vocab = dict(enumerate("say stop"))
+        monkeypatch.setattr(
+            api_server,
+            "tokenizer",
+            SimpleNamespace(decode=lambda ids, **kw: "".join(vocab[i] for i in ids)),
+        )
+        monkeypatch.setattr(api_server, "synthetic_token_text", SYNTHETIC_TOKEN_TEXT)
+        reached = api_server.answer_stop_check(ReasoningChannel(stops=("stop",)))
+        assert not reached(list(vocab))
+        assert not reached([], True, "max_tokens")
+        assert api_server.answer_stop_check(ReasoningChannel(stops=("synthetic",)))([0])
+
+    def test_stop_strings_are_bounded(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from atom.entrypoints.openai.serving_chat import MAX_STOP_CHARS
+        from atom.sampling_params import SamplingParams
+
+        monkeypatch.setattr(
+            api_server,
+            "tokenizer",
+            SimpleNamespace(
+                encode=lambda *_a, **_k: [1],
+                all_special_ids=[],
+                added_tokens_decoder={},
+            ),
+        )
+        stop = ["a" * MAX_STOP_CHARS]
+        channel = api_server.stops_on_the_answer(
+            ReasoningChannel(), SamplingParams(stop_strings=stop), None
+        )
+        assert channel.stops == tuple(stop)
+        with pytest.raises(ValueError, match="stop strings are at most"):
+            api_server.stops_on_the_answer(
+                ReasoningChannel(), SamplingParams(stop_strings=[*stop, "b"]), None
+            )
+
+    def test_special_ids_are_read_once_a_tokenizer(self, monkeypatch):
+        """HF builds `added_tokens_decoder` afresh on each read; a request
+        with stops reads the set kept for the server's tokenizer."""
+        from types import SimpleNamespace
+
+        from atom.sampling_params import SamplingParams
+
+        reads = []
+
+        class Tokenizer:
+            all_special_ids = (7,)
+            encode = staticmethod(lambda text, **_k: [7] if text == "<e>" else [1])
+
+            @property
+            def added_tokens_decoder(self):
+                reads.append(1)
+                return {9: SimpleNamespace(special=True)}
+
+        monkeypatch.setattr(api_server, "tokenizer", Tokenizer())
+        for _ in range(3):
+            params = SamplingParams(stop_strings=["x", "<e>"])
+            channel = api_server.stops_on_the_answer(ReasoningChannel(), params, None)
+            assert channel.stops == ("x",) and params.stop_strings == ["<e>"]
+        assert len(reads) == 1
+
+    def test_special_ids_read_the_tokenizer_itself(self):
+        """No default stands in for a tokenizer missing them."""
+        from types import SimpleNamespace
+
+        from atom.entrypoints.openai.logprobs import special_token_ids
+
+        with pytest.raises(AttributeError):
+            special_token_ids(SimpleNamespace(added_tokens_decoder={}))
+
+    def test_a_stop_completed_by_the_last_flush_ends_with_stop(self, monkeypatch):
+        """The reader holds a marker's first bytes until the output ends; a
+        stop they complete is found when the engine's last output arrives."""
+        from types import SimpleNamespace
+
+        from atom.entrypoints.openai.reasoning_dialects import resolve_dialect
+
+        text = "hmm<|close|>think<|sep|><|open|>response<|sep|>Hi <|"
+        vocab = dict(enumerate(text))
+        monkeypatch.setattr(
+            api_server,
+            "tokenizer",
+            SimpleNamespace(decode=lambda ids, **kw: "".join(vocab[i] for i in ids)),
+        )
+        dialect, _ = resolve_dialect("<|open|>think<|sep|>")
+        channel = ReasoningChannel(dialect=dialect, starts_open=True, stops=("i <",))
+        reached = api_server.answer_stop_check(channel)
+        assert not reached(list(vocab))
+        # The server ended it: its error stands, whatever the text held.
+        assert not api_server.answer_stop_check(channel)(
+            list(vocab), True, "server_abort: loading weights"
+        )
+        assert reached([], True, "max_tokens")
+        assert channel.split(text, stopped=False)[1] == "H"
+
+    def test_a_stop_flushes_what_the_tool_parser_holds(self):
+        """The reader cuts at the stop; the `<` before it, which the tool
+        parser held as a possible opener, still goes out, as it does whole."""
+        from atom.entrypoints.openai.serving_chat import tool_call_openers
+
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+        channel = ReasoningChannel(
+            stops=("x",), tool_openers=tool_call_openers(QwenXmlParser)
+        )
+        chunks = ("a", " <", "x", "more")
+
+        async def run():
+            collector = self._one_a_step(chunks)
+            gen = stream_chat_response(
+                request_id="req-held",
+                model="model",
+                stream_collector=collector,
+                seq_id=3,
+                num_prompt_tokens=1,
+                cleanup_stream=lambda *a, **k: None,
+                cleanup_request=lambda *a: None,
+                tools=tools,
+                reasoning=channel,
+                tool_parser_cls=QwenXmlParser,
+            )
+            return [frame async for frame in gen]
+
+        text, reasons = self._deltas(asyncio.run(run()))
+        whole = _build_chat_choice(
+            "".join(chunks),
+            "stop_sequence",
+            tools=tools,
+            reasoning=channel,
+            tool_parser_cls=QwenXmlParser,
+        )
+        assert text["content"] == whole["message"]["content"] == "a <"
+        assert reasons == ["stop"]
+
+    def test_non_stream(self):
+        channel = ReasoningChannel(starts_open=True, stops=("</block>",))
+        choice = _build_chat_choice(
+            "".join(self.CHUNKS), "stop_sequence", reasoning=channel
+        )
+        assert choice["message"]["reasoning_content"] == "say <block>no</block>"
+        assert choice["message"]["content"] == "<block>no"
+        assert choice["finish_reason"] == "stop"
+
+    @pytest.mark.parametrize("held", [False, True], ids=["mid", "at-end"])
+    @pytest.mark.parametrize("path", ["text", "image", "n>1"])
+    def test_non_stream_generation_ends_at_the_stop(self, monkeypatch, path, held):
+        """The stop ends the seq where it appears, or with the engine's last
+        output when only the reader's held marker bytes complete it."""
+        from types import SimpleNamespace
+
+        from atom.entrypoints.openai.reasoning_dialects import resolve_dialect
+        from atom.model_engine.request import RequestOutput
+        from atom.sampling_params import SamplingParams
+
+        text = "".join(self.CHUNKS)
+        stops = ReasoningChannel(starts_open=True, stops=("</block>",))
+        if held:
+            text = "hmm<|close|>think<|sep|><|open|>response<|sep|>Hi <|"
+            dialect, _ = resolve_dialect("<|open|>think<|sep|>")
+            stops = ReasoningChannel(dialect=dialect, starts_open=True, stops=("i <",))
+        vocab = dict(enumerate(text))
+        tokenizer = SimpleNamespace(
+            decode=lambda ids, **kw: "".join(vocab[i] for i in ids)
+        )
+        seqs = [
+            SimpleNamespace(id=i, num_prompt_tokens=1, max_tokens=99) for i in (5, 6)
+        ]
+        callbacks, aborted = [], []
+
+        def preprocess(_prompt, _sampling, stream_callback=None, **kw):
+            callbacks[:] = [stream_callback]
+            return seqs[0]
+
+        def preprocess_fanout(_prompt, _sampling, stream_callbacks=None, **kw):
+            callbacks[:] = stream_callbacks
+            return seqs
+
+        def add_request(_seqs):  # one token per step, then max_tokens
+            for i in vocab:
+                for seq, callback in zip(seqs, callbacks):
+                    callback(RequestOutput(seq.id, [i], False, None))
+            for seq, callback in zip(seqs, callbacks):
+                callback(RequestOutput(seq.id, [], True, "max_tokens"))
+
+        engine = SimpleNamespace(
+            io_processor=SimpleNamespace(
+                preprocess=preprocess,
+                preprocess_fanout=preprocess_fanout,
+                requests={seq.id: seq for seq in seqs},
+            ),
+            core_mgr=SimpleNamespace(
+                add_request=add_request, abort_request=aborted.append
+            ),
+        )
+        monkeypatch.setattr(api_server, "engine", engine)
+        monkeypatch.setattr(api_server, "tokenizer", tokenizer)
+        monkeypatch.setattr(
+            api_server, "_validate_sequence_context_length", lambda *a: None
+        )
+
+        async def run():
+            if path == "n>1":
+                sampling = SamplingParams(max_tokens=99, n=2, temperature=0.5)
+                return await api_server.generate_async_fanout(
+                    [1], sampling, "r", answer_stops=stops
+                )
+            sampling = SamplingParams(max_tokens=99)
+            if path == "image":
+                gen = api_server.generate_async_multimodal(
+                    [1], {}, sampling, "r", answer_stops=stops
+                )
+            else:
+                gen = api_server.generate_async([1], sampling, "r", answer_stops=stops)
+            return [out async for out in gen]
+
+        outs = asyncio.run(run())
+        # A seq the engine had ended is not aborted.
+        assert aborted == ([] if held else [seq.id for seq in seqs[: len(outs)]])
+        for out in outs:
+            assert out["finish_reason"] == "stop_sequence"
+            if held:
+                assert out["text"] == text
+                continue
+            # The seq ended at the answer's stop string, not the reasoning's.
+            assert out["text"].endswith("<block>no</block>")
+            assert out["text"].count("</block>") == 2

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Checkpoint-name rewriting for the model loader.
 
@@ -183,7 +184,7 @@ class CheckpointNameRewriter:
 
     `fuse_shared_expert(shared_prefix, routed_prefix) -> bool` is injected: the
     real decision reads the quantization config, which would drag AITER into
-    this module and out of reach of the unit test gate.
+    this module and out of reach of the CPU unit suite.
     """
 
     weights_mapper: WeightsMapper | None = None

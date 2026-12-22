@@ -135,6 +135,7 @@ impl ConfigValidator {
         Self::validate_mode(&config.mode)?;
         Self::validate_encode(config)?;
         Self::validate_policy(&config.policy)?;
+        config.session_affinity.validate()?;
         Self::validate_server_settings(config)?;
 
         if let Some(metrics) = &config.metrics {
@@ -244,6 +245,16 @@ impl ConfigValidator {
                     field: "dp_sticky_rebalance_factor".to_string(),
                     value: factor.to_string(),
                     reason: "Must be a finite number >= 1.0".to_string(),
+                });
+            }
+            PolicyConfig::DpSticky {
+                migrate_gap: Some(0),
+                ..
+            } => {
+                return Err(ConfigError::InvalidValue {
+                    field: "dp_sticky_migrate_gap".to_string(),
+                    value: "0".to_string(),
+                    reason: "Must be >= 1 (unset never moves a session)".to_string(),
                 });
             }
             PolicyConfig::DpSticky { .. } => {}
@@ -1143,6 +1154,7 @@ mod tests {
                 request_token_equivalent,
                 rebalance_factor: factor,
                 rebalance_slack,
+                migrate_gap: None,
             })
         };
         assert!(with_factor(None).is_ok());
@@ -1158,9 +1170,36 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_dp_sticky_migrate_gap() {
+        let with_gap = |migrate_gap| {
+            let PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+                ..
+            } = PolicyConfig::dp_sticky()
+            else {
+                unreachable!()
+            };
+            ConfigValidator::validate_policy(&PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+                migrate_gap,
+            })
+        };
+        assert!(with_gap(None).is_ok());
+        assert!(with_gap(Some(1)).is_ok());
+        assert!(with_gap(Some(4)).is_ok());
+        let error = with_gap(Some(0)).unwrap_err().to_string();
+        assert!(error.contains("dp_sticky_migrate_gap"), "{error}");
+    }
+
+    #[test]
     fn test_validate_least_load_places_pd_decode_only() {
         let least_load = PolicyConfig::LeastLoad {
             request_token_equivalent: 512,
+            order: Default::default(),
         };
         let regular = RouterConfig::new(
             RoutingMode::Regular {
