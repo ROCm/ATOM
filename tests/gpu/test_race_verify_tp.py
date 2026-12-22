@@ -32,18 +32,18 @@ VOCAB = 4096
 SLOTS_PER_REQ = STEPS + 1
 
 
-def _inputs(batch_size, seed):
+def _inputs(batch_size, seed, vocab_size=VOCAB):
     """One verify's inputs, the whole vocab (sharded per rank later)."""
     g = torch.Generator().manual_seed(seed)
     slots = batch_size * SLOTS_PER_REQ
     temps = torch.tensor([1.0, 0.6, 1e-6, 1.3] * batch_size)[:batch_size]
-    logits = (torch.randn(slots, VOCAB, generator=g) * 3).to(torch.bfloat16)
+    logits = (torch.randn(slots, vocab_size, generator=g) * 3).to(torch.bfloat16)
     lf = logits.float()
     t = temps.repeat_interleave(SLOTS_PER_REQ)[:, None].clamp_min(1e-3)
     row_max = lf.max(1).values
     inv_z = 1.0 / torch.exp((lf - row_max[:, None]) / t).sum(1)
     # request b's draft position j: its logits, max and log Z
-    draft_logits = torch.randn(batch_size, STEPS, VOCAB, generator=g) * 2
+    draft_logits = torch.randn(batch_size, STEPS, vocab_size, generator=g) * 2
     draft_max = draft_logits.max(2).values
     draft_log_z = torch.logsumexp(
         (draft_logits.double() - draft_max.double()[..., None])
@@ -58,7 +58,7 @@ def _inputs(batch_size, seed):
         "qx": torch.rand(slots, generator=g) * 0.5 + 0.05,
         "argmax": lf.argmax(1).to(torch.int32),
         "draft_token": torch.randint(
-            0, VOCAB, (slots,), generator=g, dtype=torch.int32
+            0, vocab_size, (slots,), generator=g, dtype=torch.int32
         ),
     }
     outcome = torch.stack(
@@ -75,9 +75,9 @@ def _inputs(batch_size, seed):
     )
     race_row_base[1::3] = -1
     return {
-        "logits": logits.view(slots, 1, VOCAB),
+        "logits": logits.view(slots, 1, vocab_size),
         # the race store, by race row: request b's rows at its race row base
-        "draft_logits": draft_logits.flip(0).reshape(-1, VOCAB),
+        "draft_logits": draft_logits.flip(0).reshape(-1, vocab_size),
         "row_stats": torch.stack([draft_max, draft_log_z], 2).flip(0).reshape(-1, 2),
         "race_row_base": race_row_base,
         "renorm": renorm,
@@ -95,7 +95,7 @@ def _inputs(batch_size, seed):
 
 
 def _on_rank(x, tp_rank, tp_size):
-    shard = VOCAB // tp_size
+    shard = x["logits"].shape[-1] // tp_size
     sl = slice(tp_rank * shard, (tp_rank + 1) * shard)
     store = RaceStore(
         x["draft_logits"][:, sl].contiguous().to(DEV), x["row_stats"].to(DEV)
@@ -282,3 +282,69 @@ def test_race_verify_peers_decide_what_the_gathered_ranks_decide(
         not torch.equal(want[v][0][1], calls[v][1]["outcome"])
         for v in range(len(calls))
     )
+
+
+# a V4.1 rank's vocab shard at TP8 (16 blocks) and at TP1 (127 blocks)
+@pytest.mark.parametrize("vocab_size", [129280 // 8, 129280])
+def test_race_verify_residual_mass_same_bits_in_any_block_order(vocab_size):
+    """A slot's residual mass ``R`` -- the block rule's ``h`` turns on its
+    last bit (``u <= h``) -- is the same bits however its blocks arrive:
+    one verify replayed, every replay's records and decisions bit-identical.
+    The blocks' partials span decades (a bias a block), so a sum in arrival
+    order (a float ``atomic_add``) differs between replays."""
+    batch_size, step, replays = 20, 7, 40
+    x = _inputs(batch_size, 97, vocab_size)
+    blocks = torch.arange(vocab_size) // 1024
+    x["logits"] = (x["logits"].float() - 0.7 * blocks).to(torch.bfloat16)
+    lf = x["logits"].float()[:, 0]
+    t = x["temps"].repeat_interleave(SLOTS_PER_REQ)[:, None].clamp_min(1e-3)
+    x["renorm"]["row_max"] = lf.max(1).values
+    x["renorm"]["inv_z_f"] = 1.0 / torch.exp(
+        (lf - lf.max(1, keepdim=True).values) / t
+    ).sum(1)
+    x["renorm"]["argmax"] = lf.argmax(1).to(torch.int32)
+    store, renorm, d = _on_rank(x, 0, 1)
+    work = RaceVerifyWork(batch_size * SLOTS_PER_REQ, STEPS, vocab_size, DEV)
+    first = None
+    for n in range(replays):
+        out, outcome = d["out"].clone(), d["outcome"].clone()
+        work.verifies += 1
+        rec = race_verify_pass(
+            out,
+            d["logits"],
+            d["target"],
+            d["bonus"],
+            renorm,
+            store,
+            d["race_row_base"],
+            d["temps"],
+            d["streams"],
+            step,
+            True,
+            work,
+            0,
+            1,
+        ).clone()
+        race_verify_decide(
+            rec,
+            out,
+            outcome,
+            renorm,
+            d["temps"],
+            d["race_row_base"],
+            d["streams"],
+            step,
+            True,
+            None,
+            work,
+            1,
+        )
+        torch.cuda.synchronize()
+        got = (rec.view(torch.int32).cpu(), out.cpu(), outcome.cpu())
+        if first is None:
+            first = got
+            raced = (d["race_row_base"] >= 0).repeat_interleave(SLOTS_PER_REQ).cpu()
+            assert (got[0][raced, 0].view(torch.float32) > 0).any()
+            continue
+        for name, g, w in zip(("records", "tokens", "outcome"), got, first):
+            assert torch.equal(g, w), f"replay {n}: {name} differ"
