@@ -3397,7 +3397,7 @@ class ModelRunner:
 
     @h2d_producer("sampling")
     def prepare_sample(
-        self, batch: ScheduledBatch, publication_group, running_bs: int | None = None
+        self, batch: ScheduledBatch, publication_group, running_bs: int
     ) -> tuple[
         torch.Tensor, int | torch.Tensor | None, float | torch.Tensor | None, bool, bool
     ]:

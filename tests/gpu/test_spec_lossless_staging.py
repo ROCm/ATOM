@@ -158,6 +158,7 @@ def stage(prop, scheduled_batch, *, verifiable=True, verifies=True):
         g,
         drafts_verifiable=verifiable,
         verifies=verifies,
+        running_bs=len(scheduled_batch.req_ids),
     )
     return {name: g.counts[g.indices[name]] for name in LOSSLESS}
 

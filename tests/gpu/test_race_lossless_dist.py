@@ -334,9 +334,17 @@ def test_race_verify_at_a_low_temperature_emits_the_targets_p(
     """The verify of a low-temperature race draft emits the target's ``p_f``
     first: a target tied at its two maxima (1/2 each) against a draft tied
     or a float32 ulp apart, so the accept test and the residual both read the
-    draft's dense q. Down to 1e-8: below it the target's own renorm (every
-    verify's, `top_k_top_p_renorm_from_tile_stats`) calls the row unsound
-    and the verify emits its argmax; the draft's draw is checked to 1e-9."""
+    draft's dense q. Checked at the temperatures listed, for this target
+    (two maxima of 20.0), where the target's own renorm (every verify's,
+    `top_k_top_p_renorm_from_tile_stats`) holds the tied row sound. That is
+    no temperature threshold: whether the renorm keeps a tied row sound
+    depends on its max logit as well (a row at 40 is unsound at 1.2e-8, one
+    at 10.5 sound at 5e-9), and at low temperatures main's ``p_f`` itself
+    can miss summing to 1 (the rounding of ``m * scale`` in the tile sums);
+    the tied 1e-7 case passes only because the draft is symmetric (the
+    verify's target ``p_f`` there is 128 each, not 1/2; a pre-existing
+    issue of main's tile sums, not of the race). The draft's draw is checked
+    to 1e-9 on its own."""
     n, vocab = 40000, 2048
     base, prev, w1, w2 = _near_tie(n, vocab, gap)
     temps = torch.full((n,), temperature, device=DEV)

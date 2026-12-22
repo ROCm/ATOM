@@ -364,7 +364,7 @@ class DSparkLossless:
         max_bs = drafter.config.max_num_seqs
         steps = drafter.draft_tokens_per_seq
         vocab_shard = vocab_size // shard.tp_size
-        race_rows = race_max_rows(vocab_shard)
+        race_rows = race_max_rows()
         race_slots = _RACE_SLOT_OVERSUBSCRIBE * race_rows
         group = get_tp_group()
         self.race_work = race_work(
@@ -376,9 +376,11 @@ class DSparkLossless:
             drafter.device,
             custom_all_gather=race_custom_gather(group, race_rows),
         )
+        # The host races a block on the work's own bound, the one the draft
+        # head reads (`race_takes_block`).
         self.staging.arm_race(
             DraftQSlots(race_slots, steps),
-            race_rows,
+            self.race_work.race_rows,
             self.race_row_base.np,
             self.verify_race_row_base.np,
         )
@@ -552,15 +554,16 @@ class DSparkLossless:
         *,
         drafts_verifiable: bool,
         verifies: bool,
-        running_bs: int | None = None,
+        running_bs: int,
     ) -> None:
         """Stage this step's draft inputs, both q row bases (and, with the
         race armed, both race row bases) and, on a verified step, each
         request's noise stream id (its request id, `batch.req_ids`:
         `RatioVerifyInputs.noise_stream_ids`) into the host buffers, and claim
         their counts in ``group``, the `sampling` publication. The q policy
-        is `DraftQStaging.stage`'s; ``running_bs`` the rows the step's draft
-        block runs."""
+        is `DraftQStaging.stage`'s; ``running_bs`` (required) the rows the
+        step's draft block runs, which the race decides on
+        (`race_takes_block`)."""
         staged = self.staging.stage(
             batch,
             bs,

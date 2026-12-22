@@ -40,6 +40,7 @@ from torch import nn
 
 from atom.config import QuantizationConfig
 from atom.spec_decode.draft_kv import DraftKvPoolSpec
+from atom.spec_decode.draft_q_staging import race_takes_block
 from atom.utils import envs
 
 if TYPE_CHECKING:
@@ -362,9 +363,10 @@ class DSparkMarkovHead(nn.Module):
         out_ids[:, 0] = anchor_ids
         race = None if sampling is None else sampling.race
         # A block of up to the race's rows races; a larger one takes the
-        # top-n draft below. The host stages race rows on the same rule
-        # (`DraftQStaging.stage`, by the step's `running_bs`, this ``bs``).
-        if race is not None and bs <= race.race_rows:
+        # top-n draft below. The host stages race rows by the same predicate
+        # over the same bound (`race_takes_block`, `DraftQStaging.stage`, by
+        # the step's `running_bs`, this ``bs``).
+        if race is not None and race_takes_block(bs, race.race_rows):
             from aiter.dist.parallel_state import get_tp_group
 
             from atom.model_ops.spec_sampling.draft.race_sample import (
