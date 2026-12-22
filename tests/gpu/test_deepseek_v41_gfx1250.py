@@ -54,19 +54,20 @@ def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
     from atom.mono.runtime.compile import compile_only
 
     seen, errors = {}, {}
-    counter = hx._counter
+    fail = hx._fail
 
-    def traced_counter():  # each thread's view of the counter while its trace emits the timeout checks
-        ptr = counter()
-        seen.setdefault(threading.get_ident(), set()).add(ptr is not None)
-        return ptr
+    def traced_fail():  # each thread's view of the closure while its trace emits the cross-rank polls
+        fc = fail()
+        seen.setdefault(threading.get_ident(), set()).add(fc is not None)
+        return fc
 
-    monkeypatch.setattr(hx, "_counter", traced_counter)
+    monkeypatch.setattr(hx, "_fail", traced_fail)
 
     def build(rank):
         try:
             launcher = step.build(6, rank, part="target", trd=5)[0]
-            launcher(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
+            with compile_only():
+                launcher(0, 0, 0, 0, 0, 1.0, 0, 0, 0, 40)
         except Exception as error:  # noqa: BLE001 - reported below, per rank
             errors[rank] = error
 
@@ -79,6 +80,4 @@ def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
             thread.join()
     assert not errors, errors
     assert len(seen) == 4 and all(v == {True} for v in seen.values()), seen
-    assert (
-        hx._counter() is None
-    )  # cleared at the end of this thread's traces (none ran here)
+    assert fail() is None  # cleared at the end of this thread's traces (none ran here)

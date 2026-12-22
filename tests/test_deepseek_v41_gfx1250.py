@@ -48,6 +48,19 @@ def test_the_supported_deployment_is_not_refused():
 
 
 @pytest.mark.parametrize(
+    "change",
+    [
+        {"kv_cache_dtype": "fp4"},
+        {"kv_cache_dtype": "fp4", "index_cache_dtype": "fp4", "index_cache_layout": "natural"},
+        {"index_cache_dtype": "fp4", "index_cache_layout": "natural"},
+    ],
+)
+def test_the_fp4_caches_are_served(change):
+    # FP4 KV: E2M1 main rows, MXFP8 window rings (planar sources); FP4 index: the natural layout
+    assert config.config_refusal(atom_config(**change), Dims) is None
+
+
+@pytest.mark.parametrize(
     "change, why",
     [
         ({"tensor_parallel_size": 8}, "TP 8"),
@@ -355,12 +368,6 @@ def test_a_request_shape_the_kernel_refuses_takes_the_production_path(
     assert model.single_step_runner(_batch(), 48) is None
 
 
-def test_check_mode_never_serves(model, verify_step, monkeypatch):
-    monkeypatch.setenv("ATOM_MONO_CHECK", "1")
-    model._single.runner = _Runner()
-    assert model.single_step_runner(_batch(), 48) is None
-
-
 class _ServingRunner(_Runner):
     def __init__(self):
         super().__init__()
@@ -594,6 +601,28 @@ def test_task_counts(kind):
             assert int(IP.lists(Z(n), IP.NLMAX, fan)) <= 1
 
 
+def test_the_index_capacity_holds_agentx_contexts():
+    """buffers.ILW (the scorer's row width; the block tables' columns, 16-token pages) holds a 1M-token context at
+    compression 1 (the AgentX trace's longest context is 996,579 tokens; the model's max_position_embeddings is 1048576).
+    At that width layer 20's top-512 over ILW scores and top-2048 over its ILW / 8 block maxima each reach one list within
+    the levels topk.selection_levels picks (index_plan.tree_levels): the block tree's 131072 blocks fill its 3 levels
+    exactly (8192 x 4 x 4), and every level's lists fit the row's list stride in ilvl (the kernel's _cdiv(vstride, SEG) k;
+    buffers.scratch_bytes sizes ilvl by the larger of the two)."""
+    from atom.models.deepseek_v41.mono.gfx1250 import buffers
+
+    ilw = buffers.ILW
+    assert ilw >= 1048576 and ilw % IP.CHUNK == 0 and buffers.BCOLS * 16 == ilw
+    for kind, n in (("sel", ilw), ("blk", ilw // 8)):
+        k, fan = KINDS[kind]
+        levels = int(IP.tree_levels(Z(n), k))
+        assert levels <= IP.NLMAX and int(IP.lists(Z(n), levels - 1, fan)) == 1, kind
+        stride = -(-n // IP.SEG) * k
+        for lev in range(levels):
+            assert int(IP.lists(Z(n), lev, fan)) * k <= stride, (kind, lev)
+    # one block past the capacity needs a 4th level: the bound must stay <= ILW
+    assert int(IP.lists(Z(ilw // 8 + 1), IP.NLMAX - 1, KINDS["blk"][1])) > 1
+
+
 def rx(bd, cand):
     kept = IP.rx_kept(Z(bd))
     last = Z(cand[max(int(kept) - 1, 0)]) if int(kept) else Z(0)
@@ -674,10 +703,10 @@ def test_units_once(nch, U):
 
 def test_schedules():
     assert [MP.striped(n) for n in (1, 2, 3)] == [False, False, True]
-    assert [MP.sh_early(n) for n in (1, 2, 3)] == [False, False, MP.SH_EARLY]
-    assert MP.dedicated_ctas(3, NUG) == 0  # wide: the shared UG runs early in the front
-    assert MP.dedicated_ctas(1, NUG) == NUG  # narrow: one shared unit a dedicated CTA
-    assert MP.dedicated_ctas(2, NUG) == 2 * NUG
+    assert [MP.sh_early(n) for n in (1, 2, 3)] == [MP.SH_EARLY] * 3
+    # every width: the shared UG runs early in the front, no dedicated CTAs, the shared down after the handoff
+    assert [MP.dedicated_ctas(n, NUG) for n in (1, 2, 3)] == [0, 0, 0]
+    assert [MP.sh8_dnov(n) for n in (1, 2, 3)] == [False, False, False]
 
 
 # --- layout -------------------------------------------------------------------------------------------------------

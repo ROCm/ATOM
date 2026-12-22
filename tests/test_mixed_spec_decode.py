@@ -160,6 +160,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         enable_tbo_decode=False,
     )
     runner.enforce_eager = True
+    runner._held_inputs = None
     runner.capture_sizes_np = np.array([0], dtype=np.int32)
     runner.running_tokens_per_dp_rank = np.array([16], dtype=np.int32)
     runner.tbo_decode_graphs = False

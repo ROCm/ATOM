@@ -387,7 +387,7 @@ def install_mono_decode(
             install_single_step,
         )
 
-        return install_single_step(model, atom_config, drafter)
+        return install_single_step(model, atom_config, drafter, metadata_builder)
     dp_ranks = dp_attention_ranks(atom_config)
     standalone = _standalone_indexer(atom_config, dp_ranks)
     # DP attention widths the layers do not serve (DP4): native layers with a

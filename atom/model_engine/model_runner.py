@@ -387,6 +387,14 @@ class tokenIDProcessor:
         copy_done: torch.cuda.Event | None = None,
         gpu_logprobs: torch.Tensor | None = None,
     ):
+        if getattr(gpu_tensor, "host_view", None) is not None and gpu_logprobs is None:
+            # Already in host memory (a served step's outputs): read in place
+            # once its event completes (`recv_async_output`), no D2H.
+            cpu_tensor_handle.append(
+                (gpu_tensor.host_view, gpu_tensor.host_ready, (gpu_tensor, None))
+            )
+            self.logprobs_cpu.append(None)
+            return
         copy_done = copy_done or torch.cuda.Event()
         with torch.cuda.stream(self.async_copy_stream):
             data_ready.wait(stream=self.async_copy_stream)
@@ -744,6 +752,16 @@ class tokenIDProcessor:
             batch.total_tokens_num,
             bs * self.draft_tokens_per_seq,
         )
+        # A decode step whose metadata the builder publishes whole while it
+        # builds holds its ids back to go up with it: the fill after the upload.
+        # A runner without a publication registry (standalone use) never merges.
+        merge = (
+            "token_step" in (getattr(self.runner, "h2d_groups", None) or ())
+            and self.runner.attn_metadata_builder.publishes_step_in_build(
+                batch, max_seqlen_q, defer_spec_status
+            )
+        )
+        self._merge_step = merge
         input_ids, locs = self._stage_input_ids(batch, max_seqlen_q, publication_group)
         self.carries_over = locs is not None
         # The speculative status queue is filled in postprocess but drained here, so a
@@ -883,7 +901,6 @@ class tokenIDProcessor:
         src_np[deferred_curr_indices] = deferred_prev_indices
         group = publication_group
         group.set_counts({"input_ids": total_tokens, "decode_src": bs, "batch_info": 3})
-        group.publish()
         # How wide the forward reads: a replayed decode graph takes a fixed
         # `running_bs * tokens_per_seq` whatever the batch scheduled, and `bs`
         # sits between two captured buckets on most steps -- a 65-request batch
@@ -895,19 +912,35 @@ class tokenIDProcessor:
             )
             if gbs is not None:
                 fill_to = max(fill_to, int(gbs) * tokens_per_seq)
-        fill_deferred_decode_ids(
-            (
-                self.input_ids.gpu[total_tokens_prefill:]
-                if total_tokens_prefill
-                else self.input_ids.gpu
-            ),
-            self.runner.forward_vars["cu_seqlens_q"].gpu[: bs + 1],
-            self.decode_src.gpu[:bs],
-            self.prev_token_ids,
-            self.draft_token_ids if self.pre_num_decode_token_per_seq > 1 else None,
-            max_tokens_per_seq=int(lens.max()) if bs else 1,
-            width=fill_to,
-        )
+
+        def fill():
+            fill_deferred_decode_ids(
+                (
+                    self.input_ids.gpu[total_tokens_prefill:]
+                    if total_tokens_prefill
+                    else self.input_ids.gpu
+                ),
+                self.runner.forward_vars["cu_seqlens_q"].gpu[: bs + 1],
+                self.decode_src.gpu[:bs],
+                self.prev_token_ids,
+                (
+                    self.draft_token_ids
+                    if self.pre_num_decode_token_per_seq > 1
+                    else None
+                ),
+                max_tokens_per_seq=int(lens.max()) if bs else 1,
+                width=fill_to,
+            )
+
+        if getattr(self, "_merge_step", False):
+            # Uploaded with the step's metadata (`publish_step_group`), then
+            # filled: nothing reads these destinations before then.
+            group.hold()
+            self.runner._held_inputs = group
+            group.after_publish(fill)
+        else:
+            group.publish()
+            fill()
 
         # Status remapping addresses the whole batch, while the shared gather
         # above addresses only its decode region.
@@ -1007,6 +1040,9 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
+    # The step's input ids, staged and not yet uploaded: they wait for the
+    # attention metadata to go up with it (`publish_step_group`).
+    _held_inputs = None
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -1978,7 +2014,20 @@ class ModelRunner:
         self._fv_slot_events = [torch.cuda.Event() for _ in range(pp_size)]
         logger.info(f"forward_vars ring: {pp_size} slots (pipeline parallel)")
 
+    def publish_step_group(self, group):
+        """Publish ``group`` -- a step's metadata, once staged. The step's input
+        ids, held for it (`TokenIDProcessor.prepare_input_ids`), go up in the
+        same upload."""
+        held, union = self._held_inputs, self.h2d_groups.get("token_step")
+        if held is None or union is None or group is not union.parts[1]:
+            group.publish()
+            return
+        assert union.parts[0] is held, (union.parts, held)
+        self._held_inputs = None
+        union.publish_parts()
+
     def _init_h2d_publication(self):
+        self._held_inputs = None
         self.publication_registry = PublicationRegistry()
         self._h2d_owners = []
         self._h2d_groups = []
@@ -2068,7 +2117,15 @@ class ModelRunner:
                 composed.setdefault(name, []).extend(groups["mrope"].members)
         for name, members in composed.items():
             groups[name] = owner.group(name, members)
-        for group in owner.use_packed_transport({"token_inputs", *composed}):
+        # A decode step the builder publishes whole during its build uploads
+        # its input ids with it (`publish_step_group`): one upload, not two.
+        merged = ()
+        if "token_inputs" in groups and "step_metadata" in groups:
+            groups["token_step"] = owner.merge(
+                "token_step", (groups["token_inputs"], groups["step_metadata"])
+            )
+            merged = ("token_step",)
+        for group in owner.use_packed_transport({"token_inputs", *composed, *merged}):
             logger.info(
                 "H2D group %s: %s%s",
                 group.name,
@@ -3292,6 +3349,11 @@ class ModelRunner:
             ubatch_slices=forward_mode.ubatch_slices,
             pcp_groups=forward_mode.pcp_groups,
         )
+        if self._held_inputs is not None:
+            # The builder published no step metadata (it held none back
+            # for): the input ids go up alone, before any GPU work reads them.
+            held, self._held_inputs = self._held_inputs, None
+            held.publish()
         if spec_decode_indices is not None:
             sampled_ids = (
                 input_ids[attn_metadata.sampled_token_indices]
@@ -4249,6 +4311,11 @@ class ModelRunner:
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
             next_token_locs = num_bonus_tokens
             spec_counts = spec_status[:2]
+            if getattr(spec_status, "host_view", None) is not None:
+                # The step wrote its outputs to host memory too: the
+                # transfers read them there (`D2HQueue.send`), no D2H.
+                spec_counts.host_view = spec_status.host_view[:2]
+                spec_counts.host_ready = spec_status.host_ready
         else:
             assert logits is not None
             bonus_logits_indices = spec_decode_metadata.bonus_logits_indices

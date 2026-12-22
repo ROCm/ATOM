@@ -8,13 +8,21 @@ can still write around this protocol: producers must migrate with their buffers.
 
 from __future__ import annotations
 
+import logging
 import operator
 import threading
+import time
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
 import torch
+
+logger = logging.getLogger("atom")
+
+# How long begin() waits for a packed upload's landing flag before it falls
+# back to waiting on a stream event recorded now (see `PublicationOwner`).
+FLAG_WAIT_SECONDS = 1.0
 
 
 class PublicationError(RuntimeError):
@@ -148,6 +156,12 @@ class PublicationOwner:
         self._get_current_stream = getattr(torch._C, "_cuda_getCurrentStream", None)
         self._bindings = []
         self._groups = []
+        # Packed transports this epoch uploaded through, and whether anything
+        # else (a direct DMA) read host memory: see `finish`.
+        self._flagged = []
+        self._direct = False
+        # Groups whose publication waits for a partner (`PublicationGroup.hold`).
+        self._held = set()
 
     def bind(self, buffer, name, *, unit="rows"):
         if self._state != "idle":
@@ -174,6 +188,21 @@ class PublicationOwner:
         group = PublicationGroup(self, name, members)
         self._groups.append(group)
         return group
+
+    def merge(self, name, groups):
+        """A group of every member of ``groups``, each once and in order, whose
+        parts upload together as one when they publish together
+        (`PublicationGroup.publish_parts`). The parts keep their own
+        transport, for the steps that publish them apart."""
+        groups = tuple(groups)
+        members = []
+        for group in groups:
+            for member in group.members:
+                if member not in members:
+                    members.append(member)
+        union = self.group(name, members)
+        union.parts = groups
+        return union
 
     def use_packed_transport(self, boundaries=()):
         """Configure eligible groups once; covered producer groups stay direct.
@@ -245,9 +274,12 @@ class PublicationOwner:
             # The caller records constructor uploads/slot clones before first use.
             try:
                 self.completion.synchronize()
+                self._await_flagged()
             except BaseException:
                 self._state = "failed"
                 raise
+        self._direct = False
+        self._held.clear()
         self.epoch += 1
         self._stream = stream
         self._stream_id = None if stream is None else stream.stream_id
@@ -269,8 +301,18 @@ class PublicationOwner:
     def finish(self):
         """Seal preparation and cover every queued source read."""
         self._check_active()
+        if self._held:
+            raise PublicationError(
+                "held groups never published: "
+                + ", ".join(sorted(group.name for group in self._held))
+            )
         try:
-            if self.completion is not None:
+            # An epoch whose uploads were all packed has no host read left but
+            # the DMA of each arena, and the arena's scatter kernel signals
+            # that it ran (`PackedCopy.landed`); begin() waits for the signal,
+            # so the stream carries no event record. Any direct DMA reads its
+            # source until it completes, which only an event covers.
+            if self.completion is not None and (self._direct or not self._flagged):
                 self.completion.record(self._stream)
         except BaseException:
             self._state = "failed"
@@ -297,8 +339,36 @@ class PublicationOwner:
         except BaseException:
             self._state = "failed"
             raise
+        # The event follows every queued upload, the flagged ones included.
+        self._flagged.clear()
         for group in self._groups:
             group._header_busy = False
+
+    def _await_flagged(self):
+        """Wait until every packed arena the last epoch uploaded has been read
+        by the GPU. Past ``FLAG_WAIT_SECONDS`` without the signal, wait on an
+        event recorded now instead: it follows all queued work, so it is
+        correct whatever kept the signal from arriving."""
+        flagged, self._flagged = self._flagged, []
+        for backend in flagged:
+            deadline = None
+            spins = 0
+            while not backend.landed():
+                spins += 1
+                if spins > 200:
+                    # Yield the GIL; the GPU may be a whole forward behind.
+                    time.sleep(2e-5)
+                    if deadline is None:
+                        deadline = time.monotonic() + FLAG_WAIT_SECONDS
+                    elif time.monotonic() > deadline:
+                        logger.warning(
+                            "packed H2D landing flag not seen in %.1f s; "
+                            "waiting on a stream event instead",
+                            FLAG_WAIT_SECONDS,
+                        )
+                        self.completion.record(self._stream)
+                        self.completion.synchronize()
+                        return
 
     def fail(self):
         """Retain storage and reject reuse after partially submitted failures."""
@@ -385,6 +455,8 @@ class BufferPublication:
         return _count(count, self.capacity, self.name)
 
     def _copy(self, count):
+        # A DMA out of this source: only a stream event covers its read.
+        self.owner._direct = True
         if count == self.capacity:
             self._destination_view.copy_(self._source_view, non_blocking=True)
         elif count:
@@ -422,6 +494,8 @@ class PublicationGroup:
     def __init__(self, owner, name, members):
         self.owner, self.name, self.members = owner, name, members
         self._single_member = members[0] if len(members) == 1 else None
+        # The groups a merged group (`PublicationOwner.merge`) uploads as one.
+        self.parts = ()
         # CPU-only producer scratch; it is never borrowed by the GPU.
         self.counts = [None] * len(members)
         self.indices = {member.name: i for i, member in enumerate(members)}
@@ -488,6 +562,32 @@ class PublicationGroup:
         self.transport = "packed" if backend is not None else "direct"
         return self.transport
 
+    def hold(self):
+        """Leave this group unpublished, its counts recorded, for the group that
+        merges it (`PublicationOwner.merge`) to upload with its own: the host
+        producers have run, and no GPU work may read its destinations until
+        `publish_parts`. `finish` raises for a group still held."""
+        self.owner._check_active()
+        self.owner._held.add(self)
+
+    def publish_parts(self):
+        """Upload every part's recorded counts as one packed upload and clear
+        them, running the parts' `after_publish` callbacks after it."""
+        for part in self.parts:
+            for binding, count in zip(part.members, part.counts):
+                if count is None:
+                    continue
+                at = self.indices[binding.name]
+                if self.counts[at] is not None and self.counts[at] != count:
+                    raise PublicationError(
+                        f"{binding.name}: parts count it differently "
+                        f"({self.counts[at]} and {count})"
+                    )
+                self.counts[at] = count
+        self.publish()
+        for part in self.parts:
+            part._published()
+
     def after_publish(self, callback):
         """Run ``callback`` once this group's next publish has succeeded."""
         self._after_publish.append(callback)
@@ -546,7 +646,10 @@ class PublicationGroup:
         try:
             if backend is not None and active_members:
                 # Direct fallback leaves any earlier packed read in flight.
-                self._header_busy |= backend.submit(self._counts)
+                packed = backend.submit(self._counts)
+                self._header_busy |= packed
+                if packed and backend not in self.owner._flagged:
+                    self.owner._flagged.append(backend)
             elif backend is None:
                 for binding, count in zip(self.members, self._counts):
                     if count:
@@ -561,6 +664,7 @@ class PublicationGroup:
         only what its producers count, then run the `after_publish` callbacks."""
         for i in range(len(self.counts)):
             self.counts[i] = None
+        self.owner._held.discard(self)
         callbacks, self._after_publish = self._after_publish, []
         for callback in callbacks:
             callback()

@@ -26,6 +26,10 @@ from atom.model_ops.engram.device.uva import UvaGather
 from atom.utils import envs
 
 logger = logging.getLogger(__name__)
+# Off: the private side-stream all_gather (its own CustomAllreduce) ran
+# concurrently with the main stream's collectives and deadlocked TP4 prefill
+# (c1 replay, 2026-11-23); `consume` reassembles over TP on the compute stream.
+PRIVATE_SIDE_STREAM_COLLECTIVE = False
 # the caching allocator's settings, either spelling (HIP reads both)
 ALLOC_CONF_ENVS = ("PYTORCH_HIP_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
 
@@ -37,6 +41,15 @@ def _expandable_segments() -> bool:
         "expandable_segments:True" in os.environ.get(name, "")
         for name in ALLOC_CONF_ENVS
     )
+
+
+def _custom_gather_ok(group) -> bool:
+    """Whether the TP group's custom all-gather can run: its custom-allreduce communicator exists, is enabled and has the
+    gather kernel. A group that spans hosts (TP8 over two trays) has the custom communicator disabled: the plain
+    gather runs there."""
+    dc = getattr(group, "device_communicator", None)
+    ca = getattr(dc, "ca_comm", None)
+    return ca is not None and not ca.disabled and ca._has_gather_scatter_kernel()
 
 
 @dataclass(frozen=True)
@@ -118,7 +131,7 @@ class EngramStaging:
     def _init_collective(self):
         host = self.host
         group = host._tp_group
-        if group is None:
+        if group is None or not PRIVATE_SIDE_STREAM_COLLECTIVE:
             return
         # The last-dimension kernel supports these TP sizes and 16-byte packs;
         # its output is a layer's rows in place only when the ranks' heads
@@ -312,7 +325,7 @@ class EngramStaging:
         torch.cuda.current_stream(host.device).wait_event(self.done[layer])
         if host._tp_group is not None and self.collective is None:
             out = self._rows(width)[host.layer_ids.index(layer)]
-            out = host._tp_group.all_gather(out, use_custom=True, dim=1)
+            out = host._tp_group.all_gather(out, use_custom=_custom_gather_ok(host._tp_group), dim=1)
             out = out[:, : host.embed_width]
             host.buffers[layer].gpu[:width].copy_(out)
 

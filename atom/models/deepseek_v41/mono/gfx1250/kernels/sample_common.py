@@ -34,7 +34,9 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels.device import _v, gptr, lptr
 
-ROWS, CPR, NB = D.T_MAX, 5, 256
+# (c1: steps of 6 rows only -- runner.MAX_STEP_ROWS) 6 rows x 40 CTAs a row, not 48 x 5: every CTA scans 808 vocab
+# columns, not 6464 (ROWS * CPR = 240 as before: the record buffers and exchange slots keep their sizes)
+ROWS, CPR, NB = 6, 32, 256   # (ctx split) 6 rows x 32 CTAs = 192: CTAs 192..255 run the draft context meanwhile (tail.target)
 R = 16.0
 F32, I32, I64 = fx.Float32, fx.Int32, fx.Int64
 LN2 = 0.6931471805599453
@@ -103,9 +105,9 @@ def suffix_scan(sm, t):
         o = F32(0.0)
         if t + d < NB:
             o = hx.lload(sm + (t + d) * 4, F32)
-        gpu.barrier()
+        hx.bar()
         hx.lstore(sm + t * 4, v + o)
-        gpu.barrier()
+        hx.bar()
 
 
 @ASTRewriter.transform
@@ -114,7 +116,7 @@ def crossing(sm, t, target):
     the mass still needed inside it, target - suffix(b + 1). Every thread gets the result (via LDS word sm + 1024)."""
     if t == 0:
         hx.lstore(sm + 1024, I32(-1))
-    gpu.barrier()
+    hx.bar()
     sv = hx.lload(sm + t * 4, F32)
     sn = F32(0.0)
     if t + 1 < NB:
@@ -122,19 +124,21 @@ def crossing(sm, t, target):
     if (sv >= target) & (sn < target):
         hx.lstore(sm + 1024, t)
         hx.lstore(sm + 1028, target - sn)
-    gpu.barrier()
+    hx.bar()
     bsel = hx.lload(sm + 1024, I32)
     rem = hx.lload(sm + 1028, F32)
-    gpu.barrier()
+    hx.bar()
     return bsel, rem
 
 
 UNITS = 96          # 16-byte units a (pass, src, row) slot: 86 histogram units of 3 bins, or 1 scalar unit
-HB = 4096           # LDS: per-source records [src][256] f32 (16 KB) / scalars [src] 8 B
+HB = 4096           # LDS: per-source records [src][256] f32 (TP4: 4 KB) / scalars [src] 8 B
+HB_END = HB + D.TP * NB * 4   # the records' end (the next LDS area starts here)
+HIST_PASSES = -(-D.TP * 86 // 256)   # 256-thread passes over the TP * 86 histogram units (TP4: 2)
 
 
 def roff(p, src, row, u):
-    return (i64(p * 4 + src) * ROWS + i64(row)) * (UNITS * 16) + i64(u) * 16
+    return (i64(p * D.TP + src) * ROWS + i64(row)) * (UNITS * 16) + i64(u) * 16
 
 
 def zload(base, c0, CH, V, t, k, invT):
@@ -146,29 +150,38 @@ def zload(base, c0, CH, V, t, k, invT):
 
 @ASTRewriter.transform
 def poll_unit(addr, tag, site=3):
-    t0 = hx.clock()
-    while (hx.gload(addr + i64(12), I32, nt=True) != tag) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)):
+    t0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+    ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+    el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
+    bad_ = (hx.gload(addr + i64(12), I32, nt=True) != tag).select(I32(1), I32(0))
+    st_ = I32(0)
+    while (bad_ != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
         hx.s_sleep(0)
-    hx.note_timeout(t0, site)
+        t0 = t0 + fx.Int64(1)
+        ts_w = hx._wall_start(ts_w, t0)
+        el_w = hx._wall_el(el_w, t0, ts_w)
+        st_ = hx._stop_due_n(st_, t0)
+        bad_ = (hx.gload(addr + i64(12), I32, nt=True) != tag).select(I32(1), I32(0))
+    hx._stop_mark((bad_ != 0) & (st_ == fx.Int32(0)))
     return hx.gload(addr, I32, 4, nt=True)
 
 
 @ASTRewriter.transform
 def xchg_scalar(recv, rank, p, row, c, t, sm, w0, w1, tag):
-    """(w0, w1) i32 words of this rank's row record -> LDS HB + src * 8 for src 0..3 (own written directly)."""
+    """(w0, w1) i32 words of this rank's row record -> LDS HB + src * 8 for src 0..TP-1 (own written directly)."""
     if (c == 0) & (t == 0):
         v = fx.Vector.from_elements([w0, w1, I32(0), I32(tag)], I32)
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             if fx.const_expr(o != rank):
                 hx.gstore(recv[o] + roff(p, rank, row, 0), v, nt=True)
     if t == rank:
         hx.lstore(sm + HB + t * 8, w0)
         hx.lstore(sm + HB + t * 8 + 4, w1)
-    if (t < 4) & (t != rank):
+    if (t < D.TP) & (t != rank):
         got = poll_unit(recv[rank] + roff(p, t, row, 0), tag)
         hx.lstore(sm + HB + t * 8, got[0])
         hx.lstore(sm + HB + t * 8 + 4, got[1])
-    gpu.barrier()
+    hx.bar_lds()   # (nsw3) LDS only: the pushes need no local drain
 
 
 @ASTRewriter.transform
@@ -181,28 +194,28 @@ def xchg_hist(recv, rank, p, row, c, t, sm, tag, mid=None):
             vv = hx.lload(sm + bi * 4, F32)
             vs.append((t * 3 + k < NB).select(vv, F32(0.0)).bitcast(I32))
         v = fx.Vector.from_elements([vs[0], vs[1], vs[2], I32(tag)], I32)
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             if fx.const_expr(o != rank):
                 hx.gstore(recv[o] + roff(p, rank, row, t), v, nt=True)
     hx.lstore(sm + HB + (rank * NB + t) * 4, hx.lload(sm + t * 4, F32))
     if fx.const_expr(mid is not None):   # other work (all threads) while the peers' histograms travel
         mid()
-    for it in range_constexpr(2):
+    for it in range_constexpr(HIST_PASSES):
         idx = t + it * 256
         src = idx // 86
         u = idx % 86
-        if (idx < 4 * 86) & (src != rank):
+        if (idx < D.TP * 86) & (src != rank):
             got = poll_unit(recv[rank] + roff(p, src, row, u), tag)
             for k in range_constexpr(3):
                 if u * 3 + k < NB:
                     hx.lstore(sm + HB + (src * NB + u * 3 + k) * 4, got[k])
-    gpu.barrier()
+    hx.bar_lds()   # (nsw3) LDS only: the pushes need no local drain
     tot = hx.lload(sm + HB + t * 4, F32)
-    for o in range_constexpr(1, 4):
+    for o in range_constexpr(1, D.TP):
         tot = tot + hx.lload(sm + HB + (o * NB + t) * 4, F32)
-    gpu.barrier()
+    hx.bar()
     hx.lstore(sm + t * 4, tot)
-    gpu.barrier()
+    hx.bar()
 
 
 def _row_params(sp, row, invT, topp, seed):
@@ -248,7 +261,7 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
         m = mn
     hx.lstore(sm + t * 8, m)
     hx.lstore(sm + t * 8 + 4, s)
-    gpu.barrier()
+    hx.bar()
     for k in range_constexpr(8):
         d = 128 >> k
         if t < d:
@@ -259,7 +272,7 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
             mn = fx.max(m1, m2)
             hx.lstore(sm + t * 8, mn)
             hx.lstore(sm + t * 8 + 4, s1 * expf(m1 - mn) + s2 * expf(m2 - mn))
-        gpu.barrier()
+        hx.bar()
     if act & (t < 2):
         hx.gstore(rec0 + i64(row * CPR + c) * 8 + i64(t) * 4, hx.lload(sm + t * 4, F32))
     handoff(cnt, t, NCT)
@@ -272,14 +285,14 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
         sr = sr + hx.gload(rec0 + i64(row * CPR + q) * 8 + i64(4), F32) * expf(hx.gload(rec0 + i64(row * CPR + q) * 8, F32) - mr)
     xchg_scalar(recv, rank, 0, row, c, t, sm, mr.bitcast(I32), sr.bitcast(I32), tag0)
     M = F32(-1e30)
-    for o in range_constexpr(4):
+    for o in range_constexpr(D.TP):
         M = fx.max(M, hx.lload(sm + HB + o * 8, F32))
     Z = F32(0.0)
-    for o in range_constexpr(4):
+    for o in range_constexpr(D.TP):
         Z = Z + hx.lload(sm + HB + o * 8 + 4, F32) * expf(hx.lload(sm + HB + o * 8, F32) - M)
-    gpu.barrier()
+    hx.bar()
     hx.lstore(sm + t * 4, F32(0.0))
-    gpu.barrier()
+    hx.bar()
     lo1 = M - F32(R)
     sc1 = F32(NB / R)
     for k in range(PT):
@@ -287,7 +300,7 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
         if z >= lo1:
             bi = fx.min(I32((z - lo1) * sc1), I32(NB - 1))
             hx.latomic_add_f32(sm + bi * 4, expf(z - M))
-    gpu.barrier()
+    hx.bar()
     if act:
         hx.gstore(rec1 + (i64(row * CPR + c) * NB + i64(t)) * 4, hx.lload(sm + t * 4, F32))
     handoff(cnt + i64(4), t, NCT)
@@ -297,12 +310,12 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
     for q in range_constexpr(CPR):
         hs = hs + hx.gload(rec1 + (i64(row * CPR + q) * NB + i64(t)) * 4, F32)
     hx.lstore(sm + t * 4, hs)
-    gpu.barrier()
+    hx.bar()
     xchg_hist(recv, rank, 1, row, c, t, sm, tag0 + 1)
     suffix_scan(sm, t)
     b1, rem1 = crossing(sm, t, target)
     hx.lstore(sm + t * 4, F32(0.0))
-    gpu.barrier()
+    hx.bar()
     lo2 = lo1 + F32(b1) * F32(R / NB)
     sc2 = F32(NB * NB / R)
     for k in range(PT):
@@ -311,7 +324,7 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
             bi = fx.min(I32((z - lo2) * sc2), I32(NB - 1))   # z == M lands in the last sub-bin of the top bin
             if (z < lo2 + F32(R / NB)) | (b1 == NB - 1):
                 hx.latomic_add_f32(sm + bi * 4, expf(z - M))
-    gpu.barrier()
+    hx.bar()
     if act:
         hx.gstore(rec2 + (i64(row * CPR + c) * NB + i64(t)) * 4, hx.lload(sm + t * 4, F32))
     handoff(cnt + i64(8), t, NCT)
@@ -320,7 +333,7 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
     for q in range_constexpr(CPR):
         hs = hs + hx.gload(rec2 + (i64(row * CPR + q) * NB + i64(t)) * 4, F32)
     hx.lstore(sm + t * 4, hs)
-    gpu.barrier()
+    hx.bar()
     xchg_hist(recv, rank, 2, row, c, t, sm, tag0 + 2)
     suffix_scan(sm, t)
     b2, rem2 = crossing(sm, t, rem1)
@@ -328,18 +341,18 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
     th = _greedy_th(greedy, th)
     if t == 0:
         hx.lstore(sm + 2048, I64MIN())
-    gpu.barrier()
+    hx.bar()
     best = I64MIN()
     for k in range(PT):
         z = zload(base, c0, CH, V, t, k, invT)
         j = c0 + t + k * 256
-        u = (F32(lshr(hash32(row, j + rank * V, seed), 8)) + F32(0.5)) * F32(1.0 / 16777216.0)
+        u = (F32(lshr(hash32(row, j + rank * V, seed), 9)) + F32(0.5)) * F32(1.0 / 8388608.0)   # (23 bits: u < 1 exactly; 24 bits + 0.5 rounded to 1.0 in fp32)
         g = F32(-LN2) * log2f(F32(-LN2) * log2f(u))
         g = _greedy_noise(greedy, g)
         pk = fx.Int64(skey(z + g)) * fx.Int64(1 << 32) + (fx.Int64(c32(0xFFFFFFFF) - (j + rank * V)) & fx.Int64(0xFFFFFFFF))
         best = (z >= th).select(fx.max(best, pk), best)
     latomic_max64(sm + 2048, best)
-    gpu.barrier()
+    hx.bar()
     if act & (t == 0):
         hx.gstore(rec3 + i64(row * CPR + c) * 8, hx.lload(sm + 2048, fx.Int64))
         hx.gstore(rec3 + i64(ROWS * CPR * 8) + i64(row * CPR + c) * 4, th)
@@ -351,7 +364,7 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
     xchg_scalar(recv, rank, 3, row, c, t, sm, I32(wb & fx.Int64(0xFFFFFFFF)), I32(wb >> 32), tag0 + 3)
     if act & (c == 0) & (t == 0):
         gb = I64MIN()
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             gb = fx.max(gb, hx.lload(sm + HB + o * 8, fx.Int64))
         hx.gstore(ids + i64(row) * 4, c32(0xFFFFFFFF) - I32(gb & fx.Int64(0xFFFFFFFF)))
 
@@ -364,6 +377,7 @@ def build(V, rank, rep=1):
         t = fx.thread_idx.x
         b = fx.block_idx.x
         sm = hx.lds_base()
+        assert D.TP == 4, "standalone kernel: four receive pointers"
         recv = [recv0, recv1, recv2, recv3]
         for r in range(rep):
             sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt + i64(r) * 64, t, b, sm, V, invT, topp, seed, recv, rank,
@@ -374,6 +388,6 @@ def build(V, rank, rep=1):
                recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64,
                invT: fx.Float32, topp: fx.Float32, seed: fx.Int32, tagbase: fx.Int32, stream: fx.Stream = fx.Stream(None)):
         samp(lg, rec0, rec1, rec2, rec3, ids, cnt, recv0, recv1, recv2, recv3, invT, topp, seed, tagbase).launch(
-            grid=(256,), block=(256,), smem=HB + 4 * NB * 4, stream=stream)
+            grid=(256,), block=(256,), smem=HB_END, stream=stream)
 
     return launch
