@@ -14,8 +14,13 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from aiter_stub import stubbed_aiter, stubbed_flydsl
-from conftest import _is_stand_in, _stand_in_state, _stand_ins_left
+from aiter_stub import _binds_from, stubbed_aiter, stubbed_flydsl
+from conftest import (
+    _duplicated_atom_classes,
+    _is_stand_in,
+    _stand_in_state,
+    _stand_ins_left,
+)
 
 from atom import quant_spec
 
@@ -70,6 +75,43 @@ def test_the_leftover_check_sees_a_stand_in_and_an_atom_module_bound_to_one(
         "atom.bound_to_a_stand_in, bound to a stand-in",
         "stand-in triton.language",
     ]
+
+
+class _GuardProbe:
+    def __getattribute__(self, name):
+        if name in ("__class__", "__module__"):
+            raise AssertionError(f"the scanner read {name} from an instance")
+        return object.__getattribute__(self, name)
+
+
+def test_kernel_stand_in_scans_skip_instance_attribute_hooks(monkeypatch):
+    holder = types.ModuleType("atom._stand_in_guard_holder")
+    holder.probe = _GuardProbe()
+    before = _stand_in_state()
+    monkeypatch.setitem(sys.modules, holder.__name__, holder)
+    assert _stand_ins_left(before) == []
+
+    origin = "atom._stand_in_guard_origin"
+    assert not _binds_from(holder, {origin})
+    holder.borrowed = type("Borrowed", (), {"__module__": origin})
+    assert _binds_from(holder, {origin})
+
+
+def test_duplicate_class_guard_skips_instance_hooks_and_finds_a_stale_class(
+    monkeypatch,
+):
+    home = types.ModuleType("atom._duplicate_guard_origin")
+    holder = types.ModuleType("atom._duplicate_guard_holder")
+    home.Borrowed = type("Borrowed", (), {"__module__": home.__name__})
+    holder.probe = _GuardProbe()
+    holder.Borrowed = type("Borrowed", (), {"__module__": home.__name__})
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, home.__name__, home)
+        patch.setitem(sys.modules, holder.__name__, holder)
+        assert (
+            f"{holder.__name__}.Borrowed is a stale copy of {home.__name__}.Borrowed"
+            in _duplicated_atom_classes()
+        )
 
 
 def test_a_module_served_under_a_second_name_is_no_stand_in(monkeypatch, tmp_path):

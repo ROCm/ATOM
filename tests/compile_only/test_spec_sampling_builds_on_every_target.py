@@ -28,8 +28,11 @@ sizes:
 
 import json
 import os
+import re
 import subprocess
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import torch
@@ -68,6 +71,7 @@ from atom.mono.device import target
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.code_objects import (
     kernel_names,
+    launcher_code_objects,
     launcher_refusal,
     launcher_resources,
 )
@@ -187,6 +191,38 @@ def _check_plane_staging(launcher, arch, markov_rank, num_waves):
         assert resources["lds"] <= input_bytes + 16
 
 
+def _check_plane_copy_instructions(launcher, arch, num_waves):
+    """Check the widest production rank-256 build's input-copy routes."""
+    assert num_waves == 8
+    (code_object,) = launcher_code_objects(launcher)
+    rocm = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
+    with TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "markov.hsaco"
+        binary.write_bytes(code_object)
+        asm = subprocess.check_output(
+            [rocm / "llvm/bin/llvm-objdump", "-d", f"--mcpu={arch}", binary],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+        )
+    if arch == "gfx1250":
+        # Prologue, first prefetch, and trip-loop prefetch each emit one
+        # base-logit quad and six dword copies: four W1, one ID, one temperature.
+        assert asm.count("global_load_async_to_lds_b128") >= 3
+        assert asm.count("global_load_async_to_lds_b32") >= 18
+        assert asm.count("s_wait_asynccnt") >= 2
+        # The out-of-bounds route loads through a descriptor into VGPRs,
+        # then stores those same registers to LDS.
+        assert re.search(
+            r"\bbuffer_load_b128\s+(v\[\d+:\d+\]),[^\n]*\n"
+            r"(?:[^\n]*\n){0,4}\s*ds_store_b128\s+[^,\n]+,\s*\1(?=\s)",
+            asm,
+        )
+    else:
+        assert "global_load_async_to_lds_" not in asm
+        assert re.search(r"\bbuffer_load_dword(?:x4)?\b[^\n]*\blds\b", asm)
+
+
 def _fused_builds(vocab_size):
     """The one-GPU ``fused`` sampling's launcher of a drafter of
     ``vocab_size`` ids, as `dspark_markov_sample._fused_build` keys it."""
@@ -268,6 +304,8 @@ def _compile_group(arch, name, *args):
         assert refusal is None, (kernel_names(launcher), refusal)
         if num_waves is not None:
             _check_plane_staging(launcher, arch, args[0], num_waves)
+            if count == 0 and args[0] == 256:
+                _check_plane_copy_instructions(launcher, arch, num_waves)
         print("BUILT " + ",".join(kernel_names(launcher)), flush=True)
         count += 1
     assert count, (name, args)

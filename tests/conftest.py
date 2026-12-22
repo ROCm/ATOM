@@ -27,6 +27,7 @@ from unittest.mock import NonCallableMock
 import pytest
 import torch
 import unit_test_shard
+from aiter_stub import defining_module
 from torch.overrides import _get_current_function_mode_stack
 
 # Checks shared by a CPU-suite test file and its tests/gpu twin live in these
@@ -605,12 +606,13 @@ def _is_extension_submodule(module) -> bool:
 def _from_stand_in(value) -> bool:
     """A kernel stand-in, or something one handed out (a mock, a class of
     `aiter_stub`'s, a class of a stand-in module)."""
-    if isinstance(value, NonCallableMock):
+    value_type = type(value)
+    if issubclass(value_type, NonCallableMock):
         return True
-    if isinstance(value, types.ModuleType):
+    if issubclass(value_type, types.ModuleType):
         return _is_kernel_module(value.__name__) and _is_stand_in(value)
-    origin = getattr(value, "__module__", None)
-    if not isinstance(origin, str):
+    origin = defining_module(value)
+    if origin is None:
         return False
     if origin == "aiter_stub" or origin.endswith(".aiter_stub"):
         return True
@@ -623,7 +625,7 @@ def _lazy_aiter_names() -> dict:
     return {
         lazy: lazy._value
         for lazy in vars(quant_spec).values()
-        if isinstance(lazy, quant_spec._LazyAiterAttr)
+        if issubclass(type(lazy), quant_spec._LazyAiterAttr)
     }
 
 

@@ -40,7 +40,7 @@ def test_compact_moves_weights_out_of_segments_with_gaps():
         oversized = torch.empty(100 << 20, dtype=torch.uint8, device="cuda")
         del oversized
         kept = torch.arange(30 << 18, dtype=torch.float32, device="cuda")
-    small = torch.ones(1000, device="cuda")
+        small = torch.ones(1000, device="cuda")
     kept_address = kept.data_ptr()
     (segment,) = (
         s
@@ -48,7 +48,7 @@ def test_compact_moves_weights_out_of_segments_with_gaps():
         if s["address"] <= kept_address < s["address"] + s["total_size"]
     )
     free_bytes = sum(b["size"] for b in segment["blocks"] if b["state"] == "inactive")
-    assert free_bytes == 70 << 20
+    assert free_bytes >= 20 << 20  # The minimum gap daemon._compact will move.
     views = {
         i: torch.empty(0, dtype=torch.uint8, device="cuda").set_(
             t.untyped_storage(), 0, (t.untyped_storage().nbytes(),), (1,)

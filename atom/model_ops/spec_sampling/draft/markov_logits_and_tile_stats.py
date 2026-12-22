@@ -1939,12 +1939,11 @@ def _build(
                     None, [], "s_wait_dscnt 0", "~{memory}", has_side_effects=True
                 )
 
-        # the first group's base logits and temperatures, the next group's ids
-        # into their slot, the first group's ids by scalar loads
-        # (`_first_prev_ids`), the W2 stream's head (`_w2_head_steps`) while
-        # they land, its W1 rows' copies, then the rest of the stream: vmcnt
-        # retires in order, so the barrier waits for the copies and the head
-        # alone, and the first group's MFMAs follow the rest as it lands
+        # Copy the first group's inputs and the next group's IDs. Load the
+        # first group's IDs and the W2 head while those copies land, then
+        # issue the W1 copies before the rest of W2. On buffer-DMA targets
+        # the ordered VMEM wait leaves the rest of W2 in flight. gfx1250
+        # waits for its async copies separately before the same barrier.
         embedding_buffer, base_buffer, temperature_buffer = buffers(first_group % 2)
         _copy_inputs(
             sources,
@@ -2010,8 +2009,8 @@ def _build(
                 # past the first trip, the stores of the epilogue issued
                 # behind them, if this wave's tile stored any
                 if const_expr(target.has_async_lds_load()):
-                    # the copies count apart from the stores: the epilogues'
-                    # stores stay in flight, no trip waits for them
+                    # Wait for input copies and staged LDS writes before
+                    # publishing them. Global flush stores can stay in flight.
                     _copies_landed()
                     stage_landed()
                 elif tile_live & (fx.Int32(trip) > 0):
