@@ -146,6 +146,56 @@ def test_window_store_refuses_a_window_that_does_not_tile_the_page():
         qsa.qsa_store_window_rows(cache, one, one.int(), one, PAGE_SIZE, values)
 
 
+@pytest.mark.parametrize(
+    "name, shape, message",
+    [
+        ("cache", (4 * 16, 1, HEAD_DIM), "cache must be"),
+        ("values", (2, HEAD_DIM), "cache must be"),
+        ("values", (2, 2, HEAD_DIM), "heads/dim"),
+        ("values", (2, 1, HEAD_DIM // 2), "heads/dim"),
+        ("slot_mapping", (1,), "shorter"),
+        ("token_to_request", (1,), "shorter"),
+        ("positions", (1,), "shorter"),
+    ],
+    ids=["cache-3d", "values-2d", "heads", "dim", "slots", "requests", "positions"],
+)
+def test_window_store_refuses_malformed_inputs(name, shape, message):
+    args = {
+        "cache": _keys(4, 16),
+        "slot_mapping": torch.zeros(2, dtype=torch.int64, device="cuda"),
+        "token_to_request": torch.zeros(2, dtype=torch.int32, device="cuda"),
+        "positions": torch.zeros(2, dtype=torch.int64, device="cuda"),
+        "page_size": PAGE_SIZE,
+        "values": torch.zeros(2, 1, HEAD_DIM, dtype=torch.bfloat16, device="cuda"),
+    }
+    args[name] = torch.zeros(shape, dtype=args[name].dtype, device="cuda")
+    with pytest.raises(ValueError, match=message):
+        qsa.qsa_store_window_rows(**args)
+
+
+@pytest.mark.parametrize("case", ["window-does-not-tile", "short-step-keys"])
+def test_compress_groups_refuses_malformed_inputs(case):
+    table = _page_table(1)
+    token_to_request, positions, _, compressed_slots, raw_key = _step(
+        table, [(0, 0, 8)]
+    )
+    rows, step_raw_key = (
+        (24, raw_key) if case == "window-does-not-tile" else (16, raw_key[:7])
+    )
+    message = "divide page_size" if case == "window-does-not-tile" else "fewer rows"
+    with pytest.raises(ValueError, match=message):
+        qsa.qsa_compress_groups(
+            _keys(POOL_PAGES, rows),
+            table,
+            token_to_request,
+            positions,
+            compressed_slots,
+            COMPRESS_RATIO,
+            page_size=PAGE_SIZE,
+            step_raw_key=step_raw_key,
+        )
+
+
 def _indexer():
     from atom.model_ops.layernorm import GemmaRMSNorm
     from atom.model_ops.qwen4_exp import qsa_attention
