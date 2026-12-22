@@ -281,7 +281,10 @@ def _check_against_race_sample(got, case):
     on the logits the head stored, on the rows the requests own only."""
     temps, seeds = case["temps"], case["seeds"]
     requests = len(temps)
-    q_live = _rows(Q_BASE, requests)
+    # a q row is written only where its request also has a race row
+    # (``race_sample._publish``)
+    q_both = [Q_BASE[b] if RACE_BASE[b] >= 0 else -1 for b in range(requests)]
+    q_live = _rows(q_both, requests)
     race_live = _rows(RACE_BASE, requests)
     q_dead = torch.ones(len(Q_BASE) * WIDTH, dtype=torch.bool)
     q_dead[q_live] = False
@@ -304,7 +307,7 @@ def _check_against_race_sample(got, case):
                 g["l excess"] <= 0
             ), f"{at}: logits past the host's by {g['l excess']}"
             # each position's one-entry q row: the draft, q(x)
-            q_ids = torch.cat([ids[b] for b in range(requests) if Q_BASE[b] >= 0])
+            q_ids = torch.cat([ids[b] for b in range(requests) if q_both[b] >= 0])
             assert torch.equal(g["q ids"][q_live], q_ids), f"{at}: q ids"
             assert (g["q meta"][q_live] == torch.tensor([1, 0])).all(), f"{at}"
             assert (g["q meta"][q_dead] == -1).all(), f"{at}: q meta off the q rows"
@@ -316,18 +319,14 @@ def _check_against_race_sample(got, case):
             dlogz = (stats[race_live, 1] - want[race_live, 1]).abs().max()
             assert dlogz <= LOGZ_TOL, f"{at}: max |log Z diff| {dlogz}"
             # q(x) at the q rows that have race rows, race_sample's
-            both = _rows(
-                [Q_BASE[b] if RACE_BASE[b] >= 0 else -1 for b in range(requests)],
-                requests,
-            )
-            dq = (g["q probs"][both] - g["check q probs"][both]).abs().max()
+            dq = (g["q probs"][q_live] - g["check q probs"][q_live]).abs().max()
             assert dq <= Q_TOL, f"{at}: max |q(x) diff| {dq}"
             # race_check_block's own tally agrees: no id differs
             assert g["stats"][0] == 0, g["stats"]
             assert g["stats"][1] == race_live.numel(), g["stats"]
             # a greedy request's q row: q(x) 1
             for b, t in enumerate(temps):
-                if Q_BASE[b] >= 0 and t == 0:
+                if q_both[b] >= 0 and t == 0:
                     q = g["q probs"][Q_BASE[b] : Q_BASE[b] + WIDTH]
                     assert (q == 1).all(), f"{at}: greedy q(x)"
         # every rank picks, and publishes, alike
@@ -341,10 +340,9 @@ RANDOM = {"temps": (1.0, 0.6, 0.0, 0.8), "seeds": (1234, -77), "gap": None}
 def test_race_head_launch_matches_race_check_block():
     got = _launch(RANDOM)
     _check_against_race_sample(got, RANDOM)
-    # the request with a q row and no race row: its q(x) from the logit
-    # carried with the winner, a probability
-    q = got[0][0]["q probs"][Q_BASE[3] : Q_BASE[3] + WIDTH]
-    assert ((q > 0) & (q < 1)).all(), q
+    # the request with a q row and no race row: its q row left as it was
+    meta = got[0][0]["q meta"][Q_BASE[3] : Q_BASE[3] + WIDTH]
+    assert (meta == -1).all(), meta
     # a greedy request draws the same block at any seed; the sampled ones not
     first, second = got[0][0]["ids"], got[0][1]["ids"]
     for b, t in enumerate(RANDOM["temps"]):

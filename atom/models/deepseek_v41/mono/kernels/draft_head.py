@@ -753,11 +753,15 @@ def race_rel(d, info):
 
 def candidate(key, gid, logit, live):
     """A race candidate: (order key, id, key, ``l`` at the id); a dead one
-    (``live`` false) the order's least, past every id."""
+    (``live`` false) the order's least, past every id, its key -inf: the
+    key is what crosses LDS and the mailboxes (``lds_cand``, ``rec_of``),
+    where its order is rebuilt from it, so a dead lane's key (a shard's
+    tail past its last id) never comes back as a live one's."""
+    ninf = fx.Float32(float("-inf"))
     return [
         live.select(va.value_key(key), fx.Int32(0)),
         live.select(gid, fx.Int32(va.INT_MAX)),
-        fx.Float32(key),
+        live.select(fx.Float32(key), ninf),
         fx.Float32(logit),
     ]
 
@@ -1076,14 +1080,14 @@ def race_rows(c):
 @traced
 def race_publish(c, j, cand, row_max, z, info):
     """A request's position j (its winner ``cand``, every rank's, the row's
-    max ``row_max`` and sum ``z``): where it has a q row, its one-entry store
-    row (the draft id, ``q(x) = exp((l_x - M) / T - log Z)``, 1 for a greedy
-    request); where it has a race row, ``(M, log Z)`` -- ``race_sample
-    ._publish``'s."""
+    max ``row_max`` and sum ``z``): where it has a race row, ``(M, log Z)``
+    and, where it also has a q row, its one-entry store row (the draft id,
+    ``q(x) = exp((l_x - M) / T - log Z)``, 1 for a greedy request) --
+    ``race_sample._publish``'s."""
     a = c["args"]
     _, _, qb, rb, greedy = info
     log_z = hw_log2(z) * fx.Float32(LN2)
-    if qb >= fx.Int32(0):
+    if (qb >= fx.Int32(0)) & (rb >= fx.Int32(0)):
         q_row = qb + j
         rel = race_rel(cand[3] - row_max, info) - log_z
         q_x = greedy.select(fx.Float32(1.0), hw_exp2(rel * fx.Float32(LOG2E)))
