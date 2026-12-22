@@ -162,6 +162,100 @@ def test_launch_watch_follows_a_live_runner_and_ends_with_it(monkeypatch):
     assert ref() is None
 
 
+def build_runner(monkeypatch, prepare):
+    """``SingleStepRunner(...)`` over stand-ins for the device, the manifest and the tables, TP4 with widths 6 and 12;
+    returns the runner module and the threads it started."""
+    from atom.models.deepseek_v41.mono.gfx1250 import runner as runner_mod
+
+    kernels = {
+        "attention": SimpleNamespace(KG_RING=1, CTAS=256),
+        "step": SimpleNamespace(stop_off=lambda: 0),
+        "sample": SimpleNamespace(
+            OUT_SLOT_ROW=1 << 20, COM_T0=0, COM_EXIT=1, COM_NEXIT=256
+        ),
+    }
+    device = mock.MagicMock()
+    device.zeros.return_value.numel.return_value = 0
+    peer = mock.MagicMock()
+    peer.return_value.addresses.tolist.return_value = [0] * runner_mod.TP
+    started = []
+
+    def thread(**kwargs):
+        return SimpleNamespace(start=lambda: started.append(kwargs))
+
+    stand_ins = {
+        "torch": device,
+        "abi": mock.MagicMock(K=kernels, **{"format_widths.return_value": None}),
+        "buffers": SimpleNamespace(
+            T_MAX=12,
+            check_catalog=lambda k: [],
+            scratch_bytes=lambda k, layers: {"outh": 0},
+        ),
+        "prebuilt_co": mock.Mock(**{"source_present.return_value": False}),
+        "xnack": mock.Mock(),
+        "get_tensor_model_parallel_world_size": lambda: runner_mod.TP,
+        "get_tensor_model_parallel_rank": lambda: 0,
+        "get_tp_group": mock.Mock(),
+        "sim_acc_words": lambda rates: None,
+        "SymmetricPeerBuffer": peer,
+        "OutputGuard": mock.Mock(),
+        "StepTables": mock.MagicMock(),
+        "_base_model": lambda model: model,
+        "threading": SimpleNamespace(Thread=thread),
+    }
+    for name, value in stand_ins.items():
+        monkeypatch.setattr(runner_mod, name, value)
+    monkeypatch.setattr(runner_mod.SingleStepRunner, "prepare", prepare)
+    cache = mock.Mock()
+    cache.geometry = SimpleNamespace(index_fp4=False, kv_dtype="bf16")
+    cache.geometry.window = lambda layer, pages: SimpleNamespace(ring_slots=1)
+    return (
+        runner_mod,
+        started,
+        lambda: runner_mod.SingleStepRunner(None, None, None, cache),
+    )
+
+
+def test_the_launch_watch_starts_after_every_width_and_holds_the_runner_weakly(
+    monkeypatch,
+):
+    import gc
+
+    events = []
+    runner_mod, started, build = build_runner(
+        monkeypatch, lambda self, rows: events.append((rows, len(started)))
+    )
+    runner = build()
+    assert events == [(6, 0), (12, 0)]  # no thread while a width is being prepared
+    (watch,) = started
+    assert watch["target"] is runner_mod._launch_watch and watch["daemon"]
+    (ref,) = watch["args"]
+    assert ref() is runner
+    del runner
+    gc.collect()
+    assert ref() is None  # the thread's argument does not keep it alive
+
+
+def test_a_width_refused_at_startup_starts_no_watch_and_keeps_no_runner(monkeypatch):
+    import gc
+    import weakref
+
+    from atom.mono.runtime.consensus import MonoUnsupported
+
+    refs = []
+
+    def prepare(self, rows):
+        refs.append(weakref.ref(self))
+        if rows == 12:
+            raise MonoUnsupported("no object")
+
+    _, started, build = build_runner(monkeypatch, prepare)
+    with pytest.raises(MonoUnsupported, match="no object"):
+        build()
+    gc.collect()
+    assert not started and refs[0]() is None
+
+
 def test_the_step_is_not_planned_where_the_gfx1250_package_is_absent(monkeypatch):
     from atom.model_ops.attentions.deepseek_v41 import backend
 
