@@ -432,6 +432,33 @@ class TestEngineSendsTheDecision:
         ix.publish_reorders(conn)
         assert conn.sent[-1] == ([], [11])
 
+    def test_a_second_demote_of_a_demoted_image_does_nothing(self):
+        # One request's several stores all retire the same grandparent: the
+        # second demote must not hide the first from a later restore.
+        ix = StateOffloadIndex(max_cpu_entries=1000)
+        ix.note_stored(11)
+        conn = _Connector()
+        _demoted_and_sent(ix, 11, conn)
+        assert not ix.demote(11)
+        assert ix.superseded_demoted == 1
+        ix.on_restore(11)
+        ix.publish_reorders(conn)
+        assert conn.sent[-1] == ([], [11])
+
+    def test_a_restore_of_a_demoted_hash_undoes_the_demote(self):
+        ix = StateOffloadIndex(max_cpu_entries=1000)
+        ix.note_stored(22)
+        assert ix.demote(22)
+        ix.note_stored(22)  # stored again before the demote went out
+        conn = _Connector()
+        ix.publish_reorders(conn)
+        assert conn.sent == []
+        _demoted_and_sent(ix, 22, conn)
+        ix.note_stored(22)  # stored again after it went out
+        ix.publish_reorders(conn)
+        assert conn.sent[-1] == ([], [22])
+        assert next(reversed(ix._hash_lru)) == 22
+
     def test_an_undemoted_image_is_not_rewarmed_twice(self):
         ix = StateOffloadIndex(max_cpu_entries=1000)
         ix.note_stored(11)

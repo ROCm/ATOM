@@ -167,6 +167,9 @@ class StateOffloadIndex:
         """
         h = int(h)
         self.hashes.add(h)
+        # A fresh image of a demoted hash is warm again: drop a demote not yet
+        # sent, or rewarm the codec if it was.
+        self._undemote(h)
         # Reinsert at the young end whether or not it was already present, so a
         # re-stored prefix is treated as freshly used, then trim the cold end.
         self._hash_lru.pop(h, None)
@@ -227,6 +230,7 @@ class StateOffloadIndex:
         h = int(h)
         if (
             not self.retires_superseded
+            or h in self._demoted  # already demoted: once, until used again
             or h not in self._hash_lru
             or self.is_shared(h)
             or self.is_loading(h)
