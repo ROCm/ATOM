@@ -495,11 +495,15 @@ def draft_head_regions(key: dh.DraftHeadBuild) -> list[RegionDecl]:
     flagged by the tail (HXR), each task's bests into this rank's MTOP and
     each rank's best into every rank's MRANK; ``gather_cols``: each rank's
     collapsed columns into every rank's CG by the tail, an exchange, or
-    (``layer_pushes``) by the last stage's K2 (``cg`` in ``k2_regions``)."""
+    (``layer_pushes``) by the last stage's K2 (``cg`` in ``k2_regions``);
+    ``race``: the rest of each record beside them, in MTOPR / MRANKR."""
     regions = [
         RegionDecl("mtop", P, "dh.task_push"),
         RegionDecl("mrank", P, "dh.rank_reduce"),
     ]
+    if key.race:
+        regions.append(RegionDecl("mtopr", P, "dh.task_push"))
+        regions.append(RegionDecl("mrankr", P, "dh.rank_reduce"))
     if key.from_state:
         regions.append(RegionDecl("hxr", P, "dh.tail"))
     if key.gather_cols and not key.layer_pushes:
