@@ -591,11 +591,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
         head_ranges = rows.pop("head_ranges", ())
         split = None
-        if (
-            head_ranges
-            and self._kda_off_main
-            and not any(int(src) >= 0 for src in batch.state_fork_srcs)
-        ):
+        if head_ranges and self._kda_off_main and not self._has_state_fork:
             from atom.model_ops.kimi_k3.kda_ckpt_split import plan_checkpoint_split
 
             split = plan_checkpoint_split(found, batch)

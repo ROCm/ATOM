@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The checkpoint split on real FlashKDA and its fp32 token-recurrence tail,
 against the head re-run (`test_kda_ckpt_split` covers both on a CPU stand-in,
@@ -57,6 +58,7 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
         device=dev,
         _midstep_targets=lambda batch, grid: targets,
         _kda_off_main=True,
+        _has_state_fork=False,
         ring_planner=None,
     )
     cu = torch.tensor([0, 300, t], device=dev, dtype=torch.int32)
@@ -91,7 +93,9 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
                 (0, 1324, True),
                 (1324, 1325, False),
             ]
-        out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
+        out = layer._settle_prefill(
+            q, k, v, gate, beta, initial, meta, x, conv, pool, meta.kda_route
+        )
         left[split] = (out, pool, conv)
         torch.cuda.synchronize()
 

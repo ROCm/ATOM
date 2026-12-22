@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Kimi-K3.1's interior checkpoints written by cutting the recurrence at them
 (`kda_ckpt_split`).
@@ -221,6 +222,8 @@ def call_builder(k3, targets, batch, monkeypatch, off_main=True):
         device="cpu",
         _midstep_targets=lambda batch, grid: targets,
         _kda_off_main=off_main,
+        # Set by `prepare_state_indices` before the builder plans checkpoints.
+        _has_state_fork=any(int(s) >= 0 for s in batch.state_fork_srcs),
         ring_planner=None,
     )
     transfers, make_tensor = [], torch.tensor
@@ -400,8 +403,8 @@ CASES = {
 }
 
 
-# chunk_kimi_delta_attn's keywords on main's route, as main's `_run_kda` sends them.
-MAIN_KEYS = {
+# chunk_kimi_delta_attn's keywords: every route sends the one call (`_chunk_kda`).
+KDA_KEYS = {
     "q",
     "k",
     "v",
@@ -418,7 +421,18 @@ MAIN_KEYS = {
     "lower_bound",
     "cu_seqlens",
     "state_v_first",
+    "out",
+    "state_cache",
+    "state_indices",
+    "has_initial_state",
+    "cu_seqlens_cpu",
 }
+#: The pool keywords, None (aiter's defaults) on main's route.
+PAGED_KEYS = ("out", "state_cache", "state_indices", "has_initial_state")
+
+
+def is_main_call(kw):
+    return set(kw) == KDA_KEYS and all(kw[name] is None for name in PAGED_KEYS)
 
 
 def tail_recurrence(calls):
@@ -500,7 +514,9 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
             initial = pool[torch.tensor(slots)].clone()
             initial[~has] = 0
         assert (initial is None) == (on == "1")
-        out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
+        out = layer._settle_prefill(
+            q, k, v, gate, beta, initial, meta, x, conv, pool, meta.kda_route
+        )
         left[on] = (out[:, : cu[-1]], pool, conv)
         if on == "1":
             # Each FlashKDA block gets its bounds on the host too: no sync.
@@ -510,8 +526,8 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
                 assert host.device.type == "cpu" and host.dtype == torch.int32
                 assert host.tolist() == kw["cu_seqlens"].tolist()
         else:
-            # Main's route sends main's arguments, none of the paged ones.
-            assert chunk_calls and all(set(kw) == MAIN_KEYS for kw in chunk_calls)
+            # Main's route leaves the pool keywords at aiter's defaults.
+            assert chunk_calls and all(is_main_call(kw) for kw in chunk_calls)
 
     assert tail_calls == ([[0, 5], [0, 4, 8]] if case == "tail-rows" else [])
     for heads, split in zip(left["0"], left["1"]):
@@ -575,13 +591,15 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
         pool, conv = pool0.clone(), conv0.clone()
         initial = gathered(pool, torch.tensor(slots), has) if route == "main" else None
         chunk_calls.clear()
-        out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
+        out = layer._settle_prefill(
+            q, k, v, gate, beta, initial, meta, x, conv, pool, meta.kda_route
+        )
         left[route] = (out, pool, conv)
         [kw] = chunk_calls
         if route == "main":
-            assert set(kw) == MAIN_KEYS
+            assert is_main_call(kw)
         else:  # the kernels read and write the pool's slots
-            assert kw["state_cache"] is pool and "initial_state" not in kw
+            assert kw["state_cache"] is pool and kw["initial_state"] is None
             assert kw["state_indices"].tolist() == slots
 
     for name, main, paged in zip(("out", "pool", "conv"), left["main"], left["paged"]):
