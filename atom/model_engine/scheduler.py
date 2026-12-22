@@ -44,6 +44,8 @@ from atom.model_engine.block_manager import (
     BlockManager,
     draft_kv_lookahead,
 )
+from atom.model_engine.block_pool import RetainingBlockPool
+from atom.model_engine.capabilities import forward_pulls_peer_weights
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
     USEFUL_SHRINK_REFERENCE_CHUNKS,
@@ -61,6 +63,7 @@ from atom.model_engine.prefill_order import (
     ArrivalOrder,
     choose_prefill_order,
 )
+from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
     Replay,
@@ -127,8 +130,15 @@ def defers_output(config, family=None) -> bool:
     consumer. Opt-in because, on DeepSeek-V4.1-Flash P/D with a Mooncake
     Store at c2048, it cut the producer's Store hits and throughput.
     `family` is the config's `attn_family`, resolved here when not given.
+
+    Not where every forward pulls the peers' weights
+    (`forward_pulls_peer_weights`): a deferred prefill token surfaces only in
+    the next forward, so a request ending at prefill would wait a forward for
+    it and, with nothing else to run, pay a whole forward -- one more pull.
     """
     if getattr(config, "pipeline_parallel_size", 1) > 1:
+        return False
+    if forward_pulls_peer_weights(config):
         return False
     if not kv_config_has_producer(getattr(config, "kv_transfer_config", {}) or {}):
         return True
@@ -999,6 +1009,11 @@ class Scheduler:
     # on to keep what was running (see `preempt_running`); an image decode leg
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
+    # Whether admission runs through `_schedule`, which refreshes the waiting
+    # window queue-aware eviction orders by (`WaitingRetention.refresh`). A
+    # subclass that admits elsewhere sets False, and then gets a plain pool
+    # whatever `ATOM_SCHED_RETAIN_WAITING_PREFIX` says.
+    uses_waiting_retention = True
     pd_admission: PdAdmissionController | None = None
     # Who gets the prefill tokens of a step first (`prefill_order.py`); chosen
     # once in `__init__`.
@@ -1057,11 +1072,32 @@ class Scheduler:
 
         self.kv_connector = get_kvconnector("scheduler", config)
         self.prefill_order = choose_prefill_order(self, config)
+        # Queue-aware eviction (`queue_retention.py`), decided here alone: the
+        # block manager builds a `RetainingBlockPool` iff `retain` and no
+        # connector supplies the pool, and the window runs iff it did.
+        wanted = bool(
+            envs.ATOM_SCHED_RETAIN_WAITING_PREFIX and config.enable_prefix_caching
+        )
+        retain = wanted and self.uses_waiting_retention
         self.block_manager = BlockManager(
             config,
             state_runtime=state_runtime,
             kv_connector=self.kv_connector,
+            retain_waiting_prefix=retain,
         )
+        self.waiting_retention = None
+        if isinstance(self.block_manager.kv, RetainingBlockPool):
+            self.waiting_retention = WaitingRetention(self.block_manager)
+        elif wanted:
+            logger.warning(
+                "ATOM_SCHED_RETAIN_WAITING_PREFIX: %s; queue-aware eviction is off",
+                (
+                    f"the connector's block pool "
+                    f"({type(self.block_manager.kv).__name__}) orders no claims"
+                    if retain
+                    else f"{type(self).__name__} admits outside the scheduling pass"
+                ),
+            )
         self.stages_state_on_finish = self.block_manager.num_state_transfer_slots > 0
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -2937,6 +2973,9 @@ class Scheduler:
         )
         if self.enable_mixed_prefill_decode:
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
+        # The prefill order's arrangement of `waiting`: before the remote-KV
+        # pass, so a settled resume still moves ahead.
+        self.prefill_order.arrange_waiting(self)
         self._prioritize_ready_remote_kv_requests()
         self._park_ready_offload_partial_prefills()
         # Reclaim aborted heads even when decode protection vetoes Phase 2.
@@ -2954,6 +2993,8 @@ class Scheduler:
             )
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
+        if self.waiting_retention is not None:
+            self.waiting_retention.refresh(self.waiting)
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
         # whose load is in flight is not counted as prefillable work (and so a
@@ -4503,17 +4544,18 @@ class Scheduler:
                 # so counting only `len(drafts)` would leave that EOS behind as
                 # real context. T0 is excluded: it is a real generated token.
                 seq.num_placeholder_tokens = self.mtp_k
-        logger.debug(
-            "[PD-TRANSITION] seq %s: num_tokens=%d, "
-            "num_prompt=%d, blocks=%d, first_token=%s, "
-            "last_5_tids=%s",
-            seq.id,
-            seq.num_tokens,
-            seq.num_prompt_tokens,
-            len(seq.block_table),
-            first_token_id,
-            seq.token_ids[-5:],
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "[PD-TRANSITION] seq %s: num_tokens=%d, "
+                "num_prompt=%d, blocks=%d, first_token=%s, "
+                "last_5_tids=%s",
+                seq.id,
+                seq.num_tokens,
+                seq.num_prompt_tokens,
+                len(seq.block_table),
+                first_token_id,
+                seq.token_ids[-5:],
+            )
         self.running.append(seq)
 
     def install_chunk_latency_model(self, predictor: ChunkSizePredictor) -> bool:
@@ -5276,10 +5318,13 @@ class Scheduler:
         or FIRE), wherever the request waits; its load leaves with this tick's
         batch (`build_connector_meta`) or the idle-dispatch path. Nothing else
         moves earlier:
-          - the request stays where it is in `waiting`, and Phase 2 reaches it
-            in arrival order (`_prioritize_ready_remote_kv_requests` moves a
+          - the request stays where it is in `waiting`, and Phase 2 reaches
+            it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
-            does not push it to the tail);
+            does not push it to the tail) -- unless
+            `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
+            which puts a load in flight behind the rest of the first 64 and a
+            settled one in front;
           - it is not prefillable while its load is in flight (`_still_loading`),
             and once loaded it prefills only when a FIRE admits it;
           - no collective runs and no step type changes, so DP lockstep holds.
@@ -5633,6 +5678,36 @@ class Scheduler:
             self._early_load.note_gone(seq.id)
             return True
         return False
+
+    def release_held_kv(self) -> int:
+        """Give back the KV blocks the waiting requests own, so that each recomputes once
+        it is admitted; return how many. A drain holds the requests whose tier load
+        landed (`_held_back`), and a capture that rewrites the pool would resume them
+        against it. Raises, releasing none, while one's blocks are in use: a load into
+        them in flight, or a KV connector holding the sequence."""
+        # A load that landed since the last pass is settled here, as at the top of a tick.
+        self._prioritize_ready_remote_kv_requests()
+        owners = [seq for seq in self.waiting if seq.block_table]
+        in_use = []
+        for seq in owners:
+            if self._still_loading(seq):
+                in_use.append(f"{seq.id} (a load in flight)")
+            elif not self._is_preemptable(seq):
+                in_use.append(f"{seq.id} (a connector holds it)")
+        if in_use:
+            raise RuntimeError(
+                f"cannot release the KV of {len(in_use)} waiting request(s) whose blocks "
+                f"are in use: {in_use[:8]}"
+            )
+        for seq in owners:
+            self.waiting.remove(seq)
+            reclaimed = self.preempt(seq)  # frees its blocks; it recomputes
+            assert reclaimed, "the selected waiting KV owner became pinned"
+            self._uncount_inflight_load(seq)
+            self._early_load.note_gone(seq.id)
+        if owners:
+            logger.info(f"released the KV of {len(owners)} held waiting request(s)")
+        return len(owners)
 
     def preempt_running(self) -> int:
         """Preempt every running sequence ahead of a KV change; return how many.
@@ -6284,7 +6359,7 @@ class Scheduler:
             if self.mtp_k > 0 and draft_token_ids is not None:
                 seq.spec_token_ids = draft_token_ids[idx]
 
-            if seq.num_completion_tokens <= 3 and seq.kv_transfer_params:
+            if debug and seq.num_completion_tokens <= 3 and seq.kv_transfer_params:
                 logger.debug(
                     "[PD-DECODE] seq %s: comp_tokens=%d, "
                     "new_token=%s, num_tokens=%d, blocks=%d",
@@ -6454,7 +6529,7 @@ class Scheduler:
                     num_cached_tokens=getattr(seq, "prefix_cache_hit_tokens", 0),
                 )
 
-                if request_output.kv_transfer_params_output is not None:
+                if debug and request_output.kv_transfer_params_output is not None:
                     logger.debug("KV transfer output present in stream output.")
 
                 stream_outputs.append((seq.id, request_output))
@@ -6803,7 +6878,10 @@ class Scheduler:
 
         With neither trigger the method returns without copying `waiting`: a
         settled early load behind a head that can run keeps its arrival
-        position, and nothing is re-sorted on those ticks. The other ways a
+        position, and nothing is re-sorted on those ticks (save by
+        `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass:
+        it keeps a load in flight behind and moves a settled one, which owns
+        its blocks, to the front). The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
         A P/D-only receive is only reordered here; admission resolves it before
@@ -6932,8 +7010,9 @@ class Scheduler:
 
         self.running = keep_running
         if parked:
-            # Not in front of a settled resume: event-free ticks never re-rank,
-            # so four parked loads there would hide it from admission probes.
+            # Not in front of a settled resume: event-free ticks never re-rank
+            # (shortest-first keeps parked loads behind too), so four parked
+            # loads there would hide it from admission probes.
             pos = self._behind_settled_resumes()
             for offset, seq in enumerate(parked):
                 self.waiting.insert(pos + offset, seq)
@@ -7420,6 +7499,8 @@ class DecodeScheduler(Scheduler):
     # Its `_schedule` decodes every running seq and `DecodeEngineCore` has no
     # idle flush, so a held seq would gain nothing and could not be preempted.
     holds_inflight_budget = False
+    # It admits through `allocate_waiting`, which never refreshes the window.
+    uses_waiting_retention = False
 
     def abort_request(self, req_id: int) -> bool:
         # RapidServe does not drain the standard scheduler's rejection queue.

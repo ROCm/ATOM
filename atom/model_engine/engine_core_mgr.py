@@ -7,6 +7,7 @@ import copy
 import hashlib
 import logging
 import multiprocessing
+import multiprocessing.connection
 import multiprocessing.shared_memory
 import os
 import pickle
@@ -27,7 +28,11 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
-from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
+from atom.model_engine.capabilities import (
+    WEIGHT_RELOAD_FEATURE,
+    pcp_group_size_of,
+    peers_share_memory,
+)
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
     DISCARD_WEIGHT_SYNC_CMD,
@@ -380,6 +385,7 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
+        self._stop_all_on_rank_death = peers_share_memory(config)
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
@@ -813,6 +819,7 @@ class CoreManager:
                     )
                     output_thread.start()
                     self.output_threads.append(output_thread)
+                self._start_rank_death_watch()
 
             finally:
                 # A worker node reaches this `finally` via its normal early
@@ -931,17 +938,13 @@ class CoreManager:
                         )
                         continue
                     if request_type == EngineCoreRequestType.SHUTDOWN:
-                        self._engine_failed.set()
                         logger.debug(
                             f"{self.label} (DP {dp_rank}): output thread receive SHUTDOWN request"
                         )
-                        self._shutdown_engine_core_rank(dp_rank)
+                        self._on_engine_rank_dead(dp_rank)
                         break
                     elif request_type == EngineCoreRequestType.STREAM:
                         stream_outputs = data  # List of (seq_id, RequestOutput) tuples
-                        logger.debug(
-                            f"{self.label}: Received STREAM message with {len(stream_outputs)} outputs"
-                        )
                         # Delivered only through the per-seq callbacks below.
                         # These also used to go onto stream_outputs_queue,
                         # which nothing ever read, so every RequestOutput
@@ -952,6 +955,12 @@ class CoreManager:
                         # logger.debug() can drop them, so check the level
                         # once per step rather than twice per chunk.
                         dbg = logger.isEnabledFor(logging.DEBUG)
+                        if dbg:
+                            logger.debug(
+                                "%s: Received STREAM message with %d outputs",
+                                self.label,
+                                len(stream_outputs),
+                            )
                         for seq_id, request_output in stream_outputs:
                             # A sampled token means this sequence's prompt
                             # prefill has completed. Keep the request count
@@ -1242,9 +1251,12 @@ class CoreManager:
 
     def _add_prepared_requests(self, seqs: list[Sequence]):
         tracing.bind_sequences(seqs)
-        logger.debug(
-            f"{self.label}: Add request, sequence ids: {[seq.id for seq in seqs]}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s: Add request, sequence ids: %s",
+                self.label,
+                [seq.id for seq in seqs],
+            )
         hints = None
         if self.pp_size == 1 and self._routable_engine_count > 1:
             # A bad rank hint refuses the batch before a callback is registered.
@@ -1257,7 +1269,7 @@ class CoreManager:
         if self.pp_size > 1 or self._routable_engine_count == 1:
             # Pipeline parallel (dp=1): requests enter only at stage 0, which
             # drives the pipeline downstream. Else the single routable engine.
-            logger.debug(f"{self.label}: Add {len(seqs)} requests to engine 0")
+            logger.debug("%s: Add %d requests to engine 0", self.label, len(seqs))
             try:
                 self._send_request(0, _add_frame(seqs))
             except Exception:
@@ -1560,7 +1572,7 @@ class CoreManager:
             sends = self._drain_pending_locked()
         if not sends:
             return
-        added = []
+        added = [] if logger.isEnabledFor(logging.DEBUG) else None
         failed: list[tuple[int, list]] = []
         send_error: Exception | None = None
         for dp_rank, rank_seqs in sends:
@@ -1568,7 +1580,8 @@ class CoreManager:
                 self._send_request(
                     dp_rank, pickle.dumps((EngineCoreRequestType.ADD, rank_seqs))
                 )
-                added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
+                if added is not None:
+                    added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
             except Exception as exc:
                 logger.exception(
                     "%s: backpressure send to rank%d failed; re-queued %d seq(s)",
@@ -2779,6 +2792,44 @@ class CoreManager:
                     f"{self.label}: Error sending shutdown to DP rank {dp_rank}: {e}"
                 )
 
+    def _on_engine_rank_dead(self, dp_rank: int) -> None:
+        """Mark the manager unhealthy, then stop the dead rank -- or, where the
+        engines read each other's memory (`peers_share_memory`), every rank."""
+        self._engine_failed.set()
+        if not self._stop_all_on_rank_death:
+            self._shutdown_engine_core_rank(dp_rank)
+            return
+        logger.error(
+            f"{self.label}: DP rank {dp_rank} died; stopping every engine, as "
+            f"each reads the others' memory"
+        )
+        for rank in range(len(self.input_sockets)):
+            self._shutdown_engine_core_rank(rank)
+
+    def _start_rank_death_watch(self) -> None:
+        """Where one death stops every engine, also catch an EngineCore that
+        dies without sending SHUTDOWN (e.g. SIGKILL) by waiting on the
+        processes themselves."""
+        if not self._stop_all_on_rank_death:
+            return
+        sentinels = {
+            proc.sentinel: rank
+            for rank, proc in enumerate(self.engine_core_processes)
+            if proc is not None
+        }
+        if not sentinels:
+            return
+
+        def watch():
+            try:
+                ready = multiprocessing.connection.wait(list(sentinels))
+            except (OSError, ValueError):  # handles closed by close()
+                return
+            if not self._closed:
+                self._on_engine_rank_dead(sentinels[ready[0]])
+
+        Thread(target=watch, name=f"{self.label}-rank-death", daemon=True).start()
+
     def get_output(self) -> list[Sequence]:
         seqs = self.outputs_queue.get()
         if isinstance(seqs, BaseException):
@@ -3081,7 +3132,7 @@ class DisaggCoreManager(CoreManager):
     def add_request(self, seqs: list[Sequence]):
         """Fan-out: send every new sequence to BOTH prefill and decode."""
         tracing.bind_sequences(seqs, unsupported="pd")
-        logger.debug(f"{self.label}: fan-out {len(seqs)} seqs to prefill and decode")
+        logger.debug("%s: fan-out %d seqs to prefill and decode", self.label, len(seqs))
         # Register stream callbacks before sending (decode will produce output).
         for seq in seqs:
             if seq.stream_callback is not None:

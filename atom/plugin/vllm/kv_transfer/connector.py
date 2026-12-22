@@ -1383,7 +1383,10 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         """
         req_ids = getattr(kv_connector_metadata, "preempted_req_ids", None) or ()
         if req_ids:
-            logger.debug("ATOM LMCache offload: fencing preempted %s", list(req_ids))
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "ATOM LMCache offload: fencing preempted %s", list(req_ids)
+                )
             self._worker.wait_for_requests(req_ids)
             if self._kda_tier is not None:
                 # Same hazard on the recurrent leg: a load in flight is writing

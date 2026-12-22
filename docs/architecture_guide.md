@@ -136,16 +136,19 @@ is specific to one model, and a model that uses neither runs exactly as before.
   (`VerifyHead.samples_step`: nothing reads the logits but each row's pick --
   no logprobs, structured output or required channel, exact or forced
   acceptance -- every request verifies the full draft span, and the rows are
-  all greedy or all sampled the ways the head draws, `samples` /
-  `draws_top_p(rows)`: the mono LM head draws a row within its top-p in the
+  all greedy or all sampled the ways the head samples, `samples` /
+  `samples_top_p(rows)`: the mono LM head samples a row within its top-p in the
   launch, `atom/mono/lm_head/top_p*.py`) and
   no lossless drafter verifies a sampled step by the probability ratio;
   otherwise, or where it gives None, the logits (`ModelRunner.compute_logits`,
   which an RLHF rollout masks past the true vocabulary, binding no verify head),
   the sampler and the rejection sampler run as before. As on every other step,
   the output ids are broadcast over TP unless the head's agree
-  (`VerifyHead.ids_agree`), and each request's next id (the next forward's
-  ids, the drafter's anchor) is gathered from the broadcast ids.
+  (`VerifyHead.ids_agree`) or the step was verified by the probability ratio
+  with a TP-sharded DSpark draft (`DSparkLossless.ids_agree`; never under
+  PCP/SP), and each request's next id (the next forward's
+  ids, the drafter's anchor) is gathered from those ids (rank 0's where
+  broadcast).
 - **The deferrable status wait.** An attention builder may say a step consumes
   the previous verify's verdict on the device rather than its host-side status
   (`AttentionMetadataBuilder.consumes_device_verdict`, asked once a step in
@@ -171,7 +174,7 @@ its cache, Engram staging (`EngramStep.served_by_round`), the DSpark proposer
 and the model's forward all read it, so they agree on every step.
 
 DeepSeek-V4.1's high-interactivity monokernels (`atom/models/deepseek_v41/mono/hi_*.py`,
-`round/`, the FlyDSL runtime in `hi/`; `ATOM_DSV41_MONO_HI`, on by default where
+`round/`, the FlyDSL runtime in `hi/`; on only with `ATOM_DSV41_MONO_HI=1`, where
 `hi_gate` says they serve: MI355X at TP2, TP4 or TP8) use all three: `hi_dispatch` wraps the model
 (`HiDecodeModel`, whose verify head, `HiVerifyHead`, takes the in-graph head and
 post-verify's outputs, `round/post_verify.py`), and `round.HiRound` is its decode round
@@ -237,7 +240,7 @@ A worker sends on its three output channels from its main thread (`PushSender`, 
 
 **Data-parallel variant** (`DPEngineCoreProc`):
 
-When `data_parallel_size > 1`, each EngineCore process is a `DPEngineCoreProc` that synchronizes with other DP ranks via `torch.distributed.all_reduce` on a Gloo process group. The `busy_loop()` override ensures all DP ranks stay in lockstep: a rank with no request runs a step with none (`dummy_execution()`) in the group's phase, to keep NCCL collectives synchronized.
+When `data_parallel_size > 1` (and not `--enable-dwdp`, whose engines each step on their own as a plain `EngineCore`), each EngineCore process is a `DPEngineCoreProc` that synchronizes with other DP ranks via `torch.distributed.all_reduce` on a Gloo process group. The `busy_loop()` override ensures all DP ranks stay in lockstep: a rank with no request runs a step with none (`dummy_execution()`) in the group's phase, to keep NCCL collectives synchronized.
 
 ### Collective worker RPC
 

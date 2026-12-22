@@ -22,6 +22,7 @@ from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
 from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.async_proc import AsyncIOProcManager
+from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.disagg_types import BlockAssignment, DisaggMsgType, PrefillDone
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
 from atom.model_engine.dynamic_chunking import (
@@ -51,6 +52,7 @@ from atom.utils import (
     init_exit_handler,
     make_zmq_socket,
     set_process_title,
+    torch_reserved_cap,
 )
 from atom.utils.distributed.utils import (
     stateless_destroy_torch_distributed_process_group,
@@ -134,6 +136,17 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
+def reports_prefill_backlog(config) -> bool:
+    """Whether an engine that steps alone reports its prefill backlog: what
+    `share_cache` routing balances on. A lockstep DP engine reports from
+    `DPEngineCoreProc`'s loop instead."""
+    return (
+        config.parallel_config.data_parallel_size > 1
+        and not dp_lockstep(config)
+        and config.dp_load_balance == "share_cache"
+    )
+
+
 def flush_owed_output(core) -> bool:
     """A step with nothing to forward while output is still owed
     (`Scheduler.owes_output`: a request held for its in-flight tokens): take
@@ -154,7 +167,8 @@ class EngineCore:
     # its own interpreter; `_setup_engine_process` is the only writer.
     _process_name = "EngineCore"
     # Whether the engine reports its prefill backlog to the CoreManager
-    # (`share_cache` routing); the data-parallel engine turns it on.
+    # (`share_cache` routing); the data-parallel engine turns it on, and so
+    # does a DP engine that steps alone (`reports_prefill_backlog`).
     _report_backlog = False
     # Objects called around every step: `before_schedule()` ahead of
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
@@ -200,6 +214,7 @@ class EngineCore:
         # pause_generation .. resume_generation, or a weight cache daemon's
         # weights_stopped .. weights_in_use: nothing new is scheduled.
         self._generation_paused = False
+        self.dp_group = None
         self.input_address = input_address
         self.output_address = output_address
         # Control traffic arrives on its own socket so CoreManager can keep the
@@ -300,6 +315,7 @@ class EngineCore:
             elif config.enforce_eager:
                 # Eager mode has no graph capture to finish startup priming.
                 self.runner_mgr.call_func("warmup_kv_cache", wait_out=True)
+                torch_reserved_cap.warn_unapplied("eager mode captures no CUDA graphs")
             # Fixed once the model is loaded, so asked once.
             unavailable = (
                 ask_what_runners_cannot_take(self.runner_mgr, self.label)
@@ -328,7 +344,7 @@ class EngineCore:
                 ),
             )
             if (
-                config.parallel_config.data_parallel_size == 1
+                not dp_lockstep(config)
                 and config.pipeline_parallel_size == 1
                 and (
                     envs.ATOM_PREFILL_DECODE_INTERVAL > 0
@@ -339,6 +355,8 @@ class EngineCore:
 
         self._dynamic_chunking_enabled = config.enable_dynamic_chunking
         self._dynamic_chunking_poll_countdown = DYNAMIC_CHUNKING_POLL_STEPS
+
+        self._report_backlog = reports_prefill_backlog(config)
 
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
@@ -375,7 +393,7 @@ class EngineCore:
 
         self.scheduler.set_prefill_delayer(
             PrefillDelayer(
-                dp_size=config.parallel_config.data_parallel_size,
+                dp_size=forward_dp_size(config),
                 cpu_group=cpu_group,
                 max_num_batched_tokens=config.max_num_batched_tokens,
                 target_fill=envs.ATOM_PREFILL_DELAYER_TARGET_FILL,
@@ -535,7 +553,7 @@ class EngineCore:
                 from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
                 engine = PPEngineCoreProc(config, input_address, output_address)
-            elif config.parallel_config.data_parallel_size > 1:
+            elif dp_lockstep(config):
                 engine = DPEngineCoreProc(config, input_address, output_address)
             else:
                 engine = EngineCore(config, input_address, output_address)
@@ -624,6 +642,9 @@ class EngineCore:
             if time.monotonic() >= deadline:
                 raise RuntimeError("KV transfers are still in flight")
             self._next_idle_kv_drain = 0.0
+            # No `schedule()` runs here either: a save waiting on a store the
+            # last forward began (`ATOM_SCHED_SAVE_PENDING_CKPT`) needs it READY.
+            self._complete_last_checkpoint_copies()
             self._advance_idle_kv_transfer(dispatch_new=False)
             time.sleep(0.01)
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
@@ -695,6 +716,8 @@ class EngineCore:
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if shutdown:
                     break
+                if self._report_backlog:
+                    self._report_prefill_backlog(time.monotonic())
                 if self._is_engine_held():
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
@@ -717,6 +740,12 @@ class EngineCore:
                 else:
                     self.scheduler.engine_stats.note_idle(now)
                     if self.has_pending_kv_work():
+                        # As the DP idle path: the last batch's checkpoint
+                        # copies complete in the next `schedule()`, which an
+                        # idle pass never runs; a store begun there (a save
+                        # `ATOM_SCHED_SAVE_PENDING_CKPT` waits on) would stay
+                        # pending until the next request.
+                        self._complete_last_checkpoint_copies()
                         self._advance_idle_kv_transfer()
                     else:
                         self._wait_for_input()
@@ -944,6 +973,14 @@ class EngineCore:
         self._dispatch_idle_offload_work(dispatch_new=dispatch_new)
         self._poll_kv_transfer_progress()
 
+    def _complete_last_checkpoint_copies(self) -> None:
+        """Complete the PAGE checkpoint copies the last batch issued, which
+        only a `schedule()` completes otherwise (RapidServe's prefill
+        scheduler has no block manager)."""
+        bm = self.scheduler.block_manager
+        if bm is not None:
+            bm.complete_previous_checkpoint_batch()
+
     def _drain_kv_work_at_exit(self) -> None:
         """Give in-flight KV transfers a bounded window to report back.
 
@@ -1078,7 +1115,7 @@ class EngineCore:
                     return True
                 recv_reqs.append(seq)
         if len(recv_reqs) > 0:
-            logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
+            logger.debug("%s: put %d reqs to scheduler", self.label, len(recv_reqs))
             self.scheduler.extend(recv_reqs)
             self._ingested_seqs += len(recv_reqs)
             if self._ends_new is not None:
@@ -1186,10 +1223,11 @@ class EngineCore:
                         tracing.enqueue_many(reqs, received_at=received_at)
                         for req in reqs:
                             SchedulerMetrics.enqueue(req, received_at=received_at)
-                        req_ids = [req.id for req in reqs]
-                        logger.debug(
-                            f"{self.label}: input get {request_type} {req_ids}"
-                        )
+                        if logger.isEnabledFor(logging.DEBUG):
+                            req_ids = [req.id for req in reqs]
+                            logger.debug(
+                                "%s: input get %s %s", self.label, request_type, req_ids
+                            )
                         self.input_queue.put_nowait(reqs)
                         self._wake_event.set()
                         self._offer_tier_lookups(reqs)
@@ -1510,7 +1548,7 @@ class DPEngineCoreProc(EngineCore):
                     # so they turn READY (reusable, evictable, storable to the
                     # CPU tier) instead of staying COPYING with their pins
                     # (`BlockManager.complete_previous_checkpoint_batch`).
-                    self.scheduler.block_manager.complete_previous_checkpoint_batch()
+                    self._complete_last_checkpoint_copies()
                     blocked = idle_when_blocked and bool(self.scheduler.waiting)
                     if self.has_pending_kv_work() or blocked:
                         # Local RPCs only. Anything that reaches schedule()
