@@ -905,6 +905,8 @@ def test_chunk_cuts_sit_between_letters_and_n_apart():
         assert text[cut] == " "
         assert text[cut - 1].isalpha() and text[cut + 1].isalpha()
         assert cut >= (i + 1) * n
+    # Ⅻ is a word character but no letter: no cut beside it.
+    assert seg_mod._chunk_cuts("ab Ⅻ cd ef", 2) == [7]
     pieces = seg_mod._chunked([(text, False), ("<|User|>", True)], n)
     assert "".join(p for p, _ in pieces) == text + "<|User|>"
     assert pieces[-1] == ("<|User|>", True)
