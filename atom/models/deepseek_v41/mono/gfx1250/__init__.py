@@ -16,6 +16,7 @@ from atom.models.deepseek_v41.mono.gfx1250.config import config_refusal
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.mono.runtime import prebuilt_co
 from atom.mono.runtime.consensus import MonoUnsupported, tp_uniform_local_validation
+from atom.plugin.prepare import is_sglang, is_vllm
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -63,6 +64,11 @@ def single_step_planned(atom_config, drafter=None) -> bool:
     if not enabled():
         return False
     why = refusal(atom_config, drafter) or host_refusal()
+    if is_vllm() or is_sglang():
+        # refused with every rank (``common_refusals``), and a plugin's host need
+        # not have set up the TP group the agreement below runs over
+        logger.info("V4.1 single-launch step off: %s", why)
+        return False
     from aiter.dist.parallel_state import get_tp_group
 
     group = get_tp_group()
