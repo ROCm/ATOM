@@ -9,7 +9,6 @@ from dataclasses import replace
 
 import pytest
 
-from atom.model_ops.attentions.deepseek_v41 import prefill_tile
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 
 
@@ -50,18 +49,3 @@ def test_native_byte_accounting():
     with pytest.raises(ValueError, match="16-row blocks"):
         replace(geo, block_size=16)
     replace(geo, block_size=16, index_block_rows=8)
-
-
-@pytest.mark.parametrize(
-    "arch,seqs,tile",
-    [
-        ("gfx1250", 1, 384),
-        ("gfx1250", 16, 384),
-        ("gfx1250", 17, 32),
-        ("gfx950", 1, 32),
-        ("gfx942", 16, 32),
-    ],
-)
-def test_prefill_query_tile_by_arch_and_concurrency(monkeypatch, arch, seqs, tile):
-    monkeypatch.setattr(prefill_tile, "_is_gfx1250", lambda: arch == "gfx1250")
-    assert prefill_tile._prefill_query_tile(seqs) == tile

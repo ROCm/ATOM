@@ -25,6 +25,7 @@ from atom.model_ops.attentions.backends import (
 from atom.model_ops.attentions.deepseek_v4_attn import (
     DeepseekV4AttentionMetadataBuilder,
 )
+from atom.model_ops.attentions.deepseek_v41.prefill_tile import _prefill_query_tile
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_pool, state_pool
 from atom.model_ops.deepseek_v41.score_workspace import ScoreWorkspace
 from atom.model_ops.engram.device.hashing import (
@@ -881,6 +882,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             query_prefix_ready=True,
         )
         step.request_resumes = resumes
+        if not step.decode:
+            step.query_tile = _prefill_query_tile(running_bs)
         ubatch_slices = ubatch_slices or ()
         ubatch_groups = tuple(
             f"ub{i}_prefill_metadata" for i in range(len(ubatch_slices))
@@ -1035,6 +1038,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             group.publish()
         tail.request_floors = tail.request_positions.astype(np.int32)
         tail.request_cached_until = np.zeros(len(spans), np.int32)
+        # The tile the whole step took: the tail's last layer queries one row a
+        # request of ``running_bs``, not of the finishing requests alone.
+        tail.query_tile = step.query_tile
         # This tail runs prefill attention, but bypasses cache.begin_step().
         # Bind the same reserved source before eager execution or graph capture.
         cache._reserve_prefill_window(tail)
@@ -1300,6 +1306,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if cache.workspace is not None:
             step.tile_workspace = cache.workspace.tile_slice(ts)
+        step.query_tile = parent.query_tile
         step.prefill_window_staging = self._ubatch_prefill_window_staging[ubatch_idx]
         step.plans = make_compress_plans(
             np.asarray([span.length for span in spans], dtype=np.int32),
