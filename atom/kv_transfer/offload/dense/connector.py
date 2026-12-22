@@ -406,6 +406,19 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         mask[:skip] = False
 
         tok_tensor = tokens_to_tensor(toks)
+        store_ms = self._fenced_store(req, producer_event, tok_tensor, mask=mask)
+        self._log_save_profile(req, len(toks), skip, store_ms, t_total0)
+        self._record_store_terminal(req, True)
+
+    def _fenced_store(
+        self, req: LMCacheReqMeta, producer_event, *chunks, **placement
+    ) -> float:
+        """Run LMCache's ``store`` on ``req``'s source blocks behind its
+        producer fence; the wall milliseconds it took, the fence wait included.
+
+        ``chunks`` and ``placement`` are ``store``'s own arguments naming the
+        chunks to store: a token tensor and its skip ``mask`` on the token path.
+        """
         t_store0 = time.perf_counter()
         # Wait on the producing stream before this thread reads KV; the same
         # event is still handed to store() below.
@@ -424,48 +437,54 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         # in the transfer stats reports whether the connector actually saw the
         # event.
         store_kwargs = {
-            "mask": mask,
+            **placement,
             "block_ids": req.block_ids,
             "req_id": str(req.req_id),
             "producer_event": producer_event,
             **salt_kwargs(req.cache_salt),
         }
         with source_context:
-            self._engine.store(tok_tensor, **store_kwargs)
-        store_ms = (time.perf_counter() - t_store0) * 1000
+            self._engine.store(*chunks, **store_kwargs)
+        return (time.perf_counter() - t_store0) * 1000
+
+    def _log_save_profile(
+        self, req: LMCacheReqMeta, toks: int, skip: int, store_ms: float, t_total0
+    ) -> None:
+        """A save's ``[OFFLOAD-SAVE-PROF]`` line (``OFFLOAD_PROFILE``): ``toks``
+        the prefix length the save reaches, ``skip`` where it starts."""
+        if not self._profile_enabled():
+            return
         transfer_stats = self._last_gpu_connector_transfer_stats()
         total_ms = (time.perf_counter() - t_total0) * 1000
-        if self._profile_enabled():
-            logger.info(
-                "[OFFLOAD-SAVE-PROF] rank=%s req=%s toks=%d skip=%d "
-                "chunks=%d groups=%d max_chunk_bytes=%d max_group_bytes=%d "
-                "gpu_staging_chunk_bytes=%d "
-                "gpu_staging_buffer_chunks=%d gpu_staging_buffer_bytes=%d "
-                "total_bytes=%d producer_fenced=%d pack_ms=%.2f copy_ms=%.2f "
-                "sync_ms=%.2f transfer_ms=%.2f effective_gbps=%.2f "
-                "store_ms=%.2f total_ms=%.2f",
-                getattr(self, "_rank", "?"),
-                req.req_id,
-                len(toks),
-                skip,
-                int(transfer_stats.get("chunks", 0)),
-                int(transfer_stats.get("groups", 0)),
-                int(transfer_stats.get("max_chunk_bytes", 0)),
-                int(transfer_stats.get("max_group_bytes", 0)),
-                int(transfer_stats.get("gpu_staging_chunk_bytes", 0)),
-                int(transfer_stats.get("gpu_staging_buffer_chunks", 0)),
-                int(transfer_stats.get("gpu_staging_buffer_bytes", 0)),
-                int(transfer_stats.get("total_bytes", 0)),
-                int(transfer_stats.get("producer_fenced", 0)),
-                float(transfer_stats.get("pack_ms", 0.0)),
-                float(transfer_stats.get("copy_ms", 0.0)),
-                float(transfer_stats.get("sync_ms", 0.0)),
-                float(transfer_stats.get("transfer_ms", 0.0)),
-                float(transfer_stats.get("effective_gbps", 0.0)),
-                store_ms,
-                total_ms,
-            )
-        self._record_store_terminal(req, True)
+        logger.info(
+            "[OFFLOAD-SAVE-PROF] rank=%s req=%s toks=%d skip=%d "
+            "chunks=%d groups=%d max_chunk_bytes=%d max_group_bytes=%d "
+            "gpu_staging_chunk_bytes=%d "
+            "gpu_staging_buffer_chunks=%d gpu_staging_buffer_bytes=%d "
+            "total_bytes=%d producer_fenced=%d pack_ms=%.2f copy_ms=%.2f "
+            "sync_ms=%.2f transfer_ms=%.2f effective_gbps=%.2f "
+            "store_ms=%.2f total_ms=%.2f",
+            getattr(self, "_rank", "?"),
+            req.req_id,
+            toks,
+            skip,
+            int(transfer_stats.get("chunks", 0)),
+            int(transfer_stats.get("groups", 0)),
+            int(transfer_stats.get("max_chunk_bytes", 0)),
+            int(transfer_stats.get("max_group_bytes", 0)),
+            int(transfer_stats.get("gpu_staging_chunk_bytes", 0)),
+            int(transfer_stats.get("gpu_staging_buffer_chunks", 0)),
+            int(transfer_stats.get("gpu_staging_buffer_bytes", 0)),
+            int(transfer_stats.get("total_bytes", 0)),
+            int(transfer_stats.get("producer_fenced", 0)),
+            float(transfer_stats.get("pack_ms", 0.0)),
+            float(transfer_stats.get("copy_ms", 0.0)),
+            float(transfer_stats.get("sync_ms", 0.0)),
+            float(transfer_stats.get("transfer_ms", 0.0)),
+            float(transfer_stats.get("effective_gbps", 0.0)),
+            store_ms,
+            total_ms,
+        )
 
     # get_finished / get_finished_recv_blocks inherited from OffloadWorkerMixin
     # (finished_recving wakes loaded reqs, failed_recving -> recompute,

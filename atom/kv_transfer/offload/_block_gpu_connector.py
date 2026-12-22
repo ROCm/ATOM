@@ -928,6 +928,7 @@ class BlockGPUConnector:
         ends: list[int],
         *,
         producer_event=None,
+        range_base: int = 0,
         **kwargs,
     ) -> None:
         """Pack ATOM KV blocks tail-to-head into LMCache MemoryObjs.
@@ -938,7 +939,17 @@ class BlockGPUConnector:
         producer without host-synchronizing. It is keyword-only so a wrapper
         that passes extra positionals cannot bind one to it. ``stats``
         reports ``producer_fenced=1`` when the dependency was enqueued.
+
+        ``range_base`` is the prompt position ``starts`` / ``ends`` count from,
+        forwarded by LMCache the same way. Its token-keyed ``store`` hands over
+        prompt positions, so a token save leaves it 0. Its hash-keyed ``store``
+        numbers the chunks it was handed from 0 wherever they sit in the
+        prompt, so that save's caller passes their first token here: the block
+        table and the source-safe reports are indexed by prompt position.
         """
+        if range_base:
+            starts = [range_base + start for start in starts]
+            ends = [range_base + end for end in ends]
         with self._capture_transfer_stats() as stats:
             prepared = self._prepare_transfer(
                 memory_objs, starts, ends, tail_to_head=True, **kwargs
