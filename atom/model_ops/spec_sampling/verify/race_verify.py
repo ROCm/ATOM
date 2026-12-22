@@ -517,7 +517,9 @@ def _race_decide(
 def race_verify_fixup(
     out: torch.Tensor,  # (batch_size, num_steps + 1) int32, the chain's
     verify_outcome: torch.Tensor,  # (3, batch_size) int32, the chain's
-    logits: torch.Tensor,  # (num_tokens, 1, vocab_size) as the TP head gathers them
+    # (num_tokens, 1, vocab_size) as the TP head gathers them, or the peer
+    # verify's PeerShardLogits (the race reads its local shard)
+    logits: torch.Tensor | PeerShardLogits,
     target_index: torch.Tensor,  # (batch_size * num_steps,) int64: target logits rows
     bonus_index: torch.Tensor,  # (batch_size,) int64: each request's bonus logits row
     renorm,  # RenormedProbs tensors of the verify's scratch
