@@ -10,8 +10,10 @@ re-asked shorter prefixes, reused request ids and threads asking together."""
 import random
 import threading
 from array import array
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
+import msgspec
 import pytest
 
 from atom.kv_transfer.offload.mp import token_shipping
@@ -130,29 +132,37 @@ def test_threads_asking_together_get_the_same_prefix():
         assert got[e] == tuple(range(e))
 
 
-def test_lmcache_keys_and_encoded_bytes_are_identical():
-    custom_types = pytest.importorskip("lmcache.v1.multiprocess.custom_types")
-    key_cls = getattr(custom_types, "IPCCacheServerKey", None)
-    if "token_ids" not in getattr(key_cls, "__dataclass_fields__", ()):
-        pytest.skip("this LMCache packs a key's tokens (no tuple of ints)")
-    enc = custom_types.get_customized_encoder(key_cls)
+@dataclass(order=True, frozen=True)
+class _TupleKey:
+    """LMCache's `IPCCacheServerKey` while it held the tokens as a tuple of ints:
+    a frozen dataclass whose tokens and range are its identity."""
+
+    model_name: str
+    world_size: int
+    worker_id: int
+    token_ids: tuple
+    start: int
+    end: int
+    request_id: str = field(compare=False)
+
+
+def test_keys_and_encoded_bytes_are_identical():
+    """No LMCache needed: the key is built as `AtomMPWorkerAdapter._create_key`
+    builds it (`tuple(spec.token_ids)`) and encoded with msgspec's msgpack
+    encoder, which LMCache's `get_customized_encoder` wraps. The bare tuple and
+    list encode alike too: one msgpack array of the same ints."""
+    enc = msgspec.msgpack.Encoder()
     seq = _seq(40_000, seed=3)
     shipper, worker = TokenShipper(), WorkerTokens()
     for end, (req,) in _ship(shipper, [worker], seq, [1024, 8192, 8192, 40_000]):
+        listed, keyed = token_list(req.token_ids), key_tokens(req.token_ids)
+        assert isinstance(keyed, tuple)
+        assert enc.encode(listed) == enc.encode(keyed)
 
-        def key(tokens, end=end):  # as AtomMPWorkerAdapter._create_key builds it
-            return key_cls(
-                model_name="kimi",
-                world_size=8,
-                num_kv_readers=1,
-                worker_id=3,
-                token_ids=tuple(tokens),
-                start=end - 1024,
-                end=end,
-                request_id="r",
-            )
+        def key(tokens, end=end):
+            return _TupleKey("kimi", 8, 3, tuple(tokens), end - 1024, end, "r")
 
-        old, new = key(token_list(req.token_ids)), key(key_tokens(req.token_ids))
+        old, new = key(listed), key(keyed)
         assert old == new and hash(old) == hash(new)
         assert enc.encode(old) == enc.encode(new)
 
