@@ -119,6 +119,7 @@ Defaults are the CLI defaults.
 | | `full` | The session's rank has no room: the least-loaded rank with room. | |
 | | `overflow` | No other rank has room: a bound session stays on its rank; a new session, or a request without one, goes to the least-loaded healthy rank. | |
 | | `no_session` | No session header: the least-loaded rank with room. | |
+| | `moved`, `cold` | `--dp-session-cache-model`: the cost placement put the session on another rank than its bound one, which held a warm (`moved`) or cold (`cold`) prefix of the prompt. | ratio (modelled cached share) |
 | `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless the stores the worker reads were asked and none answered |
 | | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |
 | | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |
