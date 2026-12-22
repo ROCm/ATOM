@@ -2336,6 +2336,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overriding the detected node, e.g. ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A
     # single value applies to every GPU; an index past the list takes its last.
     "ATOM_NUMA_NODE": lambda: os.getenv("ATOM_NUMA_NODE", ""),
+    # Torch intra-op threads of each model-runner worker (`torch.set_num_threads`,
+    # `numa_utils.cap_worker_threads`). "" or 0 leaves the count to the cap (4
+    # when the deployment runs more than one worker, unless OMP_NUM_THREADS /
+    # MKL_NUM_THREADS set one); a positive integer wins over both. Not a
+    # positive integer: logged and ignored.
+    "ATOM_WORKER_TORCH_THREADS": lambda: os.getenv(
+        "ATOM_WORKER_TORCH_THREADS", ""
+    ).strip(),
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.

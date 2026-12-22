@@ -5,6 +5,7 @@
 on 4 intra-op threads unless the launcher set a thread count, and never on
 more threads than torch already gives it."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +38,7 @@ def threads(monkeypatch):
     )
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
+    monkeypatch.delenv("ATOM_WORKER_TORCH_THREADS", raising=False)
     return state
 
 
@@ -86,6 +88,70 @@ def test_fewer_threads_are_not_raised(threads):
     threads["n"] = 2
     numa_utils.cap_worker_threads(_config(tp=8))
     assert threads["n"] == 2
+
+
+# -- ATOM_WORKER_TORCH_THREADS: the workers' own count --
+
+
+@pytest.mark.parametrize(
+    ("config", "value", "expected"),
+    [
+        pytest.param(_config(tp=8), "8", 8, id="above the cap"),
+        pytest.param(_config(pp=2), "1", 1, id="below the cap (PP2, the P layout)"),
+        pytest.param(_config(), "2", 2, id="a lone worker"),
+        pytest.param(_config(), " 3 ", 3, id="stripped"),
+    ],
+)
+def test_the_worker_count_sets_torch_threads(
+    threads, monkeypatch, config, value, expected
+):
+    monkeypatch.setenv("ATOM_WORKER_TORCH_THREADS", value)
+    numa_utils.cap_worker_threads(config)
+    assert threads["n"] == expected
+
+
+@pytest.mark.parametrize("name", ["OMP_NUM_THREADS", "MKL_NUM_THREADS"])
+def test_the_worker_count_wins_over_a_launcher_count(threads, monkeypatch, name):
+    """OMP_NUM_THREADS reaches every process of the server; the worker count
+    reaches the model runners only, so it is the more specific of the two."""
+    monkeypatch.setenv(name, "16")
+    monkeypatch.setenv("ATOM_WORKER_TORCH_THREADS", "2")
+    numa_utils.cap_worker_threads(_config(tp=8))
+    assert threads["n"] == 2
+
+
+@pytest.mark.parametrize("value", ["", "0"])
+def test_an_unset_worker_count_leaves_it_to_the_cap(threads, monkeypatch, value):
+    monkeypatch.setenv("ATOM_WORKER_TORCH_THREADS", value)
+    numa_utils.cap_worker_threads(_config(tp=8))
+    assert threads["n"] == 4
+    threads["n"] = 118
+    numa_utils.cap_worker_threads(_config())
+    assert threads["n"] == 118
+
+
+@pytest.mark.parametrize("value", ["-2", "abc", "1.5", "00"])
+def test_a_bad_worker_count_is_logged_and_the_cap_applies(
+    threads, monkeypatch, caplog, value
+):
+    monkeypatch.setenv("ATOM_WORKER_TORCH_THREADS", value)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        numa_utils.cap_worker_threads(_config(tp=8))
+    assert threads["n"] == 4
+    assert "ATOM_WORKER_TORCH_THREADS" in caplog.text
+
+
+def test_the_worker_count_reaches_real_torch(monkeypatch):
+    """Unpatched torch: the count is what `torch.get_num_threads` reads back."""
+    import torch
+
+    before = torch.get_num_threads()
+    monkeypatch.setenv("ATOM_WORKER_TORCH_THREADS", "1")
+    try:
+        numa_utils.cap_worker_threads(_config())
+        assert torch.get_num_threads() == 1
+    finally:
+        torch.set_num_threads(before)
 
 
 def test_worker_start_caps_its_threads(monkeypatch):

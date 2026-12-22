@@ -17,7 +17,7 @@ Public entry points: :func:`numa_bind_to_node` and :func:`cap_worker_threads`,
 called once at worker start. The binding's knobs live in :mod:`atom.utils.envs`
 (``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``). The thread cap runs whether or not
 the worker is bound; the launcher's ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS``
-override it.
+override it, and ``ATOM_WORKER_TORCH_THREADS`` overrides both.
 """
 
 import ctypes
@@ -174,6 +174,26 @@ def _positive_int(value: str | None) -> bool:
     return m is not None and int(m.group(1)) > 0
 
 
+def _worker_torch_threads() -> int | None:
+    """``ATOM_WORKER_TORCH_THREADS`` as a thread count; None when it is unset,
+    empty or 0. A value that is not a positive integer is logged and ignored
+    (None), as the fork that introduced it did."""
+    raw = envs.ATOM_WORKER_TORCH_THREADS
+    if not raw or raw == "0":
+        return None
+    try:
+        count = int(raw)
+    except ValueError:
+        count = 0
+    if count < 1:
+        logger.warning(
+            f"ATOM_WORKER_TORCH_THREADS={raw!r} is not a positive integer; "
+            "ignored, the worker thread cap applies"
+        )
+        return None
+    return count
+
+
 def cap_worker_threads(config) -> None:
     """Cap this worker's ATen intra-op threads at ``WORKER_INTRA_OP_THREADS``
     when the deployment runs more than one GPU worker (TP x PCP x PP x DP, x2
@@ -188,7 +208,21 @@ def cap_worker_threads(config) -> None:
     the GPU included). A count the launcher set wins; an empty or invalid one,
     which OpenMP ignores, does not; a worker torch already runs on fewer threads
     keeps them. A thread keeps the team of its first ATen call, so this runs
-    before the worker makes one."""
+    before the worker makes one.
+
+    ``ATOM_WORKER_TORCH_THREADS`` (a positive integer) is the model runners'
+    own count: it wins over the cap and over ``OMP_NUM_THREADS`` /
+    ``MKL_NUM_THREADS``, which reach every process of the server, and it may
+    raise the count as well as lower it."""
+    override = _worker_torch_threads()
+    if override is not None:
+        threads = torch.get_num_threads()
+        torch.set_num_threads(override)
+        logger.info(
+            f"worker intra-op threads {threads} -> {override} "
+            "(ATOM_WORKER_TORCH_THREADS)"
+        )
+        return
     ranks = (
         config.tp_world_size
         * config.pcp_group_size
