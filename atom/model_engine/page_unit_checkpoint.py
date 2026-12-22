@@ -1151,7 +1151,7 @@ class PagedStateCheckpointCoordinator:
     #
     #   `reserve_midstep`  before the forward, borrow a scratch slot per
     #                      position. The runner copies the interior state in.
-    #   `publish_midstep`  after it, queue `(hash, scratch, seq, anchor)` for storing.
+    #   `publish_midstep`  after it, queue `(hash, scratch, seq)` for storing.
     #   `take_checkpoint_ops`
     #                      while building the next batch, `begin_store` each
     #                      queued scratch, exactly as `checkpoint`'s pending
@@ -1188,8 +1188,8 @@ class PagedStateCheckpointCoordinator:
         # reserves nothing.
         self._scratch = None
         self._max_ops_per_batch = 0
-        # Published `(hash, scratch slot, seq or None, is its prompt-end anchor)`
-        # not yet begun, oldest first.
+        # Published `(hash, scratch slot, seq or None)` not yet begun, oldest
+        # first; the seq only for a store policy (`ATOM_SCHED_DROP_SUPERSEDED_CKPT`).
         self._scratch_queued: list[tuple] = []
         # Scratch slots whose store rides the batch built last pass.
         self._scratch_issued: list[int] = []
@@ -1293,13 +1293,13 @@ class PagedStateCheckpointCoordinator:
         `take_checkpoint_ops` and READY one batch after that, the same two
         steps `checkpoint`'s boundaries take.
         """
+        policy = self.store.policy if seq is not None else None
         for slot, pos, h in reservations:
-            anchor = seq is not None and pos == seq.midstep_anchor_pos
-            self._scratch_queued.append((h, slot, seq, anchor))
+            self._scratch_queued.append((h, slot, seq if policy else None))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
-            if anchor and self.store.policy is not None:
-                self.store.policy.note_anchor(seq, h)
+            if policy is not None:
+                policy.on_queued(seq, h, pos)
 
     def cancel_midstep(self, reservations: list[tuple]) -> None:
         """Hand back scratch slots whose forward never ran."""
@@ -1309,7 +1309,7 @@ class PagedStateCheckpointCoordinator:
     def _take_scratch_stores(self, budget: int) -> None:
         """Begin queued scratch stores, at most `budget` of them."""
         queued, self._scratch_queued = self._scratch_queued, []
-        for i, (h, slot, seq, anchor) in enumerate(queued):
+        for i, (h, slot, seq) in enumerate(queued):
             if budget <= 0:
                 self._scratch_queued = queued[i:]
                 return
@@ -1327,8 +1327,8 @@ class PagedStateCheckpointCoordinator:
             self._scratch_issued.append(slot)
             self.checkpoints_kept += 1
             budget -= 1
-            if seq is not None and self.store.policy is not None:
-                self.store.policy.on_store_begun(seq, h, anchor)
+            if seq is not None:
+                self.store.policy.on_store_begun(seq, h)
 
     def resumable_hit(
         self,
@@ -1406,12 +1406,19 @@ class PagedStateCheckpointCoordinator:
         the bytes allow: the newer boundary is the one the slot actually holds,
         so it wins and the older is dropped rather than mis-stored.
         """
-        del boundary_blocks
         if self.applies(seq) and seq.state_slot >= 0:
             self._supersede(id(seq))
             self._pending[(id(seq), h)] = (seq, h, step, seq.num_forwards)
+            self._note_queued(seq, h, boundary_blocks)
 
-    def checkpoint_when_scheduled(self, seq: Sequence, h: int) -> None:
+    def _note_queued(self, seq: Sequence, h: int, boundary_blocks: int) -> None:
+        policy = self.store.policy
+        if policy is not None:
+            policy.on_queued(seq, h, boundary_blocks * policy.block_size)
+
+    def checkpoint_when_scheduled(
+        self, seq: Sequence, h: int, boundary_blocks: int = 0
+    ) -> None:
         """File a boundary whose forward is in the batch being built.
 
         That batch's own drain must not take it: its copy runs before the
@@ -1424,6 +1431,7 @@ class PagedStateCheckpointCoordinator:
         """
         if self.applies(seq) and seq.state_slot >= 0:
             self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1)
+            self._note_queued(seq, h, boundary_blocks)
 
     def _supersede(self, seq_id: int) -> None:
         """Drop this seq's earlier pending boundaries; the slot has moved on.
@@ -1518,7 +1526,7 @@ class PagedStateCheckpointCoordinator:
                 self.checkpoints_dropped += 1
                 continue
             if self.store.policy is not None:
-                self.store.policy.on_boundary_store_begun(seq, h)
+                self.store.policy.on_store_begun(seq, h)
             if build:
                 scratch = self._scratch.pop()
                 self._scratch_issued.append(scratch)
