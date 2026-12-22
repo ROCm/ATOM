@@ -66,7 +66,11 @@ from atom.model_ops.spec_sampling.verify.renorm import (
 )
 from atom.mono.device import target
 from atom.mono.runtime.abi import KernelAbi
-from atom.mono.runtime.code_objects import kernel_names, launcher_refusal
+from atom.mono.runtime.code_objects import (
+    kernel_names,
+    launcher_refusal,
+    launcher_resources,
+)
 
 #: A deployment's LM head logits: the verify takes bf16 alone.
 LOGIT_FORMAT = logit_format(torch.bfloat16)
@@ -144,10 +148,10 @@ def _chain_builds(*filters):
 
 
 def _plane_builds(markov_rank):
-    """The Markov planes' launchers of a drafter of ``markov_rank``."""
+    """The Markov planes' launchers and CTA widths for this Markov rank."""
     for num_waves in planes._fitting_wave_counts(markov_rank, ROW_LAYOUT, LOGIT_FORMAT):
         for has_run_maxima in (False, True):
-            yield planes._build(
+            launcher = planes._build(
                 markov_rank,
                 False,
                 ROW_LAYOUT,
@@ -157,6 +161,30 @@ def _plane_builds(markov_rank):
                 num_waves,
                 has_run_maxima,
             )
+            yield launcher, num_waves
+
+
+def _check_plane_staging(launcher, arch, markov_rank, num_waves):
+    """Check the compiled LDS allocation for the staged and direct epilogues."""
+    embedding_words, base_words = planes._buffer_words(
+        markov_rank, ROW_LAYOUT, LOGIT_FORMAT, num_waves
+    )
+    wave_words = 2 * num_waves * target.wave_size()
+    input_buffers = (
+        max(2 * embedding_words, 1),
+        2 * base_words,
+        wave_words,
+        wave_words if embedding_words else 1,
+    )
+    input_bytes = sum(16 * ((words + 3) // 4) for words in input_buffers)
+    (resources,) = launcher_resources(launcher)
+    if arch == "gfx1250" and num_waves == planes.max_cta_waves(markov_rank):
+        # Two groups of staged rows, four bytes per word. The expectation
+        # is independent of _staged, so disabling the route fails here.
+        assert resources["lds"] == input_bytes + 8 * planes._stage_words(num_waves)
+    else:
+        # The direct build can keep an aligned slot for the unused field.
+        assert resources["lds"] <= input_bytes + 16
 
 
 def _fused_builds(vocab_size):
@@ -231,10 +259,15 @@ def _compile_group(arch, name, *args):
     """This process's builds (``BUILDS[name](*args)``) for the target
     ``arch``, each compiled and held to the build gate; a line a build."""
     assert target.arch() == arch, (target.arch(), arch)
+    builds = BUILDS[name](*args)
+    if name != "planes":
+        builds = ((launcher, None) for launcher in builds)
     count = 0
-    for launcher in BUILDS[name](*args):
+    for launcher, num_waves in builds:
         refusal = launcher_refusal(launcher, KernelAbi.of_launcher(launcher))
         assert refusal is None, (kernel_names(launcher), refusal)
+        if num_waves is not None:
+            _check_plane_staging(launcher, arch, args[0], num_waves)
         print("BUILT " + ",".join(kernel_names(launcher)), flush=True)
         count += 1
     assert count, (name, args)

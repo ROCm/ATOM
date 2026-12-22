@@ -16,9 +16,9 @@ operands fit (`max_cta_waves`) -- a narrower CTA where the tiles are too few
 to fill the CUs or a CTA's LDS does not hold the widest (`cta_grid`). A lane holds `LANE_IDS` ids of a token on either wave, and so
 the W2 rows' registers ``markov_rank / 2`` VGPRs. A group's ``W1[prev]`` rows
 (the MFMAs' B operand, every wave's), its base logits (the MFMAs'
-accumulators' first value; a token's CTA tiles one copy through the token's
-own resource, whatever the token stride, the tokens shared out over the
-waves as the W1 rows are) and its tokens' temperatures (the epilogue's exp2
+accumulators' first value; each wave copies its tokens' CTA tiles from
+their row addresses, with buffer resources for the descriptor-backed copies)
+and its tokens' temperatures (the epilogue's exp2
 scale, `sampling_request.exp2_scale`) land in LDS by async copies one group
 ahead, into the other of two buffers, as do the W1 rows' previous ids two
 groups ahead (the first group's by scalar loads). The kernel's arguments are
@@ -49,9 +49,10 @@ A build is a dtype each of the base logits (bf16, fp16 or fp32,
 of the tables' dtype, the base widened to fp32 exactly, so l is fp32 in every
 build and everything past the GEMV reads it alike. Tables of
 `TABLE_OFFSET_BYTES` or more are read from 64-bit bases
-(``tables_int64_base``), not at 32-bit offsets from the table's: a W1 row's
-copy and a tile's W2 rows through their own resources, a streamed group's
-``W1[prev]`` quads by each lane's global loads (`_b_quad`).
+(``tables_int64_base``), not at 32-bit offsets from the table's. The buffer
+paths use a resource per W1 row and per W2 tile. Whole contiguous resident W1
+rows on gfx1250 use raw global addresses. A streamed group's ``W1[prev]``
+quads use each lane's global loads (`_b_quad`).
 
 Lane group G (``lane // 16``) of a wave holds ids ``8 G ..`` + 7 and
 ``tile_ids() / 2 + 8 G ..`` + 7 of the tile for token ``lane % 16``
@@ -673,12 +674,11 @@ def _copy_w1(
 ):
     """This wave's ``W1[prev]`` rows of a group (``lane_prev_ids`` their ids,
     a token a lane, `_copy_prev_ids`) into the LDS rows ``embedding_buffer``
-    by async copies (`_w1_copies`), a word a lane, a loop over the rows (no
-    row's offsets held past its copy), each row's id read off its lane as the
-    copy's scalar offset; where the last copy runs past the row, or the rows
-    are strided, the table bounds the resource (``w1_rows`` rows); from
-    64-bit bases (``tables.tables_int64_base``) each row's own resource
-    bounds it."""
+    by async copies (`_w1_copies`), a word per lane. On gfx1250 a whole
+    contiguous row uses its 64-bit global address. Buffer copies use the
+    row id as a scalar offset, with a bounded table resource where the last
+    copy runs past the row or rows are strided. Buffer copies from 64-bit
+    bases use a separate resource for each row."""
     w1_rsrc = None
     whole = (
         tables.layout == "c"
@@ -1362,8 +1362,9 @@ def _epilogue(
     """The lane's logits of the group (``lane_logits``, `_lane_values`;
     ``lane_top`` their `_max_of_lane_values`): its plane words, its run
     maxima' word (`_run_max_word`; none where ``outputs``' ``run_max_keys`` is
-    None, at build time) and, the first lane group's lane, its tile's
-    statistics: `EPILOGUE_VMEM_STORES` stores, one more with the run maxima.
+    None, at build time) and its tile's statistics. The direct epilogue
+    issues `EPILOGUE_VMEM_STORES` global stores, plus one for run maxima
+    when enabled.
     ``fixed`` (build time): first NaN to -inf and, in the vocabulary's last
     tile, ids past it to -inf -- the rare path, taken where a lane's max is
     NaN or the tile ends in the vocabulary. ``staging`` (the group's stage's
