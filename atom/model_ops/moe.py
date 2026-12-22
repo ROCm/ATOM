@@ -579,7 +579,7 @@ def _select_logical(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The layer's routing over `num_routing_experts` logical experts,
     `num_fused_shared_experts` shared columns widened in."""
-    return FusedMoE.select_experts(
+    weights, ids = FusedMoE.select_experts(
         hidden_states=x,
         router_logits=router_logits,
         use_grouped_topk=layer.use_grouped_topk,
@@ -595,6 +595,12 @@ def _select_logical(
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
     )
+    if layer.finalize_route_weights is not None:
+        # Legacy shared experts and the EP sentinel occupy prefilled columns
+        # after the routed ones. They are not part of the model's gate.
+        routed = weights[:, : layer.top_k] if num_fused_shared_experts else weights
+        layer.finalize_route_weights(x, routed)
+    return weights, ids
 
 
 class FusedMoEMethodBase(QuantizeMethodBase):
@@ -3919,6 +3925,9 @@ class FusedMoE(torch.nn.Module):
 
     # Set in __init__ for a shared expert staged into its fused slot.
     shared_expert_staging: SharedExpertStaging | None = None
+    # Optional model hook on logical routes, before any gather or placement.
+    # Receives hidden states and a writable view of the selected, scaled weights.
+    finalize_route_weights: Callable[[torch.Tensor, torch.Tensor], None] | None = None
     # Set by a model that routes and places a step in one launch (V4.1's
     # `FusedRoute`): logits -> placed `(weights, ids)`, or None for a step it
     # does not take. Used where no gather comes between routing and placement.

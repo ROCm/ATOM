@@ -1126,6 +1126,15 @@ class DeepseekV2MLP(nn.Module):
         return x
 
 
+def _finalize_v3_route_weights(
+    hidden_states: torch.Tensor, weights: torch.Tensor
+) -> None:
+    # DeepSeek-V3 Gate returns weights.type_as(x) after normalization and
+    # scaling. Round at that point, retaining the FP32 buffer AITER consumes.
+    if hidden_states.dtype == torch.bfloat16:
+        weights.copy_(weights.to(torch.bfloat16))
+
+
 class DeepseekV2MoE(nn.Module):
     def __init__(
         self,
@@ -1191,6 +1200,18 @@ class DeepseekV2MoE(nn.Module):
             e_score_correction_bias=self.gate.e_score_correction_bias,
             config=config,
         )
+
+        # R1 uses V3 with dense MLA. Sparse V3.2 and other model families
+        # can also load through the V3 config class.
+        architectures = getattr(config, "architectures", None) or ()
+        if (
+            getattr(config, "model_type", None) == "deepseek_v3"
+            and "DeepseekV3ForCausalLM" in architectures
+            and getattr(config, "index_topk", None) is None
+            and config.topk_method == "noaux_tc"
+            and self.router_dtype is None
+        ):
+            self.experts.finalize_route_weights = _finalize_v3_route_weights
 
         # Dual-stream support: parallelize shared expert and routed expert
         # computation using a separate CUDA stream. Registered as a custom op
