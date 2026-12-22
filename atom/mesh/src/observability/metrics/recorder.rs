@@ -522,6 +522,11 @@ impl MeshMetrics {
         }
     }
 
+    /// A dp_session decision placed without the cache model: an instance is not trusted yet.
+    pub fn record_decode_cache_untrusted() {
+        counter!(names::DECODE_CACHE_UNTRUSTED_TOTAL).increment(1);
+    }
+
     pub fn record_decode_cache_reset(base_url: &str) {
         counter!(names::DECODE_CACHE_RESETS_TOTAL, "worker" => intern_string(base_url))
             .increment(1);

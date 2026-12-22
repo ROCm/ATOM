@@ -447,6 +447,7 @@ impl DecodeCacheModel {
         for &index in candidates {
             let (instance, rank) = self.instance(&workers[index])?;
             if self.trust_gate && !instance.trusted() {
+                MeshMetrics::record_decode_cache_untrusted();
                 return None;
             }
             held[index] = instance.held_tokens(rank, units, prompt_len, self.cfg.unit_tokens);

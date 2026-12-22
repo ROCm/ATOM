@@ -293,6 +293,7 @@ pub mod names {
         "mesh_decode_cache_predicted_tokens_total";
     pub const DECODE_CACHE_PROMPT_TOKENS_TOTAL: &str = "mesh_decode_cache_prompt_tokens_total";
     pub const DECODE_CACHE_RESETS_TOTAL: &str = "mesh_decode_cache_resets_total";
+    pub const DECODE_CACHE_UNTRUSTED_TOTAL: &str = "mesh_decode_cache_untrusted_total";
     pub const ROUTE_CACHE_TOKENS_TOTAL: &str = "mesh_route_cache_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_TOKENS_TOTAL: &str = "mesh_route_cache_estimate_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_ERROR_RATIO: &str = "mesh_route_cache_estimate_error_ratio";
@@ -569,6 +570,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::DECODE_CACHE_RESETS_TOTAL,
         kind: MetricKind::Counter,
         help: "dp_session cache model: decode ranks reset after claims over-committed them past their capacity, by worker",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::DECODE_CACHE_UNTRUSTED_TOTAL,
+        kind: MetricKind::Counter,
+        help: "dp_session cache model: decisions placed without the model, as a candidate decode instance is not trusted yet (a rank has not claimed its capacity)",
         status: MetricStatus::Active,
     },
     MetricSpec {
