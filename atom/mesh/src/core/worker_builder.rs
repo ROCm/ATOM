@@ -163,28 +163,7 @@ impl BasicWorkerBuilder {
 
         use tokio::sync::OnceCell;
 
-        let bootstrap_host = match url::Url::parse(&self.url) {
-            Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
-            Err(_) if !self.url.contains("://") => {
-                match url::Url::parse(&format!("http://{}", self.url)) {
-                    Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
-                    Err(_) => {
-                        tracing::warn!(
-                            "Failed to parse URL '{}', defaulting to localhost",
-                            self.url
-                        );
-                        "localhost".to_string()
-                    }
-                }
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "Failed to parse URL '{}', defaulting to localhost",
-                    self.url
-                );
-                "localhost".to_string()
-            }
-        };
+        let bootstrap_host = bootstrap_host(&self.url);
 
         let bootstrap_port = match self.worker_type {
             WorkerType::Prefill { bootstrap_port } => bootstrap_port,
@@ -236,6 +215,24 @@ impl BasicWorkerBuilder {
                 self.url.clone(),
             ),
             grpc_client,
+        }
+    }
+}
+
+/// The host a prefill's bootstrap server listens on: `url`'s host, `localhost` if none.
+fn bootstrap_host(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
+        Err(_) if !url.contains("://") => match url::Url::parse(&format!("http://{}", url)) {
+            Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
+            Err(_) => {
+                tracing::warn!("Failed to parse URL '{}', defaulting to localhost", url);
+                "localhost".to_string()
+            }
+        },
+        Err(_) => {
+            tracing::warn!("Failed to parse URL '{}', defaulting to localhost", url);
+            "localhost".to_string()
         }
     }
 }
@@ -427,7 +424,9 @@ impl DPAwareWorkerBuilder {
             builder = builder.chat_template(chat_template);
         }
 
-        let base_worker = builder.build();
+        let mut base_worker = builder.build();
+        // The worker URL's `@rank` would read as userinfo and the rank as the host.
+        base_worker.metadata.bootstrap_host = bootstrap_host(&self.base_url);
         DPAwareWorker::with_base_worker(base_worker, self.base_url, self.dp_rank, self.dp_size)
     }
 }
@@ -762,6 +761,14 @@ mod tests {
             let worker = DPAwareWorkerBuilder::new("http://host:8000", rank, 4).build();
             assert_eq!(worker.url(), format!("http://host:8000@{}", rank));
         }
+    }
+
+    #[test]
+    fn test_dp_aware_worker_bootstrap_host_is_the_base_urls_host() {
+        let worker = DPAwareWorkerBuilder::new("http://prefill-1:8000", 3, 4).build();
+        assert_eq!(worker.metadata().bootstrap_host, "prefill-1");
+        let worker = DPAwareWorkerBuilder::new("grpc://10.0.0.7:30000", 1, 2).build();
+        assert_eq!(worker.metadata().bootstrap_host, "10.0.0.7");
     }
 
     #[test]
