@@ -8,10 +8,9 @@ anchor once a deeper image on the same prompt chain is READY.
 hangs it on `PageUnitCheckpointStore.policy`; off, that is None and neither the
 store nor `PagedStateCheckpointCoordinator` does anything here. The coordinator
 calls `on_queued` when it queues a store and `on_store_begun` when it begins
-one; the store
-calls `on_ready`, `on_offload_settled`, `on_offload_reclaimed` and `on_release`
-at those points of a record's life. Releasing an image is the store's own
-`unindex`.
+one; the store calls `on_ready`, `on_offload_settled`, `on_offload_reclaimed`
+and `on_release` at those points of a record's life. Releasing an image is the
+store's own `unindex`.
 """
 
 from __future__ import annotations
