@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The host's view of the prebuilt step objects: the layout constants the host tables and buffers must agree on with them.
 
 The prebuilt objects (``prebuilt/``) carry the step kernels; the host builds the pointer tables, scratch and receive buffers

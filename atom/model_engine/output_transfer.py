@@ -100,7 +100,8 @@ class D2HQueue:
         if slot.host is not None:
             slot.source = source
             self._pending.append(slot)
-            return slot.copy_done
+            # no copy is enqueued: the mirror's own event is what the output waits on
+            return slot.host[1]
         producer = torch.cuda.current_stream() if ready is None else None
         with torch.cuda.stream(self.stream):
             if ready is None:

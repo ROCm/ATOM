@@ -172,11 +172,12 @@ def test_a_mirrored_slot_waits_on_its_ready_event_and_makes_no_copy(fake_cuda):
     queue = D2HQueue(16, fake_cuda.stream)
     host = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
     source, ready = _mirrored(host)
-    copy_done = queue.send(source)
+    done = queue.send(source)
     # no D2H: nothing was recorded or waited on the copy stream
     fake_cuda.stream.wait_stream.assert_not_called()
     assert not fake_cuda.events[0].record.called
-    assert copy_done is fake_cuda.events[0]
+    # what a writer of the source waits on is the mirror's own event
+    assert done is ready
     output = queue.receive()
     ready.synchronize.assert_called_once()
     assert not fake_cuda.events[0].synchronize.called

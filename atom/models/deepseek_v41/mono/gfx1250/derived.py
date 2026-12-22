@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Tensors a mono runner derives from the model's weights once, at bind time.
 
 Every such tensor (a relayout, a dtype copy, a gathered table) is made by ``Derived.derive``, which records the function

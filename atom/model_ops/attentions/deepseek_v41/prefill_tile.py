@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Query tile of the packed-cache prefill, chosen per call by its DSV4.1 callers."""
 
 from functools import lru_cache

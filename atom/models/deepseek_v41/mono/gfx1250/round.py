@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The single launch's decode round for V4.1's metadata builder (``model_hooks.DecodeRound``,
 ``DeepseekV41MetadataBuilder.use_decode_round``): the hi path's device round (``round.device_round``) on the steps the
 single launch certainly serves.

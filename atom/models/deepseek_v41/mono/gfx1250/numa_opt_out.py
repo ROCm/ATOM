@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """NUMA-balancing opt-out of the gfx1250 single-launch step's worker process.
 
 Called when the step is installed (``dispatch.install_single_step``), on the ModelRunner worker's main thread -- the
