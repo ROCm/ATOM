@@ -68,7 +68,7 @@ skipped after a failed prefill adds none.
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `full`, `rank_mapping` | A `dp_sticky` or `dp_session` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
 | `mesh_session_dispatch_total` | Counter, requests | `pool` | A `dp_sticky` or `dp_session` request with a session ID is sent; the denominator of the worker change rate. |
-| `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers send a request, after DP rank mapping (see [below](#dp-ranks)). |
+| `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers or the gRPC engine send a request, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
 | `mesh_route_cache_estimate_error_ratio` | Histogram, ratio -1 to 1 | `pool` | Same requests: (estimated - actual) / prompt tokens. |
@@ -256,7 +256,8 @@ gRPC routers do not.
 `mesh_selected_dp_rank_total` counts the requests the router sends, after it
 maps the selection to a DP rank. `worker` is the base URL, which ranks behind
 one endpoint share; `dp_rank` is `none` for workers without ranks. Uneven
-counts across ranks of one endpoint show rank skew.
+counts across ranks of one endpoint show rank skew. The gRPC engine counts each
+leg it sends too: a vLLM Mooncake decode leg on the rank late binding picked.
 
 ### Router estimate and engine-reported cached tokens
 
