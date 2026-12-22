@@ -841,7 +841,9 @@ def test_a_raising_scatter_fails_the_load_and_frees_its_lane(
     assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
 
 
-def test_a_mark_placed_during_the_get_scatters_nothing(k3_worker, cluster, monkeypatch):
+def test_a_mark_placed_during_the_get_scatters_nothing(
+    k3_worker, cluster, monkeypatch, caplog
+):
     worker, backend, store = k3_worker()
     _queue_on_forward_stream(worker, monkeypatch)
     codec = worker._state_tier.codec
@@ -854,7 +856,11 @@ def test_a_mark_placed_during_the_get_scatters_nothing(k3_worker, cluster, monke
         return codes
 
     store.batch_get_into = get_then_mark
-    assert not codec.get(1, 2)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not codec.get(1, 2)
+    # Said, with the worker's own reason.
+    assert "a state image load failed (store_distrusted" in caplog.text
+    assert worker._store_distrusted in caplog.text
     assert not getattr(codec._staged, "scattered", [])
     assert not backend.slots[2].any()
     assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES

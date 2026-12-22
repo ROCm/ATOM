@@ -315,9 +315,14 @@ class StoreStateCodec:
             self._on_unsettled_put(why)
 
     def _refused(self) -> bool:
+        return self._refusal() is not None
+
+    def _refusal(self) -> str | None:
+        """Why no load may run now (every load lane retired, or the worker's
+        load refusal: a taint mark, or no answer about one); None when it may."""
         if self._loads_exhausted():
-            return True
-        return self._load_refusal is not None and self._load_refusal() is not None
+            return "every load lane is retired"
+        return None if self._load_refusal is None else self._load_refusal()
 
     @staticmethod
     def _past(deadline, h: int, what: str) -> bool:
@@ -429,11 +434,12 @@ class StoreStateCodec:
             # The engine may have handed the slot to another request.
             self._free_lane(lane)
             return False
-        if self._refused():
+        refusal = self._refusal()
+        if refusal is not None:
             # A taint mark placed while the get ran: what it read may be
             # garbage, so none of it reaches the slot.
             self._free_lane(lane)
-            return self._load_failed("store_distrusted", "marked during the get", h)
+            return self._load_failed("store_distrusted", refusal, h)
         try:
             views = self._backend.state_entry_views(slot)
         except BaseException:
