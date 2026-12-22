@@ -322,6 +322,8 @@ def test_a_binding_cost_balance_is_cost_limit_not_token_budget():
 def test_a_pass_that_sets_every_waiter_aside_charges_its_gate(clock, monkeypatch):
     sched, registry = _sched()
     monkeypatch.setattr(sched.block_manager, "shared_prefix_pending", lambda seq: True)
+    # This branch lands a pending copy inside the pass when it can; hold it.
+    monkeypatch.setattr(sched, "_land_copy_in_pass", lambda seq: False)
     seq = _seq(8)
     sched.add(seq)
     sched.schedule()
@@ -362,6 +364,8 @@ def test_a_spent_bypass_names_a_prefix_waiters_reason(clock, monkeypatch):
     monkeypatch.setattr(
         sched.block_manager, "shared_prefix_pending", lambda seq: seq is pending
     )
+    # This branch lands a pending copy inside the pass when it can; hold it.
+    monkeypatch.setattr(sched, "_land_copy_in_pass", lambda seq: False)
     monkeypatch.setattr(sched, "_prefix_bypass_limit", lambda: 0)
     for seq in (unready, pending, blocked):
         sched.add(seq)
@@ -381,6 +385,8 @@ def test_a_stop_with_a_waiter_behind_it_wins_over_a_set_aside(clock, monkeypatch
     monkeypatch.setattr(
         sched.block_manager, "shared_prefix_pending", lambda seq: seq is pending
     )
+    # This branch lands a pending copy inside the pass when it can; hold it.
+    monkeypatch.setattr(sched, "_land_copy_in_pass", lambda seq: False)
     sched.add(pending)
     sched.add(refused)
     sched.schedule()

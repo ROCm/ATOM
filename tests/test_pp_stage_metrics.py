@@ -338,7 +338,7 @@ def _run_model(monkeypatch, *, first, last, ipc):
     monkeypatch.setattr(
         runner_module,
         "recv_intermediate_tensors",
-        lambda: seen.append("recv") or SimpleNamespace(tensors={}),
+        lambda **kwargs: seen.append("recv") or SimpleNamespace(tensors={}),
     )
     monkeypatch.setattr(
         runner_module, "commit_pp_send_work", lambda work: seen.append("commit")
@@ -346,7 +346,7 @@ def _run_model(monkeypatch, *, first, last, ipc):
     monkeypatch.setattr(
         runner_module,
         "async_send_intermediate_tensors",
-        lambda out, owned: seen.append("send") or "work",
+        lambda out, owned=None: seen.append("send") or "work",
     )
 
     def model(*args, **kw):

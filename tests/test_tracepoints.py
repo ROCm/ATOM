@@ -347,6 +347,9 @@ def test_pp_head_notes_a_batch_before_its_first_send():
 
 def test_pp_stage_notes_each_forward_it_runs(notes):
     stage = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    from atom.metrics.pp_stage import PPLoopMetrics
+
+    stage.pp_loop_metrics = PPLoopMetrics(1)
     stage.is_last = False
     stage.kv_transfer_enabled = False
     stage.scheduler = MagicMock(kv_connector=None)

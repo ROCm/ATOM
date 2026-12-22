@@ -678,6 +678,7 @@ def test_downstream_pool_progress_requires_a_confirmed_owner_event(recorded):
     from atom.distributed.pp_transport import PPPoolProgress
 
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    proc.pp_loop_metrics = PPLoopMetrics(1)
     proc.kv_transfer_enabled = False
     proc.scheduler = MagicMock()
     proc.utility_handler = MagicMock()
