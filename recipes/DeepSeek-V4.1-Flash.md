@@ -365,6 +365,8 @@ DSpark proposer of a served step
   A device that cannot run an object (its ISA or wave width, fewer than its
   256 workgroups resident, a CU mask) takes the native path too.
   Anything else is refused at load (`V4.1 single-launch step off: <why>`).
+- **LM head.** The target's BF16 LM head is quantized to MXFP8 at load; the
+  native path and the draft head keep BF16.
 - **Memory.** The kernel reads the routed experts in place, as the
   production MoE keeps them (no second copy). Its own buffers a rank: scratch
   of ~324 MB (309 MiB) at TP4 for 96 rows (a 512K index bound; the 145 MiB
