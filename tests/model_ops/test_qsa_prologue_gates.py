@@ -56,6 +56,8 @@ def qa(modules, monkeypatch):
     monkeypatch.setattr(qa, "get_rope", _get_rope)
     monkeypatch.setattr(qa, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(qa, "qsa_cache_formats", lambda config: ("fp8", "bf16"))
+    # The arch every measurement of the fused launches is from.
+    monkeypatch.setattr(modules.qsa, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(
         modules.linear,
         "get_tp_group",
@@ -159,6 +161,21 @@ def test_plain_rope_keeps_the_separate_kernels(modules, qa, monkeypatch):
     monkeypatch.setenv("ATOM_QSA_GQA_PROLOGUE", "1")
     monkeypatch.setenv("ATOM_QSA_INDEXER_NORM_ROPE", "1")
     layer = _layer(qa, rope_parameters={"partial_rotary_factor": 0.5})
+    assert layer.indexer.fused_norm_rope is False
+    args, scales = _caches(modules, "fp8")
+    layer.bind_caches(*args, **scales)
+    assert layer.fused_gqa_prologue is False
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx942"])
+def test_other_archs_keep_the_separate_kernels(modules, qa, monkeypatch, arch):
+    """Both switches default on, but the fused launches are tested and
+    measured on gfx950 only: elsewhere an FP8 decode step and the indexer
+    keep the separate kernels."""
+    monkeypatch.setenv("ATOM_QSA_GQA_PROLOGUE", "1")
+    monkeypatch.setenv("ATOM_QSA_INDEXER_NORM_ROPE", "1")
+    monkeypatch.setattr(modules.qsa, "get_gfx_runtime", lambda: arch)
+    layer = _layer(qa)
     assert layer.indexer.fused_norm_rope is False
     args, scales = _caches(modules, "fp8")
     layer.bind_caches(*args, **scales)

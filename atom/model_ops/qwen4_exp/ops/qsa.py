@@ -939,10 +939,20 @@ def qsa_norm_rope(
     return None if store else dst
 
 
+def qsa_prologue_arch_supported() -> bool:
+    """Whether this GPU takes the fused prologues (`qsa_norm_rope`,
+    `qsa_gqa_prologue_fp8`): gfx950, the arch they are tested and measured
+    on. Elsewhere (gfx1250's QSA ops among them) the separate kernels run,
+    whatever the switches say."""
+    return get_gfx_runtime() == "gfx950"
+
+
 def qsa_norm_rope_supported(rotary_emb) -> bool:
-    """Whether `qsa_norm_rope` serves this RoPE: NeoX-style interleaved mRoPE."""
+    """Whether `qsa_norm_rope` serves this RoPE on this GPU: NeoX-style
+    interleaved mRoPE, on gfx950 (`qsa_prologue_arch_supported`)."""
     return (
-        rotary_emb.is_neox_style
+        qsa_prologue_arch_supported()
+        and rotary_emb.is_neox_style
         and getattr(rotary_emb, "mrope_interleaved", False)
         and bool(getattr(rotary_emb, "mrope_section", None))
     )
@@ -950,9 +960,11 @@ def qsa_norm_rope_supported(rotary_emb) -> bool:
 
 def qsa_gqa_prologue_supported(rotary_emb, k_cache, k_scale, q_norm) -> bool:
     """Whether `qsa_gqa_prologue_fp8` serves this layer: an FP8 K/V cache
-    with row scales, NeoX-style interleaved mRoPE, and a weighted Q norm."""
+    with row scales, NeoX-style interleaved mRoPE, and a weighted Q norm, on
+    gfx950 (`qsa_prologue_arch_supported`)."""
     return (
-        k_scale is not None
+        qsa_prologue_arch_supported()
+        and k_scale is not None
         and _cache_format(k_cache, k_scale) == _FMT_FP8
         and rotary_emb.is_neox_style
         and getattr(rotary_emb, "mrope_interleaved", False)
