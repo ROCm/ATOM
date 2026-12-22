@@ -29,6 +29,7 @@ from atom.model_ops.spec_sampling.draft.race_sample import (
     RACE_ARCHS,
     race_custom_gather,
     race_enabled,
+    race_max_rows,
     race_work,
 )
 from atom.model_ops.spec_sampling.sparse_q_store import (
@@ -58,6 +59,11 @@ logger = logging.getLogger("atom")
 #: the headroom above the live set is what makes the expired entry usually a
 #: finished request rather than a running one.
 _Q_SLOT_OVERSUBSCRIBE = 2
+#: The race draft's slots, as a multiple of the rows a block races: a slot
+#: holds one raced request's dense q rows from its draft until its verify, and
+#: expires as a q slot does (`DraftQSlots`), its request then verified with no
+#: q (`DraftQStaging`). About 10 MiB a rank on DeepSeek-V4.1 at TP2, 4 and 8.
+_RACE_SLOT_OVERSUBSCRIBE = 2
 
 
 def lossless_unsupported_reason(drafter) -> str | None:
@@ -273,12 +279,19 @@ class DSparkLossless:
         self.verify_noise_stream_ids = _sampling_buffer(
             max_bs, device, dtype=torch.int64
         )
+        # The race draft's rows (`race_sample`): the first race row each batch
+        # row drafts into and each request's verify reads (-1: none); published
+        # only where the race arms (`bind_target`).
+        self.race_row_base = _sampling_buffer(max_bs, device, idle=-1)
+        self.verify_race_row_base = _sampling_buffer(max_bs, device, idle=-1)
         drafter.metadata_buffers.update(
             {
                 "draft_seed": self.seed,
                 "draft_q_row_base": self.q_row_base,
                 "draft_verify_q_row_base": self.verify_q_row_base,
                 "draft_verify_noise_stream_ids": self.verify_noise_stream_ids,
+                "draft_race_row_base": self.race_row_base,
+                "draft_verify_race_row_base": self.verify_race_row_base,
             }
         )
         # Verify a sampled request's drafts as one block, where the flavor
@@ -314,31 +327,42 @@ class DSparkLossless:
         return None
 
     def _arm_race(self, drafter, vocab_size: int, shard) -> None:
-        """The race draft's work and its verify's, this rank's vocab shard;
-        the verify's peer buffer opened over the TP group (collective)."""
+        """The race draft's work and slot map and its verify's work, this
+        rank's vocab shard; the verify's peer buffer opened over the TP group
+        (collective)."""
         max_bs = drafter.config.max_num_seqs
         steps = drafter.draft_tokens_per_seq
+        vocab_shard = vocab_size // shard.tp_size
+        race_rows = race_max_rows(vocab_shard)
+        race_slots = _RACE_SLOT_OVERSUBSCRIBE * race_rows
+        group = get_tp_group()
         self.race_work = race_work(
             steps,
-            max_bs,
-            self.q_store.ids.shape[0],
-            vocab_size // shard.tp_size,
+            race_rows,
+            race_slots * steps,
+            vocab_shard,
+            self.race_row_base.gpu,
             drafter.device,
-            custom_all_gather=race_custom_gather(get_tp_group(), max_bs),
+            custom_all_gather=race_custom_gather(group, race_rows),
+        )
+        self.staging.arm_race(
+            DraftQSlots(race_slots, steps),
+            race_rows,
+            self.race_row_base.np,
+            self.verify_race_row_base.np,
         )
         self.race_tp = (shard.tp_rank, shard.tp_size)
+        # A verify can hold raced requests at any batch size (a small block
+        # after a prefill, a batch that grew since its draft).
         self.race_verify_work = RaceVerifyWork(
-            max_bs * (steps + 1), steps, drafter.device
+            max_bs * (steps + 1), steps, vocab_shard, drafter.device
         )
         # The verify's records cross ranks in its own launches (the draft's
         # by an all-gather a position).
-        self.race_verify_work.open_peers(
-            get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
-        )
+        self.race_verify_work.open_peers(group.cpu_group, shard.tp_rank, shard.tp_size)
         race_verify_warmup(
             self.race_verify_work,
             self.race_work.store,
-            steps,
             shard.tp_rank,
             shard.tp_size,
             self.block_verify,
@@ -349,11 +373,12 @@ class DSparkLossless:
         if shard.tp_rank == 0:
             logger.info(
                 "ATOM_SPEC_LOSSLESS_RACE: race draft armed for blocks of up to "
-                "%d rows; its dense q store holds %d q rows x %d vocab (%.1f "
-                "MiB a rank; records by %s all-gather)",
-                self.race_work.race_rows,
-                store.logits.shape[0],
-                store.logits.shape[1],
+                "%d rows; its dense q store holds %d race slots x %d rows x %d "
+                "vocab (%.1f MiB a rank; records by %s all-gather)",
+                race_rows,
+                race_slots,
+                steps,
+                vocab_shard,
                 mib,
                 "aiter's custom" if self.race_work.custom_all_gather else "RCCL",
             )
@@ -384,8 +409,8 @@ class DSparkLossless:
                 *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
             )
         # The race draft (on by default, ``ATOM_SPEC_LOSSLESS_RACE``): q
-        # dense, its store this rank's shard of each q row's logits; the
-        # verify reads it (`race_verify`).
+        # dense, its store this rank's shard of each raced row's logits, by
+        # the race's own slot map; the verify reads it (`race_verify`).
         self.race_work = None
         if race_enabled():
             # Only where its verify reads the layout it was built for: a TP
@@ -453,17 +478,21 @@ class DSparkLossless:
         *,
         drafts_verifiable: bool,
         verifies: bool,
+        running_bs: int | None = None,
     ) -> None:
-        """Stage this step's draft inputs, both q row bases and, on a verified
-        step, each request's noise stream id (its request id, `batch.req_ids`:
+        """Stage this step's draft inputs, both q row bases (and, with the
+        race armed, both race row bases) and, on a verified step, each
+        request's noise stream id (its request id, `batch.req_ids`:
         `RatioVerifyInputs.noise_stream_ids`) into the host buffers, and claim
         their counts in ``group``, the `sampling` publication. The q policy
-        is `DraftQStaging.stage`'s."""
+        is `DraftQStaging.stage`'s; ``running_bs`` the rows the step's draft
+        block runs."""
         staged = self.staging.stage(
             batch,
             bs,
             drafts_verifiable=drafts_verifiable,
             verifies=verifies,
+            running_bs=running_bs,
         )
         num_noise_streams = None
         if verifies:
@@ -475,6 +504,8 @@ class DSparkLossless:
                 "draft_q_row_base": staged.q_row_base,
                 "draft_verify_q_row_base": staged.verify_q_row_base,
                 "draft_verify_noise_stream_ids": num_noise_streams,
+                "draft_race_row_base": staged.race_row_base,
+                "draft_verify_race_row_base": staged.verify_race_row_base,
             }
         )
 
@@ -510,19 +541,20 @@ class DSparkLossless:
         race draft's requests re-decided from its dense q (`race_verify_fixup`:
         their stop and token, every TP rank alike), in place in
         ``output_token_ids`` / ``verify_outcome``. Nothing where the race is
-        not armed. Every batch, whatever its size: a verify can hold requests
-        a race block drafted (a small block after a prefill, a batch that grew
-        since its draft) beside the top-n draft's, and each request's
-        `RaceStore.raced` flag, not the batch, says which it is. ``scratch``
-        and ``synthetic_rates`` are the verifier's (`RejectionSampler.arm_ratio`)."""
-        if self.race_work is None:
+        not armed, or where no request of this verify was raced (the host's
+        staging, `DraftQStaging.verify_races`, the same on every rank). A
+        verify of any size can hold raced requests (a small block after a
+        prefill, a batch that grew since its draft) beside the top-n draft's;
+        each request's staged race row (-1: not raced), not the batch, says
+        which it is. ``scratch`` and ``synthetic_rates`` are the verifier's
+        (`RejectionSampler.arm_ratio`)."""
+        if self.race_work is None or not self.staging.verify_races:
             return
-        batch_size, spr = output_token_ids.shape
+        batch_size, slots_per_req = output_token_ids.shape
         # Opened in `_arm_race`, with the draft's, every rank at once.
         work = self.race_verify_work
-        assert work.records.shape[0] >= batch_size * spr
-        tp = self.race_tp
-        group = get_tp_group() if tp is not None else None
+        assert work.records.shape[0] >= batch_size * slots_per_req
+        tp_rank, tp_size = self.race_tp
         race_verify_fixup(
             output_token_ids,
             verify_outcome,
@@ -531,16 +563,15 @@ class DSparkLossless:
             metadata.bonus_logits_indices,
             scratch.work.renorm,
             self.race_work.store,
-            ratio.q_row_base,
+            self.verify_race_row_base.gpu[:batch_size],
             ratio.temperatures,
             ratio.noise_stream_ids,
             ratio.step,
             ratio.block,
             synthetic_rates,
             work,
-            0 if tp is None else tp[0],
-            None if group is None else (lambda rec: group.all_gather(rec, dim=0)),
-            1 if tp is None else tp[1],
+            tp_rank,
+            tp_size,
         )
 
     def clear_destinations(self) -> None:
@@ -548,3 +579,4 @@ class DSparkLossless:
         the current stream, the one the warmup that follows runs on)."""
         self.staging.clear_destinations()
         self.q_row_base.gpu.fill_(-1)
+        self.race_row_base.gpu.fill_(-1)

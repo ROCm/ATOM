@@ -135,3 +135,18 @@ def test_sizes_must_be_positive():
         DraftQSlots(0, ROWS_PER_SLOT)
     with pytest.raises(ValueError):
         DraftQSlots(4, 0)
+
+
+def test_released_slots_verify_to_nothing_and_are_claimed_again():
+    """`release` frees a request's slot: its next verify finds none, and the
+    slot is the next one claimed."""
+    slots = DraftQSlots(2, 3)
+    out = [0, 0]
+    slots.claim_bases(["a", "b"], out)
+    a_row = out[0]
+    slots.release(["a", "x"])
+    assert "a" not in slots and "b" in slots
+    slots.verify_bases(["a"], out)
+    assert out[0] == -1
+    slots.claim_bases(["c"], out)
+    assert out[0] == a_row and "b" in slots

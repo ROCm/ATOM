@@ -3379,7 +3379,7 @@ class ModelRunner:
 
     @h2d_producer("sampling")
     def prepare_sample(
-        self, batch: ScheduledBatch, publication_group
+        self, batch: ScheduledBatch, publication_group, running_bs: int | None = None
     ) -> tuple[
         torch.Tensor, int | torch.Tensor | None, float | torch.Tensor | None, bool, bool
     ]:
@@ -3498,6 +3498,9 @@ class ModelRunner:
                 # `RejectionSampler.verify` asks `verify_inputs` under.
                 verifies=RejectionSampler.verifies_by_ratio(all_greedy, lossless)
                 and self._verifies_drafts(batch, batch.total_tokens_num_prefill > 0),
+                # The rows the step's draft block runs: the race draft races a
+                # block by it (`DraftQStaging.stage`).
+                running_bs=running_bs,
             )
         temperatures = temp_buffer.gpu[:bs]
 
@@ -3536,7 +3539,7 @@ class ModelRunner:
         token_group = self.h2d_groups["token_inputs"]
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (
-            self.prepare_sample(batch, token_group)
+            self.prepare_sample(batch, token_group, forward_mode.running_bs)
         )
         builder = self.attn_metadata_builder
         if batch.is_mixed:

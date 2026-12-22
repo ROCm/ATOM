@@ -1133,11 +1133,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_RACE_MAX_BS": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS", min_value=1
     ),
-    # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (5 words
-    # a row) cross the TP ranks by aiter's custom all-gather wherever the TP
-    # group's communicator takes them, whatever ATOM_USE_CUSTOM_ALL_GATHER
-    # says (race_sample.race_custom_gather). On by default; "0" sends them
-    # through RCCL. Read when the drafter binds its target.
+    # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (an
+    # 8-word record a row) cross the TP ranks by aiter's custom all-gather
+    # wherever the TP group's communicator takes them, whatever
+    # ATOM_USE_CUSTOM_ALL_GATHER says (race_sample.race_custom_gather). On by
+    # default; "0" sends them through RCCL. Read when the drafter binds its
+    # target.
     "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "1"
     ),

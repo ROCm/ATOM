@@ -281,3 +281,128 @@ def test_clearing_the_destinations_keeps_the_slot_map():
     assert {"a", "b", "c"} <= set(st.slots._slot_of)
     # The next step after it clears only what it must.
     assert stage(st, batch(["a"])).q_row_base == 1
+
+
+# ---- the race draft's rows (`arm_race`) ---------------------------------------
+
+RACE_ROWS = 2
+
+
+def race_staging(race_slots=2 * RACE_ROWS, q_slots=2 * MAX_BS):
+    st, a = staging(q_slots)
+    a.race_row_base = np.full(MAX_BS, -1, np.int32)
+    a.verify_race_row_base = np.full(MAX_BS, -1, np.int32)
+    st.arm_race(
+        DraftQSlots(race_slots, ROWS_PER_SLOT),
+        RACE_ROWS,
+        a.race_row_base,
+        a.verify_race_row_base,
+    )
+    return st, a
+
+
+def race_stage(st, scheduled_batch, running_bs=None, **kwargs):
+    n = len(scheduled_batch.req_ids)
+    return st.stage(
+        scheduled_batch,
+        n,
+        drafts_verifiable=kwargs.get("verifiable", True),
+        verifies=kwargs.get("verifies", True),
+        running_bs=n if running_bs is None else running_bs,
+    )
+
+
+def test_a_raced_block_gives_its_sampled_requests_race_rows_and_a_verify_reads_them():
+    """A block of at most the race's rows races: every sampled request claims
+    race rows (a greedy one none), and its next verify reads both its q rows
+    and its race rows; the verify says it races."""
+    st, a = race_staging()
+    rows = race_stage(st, batch(["a", "g"], [1.0, 0.0]))
+    assert rows.race_row_base == 2 and rows.verify_race_row_base == 2
+    raced = a.race_row_base[0]
+    assert raced >= 0 and a.race_row_base[1] == -1
+    assert not st.verify_races, "nothing drafted yet"
+    q_rows = a.q_row_base[0]
+    race_stage(st, batch(["a", "g"], [1.0, 0.0]))
+    assert a.verify_q_row_base[0] == q_rows
+    assert a.verify_race_row_base[:2].tolist() == [raced, -1]
+    assert st.verify_races
+
+
+def test_a_block_past_the_races_rows_drafts_top_n_and_its_verify_reads_no_race_rows():
+    """The step's draft block runs ``running_bs`` rows: past the race's rows
+    it drafts top-n, its requests hold no race rows (those they held are
+    given back) and their next verify reads their q rows alone and does not
+    race."""
+    st, a = race_staging()
+    race_stage(st, batch(["a"]))
+    assert "a" in st._race.slots
+    race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
+    assert a.race_row_base[0] == -1
+    assert "a" not in st._race.slots
+    q_rows = a.q_row_base[0]
+    race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
+    assert a.verify_q_row_base[0] == q_rows
+    assert a.verify_race_row_base[0] == -1
+    assert not st.verify_races
+
+
+def test_a_raced_request_whose_race_slot_expired_is_verified_with_no_q():
+    """Its one-entry q row alone is not the q it was drawn from, so its
+    verify gets no q row either: the verify rejects its first draft and
+    samples the target alone, as for an expired q slot."""
+    st, a = race_staging(race_slots=1)
+    race_stage(st, batch(["a"]))
+    race_stage(st, batch(["b"]), verifies=False)  # a's race slot expires
+    assert "a" in st.slots and "a" not in st._race.slots
+    race_stage(st, batch(["a"]))
+    assert a.verify_q_row_base[0] == -1
+    assert a.verify_race_row_base[0] == -1
+    assert not st.verify_races
+
+
+def test_a_request_with_no_q_row_reads_no_race_row():
+    """Where its q slot expired, its race rows (still held) are not read:
+    the verify's accept ratios read the q row."""
+    st, a = race_staging(q_slots=1)
+    race_stage(st, batch(["a"]))
+    race_stage(st, batch(["b"]), verifies=False)  # a's q slot expires
+    assert "a" not in st.slots and "a" in st._race.slots
+    race_stage(st, batch(["a"]))
+    assert a.verify_q_row_base[0] == -1
+    assert a.verify_race_row_base[0] == -1
+    assert not st.verify_races
+
+
+def test_a_verify_mixes_raced_and_top_n_requests():
+    """Requests drafted by a raced block and by a top-n block verify in one
+    batch, each by its own draft."""
+    st, a = race_staging(race_slots=4, q_slots=4)
+    race_stage(st, batch(["r"]))
+    race_stage(st, batch(["t1", "t2", "t3"]), verifies=False)  # top-n: 3 > 2
+    race_stage(st, batch(["r", "t1"]))
+    assert a.verify_race_row_base[0] >= 0
+    assert a.verify_race_row_base[1] == -1
+    assert (a.verify_q_row_base[:2] >= 0).all()
+    assert st.verify_races
+
+
+def test_race_rows_follow_the_q_rows_pad_and_clear_rules():
+    """A smaller batch clears the larger one's pad race rows; an align-only
+    step and a clear write none."""
+    st, a = race_staging(race_slots=8)
+    assert race_stage(st, batch(["a", "b"])).race_row_base == 2
+    race_stage(st, batch(["a"]))
+    assert a.race_row_base[1] == -1
+    race_stage(st, batch(["c"]), verifiable=False, verifies=False)
+    assert a.race_row_base[0] == -1
+    race_stage(st, batch(["a"]))
+    st.clear_destinations()
+    assert (a.race_row_base == -1).all()
+
+
+def test_unarmed_staging_publishes_no_race_rows():
+    st, _ = staging()
+    rows = stage(st, batch(["a"]))
+    assert rows.race_row_base is None and rows.verify_race_row_base is None
+    assert not st.races and not st.verify_races
