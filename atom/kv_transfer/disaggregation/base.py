@@ -208,6 +208,15 @@ class KVConnectorSchedulerBase(ABC):
         """The bound on parked loads the scheduler derived from `load_lanes`,
         for this connector's statistics; never asked where those are None."""
 
+    def load_takes_lane(self, seq: Any, num_hbm_tokens: int, joint: Any = None) -> bool:
+        """Whether admitting `seq` with `num_hbm_tokens` of HBM prefix (and
+        `joint`, the joint boundary `record_allocation` would commit) would
+        have the load its lookup armed hold one of `load_lanes`, decided as
+        after `allocate` and changing nothing. Asked only while every lane is
+        held; True by default, so a tier that cannot tell gates every load its
+        lookup armed."""
+        return True
+
     def close(self) -> None:
         """Release threads or sockets the connector holds at engine shutdown."""
 

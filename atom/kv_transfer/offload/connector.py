@@ -288,6 +288,12 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         if callable(callback):
             callback(limit)
 
+    def load_takes_lane(self, seq, num_hbm_tokens: int, joint=None) -> bool:
+        callback = getattr(self._impl, "load_takes_lane", None)
+        return (
+            bool(callback(seq, num_hbm_tokens, joint)) if callable(callback) else True
+        )
+
     def prefetch_lookups(self, seqs) -> None:
         callback = getattr(self._impl, "prefetch_lookups", None)
         if callable(callback):

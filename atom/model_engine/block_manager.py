@@ -2180,6 +2180,36 @@ class BlockManager:
                 self.state_pool_rebuilt += 1
         return True
 
+    def preview_allocation(
+        self, seq: Sequence, probe: AdmissionProbe
+    ) -> tuple[int, JointBoundaryDecision]:
+        """What admitting `seq` on `probe` would leave an offload tier's load
+        decision, committing nothing: the HBM prefix `allocate` keeps, in
+        tokens (`num_cached_tokens` after it), and the joint boundary
+        `record_allocation` would commit.
+
+        Both are pure: `_joint_kv_boundary` and `_fit_joint` write nothing on
+        the seq and move no counter, and the prefix is the probe's hit, which
+        `allocate` stops at the chunk floor where a joint's claim sits below an
+        unaligned hit (the partial chunk is reloaded privately). The pool may
+        still move before `allocate` (an eviction inside the claim, a state
+        restore that does not hold), so this is the decision on the probe's
+        pool, as `can_allocate`'s fit is."""
+        hbm_tokens = max(0, probe.num_cached_blocks) * self._hash_block_size()
+        if not self.enable_prefix_caching or probe.num_cached_blocks < 0:
+            return hbm_tokens, self._no_joint("off")
+        decision = self._fit_joint(
+            self._joint_kv_boundary(seq, probe.num_cached_blocks, probe.block_hashes),
+            probe,
+        )
+        if (
+            decision.skip_reason is None
+            and decision.boundary_tokens > hbm_tokens
+            and decision.claim_tokens < hbm_tokens
+        ):
+            hbm_tokens = decision.claim_tokens
+        return hbm_tokens, decision
+
     def _resume_hash_off_hbm(
         self,
         seq: Sequence,

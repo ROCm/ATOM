@@ -476,6 +476,11 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         if callable(bind):
             bind(limit)
 
+    def load_takes_lane(self, seq, num_hbm_tokens: int, joint=None) -> bool:
+        """The offload sub's answer: it armed the load and owns the lanes."""
+        ask = getattr(self._prefetch_tier(), "load_takes_lane", None)
+        return bool(ask(seq, num_hbm_tokens, joint)) if callable(ask) else True
+
     def make_block_pool(
         self, config: Any, num_blocks: int, **kwargs: Any
     ) -> KVBlockPool | None:

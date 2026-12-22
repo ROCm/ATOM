@@ -1787,6 +1787,73 @@ class TestPagedCopyCheckpoint:
         assert second.block_table[4] != shared_tail
         assert second.offload_joint.load_hash == h
 
+    def _unaligned_hit_below_a_tier_rung(self, bm, chunk):
+        """The pool of `test_an_unaligned_hbm_hit_still_reaches_the_rung_above_it`:
+        5 blocks of PROMPT in HBM, off the `chunk` grid, and a rung at 8 blocks
+        only the tier holds."""
+        first = self._admitted(bm, PROMPT)
+        bm.hash_blocks(first, first.num_prompt_tokens)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        bm.paged_state_checkpoints.clear_index()
+        h_hbm = bm._chain_to(first, [], 5)[4]
+        h_cpu = bm._chain_to(first, [], 8)[7]
+        bm.paged_state_checkpoints.checkpoint(first, 5, h_hbm)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        bm.paged_state_checkpoints.checkpoint(first, 8, h_cpu)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        victim = first.block_table[6]
+        bm.deallocate(first)
+        self._break_the_kv_chain_at(bm, victim)
+        bm.paged_state_checkpoints.unindex(h_cpu)
+        self._with_tier(bm, h_cpu)
+        self._reset_joint_counters(bm)
+
+    @pytest.mark.parametrize("tier_past_hbm", [True, False])
+    def test_the_preview_is_what_record_allocation_and_allocate_leave(
+        self, tier_past_hbm
+    ):
+        """`preview_allocation`, asked before admission (the load-lane gate's
+        question to the tier): the joint boundary `record_allocation` commits
+        and the HBM prefix `allocate` keeps -- the chunk floor below an
+        unaligned hit when a joint claims from there -- committing nothing
+        itself. A tier holding no more than HBM gives no joint."""
+        chunk = 16
+        bm = self._joint_bm(chunk=chunk)
+        self._unaligned_hit_below_a_tier_rung(bm, chunk)
+        second = stateful_seq(PROMPT)
+        second.offload_joint.kv_prefix_tokens = (
+            len(PROMPT) if tier_past_hbm else 5 * BLOCK
+        )
+        probe = AdmissionProbe()
+        assert bm.can_allocate(second, record=False, probe=probe) == 5
+
+        hbm_tokens, decision = bm.preview_allocation(second, probe)
+
+        assert bm.joint_boundaries == 0 and not bm.joint_skips
+        assert second.offload_joint.boundary_tokens == 0
+        if not tier_past_hbm:
+            assert decision.skip_reason == "lmcache_within_hbm"
+            assert hbm_tokens == 5 * BLOCK
+        else:
+            assert decision.skip_reason is None
+            assert (decision.boundary_tokens, decision.claim_tokens) == (
+                8 * BLOCK,
+                chunk,
+            )
+            assert hbm_tokens == chunk
+        assert bm.record_allocation(second, probe)
+        assert bm.allocate(second, probe.num_cached_blocks)
+        joint = second.offload_joint
+        assert second.num_cached_tokens == hbm_tokens
+        assert (joint.boundary_tokens, joint.claim_tokens, joint.kv_tokens) == (
+            decision.boundary_tokens,
+            decision.claim_tokens,
+            decision.kv_tokens,
+        )
+
     def _occupy_vacant_until(self, bm, free_target: int) -> None:
         """Pin vacant blocks until `num_free` is `free_target`.
 

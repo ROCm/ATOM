@@ -953,12 +953,31 @@ class KimiK3StateScheduling(StateOffloadFace):
         """
         if not getattr(seq, "has_per_req_cache", False):
             return super()._decide_load_after_alloc(seq, ls)
+        decision = self._load_decision(
+            seq, ls, int(seq.num_cached_tokens), seq.offload_joint
+        )
+        loads, _, start, kv_target, _, _ = decision
+        if loads:
+            # Both ends of the transfer, together: the base class writes the
+            # start back on its own path and the worker reads
+            # `[hbm_cached_tokens, lmcache_cached_tokens)`, so leaving the start
+            # at the value the lookup recorded would fetch from token 0 every
+            # time.
+            ls.hbm_cached_tokens = start
+            ls.lmcache_cached_tokens = kv_target
+        return decision
 
-        hbm = int(seq.num_cached_tokens)
+    def _load_decision(self, seq, ls, hbm: int, joint):
+        """The joint rule of `_decide_load_after_alloc` on its inputs -- the
+        HBM prefix `hbm` the request keeps and the boundary `joint` its two
+        legs are aimed at -- changing nothing, so `load_takes_lane` asks the
+        same rule before `allocate`."""
+        if not getattr(seq, "has_per_req_cache", False):
+            return super()._load_decision(seq, ls, hbm, joint)
         lmc = int(ls.lmcache_cached_tokens)
         chunk = self.chunk_size or 256
-        joint = int(seq.offload_joint.boundary_tokens or 0)
-        if joint <= hbm:
+        boundary = int(getattr(joint, "boundary_tokens", 0) or 0)
+        if boundary <= hbm:
             return False, "per_req_cache_state_boundary", hbm, lmc, lmc - hbm, chunk
         # Where the transfer starts -- not where the request may call itself
         # cached. After allocate, `claim_tokens` is at or above
@@ -968,14 +987,14 @@ class KimiK3StateScheduling(StateOffloadFace):
         # unaligned hit has already lowered `num_cached_tokens` to the chunk
         # floor, and the partial chunk `[floor, hbm)` is private and sits at
         # `start`, which is what this leg writes.
-        start = max(hbm, int(seq.offload_joint.claim_tokens or 0))
+        start = max(hbm, int(getattr(joint, "claim_tokens", 0) or 0))
         # Whole chunks only. Blocks below `start` are shared, so an unaligned
         # start cannot be rounded down onto them.
         if start % chunk != 0:
             return False, "joint_unaligned_hbm_prefill", start, lmc, lmc - start, chunk
         # Transfer the chunk covering the boundary, claim only the boundary.
-        kv_target = int(seq.offload_joint.kv_tokens or 0) or joint
-        if joint > lmc or kv_target > lmc:
+        kv_target = int(getattr(joint, "kv_tokens", 0) or 0) or boundary
+        if boundary > lmc or kv_target > lmc:
             return False, "joint_boundary_above_lookup", start, lmc, lmc - start, chunk
         if kv_target <= start:
             # The whole boundary is already resident. Unreachable while
@@ -983,12 +1002,6 @@ class KimiK3StateScheduling(StateOffloadFace):
             # the compressed hit would have been the plain hit -- but a state
             # leg with no KV leg is a shape this must not emit silently.
             return False, "joint_kv_already_resident", start, lmc, 0, chunk
-        # Both ends of the transfer, together: the base class writes the start
-        # back on its own path and the worker reads `[hbm_cached_tokens,
-        # lmcache_cached_tokens)`, so leaving the start at the value the lookup
-        # recorded would fetch from token 0 every time.
-        ls.hbm_cached_tokens = start
-        ls.lmcache_cached_tokens = kv_target
         # Deliberately past the min-load floor: the boundary was chosen for both
         # legs, and refusing on size would leave the state leg claiming a prefix
         # whose KV never came.
