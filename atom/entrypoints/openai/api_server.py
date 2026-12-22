@@ -46,7 +46,7 @@ from fastapi.exception_handlers import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from jinja2 import TemplateError
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from starlette.requests import ClientDisconnect
 from transformers import AutoProcessor, AutoTokenizer
 
@@ -64,6 +64,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 from atom.model_engine.arg_utils import EngineArgs, refuse_server_routed_experts
 from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
+from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
@@ -4393,6 +4394,8 @@ def health_problem() -> str | None:
         return None
     if engine is None or not engine.core_mgr.is_healthy():
         return "Engine workers unavailable"
+    if "wedged" in engine._recapture.faults(engine):
+        return "Engines wedged by a recapture, restart required"
     if (lost := weight_session.lost()) is not None:
         return lost
     dead = _frontend_hub.dead_workers() if _frontend_hub is not None else []
@@ -4695,6 +4698,61 @@ async def stop_profile():
     except Exception as e:
         logger.exception("Failed to stop profiling")
         raise HTTPException(status_code=500, detail=f"Failed to stop profiling: {e!s}")
+
+
+class RecaptureRequest(BaseModel):
+    """`timeout` bounds the drain, `capture_timeout` the capture itself (seconds)."""
+
+    timeout: float = Field(300.0, gt=0, le=3600)
+    capture_timeout: float = Field(DEFAULT_CAPTURE_TIMEOUT_S, gt=0, le=3600)
+
+
+@_engine_route("/recapture", methods=["POST"])
+async def recapture(raw_request: Request):
+    """Drain the engines and record their CUDA graphs again over the KV pool they hold
+    (``LLMEngine.recapture``). Off (404) unless ``ATOM_ENABLE_RECAPTURE=1``. 200 with the
+    report when every engine has its graphs again. 500 with the report otherwise: the
+    engines serve eagerly and a later call tries again, unless ``restart_required``. 409:
+    no graph was dropped (an engine cannot, a rank is not ready, a restart is required
+    already, or another recapture is running: one drain at a time). 504: the drain missed
+    its deadline. The blocking work runs in a thread: /health and /metrics never wait for
+    it.
+    """
+    if not envs.ATOM_ENABLE_RECAPTURE:
+        raise HTTPException(status_code=404, detail="ATOM_ENABLE_RECAPTURE is off")
+    body = await raw_request.body()
+    if body.strip():
+
+        def _reject_non_finite(token: str):
+            raise ValueError(f"non-finite JSON number {token!r} is not allowed")
+
+        try:
+            payload = json.loads(
+                body.decode("utf-8"), parse_constant=_reject_non_finite
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
+            raise HTTPException(status_code=422, detail=f"invalid JSON: {e}") from e
+        try:
+            request = RecaptureRequest.model_validate(payload)
+        except ValidationError as e:
+            detail = [
+                {"loc": list(err["loc"]), "msg": err["msg"], "type": err["type"]}
+                for err in e.errors()
+            ]
+            raise HTTPException(status_code=422, detail=detail) from e
+    else:
+        request = RecaptureRequest()
+    try:
+        report = await asyncio.to_thread(
+            engine.recapture, request.timeout, request.capture_timeout
+        )
+    except TimeoutError as e:
+        raise HTTPException(status_code=504, detail=f"recapture: {e}")
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=f"recapture: {e}")
+    if not report["recaptured"]:
+        return JSONResponse(status_code=500, content=report)
+    return report
 
 
 _offload_lookups_lock = asyncio.Lock()

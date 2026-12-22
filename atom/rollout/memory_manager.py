@@ -226,7 +226,13 @@ class MemoryManagerMixin:
         logger.info(f"{self.label}: GPU memory released, tags={tags}")
         return {"weights_discarded": self._weights_discarded}
 
-    def resume_memory(self, tags: list[str] | None = None) -> bool:
+    def resume_memory(self, tags: list[str] | None = None) -> bool | dict[str, bool]:
+        """Resume released GPU memory and recapture CUDA graphs if needed.
+
+        Returns ``True`` on the mixin; ``RLHFModelRunner.resume_memory``
+        overrides this to return ``{"graphs_failed": bool}`` so the engine
+        utility handler knows whether wake restored CUDA graphs.
+        """
 
         if tags is None:
             tags = ["weights", "kv_cache"]

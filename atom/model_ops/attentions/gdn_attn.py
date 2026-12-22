@@ -31,6 +31,7 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_commit,
     replayssm_flush_wait,
     replayssm_materialize,
+    resolve_replayssm_route,
 )
 from atom.model_ops.gdn_midstep_snapshots import interior_state_snapshots
 from atom.model_ops.mamba_ops.causal_conv1d import (
@@ -303,7 +304,8 @@ class GDNStateMixin(PoolRowsMixin):
                 )
             logger.info(
                 "ReplaySSM enabled for linear attention (%s): cache_len=%d, "
-                "route=%s, verify window=%d (1 state slot per request instead "
+                "requested route=%s (fixed with the record pool), verify "
+                "window=%d (1 state slot per request instead "
                 "of %d).",
                 (
                     "ATOM_ENABLE_REPLAYSSM=1"
@@ -629,6 +631,32 @@ class GDNStateMixin(PoolRowsMixin):
             "glm5_next_text",
         )
 
+    def _resolve_replayssm_route(self, ckpt_dtype: torch.dtype, cache_len: int) -> None:
+        """Fix the verify kernel once the record pool is laid out:
+        `ATOM_REPLAYSSM_ROUTE` through `resolve_replayssm_route` (the verify
+        window, the per-rank head geometry, the pool dtypes and the record
+        ring length do not change per step). The metadata carries the result
+        to every layer call."""
+        hf = self.model_runner.config.hf_config
+        requested = envs.ATOM_REPLAYSSM_ROUTE
+        self.replayssm_route = resolve_replayssm_route(
+            requested,
+            max_query_len=self.replayssm_max_query_len,
+            num_v_heads=hf.linear_num_value_heads // get_tp_group().world_size,
+            head_k_dim=hf.linear_key_head_dim,
+            head_v_dim=hf.linear_value_head_dim,
+            ckpt_dtype=ckpt_dtype,
+            record_dtype=self.model_runner.config.torch_dtype,
+            cache_len=cache_len,
+            is_kda=self._is_kda(),
+        )
+        if self.replayssm_route != requested:
+            logger.info(
+                "ReplaySSM verify route: %s (ATOM_REPLAYSSM_ROUTE=%s).",
+                self.replayssm_route,
+                requested,
+            )
+
     def _replayssm_bytes_per_slot(self) -> int:
         """Record-buffer bytes per slot, summed over all linear-attn layers."""
         shapes = self._replayssm_buffer_shapes()
@@ -826,6 +854,7 @@ class GDNStateMixin(PoolRowsMixin):
         shapes = self._replayssm_buffer_shapes()
         if shapes is not None:
             sk, su, sg = shapes
+            self._resolve_replayssm_route(dt_v, sk[1])
             self.replayssm_flush_wait = replayssm_flush_wait()
             tensors["replayssm_flush_arrivals"] = torch.zeros(
                 (n, num_slots, sk[0]), dtype=torch.int32, device="cuda"
