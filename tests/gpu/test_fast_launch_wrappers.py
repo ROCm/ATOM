@@ -319,6 +319,8 @@ _KERNELS = {
     "_qsa_compress_groups": "_qsa_compress_groups_kernel",
     "_expand_selected": "_expand_selected_groups",
     "_qsa_compressed_slots": "_qsa_compressed_slots_kernel",
+    "_qsa_norm_rope": "_qsa_norm_rope_kernel",
+    "_qsa_gqa_prologue_fp8": "_qsa_gqa_prologue_fp8_kernel",
 }
 
 
@@ -356,6 +358,40 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
             cache, b.slots, b.token_to_req, b.positions, 64, raw_key
         )
         return [cache]
+
+    norm_w = _randn(256, seed=19, device=device)
+    index_w = _randn(128, seed=20, device=device)
+
+    def norm_rope_keys():
+        cache = b.compressed_cache.clone()
+        qsa.qsa_norm_rope(
+            pooled, index_w, 1e-6, rope, first, cache=cache, slots=b.compressed
+        )
+        return [cache]
+
+    def gqa_prologue():
+        # TP2's 12 Q / 1 KV heads into a page-64 FP8 cache with row scales.
+        dim, dtype, tail, scale_dtype = qsa.qsa_cache_row_layout("fp8", 256)
+        caches = [
+            torch.zeros(400, 64, 1, dim, dtype=dtype, device=device),
+            torch.zeros(400, 64, 1, *tail, dtype=scale_dtype, device=device),
+            torch.zeros(400, 64, 1, dim, dtype=dtype, device=device),
+            torch.zeros(400, 64, 1, *tail, dtype=scale_dtype, device=device),
+        ]
+        query = qsa.qsa_gqa_prologue_fp8(
+            qkvg[:, 3072:6144],
+            qkvg[:, 6144:6400],
+            qkvg[:, 6400:6656].view(tokens, 1, 256),
+            norm_w,
+            norm_w,
+            1e-6,
+            True,
+            rope,
+            positions,
+            b.slots,
+            *caches,
+        )
+        return [query, *caches]
 
     def compressed_slots():
         out = torch.empty(tokens, dtype=torch.int64, device=device)
@@ -419,6 +455,12 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
             ],
         ),
         "compressed_slots": ("_qsa_compressed_slots", compressed_slots),
+        "norm_rope_index_q": (
+            "_qsa_norm_rope",
+            lambda: [qsa.qsa_norm_rope(index_q, index_w, 1e-6, rope, positions)],
+        ),
+        "norm_rope_keys": ("_qsa_norm_rope", norm_rope_keys),
+        "gqa_prologue_fp8": ("_qsa_gqa_prologue_fp8", gqa_prologue),
     }
 
 

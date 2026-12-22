@@ -769,6 +769,11 @@ def _qsa_gqa_prologue_fp8_kernel(
             tl.store(v_scale_ptr + scale_offset, amax / FP8_MAX_C)
 
 
+_qsa_gqa_prologue_fp8 = fast_launch(
+    _qsa_gqa_prologue_fp8_kernel, by_specialization=True
+)
+
+
 @triton.jit
 def _qsa_norm_rope_kernel(
     x_ptr,
@@ -841,6 +846,9 @@ def _qsa_norm_rope_kernel(
     tl.store(dst + dims, result.to(dst_ptr.dtype.element_ty), mask=dmask)
 
 
+_qsa_norm_rope = fast_launch(_qsa_norm_rope_kernel, by_specialization=True)
+
+
 def _check_rope_positions(positions: torch.Tensor, tokens: int) -> None:
     """The positions `qsa_apply_mrope` accepts, for the fused launches."""
     if positions.ndim not in (1, 2) or (
@@ -899,7 +907,7 @@ def qsa_norm_rope(
     axis_stride = (
         positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
     )
-    _qsa_norm_rope_kernel[(rows, heads)](
+    _qsa_norm_rope[(rows, heads)](
         x,
         weight,
         eps,
@@ -1021,7 +1029,7 @@ def qsa_gqa_prologue_fp8(
     axis_stride = (
         positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
     )
-    _qsa_gqa_prologue_fp8_kernel[(tokens, heads + kv_heads)](
+    _qsa_gqa_prologue_fp8[(tokens, heads + kv_heads)](
         q,
         k,
         v,
