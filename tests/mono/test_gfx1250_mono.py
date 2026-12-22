@@ -1626,7 +1626,9 @@ def test_install_wraps_opts_out_of_numa_and_installs_the_decode_round(monkeypatc
     monkeypatch.setattr(dispatch, "opt_out_of_numa_balancing", opted.append)
     model = torch.nn.Linear(1, 1)
     builder = types.SimpleNamespace(
-        single_step_planned=True, use_decode_round=rounds.append
+        single_step_planned=True,
+        use_decode_round=rounds.append,
+        engram=types.SimpleNamespace(host=types.SimpleNamespace(overlap=object())),
     )
 
     wrapped = dispatch.install_single_step(model, object(), None, builder)
@@ -1637,6 +1639,19 @@ def test_install_wraps_opts_out_of_numa_and_installs_the_decode_round(monkeypatc
     (installed,) = rounds
     assert isinstance(installed, Round)
     assert installed.hook is wrapped and installed.builder is builder
+
+
+@pytest.mark.parametrize(
+    "engram",
+    [None, types.SimpleNamespace(host=types.SimpleNamespace(overlap=None))],
+)
+def test_install_is_an_error_without_the_engram_staging(engram):
+    """A rank that could not page-lock its tables: the step reads the staging's snapshot at its first decode."""
+    from atom.models.deepseek_v41.mono.gfx1250 import dispatch
+
+    builder = types.SimpleNamespace(single_step_planned=True, engram=engram)
+    with pytest.raises(RuntimeError, match="no Engram staging.*ATOM_MONO_ENABLE=0"):
+        dispatch.install_single_step(torch.nn.Linear(1, 1), object(), None, builder)
 
 
 @pytest.mark.parametrize(
@@ -1676,9 +1691,32 @@ def test_the_verdict_takes_every_refusal_that_needs_no_cache(
         gfx1250.torch.cuda, "get_device_properties", lambda index: "props"
     )
     monkeypatch.setattr(gfx1250.torch.cuda, "current_device", lambda: 0)
-    config = types.SimpleNamespace(tensor_parallel_size=4, kv_cache_dtype="fp4")
+    config = types.SimpleNamespace(
+        tensor_parallel_size=4, kv_cache_dtype="fp4", load_dummy=None
+    )
     assert gfx1250.single_step_planned(config, drafter) is planned
     assert asked in ([], [(manifest, 4, True, "props")])
+
+
+@pytest.mark.parametrize(
+    "switch, load_dummy, why",
+    [
+        (None, None, None),
+        ("ATOM_ENGRAM_UVA", None, "no Engram staging"),
+        ("ATOM_ENGRAM_OVERLAP", None, "no Engram staging"),
+        (None, "dummy", "dummy weights"),
+    ],
+)
+def test_a_deployment_without_the_engram_staging_is_refused(
+    monkeypatch, switch, load_dummy, why
+):
+    from atom.models.deepseek_v41.mono import gfx1250
+
+    monkeypatch.setattr(gfx1250, "config_refusal", lambda cfg, dims: None)
+    for name in ("ATOM_ENGRAM_UVA", "ATOM_ENGRAM_OVERLAP"):
+        monkeypatch.setenv(name, "0" if name == switch else "1")
+    refused = gfx1250.refusal(types.SimpleNamespace(load_dummy=load_dummy))
+    assert refused is None if why is None else why in refused
 
 
 @pytest.fixture

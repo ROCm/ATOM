@@ -202,6 +202,10 @@ def install_single_step(
     # the builder's verdict (``gfx1250.single_step_planned``, logged there where it refused)
     if not metadata_builder.single_step_planned:
         return model
+    engram = metadata_builder.engram
+    if engram is None or engram.host.overlap is None:
+        # asked for (``gfx1250.refusal``) but not there: this rank could not page-lock its tables
+        raise refused_after_planning(MonoUnsupported("no Engram staging on the device"))
     # this worker process owns the step's GPU-mapped host memory (see numa_opt_out)
     opt_out_of_numa_balancing("gfx1250 single step")
     wrapped = SingleStepModel(model, drafter, atom_config, metadata_builder)

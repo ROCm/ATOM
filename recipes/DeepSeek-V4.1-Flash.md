@@ -374,10 +374,12 @@ DSpark proposer of a served step
   native path.
   A device that cannot run an object (its ISA or wave width, fewer than its
   256 workgroups resident, a CU mask: `HSA_CU_MASK`, `ROC_GLOBAL_CU_MASK` or
-  `HIP_CU_MASK`) takes the native path too.
+  `HIP_CU_MASK`) takes the native path too, and so does a server started with
+  `ATOM_ENGRAM_UVA=0`, `ATOM_ENGRAM_OVERLAP=0` or dummy weights: the step looks
+  Engram up from its staging on the device.
   These are decided at load (`V4.1 single-launch step off: <why>`). A refusal
-  found later (the KV cache geometry, the Engram layout) stops the startup with
-  an error; `ATOM_MONO_ENABLE=0` then serves the native path.
+  found later (the KV cache geometry, the Engram layout, Engram tables that
+  could not be page-locked) stops the startup with an error; `ATOM_MONO_ENABLE=0` then serves the native path.
 - **LM head.** The target's BF16 LM head is quantized to MXFP8 at load; the
   native path and the draft head keep BF16.
 - **Memory.** The kernel reads the routed experts in place, as the

@@ -372,9 +372,36 @@ def test_prepare_startup_lets_a_bug_raise(monkeypatch):
             raise TypeError("a bug")
 
     runner = object.__new__(runner_mod.SingleStepRunner)
-    runner.tables = SimpleNamespace(idx=True, comp=True)
+    runner.tables = SimpleNamespace(idx=True, comp=True, engram=())
     with pytest.raises(TypeError, match="a bug"):
-        runner.prepare_startup(None, Bug(), None)
+        runner.prepare_startup(None, Bug(), SimpleNamespace(engram=None))
+
+
+def test_prepare_startup_checks_the_engram_tables(monkeypatch):
+    """What the step's lookup cannot read stops the startup, on every rank, not the first decode."""
+    from atom.models.deepseek_v41.mono.gfx1250 import runner as runner_mod
+
+    runner = object.__new__(runner_mod.SingleStepRunner)
+    runner.rank = 0
+    runner.tables = SimpleNamespace(idx=(), comp=(), engram={1: 0})
+    staging, agreed = object(), []
+
+    def englook(given):
+        assert given is staging
+        raise runner_mod.MonoUnsupported("engram: staging geometry")
+
+    def agreed_refuse(error, what):
+        agreed.append(str(error))
+        raise error
+
+    monkeypatch.setattr(runner, "_englook", englook)
+    monkeypatch.setattr(runner, "_agreed_refuse", agreed_refuse)
+    builder = SimpleNamespace(
+        engram=SimpleNamespace(host=SimpleNamespace(overlap=staging))
+    )
+    with pytest.raises(runner_mod.MonoUnsupported, match="staging geometry"):
+        runner.prepare_startup(None, None, builder)
+    assert agreed == ["engram: staging geometry"]
 
 
 @pytest.mark.arch("gfx1250")

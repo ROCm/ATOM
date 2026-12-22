@@ -662,11 +662,16 @@ class SingleStepRunner(StepInputs):
         ``_preparation_arguments``) loaded for both advances, from a decode capture batch's metadata on the serving buffers
         (``md``; ``input_ids`` the serving buffer) -- the same buffers, hence the same key, a served step names -- and
         agreed on by every rank. The Engram stage's inputs are the builder's for a served decode step
-        (``_engram_step``: its fixed buffers). A served step whose key this did not foresee loads its object then, counted and
+        (``_engram_step``: its fixed buffers); its staging and tables are checked and handed to the step here
+        (``_englook``), so what the step cannot read stops the startup, not the first decode. A served step whose key this did not foresee loads its object then, counted and
         logged (``_preparation_launcher``)."""
         t0 = time.perf_counter()
         error = None
         try:
+            engram = builder.engram
+            staging = None if engram is None else engram.host.overlap
+            if staging is not None and self.tables.engram:
+                self._englook(staging)
             if (
                 self.tables.idx and self.tables.comp
             ):  # (the one-launch preparation: ``_device_inputs``)
@@ -675,8 +680,6 @@ class SingleStepRunner(StepInputs):
                 window = geom.window(0, cache.num_pages)
                 rows = input_ids.numel()
                 src = None
-                engram = builder.engram
-                staging = None if engram is None else engram.host.overlap
                 if staging is not None and self.tables.engram:
                     est = builder._engram_step(step, cache, input_ids, True)
                     if est is not None and self._runs_engram_stage(est, staging):
@@ -695,12 +698,12 @@ class SingleStepRunner(StepInputs):
                     self._load_preparation_launcher(pkey, geom, args)
         except MonoUnsupported as ex:
             logger.error(
-                "V4.1 single-launch step: the preparation launch's prebuilt object: %s (rank %d)",
+                "V4.1 single-launch step: startup: %s (rank %d)",
                 ex,
                 self.rank,
             )
             error = ex
-        self._agreed_refuse(error, "the preparation launch's prebuilt objects")
+        self._agreed_refuse(error, "startup")
         logger.info(
             "V4.1 single-launch step: startup ready, %d widths, %d preparation objects %s, in %.2f s (rank %d)",
             len(self._fast),
@@ -1048,7 +1051,7 @@ class SingleStepRunner(StepInputs):
 
         er = self._eng_rows
         if self._eng_staged is not None:
-            self._englook(self._eng_staged)
+            self._englook(self._eng_staged.staging)
 
         def first():  # the step's device preparation (the Engram stage first) and its first launch
             self._preparation_engram_rows = None
@@ -1332,14 +1335,13 @@ class SingleStepRunner(StepInputs):
             )
             self._rot = d
 
-    def _englook(self, er) -> None:
+    def _englook(self, st) -> None:
         """(englook) The entry's Engram lookup inputs, once: engram.LW int64 words a slot -- the layer's hash constants
         (multipliers, column sizes / offsets, pad id), this rank's page-locked host shard (codes, scales, first row) and
         the staging snapshot's address (fixed: graph-captured)."""
         if self._englook_set:
             return
         ES = self.K["step"].ES
-        st = er.staging
         host, tabs = st.host, st.uva.hash_tables
         lids = sorted(self.tables.engram)
         if (
