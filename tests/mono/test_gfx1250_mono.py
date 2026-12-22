@@ -1833,6 +1833,8 @@ def runner_mod(monkeypatch):
         f"{GFX1250}.abi",
         TP=4,
         dims=types.SimpleNamespace(TP=4, SERVE_MAX_ROWS=96),
+        device=types.SimpleNamespace(WMAP_OFF=8192, WMAP_BYTES=65536),
+        K={"step": types.SimpleNamespace(IXR_BYTES=0)},
         recv_half=lambda: 0,
     )
     stub(
@@ -2081,7 +2083,7 @@ def test_the_runner_maps_its_peers_by_the_deployment(
             check_catalog=lambda k: [],
             scratch_bytes=lambda k, layers: {"outh": 0},
         ),
-        "prebuilt_co": mock.Mock(**{"source_present.return_value": False}),
+        "prebuilt_co": mock.Mock(),
         "xnack": mock.Mock(),
         "get_tensor_model_parallel_world_size": lambda: runner_mod.TP,
         "get_tensor_model_parallel_rank": lambda: 0,

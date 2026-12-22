@@ -377,14 +377,13 @@ class SymmetricPeerBuffer(PeerView):
     ``transport="fabric"``: the allocation is pinned HIP fabric memory with no
     allocation flags (``FabricRuntime.allocate``), neither the uncached nor the
     fine-grained allocation whatever ``fine_grained`` says. Measured with that
-    allocation between two MI455X hosts, a 16 B non-temporal store carrying its
-    tag and polled volatile by the peer: one way across trays p50 2.07 us, p99
-    2.15 us; an all-to-all round of 8 GPUs p50 about 3.95 us, p99 about 4.4 us;
-    20000 rounds a group without a tag / data mismatch or a timeout. That covers
-    a hand-off whose tag and data are in one 16 B store: not an order between
-    separate stores, nor many waves polling at once. The gfx1250 single-launch
-    step's data hand-offs over this buffer are of that form, each a store of at
-    most 16 B carrying its tag (its STOP words are single flags without one).
+    allocation between two MI455X hosts, 16 B non-temporal stores of two 8 B
+    units ``{data, tag}``, polled volatile by the peer until both tags match: one
+    way across trays p50 2.07 us, p99 2.15 us; an all-to-all round of 8 GPUs p50
+    about 3.95 us, p99 about 4.4 us; 20000 rounds a group without a tag / data
+    mismatch or a timeout. An observation, not a guarantee, and of that form
+    only: a tag vouches for its own 8 B, not for the other half of a 16 B store,
+    for another store, or for many waves polling at once.
     """
 
     def __init__(
