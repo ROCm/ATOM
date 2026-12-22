@@ -47,9 +47,7 @@ def minimax_m3_num_idx_heads(config: Any) -> int:
     M3 ties the index head count to the KV head count, so this is the KV heads
     this rank holds. Attention TP can differ from model TP under dp-attention;
     ``get_attn_tensor_model_parallel_world_size`` is that count. This runs
-    inside a forward, where the attention group is up -- unlike
-    ``_local_kv_heads``, which answers the same question while the memory
-    pools are still being sized.
+    inside a forward, where the attention group is up.
     """
     heads = int(getattr(_text_config(config), "num_key_value_heads", 1))
     from sglang.srt.distributed.parallel_state import (

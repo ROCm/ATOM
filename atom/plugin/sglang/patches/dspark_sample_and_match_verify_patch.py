@@ -227,7 +227,7 @@ def make_sample_and_match_accept(original, dspark_accept):
                 rejection_noise=rejection_noise,
             )
         # Sample-and-match draws from the default CUDA generator
-        # (``draw_target_tokens``), same as native ATOM. Do not forward
+        # (``sample_target_tokens``), same as native ATOM. Do not forward
         # ``rejection_noise``: on v0.5.23 only ``BlockwiseRejection`` reads it,
         # and that path requires no top-k and no top-p
         # (``_blockwise_rejection_applies``). This branch runs only with
