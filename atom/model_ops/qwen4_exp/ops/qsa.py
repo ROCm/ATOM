@@ -1707,7 +1707,9 @@ def _stacked_decode_tiles(key_fmt: int) -> tuple[int, int, int, int | None]:
 
 # Cap on the FP32 logits buffer of one selection call; scoring is chunked over
 # query rows to respect it, because `columns` grows with the paged-cache
-# capacity. The buffer is allocated and freed within the call. Hosts that hold
+# capacity. The buffer is allocated and freed within the call, one chunk at a
+# time: each chunk's buffer is dropped before the next chunk is scored, so the
+# caching allocator hands the next chunk the same block. Hosts that hold
 # nothing back for it (the SGLang / RTP-LLM plugins) keep the default; ATOM's
 # `ModelRunner` holds `logits_workspace_reserve` back from the KV cache budget
 # (warmup's prompts reach a fraction of it) and raises the layers' cap to
@@ -2232,6 +2234,9 @@ def qsa_select_paged_groups(
                 compress_ratio,
                 block_topk,
             )
+            # Drop this chunk before the next is scored: one chunk is live,
+            # what `logits_workspace_reserve` holds back.
+            del logits
         return groups, output_width
     # Chunk over query rows so the FP32 logits buffer stays within budget.
     rows_per_chunk = max(1, logits_workspace_bytes // max(columns * 4, 1))
@@ -2268,6 +2273,9 @@ def qsa_select_paged_groups(
             # single-token decode and multi-token verification.
             stable=True,
         )
+        # Drop this chunk before the next is scored: one chunk is live,
+        # what `logits_workspace_reserve` holds back.
+        del logits, visible_groups, row_starts
     return groups, output_width
 
 

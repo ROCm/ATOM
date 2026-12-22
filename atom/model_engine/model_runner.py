@@ -1449,15 +1449,32 @@ class ModelRunner:
         module of the model reports: scratch it allocates and frees within
         one forward, up to sizes the warmup forwards need not reach (the QSA
         indexer's logits at a long context). Layers run one at a time, so the
-        largest one counts, not the sum."""
+        largest one counts, not the sum.
+
+        The drafter's model is asked too (the MTP draft QSA layer has its own
+        indexer, outside `self.model`), so its cap is raised as well. The draft
+        forward runs on the same stream after the target's, and each layer
+        frees its scratch before returning, so the two are never live together:
+        the max over both still bounds it. Modules the drafter shares with the
+        target are asked once."""
         config = self.config
+        models = [self.model]
+        draft_model = getattr(getattr(self, "drafter", None), "model", None)
+        if isinstance(draft_model, torch.nn.Module):
+            models.append(draft_model)
         largest = 0
-        for module in self.model.modules():
-            fn = getattr(module, "reserve_transient_workspace", None)
-            if callable(fn):
-                largest = max(
-                    largest, fn(config.max_num_batched_tokens, config.max_model_len)
-                )
+        seen = set()
+        for model in models:
+            for module in model.modules():
+                if id(module) in seen:
+                    continue
+                seen.add(id(module))
+                fn = getattr(module, "reserve_transient_workspace", None)
+                if callable(fn):
+                    largest = max(
+                        largest,
+                        fn(config.max_num_batched_tokens, config.max_model_len),
+                    )
         return largest
 
     def _setup_device_and_distributed(self, rank: int, config: Config):

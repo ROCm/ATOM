@@ -120,6 +120,45 @@ def test_the_indexer_raises_its_cap_only_when_reserved(modules):
     assert indexer.logits_workspace_bytes == qsa.reserved_logits_workspace_bytes()
 
 
+@pytest.mark.parametrize("gluon_topk", [False, True], ids=["triton", "gluon-topk"])
+def test_selection_keeps_one_logits_chunk_live(modules, monkeypatch, gluon_topk):
+    """Both chunk loops of `qsa_select_paged_groups` drop a chunk's logits
+    before scoring the next, so `logits_workspace_reserve`'s one chunk bounds
+    what the call holds (FP8 / FP4 index caches, gfx942, the decode-shaped
+    Gluon top-k; the BF16 Gluon block scorer reuses one buffer itself)."""
+    import weakref
+
+    qsa = modules.qsa
+    rows, columns = 4, 8192
+    live_at_call, refs = [], []
+
+    def scorer(q, *args, max_columns=None, row_starts=None, **kwargs):
+        live_at_call.append(sum(ref() is not None for ref in refs))
+        logits = torch.empty(q.shape[0], max_columns)
+        refs.append(weakref.ref(logits))
+        return logits, torch.empty(q.shape[0], dtype=torch.int32)
+
+    monkeypatch.setattr(qsa, "qsa_paged_mqa_logits", scorer)
+    monkeypatch.setattr(qsa, "top_k_per_row_prefill", lambda *a, **k: None)
+    monkeypatch.setattr(qsa, "qsa_gluon_block_topk_gfx950", lambda *a, **k: None)
+    monkeypatch.setattr(qsa.envs, "ATOM_QSA_GLUON_INDEXER", gluon_topk)
+    monkeypatch.setattr(qsa, "_gluon_on_gfx950", lambda: gluon_topk)
+    monkeypatch.setattr(qsa, "gluon_indexer_supports", lambda *a: gluon_topk)
+    # One row per request, as the Gluon top-k-only branch needs.
+    qsa.qsa_select_paged_groups(
+        torch.zeros(rows, 4, 128, dtype=torch.bfloat16),
+        torch.zeros(1, 64, 1, 128, dtype=torch.bfloat16),
+        torch.zeros(rows, columns // 64, dtype=torch.int32),
+        torch.arange(rows, dtype=torch.int32),
+        torch.zeros(rows, dtype=torch.int32),
+        torch.ones(rows, dtype=torch.int32),
+        token_topk=2048,
+        logits_workspace_bytes=columns * 4,  # one row a chunk
+        max_seq_len=4 * columns,
+    )
+    assert live_at_call == [0] * rows
+
+
 class _Launches:
     """Stands in for a JIT kernel: `kernel[grid](...)` records its keywords."""
 

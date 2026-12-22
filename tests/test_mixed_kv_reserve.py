@@ -1947,6 +1947,40 @@ def test_transient_layer_workspace_comes_out_of_the_kv_budget(
     assert runner.profiled_activation_bytes == base.profiled_activation_bytes + 2 * gib
 
 
+def test_transient_layer_workspace_asks_the_drafter(monkeypatch, runner_module):
+    """The MTP drafter's model (its QSA layer has its own indexer, outside
+    `self.model`) is asked too, so its cap is raised; a module it shares with
+    the target is asked once; the target and draft forwards never overlap,
+    so the largest one counts."""
+    from types import SimpleNamespace
+
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    shared, target, draft = (
+        _WorkspaceLayer(gib),
+        _WorkspaceLayer(2 * gib),
+        _WorkspaceLayer(3 * gib),
+    )
+    runner.model = torch.nn.Sequential(shared, target)
+    runner.config.max_num_batched_tokens = 16384
+    assert runner._reserve_transient_workspace() == 2 * gib
+    runner.drafter = SimpleNamespace(model=torch.nn.Sequential(shared, draft))
+    for layer in (shared, target, draft):
+        layer.asked.clear()
+    assert runner._reserve_transient_workspace() == 3 * gib
+    limits = (16384, runner.config.max_model_len)
+    assert [layer.asked for layer in (shared, target, draft)] == [[limits]] * 3
+    # A drafter without a model (or none at all) adds nothing.
+    runner.drafter = SimpleNamespace()
+    assert runner._reserve_transient_workspace() == 2 * gib
+
+
 def test_transient_layer_workspace_comes_out_of_free_memory(
     monkeypatch, caplog, runner_module
 ):
