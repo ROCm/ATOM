@@ -38,8 +38,9 @@ def opt_out_of_numa_balancing(label: str = "") -> bool:
     as the task policy, only over MPOL_DEFAULT: an operator's policy
     (``numactl``) is kept, and ``numa_bind_to_node`` may still replace it.
 
-    Per thread, inherited by threads and children created after it, so it runs
-    before a process starts any. In a container the default seccomp profile
+    Per thread, inherited by threads and children created after it: it covers the
+    calling thread and those, not threads the process already has (the model is
+    built by then). In a container the default seccomp profile
     refuses the mempolicy calls without CAP_SYS_NICE (``--cap-add SYS_NICE``):
     then it only warns; the host's ``kernel.numa_balancing=0`` is the way. No-op
     where NUMA balancing is off or on another architecture. Returns whether it

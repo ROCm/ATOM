@@ -608,6 +608,39 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
     assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.NONE
 
 
+def test_round_queues_the_draft_after_the_previous_draft_ids_copy(host):
+    """The draft launch rewrites the buffer the previous step's draft ids are copied from: the stream waits for that copy first
+    (``ModelRunner.propose_draft_token_ids`` waits only after the commit hook that queues the launch).
+    """
+    stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.tables")
+    stub.BCOLS, stub.ILW = 1 << 14, 1 << 20
+    with mock.patch.dict(sys.modules, {stub.__name__: stub}):
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        from atom.models.deepseek_v41.mono.gfx1250 import round as rounds
+    sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+
+    order = []
+    rnd = object.__new__(rounds.SingleStepRound)
+    rnd.device = None
+    rnd.model = SimpleNamespace(
+        single_runner=SimpleNamespace(
+            launch_draft=lambda: order.append("draft"),
+            committed_in_kernel=lambda anchors: False,
+        )
+    )
+    rnd.builder = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            tokenID_processor=SimpleNamespace(
+                await_draft_ids_copy=lambda stream: order.append(("wait", stream))
+            )
+        )
+    )
+    cuda = SimpleNamespace(current_stream=lambda: "main")
+    with mock.patch.object(rounds, "torch", SimpleNamespace(cuda=cuda)):
+        assert rnd.committed(SimpleNamespace(), None) is False
+    assert order == [("wait", "main"), "draft"]
+
+
 def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
     """A device-round step past the index bound (TP4: ILW 524288; a 524207-token prompt's decode crosses it) is decided before
     the layout: the forward is no device-round step (the runner takes the previous verdict on the host), the round serves

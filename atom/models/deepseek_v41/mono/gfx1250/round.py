@@ -25,6 +25,7 @@ The launch reads Engram's staged rows: its runner stages them in full on its ste
 from __future__ import annotations
 
 import numpy as np
+import torch
 
 from atom.model_engine.model_hooks import DecodeRound
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, ROWS_PER_REQ
@@ -175,7 +176,11 @@ class SingleStepRound(DecodeRound):
         the same rows where the kernel wrote them."""
         runner = self.model.single_runner
         if runner is not None:
-            # the step's output copies are queued now (ModelRunner's postprocess): the held draft launch after them
+            # the step's output copies are queued now (ModelRunner's postprocess): the held draft launch after them, and after
+            # the previous draft ids' copy, whose buffer (mids64) it rewrites (ModelRunner's own wait comes after this hook)
+            self.builder.model_runner.tokenID_processor.await_draft_ids_copy(
+                torch.cuda.current_stream()
+            )
             runner.launch_draft()
         if self.device is not None:
             self.device.committed(metadata, anchors)
