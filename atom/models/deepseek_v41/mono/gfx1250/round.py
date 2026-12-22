@@ -27,7 +27,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from atom.model_engine.model_hooks import DecodeRound
+from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
+from atom.model_engine.token_constraints import has_constraints
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, ROWS_PER_REQ
 from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ILW
 from atom.utils.forward_context import RoundService
@@ -75,20 +76,19 @@ class SingleStepRound(DecodeRound):
 
     def _serves(self, batch, max_q_len) -> bool:
         """The batch is one the launch serves (``single_step_runner``'s and ``precheck``'s batch conditions)."""
-        if not hasattr(batch, "any_logprobs"):
-            # a graph capture's synthetic batch: it records the production path
+        if isinstance(batch, CaptureBatch):
+            # a graph capture records the production path
             return False
         n = batch.total_seqs_num
         if (
             batch.is_dummy_run
-            or getattr(batch, "total_seqs_num_prefill", 0)
+            or batch.total_seqs_num_prefill
             or not 1 <= n <= MAX_REQUESTS
             or max_q_len != ROWS_PER_REQ
-            or getattr(batch, "structured_requests", None)
+            or has_constraints(batch)
             or batch.any_logprobs
-            or getattr(batch, "required_channel", None) is not None
-            or getattr(batch, "multimodal_data", None)
-            or getattr(batch, "replaying", None)
+            or batch.multimodal_data
+            or batch.replaying
             or (np.asarray(batch.top_ks[:n]) > 0).any()
         ):
             return False
@@ -102,12 +102,10 @@ class SingleStepRound(DecodeRound):
         # 524288, a 524207-token prompt's decode crosses it within 14 steps). A decode step's span ends at most ROWS_PER_REQ
         # rows past the sequence's token count (the verify rows; the device advance only moves it lower). Declined here, the
         # forward is no device-round step: the runner takes the previous verdict on the host and the production path runs.
-        ctx = getattr(batch, "context_lens", None)
-        if ctx is not None:
-            end = int(np.max(ctx[:n])) + ROWS_PER_REQ
-            block = self.builder.cache.geometry.block_size
-            if end > ILW or -(-end // block) > BCOLS:
-                return False
+        end = int(np.max(batch.context_lens[:n])) + ROWS_PER_REQ
+        block = self.builder.cache.geometry.block_size
+        if end > ILW or -(-end // block) > BCOLS:
+            return False
         return self.hook.ready(n * ROWS_PER_REQ)
 
     def consumes_device_verdict(self, batch, max_seqlen_q) -> bool:

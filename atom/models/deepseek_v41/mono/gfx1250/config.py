@@ -117,7 +117,7 @@ def config_refusal(atom_config, dims) -> str | None:
     pair_why = format_pair_refusal(
         atom_config.kv_cache_dtype,
         atom_config.index_cache_dtype,
-        getattr(atom_config, "index_cache_layout", None),
+        atom_config.index_cache_layout,
     )
     tp_why = _abi.tp_refusal(int(atom_config.tensor_parallel_size))
     checks = (

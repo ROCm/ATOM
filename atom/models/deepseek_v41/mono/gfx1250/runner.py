@@ -16,7 +16,6 @@ step tables, then every covered width's objects (``prepare``). A refusal on any 
 rank, and ``LazyRunner`` keeps the production path."""
 
 import contextlib
-import dataclasses
 import logging
 import os
 import threading
@@ -31,7 +30,7 @@ from aiter.dist.parallel_state import (
 )
 
 from atom.model_engine.output_transfer import attach_host_mirror
-from atom.model_ops.engram.device.staging import EngramStagedRows, EngramStaging
+from atom.model_ops.engram.device.staging import EngramStagedRows
 from atom.models.deepseek_v41.mono.gfx1250 import abi, buffers, xnack
 from atom.models.deepseek_v41.mono.gfx1250.abi import TP
 from atom.models.deepseek_v41.mono.gfx1250.abi import dims as D
@@ -276,8 +275,10 @@ class SingleStepRunner(StepInputs):
             )
         self.rank = get_tensor_model_parallel_rank()
         # forced acceptance (--spec-decode-acceptance-length / -rate): the kernel's verify draws it (``_sampling``)
-        spec = getattr(atom_config, "speculative_config", None)
-        self.sim_acc = sim_acc_words(getattr(spec, "synthetic_acceptance_rates", None))
+        spec = atom_config.speculative_config
+        self.sim_acc = sim_acc_words(
+            None if spec is None else spec.synthetic_acceptance_rates
+        )
         if self.sim_acc is not None:
             logger.info(
                 "V4.1 single-launch step: forced acceptance, %d drafts then one with probability %.4f",
@@ -295,16 +296,6 @@ class SingleStepRunner(StepInputs):
         self.K = abi.K
         self._co = prebuilt_co.load_manifest(abi.PREBUILT_DIR)
         abi.constants()
-        # (englook) the target entry hashes and looks the Engram rows up itself: of ATOM's EngramStaging it drives only
-        # the snapshot and the cursor advance (``launch``), two private steps -- if that class no longer has them, the
-        # single-launch step declines (ATOM's own path serves)
-        if not all(
-            callable(getattr(EngramStaging, m, None))
-            for m in ("_snapshot", "_advance_cursor")
-        ):
-            raise MonoUnsupported(
-                "engram: EngramStaging has no _snapshot / _advance_cursor (the step kernel's lookup drives them)"
-            )
         # the kernel's ring slots (window + block width) and pool row width (bf16 elements) are compile-time constants
         AS = self.K["attention"]
         if int(window.ring_slots) != AS.KG_RING:
@@ -312,13 +303,10 @@ class SingleStepRunner(StepInputs):
                 f"window ring {window.ring_slots} slots (the step kernel's: {AS.KG_RING})"
             )
         # the index plane's format is compiled in (a build key parameter): FP8 tiles, or FP4 natural rows + scales
-        self.index_fp4 = bool(getattr(cache.geometry, "index_fp4", False))
-        if (
-            self.index_fp4
-            and getattr(cache.geometry, "index_layout", None) != "natural"
-        ):
+        self.index_fp4 = cache.geometry.index_fp4
+        if self.index_fp4 and cache.geometry.index_layout != "natural":
             raise MonoUnsupported(
-                f"FP4 index layout {getattr(cache.geometry, 'index_layout', None)} (natural only)"
+                f"FP4 index layout {cache.geometry.index_layout} (natural only)"
             )
         # the KV format is compiled in too: BF16 rows in the one pool, or (FP4) the main pool's E2M1 rows and the window
         # rings' MXFP8 rows, each source its own data / scale planes (cache.main_view / ring_view), row-addressed
@@ -676,8 +664,8 @@ class SingleStepRunner(StepInputs):
                 window = geom.window(0, cache.num_pages)
                 rows = input_ids.numel()
                 src = None
-                engram = getattr(builder, "engram", None)
-                staging = getattr(getattr(engram, "host", None), "overlap", None)
+                engram = builder.engram
+                staging = None if engram is None else engram.host.overlap
                 if staging is not None and self.tables.engram:
                     est = builder._engram_step(step, cache, input_ids, True)
                     if est is not None and self._prep_takes_engram(est, staging):
@@ -1051,24 +1039,15 @@ class SingleStepRunner(StepInputs):
         def first():  # the step's device preparation (the Engram stage first) and its first launch
             self._eng_prep = None
             if er is not None:
-                # the launch reads the staged rows: a step the builder's round served stages in full anyway (the builder
-                # marks a served step's staging cursor-only, for models that look their rows up themselves)
+                # (englook) the entry hashes the snapshot and looks the rows up itself: of the Engram stage only the
+                # snapshot and the cursor advance
                 st = er.staging
-                if st.step is not None and st.step.served_by_round:
-                    st.step = dataclasses.replace(st.step, served_by_round=False)
-                # (englook) the entry hashes the snapshot and looks the rows up itself: of EngramStaging.start only the
-                # snapshot and the cursor advance (no side stream, lookup or all-gather); its join then waits on nothing,
-                # as for a step the model's own round serves
-                st = er.staging
-                st._served = True
                 # a verify step on the one-launch preparation (the prep kernel): its compress and snapshot run in that
                 # launch (no cursor advance in between: a verify step's _advance_cursor launches nothing)
                 self._eng_prep = (
                     er if self._prep_takes_engram(er.staging.step, er.staging) else None
                 )
-                if self._eng_prep is None:
-                    st._snapshot(er.width)
-                st._advance_cursor(er.width)
+                st.stage_without_lookup(er.width, snapshot=self._eng_prep is None)
                 # join Engram's side stream BEFORE the launch: the step kernel occupies every WGP and spins on its peers,
                 # so a side-stream collective (the embedding all-gather) queued behind it on one GPU while its peers' step
                 # kernels wait for this GPU's is a cross-GPU circular wait; the launch also reads the embedding rows
@@ -1321,15 +1300,10 @@ class SingleStepRunner(StepInputs):
             return
         ES = self.K["step"].ES
         st = er.staging
-        host, tabs = getattr(st, "host", None), getattr(
-            getattr(st, "uva", None), "hash_tables", None
-        )
+        host, tabs = st.host, st.uva.hash_tables
         lids = sorted(self.tables.engram)
         if (
-            host is None
-            or tabs is None
-            or getattr(st, "snapshot", None) is None
-            or list(host.layer_ids) != lids
+            list(host.layer_ids) != lids
             or len(lids) != ES.NSLOT
             or tabs.ngram != ES.NGR
             or tabs.heads != ES.NCOL

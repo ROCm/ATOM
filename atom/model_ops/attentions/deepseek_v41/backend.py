@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.model_hooks import DecodeRound
+from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_loader.weight_utils import local_model_dir
 from atom.model_ops.attentions.backends import (
@@ -1573,7 +1573,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         geometry = self.cache.geometry
         start = geometry.window_size
         pages = -(-(start + max_q_len) // self.block_size)
-        batch = SimpleNamespace(
+        batch = CaptureBatch(
             is_dummy_run=False,
             req_ids=tuple(range(bs)),
             num_scheduled_tokens=(max_q_len,) * bs,
@@ -1664,7 +1664,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             raise RuntimeError("Allocate the serving cache before graph capture")
         count, tokens = len(lengths), sum(lengths)
         pages = -(-max(lengths) // self.block_size)
-        batch = SimpleNamespace(
+        batch = CaptureBatch(
             is_dummy_run=False,
             req_ids=tuple(range(count)),
             num_scheduled_tokens=lengths,

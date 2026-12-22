@@ -445,7 +445,9 @@ def served(host, monkeypatch):
             return hidden_states
 
     fc = SimpleNamespace(
-        spec_decode_metadata=object(), context=SimpleNamespace(is_prefill=False)
+        spec_decode_metadata=object(),
+        context=SimpleNamespace(is_prefill=False),
+        attn_metadata=None,
     )
     monkeypatch.setattr(host.dispatch, "get_forward_context", lambda: fc)
     monkeypatch.setattr(host.dispatch, "LazyRunner", _Lazy)
@@ -610,6 +612,7 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
         multimodal_data=None,
         replaying=None,
         top_ks=np.full(8, -1),
+        context_lens=np.full(3, 100),
     )
     spans = [SimpleNamespace(end=100)] * 3
     kw = {

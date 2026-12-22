@@ -28,7 +28,9 @@ def atom_config(**overrides):
         "index_cache_dtype": "fp4",
         "index_cache_layout": "natural",
         "speculative_config": SimpleNamespace(
-            method="dspark", num_speculative_tokens=5
+            method="dspark",
+            num_speculative_tokens=5,
+            synthetic_acceptance_rates=None,
         ),
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
     }
@@ -207,17 +209,14 @@ def build_runner(monkeypatch, prepare):
         monkeypatch.setattr(runner_mod, name, value)
     monkeypatch.setattr(runner_mod.SingleStepRunner, "prepare", prepare)
     cache = mock.Mock()
-    cache.geometry = SimpleNamespace(index_fp4=False, kv_dtype="bf16")
+    cache.geometry = SimpleNamespace(
+        index_fp4=False, index_layout="fp8", kv_dtype="bf16"
+    )
     cache.geometry.window = lambda layer, pages: SimpleNamespace(ring_slots=1)
     return (
         runner_mod,
         started,
-        lambda: runner_mod.SingleStepRunner(
-            None,
-            None,
-            SimpleNamespace(is_multinode_tp=False, speculative_config=None),
-            cache,
-        ),
+        lambda: runner_mod.SingleStepRunner(None, None, atom_config(), cache),
     )
 
 

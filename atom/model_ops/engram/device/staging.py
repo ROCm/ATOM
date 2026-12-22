@@ -270,6 +270,16 @@ class EngramStaging:
                 live=step.live,
             )
 
+    def stage_without_lookup(self, width, *, snapshot=True):
+        """The stage for a model whose own launch hashes the snapshot and looks
+        the rows up: the snapshot (``snapshot`` False where that launch takes
+        it too) and the cursor advance. No side stream, lookup or all-gather,
+        and `join` waits on nothing."""
+        self._served = True
+        if snapshot:
+            self._snapshot(width)
+        self._advance_cursor(width)
+
     def start(self, width):
         from atom.utils.forward_context import (
             get_forward_context,

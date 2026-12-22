@@ -120,7 +120,7 @@ class SingleStepModel(StepOverrideModel, nn.Module):
             else None
         )
         if runner is None:
-            md = getattr(get_forward_context(), "attn_metadata", None)
+            md = get_forward_context().attn_metadata
             if md is not None and md.served_by_round:
                 # laid out for the launch alone (``round.SingleStepRound``): no plans for the production path
                 raise RuntimeError(
@@ -136,11 +136,7 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         DSpark verify with nothing the kernel does not produce: no structured output, no logprobs, no required
         channel (it returns ids and the verdict, not logits), and request shapes the kernel takes (``precheck``).
         """
-        if batch is not None and (
-            has_constraints(batch)
-            or batch.any_logprobs
-            or getattr(batch, "required_channel", None) is not None
-        ):
+        if batch is not None and (has_constraints(batch) or batch.any_logprobs):
             return None
         fc = get_forward_context()
         if fc.spec_decode_metadata is None or not self.step_ready(rows):
