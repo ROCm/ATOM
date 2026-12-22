@@ -7,6 +7,7 @@
 import asyncio
 import base64
 import datetime
+import html
 import http.server
 import io
 import random
@@ -204,6 +205,11 @@ def test_imaged_tool_results_take_the_order_the_template_renders():
     with pytest.raises(ValueError, match="own render reports it"):
         order(*swapped, render=failing)
     assert order(*swapped, render=dropping) == ["assistant", "b", "a"]
+
+    def escaping(messages):  # a sorting template that HTML-escapes content
+        return html.escape(sorting(messages))
+
+    assert order(*swapped, render=escaping) == ["assistant", "a", "b"]
 
     def hiding(messages):  # leaves out a result for a call the turn did not make
         return sorting(

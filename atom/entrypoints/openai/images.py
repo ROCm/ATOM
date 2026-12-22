@@ -102,17 +102,19 @@ def tool_images_in_render_order(
     if not any(turns.count(t) > 1 for t in with_tool):
         return messages
     at = [i for i, m in enumerate(messages) if m.role == "tool" or imaged(m)]
-    nonce = uuid.uuid4().hex  # cannot be in the request's own text
+    # cannot be in the request's own text; word characters only, so a
+    # template that escapes content still shows it
+    nonce = uuid.uuid4().hex
 
     def marked(ms: list[Any], who: list[int]) -> str:
         copy = list(ms)
         for i, j in zip(at, who):
-            copy[i] = ms[i].model_copy(update={"content": f"<{nonce} {j}>"})
+            copy[i] = ms[i].model_copy(update={"content": f"{nonce}_{j}_"})
         return render(copy)
 
     text = marked(messages, list(range(len(at))))
     places = [-1] * len(at)
-    for found in re.finditer(f"<{nonce} ([0-9]+)>", text):  # one pass, not one a marker
+    for found in re.finditer(f"{nonce}_([0-9]+)_", text):  # one pass, not one a marker
         j = int(found[1])
         if places[j] < 0:
             places[j] = found.start()
