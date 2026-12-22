@@ -16,7 +16,9 @@ sm_scale * log2(e). The query split uses Triton's conversions
 
 Work. Grid (requests, P) sized by the batch (not by max_model_len); 4 waves a
 workgroup. Workgroup p scores the request's local blocks [p c, p c + c),
-c = ceil(live / P) <= 64 (balanced to a block). Wave w owns key tiles 2w, 2w+1
+c = ceil(live / P) <= 64 (balanced to a block), or, dealt by length
+(``deal_xcds``, ATOM_M3_CP_DEAL), one chunk of any request: the same grid's
+workgroups over all the live blocks. Wave w owns key tiles 2w, 2w+1
 (32 keys) of every block: it streams its quarter of a block (2 KiB of e2m1
 rows, 256 B of scales) global -> LDS with ``global_load_async_to_lds`` into a
 private ring of RING slots -- the data in flight costs no registers -- and
@@ -39,6 +41,9 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, ptr_arg
 from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
+
+from atom.model_ops.minimax_m3 import indexer_cp_deal
+from atom.model_ops.minimax_m3.indexer_cp_deal_flydsl import deal_blocks, live_blocks
 
 WAVE = 32
 WAVES = 4  # a workgroup; wave w owns key tiles 2w, 2w+1 of every block
@@ -116,9 +121,11 @@ def _lds_i32(base_u8, off, n):
 
 
 @functools.cache
-def build(heads: int, ql: int, rank: int, world: int, ring: int):
+def build(heads: int, ql: int, rank: int, world: int, ring: int, deal_xcds: int = 0):
     """Launcher for (index heads, query rows a request, CP rank / world);
-    ``ring``: LDS slots (blocks in flight) a wave."""
+    ``ring``: LDS slots (blocks in flight) a wave; ``deal_xcds``: the XCD count of
+    the device whose workgroups are dealt over the requests by length
+    (`indexer_cp_deal_flydsl`), 0 to give every request the same number."""
     rows = heads * ql
     nqt = (rows + 15) // 16  # 16-row query tiles
     assert 1 <= nqt <= 2, rows
@@ -126,6 +133,8 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
     assert 2 <= ring <= 8
     RING = ring
     name = f"m3_cp_score_fp4_gfx1250_h{heads}_q{ql}_r{rank}w{world}_g{ring}"
+    if deal_xcds:
+        name += f"_deal{deal_xcds}"
     RING_BYTES = WAVES * RING * SLOT
     PART = MAX_BLOCKS * 32  # maxima [block][row], combined by LDS atomic max
     assert (
@@ -162,10 +171,27 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
         wave = fx.Int32(rocdl.readfirstlane(T.i32, fx.as_ir_value(tid // WAVE)))
         g = lane // 16
         u = lane % 16
-        b = fx.Int32(gpu.block_id("x"))
-        program = fx.Int32(gpu.block_id("y"))
         tokens = i32_batch * ql
         zero = fx.Int32(0)
+        lens = fx.recast_iter(fx.Int32, arg_len)
+
+        def live_of(length):
+            return live_blocks(length, rank, world, i32_local, i32_global)
+
+        # this workgroup's share: request b's local blocks [start, start + nblk)
+        if const_expr(deal_xcds > 0):
+            b, length, start, nblk = deal_blocks(
+                lens, i32_batch, i32_programs, live_of, deal_xcds
+            )
+        else:  # workgroup p of a request: [p c, p c + c), c = ceil(live / P)
+            b = fx.Int32(gpu.block_id("x"))
+            program = fx.Int32(gpu.block_id("y"))
+            length = fx.Int32(lens[b])
+            live_end = live_of(length)
+            chunk = (live_end + i32_programs - 1) // i32_programs
+            start = program * chunk
+            nblk = live_end - start
+            nblk = (nblk < chunk).select(nblk, chunk)
 
         # ---- the query rows this thread converts (thread t: B lane t % 32 of
         # tile (t // 32) % nqt, K chunks [JH h, JH h + JH), h = t // 32 nqt)
@@ -191,20 +217,6 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
                 gblk = (gblk < last_col).select(gblk, last_col)
                 ws.append(fx.Int32(bt[b * i32_bt_stride + gblk]))
             return ws
-
-        length = fx.Int32(fx.recast_iter(fx.Int32, arg_len)[b])
-        request_blocks = (length + 127) // 128
-        request_blocks = (request_blocks < i32_global).select(
-            request_blocks, i32_global
-        )
-        live_end = (request_blocks - rank + (world - 1)) // world
-        live_end = (live_end < zero).select(zero, live_end)
-        live_end = (live_end < i32_local).select(live_end, i32_local)
-        # workgroup p: local blocks [start, start + nblk), c = ceil(live / P)
-        chunk = (live_end + i32_programs - 1) // i32_programs
-        start = program * chunk
-        nblk = live_end - start
-        nblk = (nblk < chunk).select(nblk, chunk)
 
         def local_of(j):
             return start + j
@@ -572,18 +584,28 @@ def cp_scores_fp4(
     scores,
     workgroups=CP_FLYDSL_WORKGROUPS,
     ring=CP_FLYDSL_RING,
+    deal=False,
 ):
     """Fill ``scores`` [heads, tokens, ceil(blocks / world)] FP32 like
     ``_context_score`` (slots past a request's live blocks are left
     unwritten). Inputs as `indexer_context_scores`
-    validates them; ``supported`` must hold."""
+    validates them; ``supported`` must hold. ``deal``: the same workgroups dealt
+    over the requests by length where `indexer_cp_deal` serves the grid."""
     tokens, heads, _ = idx_q.shape
     if tokens == 0:
         return scores
     batch = seq_lens.numel()
     blocks = -(-max_seq_len // PAGE)
     local = -(-blocks // world)
-    launch = build(heads, max_query_len, rank, world, ring)
+    programs = programs_per_request(batch, local, workgroups)
+    deal_xcds = 0
+    if deal:
+        from aiter.jit.utils.chip_info import get_num_xcds
+
+        refused = indexer_cp_deal.refusal(batch, programs, local)
+        indexer_cp_deal.log_deal(refused)
+        deal_xcds = 0 if refused else get_num_xcds()
+    launch = build(heads, max_query_len, rank, world, ring, deal_xcds)
     with torch.cuda.device(idx_q.device):
         _run_compiled(
             launch,
@@ -601,7 +623,7 @@ def cp_scores_fp4(
             local,
             blocks,
             batch,
-            programs_per_request(batch, local, workgroups),
+            programs,
             # Triton rounds the constexpr sm_scale * log2(e) to FP32 the same way
             float(np.float32(sm_scale * LOG2E)),
             torch.cuda.current_stream(idx_q.device).cuda_stream,

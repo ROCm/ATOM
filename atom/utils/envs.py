@@ -978,6 +978,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_CP_SCORE_FLYDSL": lambda: (
         os.getenv("ATOM_M3_CP_SCORE_FLYDSL", "0") == "1"
     ),
+    # With ATOM_M3_CP_SCORE_FLYDSL=1: the launch deals its workgroups over the
+    # requests by context length (minimax_m3/indexer_cp_deal.py) instead of the
+    # same number to each. Bit-identical scores.
+    "ATOM_M3_CP_DEAL": lambda: os.getenv("ATOM_M3_CP_DEAL", "0") == "1",
     # MiniMax-M3: store the sparse (indexed) layers' K/V as NVFP4 (e2m1 + E4M3 per
     # 16) in their own pool; dense layers, the draft and --kv_cache_dtype are
     # unchanged.

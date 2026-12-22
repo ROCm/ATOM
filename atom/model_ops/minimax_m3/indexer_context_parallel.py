@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
+from atom.model_ops.minimax_m3 import indexer_cp_deal
 from atom.model_ops.minimax_m3.index_topk import (
     DECODE_TOPK_BLOCK_SIZE_K,
     DECODE_TOPK_NUM_WARPS,
@@ -287,8 +288,11 @@ def indexer_context_scores(
                 max_query_len,
                 sm_scale,
                 scores,
+                deal=envs.ATOM_M3_CP_DEAL,
             )
     if tokens:
+        if envs.ATOM_M3_CP_DEAL:
+            indexer_cp_deal.log_deal("the Triton scorer takes this call")
         programs = _context_score_programs(
             seq_lens.numel(),
             local,
