@@ -7,6 +7,7 @@ ATOM (AiTer Optimized Model) uses a prefill-first scheduler by default (mixed of
 | Component | File | Purpose |
 |---|---|---|
 | `Scheduler` | `atom/model_engine/scheduler.py` | Orchestrates prefill/decode scheduling, preemption, and postprocessing |
+| `capture_aux` | `atom/spec_decode/aux_capture.py` | Runtime aux capture for compiled target forwards |
 | `profile_mixed_memory` | `atom/model_engine/mixed_profile.py` | Mixed attention workspace profiling before KV sizing |
 | `EngineStats` | `atom/model_engine/engine_stats.py` | MTP acceptance, prefix-cache hit, and throughput statistics |
 | `ScheduledBatch` | `atom/model_engine/scheduler.py` | Immutable snapshot of a scheduled batch sent to the model runner |
@@ -119,11 +120,16 @@ chunks of the long prompts in progress, then the waiting queue. Under a mixed
 load a short request then waits a step for every long prompt ahead of it.
 
 The scheduler asks one object for that order, chosen when it is built
-(`atom/model_engine/prefill_order.py`): `ArrivalOrder`, or with
-`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`. It asks twice a
-step, before it admits from the waiting queue and after. The object orders one
+(`atom/model_engine/prefill_order.py`): `ArrivalOrder`; with
+`ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`, described here;
+or, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`,
+`ShortestFirstAdmission` (see their rows in `environment_variables.md`). It asks each
+step, before it admits from the waiting queue and after. `ShortFirstOrder` orders one
 rank's requests inside a step the group has already agreed on; the delayer's
-decision, the cost target and the long-prefill cap are untouched. The order is:
+decision, the cost target and the long-prefill cap are untouched.
+(`ShortestFirstAdmission` sorts `waiting` earlier, before the delayer reads the
+queue; it was measured only at DP=1 with an offload connector, and startup refuses
+DP > 1, mixed prefill-decode and P/D with it.) `ShortFirstOrder`'s order is:
 
 1. a preemption victim until it is admitted again, and a request that
    `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation
@@ -145,8 +151,10 @@ cannot be admitted now. A step overtakes a request when it gives prefill to a
 later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
 short ones until its prefill is done. A server with a KV connector, with
-`--enable-rapidserve`, with `--scheduler-delay-factor` or with
-`--enable-mixed-prefill-decode` does not start with the switch set.
+`--enable-rapidserve`, with `--scheduler-delay-factor`, with
+`--enable-mixed-prefill-decode`, or with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or
+`ATOM_SCHED_PARTIAL_RESERVE_TOKENS` (the waiting-queue order and partial
+reserve that do run with a KV connector) does not start with the switch set.
 
 `docs/environment_variables.md` lists these switches and
 `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank
@@ -178,9 +186,9 @@ The scheduler fully deallocates the victim's blocks and re-prefills it from `wai
 
 **Parked partial prefills** follow the same rule. `_park_ready_offload_partial_prefills` moves a running sequence that the connector asks to park for a load (`should_park_partial_prefill_for_load`, e.g. a partial prefill that has reached a handoff boundary with a load pending) back to `waiting` as `WAITING_FOR_REMOTE_KVS`. It is inserted at `_behind_settled_resumes()` (parked requests keep their relative order), which is behind the leading settled resumes only when the connector is an offload tier and index 0 otherwise, instead of always at the front, so that they do not hide a settled resume from the admission probe, which reads only the first few queue entries.
 
-Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting`; `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
+Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting` (except `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs every tick, keeps parked loads behind and keeps a preemption victim ahead of the requests it sorts); `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
 
-**Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, or a P/D producer with recurrent state without `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
+**Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, `--enable-dwdp`, or a P/D producer with recurrent state without `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
 
 **Speculative state reset:** After stripping, the sequence's speculative decoding state is fully cleared: `num_rejected`, `num_bonus_tokens` and `num_placeholder_tokens` are zeroed, and `spec_token_ids` is set to an empty array. This ensures the sequence re-enters the scheduling pipeline with a clean state — no stale draft predictions or acceptance metadata carry over across preemption.
 
@@ -556,16 +564,17 @@ first miss. `hash_blocks` publishes prompt blocks under the chain's hashes and
 hashes only the blocks it does not cover (the rest of a cold prompt with no
 shipped chain, and completion tokens, which never enter the chain). So a
 prefill hashes each prompt block at most once on the scheduler thread, and none
-when the shipped chain is adopted (`publish_loaded_prefix`,
-`register_received_prefix` and `acquire_offload_prefix` still hash the blocks
-they handle). The evaluation applies the SWA and state
+when the shipped chain is adopted (`register_received_prefix` and
+`acquire_offload_prefix` still hash the blocks they handle). The evaluation applies the SWA and state
 gates, the bounded replay, the checkpoint demand/end, the count of hit blocks
 already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
 
 The probes that run every tick (the delayer's head check and probe, the DP
-chunk-cost estimate, and with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
-order's walk of the waiting queue) call `can_allocate_memoized`. It reuses a seq's walk until
+chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
+order's walk of the waiting queue, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` the
+shortest-first sort, and with `ATOM_SCHED_PARTIAL_RESERVE_TOKENS` the
+partial-reserve count) call `can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.
@@ -889,6 +898,7 @@ def num_tokens(self, value):
 | `atom/model_engine/scheduler.py` | `Scheduler`, `ScheduledBatch`, `ScheduledBatchOutput` — scheduling algorithm, postprocessing |
 | `atom/model_engine/engine_stats.py` | `EngineStats` — speculative-decode acceptance, prefix-cache hit, and throughput statistics |
 | `atom/model_engine/mixed_profile.py` | Real mixed attention workspace profiling before KV sizing |
+| `atom/spec_decode/aux_capture.py` | Runtime aux capture for compiled target forwards |
 | `atom/model_engine/block_manager.py` | `Block`, `BlockManager` — paged KV cache block pool, allocation/deallocation, prefix caching with xxhash64 |
 | `atom/model_engine/sequence.py` | `Sequence`, `SequenceStatus`, `SequenceType` — request lifecycle, token management, timing |
 | `atom/model_engine/request.py` | `RequestOutput` — streaming output dataclass with `request_id`, `output_tokens`, `finished`, `finish_reason` |
@@ -898,9 +908,10 @@ def num_tokens(self, value):
 ## Mixed prefill and decode on DeepSeek V4
 
 `--enable-mixed-prefill-decode` packs a batch as `[prefill | decode]`.
-The feature requires chunked prefill and supports DSpark.
-Other attention families, chunked prefill off, M-RoPE, TBO (including decode
-TBO), PCP, DCP, EPLB, TR_HYBRID graph modes, speculative methods other than
+The feature requires chunked prefill and supports DSpark and prefill TBO
+(`--enable-tbo`). Decode TBO (`--enable-tbo all`) remains refused.
+Other attention families, chunked prefill off, M-RoPE, PCP, DCP, EPLB,
+TR_HYBRID graph modes, speculative methods other than
 DSpark, and speculative decoding with pipeline parallelism are rejected at
 startup. RapidServe and P/D producer transports also reject the flag. For
 speculative decoding, any `kv_producer` role (including offload and nested
@@ -986,6 +997,18 @@ The common builder exposes query lengths and decode spans. On a mixed step,
 the runner publishes decode-local query metadata in the main bank; V4 publishes
 the prefill spans independently in its private bank.
 
+TBO splits mixed batches only when the cut lies inside prefill. Its first
+microbatch is pure prefill and the second holds the remaining prefill tokens
+and every decode token. Both use the same carrier construction and SWA-mask
+rules as an unsplit mixed batch. Segment state is checked when that carrier
+is built, rather than repeatedly in every model layer.
+The builder stages, publishes, and finishes both segments before launching
+the TBO workers. Prefill microbatch metadata lives in the private prefill
+bank; the last mixed microbatch reuses the already-built decode metadata.
+DSpark aux hooks share one live-context rule for draft suppression, offsets,
+and token permutations. Eager fixed-buffer taps write directly; compiled
+target regions use an opaque operation so replay reads the current destination.
+
 ### Startup memory profiling
 
 Dummy warmup does not exercise V4 attention because KV has not been bound.
@@ -1002,7 +1025,15 @@ full draft width in both cases. With multiple DP ranks, both sweeps also run a
 DP-unified pure decode batch on every rank. This covers the DP-sharded LM head and its
 collective buffers when the head's own eligibility checks pass: native mode,
 head TP size 1, a sharded `ATOM_DP_LM_HEAD_MODE`, and a vocabulary divisible
-by a DP group larger than one. Enabling DPA alone does not select that head.
+by a DP group larger than one; under `all2all` / `allgather`, a decode above
+the mode's token bound (`ATOM_DP_LM_HEAD_MAX_TOKENS`; unset, measured at
+warmup before this profile) tokens per rank runs the replicated head instead. When
+the maximum decode is above that bound, the profile also runs the largest
+decode at the bound, so the sharded head's buffers are still measured.
+With mixed scheduling off, KV is sized from the dummy warmup's peak, and that
+warmup runs the same DP-unified decodes (the maximum, and the one at the bound
+when the maximum is above it) after its prefill.
+Enabling DPA alone does not select that head.
 The decode request count is bounded by both the sequence limit and the per-engine
 `max_num_batched_tokens` divided by the full verification width (K+1 with DSpark,
 1 without speculation). Each phase retains allocator cache across its own sampled shapes.
@@ -1014,6 +1045,11 @@ segment. The maximum layouts run at long context in a separate cold-cache
 pass that measures retained priming cache. Intermediate pure-decode probes
 run only at short context; their transient workspace does not scale with
 history length.
+When TBO is enabled, each profiling and serving-priming sequence runs both the
+configured mode and its unsplit fallback: a decode-only DP peer can veto
+splitting without reducing the token budget. Both modes retain cache in the
+same cold-cache priming pass, so their combined retained cache is budgeted.
+Both TBO flags are restored on exit, including when a forward fails.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are

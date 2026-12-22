@@ -872,7 +872,7 @@ def test_dp_moe_original_schedule_preserves_outputs(
         ),
         # The real routing, before the gather: `select_experts` above.
         _route=lambda *args: moe.FusedMoE._route(layer, *args),
-        _run_experts=lambda hidden, weights, ids, x_scale, gathered, **kw: (
+        expert_pass=lambda hidden, weights, ids, x_scale, gathered, **kw: (
             experts(x=hidden, topk_weights=weights, topk_ids=ids)
         ),
         reduce_results=False,
