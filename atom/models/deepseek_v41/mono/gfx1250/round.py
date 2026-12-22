@@ -90,6 +90,12 @@ class SingleStepRound(DecodeRound):
             or (np.asarray(batch.top_ks[:n]) > 0).any()
         ):
             return False
+        # the launch is offered the steps a graph replays (``ModelRunner.run_model``): any other runs the production forward,
+        # which needs the plans a step laid out for the launch does not have
+        if n not in self.builder.model_runner.capture_sizes or (
+            self.builder.step_needs_eager(batch)
+        ):
+            return False
         # the index capacity: a device-round step the launch then declines cannot fall back (its layout has no plans for the
         # production path: ``service`` raises), so the bound is part of the decision here, at every TP (ILW is the TP's: TP4
         # 524288, a 524207-token prompt's decode crosses it within 14 steps). A decode step's span ends at most ROWS_PER_REQ

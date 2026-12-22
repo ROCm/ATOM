@@ -566,8 +566,11 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
     rnd = object.__new__(SingleStepRound)
     rnd.hook = SimpleNamespace(ready=lambda rows: 0 < rows <= 24)
     rnd.device = None
+    eager = False
     rnd.builder = SimpleNamespace(
-        cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16))
+        cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16)),
+        model_runner=SimpleNamespace(capture_sizes=[4, 3, 2, 1]),
+        step_needs_eager=lambda batch: eager,
     )
     batch = SimpleNamespace(
         any_logprobs=False,
@@ -591,6 +594,13 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
     }
     assert rnd.service(batch, spans, 4, 24, **kw) is RoundService.NONE
     assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.LEAN
+    # a step no graph replays (its backend asks for an eager one, or more requests than the largest graph) runs the production
+    # forward, which reads the plans a lean layout leaves out
+    eager = True
+    assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.NONE
+    eager = False
+    rnd.builder.model_runner.capture_sizes = [2, 1]
+    assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.NONE
 
 
 def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
@@ -619,7 +629,9 @@ def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
     rnd.model = SimpleNamespace(single_runner=object())
     rnd.device = SimpleNamespace(state=state, consumes=consumes)
     rnd.builder = SimpleNamespace(
-        cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16))
+        cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16)),
+        model_runner=SimpleNamespace(capture_sizes=[2, 1]),
+        step_needs_eager=lambda batch: False,
     )
 
     def batch(context):
