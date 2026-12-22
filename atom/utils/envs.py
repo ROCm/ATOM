@@ -406,7 +406,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_STORE_SAVE_BEHIND_FORWARD"
     ),
     # On by default: where PP stages push their load terminals to the head
-    # (one rank a stage, `stages_push_load_terminals`), a KV-store worker's save
+    # (one rank a stage, `stages_push_kv_reports`), a KV-store worker's save
     # reports go there too instead of waiting for the stage's next KV poll.
     "ATOM_STORE_PUSH_SAVE_REPORTS": lambda: _flag_env(
         "ATOM_STORE_PUSH_SAVE_REPORTS", "1"

@@ -195,7 +195,7 @@ class PPStageTransport:
             self._ctx.term()
 
 
-def stages_push_load_terminals(config) -> bool:
+def stages_push_kv_reports(config) -> bool:
     """PP on the Mooncake Store with one rank a stage: each stage's load threads
     push their terminals to the head (`PPKVStatusPusher`), and its save threads
     their reports (`ATOM_STORE_PUSH_SAVE_REPORTS`, on by default)."""
@@ -209,6 +209,10 @@ def stages_push_load_terminals(config) -> bool:
         return False
     leaves = KVConnectorFactory.leaf_connectors(config) or ()
     return any(name == "mooncake_store" for name, _ in leaves)
+
+
+# The head's name for it: the head polls between launches where stages push.
+stages_push_load_terminals = stages_push_kv_reports
 
 
 class PPKVStatusPusher:

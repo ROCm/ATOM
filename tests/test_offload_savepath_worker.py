@@ -138,7 +138,7 @@ def _forward_worker(make_in_place_worker, monkeypatch, *, codec=None, **sizes):
     worker, _gpu, codec, _stream = make_in_place_worker(codec=codec, **sizes)
     device = _Device()
     monkeypatch.setattr(worker, "_in_place_stream", lambda: device)
-    monkeypatch.setattr(worker, "_record_done", lambda _stream: device.event())
+    monkeypatch.setattr(worker, "_record_event", lambda _stream: device.event())
     monkeypatch.setattr(dense_connector_mod, "record_save_fence", device.event)
     monkeypatch.setattr(worker, "_profile_enabled", lambda: True)
     for name, kind in (
@@ -867,3 +867,48 @@ def test_the_last_job_drops_the_step_fence_on_the_put_thread(
     device.run_all()
     _collect(worker, lambda m: m.saving)
     assert save.fence is None
+
+
+def test_the_put_thread_waits_through_the_host_wait_where_there_is_one(
+    cluster, make_in_place_worker, monkeypatch
+):
+    worker, device, _codec = _forward_worker(
+        make_in_place_worker, monkeypatch, save_slots=16
+    )
+    waited = []
+
+    def host_wait(done):
+        waited.append(done)
+        done.synchronize()
+
+    monkeypatch.setattr(offload.store_worker_mod, "_wait_event", host_wait)
+    request = offload._save_req(181, 2 * offload.CHUNK)
+    worker.start_load_kv(_meta(request))
+    device.run_all()
+    _collect(worker, lambda m: m.saving)
+    assert len(waited) == 1
+
+
+def test_a_report_that_raises_still_returns_the_pieces_slots(
+    cluster, make_in_place_worker, monkeypatch
+):
+    worker, device, _codec = _forward_worker(
+        make_in_place_worker, monkeypatch, save_slots=16
+    )
+    terminals = _terminal_counts(worker, monkeypatch)
+
+    def broken(_operation, _indices):
+        raise RuntimeError("a report could not be filed")
+
+    monkeypatch.setattr(worker, "_chunks_source_safe", broken)
+    request = offload._save_req(182, 2 * offload.CHUNK)
+    operation = request.save_operation
+    worker.start_load_kv(_meta(request))
+    device.run_all()
+    merged = _collect(worker, lambda m: m.saving)
+    # One failed terminal with no quiescent claim; no slot is lost.
+    assert merged.saving == {operation}
+    assert offload._store(operation, False) in merged.channels
+    assert offload._quiescent(operation) not in merged.channels
+    assert terminals == {operation: 1}
+    assert _leased(worker, "save") == 0

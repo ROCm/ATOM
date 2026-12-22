@@ -618,7 +618,7 @@ reverse).
 - Every load ends in exactly one done or failed, all-or-nothing: any key whose
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
-- Under PP with one rank a stage (`stages_push_load_terminals`), a stage's
+- Under PP with one rank a stage (`stages_push_kv_reports`), a stage's
   load terminals and its save reports go straight to the PP head's kv_status
   socket as they land (`PPKVStatusPusher`), instead of waiting for the
   stage's next KV poll (after its next forward, or 100 ms idle); a report the

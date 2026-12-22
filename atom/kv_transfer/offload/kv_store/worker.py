@@ -42,7 +42,7 @@ Completion protocol, per worker and operation:
   store lacks; the last one reports the save's one terminal. Otherwise saves
   take the save thread.
 * A load ends in exactly one of done or failed, all-or-nothing.
-* Where PP stages push (``stages_push_load_terminals``), load terminals and
+* Where PP stages push (``stages_push_kv_reports``), load terminals and
   save reports go to the PP head's kv_status socket as they land, or to this
   stage's poll when the head's pipe is full (``ATOM_STORE_PUSH_SAVE_REPORTS=0``
   keeps save reports on the poll); a load that raises still reports through
@@ -80,7 +80,7 @@ import torch
 
 from atom.distributed.pp_transport import (
     PPKVStatusPusher,
-    stages_push_load_terminals,
+    stages_push_kv_reports,
 )
 from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
@@ -114,6 +114,11 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
 from atom.utils import envs
+
+try:  # a host wait that need not spin a core, where this tree has one
+    from atom.utils.host_wait import wait_event as _wait_event
+except ImportError:
+    _wait_event = None
 
 logger = logging.getLogger("atom")
 
@@ -249,7 +254,9 @@ class _SaveInPieces:
         # waited for slots.
         self.packed_at = self.submitted_at
         self.pieces = self.held_chunks = self.put_chunks = self.put_bytes = 0
-        self.pack_ms = self.wait_ms = self.put_ms = self.exists_ms = 0.0
+        # The packs' GPU time, and the put thread's wait for them.
+        self.pack_gpu_ms = self.pack_wait_ms = 0.0
+        self.put_ms = self.exists_ms = 0.0
         self.busy_s = 0.0
         self._lock = threading.Lock()
 
@@ -689,6 +696,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._strided_pack(),
             pool.window("save", self.save_workers),
         )
+        if self._packs_behind_forward() and self.save_workers > 1:
+            logger.warning(
+                "%s: saves pack behind their forward and one put thread puts "
+                "them in order; OFFLOAD_COPY_WORKERS=%d save threads stay idle",
+                self.LABEL,
+                self.save_workers,
+            )
         if self._behind_forward and not self._packs_behind_forward():
             logger.warning(
                 "%s: ATOM_STORE_SAVE_BEHIND_FORWARD is on, but saves take the save "
@@ -892,7 +906,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 raise RuntimeError(f"{len(piece.slots)} save slots are not one run")
             stream = self._in_place_stream()
             stream.wait_event(save.fence)
-            piece.start = self._record_done(stream)
+            piece.start = self._record_event(stream)
             piece.done, piece.owner = self._copy_in_place(
                 run,
                 piece.chunks,
@@ -1342,8 +1356,16 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._end_pieces(save)
 
     def _wait_for_pack(self, done: Any) -> None:
-        """Wait on the host until the event behind a pack completed."""
-        done.synchronize()
+        """Wait on the host until the event behind a pack completed.
+
+        `event.synchronize()` spins a core for the wait under HIP's defaults;
+        where `atom.utils.host_wait.wait_event` exists it takes the wait (it
+        polls with sleeps once ATOM_HOST_WAIT_POLL_US is set).
+        """
+        if _wait_event is None:
+            done.synchronize()
+        else:
+            _wait_event(done)
 
     def _settle_piece(self, save: _SaveInPieces, piece: _Piece) -> None:
         """Wait for ``piece``'s pack, put what the store lacks, return its slots."""
@@ -1376,12 +1398,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             save.fail("pack_unfenced", "its pack's event could not be waited on")
             return
         packed_at = time.perf_counter()
-        save.wait_ms += (packed_at - t_wait0) * 1000
-        save.pack_ms += _gpu_ms(piece.start, piece.done)
-        # Neither the source nor, but for the puts below, the slots are read.
-        self._chunks_source_safe(req.save_operation, reversed(chunks))
+        save.pack_wait_ms += (packed_at - t_wait0) * 1000
+        save.pack_gpu_ms += _gpu_ms(piece.start, piece.done)
         runs: deque = deque([(chunks, True)])  # released unput if the save failed
         try:
+            # Neither the source nor, but for the puts below, the slots are read.
+            self._chunks_source_safe(req.save_operation, reversed(chunks))
             if save.failure is not None:
                 return
             keys = self._window_keys(req, chunks)
@@ -1460,14 +1482,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 save.put_bytes,
                 int(save.pieces > 0),
                 save.exists_ms,
-                save.wait_ms,
+                save.pack_wait_ms,
                 save.put_ms,
-                save.busy_s * 1000 + save.wait_ms,
+                save.busy_s * 1000 + save.pack_wait_ms,
                 (now - save.submitted_at) * 1000,
                 "ok" if failure is None else failure[0],
                 "behind_forward",
                 save.pieces,
-                save.pack_ms,
+                save.pack_gpu_ms,
                 (save.packed_at - save.submitted_at) * 1000,
                 (now - save.submitted_at) * 1000,
             )
@@ -1516,7 +1538,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         A stage there is one rank, so its own report is the stage's: its load
         terminals and save reports skip the stage's poll.
         """
-        if not stages_push_load_terminals(self._config):
+        if not stages_push_kv_reports(self._config):
             return None
         pc = self._config.parallel_config
         return PPKVStatusPusher(pc.pipeline_parallel_rank, pc.pp_kv_status_addr)
@@ -1557,7 +1579,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     def _send_save_reports(
         self, finished_saving: Iterable[Any], completions: Iterable[Any]
     ) -> None:
-        """One report on its way: to the PP head, or to this stage's poll."""
+        """One report on its way: to the PP head, or to this stage's poll.
+
+        A report the head's pipe refused leaves on the poll's socket, so a later
+        one pushed may reach the head first. Nothing depends on their order:
+        the head's aggregator keeps a quorum a key, and the scheduler drops a
+        source-safe group whose save already ended (its block map is gone).
+        """
         finished_saving, completions = set(finished_saving), set(completions)
         pusher = self._terminal_pusher if self._push_save_reports else None
         if pusher is not None and self._push(
@@ -1853,10 +1881,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         if fence:
             atom_lmcache_staging.fence_submitted_work(stream)
             return None
-        return self._record_done(stream), owner
+        return self._record_event(stream), owner
 
     @staticmethod
-    def _record_done(stream: Any) -> Any:
+    def _record_event(stream: Any) -> Any:
         """An event at the current end of ``stream``, timed (`_gpu_ms`)."""
         done = torch.cuda.Event(blocking=False, enable_timing=True)
         done.record(stream)

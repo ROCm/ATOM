@@ -1228,7 +1228,7 @@ def test_the_state_tier_worker_packs_kv_saves_behind_the_forward(
     worker._in_place = True
     worker._terminal_pusher = pusher = _Pusher()
     monkeypatch.setattr(worker, "_in_place_stream", lambda: stream)
-    monkeypatch.setattr(worker, "_record_done", lambda _stream: _RanEvent())
+    monkeypatch.setattr(worker, "_record_event", lambda _stream: _RanEvent())
     monkeypatch.setattr(dense_connector_mod, "record_save_fence", _RanEvent)
     # The put thread waits for the test, as for a pack still on the stream.
     packed = threading.Event()
