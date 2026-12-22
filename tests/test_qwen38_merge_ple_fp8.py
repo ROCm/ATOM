@@ -6,6 +6,7 @@
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -281,8 +282,25 @@ def test_a_source_missing_an_indexed_tensor_is_refused_before_writing(
     index["weight_map"][SCALE] = "w.safetensors"
     save_file({"other": torch.ones(1)}, str(bad / "w.safetensors"))
     (bad / tool.INDEX).write_text(json.dumps(index))
-    with pytest.raises(ValueError, match="lacks"):
+    with pytest.raises(
+        ValueError, match=re.escape(f"{bad}/w.safetensors: lacks {SCALE}")
+    ):
         tool.merge(str(base), str(bad), str(out))
+    assert not out.exists()
+
+
+def test_a_base_missing_an_indexed_tensor_is_refused_before_writing(checkpoints):
+    """The --base side of the header check: its index names a tensor that
+    its file does not hold."""
+    base, src, out, _, _ = checkpoints
+    index = json.loads((base / tool.INDEX).read_text())
+    index["weight_map"]["mtp.extra.weight"] = "c.safetensors"
+    (base / tool.INDEX).write_text(json.dumps(index))
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"{base}/c.safetensors: lacks ['mtp.extra.weight']"),
+    ):
+        tool.merge(str(base), str(src), str(out))
     assert not out.exists()
 
 
@@ -313,11 +331,8 @@ def test_a_merge_failing_while_writing_removes_what_it_wrote(
     assert set(_load(out)) >= set(SHARDS)
 
 
-def test_merge_keeps_subdirectory_paths(checkpoints, tmp_path):
-    """Index entries and extra files under subdirectories keep their
-    relative paths in the output."""
-    _, _, out, other, fp8 = checkpoints
-    base = tmp_path / "nested"
+def _nested_base(base: Path, other: dict) -> None:
+    """A base whose index entries live under subdirectories."""
     _write(
         base,
         {
@@ -334,6 +349,47 @@ def test_merge_keeps_subdirectory_paths(checkpoints, tmp_path):
         },
         {"model_type": "qwen4_exp"},
     )
+
+
+@pytest.mark.parametrize("out_exists", [False, True])
+def test_a_failed_write_with_a_nested_base_removes_its_subdirectories(
+    checkpoints, tmp_path, monkeypatch, out_exists
+):
+    """`out` gets subdirectories (a linked file, a rewritten one) before the
+    write fails; they go too, so a retry finds `out` new or empty."""
+    _, src, out, other, _ = checkpoints
+    base = tmp_path / "nested"
+    _nested_base(base, other)
+    if out_exists:
+        out.mkdir()
+    import safetensors.torch
+
+    real = safetensors.torch.save_file
+    calls = []
+
+    def disk_full(tensors, path, metadata=None):
+        calls.append(path)
+        if len(calls) == 2:
+            raise OSError("No space left on device")
+        real(tensors, path, metadata=metadata)
+
+    monkeypatch.setattr(safetensors.torch, "save_file", disk_full)
+    with pytest.raises(OSError, match="No space left"):
+        tool.merge(str(base), str(src), str(out))
+    # the subdirectories existed when the write failed
+    assert os.path.basename(os.path.dirname(calls[0])) == "w"
+    assert out.exists() == out_exists and not (out_exists and os.listdir(out))
+    monkeypatch.setattr(safetensors.torch, "save_file", real)
+    tool.merge(str(base), str(src), str(out))
+    assert _load(out)["mtp.fc.weight"].equal(other["mtp.fc.weight"])
+
+
+def test_merge_keeps_subdirectory_paths(checkpoints, tmp_path):
+    """Index entries and extra files under subdirectories keep their
+    relative paths in the output."""
+    _, _, out, other, fp8 = checkpoints
+    base = tmp_path / "nested"
+    _nested_base(base, other)
     (base / "processor").mkdir()
     (base / "processor" / "config.json").write_text('{"p": 1}')
     (base / ".cache").mkdir()
@@ -365,7 +421,9 @@ def test_merge_into_a_subdirectory_of_the_base_does_not_copy_itself(checkpoints)
     assert (out / "tokenizer.json").exists()
 
 
-@pytest.mark.parametrize("entry", ["../outside.safetensors", "/abs.safetensors"])
+@pytest.mark.parametrize(
+    "entry", ["../outside.safetensors", "..", "w/../..", "/abs.safetensors"]
+)
 def test_merge_refuses_an_index_entry_outside_the_checkpoint(checkpoints, entry):
     base, src, out, _, _ = checkpoints
     index = json.loads((base / tool.INDEX).read_text())
