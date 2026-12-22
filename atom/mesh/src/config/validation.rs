@@ -528,7 +528,32 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// A Preload instruction goes to a prefill rank of an ATOM P/D pair, on its Session.
+    fn validate_atom_preload(config: &RouterConfig) -> ConfigResult<()> {
+        let Some(preload) = &config.atom_prefill_preload else {
+            return Ok(());
+        };
+        let grpc = matches!(config.connection_mode, ConnectionMode::Grpc { .. });
+        if !(config.mode.is_pd_mode() && grpc && config.atom_grpc_session) {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--atom-prefill-preload sends a prefill rank a Preload instruction on \
+                         its Session: it needs --pd-disaggregation over gRPC with \
+                         --atom-grpc-session"
+                    .to_string(),
+            });
+        }
+        if preload.in_flight == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "atom_prefill_preload_in_flight".to_string(),
+                value: preload.in_flight.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_atom_preload(config)?;
         if !config.dp_aware_pools.is_empty() {
             if !config.dp_aware {
                 return Err(ConfigError::IncompatibleConfig {

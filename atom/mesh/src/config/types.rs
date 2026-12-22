@@ -116,6 +116,25 @@ pub const DEFAULT_SESSION_ID_HEADERS: [&str; 4] = [
 /// such as a per-request value, would otherwise grow the table for a whole TTL.
 pub const DEFAULT_SESSION_AFFINITY_MAX_ENTRIES: usize = 1_000_000;
 
+/// `--atom-prefill-preload`: which prompts the router has a prefill rank load back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtomPreloadConfig {
+    /// The shortest prompt it is sent for, in tokens. Default: 4096.
+    pub min_tokens: usize,
+    /// The Preload instructions a worker may have unanswered; a response that ends
+    /// while its worker has that many sends none. Default: 8.
+    pub in_flight: usize,
+}
+
+impl Default for AtomPreloadConfig {
+    fn default() -> Self {
+        Self {
+            min_tokens: 4096,
+            in_flight: 8,
+        }
+    }
+}
+
 /// `independent` gives each session its own binding. `group` binds requests
 /// that carry a parent session id under one shared key; the parent session
 /// itself keeps its own binding.
@@ -297,6 +316,12 @@ pub struct RouterConfig {
     /// sampling `n` above 1, which keeps its Generate call.
     #[serde(default)]
     pub atom_grpc_session: bool,
+    /// When an ATOM P/D response ends, tell the rank that prefilled it to load its
+    /// prompt back from the store into its device cache, for the conversation's next
+    /// turn (`--atom-prefill-preload`; a Preload instruction on the rank's Session).
+    /// None: off.
+    #[serde(default)]
+    pub atom_prefill_preload: Option<AtomPreloadConfig>,
     /// ATOM PD relay: open D's leg together with P's and send P's KV metadata
     /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
     #[serde(default)]
@@ -947,6 +972,7 @@ impl Default for RouterConfig {
             atom_standalone: false,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
             atom_grpc_session: false,
+            atom_prefill_preload: None,
             atom_pd_concurrent: false,
             model_path: None,
             tokenizer_path: None,

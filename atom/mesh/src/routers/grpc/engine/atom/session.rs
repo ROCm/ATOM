@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use tonic::{Status, Streaming};
 use tracing::{info, warn};
 
+use super::stream::http_error;
 use super::AtomClient;
 use crate::atom_engine::grpc::{
     generate_response::Response, Frames, GenerateComplete, GenerateError, GenerateResponse,
@@ -135,6 +136,38 @@ impl AtomSessions {
         self.session(worker).await?.submit(spec, prompt, stream)
     }
 
+    /// Tells `worker`'s rank to load what its store holds of `prompt` into its device
+    /// cache and to generate nothing (engine_v1's `RequestSpec.preload`): the leading
+    /// tokens of `prompt` the rank's device cache then holds. None, nothing sent, when
+    /// its instance does not say it reads the instruction (its server info's
+    /// `preload`): it would refuse it.
+    pub(crate) async fn preload(
+        &self,
+        worker: &Arc<dyn Worker>,
+        prompt: Vec<u32>,
+    ) -> Result<Option<u32>, EngineError> {
+        let session = self.session(worker).await?;
+        if !session.offers.preload {
+            return Ok(None);
+        }
+        let spec = pb::RequestSpec {
+            preload: true,
+            data_parallel_rank: worker.dp_rank().map(|rank| rank as i64),
+            ..Default::default()
+        };
+        let mut answer = session.submit(spec, prompt, false)?;
+        while let Some(output) = answer.next().await {
+            match output.map_err(EngineError::Transport)?.response {
+                Some(Response::Complete(complete)) => return Ok(Some(complete.cached_tokens)),
+                Some(Response::Error(error)) => return Err(http_error(error)),
+                Some(Response::Chunk(_)) | None => {}
+            }
+        }
+        Err(EngineError::Transport(Status::unavailable(
+            "the ATOM Session ended before the Preload instruction was answered",
+        )))
+    }
+
     /// The instance's open Session, else the one being opened, else a new opening;
     /// no lock is held while it opens.
     async fn session(&self, worker: &Arc<dyn Worker>) -> Result<Session, EngineError> {
@@ -175,6 +208,17 @@ impl AtomSessions {
     }
 }
 
+/// What an instance's server info offers its Session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Offers {
+    /// Its `prefix_hash_block_size`: the tokens per block its prefix cache hashes
+    /// prompts by, so each prompt's chain is hashed here and sent with it; 0 when the
+    /// instance names none, and it hashes the prompts itself.
+    hash_block_size: u32,
+    /// Its `preload`: it reads a Preload instruction (`RequestSpec.preload`).
+    preload: bool,
+}
+
 /// An opening's error for each request that waited for it.
 fn cloned(e: &EngineError) -> EngineError {
     match e {
@@ -192,10 +236,8 @@ fn cloned(e: &EngineError) -> EngineError {
 struct Session {
     routes: Arc<Mutex<Routes>>,
     commands: mpsc::UnboundedSender<Command>,
-    /// The instance's `prefix_hash_block_size`: the tokens per block its prefix cache
-    /// hashes prompts by, so each prompt's chain is hashed here and sent with it; 0
-    /// when the instance names none, and it hashes the prompts itself.
-    hash_block_size: u32,
+    /// What the instance's server info offered when the Session opened.
+    offers: Offers,
     /// Dropped with the last handle, which ends the reader whether or not ATOM ends the call.
     _owners: Arc<oneshot::Sender<()>>,
 }
@@ -220,7 +262,7 @@ impl Session {
             Self {
                 routes,
                 commands,
-                hash_block_size: 0,
+                offers: Offers::default(),
                 _owners,
             },
             released,
@@ -241,7 +283,7 @@ impl Session {
             .spawn(move || run(url, bound, queued, read_into, aborts, opened, released))
             .map_err(|e| EngineError::Transport(Status::internal(e.to_string())))?;
         let gone = |_| EngineError::Transport(Status::internal("the Session thread ended"));
-        session.hash_block_size = ready.await.map_err(gone).and_then(|opened| opened)?;
+        session.offers = ready.await.map_err(gone).and_then(|opened| opened)?;
         Ok(session)
     }
 
@@ -256,7 +298,7 @@ impl Session {
         stream: bool,
     ) -> Result<SessionStream, EngineError> {
         // Hashed before the lock: the one part of a submit that grows with the prompt.
-        let hashes = match hash_chain::prompt_hash_chain(&prompt, self.hash_block_size) {
+        let hashes = match hash_chain::prompt_hash_chain(&prompt, self.offers.hash_block_size) {
             Some((chain, hashes)) => {
                 spec.prompt_hash_chain = Some(chain);
                 hashes
@@ -325,7 +367,7 @@ fn run(
     queued: mpsc::UnboundedReceiver<Command>,
     routes: Arc<Mutex<Routes>>,
     aborts: mpsc::WeakUnboundedSender<Command>,
-    mut opened: oneshot::Sender<Result<u32, EngineError>>,
+    mut opened: oneshot::Sender<Result<Offers, EngineError>>,
     released: oneshot::Receiver<()>,
 ) {
     let runtime = match runtime::Builder::new_current_thread().enable_all().build() {
@@ -345,8 +387,8 @@ fn run(
             _ = opened.closed() => return,
         };
         match started {
-            Ok((_client, inbound, hash_block_size)) => {
-                if opened.send(Ok(hash_block_size)).is_ok() {
+            Ok((_client, inbound, offers)) => {
+                if opened.send(Ok(offers)).is_ok() {
                     read(inbound, routes, aborts, url, released).await;
                 }
             }
@@ -358,12 +400,12 @@ fn run(
 }
 
 /// Connects to `url`, opens the call and reads ATOM's Ready; the client keeps the
-/// connection the call runs on. Its last is the instance's hash block size.
+/// connection the call runs on. Its last is what the instance's server info offers.
 async fn start(
     url: &str,
     queued: mpsc::UnboundedReceiver<Command>,
     routes: Arc<Mutex<Routes>>,
-) -> Result<(AtomClient, Streaming<Frames>, u32), EngineError> {
+) -> Result<(AtomClient, Streaming<Frames>, Offers), EngineError> {
     let client = AtomClient::connect(url)
         .await
         .map_err(|_| EngineError::ConnectionAcquireFailed(url.to_string()))?;
@@ -377,11 +419,22 @@ async fn start(
             let info = server_info(url, &client).await;
             let packs_ints = info.get("packed_int_lists") == Some(&Json::Bool(true));
             let hash_block_size = hash_block_size(&info);
+            let preload = info.get("preload") == Some(&Json::Bool(true));
             // Before the Session is handed out, so before any Submit is encoded.
             routes.lock().packs_ints = packs_ints;
             // What this Session sends the instance, for whoever reads a run's logs.
-            info!(url = %url, hash_block_size, packs_ints, "ATOM Session opened");
-            Ok((client, inbound, hash_block_size))
+            info!(
+                url = %url,
+                hash_block_size,
+                packs_ints,
+                preload,
+                "ATOM Session opened"
+            );
+            let offers = Offers {
+                hash_block_size,
+                preload,
+            };
+            Ok((client, inbound, offers))
         }
         Some(Err(e)) => Err(refused(&e)),
         _ => Err(refused("the call did not start with Ready")),

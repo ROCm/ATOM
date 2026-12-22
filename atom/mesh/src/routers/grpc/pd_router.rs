@@ -21,6 +21,7 @@ use crate::{
         is_retryable_status, ConnectionMode, RetryExecutor, WorkerRegistry, WorkerType,
         UNKNOWN_MODEL_ID,
     },
+    kv_index::PrefixMatchProvider,
     observability::metrics::{metrics_labels, MeshMetrics},
     protocols::{
         chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
@@ -57,7 +58,12 @@ impl GrpcPDRouter {
             ctx.router_config.prefill_on_decode_rank(),
         );
         let pipeline = {
-            let pairs = AtomPairs::new(worker_registry.clone(), mapping);
+            let mut pairs = AtomPairs::new(worker_registry.clone(), mapping);
+            if let Some(preload) = ctx.router_config.atom_prefill_preload {
+                let device = (ctx.kv_event_monitor.clone())
+                    .map(|monitor| monitor as Arc<dyn PrefixMatchProvider>);
+                pairs = pairs.with_preload(preload, device);
+            }
             let engine = GrpcEngine::with_atom_pairs(pairs);
             let sessions = (ctx.router_config.atom_grpc_session).then(|| worker_registry.clone());
             pipeline.with_engine(engine.with_atom_session(sessions))

@@ -577,6 +577,20 @@ impl MeshMetrics {
         .set(count as f64);
     }
 
+    /// Count a response that ended under `--atom-prefill-preload` by what became of
+    /// its Preload instruction.
+    pub fn record_atom_preload(result: &'static str) {
+        counter!(names::ATOM_PRELOAD_TOTAL, "result" => result).increment(1);
+    }
+
+    /// Count the prompt tokens of an answered Preload instruction, and those of them
+    /// the rank's device cache held when it answered.
+    pub fn record_atom_preload_tokens(prompt: usize, held: usize) {
+        for (kind, tokens) in [("prompt", prompt), ("held", held)] {
+            counter!(names::ATOM_PRELOAD_TOKENS_TOTAL, "kind" => kind).increment(tokens as u64);
+        }
+    }
+
     /// Set prompt tokens charged to a worker's decode until its response finishes.
     pub fn set_worker_decode_kv_tokens(worker: &str, tokens: usize) {
         let worker_interned = intern_string(worker);

@@ -410,6 +410,46 @@ block chain for an instance that asks for it: one started with
 `ATOM_GRPC_ROUTER_PREFIX_HASH=1`, which is off by default and for an instance whose gRPC
 port only atomesh can reach (see `docs/environment_variables.md`).
 
+##### Loading a prompt back for the next turn
+
+`--atom-prefill-preload` (experimental) works under any prefill policy of an ATOM P/D
+deployment over gRPC Sessions (`--atom-grpc-session`).
+
+A prefill rank computes a prompt, and once the prefill is over nothing holds the prompt's
+blocks: they stay in the rank's device cache until later requests need the room, the ones
+released longest ago going first. When they are gone, the conversation's next turn
+prefills the prefix again or waits for a load from the store. The router knows that turn
+is likely as soon as the response ends, so it tells the rank that prefilled the prompt to
+load it back ahead of the turn:
+
+1. The response of a pair ends. Its prompt has at least
+   `--atom-prefill-preload-min-tokens` tokens (default 4096), and its prefill worker has
+   fewer than `--atom-prefill-preload-in-flight` instructions unanswered (default 8).
+2. With `--kv-events`, a worker whose events show it still holds the prompt, but for its
+   last 512 tokens, is not asked: there is nothing to load.
+3. Otherwise the router sends the prompt on the worker's Session as a Preload instruction
+   (engine_v1's `RequestSpec.preload`).
+4. The rank loads what its store holds of the prompt and its device cache no longer
+   does, and answers how many leading tokens of the prompt the cache holds. It runs no
+   forward for it.
+
+Only an instance whose GetServerInfo says it reads the instruction (`"preload": true` in
+its server info) is sent one.
+
+What it does not do:
+
+- It does not change a placement: the next turn gains from it when the prefill policy
+  places it on the rank that was asked, and not otherwise.
+- It knows nothing of whether a next turn comes: every response that ends is taken for a
+  turn of a conversation that goes on.
+- It holds nothing: what the rank loaded is cached like any other prefix, and lasts
+  until the rank's other requests take its blocks.
+- It loads nothing on a rank whose offload tier does not load ahead of a request's turn
+  (today only Mooncake Store does).
+
+`mesh_atom_preload_total` and `mesh_atom_preload_tokens_total` count the instructions
+and what the ranks answered (see [docs/metrics.md](docs/metrics.md)).
+
 ## Architecture
 
 ### Control plane

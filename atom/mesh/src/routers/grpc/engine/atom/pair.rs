@@ -4,7 +4,7 @@
 //! ATOM's own P/D flow over `atom.grpc.v1`: `AtomAdapter::plan_pair` plans the pair
 //! (`AtomPairPlan`), which each GenerateRequest then takes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
@@ -12,17 +12,19 @@ use std::time::Duration;
 
 use futures::{Future, Stream, StreamExt};
 use http::StatusCode;
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use tracing::{error, warn};
 
 use super::request::generate_request;
+use super::session::AtomSessions;
 use super::stream::{http_error, AtomStream};
 use super::{server_info_within, AtomCalls, AtomClient, ServerInfoError};
 use crate::atom_engine::grpc::{
     generate_response::Response, GenerateComplete, GenerateRequest, GenerateResponse,
 };
-use crate::config::types::AtomPdRankMappingPolicy;
+use crate::config::types::{AtomPdRankMappingPolicy, AtomPreloadConfig};
 use crate::core::placement::backend::atom::{
     apply_atom_pd_rank_mapping_policy, offers_early_handoff, parse_atom_prefill_info, AtomAdapter,
     AtomChunkedReceive, AtomPairCtx, AtomPairPlan, AtomPrefillInfo,
@@ -30,8 +32,9 @@ use crate::core::placement::backend::atom::{
 use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
+use crate::kv_index::PrefixMatchProvider;
 use crate::observability::events::{Event, RequestPDSentEvent};
-use crate::observability::metrics::metrics_labels;
+use crate::observability::metrics::{metrics_labels, MeshMetrics};
 use crate::observability::route_trace;
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
 use crate::routers::grpc::engine::{DispatchContext, Reconciling};
@@ -52,6 +55,9 @@ pub(crate) struct AtomPairs {
     decodes_read: RwLock<HashSet<String>>,
     mapping: AtomPdRankMappingPolicy,
     workers: Arc<WorkerRegistry>,
+    /// With it, each pair's prefill rank is told to keep the prompt ready when the
+    /// response ends (`--atom-prefill-preload`).
+    preloads: Option<Arc<Preloads>>,
 }
 
 impl AtomPairs {
@@ -61,7 +67,23 @@ impl AtomPairs {
             decodes_read: RwLock::default(),
             mapping,
             workers,
+            preloads: None,
         }
+    }
+
+    /// Sends Preload instructions as `config` says; with `device`, one that asks the
+    /// rank to hold nothing is not sent for a prompt the KV events show it still holds.
+    pub(crate) fn with_preload(
+        mut self,
+        config: AtomPreloadConfig,
+        device: Option<Arc<dyn PrefixMatchProvider>>,
+    ) -> Self {
+        self.preloads = Some(Arc::new(Preloads {
+            config,
+            device,
+            in_flight: Mutex::default(),
+        }));
+        self
     }
 
     /// The prefills' info, with `prefill`'s, read once for all ranks of its instance;
@@ -181,9 +203,12 @@ impl AtomPairs {
             .inspect_err(|e| {
                 error!(prefill = prefill.url(), decode = decode.url(), error = %e, "ATOM P/D failed")
             })?;
+        let preload = (self.preloads.as_ref())
+            .and_then(|preloads| preloads.after(calls, &prefill, &payload.token_ids));
         let answer = DecodeStream {
             stream: opened.stream,
             prefill_end: opened.prefill_end,
+            preload,
             _load: decode_load,
         };
         // The pair's answer is D's, and the cached tokens it reports are what P reused
@@ -566,11 +591,150 @@ fn internal(error: impl std::fmt::Display) -> EngineError {
     }
 }
 
+/// `--atom-prefill-preload`: when a pair's response ends, its prefill rank is told to
+/// load what its store holds of the prompt back into its device cache (a Preload
+/// instruction, `AtomSessions::preload`). The conversation's next turn finds it there
+/// if it is placed on that rank before the rank's other requests take the blocks.
+///
+/// The rank computed the prompt when the pair began, and nothing of it is held once
+/// the prefill is over: its device cache gives those blocks to later requests as it
+/// needs them, the ones released longest ago first. The router knows of the next turn
+/// before the rank does only in that it is likely to come; the instruction moves a
+/// load from the store ahead of the turn's arrival when the blocks are already gone.
+/// A rank whose KV events show it still holds the prompt is not asked.
+pub(crate) struct Preloads {
+    config: AtomPreloadConfig,
+    /// What each worker's device cache holds, by its KV events (`--kv-events`).
+    device: Option<Arc<dyn PrefixMatchProvider>>,
+    /// The instructions each worker has unanswered, by its URL.
+    in_flight: Mutex<HashMap<String, usize>>,
+}
+
+impl Preloads {
+    /// What to send when the response of a pair prefilled on `prefill` ends; None for a
+    /// pair not sent over a Session, or a prompt under the minimum. Keeps the prompt.
+    fn after(
+        self: &Arc<Self>,
+        calls: &AtomCalls,
+        prefill: &Arc<dyn Worker>,
+        prompt: &[u32],
+    ) -> Option<Preload> {
+        let AtomCalls::Session(sessions) = calls else {
+            return None;
+        };
+        (prompt.len() >= self.config.min_tokens.max(1)).then(|| Preload {
+            preloads: self.clone(),
+            sessions: sessions.clone(),
+            worker: prefill.clone(),
+            prompt: prompt.to_vec(),
+        })
+    }
+
+    /// Whether an instruction would change nothing: the KV index shows `worker` holds
+    /// `prompt` but for its last blocks (by its KV events, or by the prompts routed to
+    /// it where it has no exact events).
+    fn held(&self, worker: &Arc<dyn Worker>, prompt: &[u32]) -> bool {
+        let Some(device) = &self.device else {
+            return false;
+        };
+        let hit = device.tiered_hits(prompt, std::slice::from_ref(worker));
+        let hit = hit.first().copied().flatten().map_or(0, |hit| hit.device) as usize;
+        hit + HELD_SLACK_TOKENS >= prompt.len()
+    }
+
+    /// Takes one of `url`'s unanswered instructions, unless it has its limit of them.
+    fn begin(&self, url: &str) -> bool {
+        let mut in_flight = self.in_flight.lock();
+        let count = in_flight.entry(url.to_string()).or_default();
+        if *count >= self.config.in_flight {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    fn end(&self, url: &str) {
+        let mut in_flight = self.in_flight.lock();
+        if let Some(count) = in_flight.get_mut(url) {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.remove(url);
+            }
+        }
+    }
+}
+
+/// A prompt counts as held when the device cache misses no more than this of its end:
+/// the cache holds whole blocks, so the events never show a prompt's last partial
+/// block, and so short a tail is not worth an instruction.
+const HELD_SLACK_TOKENS: usize = 512;
+
+/// How long an instruction's answer is waited for: far above a load, it only frees
+/// the worker's count of an instruction its rank never answers.
+const PRELOAD_ANSWER: Duration = Duration::from_secs(30);
+
+/// One response's Preload instruction, sent when the response ends.
+struct Preload {
+    preloads: Arc<Preloads>,
+    sessions: Arc<AtomSessions>,
+    worker: Arc<dyn Worker>,
+    prompt: Vec<u32>,
+}
+
+impl Preload {
+    /// Sends the instruction off the response's path; its answer is only counted.
+    fn send(self) {
+        let Self {
+            preloads,
+            sessions,
+            worker,
+            prompt,
+        } = self;
+        if preloads.held(&worker, &prompt) {
+            return MeshMetrics::record_atom_preload("held");
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if !preloads.begin(worker.url()) {
+            return MeshMetrics::record_atom_preload("busy");
+        }
+        runtime.spawn(async move {
+            let tokens = prompt.len();
+            // Leaving at the bound drops the instruction, which aborts it at the rank.
+            let sent = sessions.preload(&worker, prompt);
+            let answer = tokio::time::timeout(PRELOAD_ANSWER, sent);
+            let result = match answer.await {
+                Ok(Ok(Some(held))) => {
+                    MeshMetrics::record_atom_preload_tokens(tokens, held as usize);
+                    "answered"
+                }
+                Ok(Ok(None)) => "unread",
+                Ok(Err(error)) => {
+                    warn!(worker = worker.url(), %error, "ATOM Preload instruction failed");
+                    "failed"
+                }
+                Err(_) => {
+                    warn!(
+                        worker = worker.url(),
+                        "ATOM Preload instruction went unanswered"
+                    );
+                    "failed"
+                }
+            };
+            MeshMetrics::record_atom_preload(result);
+            preloads.end(worker.url());
+        });
+    }
+}
+
 /// D's stream, holding D's load until the handle drops.
 struct DecodeStream {
     stream: AtomStream,
     /// A prefill that answered early and may still run: its failure ends the stream.
     prefill_end: Option<PrefillEnd>,
+    /// What the prefill rank is told once the response has ended.
+    preload: Option<Preload>,
     _load: WorkerLoadGuard,
 }
 
@@ -593,5 +757,87 @@ impl TokenSource for DecodeStream {
             prefill_end.detach();
         }
         self.stream.mark_completed();
+        if let Some(preload) = self.preload.take() {
+            preload.send();
+        }
+    }
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use super::*;
+    use crate::core::BasicWorkerBuilder;
+    use crate::kv_tiers::TieredHit;
+
+    /// The KV events of workers that each hold the first `0` tokens of any prompt.
+    #[derive(Debug)]
+    struct Holds(u32);
+
+    impl PrefixMatchProvider for Holds {
+        fn tiered_hits(
+            &self,
+            tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+        ) -> Vec<Option<TieredHit>> {
+            let hit = TieredHit {
+                device: self.0.min(tokens.len() as u32),
+                stored: Some(0),
+            };
+            vec![Some(hit); workers.len()]
+        }
+    }
+
+    fn preloads(in_flight: usize, device: Option<u32>) -> Arc<Preloads> {
+        let config = AtomPreloadConfig {
+            min_tokens: 4,
+            in_flight,
+        };
+        let device = device.map(|held| Arc::new(Holds(held)) as Arc<dyn PrefixMatchProvider>);
+        let pairs = AtomPairs::new(Arc::default(), AtomPdRankMappingPolicy::None);
+        pairs.with_preload(config, device).preloads.unwrap()
+    }
+
+    fn worker() -> Arc<dyn Worker> {
+        Arc::new(BasicWorkerBuilder::new("grpc://p:1").build())
+    }
+
+    #[test]
+    fn a_worker_has_at_most_its_limit_of_unanswered_preloads() {
+        let preloads = preloads(2, None);
+        assert!(preloads.begin("p") && preloads.begin("p"));
+        assert!(!preloads.begin("p"));
+        // Each worker has its own; an answer frees one.
+        assert!(preloads.begin("q"));
+        preloads.end("p");
+        assert!(preloads.begin("p") && !preloads.begin("p"));
+        for url in ["p", "p", "q"] {
+            preloads.end(url);
+        }
+        assert!(preloads.in_flight.lock().is_empty());
+    }
+
+    #[test]
+    fn a_prompt_the_kv_events_show_held_is_not_loaded_back() {
+        let prompt = vec![1; 4096];
+        // Without KV events the router cannot tell: the rank is asked.
+        assert!(!preloads(1, None).held(&worker(), &prompt));
+        // Held but for its tail, which the events of whole blocks never show.
+        assert!(preloads(1, Some(4096)).held(&worker(), &prompt));
+        assert!(preloads(1, Some(4096 - 512)).held(&worker(), &prompt));
+        assert!(!preloads(1, Some(4096 - 513)).held(&worker(), &prompt));
+        assert!(!preloads(1, Some(0)).held(&worker(), &prompt));
+    }
+
+    #[test]
+    fn only_a_pair_sent_over_a_session_with_a_prompt_of_the_minimum_is_preloaded() {
+        let preloads = preloads(1, None);
+        let sessions = AtomCalls::Session(Arc::default());
+        let after = |calls: &AtomCalls, prompt: &[u32]| {
+            let preload = preloads.after(calls, &worker(), prompt);
+            preload.map(|preload| preload.prompt)
+        };
+        assert_eq!(after(&sessions, &[1, 2, 3, 4]), Some(vec![1, 2, 3, 4]));
+        assert_eq!(after(&sessions, &[1, 2, 3]), None);
+        assert_eq!(after(&AtomCalls::Generate, &[1, 2, 3, 4]), None);
     }
 }
