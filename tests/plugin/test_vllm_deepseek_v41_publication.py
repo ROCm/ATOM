@@ -73,7 +73,10 @@ def test_profile_full_builder_prepares_scratch_before_forward(
     builder.model_runner.v41_graphs_enabled = True
     proxy = bridge.AtomDeepseekV41ProxyAttention()
     model = SimpleNamespace()
-    proxy._atom_v41_model, proxy._atom_v41_builder = model, builder
+    proxy.atom_v41_owner, proxy._atom_v41_builder = (
+        SimpleNamespace(model=model),
+        builder,
+    )
     # Nonempty but deliberately too small to be a serving pool: the marker,
     # not an empty tensor, must keep bind from carving it.
     proxy.kv_cache = torch.full((1,), 73, dtype=torch.uint8)

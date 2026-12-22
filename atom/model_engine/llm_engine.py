@@ -16,6 +16,7 @@ from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
+from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S, EngineRecapture
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
 from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
 from atom.model_loader.weight_cache import session as weight_session
@@ -105,6 +106,7 @@ class LLMEngine:
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
+        self._recapture = EngineRecapture()
         # Whether this engine's launch uses a weight cache daemon: asked once,
         # before its engines start, whose ranks then map that daemon's weights.
         self._weight_session = (
@@ -126,7 +128,6 @@ class LLMEngine:
 
     def _start(self, config, kwargs) -> None:
         """The rest of `__init__`, once the weight cache session is asked."""
-        self.data_parallel_size = config.parallel_config.data_parallel_size
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
         )
@@ -134,6 +135,9 @@ class LLMEngine:
             self.core_mgr = DisaggCoreManager(config)
         else:
             self.core_mgr = CoreManager(config)
+        # CoreManager.__init__ calls layout_engines(config), which folds TP into
+        # data_parallel_size under --enable-dp-attention.
+        self.data_parallel_size = config.parallel_config.data_parallel_size
         if self._weight_session:
             # The daemon's `stop`, `load` and `restore` reach the engines from
             # here on, unless the session is no longer this engine's.
@@ -302,6 +306,17 @@ class LLMEngine:
 
     def is_finished(self):
         return not self.io_processor.has_pending_requests()
+
+    def recapture(
+        self,
+        timeout: float = 300.0,
+        capture_timeout: float = DEFAULT_CAPTURE_TIMEOUT_S,
+    ) -> dict:
+        """Drain the engines (`CoreManager.drained`), record their CUDA graphs
+        again over the KV pool they hold, and let the requests they held run."""
+        return self._recapture.run(
+            self, timeout=timeout, capture_timeout=capture_timeout
+        )
 
     def reset_prefix_cache(self) -> bool:
         """Drop all rank-local KV/prefix-cache state.
@@ -576,6 +591,7 @@ class LLMEngine:
 
         kv_total = summed("kv_blocks_total")
         kv_used = summed("kv_blocks_used")
+        faults = self._recapture.faults(self)
 
         mtp_rank_stats = [
             stats.get("mtp", {})
@@ -674,6 +690,7 @@ class LLMEngine:
             "kv_blocks_free": summed("kv_blocks_free"),
             "kv_blocks_total": kv_total,
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
+            "graphs_degraded_engines": sum(f == "failed" for f in faults),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
             "scheduler_metrics": [
                 {
