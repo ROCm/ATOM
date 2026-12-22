@@ -61,6 +61,11 @@ from triton.language import core as tlc
 
 cdna4 = gl.amd.cdna4
 
+# Validated on Triton 3.9's Gluon CDNA4 API (cdna4.buffer, cdna4.async_copy).
+# Older pins such as 3.8.0+git4cff872c lack cdna4.buffer: keep the Triton
+# kernels there.
+GLUON_RUNTIME_OK = hasattr(cdna4, "buffer") and hasattr(cdna4, "async_copy")
+
 # Wave-wide prefix sums through DPP, from an LLVM IR library (TokenSpeed's
 # _wave.ll) linked into the kernels that call it.
 _WAVE_LIB = "atom_qsa_wave"
@@ -778,6 +783,8 @@ def gluon_indexer_supports(
     """BF16 keys and queries of head dim 128, 16-byte aligned rows and pages, at
     most 16 index heads, a power-of-two page of at least 4 rows and a power-of-two
     top-k."""
+    if not GLUON_RUNTIME_OK:
+        return False
     if compressed_k_scale is not None or compressed_k_cache.dtype != torch.bfloat16:
         return False
     if q.dtype != torch.bfloat16 or q.ndim != 3 or q.stride(2) != 1:
@@ -836,7 +843,11 @@ def qsa_gluon_block_scores_gfx950(
     large_tile=False,
 ):
     """Fill each row of ``logits`` below its visible group count (the rest is
-    left undefined; the top-k never reads it)."""
+    left undefined; the top-k never reads it).
+
+    As in ATOM's batches, each request's rows are contiguous in
+    ``token_to_request`` (padding rows, ``-1``, may follow), and every page the
+    visible groups span is mapped in ``page_table``."""
     num_rows, num_heads, head_dim = q.shape
     num_blocks = logits.shape[1]
     if num_rows == 0:
@@ -939,7 +950,8 @@ def qsa_gluon_select_groups_gfx950(
     logits_workspace_bytes,
 ):
     """Score and select into ``groups`` (num_tokens, block_topk) int32, chunked
-    over rows so the FP32 scores stay within ``logits_workspace_bytes``."""
+    over rows so the FP32 scores stay within ``logits_workspace_bytes``. Row
+    layout as in ``qsa_gluon_block_scores_gfx950``."""
     num_rows = q.shape[0]
     if num_rows == 0:
         return groups

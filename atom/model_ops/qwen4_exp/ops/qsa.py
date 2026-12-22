@@ -2111,6 +2111,10 @@ def qsa_select_paged_groups(
             q, compressed_k_cache, compressed_k_scale, page_table, block_topk
         )
     ):
+        # The same metadata checks as qsa_paged_mqa_logits.
+        _check_vector("token_to_request", token_to_request, rows)
+        _check_vector("query_positions", query_positions, rows)
+        _check_vector("context_lens", context_lens, page_table.shape[0])
         # gfx950 Gluon block scorer + radix top-k (BF16 keys). With one query
         # row per request (a plain decode, the MTP draft) the Triton scorer
         # (stacked up to 256 rows, MFMA above) is as fast, so only the

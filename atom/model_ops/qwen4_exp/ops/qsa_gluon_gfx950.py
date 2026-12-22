@@ -55,6 +55,11 @@ from triton.experimental.gluon import language as gl
 
 cdna4 = gl.amd.cdna4
 
+# Validated on Triton 3.9's Gluon CDNA4 API (cdna4.buffer, cdna4.async_copy).
+# Older pins such as 3.8.0+git4cff872c lack cdna4.buffer: keep the Triton
+# kernels there.
+GLUON_RUNTIME_OK = hasattr(cdna4, "buffer") and hasattr(cdna4, "async_copy")
+
 _LOG2E = 1.4426950408889634
 _BLOCK_N = 16
 GLUON_ATTN_MAX_WIDTH = 8192
@@ -601,6 +606,8 @@ def gluon_qsa_supports(
     q, k_cache, v_cache, logical_indices, block_table, k_scale, v_scale
 ) -> bool:
     """Shapes and layouts this kernel handles; anything else keeps the Triton path."""
+    if not GLUON_RUNTIME_OK or k_cache.shape[0] == 0:  # no pages: nothing to load
+        return False
     if q.ndim != 3 or k_cache.ndim != 4 or q.dtype != torch.bfloat16:
         return False
     _, page, heads, dim = k_cache.shape

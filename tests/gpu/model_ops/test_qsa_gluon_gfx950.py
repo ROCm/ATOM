@@ -131,10 +131,25 @@ def test_gluon_attention_rejects_unsupported_layouts():
     assert gluon_qsa_supports(q, k, v, wide[:, :8192], table, None, None)
     q128, k128, v128 = (x[..., :128].contiguous() for x in (q, k, v))
     assert not gluon_qsa_supports(q128, k128, v128, idx, table, None, None)
+    assert not gluon_qsa_supports(q, k[:0], v[:0], idx, table, None, None)  # no pages
+
+
+def test_gluon_gates_need_the_validated_triton_api(monkeypatch):
+    """A Triton without Gluon's cdna4.buffer API keeps both Triton paths."""
+    import atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 as attn_mod
+    import atom.model_ops.qwen4_exp.ops.qsa_indexer_gluon_gfx950 as index_mod
+
+    q, k, v, idx, table, _ = _attn_case(8, 2, 256, 259, 0.0, (12, 1), seed=5)
+    iq, keys, itable = _index_case(1, 64, [40003])[:3]
+    assert gluon_qsa_supports(q, k, v, idx, table, None, None)
+    assert gluon_indexer_supports(iq, keys, None, itable, 512)
+    monkeypatch.setattr(attn_mod, "GLUON_RUNTIME_OK", False)
+    monkeypatch.setattr(index_mod, "GLUON_RUNTIME_OK", False)
+    assert not gluon_qsa_supports(q, k, v, idx, table, None, None)
+    assert not gluon_indexer_supports(iq, keys, None, itable, 512)
 
 
 # -- index scoring and top-k --------------------------------------------------
-
 INDEX_HEADS, INDEX_DIM, RATIO = 4, 128, 4
 
 
@@ -275,6 +290,31 @@ def test_gluon_selection_prefill_chunks(monkeypatch, rows, block_topk):
     selected = _select_both(monkeypatch, case, block_topk * RATIO)
     assert selected["1"][1] == selected["0"][1]
     _assert_same_selection(selected["1"][0], selected["0"][0], ref)
+
+
+def test_gluon_selection_ties_keep_smallest_ids():
+    """All-zero keys tie every score: each row keeps its smallest visible ids."""
+    page_size, block_topk = 64, 512
+    case = _index_case(4, page_size, [40003, 1000, 65536])
+    case[1].zero_()
+    q, table = case[0], case[2]
+    _, visible = _reference_scores(*case)
+    columns = table.shape[1] * page_size
+    groups = torch.empty((q.shape[0], block_topk), dtype=torch.int32, device="cuda")
+    qsa_gluon_select_groups_gfx950(
+        *case,
+        groups,
+        columns,
+        block_topk,
+        RATIO,
+        INDEX_DIM**0.5,
+        logits_workspace_bytes=columns * 4 * q.shape[0],
+    )
+    for row in range(q.shape[0]):
+        n = min(int(visible[row]), block_topk)
+        got = groups[row].tolist()
+        assert sorted(g for g in got if g >= 0) == list(range(n)), f"row {row}"
+        assert got.count(-1) == block_topk - n
 
 
 def test_gluon_select_groups_chunks_rows(monkeypatch):
