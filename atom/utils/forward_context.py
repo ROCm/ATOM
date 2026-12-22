@@ -170,6 +170,16 @@ class ForwardMode:
     scheduled_bs: int
     scheduled_tokens: int
     running_bs: int
+    # EVERY rank's `running_bs`, on a ragged step; None off one. Settled by
+    # arithmetic each rank repeats over the one reduction's
+    # `scheduled_bs_per_dp_rank`, so holding the whole table costs no second
+    # collective. A pass that is NOT the target's -- the block draft -- runs at
+    # its own rank's entry and states the group's shape from the rest.
+    running_bs_per_dp_rank: "np.ndarray | None"
+    # A graph-safe ceiling on `sum(running_tokens_across_dp)` for a ragged
+    # step, 0 off one. The MoE's dispatch trim slices host-side, so a replay
+    # needs a bound that does not vary with peers' batches.
+    ragged_trim_bound: int
     running_tokens: int
     running_tokens_are_unified: bool
     # Query rows per sequence this step. `num_spec_step + 1` unless a DSpark
@@ -224,8 +234,17 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
+        ragged_decode: bool = False,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
+
+        ``ragged_decode``: this rank may size a pure-decode step on its OWN
+        batch instead of the group's maximum (ATOM_DP_RAGGED_DECODE; the
+        caller also proves the transport is MoRI, since only MoRI's
+        count-driven all-to-all tolerates per-rank heights inside a graph).
+        The caller's answer is config-and-env derived, so it is the same on
+        every rank; this method still conjoins the per-step conditions below,
+        each read off the one reduction, so the verdict stays DP-agreed.
 
         ``tbo_decode``: a decode every rank runs splits into TBO micro-batches
         where its bucket does (`decode_bucket_splits`); it casts no vote.
@@ -283,6 +302,31 @@ class ForwardMode:
         # step ragged, and each rank runs its own count through the
         # variable-length gather. A group of one has one height whatever it runs.
         unified = dp_size == 1 or not sync.any_rank_has_prefill
+        # Size this rank on its OWN batch rather than the group's maximum.
+        # Every conjunct is DP-agreed -- `ragged_decode` is config/env derived,
+        # the rest come off the one reduction -- so the group takes this branch
+        # together or not at all, which is what keeps a replayed collective
+        # meeting its peers.
+        #
+        # Excluded while TBO is on: a split cuts `running_bs` into ubatches and
+        # assumes every rank's halves line up, which per-rank batches break.
+        # `unified` below stays the LITERAL "every rank runs one height" -- it
+        # is False here, and every reader of it wants exactly that (the M_eff
+        # trim under-counts the cluster, the DP-sharded LM head pads to a
+        # common height, MegaMoE's MTPR picks a wire format that must agree).
+        # Only the graph decision changes, and it changes here.
+        ragged_bs = (
+            ragged_decode
+            and dp_size > 1
+            and not is_prefill
+            and not sync.any_rank_has_prefill
+            and not tbo_on
+            # Needed to settle the peers' heights below; absent only from a
+            # hand-built `DPSyncResult`, never from `sync_dp_metadata`.
+            and sync.scheduled_bs_per_dp_rank is not None
+        )
+        if ragged_bs:
+            unified = False
         # A graph replays its collectives: the group replays or runs eagerly as
         # one.
         step_needs_eager = sync.any_rank_needs_eager
@@ -298,9 +342,39 @@ class ForwardMode:
         # ascending int32 (`ModelRunner.capture_sizes_np`, sorted where it is
         # built and never mutated), so the insertion point IS the smallest size
         # that holds the batch, and running off the end IS "no recording can".
-        rung = int(np.searchsorted(capture_sizes, unified_bs))
+        # Ragged: this rank's own batch, floored so a rank with no request
+        # still forwards one padding request. The rung comes off the SAME
+        # shared ladder either way, which is why per-rank shapes need no graph
+        # capture the group did not already record.
+        #
+        step_bs = max(scheduled_bs, 1) if ragged_bs else unified_bs
+        rung = int(np.searchsorted(capture_sizes, step_bs))
         on_ladder = rung < len(capture_sizes)
-        running_bs = int(capture_sizes[rung]) if on_ladder else unified_bs
+        running_bs = int(capture_sizes[rung]) if on_ladder else step_bs
+        # The widest height any rank can reach on this ladder, times the
+        # group: an upper bound on `sum(running_tokens_across_dp)` that does
+        # not move step to step. A ragged step needs one, because the MoE's
+        # dispatch trim is a HOST-side slice and a captured graph bakes it --
+        # and off a uniform step that sum is `dp_size * running_tokens`, a
+        # constant per graph, which is the only reason the baked slice was
+        # ever safe. Under ragged it depends on PEERS' batches and changes
+        # under a fixed graph key, so the slice must be taken at a bound that
+        # cannot.
+        # Gated on the FEATURE, not on this step being ragged. The buffers the
+        # bound protects are allocated inside the recorded region, so they are
+        # sized when the graph is CAPTURED -- and capture happens at warmup,
+        # where every rank is uniform and `ragged_bs` is False. Sizing them
+        # from that step's small `sum(across_dp)` and then replaying it on a
+        # step where peers send far more rows is the fault: a rank at bs=2
+        # captured for ~8*2*q received rows, then replays while peers hold
+        # bs=4..9 and `expert_num_tokens` drives the sort past buffers baked
+        # at capture (MEMORY_VIOLATION in `opus_moe_sorting_entry`). The
+        # ceiling has to be in force at capture for a replay to be safe.
+        ragged_trim_bound = (
+            dp_size * int(capture_sizes[-1]) * max(int(max_seqlen_q), 1)
+            if ragged_decode and dp_size > 1 and len(capture_sizes)
+            else 0
+        )
         # A decode splits the group's `running_bs`, on every rank alike, when
         # every rank decodes.
         if not is_prefill:
@@ -334,7 +408,29 @@ class ForwardMode:
         # A recording holds every rank's rows in its collectives, so the group
         # replays request graphs as one, on a step every rank runs alike: all
         # decoding (`unified`) or all prefilling.
-        req_graphs = graphable and (unified or all(sync.prefill_across_dp))
+        # `ragged_bs` joins the two step kinds that replay. A recording pins
+        # the SHAPES it launches, not the counts a count-driven collective
+        # moves: MoRI's dispatch takes its received counts from device memory
+        # (`dispatch_recv_token_num`) into buffers pre-sized at
+        # `max_tokens_per_rank`, so a per-rank height is data to it. That is
+        # the whole reason a non-size-specific all-to-all is worth having, and
+        # the caller only sets `ragged_decode` once it has proven that
+        # transport.
+        #
+        # Every pass of the step runs at THIS rank's rung, the block draft
+        # included (`running_bs_per_dp_rank` states the group's shape to it
+        # without a second collective). Widening one pass and not the other
+        # was tried and is wrong twice over: the draft then reads per-request
+        # tables for rows the target never staged, and the two passes replay
+        # mismatched buckets out of one graph pool, whose storage is only
+        # safe to re-issue because `TokenGraph`'s recordings never overlap.
+        # Measured: without the drafter ragged + graphs ran 2166 steps clean;
+        # with the draft widened to the group's rung it faulted every run.
+        req_graphs = graphable and (
+            unified
+            or (ragged_bs and envs.ATOM_DP_RAGGED_DECODE_GRAPHS)
+            or all(sync.prefill_across_dp)
+        )
         replayable = req_graphs and not is_prefill and on_ladder
         shape_captured = (
             graph_shapes is None
@@ -350,7 +446,8 @@ class ForwardMode:
 
         running_tokens, decode_recorded = cls._running_tokens(
             is_prefill=is_prefill,
-            unified=unified,
+            # A ragged decode is rectangular on its own rung, not the group's.
+            rectangular=unified or ragged_bs,
             running_bs=running_bs,
             scheduled_tokens=scheduled_tokens,
             running_tokens_per_dp_rank=running_tokens_per_dp_rank,
@@ -364,15 +461,42 @@ class ForwardMode:
         )
         if token_graph:
             running_tokens = token_graph
+        running_bs_per_dp_rank = None
         if unified:
             # Every rank runs the group's height.
             running_tokens_per_dp_rank.fill(running_tokens)
+        elif ragged_bs:
+            # Each rank runs its own rung of the shared ladder. Settle the
+            # whole table the same way this rank settled its own -- the batches
+            # rode the same reduction (`scheduled_bs_per_dp_rank`), so this is
+            # arithmetic every rank repeats identically, not a second guess.
+            #
+            # Truthfulness matters even though MoRI reads none of it: the table
+            # is what `DPMetadata.get_sizes_across_dp` publishes, and leaving
+            # the pre-ladder scheduled counts there would have it describe rows
+            # nobody runs.
+            #
+            # Kept in BATCH units as well (`running_bs_per_dp_rank`), because a
+            # pass that is not the target's runs a different number of rows per
+            # request and cannot divide the token table back: the block draft
+            # runs `T` draft rows a request, not `max_seqlen_q` verify rows.
+            bs = np.maximum(sync.scheduled_bs_per_dp_rank, 1)
+            rungs = np.searchsorted(capture_sizes, bs)
+            heights = np.where(
+                rungs < len(capture_sizes),
+                np.asarray(capture_sizes)[np.minimum(rungs, len(capture_sizes) - 1)],
+                bs,
+            )
+            running_bs_per_dp_rank = heights.astype(np.int64)
+            np.copyto(running_tokens_per_dp_rank, heights * max_seqlen_q)
         return cls(
             use_cudagraph=use_cudagraph,
             is_prefill=is_prefill,
             scheduled_bs=scheduled_bs,
             scheduled_tokens=scheduled_tokens,
             running_bs=running_bs,
+            running_bs_per_dp_rank=running_bs_per_dp_rank,
+            ragged_trim_bound=ragged_trim_bound,
             running_tokens=running_tokens,
             running_tokens_are_unified=unified,
             max_seqlen_q=max_seqlen_q,
@@ -411,7 +535,7 @@ class ForwardMode:
     def _running_tokens(
         *,
         is_prefill: bool,
-        unified: bool,
+        rectangular: bool,
         running_bs: int,
         scheduled_tokens: int,
         running_tokens_per_dp_rank,
@@ -424,8 +548,15 @@ class ForwardMode:
         `pad_for_all_gather` asserts the first equals the rows the tensor really
         has, so it is not "the biggest count anyone reported": it is what THIS
         forward will produce.
+
+        ``rectangular`` asks whether this rank's height is the ladder rectangle
+        ``running_bs * max_seqlen_q``, NOT whether the group shares one height.
+        The two came apart with ATOM_DP_RAGGED_DECODE: a ragged decode runs its
+        OWN rung of the shared ladder, so its height is still the rectangle --
+        and has to be, since that is the shape its graph was captured at --
+        while the group's heights differ.
         """
-        if not unified or is_prefill:
+        if not rectangular or is_prefill:
             # The varlen gather sends each rank its own count, and a prompt is
             # ragged, so no product recovers it: this rank's own count is the
             # whole answer -- its scheduled tokens, or with none the running

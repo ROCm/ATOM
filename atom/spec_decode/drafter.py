@@ -488,6 +488,12 @@ class Drafter(abc.ABC):
             if first is not None:
                 capture_sizes = [first, *(bs for bs in capture_sizes if bs != first)]
         start = time.time()
+        # Whether the steps these recordings will serve are ragged
+        # (ATOM_DP_RAGGED_DECODE). A deployment property, not a per-bucket one:
+        # it decides which BRANCHES the recordings bake, and a capture that
+        # bakes the unified arm cannot serve a ragged replay whatever its
+        # buffers are sized for.
+        ragged = bool(getattr(runner, "_ragged_decode_allowed", bool)())
         for pass_ in self.draft_graphs:
             for bs in capture_sizes:
                 attn_metadata, context = build_context(bs=bs)
@@ -499,11 +505,24 @@ class Drafter(abc.ABC):
                 # Kept here as well as in the publish below: that seam returns
                 # before setting it on a group of one, and warming has always
                 # stated it outright rather than inheriting the default.
-                context.running_tokens_are_unified = True
+                context.running_tokens_are_unified = not ragged
                 # The synthetic batch is full, so the pass's scheduled and
                 # running counts are the same number.
                 running_tokens = bs * self.draft_tokens_per_seq
-                runner.running_tokens_per_dp_rank.fill(running_tokens)
+                # The PEERS' entries, which under ATOM_DP_RAGGED_DECODE are not
+                # this bucket's. A recording sizes its MoE buffers from
+                # `sum(running_tokens_across_dp)`, and warming is uniform, so a
+                # bucket recorded at its own height reserves for peers that
+                # hold the same batch. Replay it where this rank is the light
+                # one -- bs=1 beside peers at 4 -- and the dispatch delivers
+                # several times what the recording reserved. The SMALLEST
+                # bucket has the widest gap, which is why the fault always
+                # landed on the rank scheduled a single request.
+                # (`ModelRunner._capture_dp_height`, in this pass's `T` rows.)
+                table_height = runner._capture_dp_height(
+                    running_tokens, width=self.draft_tokens_per_seq
+                )
+                runner.running_tokens_per_dp_rank.fill(table_height)
                 # A captured pass warms and records inside this context, as the
                 # target's capture loop does under in_hipgraph.
                 set_forward_context(
@@ -531,7 +550,21 @@ class Drafter(abc.ABC):
                     get_forward_context(),
                     running_tokens,
                     running_tokens,
-                    running_tokens_are_unified=True,
+                    # Ragged: record the arm a ragged replay will take, with
+                    # the peers at the ceiling rather than at this bucket.
+                    # `running_tokens` itself stays the rows this pass really
+                    # runs -- `pad_for_all_gather` checks the tensor against
+                    # it -- so only the TABLE widens.
+                    running_tokens_are_unified=not ragged,
+                    # Shaped by the runner's own table, not by re-deriving the
+                    # DP size: this is the array the publish copies into, and
+                    # under rapidserve the config's `data_parallel_size` is
+                    # still the pre-expansion 1 while the group is 8.
+                    per_rank_running_tokens=(
+                        np.full_like(runner.running_tokens_per_dp_rank, table_height)
+                        if ragged
+                        else None
+                    ),
                     scheduled_tokens_gpu=runner.forward_vars["batch_info"].gpu[2:3],
                 )
                 pass_.warmup(bs)
@@ -1028,6 +1061,7 @@ class Drafter(abc.ABC):
         *,
         running_tokens_are_unified: bool,
         scheduled_tokens_gpu: torch.Tensor,
+        per_rank_running_tokens: "np.ndarray | None" = None,
     ) -> None:
         """Re-point the forward context at the pass about to run.
 
@@ -1050,6 +1084,16 @@ class Drafter(abc.ABC):
         own batch or token stream. `is_prefill` is left alone for the same
         reason: a pass on its own `[bs, T]` shape must clear it, one carrying
         the target's stream must not.
+
+        ``per_rank_running_tokens`` is the whole table when the heights DIFFER
+        but every rank can still work them out: a ragged decode
+        (ATOM_DP_RAGGED_DECODE), where `ForwardMode.decide` settled each rank's
+        batch from the one reduction and the caller scaled it by this pass's
+        width. It is what makes a non-unified draft affordable -- the `else`
+        branch below is an all_reduce, and only ranks that actually draft reach
+        this method, so a collective here hangs the group on any rank that
+        skipped drafting (measured: gloo tcp/pair.cc timeout, then an illegal
+        access as the GPU state went with it).
         """
         context = forward_context.context
         context.scheduled_tokens = scheduled_tokens
@@ -1061,16 +1105,21 @@ class Drafter(abc.ABC):
         # A group of one is uniform whatever it runs; only the table needs peers.
         if parallel_config.data_parallel_size <= 1:
             return
-        context.running_tokens_are_unified = running_tokens_are_unified
         # Stating it is what spares the all_reduce: a unified height is every
-        # rank's entry.
+        # rank's entry, and a ragged one is still arithmetic over a reduction
+        # that already happened. Only a height nobody else can derive -- this
+        # rank's own token stream -- pays for the collective.
         if running_tokens_are_unified:
             running_tokens_per_dp_rank = self.runner.running_tokens_per_dp_rank
             running_tokens_per_dp_rank.fill(running_tokens)
+        elif per_rank_running_tokens is not None:
+            running_tokens_per_dp_rank = self.runner.running_tokens_per_dp_rank
+            np.copyto(running_tokens_per_dp_rank, per_rank_running_tokens)
         else:
             running_tokens_per_dp_rank = DPMetadata.gather_running_tokens(
                 parallel_config, running_tokens
             )
+        context.running_tokens_are_unified = running_tokens_are_unified
         forward_context.dp_metadata = DPMetadata(running_tokens_per_dp_rank)
         context.running_tokens_across_dp = tuple(running_tokens_per_dp_rank.tolist())
 

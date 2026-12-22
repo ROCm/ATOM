@@ -698,3 +698,170 @@ def test_eager_or_prefill_tbo_does_not_replay_a_split_recording():
     )
     assert prefill.tbo_collective_active and not prefill.req_graphs
     assert _split_bs(prefill) is None
+
+
+# --------------------------------------------------------------------------- #
+# ragged decode -- each rank on its OWN rung, still replaying.                 #
+# (ATOM_DP_RAGGED_DECODE; rapidserve's decode half only, where no peer         #
+# prefills. `ragged_decode` arrives already proven by the runner.)             #
+# --------------------------------------------------------------------------- #
+
+
+def test_a_ragged_decode_takes_its_own_rung(monkeypatch):
+    """The light rank stops running the busy rank's rows.
+
+    Unified, both ranks run the group's max on the shared ladder. Ragged, each
+    takes its own rung of that SAME ladder. Replay is a separate question
+    (ATOM_DP_RAGGED_DECODE_GRAPHS), off here as it is by default.
+    """
+    _fake_sync(monkeypatch, peer_tokens=60, peer_bs=60)
+    ours = _batch(seqs=3, q=1)
+
+    unified = _decide(ours, dp_size=2, dp_group=object())
+    assert unified.running_bs == 64, "the peer's batch, rounded up"
+    assert unified.running_tokens == 64 and unified.use_cudagraph
+
+    ragged = _decide(ours, dp_size=2, dp_group=object(), ragged_decode=True)
+    assert ragged.running_bs == 4, "our own 3, on the same ladder"
+    assert ragged.running_tokens == 4
+    # Eager by default: ATOM_DP_RAGGED_DECODE_GRAPHS is off. Replay on a
+    # ragged step WORKS (1280/1280, zero faults) once every capture reserves
+    # for its peers rather than its own bucket; the flag stays off until the
+    # skewed workload it exists for has measured faster than unified.
+    assert not ragged.use_cudagraph
+    assert not ragged.req_graphs
+    # The literal flag stays literal: the heights genuinely differ now, and
+    # every reader of it wants to know that (the M_eff trim would under-count
+    # the cluster, MegaMoE's MTPR must agree on a wire format).
+    assert not ragged.running_tokens_are_unified
+
+
+def test_a_ragged_decode_settles_every_rank_height_not_just_its_own(monkeypatch):
+    """The published table has to describe rows that are really run.
+
+    `DPMetadata.get_sizes_across_dp` hands these out; leaving the pre-ladder
+    scheduled counts there would describe rows nobody runs.
+    """
+    _fake_sync(monkeypatch, peer_tokens=60, peer_bs=60)
+    table = np.zeros(2, dtype=np.int32)
+    mode = _decide(
+        _batch(seqs=3, q=1),
+        dp_size=2,
+        dp_group=object(),
+        ragged_decode=True,
+        running_tokens_per_dp_rank=table,
+    )
+    assert mode.running_tokens == 4
+    # Ours rounds 3 -> 4, the peer's 60 -> 64: each rank's own rung times q.
+    assert table.tolist() == [4, 64]
+
+
+def test_a_ragged_decode_publishes_the_batches_as_well_as_the_tokens(monkeypatch):
+    """A pass that is NOT the target's needs the table in BATCH units.
+
+    The block draft runs `T` draft rows a request where the target ran
+    `max_seqlen_q` verify rows, so it cannot divide the token table back to
+    batches. Handing it `running_bs_per_dp_rank` is what lets it run at its
+    own rung -- matching the target's graph bucket -- and still state the
+    group's shape without a second collective
+    (`Drafter._publish_draft_shape`).
+    """
+    _fake_sync(monkeypatch, peer_tokens=420, peer_bs=60)
+    ragged = _decide(
+        _batch(seqs=3, q=7), dp_size=2, dp_group=object(), ragged_decode=True
+    )
+    assert ragged.running_bs_per_dp_rank is not None
+    # Batches, not tokens: ours 3 -> 4, the peer's 60 -> 64, q NOT applied.
+    assert ragged.running_bs_per_dp_rank.tolist() == [4, 64]
+    # And this rank's entry is the batch it actually runs, or the draft would
+    # describe itself to its peers as a size it is not.
+    assert ragged.running_bs_per_dp_rank[0] == ragged.running_bs
+
+
+def test_a_unified_decode_publishes_no_per_rank_batches(monkeypatch):
+    """None off a ragged step: a unified height is every rank's entry, and the
+    draft takes the cheaper `fill` path on it."""
+    _fake_sync(monkeypatch, peer_tokens=60, peer_bs=60)
+    assert (
+        _decide(
+            _batch(seqs=3, q=1), dp_size=2, dp_group=object()
+        ).running_bs_per_dp_rank
+        is None
+    )
+
+
+def test_ragged_decode_keeps_the_rectangle_q_wide(monkeypatch):
+    """`running_tokens` stays `running_bs * q` -- it must, that is the shape
+    the graph was captured at. Ragged changes WHICH rung, not the rule."""
+    _fake_sync(monkeypatch, peer_tokens=360, peer_bs=60)
+    mode = _decide(
+        _batch(seqs=3, q=6), dp_size=2, dp_group=object(), ragged_decode=True
+    )
+    assert mode.running_bs == 4 and mode.running_tokens == 24
+
+
+def test_a_ragged_rank_with_no_request_still_forwards_one(monkeypatch):
+    """An idle rank must still enter the collectives its peers are in. The
+    floor is the same one the group's batch gets."""
+    _fake_sync(monkeypatch, peer_tokens=60, peer_bs=60)
+    mode = _decide(
+        _batch(seqs=0, tokens=0, q=1),
+        dp_size=2,
+        dp_group=object(),
+        ragged_decode=True,
+    )
+    assert mode.running_bs == 1 and mode.running_tokens == 1
+
+
+def test_ragged_decode_defers_to_a_prefilling_peer(monkeypatch):
+    """Belt and braces. The decode half's group never holds a prefill, but the
+    conjunct is read off the reduction rather than assumed: a mixed step is
+    ragged through the variable-length gather, which is not this."""
+    _fake_sync(monkeypatch, peer_tokens=900, peer_bs=3, peer_prefill=True)
+    mode = _decide(
+        _batch(seqs=3, q=1), dp_size=2, dp_group=object(), ragged_decode=True
+    )
+    assert not mode.use_cudagraph, "a mixed step runs eagerly, as it always has"
+    assert mode.running_bs == 4
+
+
+def test_ragged_decode_stays_out_of_the_way_of_tbo(monkeypatch):
+    """A TBO split cuts `running_bs` into halves every rank expects to line
+    up; per-rank batches break that, so ragged yields rather than reason
+    about the interaction."""
+    _fake_sync(monkeypatch, peer_tokens=60, peer_bs=60)
+    mode = _decide(
+        _batch(seqs=3, q=1),
+        dp_size=2,
+        dp_group=object(),
+        ragged_decode=True,
+        tbo_on=True,
+        tbo_decode=True,
+    )
+    assert mode.running_bs == 64, "the group's, exactly as before"
+    assert mode.running_tokens_are_unified
+
+
+def test_ragged_decode_is_off_unless_asked(monkeypatch):
+    """Default is byte-identical to today: the runner refuses off the
+    rapidserve decode half, and off MoRI."""
+    _fake_sync(monkeypatch, peer_tokens=60, peer_bs=60)
+    mode = _decide(_batch(seqs=3, q=1), dp_size=2, dp_group=object())
+    assert mode.running_bs == 64 and mode.running_tokens_are_unified
+
+
+def test_ragged_decode_captures_nothing_new(monkeypatch):
+    """The claim that makes this cheap: every rung a ragged rank can ask for
+    is already on the shared ladder, so the capture set cannot grow."""
+    for seqs in (0, 1, 3, 7, 30, 60):
+        _fake_sync(monkeypatch, peer_tokens=60, peer_bs=60)
+        mode = _decide(
+            _batch(seqs=seqs, q=1),
+            dp_size=2,
+            dp_group=object(),
+            ragged_decode=True,
+        )
+        assert mode.running_bs in LADDER.tolist(), (
+            f"{seqs} seqs landed on {mode.running_bs}, which is off the ladder "
+            "and would need a recording of its own"
+        )

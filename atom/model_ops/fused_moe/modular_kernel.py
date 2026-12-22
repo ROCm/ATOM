@@ -357,6 +357,21 @@ class FusedMoEModularKernel(torch.nn.Module):
             "dispatch delivered; this step reached it with none reduced"
         )
         total_valid_tokens = sum(across_dp)
+        # On a ragged step take a CEILING that does not move instead. This
+        # slice is host-side, so a captured graph bakes its length; off a
+        # ragged step `sum(across_dp)` is `dp_size * running_tokens` and so
+        # constant for a graph key, which is the only reason baking it was
+        # ever safe. Under ATOM_DP_RAGGED_DECODE the sum depends on PEERS'
+        # batches and changes under a fixed key, so a replay would run with a
+        # length captured for some other step -- under-sizing the tensor while
+        # `expert_num_tokens` still drives the kernel, which is moe_sorting's
+        # fill walking off its workspace (measured: clean eagerly, a
+        # MEMORY_VIOLATION in `opus_moe_sorting_entry` as soon as the same
+        # step replays).
+        _mode = getattr(context, "forward_mode", None)
+        _ceiling = int(getattr(_mode, "ragged_trim_bound", 0) or 0)
+        if _ceiling:
+            total_valid_tokens = _ceiling
         if total_valid_tokens < dispatch_a1.shape[0]:
             dispatch_a1 = dispatch_a1[:total_valid_tokens]
             dispatch_ids = dispatch_ids[:total_valid_tokens]

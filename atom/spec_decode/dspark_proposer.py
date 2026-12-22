@@ -956,16 +956,34 @@ class DSparkProposer(Drafter):
         # conditioned on prefill-vs-decode either: which of the two a rank is
         # doing is its own business, so a rank that skipped this would leave
         # the others waiting in the exchange.
+        # THIS RANK's batch, which under ATOM_DP_RAGGED_DECODE is no longer the
+        # group's. Everything below derives a group quantity from it without a
+        # collective -- the published height, the gather sizing, which
+        # recording replays -- which used to rest on the batch BEING the
+        # reduction. It now rests on `running_bs_per_dp_rank` instead: the
+        # whole table, settled by `ForwardMode.decide` from the one reduction,
+        # so each of those derivations still has the group's shape to hand.
+        #
+        # Running the draft at the group's rung instead was tried, and is
+        # wrong twice over. Its per-request inputs are staged by the TARGET's
+        # `prepare_decode`, which fills only the rows the target runs, so the
+        # widened tail reads whatever a previous step left; and the two passes
+        # then replay mismatched buckets out of the one graph pool, whose
+        # storage is re-issued across recordings precisely because
+        # `TokenGraph`'s never overlap. Matched buckets keep both properties.
+        mode = getattr(context, "forward_mode", None)
         running_bs = context.running_bs
+        # The group's heights for THIS pass, in its own rows: a block runs `T`
+        # draft rows a request where the target ran `max_seqlen_q` verify rows,
+        # so the target's token table cannot be reused. None off a ragged step,
+        # where a unified height is every rank's entry.
+        per_rank_bs = getattr(mode, "running_bs_per_dp_rank", None)
         # The target's own padding does not reach here: its pad rows end at the
         # graph boundary, and the anchors come from the sampler, which runs
         # after the graph over real rows only. So the block pads its own inputs.
-        # `state_slot_out` needs no help though: `prepare_decode` and
+        # `state_slot_out` needs no help either: `prepare_decode` and
         # `prepare_prefill` publish it at this same number, so the block's
-        # `[:B]` covers every row it runs. It stopped covering them the moment
-        # the draft ran at a batch the target had not published to -- a Python
-        # slice past the end truncates rather than raising, so the kernels got
-        # a slot table shorter than their own grid and read past it.
+        # `[:B]` covers every row it runs.
         pass_ = self._block_pass()
         if self._fused_block(forward_context):
             # The anchors are staged by the block-metadata kernel itself.
@@ -1017,9 +1035,15 @@ class DSparkProposer(Drafter):
             forward_context,
             scheduled_tokens=scheduled_bs * num_draft,
             running_tokens=running_bs * num_draft,
-            # `running_bs` is `decide`'s reduction and `num_draft` config, so
-            # every rank reaches this height on its own.
-            running_tokens_are_unified=True,
+            # Unified on the usual premise -- `running_bs` is `decide`'s
+            # reduction and `num_draft` config, so every rank runs this height.
+            # A ragged step breaks the premise and hands the table instead,
+            # which costs no collective: `decide` settled every rank's batch
+            # from the one reduction, and this pass's width is config.
+            running_tokens_are_unified=per_rank_bs is None,
+            per_rank_running_tokens=(
+                None if per_rank_bs is None else per_rank_bs * num_draft
+            ),
             scheduled_tokens_gpu=self.runner.forward_vars["batch_info"].gpu[2:3],
         )
         label = pass_.label(scheduled_bs, running_bs)
@@ -1492,6 +1516,11 @@ class DSparkProposer(Drafter):
         T = self.draft_tokens_per_seq
         context = forward_context.context
         running_bs = context.running_bs
+        # The group's batches when the step is ragged, else None: see the same
+        # lookup in `_propose`.
+        per_rank_bs = getattr(
+            getattr(context, "forward_mode", None), "running_bs_per_dp_rank", None
+        )
         self._build_paged_block_metadata(
             forward_context,
             attn_metadata,
@@ -1515,9 +1544,10 @@ class DSparkProposer(Drafter):
             forward_context,
             scheduled_tokens=scheduled_bs * T,
             running_tokens=running_bs * T,
-            # `running_bs` is `decide`'s reduction and T is config, so every
-            # rank reaches this height on its own, none has to discover it.
-            running_tokens_are_unified=True,
+            # As above: unified on `decide`'s reduction, and on a ragged step
+            # the table it settled, scaled to this pass's `T` rows a request.
+            running_tokens_are_unified=per_rank_bs is None,
+            per_rank_running_tokens=(None if per_rank_bs is None else per_rank_bs * T),
             scheduled_tokens_gpu=self.runner.forward_vars["batch_info"].gpu[2:3],
         )
 

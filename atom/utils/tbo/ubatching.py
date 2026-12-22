@@ -92,6 +92,14 @@ class DPSyncResult:
     max_seqlen_q_across_dp: int | None = None
     # DP-MAX of the requests whose prompt a rank's prefill finishes this step.
     max_final_requests_across_dp: int = 0
+    # [dp_size] int32 — each rank's scheduled SEQUENCE count: the row
+    # `max_bs_across_dp` reduces, kept whole beside the MAX. No extra
+    # communication, it is the same gathered row. Read by a step that sizes
+    # each rank on its own batch rather than the group's
+    # (ATOM_DP_RAGGED_DECODE), to settle every rank's height by arithmetic
+    # each repeats identically. Defaulted because `sync_dp_metadata` is not
+    # the only constructor -- tests build this directly.
+    scheduled_bs_per_dp_rank: np.ndarray | None = None
 
     @property
     def any_rank_has_prefill(self) -> bool:
@@ -235,6 +243,7 @@ def sync_dp_metadata(
     return DPSyncResult(
         scheduled_tokens_per_dp_rank=scheduled_tokens_per_dp_rank,
         max_bs_across_dp=max_bs_across_dp,
+        scheduled_bs_per_dp_rank=sync[1],
         prefill_across_dp=tuple(bool(p) for p in sync[2].tolist()),
         any_rank_needs_eager=any_rank_needs_eager,
         tbo_collective_active=tbo_collective_active,

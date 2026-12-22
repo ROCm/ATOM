@@ -31,6 +31,31 @@ PORT="${PORT:-8888}"
 TP="${TP:-8}"
 LOG_FILE="${LOG_FILE:-/app/logs_claude/atom_server.log}"
 
+# Speculative decoding, overridable so a run can drop it entirely:
+#   SPEC_ARGS="" bash scripts/run_v4pro_rapidserve.sh
+# which serves q=1 decodes with no drafter at all -- the A/B that says
+# whether a fault needs the draft path.
+SPEC_ARGS="${SPEC_ARGS---method dspark --num-speculative-tokens 6}"
+
+# Intra-GPU prefill/decode disaggregation, on by default -- it is what this
+# script is for. RAPIDSERVE=0 drops the flag and serves the SAME model and the
+# same everything else the ordinary way: one engine per GPU, prefill and decode
+# interleaved on it rather than split across a paired pair of processes.
+#
+#   RAPIDSERVE=0 bash scripts/run_v4pro_rapidserve.sh
+#
+# That is the baseline a rapidserve measurement is read against, and it is also
+# the baseline for ATOM_DP_RAGGED_DECODE: ragged decode only ever engages on
+# the rapidserve DECODE half (`RapidServeModelRunner._ragged_decode_allowed`),
+# so RAPIDSERVE=0 turns both off at once, whatever the env says.
+RAPIDSERVE="${RAPIDSERVE:-1}"
+if [ "$RAPIDSERVE" = "1" ]; then
+    RAPIDSERVE_ARG="--enable-rapidserve"
+else
+    RAPIDSERVE_ARG=""
+    echo "RAPIDSERVE=0: serving WITHOUT intra-GPU disaggregation (baseline)."
+fi
+
 # The model directory, as requested. Must be exported before the server starts:
 # transformers resolves the snapshot at import time of the tokenizer.
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
@@ -40,7 +65,156 @@ export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
 export ATOM_DP_SESSION_AFFINITY=1     # sticky session -> one DP rank, for prefix reuse
 export ATOM_DP_LB_REQ_EQUIV=512       # token-equivalent decode pressure per in-flight req
 export ATOM_ENABLE_PREFILL_DELAYER=1  # coalesce waiting prefills (on by default under DPA)
-export ATOM_DISABLE_MORI_ALL2ALL=1    # EP via the DP all_gather/reduce path, not MoRI
+# EP all-to-all transport. MoRI is ON (the default): the hang that forced
+# ATOM_DISABLE_MORI_ALL2ALL=1 here is fixed in ATOM, not worked around.
+#
+# What it was: mori's IntraNode dispatch/combine spin on a grid-wide barrier
+# that completes only once EVERY block is co-resident, so
+# `MoriPrepareAndFinalize._get_dispatch_config` caps block_num at the device's
+# CU count -- a cap written assuming the grid owns the whole GPU. Rapidserve
+# puts TWO EP groups on every GPU (the pair's prefill rank and its decode
+# rank), which together asked for up to 128+256 blocks at ~1 block/CU on a
+# 256-CU MI355X. The surplus is never scheduled, the barrier never completes,
+# and ranks park forever in EpDispatchIntraNodeKernel / EpCombineIntraNodeKernel.
+# It needs BOTH halves in MoRI at once, which is why a single request or an
+# output_len=1 probe always passed and why it looked like a load/size threshold.
+#
+# The fix: ATOM_MORI_DEVICE_GROUPS (envs.py) divides that block count;
+# RapidServeModelRunner.__init__ sets it to 2, giving prefill 64 and decode
+# 64/128 where one group would take 128 and 128/256, so a GPU's two grids sum
+# to 192 of its 256 CUs instead of 384. Off rapidserve the default of 1 leaves
+# the geometry byte-identical (128/128/256).
+#
+# Measured on 8xMI355X, DeepSeek-V4-Pro, 8192/1024 c=128, budget 16384,
+# 1280 prompts, after the fix. ALWAYS DISCARD THE FIRST RUN AFTER A RESTART:
+# it is systematically fast on both transports (cold KV / prefix cache), and
+# comparing a cold run against a warm one is what made an earlier reading of
+# these two look like parity. Repeats after that are stable to ~0.02% (MoRI)
+# and ~2.4% (fallback).
+#
+#                                  cold     warm    warm    steady
+#   MoRI off (DP all_gather)  ->  46731   42707   43724   ~43200
+#   MoRI on,  blocks 64/64/128 ->  47089   38741   38754   ~38750
+#   MoRI on,  blocks  128 each ->  44504   37153   37161   ~37160
+#   MoRI on,  64/64/128, RAGGED   46343   38430   39161   ~38800
+#     decode + graphs (ATOM_DP_RAGGED_DECODE[_GRAPHS]=1)
+#
+# Ragged is PARITY here, not a win: at concurrency 128 over 8 DP ranks every
+# rank holds ~16 sequences, so there is little per-rank skew to recover.
+#
+# A SKEWED config was then measured directly -- the same workload at
+# concurrency 32, where the ranks really do split 1/2/3/4/5 sequences per
+# step (counted off `[sched]`: 570/593/526/2180/131 steps). Three runs each
+# arm, same server config, ragged flags the only difference, and TPOT rather
+# than total throughput because at ISL 8192 / OSL 1024 roughly 89% of "total
+# tokens" are PREFILL and a decode-only change barely moves that number:
+#
+#                mean TPOT   median TPOT        range (median)
+#   unified        6.73 ms      6.49 ms         6.27 - 6.81
+#   ragged         6.58 ms      6.26 ms         5.86 - 6.49
+#
+# ~3.5% better median TPOT, and NOT a result to lean on: the ranges overlap
+# almost completely and n=3. Read it as "no regression, slight trend", not as
+# a win. The reason the skew does not pay here is absolute size, not ratio --
+# a rank at 1 beside peers at 5 pads 4 rows, and a decode step that small is
+# launch-bound rather than FLOP-bound, so the padded rows are nearly free.
+#
+# AGENTX (`/app/InferenceX/agentx-c128.sh --fast`, c=128, 1200s window) is the
+# workload with the skew that matters, and it was run against ragged + graphs:
+# 2976 requests, 0.00% error rate, no GPU fault. 1664.6 output tok/s,
+# 195705 input tok/s, 1.95 req/s, ITL 43.91 ms avg / 43.05 p50, TTFT 12803 ms
+# avg / 9159 p50, prefix cache hit 95.5%, ISL avg 100615 / OSL avg 856.
+#
+# Its per-rank decode batches, counted off `[sched]` over 12000 steps INSIDE
+# the measured window (not warmup, whose batches are far smaller):
+#
+#   seqs  1   2   3   4   5   6   7   8   9  10  11  12  13   14   15   16
+#   step 73  67  97  86  53  32  29  54 141 332 523 575 1095 1338 1452 1493
+#   seqs 17  18  19  20  21  22  23  24  25  26  27  28
+#   step 1431 1129 709 631 338 130 123  46   2   4  12   5
+#
+# Spread 1..28, massed at 13..18 -- and that straddles the LADDER's sparse
+# region. At `capture_sizes` [1..16, 32, 48, 64, 128] a group max anywhere in
+# 17..28 rounds EVERY rank to 32 under unified, the ranks holding 1..9
+# included. That is the regime this feature was built for, and it is a
+# different one from the c=32 test above.
+#
+# Three arms were then run, one `--fast` profile each, same client config,
+# server restarted between them. 0.00% error rate and no GPU fault in all
+# three:
+#
+#                              baseline   rapidserve   rapidserve
+#                            (no rs, no    ragged OFF   ragged ON
+#                               ragged)
+#   output tok/s                2175.8       1601.9       1664.6
+#   requests/s                    2.35         1.90         1.95
+#   requests                      3588         2902         2976
+#   ITL avg (ms)                 34.78        43.85        43.91
+#   TTFT avg (ms)                 8576        13384        12803
+#   tok/s/user                   36.14        25.88        25.76
+#
+#   rapidserve vs baseline:   out tok/s -26.4%, req/s -19.1%, ITL +26.1%,
+#                             TTFT +56.1%
+#   ragged vs unified (rs):   out tok/s  +3.9%, req/s  +2.5%, ITL  +0.1%,
+#                             TTFT  -4.3%
+#
+# Read it this way. RAGGED DECODE IS A SMALL POSITIVE, not the problem: a few
+# percent of throughput and a better TTFT, consistent in SIGN across every
+# metric, but n=1 an arm in a mode its own help calls "not a publishable
+# point", and the 1280-prompt runs above spread 1.9% run to run. Close to the
+# noise floor; do not quote +3.9% as established.
+#
+# What the three arms actually establish is that the whole agentx deficit is
+# RAPIDSERVE's, -26% against plain serving, and that it has nothing to do with
+# ragged decode -- it shows up just as strongly with the flags off, and in
+# warmup too (900s rapidserve vs 542s baseline). It is consistent with the
+# ~11% MoRI-vs-fallback gap measured on 8192/1024 further up. That is the
+# number worth chasing on this deployment.
+#
+# Both ragged flags stay off by default: a few percent inside a configuration
+# that is itself 26% down is not a case for changing a default.
+#
+# A fourth arm swept the EP grid itself: rapidserve + ragged with
+# ATOM_MORI_EP_BLOCK_NUM=16 (a.k.a. MORI_EP_BLOCK_NUM), forcing 16 blocks on
+# every dispatch/combine in place of the 64 prefill / 128 decode this script
+# otherwise picks. 2944 requests, 0.00% errors, no fault. Against the same
+# config at 64/128:
+#
+#   out tok/s 1638.0 (-1.6%)   req/s 1.92 (-1.1%)   ITL 40.11 ms (-8.6%)
+#   TTFT 15182 ms (+18.6%)     tok/s/user 27.19 (+5.6%)
+#
+# A TRADE, not a win, and the shape is consistent: a narrower all-to-all grid
+# leaves CUs for concurrent work, which helps the latency-bound decode half
+# (best ITL and best tok/s/user of any rapidserve arm here) and hurts the
+# bandwidth-bound prefill half. Warmup showed it first -- 1020s against ~900s
+# for the 64/128 arms. The -1.6% on aggregate throughput is inside the 1.9%
+# run-to-run spread; the -8.6% ITL probably is not.
+#
+# Trust the TTFT column least. Under agentx it includes queueing behind a
+# saturated server, so a slower arm inflates TTFT partly BECAUSE it is slower,
+# not only because its prefill got worse. ITL and tok/s/user are the clean
+# decode signals.
+#
+# Every agentx number on this page is one `--fast` run an arm. Treat the
+# small deltas as directional and the 24-27% rapidserve deficit as the finding.
+#
+# Note the spread: ragged's two warm runs differ by 1.9%, against ~0.02% for
+# unified MoRI. Per-rank shapes mean the bucket a rank replays now depends on
+# how the load balancer happened to split the requests, so run-to-run
+# variance is structural here, not noise in the measurement.
+#
+# All 1280/1280, accept 6.16-6.20, no watchdog in any of the nine runs.
+# Two conclusions:
+#  1. The DP fallback is the fastest option on this config -- ~11% over the
+#     best MoRI geometry. The fix makes MoRI usable under rapidserve; it is
+#     NOT a throughput win. Set ATOM_DISABLE_MORI_ALL2ALL=1 if throughput is
+#     what you want here.
+#  2. Among MoRI geometries, LESS is more, and 64/64/128 is what ships:
+#     it beat 128-everywhere by ~4.3% (38741/38754 against 37153/37161, warm
+#     runs both). 128 each makes a GPU's two groups sum to exactly its 256
+#     CUs, leaving the all-to-all nothing to overlap with; 64/64/128 sums to
+#     192 and leaves headroom.
+export ATOM_DISABLE_MORI_ALL2ALL="${ATOM_DISABLE_MORI_ALL2ALL:-0}"
 # One log line per scheduler step, on all three schedulers. Deliberate here --
 # it is how a rapidserve batch is told apart from a baseline one -- but it is
 # NOT free at decode rates with 128 concurrent requests: expect a large log.
@@ -93,8 +267,7 @@ exec python -m atom.entrypoints.openai_server \
     --state-checkpoint-interval-tokens 8192 \
     --level 3 \
     --cudagraph-mode FULL \
-    --method dspark \
-    --num-speculative-tokens 6 \
+    ${SPEC_ARGS} \
     --max-num-seqs 128 \
     --kv-cache-dtype fp8 \
     --enable-expert-parallel \
@@ -102,5 +275,5 @@ exec python -m atom.entrypoints.openai_server \
     --dp-load-balance least_tokens \
     --cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,32,48,64,128]' \
     --server-port="$PORT" \
-    --enable-rapidserve \
+    ${RAPIDSERVE_ARG} \
     "$@"

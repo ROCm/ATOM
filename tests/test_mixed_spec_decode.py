@@ -166,6 +166,11 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
     runner._dspark_apply_q_bucket = lambda b: None
     runner._local_tbo_eligibility = lambda b: False
     runner._producer_graph_shapes = lambda: None
+    # False, as the base runner answers: ragged decode is the rapidserve
+    # decode half's alone (ATOM_DP_RAGGED_DECODE), and this stub is neither.
+    runner._ragged_decode_allowed = lambda: False
+    # Counts what `decide` did; a no-op on a stub that answers False above.
+    runner._count_ragged_step = lambda m: None
     runner._cut_ubatches = lambda m, b: m
     runner.prepare_sample = lambda *a: (torch.ones(4), None, None, True, False)
     for name in ("_verify_spans", "_verifies_drafts", "prepare_inputs"):
@@ -900,3 +905,71 @@ def test_cpu_deferred_input_wiring(monkeypatch, mixed, previous_dummy, lengths):
     assert processor.num_bonus.tolist() == [0] * n_p + (
         [0, 0, 0] if previous_dummy else [2, 1, 0]
     )
+
+
+# --------------------------------------------------------------------------- #
+# The capture ceiling (ATOM_DP_RAGGED_DECODE).                                 #
+# --------------------------------------------------------------------------- #
+
+
+def _ceiling_runner(ragged: bool, *, during_capture: bool):
+    """A stand-in holding only what `_capture_dp_height` reads.
+
+    `during_capture` reproduces the state `capture_cudagraph` actually leaves:
+    it parks `capture_sizes_np` at [0] for the whole recording pass and keeps
+    the live ladder in `capture_sizes`, sorted DESCENDING while recording.
+    """
+    return SimpleNamespace(
+        capture_sizes=[128, 64, 48, 32, 16, 1] if during_capture else [1, 16, 128],
+        capture_sizes_np=np.asarray([0] if during_capture else [1, 16, 128]),
+        config=SimpleNamespace(speculative_config=SimpleNamespace(num_spec_tokens=6)),
+        _ragged_decode_allowed=lambda: ragged,
+    )
+
+
+def test_capture_ceiling_is_in_force_while_the_recording_is_made():
+    """The bug this pins: a ceiling that is inert exactly when it matters.
+
+    A recording sizes its MoE buffers from `sum(running_tokens_across_dp)` at
+    CAPTURE, so the table it publishes has to describe the widest peer a
+    replay can meet. Derived from `capture_sizes_np`, it never did: that is
+    [0] for the whole of `capture_cudagraph`, so the max came out 0 and the
+    method returned the bucket's own height. Measured: fault at ~300 steps
+    with the ceiling "applied", 2819 once it was read off the live ladder.
+    """
+    from atom.model_engine import model_runner as module
+
+    runner = _ceiling_runner(True, during_capture=True)
+    # bs=1 bucket, q=7: 7 of its own rows, but it must publish 128*7.
+    assert module.ModelRunner._capture_dp_height(runner, 7) == 896
+    # Order-independent: the ladder is descending during the pass, ascending
+    # after it, so an end-index would read 1 here and 128 there.
+    assert module.ModelRunner._capture_dp_height(
+        runner, 7
+    ) == module.ModelRunner._capture_dp_height(
+        _ceiling_runner(True, during_capture=False), 7
+    )
+
+
+def test_capture_ceiling_takes_the_passs_own_row_width():
+    """The block draft runs `T` rows a request, not the target's `q`.
+
+    Sizing its recordings in the target's width would reserve the wrong
+    number -- and its captures are the ones that were short, which is why the
+    fault landed on the rank holding a single request.
+    """
+    from atom.model_engine import model_runner as module
+
+    runner = _ceiling_runner(True, during_capture=True)
+    assert module.ModelRunner._capture_dp_height(runner, 6, width=6) == 768
+    assert module.ModelRunner._capture_dp_height(runner, 6) == 896
+
+
+def test_capture_ceiling_is_inert_unless_ragged():
+    """Off the feature the capture publishes its own bucket, byte-identical
+    to before: every rank records the same one."""
+    from atom.model_engine import model_runner as module
+
+    runner = _ceiling_runner(False, during_capture=True)
+    assert module.ModelRunner._capture_dp_height(runner, 7) == 7
+    assert module.ModelRunner._capture_dp_height(runner, 6, width=6) == 6

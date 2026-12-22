@@ -1777,6 +1777,19 @@ class ModelRunner:
             )
         )
 
+    def _ragged_decode_allowed(self) -> bool:
+        """Whether a decode step may size each rank on its OWN batch rather
+        than the group's maximum (`ForwardMode.decide`'s ``ragged_decode``).
+
+        Never, on this runner. The saving only exists where decode is reliably
+        DP-unified, and here it is not: `unified` is False the moment any peer
+        prefills, which under chunked prefill is most steps, and such a step
+        already runs each rank's own count through the variable-length gather.
+        RapidServe's decode half is the case that pays the padding, and it
+        overrides this.
+        """
+        return False
+
     def prefill_token_graphs(self) -> bool:
         """Whether the runner recorded any prefill token buckets.
 
@@ -3587,8 +3600,10 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
+            ragged_decode=self._ragged_decode_allowed(),
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
+        self._count_ragged_step(forward_mode)
         # The step's DP sync, identical on every rank, for readers after the
         # forward (the EPLB forward monitor: its prefill OR and token row).
         self.step_dp_sync = forward_mode.sync
@@ -5832,7 +5847,13 @@ class ModelRunner:
                                 positions[:running_tokens].unsqueeze(0).expand(3, -1)
                             )
                             context.positions = mrope_positions
-                        self.running_tokens_per_dp_rank.fill(running_tokens)
+                        # The PEERS' entries are the worst case a replay of
+                        # this recording can meet, not this bucket's own rows
+                        # (`_capture_dp_height`); ours is this bucket either
+                        # way, since a rank replays the bucket it recorded.
+                        self.running_tokens_per_dp_rank.fill(
+                            self._capture_dp_height(running_tokens)
+                        )
                         set_forward_context(
                             attn_metadata=attn_metadata,
                             atom_config=self.config,
@@ -6076,6 +6097,87 @@ class ModelRunner:
         if sizes and self.rank == 0:
             logger.info("Prefill request graphs recorded for running_bs %s", sizes)
 
+    # How many steps actually took the ragged path, against the ones that
+    # could have. Reported every this many steps (rank 0 only).
+    _RAGGED_REPORT_EVERY = 2000
+
+    def _count_ragged_step(self, forward_mode) -> None:
+        """Count what `decide` DID, not what the flag allows.
+
+        The two are not the same and nothing else in the log distinguishes
+        them. `[sched]` prints each rank's SCHEDULED count, which is ragged on
+        any skewed step whether or not the feature engaged; what ragged decode
+        changes is the RUNNING batch, which is never logged. So a run can show
+        per-rank decode batches of 4..9 and still have every one of those steps
+        padded to the group maximum.
+
+        `ragged_bs` is refused whenever a DP peer prefills, and under
+        rapidserve the decode half is NOT pure decode -- measured on this
+        deployment, 4251 of its steps are `role=decode kind=prefill`. One
+        prefilling rank takes the whole group off the ragged path for that
+        step, so the share lost is not that 4.3% but the share of steps where
+        ANY of the eight ranks prefills.
+        """
+        if not self._ragged_decode_allowed() or forward_mode.is_prefill:
+            return
+        state = getattr(self, "_ragged_counts", None)
+        if state is None:
+            state = self._ragged_counts = {"ragged": 0, "padded": 0}
+        key = "ragged" if forward_mode.running_bs_per_dp_rank is not None else "padded"
+        state[key] += 1
+        total = state["ragged"] + state["padded"]
+        if self.rank == 0 and total % self._RAGGED_REPORT_EVERY == 0:
+            logger.info(
+                "ragged decode: %d/%d decode steps took the per-rank path "
+                "(%.1f%%); %d fell back to the group maximum because a DP "
+                "peer was prefilling",
+                state["ragged"],
+                total,
+                100.0 * state["ragged"] / total,
+                state["padded"],
+            )
+
+    def _capture_dp_height(self, height: int, width: int | None = None) -> int:
+        """The per-rank height a CAPTURE should publish.
+
+        Normally the capture's own: every rank records the same bucket, so the
+        table it publishes is what a replay of that bucket will meet.
+
+        ``width`` is the pass's rows per request, defaulting to the target's
+        `q`. The block draft runs `T` rows a request instead and records its
+        own graphs (`Drafter._warmup_draft_graphs`), so it needs the ceiling
+        computed in ITS rows -- the ladder is shared, the width is not.
+
+        Under ATOM_DP_RAGGED_DECODE it must be the WORST case instead. The
+        buffers a recording allocates -- moe_sorting's sorted ids above all --
+        are sized from `sum(running_tokens_across_dp)` at CAPTURE, and capture
+        runs at warmup where every rank is uniform. Replay a bucket recorded
+        that way on a step where this rank holds bs=2 while peers hold bs=4..9
+        and the dispatch delivers far more rows than the recording reserved:
+        `expert_num_tokens` then drives the sort past buffers baked at capture
+        (MEMORY_VIOLATION in `aiter::opus_moe_sorting_entry`, measured at
+        ~260-330 steps). Publishing the widest rung here makes every recording
+        reserve for any peer configuration a replay can present.
+
+        Off `capture_sizes_np`, which is the point: `capture_cudagraph` parks
+        that at `[0]` for the whole recording pass, so a ladder read from it
+        here is empty exactly while the recordings that need the ceiling are
+        being made, and the method quietly returns the bucket's own height.
+        `self.capture_sizes` is the live ladder throughout -- sorted
+        descending during the pass and ascending after it, hence `max()`
+        rather than an end.
+        """
+        if not self._ragged_decode_allowed():
+            return height
+        sizes = getattr(self, "capture_sizes", None)
+        if not sizes:
+            return height
+        if width is None:
+            width = (
+                int(getattr(self.config.speculative_config, "num_spec_tokens", 0)) + 1
+            )
+        return max(int(height), int(max(sizes)) * max(1, int(width)))
+
     def _bucket_ubatches(self, bs: int, max_q_len: int):
         """The decode ubatches a recorded bucket of ``bs`` requests of
         ``max_q_len`` rows is split at (``ForwardMode.decode_ubatch_slices``),
@@ -6196,7 +6298,7 @@ class ModelRunner:
             attn_metadata, context = build_step(
                 bs=bs, decode_ubatch_slices=ubatch_slices
             )
-            self.running_tokens_per_dp_rank.fill(B)
+            self.running_tokens_per_dp_rank.fill(self._capture_dp_height(B))
             set_forward_context(
                 attn_metadata=attn_metadata,
                 atom_config=self.config,
@@ -6277,6 +6379,29 @@ class RapidServeModelRunner(ModelRunner):
     """
 
     def __init__(self, rank, config):
+        # Two MoRI EP groups share each GPU here -- the pair's prefill rank and
+        # its decode rank -- so each may size its all-to-all grid for only half
+        # the device. MoRI's IntraNode dispatch/combine spin on a grid-wide
+        # barrier that completes only once every block is co-resident, and two
+        # grids each sized for the whole GPU cannot both be resident: they
+        # deadlock in EpDispatchIntraNodeKernel / EpCombineIntraNodeKernel the
+        # moment both halves are in MoRI at once. See ATOM_MORI_DEVICE_GROUPS
+        # and MoriPrepareAndFinalize._get_dispatch_config.
+        #
+        # Set HERE, in the worker, rather than on Config: a spawned process
+        # inherits the environment it was exec'd with, so a parent that sets
+        # this after the engine cores are spawned never reaches them. It must
+        # also precede super().__init__, which loads the model and builds the
+        # MoRI handles. setdefault, so an explicit value still wins for A/B.
+        os.environ.setdefault("ATOM_MORI_DEVICE_GROUPS", "2")
+        # Logged, not just set: it is applied by putenv inside this worker, so
+        # /proc/<pid>/environ (an exec-time snapshot) never shows it and the
+        # log is the only way to confirm the split is in force.
+        logger.info(
+            "RapidServe: ATOM_MORI_DEVICE_GROUPS=%s (MoRI all-to-all grid "
+            "shares each GPU with the pair's other EP group)",
+            os.environ["ATOM_MORI_DEVICE_GROUPS"],
+        )
         if not config.disagg_is_decode:
             self.forward = self.prefill_forward
         super().__init__(rank, config)
@@ -6417,23 +6542,40 @@ class RapidServeModelRunner(ModelRunner):
             if hasattr(self, "drafter") and not self.tokenID_processor.is_pd_producer
             else 0
         )
+        # PREFILL-shaped, which is the half's whole point: this rank's peers in
+        # the EP group are running real prefill chunks, so the dummy that
+        # stands in for one should be the same phase as the step it joins.
+        #
+        # `has_prefill` (hence `ForwardMode.is_prefill`) keys off
+        # `seq.type == SequenceType.PREFILL`, so the type below is what carries
+        # the phase; the rows keep `_running_tokens` off its
+        # `running_tokens_per_dp_rank.min()` fallback, per the docstring.
+        #
+        # It also keeps this rank's MoRI launch geometry equal to its peers':
+        # `_get_dispatch_config` reads the phase, and a decode-shaped dummy of
+        # `mtp_k + 1` rows would take the <=_DECODE_SMALL_TOKENS branch and
+        # launch at warp_per_block=8 against their 16. That agreement is worth
+        # having on its own, but note what it is NOT: it was first written to
+        # explain the rapidserve+MoRI watchdog hang, and it does not. That hang
+        # was two EP groups per GPU each sizing their all-to-all grid for the
+        # whole device, so the grid-wide barrier could never get every block
+        # co-resident; it is fixed by ATOM_MORI_DEVICE_GROUPS. Making this
+        # dummy prefill-shaped moved the freeze but never cured it.
         num_tokens = mtp_k + 1
         seq = Sequence([0] * num_tokens, block_size=self.block_size, id=-1)
         seq.status = SequenceStatus.RUNNING
-        seq.type = SequenceType.DECODE
+        seq.type = SequenceType.PREFILL
         seq.block_table = new_block_table([0])
-        spec_tokens = {seq.id: np.zeros(mtp_k, dtype=np.int32)} if mtp_k > 0 else None
         return self.forward(
             ScheduledBatch(
                 seqs={seq.id: seq},
                 num_scheduled_tokens=np.array([num_tokens], dtype=np.int32),
                 total_tokens_num=num_tokens,
-                total_tokens_num_decode=num_tokens,
+                total_tokens_num_prefill=num_tokens,
                 total_seqs_num=1,
-                total_seqs_num_decode=1,
+                total_seqs_num_prefill=1,
                 is_dummy_run=True,
                 num_spec_step=mtp_k,
-                scheduled_spec_decode_tokens=spec_tokens,
                 cu_stream_fraction=cu_stream_fraction,
             )
         )
@@ -6981,6 +7123,96 @@ class RapidServeModelRunner(ModelRunner):
                     f"[MOE-COMM] rank {self.rank}: built all-to-all for "
                     f"{built}/{seen} {label} MoE layers after IPC import"
                 )
+
+    def _ragged_decode_allowed(self) -> bool:
+        """Whether a decode step may size each rank on its OWN batch
+        (ATOM_DP_RAGGED_DECODE), cached after the first answer.
+
+        The DECODE half only. It is the one place decode is reliably
+        DP-unified -- its group holds no prefill at all, since prefill runs in
+        the sibling process -- so it is the one place every rank pays the
+        `max_bs_across_dp` pad on every step. The prefill half's steps are
+        prefills, which are ragged already.
+
+        MoRI ONLY. Its all-to-all is count-driven -- `dispatch` hands back
+        `dispatch_recv_token_num` as a device tensor and the buffers are
+        pre-sized at `max_tokens_per_rank` -- so per-rank heights are data to
+        it and survive a replay. The DP all_gather fallback cannot: its
+        variable-length arm takes `ctx.dp_metadata.get_sizes_across_dp()`, a
+        host-side list a graph would bake (`moe.dp_gather_routed_rows`), which
+        is why that arm is eager-only today.
+
+        Read off the BOUND layers rather than rederived from config: the
+        backend choice already lives in `FusedMoEParallelConfig`
+        (`selected_all2all_backend`, which weighs ATOM_DISABLE_MORI_EP,
+        ATOM_DISABLE_MORI_ALL2ALL, --moe-all2all-backend and whether mori
+        imports at all), and a second copy of that reasoning here is a second
+        place for it to drift.
+        """
+        cached = getattr(self, "_ragged_decode_ok", None)
+        if cached is not None:
+            return cached
+        ok = False
+        if envs.ATOM_DP_RAGGED_DECODE and self.config.disagg_is_decode:
+            from atom.model_ops.moe import FusedMoEMethodBase
+
+            # The DRAFTER's MoE as well as the target's. A block drafter runs
+            # its own expert-parallel FFN (DSpark's `model.mtp.*.ffn`), it
+            # reaches decode by a different route than the target, and it is
+            # routinely NOT on the all-to-all when the target is -- measured
+            # on V4-Pro: "built all-to-all for 61/61 target MoE layers" beside
+            # "0/3 drafter MoE layers". Scanning only `self.model` passed that
+            # deployment as MoRI-everywhere and let the draft's MoE take the
+            # DP all_gather fallback, whose variable-length arm needs
+            # HOST-side per-rank sizes (`moe.dp_gather_routed_rows`) that a
+            # replayed graph cannot carry -- the mis-sized buffer is what
+            # moe_sorting then walks off (MEMORY_VIOLATION in
+            # `aiter::opus_moe_sorting_entry`).
+            roots = [self.model]
+            draft_model = getattr(getattr(self, "drafter", None), "model", None)
+            if draft_model is not None:
+                roots.append(draft_model)
+            layers = [
+                m
+                for root in roots
+                for m in root.modules()
+                if isinstance(getattr(m, "quant_method", None), FusedMoEMethodBase)
+                and getattr(m, "moe_parallel_config", None) is not None
+            ]
+            # Every layer, not any: a model whose layers disagree would run
+            # some of the step on a transport that cannot take per-rank
+            # heights. No MoE layers at all is not a MoRI deployment either.
+            off_mori = [
+                layer
+                for layer in layers
+                if not layer.moe_parallel_config.use_mori_kernels
+            ]
+            ok = bool(layers) and not off_mori
+            if not ok:
+                logger.warning(
+                    "ATOM_DP_RAGGED_DECODE is set but %d of %d MoE layers "
+                    "(target + drafter) are not on MoRI's all-to-all; decode "
+                    "stays DP-unified. Only MoRI's count-driven dispatch "
+                    "tolerates per-rank heights inside a captured graph -- the "
+                    "DP all_gather fallback needs host-side per-rank sizes, "
+                    "which a replayed graph bakes.",
+                    len(off_mori),
+                    len(layers),
+                )
+            elif self.rank == 0:
+                # Stated positively, once. A refusal warns, but a run where
+                # the flag was set and silently did nothing looks exactly like
+                # a run where it worked -- and a clean benchmark then proves
+                # nothing about the feature. This line is the proof.
+                logger.info(
+                    "ATOM_DP_RAGGED_DECODE active: each decode rank sizes on "
+                    "its OWN batch (%d MoE layers, target + drafter, all on "
+                    "MoRI). Graph replay on such a step: %s.",
+                    len(layers),
+                    "on" if envs.ATOM_DP_RAGGED_DECODE_GRAPHS else "off (eager)",
+                )
+        self._ragged_decode_ok = ok
+        return ok
 
     def _shared_pool_names(self) -> tuple[str, ...]:
         """Runner attributes this pair shares, `kv_cache` first.

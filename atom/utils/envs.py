@@ -472,6 +472,112 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DISABLE_MORI_ALL2ALL": lambda: (
         os.getenv("ATOM_DISABLE_MORI_ALL2ALL", "0") == "1"
     ),
+    # Let each DP rank decode at its OWN batch size instead of the group's
+    # maximum, keeping CUDA-graph replay. RAPIDSERVE'S DECODE HALF ONLY.
+    #
+    # Scoped there because it is the one place decode is reliably DP-unified:
+    # that group holds no prefill at all (prefill runs in the sibling
+    # process), so every rank pays the pad on every step. Baseline DP loses
+    # `unified` to any prefilling peer -- most steps under chunked prefill --
+    # and such a step is already ragged through the variable-length gather.
+    #
+    # Off (the default), a pure-decode step is "unified": `ForwardMode.decide`
+    # sizes every rank at `max(sync.max_bs_across_dp, 1)` rounded up the
+    # capture ladder, so a rank holding 3 sequences beside a peer holding 60
+    # runs the peer's rows through attention, every dense layer and the MoE.
+    # Three maxima compound -- the busiest rank's batch, the ladder round-up,
+    # and the DP-max on `q` -- which is what an agentic workload's skew pays.
+    #
+    # On, a decode step takes this rank's own batch for the ladder. No extra
+    # graph captures: the decode graph is already keyed by
+    # `request_bucket(running_bs, max_seqlen_q)` and every rank's own rung is
+    # on the same shared ladder, so per-rank shapes reuse the captures that
+    # already exist.
+    #
+    # The BLOCK DRAFTER runs at this rank's rung too. Its path derives every
+    # group quantity from `running_bs` locally rather than reducing it, on the
+    # premise that `running_bs` IS the reduction -- which per-rank batches
+    # falsify. `ForwardMode.running_bs_per_dp_rank` replaces that premise: the
+    # whole table, settled from the one reduction, so the draft states the
+    # group's shape without a collective of its own (reaching for one hangs,
+    # since only ranks that actually draft get here). Running the draft at the
+    # GROUP's rung instead -- leaving the target ragged -- is the thing that
+    # does not work: its per-request inputs are staged by the target's
+    # `prepare_decode` for the rows the TARGET ran, and the two passes then
+    # replay mismatched buckets out of one graph pool.
+    #
+    # MoRI ONLY, and refused otherwise. MoRI's all-to-all is already
+    # count-driven (device-side `dispatch_recv_token_num`, buffers pre-sized at
+    # `max_tokens_per_rank`), so differing per-rank heights are data, not
+    # shape. The DP all_gather fallback cannot do this: its variable-length
+    # path takes `ctx.dp_metadata.get_sizes_across_dp()`, a HOST-side list a
+    # graph would bake (`moe.dp_gather_routed_rows`).
+    "ATOM_DP_RAGGED_DECODE": lambda: _flag_env("ATOM_DP_RAGGED_DECODE", "0"),
+    # Let a ragged decode step REPLAY a captured graph, rather than falling
+    # back to eager. This is the form worth wanting: MoRI's dispatch takes its
+    # counts from device memory, so per-rank heights are data to a recording,
+    # and the eager form measured 28044 tok/s against 46206 unified+graphs --
+    # a 39% loss, which eats the padding saving several times over.
+    #
+    # What it needs, and what cost three faulting runs to find: a recording
+    # sizes its MoE buffers from `sum(running_tokens_across_dp)` AT CAPTURE,
+    # and capture is uniform -- every rank warms the same bucket. Replay that
+    # where this rank is the light one and the dispatch delivers several times
+    # what the recording reserved. So every capture must publish the WORST
+    # case for its PEERS (`ModelRunner._capture_dp_height`), in two places:
+    #   - the target's capture loop. Reading the ladder off `capture_sizes_np`
+    #     made this inert exactly when it mattered -- `capture_cudagraph`
+    #     parks that at [0] for the whole recording pass. Fault at ~300 steps;
+    #     reading the live `capture_sizes` moved it to 2819.
+    #   - the DRAFT's capture (`Drafter._warmup_draft_graphs`), in the block's
+    #     `T` rows rather than the target's `q`. Missing it left bucket 1
+    #     reserving 8*6=48 post-dispatch rows against peers delivering four
+    #     times that, which is why every fault landed on the rank holding a
+    #     single request. With both: 1280/1280 requests over 28222 decode
+    #     steps, zero faults, every worker alive, 46343 tok/s.
+    # Both passes also run THIS rank's rung, never a mix: see
+    # ATOM_DP_RAGGED_DECODE above.
+    "ATOM_DP_RAGGED_DECODE_GRAPHS": lambda: _flag_env(
+        "ATOM_DP_RAGGED_DECODE_GRAPHS", "0"
+    ),
+    # How many MoRI EP groups share one GPU. Divides the `block_num` that
+    # MoriPrepareAndFinalize._get_dispatch_config hands mori, giving 64/64/128
+    # under rapidserve where one group would take 128/128/256.
+    #
+    # Why this exists: mori's IntraNode dispatch/combine spin on a hand-rolled
+    # grid-wide barrier that only completes once EVERY block is co-resident, so
+    # that cap is the device's CU count (see that method's docstring). It
+    # assumes the grid owns the whole device. RapidServe breaks the assumption:
+    # a pair's prefill rank and its decode rank are SEPARATE EP groups on the
+    # SAME GPU, and two grids each sized for the whole device cannot both be
+    # resident. The surplus blocks are never scheduled, the barrier never
+    # completes, and the ranks sit forever in EpDispatchIntraNodeKernel /
+    # EpCombineIntraNodeKernel -- only once both halves are in MoRI at the same
+    # time, which is why a single request or an output_len=1 run never hangs.
+    #
+    # RapidServe sets this to 2 in RapidServeModelRunner.__init__ -- in the
+    # worker process itself, since a spawned engine core only inherits the
+    # environment it was exec'd with. 1 is the single-group default: one EP
+    # group per GPU, the whole CU budget, behaviour unchanged.
+    "ATOM_MORI_DEVICE_GROUPS": lambda: _positive_int_env("ATOM_MORI_DEVICE_GROUPS", 1),
+    # Force MoRI's `block_num` for every dispatch/combine launch, for sweeping
+    # that geometry by hand. 0 (default) leaves
+    # `MoriPrepareAndFinalize._get_dispatch_config`'s policy alone: phase, token
+    # count, raggedness and ATOM_MORI_DEVICE_GROUPS, capped at the CU count.
+    #
+    # Reads MORI_EP_BLOCK_NUM too, which is aiter's name for the same number --
+    # but aiter only consults it while building a LOW-LATENCY handle, and this
+    # path passes `block_num` per call, so without this the variable is inert
+    # here and a sweep "at MORI_EP_BLOCK_NUM=N" would really be a sweep at the
+    # default.
+    #
+    # Applied verbatim: uncapped, and NOT split between a rapidserve pair's two
+    # EP groups. More blocks than the device can hold co-residently deadlocks
+    # mori's grid-wide barrier (see ATOM_MORI_DEVICE_GROUPS) -- the cap this
+    # bypasses is what prevents that, so set it low, not high.
+    "ATOM_MORI_EP_BLOCK_NUM": lambda: int(
+        os.getenv("ATOM_MORI_EP_BLOCK_NUM", os.getenv("MORI_EP_BLOCK_NUM", "0")) or 0
+    ),
     # Per-rank cap on in-flight load-balanced requests. 0 sprays the whole
     # offline batch up front. >0 holds the rest and refills a rank only as it
     # finishes, so ranks finish prefilling together and the tail stays

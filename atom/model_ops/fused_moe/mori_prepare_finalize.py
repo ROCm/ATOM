@@ -166,18 +166,92 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         completes -> warmup deadlocks. Capping at multi_processor_count keeps
         big-CU GPUs (MI300X/MI355X, >=128 CU) at 128 with no perf loss.
 
+        That cap assumes this grid owns the whole device. Where it does not --
+        rapidserve runs a pair's prefill and decode ranks as two separate EP
+        groups on ONE GPU -- the budget is split ATOM_MORI_DEVICE_GROUPS ways,
+        so both groups' grids can be resident at once. Without the split,
+        128 + 256 blocks cannot both be resident and the two groups deadlock
+        exactly as above, but only once both halves are in MoRI
+        simultaneously: ranks park in EpDispatchIntraNodeKernel /
+        EpCombineIntraNodeKernel while the surplus blocks wait for CUs the
+        peer group holds.
+
+        The split is 64/64/128 rather than 128 everywhere, and that is
+        measured, not assumed: 8xMI355X, 1280 prompts, 8192/1024 c=128, warm
+        runs only (the first run after a restart is systematically fast on
+        this setup). 64/64/128 held 38741 and 38754 tok/s against 37153 and
+        37161 for 128-everywhere -- ~4.3%. Sizing every step at 128 makes a
+        GPU's two groups sum to exactly its 256 CUs, leaving the all-to-all
+        nothing to overlap with; 64/64/128 sums to 192 and leaves headroom.
+
         Decode by this rank's token count, measured on MI355X EP2 (V4.1,
         hidden 5120, top-6): 128x8 is the fastest up to 48 tokens, 256x16 from
         96 on (384 tokens: 185 us a dispatch+combine round against 210 at the
         64x4 this replaced).
         """
         mp = get_cu_num()
+
+        # An explicit block count, for sweeping this geometry by hand.
+        # MORI_EP_BLOCK_NUM is aiter's own name for it, but aiter only reads it
+        # while BUILDING a low-latency handle (`all2all.py`, the `low_latency`
+        # branch); this path overrides `block_num` on every dispatch/combine
+        # call, so the variable otherwise has no effect here at all and a run
+        # "with MORI_EP_BLOCK_NUM=N" would silently be a run at the default.
+        # Honouring it means the same name means the same thing on both paths.
+        #
+        # Taken verbatim: NOT capped at the CU count and NOT divided between a
+        # rapidserve pair's two EP groups. The caps below exist to keep the
+        # grid-wide barrier's blocks co-resident, and a value small enough to
+        # be worth setting by hand is already under them -- while a value
+        # LARGER than the device can hold is exactly the deadlock those caps
+        # prevent, so this is a sharp tool. Phase and raggedness no longer
+        # change the geometry when it is set, which is the point: one number
+        # for the whole run, so a sweep measures that number.
+        explicit = envs.ATOM_MORI_EP_BLOCK_NUM
+        if explicit:
+            return explicit, 16
+
+        def share(blocks: int) -> int:
+            """This group's slice of the blocks it would own the device for.
+
+            Divides the FINAL block count, not `mp`: the caps below are
+            literals already at or under the CU count on a big-CU GPU, so
+            dividing `mp` alone would leave prefill's 128 untouched on a
+            256-CU MI355X and split nothing.
+            """
+            return max(1, min(blocks, mp) // envs.ATOM_MORI_DEVICE_GROUPS)
+
         context = get_forward_context().context
         if context.is_prefill:
-            return min(128, mp), 16
+            return share(128), 16
+        # The RUNNER's verdict, not the raw env: `ragged_trim_bound` is set
+        # exactly when `ForwardMode.decide` was told ragged decode is in force
+        # for this deployment (`ModelRunner._ragged_decode_allowed`, which also
+        # proves the transport is MoRI and the process is the decode half).
+        # Reading the env directly instead would hand this geometry to a
+        # deployment whose gate REFUSED -- a non-MoRI one, or the prefill half
+        # on a step that is not `is_prefill` -- which is a configuration
+        # nothing here has measured.
+        if getattr(getattr(context, "forward_mode", None), "ragged_trim_bound", 0):
+            # One decode geometry for every rank, token count ignored.
+            #
+            # These two values are LAUNCH ARGUMENTS -- `dispatch(...,
+            # block_num=, warp_per_block=)` -- so a captured graph bakes them.
+            # Unified decode makes that safe by accident: every rank captures
+            # at the group's height, so every rank replays the same geometry.
+            # Ragged decode breaks it. A rank replaying its bs=4 bucket baked
+            # the <=_DECODE_SMALL_TOKENS arm (warp 8) while a peer replaying
+            # bs=64 baked warp 16, and the two meet in one collective whose
+            # flags are laid out by that geometry.
+            #
+            # Deciding by this rank's rows is fine EAGERLY -- a mixed step has
+            # a decoding rank at its own count beside a prefilling peer at
+            # (128, 16) today, and MoRI takes it. Baked into a replay it is
+            # not the same thing, which is what the illegal address found.
+            return share(256), 16
         if num_tokens is not None and num_tokens <= _DECODE_SMALL_TOKENS:
-            return min(128, mp), 8
-        return min(256, mp), 16
+            return share(128), 8
+        return share(256), 16
 
     def _launch_geometry(self, num_tokens: int) -> tuple[int, int]:
         """(block_num, warp_per_block) passed to a dispatch() / combine() call."""
