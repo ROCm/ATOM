@@ -9,25 +9,10 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("rank", range(8))
-@pytest.mark.parametrize(
-    "enable_eplb, backend",
-    [
-        (False, "none"),
-        (True, "none"),
-        # Its fused shared expert is a LOCAL_REPLICA, which MegaMoE's MoRI
-        # dispatch gives wrong output for (ROCm/aiter#8734): refused.
-        (False, "mori"),
-        # RCCL takes those rows, with ATOM_MORI_V2 set or not.
-        (False, "rccl"),
-    ],
-)
-def test_unplaced_layer_allocates_no_redundant_weights(
-    atom_modules, monkeypatch, rank, enable_eplb, backend
-):
-    moe = atom_modules.moe
+def _build_layer(moe, monkeypatch, rank, enable_eplb, backend, **layer_kwargs):
+    """A real `FusedMoE` on DP8 + EP8, its shared expert fused unless the
+    all2all backend is ``none``."""
     fused = backend != "none"
-    refused = backend == "mori"
     if fused:
         monkeypatch.setattr(moe, "_has_module", lambda name: True)
         monkeypatch.setattr(moe.envs, "ATOM_DISABLE_MORI_EP", False)
@@ -69,24 +54,47 @@ def test_unplaced_layer_allocates_no_redundant_weights(
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
+    return moe.FusedMoE(
+        num_experts=384,
+        top_k=8,
+        hidden_size=8,
+        intermediate_size=8,
+        tp_size=1,
+        dp_size=8,
+        layer_id=20,
+        prefix="layers.20.ffn.experts",
+        config=SimpleNamespace(n_shared_experts=1),
+        enable_eplb=enable_eplb,
+        **layer_kwargs,
+    )
+
+
+@pytest.mark.parametrize("rank", range(8))
+@pytest.mark.parametrize(
+    "enable_eplb, backend",
+    [
+        (False, "none"),
+        (True, "none"),
+        # Its fused shared expert is a LOCAL_REPLICA, which MegaMoE's MoRI
+        # dispatch gives wrong output for (ROCm/aiter#8734): refused.
+        (False, "mori"),
+        # RCCL takes those rows, with ATOM_MORI_V2 set or not.
+        (False, "rccl"),
+    ],
+)
+def test_unplaced_layer_allocates_no_redundant_weights(
+    atom_modules, monkeypatch, rank, enable_eplb, backend
+):
+    moe = atom_modules.moe
+    fused = backend != "none"
+    refused = backend == "mori"
     expected = (
         pytest.raises(NotImplementedError, match="aiter#8734")
         if refused
         else contextlib.nullcontext()
     )
     with expected:
-        layer = moe.FusedMoE(
-            num_experts=384,
-            top_k=8,
-            hidden_size=8,
-            intermediate_size=8,
-            tp_size=1,
-            dp_size=8,
-            layer_id=20,
-            prefix="layers.20.ffn.experts",
-            config=SimpleNamespace(n_shared_experts=1),
-            enable_eplb=enable_eplb,
-        )
+        layer = _build_layer(moe, monkeypatch, rank, enable_eplb, backend)
     if refused:
         return
     # Routing folds routed_scaling_factor exactly where the shared expert is
@@ -101,3 +109,35 @@ def test_unplaced_layer_allocates_no_redundant_weights(
     base_experts = int((layer.expert_map[:384] >= 0).sum())
     expected_base = (52 if rank < 7 else 20) if enable_eplb else 48
     assert base_experts == expected_base
+
+
+# LOCAL_REPLICA (no EPLB) and EPLB_ROUTED (EPLB): both append the shared column
+# after routing, which on the MXFP4 route scores no shared gate.
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_all2all_fusion_refuses_a_gated_shared_expert(
+    atom_modules, monkeypatch, enable_eplb
+):
+    moe = atom_modules.moe
+    with pytest.raises(NotImplementedError, match="gated shared expert"):
+        _build_layer(
+            moe,
+            monkeypatch,
+            0,
+            enable_eplb,
+            "rccl",
+            shared_expert_scoring_func="sigmoid",
+        )
+
+
+def test_unfused_layer_keeps_its_gated_shared_expert(atom_modules, monkeypatch):
+    # Without all2all fusion the shared expert stays a separate MLP, its gate
+    # applied by the model: nothing to refuse.
+    layer = _build_layer(
+        atom_modules.moe,
+        monkeypatch,
+        0,
+        False,
+        "none",
+        shared_expert_scoring_func="sigmoid",
+    )
+    assert layer.shared_expert_scoring_func == "sigmoid"

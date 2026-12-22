@@ -4319,13 +4319,21 @@ class FusedMoE(torch.nn.Module):
             # comm-fused runners consume the Aiter/FlyDSL layout, while the
             # Triton paths rewrite the same MXFP4 parameters incompatibly.
             self._comm_fused_moe.configure_quant_method(self.quant_method)
-        if self.expert_layout.uses_all2all_fusion and not isinstance(
-            self.quant_method, (Mxfp4MoEMethod, Nvfp4MoEMethod)
-        ):
-            raise NotImplementedError(
-                "Shared-expert fusion is only wired up for the MXFP4 MoE path, got "
-                f"{type(self.quant_method).__name__}"
-            )
+        if self.expert_layout.uses_all2all_fusion:
+            if not isinstance(self.quant_method, (Mxfp4MoEMethod, Nvfp4MoEMethod)):
+                raise NotImplementedError(
+                    "Shared-expert fusion is only wired up for the MXFP4 MoE path, "
+                    f"got {type(self.quant_method).__name__}"
+                )
+            # The MXFP4 route (`_select_logical_all2all`) scores no shared column,
+            # and `place_experts` appends it at a constant weight.
+            if self.shared_expert_scoring_func is not None:
+                raise NotImplementedError(
+                    "A gated shared expert (shared_expert_scoring_func="
+                    f"{self.shared_expert_scoring_func!r}) cannot be fused into "
+                    "the all2all dispatch: its gate would be dropped. Set "
+                    "ATOM_FUSE_SHARED_EXPERT=0 and run without EPLB."
+                )
 
         # Override weight padding alignment before create_weights consumes it.
         # Must happen here (pre-create_weights) — setting it on quant_method
