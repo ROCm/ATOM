@@ -10,10 +10,12 @@ top-n draft runs (`race_enabled`; ``ATOM_SPEC_LOSSLESS_RACE=0`` keeps
 `dspark_markov_sample`'s top-n q, which also drafts every block the race
 does not take). Only blocks of up to `race_max_rows` rows race: past it the
 dense logits it writes and the verify reads cost more than the selection
-they save, and the block takes the top-n draft. The host decides which
-blocks race (`DraftQStaging`, by the block's batch) and stages each raced
-request's race rows (its slot in the race's own slot map); the verify
-re-decides exactly the requests staged so.
+they save, and the block takes the top-n draft. Which blocks race is one
+predicate of the block's ``running_bs`` over one bound
+(`race_takes_block` over `RaceWork.race_rows`), taken by both the host's
+staging (`DraftQStaging`, which stages each raced request's race rows, its
+slot in the race's own slot map) and the draft head; the verify reads the
+race rows of exactly the requests staged so.
 
 q is ``softmax(l / T)`` over the WHOLE vocab, ``l`` the Markov logits -- no
 reach cut, no top-n, no top-k / top-p on the draft side (the verify still
@@ -104,20 +106,17 @@ def race_enabled() -> bool:
     return envs.ATOM_SPEC_LOSSLESS_RACE
 
 
-def race_max_rows(vocab_shard: int) -> int:
-    """The most rows a block races on a ``vocab_shard``-id shard:
-    ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` where set, else `RACE_MAX_ROWS` scaled
-    by the shard's width, so a block's dense logits (``rows x vocab_shard``
-    written, then read by the verify) never exceed the size the crossover
-    was measured at; the race arms only on shards no wider than
-    `RACE_REF_SHARD` (`DSparkLossless.race_unsupported_reason`), so served
-    it is 16 rows (DSv4.1 at TP8), never more on a narrower shard. A bound
-    only: every request is verified by the draft that drew it, so it moves
-    speed, not the distribution."""
+def race_max_rows() -> int:
+    """The most rows a block races: ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` where
+    set, else `RACE_MAX_ROWS`, measured on the `RACE_REF_SHARD`-id shard. The
+    race arms only on shards no wider than that
+    (`DSparkLossless.race_unsupported_reason`), so the bound needs no
+    scaling by shard width. A bound only: every request is verified by the
+    draft that drew it, so it moves speed, not the distribution."""
     rows = envs.ATOM_SPEC_LOSSLESS_RACE_MAX_BS
     if rows is not None:
         return rows
-    return max(1, min(RACE_MAX_ROWS, RACE_MAX_ROWS * RACE_REF_SHARD // vocab_shard))
+    return RACE_MAX_ROWS
 
 
 class RaceStore(NamedTuple):

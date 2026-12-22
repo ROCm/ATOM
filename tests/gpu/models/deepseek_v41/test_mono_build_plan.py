@@ -187,14 +187,15 @@ def test_the_race_head_builds_are_the_heads_raced(flash_config, monkeypatch):
     assert list(bp.of_draft_config(flash_config, deploy).draft_race_keys) == want
 
 
-@pytest.mark.parametrize("tp,rows", [(8, 16), (4, 8), (2, 4)])
+@pytest.mark.parametrize("tp", [8, 4, 2])
 def test_the_race_head_builds_stop_at_the_shards_race_bound(
-    flash_config, monkeypatch, tp, rows
+    flash_config, monkeypatch, tp
 ):
-    """Unset, ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` is the race work's bound on
-    the head's vocab shard (`race_sample.race_max_rows`): no race head build
-    past it; and none at all on a shard the race does not arm on (past
+    """Unset, ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` is the race work's bound
+    (`race_sample.race_max_rows`, 16 rows): no race head build past it; and
+    none at all on a shard the race does not arm on (past
     `race_sample.RACE_REF_SHARD` ids: TP4 and TP2)."""
+    rows = 16
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE", raising=False)
     monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", raising=False)
@@ -207,7 +208,7 @@ def test_the_race_head_builds_stop_at_the_shards_race_bound(
         flash_config, bp.Deploy(tp=tp, kv_fp8=True, embed_peer=True)
     )
     assert plan.draft_head_keys
-    assert race_max_rows(plan.draft_head_keys[0].vocab) == rows
+    assert race_max_rows() == rows
     if plan.draft_head_keys[0].vocab > RACE_REF_SHARD:
         assert tp < 8 and plan.draft_race_keys == ()
         return

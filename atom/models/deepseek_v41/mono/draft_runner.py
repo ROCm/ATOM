@@ -44,6 +44,7 @@ from atom.models.deepseek_v41.mono.step_meta import write_draft_step_meta
 from atom.models.deepseek_v41.mono.weights import bind_layer, refuse_unsorted_experts
 from atom.mono.runtime.aux_taps import AuxTaps
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.spec_decode.draft_q_staging import race_takes_block
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -244,7 +245,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         if (
             key is None
             or race is None
-            or requests > race.race_rows
+            # the decision the staging takes (`race_takes_block`)
+            or not race_takes_block(requests, race.race_rows)
             or anchor_ids.dtype != torch.int32
             or race.store.logits.numel() > RACE_LOGITS_WORDS
         ):

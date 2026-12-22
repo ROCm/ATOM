@@ -61,12 +61,22 @@ def batch(
 
 def stage(st, scheduled_batch, *, verifiable=True, verifies=True):
     """One forward's staging."""
+    n = len(scheduled_batch.req_ids)
     return st.stage(
         scheduled_batch,
-        len(scheduled_batch.req_ids),
+        n,
         drafts_verifiable=verifiable,
         verifies=verifies,
+        running_bs=n,
     )
+
+
+def test_staging_requires_the_running_bs():
+    """``running_bs`` decides whether the race takes a block; a caller that
+    drops it fails rather than racing on the scheduled ``bs``."""
+    st, _ = staging()
+    with pytest.raises(TypeError, match="running_bs"):
+        st.stage(batch(["a"]), 1, drafts_verifiable=True, verifies=True)
 
 
 def test_a_verify_finds_the_rows_its_drafts_were_written_to():
@@ -318,12 +328,14 @@ def test_a_raced_block_gives_its_sampled_requests_race_rows_and_a_verify_reads_t
     and its race rows; the verify says it races."""
     st, a = race_staging()
     rows = race_stage(st, batch(["a", "g"], [1.0, 0.0]))
-    assert rows.race_row_base == 2 and rows.verify_race_row_base == 2
+    assert rows.race_row_base == 2
+    assert rows.verify_race_row_base is None, "nothing drafted yet"
     raced = a.race_row_base[0]
     assert raced >= 0 and a.race_row_base[1] == -1
-    assert not st.verify_races, "nothing drafted yet"
+    assert not st.verify_races
     q_rows = a.q_row_base[0]
-    race_stage(st, batch(["a", "g"], [1.0, 0.0]))
+    rows = race_stage(st, batch(["a", "g"], [1.0, 0.0]))
+    assert rows.verify_race_row_base == 2
     assert a.verify_q_row_base[0] == q_rows
     assert a.verify_race_row_base[:2].tolist() == [raced, -1]
     assert st.verify_races
@@ -336,18 +348,42 @@ def test_a_block_past_the_races_rows_drafts_top_n_and_its_verify_reads_no_race_r
     st, a = race_staging()
     race_stage(st, batch(["a"]))
     assert "a" in st._race.slots
-    race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
-    assert a.race_row_base[0] == -1
+    rows = race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
+    assert rows.race_row_base is None, "the draft reads no race row"
     q_rows = a.q_row_base[0]
 
     def no_lookup(*args):
         raise AssertionError("a verify of top-n drafts looked a race slot up")
 
     st._race.slots.verify_bases = no_lookup
-    race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
+    rows = race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
     assert a.verify_q_row_base[0] == q_rows
-    assert a.verify_race_row_base[0] == -1
+    assert rows.verify_race_row_base is None
     assert not st.verify_races
+
+
+def test_past_the_bound_with_no_raced_draft_outstanding_the_race_costs_nothing():
+    """Once no q slot is marked raced, a block past the race's bound neither
+    scans the marks nor writes or publishes a race row base, on the draft
+    side or the verify side; the next raced block clears its pad rows back
+    to the last raced block's claims."""
+    st, a = race_staging(race_slots=8)
+    race_stage(st, batch(["a", "b"]))
+    race_stage(st, batch(["a", "b", "c"]), running_bs=RACE_ROWS + 1)
+    assert not st._has_raced_slots, "every raced q slot was redrafted top-n"
+    race_before = a.race_row_base.copy()
+    verify_before = a.verify_race_row_base.copy()
+    st._q_slot_raced = None  # any read or write of the marks now raises
+    rows = race_stage(st, batch(["a", "b", "c"]), running_bs=RACE_ROWS + 1)
+    assert rows.race_row_base is None and rows.verify_race_row_base is None
+    assert not st.verify_races
+    np.testing.assert_array_equal(a.race_row_base, race_before)
+    np.testing.assert_array_equal(a.verify_race_row_base, verify_before)
+    st._q_slot_raced = np.zeros(st.slots.num_slots, dtype=bool)
+    # A raced block of one row after them: rows 1.. name no race slot.
+    rows = race_stage(st, batch(["d"]))
+    assert rows.race_row_base == 3
+    assert a.race_row_base[0] >= 0 and (a.race_row_base[1:] == -1).all()
 
 
 def test_a_request_raced_again_after_a_top_n_block_keeps_its_race_slot():
@@ -357,9 +393,10 @@ def test_a_request_raced_again_after_a_top_n_block_keeps_its_race_slot():
     race_stage(st, batch(["a"]))
     raced = a.race_row_base[0]
     race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
-    race_stage(st, batch(["a"]))
+    rows = race_stage(st, batch(["a"]))
     assert a.race_row_base[0] == raced
-    assert a.verify_race_row_base[0] == -1, "its last draft was top-n"
+    assert rows.verify_race_row_base is None, "its last draft was top-n"
+    assert not st.verify_races
     race_stage(st, batch(["a"]))
     assert a.verify_race_row_base[0] == raced and st.verify_races
 
@@ -393,10 +430,12 @@ def test_a_request_with_no_q_row_reads_no_race_row():
 
 def test_a_verify_mixes_raced_and_top_n_requests():
     """Requests drafted by a raced block and by a top-n block verify in one
-    batch, each by its own draft."""
+    batch, each by its own draft: a top-n request still holding a race slot
+    from an earlier raced draft reads no race row."""
     st, a = race_staging(race_slots=4, q_slots=4)
-    race_stage(st, batch(["r"]))
+    race_stage(st, batch(["r", "t1"]))
     race_stage(st, batch(["t1", "t2", "t3"]), verifies=False)  # top-n: 3 > 2
+    assert "t1" in st._race.slots, "t1 still holds its race slot"
     race_stage(st, batch(["r", "t1"]))
     assert a.verify_race_row_base[0] >= 0
     assert a.verify_race_row_base[1] == -1

@@ -1105,12 +1105,15 @@ def race_head_keys(heads: tuple) -> tuple:
         RACE_REF_SHARD,
         race_max_rows,
     )
+    from atom.spec_decode.draft_q_staging import race_takes_block
 
+    race_rows = race_max_rows()
     builds = (
         replace(key, race=True, greedy_eps=SAMPLER_EPS)
         for key in heads
-        # the bound the race work takes on this shard (`race_work`)
-        if key.vocab <= RACE_REF_SHARD and key.requests <= race_max_rows(key.vocab)
+        # the race work's bound, by the one predicate the staging and the
+        # draft head take (`race_takes_block`)
+        if key.vocab <= RACE_REF_SHARD and race_takes_block(key.requests, race_rows)
     )
     return tuple(key for key in builds if key.refusal() is None)
 
