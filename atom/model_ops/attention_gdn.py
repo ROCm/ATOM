@@ -206,6 +206,11 @@ class GatedDeltaNet(nn.Module):
             validate_data=False,
         )
 
+    def prefill_front(self, mixed_qkv, conv_weights, conv_state, gdn_metadata):
+        """2-D q/k/v of the prefill tokens with q and k L2-normalized, from a fused
+        conv front, or None for the Triton conv. A plugin layer that runs such a
+        front overrides it."""
+
     def forward(
         self,
         mixed_qkv: torch.Tensor,
@@ -308,27 +313,9 @@ class GatedDeltaNet(nn.Module):
         # 1.2: Process the remaining part
         prefill_qk_normalized = False
         if gdn_metadata.num_prefills > 0:
-            front_qkv = None
-            front_schedule = getattr(gdn_metadata, "prefill_front_metadata", None)
-            if front_schedule is not None:
-                from atom.model_ops.fla_ops.gdn_prefill_front import try_prefill_front
-
-                front_qkv = try_prefill_front(
-                    mixed_qkv_non_spec,
-                    conv_weights,
-                    conv_state,
-                    non_spec_state_indices_tensor,
-                    non_spec_state_indices_in_tensor,
-                    has_initial_state,
-                    non_spec_query_start_loc,
-                    self.num_k_heads // self.tp_size,
-                    self.num_v_heads // self.tp_size,
-                    head_k_dim=self.head_k_dim,
-                    head_v_dim=self.head_v_dim,
-                    bias=self.conv1d.bias,
-                    activation=self.activation,
-                    schedule=front_schedule,
-                )
+            front_qkv = self.prefill_front(
+                mixed_qkv_non_spec, conv_weights, conv_state, gdn_metadata
+            )
             if front_qkv is not None:
                 query_non_spec, key_non_spec, value_non_spec = front_qkv
                 prefill_qk_normalized = True

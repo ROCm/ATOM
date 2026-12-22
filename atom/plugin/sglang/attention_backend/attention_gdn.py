@@ -22,6 +22,7 @@ from atom.model_ops.attentions.gdn_attn import (
 )
 from atom.model_ops.fla_ops import fused_recurrent_gated_delta_rule
 from atom.model_ops.fla_ops.chunk import pop_last_intermediate_states
+from atom.model_ops.fla_ops.gdn_prefill_front import FrontSchedule, try_prefill_front
 from atom.model_ops.fla_ops.replayssm import replayssm_gated_delta_rule
 from atom.model_ops.mamba_ops.causal_conv1d import GDNGating, causal_conv1d_update
 from atom.plugin.sglang.attention_backend.backend_resolver import (
@@ -200,22 +201,6 @@ def _flydsl_prefill_metadata(
         while len(_PREFILL_SCHEDULES) > _PREFILL_SCHEDULES_MAX:
             _PREFILL_SCHEDULES.popitem(last=False)
     return metadata
-
-
-def _prefill_front_metadata(
-    query_start_loc: torch.Tensor, forward_batch: Any
-) -> object | None:
-    """The eager batch's host lengths; the first layer the front runs builds the
-    schedule from them."""
-    if not envs.ATOM_ENABLE_GDN_PREFILL_FRONT:
-        return None
-    if query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing():
-        return None
-    lengths = _host_prefill_lengths(forward_batch, query_start_loc.shape[0] - 1)
-    # No per-layer D2H fallback: absent scheduler host lengths retain Triton.
-    from atom.model_ops.fla_ops.gdn_prefill_front import front_schedule
-
-    return front_schedule(query_start_loc, lengths)
 
 
 def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:
@@ -432,7 +417,8 @@ class _GDNStep:
     `SGLangGDNForwardContext.build` makes one per forward and `bind` publishes
     it for the forward batch it was built from (`current`). For an extend with
     radix tracking it holds SGLang's linear backend, its track metadata and
-    the conv destination slots.
+    the conv destination slots; for an extend the prefill front runs on, the
+    batch's `FrontSchedule`.
     """
 
     __slots__ = (
@@ -440,6 +426,7 @@ class _GDNStep:
         "conv_slots",
         "decode_track",
         "forward_batch",
+        "front_schedule",
         "linear_backend",
         "metadata",
         "verify",
@@ -451,6 +438,7 @@ class _GDNStep:
         self.verify = bool(mode.is_target_verify())
         self.decode_track = False
         self.linear_backend = self.metadata = self.conv_idx = self.conv_slots = None
+        self.front_schedule = _NOT_TAKEN
         if self.verify or forward_batch.mamba_track_mask is None:
             return
         if mode.is_decode_or_idle():
@@ -484,6 +472,28 @@ class _GDNStep:
             return step
         return cls(forward_batch)
 
+    def prefill_front_schedule(
+        self, query_start_loc: torch.Tensor
+    ) -> FrontSchedule | None:
+        """The prefill front's schedule for this extend, taken once from the
+        scheduler's host lengths; None without them (no device-to-host read)
+        and under graph capture."""
+        if self.front_schedule is _NOT_TAKEN:
+            lengths = _host_prefill_lengths(
+                self.forward_batch, query_start_loc.shape[0] - 1
+            )
+            capturing = (
+                query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing()
+            )
+            self.front_schedule = (
+                None
+                if lengths is None or capturing
+                else FrontSchedule(query_start_loc, lengths)
+            )
+        return self.front_schedule
+
+
+_NOT_TAKEN = object()
 
 _GDN_STEP: ContextVar[_GDNStep | None] = ContextVar(
     "atom_sglang_gdn_step", default=None
@@ -497,10 +507,52 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
     # ReplaySSM verify computes the gates in the conv launch
     # (ATOM_SGLANG_REPLAYSSM_FUSED_FRONT, read when the layer is built).
     replayssm_fused_front = False
+    # Eager extends run aiter's FlyDSL prefill front
+    # (ATOM_ENABLE_GDN_PREFILL_FRONT, read when the layer is built). The front
+    # has no conv bias and applies SiLU.
+    use_prefill_front = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.replayssm_fused_front = envs.ATOM_SGLANG_REPLAYSSM_FUSED_FRONT
+        self.use_prefill_front = (
+            envs.ATOM_ENABLE_GDN_PREFILL_FRONT
+            and self.conv1d.bias is None
+            and (self.activation is True or self.activation in ("silu", "swish"))
+        )
+
+    def prefill_front(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_weights: torch.Tensor,
+        conv_state: torch.Tensor,
+        gdn_metadata: GDNAttentionMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if not self.use_prefill_front:
+            return None
+        from atom.plugin.sglang.runtime import get_current_forward_batch
+
+        forward_batch = get_current_forward_batch()
+        if forward_batch is None:
+            return None
+        query_start_loc = gdn_metadata.non_spec_query_start_loc
+        schedule = _GDNStep.current(forward_batch).prefill_front_schedule(
+            query_start_loc
+        )
+        if schedule is None:
+            return None
+        return try_prefill_front(
+            mixed_qkv,
+            conv_weights,
+            conv_state,
+            gdn_metadata.non_spec_state_indices_tensor,
+            gdn_metadata.non_spec_state_indices_in_tensor,
+            gdn_metadata.has_initial_state,
+            query_start_loc,
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
+            schedule,
+        )
 
     def forward(
         self,
@@ -1283,9 +1335,6 @@ class SGLangGDNForwardContext:
                 non_spec_state_indices_i64=idx_i64,
                 non_spec_state_indices_in_i64=idx_i64,
                 flydsl_prefill_metadata=_flydsl_prefill_metadata(
-                    query_start_loc, forward_batch
-                ),
-                prefill_front_metadata=_prefill_front_metadata(
                     query_start_loc, forward_batch
                 ),
                 # SGLangGatedDeltaNet snapshots radix-cache states out of `h`.

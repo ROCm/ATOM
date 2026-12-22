@@ -1,38 +1,32 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""GDN prefill with the aiter FlyDSL front matches the Triton conv path.
+"""GDN prefill with aiter's FlyDSL front matches the Triton conv path.
 
-Runs the real GatedDeltaNet.forward prefill (only the request context is a
-fixture) with the front off and on, for the FlyDSL and the local chunk
-recurrence, with each request's state updated in place or forked from a
-checkpoint slot into a fresh one, and compares the output, conv and SSM state
-and the intermediate state snapshots.
+Runs the SGLang plugin's GDN layer forward on a prefill (only the forward batch
+and the request context are fixtures) with the front off and on, for the
+FlyDSL and the local chunk recurrence, with each request's state updated in
+place or forked from a checkpoint slot into a fresh one, and compares the
+output, conv and SSM state and the intermediate state snapshots.
 """
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType
 from types import SimpleNamespace as NS
 
 import pytest
 import torch
-
-if not torch.cuda.is_available() or not torch.version.hip:
-    pytest.skip("requires a ROCm GPU", allow_module_level=True)
 
 from atom.model_ops import attention_gdn as native
 from atom.model_ops.fla_ops import chunk
 from atom.model_ops.fla_ops import gdn_flydsl as flydsl
 from atom.model_ops.fla_ops import gdn_prefill_front as front
 from atom.model_ops.mamba_ops.causal_conv1d import compute_causal_conv1d_metadata
+from atom.plugin.sglang.attention_backend import attention_gdn as plugin
 
-if front._ops() is None:
-    pytest.skip(
-        "aiter has no flydsl_gdn_prefill_front with cache_indices_in",
-        allow_module_level=True,
-    )
-if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx942":
-    pytest.skip("the FlyDSL prefill front targets gfx942", allow_module_level=True)
+pytestmark = pytest.mark.arch("gfx942")  # where aiter's prefill front runs
 
 LENGTHS = (7, 129)
 ROWS, SLOTS, D = sum(LENGTHS), 5, 128
@@ -42,7 +36,7 @@ def _inputs(ssm_dtype, conv_dtype, fork=False, tp_size=2):
     torch.manual_seed(8804)
     hk, hv = 16 // tp_size, 48 // tp_size
     conv_dim = (2 * hk + hv) * D
-    impl = native.GatedDeltaNet.__new__(native.GatedDeltaNet)
+    impl = plugin.SGLangGatedDeltaNet.__new__(plugin.SGLangGatedDeltaNet)
     torch.nn.Module.__init__(impl)
     impl.layer_num, impl.tp_size = 0, tp_size
     impl.num_k_heads, impl.num_v_heads = 16, 48
@@ -82,17 +76,11 @@ def _inputs(ssm_dtype, conv_dtype, fork=False, tp_size=2):
 def _forward(data, *, enable_front, use_flydsl):
     conv, ssm = data.conv.clone(), data.ssm.clone()
     data.impl.gdn_flydsl_policy = NS(prefill=use_flydsl, decode=False)
+    data.impl.use_prefill_front = enable_front
     schedule = (
         flydsl.build_prefill_metadata(LENGTHS, data.starts) if use_flydsl else None
     )
-    if use_flydsl and schedule is None:
-        pytest.skip("FlyDSL GDN prefill is unavailable in this aiter")
-    # With the switch off the plugin passes no schedule.
-    front_metadata = None
-    if enable_front:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(front, "_ENABLED", True)
-            front_metadata = front.front_schedule(data.starts, LENGTHS)
+    assert schedule is not None or not use_flydsl, "no FlyDSL GDN prefill schedule"
     metadata = NS(
         has_initial_state=data.initial,
         spec_query_start_loc=None,
@@ -109,7 +97,6 @@ def _forward(data, *, enable_front, use_flydsl):
         num_decodes=0,
         ssm_checkpoints=None,
         flydsl_prefill_metadata=schedule,
-        prefill_front_metadata=front_metadata,
         keep_intermediate_states=True,
         non_spec_state_indices_in_i64=data.reads.long(),
         non_spec_state_indices_i64=data.writes.long(),
@@ -122,9 +109,18 @@ def _forward(data, *, enable_front, use_flydsl):
         attn_metadata=NS(gdn_metadata=metadata),
         kv_cache_data={"layer_0": NS(k_cache=conv, v_cache=ssm)},
     )
+    # An eager SGLang extend with the scheduler's host lengths, bound as
+    # `SGLangGDNForwardContext.bind` binds it.
+    forward_batch = NS(
+        forward_mode=NS(is_target_verify=lambda: False),
+        mamba_track_mask=None,
+        extend_seq_lens_cpu=list(LENGTHS),
+    )
+    runtime = ModuleType("atom.plugin.sglang.runtime")
+    runtime.get_current_forward_batch = lambda: forward_batch
     counts = {"front": 0, "flydsl": 0, "local": 0}
     real_front, real_flydsl, real_chunk = (
-        front.try_prefill_front,
+        plugin.try_prefill_front,
         flydsl.prefill,
         native.chunk_gated_delta_rule,
     )
@@ -151,16 +147,19 @@ def _forward(data, *, enable_front, use_flydsl):
     )
     chunk.pop_last_intermediate_states()
     with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, runtime.__name__, runtime)
         patch.setattr(native, "get_forward_context", lambda: ctx)
-        patch.setattr(front, "try_prefill_front", count_front)
+        patch.setattr(plugin, "try_prefill_front", count_front)
         patch.setattr(flydsl, "prefill", count_flydsl)
         patch.setattr(native, "chunk_gated_delta_rule", count_chunk)
-        data.impl.forward(data.mixed, data.b, data.a, out, "layer_0")
+        token = plugin._GDN_STEP.set(plugin._GDNStep(forward_batch))
+        try:
+            data.impl.forward(data.mixed, data.b, data.a, out, "layer_0")
+        finally:
+            plugin._GDN_STEP.reset(token)
     torch.cuda.synchronize()
     snapshots = chunk.pop_last_intermediate_states()
     assert snapshots is not None, "intermediate state snapshots were not published"
-    if use_flydsl and not counts["flydsl"]:
-        pytest.skip("FlyDSL GDN prefill does not support these heads in this aiter")
     assert counts == {
         "front": int(enable_front),
         "flydsl": int(use_flydsl),
@@ -198,10 +197,10 @@ def test_front_matches_triton_conv_prefill(ssm_dtype, use_flydsl, fork, tp_size)
         )
 
 
-def test_fp32_conv_state_keeps_the_triton_conv(monkeypatch):
+def test_fp32_conv_state_keeps_the_triton_conv():
     data = _inputs(torch.float32, torch.float32)
     before = data.conv.clone()
-    monkeypatch.setattr(front, "_ENABLED", True)
+    schedule = front.FrontSchedule(data.starts, LENGTHS)
     value = front.try_prefill_front(
         data.mixed,
         data.impl.conv1d.weight.view(data.conv_dim, 4),
@@ -212,11 +211,8 @@ def test_fp32_conv_state_keeps_the_triton_conv(monkeypatch):
         data.starts,
         data.hk,
         data.hv,
-        head_k_dim=D,
-        head_v_dim=D,
-        bias=None,
-        activation="silu",
-        schedule=front.front_schedule(data.starts, LENGTHS),
+        schedule,
     )
     assert value is None
+    assert "metadata" not in vars(schedule)
     torch.testing.assert_close(data.conv, before, rtol=0, atol=0)
