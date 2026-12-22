@@ -453,6 +453,8 @@ def test_the_tensors_of_the_checkpoint_held_are_read_once_from_what_was_loaded(
         "ATOM_EPLB_DECODE_STATS",
         # Whether a Qwen3.8 hyper-connection builds the MFMA mix's weights.
         "ATOM_QWEN4_EXP_HC_MFMA",
+        # Whether the Qwen3.8 MTP drafter's experts load quantized to MXFP4.
+        "ATOM_QWEN38_MTP_EXPERTS_MXFP4",
     ],
 )
 def test_a_backend_switch_loading_goes_by_is_in_the_key(tmp_path, monkeypatch, name):

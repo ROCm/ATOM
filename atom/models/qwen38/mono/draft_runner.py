@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The MTP drafter's decoder layer on one mono program (``recipe.mtp_bf16_blocks``: BF16, as ATOM keeps ``mtp.*``):
-the first draft step (``SPEC`` rows a request, the MLP half on each request's selected row) and the later one-row
-steps, asked first by every draft step of at most 16 rows (``draft_fallback.forward``).
+"""The MTP drafter's decoder layer on one mono program (``recipe.mtp_bf16_blocks``: BF16 from the checkpoint, also
+when ATOM's experts are MXFP4): the first draft step (``SPEC`` rows a request, the MLP half on each request's
+selected row) and the later one-row steps, asked first by every draft step of at most 16 rows
+(``draft_fallback.forward``).
 """
 
 import logging

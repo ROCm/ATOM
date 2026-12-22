@@ -23,7 +23,7 @@ state is written.
 | Target verify, 1-4 requests x 4 rows | Mono: 36 GDN + 12 QSA layer programs; the PLE layer runs Native PLE first |
 | Draft first step (4 rows a request) / later steps (1 row), 1-4 requests | Mono BF16 draft program |
 | Draft head | 1 row: W4 global-certificate screen; 2 / 4 rows: batched W4 screen; 3 rows and others: Native argmax (all return the BF16 head's argmax) |
-| More than 4 requests, prefill, mixed steps | Native target; fallback draft (fused QSA attention, Native BF16 MLP) |
+| More than 4 requests, prefill, mixed steps | Native target; fallback draft (fused QSA attention, Native BF16 MLP; MXFP4 routed experts with `ATOM_QWEN38_MTP_EXPERTS_MXFP4=1`) |
 
 Mono keeps its own padded, interleaved A8W4 copy of every target layer's experts (~1.5 GB a layer) next to
 ATOM's A4W4 tensors, and the BF16 PLE n-gram table in page-locked host memory, read over UVA (`ple.py`; the same

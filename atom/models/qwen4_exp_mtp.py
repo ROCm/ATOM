@@ -63,15 +63,23 @@ def _moe_needs_quantized_weights() -> bool:
     return get_gfx_runtime() == "gfx1250"
 
 
-def _mtp_experts_mxfp4() -> bool:
+def _mtp_experts_mxfp4(online_quant: bool) -> bool:
     """``ATOM_QWEN38_MTP_EXPERTS_MXFP4=1`` on gfx950, whose MXFP4 MoE kernels the
-    online-quantized experts run on; elsewhere the experts stay BF16."""
+    online-quantized experts run on, with ``--online_quant_config`` given (the
+    MoE layer quantizes at load only then). Otherwise the experts stay BF16,
+    with a warning when the switch is set."""
     if not envs.ATOM_QWEN38_MTP_EXPERTS_MXFP4:
         return False
     gfx = get_gfx_runtime()
     if gfx != "gfx950":
         logger.warning(
             "ATOM_QWEN38_MTP_EXPERTS_MXFP4 ignored on %s: MTP experts stay BF16", gfx
+        )
+        return False
+    if not online_quant:
+        logger.warning(
+            "ATOM_QWEN38_MTP_EXPERTS_MXFP4 ignored without --online_quant_config: "
+            "MTP experts stay BF16"
         )
         return False
     return True
@@ -96,12 +104,16 @@ class _UnquantizedMTPQuantizationConfig(_Qwen4ExpQuantizationConfig):
     MXFP4 MoE kernels. The draft only proposes tokens, so the output is
     unchanged; the acceptance rate is what it can move."""
 
+    def __init__(self, config, experts_mxfp4=False):
+        super().__init__(config)
+        self.experts_mxfp4 = experts_mxfp4
+
     def get_layer_quant_config(
         self, layer_name, use_online_quant=False, *, check_children=False
     ):
         if (
             use_online_quant
-            and _mtp_experts_mxfp4()
+            and self.experts_mxfp4
             and layer_name.startswith("mtp.")
             and layer_name.endswith(".mlp.experts")
         ):
@@ -142,12 +154,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         quantized_mtp = _moe_needs_quantized_weights() or _mtp_weights_quantized(
             atom_config.model
         )
-        quant_cls = (
-            _Qwen4ExpQuantizationConfig
-            if quantized_mtp
-            else _UnquantizedMTPQuantizationConfig
+        experts_mxfp4 = _mtp_experts_mxfp4(
+            getattr(atom_config.quant_config, "online_quant", False)
         )
-        quant_config = quant_cls(atom_config.quant_config)
+        quant_config = (
+            _Qwen4ExpQuantizationConfig(atom_config.quant_config)
+            if quantized_mtp
+            else _UnquantizedMTPQuantizationConfig(
+                atom_config.quant_config, experts_mxfp4
+            )
+        )
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size
         )

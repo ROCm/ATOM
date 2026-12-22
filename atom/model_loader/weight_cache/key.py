@@ -94,6 +94,8 @@ _ENV_VARS = (
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
     # Whether loading gives a Qwen3.8 hyper-connection its MFMA mix record.
     "ATOM_QWEN4_EXP_HC_MFMA",
+    # Whether the Qwen3.8 MTP drafter's experts load quantized to MXFP4.
+    "ATOM_QWEN38_MTP_EXPERTS_MXFP4",
     # Read by the MoE method online quantization swaps in while loading.
     "AITER_FLYDSL_USE_HERD",
     "ATOM_MORI_FP4_DISPATCH",

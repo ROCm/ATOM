@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The draft step outside the mono draft program, with ATOM's BF16 layer weights.
+"""The draft step outside the mono draft program, with ATOM's layer weights (BF16; the routed experts MXFP4 under
+``ATOM_QWEN38_MTP_EXPERTS_MXFP4``).
 
 ``forward`` returns the complete hyper-connection state and the head input of a draft step: the mono draft program's
 (``draft_runner.DraftRunner.serve``) when it serves the step, else ``native``'s (a step of more than 4 requests, or of
 a shape the program was not built for). ``native`` runs the QSA attention fused (``attention``: the target's norm /
-RoPE / cache publication and the index publication in two launches) and, for one row, the experts through ATOM's CK
-stages on compact descriptors (``draft_experts.NativeExperts``). ``compact_forward``: any other step of at most 16
+RoPE / cache publication and the index publication in two launches) and, for one row, BF16 experts through ATOM's CK
+stages on compact descriptors (``draft_experts.NativeExperts``; MXFP4 experts run ATOM's MoE). ``compact_forward``: any other step of at most 16
 rows (a prefill; no head input), ATOM's layer with the hyper-connections fused.
 """
 
@@ -191,7 +192,8 @@ def compact_forward(layer, positions, hidden):
 def validate_layer(layer):
     assert layer.tp_size == 1 and layer.ple is None and not layer.fused_hc
     assert layer.layer_type in ("full_attention", "qwen_sparse_attention")
-    # the checkpoint's draft layer unquantized
+    # the checkpoint's draft layer unquantized (its routed experts MXFP4 under
+    # ATOM_QWEN38_MTP_EXPERTS_MXFP4)
     quant = layer._attn_input_quant_dtype()
     w13, w2 = layer.mlp.experts.w13_weight, layer.mlp.experts.w2_weight
     experts_ok = (
