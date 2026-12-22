@@ -304,21 +304,27 @@ class GatedDeltaNet(nn.Module):
             and envs.ATOM_GDN_FUSED_GATE
         )
         if spec_sequence_masks is not None:
-            spec_conv = self._spec_conv1d_update(
+            spec_args = (
                 mixed_qkv_spec,
                 conv_state,
                 conv_weights,
                 gdn_metadata,
                 num_accepted_tokens,
                 use_replayssm,
-                gating=(
-                    GDNGating(self.A_log, a, b, self.dt_bias) if fused_gate else None
-                ),
             )
             if fused_gate:
-                query_spec, key_spec, value_spec, fused_g, fused_beta = spec_conv
+                query_spec, key_spec, value_spec, fused_g, fused_beta = (
+                    self._spec_conv1d_update(
+                        *spec_args,
+                        gating=GDNGating(self.A_log, a, b, self.dt_bias),
+                    )
+                )
             else:
-                query_spec, key_spec, value_spec = spec_conv
+                # Without `gating`: a model hook (RTP-LLM's Qwen4Exp MTP
+                # target) replaces this method with one that does not take it.
+                query_spec, key_spec, value_spec = self._spec_conv1d_update(
+                    *spec_args
+                )
             num_tokens_spec = query_spec.shape[0]
             query_spec = query_spec.view(1, num_tokens_spec, -1, self.head_k_dim)
             key_spec = key_spec.view(1, num_tokens_spec, -1, self.head_k_dim)

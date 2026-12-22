@@ -169,8 +169,12 @@ def test_fused_gate_is_bit_identical_to_the_separate_launch(monkeypatch):
         assert torch.equal(got, want), name
 
 
-@pytest.mark.parametrize("fused", [False, True])
-def test_a_step_with_decode_rows_keeps_the_separate_launch(monkeypatch, fused):
+@pytest.mark.parametrize("fused, num_decodes", [(False, 0), (False, 3), (True, 3)])
+def test_an_unfused_step_keeps_the_separate_launch(monkeypatch, fused, num_decodes):
     layer = _gdn_layer()
-    _, _, launches = _step(monkeypatch, layer, fused, num_decodes=3)
+    plain = layer._spec_conv1d_update
+    # A model hook may replace the conv update with one that takes no
+    # `gating` (RTP-LLM's Qwen4Exp MTP target): an unfused step never passes it.
+    layer._spec_conv1d_update = lambda *args: plain(*args)
+    _, _, launches = _step(monkeypatch, layer, fused, num_decodes=num_decodes)
     assert launches == 1
