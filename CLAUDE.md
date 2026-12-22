@@ -301,7 +301,10 @@ Key entry points:
 - DeepSeek-V4.1 gfx1250 single-launch step: the prebuilt code objects in
   `deepseek_v41/mono/gfx1250/prebuilt/`, loaded by
   `atom/mono/runtime/prebuilt_co.py` and offered to `ModelRunner` through
-  `atom/mono/runtime/step_override.py`; CPU test `tests/mono/test_gfx1250_mono.py`
+  `atom/mono/runtime/step_override.py`; CPU test `tests/mono/test_gfx1250_mono.py`.
+  Its 42 target and draft objects address scratch (12 to 392 B a lane), so the
+  build gate would refuse them: they are the exception to it, each `.json`
+  recording the verdict and that it is shipped anyway (`Manifest.gate`)
 - Diffusion: `atom/diffusion/` — framework at the top level (`pipeline.py`,
   `attention.py`, `ulysses.py`), engine in `engine/`, server in `entrypoints/`,
   and one package per model in `models/<family>/`. Extras: `pip install -e ".[diffusion]"`
