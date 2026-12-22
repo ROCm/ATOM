@@ -153,8 +153,6 @@ def test_gated_shared_expert_off_the_all2all_route_is_kept(
         fused=fused,
         shared_expert_scoring_func="sigmoid",
     )
-    expected = (
-        moe.SharedExpertMode.LEGACY_AITER if fused else moe.SharedExpertMode.NONE
-    )
+    expected = moe.SharedExpertMode.LEGACY_AITER if fused else moe.SharedExpertMode.NONE
     assert layer.expert_layout.mode is expected
     assert layer.shared_expert_scoring_func == "sigmoid"
