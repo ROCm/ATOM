@@ -4,7 +4,8 @@
 """The default prefill order (`prefill_order.ARRIVAL_ORDER`) step by step.
 
 `Scheduler._schedule` hands Phase 1 to its prefill order. With
-ATOM_PREFILL_SHORT_FIRST_ROWS unset or 0 that is arrival order, and every step
+ATOM_PREFILL_SHORT_FIRST_ROWS, ATOM_SCHED_SHORTEST_FIRST_AGE_S and
+ATOM_SCHED_PARTIAL_RESERVE_TOKENS unset or 0 that is arrival order, and every step
 of the scenario below has to be the one recorded for it: the partial prefills
 in the order they run in, then `waiting` as it stands.
 """
@@ -149,7 +150,11 @@ def test_arrival_order_takes_the_recorded_steps(
 ):
     """The switch unset or 0: the scheduler is bound to `ARRIVAL_ORDER`, no
     short-first order is ever built, and each step is the recorded one."""
-    for name in SWITCHES:
+    for name in (
+        *SWITCHES,
+        "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
+        "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
+    ):
         monkeypatch.delenv(name, raising=False)
     if explicit_zero:
         monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ROWS", "0")

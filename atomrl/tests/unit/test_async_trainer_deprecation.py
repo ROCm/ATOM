@@ -47,6 +47,7 @@ def _async_config(tmp_path) -> AtomRLConfig:
         ("algorithm.force_on_policy_ratio", True),
         ("policy.lr_warmup_init", 3e-8),
         ("policy.training.megatron_cfg.freeze_moe_router", True),
+        ("policy.training.megatron_cfg.skip_nonfinite_grad", True),
     ],
 )
 def test_an_option_only_rl_trainer_reads_is_refused(tmp_path, option, value) -> None:
