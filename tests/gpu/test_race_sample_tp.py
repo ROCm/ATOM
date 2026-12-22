@@ -66,13 +66,19 @@ def _work(num_rows, tp_size, custom_all_gather=False):
     )
 
 
-def _block(base, w1, w2, anchor, temps, seeds, tp_rank, tp_size, work, group):
+def _block(
+    base, w1, w2, anchor, temps, seeds, tp_rank, tp_size, work, group, q_fill=None
+):
     """``len(seeds)`` blocks on one rank: each block's (ids, store
-    probs/ids/meta, row stats, logits)."""
+    probs/ids/meta, row stats, logits). ``q_fill``: a value the q store is
+    filled with before the first block."""
     num_rows = base.shape[0]
     shard = VOCAB // tp_size
     own = base[:, :, tp_rank * shard : (tp_rank + 1) * shard].contiguous().to(DEV)
     store = SparseQStore.allocate(num_rows * STEPS, 1, DEV)
+    if q_fill is not None:
+        for t in store:
+            t.fill_(q_fill)
     q_row_base = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
     seed = torch.zeros(1, dtype=torch.int32, device=DEV)
     ids = torch.zeros(num_rows, STEPS + 1, dtype=torch.int64, device=DEV)
@@ -252,13 +258,12 @@ def test_a_row_without_race_rows_drafts_but_writes_no_q_or_race_rows():
             return x.clone()
 
     ids_skip, q_ids, probs, meta, stats, logits = _block(
-        base, w1, w2, anchor, temps, [7], 0, 1, work, _One()
+        base, w1, w2, anchor, temps, [7], 0, 1, work, _One(), q_fill=-7
     )[0]
     skipped = slice(STEPS, 2 * STEPS)  # row 1's rows (its race base is -1)
     assert (logits[skipped] == 123.0).all() and (stats[skipped] == 123.0).all()
-    unwritten = [t.cpu() for t in SparseQStore.allocate(num_rows * STEPS, 1, DEV)]
-    for got, fresh in zip((q_ids, probs, meta), unwritten):
-        assert torch.equal(got[skipped], fresh[skipped]), "no q row written"
+    for got in (q_ids, probs, meta):
+        assert (got[skipped] == -7).all(), "no q row written"
     # the same block with every row's race rows staged: every row drafts the
     # same ids, and the rows with race rows store the same q rows
     all_rows = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
