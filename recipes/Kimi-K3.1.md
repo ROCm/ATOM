@@ -126,12 +126,12 @@ python -m atom.entrypoints.openai_server \
   of rebuilding each indexer-owner layer's plan. At DCP8 with
   `--index-cache-dtype fp4 --index-cache-layout mfma`, the step took 12.46 vs
   12.95 ms at 8 rows, 12.70 vs 13.09 at 6 and 14.80 vs 15.17 at 12; GSM8K
-  95.45% vs 95.53%.
+  95.45% vs 95.53% (at b1f002050).
 - With a speculative method (DSpark or MTP), set
   `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1` and, under DCP,
   `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step skips the dense MLA plan
-  no K3.1 layer reads and reuses its sparse plan template (bit-identical). At
-  DCP8 the step took 0.55 to 1.7% less at 1 to 16 requests.
+  no K3.1 layer reads and reuses its sparse plan template (bit-identical). Its
+  step time is not measured on this code.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
