@@ -1432,7 +1432,9 @@ def _kda_recurrence(
     the TR-graph break of a split KDA layer, whose launches follow each
     request's rows and state slots. It runs every row of the bucket: the KDA
     metadata names the requests' rows and slots alone, so the kernels skip the
-    pad rows past them, and the output rows there are don't-care."""
+    pad rows past them. `_prefill_recurrence` zeroes the output rows there:
+    they still reach o_proj and the MoE router, so the zeroing is not dead
+    work."""
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
