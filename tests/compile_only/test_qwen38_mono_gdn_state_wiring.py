@@ -15,9 +15,9 @@ import pytest
 import torch
 
 from atom.models.qwen38.mono import config as mono_config
+from atom.models.qwen38.mono.kernels import kernel as mono_kernel
 from atom.models.qwen38.mono.kernels.blocks import gdn
 from atom.models.qwen38.mono.kernels.geometry import G
-from atom.models.qwen38.mono.kernels.kernel import MonoKernel
 from atom.models.qwen38.mono.kernels.program import Scenario
 from atom.models.qwen38.mono.kernels.recipe import compose_layer
 
@@ -39,7 +39,10 @@ def _traced_accesses(monkeypatch, ssm_dtype, batch, replay):
     geo = dataclasses.replace(G, ssm_dtype=ssm_dtype)
     sc = Scenario(batch, mono_config.SPEC)
     _, program = compose_layer("delta", sc, geo=geo, replay=replay)
-    MonoKernel(program)  # planned, emitted and compiled for gfx950
+    # What is traced is the question here, not whether the toolchain's build of
+    # the shape fits its registers (the served builds' resource gate).
+    monkeypatch.setattr(mono_kernel, "gate", lambda *a, **k: None)
+    mono_kernel.MonoKernel(program)  # planned, emitted and compiled for gfx950
     return seen
 
 
