@@ -65,10 +65,10 @@ HC_MFMA_ROWS_MAX = 36
 # `[rows, hc * hidden]` up output never reaches memory, and returns no fused
 # FP8 activation (the consumer GEMM quantizes, as for the MFMA mixes). Below
 # it the two launches are as fast, with or without the fused quant (MI355X,
-# 4 x 2560, rank 320, CUDA graph, GEMM + mean vs Gluon: 128 rows 8.1 vs 8.1
-# us, 256 rows 11.4 vs 8.6, 1024 rows 26.7 vs 19.1; GEMM + fused-quant mean
-# vs Gluon + per-token quant: 160 rows 10.7 vs 10.7, 256 rows 12.9 vs 11.2,
-# 1024 rows 32.4 vs 22.3).
+# 4 x 2560, rank 320, CUDA graph, GEMM + mean vs Gluon: 128 rows 8.2 vs 8.1
+# us, 256 rows 11.5 vs 8.6, 1024 rows 27.1 vs 19.3; GEMM + fused-quant mean
+# vs Gluon + per-token quant: 160 rows 10.7 vs 10.7, 256 rows 12.9 vs 11.3,
+# 1024 rows 32.9 vs 22.7).
 HC_UP_GLUON_ROWS_MIN = 160
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
