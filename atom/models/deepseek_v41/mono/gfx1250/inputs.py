@@ -104,8 +104,8 @@ class StepInputs:
         if why is None:
             self._precheck_why = None
         else:
-            if why.split()[0] != getattr(
-                self, "_precheck_why", None
+            if (
+                why.split()[0] != self._precheck_why
             ):  # once a kind (the bound values change a step)
                 self._precheck_why = why.split()[0]
                 logger.warning(
@@ -129,7 +129,7 @@ class StepInputs:
         # the window geometry key, recomputed only when the cache's geometry / page count changes (geom.window() every
         # step was most of this function's host time)
         wk = (id(geom), cache.num_pages, cache.num_slots)
-        if wk != getattr(self, "_wkey", None):
+        if wk != self._wkey:
             window = geom.window(0, cache.num_pages)
             self._wkey, self._gk = wk, (
                 geom.window_size,
@@ -138,8 +138,8 @@ class StepInputs:
                 cache.num_slots,
             )
         gk = self._gk
-        if gk != getattr(
-            self, "_dgeom_key", None
+        if (
+            gk != self._dgeom_key
         ):  # (static for a cache: an H2D copy only when it changes)
             self._dgeom_key = gk
             S["dgeom"][:4].copy_(torch.tensor(gk, dtype=torch.int32))
@@ -174,7 +174,7 @@ class StepInputs:
             engs[k] = e
             key += [e.data_ptr(), tuple(e.shape)]
         er = self._eng_rows
-        if self.tables.engram and getattr(self, "_eng_staged", None) is None:
+        if self.tables.engram and self._eng_staged is None:
             # (englook) the entry hashes the staging's snapshot and looks the rows up itself
             raise MonoUnsupported(
                 "engram: no staged rows (the step kernel reads their snapshot)"
@@ -214,7 +214,7 @@ class StepInputs:
 
     def _ctx_rope_rows(self):
         """f32 copies of the draft's RoPE rows, made once (a gather a step otherwise)."""
-        if getattr(self, "_ctx_rope", None) is None:
+        if self._ctx_rope is None:
             rope = self.drafter.model.rope
             self._ctx_rope = (
                 rope.cos_cache.view(-1, 32).float(),
@@ -224,7 +224,7 @@ class StepInputs:
 
     def _sp_pin_rows(self):
         """The pinned staging of each target row's sampling words (``_sampling`` fills it, ``_device_inputs`` copies it)."""
-        if getattr(self, "_sp_pin", None) is None:
+        if self._sp_pin is None:
             self._sp_pin = torch.empty(
                 (self.K["sample"].SP_ROWS, 8), dtype=torch.float32, pin_memory=True
             )
@@ -262,11 +262,11 @@ class StepInputs:
 
     def _prep_one(self, input_ids, step, geom, window, rows, req) -> None:
         """the prep kernel's launch (idx and comp tables): its build keyed by the integer widths of its buffers."""
-        er = getattr(self, "_eng_prep", None)
+        er = self._eng_prep
         src = None if er is None else (er.staging.step, er.staging, er.width)
         # the device round's advance in this launch (``round.SingleStepRound.laid_out``: this step's positions are the
         # previous verdict's, the host laid them out as if no draft had been rejected)
-        adv = bool(getattr(self, "_adv", False))
+        adv = self._adv
         pkey, args, ncom = self._prep_call(
             input_ids, step, geom, window, rows, req, src, adv
         )
@@ -486,13 +486,13 @@ class StepInputs:
         temps = np.asarray(batch.temperatures[:req], dtype=np.float32)
         top_ps = np.asarray(batch.top_ps[:req], dtype=np.float32)
         rids = list(batch.req_ids[:req])
-        self._step_no = getattr(self, "_step_no", 0) + 1
+        self._step_no = self._step_no + 1
         n = req * ROWS_PER_REQ
         # the batch's static columns (inverse temperatures, top-p, greedy) cached by request set: in steady decode only
         # the seeds and the draft-source columns change a step (rebuilding all with numpy was ~0.06 ms of host time
         # after the verdict)
         skey = (req, tuple(rids), temps.tobytes(), top_ps.tobytes())
-        sc = getattr(self, "_sp_static", None)
+        sc = self._sp_static
         if sc is None or sc[0] != skey:
             rr = np.repeat(np.arange(req, dtype=np.int64), ROWS_PER_REQ)
             sc = self._sp_static = (
@@ -505,7 +505,7 @@ class StepInputs:
             )
         sp = sc[1]
         ints = sp.view(np.int32)
-        prev = getattr(self, "_qrow", {})
+        prev = self._qrow
         ints[:n, 5] = np.repeat(
             np.array([r in prev for r in rids], dtype=np.int32), ROWS_PER_REQ
         )
@@ -519,8 +519,8 @@ class StepInputs:
             np.int32
         )
         # the output slot of this launch (``SingleStepRunner.verify_outputs``; sample.OUT_SLOT_ROW: never a served row)
-        ints[self.K["sample"].OUT_SLOT_ROW, 7] = getattr(self, "_out_slot", 0)
-        sim = getattr(self, "sim_acc", None)
+        ints[self.K["sample"].OUT_SLOT_ROW, 7] = self._out_slot
+        sim = self.sim_acc
         if sim is not None:
             # forced acceptance: each request's bonus row carries (SIM_MAGIC, nf, fr) -- it verifies no draft, so the
             # three words are its own sampling's unused ones (hasq, qsrc, seed_acc); rewritten each step (above)
@@ -534,6 +534,5 @@ class StepInputs:
 
     def forget_drafts(self, req_ids) -> None:
         """The production drafter drew these requests' next drafts: their verification has no kernel q."""
-        kept = getattr(self, "_qrow", {})
         for r in req_ids:
-            kept.pop(r, None)
+            self._qrow.pop(r, None)

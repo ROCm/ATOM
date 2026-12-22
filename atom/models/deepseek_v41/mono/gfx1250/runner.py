@@ -91,12 +91,10 @@ def _clk_sample(self, exit_ticks):
     launch's STOP copy complete, minus the launch's last CTA exit stamp (100 MHz steady counter). The copy's lag only adds, so the offset is estimated by
     the minimum; after 32 samples the min / median / p90 - min are logged once (the precision of the cross-rank failure order).
     """
-    t = getattr(self, "_stop_obs", None)
+    t = self._stop_obs
     if t is None or exit_ticks <= 0:
         return
-    sm = getattr(self, "_clk_offs", None)
-    if sm is None:
-        sm = self._clk_offs = []
+    sm = self._clk_offs
     if len(sm) < 256:
         sm.append(t - exit_ticks * 1e-8)
         if len(sm) == 32:
@@ -111,7 +109,7 @@ def _clk_sample(self, exit_ticks):
 
 
 def _clk_off(self):
-    sm = getattr(self, "_clk_offs", None)
+    sm = self._clk_offs
     return (min(sm), len(sm)) if sm else (None, 0)
 
 
@@ -269,6 +267,26 @@ class SingleStepRunner(StepInputs):
     def __init__(self, model, drafter, atom_config, cache=None) -> None:
         # ``xnack_off_codegen`` selects which prebuilt object variant matches this host (nothing is built at run time)
         self._xnack_off = xnack.xnack_off_codegen()
+        # host state the launch path, the input preparation (``StepInputs``) and the watch thread keep between steps
+        self._layer_ids_c = None  # the layers' ids, target then draft (``_layer_ids``)
+        self._wkey = self._gk = None  # the window geometry: its key and words
+        self._dgeom_key = None  # the words last copied to the device
+        self._ctx_rope = None  # the draft's RoPE rows in f32 (``_ctx_rope_rows``)
+        self._sp_pin = None  # the sampling words' pinned staging (``_sp_pin_rows``)
+        self._sp_static = None  # the request set's static sampling columns
+        self._step_no = 0  # the sampling noise's step counter
+        self._qrow, self._qrow_next = {}, {}  # request -> its row in the kernel's q
+        self._precheck_why = None  # the last refusal kind logged (``precheck``)
+        self._eng_prep = None  # the Engram stage the preparation launch runs
+        self._lstream = None  # the launches' stream (``_call_launcher``)
+        self._stop_obs = None  # host time a STOP copy was seen complete
+        self._clk_offs = []  # device to host clock samples (``_clk_sample``)
+        self._gk_hist = ()  # the last launches' (rows, adv)
+        self._code_end_rows = None  # the width of the recorded code end PCs
+        self._hm_prev = self._am_prev = self._ac_prev = 0  # counters last reported
+        self._rot_changes = 0
+        self._englook_set = False  # the Engram lookup words are written
+        self._verdict_anchors = self._verdict_ref = None  # the last verify's verdict
         if get_tensor_model_parallel_world_size() != TP:
             raise MonoUnsupported(
                 f"TP {get_tensor_model_parallel_world_size()} (the step kernel is TP{TP})"
@@ -716,7 +734,7 @@ class SingleStepRunner(StepInputs):
         )
 
     def _layer_ids(self):
-        ids = getattr(self, "_layer_ids_c", None)
+        ids = self._layer_ids_c
         if ids is None:
             ids = [blk.attn.spec.layer_id for blk in self.tables.target_blocks]
             ids = self._layer_ids_c = ids + [
@@ -737,11 +755,11 @@ class SingleStepRunner(StepInputs):
         cache = forward_context.attn_metadata.cache
         if (
             self.tables._geom_key != (cache.pool.data_ptr(), cache.num_pages)
-            or getattr(self, "_dgeom_key", None) is None
+            or self._dgeom_key is None
         ):
             return None
         wk = (id(cache.geometry), cache.num_pages, cache.num_slots)
-        if wk != getattr(self, "_wkey", None):
+        if wk != self._wkey:
             return None
         try:
             if not self.prepare(rows):
@@ -879,7 +897,7 @@ class SingleStepRunner(StepInputs):
 
     def _drain_launches(self, t0: float) -> bool:
         """Whether what is queued on the launches' stream now has run by ``t0 + STOP_DRAIN_S`` (an event query)."""
-        st = getattr(self, "_lstream", None) or torch.cuda.current_stream()
+        st = self._lstream or torch.cuda.current_stream()
         ev = torch.cuda.Event()
         ev.record(st)
         while not ev.query():
@@ -1034,7 +1052,7 @@ class SingleStepRunner(StepInputs):
         launches = self._fast[rows]
 
         er = self._eng_rows
-        if getattr(self, "_eng_staged", None) is not None:
+        if self._eng_staged is not None:
             self._englook(self._eng_staged)
 
         def first():  # the step's device preparation (the Engram stage first) and its first launch
@@ -1073,7 +1091,7 @@ class SingleStepRunner(StepInputs):
         )
         self._adv_next = False
         gk = (rows, adv)
-        self._gk_hist = (getattr(self, "_gk_hist", ()) + (gk,))[
+        self._gk_hist = (self._gk_hist + (gk,))[
             -4:
         ]  # the last launches' (rows, adv): a STOP seen here was written by step N-1's target or step N-2's draft
 
@@ -1095,28 +1113,25 @@ class SingleStepRunner(StepInputs):
             _hm = int(
                 self._stop_host[12]
             )  # the arrival flags' hint-bound expiries so far (device.hint_miss): > 0 = a 20 ms fallback happened
-            if _hm != getattr(self, "_hm_prev", 0):
+            if _hm != self._hm_prev:
                 logger.error(
                     "V4.1 rflag hint expiries (rank %d): %d so far (+%d since the last report; each cost up to 20 ms)",
                     self.rank,
                     _hm,
-                    _hm - getattr(self, "_hm_prev", 0),
+                    _hm - self._hm_prev,
                 )
                 self._hm_prev = _hm
             _am, _ac = int(self._stop_host[13]), int(
                 self._stop_host[14]
             )  # recv_owner (a') waves that waited the LDS tag / checks
-            if (
-                _ac != getattr(self, "_ac_prev", 0)
-                and _ac - getattr(self, "_ac_prev", 0) >= 4096
-            ):
+            if _ac != self._ac_prev and _ac - self._ac_prev >= 4096:
                 logger.warning(
                     "V4.1 aprdiag (rank %d): (a') misses %d / checks %d (+%d / +%d)",
                     self.rank,
                     _am,
                     _ac,
-                    _am - getattr(self, "_am_prev", 0),
-                    _ac - getattr(self, "_ac_prev", 0),
+                    _am - self._am_prev,
+                    _ac - self._ac_prev,
                 )
                 self._am_prev, self._ac_prev = _am, _ac
             # the previous target launch's GPU time, prep's entry to its last CTA's exit (its stamps were copied with the STOP
@@ -1140,7 +1155,7 @@ class SingleStepRunner(StepInputs):
                     "V4.1 single-launch step (rank %d): STOP seen at the launch of %s; the stopped launch is step N-1's target or step N-2's draft, (rows, adv) oldest..this step: %s",
                     self.rank,
                     gk,
-                    list(getattr(self, "_gk_hist", ())),
+                    list(self._gk_hist),
                 )
                 _poll_expiry_report(self, "STOP word")
                 self._stopsafe("STOP word")
@@ -1179,7 +1194,7 @@ class SingleStepRunner(StepInputs):
         # object from a 6-row record, the first 12-row draft launch after a 6-row step: an illegal memory access) -- cleared at
         # every width change, stream-ordered after the previous draft launch (queued first in this ``launch``)
         if (
-            rows != getattr(self, "_code_end_rows", rows)
+            self._code_end_rows not in (None, rows)
             and not torch.cuda.is_current_stream_capturing()
         ):
             off = self.K["step"].CODE_END_OFF
@@ -1282,7 +1297,7 @@ class SingleStepRunner(StepInputs):
         ):  # (decided: the request's split is steady from here on)
             self._rot_left = 0
             d = (-p) % 4
-            self._rot_changes = getattr(self, "_rot_changes", 0) + int(d != self._rot)
+            self._rot_changes = self._rot_changes + int(d != self._rot)
             logger.info(
                 "V4.1 single-launch step: cluster class %d, rotation %d -> %d (rank %d, %d rotation changes so far)",
                 p,
@@ -1297,7 +1312,7 @@ class SingleStepRunner(StepInputs):
         """(englook) The entry's Engram lookup inputs, once: engram.LW int64 words a slot -- the layer's hash constants
         (multipliers, column sizes / offsets, pad id), this rank's page-locked host shard (codes, scales, first row) and
         the staging snapshot's address (fixed: graph-captured)."""
-        if getattr(self, "_englook_set", False):
+        if self._englook_set:
             return
         ES = self.K["step"].ES
         st = er.staging
@@ -1444,9 +1459,9 @@ class SingleStepRunner(StepInputs):
         staged every request's candidates, int64 rows) -- the runner's own verdict, as ``verify_outputs`` gave it.
         """
         return bool(
-            getattr(self, "_com", False)
+            self._com
             and anchors is not None
-            and anchors.data_ptr() == getattr(self, "_verdict_anchors", None)
+            and anchors.data_ptr() == self._verdict_anchors
         )
 
     def advances(self, anchors, requests: int) -> bool:
@@ -1457,7 +1472,7 @@ class SingleStepRunner(StepInputs):
             self.tables.idx
             and self.tables.comp
             and anchors is not None
-            and anchors.data_ptr() == getattr(self, "_verdict_anchors", None)
+            and anchors.data_ptr() == self._verdict_anchors
             and tuple(anchors.shape) == (requests,)
         )
         self._adv_next = ok
