@@ -322,6 +322,88 @@ def test_an_image_is_found_in_the_kv_lookups_rpc(cluster, k3_worker):
         scheduler.close()
 
 
+def _exists_calls(cluster) -> list[list[str]]:
+    return [c[1] for st in cluster.stores for c in st.calls if c[0] == "exists"]
+
+
+def test_a_joint_loads_renewal_asks_for_its_state_image(cluster):
+    """In the RPC that renews its KV chunks: the image's lease runs from right
+    before the load too, not from its lookup's."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        backend = scheduler._lookup_client.backend
+        probe = backend.image_probe
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=123)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        image = probe.image_keys(123)
+        assert image == [
+            store_k3.state_key_prefixes(scheduler._namespace, 0, 1, LAYOUT_ID)[0]
+            + f"/{123:016x}"
+        ]
+        objects = cluster.objects.setdefault(MASTER, {})
+        objects.update(dict.fromkeys(kv + image, b"x"))
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *kv, *image]]
+        assert backend.renewed_images == 1 and backend.renew_images_lost == 0
+        assert scheduler._perf_counters["renew_joint"] == 1
+        # The image evicted since its lookup: counted, and the load still goes
+        # out (the engine parked the request; only a report wakes it). Its
+        # state get fails and the joint park fails the pair.
+        for key in image:
+            del objects[key]
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert backend.renewed_images == 2 and backend.renew_images_lost == 1
+    finally:
+        scheduler.close()
+
+
+def test_a_kv_only_loads_renewal_asks_for_no_image(cluster):
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=-1)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *kv]]
+        assert scheduler._lookup_client.backend.renewed_images == 0
+        assert "renew_joint" not in vars(scheduler).get("_perf_counters", {})
+    finally:
+        scheduler.close()
+
+
+def test_an_unanswered_image_is_not_counted_lost(cluster):
+    """A pool that fails the renewal says nothing about the image."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        backend = scheduler._lookup_client.backend
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=123)
+        assert scheduler._renew_before_load(seq, "1", 0, 40)  # opens the pool
+        store = cluster.stores[-1]
+        store.raise_on = "exists"
+        for pool in backend._pools:
+            pool.paused_until = 0.0
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert backend.renew_images_lost == 1  # the first: nothing was stored
+        assert backend.renewed_images == 1
+    finally:
+        scheduler.close()
+
+
 def test_an_engine_that_cannot_load_asks_for_no_image(cluster):
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:

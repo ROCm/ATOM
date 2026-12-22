@@ -102,6 +102,10 @@ class StoreImageProbe:
         hashes = chain[step - 1 :: step]
         return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
 
+    def image_keys(self, h: int) -> list[str]:
+        """Every holder's key of the image at prefix hash ``h``."""
+        return [_image_key(p, h) for p in self._prefixes]
+
     def present(self, hashes: list[int], codes: list) -> list[int]:
         """The hashes every holder's key is present for."""
         n = len(self._prefixes)
@@ -540,6 +544,39 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         self._lookup_client.backend.image_probe = StoreImageProbe(
             self._namespace, world, holders, spec.layout_id, hbs, chunk
         )
+
+    def _renew_before_load(self, seq, sid: str, start: int, end: int) -> bool:
+        """The KV chunks' renewal, asking for a joint load's state image too.
+
+        In the same `exists` call: the image is read beside the chunks (its
+        state get on the stage that holds it), and only its lookup's or its
+        last touch's read lease kept it from eviction while the request waited
+        for blocks. Every holder's part is asked (`StoreImageProbe.image_keys`);
+        the load goes ahead whatever the answer, as the chunks' does: an image
+        lost meanwhile fails its state get and the joint park fails the pair.
+        Without a probe (an engine that loads no image by key) only the chunks
+        are renewed.
+        """
+        probe = self._lookup_client.backend.image_probe
+        joint = getattr(seq, "offload_joint", None)
+        h = -1 if joint is None else int(joint.load_hash)
+        if probe is None or h == -1:
+            return super()._renew_before_load(seq, sid, start, end)
+        images = tuple(probe.image_keys(h))
+        held = self._lookup_client.renew(seq, start, end, images)
+        self._perf_bump("renew_joint")
+        logger.debug(
+            "[OFFLOAD-LOOKUP] seq=%s renewed the leases of tokens [%d, %d) and "
+            "of its state image %x (%d keys): the Store holds %d of the "
+            "chunks' objects; dispatched whatever it holds",
+            seq.id,
+            start,
+            end,
+            h,
+            len(images),
+            held,
+        )
+        return True
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)

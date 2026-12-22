@@ -161,6 +161,11 @@ class _StoreLookup(StoreLookupBase):
         self.image_probe = None
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         self._found_lock = threading.Lock()
+        # Renewals that also asked for a joint load's state image, and those
+        # that found it gone (`renew`).
+        self.renewed_images = 0
+        self.renew_images_lost = 0
+        self._next_image_warning_at = 0.0
 
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
         """Tokens of ``seq``'s prompt prefix the Store holds on every rank.
@@ -224,24 +229,61 @@ class _StoreLookup(StoreLookupBase):
         with self._found_lock:
             return self._found_images.pop(lookup_id, [])
 
-    def renew(self, seq: Any, start: int, end: int) -> int:
-        """Renew the read leases of every rank's chunks in tokens ``[start, end)``.
+    def renew(
+        self, seq: Any, start: int, end: int, images: tuple[str, ...] = ()
+    ) -> int:
+        """Renew the read leases of every rank's chunks in tokens ``[start, end)``,
+        and of ``images`` (every holder's key of a joint load's state image) in
+        the same call.
 
         Right before a load reads them: the leases of the lookup behind it may
-        have run out while the request waited for KV blocks. Returns how many
-        of those objects some pool holds; the load goes ahead whatever the
-        answer, and its all-or-nothing get fails on a chunk the Store lost.
-        A pool that fails is paused as after a lookup.
+        have run out while the request waited for KV blocks, and a joint load's
+        image is read with its chunks. Returns how many of the chunks' objects
+        some pool holds; the load goes ahead whatever the answer, and its
+        all-or-nothing gets fail on a chunk or an image the Store lost (the
+        joint park then fails the pair). An image key the pools answered
+        absent is counted (``renew_images_lost``). A pool that fails is paused
+        as after a lookup.
         """
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         first = int(start) // self._chunk_tokens
         last = min(int(end) // self._chunk_tokens, len(hashes) // DIGEST_BYTES)
-        pools = self._pools_to_ask() if first < last else []
+        images = tuple(images)
+        pools = self._pools_to_ask() if first < last or images else []
         if not pools:
             return 0
-        keys = self._rank_keys(hashes, first, last)
-        answers = [a for a in self._exists_on(pools, keys) if a is not None]
-        return sum(1 for codes in zip(*answers) if 1 in codes)
+        keys = self._rank_keys(hashes, first, last) if first < last else []
+        answers = [a for a in self._exists_on(pools, [*keys, *images]) if a is not None]
+        merged = list(zip(*answers))
+        if images and merged:
+            self.renewed_images += 1
+            # Absent where a pool answered and none holds it; a key no pool
+            # answered says nothing.
+            if any(1 not in codes and 0 in codes for codes in merged[len(keys) :]):
+                self._note_image_lost(seq)
+        return sum(1 for codes in merged[: len(keys)] if 1 in codes)
+
+    def _note_image_lost(self, seq: Any) -> None:
+        """A joint load's image the Store no longer holds at its renewal: its
+        state get fails and the request recomputes. Warned once a minute."""
+        self.renew_images_lost += 1
+        now = time.monotonic()
+        if now < self._next_image_warning_at:
+            logger.debug(
+                "[OFFLOAD-LOOKUP] seq=%s: its state image is gone at the lease "
+                "renewal",
+                seq.id,
+            )
+            return
+        self._next_image_warning_at = now + _LOOKUP_WARNING_INTERVAL_S
+        logger.warning(
+            "Mooncake Store offload: a joint load's state image was gone at its "
+            "lease renewal (seq=%s, %d of %d renewed images so far); its state "
+            "get fails and the request recomputes",
+            seq.id,
+            self.renew_images_lost,
+            self.renewed_images,
+        )
 
     # The two below serve only the asynchronous renewal (ATOM_STORE_ASYNC_RENEW).
     def renew_key_snapshot(self, seq: Any, start: int, end: int) -> tuple[str, ...]:

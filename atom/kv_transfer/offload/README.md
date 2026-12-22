@@ -555,10 +555,15 @@ reverse).
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
-  their leases right before the get. The load goes ahead whatever that
+  their leases right before the get. Beside the state tier the same call
+  also asks for a joint load's state image, every holder's key
+  (`MooncakeStoreStateScheduler._renew_before_load`), so the image's lease
+  is renewed with its chunks; an image found gone is counted
+  (`renew_images_lost`, warned once a minute). The load goes ahead whatever that
   answers -- the engine parked the request when it admitted it, and only the
   load's report wakes it -- so a prefix evicted meanwhile fails the get like
-  any other miss. With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the
+  any other miss (a lost image fails its state get, and the joint park the
+  pair). With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the
   renewal runs on the renewal executor instead of blocking the scheduler
   (which otherwise waits up to 1 s) and the load stays parked, retried each
   step, until the renewal finishes or 1 s after its submission (a renewal
