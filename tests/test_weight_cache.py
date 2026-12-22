@@ -977,43 +977,61 @@ def test_a_load_that_changes_the_environment_is_not_shared(monkeypatch):
     assert rec.export["unshippable"] == [reason]
 
 
+_READS = ["__iter__", "__len__", "__getitem__", "__contains__"]
+
+
+def _recording(base, calls):
+    """A ``base`` subclass whose read methods record a call and change state
+    (as atom.plugin.register's lazy model table imports models from items())."""
+    names = _READS + (["items", "values", "keys", "get"] if base is dict else [])
+
+    def method(name):
+        def call(self, *args):
+            calls.append(f"{base.__name__}.{name}")
+            return getattr(base, name)(self, *args)
+
+        return call
+
+    return type(f"Lazy{base.__name__}", (base,), {n: method(n) for n in names})
+
+
 def test_a_snapshot_reads_container_subclasses_without_their_overrides(monkeypatch):
     """A snapshot reads a dict/list/tuple/set subclass through the built-in
     type, never through its overrides: atom.plugin.register's lazy model table
     imports every model from items(), so a snapshot that called it would
     change state itself and the next snapshot would see the change."""
-    calls, registered = [], {}
+    calls = []
+    lazy = {b: _recording(b, calls) for b in (dict, list, tuple, frozenset)}
 
-    def side_effect(name):
-        calls.append(name)
-        registered[len(registered)] = name  # as an import's kernel binding
+    def func():
+        return 0
 
-    def recording(base, names):
-        def method(name):
-            def call(self, *args):
-                side_effect(f"{base.__name__}.{name}")
-                return getattr(base, name)(self, *args)
-
-            return call
-
-        return type(f"Lazy{base.__name__}", (base,), {n: method(n) for n in names})
-
-    reads = ["__iter__", "__len__", "__getitem__", "__contains__"]
-    LazyDict = recording(dict, reads + ["items", "values", "keys", "get"])
     mod = types.ModuleType("atom._wc_test_lazy_table")
-    mod.MODELS = LazyDict({"A": "pkg.a:A", "B": "pkg.b:B"})
-    mod.NESTED = {"models": LazyDict({"C": "pkg.c:C"})}
-    mod.ROWS = recording(list, reads)([1, (2, 3)])
-    mod.PAIR = recording(tuple, reads)(("x", 1))
-    mod.NAMES = recording(frozenset, reads)({"y"})
-    mod.REGISTERED = registered
+    # Plain contents (_is_plain, _norm) and not plain ones (_fp's containers).
+    mod.MODELS = lazy[dict]({"A": "pkg.a:A", "B": "pkg.b:B"})
+    mod.NESTED = {"models": lazy[dict]({"C": "pkg.c:C"})}
+    mod.ROWS = lazy[list]([1, (2, 3)])
+    mod.PAIR = lazy[tuple](("x", 1))
+    mod.NAMES = lazy[frozenset]({"y"})
+    mod.CLASSES = lazy[dict]({"Linear": nn.Linear})  # after a lookup stored a class
+    mod.HOOKS = lazy[list]([func, nn.Linear])
+    mod.PAIRS = lazy[tuple]((func, 1))
+    mod.BY_OBJECT = lazy[dict]({object(): 1})  # a key that is not plain
+    mod.CALLS = calls
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
     before = export.process_snapshot()
     after = export.process_snapshot()
-    assert calls == [] and registered == {}
+    assert calls == []
     ours = [k for k in before["state"] if k[1] == mod.__name__]
-    assert len(ours) == 6
+    assert len(ours) == 10
     assert all(before["state"][k] == after["state"][k] for k in ours)
+    for name, kind in (
+        ("CLASSES", "D"),
+        ("HOOKS", "C"),
+        ("PAIRS", "C"),
+        ("BY_OBJECT", "O"),
+    ):
+        assert after["state"][("global", mod.__name__, name)][0] == kind, name
     key = ("global", mod.__name__, "MODELS")
     dict.__setitem__(mod.MODELS, "D", "pkg.d:D")  # its contents still count
     assert export.process_snapshot()["state"][key] != after["state"][key]
