@@ -801,6 +801,7 @@ class ChainMoe:
 
     routed_scaling_factor = 2.5
     fuse_shared_experts = False
+    routing_folds_routed_scale = False
     combine = None  # set by `replicas`
     tp_mega = False
     tp_mega_backend = None

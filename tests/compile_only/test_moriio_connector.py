@@ -453,6 +453,7 @@ class WritePathTest(unittest.TestCase):
             caches[name] = types.SimpleNamespace(
                 k_cache=self.torch.zeros((16, 1, 4), dtype=self.torch.uint8),
                 v_cache=None,
+                per_request_state=False,
             )
         return caches
 
