@@ -29,20 +29,15 @@ from atom.model_ops.dcp_ops import (
     triton_filter_and_convert_dcp_index_prefill,
 )
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
-from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import eager_region, live_prefill_rows
 from atom.utils.tbo.ubatching import tbo_active
 
-from . import fp4_stage
 from .layout import MFMA, PRESHUFFLE
 from .nope import indexer_nope_quant_and_cache
 from .rows import IndexCache
 from .score import _gather_split, score_topk
-
-# Read once at import: fixed for the process, and the indexer runs per layer per step.
-SAMPLED_PREFILL_TOPK = envs.ATOM_DSA_PREFILL_TOPK_SAMPLED
 
 
 def _dcp_stage_indexer_fp4_prefill(
@@ -106,30 +101,6 @@ def _dcp_stage_indexer_fp4_prefill(
     staged_scale = kv_cache_scale.new_zeros(pages, *kv_cache_scale.shape[1:])
     staged_scale[page, :, :, scale_row] = scale
     return staged, staged_scale
-
-
-def _dcp_stage_indexer_fp4_mfma_fused(
-    kv_cache: torch.Tensor,
-    kv_cache_scale: torch.Tensor,
-    prefill_metadata,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """`_dcp_stage_indexer_fp4_prefill`'s MFMA branch in two launches around
-    the all-gather, byte for byte (`fp4_stage`)."""
-    rows = fp4_stage.pack_rows(
-        kv_cache,
-        kv_cache_scale,
-        prefill_metadata.dcp_indexer_fp4_read_page,
-        prefill_metadata.dcp_indexer_fp4_read_row,
-        prefill_metadata.dcp_indexer_fp4_read_scale_at,
-    )
-    rows = get_dcp_group().all_gather(rows, dim=0)
-    return fp4_stage.stage_rows(
-        rows,
-        prefill_metadata.dcp_indexer_gather_index,
-        prefill_metadata.dcp_indexer_fp4_stage_row_of,
-        kv_cache,
-        kv_cache_scale,
-    )
 
 
 def sparse_attn_indexer(
@@ -474,7 +445,6 @@ def sparse_attn_indexer(
         stable=stable_topk,
         out=topk_indices[: rows.out_rows],
         request_local=not single_rank_prefill,
-        sampled_topk=context.is_prefill and SAMPLED_PREFILL_TOPK,
     )
     if not context.is_prefill:
         if attn_metadata.max_seqlen_q > 1:
@@ -581,7 +551,6 @@ def _dcp_prefill_exchange(
         weight_scale=weight_scale,
         stable=stable,
         out=topk_indices[: rows.out_rows],
-        sampled_topk=SAMPLED_PREFILL_TOPK,
     )
     exchange.wait_stream(torch.cuda.current_stream())
     topk_indices.record_stream(exchange)
@@ -641,7 +610,6 @@ def _row_parallel_select(
         weight_scale=weight_scale,
         stable=stable,
         out=topk_indices[: rows.out_rows],
-        sampled_topk=SAMPLED_PREFILL_TOPK,
     )
     own = slice(plan.first, plan.end)
     triton_dcp_sparse_prefill_kv_index(
@@ -673,18 +641,9 @@ def _index_cache(indexer, kv_cache, attn_metadata, is_prefill) -> IndexCache:
     scales = indexer.k_cache.kv_cache_scale
     layout = indexer._index_cache_layout
     if is_prefill and get_dcp_world_size() > 1:
-        if (
-            layout == MFMA
-            and getattr(attn_metadata, "dcp_indexer_fp4_stage_row_of", None) is not None
-            and fp4_stage.supports(kv_cache, scales)
-        ):
-            kv_cache, scales = _dcp_stage_indexer_fp4_mfma_fused(
-                kv_cache, scales, attn_metadata
-            )
-        else:
-            kv_cache, scales = _dcp_stage_indexer_fp4_prefill(
-                kv_cache, scales, attn_metadata, layout
-            )
+        kv_cache, scales = _dcp_stage_indexer_fp4_prefill(
+            kv_cache, scales, attn_metadata, layout
+        )
     return IndexCache(kv_cache, scales, block, layout)
 
 

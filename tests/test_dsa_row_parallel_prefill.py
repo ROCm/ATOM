@@ -688,14 +688,12 @@ def test_an_indexer_without_a_plan_runs_the_exchange(monkeypatch):
 
 def test_row_parallel_selection_scores_and_maps_only_its_rows(monkeypatch):
     plan, split = _plan()
-    monkeypatch.setattr(indexer_forward, "SAMPLED_PREFILL_TOPK", True)
     called, md, scored, cache = _indexer_call(monkeypatch, plan, split)
     assert [c[0] for c in called] == [
         "score_topk",
         "triton_dcp_sparse_prefill_kv_index",
     ]
-    (_, (index_cache, rows), score_kw), (_, args, kw) = called
-    assert score_kw["sampled_topk"] is True
+    (_, (index_cache, rows), _), (_, args, kw) = called
     # Its rows alone: a world of one, nothing gathered.
     assert index_cache is cache
     assert rows == ("rows", {"split": split._replace(world=1)})

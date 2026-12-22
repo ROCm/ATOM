@@ -133,20 +133,6 @@ python -m atom.entrypoints.openai_server \
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
-- With DCP and an FP4 index cache in the MFMA layout (`--index-cache-dtype fp4
-  --index-cache-layout mfma`, which needs `--block-size 64`), set
-  `ATOM_DCP_FP4_INDEX_STAGE_FUSED=1`: each
-  indexer layer stages a prefill's gathered index keys in two kernels
-  (bit-identical). On MI355X at TP8/DCP8 it cut 1.9 ms of GPU kernel time from
-  a 128K + 2K-token prefill step, and 0.6 ms from a step without a cached
-  prefix.
-- With an FP4 index cache at TP > 1, set `ATOM_DSA_PREFILL_TOPK_SAMPLED=1`:
-  a wide stable prefill band (at least 384 rows over at least 81920 columns)
-  selects its top-k through AITER's sampled selector, with the one-block
-  kernel's ids. On MI355X (FP4 MFMA index cache, whole-context prefill + 16K
-  new tokens) it cut 74 ms at 384K context and 392 ms at 576K, and changed
-  nothing at 0K. An FP8 index cache scores prefill rows packed and never
-  takes it.
 
 ## Validated scope
 

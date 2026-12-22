@@ -873,13 +873,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole gathered q back to token-major; this removes both. Costs a
     # group-wide q GEMM + W_K bmm per prefill token. Off by default.
     "ATOM_DCP_PREFILL_QREP": lambda: os.getenv("ATOM_DCP_PREFILL_QREP", "0") == "1",
-    # DCP prefill, FP4 index cache in the MFMA layout: stage the gathered index
-    # keys in two kernels (pack this rank's rows; write every staged byte from
-    # its gathered row, zero for a page's tail) instead of the gather + cat,
-    # index_select, zero fills and index_put. Bit-identical. Off by default.
-    "ATOM_DCP_FP4_INDEX_STAGE_FUSED": lambda: _flag_env(
-        "ATOM_DCP_FP4_INDEX_STAGE_FUSED", "0"
-    ),
     # Row-parallel DSA prefill under DCP (atom/model_ops/dsa_row_parallel.py):
     # a sparse prefill step of at least 4096 new tokens splits its rows across
     # the DCP group: each rank scores and attends its rows with all the
@@ -889,15 +882,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # transport: one softmax a row, as the "kv" transport.
     "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: (
         os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "0") == "1"
-    ),
-    # Stable DSA prefill top-k of a wide band (paged rows, eager: at least
-    # 384 rows x 80K columns) through AITER's sampled selector in its stable
-    # mode, which reads the band's logits about once where the one-block
-    # kernel reads a long row twice. The same ids bit for bit (ties to the
-    # smaller column, ascending, -1 past a short row; index logits are
-    # finite). Off by default; the Kimi-K3.1 recipe sets it.
-    "ATOM_DSA_PREFILL_TOPK_SAMPLED": lambda: (
-        os.getenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "0") == "1"
     ),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
