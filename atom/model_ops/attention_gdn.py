@@ -297,11 +297,11 @@ class GatedDeltaNet(nn.Module):
         # plugin's fused front): one launch a layer fewer, same values, as
         # both kernels compute the gates with `_gdn_gate`.
         fused_gate = (
-            envs.ATOM_GDN_FUSED_GATE
-            and use_replayssm
+            use_replayssm
             and spec_sequence_masks is not None
             and gdn_metadata.num_prefills == 0
             and gdn_metadata.num_decodes == 0
+            and envs.ATOM_GDN_FUSED_GATE
         )
         if spec_sequence_masks is not None:
             spec_conv = self._spec_conv1d_update(

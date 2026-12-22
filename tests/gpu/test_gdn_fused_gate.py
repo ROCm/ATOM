@@ -7,13 +7,16 @@ gates from the conv launch (ATOM_GDN_FUSED_GATE, on by default).
 
 The layer runs the real conv and gating kernels at Qwen3.8-Flash-Next's TP1
 shape (16 k-heads, 48 v-heads, head dim 128, conv width 4, MTP 3 windows of 4
-tokens); only the ReplaySSM recurrence is a stand-in that records its inputs.
-With the fused gate the recurrence gets bit-identical q / k / v / g / beta,
-the conv state is bit-identical, and `fused_gdn_gating` is not launched.
+tokens); only the recurrences are stand-ins that record their inputs. With
+the fused gate the ReplaySSM recurrence gets bit-identical q / k / v / g /
+beta, the conv state is bit-identical, and `fused_gdn_gating` is not
+launched. A step that also carries non-speculative decode rows keeps the
+separate launch.
 """
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from atom.model_ops import attention_gdn as gdn
@@ -21,8 +24,8 @@ from atom.model_ops import attention_gdn as gdn
 HK, HV, D = 16, 48, 128
 WIDTH = 4
 WINDOW = 4
-NUM_SEQS = 9
-NUM_SLOTS = NUM_SEQS + 4
+NUM_SPEC_SEQS = 9
+NUM_SLOTS = 16
 CONV_DIM = 2 * HK * D + HV * D
 DEV = "cuda"
 
@@ -54,10 +57,13 @@ def _gdn_layer():
     return layer
 
 
-def _spec_step(monkeypatch, layer, fused):
+def _step(monkeypatch, layer, fused, num_decodes=0):
+    """One GDN forward of NUM_SPEC_SEQS verify windows, then `num_decodes`
+    non-speculative decode rows."""
     monkeypatch.setenv("ATOM_GDN_FUSED_GATE", "1" if fused else "0")
     torch.manual_seed(1)
-    num_tokens = NUM_SEQS * WINDOW
+    num_spec_tokens = NUM_SPEC_SEQS * WINDOW
+    num_tokens = num_spec_tokens + num_decodes
     # Slices of wider rows, as the input projections hand them over.
     mixed_qkv = torch.randn(num_tokens, CONV_DIM + 64, device=DEV).bfloat16()[
         :, :CONV_DIM
@@ -68,33 +74,42 @@ def _spec_step(monkeypatch, layer, fused):
     conv_state = torch.randn(
         NUM_SLOTS, CONV_DIM, state_len, device=DEV, dtype=torch.bfloat16
     )
-    slots = torch.arange(2, NUM_SEQS + 2, device=DEV, dtype=torch.int32)
+    spec_slots = torch.arange(2, NUM_SPEC_SEQS + 2, device=DEV, dtype=torch.int32)
+    decode_slots = torch.arange(
+        NUM_SPEC_SEQS + 2,
+        NUM_SPEC_SEQS + 2 + num_decodes,
+        device=DEV,
+        dtype=torch.int32,
+    )
+    token_ids = torch.arange(num_tokens, device=DEV)
     metadata = SimpleNamespace(
         replayssm=True,
         has_initial_state=None,
         spec_query_start_loc=torch.arange(
-            0, (NUM_SEQS + 1) * WINDOW, WINDOW, device=DEV, dtype=torch.int32
+            0, (NUM_SPEC_SEQS + 1) * WINDOW, WINDOW, device=DEV, dtype=torch.int32
         ),
-        non_spec_query_start_loc=None,
-        spec_sequence_masks=torch.ones(NUM_SEQS, device=DEV, dtype=torch.bool),
-        spec_token_indx=None,
-        non_spec_token_indx=None,
-        spec_state_indices_tensor=slots[:, None],
+        non_spec_query_start_loc=torch.arange(
+            num_decodes + 1, device=DEV, dtype=torch.int32
+        ),
+        spec_sequence_masks=torch.ones(NUM_SPEC_SEQS, device=DEV, dtype=torch.bool),
+        spec_token_indx=token_ids[:num_spec_tokens],
+        non_spec_token_indx=token_ids[num_spec_tokens:],
+        spec_state_indices_tensor=spec_slots[:, None],
         spec_state_indices_in_tensor=None,
-        non_spec_state_indices_tensor=None,
-        non_spec_state_indices_in_tensor=None,
+        non_spec_state_indices_tensor=decode_slots,
+        non_spec_state_indices_in_tensor=decode_slots,
         num_actual_tokens=num_tokens,
         num_accepted_tokens=torch.randint(
-            1, WINDOW + 1, (NUM_SEQS,), device=DEV, dtype=torch.int32
+            1, WINDOW + 1, (NUM_SPEC_SEQS,), device=DEV, dtype=torch.int32
         ),
         num_prefills=0,
-        num_decodes=0,
-        num_spec_decodes=NUM_SEQS,
+        num_decodes=num_decodes,
+        num_spec_decodes=NUM_SPEC_SEQS,
         replayssm_max_query_len=WINDOW,
         replayssm_route="serial",
         replayssm_fork_slots=None,
         write_pos=torch.zeros(NUM_SLOTS, device=DEV, dtype=torch.int32),
-        slot_idx=slots,
+        slot_idx=spec_slots,
     )
     cache = SimpleNamespace(
         k_cache=conv_state,
@@ -113,10 +128,17 @@ def _spec_step(monkeypatch, layer, fused):
 
     recorded = {}
 
-    def replayssm(*, q, k, v, g, beta, o, **kwargs):
-        recorded.update(q=q.clone(), k=k.clone(), v=v.clone(), g=g, beta=beta)
+    def replayssm(*, q, k, v, g, beta, o=None, **kwargs):
+        # The first call is the verify windows' (the decode rows' comes after).
+        if not recorded:
+            recorded.update(q=q.clone(), k=k.clone(), v=v.clone(), g=g, beta=beta)
+        if o is None:
+            return torch.zeros_like(v)
         o.zero_()
         return o.unsqueeze(0)
+
+    def recurrent(*, v, **kwargs):
+        return torch.zeros_like(v), None
 
     gating_calls = []
     separate_gating = gdn.fused_gdn_gating
@@ -126,6 +148,7 @@ def _spec_step(monkeypatch, layer, fused):
         return separate_gating(*args, **kwargs)
 
     monkeypatch.setattr(gdn, "replayssm_gated_delta_rule", replayssm)
+    monkeypatch.setattr(gdn, "fused_recurrent_gated_delta_rule", recurrent)
     monkeypatch.setattr(gdn, "fused_gdn_gating", gating)
     core_attn_out = torch.empty(num_tokens + 3, HV, D, device=DEV, dtype=torch.bfloat16)
     layer(mixed_qkv, b, a, core_attn_out, "layer_0")
@@ -135,8 +158,8 @@ def _spec_step(monkeypatch, layer, fused):
 
 def test_fused_gate_is_bit_identical_to_the_separate_launch(monkeypatch):
     layer = _gdn_layer()
-    separate, separate_state, separate_launches = _spec_step(monkeypatch, layer, False)
-    fused, fused_state, fused_launches = _spec_step(monkeypatch, layer, True)
+    separate, separate_state, separate_launches = _step(monkeypatch, layer, False)
+    fused, fused_state, fused_launches = _step(monkeypatch, layer, True)
 
     assert separate_launches == 1 and fused_launches == 0
     assert torch.equal(fused_state, separate_state)
@@ -144,3 +167,10 @@ def test_fused_gate_is_bit_identical_to_the_separate_launch(monkeypatch):
         want, got = separate[name], fused[name]
         assert got.dtype == want.dtype and got.shape == want.shape, name
         assert torch.equal(got, want), name
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_a_step_with_decode_rows_keeps_the_separate_launch(monkeypatch, fused):
+    layer = _gdn_layer()
+    _, _, launches = _step(monkeypatch, layer, fused, num_decodes=3)
+    assert launches == 1
