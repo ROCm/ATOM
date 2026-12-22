@@ -1,42 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797956929540,
+  "lastUpdate": 1797957043632,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "JiaoliangYu",
-            "username": "JiaoliangYu",
-            "email": "Jiaoliang.Yu@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "3c03a0bea7ba33eb2115cf94f15b8e74840ed6b6",
-          "message": "[MLA] Prefill K concat as one Triton copy instead of torch.cat (#3354)\n\n* [MLA] Prefill K concat as one Triton copy instead of torch.cat\n\n_cat_prefill_k copies k_nope and the broadcast k_rope into the same\n[T, H, nope + rope] buffer with one vectorized kernel (num_warps=1); it\nfalls back to torch.cat below 1024 tokens or on unsupported layouts.\nBit-identical output.\n\n* Make MLA prefill K copy tests run without AITER\n\n* Address review: token-head gate, two-copy fallback, shared helper\n\n- Gate the Triton K copy on tokens x heads >= 65536 (measured crossover\n  for 128 and 16 heads) and replace the provisional comment with the data.\n- Below the gate, write the two slices of a new tensor instead of\n  torch.cat of an expanded k_rope.\n- Make cat_prefill_k public and use it at the four vLLM plugin sites;\n  drop _concat_k_nope_k_pe.\n- With a zero rope pad, pass k_nope through; flash-attn reads the row\n  pitch from the stride.\n- CI: import triton before the interpreter tests.\n\n* [MLA] Prefill K: the Triton copy on gfx1250 from 32768 token-heads, torch.cat elsewhere\n\nOn MI455X the kernel beats torch.cat on the GPU at every size but costs\nabout 9 us more host time per call (13.3 vs 4.3 us); from 32768\ntoken-heads it saves more than that (16.6 us). Below that, and on arches\nnot measured, K is main's torch.cat; the two-copy fallback goes.\nPower-of-two checks use bit tests. Fix the zero-pad K docstrings; add a\nspy on the native site and a source check of the four plugin sites.\n\n* [MLA] Prefill K: the plugin's prefill-context sites keep two copies below the gate\n\nOn main, _context_parallel_compute_prefill_context and\n_compute_prefill_context built K with two copies; only the native site and\nthe two _forward_prefill sites used torch.cat. cat_prefill_k(copies=True)\nkeeps that below the gate, so every site does what it did on main off\ngfx1250 and under 32768 token-heads. The source check pins which plugin\nsites pass copies=True.\n\n* [MLA] Prefill K: pass the zero-pad K through on gfx1250 only\n\nThe zero rope pad K passthrough was measured bitwise equal through FMHA on\ngfx1250 only; other arches concatenate K as on main. Update the\nmeasurement comment for the call sites' own fallbacks.\n\n* [MLA] Prefill K: decide the arch once per layer, main's expression off gfx1250\n\nMLAAttention decides at init whether the layer is on gfx1250\n(_prefill_k_cat_arch = kernel_arch()). Other layers run main's own K\nexpression at every site (torch.cat, or the plugin's restored\n_concat_k_nope_k_pe at the two sites that used two copies), so MI300X /\nMI355X prefill pays no per-call gate; only gfx1250 layers call\ncat_prefill_k. on_kernel_arch is gone. MIT headers on the new files.\n\n* test: the Kimi-K3 prefill split's MLA fake carries _prefill_k_cat_arch\n\n* MLA prefill K: the FlyDSL dispatch fake carries _prefill_k_cat_arch; say what non-gfx1250 sites keep\n\n* MLA prefill K: say that other arches never call cat_prefill_k\n\n---------\n\nCo-authored-by: 1229775764@qq.com <jiaolyu@amd.com>\nCo-authored-by: JiaoliangYu <280584560+JiaoliangYu@users.noreply.github.com>",
-          "timestamp": "2026-11-30T14:50:19Z",
-          "url": "https://github.com/ROCm/ATOM/commit/3c03a0bea7ba33eb2115cf94f15b8e74840ed6b6"
-        },
-        "date": 1796058916159,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8 TP4 accuracy (GSM8K)",
-            "value": 0.9393,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46457879662 | Threshold: 0.92 | BaselineModel: zai-org/GLM-5.2-FP8 | BaselineNote: 5-shot GSM8K local-completions coverage for GLM-5.2-FP8 IndexShare using the SGLang-ATOM recipe server command. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261130 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9393 | fewshot: 5 | Model: /models/zai-org/GLM-5.2-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-MXFP4 TP4 accuracy (GSM8K)",
-            "value": 0.9318,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46457879662 | Threshold: 0.92 | BaselineModel: amd/GLM-5.2-MXFP4 | BaselineNote: 5-shot GSM8K local-completions coverage for GLM-5.2-MXFP4 IndexShare using the SGLang-ATOM recipe server command. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261130 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9318 | fewshot: 5 | Model: /models/amd/GLM-5.2-MXFP4"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -224222,6 +224188,538 @@ window.BENCHMARK_DATA = {
             "name": "ATOM-SGLang::MiniMax-M3-MXFP8 EAGLE3 TP4 MTP3 avg toks/fwd (tok/fwd)",
             "value": 3.14,
             "unit": "tok/fwd"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "GwilliamHu",
+            "username": "GwilliamHu",
+            "email": "ghu@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "7e34b2b5daaa5dd083773ef363ddcfa4123971e1",
+          "message": "[MegaMoE] CI and runtime: fully fused MegaMoE only (no staged route) (#4433)\n\nEP MegaMoE on gfx950 now uses AITER's fused `MegaMoEV2` for both prefill and decode. All ranks pass the same `max_tokens` so AITER selects the same route across the EP group. This removes the separate decode instance and its `ATOM_MEGA_DECODE_FAST_PATH` and `ATOM_MEGA_DECODE_MTPR` settings.\n\n- Layers share one instance per configuration. The `w1` and `w1_scale` setters rebind each layer's weights and scales. `FusedMoE` reserves each layer's large-input state slot during construction so the mapping is independent of weight loading order.\n- To avoid deadlocks, Mega layers no longer run shared experts on a side stream. V4 checks both routes with `shared_in_limit_violation` and uses `SharedExpertInput` without `dense=` when eligible. Otherwise V4 runs the shared MLP separately.\n- EP MegaMoE supports prefill and decode TBO with DP attention. Each launch runs exclusively and copies its output before the next micro-batch can overwrite it.\n\n## Validation\n\nDeepSeek-V4.1-Flash on 8 × gfx950 with DP attention, EP8, DSpark-5, ISL/OSL 2048/512 and concurrency 256. All eight ranks exercised the small- and large-input routes in each run (ATOM `12bca7857`, AITER `408a2ebfd1`, FlyDSL 0.6.0).\n\n| MegaMoE cache at launch | Completed requests | Mean TPOT | Output tok/s | GSM8K flexible |\n| --- | ---: | ---: | ---: | ---: |\n| Cold | 1024/1024 | 5.44 ms | 26,419 | 0.9181 |\n| Prebuilt | 1024/1024 | 5.35 ms | 26,423 | 0.9151 |\n\nAn earlier DeepSeek-V4-Pro run with DP attention, EP8 and `--enable-tbo all` completed 2,048 requests at concurrency 512 and scored 0.9507 on GSM8K. It used ATOM `519740c949` (before the rebase to `f040f7c68b`) and AITER `10cbe1be5a` (a pre-merge build of [ROCm/aiter#9558](https://github.com/ROCm/aiter/pull/9558)).",
+          "timestamp": "2026-12-22T14:39:52Z",
+          "url": "https://github.com/ROCm/ATOM/commit/7e34b2b5daaa5dd083773ef363ddcfa4123971e1"
+        },
+        "date": 1797957042641,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=16 throughput (tok/s)",
+            "value": 3105.79,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 6244.63,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=16 TTFT (ms)",
+            "value": 161.01,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=16 TPOT (ms)",
+            "value": 4.49,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=32 throughput (tok/s)",
+            "value": 4637.83,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 9260.98,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=32 TTFT (ms)",
+            "value": 198.28,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=32 TPOT (ms)",
+            "value": 6.4,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=4 throughput (tok/s)",
+            "value": 1524.17,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 3063.24,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=4 TTFT (ms)",
+            "value": 122.11,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=4 TPOT (ms)",
+            "value": 2.4,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=64 throughput (tok/s)",
+            "value": 6243.7,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 12490.21,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=64 TTFT (ms)",
+            "value": 248.87,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=64 TPOT (ms)",
+            "value": 9.68,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=8 throughput (tok/s)",
+            "value": 2279.76,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 4542.68,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=8 TTFT (ms)",
+            "value": 141.58,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=8 TPOT (ms)",
+            "value": 3.22,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/1024 c=8 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=16 throughput (tok/s)",
+            "value": 5276.59,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=16 Total Tput (tok/s)",
+            "value": 5938.59,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=16 TTFT (ms)",
+            "value": 153.3,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=16 TPOT (ms)",
+            "value": 2.91,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=32 throughput (tok/s)",
+            "value": 7569.7,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=32 Total Tput (tok/s)",
+            "value": 8509.56,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=32 TTFT (ms)",
+            "value": 174.91,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=32 TPOT (ms)",
+            "value": 3.74,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=4 throughput (tok/s)",
+            "value": 2013.26,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=4 Total Tput (tok/s)",
+            "value": 2270.17,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=4 TTFT (ms)",
+            "value": 132.42,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=4 TPOT (ms)",
+            "value": 1.92,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=64 throughput (tok/s)",
+            "value": 11602.78,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=64 Total Tput (tok/s)",
+            "value": 13051.49,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=64 TTFT (ms)",
+            "value": 222.14,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=64 TPOT (ms)",
+            "value": 5.31,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=8 throughput (tok/s)",
+            "value": 3254.88,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=8 Total Tput (tok/s)",
+            "value": 3662.83,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=8 TTFT (ms)",
+            "value": 145.83,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=8 TPOT (ms)",
+            "value": 2.36,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 1024/8192 c=8 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=16 throughput (tok/s)",
+            "value": 2775.01,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 25043.77,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=16 TTFT (ms)",
+            "value": 385.63,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=16 TPOT (ms)",
+            "value": 5.23,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=32 throughput (tok/s)",
+            "value": 3473.98,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 31065.4,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=32 TTFT (ms)",
+            "value": 596.53,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=32 TPOT (ms)",
+            "value": 8.37,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=4 throughput (tok/s)",
+            "value": 1450.68,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 13040.76,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=4 TTFT (ms)",
+            "value": 252.03,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=4 TPOT (ms)",
+            "value": 2.41,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=64 throughput (tok/s)",
+            "value": 3986.72,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 35935.45,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=64 TTFT (ms)",
+            "value": 906.53,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=64 TPOT (ms)",
+            "value": 14.73,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=8 throughput (tok/s)",
+            "value": 2104.96,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 18724.64,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=8 TTFT (ms)",
+            "value": 289.24,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=8 TPOT (ms)",
+            "value": 3.41,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51097061407 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash-DSpark-tp4 8192/1024 c=8 _tp",
+            "value": 4,
+            "unit": ""
           }
         ]
       }
