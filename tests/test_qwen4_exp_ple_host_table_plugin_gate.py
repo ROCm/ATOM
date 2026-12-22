@@ -4,10 +4,9 @@
 """Where the PLE n-gram table goes under a framework plugin (SGLang).
 
 `_host_table_available()` keeps the table in HBM unless the plugin's neutral
-`ple_host_table` field asks for the host (see test_plugin_ple_host_table_config.py)
-and the process runs with `HSA_USERPTR_FOR_PAGED_MEM=0`, so the page-locked table
-is not userptr memory that compaction migrates. CPU only: the device and the
-arch checks are faked.
+`ple_host_table` field asks for the host (see test_plugin_ple_host_table_config.py),
+whatever `HSA_USERPTR_FOR_PAGED_MEM` is: as on main, ATOM leaves ROCr's default.
+CPU only: the device and the arch checks are faked.
 """
 
 from types import SimpleNamespace
@@ -16,8 +15,9 @@ import pytest
 from aiter_stub import atom_without_aiter
 
 from atom.plugin.config import PluginConfig
-from atom.process_env import HOST_MEMORY_ENV
 from atom.utils import envs
+
+HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 
 
 @pytest.fixture(scope="module")
@@ -28,9 +28,8 @@ def ple_layer():
 
 @pytest.fixture
 def gate(monkeypatch, ple_layer):
-    """`_host_table_available()` on a validated ROCm device with UVA on, the
-    GTT-backed host memory env set, under a plugin whose `plugin_config` is
-    `gate(plugin_config)`'s argument."""
+    """`_host_table_available()` on a validated ROCm device with UVA on, under
+    a plugin whose `plugin_config` is `gate(plugin_config)`'s argument."""
     fake_torch = SimpleNamespace(
         version=SimpleNamespace(hip="7.0"),
         empty=lambda *args, **kwargs: SimpleNamespace(
@@ -41,7 +40,6 @@ def gate(monkeypatch, ple_layer):
     monkeypatch.setattr(ple_layer, "is_plugin_mode", lambda: True)
     monkeypatch.setattr(envs, "ATOM_ENGRAM_UVA", True, raising=False)
     monkeypatch.setattr(ple_layer, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setenv(HOST_MEMORY_ENV, "0")
 
     def available(plugin_config):
         config = SimpleNamespace(plugin_config=plugin_config, load_dummy=None)
@@ -82,15 +80,14 @@ def test_a_plugin_that_asks_puts_the_table_on_the_host(gate):
     assert gate(_plugin(True)) is True
 
 
-@pytest.mark.parametrize("value", ["1", "", "true"])
-def test_without_gtt_host_memory_the_table_stays_in_hbm(gate, monkeypatch, value):
-    monkeypatch.setenv(HOST_MEMORY_ENV, value)
-    assert gate(_plugin(True)) is False
-
-
-def test_with_the_host_memory_env_unset_the_table_stays_in_hbm(gate, monkeypatch):
-    monkeypatch.delenv(HOST_MEMORY_ENV, raising=False)
-    assert gate(_plugin(True)) is False
+@pytest.mark.parametrize("value", [None, "0", "1"])
+def test_the_host_memory_env_does_not_decide_the_table(gate, monkeypatch, value):
+    # Unset is ROCr's default (userptr, main's); `0` is a ROCm 7 launcher's GTT.
+    if value is None:
+        monkeypatch.delenv(HOST_MEMORY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(HOST_MEMORY_ENV, value)
+    assert gate(_plugin(True)) is True
 
 
 def test_the_host_table_still_needs_uva_a_validated_arch_and_a_real_load(

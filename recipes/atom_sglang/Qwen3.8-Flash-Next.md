@@ -433,21 +433,24 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
   for the TP2 / TP4 gfx942 configuration above. The memory fraction above leaves
   room for plugin-owned QSA indexer caches.
 - TP1 only: to keep the ~95 GiB PLE n-gram table out of HBM, pass
-  `--ple-offload-embedding` and export `HSA_USERPTR_FOR_PAGED_MEM=0` before
-  starting the server. The table is then page-locked host memory read over UVA.
+  `--ple-offload-embedding`. The table is then page-locked host memory read
+  over UVA.
   It stays in HBM, and the server logs why, unless all of these hold:
   SGLang runs TP1 (at TP2 / TP4 the flag is ignored); its in-effect load format
   runs ATOM's loader (`auto`, `pt`, `safetensors`, `npcache`, `fastsafetensors`
   or `instanttensor`, not `dummy`, `sharded_state`, `remote` or
   `remote_instance`; a remote-URL model path resolves `--load-format auto` to
-  `remote`); `HSA_USERPTR_FOR_PAGED_MEM=0` is exported (ATOM cannot set it for
-  SGLang's workers); `ATOM_ENGRAM_UVA` is left at its default `1`; the GPU is
+  `remote`); `ATOM_ENGRAM_UVA` is left at its default `1`; the GPU is
   gfx950 or gfx942; and page-locking succeeds.
+  The page-locked table is userptr memory (ROCr's default, which ATOM leaves),
+  and memory compaction can migrate it and stall decode: set
+  `vm.compact_unevictable_allowed=0` and `vm.compaction_proactiveness=0`. A
+  ROCm 7 launcher may export `HSA_USERPTR_FOR_PAGED_MEM=0` for GTT memory
+  instead.
   Before assuming the table left HBM, check the server log for
   `n-gram table page-locked on the host, <size> GiB on this rank`. A refusal
   logs `PLE n-gram table: in HBM (<cause>)` (causes:
-  `plugin mode, ple_host_table off`, `plugin mode: export
-  HSA_USERPTR_FOR_PAGED_MEM=0 ...`, `ATOM_ENGRAM_UVA=0`, `host table not
+  `plugin mode, ple_host_table off`, `ATOM_ENGRAM_UVA=0`, `host table not
   validated on <arch>`, `dummy load`) and, with `--ple-offload-embedding` passed,
   `PLE n-gram table: ple_host_table off (<reason>)` naming the TP size or the
   load format; a failed pin logs `page-locking the n-gram table on the host

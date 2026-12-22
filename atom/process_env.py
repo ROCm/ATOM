@@ -44,9 +44,6 @@ logger = logging.getLogger("atom")
 DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 # prometheus_client's multiprocess storage, read when it is imported.
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
-# How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
-# the GPU.
-HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
 # copy, read once, as a process opens the GPU (``gpu_worker_env``).
 _SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
@@ -107,14 +104,6 @@ def scoped_env(**values: str | None) -> Iterator[None]:
         yield
     finally:
         _apply(before)
-
-
-def host_memory_is_gtt() -> bool:
-    """Whether this process runs with ``HSA_USERPTR_FOR_PAGED_MEM=0``, so the
-    host memory it page-locks is GTT memory that compaction does not migrate.
-    ROCr read the variable when the process opened
-    the GPU: a process cannot change it by setting it later."""
-    return os.environ.get(HOST_MEMORY_ENV) == "0"
 
 
 def pageable_copy_env() -> dict[str, str]:
