@@ -1523,6 +1523,7 @@ def test_replay_layout_over_a_fused_step(req_to_token, stamps):
     )
     batch = build_v41_scheduled_batch(fb, PAGE)
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.engram = SimpleNamespace(mapping=mapping)
     builder.geometry = SimpleNamespace(history_size=width)
     builder.config = SimpleNamespace(image_token_id=None)
