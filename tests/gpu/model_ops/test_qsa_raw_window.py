@@ -170,6 +170,7 @@ def _indexer():
     indexer.index_head_dim = HEAD_DIM
     indexer.token_topk, indexer.compress_ratio = 2048, COMPRESS_RATIO
     indexer.rotary_emb = rope
+    indexer.fused_norm_rope = qsa_attention.qsa_norm_rope_supported(rope)
     indexer.q_layernorm = GemmaRMSNorm(HEAD_DIM).to(device="cuda", dtype=torch.bfloat16)
     indexer.k_layernorm = GemmaRMSNorm(HEAD_DIM).to(device="cuda", dtype=torch.bfloat16)
     # The packed projection output is the hidden state itself.

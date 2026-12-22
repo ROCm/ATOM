@@ -654,6 +654,363 @@ def qsa_apply_mrope(
     return out_q, out_k
 
 
+# The attention prologue of a decode step in one launch (norm + RoPE + cache
+# write): Gemma RMSNorm of the Q/K heads (`fused_qk_norm`), partial mRoPE
+# (`qsa_apply_mrope`) and the per-(row, head) FP8 K/V cache write
+# (`qsa_store_quantized_rows`). Every element follows the same arithmetic as
+# those three kernels; the RoPE partner of a channel is normalized from its
+# own load rather than gathered. One program a (token, Q or K head).
+@triton.jit
+def _qsa_gqa_prologue_fp8_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    out_q_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    eps,
+    cos_ptr,
+    sin_ptr,
+    pos_ptr,
+    slots_ptr,
+    k_cache_ptr,
+    k_scale_ptr,
+    v_cache_ptr,
+    v_scale_ptr,
+    q_token_stride,
+    k_token_stride,
+    v_token_stride,
+    v_head_stride,
+    pos_axis_stride,
+    pos_token_stride,
+    stride_cache_slot,
+    stride_cache_head,
+    stride_scale_slot,
+    stride_scale_head,
+    num_slots,
+    Q_HEADS: tl.constexpr,
+    K_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    SECTION_H: tl.constexpr,
+    SECTION_W: tl.constexpr,
+    ADD_UNIT_OFFSET: tl.constexpr,
+    FP8_MAX_C: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    dims = tl.arange(0, BLOCK_D)
+    dmask = dims < HEAD_DIM
+    is_q = head < Q_HEADS
+    if is_q:
+        src = q_ptr + token * q_token_stride + head * HEAD_DIM
+        w_ptr = q_weight_ptr
+    else:
+        src = k_ptr + token * k_token_stride + (head - Q_HEADS) * HEAD_DIM
+        w_ptr = k_weight_ptr
+    half = ROTARY_DIM // 2
+    paired = tl.where(dims < half, dims + half, dims - half)
+    w = tl.load(w_ptr + dims, mask=dmask, other=0.0).to(tl.float32)
+    wp = tl.load(w_ptr + paired, mask=dims < ROTARY_DIM, other=0.0).to(tl.float32)
+    if ADD_UNIT_OFFSET:
+        w = w + 1.0
+        wp = wp + 1.0
+    x = tl.load(src + dims, mask=dmask, other=0.0).to(tl.float32)
+    xp = tl.load(src + paired, mask=dims < ROTARY_DIM, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, 0) / HEAD_DIM + eps)
+    xn = (x * rstd * w).to(out_q_ptr.dtype.element_ty)
+    yn = (xp * rstd * wp).to(out_q_ptr.dtype.element_ty)
+
+    freq = dims % half
+    axis = tl.where((freq % 3 == 1) & (freq < 3 * SECTION_H), 1, 0)
+    axis = tl.where((freq % 3 == 2) & (freq < 3 * SECTION_W), 2, axis)
+    position = tl.load(pos_ptr + axis * pos_axis_stride + token * pos_token_stride)
+    cos = tl.load(cos_ptr + position * half + freq).to(xn.dtype).to(tl.float32)
+    sin = tl.load(sin_ptr + position * half + freq).to(xn.dtype).to(tl.float32)
+    y = yn.to(tl.float32)
+    y = tl.where(dims < half, -y, y)
+    xc = (xn.to(tl.float32) * cos).to(xn.dtype).to(tl.float32)
+    ys = (y * sin).to(xn.dtype).to(tl.float32)
+    result = tl.where(dims < ROTARY_DIM, (xc + ys).to(xn.dtype), xn)
+
+    if is_q:
+        tl.store(
+            out_q_ptr + (token * Q_HEADS + head) * HEAD_DIM + dims, result, mask=dmask
+        )
+    else:
+        kv_head = head - Q_HEADS
+        slot32 = tl.load(slots_ptr + token)
+        if (slot32 >= 0) & (slot32 < num_slots):
+            slot = slot32.to(tl.int64)
+            cache_offset = slot * stride_cache_slot + kv_head * stride_cache_head + dims
+            scale_offset = slot * stride_scale_slot + kv_head * stride_scale_head
+            r = result.to(tl.float32)
+            amax = tl.maximum(tl.max(tl.where(dmask, tl.abs(r), 0.0), axis=0), 1.0e-12)
+            qv = tl.clamp(r * (FP8_MAX_C / amax), -FP8_MAX_C, FP8_MAX_C)
+            tl.store(
+                k_cache_ptr + cache_offset,
+                qv.to(k_cache_ptr.dtype.element_ty),
+                mask=dmask,
+            )
+            tl.store(k_scale_ptr + scale_offset, amax / FP8_MAX_C)
+            vx = tl.load(
+                v_ptr + token * v_token_stride + kv_head * v_head_stride + dims,
+                mask=dmask,
+                other=0.0,
+            ).to(tl.float32)
+            amax = tl.maximum(tl.max(tl.abs(vx), axis=0), 1.0e-12)
+            qv = tl.clamp(vx * (FP8_MAX_C / amax), -FP8_MAX_C, FP8_MAX_C)
+            tl.store(
+                v_cache_ptr + cache_offset,
+                qv.to(v_cache_ptr.dtype.element_ty),
+                mask=dmask,
+            )
+            tl.store(v_scale_ptr + scale_offset, amax / FP8_MAX_C)
+
+
+@triton.jit
+def _qsa_norm_rope_kernel(
+    x_ptr,
+    w_ptr,
+    eps,
+    cos_ptr,
+    sin_ptr,
+    pos_ptr,
+    dst_ptr,
+    slots_ptr,
+    x_row_stride,
+    x_head_stride,
+    pos_axis_stride,
+    pos_token_stride,
+    dst_slot_stride,
+    dst_head_stride,
+    num_rows,
+    num_slots,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    SECTION_H: tl.constexpr,
+    SECTION_W: tl.constexpr,
+    ADD_UNIT_OFFSET: tl.constexpr,
+    STORE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Gemma RMSNorm + partial interleaved mRoPE of one (row, head); the result
+    goes to row ``row`` of a dense output, or (STORE) to cache slot
+    ``slots[row]`` (skipping negative / out-of-range slots)."""
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    if row >= num_rows:
+        return
+    if STORE:
+        slot32 = tl.load(slots_ptr + row)
+        if (slot32 < 0) | (slot32 >= num_slots):
+            return
+        dst = dst_ptr + slot32.to(tl.int64) * dst_slot_stride + head * dst_head_stride
+    else:
+        dst = dst_ptr + (row * HEADS + head) * HEAD_DIM
+    dims = tl.arange(0, BLOCK_D)
+    dmask = dims < HEAD_DIM
+    half = ROTARY_DIM // 2
+    paired = tl.where(dims < half, dims + half, dims - half)
+    src = x_ptr + row * x_row_stride + head * x_head_stride
+    w = tl.load(w_ptr + dims, mask=dmask, other=0.0).to(tl.float32)
+    wp = tl.load(w_ptr + paired, mask=dims < ROTARY_DIM, other=0.0).to(tl.float32)
+    if ADD_UNIT_OFFSET:
+        w = 1.0 + w
+        wp = 1.0 + wp
+    x = tl.load(src + dims, mask=dmask, other=0.0).to(tl.float32)
+    xp = tl.load(src + paired, mask=dims < ROTARY_DIM, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, 0) / HEAD_DIM + eps)
+    # The norm and RoPE round to the input's dtype (as the separate kernels
+    # do); only the final write casts to the destination's.
+    xn = (x * rstd * w).to(x_ptr.dtype.element_ty)
+    yn = (xp * rstd * wp).to(x_ptr.dtype.element_ty)
+    freq = dims % half
+    axis = tl.where((freq % 3 == 1) & (freq < 3 * SECTION_H), 1, 0)
+    axis = tl.where((freq % 3 == 2) & (freq < 3 * SECTION_W), 2, axis)
+    position = tl.load(pos_ptr + axis * pos_axis_stride + row * pos_token_stride)
+    cos = tl.load(cos_ptr + position * half + freq).to(xn.dtype).to(tl.float32)
+    sin = tl.load(sin_ptr + position * half + freq).to(xn.dtype).to(tl.float32)
+    y = yn.to(tl.float32)
+    y = tl.where(dims < half, -y, y)
+    xc = (xn.to(tl.float32) * cos).to(xn.dtype).to(tl.float32)
+    ys = (y * sin).to(xn.dtype).to(tl.float32)
+    result = tl.where(dims < ROTARY_DIM, (xc + ys).to(xn.dtype), xn)
+    tl.store(dst + dims, result.to(dst_ptr.dtype.element_ty), mask=dmask)
+
+
+def qsa_norm_rope(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    rotary_emb,
+    positions: torch.Tensor,
+    cache: torch.Tensor | None = None,
+    slots: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Gemma RMSNorm (``1 + weight``) + interleaved mRoPE of ``x [rows, heads,
+    dim]`` (unit inner stride) in one launch, the arithmetic of
+    `GemmaRMSNorm` + `qsa_apply_mrope`: the dense result, or with ``cache``
+    ``[pages, page, heads, dim]`` and ``slots`` the rows written straight into
+    the cache (as `qsa_store_rows`, skipping negative slots) and None
+    returned."""
+    rows, heads, dim = x.shape
+    store = cache is not None
+    if x.stride(-1) != 1:
+        raise ValueError("x must have a unit inner stride")
+    if store and (slots is None or slots.shape[0] < rows):
+        raise ValueError("a cache store needs a slot for every row")
+    if store:
+        flat = cache.view(
+            cache.shape[0] * cache.shape[1], cache.shape[2], cache.shape[3]
+        )
+        dst = flat
+    else:
+        dst = torch.empty(rows, heads, dim, dtype=x.dtype, device=x.device)
+    if rows == 0:
+        return None if store else dst
+    sections = rotary_emb.mrope_section
+    axis_stride = (
+        positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
+    )
+    _qsa_norm_rope_kernel[(rows, heads)](
+        x,
+        weight,
+        eps,
+        rotary_emb.cos_cache,
+        rotary_emb.sin_cache,
+        positions,
+        dst,
+        slots if store else dst,
+        x.stride(0),
+        x.stride(1),
+        axis_stride,
+        positions.stride(-1),
+        flat.stride(0) if store else 0,
+        flat.stride(1) if store else 0,
+        rows,
+        flat.shape[0] if store else 0,
+        HEADS=heads,
+        HEAD_DIM=dim,
+        ROTARY_DIM=rotary_emb.rotary_dim,
+        SECTION_H=sections[1],
+        SECTION_W=sections[2],
+        ADD_UNIT_OFFSET=True,
+        STORE=store,
+        BLOCK_D=triton.next_power_of_2(dim),
+        # One (row, head) a program, launched as `qsa_apply_mrope` is.
+        num_warps=1,
+        enable_fp_fusion=False,
+    )
+    return None if store else dst
+
+
+def qsa_norm_rope_supported(rotary_emb) -> bool:
+    """Whether `qsa_norm_rope` serves this RoPE: NeoX-style interleaved mRoPE."""
+    return (
+        rotary_emb.is_neox_style
+        and getattr(rotary_emb, "mrope_interleaved", False)
+        and bool(getattr(rotary_emb, "mrope_section", None))
+    )
+
+
+def qsa_gqa_prologue_supported(rotary_emb, k_cache, k_scale, q_norm) -> bool:
+    """Whether `qsa_gqa_prologue_fp8` serves this layer: an FP8 K/V cache
+    with row scales, NeoX-style interleaved mRoPE, and a weighted Q norm."""
+    return (
+        k_scale is not None
+        and _cache_format(k_cache, k_scale) == _FMT_FP8
+        and rotary_emb.is_neox_style
+        and getattr(rotary_emb, "mrope_interleaved", False)
+        and bool(getattr(rotary_emb, "mrope_section", None))
+        and getattr(q_norm, "weight", None) is not None
+    )
+
+
+def qsa_gqa_prologue_fp8(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+    add_unit_offset: bool,
+    rotary_emb,
+    positions: torch.Tensor,
+    slots: torch.Tensor,
+    k_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_cache: torch.Tensor,
+    v_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Normed + rotated Q ``[tokens, q_heads, dim]``; K/V go to the FP8 cache.
+
+    q ``[tokens, q_heads * dim]`` and k ``[tokens, kv_heads * dim]`` with unit
+    inner strides (packed token strides allowed); v ``[tokens, kv_heads, dim]``.
+    """
+    tokens = q.shape[0]
+    kv_heads, dim = v.shape[1], v.shape[2]
+    heads = q.shape[1] // dim
+    out_q = torch.empty(tokens, heads, dim, dtype=q.dtype, device=q.device)
+    if tokens == 0:
+        return out_q
+    flat = k_cache.view(k_cache.shape[0] * k_cache.shape[1], kv_heads, k_cache.shape[3])
+    vflat = v_cache.view(flat.shape)
+    flat_scale = k_scale.view(k_scale.shape[0] * k_scale.shape[1], *k_scale.shape[2:])
+    vflat_scale = v_scale.view(flat_scale.shape)
+    if vflat.stride() != flat.stride() or vflat_scale.stride() != flat_scale.stride():
+        raise ValueError("the K and V caches (and scales) must share a layout")
+    if slots.shape[0] < tokens:
+        raise ValueError("slot mapping is shorter than the tokens")
+    sections = rotary_emb.mrope_section
+    axis_stride = (
+        positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
+    )
+    _qsa_gqa_prologue_fp8_kernel[(tokens, heads + kv_heads)](
+        q,
+        k,
+        v,
+        out_q,
+        q_weight,
+        k_weight,
+        eps,
+        rotary_emb.cos_cache,
+        rotary_emb.sin_cache,
+        positions,
+        slots,
+        flat,
+        flat_scale,
+        vflat,
+        vflat_scale,
+        q.stride(0),
+        k.stride(0),
+        v.stride(0),
+        v.stride(1),
+        axis_stride,
+        positions.stride(-1),
+        flat.stride(0),
+        flat.stride(1),
+        flat_scale.stride(0),
+        flat_scale.stride(1),
+        flat.shape[0],
+        Q_HEADS=heads,
+        K_HEADS=kv_heads,
+        HEAD_DIM=dim,
+        ROTARY_DIM=rotary_emb.rotary_dim,
+        SECTION_H=sections[1],
+        SECTION_W=sections[2],
+        ADD_UNIT_OFFSET=add_unit_offset,
+        FP8_MAX_C=FP8_MAX,
+        BLOCK_D=triton.next_power_of_2(dim),
+        # One (token, head) a program, launched as `qsa_apply_mrope` is.
+        num_warps=1,
+        enable_fp_fusion=False,
+    )
+    return out_q
+
+
 @triton.jit
 def _qsa_store_rows_kernel(
     cache_ptr,

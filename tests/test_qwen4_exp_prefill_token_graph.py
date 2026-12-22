@@ -374,7 +374,12 @@ class _ForwardLayer:
         self.cores.append((query, key, value, hidden_states, positions, rows))
         return torch.ones_like(query)
 
-    def _core_rows(self, query, key, value, hidden_states, positions, rows=None):
+    def _gqa_prologue(self, q, k, value, positions, num_tokens):
+        return None
+
+    def _core_rows(
+        self, query, key, value, hidden_states, positions, rows=None, kv_stored=False
+    ):
         self.direct.append((query, key, value, hidden_states, positions, rows))
         return torch.ones_like(query)
 
