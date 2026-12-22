@@ -2613,8 +2613,9 @@ class BlockManager:
         # `op.supersedes` arrives as the image this store's request resumed
         # from (its parent). Retire the parent's own parent instead: the
         # parent was just resumed from, which is when HBM demotes its
-        # predecessor too. A retired image other requests also resumed from,
-        # or one a load is still bringing back, stays put.
+        # predecessor too -- once the parent is in the tier itself. A retired
+        # image other requests also resumed from, or one a load is still
+        # bringing back, stays put.
         index = self.state_offload
         handed = []
         for op, units in out:
@@ -2624,7 +2625,11 @@ class BlockManager:
                 index.note_parent(int(op.prefix_hash), parent)
                 retire = index.parent_of(parent)
                 if (
-                    retire in (int(op.prefix_hash), parent)
+                    # the parent never reached the tier (its store failed,
+                    # was refused or is still in flight): the grandparent is
+                    # still the tier's fallback for this session
+                    parent not in index.hashes
+                    or retire in (int(op.prefix_hash), parent)
                     or index.is_shared(retire)
                     or index.is_loading(retire)
                 ):

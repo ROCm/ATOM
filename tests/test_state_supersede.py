@@ -295,6 +295,20 @@ class TestTakeStateStoresRetiresTheGrandparent:
         [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
         assert out.supersedes == -1
 
+    def test_a_parent_not_in_the_tier_keeps_the_grandparent(self):
+        # 22's store failed (or was refused, or has not landed): 33's request
+        # resumed 22 from HBM, and 11 stays the tier's fallback.
+        ix = StateOffloadIndex(max_cpu_entries=1000)
+        ix.note_stored(11)
+        ix.note_parent(22, 11)
+        op = StateStoreOperationId(33, 1, supersedes=22)
+        [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
+        assert out.supersedes == -1
+        ix.note_stored(22)  # once 22 is in the tier, 11 goes
+        op = StateStoreOperationId(44, 1, supersedes=22)
+        [(out, _)] = self.manager(ix, [(op, ())]).take_state_stores(4)
+        assert out.supersedes == 11
+
     def test_an_uncapped_index_retires_nothing(self):
         ix = StateOffloadIndex()  # the Mooncake Store's: no cap
         for h in (11, 22):
