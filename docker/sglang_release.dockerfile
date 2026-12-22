@@ -61,6 +61,7 @@ RUN echo "========== [SGLANG-ATOM 2/6] Back up base image Triton ==========" && 
       echo "GPU not detectable during build; fallback AMDGPU_TARGET=${FINAL_AMDGPU_TARGET} from GPU_ARCH=${GPU_ARCH}"; \
     fi && \
     cd /app/sglang/python/sglang/kernels/aot && \
+    sed -i 's/"-std=c++17"/"-std=c++20"/' setup_rocm.py && \
     AMDGPU_TARGET="${FINAL_AMDGPU_TARGET}" "${VENV_PYTHON}" setup_rocm.py install && \
     { "${VENV_PYTHON}" -m pip show sglang-kernel || true; } && \
     echo "========== [SGLANG-ATOM 3/6] Install SGLang dependencies ==========" && \
