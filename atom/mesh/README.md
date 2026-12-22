@@ -408,7 +408,8 @@ Workers are `vllm serve --grpc` with
 
 - The router reads each prefill's DP ranks and engine ids from its Mooncake
   bootstrap `/query` (host of the worker URL, the given bootstrap port, default
-  8998) at startup, as in HTTP mode, and sends both legs at once: prefill
+  8998) at startup, as in HTTP mode, and sends both legs at once (or decode
+  only after prefill finished, with `ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1`): prefill
   `{do_remote_decode, transfer_id}`, one token, not streamed, length-capped;
   decode `{do_remote_prefill, remote_bootstrap_addr, remote_engine_id, transfer_id}`.
 - The prefill leg runs in a task of its own that reads its reply as it comes,

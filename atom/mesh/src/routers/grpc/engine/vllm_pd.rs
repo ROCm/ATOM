@@ -1,5 +1,6 @@
 //! vLLM Mooncake P/D over gRPC: both legs sent at once, as the HTTP path's
-//! `dispatch_vllm_mooncake_internal` sends them.
+//! `dispatch_vllm_mooncake_internal` sends them, or decode after prefill
+//! (`ATOMESH_VLLM_PD_PULL_AFTER_PREFILL`, below).
 //!
 //! - The pair context (engine id, bootstrap address, transfer id) is the HTTP
 //!   path's own: `VllmAdapter::prepare_pair` over the prefill info read from
@@ -35,7 +36,9 @@
 //!   request fails, rather than waiting for KV indefinitely.
 //! - `ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1` (off by default): decode is sent
 //!   only once prefill finished, so it reserves no KV for a prompt still
-//!   queued or prefilling; a prefill that fails never sends decode.
+//!   queued or prefilling; a prefill that fails never sends decode, and a
+//!   client that goes away before decode was sent aborts prefill: no decode
+//!   will pull its KV.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -198,6 +201,9 @@ struct PrefillTask {
     stop: Option<oneshot::Sender<()>>,
     /// The leg ended by the length cap: nothing is left to watch.
     finished: bool,
+    /// Dropped before it finished, the leg is aborted rather than released:
+    /// decode was not sent, so nothing pulls its KV (pull-after-prefill).
+    abort_on_drop: bool,
 }
 
 impl PrefillTask {
@@ -236,6 +242,7 @@ impl PrefillTask {
             outcome,
             stop: Some(stop),
             finished: false,
+            abort_on_drop: false,
         }
     }
 
@@ -255,6 +262,16 @@ impl PrefillTask {
     fn release(mut self) {
         if let Some(stop) = self.stop.take() {
             if !self.finished && abort_released_prefill() {
+                let _ = stop.send(());
+            }
+        }
+    }
+}
+
+impl Drop for PrefillTask {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            if self.abort_on_drop && !self.finished {
                 let _ = stop.send(());
             }
         }
@@ -386,6 +403,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
         payload.request_id.clone(),
     );
     if adapter.pull_after_prefill {
+        prefill_task.abort_on_drop = true;
         // Decode reserves KV for the whole prompt once it has the request.
         if let Err(error) = std::future::poll_fn(|cx| prefill_task.poll_outcome(cx)).await {
             warn!(

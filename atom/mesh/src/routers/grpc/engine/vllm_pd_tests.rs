@@ -1139,6 +1139,26 @@ async fn pull_after_prefill_sends_decode_only_once_prefill_finished() {
     }
 }
 
+/// A client that goes away while prefill runs aborts it: decode was never sent,
+/// so nothing will pull its KV.
+#[tokio::test]
+async fn pull_after_prefill_aborts_prefill_when_the_client_leaves_before_decode() {
+    let p = spawn_mock(Behavior::Hang).await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_pulling_after_prefill(std::slice::from_ref(&pw)).await;
+    let plan = pair(&pw, &dw);
+    let run = tokio::spawn(async move {
+        let _ = dispatch(&engine, &plan, &mut payload(true)).await;
+    });
+    wait_until(|| p.request_count() == 1).await;
+    run.abort();
+    assert!(p.aborted("req-1").await, "prefill must be aborted");
+    wait_until(|| pw.load() == 0).await;
+    assert_eq!(d.request_count(), 0);
+}
+
 #[tokio::test]
 async fn pull_after_prefill_never_sends_decode_after_prefill_failed() {
     let p = spawn_mock(Behavior::PrefillStatus { delay_ms: 20 }).await;

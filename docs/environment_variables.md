@@ -840,6 +840,7 @@ Read by the atomesh router (`atom/mesh`, `routers/grpc/engine/vllm_engine.rs` an
 |----------|------|---------|-------------|
 | **ATOMESH_VLLM_GRPC_CONNECTIONS** | int | 4 | HTTP/2 connections the router opens to each vLLM gRPC worker; calls go to them in turn, so a connection that goes away fails only its share of the calls in flight. 1..=64; other values warn and use 4. |
 | **ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS** | int | 0 (off) | When set, a pair whose decode has not answered this many seconds after its prefill finished is aborted on decode and fails, instead of waiting for KV indefinitely. |
+| **ATOMESH_VLLM_PD_PULL_AFTER_PREFILL** | bool | 0 | `1` sends a pair's decode leg only once its prefill finished, so decode reserves no KV for a prompt still queued or prefilling; a prefill that fails never sends decode, and a client that goes away before decode was sent aborts the prefill. Applies to the gRPC and HTTP vLLM Mooncake pairs. |
 | **ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL** | bool | 0 | `1` aborts a prefill leg the pair no longer needs (decode failed, or the client went away). By default such a prefill finishes its one token: aborting one whose KV decode is already pulling leaves a vLLM Mooncake producer's pull waiting until `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`. |
 
 ## Mooncake PD MLA landing
