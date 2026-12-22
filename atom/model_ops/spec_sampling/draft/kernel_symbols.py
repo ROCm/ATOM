@@ -68,14 +68,17 @@ def q_sample_symbol(
     )
 
 
-def across_ranks_symbol(int64_out: bool, keys_per_thread: int, tp_size: int) -> str:
+def across_ranks_symbol(
+    int64_out: bool, keys_per_thread: int, tp_size: int, replicated: int = 0
+) -> str:
     """`markov_sample_across_ranks`' build: ``int64_out`` int64 output ids,
     ``keys_per_thread`` the keys a thread of a rank's plane row, ``tp_size``
     the TP ranks it hands off over (the key ``tp``,
-    `build_key.parallel_tag`'s)."""
-    return kernel_symbol(
-        "markov_sample_across_ranks",
-        int64_out=int64_out,
-        keys_per_thread=keys_per_thread,
-        tp=tp_size,
-    )
+    `build_key.parallel_tag`'s). ``replicated``: a replicated build's most
+    tokens a launch, always `REPLICATED_MAX_TOKENS` (every rank samples
+    every token of a batch of at most that many; the key names the build
+    replicated); 0: the owner build, whose symbol has no such key."""
+    keys = {"int64_out": int64_out, "keys_per_thread": keys_per_thread}
+    if replicated:
+        keys["replicated"] = replicated
+    return kernel_symbol("markov_sample_across_ranks", **keys, tp=tp_size)
