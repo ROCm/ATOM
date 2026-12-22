@@ -240,16 +240,20 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                             self._save_fence_failure_logged = True
                         self._record_save_failure(req, source_quiescent=True)
                         continue
-                self._track_job(
-                    req.req_id,
-                    self._save_executor.submit(
-                        self._guard,
-                        "save",
-                        self._do_save_req,
-                        req,
-                        producer_event=save_ready_event,
-                    ),
-                )
+                self._submit_save(req, save_ready_event)
+
+    def _submit_save(self, req: LMCacheReqMeta, producer_event) -> None:
+        """Hand one save to the save thread, behind this step's producer fence."""
+        self._track_job(
+            req.req_id,
+            self._save_executor.submit(
+                self._guard,
+                "save",
+                self._do_save_req,
+                req,
+                producer_event=producer_event,
+            ),
+        )
 
     def _unpin_unloaded_lookup(self, lookup_id) -> None:
         """Release the pins of a lookup this step does not load, on the

@@ -32,6 +32,15 @@ Completion protocol, per worker and operation:
 * A chunk the store already holds when a save reaches its window is neither
   read nor put: it is source-safe at once and counts as stored, so a save
   whose every chunk was held ends in a success like any other.
+* With ``ATOM_STORE_SAVE_BEHIND_FORWARD``, where the codec packs Store slots
+  in place, every save is packed on the forward's stream when its metadata
+  arrives, behind the forward that computed it and ahead of the next, a window
+  at a time, each one run of slots taken without waiting (``_pack_pieces``).
+  A window with no slot free waits, and every save behind it, for the forward
+  thread's next metadata or KV poll, still behind that forward. The put thread
+  waits for each pack alone, reports its chunks source-safe and puts what the
+  store lacks; the last one reports the save's one terminal. Otherwise saves
+  take the save thread.
 * A load ends in exactly one of done or failed, all-or-nothing.
 * Where PP stages push (``stages_push_load_terminals``), load terminals and
   save reports go to the PP head's kv_status socket as they land, or to this
@@ -59,9 +68,11 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -115,6 +126,22 @@ _WARNING_INTERVAL_S = 30.0
 # A save stops reading its source blocks this long (at most) before the
 # scheduler may reclaim them; see `_source_read_deadline`.
 _MAX_SOURCE_READ_MARGIN_S = 60.0
+# One save's `[OFFLOAD-SAVE-PROF]` line (OFFLOAD_PROFILE=1), whichever path it
+# took. `path=save_thread`: `windows` looked up, `segments` packed and put
+# (`in_place_segments` in place), `pack_ms` the host-fenced packs, `total_ms`
+# from the save thread's start. `path=behind_forward`: `pieces` (as `windows`
+# and `segments`) packed on the forward's stream; `pack_ms` the put thread's
+# wait for them, `pack_gpu_ms` their GPU time, `slot_wait_ms` how long the
+# last one waited for slots, `store_ms` the put thread's time on the save.
+# `wall_ms` runs from the save's hand-over (`start_load_kv`) to its terminal.
+_SAVE_PROFILE_LINE = (
+    "[OFFLOAD-SAVE-PROF] rank=%s req=%s toks=%d skip=%d chunks=%d "
+    "held_chunks=%d put_chunks=%d windows=%d segments=%d "
+    "in_place_segments=%d put_bytes=%d producer_fenced=%d "
+    "exists_ms=%.2f pack_ms=%.2f put_ms=%.2f store_ms=%.2f "
+    "total_ms=%.2f status=%s path=%s pieces=%d pack_gpu_ms=%.2f "
+    "slot_wait_ms=%.2f wall_ms=%.2f"
+)
 
 
 def _staging_buffer_bound() -> int:
@@ -180,6 +207,70 @@ def page_copy_variants(
     elif in_place and strided:
         variants.append(("pool", blocks_per_chunk, slot_stride))
     return variants
+
+
+@dataclass
+class _Piece:
+    """Chunks of a save packed in place behind a forward, on their way to a put."""
+
+    chunks: range
+    # One run of slots: the pack is one launch.
+    slots: list[Slot]
+    # Events around the pack, kept with the uploaded block ids it reads
+    # (``owner``) until it ran, so none is destroyed on the forward's thread.
+    start: Any = None
+    done: Any = None
+    owner: Any = None
+    error: BaseException | None = None
+
+
+class _SaveInPieces:
+    """A save packed behind the forwards a window at a time (`_pack_pieces`).
+
+    The forward's thread packs its pieces, highest first, as slots allow; the
+    put thread puts each once its pack ran, and the job of the last one
+    reports the save's one terminal.
+    """
+
+    def __init__(self, req: LMCacheReqMeta, fence: Any, chunks: range) -> None:
+        self.req = req
+        # The step's producer fence, dropped by the last job, on the put thread.
+        self.fence = fence
+        self.chunks = chunks
+        # Chunks not packed yet, the lowest of the save's.
+        self.remaining = chunks
+        # Chunks never read: source-safe at a quiescent failure.
+        self.unread: list[range] = []
+        self.failure: tuple[str, str] | None = None
+        # False once a GPU read of the save may still run.
+        self.quiescent = True
+        self.submitted_at = time.perf_counter()
+        # When its last piece was enqueued: past `submitted_at` when it
+        # waited for slots.
+        self.packed_at = self.submitted_at
+        self.pieces = self.held_chunks = self.put_chunks = self.put_bytes = 0
+        self.pack_ms = self.wait_ms = self.put_ms = self.exists_ms = 0.0
+        self.busy_s = 0.0
+        self._lock = threading.Lock()
+
+    def fail(self, kind: str, detail: str) -> None:
+        """Record why the save fails; the first reason stands."""
+        with self._lock:
+            if self.failure is None:
+                self.failure = (kind, detail)
+
+    def leave_unread(self, chunks: range) -> None:
+        with self._lock:
+            if chunks:
+                self.unread.append(chunks)
+
+
+def _gpu_ms(start: Any, done: Any) -> float:
+    """Milliseconds the stream spent between two of its completed events."""
+    try:
+        return float(start.elapsed_time(done))
+    except Exception:  # noqa: BLE001  # a profile figure only
+        return 0.0
 
 
 def _head_first_windows(start: int, end: int, size: int) -> list[range]:
@@ -277,6 +368,17 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._source_read_window_s = timeout - min(
             _MAX_SOURCE_READ_MARGIN_S, timeout / 5
         )
+        # ATOM_STORE_SAVE_BEHIND_FORWARD: saves pack behind their forward on
+        # the forward's thread (`_packs_behind_forward`), and a put thread puts
+        # them; its thread starts at the first save it gets.
+        self._behind_forward = envs.ATOM_STORE_SAVE_BEHIND_FORWARD
+        self._put_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="offload-put"
+        )
+        # Saves with pieces left to pack, oldest first; the forward's thread
+        # packs them as slots free up (`_pack_waiting`).
+        self._waiting_saves: deque[_SaveInPieces] = deque()
+        self._waiting_saves_lock = threading.Lock()
 
     # -- the backend ------------------------------------------------------
     @classmethod
@@ -438,8 +540,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             for executor in (self._save_executor, self._load_executor):
                 executor.shutdown(wait=False)
             drained = self._sender.close()
+        # Saves still waiting for slots read nothing more; the put thread then
+        # settles every piece packed and reports each save's terminal.
+        self._end_waiting_saves(
+            lambda _save: True, "closed", "the worker closed before it was packed"
+        )
+        self._put_executor.shutdown(wait=True)
         super().close()
-        # The save and load threads are joined: no report is on its way out.
+        # The put, save and load threads are joined: no report is on its way out.
         pusher, self._terminal_pusher = self._terminal_pusher, None
         if pusher is not None:
             pusher.close()
@@ -559,7 +667,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             "%s worker rank=%d world=%d: namespace=%s %s "
             "bytes_per_block=%d chunk=%d chunk_bytes=%d "
             "pool=%s save_slots=%d load_slots=%d gpu_staging_buffer_bytes=%d "
-            "save=%s load=%s save_workers=%d load_workers=%d",
+            "save=%s load=%s save_workers=%d load_workers=%d save_path=%s "
+            "strided_pack=%s save_window=%d",
             self.LABEL,
             rank,
             world,
@@ -576,6 +685,28 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._do_load,
             self.save_workers,
             self.load_workers,
+            "behind_forward" if self._packs_behind_forward() else "save_thread",
+            self._strided_pack(),
+            pool.window("save", self.save_workers),
+        )
+        if self._behind_forward and not self._packs_behind_forward():
+            logger.warning(
+                "%s: ATOM_STORE_SAVE_BEHIND_FORWARD is on, but saves take the save "
+                "thread: %s",
+                self.LABEL,
+                self._why_not_behind_forward(pool),
+            )
+
+    def _why_not_behind_forward(self, pool: TransferSlotPool) -> str:
+        """Why `_packs_behind_forward` says no, for the registration log."""
+        if self._sender is not None:
+            return "the save pipeline (ATOM_STORE_SAVE_BATCH_CHUNKS) is on"
+        if not self._in_place:
+            return "the codec has no fused in-place copy here"
+        return (
+            f"a {pool.chunk_bytes}-byte chunk leaves its {pool.slot_stride}-byte "
+            "slot padded, and padded slots pack in place only with "
+            "ATOM_STORE_STRIDED_PACK=1 on a codec that can"
         )
 
     def _warm_copies(self, pool: TransferSlotPool, gpu_connector: Any) -> None:
@@ -657,6 +788,175 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         f"req={req.req_id}",
                     )
         super().start_load_kv(metadata)
+
+    def _submit_save(self, req: LMCacheReqMeta, producer_event: Any) -> None:
+        """Pack the save behind this step's forward where saves are packed there
+        (`_packs_behind_forward`), else hand it to the save thread."""
+        req._kv_store_submitted_at = time.perf_counter()
+        if not self._packs_behind_forward():
+            super()._submit_save(req, producer_event)
+            return
+        end = len(req.chunk_hashes or b"") // DIGEST_BYTES
+        start = int(req.save_spec.skip_leading_tokens) // self.chunk_size
+        if start >= end:
+            self._record_store_terminal(req, True)
+            return
+        with self._waiting_saves_lock:
+            self._waiting_saves.append(
+                _SaveInPieces(req, producer_event, range(start, end))
+            )
+            self._pack_waiting_locked()
+
+    def _packs_behind_forward(self) -> bool:
+        """Whether saves are packed in place behind their forward: asked for
+        (ATOM_STORE_SAVE_BEHIND_FORWARD), without the save pipeline, and the
+        codec packs a run of Store slots in place (padded ones with
+        `_strided_pack`)."""
+        pool = self._pool
+        if (
+            not self._behind_forward
+            or self._sender is not None
+            or not self._in_place
+            or pool is None
+        ):
+            return False
+        return pool.slot_stride == pool.chunk_bytes or self._strided_pack()
+
+    def _pack_waiting(self) -> None:
+        """Pack what waiting saves can now; on the forward's thread."""
+        if self._waiting_saves:
+            with self._waiting_saves_lock:
+                self._pack_waiting_locked()
+
+    def _pack_waiting_locked(self) -> None:
+        """Pack the waiting saves' pieces in order while slots are free: one
+        left short keeps its place, and every save behind it waits."""
+        waiting = self._waiting_saves
+        while waiting and self._pack_pieces(waiting[0]):
+            waiting.popleft()
+
+    def _pack_pieces(self, save: _SaveInPieces) -> bool:
+        """Pack ``save``'s pieces on the forward's stream while slots are free,
+        the highest first; whether none is left to pack.
+
+        Called on the thread that enqueues the forwards, after the forward that
+        computed the save's chunks: each pack waits for the forwards enqueued
+        so far, not for later ones. A piece is at most a window and one run of
+        slots, taken without waiting, packed in one launch. Past the source
+        read deadline, or once the save failed, the rest is not read.
+        """
+        pool = self._pool
+        deadline = self._source_read_deadline(save.req)
+        while save.remaining:
+            slots = None
+            if deadline is not None and time.monotonic() >= deadline:
+                save.fail(
+                    "source_read_deadline",
+                    f"queued past {self._source_read_window_s:.0f}s, after which "
+                    "the scheduler may reclaim the source blocks",
+                )
+            if save.failure is None:
+                window = pool.window("save", self.save_workers)
+                try:
+                    slots = pool.acquire_run("save", min(len(save.remaining), window))
+                except SlotPoolExhausted as exc:
+                    save.fail("pool_exhausted", str(exc))
+            if save.failure is not None:
+                self._leave_unpacked(save)
+                return True
+            if slots is None:
+                return False
+            remaining = save.remaining
+            piece = _Piece(range(remaining.stop - len(slots), remaining.stop), slots)
+            save.remaining = range(remaining.start, piece.chunks.start)
+            save.pieces += 1
+            save.packed_at = time.perf_counter()
+            self._enqueue_pack(save, piece)
+            if piece.error is not None:
+                save.fail("pack_failed", repr(piece.error))
+                save.leave_unread(save.remaining)
+                save.remaining = range(save.remaining.start, save.remaining.start)
+            self._submit_piece(save, piece, last=not save.remaining)
+        return True
+
+    def _enqueue_pack(self, save: _SaveInPieces, piece: _Piece) -> None:
+        """Enqueue ``piece``'s pack on the forward's stream, behind the step's
+        producer fence, between two events; an exception is the put thread's."""
+        pool = self._pool
+        run, stride = pool.contiguous_view(piece.slots), None
+        if run is None:
+            run, stride = pool.strided_view(piece.slots), pool.slot_stride
+        self._pin_in_place_stream()
+        try:
+            if run is None:
+                raise RuntimeError(f"{len(piece.slots)} save slots are not one run")
+            stream = self._in_place_stream()
+            stream.wait_event(save.fence)
+            piece.start = self._record_done(stream)
+            piece.done, piece.owner = self._copy_in_place(
+                run,
+                piece.chunks,
+                save.req.block_ids,
+                pack=True,
+                chunk_stride_bytes=stride,
+                fence=False,
+            )
+        except Exception as exc:  # noqa: BLE001  # settled on the put thread
+            piece.error = exc
+
+    def _leave_unpacked(self, save: _SaveInPieces) -> None:
+        """Read nothing more of ``save``: its terminal follows the pieces packed."""
+        save.leave_unread(save.remaining)
+        save.remaining = range(save.remaining.start, save.remaining.start)
+        self._submit_piece(save, None, last=True)
+
+    def _submit_piece(
+        self, save: _SaveInPieces, piece: _Piece | None, *, last: bool
+    ) -> None:
+        """Queue ``piece``'s put, after every earlier one of the put thread."""
+        self._track_job(
+            save.req.req_id,
+            self._put_executor.submit(
+                self._guard,
+                "save",
+                self._put_piece,
+                save.req,
+                save=save,
+                piece=piece,
+                last=last,
+            ),
+        )
+
+    def _end_waiting_saves(
+        self, ends: Callable[[_SaveInPieces], bool], kind: str, detail: str
+    ) -> None:
+        """Leave unread the rest of the waiting saves ``ends`` picks."""
+        with self._waiting_saves_lock:
+            kept: deque[_SaveInPieces] = deque()
+            for save in self._waiting_saves:
+                if ends(save):
+                    save.fail(kind, detail)
+                    self._leave_unpacked(save)
+                else:
+                    kept.append(save)
+            self._waiting_saves = kept
+
+    def wait_for_requests(self, req_ids) -> None:
+        # A waiting save of these requests would read blocks about to be
+        # handed on: it reads nothing more, then its jobs are waited for.
+        wanted = {str(req_id) for req_id in req_ids or ()}
+        self._end_waiting_saves(
+            lambda save: str(save.req.req_id) in wanted,
+            "preempted",
+            "its request was preempted before it was packed",
+        )
+        super().wait_for_requests(req_ids)
+
+    def get_finished(self):
+        # On the step's thread, which also enqueues the forwards: pack what
+        # waited for slots, still behind the forwards that computed it.
+        self._pack_waiting()
+        return super().get_finished()
 
     def _dispatch_time(
         self,
@@ -765,26 +1065,35 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """
         for window in windows:
             keys = self._window_keys(req, window)
-            t0 = time.perf_counter()
-            try:
-                held = [answer == 1 for answer in client.exists(keys)]
-            except Exception as exc:  # noqa: BLE001  # the window is put whole
-                self._warn_rate_limited(
-                    "save:exists_failed",
-                    "%s: a save's lookup failed (%r), req=%s; its "
-                    "chunks are put without one",
-                    self.LABEL,
-                    exc,
-                    req.req_id,
-                )
-                held = [False] * len(window)
-            lookup_ms = (time.perf_counter() - t0) * 1000
-            with self._stats_lock:
-                self._save_counts["lookups"] += 1
+            held, lookup_ms = self._held_chunks(client, req, keys)
             for run, run_held in _held_runs(window, held):
                 offset = run.start - window.start
                 yield run, run_held, keys[offset : offset + len(run)], lookup_ms
                 lookup_ms = None
+
+    def _held_chunks(
+        self, client: KVStoreClient, req: LMCacheReqMeta, keys: list[str]
+    ) -> tuple[list[bool], float]:
+        """Per key whether the store holds it, and the lookup's milliseconds.
+
+        A lookup that fails holds nothing: every chunk is put.
+        """
+        t0 = time.perf_counter()
+        try:
+            held = [answer == 1 for answer in client.exists(keys)]
+        except Exception as exc:  # noqa: BLE001  # the window is put whole
+            self._warn_rate_limited(
+                "save:exists_failed",
+                "%s: a save's lookup failed (%r), req=%s; its "
+                "chunks are put without one",
+                self.LABEL,
+                exc,
+                req.req_id,
+            )
+            held = [False] * len(keys)
+        with self._stats_lock:
+            self._save_counts["lookups"] += 1
+        return held, (time.perf_counter() - t0) * 1000
 
     def _do_save_pipelined(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
         """`_do_save_req` with the sender: on a failure, drain its native work first."""
@@ -970,12 +1279,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 req.req_id,
             )
         if self._profile_enabled():
+            now = time.perf_counter()
+            submitted = getattr(req, "_kv_store_submitted_at", None)
             logger.info(
-                "[OFFLOAD-SAVE-PROF] rank=%s req=%s toks=%d skip=%d chunks=%d "
-                "held_chunks=%d put_chunks=%d windows=%d segments=%d "
-                "in_place_segments=%d put_bytes=%d producer_fenced=%d "
-                "exists_ms=%.2f pack_ms=%.2f put_ms=%.2f store_ms=%.2f "
-                "total_ms=%.2f status=%s",
+                _SAVE_PROFILE_LINE,
                 self._rank,
                 req.req_id,
                 end * chunk,
@@ -992,8 +1299,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 pack_ms,
                 put_ms,
                 store_ms,
-                (time.perf_counter() - t_total0) * 1000,
+                (now - t_total0) * 1000,
                 failure or "ok",
+                "save_thread",
+                0,
+                0.0,
+                0.0,
+                (now - (t_total0 if submitted is None else submitted)) * 1000,
             )
         self._maybe_log_store_stats()
         # The terminal goes last: anything raising before it leaves one report
@@ -1003,6 +1315,174 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._record_store_terminal(req, True)
         else:
             self._abort_save(req, range(start, read_from))
+
+    # -- the put thread: saves packed behind their forward ---------------
+    def _put_piece(
+        self,
+        req: LMCacheReqMeta,
+        *,
+        save: _SaveInPieces,
+        piece: _Piece | None,
+        last: bool,
+    ) -> None:
+        """The put thread's half of a save packed behind its forwards.
+
+        Waits for ``piece``'s pack alone, reports its chunks source-safe, asks
+        the store which it holds and puts the rest. The job of the save's last
+        piece, or of the rest left unread (no ``piece``), reports its terminal.
+        """
+        if piece is not None:
+            try:
+                self._settle_piece(save, piece)
+            except Exception as exc:  # the last job reports it
+                logger.exception("%s: a save's put raised", self.LABEL)
+                save.quiescent = False
+                save.fail("put_thread_raised", repr(exc))
+        if last:
+            self._end_pieces(save)
+
+    def _wait_for_pack(self, done: Any) -> None:
+        """Wait on the host until the event behind a pack completed."""
+        done.synchronize()
+
+    def _settle_piece(self, save: _SaveInPieces, piece: _Piece) -> None:
+        """Wait for ``piece``'s pack, put what the store lacks, return its slots."""
+        pool, client, _gpu_connector = self._registered()
+        req, chunks, slots = save.req, piece.chunks, piece.slots
+        if piece.error is not None:
+            # Unread only once a device fence proves nothing it queued runs.
+            try:
+                _synchronize(pool.device)
+            except Exception:  # nothing proves the source idle
+                logger.exception(
+                    "%s: device synchronize failed after a save's pack failed",
+                    self.LABEL,
+                )
+                pool.quarantine(
+                    slots, reason="a pack failed and the device did not fence"
+                )
+                save.quiescent = False
+                return
+            pool.release(slots)
+            save.leave_unread(chunks)
+            return
+        t_wait0 = time.perf_counter()
+        try:
+            self._wait_for_pack(piece.done)
+        except Exception:  # its slots and source stay claimed
+            logger.exception("%s: a save's pack did not fence", self.LABEL)
+            self._release_once_device_idle(pool, slots)
+            save.quiescent = False
+            save.fail("pack_unfenced", "its pack's event could not be waited on")
+            return
+        packed_at = time.perf_counter()
+        save.wait_ms += (packed_at - t_wait0) * 1000
+        save.pack_ms += _gpu_ms(piece.start, piece.done)
+        # Neither the source nor, but for the puts below, the slots are read.
+        self._chunks_source_safe(req.save_operation, reversed(chunks))
+        runs: deque = deque([(chunks, True)])  # released unput if the save failed
+        try:
+            if save.failure is not None:
+                return
+            keys = self._window_keys(req, chunks)
+            held, lookup_ms = self._held_chunks(client, req, keys)
+            save.exists_ms += lookup_ms
+            runs = deque(_held_runs(chunks, held))
+            while runs:
+                run, run_held = runs.popleft()
+                offset = run.start - chunks.start
+                run_slots = slots[offset : offset + len(run)]
+                if run_held:
+                    pool.release(run_slots)
+                    save.held_chunks += len(run)
+                    continue
+                t_put0 = time.perf_counter()
+                try:
+                    answer = self._put_chunks(
+                        client, req, run, keys[offset : offset + len(run)], run_slots
+                    )
+                except CallRefused as exc:
+                    pool.release(run_slots)
+                    save.fail("put_refused", str(exc))
+                    break
+                except Exception as exc:  # noqa: BLE001  # reported below
+                    pool.quarantine(run_slots, reason="a put raised")
+                    self._distrust_store(f"a put raised {exc!r}")
+                    save.fail("put_raised", repr(exc))
+                    break
+                save.put_ms += (time.perf_counter() - t_put0) * 1000
+                save.put_chunks += len(run_slots)
+                problem = self._settle_put(pool, run_slots, answer)
+                if problem is not None:
+                    save.fail("put_failed", problem)
+                    break
+                save.put_bytes += self._chunk_bytes * len(run_slots)
+        finally:
+            # Runs never reached: their pack ran and nothing else touches them.
+            for run, _held in runs:
+                offset = run.start - chunks.start
+                pool.release(slots[offset : offset + len(run)])
+            save.busy_s += time.perf_counter() - packed_at
+
+    def _end_pieces(self, save: _SaveInPieces) -> None:
+        """The save's one terminal, once each piece was put or left unread."""
+        req = save.req
+        save.fence = None
+        with self._stats_lock:
+            self._save_counts["put_chunks"] += save.put_chunks
+            self._save_counts["held_chunks"] += save.held_chunks
+        failure = save.failure
+        if failure is not None:
+            self._warn_rate_limited(
+                f"save:{failure[0]}",
+                "%s: a save failed (%s: %s), req=%s; its "
+                "remaining chunks are not stored",
+                self.LABEL,
+                failure[0],
+                failure[1],
+                req.req_id,
+            )
+        if self._profile_enabled():
+            now = time.perf_counter()
+            chunk = self.chunk_size
+            logger.info(
+                _SAVE_PROFILE_LINE,
+                self._rank,
+                req.req_id,
+                save.chunks.stop * chunk,
+                save.chunks.start * chunk,
+                len(save.chunks),
+                save.held_chunks,
+                save.put_chunks,
+                save.pieces,
+                save.pieces,
+                save.pieces,
+                save.put_bytes,
+                int(save.pieces > 0),
+                save.exists_ms,
+                save.wait_ms,
+                save.put_ms,
+                save.busy_s * 1000 + save.wait_ms,
+                (now - save.submitted_at) * 1000,
+                "ok" if failure is None else failure[0],
+                "behind_forward",
+                save.pieces,
+                save.pack_ms,
+                (save.packed_at - save.submitted_at) * 1000,
+                (now - save.submitted_at) * 1000,
+            )
+        self._maybe_log_store_stats()
+        # Last, for the reason `_do_save_req` gives.
+        if failure is None:
+            self._record_store_terminal(req, True)
+        elif not save.quiescent:
+            self._record_save_failure(req, source_quiescent=False)
+        else:
+            # One report: the unread chunks, the failure and its quiescent claim.
+            with self._batched_save_reports():
+                for unread in save.unread:
+                    self._chunks_source_safe(req.save_operation, unread)
+                self._record_save_failure(req, source_quiescent=True)
 
     def _abort_save(self, req: LMCacheReqMeta, unread: range) -> None:
         """End a save whose GPU reads have all finished, as a failure.
@@ -1061,18 +1541,23 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             tls.batch = None
             finished_saving, completions = batch
             if finished_saving or completions:
-                self._file_save_reports(
-                    finished_saving=finished_saving, completions=completions
-                )
+                self._send_save_reports(finished_saving, completions)
 
     def _file_save_reports(self, *, finished_saving=(), completions=()) -> None:
         """Save reports: pushed to the PP head when a pusher is open and takes
-        them, else kept for this stage's next KV poll (`get_finished`)."""
+        them, else kept for this stage's next KV poll (`get_finished`); inside
+        `_batched_save_reports`, with the rest of the batch."""
         batch = getattr(self._report_tls, "batch", None)
         if batch is not None:
             batch[0].extend(finished_saving)
             batch[1].extend(completions)
             return
+        self._send_save_reports(finished_saving, completions)
+
+    def _send_save_reports(
+        self, finished_saving: Iterable[Any], completions: Iterable[Any]
+    ) -> None:
+        """One report on its way: to the PP head, or to this stage's poll."""
         finished_saving, completions = set(finished_saving), set(completions)
         pusher = self._terminal_pusher if self._push_save_reports else None
         if pusher is not None and self._push(
@@ -1310,12 +1795,16 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         pack: bool,
         producer_event: Any = None,
         chunk_stride_bytes: int | None = None,
-    ) -> None:
+        fence: bool = True,
+    ) -> Any:
         """Pack ``window``'s KV blocks into ``run``, or unpack it into them.
         With ``chunk_stride_bytes``, ``run`` holds padded Store slots and is
         packed or unpacked in place; each slot's padding is skipped.
 
-        Returns once the copy is done. A pack is ordered after
+        Returns once the copy is done (None). Without ``fence`` it returns as
+        soon as the copy is queued, with ``(event, owner)``: the event marks
+        its end on the stream, and ``owner`` (the uploaded block ids) must be
+        kept until the event has completed. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
         the KV finish first.
         """
@@ -1361,7 +1850,17 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             codec.chunk_major_device_buffer_to_gpu_prepared(
                 run, owner, 0, stream=stream
             )
-        atom_lmcache_staging.fence_submitted_work(stream)
+        if fence:
+            atom_lmcache_staging.fence_submitted_work(stream)
+            return None
+        return self._record_done(stream), owner
+
+    @staticmethod
+    def _record_done(stream: Any) -> Any:
+        """An event at the current end of ``stream``, timed (`_gpu_ms`)."""
+        done = torch.cuda.Event(blocking=False, enable_timing=True)
+        done.record(stream)
+        return done
 
     # -- distrust -----------------------------------------------------------
     def _refuse_loads(self, why: str) -> bool:

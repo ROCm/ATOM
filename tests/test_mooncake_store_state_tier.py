@@ -24,13 +24,18 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     CHUNK_BYTES,
     MASTER,
     METADATA,
+    PAGE_CHUNK_BYTES,
     SLOT,
     FakeGPUConnector,
+    FakeInPlaceCodec,
+    FakeStream,
     _completed_match,
     _config,
     _extra,
     _key,
     _load_req,
+    _page_pattern,
+    _save_req,
     _seq,
     aiter_arch,
     cluster,
@@ -1180,3 +1185,80 @@ def test_a_segment_gather_is_built_on_the_stream_that_reads_it(monkeypatch):
     transfer.pack_segments([1, 2], sizes, None)
     transfer.pack_segments([3, 4], sizes, None)  # cached: built once
     assert events == [("enter", "pack"), ("prepare",), ("exit", "pack")]
+
+
+# --- KV saves packed behind their forward on the state tier's worker ----------
+
+
+class _RanEvent:
+    """An event the fake stream has already run."""
+
+    def synchronize(self):
+        pass
+
+    def elapsed_time(self, _end):
+        return 0.0
+
+
+def test_the_state_tier_worker_packs_kv_saves_behind_the_forward(
+    cluster, k3_worker, monkeypatch
+):
+    """M3.1-Flash's Store worker is the state tier's: its KV saves pack at their
+    metadata (`start_load_kv` through the tier's), the put thread pushes one
+    terminal and no source-safe group (no early release), and a save short of
+    slots is packed at the next KV poll, through the tier's `get_finished`."""
+    from atom.kv_transfer.offload.dense import connector as dense_connector_mod
+
+    monkeypatch.setenv("ATOM_STORE_SAVE_BEHIND_FORWARD", "1")
+    worker, _backend, _store = k3_worker()
+    assert not worker._early_release
+    stream = FakeStream()
+    codec = FakeInPlaceCodec()
+    worker._codec = codec
+    worker._gpu_connector = FakeGPUConnector(worker._source_group_safe)
+    worker._pool = pool = TransferSlotPool(
+        device="cpu",
+        chunk_bytes=PAGE_CHUNK_BYTES,
+        save_bytes=16 * PAGE_CHUNK_BYTES,
+        load_bytes=PAGE_CHUNK_BYTES,
+        client=worker._client,
+    )
+    worker._rank, worker._world = 0, 1
+    worker._chunk_bytes = PAGE_CHUNK_BYTES
+    worker._in_place = True
+    worker._terminal_pusher = pusher = _Pusher()
+    monkeypatch.setattr(worker, "_in_place_stream", lambda: stream)
+    monkeypatch.setattr(worker, "_record_done", lambda _stream: _RanEvent())
+    monkeypatch.setattr(dense_connector_mod, "record_save_fence", _RanEvent)
+    # The put thread waits for the test, as for a pack still on the stream.
+    packed = threading.Event()
+    monkeypatch.setattr(worker, "_wait_for_pack", lambda _done: packed.wait(30))
+    assert worker._packs_behind_forward()
+
+    taken = pool.acquire("save", 14)  # two free: a piece of two now, four later
+    request = _save_req("r9", 6 * CHUNK)
+    metadata = LMCacheOffloadMetadata()
+    metadata.add_request(request)
+    worker.start_load_kv(metadata)
+    packs = [call for call in codec.calls if call[0] == "pack"]
+    assert packs == [("pack", [8, 9, 10, 11])]
+    pool.release(taken)
+    worker.get_finished()  # the state tier's, down to the KV-store worker's
+    packs = [call for call in codec.calls if call[0] == "pack"]
+    assert packs[1:] == [("pack", list(range(8)))]
+    packed.set()
+
+    deadline = time.monotonic() + 30
+    while not any(out.finished_saving for out in pusher.sent):
+        assert time.monotonic() < deadline, "the save never reported"
+        time.sleep(0.01)
+    worker._put_executor.submit(lambda: None).result()
+    assert [out.finished_saving for out in pusher.sent] == [{request.save_operation}]
+    assert not any(out.connector_completions for out in pusher.sent)
+    objects = cluster.objects[MASTER]
+    for index in range(6):
+        expected = _page_pattern(2 * index) + _page_pattern(2 * index + 1)
+        assert objects[
+            _key(request.chunk_hashes, index, namespace=worker._namespace)
+        ] == (expected)
+    assert sum(slot.leased for slot in pool._slots["save"]) == 0

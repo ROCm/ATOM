@@ -399,6 +399,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # that is no page multiple) packs them in place with the PAGE codec's
     # strided pack, instead of through the block GPU connector's staging buffer.
     "ATOM_STORE_STRIDED_PACK": lambda: _flag_env("ATOM_STORE_STRIDED_PACK"),
+    # Opt-in (default off): KV-store saves pack on the forward's stream right
+    # behind the forward that computed them, a window at a time, and a put
+    # thread puts each once its pack ran; off, the save thread packs and puts.
+    "ATOM_STORE_SAVE_BEHIND_FORWARD": lambda: _flag_env(
+        "ATOM_STORE_SAVE_BEHIND_FORWARD"
+    ),
     # On by default: where PP stages push their load terminals to the head
     # (one rank a stage, `stages_push_load_terminals`), a KV-store worker's save
     # reports go there too instead of waiting for the stage's next KV poll.
