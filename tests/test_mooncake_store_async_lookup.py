@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import MockConfig
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.multi.multi_connector import (
     MultiConnectorScheduler,
@@ -19,19 +20,6 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
     REPLAY_PAGE_CODEC_ID,
     mooncake_codec_id,
 )
-
-# How long a test waits for another thread to reach a point it signals: only a
-# broken test ever waits this long, so it is generous for a loaded runner.
-_WAIT_S = 5.0
-
-
-def _eventually(predicate, timeout=_WAIT_S):
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() >= deadline:
-            return predicate()
-        time.sleep(0.001)
-    return True
 
 
 def _counting_submits(monkeypatch, executor):
@@ -126,7 +114,7 @@ def test_async_query_is_bounded_and_cancellable():
 
     class Backend(LookupClient):
         def lookup(self, seq, lookup_id=None):
-            assert gate.wait(2)
+            assert gate.wait(WAIT_S)
             return 8192
 
     client = AsyncStoreLookup(Backend(), capacity=2)
@@ -138,7 +126,7 @@ def test_async_query_is_bounded_and_cancellable():
         assert not client.submit(object(), "c")
         client.clear_lookup_status("b")
         gate.set()
-        assert _eventually(lambda: client.answered("a"))
+        wait_until(lambda: client.answered("a"), "a answered")
         client.clear_lookup_status("a")
         assert not client.answered("a")
         assert not client.pending_ids()
@@ -182,7 +170,7 @@ def test_answered_is_read_only_and_marks_lookup_ready():
 
     class Backend(LookupClient):
         def lookup(self, seq, lookup_id=None):
-            gate.wait(5)
+            gate.wait(WAIT_S)
             return 512
 
     from atom.kv_transfer.offload.chunked_scheduler import (
@@ -199,9 +187,7 @@ def test_answered_is_read_only_and_marks_lookup_ready():
         assert lookup.is_pending("7") and not lookup.answered("7")
         assert not sched.lookup_ready(seq)  # in flight
         gate.set()
-        deadline = time.time() + 5
-        while not lookup.answered("7") and time.time() < deadline:
-            time.sleep(0.01)
+        wait_until(lambda: lookup.answered("7"), "the lookup answered")
         # Answered but not taken: early-loadable.
         assert not lookup.is_pending("7") and lookup.answered("7")
         assert sched.lookup_ready(seq)
@@ -255,17 +241,17 @@ def test_renew_does_not_queue_behind_lookups_and_is_bounded(monkeypatch):
     try:
         for i in range(3):  # one query is being served, two are queued behind it
             lookup.submit(SimpleNamespace(id=i), str(i))
-        assert entered.wait(_WAIT_S)  # the worker holds the client in a query
-        started = time.monotonic()
+        assert entered.wait(WAIT_S)  # the worker holds the client in a query
         assert lookup.renew(SimpleNamespace(id=9), 0, 256) == 0  # bounded wait
-        # Bounded by its timeout, not by the query it waited behind (30 s).
-        assert time.monotonic() - started < 10.0
+        # Bounded by its timeout, not by the query it waited behind: that one
+        # runs until the release below.
+        assert lookup.is_pending("0")
         release.set()
         # The timed-out renewal still runs once the client is free, and blocks
         # renewals until it returns; then the queries drain.
-        assert _eventually(lambda: not lookup._renewing)
-        assert _eventually(lambda: not lookup.is_pending("2"))
-        monkeypatch.setattr(async_lookup, "RENEW_TIMEOUT_S", _WAIT_S)
+        wait_until(lambda: not lookup._renewing, "the late renewal returned")
+        wait_until(lambda: not lookup.is_pending("2"), "the queries drained")
+        monkeypatch.setattr(async_lookup, "RENEW_TIMEOUT_S", WAIT_S)
         assert lookup.renew(SimpleNamespace(id=9), 0, 256) == 7  # nothing in its way
     finally:
         release.set()
@@ -289,7 +275,8 @@ class _QueueBehindARenewal(LookupClient):
         if not self.in_flight.is_set():
             self.in_flight.set()
             slot = self.lookup_client.backend_slot
-            self.renewal_waited = _eventually(lambda: slot._renewals > 0)
+            wait_until(lambda: slot._renewals > 0, "a renewal waiting for the client")
+            self.renewal_waited = True
         self.answered.append(lookup_id)
         return 1
 
@@ -309,12 +296,12 @@ def _queued_lookups(monkeypatch):
     long as a test waits for anything."""
     from atom.kv_transfer.offload.mooncake_store import async_lookup
 
-    monkeypatch.setattr(async_lookup, "RENEW_TIMEOUT_S", _WAIT_S)
+    monkeypatch.setattr(async_lookup, "RENEW_TIMEOUT_S", WAIT_S)
     backend = _QueueBehindARenewal()
     lookup = backend.lookup_client = AsyncStoreLookup(backend)
     for i in range(40):
         assert lookup.submit(SimpleNamespace(id=i), str(i))
-    assert backend.in_flight.wait(_WAIT_S)
+    assert backend.in_flight.wait(WAIT_S)
     return lookup, backend
 
 
@@ -338,7 +325,7 @@ def test_async_renewal_is_served_ahead_of_queued_lookups(monkeypatch):
         return states[-1] != "pending"
 
     try:
-        assert _eventually(settled)
+        wait_until(settled, "the async renewal settled")
         assert states[-1] == "ready"
         # It waited for the call in flight, not for the queue behind it.
         assert backend.renewal_waited
@@ -362,7 +349,7 @@ def test_close_does_not_wait_for_a_hung_query():
 
     lookup = AsyncStoreLookup(Backend())
     lookup.submit(SimpleNamespace(id=1), "1")
-    assert entered.wait(_WAIT_S)
+    assert entered.wait(WAIT_S)
     try:
         lookup.close()
         # close() came back while the query was still hung in the backend.
@@ -379,7 +366,7 @@ def test_batch_renewal_skips_a_stalled_backend_without_per_request_wait(monkeypa
     class Backend(LookupClient):
         def lookup(self, seq, lookup_id=None):
             entered.set()
-            release.wait(10)
+            release.wait(WAIT_S)
             return 1
 
         def renew(self, seq, start, end):
@@ -390,7 +377,7 @@ def test_batch_renewal_skips_a_stalled_backend_without_per_request_wait(monkeypa
     renewals = _counting_submits(monkeypatch, lookup.renew_executor)
     try:
         lookup.submit(SimpleNamespace(id=1), "1")
-        assert entered.wait(_WAIT_S)
+        assert entered.wait(WAIT_S)
         for i in range(32):
             assert lookup.renew(SimpleNamespace(id=i), 0, 256) == 0
         # Only the first waited out its timeout; the rest skipped renewal.
@@ -407,7 +394,7 @@ def test_batch_renewal_skips_an_earlier_stalled_renewal(monkeypatch):
 
     class Backend(LookupClient):
         def renew(self, seq, start, end):
-            release.wait(10)
+            release.wait(WAIT_S)
             return 7
 
     monkeypatch.setattr(async_lookup, "RENEW_TIMEOUT_S", 0.05)
@@ -431,34 +418,36 @@ def test_a_hung_store_call_does_not_keep_the_process_alive():
     import sys
     import textwrap
 
-    script = textwrap.dedent("""
-        import threading, time
+    script = textwrap.dedent(f"""
+        import threading
         from types import SimpleNamespace
         from atom.kv_transfer.offload.lookup_client import LookupClient
         from atom.kv_transfer.offload.mooncake_store.async_lookup import AsyncStoreLookup
 
+        entered = threading.Event()
+
         class Backend(LookupClient):
             def lookup(self, seq, lookup_id=None):
+                entered.set()
                 threading.Event().wait()  # never returns
             def renew(self, seq, start, end):
                 threading.Event().wait()
 
         lookup = AsyncStoreLookup(Backend())
         lookup.submit(SimpleNamespace(id=1), "1")
-        time.sleep(0.2)
+        assert entered.wait({WAIT_S})  # the worker hangs in the query
         lookup.close()
         print("closed", flush=True)
         """)
-    started = time.monotonic()
+    # A process the hung worker kept alive would run into this timeout.
     done = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=2 * WAIT_S,
         check=False,
     )
     assert "closed" in done.stdout, done.stderr
-    assert time.monotonic() - started < 20
 
 
 @pytest.mark.parametrize("pools", [1, 2])
@@ -504,21 +493,20 @@ def test_a_hung_store_master_does_not_keep_the_process_alive(pools):
             S._StoreLookup(cfg, namespace="t", world=1, chunk_tokens=cfg.chunk_tokens)
         )
         assert lookup.submit(Sequence(list(range(4 * cfg.chunk_tokens)), 16), "1")
-        assert entered.wait(10)
+        assert entered.wait({WAIT_S})
         lookup.close()
         print("closed", flush=True)
         """)
-    started = time.monotonic()
+    # A process a hung worker kept alive would run into this timeout.
     done = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=2 * WAIT_S,
         check=False,
     )
     assert "closed" in done.stdout, done.stderr
     assert done.returncode == 0, done.stderr
-    assert time.monotonic() - started < 20
 
 
 def test_cancelled_lookups_do_not_pile_up_behind_a_stalled_rpc():
@@ -530,7 +518,7 @@ def test_cancelled_lookups_do_not_pile_up_behind_a_stalled_rpc():
 
     class Backend(LookupClient):
         def lookup(self, seq, lookup_id=None):
-            gate.wait(5)
+            gate.wait(WAIT_S)
             return 0
 
     lk = AsyncStoreLookup(Backend(), capacity=4)
@@ -605,7 +593,7 @@ def test_hashing_a_prompt_on_the_lookup_worker_never_blocks_a_token_append():
             seq = Sequence(list(range(1_000_000)), 16)
             sid = f"s{trial}"
             assert lookup.submit(seq, sid)
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + WAIT_S
             while time.monotonic() < deadline and not lookup.answered(sid):
                 seq.append_token(7)  # raised BufferError while hashing in place
                 appends += 1
@@ -624,20 +612,20 @@ def test_pending_store_fallback_never_blocks_the_admission_thread():
     class Backend(LookupClient):
         def lookup(self, seq, lookup_id=None):
             entered.set()
-            assert gate.wait(5)
+            assert gate.wait(WAIT_S)
             return 8192
 
     client = AsyncStoreLookup(Backend(), capacity=4)
     seq = SimpleNamespace(id="pending")
     try:
         assert client.submit(seq, "pending")
-        assert entered.wait(_WAIT_S)
+        assert entered.wait(WAIT_S)
         for _ in range(4):
             assert client.lookup(seq, lookup_id="pending") is None
         # Each lookup came back while the Store query was still in flight.
         assert client.is_pending("pending")
         gate.set()
-        assert _eventually(lambda: client.poll("pending"))
+        wait_until(lambda: client.poll("pending"), "the pending lookup answered")
         assert client.lookup(seq, lookup_id="pending") == 8192
         assert not client.is_pending("pending")
     finally:

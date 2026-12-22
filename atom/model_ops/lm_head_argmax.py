@@ -11,6 +11,27 @@ _MAX_BLOCK_M = 131072
 
 
 @triton.jit
+def _gumbel_scores(
+    vals,
+    temperature,
+    key,
+    token_idx,
+    vocab_size,
+    vocab_start_idx,
+    offsets,
+    is_sampling_token,
+):
+    """``vals`` as a sampling token's Gumbel-max scores, logit / T -
+    log(-log U), U uniform under ``key`` at token ``token_idx``'s counters
+    (``vocab_size`` a token, ``offsets`` past the shard's first id); another
+    token's ``vals`` as they are."""
+    if is_sampling_token:
+        u = tl.rand(key, token_idx * vocab_size + vocab_start_idx + offsets)
+        vals = vals / temperature - tl.log(-tl.log(u))
+    return vals
+
+
+@triton.jit
 def _lm_head_argmax_pack_kernel(
     logits_ptr,
     packed_ptr,
@@ -18,45 +39,53 @@ def _lm_head_argmax_pack_kernel(
     temps_ptr,
     tag_ptr,
     seed,
-    rq,
-    vocab_total,
-    greedy_t,
+    num_tokens_per_req,
+    vocab_size,
+    greedy_eps,
     M: tl.constexpr,
     stride_logits_n: tl.constexpr,
     stride_logits_m: tl.constexpr,
     stride_packed_n: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    DRAW: tl.constexpr,
+    SAMPLE: tl.constexpr,
 ):
-    """Row r's best (value, global id) of this shard; ``DRAW``
-    (``verify_ids.HeadDraw``): a row of temperature T > ``greedy_t`` by its
-    Gumbel-max scores logit / T - log(-log U), U uniform under
-    ``seed`` + the step's tag at offset r ``vocab_total`` + id."""
-    row = tl.program_id(0)
+    """Token ``token_idx``'s best (value, global id) of this shard;
+    ``SAMPLE`` (``verify_ids.HeadTemperatureSampling``): a token of
+    temperature T > ``greedy_eps`` by its Gumbel-max scores
+    (``_gumbel_scores``), U uniform under ``seed`` + the step's tag at offset
+    ``token_idx * vocab_size`` + id."""
+    token_idx = tl.program_id(0)
     block_offs = tl.arange(0, BLOCK_M)
     best_val = tl.full((), -float("inf"), dtype=tl.float32)
     invalid_idx = tl.full((), M, dtype=tl.int64)
     best_idx = invalid_idx
-    if DRAW:
-        temp = tl.load(temps_ptr + row // rq)
-        draws = temp > greedy_t
+    if SAMPLE:
+        temperature = tl.load(temps_ptr + token_idx // num_tokens_per_req)
+        is_sampling_token = temperature > greedy_eps
         key = seed + tl.load(tag_ptr)
 
     for block_start in tl.range(0, M, BLOCK_M):
-        offs = block_start + block_offs
-        mask = offs < M
+        offsets = block_start + block_offs
+        mask = offsets < M
         vals = tl.load(
-            logits_ptr + row * stride_logits_n + offs * stride_logits_m,
+            logits_ptr + token_idx * stride_logits_n + offsets * stride_logits_m,
             mask=mask,
             other=-float("inf"),
         ).to(tl.float32)
-        if DRAW:  # noqa: SIM102 (a constexpr branch, then a traced one)
-            if draws:
-                u = tl.rand(key, row * vocab_total + vocab_start_idx + offs)
-                vals = vals / temp - tl.log(-tl.log(u))
+        if SAMPLE:
+            vals = _gumbel_scores(
+                vals,
+                temperature,
+                key,
+                token_idx,
+                vocab_size,
+                vocab_start_idx,
+                offsets,
+                is_sampling_token,
+            )
 
         block_max = tl.max(vals, axis=0)
-        idxs = offs.to(tl.int64)
+        idxs = offsets.to(tl.int64)
         block_idx = tl.min(
             tl.where((vals == block_max) & mask, idxs, invalid_idx), axis=0
         )
@@ -67,8 +96,8 @@ def _lm_head_argmax_pack_kernel(
         best_idx = tl.where(take_block, block_idx, best_idx)
 
     global_idx = best_idx + vocab_start_idx
-    tl.store(packed_ptr + row * stride_packed_n, best_val)
-    tl.store(packed_ptr + row * stride_packed_n + 1, global_idx.to(tl.float32))
+    tl.store(packed_ptr + token_idx * stride_packed_n, best_val)
+    tl.store(packed_ptr + token_idx * stride_packed_n + 1, global_idx.to(tl.float32))
 
 
 def _lm_head_argmax_pack_fake(
@@ -84,15 +113,16 @@ def lm_head_argmax_pack(logits: torch.Tensor, vocab_start_idx: int) -> torch.Ten
     return _pack(logits, vocab_start_idx, None, 0)
 
 
-def lm_head_draw_pack(
-    logits: torch.Tensor, vocab_start_idx: int, draw, vocab_total: int
+def lm_head_sample_pack(
+    logits: torch.Tensor, vocab_start_idx: int, sampling, vocab_size: int
 ) -> torch.Tensor:
-    """``lm_head_argmax_pack`` with ``draw``'s rows (``verify_ids.HeadDraw``)
-    by their draw scores over a vocab of ``vocab_total`` ids."""
-    return _pack(logits, vocab_start_idx, draw, vocab_total)
+    """``lm_head_argmax_pack`` with ``sampling``'s tokens
+    (``verify_ids.HeadTemperatureSampling``) by their sampling scores over a
+    vocab of ``vocab_size`` ids."""
+    return _pack(logits, vocab_start_idx, sampling, vocab_size)
 
 
-def _pack(logits, vocab_start_idx: int, draw, vocab_total: int) -> torch.Tensor:
+def _pack(logits, vocab_start_idx: int, sampling, vocab_size: int) -> torch.Tensor:
     if logits.dim() != 2:
         raise ValueError("lm_head_argmax_pack expects a 2-D logits tensor")
 
@@ -110,18 +140,18 @@ def _pack(logits, vocab_start_idx: int, draw, vocab_total: int) -> torch.Tensor:
         logits,
         packed,
         vocab_start_idx,
-        packed if draw is None else draw.temperatures,
-        packed if draw is None else draw.tag,
-        0 if draw is None else draw.seed,
-        1 if draw is None else draw.rq,
-        vocab_total,
-        0.0 if draw is None else draw.greedy_t,
+        packed if sampling is None else sampling.temperatures,
+        packed if sampling is None else sampling.tag,
+        0 if sampling is None else sampling.seed,
+        1 if sampling is None else sampling.num_tokens_per_req,
+        vocab_size,
+        0.0 if sampling is None else sampling.greedy_eps,
         M=M,
         stride_logits_n=logits.stride(0),
         stride_logits_m=logits.stride(1),
         stride_packed_n=packed.stride(0),
         BLOCK_M=block_m,
-        DRAW=draw is not None,
+        SAMPLE=sampling is not None,
         num_warps=num_warps,
         num_stages=2,
     )
