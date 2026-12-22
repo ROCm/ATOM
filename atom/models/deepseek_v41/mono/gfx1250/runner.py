@@ -22,6 +22,7 @@ import logging
 import os
 import threading
 import time
+import weakref
 
 import torch
 from aiter.dist.parallel_state import (
@@ -539,9 +540,12 @@ class SingleStepRunner(StepInputs):
             time.perf_counter() - t0,
             self.rank,
         )
-        # started last: a refused startup (MonoUnsupported above) must not leave the thread (and the buffers it keeps alive) behind
+        # holds the runner weakly: a runner refused later (``prepare``) or dropped is freed and the thread ends
         threading.Thread(
-            target=self._blocked_watch, name="v41-launch-watch", daemon=True
+            target=_launch_watch,
+            args=(weakref.ref(self),),
+            name="v41-launch-watch",
+            daemon=True,
         ).start()
 
     def prepare(self, rows: int) -> bool:
@@ -774,38 +778,37 @@ class SingleStepRunner(StepInputs):
             p1 - p0,
         )
 
-    def _blocked_watch(self):
-        noted = 0.0
-        while True:
-            time.sleep(5.0)
-            since, what, rows = self._blk
-            now = time.perf_counter()
-            if since and now - max(since, noted) >= LAUNCH_NOTE_S:
-                noted = now
-                logger.warning(
-                    "V4.1 single-launch step: launch of %d rows still blocked in %s after %.0f s (rank %d)",
-                    rows,
-                    what,
-                    now - since,
-                    self.rank,
+    def _blocked_watch(self, noted: float) -> float:
+        """One check of the launch watch (``_launch_watch``); -> the time of the last note."""
+        since, what, rows = self._blk
+        now = time.perf_counter()
+        if since and now - max(since, noted) >= LAUNCH_NOTE_S:
+            noted = now
+            logger.warning(
+                "V4.1 single-launch step: launch of %d rows still blocked in %s after %.0f s (rank %d)",
+                rows,
+                what,
+                now - since,
+                self.rank,
+            )
+        if (
+            since
+            and what in _STOPSAFE_WATCH
+            and now - since >= LAUNCH_WATCHDOG_S
+            and not getattr(self, "_stopsafe_on", False)
+        ):
+            # the main thread waits in an unbounded event wait behind a launch that does not return (the
+            # _wait_stop_ready watchdog is never reached from there): name the sites from the live STOP area, set STOP, drain
+            with torch.cuda.device(
+                self._stop.device
+            ):  # (this thread's device: the runner's)
+                _poll_expiry_report(
+                    self,
+                    f"launch not returning after {LAUNCH_WATCHDOG_S} s ({what})",
+                    _stop_area_live(self),
                 )
-            if (
-                since
-                and what in _STOPSAFE_WATCH
-                and now - since >= LAUNCH_WATCHDOG_S
-                and not getattr(self, "_stopsafe_on", False)
-            ):
-                # the main thread waits in an unbounded event wait behind a launch that does not return (the
-                # _wait_stop_ready watchdog is never reached from there): name the sites from the live STOP area, set STOP, drain
-                with torch.cuda.device(
-                    self._stop.device
-                ):  # (this thread's device: the runner's)
-                    _poll_expiry_report(
-                        self,
-                        f"launch not returning after {LAUNCH_WATCHDOG_S} s ({what})",
-                        _stop_area_live(self),
-                    )
-                    self._stopsafe(f"launch not returning ({what})")
+                self._stopsafe(f"launch not returning ({what})")
+        return noted
 
     def _stopsafe(self, why) -> None:
         """The run fails (why): before the error leaves the runner -- and the process frees the buffers the queued launches
@@ -1414,3 +1417,17 @@ class SingleStepRunner(StepInputs):
             .view(torch.int64)[: MAX_REQUESTS * 5]
             .view(MAX_REQUESTS, 5)[:bs]
         )
+
+
+def _launch_watch(ref) -> None:
+    """The launch watch thread: every 5 s one ``_blocked_watch`` check of the runner ``ref`` names; ends once the runner is
+    gone (a startup refused after ``__init__`` or a dropped runner), so it never keeps the runner's buffers alive.
+    """
+    noted = 0.0
+    while True:
+        time.sleep(5.0)
+        runner = ref()
+        if runner is None:
+            return
+        noted = runner._blocked_watch(noted)
+        del runner
