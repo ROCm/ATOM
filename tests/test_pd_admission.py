@@ -1297,3 +1297,48 @@ def test_a_remote_request_left_to_prefill_locally_waits(build, monkeypatch):
     delayer.allow = True
     batch, _ = sched.schedule()
     assert seq.id in batch.req_ids
+
+
+def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
+    build, monkeypatch, seq_factory
+):
+    """Held by the delayer, a P/D decode walks past local prefills to reach
+    receives, but each one spends a bypass credit: a tick looks at most
+    `_prefix_bypass_limit` of them deep and leaves their order alone. A receive
+    behind more of them is admitted on a tick the delayer allows."""
+    sched, request = build(
+        options={"enabled": False}, max_num_seqs=64, max_num_batched_tokens=4096
+    )
+    delayer = HoldingDelayer()
+    sched.set_prefill_delayer(delayer)
+    bound = sched._prefix_bypass_limit()
+    assert bound == 16
+    locals_ = [seq_factory(list(range(4))) for _ in range(bound + 4)]
+    remote = request()
+    sched.extend([*locals_, remote])
+    looked_at = []
+    is_remote_receive = sched._is_remote_receive
+    monkeypatch.setattr(
+        sched,
+        "_is_remote_receive",
+        lambda seq: looked_at.append(seq) or is_remote_receive(seq),
+    )
+
+    batch, _ = sched.schedule()
+    # `bound` walked past, the next one looked at and left in place.
+    assert looked_at == locals_[: bound + 1]
+    assert batch.total_seqs_num_prefill == 0
+    assert list(sched.waiting) == [*locals_, remote]  # order kept
+    assert remote.status == SequenceStatus.WAITING
+    assert not remote.block_table
+
+    looked_at.clear()
+    sched.schedule()  # the next held tick looks no deeper
+    assert looked_at == locals_[: bound + 1]
+    assert list(sched.waiting) == [*locals_, remote]
+
+    delayer.allow = True
+    batch, _ = sched.schedule()
+    assert all(seq.id in batch.req_ids for seq in locals_)
+    assert remote.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert remote.id in set(batch.connector_meta_output.reqs_to_recv)

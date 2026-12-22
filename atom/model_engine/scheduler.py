@@ -3327,8 +3327,15 @@ class Scheduler:
 
             if receives_only and not self._is_remote_receive(seq):
                 # A local prefill: it keeps its place until the delayer allows.
+                # Walking past one spends a bypass credit, so a held tick looks
+                # at most `_prefix_bypass_limit` of them deep; a receive behind
+                # more waits for a tick the delayer allows.
+                if prefix_bypass_left == 0:
+                    self.waiting.appendleft(seq)
+                    break
+                prefix_bypass_left -= 1
                 prefix_waiters.append(seq)
-                early_waiting += 1
+                early_waiting += 1  # charged here, not again at the loop head
                 continue
 
             if len(self.running) >= self.max_num_seqs:
