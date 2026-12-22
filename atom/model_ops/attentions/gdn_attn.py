@@ -192,6 +192,10 @@ class GDNAttentionMetadata:
     keep_intermediate_states: bool = False
     # Qwen4Exp-only optional AITER schedule, built once outside the layer loop.
     flydsl_prefill_metadata: object | None = None
+    # Qwen4Exp native prefill only: the non-spec sequences' 64-token chunk
+    # counts on the host, from which the gfx950 Gluon chunk prefill plans its
+    # walk without reading the device. None elsewhere, where it does not run.
+    prefill_chunk_counts: list[int] | None = None
     # --- ReplaySSM ---------------------------------------------------------
     # When enabled the recurrent state is NOT snapshotted per speculative
     # token, so `spec_state_indices_tensor` collapses to a single slot per

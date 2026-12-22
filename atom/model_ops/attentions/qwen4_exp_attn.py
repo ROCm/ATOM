@@ -855,6 +855,11 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             return
         num_reqs = batch.total_seqs_num_prefill
         query_lens = np.asarray(batch.num_scheduled_tokens[:num_reqs], dtype=np.int64)
+        if attn_metadata.gdn_metadata is not None:
+            # 64-token chunks per sequence, for `chunk_gated_delta_rule_gfx950`.
+            attn_metadata.gdn_metadata.prefill_chunk_counts = (
+                -(-query_lens // 64)
+            ).tolist()
         if attn_metadata.gdn_metadata is not None and self._flydsl_prefill_enabled:
             from atom.model_ops.fla_ops.gdn_flydsl import build_prefill_metadata
 
