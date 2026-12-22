@@ -763,8 +763,8 @@ def _base_token_words(num_waves: int, logits: LogitFormat) -> int:
     return num_waves * _base_tile_words(logits) + BASE_TOKEN_SKEW
 
 
-#: The bytes a lane's async copy moves at most (a dword quad); a piece it
-#: does not divide moves a dword a copy (no copy of two dwords exists).
+#: Preferred bytes per lane for base-logit copies. Use a dword per lane
+#: when the piece size is not a multiple of four dwords.
 _DMA_PIECE = 16
 
 
@@ -837,14 +837,13 @@ def _copy_inputs(
 ):
     """Group ``group``'s inputs into the LDS buffers ``destination`` (base
     logits, temperatures) by async copies: each of this wave's tokens of the
-    group (``16 group + num_waves j + wave``, a loop over them: no token's
-    resource held past its copy) a copy of the CTA's tiles of it, every lane a
-    piece (in copies of `_DMA_PIECE` bytes a lane, or of a dword where the
-    piece is 8 bytes), through the token's own resource from the CTA's first
-    id (`logits.shard_resource`), so no offset grows with the token
-    stride or the batch, and every wave reads it; this wave's temperatures
-    of the group, a token a lane. Tokens past the batch read 0 (base) or the
-    last token (temperature), ids past the vocabulary 0. Through LDS, not
+    group (``16 group + num_waves j + wave``) copies the CTA's tiles in
+    `_DMA_PIECE`-byte chunks per lane, or dwords when the piece is not a
+    multiple of that size. Fully in-bounds gfx1250 base-logit copies use
+    the token's global address. Other copies use `logits.shard_resource`
+    for the hardware bounds check, which supplies zeros past the batch
+    or vocabulary. Each wave also copies its group's temperatures, a token
+    per lane, clamping past the batch to the last token. Through LDS, not
     registers: a register carried to the next group is copied at the loop's
     end, and the copy waits for every load in flight."""
     temperatures, num_tokens = sources[2], sources[3]
@@ -1923,6 +1922,11 @@ def _build(
                 & (first_tile + cta_tile < num_tiles),
             )
 
+        def flush_previous_trip(next_group, trip):
+            # This trip's barrier published the group staged two trips back.
+            if fx.Int32(trip) > 0:
+                flush(next_group - 2)
+
         def stage_landed():
             """This wave's stage stores landed, ahead of the barrier that
             publishes them, where the build stages its planes. An inline asm
@@ -2015,11 +2019,8 @@ def _build(
                     vector_memory_landed(0)
                 ordered_barrier()
                 copy_next(next_group)
-                if const_expr(staged):  # noqa: SIM102
-                    # the group staged two trips back, published by this
-                    # trip's barrier
-                    if fx.Int32(trip) > 0:
-                        flush(next_group - 2)
+                if const_expr(staged):
+                    flush_previous_trip(next_group, trip)
                 carried = yield gemv_beside_epilogue(
                     next_group, [fx.Vector(value) for value in held], held_scale
                 )
