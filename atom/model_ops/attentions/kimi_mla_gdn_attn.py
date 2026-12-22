@@ -172,9 +172,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         if not self._kda_off_main or gdn_metadata.has_state_fork:
             return "main"
         ckpt = gdn_metadata.ssm_checkpoints or {}
-        if "kda_tokens" in ckpt:
-            return "split" if "kda_split" in ckpt else "main"
-        return "paged"
+        if "kda_split" in ckpt:
+            return "split"
+        return "main" if "kda_tokens" in ckpt else "paged"
 
     def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
         super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
@@ -612,7 +612,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             result["kda_split"] = split.bind(
                 {name: result.pop(name) for name in split.values}
             )
-        if head_ranges:
+        if head_ranges and split is None:
+            # The head re-run's token list, read on main's route only.
             result["kda_tokens"] = torch.cat(
                 [torch.arange(sum(batch.num_scheduled_tokens), device=self.device)]
                 + [
