@@ -458,9 +458,10 @@ load: owners --batch_get_into--> run of slots of the registered pool --unpack (T
 
 A window whose slots are one run of the HBM pool is one chunk-major buffer, and
 the dense codec packs or unpacks it in place with one kernel and one stream
-sync. The DSV4/M3 PAGE codec also restores (load only) a run of padded slots in
-place, reading each slot at the pool's slot stride and skipping the padding;
-saves into padded slots still go through staging. A window whose slots are
+sync. The DSV4/M3 PAGE codec also restores a run of padded slots in place,
+reading each slot at the pool's slot stride and skipping the padding, and with
+`ATOM_STORE_STRIDED_PACK=1` packs one in place the same way
+(`supports_strided_pack`); off, saves into padded slots go through staging. A window whose slots are
 scattered (quarantined slots broke the region up) goes through the block GPU
 connector's staging buffer instead: pack, then a copy into each slot (and the
 reverse).
@@ -483,6 +484,20 @@ reverse).
   0-64 raises at connector init, and so, with the flag at 1-64, does
   `OFFLOAD_COPY_WORKERS` > 1: the sender's one preparing flag serves a
   single save thread.
+- With `ATOM_STORE_SAVE_BEHIND_FORWARD=1`, where the codec packs Store slots
+  in place (contiguous, or padded with `ATOM_STORE_STRIDED_PACK=1`), a save is
+  packed on the forward's stream when its metadata arrives (`start_load_kv`),
+  behind the forward that computed it and ahead of the next, a window at a
+  time: each piece one run of free slots taken without waiting, highest chunks
+  first. A put thread waits for each pack's event alone, reports its chunks
+  source-safe, looks up which the Store holds and puts the rest; the last
+  piece reports the save's one terminal. A piece short of slots waits, with
+  the saves behind it, for the forward thread's next metadata or KV poll; past
+  its source read deadline the rest is never read. A failed piece ends the
+  save in one failed terminal after the last one, quiescent unless a pack
+  could not be fenced. Off (the default), the save thread packs each window at
+  the end of the stream and host-fences it, behind every forward already
+  queued.
 
 ### Keys and lookup
 
@@ -610,6 +625,15 @@ reverse).
 - Every load ends in exactly one done or failed, all-or-nothing: any key whose
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
+- Under PP with one rank a stage (`stages_push_kv_reports`), a stage's
+  load terminals and its save reports go straight to the PP head's kv_status
+  socket as they land (`PPKVStatusPusher`), instead of waiting for the
+  stage's next KV poll (after its next forward, or 100 ms idle); a report the
+  head's pipe does not take goes to the poll. What a save files at once is one
+  message: a window's source-safe chunks, or a failure with its unread chunks
+  and its quiescent claim. `ATOM_STORE_PUSH_SAVE_REPORTS=0` keeps save reports
+  on the poll. Without early block release (a state tier) a worker reports no
+  per-chunk source-safe groups: nothing reads them.
 - A slot returns to the pool only when no GPU or NIC access can still reach
   it. Mooncake leaves RDMA work posted only when a batch runs out its
   hard-coded 60 s wait: any result of a call that returned sooner -- a
@@ -794,7 +818,11 @@ this worker config.
   path, or any other setting that rearranges the KV bytes without being named
   above. A Store whose log or workers report the taint marker needs a
   restart, not `remove_all` (see above).
-- **Logs.** `OFFLOAD_PROFILE=1` emits `[OFFLOAD-SAVE-PROF]` (`held_chunks` and
+- **Logs.** `OFFLOAD_PROFILE=1` emits `[OFFLOAD-SAVE-PROF]` (`path=save_thread`
+  or `path=behind_forward`; behind the forward `windows`, `segments` and
+  `in_place_segments` count its `pieces`, `pack_ms` is the put thread's wait for
+  them and `pack_gpu_ms` their GPU time; `wall_ms` runs from the save's
+  hand-over to its terminal; `held_chunks` and
   `put_chunks`; `windows`, the windows the save reached, each looked up once,
   and `segments`, the runs of missing chunks it packed and put, of which
   `in_place_segments` in place; `put_bytes`, the bytes of the chunks it

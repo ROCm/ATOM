@@ -167,14 +167,14 @@ def test_one_upload_preserves_group_order_and_kernel_arguments(
     assert [call[2][1].tolist() for call in contract.launches] == [[6, 4, 2], [4, 0]]
     for _, _, args, kwargs in contract.launches:
         assert args[0] is payload
-        expected_kwargs = {"REVERSE": False, "TILE": 1024, "num_warps": 8}
-        if direction == "scatter":
-            # Unstrided restore: one item per chunk at the item stride.
-            assert args[9:] == (0, 4, 4)
-            expected_kwargs.update(ITEMS_PER_CHUNK=1)
-        else:
-            assert args[9:] == (0, 4)
-        assert kwargs == expected_kwargs
+        # Unstrided: one item per chunk at the item stride, either way.
+        assert args[9:] == (0, 4, 4)
+        assert kwargs == {
+            "ITEMS_PER_CHUNK": 1,
+            "REVERSE": False,
+            "TILE": 1024,
+            "num_warps": 8,
+        }
         assert (
             args[1].untyped_storage().data_ptr()
             == owner._device_ids.untyped_storage().data_ptr()
@@ -285,19 +285,29 @@ def test_prepared_launch_rejects_invalid_id_tensor(contract, ids):
     assert not contract.launches
 
 
-def test_strided_prepared_copy_rejects_gather(contract):
+@pytest.mark.parametrize(
+    ("method", "direction"),
+    [
+        ("gpu_to_chunk_major_strided_buffer_prepared", "gather"),
+        ("chunk_major_strided_buffer_to_gpu_prepared", "scatter"),
+    ],
+)
+def test_strided_pack_and_restore_pass_the_slot_stride(contract, method, direction):
+    # Two 4-byte chunks 8 bytes apart: the padding between them is not copied.
     owner = _prepare(contract, [[0, 2]])
-    with pytest.raises(ValueError, match="restore only"):
-        contract.codec._copy_prepared_block_id_group(
-            _buffer(),
-            owner,
-            0,
-            gather=True,
-            stream=contract.stream,
-            items_per_chunk=1,
-            chunk_stride_bytes=8,
-        )
-    assert not contract.launches
+    payload = _buffer(12)
+    getattr(contract.codec, method)(
+        payload,
+        owner,
+        0,
+        stream=contract.stream,
+        items_per_chunk=1,
+        chunk_stride_bytes=8,
+    )
+    [(kind, grid, args, kwargs)] = contract.launches
+    assert (kind, grid, args[0]) == (direction, (2, 1), payload)
+    assert args[9:] == (0, 4, 8)
+    assert kwargs["ITEMS_PER_CHUNK"] == 1
 
 
 # Two 4-byte items: no items per chunk, a stride shorter than a chunk, and a
@@ -305,12 +315,19 @@ def test_strided_prepared_copy_rejects_gather(contract):
 @pytest.mark.parametrize(
     ("items_per_chunk", "chunk_stride_bytes"), [(0, 8), (1, 3), (3, 16)]
 )
-def test_strided_restore_rejects_invalid_geometry(
-    contract, items_per_chunk, chunk_stride_bytes
+@pytest.mark.parametrize(
+    "method",
+    [
+        "gpu_to_chunk_major_strided_buffer_prepared",
+        "chunk_major_strided_buffer_to_gpu_prepared",
+    ],
+)
+def test_strided_copies_reject_invalid_geometry(
+    contract, method, items_per_chunk, chunk_stride_bytes
 ):
     owner = _prepare(contract, [[0, 2]])
     with pytest.raises(ValueError, match="geometry"):
-        contract.codec.chunk_major_strided_buffer_to_gpu_prepared(
+        getattr(contract.codec, method)(
             _buffer(),
             owner,
             0,
@@ -321,11 +338,18 @@ def test_strided_restore_rejects_invalid_geometry(
     assert not contract.launches
 
 
-def test_strided_restore_rejects_too_small_buffer(contract):
+@pytest.mark.parametrize(
+    "method",
+    [
+        "gpu_to_chunk_major_strided_buffer_prepared",
+        "chunk_major_strided_buffer_to_gpu_prepared",
+    ],
+)
+def test_strided_copies_reject_too_small_buffer(contract, method):
     # Two 4-byte chunks 8 bytes apart span 12 bytes.
     owner = _prepare(contract, [[0, 2]])
     with pytest.raises(ValueError, match="too small"):
-        contract.codec.chunk_major_strided_buffer_to_gpu_prepared(
+        getattr(contract.codec, method)(
             _buffer(11),
             owner,
             0,

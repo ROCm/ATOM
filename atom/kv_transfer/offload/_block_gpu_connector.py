@@ -17,7 +17,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -119,15 +119,21 @@ class _TransferGroup:
 
 
 class _SourceSafeEventPoller:
-    """Poll staging-group CUDA events without synchronizing the save thread."""
+    """Poll staging-group CUDA events without synchronizing the save thread.
+
+    ``batch``, when given, is entered around the callbacks of one event's
+    identities, so their owner can file them as one report.
+    """
 
     def __init__(
         self,
         device: torch.device,
         callback: Callable[[SaveSourceGroupId], None],
+        batch: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._device = device
         self._callback = callback
+        self._batch = batch or nullcontext
         self._pending = deque()
         self._condition = threading.Condition()
         self._thread: threading.Thread | None = None
@@ -174,14 +180,22 @@ class _SourceSafeEventPoller:
             with self._condition:
                 if self._pending and self._pending[0][0] is event:
                     self._pending.popleft()
-            for identity in identities:
-                try:
-                    self._callback(identity)
-                except Exception:
-                    logger.exception(
-                        "ATOM LMCache connector: source-safe callback failed for %s",
-                        identity,
-                    )
+            try:
+                with self._batch():
+                    for identity in identities:
+                        try:
+                            self._callback(identity)
+                        except Exception:
+                            logger.exception(
+                                "ATOM LMCache connector: source-safe callback "
+                                "failed for %s",
+                                identity,
+                            )
+            except Exception:
+                logger.exception(
+                    "ATOM LMCache connector: source-safe reports failed for %s",
+                    identities,
+                )
 
     def close(self) -> None:
         """Drain ready events after save workers stop, then retire the poller."""
@@ -212,6 +226,7 @@ class BlockGPUConnector:
         source_safe_callback: Callable[[SaveSourceGroupId], None] | None = None,
         max_staging_bytes: int | None = None,
         compute_stream_provider: Callable[[], Any] | None = None,
+        source_safe_batch: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self.codec = codec
         # Set by a connector that stages on the forward's stream (the Mooncake
@@ -259,8 +274,11 @@ class BlockGPUConnector:
         self.device = torch.device(codec.device)
         self._tls = threading.local()
         self._source_safe_callback = source_safe_callback
+        # Entered around one group's callbacks: their owner files them as one
+        # report (the KV-store worker pushes reports to the PP head).
+        self._source_safe_batch = source_safe_batch or nullcontext
         self._source_safe_poller = (
-            _SourceSafeEventPoller(self.device, source_safe_callback)
+            _SourceSafeEventPoller(self.device, source_safe_callback, source_safe_batch)
             if source_safe_callback is not None and self._use_cuda()
             else None
         )
@@ -878,8 +896,9 @@ class BlockGPUConnector:
         if not identities:
             return
         if stream is None:
-            for identity in identities:
-                self._source_safe_callback(identity)
+            with self._source_safe_batch():
+                for identity in identities:
+                    self._source_safe_callback(identity)
             return
         event = torch.cuda.Event(blocking=False)
         event.record(stream)

@@ -395,6 +395,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_KV_OFFLOAD_EXTRA_CONFIG", ""
     ),
     "ATOM_STORE_SAVE_BATCH_CHUNKS": lambda: _int_env("ATOM_STORE_SAVE_BATCH_CHUNKS", 0),
+    # Opt-in (default off): a KV-store save into padded Store slots (a chunk
+    # that is no page multiple) packs them in place with the PAGE codec's
+    # strided pack, instead of through the block GPU connector's staging buffer.
+    "ATOM_STORE_STRIDED_PACK": lambda: _flag_env("ATOM_STORE_STRIDED_PACK"),
+    # Opt-in (default off): KV-store saves pack on the forward's stream right
+    # behind the forward that computed them, a window at a time, and a put
+    # thread puts each once its pack ran; off, the save thread packs and puts.
+    "ATOM_STORE_SAVE_BEHIND_FORWARD": lambda: _flag_env(
+        "ATOM_STORE_SAVE_BEHIND_FORWARD"
+    ),
+    # On by default: where PP stages push their load terminals to the head
+    # (one rank a stage, `stages_push_kv_reports`), a KV-store worker's save
+    # reports go there too instead of waiting for the stage's next KV poll.
+    "ATOM_STORE_PUSH_SAVE_REPORTS": lambda: _flag_env(
+        "ATOM_STORE_PUSH_SAVE_REPORTS", "1"
+    ),
     # --- Data Parallelism ---
     "ATOM_DP_RANK": lambda: int(os.getenv("ATOM_DP_RANK", "0")),
     "ATOM_DP_RANK_LOCAL": lambda: int(os.getenv("ATOM_DP_RANK_LOCAL", "0")),

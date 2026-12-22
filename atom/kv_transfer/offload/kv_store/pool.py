@@ -91,6 +91,7 @@ class TransferSlotPool:
     :class:`SlotPoolExhausted` instead of waiting. Callers that keep their
     requests within ``window(region, threads)`` and release one window before
     asking for the next never wait on each other for long, and never deadlock.
+    ``acquire_run`` never waits: it hands out what is free now, as one run.
     """
 
     # How logs name the backend, and the prefix of its pool size settings.
@@ -224,6 +225,39 @@ class TransferSlotPool:
                 # A release wakes this, and so does a quarantine, which can
                 # leave the region too small for `n`.
                 self._cond.wait()
+
+    def acquire_run(self, region: str, n: int) -> list[Slot] | None:
+        """At most ``n`` free slots of ``region`` that are one run, without
+        waiting: the lowest run of ``n`` if there is one, else the longest free
+        run; None when no slot is free.
+
+        A caller that copies one run at a time in place then never waits while
+        slots are free, however scattered they are, and never holds slots while
+        it waits for more.
+
+        Raises:
+            ValueError: ``n`` is not positive.
+            SlotPoolExhausted: Quarantine left the region no slot.
+            RuntimeError: The pool is closed.
+        """
+        region = self._region(region)
+        n = int(n)
+        if n <= 0:
+            raise ValueError(f"cannot acquire a run of {n} slots")
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("the transfer pool is closed")
+            if self._quarantined[region] >= self._capacity[region]:
+                raise SlotPoolExhausted(
+                    f"every one of the {self._capacity[region]} {region} slots "
+                    "is quarantined"
+                )
+            if not self._free[region]:
+                return None
+            slots = self._take_locked(region, n, one_run=True)
+            for slot in slots:
+                slot.leased = True
+            return slots
 
     def contiguous_view(self, slots: list[Slot]) -> torch.Tensor | None:
         """``slots`` as one chunk-major buffer, or None when they are not one.
@@ -366,7 +400,7 @@ class TransferSlotPool:
             raise ValueError(f"unknown transfer pool region {region!r}")
         return region
 
-    def _take_locked(self, region: str, n: int) -> list[Slot]:
+    def _take_locked(self, region: str, n: int, *, one_run: bool = False) -> list[Slot]:
         """``n`` free slots of ``region`` in index order, one run if there is one.
 
         The lowest run of ``n`` consecutive slots, so a window is one buffer:
@@ -374,11 +408,13 @@ class TransferSlotPool:
         run including inter-slot padding) for a codec that restores padded
         slots in place. Only a region that quarantine or other windows have
         broken up hands out scattered slots, and those go through the staging
-        copy instead.
+        copy instead. With ``one_run`` it hands out the longest free run
+        instead, fewer than ``n`` slots.
         """
         free = self._free[region]
         ordered = sorted(free, key=lambda slot: slot.index)
         chosen = ordered[:n]
+        longest: list[Slot] = []
         run_start = 0
         for position in range(1, len(ordered) + 1):
             if (
@@ -388,7 +424,12 @@ class TransferSlotPool:
                 if position - run_start >= n:
                     chosen = ordered[run_start : run_start + n]
                     break
+                if position - run_start > len(longest):
+                    longest = ordered[run_start:position]
                 run_start = position
+        else:
+            if one_run:
+                chosen = longest
         taken = {slot.index for slot in chosen}
         self._free[region] = deque(slot for slot in free if slot.index not in taken)
         return chosen

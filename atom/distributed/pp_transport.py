@@ -18,7 +18,8 @@
 #                                                aggregate across all PP stages:
 #                                                each downstream stage's poll,
 #                                                and where stages push, every
-#                                                stage's load terminals.
+#                                                stage's load terminals and
+#                                                save reports.
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
@@ -61,7 +62,8 @@ class PPStageTransport:
             last stage. The head binds a PULL socket; the last stage connects PUSH.
         kv_status_addr: endpoint on which the head RECEIVES KV offload status:
             every downstream stage's, and where stages push, each stage's load
-            terminals (`PPKVStatusPusher`, stage 0's included). The head binds a
+            terminals and save reports (`PPKVStatusPusher`, stage 0's
+            included). The head binds a
             PULL socket; each sender connects a PUSH socket. Empty = disabled.
         ctx: optional shared zmq.Context (one is created if omitted).
     """
@@ -193,9 +195,10 @@ class PPStageTransport:
             self._ctx.term()
 
 
-def stages_push_load_terminals(config) -> bool:
+def stages_push_kv_reports(config) -> bool:
     """PP on the Mooncake Store with one rank a stage: each stage's load threads
-    push their terminals to the head (`PPKVStatusPusher`)."""
+    push their terminals to the head (`PPKVStatusPusher`), and its save threads
+    their reports (`ATOM_STORE_PUSH_SAVE_REPORTS`, on by default)."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
     from atom.model_engine.capabilities import pcp_group_size_of
 
@@ -208,13 +211,18 @@ def stages_push_load_terminals(config) -> bool:
     return any(name == "mooncake_store" for name, _ in leaves)
 
 
+# The head's name for it: the head polls between launches where stages push.
+stages_push_load_terminals = stages_push_kv_reports
+
+
 class PPKVStatusPusher:
     """A stage runner's PUSH to the head's kv_status socket: sends what
     `PPStageTransport.send_kv_status` sends, from any thread of the runner."""
 
     def __init__(self, pp_rank: int, kv_status_addr: str) -> None:
         self.pp_rank = pp_rank
-        # The load threads share the socket; a zmq socket is not thread-safe.
+        # The load, save and put threads share the socket; a zmq socket is
+        # not thread-safe.
         self._lock = threading.Lock()
         self._sock = zmq.Context.instance().socket(zmq.PUSH)
         self._sock.connect(kv_status_addr)
