@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
@@ -26,49 +24,6 @@ from atom.utils import envs
 
 # from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadata
 from atom.utils.forward_context import ForwardContext, get_forward_context
-
-
-@functools.cache
-def _gluon_prefill_target():
-    """`gdn_prefill_gluon_gfx950` where prefills may take the gfx950 Gluon
-    chunk prefill (the switch, a prefill backend other than `triton`, and the
-    arch), else None; read and imported once."""
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    from atom.model_ops.fla_ops.gdn_flydsl import backend
-
-    if not (
-        envs.ATOM_GDN_PREFILL_GLUON
-        and backend("prefill") != "triton"
-        and get_gfx_runtime() == "gfx950"
-    ):
-        return None
-    from atom.model_ops.fla_ops import gdn_prefill_gluon_gfx950
-
-    return gdn_prefill_gluon_gfx950
-
-
-def _gluon_prefill_ok(q, k, v, ckpt, gdn_metadata):
-    """The Gluon module (see `_gluon_prefill_target`) where this prefill's
-    non-spec rows take its `chunk_gated_delta_rule_gfx950`, else None.
-
-    Only where the metadata builder planned it (`prefill_chunk_counts`; any
-    builder may set it, Qwen4Exp's does). The walk stores no per-chunk `h`, so a step
-    that publishes every chunk-boundary state, or whose interior checkpoint
-    targets read that `h` instead of planned snapshots, keeps the Triton
-    kernel."""
-    if gdn_metadata.prefill_chunk_counts is None:
-        return None
-    gluon = _gluon_prefill_target()
-    if gluon is None or gdn_metadata.keep_intermediate_states:
-        return None
-    if (
-        ckpt is not None
-        and "snap_idx" not in ckpt
-        and any(ckpt.get("interior_host", (True,)))
-    ):
-        return None
-    return gluon if gluon.supports(q, k, v) else None
 
 
 @triton.jit
@@ -186,6 +141,12 @@ class GatedDeltaNet(nn.Module):
         # Opt-in is only eligibility. The standalone cache builder resolves the
         # policy once with ReplaySSM, architecture and the actual state tensor.
         self.gdn_flydsl_policy = None
+        # Optional prefill backend a metadata builder binds with the cache,
+        # like the policy above. Called for the non-spec prefill rows FlyDSL
+        # prefill does not take; returns None to leave them to Triton, else
+        # `(out, final_state, h)`, `h` being what the checkpoint copy reads
+        # (rows `h_rows` where the step planned snapshots).
+        self.gdn_prefill_backend = None
 
     def rearrange_mixed_qkv(self, mixed_qkv):
         if mixed_qkv is None:
@@ -522,7 +483,8 @@ class GatedDeltaNet(nn.Module):
             if ckpt is not None and "snap_idx" in ckpt:
                 h_snap = ssm_state.new_empty((ckpt["num_snaps"], *ssm_state.shape[1:]))
             flydsl_metadata = getattr(gdn_metadata, "flydsl_prefill_metadata", None)
-            use_flydsl_prefill = use_gluon_prefill = False
+            use_flydsl_prefill = False
+            prefill_hooked = None
             if flydsl_policy is not None and flydsl_policy.prefill and h_snap is None:
                 from atom.model_ops.fla_ops.gdn_flydsl import (
                     prefill,
@@ -559,53 +521,22 @@ class GatedDeltaNet(nn.Module):
                     )
 
                     publish_intermediate_states(flydsl_h)
-            elif (
-                gluon := _gluon_prefill_ok(
-                    query_non_spec, key_non_spec, value_non_spec, ckpt, gdn_metadata
+            elif self.gdn_prefill_backend is not None and (
+                prefill_hooked := self.gdn_prefill_backend(
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    ssm_state,
+                    non_spec_query_start_loc,
+                    gdn_metadata,
+                    h_snap,
+                    out=core_attn_out if spec_sequence_masks is None else None,
                 )
-            ) is not None:
-                initial_state = ssm_state.index_select(
-                    0, gdn_metadata.non_spec_state_indices_in_i64
-                )
-                initial_state.masked_fill_(
-                    gdn_metadata.no_initial_state.view(-1, 1, 1, 1), 0
-                )
-                # The walk stores the planned interior snapshots K-last into
-                # `h_snap`, read back through its transpose. End targets read
-                # the runtime slot, so without interior targets the
-                # checkpoint copy reads no `h` (any KV-strided tensor).
-                snapshots = None
-                if h_snap is not None:
-                    h_vk = h_snap.view(
-                        h_snap.shape[0],
-                        h_snap.shape[1],
-                        h_snap.shape[3],
-                        h_snap.shape[2],
-                    )
-                    snapshots = (ckpt["snap_idx"], gdn_metadata.ssm_chunk_offsets, h_vk)
-                    gluon_h = h_vk.transpose(-1, -2)
-                else:
-                    gluon_h = ssm_state[:1]
+            ):
+                core_attn_out_non_spec, last_recurrent_state, _ = prefill_hooked
                 wrote_core_attn_out = spec_sequence_masks is None
-                core_attn_out_non_spec, last_recurrent_state = (
-                    gluon.chunk_gated_delta_rule_gfx950(
-                        query_non_spec,
-                        key_non_spec,
-                        value_non_spec,
-                        g_non_spec,
-                        beta_non_spec,
-                        initial_state,
-                        non_spec_query_start_loc,
-                        seq_chunks=gdn_metadata.prefill_chunk_counts,
-                        o=(
-                            core_attn_out[:num_actual_tokens].unsqueeze(0)
-                            if wrote_core_attn_out
-                            else None
-                        ),
-                        snapshots=snapshots,
-                    )
-                )
-                use_gluon_prefill = True
             else:
                 # Slots and mask come per step from the metadata builder, so
                 # this is one gather and one masked fill per layer.
@@ -679,8 +610,8 @@ class GatedDeltaNet(nn.Module):
                 )
 
                 h_rows = None if h_snap is None else ckpt["h_rows"]
-                if use_gluon_prefill:
-                    h, h_snap = gluon_h, None
+                if prefill_hooked:
+                    h, h_snap = prefill_hooked[2], None
                 elif use_flydsl_prefill:
                     h = flydsl_h
                 else:

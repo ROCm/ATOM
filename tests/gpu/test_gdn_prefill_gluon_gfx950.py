@@ -6,6 +6,7 @@ Triton chunk kernel (`chunk_gated_delta_rule`): outputs, final states and the
 interior chunk-boundary snapshots, over the walk plans (unsplit, uniform time
 groups, per-sequence time groups)."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -223,43 +224,67 @@ def test_supports_rejects_other_shapes():
     assert not supports(q[:, :, :8], k[:, :, :8], v[:, :, :16])
 
 
-def test_dispatch_gate(monkeypatch):
+def test_backend_selection(monkeypatch):
+    """Qwen4Exp's builder binds the Gluon prefill backend on gfx950 by default;
+    the switch or a `triton` prefill backend leave it unbound."""
+    from atom.model_ops.fla_ops import gdn_flydsl as fly
+    from atom.model_ops.fla_ops import gdn_prefill_gluon_gfx950
+    from atom.model_ops.qwen4_exp.gdn_prefill_backend import (
+        GluonGDNPrefill,
+        select_gdn_prefill_backend,
+    )
+
+    monkeypatch.delenv("ATOM_GDN_PREFILL_GLUON", raising=False)
+    monkeypatch.setattr(fly, "backend", lambda stage: "auto")
+    backend = select_gdn_prefill_backend()
+    assert isinstance(backend, GluonGDNPrefill)
+    assert backend.kernels is gdn_prefill_gluon_gfx950
+    assert backend.plan(np.array([1, 64, 65, 3000])) == [1, 1, 2, 47]
+    monkeypatch.setattr(fly, "backend", lambda stage: "triton")
+    assert select_gdn_prefill_backend() is None
+    monkeypatch.setattr(fly, "backend", lambda stage: "auto")
+    monkeypatch.setenv("ATOM_GDN_PREFILL_GLUON", "0")
+    assert select_gdn_prefill_backend() is None
+
+
+def test_backend_declines(monkeypatch):
+    """Where the backend returns None (Triton then runs) without launching."""
     import types
+    from unittest.mock import Mock
 
-    from atom.model_ops import attention_gdn
+    from atom.model_ops.fla_ops.gdn_prefill_gluon_gfx950 import supports
+    from atom.model_ops.qwen4_exp.gdn_prefill_backend import GluonGDNPrefill
 
-    q, k, v, *_ = _inputs([128])
+    q, k, v, gate, beta, state, cu = _inputs([128])
+    kernels = types.SimpleNamespace(
+        supports=supports,
+        chunk_gated_delta_rule_gfx950=Mock(return_value=("o", "final")),
+    )
+    backend = GluonGDNPrefill(kernels)
+    ix = torch.zeros(1, dtype=torch.long, device="cuda")
 
-    def ok(ckpt=None, counts=(2,), keep=False):
+    def run(ckpt=None, plan=(2,), keep=False, qkv=(q, k, v)):
         md = types.SimpleNamespace(
-            prefill_chunk_counts=None if counts is None else list(counts),
+            prefill_backend_plan=None if plan is None else list(plan),
             keep_intermediate_states=keep,
+            ssm_checkpoints=ckpt,
+            non_spec_state_indices_in_i64=ix,
+            no_initial_state=torch.zeros(1, dtype=torch.bool, device="cuda"),
+            ssm_chunk_offsets=None,
+            num_actual_tokens=128,
         )
-        return attention_gdn._gluon_prefill_ok(q, k, v, ckpt, md)
+        return backend(*qkv, gate, beta, state, cu, md, None, None)
 
-    attention_gdn._gluon_prefill_target.cache_clear()
-    monkeypatch.setenv("ATOM_GDN_PREFILL_GLUON", "1")
-    try:
-        assert ok()
-        assert not ok(counts=None)  # not planned by Qwen4Exp's builder
-        assert not ok(keep=True)  # every chunk-boundary state is published
-        assert ok(ckpt={"interior_host": [False]})  # end targets only
-        assert not ok(ckpt={"interior_host": [True]})  # reads the narrowed h
-        assert ok(ckpt={"interior_host": [True], "snap_idx": None})
-        assert not attention_gdn._gluon_prefill_ok(
-            q.float(),
-            k.float(),
-            v.float(),
-            None,
-            types.SimpleNamespace(
-                prefill_chunk_counts=[2], keep_intermediate_states=False
-            ),
-        )
-        monkeypatch.setenv("ATOM_GDN_PREFILL_GLUON", "0")
-        attention_gdn._gluon_prefill_target.cache_clear()
-        assert not ok()
-    finally:
-        attention_gdn._gluon_prefill_target.cache_clear()
+    assert run() is not None
+    assert run(plan=None) is None  # no plan from the builder this step
+    assert run(keep=True) is None  # every chunk-boundary state is published
+    assert run(ckpt={"interior_host": [False]}) is not None  # end targets only
+    assert run(ckpt={"interior_host": [True]}) is None  # reads the narrowed h
+    assert run(ckpt={"interior_host": [True], "snap_idx": None}) is not None
+    assert run(qkv=(q.float(), k.float(), v.float())) is None
+    launch = kernels.chunk_gated_delta_rule_gfx950
+    assert launch.call_count == 3
+    assert launch.call_args.kwargs["seq_chunks"] == [2]
 
 
 # GatedDeltaNet.forward on a Qwen4Exp-style prefill step: two sequences, the
@@ -279,8 +304,10 @@ def _forward(monkeypatch, heads, mode, gluon_arm):
     from unittest.mock import Mock
 
     from atom.model_ops import attention_gdn as gdn
+    from atom.model_ops.fla_ops import gdn_prefill_gluon_gfx950
     from atom.model_ops.fla_ops.index import prepare_chunk_offsets
     from atom.model_ops.gdn_midstep_snapshots import interior_state_snapshots
+    from atom.model_ops.qwen4_exp.gdn_prefill_backend import GluonGDNPrefill
 
     hq, hv = heads
     t = sum(_LENGTHS)
@@ -318,6 +345,7 @@ def _forward(monkeypatch, heads, mode, gluon_arm):
             weight=torch.zeros(conv_dim, 1, 4, device="cuda"), bias=None
         ),
         "gdn_flydsl_policy": None,
+        "gdn_prefill_backend": None,
     }.items():
         setattr(layer, name, value)
 
@@ -371,7 +399,7 @@ def _forward(monkeypatch, heads, mode, gluon_arm):
         ssm_chunk_offsets=chunk_offsets,
         ssm_conv_state_len=_CONV_LEN,
         keep_intermediate_states=False,
-        prefill_chunk_counts=_chunks(_LENGTHS),
+        prefill_backend_plan=None,
     )
     cache = SimpleNamespace(k_cache=conv_state, v_cache=pool)
     context = SimpleNamespace(
@@ -382,15 +410,22 @@ def _forward(monkeypatch, heads, mode, gluon_arm):
     monkeypatch.setattr(gdn, "causal_conv1d_fn", lambda *_a, **_k: (q, k, v))
     triton_spy = Mock(wraps=gdn.chunk_gated_delta_rule)
     monkeypatch.setattr(gdn, "chunk_gated_delta_rule", triton_spy)
-    gdn._gluon_prefill_target.cache_clear()
-    gluon = gdn._gluon_prefill_target()
-    assert gluon is not None
+    gluon = gdn_prefill_gluon_gfx950
     gluon_spy = Mock(wraps=gluon.chunk_gated_delta_rule_gfx950)
     monkeypatch.setattr(gluon, "chunk_gated_delta_rule_gfx950", gluon_spy)
-    if not gluon_arm:
-        monkeypatch.setattr(gdn, "_gluon_prefill_target", lambda: None)
+    hook = None
+    if gluon_arm:
+        # What Qwen4Exp's builder binds to the layer and plans per step.
+        backend = GluonGDNPrefill(gluon)
+        metadata.prefill_backend_plan = backend.plan(np.array(_LENGTHS))
+        assert metadata.prefill_backend_plan == _chunks(_LENGTHS)
+        hook = layer.gdn_prefill_backend = Mock(wraps=backend)
     out = torch.zeros(t + 2, hv, D, dtype=BF16, device="cuda")
     result = layer(mixed_qkv, b, a, out, "layer_0")
+    if gluon_arm:
+        # The layer reaches the kernel only through its prefill backend hook.
+        assert hook.call_count == 1
+        assert hook.call_args.args[7] is metadata
     assert gluon_spy.call_count == int(gluon_arm)
     assert triton_spy.call_count == int(not gluon_arm)
     if gluon_arm:

@@ -31,6 +31,7 @@ from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpMetadataBuilder
 from atom.model_ops.fla_ops import chunk, state_checkpoint
 from atom.model_ops.fla_ops import gdn_flydsl as fly
 from atom.model_ops.fla_ops.gdn_flydsl import GDNFlyDSLPolicy
+from atom.model_ops.qwen4_exp.gdn_prefill_backend import GluonGDNPrefill
 from atom.utils import envs
 
 HK, HV, D = 2, 4, 8
@@ -68,6 +69,8 @@ def test_qwen_binding_keeps_the_replayssm_checkpoint_contiguous(
     builder._pool_rows = {LINEAR_STATE_ROWS: {module: 0}}
     cache = builder.build_kv_cache_tensor(module)
     policy = attention.gdn_flydsl_policy
+    # The same binding hands the layer Qwen4Exp's GDN prefill backend.
+    assert attention.gdn_prefill_backend is builder._gdn_prefill_backend
     # Off gfx942, ReplaySSM keeps the Triton prefill and no FlyDSL schedule.
     prefill = gfx942 or not replayssm
     assert policy.prefill is prefill
@@ -81,7 +84,7 @@ def test_qwen_binding_keeps_the_replayssm_checkpoint_contiguous(
         assert cache.v_cache.stride()[-2:] == ((1, 128) if gfx942 else (128, 1))
 
 
-def _finish_prefill(monkeypatch, *, replayssm, enabled):
+def _finish_prefill(monkeypatch, *, replayssm, enabled, gluon=True):
     monkeypatch.setattr(
         GDNAttentionMetadataBuilder, "finish_prefill", lambda self, *args: None
     )
@@ -101,6 +104,7 @@ def _finish_prefill(monkeypatch, *, replayssm, enabled):
     builder = object.__new__(Qwen4ExpMetadataBuilder)
     builder.replayssm = replayssm
     builder._flydsl_prefill_enabled = enabled
+    builder._gdn_prefill_backend = GluonGDNPrefill(None) if gluon else None
     # A model without PLE: the step's checkpoints get no PLE windows attached.
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(hf_config=SimpleNamespace(ple_layer_ids=[]))
@@ -110,7 +114,7 @@ def _finish_prefill(monkeypatch, *, replayssm, enabled):
         gdn_metadata=SimpleNamespace(
             non_spec_query_start_loc=cu,
             flydsl_prefill_metadata=None,
-            prefill_chunk_counts=None,
+            prefill_backend_plan=None,
             ssm_checkpoints=None,
         )
     )
@@ -123,8 +127,10 @@ def _finish_prefill(monkeypatch, *, replayssm, enabled):
     builder.finish_prefill(batch, attn_metadata, 2, 8)
     assert attn_metadata.qsa_metadata == "qsa"
     assert attn_metadata.ple_metadata == "ple"
-    # The Gluon GDN prefill's plan: 64-token chunks per sequence, on the host.
-    assert attn_metadata.gdn_metadata.prefill_chunk_counts == [1, 1]
+    # The bound GDN prefill backend's plan (Gluon: 64-token chunks per
+    # sequence, on the host); none without a backend.
+    plan = attn_metadata.gdn_metadata.prefill_backend_plan
+    assert plan == ([1, 1] if gluon else None)
     return builds, attn_metadata.gdn_metadata.flydsl_prefill_metadata, cu
 
 
@@ -134,12 +140,13 @@ def test_finish_prefill_builds_the_flydsl_schedule_under_replayssm(monkeypatch):
     assert schedule == "schedule"
 
 
+@pytest.mark.parametrize("gluon", [True, False])
 @pytest.mark.parametrize("replayssm", [False, True])
 def test_finish_prefill_builds_no_schedule_without_flydsl_prefill(
-    monkeypatch, replayssm
+    monkeypatch, replayssm, gluon
 ):
     builds, schedule, _ = _finish_prefill(
-        monkeypatch, replayssm=replayssm, enabled=False
+        monkeypatch, replayssm=replayssm, enabled=False, gluon=gluon
     )
     assert builds == []
     assert schedule is None
@@ -163,12 +170,13 @@ def _gdn_layer(policy):
         "activation": "silu",
         "conv1d": SimpleNamespace(weight=torch.zeros(CONV_DIM, 1, 4), bias=None),
         "gdn_flydsl_policy": policy,
+        "gdn_prefill_backend": None,
     }.items():
         setattr(layer, name, value)
     return layer
 
 
-def _replayssm_prefill(monkeypatch, *, flydsl, keep, checkpoint):
+def _replayssm_prefill(monkeypatch, *, flydsl, keep, checkpoint, hook=None):
     """One Native GDN prefill forward under ReplaySSM metadata.
 
     The convolution, gating and both prefill kernels are stand-ins that return
@@ -243,7 +251,6 @@ def _replayssm_prefill(monkeypatch, *, flydsl, keep, checkpoint):
         ssm_conv_state_len=3,
         keep_intermediate_states=keep,
         flydsl_prefill_metadata=schedule,
-        prefill_chunk_counts=None,
     )
     context = SimpleNamespace(
         attn_metadata=SimpleNamespace(gdn_metadata=metadata),
@@ -299,6 +306,27 @@ def _replayssm_prefill(monkeypatch, *, flydsl, keep, checkpoint):
 
     layer = _gdn_layer(GDNFlyDSLPolicy(prefill=flydsl, decode=False))
     core_attn_out = torch.zeros(T + 2, HV, D, dtype=torch.bfloat16)
+    hook_h = torch.randn(1, HV, D, D)
+    out_ref = out  # `out` below is the hook's keyword argument
+
+    def prefill_backend(
+        q_, k_, v_, g_, beta_, ssm_state, cu_seqlens, metadata_, h_snap, out
+    ):
+        # The generic hook's arguments: the non-spec rows, the pool, the step
+        # metadata, and the output buffer to write when there are no spec rows.
+        assert q_.shape == (1, T, HK, D) and v_.shape == (1, T, HV, D)
+        assert g_ is g and beta_ is beta
+        assert ssm_state is pool and metadata_ is metadata and h_snap is None
+        assert cu_seqlens is metadata.non_spec_query_start_loc
+        assert out is core_attn_out
+        if hook == "declines":
+            return None
+        o = out[:T].unsqueeze(0)
+        o.copy_(out_ref)
+        return o, final_vk.transpose(-1, -2).contiguous(), hook_h
+
+    backend = None if hook is None else Mock(side_effect=prefill_backend)
+    layer.gdn_prefill_backend = backend
     result = layer(
         torch.zeros(T, CONV_DIM, dtype=torch.bfloat16),
         torch.zeros(T, HV, dtype=torch.bfloat16),
@@ -307,8 +335,12 @@ def _replayssm_prefill(monkeypatch, *, flydsl, keep, checkpoint):
         "layer_0",
     )
 
+    hooked = hook == "runs" and not flydsl
     assert prefill.call_count == int(flydsl)
-    assert chunked.call_count == int(not flydsl)
+    # FlyDSL keeps precedence; a bound backend is asked next, Triton last.
+    if backend is not None:
+        assert backend.call_count == int(not flydsl)
+    assert chunked.call_count == int(not flydsl and not hooked)
     replay_kernel.assert_not_called()
     if flydsl:
         keep_snapshots = prefill.call_args.kwargs["keep_intermediate_states"]
@@ -328,18 +360,29 @@ def _replayssm_prefill(monkeypatch, *, flydsl, keep, checkpoint):
         written.assert_called_once()
         h, ssm_state = written.call_args.args[:2]
         assert ssm_state is pool
-        assert h.shape == h_kv.shape and torch.equal(h, h_kv)
+        if hooked:
+            # The backend's `h`, without snapshot rows (none were planned).
+            assert h is hook_h
+            assert written.call_args.kwargs["h_rows"] is None
+        else:
+            assert h.shape == h_kv.shape and torch.equal(h, h_kv)
     else:
         written.assert_not_called()
     published = chunk.pop_last_intermediate_states()
-    if keep and not checkpoint:
+    if keep and not checkpoint and not hooked:
         assert torch.equal(published, h_kv)
 
 
+@pytest.mark.parametrize("hook", [None, "declines", "runs"])
 @pytest.mark.parametrize("checkpoint", [False, True])
 @pytest.mark.parametrize("keep", [False, True])
 @pytest.mark.parametrize("flydsl", [False, True])
 def test_replayssm_prefill_writes_the_logical_kv_final_state_into_the_pool(
-    monkeypatch, flydsl, keep, checkpoint
+    monkeypatch, flydsl, keep, checkpoint, hook
 ):
-    _replayssm_prefill(monkeypatch, flydsl=flydsl, keep=keep, checkpoint=checkpoint)
+    """`hook` binds a stand-in `gdn_prefill_backend` to the layer: one that
+    declines (the step then runs as without one) or one that runs the rows,
+    whose output, final state and `h` the layer must then use."""
+    _replayssm_prefill(
+        monkeypatch, flydsl=flydsl, keep=keep, checkpoint=checkpoint, hook=hook
+    )

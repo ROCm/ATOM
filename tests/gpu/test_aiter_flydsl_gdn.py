@@ -830,7 +830,7 @@ def test_replayssm_prefill_layer_dispatch_matches_triton(monkeypatch, keep):
             ssm_checkpoints=None,
             keep_intermediate_states=keep,
             flydsl_prefill_metadata=fly.build_prefill_metadata(lengths, cu),
-            prefill_chunk_counts=None,
+            prefill_backend_plan=None,
         )
         context = SimpleNamespace(
             attn_metadata=SimpleNamespace(gdn_metadata=metadata),
