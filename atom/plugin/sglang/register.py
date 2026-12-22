@@ -212,8 +212,8 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     """
     from sglang.srt.layers.attention.qsa import config as qsa_config
 
-    original = getattr(qsa_config, "is_qwen_qsa", None)
-    if original is None or getattr(qsa_config, "_atom_keep_full_attn", False):
+    original = qsa_config.is_qwen_qsa
+    if getattr(qsa_config, "_atom_keep_full_attn", False):
         return
 
     def is_qwen_qsa_for_atom(hf_config):

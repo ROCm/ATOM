@@ -69,7 +69,7 @@ one package to reproduce an old import result.
 
 For the official MXFP4 checkpoint on ROCm, SGLang selects AITER attention and
 its AITER-aware automatic MoE path when `SGLANG_USE_AITER=1`; see the pinned
-[GPT-OSS backend selection](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py).
+[GPT-OSS backend selection](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py).
 Start with that configuration:
 
 ```bash
@@ -103,7 +103,7 @@ for this recipe; neither establishes an ATOM GPT-OSS plugin implementation.
 To test the runner discussed in [#2065](https://github.com/ROCm/ATOM/issues/2065),
 stop the server and replace `--moe-runner-backend auto` with
 `--moe-runner-backend triton_kernel`, keeping `--ep-size 1`.
-[SGLang validates this restriction before startup](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/arg_groups/model_hook.py#L562).
+[SGLang validates this restriction before startup](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/arg_groups/model_hook.py#L568).
 Adding `--ep-size 8` is rejected even with `--dp-size 8 --enable-dp-attention`.
 This restriction belongs to that explicit runner; the native ATOM DP + EP
 example does not establish EP support for it or for other SGLang MoE backends.

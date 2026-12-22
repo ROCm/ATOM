@@ -41,27 +41,21 @@ def _m3_index_dim(config: Any) -> int:
     return int(index_dim)
 
 
-def minimax_m3_num_idx_heads(config: Any, tp_size: int) -> int:
+def minimax_m3_num_idx_heads(config: Any) -> int:
     """TP-local index heads -- the selector has one row per (index head, token).
 
     M3 ties the index head count to the KV head count, so this is the KV heads
     this rank holds. Attention TP can differ from model TP under dp-attention;
-    ``get_attn_tensor_model_parallel_world_size`` is that count.
-
-    `tp_size` is the caller's model TP. The selector uses the attention-group
-    size: a wrong count is not an error anywhere downstream (the row bounds
-    come out the wrong length, aiter's predicate declines them, and the Triton
-    selector serves at full correctness), so the attention-group size is read
-    here rather than trusted from the caller.
+    ``get_attn_tensor_model_parallel_world_size`` is that count. This runs
+    inside a forward, where the attention group is up -- unlike
+    ``_local_kv_heads``, which answers the same question while the memory
+    pools are still being sized.
     """
     heads = int(getattr(_text_config(config), "num_key_value_heads", 1))
     from sglang.srt.distributed.parallel_state import (
         get_attn_tensor_model_parallel_world_size,
     )
 
-    # This runs inside a forward, where the attention group is up -- unlike
-    # `_local_kv_heads`, which answers the same question while the memory
-    # pools are still being sized.
     tp_size = get_attn_tensor_model_parallel_world_size()
     return max(1, heads // max(1, int(tp_size)))
 
