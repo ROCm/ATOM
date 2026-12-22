@@ -2646,6 +2646,8 @@ class ModelRunner:
                 transient / (1 << 30),
             )
         extra_reserve += transient
+        # A torch cap (`_cap_torch_allocator`) must leave room for it as well.
+        self.profiled_activation_bytes += transient
         available_for_kv_budget -= extra_reserve
         # GPU buffers the KV connector allocates after the KV cache is sized.
         connector_bytes = KVConnectorFactory.kv_budget_reserve_bytes(config)

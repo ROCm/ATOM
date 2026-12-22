@@ -2,14 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The Gluon QSA attention's paired-tile schedule (FP8 cache, no split) against
-its single-tile schedule, and the KV-budget reserve for the index-logits
-workspace.
-
-The dispatch and workspace tests need no GPU but stay here: importing `qsa`
-needs Triton's GPU driver (it fails with "0 active drivers" in the
-compile-only suite)."""
-
-from types import SimpleNamespace
+its single-tile schedule. The dispatch and workspace checks need no GPU:
+tests/model_ops/test_qsa_paired_tiles_host.py."""
 
 import pytest
 import torch
@@ -86,60 +80,3 @@ def test_paired_tiles_read_pages_within_the_table_row():
     paired = qsa_gluon_paged_gqa_gfx950(*args, *tail, **scales, paired_tiles=True)
     single = qsa_gluon_paged_gqa_gfx950(*args, *tail, **scales, paired_tiles=False)
     assert torch.equal(paired, single)
-
-
-@pytest.mark.parametrize("paired_tiles", [None, False, True])
-def test_only_prefill_callers_ask_for_paired_tiles(monkeypatch, paired_tiles):
-    """`qsa_sparse_paged_gqa` passes `paired_tiles` through and defaults to
-    the single-tile schedule (decode, MTP verify, the mono draft)."""
-    seen = []
-
-    def spy(*args, **kwargs):
-        seen.append(kwargs["paired_tiles"])
-        return args[0]
-
-    monkeypatch.setattr(qsa.envs, "ATOM_QSA_GLUON_ATTN", True)
-    monkeypatch.setattr(qsa, "_gluon_on_gfx950", lambda: True)
-    monkeypatch.setattr(qsa, "_is_gfx1250", lambda: False)
-    monkeypatch.setattr(qsa, "gluon_qsa_supports", lambda *a: True)
-    monkeypatch.setattr(qsa, "get_cu_num", lambda: 256)
-    monkeypatch.setattr(qsa, "qsa_gluon_paged_gqa_gfx950", spy)
-    q = torch.zeros(2, 16, 256, dtype=torch.bfloat16)
-    cache = torch.zeros(4, 16, 1, 256, dtype=torch.bfloat16)
-    kwargs = {} if paired_tiles is None else {"paired_tiles": paired_tiles}
-    qsa.qsa_sparse_paged_gqa(
-        q,
-        cache,
-        cache,
-        torch.zeros(2, 16, dtype=torch.int32),
-        torch.zeros(1, 4, dtype=torch.int32),
-        torch.zeros(2, dtype=torch.int32),
-        **kwargs,
-    )
-    assert seen == [bool(paired_tiles)]
-
-
-def test_logits_workspace_reserve():
-    # Hosts that reserve nothing keep 128 MiB; ATOM's runner reserves 1 GiB.
-    assert qsa.DEFAULT_LOGITS_WORKSPACE_BYTES == 128 << 20
-    cap = qsa.RESERVED_LOGITS_WORKSPACE_BYTES
-    assert cap == 1024 << 20  # ATOM_QSA_LOGITS_WORKSPACE_MB default
-    # 16k rows at 128k context (32768 scored columns) would take 2 GiB.
-    assert qsa.logits_workspace_reserve(16384, 131072, 4) == cap
-    # Short contexts and small batches need less: rows x pow2 columns x 4 B.
-    assert qsa.logits_workspace_reserve(256, 8192, 4) == 256 * 2048 * 4
-    assert qsa.logits_workspace_reserve(256, 8193, 4) == 256 * 4096 * 4
-
-
-def test_the_indexer_raises_its_cap_only_when_reserved():
-    """The SGLang / RTP-LLM plugins never call `reserve_transient_workspace`,
-    so their layers keep the 128 MiB cap; ATOM's runner calls it before the
-    KV cache is sized (tests/test_mixed_kv_reserve.py drives that)."""
-    from atom.model_ops.qwen4_exp.qsa_attention import Qwen4ExpIndexer
-
-    indexer = SimpleNamespace(
-        compress_ratio=4, logits_workspace_bytes=qsa.DEFAULT_LOGITS_WORKSPACE_BYTES
-    )
-    reserved = Qwen4ExpIndexer.reserve_transient_workspace(indexer, 8192, 131072)
-    assert reserved == qsa.logits_workspace_reserve(8192, 131072, 4)
-    assert indexer.logits_workspace_bytes == qsa.RESERVED_LOGITS_WORKSPACE_BYTES

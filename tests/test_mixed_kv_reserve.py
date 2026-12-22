@@ -1907,11 +1907,7 @@ class _WorkspaceLayer(torch.nn.Module):
         return self.nbytes
 
 
-def test_transient_layer_workspace_comes_out_of_the_kv_budget(
-    monkeypatch, caplog, runner_module
-):
-    """The largest workspace one layer reports (layers run one at a time) is
-    held back from both the budget and the free memory the cache may take."""
+def _workspace_run(monkeypatch, caplog, runner_module, nbytes, free_gib=None):
     runner, _ = _budgeted_runner(
         monkeypatch,
         runner_module,
@@ -1919,14 +1915,48 @@ def test_transient_layer_workspace_comes_out_of_the_kv_budget(
         daemon_extra_gib=0,
         keeps_request_state=False,
     )
-    gib = 1 << 30
-    layers = [_WorkspaceLayer(2 * gib), _WorkspaceLayer(gib)]
+    if free_gib is not None:
+        # Free memory below the budget: the free-memory clamp decides.
+        monkeypatch.setattr(
+            runner_module.KVConnectorFactory,
+            "connector_headroom",
+            lambda free, connector_bytes: free_gib << 30,
+        )
+    layers = [_WorkspaceLayer(nbytes), _WorkspaceLayer(nbytes // 2)]
     runner.model = torch.nn.Sequential(*layers, torch.nn.Linear(1, 1))
     runner.config.max_num_batched_tokens = 16384
+    caplog.clear()
     with caplog.at_level("INFO", logger="atom"):
-        result = runner.get_num_blocks()
-    # 60 blocks of 1 GiB without a workspace (the test above).
-    assert result["num_kvcache_blocks"] == 58
+        blocks = runner.get_num_blocks()["num_kvcache_blocks"]
+    return runner, layers, blocks
+
+
+def test_transient_layer_workspace_comes_out_of_the_kv_budget(
+    monkeypatch, caplog, runner_module
+):
+    """The largest workspace one layer reports (layers run one at a time) is
+    held back from the budget, and left as room under a torch cap."""
+    gib = 1 << 30
+    base, _, base_blocks = _workspace_run(monkeypatch, caplog, runner_module, 0)
+    runner, layers, blocks = _workspace_run(monkeypatch, caplog, runner_module, 2 * gib)
+    # 60 blocks of 1 GiB without a workspace (the budget decides).
+    assert base_blocks == 60 and blocks == 58
     assert "Reserving 2.00GB for transient layer workspace" in caplog.text
     limits = (runner.config.max_num_batched_tokens, runner.config.max_model_len)
     assert [layer.asked for layer in layers] == [[limits], [limits]]
+    assert runner.profiled_activation_bytes == base.profiled_activation_bytes + 2 * gib
+
+
+def test_transient_layer_workspace_comes_out_of_free_memory(
+    monkeypatch, caplog, runner_module
+):
+    """With less free memory than budget, the free-memory clamp holds the
+    workspace back too."""
+    _, _, base_blocks = _workspace_run(
+        monkeypatch, caplog, runner_module, 0, free_gib=20
+    )
+    _, _, blocks = _workspace_run(
+        monkeypatch, caplog, runner_module, 2 << 30, free_gib=20
+    )
+    assert base_blocks < 58  # free memory, not the budget, decides
+    assert blocks == base_blocks - 2

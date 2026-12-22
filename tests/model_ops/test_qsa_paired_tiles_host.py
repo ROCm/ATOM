@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Host side of the QSA paired-tile schedule and the index-logits workspace:
+who asks for paired tiles, and the logits cap a layer uses with and without a
+KV-budget reserve."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from aiter_stub import atom_without_aiter
+
+
+@pytest.fixture(scope="module")
+def modules():
+    with atom_without_aiter() as load:
+        yield SimpleNamespace(
+            qsa=load("atom.model_ops.qwen4_exp.ops.qsa"),
+            qsa_attention=load("atom.model_ops.qwen4_exp.qsa_attention"),
+        )
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_the_layer_asks_for_paired_tiles_on_prefill_steps(
+    modules, monkeypatch, is_prefill
+):
+    """Decode and MTP verify keep the single-tile schedule at any batch size."""
+    qa = modules.qsa_attention
+    seen = []
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["paired_tiles"])
+        return args[0]
+
+    context = SimpleNamespace(is_prefill=is_prefill)
+    monkeypatch.setattr(qa, "qsa_sparse_paged_gqa", spy)
+    monkeypatch.setattr(
+        qa, "get_forward_context", lambda: SimpleNamespace(context=context)
+    )
+    layer = SimpleNamespace(
+        k_cache=None, v_cache=None, scaling=1.0, k_scale_cache=None, v_scale_cache=None
+    )
+    q = torch.zeros(2, 12, 256)
+    qa.Qwen4ExpAttention._attend(layer, q, None, None, None, 2)
+    assert seen == [is_prefill]
+
+
+@pytest.mark.parametrize("paired_tiles", [None, False, True])
+def test_only_prefill_callers_ask_for_paired_tiles(modules, monkeypatch, paired_tiles):
+    """`qsa_sparse_paged_gqa` passes `paired_tiles` through and defaults to
+    the single-tile schedule (decode, MTP verify, the mono draft)."""
+    qsa = modules.qsa
+    seen = []
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["paired_tiles"])
+        return args[0]
+
+    monkeypatch.setattr(qsa.envs, "ATOM_QSA_GLUON_ATTN", True)
+    monkeypatch.setattr(qsa, "_gluon_on_gfx950", lambda: True)
+    monkeypatch.setattr(qsa, "_is_gfx1250", lambda: False)
+    monkeypatch.setattr(qsa, "gluon_qsa_supports", lambda *a: True)
+    monkeypatch.setattr(qsa, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(qsa, "qsa_gluon_paged_gqa_gfx950", spy)
+    q = torch.zeros(2, 16, 256, dtype=torch.bfloat16)
+    cache = torch.zeros(4, 16, 1, 256, dtype=torch.bfloat16)
+    kwargs = {} if paired_tiles is None else {"paired_tiles": paired_tiles}
+    qsa.qsa_sparse_paged_gqa(
+        q,
+        cache,
+        cache,
+        torch.zeros(2, 16, dtype=torch.int32),
+        torch.zeros(1, 4, dtype=torch.int32),
+        torch.zeros(2, dtype=torch.int32),
+        **kwargs,
+    )
+    assert seen == [bool(paired_tiles)]
+
+
+def test_logits_workspace_reserve(modules):
+    qsa = modules.qsa
+    # Hosts that reserve nothing keep 128 MiB; ATOM's runner reserves 1 GiB.
+    assert qsa.DEFAULT_LOGITS_WORKSPACE_BYTES == 128 << 20
+    cap = qsa.RESERVED_LOGITS_WORKSPACE_BYTES
+    assert cap == 1024 << 20  # ATOM_QSA_LOGITS_WORKSPACE_MB default
+    # 16k rows at 128k context (32768 scored columns) would take 2 GiB.
+    assert qsa.logits_workspace_reserve(16384, 131072, 4) == cap
+    # Short contexts and small batches need less: rows x pow2 columns x 4 B.
+    assert qsa.logits_workspace_reserve(256, 8192, 4) == 256 * 2048 * 4
+    assert qsa.logits_workspace_reserve(256, 8193, 4) == 256 * 4096 * 4
+
+
+def test_the_indexer_raises_its_cap_only_when_reserved(modules):
+    """The SGLang / RTP-LLM plugins never call `reserve_transient_workspace`,
+    so their layers keep the 128 MiB cap; ATOM's runner calls it before the
+    KV cache is sized (tests/test_mixed_kv_reserve.py drives that)."""
+    qsa = modules.qsa
+    Qwen4ExpIndexer = modules.qsa_attention.Qwen4ExpIndexer
+    indexer = SimpleNamespace(
+        compress_ratio=4, logits_workspace_bytes=qsa.DEFAULT_LOGITS_WORKSPACE_BYTES
+    )
+    reserved = Qwen4ExpIndexer.reserve_transient_workspace(indexer, 8192, 131072)
+    assert reserved == qsa.logits_workspace_reserve(8192, 131072, 4)
+    assert indexer.logits_workspace_bytes == qsa.RESERVED_LOGITS_WORKSPACE_BYTES
