@@ -693,6 +693,9 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
     stream.idle = True
     worker.get_finished()  # idle: only what nothing else holds
     assert gone[1]() is None and gone[0]() is not None
+    # LMCache's item stays held for a later boundary, not let go to die in
+    # LMCache's next submission on the step path.
+    assert list(worker._held) == lmcache
     lmcache.clear()
     worker.get_finished()
     assert gone[0]() is None and not worker._held
