@@ -577,3 +577,4 @@ def test_malformed_host_cpu_knob_names_the_variable(monkeypatch, name, value):
 def test_host_cpu_knobs_are_documented():
     doc = (Path(__file__).parents[1] / "docs" / "environment_variables.md").read_text()
     assert [name for name, _ in _HOST_CPU_KNOBS if f"**{name}**" not in doc] == []
+    assert "**OMP_WAIT_POLICY**" in doc
