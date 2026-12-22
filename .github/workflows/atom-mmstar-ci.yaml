@@ -144,38 +144,9 @@ jobs:
           docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
 
       - name: Download latest aiter wheel
-        run: |
-          set -euo pipefail
-          mkdir -p aiter-whl
-          rm -f aiter-whl/amd_aiter*.whl
-
-          manifest_url="https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950/main/latest.json?ts=$(date +%s)"
-          manifest_file="$(mktemp)"
-          curl -fsSL -H "Cache-Control: no-cache" "${manifest_url}" -o "${manifest_file}"
-
-          wheel_name="$(jq -r ".wheels.${ATOM_PYTHON_TAG}.wheel_name // empty" "${manifest_file}")"
-          wheel_url="$(jq -r ".wheels.${ATOM_PYTHON_TAG}.wheel_url // empty" "${manifest_file}")"
-          if [ -n "${wheel_name}" ] && [ -n "${wheel_url}" ]; then
-            echo "Selected ${ATOM_PYTHON_TAG} wheel from versioned manifest"
-          else
-            wheel_name="$(jq -r '.wheel_name // empty' "${manifest_file}")"
-            wheel_url="$(jq -r '.wheel_url // empty' "${manifest_file}")"
-            echo "Versioned manifest not available, using top-level wheel fields"
-          fi
-          if [ -z "${wheel_url}" ] || [ -z "${wheel_name}" ]; then
-            echo "Invalid aiter wheel manifest:"
-            cat "${manifest_file}"
-            exit 1
-          fi
-          if [[ "${wheel_name}" == *cp* ]] && [[ "${wheel_name}" != *${ATOM_PYTHON_TAG}* ]]; then
-            echo "ERROR: wheel ${wheel_name} does not match target Python ${ATOM_PYTHON_TAG}"
-            exit 1
-          fi
-
-          python3 -c 'import sys; from urllib.parse import quote, unquote, urlsplit, urlunsplit; parts = urlsplit(sys.argv[1]); encoded_path = "/".join(quote(unquote(segment), safe="") for segment in parts.path.split("/")); print(urlunsplit((parts.scheme, parts.netloc, encoded_path, parts.query, parts.fragment)))' "${wheel_url}" > /tmp/aiter_wheel_url.txt
-          resolved_wheel_url="$(cat /tmp/aiter_wheel_url.txt)"
-          echo "Downloading aiter wheel: ${wheel_name}"
-          curl -fsSL "${resolved_wheel_url}" -o "aiter-whl/${wheel_name}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/download_aiter_wheel.sh
 
       # Shared container boilerplate. MODEL_CACHE_MOUNT here is exactly the
       # `-v /models:/models` that setup-gpu-container mounts automatically, so

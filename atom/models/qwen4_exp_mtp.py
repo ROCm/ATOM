@@ -135,6 +135,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                     layer_types[0],
                     prefix="mtp.layers.0",
                     layer_num=self.mtp_start_layer_idx,
+                    drafter=True,
                     quant_config=quant_config,
                     fuse_shared_expert=(
                         isinstance(quant_config, _UnquantizedMTPQuantizationConfig)
@@ -159,6 +160,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             has_block_inject=False,
             eps=config.rms_norm_eps,
             prefix="mtp.hyper_connection_mixer",
+            drafter=True,
         )
 
     def forward(

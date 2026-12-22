@@ -50,13 +50,11 @@ def test_third_party_notice_lists_imported_sources():
         "atomrl/atomrl/data/sft_dataset.py",
         "atomrl/atomrl/rewards/math_reward.py",
         "atomrl/atomrl/engine/inference/bucketed_weight_transfer.py",
-        "atomrl/atomrl/lumen/kernels/dsv4/quant/act_quant.py",
     ):
         assert path in text
 
     assert "https://github.com/verl-project/verl" in text
     assert "https://github.com/vllm-project/vllm" in text
-    assert "https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro" in text
 
 
 def test_derived_sources_keep_file_level_license_provenance():
@@ -120,19 +118,28 @@ def test_derived_sources_keep_file_level_license_provenance():
         for copyright_line in copyrights:
             assert copyright_line in text, relative
 
-    deepseek = (
-        REPO_ROOT
-        / "atomrl"
-        / "atomrl"
-        / "lumen"
-        / "kernels"
-        / "dsv4"
-        / "quant"
-        / "act_quant.py"
-    )
-    header = "\n".join(deepseek.read_text(encoding="utf-8").splitlines()[:6])
-    assert "SPDX-License-Identifier: MIT" in header
-    assert "DeepSeek" in header
+
+def test_megatron_derived_sources_keep_the_nvidia_notice():
+    text = NOTICES.read_text(encoding="utf-8")
+    assert "https://github.com/PeterYang12/Megatron-LM" in text
+    assert "https://github.com/PeterYang12/Megatron-Bridge" in text
+
+    licenses = {
+        "atomrl/atomrl/lumen/ops/dsv4/fp8_fake_quant.py": ("BSD-3-Clause",),
+        "atomrl/tests/lumen/models/dsv4/test_fp8_rollout_format.py": (
+            "BSD-3-Clause",
+            "Apache-2.0",
+        ),
+    }
+    for relpath, spdx in licenses.items():
+        assert relpath in text
+        source = (REPO_ROOT / relpath).read_text(encoding="utf-8")
+        header = source.split('"""', 1)[0]
+        assert "NVIDIA CORPORATION" in header
+        assert "Neither the name of NVIDIA CORPORATION" in header
+        assert "Modified by Advanced Micro Devices, Inc." in header
+        for name in spdx:
+            assert name in header.splitlines()[0]
 
 
 def test_notices_cover_every_derived_file_and_pinned_source():
@@ -147,7 +154,8 @@ def test_notices_cover_every_derived_file_and_pinned_source():
         "573848a00fcd7329c2411346c6f4a983e9f67e3f",
         "88c10654aedd7d3cc8ae7f16699020aff53efee0",
         "9437366e0aa3a25294720f70d18b081067595f85",
-        "b5968e9190ef611bbf34a7229255be88a0e937c1",
+        "5968896c17df62e9ee4b0abd30f83a2a17ef162c",
+        "658c695c560b5cfcb6ccfedc35bf9d3f6f747ffe",
     ):
         assert revision in text
 
@@ -219,6 +227,18 @@ def test_build_py_removes_stale_deleted_package_sources(tmp_path):
 
     assert not stale.exists()
     assert (build_lib / "atomrl" / "trainer" / "rl_trainer.py").is_file()
+
+
+def test_torchspec_derived_sources_keep_upstream_copyright():
+    for path in (
+        REPO_ROOT / "atomrl" / "atomrl" / "models" / "dspark.py",
+        REPO_ROOT / "atomrl" / "atomrl" / "data" / "kimi_k3_parser.py",
+    ):
+        header = "\n".join(path.read_text(encoding="utf-8").splitlines()[:8])
+        assert "SPDX-License-Identifier: MIT" in header
+        assert "Copyright (c) 2026 LightSeek Foundation" in header
+        assert "Advanced Micro Devices" in header
+        assert "https://github.com/lightseekorg/TorchSpec/blob/main/LICENSE" in header
 
 
 def test_blocked_unapproved_sources_are_not_distributed():

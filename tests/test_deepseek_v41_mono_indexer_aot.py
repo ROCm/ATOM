@@ -5,7 +5,8 @@
 V4.1 indexer's kernels (``indexer_aot``): held, refused and missing keys, a
 build process past its budget, a creating rank's wait past its own, a process
 that does not start, the keys a plan's widths take, the AOT entry's key, and
-``StepKernels`` taking a step from the preloader."""
+``StepKernels`` taking a step from the preloader. Reading FlyDSL's compiled
+artifact needs FlyDSL: tests/compile_only/test_deepseek_v41_mono_indexer_aot.py."""
 
 import pickle
 import subprocess
@@ -179,18 +180,6 @@ def test_keys_take_the_slowest_kinds_first_widest_first():
     keys = v41.preload_keys(PLAN, (8, 16))
     kinds = sorted(PLAN.kinds(), key=v41.BUILD_ORDER.index)
     assert keys == [PLAN.kind_key(k, w) for k in kinds for w in (16, 8)]
-
-
-def test_compiled_here_reads_the_compiled_artifact():
-    # the reader of FlyDSL's compiled artifact (``code_objects``) needs FlyDSL;
-    # the rest of this module runs without it
-    pytest.importorskip("flydsl")
-    from atom.mono.runtime import code_objects as co
-
-    assert aot._compiled_here(SimpleNamespace(_last_compiled=(1, "artifact")))
-    assert not aot._compiled_here(SimpleNamespace(_last_compiled=None))
-    with pytest.raises(co.CodeObjectError):
-        co.compiled_artifact(SimpleNamespace(_last_compiled=None))
 
 
 def test_entry_key_carries_the_sources():
