@@ -460,10 +460,14 @@ A window whose slots are one run of the HBM pool is one chunk-major buffer, and
 the dense codec packs or unpacks it in place with one kernel and one stream
 sync. The DSV4/M3 PAGE codec also restores (load only) a run of padded slots in
 place, reading each slot at the pool's slot stride and skipping the padding;
-saves into padded slots still go through staging. A window whose slots are
-scattered (quarantined slots broke the region up) goes through the block GPU
-connector's staging buffer instead: pack, then a copy into each slot (and the
-reverse).
+saves into padded slots still go through staging. A load window whose slots
+are scattered (other windows or quarantined slots broke the region up) is
+unpacked in place a run at a time: one upload of its block ids, one launch per
+run of slots, one fence or event after the last, which alone returns the
+window's slots. A save's scattered window, and a load where the codec cannot
+restore padded slots in place, go through the block GPU connector's staging
+buffer instead: pack, then a copy into each slot (and the reverse), fenced on
+the host.
 
 - One Store object is one (PP/TP rank, 256-token chunk): the dense codec's
   opaque bytes of that rank's layers, 16 blocks in one contiguous range
@@ -741,7 +745,10 @@ reports it once the last unpack is queued (forward-stream backends only, one
 forward stream). Under `2` a load thread keeps at most its share of the load
 region queued, since those slots outlive the load: with 3 or more load
 threads, or under 2 usable slots per thread, it queues none; the worker warns
-at registration. See `docs/environment_variables.md` for the profile fields.
+at registration. `ATOM_STORE_DEFER_UNPACK=1` (default off, refused beside
+the pipeline) also reports a load once its unpacks are queued, and any load
+thread returns a window's slots once its event completed. See
+`docs/environment_variables.md` for both and the profile fields.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
@@ -785,8 +792,8 @@ this worker config.
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
 - **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
-  is allocated after the KV cache, and so are the staging buffers scattered
-  windows go through: one per save and load thread, each at most
+  is allocated after the KV cache, and so are the staging buffers the windows
+  not copied in place go through: one per save and load thread, each at most
   `OFFLOAD_GPU_STAGING_MAX_BYTES` (48 MiB unset; a chunk larger than that
   refuses to start). The model runner holds both back from the KV budget
   (`kv_budget_reserve_bytes`).
@@ -807,8 +814,10 @@ this worker config.
   each lookup, which includes the time it queues behind this save's earlier
   puts on the sender thread and building the next window's keys)
   and `[OFFLOAD-LOAD-PROF]` (`get_ms`, `unpack_ms`, `retrieve_ms`,
-  `effective_gbps`) per operation, with `status=ok` or the failure that ended
-  it, whose rate-limited warning names the first Mooncake result code.
+  `effective_gbps`, `in_place_windows` and `unpack_runs`, the launches its
+  in-place windows took, one per run of slots) per operation, with
+  `status=ok` or the failure that ended it, whose rate-limited warning names
+  the first Mooncake result code.
   Every worker logs `[OFFLOAD-STORE-STATS]` (calls, keys, bytes, the saves'
   lookups and the chunks they put or found held (`save_exists`,
   `save_put_chunks`, `save_held_chunks`, `save_held_bytes`), failures by

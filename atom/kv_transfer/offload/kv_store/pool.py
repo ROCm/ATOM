@@ -312,16 +312,32 @@ class TransferSlotPool:
             ):
                 return None
         for previous, slot in pairwise(slots):
-            if (
-                slot.region != first.region
-                or slot.index != previous.index + 1
-                or slot.ptr != previous.ptr + self.slot_stride
-            ):
+            if not self._follows(previous, slot):
                 return None
         offset = first.ptr - self.base_ptr
         return self._buffer[
             offset : offset + (len(slots) - 1) * self.slot_stride + self.chunk_bytes
         ]
+
+    def runs(self, slots: list[Slot]) -> list[list[Slot]]:
+        """``slots`` in their order, cut wherever a slot does not follow the one
+        before it: the fewest pieces ``strided_view`` takes whole. A load
+        unpacks a window of scattered slots in place a piece at a time."""
+        pieces: list[list[Slot]] = []
+        for slot in slots:
+            if pieces and self._follows(pieces[-1][-1], slot):
+                pieces[-1].append(slot)
+            else:
+                pieces.append([slot])
+        return pieces
+
+    def _follows(self, previous: Slot, slot: Slot) -> bool:
+        """Whether ``slot`` lies right after ``previous`` in one region."""
+        return (
+            slot.region == previous.region
+            and slot.index == previous.index + 1
+            and slot.ptr == previous.ptr + self.slot_stride
+        )
 
     def release(self, slots: list[Slot]) -> None:
         """Return slots no GPU or store access can still touch."""
@@ -438,8 +454,9 @@ class TransferSlotPool:
         ``contiguous_view`` when slots are unpadded, or ``strided_view`` (the
         run including inter-slot padding) for a codec that restores padded
         slots in place. Only a region that quarantine or other windows have
-        broken up hands out scattered slots, and those go through the staging
-        copy instead; with ``run_only`` it hands out none (None).
+        broken up hands out scattered slots: a load unpacks them in place a
+        run at a time (``runs``) where its codec can, a save stages them; with
+        ``run_only`` it hands out none (None).
         """
         free = self._free[region]
         ordered = sorted(free, key=lambda slot: slot.index)

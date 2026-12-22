@@ -2415,11 +2415,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         1.0,
         _finite_float_env("ATOM_STORE_DEFER_UNPACK_MAX_FRAC", 0.75, allow_zero=True),
     ),
-    # With it: ms a load waits for deferred windows to free one run of slots
-    # before it takes scattered ones (the staged, fenced copy).
-    "ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS": lambda: _finite_float_env(
-        "ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS", 50.0, allow_zero=True
-    ),
     # With OFFLOAD_PROFILE or the deferred unpack: time every Nth in-place
     # unpack kernel with a pair of GPU timing events ([UNPACK-PROF]); 0: none.
     "ATOM_STORE_UNPACK_GPU_TIMING_EVERY": lambda: _nonnegative_int_env(

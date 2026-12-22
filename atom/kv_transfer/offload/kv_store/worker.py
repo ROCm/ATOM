@@ -36,6 +36,10 @@ Completion protocol, per worker and operation:
   stages push (``stages_push_load_terminals``), that terminal goes to the PP
   head's kv_status socket as it lands, or to this stage's poll when the head's
   pipe is full; a load that raises still reports through the poll (``_guard``).
+* A load window is unpacked in place where the codec can, whether its slots
+  are one run or scattered: one upload of its block ids, one launch a run of
+  slots, and one fence or event after the last run, which alone returns the
+  window's slots (``_unpack_runs``).
 * A slot returns to the pool only once no GPU or store access can still reach
   it. One a store transfer or a GPU copy may still reach is quarantined for
   good, and the pool's memory then outlives the worker (``pool.close``).
@@ -126,9 +130,6 @@ _MAX_SOURCE_READ_MARGIN_S = 60.0
 # window past it is unpacked with a fence instead, so a load never waits for
 # the forward stream's backlog to free a slot (`_acquire_load_slots`).
 _DEFER_UNPACK_MAX_FRAC = envs.ATOM_STORE_DEFER_UNPACK_MAX_FRAC
-# With it: how long a load waits for deferred windows to free one run of
-# slots before it takes scattered ones (the staged, fenced copy).
-_DEFER_UNPACK_RUN_WAIT_S = envs.ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS / 1000.0
 # Poll period of a load waiting for deferred windows' events.
 _DEFER_UNPACK_POLL_S = 0.002
 # With OFFLOAD_PROFILE (or the deferred unpack): time every Nth in-place unpack
@@ -165,10 +166,11 @@ class _UnpackStats:
     prep: block-table slice and the block-ID upload; launch: the kernel enqueue;
     fence: the host wait for the stream to pass the kernel (0 when deferred);
     gpu: the kernel itself, from sampled timing events; reap: host waits for
-    deferred windows' events because the load region had no slots (or no run
-    of them) for a window; over_cap: deferred-mode windows unpacked with a
-    fence because deferred ones held their share of the region; scattered:
-    windows that took scattered slots (the staged, fenced copy).
+    deferred windows' events because the load region had no slots for a
+    window; over_cap: deferred-mode windows unpacked with a
+    fence because deferred ones held their share of the region; staged:
+    windows the codec could not unpack in place (padded slots it cannot
+    restore where they lie), which took the staged, fenced copy.
     """
 
     def __init__(self) -> None:
@@ -186,7 +188,7 @@ class _UnpackStats:
         self.reap_waits = 0
         self.reap_wait_ms = self.max_reap_wait_ms = 0.0
         self.max_deferred_slots = 0
-        self.over_cap = self.scattered = 0
+        self.over_cap = self.staged = 0
 
     def want_gpu_timing(self) -> bool:
         if not _UNPACK_GPU_TIMING_EVERY:
@@ -229,9 +231,9 @@ class _UnpackStats:
         with self._lock:
             self.over_cap += 1
 
-    def note_scattered(self) -> None:
+    def note_staged(self) -> None:
         with self._lock:
-            self.scattered += 1
+            self.staged += 1
 
     def note_deferred(self, slots: int) -> None:
         with self._lock:
@@ -253,7 +255,7 @@ class _UnpackStats:
                     "MB/win=%.2f prep_ms=%.3f launch_ms=%.3f fence_ms=%.3f "
                     "max_fence_ms=%.2f gpu_ms=%.3f (n=%d max=%.2f gpu_GBps=%.0f) "
                     "reap_waits=%d reap_wait_ms=%.1f max_deferred_slots=%d "
-                    "max_reap_wait_ms=%.1f over_cap=%d scattered=%d",
+                    "max_reap_wait_ms=%.1f over_cap=%d staged=%d",
                     label,
                     rank,
                     mode,
@@ -273,7 +275,7 @@ class _UnpackStats:
                     self.max_deferred_slots,
                     self.max_reap_wait_ms,
                     self.over_cap,
-                    self.scattered,
+                    self.staged,
                 )
             self._reset()
 
@@ -281,9 +283,11 @@ class _UnpackStats:
 def _staging_buffer_bound() -> int:
     """Bytes each staging buffer of the block GPU connector may hold.
 
-    Windows whose slots are scattered go through it, one buffer per copy
-    thread, allocated after the KV cache is sized. A bound from settings alone,
-    not from the KV geometry, is one ``kv_budget_reserve_bytes`` can hold back.
+    Windows the codec does not copy in place go through it (a save's
+    scattered slots, a load's padded slots the codec cannot restore where they
+    lie), one buffer per copy thread, allocated after the KV cache is sized. A
+    bound from settings alone, not from the KV geometry, is one
+    ``kv_budget_reserve_bytes`` can hold back.
     """
     bound = envs.OFFLOAD_GPU_STAGING_MAX_BYTES
     return _DEFAULT_GPU_STAGING_BYTES if bound is None else int(bound)
@@ -344,6 +348,64 @@ def _held_runs(window: range, held: list[bool]) -> list[tuple[range, bool]]:
         runs.append((range(low, high), state))
         high = low
     return runs
+
+
+def _run_block_id_groups(
+    runs: list[tuple[Any, range]],
+    block_ids: list[int],
+    *,
+    chunk: int,
+    per_chunk: int,
+    ranges_to_block_ids: Callable[..., Any],
+) -> list:
+    """One block-id group a run of ``runs`` (``(buffer, chunks)`` pairs): only
+    the run's part of the block table, with token offsets from its first chunk
+    (converting the whole table would cost every window time in proportion to
+    the prompt's length)."""
+    groups = []
+    for _buffer, chunks in runs:
+        offsets = range(len(chunks))
+        groups.append(
+            ranges_to_block_ids(
+                [offset * chunk for offset in offsets],
+                [(offset + 1) * chunk for offset in offsets],
+                block_ids=block_ids[chunks.start * per_chunk : chunks.stop * per_chunk],
+            )
+        )
+    return groups
+
+
+def _launch_runs(
+    codec: Any,
+    runs: list[tuple[Any, range]],
+    owner: Any,
+    stream: Any,
+    *,
+    pack: bool,
+    per_chunk: int,
+    chunk_stride_bytes: int | None,
+) -> None:
+    """Enqueue one copy a run on ``stream``, run ``i`` with prepared group ``i``
+    of ``owner``: a strided restore of padded slots, else a pack into or an
+    unpack from the run's buffer."""
+    for index, (buffer, _chunks) in enumerate(runs):
+        if chunk_stride_bytes is not None:
+            codec.chunk_major_strided_buffer_to_gpu_prepared(
+                buffer,
+                owner,
+                index,
+                stream=stream,
+                items_per_chunk=per_chunk,
+                chunk_stride_bytes=chunk_stride_bytes,
+            )
+        elif pack:
+            codec.gpu_to_chunk_major_device_buffer_prepared(
+                buffer, owner, index, stream=stream
+            )
+        else:
+            codec.chunk_major_device_buffer_to_gpu_prepared(
+                buffer, owner, index, stream=stream
+            )
 
 
 class KVStoreOffloadConnector(DenseOffloadConnector):
@@ -747,8 +809,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # stream handshake per group, each a GIL round trip against the
         # forward thread. A codec with ``supports_strided_restore`` (the
         # DSV4/M3 PAGE codec) also restores a run of padded slots in place;
-        # saves into padded slots still stage. The fused kernel exists only on
-        # the GPU.
+        # saves into padded slots still stage. A load window whose slots are
+        # scattered is unpacked in place a run at a time (`_unpack_runs`); a
+        # save's still stages. The fused kernel exists only on the GPU.
         self._in_place = self._codec.has_fused_chunk_major_staging
         if self._load_pipeline == 2 and self._queued_unpack_limit(pool) == 0:
             logger.warning(
@@ -1224,7 +1287,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             first, end, pool.window("load", self.load_workers)
         )
         failure = detail = None
-        windows_run = loaded_chunks = in_place_windows = 0
+        windows_run = loaded_chunks = in_place_windows = unpack_runs = 0
         get_ms = unpack_ms = settle_ms = 0.0
         for window in windows:
             # Checked before every get: a save thread may give up a put
@@ -1283,27 +1346,25 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             if problem is not None:
                 failure, detail = "get_failed", problem
                 break
-            run = pool.contiguous_view(slots) if self._in_place else None
-            chunk_stride_bytes = None
-            if run is None and self._in_place and self._codec.supports_strided_restore:
-                run = pool.strided_view(slots)
-                if run is not None:
-                    chunk_stride_bytes = pool.slot_stride
+            # One run of slots, or scattered ones (other windows or quarantine
+            # broke the region up) a run at a time: unpacked in place either
+            # way where the codec can, never through the staging copy.
+            runs, chunk_stride_bytes = self._unpack_runs(pool, slots, window)
             t_unpack0 = time.perf_counter()
             deferred = False
             # `ATOM_STORE_LOAD_PIPELINE`: the queued unpack's (event, owner).
             ticket = None
             try:
                 if (
-                    run is not None
+                    runs is not None
                     and self._defer_unpack
                     and self._model_stream is not None
                 ):
                     # Enqueued, not waited for: the slots go back once the
-                    # kernel ran (`_reap_deferred`). Past the deferred share
+                    # kernels ran (`_reap_deferred`). Past the deferred share
                     # of the region it is fenced below instead.
                     deferred = self._unpack_deferred(
-                        run,
+                        runs,
                         window,
                         req.block_ids,
                         slots,
@@ -1311,6 +1372,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     )
                 if deferred:
                     in_place_windows += 1
+                    unpack_runs += len(runs)
                 else:
                     if self._defer_unpack:
                         # A fenced copy is not ordered after the deferred
@@ -1320,9 +1382,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         self._wait_deferred_writers(
                             self._window_blocks(window, req.block_ids)
                         )
-                    if run is not None:
+                    if runs is not None:
                         ticket = self._copy_in_place(
-                            run,
+                            runs,
                             window,
                             req.block_ids,
                             pack=False,
@@ -1330,9 +1392,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             fence=not self._load_pipeline,
                         )
                         in_place_windows += 1
+                        unpack_runs += len(runs)
                     else:
                         if self._defer_unpack and self._in_place:
-                            self._unpack_stats.note_scattered()
+                            self._unpack_stats.note_staged()
                         gpu_connector.batched_to_gpu(
                             slots,
                             [index * chunk for index in window],
@@ -1345,15 +1408,16 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 raise
             unpack_ms += (time.perf_counter() - t_unpack0) * 1000
             if deferred:
-                # A deferred window's slots wait for its event
-                # (`_reap_deferred`).
+                # A deferred window's slots wait for its event, recorded after
+                # its last run (`_reap_deferred`).
                 pass
             elif ticket is None:
                 # Both fenced paths synchronized before returning: the slots
                 # are idle.
                 pool.release(slots)
             else:
-                # Queued on the forward's stream; the slots return once it ran.
+                # Queued on the forward's stream; the slots return once its
+                # last run did.
                 self._pending_unpacks().append((slots, *ticket))
             loaded_chunks += len(window)
         if self._load_pipeline == 1 or failure is not None:
@@ -1387,7 +1451,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 "[OFFLOAD-LOAD-PROF] rank=%s req=%s hbm=%d lmc=%d retrieved=%d "
                 "status=%s chunks=%d windows=%d in_place_windows=%d total_bytes=%d "
                 "get_ms=%.2f unpack_ms=%.2f retrieve_ms=%.2f total_ms=%.2f "
-                "effective_gbps=%.2f settle_ms=%.2f",
+                "effective_gbps=%.2f settle_ms=%.2f unpack_runs=%d",
                 self._rank,
                 req.req_id,
                 hbm,
@@ -1404,6 +1468,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 (time.perf_counter() - t_total0) * 1000,
                 total_bytes / retrieve_ms / 1e6 if retrieve_ms > 0 else 0.0,
                 settle_ms,
+                unpack_runs,
             )
         if self._profile_enabled() or self._defer_unpack:
             self._unpack_stats.maybe_log(
@@ -1440,7 +1505,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     def _copy_in_place(
         self,
-        run: torch.Tensor,
+        run: torch.Tensor | list[tuple[torch.Tensor, range]],
         window: range,
         block_ids: list[int],
         *,
@@ -1450,16 +1515,22 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         fence: bool = True,
     ) -> Any:
         """Pack ``window``'s KV blocks into ``run``, or unpack it into them.
-        With ``chunk_stride_bytes``, ``run`` holds padded Store slots and is
-        unpacked in place; each slot's padding is skipped, not read.
+        ``run`` is one buffer of the whole window, or the window as runs of
+        slots: ``(buffer, chunks)`` pairs in window order (`_unpack_runs`).
+        Every run's block ids go up in one upload, then each run is one
+        launch. With ``chunk_stride_bytes``, the buffers hold padded Store
+        slots and are unpacked in place; each slot's padding is skipped, not
+        read.
 
-        Returns once the copy is done (None). Without ``fence`` it returns as
-        soon as the copy is queued, with ``(event, owner)``: the event marks
-        its end on the stream, and ``owner`` (the uploaded block ids) must be
-        kept until the event has completed. A pack is ordered after
-        ``producer_event`` like the staged pack, so the kernels that produced
-        the KV finish first.
+        Returns once the copies are done (None). Without ``fence`` it returns
+        as soon as they are queued, with ``(event, owner)``: the event,
+        recorded after the last run's launch, marks their end on the stream
+        (one recorded earlier would free slots a later run still reads), and
+        ``owner`` (the uploaded block ids) must be kept until it has
+        completed. A pack is ordered after ``producer_event`` like the staged
+        pack, so the kernels that produced the KV finish first.
         """
+        runs = run if isinstance(run, list) else [(run, window)]
         codec = self._codec
         chunk = self.chunk_size
         stream = self._in_place_stream()
@@ -1474,18 +1545,17 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             # Also on the forward's stream: it may have changed since the
             # producer recorded the event, and a same-stream wait is free.
             stream.wait_event(producer_event)
-        # Only the window's part of the block table, with token offsets from
-        # its first chunk: converting the whole table would cost every window
-        # time in proportion to the prompt's length.
         per_chunk = chunk // self.virtual_block_size
-        offsets = range(len(window))
-        groups = self._gpu_connector._ranges_to_block_ids(
-            [offset * chunk for offset in offsets],
-            [(offset + 1) * chunk for offset in offsets],
-            block_ids=block_ids[window.start * per_chunk : window.stop * per_chunk],
-        )
         owner = codec.prepare_block_id_groups(
-            [groups], device=codec.device, stream=stream
+            _run_block_id_groups(
+                runs,
+                block_ids,
+                chunk=chunk,
+                per_chunk=per_chunk,
+                ranges_to_block_ids=self._gpu_connector._ranges_to_block_ids,
+            ),
+            device=codec.device,
+            stream=stream,
         )
         timing = None
         if stats is not None:
@@ -1498,23 +1568,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     torch.cuda.Event(enable_timing=True),
                 )
                 timing[0].record(stream)
-        if chunk_stride_bytes is not None:
-            codec.chunk_major_strided_buffer_to_gpu_prepared(
-                run,
-                owner,
-                0,
-                stream=stream,
-                items_per_chunk=per_chunk,
-                chunk_stride_bytes=chunk_stride_bytes,
-            )
-        elif pack:
-            codec.gpu_to_chunk_major_device_buffer_prepared(
-                run, owner, 0, stream=stream
-            )
-        else:
-            codec.chunk_major_device_buffer_to_gpu_prepared(
-                run, owner, 0, stream=stream
-            )
+        _launch_runs(
+            codec,
+            runs,
+            owner,
+            stream,
+            pack=pack,
+            per_chunk=per_chunk,
+            chunk_stride_bytes=chunk_stride_bytes,
+        )
         if timing is not None:
             timing[1].record(stream)
         t2 = time.perf_counter() if stats is not None else 0.0
@@ -1522,6 +1584,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         if fence:
             atom_lmcache_staging.fence_submitted_work(stream)
         else:
+            # After the last run: the slots return once every run read them.
             ticket = self._record_done(stream), owner
         if stats is not None:
             t3 = time.perf_counter()
@@ -1536,6 +1599,40 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 timing[1].synchronize()
                 stats.note_gpu(timing[0].elapsed_time(timing[1]))
         return ticket
+
+    def _unpacks_runs_in_place(self, pool: TransferSlotPool) -> bool:
+        """Whether a load window is unpacked in place, a run of slots at a
+        time however its slots lie: the codec copies a chunk-major buffer in
+        place (`register_kv_caches`), and restores padded slots where they
+        lie when the pool pads its slots."""
+        if not self._in_place:
+            return False
+        if pool.slot_stride == pool.chunk_bytes:
+            return True
+        return bool(getattr(self._codec, "supports_strided_restore", False))
+
+    def _unpack_runs(
+        self, pool: TransferSlotPool, slots: list[Slot], window: range
+    ) -> tuple[list[tuple[torch.Tensor, range]] | None, int | None]:
+        """``window``'s slots as the runs its in-place unpack reads, and the
+        chunk stride of padded slots (None unpadded).
+
+        Each run is ``(buffer, chunks)``: the slots' own memory, from
+        ``strided_view``, and the window's chunks they hold, in window order;
+        a window whose slots are one run is one. (None, None) where the codec
+        cannot unpack them in place: the staging copy takes the window.
+        """
+        if not self._unpacks_runs_in_place(pool):
+            return None, None
+        runs, start = [], window.start
+        for piece in pool.runs(slots):
+            buffer = pool.strided_view(piece)
+            if buffer is None:  # not the pool's own slots: never in place
+                return None, None
+            runs.append((buffer, range(start, start + len(piece))))
+            start += len(piece)
+        padded = pool.slot_stride != pool.chunk_bytes
+        return runs, pool.slot_stride if padded else None
 
     @staticmethod
     def _record_done(stream: Any) -> Any:
@@ -1617,7 +1714,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # -- the deferred unpack (`ATOM_STORE_DEFER_UNPACK`) ----------------------
     def _unpack_deferred(
         self,
-        run: torch.Tensor,
+        run: torch.Tensor | list[tuple[torch.Tensor, range]],
         window: range,
         block_ids: list[int],
         slots: list[Slot],
@@ -1626,11 +1723,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     ) -> bool:
         """Unpack ``run`` into ``window``'s blocks on the forward's stream and
         return without waiting for it; ``slots`` (``run``'s) stay leased until
-        the kernel ran (`_reap_deferred`). False, with nothing enqueued, when
-        deferred windows would then hold more than their share of the load
-        region (``ATOM_STORE_DEFER_UNPACK_MAX_FRAC``): the caller unpacks it
-        with a fence, so the rest of the region stays for loads that cannot
-        wait for the forward stream's backlog.
+        the kernels ran (`_reap_deferred`). ``run`` is one buffer or the
+        window's runs of slots, as `_copy_in_place` takes it: one launch a
+        run, then one event, after the last run, returns every slot. False,
+        with nothing enqueued, when deferred windows would then hold more
+        than their share of the load region
+        (``ATOM_STORE_DEFER_UNPACK_MAX_FRAC``): the caller unpacks it with a
+        fence, so the rest of the region stays for loads that cannot wait for
+        the forward stream's backlog.
 
         Correct because the KV is read only by work the load's completion
         report lets the scheduler start, all enqueued on the forward's stream
@@ -1647,6 +1747,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         upload may wait on the host for the stream to reach it, which here is
         the end of the forward in flight.
         """
+        runs = run if isinstance(run, list) else [(run, window)]
         codec = self._codec
         chunk = self.chunk_size
         stats = self._unpack_stats
@@ -1661,12 +1762,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return False
         t0 = time.perf_counter()
         per_chunk = chunk // self.virtual_block_size
-        offsets = range(len(window))
         window_ids = block_ids[window.start * per_chunk : window.stop * per_chunk]
-        groups = self._gpu_connector._ranges_to_block_ids(
-            [offset * chunk for offset in offsets],
-            [(offset + 1) * chunk for offset in offsets],
-            block_ids=window_ids,
+        groups = _run_block_id_groups(
+            runs,
+            block_ids,
+            chunk=chunk,
+            per_chunk=per_chunk,
+            ranges_to_block_ids=self._gpu_connector._ranges_to_block_ids,
         )
         pinned = bool(getattr(codec, "supports_pinned_id_upload", False))
         if not pinned and not self._warned_pageable_ids:
@@ -1689,7 +1791,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 return False
             stream = self._model_stream
             owner = codec.prepare_block_id_groups(
-                [groups],
+                groups,
                 device=codec.device,
                 stream=stream,
                 **({"pinned_upload": True} if pinned else {}),
@@ -1697,21 +1799,19 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             t1 = time.perf_counter()
             if timing is not None:
                 timing[0].record(stream)
-            if chunk_stride_bytes is not None:
-                codec.chunk_major_strided_buffer_to_gpu_prepared(
-                    run,
-                    owner,
-                    0,
-                    stream=stream,
-                    items_per_chunk=per_chunk,
-                    chunk_stride_bytes=chunk_stride_bytes,
-                )
-            else:
-                codec.chunk_major_device_buffer_to_gpu_prepared(
-                    run, owner, 0, stream=stream
-                )
+            _launch_runs(
+                codec,
+                runs,
+                owner,
+                stream,
+                pack=False,
+                per_chunk=per_chunk,
+                chunk_stride_bytes=chunk_stride_bytes,
+            )
             if timing is not None:
                 timing[1].record(stream)
+            # After the last run: one recorded earlier would return slots a
+            # later run still reads.
             event = torch.cuda.Event()
             event.record(stream)
             self._deferred.append(
@@ -1770,28 +1870,24 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         (another thread may defer some while this one waits), so this never
         parks on the pool: it reaps every finished one, tries, and otherwise
         waits a poll period (or until another thread releases slots) and reaps
-        again -- blocked on no one event. While deferred windows are listed it
-        first holds out (at most ``ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS``) for
-        one run of ``n`` slots: scattered ones take the staged copy and its
-        host fence. Deferred
-        windows hold at most their share of the region (`_unpack_deferred`),
-        so the rest frees up as fenced windows finish, whatever the forward
-        stream's backlog.
+        again -- blocked on no one event. It takes whichever slots are free:
+        scattered ones are unpacked in place a run at a time like one run
+        (`_unpack_runs`), so it never holds out for a run. Deferred windows
+        hold at most their share of the region (`_unpack_deferred`), so the
+        rest frees up as fenced windows finish, whatever the forward stream's
+        backlog.
         """
         t0 = None
-        tried = None  # (release mark, run_only) of the last failed try
+        tried = None  # the release mark of the last failed try
         while True:
             self._reap_deferred()
-            run_only = bool(self._deferred) and (
-                t0 is None or time.perf_counter() - t0 < _DEFER_UNPACK_RUN_WAIT_S
-            )
             mark = pool.releases
             # A try sorts the free slots: only again once something changed.
-            if tried != (mark, run_only):
-                slots = pool.try_acquire("load", n, run_only=run_only)
+            if tried != mark:
+                slots = pool.try_acquire("load", n)
                 if slots is not None:
                     break
-                tried = (mark, run_only)
+                tried = mark
             if t0 is None:
                 t0 = time.perf_counter()
             pool.wait_for_release(_DEFER_UNPACK_POLL_S, since=mark)

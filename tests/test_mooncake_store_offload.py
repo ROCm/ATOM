@@ -5843,6 +5843,7 @@ def test_client_refused_local_segment_closes_and_raises(monkeypatch):
         _local_segment_client(monkeypatch, store)
     assert store.calls[-1] == ("close",)
 
+
 # --- the deferred in-place unpack (ATOM_STORE_DEFER_UNPACK) ---------------------
 
 
@@ -6052,35 +6053,23 @@ def test_a_waiting_load_reaps_windows_no_other_load_reaps(
     worker._pool.release(got[0])
 
 
-def test_a_load_holds_out_for_a_run_of_slots_then_takes_scattered_ones(
+def test_a_deferred_load_takes_scattered_slots_at_once(
     cluster, make_in_place_worker, deferred_events, monkeypatch
 ):
+    """Scattered slots are unpacked in place a run at a time (`_unpack_runs`),
+    so a load no longer holds out for a run: the first two finished windows'
+    slots, 0 and 2, are taken as they are, with no wait."""
     worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=4)
     _fill_load_region(worker, stream, monkeypatch)
     pool = worker._pool
     deferred_events[0].done = deferred_events[2].done = True
-    # A run appears while it holds out: it takes the run.
-    monkeypatch.setattr(store_worker_mod, "_DEFER_UNPACK_RUN_WAIT_S", 5.0)
-    timer = threading.Timer(0.02, lambda: setattr(deferred_events[1], "done", True))
-    timer.start()
     slots = worker._acquire_load_slots(pool, 2)
-    timer.join()
-    assert [slot.index for slot in slots] == [0, 1]
-    assert pool.contiguous_view(slots) is not None
-    pool.release(slots)
-    # None appears: past the hold-out it takes scattered slots.
-    other, _gpu, _codec, other_stream = make_in_place_worker(save_slots=8, load_slots=4)
-    base = len(deferred_events)
-    _fill_load_region(other, other_stream, monkeypatch)
-    events = deferred_events[base:]
-    events[0].done = events[2].done = True
-    monkeypatch.setattr(store_worker_mod, "_DEFER_UNPACK_RUN_WAIT_S", 0.01)
-    slots = other._acquire_load_slots(other._pool, 2)
     assert [slot.index for slot in slots] == [0, 2]
-    assert other._pool.contiguous_view(slots) is None
-    assert other._unpack_stats.reap_waits == 1
-    assert other._unpack_stats.reap_wait_ms >= 5
-    other._pool.release(slots)
+    assert pool.contiguous_view(slots) is None
+    assert [[slot.index for slot in run] for run in pool.runs(slots)] == [[0], [2]]
+    assert worker._unpack_stats.reap_waits == 0
+    assert not deferred_events[1].done and deferred_events[1].waits == 0
+    pool.release(slots)
 
 
 def test_a_fenced_window_waits_for_a_deferred_unpack_into_its_blocks(
@@ -6273,7 +6262,6 @@ def test_store_copy_knobs_default_off(monkeypatch):
     for name in (
         "ATOM_STORE_DEFER_UNPACK",
         "ATOM_STORE_DEFER_UNPACK_MAX_FRAC",
-        "ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS",
         "ATOM_STORE_UNPACK_GPU_TIMING_EVERY",
         "ATOM_STORE_SIDE_STREAM_COPY",
     ):
@@ -6281,7 +6269,6 @@ def test_store_copy_knobs_default_off(monkeypatch):
     assert envs.ATOM_STORE_DEFER_UNPACK is False
     assert envs.ATOM_STORE_SIDE_STREAM_COPY is False
     assert envs.ATOM_STORE_DEFER_UNPACK_MAX_FRAC == 0.75
-    assert envs.ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS == 50.0
     assert envs.ATOM_STORE_UNPACK_GPU_TIMING_EVERY == 8
     monkeypatch.setenv("ATOM_STORE_DEFER_UNPACK_MAX_FRAC", "")
     assert envs.ATOM_STORE_DEFER_UNPACK_MAX_FRAC == 0.75
