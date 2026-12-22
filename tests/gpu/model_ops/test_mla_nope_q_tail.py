@@ -19,14 +19,17 @@ from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 # The BF16 absorb into an FP8 q_out runs on gfx950.
 pytestmark = pytest.mark.arch("gfx950")
 
-# Kimi-K3.1 DSA decode under QREP: 96 replicated heads, 128 nope, 64 rope,
-# 512 latent; DCP8 rank 0 owns every eighth row's K.
-HEADS, NOPE, PE, LORA = 96, 128, 64, 512
+# (heads, nope, rope, latent) of the NoPE QREP decode layers. Kimi-K3.1 DSA:
+# 96 replicated heads, 128 nope, 64 rope. GLM-5.3-Flash: 64 heads, 256 nope,
+# its NoPE padded to a 64-wide rope. DCP8 rank 0 owns every eighth row's K.
+GEOMETRIES = {"kimi_k3": (96, 128, 64, 512), "glm5_3_flash": (64, 256, 64, 512)}
 
 
 @pytest.mark.parametrize("q_scale", [1.0, 2.0**-2])
 @pytest.mark.parametrize("tokens", [1, 20, 35, 96, 257])
-def test_nope_q_tail_matches_the_default_path_byte_for_byte(tokens, q_scale):
+@pytest.mark.parametrize("model", list(GEOMETRIES))
+def test_nope_q_tail_matches_the_default_path_byte_for_byte(model, tokens, q_scale):
+    HEADS, NOPE, PE, LORA = GEOMETRIES[model]
     torch.manual_seed(tokens)
     q = torch.randn(tokens, HEADS, NOPE + PE, device="cuda", dtype=torch.bfloat16)
     q_nope, q_pe = q.split([NOPE, PE], dim=-1)
