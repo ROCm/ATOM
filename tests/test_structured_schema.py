@@ -608,6 +608,11 @@ def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonic
                 "y": {"$ref": "#/properties/x/anyOf/01/anyOf/0"},
             }
         },
+        # A definition named 01 is keyed as index 1 is: its branch stays.
+        {
+            "properties": {"v": {"$ref": "#/$defs/01/anyOf/0"}},
+            "$defs": {"01": {"anyOf": [{"type": "integer"}]}},
+        },
         # Under a nested $id a ref resolves against it, not the root.
         {
             "properties": {

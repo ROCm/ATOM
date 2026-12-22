@@ -258,7 +258,8 @@ has spent 16,384 units on a request's tools (a schema evaluated, a list entry
 read there, or a child taken by the walk that finds the refusal; the walk that
 collects each tool's `$ref`s reads each schema once and is not counted). On
 one core the check takes about 6 µs for a tool without `$ref` and 0.12 ms for
-a pydantic-style one with ten nullable `$ref`s to ten definitions; the
+a pydantic-style one with ten nullable `$ref`s to ten definitions; about 200
+such tools spend the budget, the worst case, at about 18 ms a request. The
 uncounted walk is linear in the request's size.
 
 Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
