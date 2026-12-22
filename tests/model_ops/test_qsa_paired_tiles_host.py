@@ -5,6 +5,7 @@
 who asks for paired tiles, and the logits cap a layer uses with and without a
 KV-budget reserve."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -103,3 +104,63 @@ def test_the_indexer_raises_its_cap_only_when_reserved(modules):
     reserved = Qwen4ExpIndexer.reserve_transient_workspace(indexer, 8192, 131072)
     assert reserved == qsa.logits_workspace_reserve(8192, 131072, 4)
     assert indexer.logits_workspace_bytes == qsa.RESERVED_LOGITS_WORKSPACE_BYTES
+
+
+class _Launches:
+    """Stands in for a JIT kernel: `kernel[grid](...)` records its keywords."""
+
+    def __init__(self):
+        self.kwargs = []
+
+    def __getitem__(self, grid):
+        return lambda *args, **kwargs: self.kwargs.append(kwargs)
+
+
+@pytest.mark.parametrize(
+    "case, paired",
+    [
+        ("fp8", True),
+        ("bf16", False),
+        ("split", False),
+        ("not_asked", False),
+        ("empty_table", False),
+    ],
+)
+def test_paired_schedule_launch_keywords(modules, monkeypatch, case, paired):
+    """Only an FP8 call asked for paired tiles, with no split and a non-empty
+    block table, launches PAIRED_TILES at two waves per SIMD."""
+    launcher = modules.qsa.qsa_gluon_paged_gqa_gfx950
+    if launcher is None:
+        pytest.skip(
+            "this Triton has no Gluon CDNA4 API; the kernel module is not loaded"
+        )
+    mod = sys.modules[launcher.__module__]
+    attn, merge = _Launches(), _Launches()
+    monkeypatch.setattr(mod, "_qsa_gluon_paged_gqa_gfx950", attn)
+    monkeypatch.setattr(mod, "_qsa_gluon_merge_gfx950", merge)
+    rows = 64
+    q = torch.zeros(rows, 12, 256, dtype=torch.bfloat16)
+    cache = torch.zeros(8, 16, 1, 256, dtype=torch.bfloat16)
+    scale = torch.ones(8, 16, 1)
+    table = torch.zeros(2, 0 if case == "empty_table" else 4, dtype=torch.int32)
+    kwargs = {"k_scale": scale, "v_scale": scale, "paired_tiles": case != "not_asked"}
+    if case == "bf16":
+        del kwargs["k_scale"], kwargs["v_scale"]
+    num_cu = 256 if case == "split" else 16  # 4 * num_cu // 64 programs splits
+    launcher(
+        q,
+        cache,
+        cache,
+        torch.zeros(rows, 2051, dtype=torch.int32),
+        table,
+        torch.zeros(rows, dtype=torch.int32),
+        1.0,
+        4,
+        num_cu,
+        **kwargs,
+    )
+    (launch,) = attn.kwargs
+    assert launch["PAIRED_TILES"] is paired
+    assert launch.get("waves_per_eu") == (2 if paired else None)
+    assert launch["SPLIT"] is (case == "split")
+    assert len(merge.kwargs) == (case == "split")

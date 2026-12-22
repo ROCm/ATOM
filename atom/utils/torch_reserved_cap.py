@@ -65,7 +65,7 @@ def apply(
         torch.cuda.set_per_process_memory_fraction(1.0, device)
         logger.warning(
             "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, %.2f GiB of it "
-            "primed eager cache, free %.2f GiB; profiled activation peak %.2f GiB, 0 = none "
+            "primed eager cache, free %.2f GiB; profiled activation peak + transient workspace %.2f GiB, 0 = none "
             "profiled)",
             headroom_gib,
             reserved / GIB,
