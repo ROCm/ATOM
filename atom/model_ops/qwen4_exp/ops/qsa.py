@@ -2112,8 +2112,9 @@ def qsa_select_paged_groups(
         )
     ):
         # gfx950 Gluon block scorer + radix top-k (BF16 keys). With one query
-        # row per request (a plain decode, the MTP draft) the stacked Triton
-        # scorer is as fast, so only the selection is the Gluon kernel's.
+        # row per request (a plain decode, the MTP draft) the Triton scorer
+        # (stacked up to 256 rows, MFMA above) is as fast, so only the
+        # selection is the Gluon kernel's.
         if rows != page_table.shape[0]:
             qsa_gluon_select_groups_gfx950(
                 q,

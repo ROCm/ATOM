@@ -659,7 +659,9 @@ def _qsa_block_topk_select_kernel(
     ok = (request >= 0) & (request < num_requests)
     position = gl.load(positions + row).to(gl.int32)
     context = gl.load(
-        context_lens + gl.minimum(gl.maximum(request, 0), num_requests - 1)
+        context_lens + gl.minimum(gl.maximum(request, 0), num_requests - 1),
+        mask=ok,
+        other=0,
     ).to(gl.int32)
     visible = gl.maximum(gl.minimum((position + 1) // RATIO, context // RATIO), 0)
     n_cols = gl.minimum(gl.where(ok, visible, 0), n_cols).to(gl.int32)

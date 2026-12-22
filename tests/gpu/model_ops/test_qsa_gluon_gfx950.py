@@ -24,10 +24,12 @@ pytestmark = pytest.mark.arch("gfx950")
 # -- sparse attention ---------------------------------------------------------
 
 
-def _attn_case(num_tokens, num_requests, context, width, invalid_frac, heads, seed):
+def _attn_case(
+    num_tokens, num_requests, context, width, invalid_frac, heads, seed, page=16
+):
     num_heads, num_kv_heads = heads
     g = torch.Generator(device="cpu").manual_seed(seed)
-    page, head_dim = 16, 256
+    head_dim = 256
     pages_per_req = (context + page - 1) // page
     pages = num_requests * pages_per_req + 5
     shape = (pages, page, num_kv_heads, head_dim)
@@ -69,12 +71,13 @@ _ATTN_CASES = [
 ]
 
 
+@pytest.mark.parametrize("page", [16, 64])  # kv_cache_block_size
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("case", _ATTN_CASES)
-def test_gluon_attention_matches_portable_kernel(monkeypatch, case, fp8):
+def test_gluon_attention_matches_portable_kernel(monkeypatch, case, fp8, page):
     *shape, heads = case
     q, k, v, idx, table, token_to_req = _attn_case(
-        *shape, heads, seed=shape[0] + shape[3]
+        *shape, heads, seed=shape[0] + shape[3], page=page
     )
     token_to_req[min(1, q.shape[0] - 1)] = -1  # an unmapped row comes out zero
     kwargs = {"softmax_scale": 256**-0.5}
@@ -187,6 +190,8 @@ def _reference_scores(q, keys, table, token_to_request, query_positions, context
 def _assert_same_selection(got, want, scores):
     """Equal group sets per row; a group may differ only at a tied threshold."""
     for row in range(got.shape[0]):
+        ids = got[row][got[row] >= 0]
+        assert ids.unique().numel() == ids.numel(), f"row {row}: repeated groups"
         a = set(got[row].tolist())
         b = set(want[row].tolist())
         if a == b:
@@ -215,6 +220,29 @@ def test_gluon_block_scores_match_reference(page_size, heads):
     torch.testing.assert_close(logits[seen], ref[seen], rtol=1e-4, atol=1e-4)
 
 
+def _select_both(monkeypatch, case, token_topk):
+    """qsa_select_paged_groups with the Gluon indexer on, then off; asserts the
+    on run took a Gluon kernel and the off run did not."""
+    calls = []
+    for name in ("qsa_gluon_select_groups_gfx950", "qsa_gluon_block_topk_gfx950"):
+        kernel = getattr(qsa, name)
+
+        def spy(*args, _kernel=kernel, **kwargs):
+            calls.append(_kernel)
+            return _kernel(*args, **kwargs)
+
+        monkeypatch.setattr(qsa, name, spy)
+    selected = {}
+    for flag in ("1", "0"):
+        monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", flag)
+        before = len(calls)
+        selected[flag] = qsa.qsa_select_paged_groups(
+            *case, token_topk, compress_ratio=RATIO
+        )
+        assert (len(calls) > before) == (flag == "1")
+    return selected
+
+
 @pytest.mark.parametrize("heads", [4, 16])
 @pytest.mark.parametrize("rows_per_request", [1, 4])
 @pytest.mark.parametrize("block_topk", [512, 2048, 8192])
@@ -232,14 +260,19 @@ def test_gluon_selection_matches_portable(
         heads=heads,
     )
     ref, _ = _reference_scores(*case)
-    token_topk = block_topk * RATIO
-    selected = {}
-    for flag in ("1", "0"):
-        monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", flag)
-        groups, width = qsa.qsa_select_paged_groups(
-            *case, token_topk, compress_ratio=RATIO
-        )
-        selected[flag] = (groups, width)
+    selected = _select_both(monkeypatch, case, block_topk * RATIO)
+    assert selected["1"][1] == selected["0"][1]
+    _assert_same_selection(selected["1"][0], selected["0"][0], ref)
+
+
+@pytest.mark.parametrize("block_topk", [256, 1024, 4096])
+@pytest.mark.parametrize("rows", [300, 600, 1100, 2048])
+def test_gluon_selection_prefill_chunks(monkeypatch, rows, block_topk):
+    """Prefill-sized chunks: the large score tile (>= 512 rows), the 4-warp
+    top-k (>= 1024 rows), the unroll-1 group pass and grouped top-k budgets."""
+    case = _index_case(rows, 64, [65536], padded_rows=0)
+    ref, _ = _reference_scores(*case)
+    selected = _select_both(monkeypatch, case, block_topk * RATIO)
     assert selected["1"][1] == selected["0"][1]
     _assert_same_selection(selected["1"][0], selected["0"][0], ref)
 
