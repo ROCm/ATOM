@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """`SegmentTokenizer` must return exactly what the plain encoder returns."""
 
+import json
 import random
 from unittest.mock import MagicMock
 
@@ -13,6 +14,7 @@ from tokenizers import (
     AddedToken,
     Tokenizer,
     models,
+    normalizers,
     pre_tokenizers,
     trainers,
 )
@@ -838,6 +840,18 @@ _QWEN_SPLIT = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
     r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+# Qwen3.5+ (Qwen3.8's tokenizer.json, with an NFC normalizer): marks join letters.
+_QWEN38_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_LLAMA3_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_GPT2_SPLIT = (
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+)
 _CHUNK_TEXTS = {
     "cjk": "中文 字符 混合 文本，句子 结束。日本語 の ひらがな と カタカナ 한국어 단어 ",
     "code": "def f(x):\n    return x + 1  # add one\n\tif a and b: print('ok')\n",
@@ -846,7 +860,7 @@ _CHUNK_TEXTS = {
 }
 
 
-def _chunk_tokenizer(pre):
+def _chunk_tokenizer(pre, normalizer=None):
     """A byte-level BPE trained on the chunk texts, so merges cross the
     letters a cut sits between."""
     rng = random.Random(9)
@@ -856,6 +870,8 @@ def _chunk_tokenizer(pre):
     ]
     backend = Tokenizer(models.BPE(unk_token="[UNK]"))
     backend.pre_tokenizer = pre
+    if normalizer is not None:
+        backend.normalizer = normalizer
     backend.train_from_iterator(
         corpus,
         trainers.BpeTrainer(
@@ -868,22 +884,39 @@ def _chunk_tokenizer(pre):
     return transformers.PreTrainedTokenizerFast(tokenizer_object=backend)
 
 
-_CHUNK_PRE_TOKENIZERS = {
-    "gpt2": lambda: pre_tokenizers.ByteLevel(add_prefix_space=False),
-    "qwen": lambda: pre_tokenizers.Sequence(
+def _split_then_bytes(pattern):
+    return pre_tokenizers.Sequence(
         [
             pre_tokenizers.Split(
-                tokenizers.Regex(_QWEN_SPLIT), behavior="isolated", invert=False
+                tokenizers.Regex(pattern), behavior="isolated", invert=False
             ),
             pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
         ]
-    ),
+    )
+
+
+# (pre-tokenizer, normalizer): one per split `_chunks_exact` accepts.
+_CHUNK_PRE_TOKENIZERS = {
+    "gpt2": lambda: (pre_tokenizers.ByteLevel(add_prefix_space=False), None),
+    "gpt2_split": lambda: (_split_then_bytes(_GPT2_SPLIT), None),
+    "qwen": lambda: (_split_then_bytes(_QWEN_SPLIT), None),
+    "qwen38": lambda: (_split_then_bytes(_QWEN38_SPLIT), normalizers.NFC()),
+    "llama3": lambda: (_split_then_bytes(_LLAMA3_SPLIT), None),
 }
 
 
 @pytest.fixture(scope="module", params=sorted(_CHUNK_PRE_TOKENIZERS))
 def chunk_tok(request):
-    return _chunk_tokenizer(_CHUNK_PRE_TOKENIZERS[request.param]())
+    return _chunk_tokenizer(*_CHUNK_PRE_TOKENIZERS[request.param]())
+
+
+def test_every_cut_safe_split_is_tested():
+    assert seg_mod._CUT_SAFE_SPLITS == {
+        _GPT2_SPLIT,
+        _QWEN_SPLIT,
+        _QWEN38_SPLIT,
+        _LLAMA3_SPLIT,
+    }
 
 
 def _long(kind, n_chars, seed):
@@ -970,3 +1003,118 @@ def test_a_pre_tokenizer_joining_words_turns_chunking_off(monkeypatch):
     assert seg is not None and seg._chunk_chars == 0
     doc = _long("all", 40_000, 4)
     assert seg.encode(doc) == tok.encode(doc)
+
+
+def _fizz_tokenizer():
+    """Byte-level BPE with no regex split and one merge, "z" + "Ġ" (a "z"
+    and the space after it): it joins a letter with the following space,
+    which a cut at that space would separate. No probe has a "z ", so the
+    probes alone pass it."""
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    vocab = {ch: i for i, ch in enumerate(alphabet)}
+    vocab["zĠ"] = len(vocab)
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[("z", "Ġ")]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(
+        add_prefix_space=False, use_regex=False
+    )
+    backend.add_special_tokens([AddedToken(t, special=True) for t in SPECIALS])
+    return transformers.PreTrainedTokenizerFast(tokenizer_object=backend)
+
+
+def test_a_merge_across_the_cut_without_a_regex_split_is_not_chunked(monkeypatch):
+    """Regression: the probes pass this tokenizer, yet chunked ids differ.
+    The structural gate keeps it on the unchunked path, and ids stay exact."""
+    monkeypatch.setenv("ATOM_TOKENIZE_CHUNK_CHARS", "64")
+    tok = _fizz_tokenizer()
+    doc = "fizz buzz " * 400 + "fizz"
+    # What chunking would have produced: the cuts split "z" from " b".
+    backend = tok._tokenizer
+    chunked = []
+    for piece, _ in seg_mod._chunked([(doc, False)], 64):
+        chunked.extend(backend.encode(piece, add_special_tokens=False).ids)
+    assert chunked != backend.encode(doc, add_special_tokens=False).ids
+    seg = SegmentTokenizer.maybe_create(tok, 10**8)
+    assert seg is not None
+    assert not seg_mod._chunks_exact(json.loads(backend.to_str()))
+    # The probes alone would have accepted it.
+    assert seg._chunk_probes_match()
+    assert seg._chunk_chars == 0
+    seg._verified = seg_mod._VERIFY_FIRST  # no plain-encoder backstop
+    for prompt in (doc, "<|begin|>" + doc + "<|User|>" + doc):
+        assert seg.encode(prompt) == tok.encode(prompt)
+    assert seg.enabled
+
+
+@pytest.mark.parametrize(
+    "description, exact",
+    [
+        # Qwen3.8's tokenizer.json, as shipped.
+        (
+            {
+                "normalizer": {"type": "NFC"},
+                "pre_tokenizer": {
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {
+                            "type": "Split",
+                            "pattern": {"Regex": _QWEN38_SPLIT},
+                            "behavior": "Isolated",
+                            "invert": False,
+                        },
+                        {
+                            "type": "ByteLevel",
+                            "add_prefix_space": False,
+                            "trim_offsets": False,
+                            "use_regex": False,
+                        },
+                    ],
+                },
+            },
+            True,
+        ),
+        ({"pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False}}, True),
+        (
+            {"pre_tokenizer": {"type": "ByteLevel", "use_regex": False}},
+            False,
+        ),
+        ({"pre_tokenizer": {"type": "Whitespace"}}, False),
+        ({"pre_tokenizer": None}, False),
+        (
+            {
+                "normalizer": {"type": "NFKC"},
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False},
+            },
+            False,
+        ),
+        (
+            {
+                "pre_tokenizer": {
+                    "type": "Split",
+                    "pattern": {"Regex": _QWEN_SPLIT},
+                    "behavior": "MergedWithNext",
+                    "invert": False,
+                }
+            },
+            False,
+        ),
+        (
+            {
+                "pre_tokenizer": {
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {"type": "ByteLevel", "use_regex": False},
+                        {
+                            "type": "Split",
+                            "pattern": {"Regex": _QWEN_SPLIT},
+                            "behavior": "Isolated",
+                            "invert": False,
+                        },
+                    ],
+                }
+            },
+            False,
+        ),
+    ],
+)
+def test_chunks_exact_reads_the_description(description, exact):
+    assert seg_mod._chunks_exact(description) is exact

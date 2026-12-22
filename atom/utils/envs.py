@@ -1292,7 +1292,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # That cache also cuts text between two added tokens into chunks of about
     # this many characters (at a space between two letters), each cached by
     # content, so a long shared text with no added token in it is not
-    # re-encoded. Kept only if startup probes encode the same cut and whole.
+    # re-encoded. Used only with a normalizer and pre-tokenizer known to split
+    # there (GPT-2 / Qwen / Llama 3 regex split, NFC or no normalizer), and
+    # only if startup probes encode the same cut and whole.
     # 0 turns chunking off.
     "ATOM_TOKENIZE_CHUNK_CHARS": lambda: _nonnegative_int_env(
         "ATOM_TOKENIZE_CHUNK_CHARS", 16384
