@@ -125,6 +125,26 @@ class _UnquantizedMTPQuantizationConfig(_Qwen4ExpQuantizationConfig):
         )
 
 
+def _mtp_quant_config(quant_config, quantized_mtp: bool):
+    """The drafter's quantization policy view. A quantized MTP head (the
+    checkpoint's scales, an unreadable index, or gfx1250) follows the
+    checkpoint's policy, and ``ATOM_QWEN38_MTP_EXPERTS_MXFP4`` is ignored with a
+    warning; otherwise every MTP layer stays BF16, the routed experts MXFP4 when
+    ``_mtp_experts_mxfp4`` allows."""
+    if quantized_mtp:
+        if envs.ATOM_QWEN38_MTP_EXPERTS_MXFP4:
+            logger.warning(
+                "ATOM_QWEN38_MTP_EXPERTS_MXFP4 ignored: the MTP head follows the "
+                "checkpoint's quantization (MTP scales present, index unreadable, "
+                "or gfx1250)"
+            )
+        return _Qwen4ExpQuantizationConfig(quant_config)
+    return _UnquantizedMTPQuantizationConfig(
+        quant_config,
+        _mtp_experts_mxfp4(getattr(quant_config, "online_quant", False)),
+    )
+
+
 class Qwen4ExpMultiTokenPredictor(nn.Module):
     def __init__(self, atom_config: Config):
         super().__init__()
@@ -154,16 +174,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         quantized_mtp = _moe_needs_quantized_weights() or _mtp_weights_quantized(
             atom_config.model
         )
-        experts_mxfp4 = _mtp_experts_mxfp4(
-            getattr(atom_config.quant_config, "online_quant", False)
-        )
-        quant_config = (
-            _Qwen4ExpQuantizationConfig(atom_config.quant_config)
-            if quantized_mtp
-            else _UnquantizedMTPQuantizationConfig(
-                atom_config.quant_config, experts_mxfp4
-            )
-        )
+        quant_config = _mtp_quant_config(atom_config.quant_config, quantized_mtp)
+        # Whether the routed experts load MXFP4 (the mono fallback draft's guard).
+        self.experts_mxfp4 = getattr(quant_config, "experts_mxfp4", False)
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size
         )

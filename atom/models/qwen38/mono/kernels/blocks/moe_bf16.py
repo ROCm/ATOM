@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""BF16 routed + shared experts for one-row steps: the Qwen3.8-Flash MTP drafter's MLP, which ATOM keeps in bf16.
+"""BF16 routed + shared experts for one-row steps: the Qwen3.8-Flash MTP drafter's MLP, as the checkpoint stores it
+(BF16; also when ATOM's copy of the routed experts is MXFP4 under ``ATOM_QWEN38_MTP_EXPERTS_MXFP4``).
 
 The routing comes from a ``Router`` with its select stage (``ids`` I32 [rows, top_k], ``wts`` F32 [rows, top_k +
 1]: the routed ranks' softmax weights, then the shared expert's ``sigmoid`` gate). The slots of the row are its

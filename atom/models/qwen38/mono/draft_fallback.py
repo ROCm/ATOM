@@ -27,7 +27,6 @@ from atom.models.qwen38.mono.kernels import qsa_index
 from atom.models.qwen38.mono.kernels.qsa_epilogue import qsa_norm_rope_cache
 from atom.models.qwen38.mono.step_meta import draft_attention_fused
 from atom.mono.runtime.consensus import MonoUnsupported
-from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -96,7 +95,7 @@ def prepare_experts(model) -> NativeExperts | None:
     neither a changed configuration nor the load can surface in the middle of serving.
     """
     layer = model.layers[0]
-    validate_layer(layer)
+    validate_layer(layer, getattr(model, "experts_mxfp4", False))
     ex = layer.mlp.experts
     if ex.w13_weight.dtype != torch.bfloat16:
         # MXFP4 experts (ATOM_QWEN38_MTP_EXPERTS_MXFP4=1): every fallback draft
@@ -189,15 +188,17 @@ def compact_forward(layer, positions, hidden):
     return hc.apply_pending(streams, (layer.mlp(mixed), raw))
 
 
-def validate_layer(layer):
+def validate_layer(layer, experts_mxfp4=False):
+    """``experts_mxfp4``: the predictor quantized its routed experts online
+    (``Qwen4ExpMultiTokenPredictor.experts_mxfp4``), not just the switch set."""
     assert layer.tp_size == 1 and layer.ple is None and not layer.fused_hc
     assert layer.layer_type in ("full_attention", "qwen_sparse_attention")
     # the checkpoint's draft layer unquantized (its routed experts MXFP4 under
     # ATOM_QWEN38_MTP_EXPERTS_MXFP4)
     quant = layer._attn_input_quant_dtype()
     w13, w2 = layer.mlp.experts.w13_weight, layer.mlp.experts.w2_weight
-    experts_ok = (
-        w13.dtype == w2.dtype == torch.bfloat16 or envs.ATOM_QWEN38_MTP_EXPERTS_MXFP4
+    experts_ok = w13.dtype == w2.dtype and (
+        w13.dtype == torch.bfloat16 or experts_mxfp4
     )
     if quant is not None or not experts_ok:
         raise MonoUnsupported(

@@ -186,7 +186,8 @@ def qsa_blocks(
 
 def mtp_bf16_blocks(geo: Geometry = G, knobs: dict | None = None, table_width: int = 2048, batch: int = 1,
                     spec: int = 1) -> list:  # fmt: skip
-    """The MTP drafter's layer as ATOM keeps it (``mtp.*`` outside the online PTPC quantization): every projection
+    """The MTP drafter's layer as the checkpoint stores it (``mtp.*`` outside the online PTPC quantization; its routed
+    experts read BF16 here also when ATOM's copy is MXFP4 under ``ATOM_QWEN38_MTP_EXPERTS_MXFP4``): every projection
     bf16 x bf16 (``Linear(weight_format="bf16")`` on the mixed rows' BF16 channels), the attention's output a BF16
     channel, bf16 K / V and index caches on pages of ``MTP_KV_BLOCK`` tokens, the router's select stage, then the bf16
     experts (``moe_bf16``: one row, the shared expert as slot ``experts``) and the combine into the streams.

@@ -5,8 +5,9 @@
 ``load_layer`` reads one decoder layer (index ``geo.layers``: the MTP drafter's) into a ``QuantizedLayer``, each
 linear by its stored dtype (``as_linear``): FP8 rows with an fp32 row scale -> ``FP8RowWeight``, MXFP4 -> ``MXLinear``,
 BF16 -> the tensor. ATOM quantizes the target's attention and GDN projections online (PTPC FP8,
-``aiter.get_hip_quant``; the indexer projection and ``mtp.*`` stay BF16): ``load_layer`` does the same (``_ptpc_fp8``),
-bit for bit. GDN ``in_proj_b`` / ``in_proj_a`` are retained as ``bf16(E4M3 x scale)`` for GDNCore's bf16 b / a path.
+``aiter.get_hip_quant``; the indexer projection and ``mtp.*`` stay BF16, but for the drafter's routed experts under
+``ATOM_QWEN38_MTP_EXPERTS_MXFP4``, which Mono still reads in BF16): ``load_layer`` does the same (``_ptpc_fp8``), bit
+for bit. GDN ``in_proj_b`` / ``in_proj_a`` are retained as ``bf16(E4M3 x scale)`` for GDNCore's bf16 b / a path.
 The PLE layer is loaded as a delta layer: its PLE block runs Native. ``own_experts`` builds Mono's A8W4 copy of a target
 layer's experts (ATOM's TP1 A4W4 tensors keep the intermediate unpadded).
 """

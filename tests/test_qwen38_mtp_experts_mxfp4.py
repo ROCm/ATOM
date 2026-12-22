@@ -51,9 +51,10 @@ def _policy(impl, monkeypatch, flag, gfx, online=True):
     monkeypatch.setattr(mtp, "get_gfx_runtime", lambda: gfx)
     quant = _quant_config(config, online)
     assert quant.online_quant is online
-    return mtp, mtp._UnquantizedMTPQuantizationConfig(
-        quant, mtp._mtp_experts_mxfp4(quant.online_quant)
-    )
+    # What Qwen4ExpMultiTokenPredictor builds for a BF16 MTP head.
+    policy = mtp._mtp_quant_config(quant, quantized_mtp=False)
+    assert isinstance(policy, mtp._UnquantizedMTPQuantizationConfig)
+    return mtp, policy
 
 
 @pytest.mark.parametrize(
@@ -80,6 +81,75 @@ def test_routed_experts_quantize_online(
         assert not any("MTP_EXPERTS_MXFP4" in m for m in warned)
     else:
         assert any(warning in m for m in warned), warned
+
+
+def test_a_quantized_mtp_head_ignores_the_switch_with_a_warning(
+    impl, monkeypatch, caplog
+):
+    mtp, config = impl
+    monkeypatch.setenv("ATOM_QWEN38_MTP_EXPERTS_MXFP4", "1")
+    monkeypatch.setattr(mtp, "get_gfx_runtime", lambda: "gfx950")
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        policy = mtp._mtp_quant_config(_quant_config(config, True), quantized_mtp=True)
+    assert not isinstance(policy, mtp._UnquantizedMTPQuantizationConfig)
+    assert not getattr(policy, "experts_mxfp4", False)
+    assert policy.get_layer_quant_config(_EXPERTS, True) != mtp._mxfp4_online_spec()
+    assert any("MTP_EXPERTS_MXFP4 ignored" in r.getMessage() for r in caplog.records)
+
+
+class _Recorded(torch.nn.Module):
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.quant_config = kwargs.get("quant_config")
+
+
+@pytest.mark.parametrize(
+    "flag, online, quantized_mtp, mxfp4",
+    [
+        ("1", True, False, True),
+        ("0", True, False, False),
+        ("1", False, False, False),
+        ("1", True, True, False),
+    ],
+)
+def test_the_predictor_hands_its_draft_layer_the_applied_policy(
+    impl, monkeypatch, flag, online, quantized_mtp, mxfp4
+):
+    """``Qwen4ExpMultiTokenPredictor`` reads the online-quant state, builds the
+    draft layer with that policy, and records what it applied."""
+    mtp, config = impl
+    monkeypatch.setenv("ATOM_QWEN38_MTP_EXPERTS_MXFP4", flag)
+    monkeypatch.setattr(mtp, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(mtp, "_mtp_weights_quantized", lambda model: quantized_mtp)
+    monkeypatch.setattr(mtp, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mtp, "moe_pad_align", lambda *a, **k: 64)
+    for name in (
+        "VocabParallelEmbedding",
+        "ReplicatedLinear",
+        "Qwen4ExpGroupedRMSNorm",
+        "Qwen4ExpDecoderLayer",
+        "Qwen4ExpHyperConnection",
+    ):
+        monkeypatch.setattr(mtp, name, _Recorded)
+    hf = SimpleNamespace(
+        num_hidden_layers=48,
+        hc_count=4,
+        hc_lowrank=320,
+        hidden_size=2560,
+        vocab_size=16,
+        rms_norm_eps=1e-6,
+        moe_intermediate_size=640,
+        rope_parameters={},
+    )
+    atom_config = SimpleNamespace(
+        hf_config=hf, model="/unused", quant_config=_quant_config(config, online)
+    )
+    predictor = mtp.Qwen4ExpMultiTokenPredictor(atom_config)
+    assert predictor.experts_mxfp4 is mxfp4
+    policy = predictor.layers[0].quant_config
+    assert policy is predictor.fc_hidden.quant_config
+    spec = policy.get_layer_quant_config(_EXPERTS, use_online_quant=online)
+    assert (spec == mtp._mxfp4_online_spec()) is mxfp4
 
 
 @pytest.mark.parametrize(
@@ -139,37 +209,44 @@ def _layer(dtype):
     )
 
 
-# torch.uint8 stands for the MXFP4 packed experts: any dtype but BF16.
+# torch.uint8 stands for the MXFP4 packed experts: any dtype but BF16. The
+# guard keys on what the predictor applied, not on the switch: with the switch
+# set but ignored, quantized experts are still refused.
 @pytest.mark.parametrize(
-    "dtype, flag, accepted",
+    "dtype, applied, accepted",
     [
-        (torch.bfloat16, "0", True),
-        (torch.bfloat16, "1", True),
-        (torch.uint8, "1", True),
-        (torch.uint8, "0", False),
+        (torch.bfloat16, False, True),
+        (torch.bfloat16, True, True),
+        (torch.uint8, True, True),
+        (torch.uint8, False, False),
     ],
 )
-def test_validate_layer_takes_quantized_experts_only_when_asked(
-    fallback, monkeypatch, dtype, flag, accepted
+def test_validate_layer_takes_quantized_experts_only_when_applied(
+    fallback, monkeypatch, dtype, applied, accepted
 ):
     df, consensus = fallback
-    monkeypatch.setenv("ATOM_QWEN38_MTP_EXPERTS_MXFP4", flag)
+    monkeypatch.setenv("ATOM_QWEN38_MTP_EXPERTS_MXFP4", "1")
     layer = _layer(dtype)
     if accepted:
-        df.validate_layer(layer)
+        df.validate_layer(layer, applied)
     else:
         with pytest.raises(consensus.MonoUnsupported):
-            df.validate_layer(layer)
+            df.validate_layer(layer, applied)
 
 
-def test_quantized_experts_build_no_one_row_experts(fallback, monkeypatch):
-    df, _ = fallback
+@pytest.mark.parametrize("applied", [True, False])
+def test_quantized_experts_build_no_one_row_experts(fallback, monkeypatch, applied):
+    df, consensus = fallback
     monkeypatch.setenv("ATOM_QWEN38_MTP_EXPERTS_MXFP4", "1")
     monkeypatch.setattr(
         df, "NativeExperts", lambda *a: pytest.fail("built NativeExperts")
     )
-    model = SimpleNamespace(layers=[_layer(torch.uint8)])
-    assert df.prepare_experts(model) is None
+    model = SimpleNamespace(layers=[_layer(torch.uint8)], experts_mxfp4=applied)
+    if applied:
+        assert df.prepare_experts(model) is None
+    else:
+        with pytest.raises(consensus.MonoUnsupported):
+            df.prepare_experts(model)
 
 
 class _Mix:
