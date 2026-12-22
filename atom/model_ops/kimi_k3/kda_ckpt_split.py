@@ -62,7 +62,8 @@ _LISTS = (
 
 
 class SplitBlock:
-    """One FlashKDA call: tokens ``[start, end)`` of the step."""
+    """One recurrence call, FlashKDA or (``tail``) the token recurrence: tokens
+    ``[start, end)`` of the step."""
 
     def __init__(
         self,
@@ -76,8 +77,8 @@ class SplitBlock:
         tail=None,
     ):
         self.start, self.end = start, end
-        #: ``[2, rows, longest]`` read/write state slots when the block runs on
-        #: the token recurrence (`TAIL_RECURRENT_MAX`), else None.
+        #: ``[2, rows, TAIL_RECURRENT_MAX]`` read/write state slots when the
+        #: block runs on the token recurrence, else None.
         self.tail = tail
         self.cu_seqlens = cu_seqlens
         #: ``cu_seqlens`` on the host, for FlashKDA to plan from.
@@ -100,7 +101,8 @@ class _HostBlock(NamedTuple):
     #: Each row's ``(start, end)`` within the block.
     bounds: tuple[tuple[int, int], ...]
     targets: int
-    #: The longest row when the block runs on the token recurrence, else 0.
+    #: The tail table's width (`TAIL_RECURRENT_MAX`) when the block runs on the
+    #: token recurrence, else 0.
     tail: int = 0
 
 
@@ -180,11 +182,16 @@ def plan_checkpoint_split(targets, batch) -> CheckpointSplitPlan | None:
         for r, resume in zip(rows, resumes):
             values["split_slots"].append(slots[r])
             values["split_init"].append(resume)
-        tail = max(e - s for s, e in bounds)
-        tail = tail if all(resumes) and tail <= TAIL_RECURRENT_MAX else 0
+        longest = max(e - s for s, e in bounds)
+        # One width for every tail block: the recurrence's index stride is a
+        # compile-time constant, so a width per tail length would compile a
+        # kernel per length mid-serving. Each row's length comes from cu_seqlens.
+        tail = (
+            TAIL_RECURRENT_MAX if all(resumes) and longest <= TAIL_RECURRENT_MAX else 0
+        )
         if tail:
             # The recurrence reads column 0's slot and writes column t's after
-            # token t; -1 skips the write.
+            # token t; -1 skips the write (and pads past the row's length).
             idx = values.setdefault("split_tail", [])
             for r in rows:
                 idx += [slots[r]] * tail

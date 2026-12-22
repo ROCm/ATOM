@@ -13,6 +13,7 @@ that on a stand-in recurrence the split leaves the outputs, final states and
 checkpoints (both halves, at the same positions) the head path leaves.
 """
 
+import dataclasses
 import sys
 from types import SimpleNamespace
 
@@ -79,11 +80,13 @@ def test_a_short_resumed_tail_takes_the_token_recurrence(monkeypatch, k3):
     monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
     targets, batch = [(0, 7, 1024, 0, 10)], step([1025], cached=[131072])
     plan = k3.split.plan_checkpoint_split(targets, batch)
-    assert [b.tail for b in plan.blocks] == [0, 1]
-    assert plan.values["split_tail"] == [10, 10]
+    # Every tail block is TAIL_RECURRENT_MAX wide (one compiled kernel); the
+    # 1-token row writes after its only token and pads the rest with -1.
+    assert [b.tail for b in plan.blocks] == [0, 6]
+    assert plan.values["split_tail"] == [10] * 6 + [10] + [-1] * 5
     split = bound(k3, targets, batch)
     assert split.blocks[0].tail is None
-    assert split.blocks[1].tail.tolist() == [[[10]], [[10]]]
+    assert split.blocks[1].tail.tolist() == [[[10] * 6], [[10] + [-1] * 5]]
     # A tail past the limit stays on FlashKDA.
     longer = k3.split.plan_checkpoint_split(targets, step([1031], cached=[1]))
     assert [b.tail for b in longer.blocks] == [0, 0]
@@ -101,7 +104,7 @@ def test_a_short_block_holding_a_fresh_row_stays_on_flash_kda(monkeypatch, k3):
     assert [b.tail for b in fresh.blocks] == [0, 0]
     # The same block with both rows resuming takes the recurrence.
     resumed = k3.split.plan_checkpoint_split(targets, step([1025, 4], cached=[4096, 8]))
-    assert [b.tail for b in resumed.blocks] == [0, 4]
+    assert [b.tail for b in resumed.blocks] == [0, 6]
 
 
 def test_a_fresh_row_starts_its_first_block_from_zero(k3):
@@ -308,6 +311,17 @@ def test_no_split_is_planned_off_kimis_paths(
     assert "kda_tokens" in got
 
 
+def test_the_route_is_kimis_own_attribute_with_mains_as_default(k3):
+    """The shared GDN metadata declares no route (the plugins' builders set
+    none); the model reads Kimi's attribute with main's route as the default."""
+    gdn = sys.modules["atom.model_ops.attentions.gdn_attn"]
+    assert "kda_route" not in {
+        f.name for f in dataclasses.fields(gdn.GDNAttentionMetadata)
+    }
+    assert k3.model._kda_route(SimpleNamespace()) == "main"
+    assert k3.model._kda_route(SimpleNamespace(kda_route="split")) == "split"
+
+
 @pytest.mark.parametrize(
     "off_main, fork, ckpt, route",
     [
@@ -381,7 +395,51 @@ CASES = {
     "fresh-rungs-end": ([12], [0], [2], [(0, 5, 4, 0, 2), (0, 6, 8, 0, 2)], 12),
     "rows": ([5, 9], [3, 0], [2, 3], [(1, 6, 7, 0, 3), (0, 7, 5, 1, 2)], 14),
     "token-graph-pad": ([9], [5], [2], [(0, 6, 8, 0, 2)], 16),
+    # Both blocks short and resumed: a 5-token row, then a 4-token block of
+    # two rows, each on the token recurrence.
+    "tail-rows": ([9, 4], [5, 3], [2, 3], [(0, 6, 5, 0, 2)], 13),
 }
+
+
+# chunk_kimi_delta_attn's keywords on main's route, as main's `_run_kda` sends them.
+MAIN_KEYS = {
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "A_log",
+    "dt_bias",
+    "initial_state",
+    "output_final_state",
+    "use_qk_l2norm_in_kernel",
+    "use_gate_in_kernel",
+    "use_beta_sigmoid_in_kernel",
+    "safe_gate",
+    "lower_bound",
+    "cu_seqlens",
+    "state_v_first",
+}
+
+
+def tail_recurrence(calls):
+    """A stand-in `fused_sigmoid_gating_delta_rule_update` doing `recurrence`'s
+    math: each row starts from `ssm_state_indices_in[row, 0]` and writes its
+    state after token t where `ssm_state_indices[row, t]` is a slot."""
+
+    def run(*, q, k, v, o, initial_state, cu_seqlens, **kw):
+        calls.append(cu_seqlens.tolist())
+        read, write = kw["ssm_state_indices_in"], kw["ssm_state_indices"]
+        bounds = cu_seqlens.tolist()
+        for i in range(len(bounds) - 1):
+            state = initial_state[int(read[i, 0])].clone()
+            for j, t in enumerate(range(bounds[i], bounds[i + 1])):
+                state = 0.5 * state + v[0, t, :, :, None] * k[0, t, :, None, :]
+                o[t] = (state * q[0, t, :, None, :]).sum(-1)
+                if int(write[i, j]) >= 0:
+                    initial_state[int(write[i, j])] = state
+
+    return run
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -389,6 +447,14 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
     scheduled, cached, slots, targets, height = CASES[case]
     if case == "fresh-rungs-end":
         targets = targets + [(0, 7, 12, 1, 2)]
+    tail_calls = []
+    if case == "tail-rows":
+        monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
+        monkeypatch.setattr(
+            k3.split,
+            "fused_sigmoid_gating_delta_rule_update",
+            tail_recurrence(tail_calls),
+        )
     g = torch.Generator().manual_seed(0)
     H, K, D = 1, 2, 4
     q, k, v, gate = (torch.randn(1, height, H, K, generator=g) for _ in range(4))
@@ -404,11 +470,15 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
     torch.nn.Module.__init__(layer)
     layer.A_log = layer.dt_bias = None
     layer._kda_gate_lower_bound = -5.0
-    layer._chunk_kda = recurrence
+    chunk_calls = []  # what aiter's chunk_kimi_delta_attn receives
+    layer._chunk_kimi_delta_attn = lambda **kw: chunk_calls.append(kw) or recurrence(
+        **kw
+    )
     layer.num_local_heads, layer.head_dim = H, K
 
     left = {}
     for on in ("0", "1"):
+        chunk_calls.clear()
         with monkeypatch.context() as patch:
             if on == "0":
                 heads_only(patch)
@@ -433,7 +503,18 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
         assert (initial is None) == (on == "1")
         out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
         left[on] = (out[:, : cu[-1]], pool, conv)
+        if on == "1":
+            # Each FlashKDA block gets its bounds on the host too: no sync.
+            assert chunk_calls or case == "tail-rows"
+            for kw in chunk_calls:
+                host = kw["cu_seqlens_cpu"]
+                assert host.device.type == "cpu" and host.dtype == torch.int32
+                assert host.tolist() == kw["cu_seqlens"].tolist()
+        else:
+            # Main's route sends main's arguments, none of the paged ones.
+            assert chunk_calls and all(set(kw) == MAIN_KEYS for kw in chunk_calls)
 
+    assert tail_calls == ([[0, 5], [0, 4, 8]] if case == "tail-rows" else [])
     for heads, split in zip(left["0"], left["1"]):
         torch.testing.assert_close(split, heads, rtol=0, atol=0)
     written = sorted({t[1] for t in targets} | set(slots))
@@ -445,8 +526,8 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
 @pytest.mark.parametrize("ends", [False, True], ids=["no-checkpoint", "end-targets"])
 def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_writer):
     """A step with no interior checkpoint: route paged (the recurrence reads
-    and writes the pool's slots) against main's gathered state, through the
-    eager `_settle_prefill` and the token-graph `_prefill_recurrence`."""
+    and writes the pool's slots) against main's gathered state, through
+    `_settle_prefill` (token-graph steps keep main's route)."""
     scheduled, cached, slots = [5, 9], [3, 0], [2, 3]
     targets = [(0, 6, 5, 1, 2), (1, 7, 9, 1, 3)] if ends else []
     g = torch.Generator().manual_seed(1)
@@ -464,17 +545,14 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
     torch.nn.Module.__init__(layer)
     layer.A_log = layer.dt_bias = None
     layer._kda_gate_lower_bound = -5.0
-    layer._chunk_kda = recurrence
+    chunk_calls = []  # what aiter's chunk_kimi_delta_attn receives
+    layer._chunk_kimi_delta_attn = lambda **kw: chunk_calls.append(kw) or recurrence(
+        **kw
+    )
     layer.num_local_heads, layer.head_dim = H, K
-    # `_prefill_recurrence`'s conv and main's gather, as torch.
-    layer._conv = lambda *a: (q[0].flatten(1), k[0].flatten(1), v[0].flatten(1))
 
     def gathered(pool, idx, has):
         return pool[idx] * has.view(-1, 1, 1, 1)
-
-    monkeypatch.setattr(
-        sys.modules["atom.model_ops.kimi_k3"], "gather_kda_initial_state", gathered
-    )
 
     left = {}
     for route in ("main", "paged"):
@@ -497,15 +575,16 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
         assert meta.kda_route == route
         pool, conv = pool0.clone(), conv0.clone()
         initial = gathered(pool, torch.tensor(slots), has) if route == "main" else None
+        chunk_calls.clear()
         out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
-        replay_pool = pool0.clone()
-        replay = layer._prefill_recurrence(
-            x, gate, beta, meta, conv0.clone(), replay_pool
-        )
-        left[route] = (out, pool, conv, replay, replay_pool)
+        left[route] = (out, pool, conv)
+        [kw] = chunk_calls
+        if route == "main":
+            assert set(kw) == MAIN_KEYS
+        else:  # the kernels read and write the pool's slots
+            assert kw["state_cache"] is pool and "initial_state" not in kw
+            assert kw["state_indices"].tolist() == slots
 
-    for name, main, paged in zip(
-        ("out", "pool", "conv", "replay", "replay pool"), left["main"], left["paged"]
-    ):
+    for name, main, paged in zip(("out", "pool", "conv"), left["main"], left["paged"]):
         torch.testing.assert_close(paged, main, rtol=0, atol=0, msg=name)
     assert not torch.equal(left["paged"][1][slots], pool0[slots])

@@ -71,6 +71,13 @@ before them were taken at `dbaffe23ed` plus
   each expert of a stacked MXFP4 MoE weight larger than 4 GiB; K3.1's w1 is
   9.9 GB at TP1 and 4.9 GB at TP2. Without it, experts that start past 4 GiB
   read the wrong weights.
+- The paged and split KDA prefill routes (the default fp32 state pool,
+  without pipeline parallelism): aiter's
+  `causal_conv1d_split_qkv_triton_tile_fn`, and `chunk_kimi_delta_attn`
+  taking `out`, `state_cache`, `state_indices`, `has_initial_state` and
+  `cu_seqlens_cpu` on FlashKDA and off it:
+  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375) (`0832c584e`) or
+  later. An fp16 or bf16 pool and pipeline stages call AITER as before.
 
 After updating AITER, rebuild its JIT modules before starting the server: an
 existing `aiter/jit/module_*.so` is loaded without being compared to its

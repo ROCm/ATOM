@@ -153,12 +153,14 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     def _kda_off_main(self) -> bool:
         """Whether Kimi-K3.1's prefill may leave main's path: the tile conv and
         FlashKDA on the fp32 state pool. Measured on Kimi-K3.1 only (its MLA
-        layers carry a DSA indexer), so Kimi-K3 and GLM-5.3-Flash keep main's
+        layers carry a DSA indexer) and without pipeline parallelism, so
+        Kimi-K3, GLM-5.3-Flash and PP stages (the P/D prefill) keep main's
         path."""
         runner = self.model_runner
         return (
             runner.hf_text_config.model_type == "kimi_linear"
             and runner.has_mla_indexer
+            and runner.config.pipeline_parallel_size == 1
             and self._state_dtypes()[1] == torch.float32
         )
 
