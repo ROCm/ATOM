@@ -103,12 +103,16 @@ class FakeEngine:
         for tokens, reason in self.steps:
             self._step(seqs, tokens, reason)
 
-    def step(self, tokens, reason=None):
-        self._step(list(self.running.values()), tokens, reason)
+    def step(self, tokens, reason=None, cached=0):
+        self._step(list(self.running.values()), tokens, reason, cached)
 
-    def _step(self, seqs, tokens, reason):
+    def _step(self, seqs, tokens, reason, cached=0):
+        ended = reason is not None
         for seq in seqs:
-            seq.callback(RequestOutput(seq.id, tokens, reason is not None, reason))
+            output = RequestOutput(
+                seq.id, tokens, ended, reason, num_cached_tokens=cached
+            )
+            seq.callback(output)
             if reason is not None:
                 self.running.pop(seq.id, None)
         self.flush()
@@ -409,6 +413,17 @@ def test_an_early_handoff_prefill_answers_its_handoff_then_its_end(early):
     assert (complete.finish_reason, complete.prompt_tokens) == ("length", 3)
     assert not complete.HasField("kv_transfer_params_json")
     assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+def test_an_early_handoff_prefill_ends_with_the_cached_tokens_the_engine_counted(early):
+    servicer, engine = early
+    # The engine says what it reused with the prefill's outputs: after the handoff.
+    written = _early_generate(
+        servicer, engine, lambda call: engine.step([9], "length", cached=2)
+    )
+    handoff, end = written[0].chunk, written[1].complete
+    assert (handoff.prompt_tokens, handoff.cached_tokens) == (3, 0)
+    assert (end.prompt_tokens, end.cached_tokens) == (3, 2)
 
 
 def test_an_early_prefill_that_hands_nothing_off_ends_with_a_502(early):

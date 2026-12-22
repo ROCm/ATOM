@@ -1114,7 +1114,7 @@ class EngineCore:
                     return True
                 recv_reqs.append(seq)
         if len(recv_reqs) > 0:
-            logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
+            logger.debug("%s: put %d reqs to scheduler", self.label, len(recv_reqs))
             self.scheduler.extend(recv_reqs)
             self._ingested_seqs += len(recv_reqs)
             if self._ends_new is not None:
@@ -1222,10 +1222,11 @@ class EngineCore:
                         tracing.enqueue_many(reqs, received_at=received_at)
                         for req in reqs:
                             SchedulerMetrics.enqueue(req, received_at=received_at)
-                        req_ids = [req.id for req in reqs]
-                        logger.debug(
-                            f"{self.label}: input get {request_type} {req_ids}"
-                        )
+                        if logger.isEnabledFor(logging.DEBUG):
+                            req_ids = [req.id for req in reqs]
+                            logger.debug(
+                                "%s: input get %s %s", self.label, request_type, req_ids
+                            )
                         self.input_queue.put_nowait(reqs)
                         self._wake_event.set()
                         self._offer_tier_lookups(reqs)

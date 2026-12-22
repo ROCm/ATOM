@@ -7,7 +7,7 @@
 Qwen-Image（20B DiT）全参数 FlowGRPO，VeOmni 训练引擎，vLLM-Omni rollout，Qwen3-VL-8B 作 OCR reward，300 步。
 
 - **基础版**：官方配方，只改路径、卡数和 ROCm 注意力后端（§4）。
-- **Lumen 版**：在基础版之上，给 actor 加 2 项 [Lumen](../../Lumen) 补丁（§5）。
+- **Lumen 版**：在基础版之上，给 actor 加 2 项 [Lumen](../../lumen) 补丁（§5）。
 
 | | 官方（4× H200） | 基础版（8× MI350X） | Lumen 版（8× MI350X） |
 |---|---:|---:|---:|
@@ -123,7 +123,7 @@ docker exec qwen-image-rl python3 $EX/compare.py $WORK/runs/base $WORK/runs/lume
 ## 5. Lumen 补丁（`LUMEN=1`）
 
 只在构建 VeOmni 训练引擎的 actor 进程里安装；rollout 和 reward 模型不受影响。补丁代码在 Lumen 的
-[`examples/perf-veomni/veomni_patches`](../../Lumen/examples/perf-veomni/veomni_patches)。
+[`examples/perf-veomni/veomni_patches`](../../lumen/examples/perf-veomni/veomni_patches)。
 
 | `LUMEN_PATCH` | 作用 | 数值 |
 |---|---|---|

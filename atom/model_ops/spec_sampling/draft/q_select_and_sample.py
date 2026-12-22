@@ -70,7 +70,8 @@ so a CTA holds any token: past `MAX_BLOCKS` head blocks (its build's
 ``max_head_blocks``, `head_block_limit`) it merges its heads a wave's blocks a trip and reads its
 run maxima a segment a trip (`top_k_radix_select.PlaneSegments`), holding
 none of either. Over TP ranks each token is sampled on its owner
-rank in `markov_sample_across_ranks`, which reads the fused form's pieces
+rank, or on every rank for a batch the launch replicates, in
+`markov_sample_across_ranks`, which reads the fused form's pieces
 from here (`wave_head`, `lds_heads`, `selected_entry`, ...).
 
 The file runs past the 800-line soft ceiling: every launch form
