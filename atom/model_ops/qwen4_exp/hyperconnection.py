@@ -59,6 +59,14 @@ HC_QUANT_ROWS_MAX = 1024
 # scaled SiLU, then up + gated mean) instead of five; target model only, see
 # `_bind_route`. `hc_mfma.MAX_ROWS`, the most its kernels are built for.
 HC_MFMA_ROWS_MAX = 36
+# From this many tokens the five-launch mix runs its up GEMM and gated mean as
+# one pipelined Gluon launch on gfx950 (`hc_gluon_gfx950.hc_mix_up`), so the
+# `[rows, hc * hidden]` up output never reaches memory, and returns no fused
+# FP8 activation (the consumer GEMM quantizes, as for the MFMA mixes). Below
+# it the two launches are as fast (MI355X, 4 x 2560, rank 320, GEMM + mean
+# vs Gluon in a CUDA graph: 128 rows 8.2 vs 8.2 us, 192 rows 9.0 vs 8.5,
+# 1024 rows 27.0 vs 19.3).
+HC_UP_GLUON_ROWS_MIN = 160
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
 from atom.utils import envs
@@ -72,6 +80,13 @@ def _mfma_target() -> bool:
     """Whether this process may build MFMA mixes: the switch and the arch,
     read once (`hc_mfma` is compiled for gfx950)."""
     return envs.ATOM_QWEN4_EXP_HC_MFMA and get_gfx_runtime() == "gfx950"
+
+
+@functools.cache
+def _up_gluon_target() -> bool:
+    """Whether mixes of `HC_UP_GLUON_ROWS_MIN` tokens and more may take the
+    Gluon up + gated mean: the switch and the arch, read once."""
+    return envs.ATOM_QWEN4_EXP_HC_UP_GLUON and get_gfx_runtime() == "gfx950"
 
 
 @functools.cache
@@ -298,7 +313,8 @@ class Qwen4ExpHyperConnection(nn.Module):
         """`mix_fused` that also returns `(fp8, scale)`, the per-token quant of
         the mixed activation, for a per_Token FP8 consumer. None outside
         (`rows_max`, HC_QUANT_ROWS_MAX] and for the MFMA mixes (up to
-        `HC_MFMA_ROWS_MAX` tokens in CUDA-graph forwards), where that consumer
+        `HC_MFMA_ROWS_MAX` tokens in CUDA-graph forwards) and the Gluon mixes
+        (from `HC_UP_GLUON_ROWS_MIN` tokens on gfx950), where that consumer
         quantizes for itself."""
         if hyper_input.shape[0] > HC_QUANT_ROWS_MAX:
             quant_dtype = None
@@ -386,6 +402,17 @@ class Qwen4ExpHyperConnection(nn.Module):
         rank = self.fused_rank
         d = tgemm.mm(normed, self.fused_w_cat, otype=normed.dtype)
         gate = scaled_silu(d[:, :rank], self.hc_count)
+        raw = d[:, rank : rank + self.hc_count] if has_inject else None
+        if rows >= HC_UP_GLUON_ROWS_MIN and _up_gluon_target():
+            from atom.model_ops.qwen4_exp.ops.hc_gluon_gfx950 import (
+                hc_mix_up,
+                hc_mix_up_fits,
+            )
+
+            if hc_mix_up_fits(gate, w_up, normed, self.hc_count):
+                # No fused FP8 quant: the consumer GEMM quantizes the BF16 mix.
+                mixed = hc_mix_up(gate, w_up, normed, self.hc_count, out=mixed_out)
+                return mixed, None, (h, raw)
         up = tgemm.mm(gate, w_up, otype=gate.dtype)
         quantized = None
         if quant_dtype is None:
@@ -395,7 +422,6 @@ class Qwen4ExpHyperConnection(nn.Module):
                 normed, up, self.hc_count, quant_dtype
             )
             quantized = (mixed_q, mixed_scale)
-        raw = d[:, rank : rank + self.hc_count] if has_inject else None
         return mixed, quantized, (h, raw)
 
     def _mix_mfma(self, hyper_input, pending):

@@ -1420,6 +1420,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SGLang / RTP-LLM plugins' graphs (no `in_hipgraph`) keep the five. 0
     # keeps the five-launch path everywhere.
     "ATOM_QWEN4_EXP_HC_MFMA": lambda: _flag_env("ATOM_QWEN4_EXP_HC_MFMA", "1"),
+    # Qwen3.8-Flash-Next on gfx950: hyper-connection mixes of at least
+    # HC_UP_GLUON_ROWS_MIN (160) tokens run the up GEMM and the gated mean as
+    # one Gluon launch (`hc_gluon_gfx950`), with no fused FP8 activation. 0
+    # keeps the GEMM + gated-mean launches.
+    "ATOM_QWEN4_EXP_HC_UP_GLUON": lambda: _flag_env("ATOM_QWEN4_EXP_HC_UP_GLUON", "1"),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
