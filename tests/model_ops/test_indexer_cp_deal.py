@@ -271,6 +271,21 @@ def test_refusals():
     assert "16 bits" in HOST.refusal(32, 4096, 2048)
 
 
+def test_each_kind_of_refusal_is_logged_once(monkeypatch):
+    """The counts in a reason change with the batch size: no line of their own."""
+    lines = []
+    monkeypatch.setattr(HOST, "_declined", set())
+    monkeypatch.setattr(HOST.logger, "info", lambda msg, *a: lines.append(msg % a))
+    HOST.log_deal.cache_clear()
+    for requests in (33, 40, 1, 33, 8, 34, 16):
+        HOST.log_deal(HOST.refusal(requests, 64, 2048))
+    assert lines == [
+        "ATOM_M3_CP_DEAL declined: 33 requests, a wave holds 32",
+        "ATOM_M3_CP_DEAL declined: one request: nothing to deal",
+        "ATOM_M3_CP_DEAL armed: indexer CP scorer dealt by context length",
+    ]
+
+
 # ---- from the env to the launch --------------------------------------------
 
 

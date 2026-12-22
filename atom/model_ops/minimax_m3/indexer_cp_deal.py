@@ -24,6 +24,8 @@ logger = logging.getLogger("atom")
 
 MAX_REQUESTS = 32  # a request a lane of a wave32
 
+_declined: set[str] = set()  # the kinds of reason `log_deal` has logged
+
 
 def refusal(requests: int, programs: int, local: int) -> str | None:
     """Why ``deal_blocks`` does not serve a grid (requests, programs) over at most
@@ -41,11 +43,14 @@ def refusal(requests: int, programs: int, local: int) -> str | None:
 
 @functools.cache
 def log_deal(refused: str | None) -> None:
-    """Say once that a scorer's workgroups are dealt by length, once a reason that
-    they are not."""
+    """Say once that a scorer's workgroups are dealt by length, once a kind of reason
+    that they are not: the counts in it change with the batch size."""
     if refused is None:
         logger.info("ATOM_M3_CP_DEAL armed: indexer CP scorer dealt by context length")
-    else:
+        return
+    kind = "".join(c for c in refused if not c.isdigit())
+    if kind not in _declined:
+        _declined.add(kind)
         logger.info("ATOM_M3_CP_DEAL declined: %s", refused)
 
 

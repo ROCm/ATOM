@@ -46,7 +46,7 @@ class _Extension:
     """The extension's module, with its signatures: it logs what it is given."""
 
     def __init__(self):
-        self.log, self.refusal, self.asked = [], None, None
+        self.log, self.refusal, self.asked, self.loaded = [], None, None, False
 
     def pa_exchange_supported(
         self, query, key_cache, value_cache, key_scale, value_scale, block_table, seq_lens, max_query_len,
@@ -71,7 +71,9 @@ def step(monkeypatch):
     """``install(...)`` -> (extension, log lines). The extension's log also takes
     production's launches: "scorer", "exchange", "attention" (`_layer`)."""
 
-    def install(on=True, reduce=True, xcd_rows=0, there=True, max_rows=256):
+    def install(
+        on=True, reduce=True, xcd_rows=0, there=True, max_rows=256, gfx950=False
+    ):  # fmt: skip
         for name, module in ATOM.items():
             monkeypatch.setitem(sys.modules, name, module)
         chip = types.SimpleNamespace(get_num_xcds=lambda: XCDS)
@@ -85,11 +87,13 @@ def step(monkeypatch):
 
         def load(name):
             assert name == "minimax_m3.gfx1250.pa_exchange"
+            ext.loaded = True
             if not there:
                 raise ImportError(f"no extension provides {name}")
             return ext
 
         monkeypatch.setattr(cpa.ext_kernels, "load", load)
+        monkeypatch.setattr(nvfp4, "_gluon_kernel", lambda: gfx950)
         monkeypatch.setattr(cpa, "_logged", set())
         monkeypatch.setattr(cpa.logger, "info", lambda msg, *a: lines.append(msg % a))
         period = types.SimpleNamespace(value=1 << 30)  # a tl.constexpr of it
@@ -146,13 +150,16 @@ def _layer(ext, rank=RANK, topk_cache=None):
 
 
 def _decode(
-    layer, batch=8, pads=0, mxfp8=True, sharded=False, recorded=True, aq=None, **metadata
+    layer, batch=8, pads=0, mxfp8=True, sharded=False, recorded=True, aq=None, fp32=False,
+    **metadata,
 ):  # fmt: skip
     """One step through `_sparse_decode`: (its result, its tensors). ``aq``: what the
-    layer's QKV launch left, (scores, selection)."""
+    layer's QKV launch left, (scores, selection). ``fp32``: per-token scales."""
     rows = batch * QL + pads
     codes = torch.full((rows, HEADS * DIM), 3, dtype=torch.uint8)
     scales = torch.zeros(rows, HEADS * DIM // 32, dtype=torch.uint8)
+    if fp32:
+        scales = torch.zeros(rows, 1, dtype=torch.float32)
     given = types.SimpleNamespace(
         q=torch.zeros(rows, HEADS, DIM, dtype=torch.bfloat16),
         index_q=torch.zeros(rows, WORLD, DIM, dtype=torch.bfloat16),
@@ -286,16 +293,19 @@ def test_the_split_is_todays(step, monkeypatch, xcd_rows):
         assert ext.log[-1][1]["split"] == ext.asked["split"] == seen["split"], batch
 
 
+NEEDS = (
+    "it needs gfx1250's NVFP4 K/V, ATOM_M3_PA_FUSED_REDUCE=1 and no FP32 output scales"
+)
 DECLINES = {
     # what the step or the deployment has: the reason in the log
     "eager": "an eager step",
     "few rows": "32 rows, it takes 40 to 128",
     "many rows": "136 rows, it takes 40 to 128",
     "skip layers": "layers without an index top-k of their own reuse the selection",
-    "no fused reduce": "it needs the NVFP4 K/V and ATOM_M3_PA_FUSED_REDUCE=1",
-    "no extension": "no extension provides minimax_m3.gfx1250.pa_exchange",
-    "refused": "64 rows in clusters of 1 x 1",
-    "another aiter": "it is written for another pa_decode_m31 than this aiter's",
+    "gfx950": NEEDS,
+    "no fused reduce": NEEDS,
+    "FP32 scales": NEEDS,
+    "refused": "64 rows in clusters of 1 x 1",  # by the extension's own check
 }
 
 
@@ -303,19 +313,41 @@ DECLINES = {
 @pytest.mark.parametrize("mxfp8, pads", [(True, 0), (False, 3)])
 def test_a_step_it_does_not_take_is_todays(step, case, mxfp8, pads):
     def run(on):
-        ext, lines = step(
-            on, reduce=case != "no fused reduce", there=case != "no extension"
-        )
-        ext.refusal = DECLINES[case] if case in ("refused", "another aiter") else None
+        ext, lines = step(on, reduce=case != "no fused reduce", gfx950=case == "gfx950")
+        ext.refusal = DECLINES[case] if case == "refused" else None
         layer = _layer(ext, topk_cache={} if case == "skip layers" else None)
         batch = {"few rows": 4, "many rows": 17}.get(case, 8)
-        out, _ = _decode(layer, batch, pads, mxfp8, recorded=case != "eager")
+        fp32 = case == "FP32 scales"  # scales, so an output for them
+        out, _ = _decode(
+            layer, batch, pads, mxfp8 or fp32, recorded=case != "eager", fp32=fp32
+        )
+        # what ATOM can tell by itself is told before the extension is loaded
+        assert ext.loaded == (ext.asked is not None) == (on and case == "refused")
         assert ext.log[-1][1]["page_table"] == TRIPLE[1:]
         return _kinds(ext), out, lines
 
     (kinds, out, lines), (want, today, silent) = run(True), run(False)
     assert kinds == want == TODAY and torch.equal(out, today)
     assert lines == [DECLINED + DECLINES[case]] and silent == []
+
+
+@pytest.mark.parametrize("error", [ImportError, AttributeError])
+def test_what_the_switch_asks_for_must_be_there(step, error):
+    """No extension (ImportError), or one whose check does not find the aiter it is
+    written for: the warm-up ends with that error, not with today's launches. A step
+    the launch does not take never asks."""
+    ext, lines = step(there=error is not ImportError)
+
+    def check(*args, **kwargs):
+        raise error("another aiter")
+
+    ext.pa_exchange_supported = check
+    _decode(_layer(ext), batch=4)
+    _decode(_layer(ext), recorded=False)
+    assert _kinds(ext) == TODAY * 2 and not ext.loaded and len(lines) == 2
+    with pytest.raises(error):
+        _decode(_layer(ext))
+    assert _kinds(ext) == [*TODAY * 2, "scorer"] and len(lines) == 2
 
 
 def test_each_kind_of_reason_is_logged_once(step):

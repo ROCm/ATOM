@@ -75,6 +75,7 @@ class ExchangingAttention:
         from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
             _pa_placement,
             fused_reduce_split,
+            reads_page_table,
         )
 
         attn, rows = self.attn, scores.shape[1]
@@ -84,12 +85,23 @@ class ExchangingAttention:
             return f"{rows} rows, it takes {ROWS[0]} to {ROWS[1]}"
         if attn.index_topk_cache_state is not None:
             return "layers without an index top-k of their own reuse the selection"
-        if not (attn.kv_nvfp4 and envs.ATOM_M3_PA_FUSED_REDUCE):
-            return "it needs the NVFP4 K/V and ATOM_M3_PA_FUSED_REDUCE=1"
-        try:
-            ext = ext_kernels.load("minimax_m3.gfx1250.pa_exchange")
-        except ImportError as error:
-            return str(error)
+        # where `_flydsl_attention` runs the merge in the attention, which this replaces
+        fp32_scales = (
+            self.quantized_output is not None
+            and self.output_scale.dtype == torch.float32
+        )
+        if (
+            not reads_page_table()
+            or not attn.kv_nvfp4
+            or not envs.ATOM_M3_PA_FUSED_REDUCE
+            or fp32_scales
+        ):
+            return (
+                "it needs gfx1250's NVFP4 K/V, ATOM_M3_PA_FUSED_REDUCE=1 and no FP32 "
+                "output scales"
+            )
+        # the switch asks for it: a warm-up without it ends here, with its ImportError
+        ext = ext_kernels.load("minimax_m3.gfx1250.pa_exchange")
         table, lens = self.decode_md.block_table, self.decode_md.seq_lens
         k_payload, k_scale, v_payload, v_scale = self.caches
         step = (
@@ -108,8 +120,7 @@ class ExchangingAttention:
             "init_blocks": attn.init_blocks,
             "local_keep": attn.local_blocks,
         }
-        # it builds the launch too: an aiter it is not written for is a reason, not an
-        # error behind the "armed" below
+        # it builds the launch too: what does not build raises before the "armed" below
         why = ext.pa_exchange_supported(*step, form, split, topk=attn.topk, **named)
         if why is not None:
             return why

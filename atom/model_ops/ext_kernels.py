@@ -15,7 +15,8 @@ The names the hooks ask for:
 * ``minimax_m3.gfx1250.aq``: the QKV chain + indexer-CP scores launch's wrapper
   (``attention_mha``);
 * ``minimax_m3.gfx1250.pa_exchange``: the NVFP4 sparse attention that runs the
-  indexer-CP exchange in its prologue (``indexer_cp_attention``);
+  indexer-CP exchange in its prologue (``indexer_cp_attention``, which raises without
+  it: ATOM_M3_CP_PA_EXCHANGE=1 asks for it);
 * ``minimax_m3.gfx1250.dmf`` / ``minimax_m3.gfx1250.kernels.dmf``: a dense layer's
   post-attention launch, wrapper and kernel (``dense_mf``);
 * ``minimax_m3.gfx1250.moe_tail_ar`` / ``minimax_m3.gfx1250.kernels.moe_tail_ar``:
