@@ -518,11 +518,30 @@ ARG INSTALL_MOONCAKE_STORE=1
 # the owner pins its Store segments (hipHostRegister) unless
 # MC_STORE_PIN_MEMORY_MAX_BYTES says otherwise; from pageable DRAM the relay
 # moves only a few GB/s.
-# The previous pin, upstream main after v0.3.14, is
+# On top of that (georgelin0825/Mooncake aef2902f), for the Store's P/D tiers
+# (mooncake_store.paired_segments / spill_segments), as proposed to it in
+# georgelin0825/Mooncake#1:
+# - strict ordered placement that passes over unmounted segments (the
+#   master's --strict_preferred_segments, or MC_MASTER_STRICT_PREFERRED_SEGMENTS);
+# - a strict relay that never falls back to the network
+#   (MC_STORE_DEVICE_RELAY_STRICT);
+# - HBM segments (MC_STORE_SEGMENT_DEVICE);
+# - batches cut by path;
+# - copies on per-thread non-blocking streams, ordered after the device's null
+#   stream, that finish before their memory moves on;
+# - the relay's CPU test mode.
+# Default that changes: the in-process copy is on with the hip transport.
+# Opt-in: more copy workers (MC_STORE_MEMCPY_WORKERS), several rounds of one
+# relayed operation at once (MC_STORE_DEVICE_RELAY_ROUNDS_IN_FLIGHT), and direct
+# rounds that skip the requester's slot (MC_STORE_DEVICE_RELAY_DIRECT).
+# The previous pins: zejunchen-zejun/Mooncake e1208cea4aae27da8748ffe9de0e2f1360494958
+# (before the review of georgelin0825/Mooncake#1) and 961d5fcdd6458d960db6d0ca0a17b33b41d9ac84;
+# georgelin0825/Mooncake aef2902f84606b5f14aaf903cac0e8822b8da0df;
+# before them, upstream main after v0.3.14,
 # MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
 # MOONCAKE_COMMIT=206d6340a8b578f44519ccef90bdbfe8483d0231.
-ARG MOONCAKE_REPO="https://github.com/georgelin0825/Mooncake.git"
-ARG MOONCAKE_COMMIT="aef2902f84606b5f14aaf903cac0e8822b8da0df"
+ARG MOONCAKE_REPO="https://github.com/zejunchen-zejun/Mooncake.git"
+ARG MOONCAKE_COMMIT="ffee58f079b562cda90228978321cbc54c8c5348"
 # nanobind for Mooncake's Python bindings. An older nanobind already in the venv
 # (2.10) is found first and fails the build, so this one is installed explicitly.
 ARG MOONCAKE_NANOBIND_VERSION="2.13.*"
