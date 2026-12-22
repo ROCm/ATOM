@@ -250,13 +250,6 @@ impl InstanceCache {
         }
     }
 
-    /// Units in-flight requests hold on `rank`, and how many leading `units` it caches.
-    #[cfg(test)]
-    pub(crate) fn ranks_held(&self, rank: usize, units: &[u64]) -> (usize, usize) {
-        let lru = self.ranks[rank].lock();
-        (lru.held.len(), lru.held_prefix(units))
-    }
-
     /// The ranks' maps, by their capacity: entry sizes plus hashbrown's control bytes and
     /// a half-full B-tree node's slack.
     #[cfg(test)]
@@ -306,10 +299,6 @@ impl std::fmt::Debug for CacheLease {
 }
 
 impl CacheLease {
-    pub(crate) fn units(&self) -> &[u64] {
-        &self.units
-    }
-
     pub fn rank(&self) -> Option<usize> {
         self.claimed.map(|(rank, _)| rank)
     }
