@@ -504,9 +504,6 @@ class SingleStepRunner(StepInputs):
         # launch itself) does not return, so a hung step says whether the HOST is stuck (in which call) or its kernel is (the host is then
         # past them, in the STOP wait). Two attribute writes a call; nothing else on the path.
         self._blk = (0.0, "", 0)
-        threading.Thread(
-            target=self._blocked_watch, name="v41-launch-watch", daemon=True
-        ).start()
         # ModelRunner's output D2H waits for it (its ``forward_done_event`` on a served step; marked as this runner's)
         self.verify_ready = torch.cuda.Event()
         # the stream the verdict's copies run on: ModelRunner's output D2H waits for it, not for the draft launch
@@ -542,6 +539,10 @@ class SingleStepRunner(StepInputs):
             time.perf_counter() - t0,
             self.rank,
         )
+        # started last: a refused startup (MonoUnsupported above) must not leave the thread (and the buffers it keeps alive) behind
+        threading.Thread(
+            target=self._blocked_watch, name="v41-launch-watch", daemon=True
+        ).start()
 
     def prepare(self, rows: int) -> bool:
         if rows % 6 or not 0 < rows <= MAX_STEP_ROWS:
