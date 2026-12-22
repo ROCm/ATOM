@@ -133,6 +133,10 @@ from .token_layout.slots import slot_mapping
 
 logger = logging.getLogger("atom")
 
+# Read once at import: fixed for the process, and the builder plans every step.
+SKIP_UNREAD_DENSE_PLAN = envs.ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
+SPARSE_MTP_PLAN_REUSE = envs.ATOM_MLA_SPARSE_MTP_PLAN_REUSE
+
 
 class TemplatePlans:
     """Which native decode template each set of persistent work buffers holds,
@@ -1393,7 +1397,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # any other plan depends on the step's key ranges.
         template = (
             (plan, tuple(split_params.items()), work_indptr.numel())
-            if plan is not None and envs.ATOM_MLA_SPARSE_MTP_PLAN_REUSE
+            if plan is not None and SPARSE_MTP_PLAN_REUSE
             else None
         )
         buffers = (
@@ -4235,7 +4239,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             ctx_mla_ps = (
                 self.set_mla_persistent_worker_buffers(running_bs, max_seqlen_q)
                 if batch.is_dummy_run
-                or not envs.ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
+                or not SKIP_UNREAD_DENSE_PLAN
                 or self._has_dense_prefill_layer
                 else {}
             )

@@ -1812,7 +1812,9 @@ def test_a_transfer_hands_lmcache_the_cached_key_tuple(
 ):
     """A transfer's spec carries the worker copy's cached tuple (`key_tokens`),
     which LMCache's `tuple(spec.token_ids)` returns as is: no list rebuilt."""
-    monkeypatch.setenv("OFFLOAD_MP_KEY_TUPLE_REUSE", "1")
+    monkeypatch.setattr(
+        "atom.kv_transfer.offload.mp.token_shipping.KEY_TUPLE_REUSE", True
+    )
     import array
 
     from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens

@@ -198,7 +198,9 @@ def test_a_native_transfer_hands_lmcache_the_cached_key_tuple(
     worker, monkeypatch, loading
 ):
     """The native-state spec carries the worker copy's cached tuple too."""
-    monkeypatch.setenv("OFFLOAD_MP_KEY_TUPLE_REUSE", "1")
+    monkeypatch.setattr(
+        "atom.kv_transfer.offload.mp.token_shipping.KEY_TUPLE_REUSE", True
+    )
     import array
 
     from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens, WorkerTokens

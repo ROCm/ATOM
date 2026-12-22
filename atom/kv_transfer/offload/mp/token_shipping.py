@@ -30,6 +30,9 @@ from typing import Any
 
 from atom.utils import envs
 
+# Read once at import: fixed for the process, and every transfer asks it.
+KEY_TUPLE_REUSE = envs.OFFLOAD_MP_KEY_TUPLE_REUSE
+
 
 @dataclass(slots=True)
 class ShippedTokens:
@@ -124,13 +127,19 @@ class WorkerTokens:
                 if seeds is None:  # one snapshot for this metadata's new copies
                     # (tokens, tuple) pairs, compared only when a key is built;
                     # not the copies themselves, so no chain of copies stays alive.
-                    seeds = tuple(
-                        (c.tokens, c._prefix)
-                        for c in (*self._recent, *held.values())
-                        if c._prefix
+                    # Without KEY_TUPLE_REUSE no copy keeps a tuple: none to seed.
+                    seeds = (
+                        tuple(
+                            (c.tokens, c._prefix)
+                            for c in (*self._recent, *held.values())
+                            if c._prefix
+                        )
+                        if KEY_TUPLE_REUSE
+                        else ()
                     )
                 copy = held[req.req_id] = HeldTokens(seeds)
-                self._fresh.append(copy)
+                if seeds:
+                    self._fresh.append(copy)
             else:
                 copy = held.get(req.req_id)
                 # The scheduler starts a copy over only at base 0, so any
@@ -249,7 +258,7 @@ def key_tokens(token_ids: Any) -> tuple[int, ...] | list[int]:
     Without `OFFLOAD_MP_KEY_TUPLE_REUSE` always the list, so no copy keeps a
     tuple (`HeldTokens` then holds no prefix and seeds nothing)."""
     as_tuple = getattr(token_ids, "as_tuple", None)
-    if envs.OFFLOAD_MP_KEY_TUPLE_REUSE and callable(as_tuple):
+    if KEY_TUPLE_REUSE and callable(as_tuple):
         return as_tuple()
     return token_list(token_ids)
 

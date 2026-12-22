@@ -37,7 +37,7 @@ def step(builder, md, tokens):
 
 @pytest.fixture
 def reuse(runtime):
-    runtime["envs"].ATOM_MLA_SPARSE_MTP_PLAN_REUSE = True
+    runtime["SPARSE_MTP_PLAN_REUSE"] = True
     return runtime
 
 
@@ -91,7 +91,7 @@ def decode_steps(ns, steps):
 def test_reused_template_decodes_as_a_fresh_one(runtime):
     fresh = decode_steps(runtime, STEPS)
     assert len(runtime["calls"]) == len(STEPS)
-    runtime["envs"].ATOM_MLA_SPARSE_MTP_PLAN_REUSE = True
+    runtime["SPARSE_MTP_PLAN_REUSE"] = True
     reused = decode_steps(runtime, STEPS)
     # The first step and the two row changes.
     assert len(runtime["calls"]) == len(STEPS) + 3
@@ -110,10 +110,10 @@ def test_row_change_plans_again(reuse):
 
 def test_switching_reuse_off_plans_and_drops_the_template(reuse):
     builder, md, _ = setup(reuse, 16, 8)
-    reuse["envs"].ATOM_MLA_SPARSE_MTP_PLAN_REUSE = False
+    reuse["SPARSE_MTP_PLAN_REUSE"] = False
     step(builder, md, 16)
     assert not reuse["sparse_mtp_templates"]._held
-    reuse["envs"].ATOM_MLA_SPARSE_MTP_PLAN_REUSE = True
+    reuse["SPARSE_MTP_PLAN_REUSE"] = True
     step(builder, md, 16)
     step(builder, md, 16)
     assert len(reuse["calls"]) == 3

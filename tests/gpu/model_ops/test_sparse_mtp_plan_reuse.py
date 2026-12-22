@@ -79,7 +79,7 @@ def test_reused_template_is_bit_identical(dtype_name, monkeypatch):
     kv = (torch.randn(97, 1, 576, device="cuda") / 4).to(dtype)
 
     def run(reuse):
-        monkeypatch.setenv("ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "1" if reuse else "0")
+        monkeypatch.setattr(aiter_mla, "SPARSE_MTP_PLAN_REUSE", reuse)
         del plans[:]
         sparse_mtp_templates.forget()
         # The step buffers hold the widest step's rows.

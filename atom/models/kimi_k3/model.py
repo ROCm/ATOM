@@ -2521,8 +2521,9 @@ class KimiKDAAttention(nn.Module):
         pad = mixed_qkv.shape[0] - kda_out.shape[0]
         if pad > 0:
             # The checkpoint-head path (`_prefill_kda`) returns the step's rows
-            # alone; a replayed bucket's pad rows are don't-care.
-            kda_out = torch.cat((kda_out, kda_out.new_empty(pad, *kda_out.shape[1:])))
+            # alone. A replayed bucket's pad rows are discarded, but they still
+            # pass o_proj and the MoE router, so they are zeros, not garbage.
+            kda_out = torch.cat((kda_out, kda_out.new_zeros(pad, *kda_out.shape[1:])))
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (

@@ -88,7 +88,7 @@ def _finish(monkeypatch, runner, is_dummy_run=False):
 
 def test_kimi_k3_dspark_skips_it(monkeypatch):
     """K3.1: every target MLA layer is sparse; DSpark plans its own block."""
-    monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1")
+    monkeypatch.setattr(aiter_mla, "SKIP_UNREAD_DENSE_PLAN", True)
     built, md = _finish(monkeypatch, _runner(_model(True, True), _dspark()))
     assert built == [("sparse", 15)]
     assert md.work_indptr is None
@@ -102,13 +102,18 @@ def test_switched_off_the_dense_plan_is_built(monkeypatch, flag):
         monkeypatch.delenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", raising=False)
     else:
         monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", flag)
+    from atom.utils import envs
+
+    monkeypatch.setattr(
+        aiter_mla, "SKIP_UNREAD_DENSE_PLAN", envs.ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
+    )
     built, md = _finish(monkeypatch, _runner(_model(True, True), _dspark()))
     assert built == [("dense", 4, 5), ("sparse", 15)]
     assert md.work_indptr == "dense"
 
 
 def test_a_dummy_run_still_builds_it(monkeypatch):
-    monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1")
+    monkeypatch.setattr(aiter_mla, "SKIP_UNREAD_DENSE_PLAN", True)
     runner = _runner(_model(True, True), _dspark())
     built, _ = _finish(monkeypatch, runner, is_dummy_run=True)
     assert built == [("dense", 4, 5), ("sparse", 15)]
@@ -127,7 +132,7 @@ def _dense_reader(kind):
     "kind", ["dense target layer", "dense non-block drafter", "no MLA layer"]
 )
 def test_a_dense_reader_keeps_it(monkeypatch, kind):
-    monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "1")
+    monkeypatch.setattr(aiter_mla, "SKIP_UNREAD_DENSE_PLAN", True)
     built, md = _finish(monkeypatch, _dense_reader(kind))
     assert built == [("dense", 4, 5), ("sparse", 15)]
     assert md.work_indptr == "dense"

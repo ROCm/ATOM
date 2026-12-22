@@ -80,8 +80,8 @@ def runtime():
         "envs": SimpleNamespace(
             ATOM_MLA_PAGE_SIZE=1,
             ATOM_MLA_DCP_DECODE_HEAD_SPLIT=False,
-            ATOM_MLA_SPARSE_MTP_PLAN_REUSE=False,
         ),
+        "SPARSE_MTP_PLAN_REUSE": False,
         # The builder's template registry, one per test.
         "sparse_mtp_templates": stub_aiter_mla.TemplatePlans(),
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
