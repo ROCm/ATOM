@@ -699,3 +699,141 @@ def test_a_peer_embedding_over_a_fabric_group_is_refused(monkeypatch):
     )
     with pytest.raises(peer_embedding.MonoUnsupported, match="not fabric allocations"):
         peer_embedding.PeerEmbedding(embed, group=object())
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_engram_uva_hands_its_flag_to_the_staging(monkeypatch, flag):
+    import torch
+
+    from atom.model_ops.engram.device import runtime
+
+    made = []
+
+    class Staging:
+        def __init__(self, uva, side_stream_collective=True):
+            made.append((uva, side_stream_collective))
+
+    monkeypatch.setenv("ATOM_ENGRAM_OVERLAP", "1")
+    monkeypatch.setattr(runtime, "EngramStaging", Staging)
+    monkeypatch.setattr(runtime.EngramHashTables, "from_mapping", lambda m, d: None)
+    monkeypatch.setattr(runtime, "UvaGather", lambda tables, device: None)
+    host = SimpleNamespace(
+        prefetcher=SimpleNamespace(_hash_mapping=None, _tables={1: None}),
+        device=torch.device("cpu"),
+        layer_ids=[1],
+        max_num_tokens=4,
+    )
+    uva = runtime.EngramUva(host, 2, side_stream_collective=flag)
+    assert made == [(uva, flag)]
+    # the constructor's default stays the side-stream collective
+    made.clear()
+    uva = runtime.EngramUva(host, 2)
+    assert made == [(uva, True)]
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_the_engram_preparer_passes_its_flag_to_the_uva_lookup(monkeypatch, flag):
+    import contextlib
+
+    import transformers
+
+    from atom.model_loader import deepseek_v41 as loader
+    from atom.model_ops.engram import mapping
+    from atom.model_ops.engram.device import runtime
+
+    hosts = []
+
+    class Host:
+        def __init__(self, prefetcher, *args, device_lookup=None):
+            self.device_lookup = device_lookup
+            hosts.append(self)
+
+        def shutdown(self):
+            pass
+
+    engram_config = SimpleNamespace(
+        num_hash_heads=2, head_dim=8, compressed_vocab_size=16
+    )
+    monkeypatch.setattr(
+        loader, "engram_tables", lambda d, c: contextlib.nullcontext(None)
+    )
+    monkeypatch.setattr(
+        transformers,
+        "AutoTokenizer",
+        SimpleNamespace(from_pretrained=lambda *a, **k: None),
+    )
+    monkeypatch.setattr(
+        mapping,
+        "EngramConfig",
+        SimpleNamespace(from_hf=lambda cfg: engram_config),
+    )
+    monkeypatch.setattr(mapping, "CompressedTokenizer", lambda *a, **k: None)
+    monkeypatch.setattr(mapping, "NgramHashMapping", lambda *a, **k: None)
+    monkeypatch.setattr(runtime, "EngramPrefetcher", lambda *a: None)
+    monkeypatch.setattr(runtime, "EngramHost", Host)
+    config = SimpleNamespace(to_dict=dict)
+    runtime.EngramInputPreparer.from_checkpoint(
+        "dir", config, 4, "cpu", side_stream_collective=flag
+    )
+    lookup = hosts[0].device_lookup
+    assert lookup.func is runtime.EngramUva
+    assert lookup.keywords == {"side_stream_collective": flag}
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
+    monkeypatch, planned
+):
+    from atom.model_ops.attentions.deepseek_v41 import backend
+
+    got = {}
+    preparer = mock.Mock()
+    preparer.from_checkpoint.side_effect = lambda *a, **k: got.update(k) or "engram"
+    geometry = SimpleNamespace(
+        index_fp4=False,
+        compress_ratios=[],
+        window_fp8=False,
+        ring_slots=1,
+        layer_ratios=[],
+    )
+    runner = SimpleNamespace(
+        block_size=64,
+        forward_vars={"positions": SimpleNamespace()},
+        config=SimpleNamespace(
+            hf_config=SimpleNamespace(engram_layer_ids=[1]),
+            speculative_config=None,
+            kv_cache_dtype="fp4",
+            index_cache_dtype="bf16",
+            index_cache_layout="natural",
+            enable_tbo=False,
+            load_dummy=False,
+            gpu_memory_utilization=0.9,
+            model="m",
+        ),
+    )
+
+    def common_init(self, model_runner):
+        self.max_bs, self.max_num_batched_tokens = 2, 12
+        self.device, self.block_table_cols = "cpu", 4
+
+    builder_cls = backend.DeepseekV41MetadataBuilder
+    monkeypatch.setattr(backend.CommonAttentionBuilder, "__init__", common_init)
+    monkeypatch.setattr(
+        backend.DeepseekV4AttentionMetadataBuilder,
+        "_state_slot_buffers",
+        lambda *a, **k: {},
+    )
+    monkeypatch.setattr(backend, "build_v41_pool_geometry", lambda *a, **k: geometry)
+    for name in ("_compress_plan_buffers", "_visible_buffers", "_engram_rows_buffer"):
+        monkeypatch.setattr(builder_cls, name, staticmethod(lambda *a, **k: {}))
+    monkeypatch.setattr(builder_cls, "_page_bound", lambda self, u: 1)
+    monkeypatch.setattr(
+        backend,
+        "ScoreWorkspace",
+        lambda *a, **k: SimpleNamespace(packed=True, capacity=1),
+    )
+    monkeypatch.setattr(backend, "local_model_dir", lambda m: "dir")
+    monkeypatch.setattr(backend, "EngramInputPreparer", preparer)
+    monkeypatch.setattr(backend, "_single_step_planned", lambda r: planned)
+    builder_cls(runner)
+    assert got == {"side_stream_collective": not planned}
