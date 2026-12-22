@@ -1704,6 +1704,7 @@ class LinearBase(nn.Module):
         x: torch.Tensor,
         x_scale: torch.Tensor | None = None,
         otype=dtypes.bf16,
+        out: torch.Tensor | None = None,
     ) -> str:
         k = x.shape[-1]
         m = x.numel() // k

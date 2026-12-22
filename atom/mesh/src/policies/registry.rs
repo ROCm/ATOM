@@ -34,6 +34,11 @@ pub struct PolicyRegistry {
     /// including one picked by a worker hint.
     session_affinity: SessionSettings,
 
+    /// The main policy's `dp_sticky` migrate_gap (`--dp-sticky-migrate-gap`
+    /// under `--policy dp_sticky`; None when the main policy is not
+    /// `dp_sticky`), which a `dp_sticky` picked by a worker hint takes.
+    dp_sticky_migrate_gap: Option<usize>,
+
     /// Prefill policy for PD mode (set once at startup, lock-free reads via OnceLock)
     prefill_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
 
@@ -76,8 +81,13 @@ impl PolicyRegistry {
             SessionAffinityScope::Regular,
         );
 
+        let dp_sticky_migrate_gap = match &default_policy_config {
+            PolicyConfig::DpSticky { migrate_gap, .. } => *migrate_gap,
+            _ => None,
+        };
         Self {
             session_affinity,
+            dp_sticky_migrate_gap,
             model_policies: Arc::new(DashMap::new()),
             model_worker_counts: Arc::new(DashMap::new()),
             default_policy,
@@ -234,7 +244,12 @@ impl PolicyRegistry {
             );
             return Arc::clone(&self.default_policy);
         }
-        PolicyFactory::create_by_name(policy_type, &self.session_affinity).unwrap_or_else(|| {
+        PolicyFactory::create_by_name(
+            policy_type,
+            &self.session_affinity,
+            self.dp_sticky_migrate_gap,
+        )
+        .unwrap_or_else(|| {
             warn!("Unknown policy type '{}', using default", policy_type);
             Arc::clone(&self.default_policy)
         })
@@ -448,6 +463,23 @@ impl std::fmt::Debug for PolicyRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_labelled_dp_sticky_takes_the_configured_migrate_gap() {
+        let mut config = PolicyConfig::dp_sticky();
+        if let PolicyConfig::DpSticky { migrate_gap, .. } = &mut config {
+            *migrate_gap = Some(4);
+        }
+        let registry = PolicyRegistry::new(config);
+        let labelled = registry.on_worker_added("m", Some("dp_sticky"));
+        assert_eq!(labelled.name(), "dp_sticky");
+        // Only a dp_sticky that can move sessions asks for the request text.
+        assert!(labelled.needs_request_text());
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        assert!(!registry
+            .on_worker_added("m", Some("dp_sticky"))
+            .needs_request_text());
+    }
 
     #[tokio::test]
     async fn test_policy_registry_basic() {
@@ -675,6 +707,7 @@ mod tests {
             &self,
             _tokens: &[u32],
             workers: &[Arc<dyn Worker>],
+            _: &TierWeights,
         ) -> Vec<Option<TieredHit>> {
             vec![None; workers.len()]
         }
@@ -734,7 +767,10 @@ mod tests {
         registry.set_prefill_policy(pool(SessionAffinityScope::Prefill));
         // Before the tiers are set, a policy has none, and no weights.
         assert_eq!(weights(registry.get_default_policy()), None);
-        let want = TierWeights { stored: 0.25 };
+        let want = TierWeights {
+            shared: 0.5,
+            stored: 0.25,
+        };
         registry.set_kv_tiers(KvTiers::new(Arc::new(NoHits), None, want));
         registry.set_decode_policy(pool(SessionAffinityScope::Decode));
         for policy in [
@@ -756,9 +792,11 @@ mod tests {
             &self,
             tokens: &[u32],
             workers: &[Arc<dyn Worker>],
+            _: &TierWeights,
         ) -> Vec<Option<TieredHit>> {
             let all = TieredHit {
                 device: tokens.len() as u32,
+                shared: 0,
                 stored: Some(0),
             };
             vec![Some(all); workers.len()]

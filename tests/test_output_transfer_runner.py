@@ -179,7 +179,9 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     )
     ratio_verify = mock.Mock(side_effect=_Reached)
     monkeypatch.setattr(rejection_module, "ratio_verify", ratio_verify)
-    lossless = SimpleNamespace(verify_inputs=mock.Mock()) if armed else None
+    lossless = (
+        SimpleNamespace(verify_inputs=mock.Mock(), ids_agree=False) if armed else None
+    )
     rejection = runner_module.RejectionSampler()
     rejection.forward = mock.Mock(side_effect=_Reached)
     runner = SimpleNamespace(
@@ -378,7 +380,10 @@ def test_the_draft_q_lookup_is_gated_like_its_consumer(temps, prefill, verifies)
 def test_output_capacity_follows_server_limit_and_warmup_floor(max_num_seqs):
     runner = SimpleNamespace(
         config=SimpleNamespace(
-            pipeline_parallel_size=1, kv_transfer_config={}, max_num_seqs=max_num_seqs
+            pipeline_parallel_size=1,
+            kv_transfer_config={},
+            max_num_seqs=max_num_seqs,
+            enable_dwdp=False,
         ),
         attn_family=SimpleNamespace(has_recurrent_state=False),
         device="cuda",

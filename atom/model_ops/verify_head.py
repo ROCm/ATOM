@@ -67,7 +67,8 @@ class VerifyHead:
         token's pick (no logprobs, structured output or required channel;
         exact or forced acceptance; no prefill context parallelism), every
         request verifying the full draft span, its tokens all greedy (forced
-        acceptance's always: the engine admits its requests greedy) or all
+        acceptance's always with a greedy draft: the engine admits its
+        requests greedy, `SpeculativeConfig.synthetic_forces_greedy`) or all
         sampled the ways it samples. ATOM's verify of a sampled step is
         sample-and-match: a sample a token stands for it."""
         if (
