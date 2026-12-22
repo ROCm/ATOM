@@ -327,9 +327,9 @@ impl AtomPairs {
         error: &EngineError,
     ) {
         ctx.failed(prefill, error);
-        let follows_decode = self.mapping == AtomPdRankMappingPolicy::Idx2Idx
-            && prefill.dp_rank().is_some()
-            && prefill.dp_rank() == decode.dp_rank();
+        let follows_decode = self
+            .mapping
+            .prefill_follows_decode(prefill.as_ref(), decode.as_ref());
         if follows_decode {
             ctx.failed(decode, error);
         }
