@@ -9,7 +9,10 @@ Prefix caching and speculative decoding are not supported in this configuration.
 
 ## Preparing Environment
 
-Pull the latest SGLang development image and install the KDA dependency:
+Pull the latest SGLang development image and install the KDA dependency. The
+image's aiter must include
+[ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375) (`0832c584e`) or
+later, whose tile conv and `chunk_kimi_delta_attn` keywords the KDA layer uses:
 
 ```bash
 docker pull rocm/atom-dev:sglang-latest
