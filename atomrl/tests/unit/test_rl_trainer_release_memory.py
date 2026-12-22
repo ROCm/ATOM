@@ -99,12 +99,25 @@ def test_atom_export_size_uses_worker_wire_precision(tmp_path, monkeypatch, keep
     assert RLTrainer._atom_weight_wake_bytes(stub) == 48 * GiB + 3 * capacity
 
 
-def test_vllm_waits_for_the_whole_release(tmp_path):
-    # vLLM on ROCm keeps its weights resident and wakes its KV cache instead,
-    # which needs everything the actors released.
+def test_vllm_has_no_atom_weight_wake_budget(tmp_path):
     stub, _ = _stub(_checkpoint(tmp_path, 64 * GiB), use_atom=False)
 
     assert RLTrainer._atom_weight_wake_bytes(stub) is None
+
+
+def test_vllm_release_does_not_wait_for_the_driver(tmp_path):
+    # vLLM ran its weight sync without these waits; only ATOM's wakes need them.
+    stub, calls = _stub(_checkpoint(tmp_path, 64 * GiB), use_atom=False)
+
+    RLTrainer._release_actor_cached_memory(stub, before="weights")
+    RLTrainer._release_actor_cached_memory(stub, before="kv_cache")
+    RLTrainer._release_actor_cached_memory(stub, release_runtime_caches=True)
+
+    assert calls == [
+        ("free_cached_memory", {"wait": False}),
+        ("free_cached_memory", {"wait": False}),
+        ("free_cached_memory", {"wait": False, "release_runtime_caches": True}),
+    ]
 
 
 def test_release_before_each_wake_asks_the_actors_for_the_right_wait(tmp_path):

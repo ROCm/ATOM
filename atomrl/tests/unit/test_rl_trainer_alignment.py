@@ -1046,6 +1046,7 @@ def test_vllm_reclaims_released_colocated_gradients_before_create(
         execute_all_sync=lambda op, **k: events.append(op) or [{}]
     )
     trainer._rollout_wg = object() if separate else None
+    trainer._ray_use_atom = False
 
     class Created(Exception):
         pass

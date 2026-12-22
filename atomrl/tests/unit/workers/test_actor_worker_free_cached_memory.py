@@ -71,6 +71,20 @@ def test_release_waits_until_the_driver_has_the_memory_back(monkeypatch):
     assert len(sleeps) == 2
 
 
+def test_release_without_wait_returns_before_the_driver_clears(monkeypatch):
+    # The vLLM path: the same release, back as soon as empty_cache returns.
+    _fake_cuda(monkeypatch, [20 * GB, 60 * GB, 190 * GB], [270 * GB, 100 * GB])
+    _used_counts(monkeypatch, [280 * GB, 270 * GB, 110 * GB])
+    sleeps = []
+    _fake_clock(monkeypatch, sleeps.append)
+
+    stats = _worker().free_cached_memory(wait=False)
+
+    assert not sleeps
+    assert stats["reserved_after_bytes"] == 100 * GB
+    assert stats["free_wait_s"] == 0.0 and not stats["free_wait_timed_out"]
+
+
 def test_release_stops_waiting_after_the_timeout(monkeypatch):
     _fake_cuda(monkeypatch, [20 * GB, 30 * GB], [270 * GB, 100 * GB])
     _no_sysfs(monkeypatch)

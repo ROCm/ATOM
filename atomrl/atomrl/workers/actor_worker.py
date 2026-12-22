@@ -945,6 +945,7 @@ class AtomActorWorker(BaseWorker):
         need_free_bytes: float | None = None,
         drain: bool = False,
         release_runtime_caches: bool = False,
+        wait: bool = True,
     ) -> dict[str, float]:
         """Give the allocator's unused cached segments back to the driver.
 
@@ -961,7 +962,9 @@ class AtomActorWorker(BaseWorker):
         ``need_free_bytes`` it returns as soon as the device has that much free
         -- what the rollout allocates next -- and leaves the rest clearing;
         ``drain`` then waits until the driver has cleared everything released
-        since, before an allocation that needs it all.
+        since, before an allocation that needs it all. With ``wait=False`` it
+        returns as soon as the allocator has given the segments back, without
+        waiting for the driver (the trainer asks for that for vLLM).
         """
         if not torch.cuda.is_available():
             return {"reserved_before_bytes": 0.0, "reserved_after_bytes": 0.0}
@@ -977,9 +980,10 @@ class AtomActorWorker(BaseWorker):
         after = float(torch.cuda.memory_reserved())
         if drain and self._vram_count_offset is not None:
             wait_s, timed_out = self._wait_until_cleared(free_before, before - after)
-        elif after >= before and not drain:
-            # There are no newly released segments to wait for. A KV wake
-            # still drains earlier releases, even if this call freed nothing.
+        elif not drain and (not wait or after >= before):
+            # Not asked to wait, or no newly released segments to wait for. A
+            # KV wake still drains earlier releases, even if this call freed
+            # nothing.
             wait_s, timed_out = 0.0, False
         else:
             wait_s, timed_out = self._wait_until_free(

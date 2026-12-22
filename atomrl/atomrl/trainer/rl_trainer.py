@@ -1128,12 +1128,15 @@ class RLTrainer:
         Both engines size their allocations from driver-visible free memory.
         The driver can take time to clear a large release. For ATOM, an early
         weight wake can overlap that work with synchronization. Wait for the
-        release before waking the KV cache.
+        release before waking the KV cache. A vLLM rollout does not wait for
+        the driver, as before these waits were added for ATOM.
         """
         if self._actor_wg is None:
             return
         kwargs: dict[str, Any] = {}
-        if before == "kv_cache":
+        if not self._ray_use_atom:
+            kwargs["wait"] = False
+        elif before == "kv_cache":
             kwargs["drain"] = True
         elif before == "weights":
             need = self._atom_weight_wake_bytes()
@@ -1184,10 +1187,9 @@ class RLTrainer:
         """What one GPU needs free before ATOM wakes its weights, or None.
 
         The checkpoint's size over the replica manager's TP, with a quarter on
-        top, plus the IPC buckets and 8 GiB. None (wait for the whole release)
-        for vLLM, whose ROCm wake allocates its KV cache, or when the
-        checkpoint's or the export's size cannot be read; that is memoized and
-        logged once.
+        top, plus the IPC buckets and 8 GiB. None for vLLM, whose release does
+        not wait. None (wait for the whole release) when the checkpoint's or the
+        export's size cannot be read; that is memoized and logged once.
         """
         if not self._ray_use_atom:
             return None
