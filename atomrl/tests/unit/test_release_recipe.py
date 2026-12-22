@@ -84,6 +84,29 @@ def test_build_detects_clean_and_dirty_checkout(tmp_path):
     assert f"ATOM_COMMIT={head}-dirty" in _build_args(script)
 
 
+def test_checkout_build_refuses_a_different_atom_commit(tmp_path):
+    script = _release_script(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+            cwd=tmp_path,
+            env=_clean_env(),
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("add", "atomrl")
+    git("commit", "-qm", "fixture", "--no-gpg-sign")
+    head = git("rev-parse", "HEAD")
+    assert f"ATOM_COMMIT={head}" in _build_args(script, ATOM_COMMIT=head)
+    with script.open("a") as f:
+        f.write("\n# local edit\n")
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        _build_args(script, ATOM_COMMIT=head)
+    assert "unset ATOM_COMMIT" in raised.value.stderr
+
+
 def test_release_uses_pinned_aiter_with_system_triton(tmp_path):
     args = _build_args(_release_script(tmp_path), ATOM_COMMIT="fixture")
     path = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile.release"

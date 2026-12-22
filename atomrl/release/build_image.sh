@@ -32,10 +32,19 @@ echo "    megatron    $MEGATRON_CORE_VERSION (WITH_MEGATRON=$WITH_MEGATRON)"
 echo "    flash_attn  $FLASH_ATTN_REF (source build)"
 
 cd "$REPO_ROOT"
-# A `git archive` export has no .git: pass its commit in ATOM_COMMIT.
-if [ -z "${ATOM_COMMIT:-}" ]; then
-  ATOM_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-  git diff --quiet HEAD 2>/dev/null || ATOM_COMMIT="$ATOM_COMMIT-dirty"
+# A `git archive` export has no .git: pass its commit in ATOM_COMMIT. A
+# checkout names its own commit, and a different ATOM_COMMIT stops the build.
+if [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ]; then
+  checkout_commit=$(git rev-parse HEAD)
+  git diff --quiet HEAD || checkout_commit="$checkout_commit-dirty"
+  if [ -n "${ATOM_COMMIT:-}" ] && [ "$ATOM_COMMIT" != "$checkout_commit" ]; then
+    echo "ATOM_COMMIT=$ATOM_COMMIT, but the checkout is $checkout_commit;" \
+      "unset ATOM_COMMIT to build from the checkout" >&2
+    exit 1
+  fi
+  ATOM_COMMIT=$checkout_commit
+else
+  ATOM_COMMIT=${ATOM_COMMIT:-unknown}
 fi
 echo "    commit      $ATOM_COMMIT"
 docker build -f atomrl/docker/Dockerfile.release -t "$TAG" \
