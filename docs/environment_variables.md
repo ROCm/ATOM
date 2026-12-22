@@ -448,7 +448,7 @@ that ever changes, so a fusion left inert by an unrecognised layout says so.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_FIXED_SAMPLING_PARAMS** | bool | 0 (false) | `1`: Chat Completions answers 400 for a sampling parameter the client sets outside the Kimi API's fixed contract (`serving_chat.FIXED_SAMPLING`): `temperature` outside [0, 1], `top_p` other than 0.95, a nonzero `presence_penalty` or `frequency_penalty`, `n` other than 1. A parameter left out is not checked. Responses, Messages and the atomesh Rust frontend do not apply it. Off by default: other deployments keep OpenAI's ranges. |
+| **ATOM_FIXED_SAMPLING_PARAMS** | bool | 0 (false) | `1`: Chat Completions answers 400 for a sampling parameter the client sets outside the Kimi API's fixed contract (`serving_chat.FIXED_SAMPLING`): `temperature` outside [0, 1], `top_p` other than 0.95, a nonzero `presence_penalty` or `frequency_penalty`, `n` other than 1. A parameter left out is not checked. Responses, Messages and the atomesh Rust frontend do not apply it. Off by default: other deployments accept these parameters as before. |
 
 ## API image input
 
