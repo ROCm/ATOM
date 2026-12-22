@@ -71,6 +71,26 @@ def _experts(atom_modules, monkeypatch, *, shared=False, mtp=False, **overrides)
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: cfg)
+    if mtp:
+        from atom.models.deepseek_mtp import DeepSeekMultiTokenPredictorLayer
+
+        # Build the real NextN decoder and MoE without allocating attention.
+        config.update(
+            num_attention_heads=2,
+            qk_nope_head_dim=4,
+            qk_rope_head_dim=4,
+            v_head_dim=8,
+            rms_norm_eps=1e-6,
+            first_k_dense_replace=3,
+            moe_layer_freq=1,
+        )
+        monkeypatch.setattr(
+            v2, "DeepseekV2MLAAttention", lambda **kw: torch.nn.Module()
+        )
+        block = DeepSeekMultiTokenPredictorLayer.build_mtp_block(
+            cfg, "model.layers.61", 61, None
+        )
+        return block.mlp.experts
     return v2.DeepseekV2MoE(config, layer_id=3, prefix="model.layers.3.mlp").experts
 
 

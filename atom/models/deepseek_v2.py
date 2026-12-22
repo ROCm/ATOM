@@ -1136,7 +1136,9 @@ def _finalize_v3_route_weights(
     hidden_states: torch.Tensor, weights: torch.Tensor
 ) -> None:
     # DeepSeek-V3 Gate returns weights.type_as(x) after normalization and
-    # scaling. Round at that point, retaining the FP32 buffer AITER consumes.
+    # scaling. Keep AITER's FP32 buffer and match the BF16 checkpoint.
+    # Leave FP16 unchanged. Rounding that path would change its existing
+    # numerics and has not been validated with an FP16 checkpoint.
     if hidden_states.dtype == torch.bfloat16:
         round_route_weights_bf16_(weights)
 
