@@ -1091,7 +1091,13 @@ def _is_deepseek_dense_mla_config(hf_config: PretrainedConfig) -> bool:
 
 
 def is_deepseek_v3_moe_config(hf_config: PretrainedConfig) -> bool:
-    """DeepSeek-V3/R1, including its NextN block, without V3-schema aliases."""
+    """DeepSeek-V3/R1 with group-limited routing, including its NextN block."""
+    # Kimi-K2 can share both V3 identifiers after a config round trip.
+    # Its router selects the only group. V3/R1 select a subset of groups.
+    groups = getattr(hf_config, "n_group", None) or 0
+    selected = getattr(hf_config, "topk_group", None) or 0
+    if not 0 < selected < groups:
+        return False
     if getattr(hf_config, "model_type", None) == "deepseek_mtp":
         return getattr(hf_config, "is_deepseek_v3_mtp", False)
     architectures = getattr(hf_config, "architectures", None) or ()

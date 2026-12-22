@@ -140,6 +140,17 @@ def test_v3_rounds_after_grouped_topk(
     assert torch.equal(selected, original_ids)
 
 
+# Kimi-K2-Base declares DeepseekV3ForCausalLM. Serializing its config
+# through DeepseekV3Config can also turn model_type into deepseek_v3.
+_KIMI_K2 = {
+    "n_group": 1,
+    "topk_group": 1,
+    "n_routed_experts": 384,
+    "num_experts_per_tok": 8,
+    "routed_scaling_factor": 2.827,
+}
+
+
 @pytest.mark.parametrize(
     "config",
     [
@@ -148,7 +159,9 @@ def test_v3_rounds_after_grouped_topk(
         {"index_share_for_mtp_iteration": True},
         {"moe_router_dtype": "float32"},
         {"architectures": ["DeepseekV4ForCausalLM"]},
-        {"architectures": ["KimiK2ForCausalLM"]},
+        {**_KIMI_K2, "model_type": "kimi_k2"},
+        pytest.param(_KIMI_K2, id="kimi_k2_v3_schema"),
+        pytest.param({**_KIMI_K2, "mtp": True}, id="kimi_k2_v3_schema_mtp"),
         {"architectures": ["DeepseekV32ForCausalLM"]},
         {"index_topk": 2048},
         {"architectures": None},
@@ -157,19 +170,20 @@ def test_v3_rounds_after_grouped_topk(
         {"mtp": True, "model_type": "deepseek_v32", "index_topk": 2048},
         {"mtp": True, "index_topk": 2048},
         {"mtp": True, "moe_router_dtype": "float32"},
-        {"mtp": True, "architectures": ["KimiK2ForCausalLM"]},
+        {"mtp": True, "architectures": ["KimiK25ForConditionalGeneration"]},
         {"model_type": "deepseek_mtp", "architectures": ["DeepSeekMTPModel"]},
     ],
 )
 def test_other_routers_keep_fp32_weights(atom_modules, monkeypatch, config):
     moe = atom_modules.moe
     layer = _experts(atom_modules, monkeypatch, **config)
-    weights = torch.tensor([[1.00390625, 1.49609375]])
-    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    weights = torch.full((1, layer.top_k), 1.00390625)
+    ids = torch.arange(layer.top_k, dtype=torch.int32).unsqueeze(0)
     expected = weights.clone()
     monkeypatch.setattr(moe, "pass_scheduled_tokens_gpu", lambda _: None)
     monkeypatch.setattr(moe, "grouped_topk", lambda **kw: (weights, ids))
     x = torch.empty(1, 16, dtype=torch.bfloat16)
-    out, selected, _ = layer._route(x, x[:, :8], may_place=True)
+    logits = x.new_empty(1, layer.global_num_experts)
+    out, selected, _ = layer._route(x, logits, may_place=True)
     assert out is weights and selected is ids
     assert torch.equal(out, expected)
