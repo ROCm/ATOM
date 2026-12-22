@@ -24,7 +24,6 @@ def runner_with_buffers(monkeypatch, pp_size=1, speculative=False, builder_cls=N
         builder_cls = Qwen4ExpMetadataBuilder
 
     runner = ModelRunner.__new__(ModelRunner)
-    runner.dcp_verdict_sync = False
     runner.device = torch.device("cuda", 0)
     runner.config = SimpleNamespace(
         pipeline_parallel_size=pp_size,

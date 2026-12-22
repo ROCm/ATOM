@@ -116,7 +116,6 @@ def _runner(runner_module, monkeypatch, batch, *, builder_defers=False):
         take_spec_status=lambda processor: None,
     )
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
-    runner.dcp_verdict_sync = False
     runner.config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,

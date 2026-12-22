@@ -1433,12 +1433,6 @@ def spec_uses_block_drafter(speculative_config: Any) -> bool:
     return resolve_block_drafter_profile(speculative_config) is not None
 
 
-def tp_verdict_sync_needed(speculative_config: Any, dcp_enabled: bool) -> bool:
-    """Whether TP ranks broadcast rank 0's verify verdict (ids and spec status)."""
-    profile = resolve_block_drafter_profile(speculative_config)
-    return bool(dcp_enabled and profile is not None and profile.needs_tp_verdict_sync)
-
-
 def _standalone_dspark_field(hf_config: PretrainedConfig, field: str):
     """The value of the first alias of `field` the draft config sets, or None."""
     for alias in _STANDALONE_DSPARK_FIELD_ALIASES[field]:

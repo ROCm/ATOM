@@ -76,7 +76,6 @@ def _runner(runner_module, model):
     """A runner with ``model`` installed, its verify head bound as ``ModelRunner.__init__`` binds it."""
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.model = model
-    runner.dcp_verdict_sync = False
     runner.rejection_sampler = SimpleNamespace(synthetic_acceptance_rates=None)
     runner._bind_verify_head()
     return runner
