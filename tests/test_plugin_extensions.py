@@ -410,7 +410,7 @@ def test_sglang_register_plugin_sets_framework_before_loading_extensions(
 
 
 def test_rtpllm_prepare_model_loads_extensions_before_config_translation(monkeypatch):
-    from atom.plugin import prepare as plugin_prepare
+    from aiter_stub import atom_under_stubs
 
     called = []
     _installed(monkeypatch, _point("rtp_ext", lambda: called.append("loaded")))
@@ -420,10 +420,14 @@ def test_rtpllm_prepare_model_loads_extensions_before_config_translation(monkeyp
         lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterExtensions("stop")),
     )
 
-    with pytest.raises(_StopAfterExtensions):
-        plugin_prepare.prepare_model(config=object(), engine="rtpllm")
-    assert called == ["loaded"]
-    assert plugin_prepare.is_rtpllm()
+    # Keep prepare_model's lazy model registry local to this test. A later
+    # weight-cache snapshot would otherwise import models by iterating it.
+    with atom_under_stubs() as load_mod:
+        plugin_prepare = load_mod("atom.plugin.prepare")
+        with pytest.raises(_StopAfterExtensions):
+            plugin_prepare.prepare_model(config=object(), engine="rtpllm")
+        assert called == ["loaded"]
+        assert plugin_prepare.is_rtpllm()
 
 
 def test_sglang_prepare_model_scopes_compile_cache(monkeypatch, tmp_path):
