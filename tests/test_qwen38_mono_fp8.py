@@ -205,8 +205,8 @@ _NO_MTP = [p for p in _EXCLUDE if p != "mtp.*"] + [
             + ["*gate_proj", "*down_proj", "*shared_expert?up_proj"]
         },
         {"exclude": _NO_MTP + ["mtp*q_proj", "mtp*k_proj", "mtp*attn?v_proj"]},
-        # a linear's exclusion naming only its ``.weight`` child: Native's linears ask without ``check_children``
-        # (only the experts' FusedMoE container counts a child), so Native quantizes the indexer Mono reads BF16
+        # a linear's exclusion naming only its ``.weight`` child: no online lookup (linears or the experts' FusedMoE)
+        # passes ``check_children``, so Native quantizes the indexer Mono reads BF16
         {"exclude": _QSA_INDEXERS_BUT_3 + [f"{_INDEXER_3}.weight"]},
         {
             "exclude": _MTP_BUT_INDEXER
