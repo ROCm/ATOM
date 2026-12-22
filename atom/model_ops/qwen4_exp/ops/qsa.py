@@ -1705,9 +1705,37 @@ def _stacked_decode_tiles(key_fmt: int) -> tuple[int, int, int, int | None]:
     return _STACKED_DECODE_TILES[key_fmt]
 
 
-# Cap on the FP32 logits buffer; scoring is chunked over query rows to respect
-# it, because `columns` grows with the paged-cache capacity.
+# Cap on the FP32 logits buffer of one selection call; scoring is chunked over
+# query rows to respect it, because `columns` grows with the paged-cache
+# capacity. The buffer is allocated and freed within the call, one chunk at a
+# time: each chunk's buffer is dropped before the next chunk is scored, so the
+# caching allocator hands the next chunk the same block. Hosts that hold
+# nothing back for it (the SGLang / RTP-LLM plugins) keep the default; ATOM's
+# `ModelRunner` holds `logits_workspace_reserve` back from the KV cache budget
+# (warmup's prompts reach a fraction of it) and raises the layers' cap to
+# `reserved_logits_workspace_bytes()` (ATOM_QSA_LOGITS_WORKSPACE_MB).
 DEFAULT_LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
+
+
+def reserved_logits_workspace_bytes() -> int:
+    """The logits cap of a host that reserves it: ATOM_QSA_LOGITS_WORKSPACE_MB,
+    read when called, as the other QSA switches are."""
+    return envs.ATOM_QSA_LOGITS_WORKSPACE_MB * 1024 * 1024
+
+
+def logits_workspace_reserve(
+    max_rows: int, max_seq_len: int, compress_ratio: int
+) -> int:
+    """Most bytes one selection call's FP32 logits buffer takes under the
+    `reserved_logits_workspace_bytes()` cap: the rows of one chunk (as many
+    of ``max_rows`` as fit in the cap, and always at least one) times
+    `qsa_selection_widths`' scored columns at ``max_seq_len``. A single row
+    wider than the cap is scored whole, so then the reserve exceeds the cap."""
+    reachable = -(-max(int(max_seq_len), 1) // compress_ratio)
+    row_bytes = (1 << (reachable - 1).bit_length()) * 4
+    rows_per_chunk = max(1, reserved_logits_workspace_bytes() // row_bytes)
+    return min(max(int(max_rows), 1), rows_per_chunk) * row_bytes
+
 
 _SCORING_BLOCK_N = 32
 _SCORING_COLUMN_PROGRAMS = 64
@@ -2206,6 +2234,9 @@ def qsa_select_paged_groups(
                 compress_ratio,
                 block_topk,
             )
+            # Drop this chunk before the next is scored: one chunk is live,
+            # what `logits_workspace_reserve` holds back.
+            del logits
         return groups, output_width
     # Chunk over query rows so the FP32 logits buffer stays within budget.
     rows_per_chunk = max(1, logits_workspace_bytes // max(columns * 4, 1))
@@ -2242,6 +2273,9 @@ def qsa_select_paged_groups(
             # single-token decode and multi-token verification.
             stable=True,
         )
+        # Drop this chunk before the next is scored: one chunk is live,
+        # what `logits_workspace_reserve` holds back.
+        del logits, visible_groups, row_starts
     return groups, output_width
 
 
@@ -2531,10 +2565,13 @@ def qsa_sparse_paged_gqa(
     num_decode_requests: int | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    paired_tiles: bool = False,
 ) -> torch.Tensor:
     """Grouped-query attention restricted to `logical_indices` (-1 = padding).
 
     FP8 K/V come with `k_scale` / `v_scale`, FP32 `[pages, page, heads]`.
+    `paired_tiles` (prefill steps) lets the gfx950 Gluon kernel take its
+    paired-tile schedule; the output is bit-identical either way.
     """
     if q.ndim != 3:
         raise ValueError("q must be [tokens, query_heads, head_dim]")
@@ -2618,6 +2655,7 @@ def qsa_sparse_paged_gqa(
             get_cu_num(),
             k_scale=k_scale if kv_fp8 else None,
             v_scale=v_scale if kv_fp8 else None,
+            paired_tiles=paired_tiles,
         )
     # Split-K reduction requires contiguous output head dimensions.
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)

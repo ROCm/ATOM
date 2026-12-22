@@ -1719,6 +1719,7 @@ def _budgeted_runner(
         runner_module.KVConnectorFactory, "kv_budget_reserve_bytes", lambda config: 0
     )
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.model = torch.nn.Module()
     runner.device = "cpu"
     runner.block_size = 4
     runner.pool_plan = PoolPlan.empty()
@@ -1736,7 +1737,9 @@ def _budgeted_runner(
         kv_transfer_config=kv_transfer_config,
         enable_dwdp=False,
     )
-    runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
+    runner.drafter = SimpleNamespace(
+        uses_confidence_schedule=True, mtp_k=7, model=torch.nn.Module()
+    )
     runner._tr_hybrid_active = lambda: False
     runner._dspark_capture_q_buckets = lambda q: [1, 2, 4, 8]
     runner._sub_pool_specs = lambda: [page_pool(gib)] + (
@@ -1893,3 +1896,103 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     runner._cap_torch_allocator(5 << 30)
     assert seen == [(6.0, 12 << 30, 5 << 30)]
+
+
+class _WorkspaceLayer(torch.nn.Module):
+    def __init__(self, nbytes):
+        super().__init__()
+        self.nbytes = nbytes
+        self.asked = []
+
+    def reserve_transient_workspace(self, max_rows, max_seq_len):
+        self.asked.append((max_rows, max_seq_len))
+        return self.nbytes
+
+
+def _workspace_run(monkeypatch, caplog, runner_module, nbytes, free_gib=None):
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    if free_gib is not None:
+        # Free memory below the budget: the free-memory clamp decides.
+        monkeypatch.setattr(
+            runner_module.KVConnectorFactory,
+            "connector_headroom",
+            lambda free, connector_bytes: free_gib << 30,
+        )
+    layers = [_WorkspaceLayer(nbytes), _WorkspaceLayer(nbytes // 2)]
+    runner.model = torch.nn.Sequential(*layers, torch.nn.Linear(1, 1))
+    runner.config.max_num_batched_tokens = 16384
+    caplog.clear()
+    with caplog.at_level("INFO", logger="atom"):
+        blocks = runner.get_num_blocks()["num_kvcache_blocks"]
+    return runner, layers, blocks
+
+
+def test_transient_layer_workspace_comes_out_of_the_kv_budget(
+    monkeypatch, caplog, runner_module
+):
+    """The largest workspace one layer reports (layers run one at a time) is
+    held back from the budget, and left as room under a torch cap."""
+    gib = 1 << 30
+    base, _, base_blocks = _workspace_run(monkeypatch, caplog, runner_module, 0)
+    runner, layers, blocks = _workspace_run(monkeypatch, caplog, runner_module, 2 * gib)
+    # 60 blocks of 1 GiB without a workspace (the budget decides).
+    assert base_blocks == 60 and blocks == 58
+    assert "Reserving 2.00GB for transient layer workspace" in caplog.text
+    limits = (runner.config.max_num_batched_tokens, runner.config.max_model_len)
+    assert [layer.asked for layer in layers] == [[limits], [limits]]
+    assert runner.profiled_activation_bytes == base.profiled_activation_bytes + 2 * gib
+
+
+def test_transient_layer_workspace_asks_the_drafter(monkeypatch, runner_module):
+    """The MTP drafter's model (its QSA layer has its own indexer, outside
+    `self.model`) is asked too, so its cap is raised; a module it shares with
+    the target is asked once; the target and draft forwards never overlap,
+    so the largest one counts."""
+    from types import SimpleNamespace
+
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    shared, target, draft = (
+        _WorkspaceLayer(gib),
+        _WorkspaceLayer(2 * gib),
+        _WorkspaceLayer(3 * gib),
+    )
+    runner.model = torch.nn.Sequential(shared, target)
+    runner.config.max_num_batched_tokens = 16384
+    assert runner._reserve_transient_workspace() == 2 * gib
+    runner.drafter = SimpleNamespace(model=torch.nn.Sequential(shared, draft))
+    for layer in (shared, target, draft):
+        layer.asked.clear()
+    assert runner._reserve_transient_workspace() == 3 * gib
+    limits = (16384, runner.config.max_model_len)
+    assert [layer.asked for layer in (shared, target, draft)] == [[limits]] * 3
+    # A PP stage or a run without speculation has no drafter: nothing added.
+    del runner.drafter
+    assert runner._reserve_transient_workspace() == 2 * gib
+
+
+def test_transient_layer_workspace_comes_out_of_free_memory(
+    monkeypatch, caplog, runner_module
+):
+    """With less free memory than budget, the free-memory clamp holds the
+    workspace back too."""
+    _, _, base_blocks = _workspace_run(
+        monkeypatch, caplog, runner_module, 0, free_gib=20
+    )
+    _, _, blocks = _workspace_run(
+        monkeypatch, caplog, runner_module, 2 << 30, free_gib=20
+    )
+    assert base_blocks < 58  # free memory, not the budget, decides
+    assert blocks == base_blocks - 2

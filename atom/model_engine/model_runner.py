@@ -1112,7 +1112,8 @@ class ModelRunner:
         # Decode request buckets `capture_cudagraph` records; None until it
         # has (and whenever it never does).
         self.req_graph: ReqGraph | None = None
-        # The activation peak `get_num_blocks` profiled, for the torch cap;
+        # The activation peak `get_num_blocks` profiled plus the transient
+        # layer workspace it reserves, for the torch cap;
         # 0: none profiled (a RapidServe decode runner returns before it).
         self.profiled_activation_bytes = 0
         # Whether it recorded every bucket that splits (`decode_bucket_splits`)
@@ -1442,6 +1443,38 @@ class ModelRunner:
         base overhead. Base runner reserves nothing; override point for
         setups that share the GPU with another process."""
         return 0
+
+    def _reserve_transient_workspace(self) -> int:
+        """The largest `reserve_transient_workspace(max_rows, max_seq_len)` a
+        module of the model reports: scratch it allocates and frees within
+        one forward, up to sizes the warmup forwards need not reach (the QSA
+        indexer's logits at a long context). Layers run one at a time, so the
+        largest one counts, not the sum.
+
+        The drafter's model is asked too (the MTP draft QSA layer has its own
+        indexer, outside `self.model`), so its cap is raised as well. The draft
+        forward runs on the same stream after the target's, and each layer
+        frees its scratch before returning, so the two are never live together:
+        the max over both still bounds it. Modules the drafter shares with the
+        target are asked once."""
+        config = self.config
+        models = [self.model]
+        if hasattr(self, "drafter"):
+            models.append(self.drafter.model)
+        largest = 0
+        seen = set()
+        for model in models:
+            for module in model.modules():
+                if id(module) in seen:
+                    continue
+                seen.add(id(module))
+                fn = getattr(module, "reserve_transient_workspace", None)
+                if callable(fn):
+                    largest = max(
+                        largest,
+                        fn(config.max_num_batched_tokens, config.max_model_len),
+                    )
+        return largest
 
     def _setup_device_and_distributed(self, rank: int, config: Config):
         self.device = init_model_env(config, rank)
@@ -2606,8 +2639,9 @@ class ModelRunner:
                 mixed_non_torch,
                 (total - free) - torch.cuda.memory_reserved(),
             )
-        # The activation high-water alone: what a torch cap must leave room for
-        # (`torch_reserved_cap`, ATOM_TORCH_CAP_HEADROOM_GIB).
+        # The activation high-water: what a torch cap must leave room for
+        # (`torch_reserved_cap`, ATOM_TORCH_CAP_HEADROOM_GIB), with the
+        # transient layer workspace added below.
         self.profiled_activation_bytes = max(peak_torch - current, 0)
         # A weight cache daemon's weights count here, as a disk load's would;
         # what it holds beside them is left out (the headroom holds it).
@@ -2621,6 +2655,17 @@ class ModelRunner:
         # Physical clamp: never exceed what's actually free on the GPU.
         # Subclasses may reserve extra headroom (override point).
         extra_reserve = self._kv_budget_extra_reserve(total)
+        # Scratch a layer allocates and frees inside a forward at sizes warmup
+        # does not reach (the QSA indexer's logits at a long context).
+        transient = self._reserve_transient_workspace()
+        if transient:
+            logger.info(
+                "Reserving %.2fGB for transient layer workspace",
+                transient / (1 << 30),
+            )
+        extra_reserve += transient
+        # A torch cap (`_cap_torch_allocator`) must leave room for it as well.
+        self.profiled_activation_bytes += transient
         available_for_kv_budget -= extra_reserve
         # GPU buffers the KV connector allocates after the KV cache is sized.
         connector_bytes = KVConnectorFactory.kv_budget_reserve_bytes(config)
@@ -2641,6 +2686,7 @@ class ModelRunner:
         )
         # `free` is agreed above, so every rank raises here or none does.
         free_for_kv = KVConnectorFactory.connector_headroom(free, connector_bytes)
+        free_for_kv = max(free_for_kv - transient, 0)
         available_for_kv = min(available_for_kv_budget, free_for_kv)
 
         torch.set_default_device(None)
@@ -5630,8 +5676,9 @@ class ModelRunner:
     def _cap_torch_allocator(self, primed_cache: int = 0) -> float | None:
         """`ATOM_TORCH_CAP_HEADROOM_GIB` once the graphs are captured: the cap
         must leave torch room for the activation peak `get_num_blocks`
-        profiled (none profiled: 0, no cap), less the primed eager cache torch
-        already holds for it."""
+        profiled plus the transient layer workspace it reserved (none
+        profiled: 0, no cap), less the primed eager cache torch already holds
+        for it."""
         return torch_reserved_cap.apply(
             envs.ATOM_TORCH_CAP_HEADROOM_GIB,
             room=self.profiled_activation_bytes,

@@ -32,7 +32,8 @@ def cap_fraction(
 ) -> float | None:
     """The allocator fraction that leaves `headroom` bytes free beside the memory
     outside torch now (``total - free - reserved``), or None when the cap would
-    not leave torch the profiled activation peak (`room`) above what it has
+    not leave torch the profiled activation peak plus any reserved transient
+    workspace (`room`) above what it has
     reserved, less the free eager cache it already holds for it (`cached`), or
     when no peak was profiled (`room` 0)."""
     outside = max(total - free - reserved, 0)
@@ -46,7 +47,8 @@ def apply(
     headroom_gib: float, device=None, room: int = 0, cached: int = 0
 ) -> float | None:
     """Set the fraction for `headroom_gib` (0: off); return it, or None.
-    `room`: the activation peak torch must still fit; `cached`: free eager cache
+    `room`: the activation peak (plus reserved transient workspace) torch must
+    still fit; `cached`: free eager cache
     torch already holds for it (a primed mixed prefill-decode cache)."""
     if headroom_gib <= 0:
         return None
@@ -65,7 +67,7 @@ def apply(
         torch.cuda.set_per_process_memory_fraction(1.0, device)
         logger.warning(
             "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, %.2f GiB of it "
-            "primed eager cache, free %.2f GiB; profiled activation peak %.2f GiB, 0 = none "
+            "primed eager cache, free %.2f GiB; profiled activation peak + transient workspace %.2f GiB, 0 = none "
             "profiled)",
             headroom_gib,
             reserved / GIB,

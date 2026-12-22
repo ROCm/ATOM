@@ -33,7 +33,9 @@ def _layer(**overrides):
     rows = torch.arange(pages * block, dtype=torch.bfloat16)
     k_cache = rows.view(pages, block, 1, 1).expand(-1, -1, 1, 256).contiguous()
     layer = SimpleNamespace(
-        indexer=SimpleNamespace(compress_ratio=4, token_topk=2048),
+        indexer=SimpleNamespace(
+            compress_ratio=4, token_topk=2048, logits_workspace_bytes=128 << 20
+        ),
         k_scale_cache=None,
         num_kv_heads=1,
         num_heads=12,
@@ -288,6 +290,8 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
                 None,
             ),
             normalize_compressed_keys=lambda pooled, first: None,
+            # A cap no default has: the selection calls must pass it on.
+            logits_workspace_bytes=3 << 20,
         ),
         q_size=q_size,
         kv_size=kv_size,
@@ -321,6 +325,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
     )
 
     def select_tokens(index_q, *args, out=None, **kwargs):
+        assert kwargs["logits_workspace_bytes"] == 3 << 20
         if out is None:
             out = torch.empty(index_q.shape[0], width, dtype=torch.int32)
         assert out.shape[0] == index_q.shape[0] and out.shape[1] >= width
@@ -329,6 +334,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         return out
 
     def select_groups(index_q, *args, **kwargs):
+        assert kwargs["logits_workspace_bytes"] == 3 << 20
         return index_q.to(torch.int32), width
 
     def expand(
