@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797927595884,
+  "lastUpdate": 1797932066234,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -120514,6 +120514,480 @@ window.BENCHMARK_DATA = {
             "value": 0,
             "unit": "count",
             "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=1743758 Run: https://github.com/ROCm/ATOM/actions/runs/50994063033"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "wanzhenchn@gmail.com",
+            "name": "wanzhenchn",
+            "username": "wanzhenchn"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cd62e025749c5e4888b9190396cd4e7df981fc72",
+          "message": "feat(mesh): UMBP share groups 2/2 — cache_aware counts prefixes a DP rank copies in from its share group (#3620)\n\n## Motivation\n\n- On a `umbp_pool` deployment a DP rank that misses a prefix copies it\nfrom the HBM of another rank of its share group instead of computing it.\nThe copy costs microseconds per block, so for such a prefix every rank\nof the group is nearly as good a place as the rank that holds it.\n- With `--kv-events`, `cache_aware` counts only what a rank's own device\ncache holds. It therefore sends a request to the one rank that holds the\nprefix, however loaded that rank is, and treats its neighbours as cold\nalthough they would copy the prefix in.\n- The result is the opposite of what the shared pool is for: requests of\none conversation, or of one shared system prompt, pile up on the rank\nthat happened to compute the prefix first.\n- #3946 makes ATOM report the pool each rank shares and the blocks it\ncopies in, and #4411 gives the router one score for every KV tier. This\nPR is the router's use of the two: the share group as a tier.\n\n## Change\n\nShare groups:\n- A share group is a node, a UMBP address and a group, from each rank's\n`kv_pool`; with the `fabric` transport it is the group alone, across the\ntrays whose L1 services peer. It is a structured key (`ShareGroup`),\ncompared part by part, so no address or group name reads as another\ngroup's.\n- A rank with `fetch` off is a source for its group and copies nothing\nin. A rank with a `share_ratio` below 1 is counted to share nothing,\nbecause its events do not say which of its blocks are in the shared\npart. A rank is copied from only while its lane is what its pool holds\nnow: not while its event stream is disconnected, and not from then until\nits next batch starts the lane over. The socket reports the connection\nback first, and the lane is till that batch what the pool held when the\nconnection was lost, of an engine that may have restarted.\n- The shared hit is the copy the engine makes. An engine probes its\ngroup once, from the first block its device misses, and copies the\nblocks the other pools hold in a row; its walk then finds its own blocks\nafter them. `PrefixIndex::find_shared` walks a prefix once for several\nranks, each with its peers' lanes, its own lane and its first missing\nblock, on the same walk `find_matches` uses: the peers' run ends at the\nfirst gap, so peer blocks on either side of a block of the rank's own\nare not one run. `match_groups` hashes the prompt once per partition.\n- A walk is asked what each rank copies (`Copies`): its partition, named\nonce, and in it the rank's own lane and the lanes it copies from, by\nbit. A rank's blocks compare only with those of its own model, pool and\nblock size, so a share group with ranks in several partitions is one\ngroup per partition, and a lane of another partition cannot be asked\nfor.\n- `KvEventMonitor::shared_tokens` gives, for each candidate, what it\nwill hold once it has copied in from its group. It keeps the holder of\nevery lane it reads until the walk is done, so a rank detached meanwhile\nkeeps its lane and the lane's id cannot go to a rank of another group\nunder the walk.\n\nScoring:\n- `match_rate = (D + s * (G - D) + w * (C - G)) / N`, where D is the\nrank's own device hit, G what it holds or its group shares, C what its\nengine will report cached, s is `--kv-share-weight` and w is\n`--kv-storage-weight`.\n- The share group is one more tier of #4411's score: a `shared` field of\n`TieredHit`, a `shared` weight of `TierWeights` (`--kv-share-weight`,\nbound with the tiers when the context is built, as #4411 binds the store\nweight) and a term of `effective_cached`. The index is asked at those\nweights, so that at a share weight of 0 it leaves the groups out of its\nwalk, and a store is asked for what it adds past the copies\n(`TieredHit::on_device`).\n- A decision that counts copies is labelled `kv_shared`;\n`atom/mesh/docs/metrics.md` documents it beside `kv_affinity`.\n- Workers equal in match rate go by load, and at equal load one is drawn\nat random (`least_loaded`, as the tree path does). The best score is\nheld against `cache_threshold` before the candidates of a tie are\ncollected, so a prompt no worker has cached allocates nothing. On main\nthe maximum over the workers gave every tie to the last of them, and at\na share weight of 1 the ranks of a group tie on every prefix the group\nholds.\n- `agentic` still reads the device hit alone: the two weights do nothing\nunder `--prefill-policy agentic`.\n\nDocs:\n- `docs/environment_variables.md` says what a router counts for a share\ngroup, beside what ATOM reports (#3946).\n\n## Benefit\n\n- With `--kv-share-weight` above 0, the ranks of one share group score\nalike, at that weight, for a prefix any of them holds. The request can\nthen go to the least loaded of them and still get its cache hit through\nthe copy, instead of queueing behind the rank that holds the prefix.\n- The weight says how much a copied token is worth against one already\non the device, so an operator can keep a preference for the holder (a\nweight below 1) or drop it (1).\n- `--kv-share-weight` defaults to 0: the scores are then what they were,\nand the groups are left out of the index walk, so the default path pays\nnothing for them.\n- One thing changes at every weight: workers tied at the best score and\nat equal load all went to the last of them and are now drawn at random,\nso an existing `cache_aware --kv-events` deployment places such ties\ndifferently (ranks that hold the same system prompt at equal load, for\none).\n\n## Limits\n\n- The room a rank's pool has for the copies is not counted. The engine\ncopies no more blocks than its pool has free (`fetch_async`: the run the\nother pools hold, capped by its free blocks), and a rank's `kv_pool`\nreport carries neither its size nor its free blocks. A rank that shares\na small part of its blocks, or whose shared part is full of blocks in\nuse, can therefore score on tokens it will compute. Bounding it needs\nthe engine to report the size of its shared part.\n- A rank's own blocks past the copied run are counted only when they\nfollow it directly, as the engine's walk finds them.\n- On one node no gain is expected: every prefill rank is in the one\nshare group, and the engine's own `share_cache` balancer already places\na request by each rank's backlog with the shared prefix counted.\n- Not measured: a deployment with several share groups, where the weight\nchanges which rank is chosen (weight 1 against 0 on the same traces).\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T16:09:30+08:00",
+          "tree_id": "ce63c2ef700e54ee1ef36e227f8a9422169740f6",
+          "url": "https://github.com/ROCm/ATOM/commit/cd62e025749c5e4888b9190396cd4e7df981fc72"
+        },
+        "date": 1797932065391,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 request throughput",
+            "value": 5311.98,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=956157 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 avg latency",
+            "value": 0.18,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=956157 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 p99 latency",
+            "value": 0.23,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=956157 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 p999 latency",
+            "value": 0.54,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=956157 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=956157 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 request throughput",
+            "value": 17261.27,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=3107028 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 avg latency",
+            "value": 0.9,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=3107028 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 p99 latency",
+            "value": 1.6,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=3107028 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 p999 latency",
+            "value": 2.87,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=3107028 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=3107028 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 request throughput",
+            "value": 8423.57,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1516243 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 avg latency",
+            "value": 0.22,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1516243 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 p99 latency",
+            "value": 0.3,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1516243 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 p999 latency",
+            "value": 0.55,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1516243 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1516243 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 request throughput",
+            "value": 13589.72,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2446149 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 avg latency",
+            "value": 0.27,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2446149 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 p99 latency",
+            "value": 0.48,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2446149 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 p999 latency",
+            "value": 0.9,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2446149 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2446149 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 request throughput",
+            "value": 15401.61,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2772289 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 avg latency",
+            "value": 0.49,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2772289 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 p99 latency",
+            "value": 0.91,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2772289 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 p999 latency",
+            "value": 2.42,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2772289 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2772289 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 request throughput",
+            "value": 5111.5,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=920070 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 avg latency",
+            "value": 0.18,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=920070 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 p99 latency",
+            "value": 0.25,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=920070 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 p999 latency",
+            "value": 0.48,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=920070 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=920070 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 request throughput",
+            "value": 16527.63,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2974973 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 avg latency",
+            "value": 0.94,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2974973 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 p99 latency",
+            "value": 1.69,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2974973 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 p999 latency",
+            "value": 3.09,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2974973 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2974973 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 request throughput",
+            "value": 8065.43,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1451777 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 avg latency",
+            "value": 0.23,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1451777 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 p99 latency",
+            "value": 0.32,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1451777 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 p999 latency",
+            "value": 0.57,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1451777 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1451777 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 request throughput",
+            "value": 13078.7,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2354166 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 avg latency",
+            "value": 0.28,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2354166 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 p99 latency",
+            "value": 0.51,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2354166 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 p999 latency",
+            "value": 0.98,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2354166 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2354166 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 request throughput",
+            "value": 15934.06,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2868130 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 avg latency",
+            "value": 0.48,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2868130 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 p99 latency",
+            "value": 0.9,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2868130 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 p999 latency",
+            "value": 2.45,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2868130 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2868130 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 request throughput",
+            "value": 5034.72,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=906249 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 avg latency",
+            "value": 0.19,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=906249 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 p99 latency",
+            "value": 0.25,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=906249 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 p999 latency",
+            "value": 0.59,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=906249 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=906249 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 request throughput",
+            "value": 12819.69,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2307544 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 avg latency",
+            "value": 1.22,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2307544 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 p99 latency",
+            "value": 2.4,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2307544 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 p999 latency",
+            "value": 5.37,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2307544 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2307544 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 request throughput",
+            "value": 7814.92,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1406685 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 avg latency",
+            "value": 0.24,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1406685 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 p99 latency",
+            "value": 0.32,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1406685 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 p999 latency",
+            "value": 0.53,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1406685 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1406685 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 request throughput",
+            "value": 12637.79,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2274803 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 avg latency",
+            "value": 0.29,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2274803 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 p99 latency",
+            "value": 0.52,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2274803 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 p999 latency",
+            "value": 1.06,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2274803 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=2274803 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 request throughput",
+            "value": 12506.52,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2251173 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 avg latency",
+            "value": 0.61,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2251173 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 p99 latency",
+            "value": 1.28,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2251173 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 p999 latency",
+            "value": 3.85,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2251173 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2251173 Run: https://github.com/ROCm/ATOM/actions/runs/51007466825"
           }
         ]
       }
