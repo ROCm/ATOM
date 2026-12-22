@@ -290,7 +290,7 @@ class SingleStepRunner(StepInputs):
         if cache is None:
             cache = get_forward_context().attn_metadata.cache
         window = cache.geometry.window(0, cache.num_pages)
-        # the step is the prebuilt objects (prebuilt/: .o + .json each, index.json): this package ships no kernel source. The constants the
+        # the step is the prebuilt objects (prebuilt/: .co + .json each, index.json): this package ships no kernel source. The constants the
         # host tables share with them are the manifest's (abi); any mismatch of manifest, toolchain or build key refuses
         # mono here (MonoUnsupported: the native path serves)
         if prebuilt_co.source_present(__package__ + ".kernels"):

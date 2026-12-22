@@ -348,7 +348,7 @@ p50 1.52 ms at c1 and c8), and GSM8K on all 1,319 questions at 64 in flight is
 
 On gfx1250, mono decode (`ATOM_MONO_ENABLE`, on by default) runs each DSpark
 decode step as one
-persistent FlyDSL kernel per TP rank, issued as two launches: the target
+persistent kernel per TP rank, issued as two launches: the target
 launch covers the 40 target layers, the LM head, sampling and the block
 verification; the draft launch covers the draft context KV, the three draft
 stages, the draft head and the Markov drafts. Inside the kernel:
@@ -399,8 +399,8 @@ DSpark proposer of a served step
   - a width or KV format with no prebuilt object (BF16 KV above 6 rows, more
     than 16 requests at TP4, more than one at TP8).
 - **Objects.** The step is a set of prebuilt code objects
-  (`gfx1250/prebuilt/`); nothing is built at run time. They were built with
-  FlyDSL 0.5.3 and load under any FlyDSL with the same object schema (3).
+  (`gfx1250/prebuilt/`, one `.co` each), loaded and launched through the HIP
+  runtime; nothing is built at run time and FlyDSL is not used to load them.
 
 Measured on MI455X with the earlier step that built its kernel at run time (FP8
 index cache), not with these objects (TP4, `--level 0`, same machine, original

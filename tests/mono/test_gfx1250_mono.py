@@ -9,13 +9,14 @@
 - ``gfx1250/config.py``: the KV / index format-pair and TP refusals;
 - ``hip_fabric``: the peer transport choice (one host IPC, several hosts fabric handles) and fabric-handle support;
 
-FlyDSL, aiter and the GPU are stubbed or not needed: modules are loaded by path where their package chain needs the full runtime.
+The HIP runtime, aiter and the GPU are stubbed or not needed: modules are loaded by path where their package chain needs the full runtime.
 The host side on the real stack is tests/compile_only/models/deepseek_v41/test_gfx1250_mono_host.py, the GPU part tests/gpu/models/deepseek_v41/test_gfx1250_mono_gpu.py.
 - ``peer_memory``: ``PeerView``'s fabric exchange and close, over a stub ``FabricRuntime`` and a fake gather;
 - ``dispatch.install_single_step`` (the installed path) and the worker's NUMA-balancing opt-out (syscalls stubbed);
 - ``weights.draft``: the two LM head layouts, against an independent unpacking.
 """
 
+import ctypes
 import hashlib
 import importlib
 import importlib.util
@@ -23,6 +24,7 @@ import io
 import itertools
 import json
 import os
+import struct
 import sys
 import types
 from unittest import mock
@@ -49,24 +51,55 @@ def _stub_config(monkeypatch, tp):
     )
 
 
+class FakeHip:
+    """The HIP calls of a ``Launcher``: records each loaded image and each launch, ``fail`` names a call that errors."""
+
+    def __init__(self):
+        self.images, self.launches, self.fail, self.sizes = [], [], None, []
+
+    def _status(self, name):
+        return 1 if self.fail == name else 0
+
+    def hipModuleLoadData(self, module, image):
+        module._obj.value = 0x1000
+        self.images.append(image)
+        return self._status("load")
+
+    def hipModuleGetFunction(self, function, module, symbol):
+        function._obj.value = 0x2000
+        self.symbol = symbol
+        return self._status("function")
+
+    def _values(self, params):
+        return [ctypes.string_at(p, n) for p, n in zip(params, self.sizes)]
+
+    def hipModuleLaunchKernel(self, function, *args):
+        *shape, stream, params, _ = args
+        self.launches.append((None, shape, stream, self._values(params)))
+        return self._status("launch")
+
+    def hipDrvLaunchKernelEx(self, config, function, params, extra):
+        attr = config.attrs[0]
+        assert config.num_attrs == 1 and attr.id == 4
+        shape = [*config.grid, *config.block, config.smem_dynamic]
+        cluster = list(attr.value)[:3]
+        self.launches.append((cluster, shape, config.stream, self._values(params)))
+        return self._status("launch")
+
+    def hipGetErrorName(self, status):
+        return b"hipErrorFake"
+
+
 @pytest.fixture(autouse=True)
-def fake_flydsl(monkeypatch):
+def fake_hip(monkeypatch):
     prebuilt_co._CACHE.clear()
-    loaded = []
-    compiler = types.SimpleNamespace(
-        load_module=lambda p: loaded.append(p) or ("module", p)
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "flydsl",
-        types.SimpleNamespace(__version__="9.9", compiler=compiler),
-    )
-    monkeypatch.setitem(sys.modules, "flydsl.compiler", compiler)
-    return loaded
+    hip = FakeHip()
+    monkeypatch.setattr(prebuilt_co, "_hip", lambda: hip)
+    return hip
 
 
 # ====================================================================================================
-# prebuilt loader (atom/mono/runtime/prebuilt_co.py, schema 4)
+# prebuilt loader (atom/mono/runtime/prebuilt_co.py, schema 5)
 # ====================================================================================================
 
 
@@ -74,6 +107,16 @@ LDR_OBJ = b"object bytes"
 
 
 LDR_KEY = {"tp": 4, "TR": 6, "rank": 0, "part": "target"}
+
+
+LAUNCH = {
+    "symbol": "body_0",
+    "grid": [256, 1, 1],
+    "block": [512, 1, 1],
+    "cluster": [16, 1, 1],
+    "smem_dynamic": 4096,
+    "params": ["int64", "float", "int64", "int32"],
+}
 
 
 def _entry(name="a", build_key=None, obj=LDR_OBJ, **over):
@@ -86,7 +129,7 @@ def _entry(name="a", build_key=None, obj=LDR_OBJ, **over):
 
 
 def _ldr_put(dest, ent, index_tp=4):
-    """Write ``ent``'s ``.o`` and ``.json`` into ``dest``."""
+    """Write ``ent``'s ``.co`` and ``.json`` into ``dest``."""
     ent = dict(ent)
     obj = ent.pop("_obj")
     bk = ent.get("build_key")
@@ -94,12 +137,13 @@ def _ldr_put(dest, ent, index_tp=4):
         f"{ent['name']}_{prebuilt_co.spec_digest(bk) if isinstance(bk, dict) else 'x'}"
     )
     fill = {
-        "schema": 4,
+        "schema": 5,
         "kind": "atom-gfx1250-co-object",
         "spec_digest": stem[-10:],
-        "file": stem + ".o",
-        "o_bytes": len(obj),
-        "o_sha256": hashlib.sha256(obj).hexdigest(),
+        "file": stem + ".co",
+        "co_bytes": len(obj),
+        "co_sha256": hashlib.sha256(obj).hexdigest(),
+        "launch": LAUNCH,
         "toolchain": {"flydsl_version": "9.9"},
         "target": {"arch": "gfx1250"},
         "abi": {"tp": bk.get("tp", index_tp) if isinstance(bk, dict) else index_tp},
@@ -107,19 +151,19 @@ def _ldr_put(dest, ent, index_tp=4):
     for k, v in fill.items():
         ent.setdefault(k, v)
     ent = {k: v for k, v in ent.items() if v is not None}
-    (dest / (stem + ".o")).write_bytes(obj)
+    (dest / (stem + ".co")).write_bytes(obj)
     (dest / (stem + ".json")).write_text(json.dumps(ent))
     return stem
 
 
 def _ldr_write(tmp_path, objects=None, **over):
-    """A schema 4 prebuilt directory in tmp_path with ``objects`` (entries, default one). ``over`` replaces index fields."""
+    """A schema 5 prebuilt directory in tmp_path with ``objects`` (entries, default one). ``over`` replaces index fields."""
     objects = [_entry()] if objects is None else objects
     tmp_path.mkdir(exist_ok=True)
     for o in objects:
         _ldr_put(tmp_path, o)
     idx = {
-        "schema": 4,
+        "schema": 5,
         "kind": "atom-gfx1250-co",
         "count": len(objects),
         "toolchain": {"flydsl_version": "9.9"},
@@ -216,7 +260,6 @@ def test_block_must_name_its_tp(tmp_path):
     [
         ({"schema": 2}, "schema"),
         ({"kind": "other"}, "kind"),
-        ({"toolchain": {}}, "flydsl"),
         ({"target": {"arch": "gfx950"}}, "gfx950"),
         ({"target": {}}, "built for"),
     ],
@@ -226,19 +269,14 @@ def test_manifest_mismatch_refused(tmp_path, over, match):
         _manifest(tmp_path, **over)
 
 
-def test_flydsl_absent_refused(tmp_path, monkeypatch):
-    monkeypatch.setitem(sys.modules, "flydsl", None)
-    monkeypatch.setitem(sys.modules, "flydsl.compiler", None)
+def test_no_hip_runtime_refused(tmp_path, monkeypatch):
+    def absent():
+        raise MonoUnsupported("no HIP runtime in this process")
+
+    monkeypatch.setattr(prebuilt_co, "_hip", absent)
     man = _manifest(tmp_path)
-    with pytest.raises(MonoUnsupported, match="load failed: .*flydsl"):
+    with pytest.raises(MonoUnsupported, match="load failed: .*no HIP runtime"):
         man.load(man.find(**LDR_KEY))
-
-
-def test_another_flydsl_version_loads(tmp_path, fake_flydsl, monkeypatch):
-    """The builder's version is a record: FlyDSL's own object schema decides at load."""
-    monkeypatch.setattr(sys.modules["flydsl"], "__version__", "10.0")
-    man = _manifest(tmp_path)
-    assert man.load(man.find(**LDR_KEY)) == ("module", _path(man))
 
 
 def test_missing_manifest_refused(tmp_path):
@@ -350,36 +388,59 @@ def _path(man):
     return os.path.join(man.object_dir(), man.find(**LDR_KEY)["file"])
 
 
-def test_load_ok(tmp_path, fake_flydsl):
+def _bytes(*values):
+    return [bytes(v) for v in values]
+
+
+@pytest.mark.parametrize("cluster", [[16, 1, 1], None])
+def test_load_and_launch(tmp_path, fake_hip, cluster):
+    """The .co's bytes reach HIP as they are; a launch is the entry's block, the arguments in order, then the stream."""
+    launch = {k: v for k, v in LAUNCH.items() if k != "cluster" or cluster}
+    man = _manifest(tmp_path, objects=[_entry(launch=launch)])
+    fn = man.load(man.find(**LDR_KEY))
+    assert fake_hip.images == [LDR_OBJ] and fake_hip.symbol == b"body_0"
+    fake_hip.sizes = [8, 4, 8, 4]
+    stream = types.SimpleNamespace(cuda_stream=0x77)
+    fn(1 << 40, 0.5, -3, 9, stream)
+    fn(
+        5, 2.0, 6, -7, None
+    )  # (the storage is reused: nothing of the first call is left)
+    shape = [256, 1, 1, 512, 1, 1, 4096]
+    q, f, i = ctypes.c_int64, ctypes.c_float, ctypes.c_int32
+    assert fake_hip.launches == [
+        (cluster, shape, 0x77, _bytes(q(1 << 40), f(0.5), q(-3), i(9))),
+        (cluster, shape, None, _bytes(q(5), f(2.0), q(6), i(-7))),
+    ]
+    with pytest.raises(struct.error):  # a missing argument launches nothing
+        fn(1, 0.5, 2, stream)
+    assert len(fake_hip.launches) == 2
+
+
+def test_launch_error_raises(tmp_path, fake_hip):
     man = _manifest(tmp_path)
-    assert man.load(man.find(**LDR_KEY)) == ("module", _path(man))
-    assert fake_flydsl == [_path(man)]
+    fn = man.load(man.find(**LDR_KEY))
+    fake_hip.sizes, fake_hip.fail = [8, 4, 8, 4], "launch"
+    with pytest.raises(RuntimeError, match="launch of body_0: hipErrorFake"):
+        fn(1, 0.5, 2, 3, None)
 
 
-def test_code_object_is_the_embedded_elf(tmp_path):
-    """The device ELF is picked by size and md5 out of a host object that is an ELF itself."""
-    elf = b"\x7fELF device code"
-    obj = b"\x7fELF host object" + elf + b" trailing"
-    ent = _entry(obj=obj, elf_bytes=len(elf), elf_md5=hashlib.md5(elf).hexdigest())
-    man = _manifest(tmp_path, objects=[ent])
+def test_code_object_is_the_file(tmp_path):
+    man = _manifest(tmp_path)
     got = man.find(**LDR_KEY)
-    assert man.code_object(got) == elf
-    for bad in ({"elf_md5": "0" * 32}, {"elf_bytes": None}, {"elf_bytes": 3}):
-        with pytest.raises(MonoUnsupported, match="no device code object"):
-            man.code_object({**got, **bad})
+    assert man.code_object(got) == LDR_OBJ
     with pytest.raises(MonoUnsupported, match="No such file"):
-        man.code_object({**got, "file": "gone.o"})
+        man.code_object({**got, "file": "gone.co"})
 
 
-def test_load_missing_object_refused(tmp_path, fake_flydsl):
+def test_load_missing_object_refused(tmp_path, fake_hip):
     man = _manifest(tmp_path)
     os.remove(_path(man))
-    with pytest.raises(MonoUnsupported, match="missing"):
+    with pytest.raises(MonoUnsupported, match="No such file"):
         man.load(man.find(**LDR_KEY))
-    assert not fake_flydsl
+    assert not fake_hip.images
 
 
-def test_load_digest_mismatch_refused(tmp_path, fake_flydsl):
+def test_load_digest_mismatch_refused(tmp_path, fake_hip):
     # an object changed after the index was read: size and sha256 (its .json's) are checked again at load
     man = _manifest(tmp_path)
     ent = man.find(**LDR_KEY)
@@ -391,24 +452,22 @@ def test_load_digest_mismatch_refused(tmp_path, fake_flydsl):
         f.write(b"x" * len(LDR_OBJ))
     with pytest.raises(MonoUnsupported, match="sha256"):
         man.load(ent)
-    assert not fake_flydsl
+    assert not fake_hip.images
 
 
-def test_load_abi_block_missing_refused(tmp_path, fake_flydsl):
+def test_load_abi_block_missing_refused(tmp_path, fake_hip):
     # the entry's abi reference (TP 8) is not in the index's abi_constants
     man = _manifest(tmp_path, objects=[_entry("a", {**LDR_KEY, "tp": 8})])
     with pytest.raises(MonoUnsupported, match="abi block for TP 8"):
         man.load(man.find(**{**LDR_KEY, "tp": 8}))
-    assert not fake_flydsl
+    assert not fake_hip.images
 
 
-def test_load_failure_refused(tmp_path, monkeypatch):
-    def boom(path):
-        raise RuntimeError("bad triple")
-
-    monkeypatch.setattr(sys.modules["flydsl.compiler"], "load_module", boom)
+@pytest.mark.parametrize("call", ["load", "function"])
+def test_load_failure_refused(tmp_path, fake_hip, call):
+    fake_hip.fail = call
     man = _manifest(tmp_path)
-    with pytest.raises(MonoUnsupported, match="load failed: RuntimeError: bad triple"):
+    with pytest.raises(MonoUnsupported, match="load failed: .*hipErrorFake"):
         man.load(man.find(**LDR_KEY))
 
 
@@ -420,14 +479,14 @@ def test_source_present(monkeypatch):
 
 
 def _stems(d):
-    return sorted(os.path.splitext(f)[0] for f in os.listdir(d) if f.endswith(".o"))
+    return sorted(os.path.splitext(f)[0] for f in os.listdir(d) if f.endswith(".co"))
 
 
 def test_names_are_prefix_and_build_key_digest(tmp_path):
     man = _manifest(tmp_path)
     ent = man.find(**LDR_KEY)
     digest = prebuilt_co.spec_digest(LDR_KEY)
-    assert len(digest) == 10 and ent["file"] == f"a_{digest}.o"
+    assert len(digest) == 10 and ent["file"] == f"a_{digest}.co"
     assert os.path.isfile(tmp_path / f"a_{digest}.json")
     # the digest is of the canonical JSON: key order does not matter
     assert prebuilt_co.spec_digest(dict(reversed(list(LDR_KEY.items())))) == digest
@@ -440,7 +499,7 @@ def test_index_lists_no_objects_and_finds_by_scan(tmp_path):
     assert sorted(o["name"] for o in man.objects) == ["o0", "o1", "o2"]
 
 
-def test_load_reads_in_place_without_unpack_or_cache(tmp_path, fake_flydsl):
+def test_load_reads_in_place_without_unpack_or_cache(tmp_path, fake_hip):
     d = _ldr_write(tmp_path)
     before = sorted(os.listdir(d))
     man = prebuilt_co.load_manifest(d)
@@ -448,19 +507,19 @@ def test_load_reads_in_place_without_unpack_or_cache(tmp_path, fake_flydsl):
     man.gate(ent)
     man.load(ent)
     assert sorted(os.listdir(d)) == before  # nothing written
-    assert fake_flydsl == [os.path.join(d, ent["file"])]
+    assert fake_hip.images == [LDR_OBJ]
 
 
 def test_object_without_its_json_refused(tmp_path):
     d = _ldr_write(tmp_path)
-    (tmp_path / "stray_0123456789.o").write_bytes(b"x")
+    (tmp_path / "stray_0123456789.co").write_bytes(b"x")
     with pytest.raises(MonoUnsupported, match="pair"):
         prebuilt_co.load_manifest(d)
 
 
 def test_json_without_its_object_refused(tmp_path):
     d = _ldr_write(tmp_path)
-    os.remove(tmp_path / (_stems(d)[0] + ".o"))
+    os.remove(tmp_path / (_stems(d)[0] + ".co"))
     with pytest.raises(MonoUnsupported, match="pair"):
         prebuilt_co.load_manifest(d)
 
@@ -472,7 +531,7 @@ def test_count_mismatch_refused(tmp_path):
 
 def test_object_size_differs_from_its_json_refused(tmp_path):
     d = _ldr_write(tmp_path)
-    (tmp_path / (_stems(d)[0] + ".o")).write_bytes(LDR_OBJ + b"!")
+    (tmp_path / (_stems(d)[0] + ".co")).write_bytes(LDR_OBJ + b"!")
     with pytest.raises(MonoUnsupported, match="size differs"):
         prebuilt_co.load_manifest(d)
 
@@ -480,18 +539,19 @@ def test_object_size_differs_from_its_json_refused(tmp_path):
 @pytest.mark.parametrize(
     "over, match",
     [
-        ({"schema": 3}, "schema 4"),
-        ({"kind": "other"}, "schema 4"),
+        ({"schema": 4}, "schema 5"),
+        ({"kind": "other"}, "schema 5"),
         ({"name": "b"}, "file name"),  # name no longer gives the file name
         (
             {"build_key": {**LDR_KEY, "TR": 7}},
             "file name",
         ),  # build key edited, digest stale
-        ({"file": "other.o"}, "file name"),
-        ({"o_sha256": None}, "o_sha256"),
-        ({"o_bytes": None}, "o_sha256"),
-        ({"toolchain": {"flydsl_version": "1.0"}}, "disagree on toolchain"),
-        ({"toolchain": {}}, "no flydsl_version"),
+        ({"file": "other.co"}, "file name"),
+        ({"co_sha256": None}, "co_sha256"),
+        ({"co_bytes": None}, "co_sha256"),
+        ({"launch": None}, "no usable launch"),
+        ({"launch": {**LAUNCH, "grid": [256]}}, "no usable launch"),
+        ({"launch": {**LAUNCH, "params": ["int8"]}}, "no usable launch"),
         ({"target": {"arch": "gfx950"}}, "gfx950"),
         ({"abi": None}, "abi reference"),
         ({"abi": {"tp": "4"}}, "abi reference"),
@@ -503,11 +563,12 @@ def test_object_json_refused(tmp_path, over, match):
     stem = f"a_{prebuilt_co.spec_digest(LDR_KEY)}"
     ent = {k: v for k, v in good.items() if k != "_obj"}
     ent.update(
-        schema=4,
+        schema=5,
         kind="atom-gfx1250-co-object",
-        file=stem + ".o",
-        o_bytes=len(LDR_OBJ),
-        o_sha256=hashlib.sha256(LDR_OBJ).hexdigest(),
+        file=stem + ".co",
+        co_bytes=len(LDR_OBJ),
+        co_sha256=hashlib.sha256(LDR_OBJ).hexdigest(),
+        launch=LAUNCH,
         toolchain={"flydsl_version": "9.9"},
         target={"arch": "gfx1250"},
         abi={"tp": 4},
@@ -515,7 +576,7 @@ def test_object_json_refused(tmp_path, over, match):
     ent.update(over)
     ent = {k: v for k, v in ent.items() if v is not None}
     d = _ldr_write(tmp_path, objects=[])
-    (tmp_path / (stem + ".o")).write_bytes(LDR_OBJ)
+    (tmp_path / (stem + ".co")).write_bytes(LDR_OBJ)
     (tmp_path / (stem + ".json")).write_text(json.dumps(ent))
     (tmp_path / "index.json").write_text(
         json.dumps(
@@ -556,7 +617,7 @@ def test_loader_reads_no_environment(tmp_path, monkeypatch):
 
 
 def test_shipped_directory_is_consistent():
-    # the directory this package ships (real files, no flydsl): every .o / .json pair, digests, sha256 and sizes agree
+    # the directory this package ships (real files): every .co / .json pair, digests, sha256 and sizes agree
     here = os.path.join(
         os.path.dirname(prebuilt_co.__file__),
         "..",
@@ -572,7 +633,7 @@ def test_shipped_directory_is_consistent():
     stems = [
         f[:-5] for f in os.listdir(here) if f.endswith(".json") and f != "index.json"
     ]
-    assert idx["schema"] == 4 and len(stems) == idx["count"] > 0
+    assert idx["schema"] == 5 and len(stems) == idx["count"] > 0
     # nothing of the private tree and no exporter error string in the shipped index
     assert not {"private_commit", "tree"} & set(idx.get("source", {}))
     assert not any(str(v).startswith("?") for v in idx["toolchain"].values())
@@ -580,16 +641,17 @@ def test_shipped_directory_is_consistent():
     for stem in stems:
         with open(os.path.join(here, stem + ".json")) as f:
             ent = json.load(f)
-        o = os.path.join(here, stem + ".o")
+        o = os.path.join(here, stem + ".co")
         assert "plan_key" not in ent["build_key"] and "YF_" not in json.dumps(ent)
         assert stem == f"{ent['name']}_{prebuilt_co.spec_digest(ent['build_key'])}"
-        assert ent["file"] == stem + ".o" and os.path.getsize(o) == ent["o_bytes"]
-        assert prebuilt_co._digest(o, "sha256") == ent["o_sha256"]
+        assert ent["file"] == stem + ".co" and os.path.getsize(o) == ent["co_bytes"]
         assert str(ent["abi"]["tp"]) in idx["abi_constants"]["by_tp"]
-        # (what the device admission reads: the embedded device ELF and the launch's shape)
-        assert prebuilt_co.Manifest(here, idx, []).code_object(ent)
+        # (reads the file: its size and sha256 are the .json's) an AMDGPU device ELF (EM_AMDGPU 224)
+        elf = prebuilt_co.Manifest(here, idx, []).code_object(ent)
+        assert elf[:4] == b"\x7fELF" and int.from_bytes(elf[18:20], "little") == 224
+        launch = ent["launch"]
+        assert launch["params"] and prebuilt_co._launch_ok(launch)
         if ent["build_key"].get("part") in ("target", "draft"):
-            launch = ent["launch"]
             assert launch["grid"][0] == 256 and launch["cluster"][0] == 16
             assert launch["block"][0] > 0 and launch["smem_dynamic"] > 0
 
@@ -631,22 +693,23 @@ ABI_BLOCK = {
 
 
 def _write_manifest(tmp_path, block, tps=None):
-    # one step object a TP in ``tps`` (default: the TP of a single block, else none), in the shipped layout (schema 4)
+    # one step object a TP in ``tps`` (default: the TP of a single block, else none), in the shipped layout (schema 5)
     tps = [block["tp"]] if tps is None and block and "tp" in block else (tps or [])
     obj = b"object"
     for t in tps:
         bk = {"tp": t}
         stem = f"o{t}_{prebuilt_co.spec_digest(bk)}"
-        (tmp_path / (stem + ".o")).write_bytes(obj)
+        (tmp_path / (stem + ".co")).write_bytes(obj)
         (tmp_path / (stem + ".json")).write_text(
             json.dumps(
                 {
-                    "schema": 4,
+                    "schema": 5,
                     "kind": "atom-gfx1250-co-object",
                     "name": f"o{t}",
-                    "file": stem + ".o",
-                    "o_bytes": len(obj),
-                    "o_sha256": hashlib.sha256(obj).hexdigest(),
+                    "file": stem + ".co",
+                    "co_bytes": len(obj),
+                    "co_sha256": hashlib.sha256(obj).hexdigest(),
+                    "launch": LAUNCH,
                     "toolchain": {"flydsl_version": "9.9"},
                     "target": {"arch": "gfx1250"},
                     "abi": {"tp": t},
@@ -655,7 +718,7 @@ def _write_manifest(tmp_path, block, tps=None):
             )
         )
     index = {
-        "schema": 4,
+        "schema": 5,
         "kind": "atom-gfx1250-co",
         "count": len(tps),
         "toolchain": {"flydsl_version": "9.9"},
@@ -899,14 +962,15 @@ BASE = {"NL": 40, "ndr": 3, "xnack_off_codegen": True, "index_fp4": True}
 def _rr_put(dest, name, bk):
     obj = name.encode()
     stem = f"{name}_{prebuilt_co.spec_digest(bk)}"
-    (dest / (stem + ".o")).write_bytes(obj)
+    (dest / (stem + ".co")).write_bytes(obj)
     ent = {
-        "schema": 4,
+        "schema": 5,
         "kind": "atom-gfx1250-co-object",
         "name": name,
-        "file": stem + ".o",
-        "o_bytes": len(obj),
-        "o_sha256": hashlib.sha256(obj).hexdigest(),
+        "file": stem + ".co",
+        "co_bytes": len(obj),
+        "co_sha256": hashlib.sha256(obj).hexdigest(),
+        "launch": LAUNCH,
         "toolchain": {"flydsl_version": "9.9"},
         "target": {"arch": "gfx1250"},
         "abi": {"tp": bk["tp"]},
@@ -961,7 +1025,7 @@ def _rr_write(path, objects, blocks):
     for name, bk in objects:
         _rr_put(path, name, bk)
     idx = {
-        "schema": 4,
+        "schema": 5,
         "kind": "atom-gfx1250-co",
         "count": len(objects),
         "toolchain": {"flydsl_version": "9.9"},

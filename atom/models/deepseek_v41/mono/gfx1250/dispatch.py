@@ -43,7 +43,7 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         self._builder = metadata_builder
 
         def create(cache=None):
-            # (imported on first use: the runner needs aiter and FlyDSL, the routing above must import without them)
+            # (imported on first use: the runner needs aiter and the HIP runtime, the routing above must import without them)
             from atom.models.deepseek_v41.mono.gfx1250.runner import (
                 SingleStepRunner,
             )

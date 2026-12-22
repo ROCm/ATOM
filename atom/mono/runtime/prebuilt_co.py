@@ -1,51 +1,57 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Prebuilt code objects (FlyDSL ``export_to_c`` ``.o``) and the metadata that describes them.
+"""Prebuilt code objects (``.co``: gfx1250 device ELFs) and the metadata that describes them.
 
-A package that ships no kernel source runs a mono step from objects built ahead of time. Each object's metadata records what
-it was built for; this module checks that against the running process and loads the object (``flyc.load_module``: no trace,
-no compile). A mismatch of any kind raises ``MonoUnsupported``: the caller serves the native path, never a stale object.
+A package that ships no kernel source runs a mono step from code objects built ahead of time. Each object's metadata records
+what it was built for and how it is launched; this module checks that against the running process, hands the code object to
+the HIP runtime the process already uses and launches it (no compiler, no trace). A mismatch of any kind raises
+``MonoUnsupported``: the caller serves the native path, never a stale object.
 
-The layout (schema 4, as aiter's FlyDSL AOT cache has it: loose files, nothing packed, nothing unpacked, no cache directory)::
+The layout (schema 5: loose files, nothing packed, nothing unpacked, no cache directory)::
 
     prebuilt/index.json                  schema, kind, toolchain, target, abi_constants (by TP), count
-    prebuilt/<name>_<digest>.o           one object (a FlyDSL ``export_to_c`` ELF)
-    prebuilt/<name>_<digest>.json        its metadata: build key, gate, sha256 / size of the .o, toolchain,
-                                         target, abi reference
+    prebuilt/<name>_<digest>.co          one code object (the device ELF, as ``hipModuleLoadData`` takes it)
+    prebuilt/<name>_<digest>.json        its metadata: build key, gate, launch shape and parameters, sha256 / size of the
+                                         .co, toolchain (a record of what built it), target, abi reference
 
 ``<digest>`` is the first 10 hex of the sha256 of the build key (canonical JSON), so a name says which specialization it is.
-The objects are found by scanning the directory (the index lists none): a ``.json`` and its ``.o`` always come as a pair, the
+The objects are found by scanning the directory (the index lists none): a ``.json`` and its ``.co`` always come as a pair, the
 count in the index catches a truncated checkout.
 
-- ``load_manifest(directory)``: reads ``index.json`` and every object ``.json`` (schema, kind, name, digest, toolchain and
-  target equal to the index's, the abi reference is an int TP), refuses a directory with an unpaired file;
+- ``load_manifest(directory)``: reads ``index.json`` and every object ``.json`` (schema, kind, name, digest, target and launch
+  block, the abi reference is an int TP), refuses a directory with an unpaired file;
 - ``Manifest.abi_block(tp)`` / ``tps()`` / ``has_tp(tp)``: ``abi_constants`` is one block (``{"tp": 4, ...}``) or one block a TP
   (``{"by_tp": {"4": {"tp": 4, ...}, "8": {...}}}``); a TP is served only if its block exists and at least one object
   carries ``build_key.tp`` == that TP;
 - ``Manifest.prep_scope(tp)``: the extra lookup field of a prep object (``tp``, when the prep objects carry one);
 - ``Manifest.find(**build_key)``: the one entry whose build key equals the arguments (none or several: refused);
-- ``Manifest.load(entry)``: the entry's abi block exists in the index, size / sha256 of the file against the entry, then ``flyc.load_module``;
+- ``Manifest.code_object(entry)``: the ``.co``'s bytes, its size / sha256 checked against the entry;
+- ``Manifest.load(entry)``: the entry's abi block exists in the index, then the code object loaded on the current device: a
+  ``Launcher``, called with the kernel's arguments and the stream;
 - ``Manifest.gate(entry)``: the build gate's verdict, recorded at export (refused unless it passed or the exporter marked it allowed);
 """
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import hashlib
 import importlib.util
 import json
-import logging
 import os
 import re
+import struct
+import threading
 
 from atom.mono.runtime.consensus import MonoUnsupported
 
-logger = logging.getLogger("atom")
-
-SCHEMA, KIND, OBJECT_KIND = 4, "atom-gfx1250-co", "atom-gfx1250-co-object"
+SCHEMA, KIND, OBJECT_KIND = 5, "atom-gfx1250-co", "atom-gfx1250-co-object"
 INDEX = "index.json"
 DIGEST_LEN = 10
 _STEM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# a kernel parameter's type in the ``launch`` block -> its struct code
+_PARAM = {"int64": "q", "int32": "i", "float": "f"}
 
 
 def source_present(package: str) -> bool:
@@ -57,12 +63,125 @@ def source_present(package: str) -> bool:
         return False
 
 
-def _digest(path: str, algo: str) -> str:
-    h = hashlib.new(algo)
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+class _LaunchAttribute(ctypes.Structure):
+    """``hipLaunchAttribute``: an id and its value (the cluster's block counts here; the union is 64 bytes)."""
+
+    _fields_ = [
+        ("id", ctypes.c_int),
+        ("pad", ctypes.c_int),
+        ("value", ctypes.c_uint * 16),
+    ]
+
+
+class _LaunchConfig(ctypes.Structure):
+    """``HIP_LAUNCH_CONFIG`` (``hipDrvLaunchKernelEx``)."""
+
+    _fields_ = [
+        ("grid", ctypes.c_uint * 3),
+        ("block", ctypes.c_uint * 3),
+        ("smem_dynamic", ctypes.c_uint),
+        ("stream", ctypes.c_void_p),
+        ("attrs", ctypes.POINTER(_LaunchAttribute)),
+        ("num_attrs", ctypes.c_uint),
+    ]
+
+
+_ATTR_CLUSTER = 4  # hipLaunchAttributeClusterDimension
+
+
+@functools.cache
+def _hip():
+    """The HIP runtime this process already runs (torch's: its streams and device memory are what a launch names)."""
+    from atom.model_ops.engram.host_memory import _mapped_libraries
+
+    paths = _mapped_libraries("libamdhip64.so")
+    if not paths:
+        raise MonoUnsupported("prebuilt objects: no HIP runtime in this process")
+    hip = ctypes.CDLL(paths[0])  # (a handle of its own: the signatures below stay here)
+    vp, u = ctypes.c_void_p, ctypes.c_uint
+    vpp = ctypes.POINTER(vp)
+    hip.hipModuleLoadData.argtypes = [vpp, ctypes.c_char_p]
+    hip.hipModuleGetFunction.argtypes = [vpp, vp, ctypes.c_char_p]
+    hip.hipModuleLaunchKernel.argtypes = [vp, *[u] * 7, vp, vpp, vpp]
+    hip.hipDrvLaunchKernelEx.argtypes = [ctypes.POINTER(_LaunchConfig), vp, vpp, vpp]
+    hip.hipGetErrorName.restype = ctypes.c_char_p
+    return hip
+
+
+def _checked(hip, status: int, what: str) -> None:
+    if status:
+        name = (hip.hipGetErrorName(status) or b"?").decode()
+        raise RuntimeError(f"{what}: {name} ({status})")
+
+
+class Launcher:
+    """A code object loaded on the current device, launched with ``launch`` (the entry's block: ``symbol``, ``grid``, ``block``,
+    ``smem_dynamic``, ``params``, and ``cluster`` for a kernel of block clusters). Called with the kernel's arguments in
+    order, then the stream (a ``torch.cuda.Stream``, a raw handle, or None: the default stream). The module stays loaded for
+    the process's life: an unload inside a graph capture would abort the capture."""
+
+    def __init__(self, elf: bytes, launch: dict) -> None:
+        self._hip, self._elf = _hip(), elf
+        self.symbol = launch["symbol"]
+        module, self._function = ctypes.c_void_p(), ctypes.c_void_p()
+        _checked(
+            self._hip,
+            self._hip.hipModuleLoadData(ctypes.byref(module), elf),
+            "hipModuleLoadData",
+        )
+        _checked(
+            self._hip,
+            self._hip.hipModuleGetFunction(
+                ctypes.byref(self._function), module, self.symbol.encode()
+            ),
+            f"hipModuleGetFunction({self.symbol})",
+        )
+        self._shape = (*launch["grid"], *launch["block"], launch["smem_dynamic"])
+        self._attr = None
+        if launch.get("cluster"):
+            self._attr = _LaunchAttribute(_ATTR_CLUSTER, 0, tuple(launch["cluster"]))
+        self._codes = [_PARAM[p] for p in launch["params"]]
+        self._pack = struct.Struct("@" + "".join(self._codes)).pack_into
+        self._tls = threading.local()  # (a launch's storage, one a thread: no lock)
+
+    def _storage(self):
+        """``(arguments, pointers to each, launch config)`` of this thread's launches, reused: HIP reads them before a
+        launch returns."""
+        fmt = ["@" + "".join(self._codes[: i + 1]) for i in range(len(self._codes))]
+        buf = ctypes.create_string_buffer(struct.calcsize(fmt[-1]))
+        base = ctypes.addressof(buf)
+        # (each argument naturally aligned, as the struct packs it)
+        pointers = (ctypes.c_void_p * len(fmt))(
+            *[
+                base + struct.calcsize(f) - struct.calcsize(c)
+                for f, c in zip(fmt, self._codes)
+            ]
+        )
+        config = None
+        if self._attr is not None:
+            s = self._shape
+            config = _LaunchConfig(
+                s[:3], s[3:6], s[6], None, ctypes.pointer(self._attr), 1
+            )
+        self._tls.storage = buf, pointers, config
+        return self._tls.storage
+
+    def __call__(self, *args) -> None:
+        *values, stream = args
+        buf, pointers, config = getattr(self._tls, "storage", None) or self._storage()
+        self._pack(buf, 0, *values)
+        stream = getattr(stream, "cuda_stream", stream)
+        if config is None:
+            status = self._hip.hipModuleLaunchKernel(
+                self._function, *self._shape, stream, pointers, None
+            )
+        else:
+            config.stream = stream
+            status = self._hip.hipDrvLaunchKernelEx(
+                config, self._function, pointers, None
+            )
+        if status:
+            _checked(self._hip, status, f"launch of {self.symbol}")
 
 
 def spec_digest(build_key: dict) -> str:
@@ -74,7 +193,7 @@ def spec_digest(build_key: dict) -> str:
 
 class Manifest:
     """The prebuilt directory: ``data`` is ``index.json``, ``objects`` the entries (each an object's ``.json``, with its
-    ``file`` the ``.o`` beside it)."""
+    ``file`` the ``.co`` beside it)."""
 
     def __init__(self, directory: str, data: dict, objects: list) -> None:
         self.dir, self.data = directory, data
@@ -142,26 +261,25 @@ class Manifest:
             )
 
     def code_object(self, entry: dict) -> bytes:
-        """The device code object (an ELF) ``entry``'s host object embeds byte for byte: what the runtime is asked
-        about the kernel before it runs. Found by its size and md5 in the ``.json``."""
-        name, size = entry.get("name"), entry.get("elf_bytes")
-        path = os.path.join(self.object_dir(), entry.get("file") or "")
+        """The device code object (an ELF): what the runtime loads, and what it is asked about the kernel before it runs.
+        Its size and sha256 are the ``.json``'s."""
+        name, file = entry.get("name"), entry.get("file") or ""
         try:
-            with open(path, "rb") as f:
-                data = f.read()
+            with open(os.path.join(self.object_dir(), file), "rb") as f:
+                elf = f.read()
         except OSError as ex:
             raise MonoUnsupported(f"prebuilt object {name}: {ex}") from ex
-        at = data.find(b"\x7fELF") if isinstance(size, int) else -1
-        while at >= 0:
-            elf = data[at : at + size]
-            if hashlib.md5(elf).hexdigest() == entry.get("elf_md5"):
-                return elf
-            at = data.find(b"\x7fELF", at + 1)
-        raise MonoUnsupported(
-            f"prebuilt object {name}: no device code object with its .json's elf_bytes / elf_md5"
-        )
+        if len(elf) != entry.get("co_bytes"):
+            raise MonoUnsupported(
+                f"prebuilt object {name}: size differs from its .json ({file})"
+            )
+        if hashlib.sha256(elf).hexdigest() != entry.get("co_sha256"):
+            raise MonoUnsupported(
+                f"prebuilt object {name}: sha256 differs from its .json ({file})"
+            )
+        return elf
 
-    def load(self, entry: dict):
+    def load(self, entry: dict) -> Launcher:
         name = entry.get("name")
         tp = (entry.get("abi") or {}).get("tp")
         if (
@@ -170,22 +288,11 @@ class Manifest:
             raise MonoUnsupported(
                 f"prebuilt object {name}: abi block for TP {tp} is not in {INDEX}"
             )
-        path = os.path.join(self.object_dir(), entry.get("file") or "")
-        if not os.path.isfile(path):
-            raise MonoUnsupported(f"prebuilt object {name}: {path} is missing")
-        if os.path.getsize(path) != entry.get("o_bytes"):
-            raise MonoUnsupported(
-                f"prebuilt object {name}: size differs from its .json ({os.path.basename(path)})"
-            )
-        if _digest(path, "sha256") != entry.get("o_sha256"):
-            raise MonoUnsupported(
-                f"prebuilt object {name}: sha256 differs from its .json ({os.path.basename(path)})"
-            )
+        elf = self.code_object(entry)
         try:
-            import flydsl.compiler as flyc
-
-            return flyc.load_module(path)
-        except Exception as ex:  # no FlyDSL / object schema / host triple / device load
+            return Launcher(elf, entry["launch"])
+        # no HIP runtime, one without cluster launches, or the device refuses the code object
+        except (MonoUnsupported, AttributeError, RuntimeError, OSError) as ex:
             raise MonoUnsupported(
                 f"prebuilt object {name}: load failed: {type(ex).__name__}: {ex}"
             ) from ex
@@ -195,14 +302,27 @@ _CACHE: dict = {}
 
 
 def _check_target(path: str, data: dict) -> None:
-    """The objects are gfx1250's and name the FlyDSL that built them. That version is a record: an object links HIP and
-    libc only, and ``flyc.load_module`` refuses one whose object schema is not the running FlyDSL's (``Manifest.load``).
-    """
-    if not (data.get("toolchain") or {}).get("flydsl_version"):
-        raise MonoUnsupported(f"prebuilt objects: {path}: no flydsl_version")
     target = (data.get("target") or {}).get("arch")
     if target != "gfx1250":
         raise MonoUnsupported(f"prebuilt objects: {path}: built for {target}")
+
+
+def _launch_ok(launch) -> bool:
+    """Whether an entry's ``launch`` block says everything a ``Launcher`` reads."""
+
+    def dims(v):
+        return isinstance(v, list) and len(v) == 3 and all(type(x) is int for x in v)
+
+    return (
+        isinstance(launch, dict)
+        and isinstance(launch.get("symbol"), str)
+        and dims(launch.get("grid"))
+        and dims(launch.get("block"))
+        and (launch.get("cluster") is None or dims(launch["cluster"]))
+        and type(launch.get("smem_dynamic")) is int
+        and isinstance(launch.get("params"), list)
+        and all(p in _PARAM for p in launch["params"])
+    )
 
 
 def _read_json(path: str):
@@ -213,8 +333,8 @@ def _read_json(path: str):
         raise MonoUnsupported(f"prebuilt objects: no usable {path}: {ex}") from ex
 
 
-def _check_entry(directory: str, stem: str, ent: dict, index: dict) -> None:
-    """One object's metadata against its file name and the index."""
+def _check_entry(directory: str, stem: str, ent: dict) -> None:
+    """One object's metadata against its file name."""
     where = f"{stem}.json"
     if (
         not isinstance(ent, dict)
@@ -229,30 +349,25 @@ def _check_entry(directory: str, stem: str, ent: dict, index: dict) -> None:
         not isinstance(name, str)
         or not isinstance(bk, dict)
         or stem != f"{name}_{spec_digest(bk)}"
-        or ent.get("file") != stem + ".o"
+        or ent.get("file") != stem + ".co"
     ):
         raise MonoUnsupported(
             f"prebuilt objects: {where}: name / build key / file do not give the file name "
             f"(<name>_<{DIGEST_LEN} hex of the build key>)"
         )
-    if not ent.get("o_sha256") or not isinstance(ent.get("o_bytes"), int):
-        raise MonoUnsupported(f"prebuilt objects: {where}: no o_sha256 / o_bytes")
+    if not ent.get("co_sha256") or not isinstance(ent.get("co_bytes"), int):
+        raise MonoUnsupported(f"prebuilt objects: {where}: no co_sha256 / co_bytes")
     _check_target(where, ent)
-    if (ent["toolchain"]["flydsl_version"], ent["target"]["arch"]) != (
-        index["toolchain"]["flydsl_version"],
-        index["target"]["arch"],
-    ):
-        raise MonoUnsupported(
-            f"prebuilt objects: {where} and {INDEX} disagree on toolchain / target"
-        )
+    if not _launch_ok(ent.get("launch")):
+        raise MonoUnsupported(f"prebuilt objects: {where}: no usable launch block")
     if not isinstance((ent.get("abi") or {}).get("tp"), int):
         raise MonoUnsupported(f"prebuilt objects: {where}: no abi reference (abi.tp)")
     try:
-        size = os.stat(os.path.join(directory, stem + ".o")).st_size
+        size = os.stat(os.path.join(directory, stem + ".co")).st_size
     except OSError as ex:
-        raise MonoUnsupported(f"prebuilt objects: {stem}.o: {ex}") from ex
-    if size != ent["o_bytes"]:
-        raise MonoUnsupported(f"prebuilt objects: {stem}.o: size differs from {where}")
+        raise MonoUnsupported(f"prebuilt objects: {stem}.co: {ex}") from ex
+    if size != ent["co_bytes"]:
+        raise MonoUnsupported(f"prebuilt objects: {stem}.co: size differs from {where}")
 
 
 def load_manifest(directory: str) -> Manifest:
@@ -276,12 +391,12 @@ def load_manifest(directory: str) -> Manifest:
         stem, ext = os.path.splitext(fn)
         if ext == ".json" and fn != INDEX:
             jsons.add(stem)
-        elif ext == ".o":
+        elif ext == ".co":
             objs.add(stem)
     odd = sorted((jsons ^ objs) | {s for s in jsons | objs if not _STEM.match(s)})
     if odd:
         raise MonoUnsupported(
-            f"prebuilt objects: {len(odd)} object(s) without their .o / .json pair or with a bad name, e.g. {odd[0]}"
+            f"prebuilt objects: {len(odd)} object(s) without their .co / .json pair or with a bad name, e.g. {odd[0]}"
         )
     if len(jsons) != index.get("count"):
         raise MonoUnsupported(
@@ -290,7 +405,7 @@ def load_manifest(directory: str) -> Manifest:
     objects = []
     for stem in sorted(jsons):
         ent = _read_json(os.path.join(directory, stem + ".json"))
-        _check_entry(directory, stem, ent, index)
+        _check_entry(directory, stem, ent)
         objects.append(ent)
     _CACHE[directory] = man = Manifest(directory, index, objects)
     return man
