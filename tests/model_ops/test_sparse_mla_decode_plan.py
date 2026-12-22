@@ -46,6 +46,7 @@ BUILD = {
     "_make_decode_head_split",
     "_bind_decode_head_split",
     "_sparse_mtp_work_buffer_sizes",
+    "_sparse_mtp_num_heads",
 }
 DECODE = {
     "_forward_decode",
@@ -366,6 +367,25 @@ def test_empty_partials_are_masked_by_the_dcp_merge(runtime):
     assert torch.isneginf(masked_lse[empty]).all()
     torch.testing.assert_close(masked_lse[~empty], lse[~empty])
     assert (lse[empty] == 12345).all()  # The raw kernel partial stays undefined.
+
+
+@pytest.mark.parametrize("rebuild", [True, False])
+def test_sparse_mtp_buffers_and_plan_take_one_head_count(runtime, rebuild):
+    """The sparse MTP verify buffers are sized for the heads its plan takes:
+    both read `_sparse_mtp_num_heads`."""
+    builder, _, _ = setup(runtime, 16, 8)
+    builder.sparse_dcp_metadata_rebuild = rebuild
+    expected = 64 if rebuild else 16
+    assert builder._sparse_mtp_num_heads() == expected
+    sized, sizes = [], runtime["get_mla_metadata_info_v1"]
+    runtime["get_mla_metadata_info_v1"] = lambda *a, **kw: (
+        sized.append(a[2]) or sizes(*a, **kw)
+    )
+    builder._sparse_mtp_num_heads = lambda: 32
+    builder._sparse_mtp_work_buffer_sizes(8)
+    runtime["calls"].clear()
+    builder._set_mla_persistent_worker_buffers_sparse_mtp(16)
+    assert sized == [32] and [call[0] for call in runtime["calls"]] == [32]
 
 
 @pytest.mark.parametrize("max_q", [1, 8])

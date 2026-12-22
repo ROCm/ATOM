@@ -1229,22 +1229,25 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             plans += [sizes(query_length) for query_length in range(1, max_q_len)]
         return _widest_work_buffers(*plans)
 
+    def _sparse_mtp_num_heads(self) -> int:
+        """The heads a sparse MTP verify plan covers, for both its buffers
+        (`_sparse_mtp_work_buffer_sizes`) and its plan
+        (`_set_mla_persistent_worker_buffers_sparse_mtp`). Same widening as
+        sparse prefill: the DCP rebuild regenerates the plan for the gathered
+        query width, not for a single rank's heads."""
+        if self.sparse_dcp_metadata_rebuild:
+            return self.persistent_num_heads
+        return self.padded_num_attention_heads
+
     def _sparse_mtp_work_buffer_sizes(self, max_seqlen_qo: int):
         """The sparse_mtp_* work buffers: MTP verify plans each token of up to
         max_bs requests as a q_len=1 row, its template possibly head-split."""
         rows = self.max_bs * max_seqlen_qo
-        # Same widening as sparse prefill: the DCP rebuild regenerates these
-        # for the gathered query width, not for a single rank's heads.
-        heads = (
-            self.persistent_num_heads
-            if self.sparse_dcp_metadata_rebuild
-            else self.padded_num_attention_heads
-        )
         return _widest_work_buffers(
             get_mla_metadata_info_v1(
                 rows,
                 1,  # max_seqlen_qo=1 for per-token
-                heads,
+                self._sparse_mtp_num_heads(),
                 self.dtype_q,
                 self.dtype_kv,
                 is_sparse=True,
@@ -1366,11 +1369,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         their own persistent metadata (max_seqlen_qo=2) intact.
         """
         var = self.model_runner.forward_vars
-        heads = (
-            self.persistent_num_heads
-            if self.sparse_dcp_metadata_rebuild
-            else self.padded_num_attention_heads
-        )
+        heads = self._sparse_mtp_num_heads()
         plan = self._sparse_dcp_decode_plan(
             num_tokens, heads, var["sparse_mtp_work_indptr"], graph_tokens
         )
