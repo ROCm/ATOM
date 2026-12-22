@@ -13,8 +13,8 @@ RDMA. The recipes follow LMSYS MILES RL (GRPO 32×8, global batch 256, no KL).
 | `grpo-dsv4-flash-3node` | DeepSeek-V4-Flash | Megatron TP=4, PP=4, EP=4, hosts 1–2 | vLLM FP8 (per block), TP=8, host 3 | 3×8 | long run |
 
 Each smoke runs 5 full-size steps of its long-run config, with validation and
-checkpointing off. The two Qwen3-30B-A3B configs are identical except for the rollout
-engine and R3 routing replay, which ATOM does not support.
+checkpointing off. The two Qwen3-30B-A3B configs differ in the rollout engine and R3
+routing replay, which is off in the ATOM example.
 
 ## Results
 
@@ -73,4 +73,50 @@ build their own, from the ATOM repository root:
 docker build -f atomrl/examples/GRPO/docker/Dockerfile --target trainer -t qwen3-30b-a3b:trainer .
 docker build -f atomrl/examples/GRPO/docker/Dockerfile --target rollout -t qwen3-30b-a3b:rollout .
 docker build -f atomrl/examples/GRPO/docker/Dockerfile.dsv4 --target trainer -t dsv4-flash:trainer .
+```
+
+## DeepSeek-V4-Flash FP8, colocated
+
+FP8 training and ATOM FP8 rollout on the same 4×8 MI355X GPUs: GRPO with 64 prompts × 8,
+with R3 routing replay off. The rollout loads the FP8 checkpoint as is; after each step the
+trainer quantizes its weights into the checkpoint's FP8 layout and sends them over CUDA IPC.
+
+**Validation scope:** Only short functional runs have been completed. The latest
+four-node checks were two independent one-step GRPO runs with global batch sizes
+of 16 and 32. They did not test sustained training at the default batch size of
+512, long-run stability or reward convergence.
+
+| Config | Rollout | Image |
+|---|---|---|
+| `configs/grpo_dsv4_fp8_atom_colocate.yaml` | ATOM FP8, TP=8 per node | `atomrl-dsv4:fp8-atom` |
+
+Build the image from the root of a clean ATOM checkout. The ATOM workers must support
+`checkpoint_format_weight_update`, which the trainer checks at startup. Turning R3 on
+(`moe.r3.enabled=true`) also needs `return_routed_experts`, which ATOM does not report yet.
+
+```bash
+docker build -f atomrl/examples/GRPO/docker/Dockerfile.dsv4-fp8-atom \
+  --build-arg ATOM_COMMIT=$(git rev-parse HEAD) -t atomrl-dsv4:fp8-atom .
+```
+
+The config trains on DAPO-Math-17k and validates on AIME-2024 as published, read from the
+raw downloads of [Models and Data](../docs/03-data.md#31-download) (`$DATA_ROOT/raw`), not
+the filtered copies. It was validated with DAPO-Math-17k at revision
+`65877096c24ffa7abc4e4fa5edb95cf3413a5674` and AIME-2024 at
+`aa49075e24ad594b79fdf0bdcefa735c2181be67`.
+
+`dsv4/validate_weight_sync.py` checks the weight sync alone, with no training step: it
+checks the rollout weights before and after two syncs of unchanged trainer weights.
+FP8 codes and scales can change together on the first sync only if their
+dequantized values match. The second sync, after sleep, must reproduce the first
+sync's bytes. Keep the image's `PYTORCH_ALLOC_CONF=expandable_segments:False` when
+starting Ray on every node: expandable segments require `pidfd_getfd` for GPU IPC.
+
+With the four nodes in one Ray cluster and `DATA_ROOT` set on each node, run the check
+and a one-step smoke test from the `atomrl` directory on the Ray head:
+
+```bash
+config=examples/GRPO/configs/grpo_dsv4_fp8_atom_colocate.yaml
+python3 examples/GRPO/dsv4/validate_weight_sync.py --config "$config" &&
+  python3 -m atomrl.trainer.main --config "$config" num_training_steps=1
 ```

@@ -35,6 +35,11 @@ from atomrl.engine.training.bridges.gpt import GPTDims
 # Odd layers 3,5,...,41: ratio=128 (HCA -- compressor only, no indexer)
 DSV4_FLASH_COMPRESS_RATIOS: list[int] = [0, 0] + [4, 128] * 20 + [0]  # 43 values
 
+# The DSV4 FP8 checkpoint stores each quantized ``<name>.weight`` with a
+# ``<name>.scale`` holding one scale per 128x128 block.
+FP8_BLOCK_SIZE = 128
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
 
 def is_dsv4(hf: dict) -> bool:
     """True when ``config.json`` is a DeepSeek-V4 family (MLA + hyper-connections).
@@ -80,6 +85,7 @@ def _normalize_hf_keys(hf: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         head.weight          -> lm_head.weight
         norm.weight          -> model.norm.weight
         hc_head_*            -> model.hc_head_*
+        mtp.{K}.*            -> model.mtp.{K}.* (block renamed like a layer)
 
     If keys already use the deepseek-ai format (model.layers.*), returns as-is.
     """
@@ -97,7 +103,7 @@ def _normalize_hf_keys(hf: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
             new_key = "model.norm.weight"
         elif key.startswith("hc_head_"):
             new_key = f"model.{key}"
-        elif key.startswith("layers."):
+        elif key.startswith(("layers.", "mtp.")):
             new_key = "model." + key
             # attn -> self_attn (but NOT attn_norm or attn_sink inside self_attn)
             new_key = re.sub(r"\.attn\.", ".self_attn.", new_key)
@@ -133,6 +139,80 @@ def _normalize_hf_keys(hf: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
             )
         mapped[new_key] = tensor
     return mapped
+
+
+def _is_fp8(tensor) -> bool:
+    return getattr(tensor, "dtype", None) in _FP8_DTYPES
+
+
+def _fp8_scale_blocks(weight: torch.Tensor) -> tuple[int, ...]:
+    return tuple(-(-size // FP8_BLOCK_SIZE) for size in weight.shape)
+
+
+def dequantize_fp8_block_weight(
+    weight: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """BF16 ``weight * scale`` with one scale per 128x128 block.
+
+    Exact for power-of-two scales: an E4M3 value times 2^k fits in BF16.
+    """
+    rows, cols = weight.shape
+    expanded = (
+        scale.to(torch.float32)
+        .repeat_interleave(FP8_BLOCK_SIZE, dim=0)[:rows]
+        .repeat_interleave(FP8_BLOCK_SIZE, dim=1)[:, :cols]
+    )
+    return (weight.to(torch.float32) * expanded).to(torch.bfloat16)
+
+
+class _DequantizedFP8State(Mapping[str, torch.Tensor]):
+    """``hf`` with every FP8 ``.weight`` dequantized by its ``.scale`` when read.
+
+    The ``.scale`` entries are consumed and not visible. Dequantizing on read
+    touches only the tensors this rank loads; the pairing is checked up front.
+    """
+
+    def __init__(self, hf: Mapping[str, torch.Tensor]):
+        self._hf = hf
+        self._scales: set[str] = set()
+        for key, tensor in hf.items():
+            if not _is_fp8(tensor):
+                continue
+            if not key.endswith(".weight") or tensor.ndim != 2:
+                raise ValueError(
+                    f"FP8 tensor {key} with shape {tuple(tensor.shape)} is not "
+                    "a 2-D .weight"
+                )
+            scale_key = key.removesuffix(".weight") + ".scale"
+            scale = hf.get(scale_key)
+            if scale is None:
+                raise ValueError(f"FP8 weight {key} has no {scale_key}")
+            if tuple(scale.shape) != _fp8_scale_blocks(tensor):
+                raise ValueError(
+                    f"{scale_key} has shape {tuple(scale.shape)}; weight "
+                    f"{tuple(tensor.shape)} needs one scale per "
+                    f"{FP8_BLOCK_SIZE}x{FP8_BLOCK_SIZE} block"
+                )
+            self._scales.add(scale_key)
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        if key in self._scales:
+            raise KeyError(key)
+        tensor = self._hf[key]
+        if not _is_fp8(tensor):
+            return tensor
+        return dequantize_fp8_block_weight(
+            tensor, self._hf[key.removesuffix(".weight") + ".scale"]
+        )
+
+    def __contains__(self, key) -> bool:
+        return key in self._hf and key not in self._scales
+
+    def __iter__(self):
+        return (key for key in self._hf if key not in self._scales)
+
+    def __len__(self) -> int:
+        return len(self._hf) - len(self._scales)
 
 
 def _expert_bias_or_zeros(
@@ -195,6 +275,187 @@ def denormalize_redhat_key(key: str) -> str:
     return key
 
 
+def _layer_to_megatron(
+    m: dict[str, torch.Tensor],
+    hf: Mapping[str, torch.Tensor],
+    hp: str,
+    mp: str,
+    d: DSV4Dims,
+    *,
+    compress_ratio: int,
+    hash_routed: bool,
+    expert_range: range,
+) -> None:
+    """Map one DSV4 block from HF prefix ``hp`` to Megatron prefix ``mp`` into ``m``."""
+    # -- input layernorm --
+    m[mp + "input_layernorm.weight"] = hf[hp + "input_layernorm.weight"]
+
+    # -- MLA attention projections (no fused QKV) --
+    m[mp + "self_attention.wq_a.weight"] = hf[hp + "self_attn.wq_a.weight"]
+    q_norm_w = hf[hp + "self_attn.q_norm.weight"]
+    m[mp + "self_attention.q_norm.weight"] = q_norm_w
+    m[mp + "self_attention.q_norm._norm.weight"] = q_norm_w
+    m[mp + "self_attention.wq_b.weight"] = hf[hp + "self_attn.wq_b.weight"]
+    m[mp + "self_attention.wkv.weight"] = hf[hp + "self_attn.wkv.weight"]
+    kv_norm_w = hf[hp + "self_attn.kv_norm.weight"]
+    m[mp + "self_attention.kv_norm.weight"] = kv_norm_w
+    m[mp + "self_attention.kv_norm._norm.weight"] = kv_norm_w
+    m[mp + "self_attention.wo_a.weight"] = hf[hp + "self_attn.wo_a.weight"]
+    m[mp + "self_attention.wo_b.weight"] = hf[hp + "self_attn.wo_b.weight"]
+
+    # -- attn_sink (FP32, TP-sharded dim0) --
+    sink_key = hp + "self_attn.attn_sink"
+    if sink_key in hf:
+        m[mp + "self_attention.attn_sink"] = hf[sink_key].float()
+
+    # -- pre-MLP layernorm --
+    m[mp + "pre_mlp_layernorm.weight"] = hf[hp + "post_attention_layernorm.weight"]
+
+    # -- Hyper-Connection per-layer params (FP32, duplicated) --
+    for hc_suffix in (
+        "hc_attn_fn",
+        "hc_attn_base",
+        "hc_attn_scale",
+        "hc_ffn_fn",
+        "hc_ffn_base",
+        "hc_ffn_scale",
+    ):
+        hf_hc_key = hp + hc_suffix
+        if hf_hc_key in hf:
+            m[mp + hc_suffix] = hf[hf_hc_key].float()
+
+    # -- Compressor params (only for layers with compress_ratio > 0) --
+    if compress_ratio > 0:
+        comp_hf = hp + "self_attn.compressor."
+        comp_mg = mp + "self_attention.compressor."
+        m[comp_mg + "ape"] = hf[comp_hf + "ape"].float()
+        m[comp_mg + "wkv.weight"] = hf[comp_hf + "wkv.weight"]
+        m[comp_mg + "wgate.weight"] = hf[comp_hf + "wgate.weight"]
+        m[comp_mg + "norm.weight"] = hf[comp_hf + "norm.weight"].float()
+
+    # -- Indexer params (only for compress_ratio == 4 layers) --
+    if compress_ratio == 4:
+        # Indexer linear params
+        idx_hf = hp + "self_attn.indexer."
+        idx_mg = mp + "self_attention.indexer."
+        m[idx_mg + "linear_wq_b.weight"] = hf[idx_hf + "wq_b.weight"]
+        m[idx_mg + "linear_weights_proj.weight"] = hf[idx_hf + "weights_proj.weight"]
+
+        # Indexer's own compressor
+        ic_hf = idx_hf + "compressor."
+        ic_mg = idx_mg + "compressor."
+        m[ic_mg + "ape"] = hf[ic_hf + "ape"].float()
+        m[ic_mg + "wkv.weight"] = hf[ic_hf + "wkv.weight"]
+        m[ic_mg + "wgate.weight"] = hf[ic_hf + "wgate.weight"]
+        m[ic_mg + "norm.weight"] = hf[ic_hf + "norm.weight"].float()
+
+    # -- MoE params --
+    if d.num_experts > 0:
+        # Router
+        m[mp + "mlp.router.weight"] = hf[hp + "mlp.gate.weight"]
+
+        # Expert bias (e_score_correction_bias); hash-routed layers route
+        # by tid2eid, and their routers have no expert_bias buffer.
+        if not hash_routed:
+            m[mp + "mlp.router.expert_bias"] = _expert_bias_or_zeros(
+                hf,
+                hp,
+                d.num_experts,
+            )
+
+        # Hash table (tid2eid) -- non-trainable
+        tid2eid_key = hp + "mlp.topk.tid2eid"
+        if tid2eid_key in hf:
+            m[mp + "mlp.router.tid2eid"] = hf[tid2eid_key]
+
+        # Experts — Lumen's GroupedMLP uses per-expert indexed format:
+        #   mlp.experts.linear_fc1.weight{E}  (gate+up fused, [2*moe_ffn, hidden])
+        #   mlp.experts.linear_fc2.weight{E}  (down, [hidden, moe_ffn])
+        for local_e, e in enumerate(expert_range):
+            gate = hf[hp + f"mlp.experts.{e}.gate_proj.weight"]
+            up = hf[hp + f"mlp.experts.{e}.up_proj.weight"]
+            down = hf[hp + f"mlp.experts.{e}.down_proj.weight"]
+            m[mp + f"mlp.experts.linear_fc1.weight{local_e}"] = torch.cat(
+                [gate, up],
+                dim=0,
+            ).contiguous()
+            m[mp + f"mlp.experts.linear_fc2.weight{local_e}"] = down
+
+        # Shared expert
+        if d.shared_expert_ffn > 0:
+            shared_hp = hp + "mlp.shared_experts."
+            if (shared_hp + "gate_proj.weight") in hf:
+                m[mp + "mlp.shared_experts.linear_fc1.weight"] = torch.cat(
+                    [
+                        hf[shared_hp + "gate_proj.weight"],
+                        hf[shared_hp + "up_proj.weight"],
+                    ],
+                    dim=0,
+                ).contiguous()
+                m[mp + "mlp.shared_experts.linear_fc2.weight"] = hf[
+                    shared_hp + "down_proj.weight"
+                ]
+            # Shared expert with separate naming (shared_expert vs shared_experts)
+            shared_hp_alt = hp + "mlp.shared_expert."
+            if (shared_hp_alt + "gate_proj.weight") in hf:
+                m[mp + "mlp.shared_experts.linear_fc1.weight"] = torch.cat(
+                    [
+                        hf[shared_hp_alt + "gate_proj.weight"],
+                        hf[shared_hp_alt + "up_proj.weight"],
+                    ],
+                    dim=0,
+                ).contiguous()
+                m[mp + "mlp.shared_experts.linear_fc2.weight"] = hf[
+                    shared_hp_alt + "down_proj.weight"
+                ]
+    else:
+        # Dense MLP fallback
+        m[mp + "mlp.linear_fc1.weight"] = torch.cat(
+            [hf[hp + "mlp.gate_proj.weight"], hf[hp + "mlp.up_proj.weight"]],
+            dim=0,
+        ).contiguous()
+        m[mp + "mlp.linear_fc2.weight"] = hf[hp + "mlp.down_proj.weight"]
+
+
+# MTP-only modules of ``mtp.0.*``; the block itself maps like a decoder layer.
+_MTP_OWN_PARAMS = (
+    ("enorm.weight", "enorm.weight"),
+    ("hnorm.weight", "hnorm.weight"),
+    ("e_proj.weight", "e_proj.weight"),
+    ("h_proj.weight", "h_proj.weight"),
+    ("norm.weight", "final_layernorm.weight"),
+)
+_MTP_FP32_PARAMS = ("hc_head_fn", "hc_head_base", "hc_head_scale")
+
+
+def _mtp_to_megatron(
+    m: dict[str, torch.Tensor],
+    hf: Mapping[str, torch.Tensor],
+    d: DSV4Dims,
+    expert_range: range,
+) -> None:
+    """Map the checkpoint's ``mtp.0.*`` to Lumen's ``mtp.layers.0.*`` (DeepSeekV4MTPLayer)."""
+    hp = "model.mtp.0."
+    mp = "mtp.layers.0."
+    if hp + "enorm.weight" not in hf:
+        raise KeyError("the model has an MTP layer but the checkpoint has no mtp.0.*")
+    for hf_name, meg_name in _MTP_OWN_PARAMS:
+        m[mp + meg_name] = hf[hp + hf_name]
+    for name in _MTP_FP32_PARAMS:
+        m[mp + "hc_head_params." + name] = hf[hp + name].float()
+    ratios = d.compress_ratios or []
+    _layer_to_megatron(
+        m,
+        hf,
+        hp,
+        mp + "mtp_model_layer.",
+        d,
+        compress_ratio=ratios[d.num_layers] if len(ratios) > d.num_layers else 0,
+        hash_routed=False,
+        expert_range=expert_range,
+    )
+
+
 def hf_to_megatron(
     hf: dict[str, torch.Tensor],
     d: DSV4Dims,
@@ -204,6 +465,7 @@ def hf_to_megatron(
     pp_size: int = 1,
     layers_per_pp_rank: list[int] | None = None,
     use_grouped_mlp: bool = True,  # ignored — kept for API compat
+    mtp: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Return a Megatron GPTModel state_dict from HF DeepSeek-V4-Flash weights.
 
@@ -219,8 +481,14 @@ def hf_to_megatron(
 
     Supports both deepseek-ai (``model.layers.{L}.self_attn.*``) and RedHatAI
     (``layers.{L}.attn.*``) key naming via automatic normalization.
+
+    FP8 checkpoint weights are dequantized with their 128x128 block ``.scale``
+    into the BF16 master weights; an FP8 weight without a matching scale raises.
+
+    ``mtp=True`` (a model built with the MTP layer) also maps ``mtp.0.*`` on the last
+    PP rank; otherwise the checkpoint's MTP tensors are not read.
     """
-    hf = _normalize_hf_keys(hf)
+    hf = _DequantizedFP8State(_normalize_hf_keys(hf))
     m: dict[str, torch.Tensor] = {}
     is_first_pp = pp_rank == 0
     is_last_pp = pp_rank == pp_size - 1
@@ -241,10 +509,10 @@ def hf_to_megatron(
                 m[meg_key] = hf[hf_key].float()
 
     # -- MoE expert setup --
-    is_moe = d.num_experts > 0
-    if is_moe:
+    expert_range = range(0)
+    if d.num_experts > 0:
         num_local = d.num_experts // ep_size
-        expert_offset = ep_rank * num_local
+        expert_range = range(ep_rank * num_local, (ep_rank + 1) * num_local)
 
     layer_offset, num_local_layers = pp_layer_range(
         d,
@@ -255,140 +523,19 @@ def hf_to_megatron(
 
     for local_i in range(num_local_layers):
         global_i = layer_offset + local_i
-        hp = f"model.layers.{global_i}."
-        mp = f"decoder.layers.{local_i}."
-        compress_ratio = d.compress_ratios[global_i] if d.compress_ratios else 0
+        _layer_to_megatron(
+            m,
+            hf,
+            f"model.layers.{global_i}.",
+            f"decoder.layers.{local_i}.",
+            d,
+            compress_ratio=d.compress_ratios[global_i] if d.compress_ratios else 0,
+            hash_routed=global_i < d.n_hash_layers,
+            expert_range=expert_range,
+        )
 
-        # -- input layernorm --
-        m[mp + "input_layernorm.weight"] = hf[hp + "input_layernorm.weight"]
-
-        # -- MLA attention projections (no fused QKV) --
-        m[mp + "self_attention.wq_a.weight"] = hf[hp + "self_attn.wq_a.weight"]
-        q_norm_w = hf[hp + "self_attn.q_norm.weight"]
-        m[mp + "self_attention.q_norm.weight"] = q_norm_w
-        m[mp + "self_attention.q_norm._norm.weight"] = q_norm_w
-        m[mp + "self_attention.wq_b.weight"] = hf[hp + "self_attn.wq_b.weight"]
-        m[mp + "self_attention.wkv.weight"] = hf[hp + "self_attn.wkv.weight"]
-        kv_norm_w = hf[hp + "self_attn.kv_norm.weight"]
-        m[mp + "self_attention.kv_norm.weight"] = kv_norm_w
-        m[mp + "self_attention.kv_norm._norm.weight"] = kv_norm_w
-        m[mp + "self_attention.wo_a.weight"] = hf[hp + "self_attn.wo_a.weight"]
-        m[mp + "self_attention.wo_b.weight"] = hf[hp + "self_attn.wo_b.weight"]
-
-        # -- attn_sink (FP32, TP-sharded dim0) --
-        sink_key = hp + "self_attn.attn_sink"
-        if sink_key in hf:
-            m[mp + "self_attention.attn_sink"] = hf[sink_key].float()
-
-        # -- pre-MLP layernorm --
-        m[mp + "pre_mlp_layernorm.weight"] = hf[hp + "post_attention_layernorm.weight"]
-
-        # -- Hyper-Connection per-layer params (FP32, duplicated) --
-        for hc_suffix in (
-            "hc_attn_fn",
-            "hc_attn_base",
-            "hc_attn_scale",
-            "hc_ffn_fn",
-            "hc_ffn_base",
-            "hc_ffn_scale",
-        ):
-            hf_hc_key = hp + hc_suffix
-            if hf_hc_key in hf:
-                m[mp + hc_suffix] = hf[hf_hc_key].float()
-
-        # -- Compressor params (only for layers with compress_ratio > 0) --
-        if compress_ratio > 0:
-            comp_hf = hp + "self_attn.compressor."
-            comp_mg = mp + "self_attention.compressor."
-            m[comp_mg + "ape"] = hf[comp_hf + "ape"].float()
-            m[comp_mg + "wkv.weight"] = hf[comp_hf + "wkv.weight"]
-            m[comp_mg + "wgate.weight"] = hf[comp_hf + "wgate.weight"]
-            m[comp_mg + "norm.weight"] = hf[comp_hf + "norm.weight"].float()
-
-        # -- Indexer params (only for compress_ratio == 4 layers) --
-        if compress_ratio == 4:
-            # Indexer linear params
-            idx_hf = hp + "self_attn.indexer."
-            idx_mg = mp + "self_attention.indexer."
-            m[idx_mg + "linear_wq_b.weight"] = hf[idx_hf + "wq_b.weight"]
-            m[idx_mg + "linear_weights_proj.weight"] = hf[
-                idx_hf + "weights_proj.weight"
-            ]
-
-            # Indexer's own compressor
-            ic_hf = idx_hf + "compressor."
-            ic_mg = idx_mg + "compressor."
-            m[ic_mg + "ape"] = hf[ic_hf + "ape"].float()
-            m[ic_mg + "wkv.weight"] = hf[ic_hf + "wkv.weight"]
-            m[ic_mg + "wgate.weight"] = hf[ic_hf + "wgate.weight"]
-            m[ic_mg + "norm.weight"] = hf[ic_hf + "norm.weight"].float()
-
-        # -- MoE params --
-        if is_moe:
-            # Router
-            m[mp + "mlp.router.weight"] = hf[hp + "mlp.gate.weight"]
-
-            # Expert bias (e_score_correction_bias)
-            m[mp + "mlp.router.expert_bias"] = _expert_bias_or_zeros(
-                hf,
-                hp,
-                d.num_experts,
-            )
-
-            # Hash table (tid2eid) -- non-trainable
-            tid2eid_key = hp + "mlp.topk.tid2eid"
-            if tid2eid_key in hf:
-                m[mp + "mlp.router.tid2eid"] = hf[tid2eid_key]
-
-            # Experts — Lumen's GroupedMLP uses per-expert indexed format:
-            #   mlp.experts.linear_fc1.weight{E}  (gate+up fused, [2*moe_ffn, hidden])
-            #   mlp.experts.linear_fc2.weight{E}  (down, [hidden, moe_ffn])
-            for local_e, e in enumerate(
-                range(expert_offset, expert_offset + num_local)
-            ):
-                gate = hf[hp + f"mlp.experts.{e}.gate_proj.weight"]
-                up = hf[hp + f"mlp.experts.{e}.up_proj.weight"]
-                down = hf[hp + f"mlp.experts.{e}.down_proj.weight"]
-                m[mp + f"mlp.experts.linear_fc1.weight{local_e}"] = torch.cat(
-                    [gate, up],
-                    dim=0,
-                ).contiguous()
-                m[mp + f"mlp.experts.linear_fc2.weight{local_e}"] = down
-
-            # Shared expert
-            if d.shared_expert_ffn > 0:
-                shared_hp = hp + "mlp.shared_experts."
-                if (shared_hp + "gate_proj.weight") in hf:
-                    m[mp + "mlp.shared_experts.linear_fc1.weight"] = torch.cat(
-                        [
-                            hf[shared_hp + "gate_proj.weight"],
-                            hf[shared_hp + "up_proj.weight"],
-                        ],
-                        dim=0,
-                    ).contiguous()
-                    m[mp + "mlp.shared_experts.linear_fc2.weight"] = hf[
-                        shared_hp + "down_proj.weight"
-                    ]
-                # Shared expert with separate naming (shared_expert vs shared_experts)
-                shared_hp_alt = hp + "mlp.shared_expert."
-                if (shared_hp_alt + "gate_proj.weight") in hf:
-                    m[mp + "mlp.shared_experts.linear_fc1.weight"] = torch.cat(
-                        [
-                            hf[shared_hp_alt + "gate_proj.weight"],
-                            hf[shared_hp_alt + "up_proj.weight"],
-                        ],
-                        dim=0,
-                    ).contiguous()
-                    m[mp + "mlp.shared_experts.linear_fc2.weight"] = hf[
-                        shared_hp_alt + "down_proj.weight"
-                    ]
-        else:
-            # Dense MLP fallback
-            m[mp + "mlp.linear_fc1.weight"] = torch.cat(
-                [hf[hp + "mlp.gate_proj.weight"], hf[hp + "mlp.up_proj.weight"]],
-                dim=0,
-            ).contiguous()
-            m[mp + "mlp.linear_fc2.weight"] = hf[hp + "mlp.down_proj.weight"]
+    if mtp and is_last_pp:
+        _mtp_to_megatron(m, hf, d, expert_range)
 
     return m
 

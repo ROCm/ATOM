@@ -10,7 +10,7 @@ import inspect
 import math
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -205,6 +205,7 @@ def test_dist_checkpoint_save_writes_verification_manifest(
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
 
     engine = megatron_engine.MegatronEngine.__new__(megatron_engine.MegatronEngine)
+    engine.engine_config = {}
     engine.lr_scheduler = None
     engine._dist_sharded_state_dict = lambda is_loading: state
     # The save forces the dp_zero optimizer-state gather onto gloo (RCCL truncates it
@@ -324,38 +325,49 @@ def _grpo_row_loss(tensors, token_lp, *, force, token_ent=None, in_loss_is=None,
 _IN_LOSS_IS = {"rollout_is": "token", "rollout_is_threshold": "1e9"}
 
 
-def test_force_on_policy_ratio_forms_rollout_is_weights_in_the_loss() -> None:
+@pytest.mark.parametrize("verified_zero", [False, True])
+def test_force_on_policy_ratio_forms_rollout_is_weights_in_the_loss(
+    verified_zero,
+) -> None:
     """NeMo-RL's force_on_policy_ratio with IS correction: weights
     exp(train_logp.detach() - rollout_logp) from the training forward equal the
     ones the controller forms from a separate old-log-prob pass."""
+    row = dict(_ON_POLICY_ROW)
+    settings = dict(_IN_LOSS_IS)
+    if verified_zero:
+        # A fully reported rollout can give a token probability one even
+        # when the training forward gives it less. Its IS weight is not one.
+        row["rollout_log_probs"] = row["rollout_log_probs"].clone()
+        row["rollout_log_probs"][0, 4] = 0.0
+        settings["rollout_log_probs_verified"] = True
     old = torch.cat([torch.zeros(1, 2), _TRAIN_LP], dim=1)
     ris, _ = rollout_is_weights(
-        old - _ON_POLICY_ROW["rollout_log_probs"],
-        _ON_POLICY_ROW["response_mask"].float(),
+        old - row["rollout_log_probs"],
+        row["response_mask"].float(),
         **_IN_LOSS_IS,
     )
     two_pass_lp = _TRAIN_LP.clone().requires_grad_(True)
     loss_a, _ = _grpo_row_loss(
-        {**_ON_POLICY_ROW, "old_log_probs": old, "rollout_is_weights": ris},
+        {**row, "old_log_probs": old, "rollout_is_weights": ris},
         two_pass_lp,
         force=False,
     )
     loss_a.backward()
 
     reuse_lp = _TRAIN_LP.clone().requires_grad_(True)
-    loss_b, stats = _grpo_row_loss(
-        _ON_POLICY_ROW, reuse_lp, force=True, in_loss_is=_IN_LOSS_IS
-    )
+    loss_b, stats = _grpo_row_loss(row, reuse_lp, force=True, in_loss_is=settings)
     loss_b.backward()
 
     unweighted, _ = _grpo_row_loss(
-        _ON_POLICY_ROW, _TRAIN_LP.clone().requires_grad_(True), force=True
+        row, _TRAIN_LP.clone().requires_grad_(True), force=True
     )
     assert not torch.allclose(unweighted.detach(), loss_b.detach())
     assert torch.allclose(loss_a.detach(), loss_b.detach(), rtol=1e-6)
     assert torch.allclose(two_pass_lp.grad, reuse_lp.grad, rtol=1e-6)
     assert stats["ris_tok"] == 3.0
     assert stats["ris_sum"] == pytest.approx(float(ris[0, 3:].sum()), rel=1e-6)
+    if verified_zero:
+        assert stats["unrep_sum"] == 0.0
 
 
 def test_in_loss_rollout_is_fills_positions_the_rollout_did_not_report() -> None:
@@ -845,6 +857,9 @@ def test_the_in_actor_reference_forward_is_its_own_stage(monkeypatch) -> None:
             seen.append(self.in_reference)
             return DataProto(tensors={"log_probs": torch.zeros(1, 2)})
 
+        def eval_mode(self):
+            return nullcontext()
+
         @contextmanager
         def reference_weights(self):
             self.in_reference = True
@@ -1102,6 +1117,8 @@ def test_rdma_weight_sync_releases_cuda_cache_before_gather(monkeypatch) -> None
     events = []
 
     class FakeEngine:
+        is_param_offload_enabled = False
+
         @staticmethod
         def get_per_tensor_param():
             assert events == ["synchronize", "empty_cache"]
@@ -1121,6 +1138,8 @@ def test_safetensors_export_can_select_diagnostic_weights(
     monkeypatch, tmp_path
 ) -> None:
     class FakeEngine:
+        is_param_offload_enabled = False
+
         @staticmethod
         def get_per_tensor_param():
             return (
@@ -1153,6 +1172,36 @@ def test_safetensors_export_can_select_diagnostic_weights(
     assert result["num_params"] == 2
 
 
+def test_state_dict_export_offloads_params_once_the_stream_is_consumed() -> None:
+    events = []
+
+    class FakeEngine:
+        is_param_offload_enabled = True
+
+        @staticmethod
+        def get_per_tensor_param():
+            def stream():
+                for name in ("embed.weight", "lm_head.weight"):
+                    events.append(name)
+                    yield name, torch.ones(2)
+
+            return stream(), None
+
+        @staticmethod
+        def to(device, **kwargs):
+            events.append((device, kwargs))
+
+    actor = AtomActorWorker(rank=0, world_size=1, config={})
+    actor._engine = FakeEngine()
+
+    assert set(actor.get_state_dict()) == {"embed.weight", "lm_head.weight"}
+    assert events == [
+        "embed.weight",
+        "lm_head.weight",
+        ("cpu", {"model": True, "optimizer": False, "grad": False}),
+    ]
+
+
 def test_token_log_prob_train_matches_reference_value_and_gradient() -> None:
     torch.manual_seed(7)
     target = torch.tensor([0, 3, 1, 4, 2], dtype=torch.long)
@@ -1177,6 +1226,28 @@ def test_token_log_prob_train_matches_reference_value_and_gradient() -> None:
     (fused * weight).sum().backward()
     (reference * weight).sum().backward()
     torch.testing.assert_close(fused_logits.grad, reference_logits.grad)
+
+
+@pytest.mark.parametrize("chunk_size", [0, 3])
+@pytest.mark.parametrize("want_entropy", [False, True])
+def test_old_log_prob_is_the_updates_bit_for_bit(chunk_size, want_entropy) -> None:
+    # Wide enough that log_softmax and the fused log-prob round differently.
+    torch.manual_seed(11)
+    logits = torch.randn(8, 4096) * 5
+    target = torch.randint(0, 4096, (8,))
+    engine = object.__new__(megatron_engine.MegatronEngine)
+    engine._logprob_chunk_size = chunk_size
+
+    with torch.no_grad():
+        old, entropy = engine._logprob_entropy_nograd(logits, target, want_entropy)
+    update = engine._token_logprob_train(logits.clone().requires_grad_(True), target)
+
+    assert torch.equal(old, update.detach())
+    if want_entropy:
+        log_p = torch.log_softmax(logits, dim=-1)
+        torch.testing.assert_close(entropy, -(log_p.exp() * log_p).sum(-1))
+    else:
+        assert entropy is None
 
 
 def test_pipeline_tokens_are_padded_to_tensor_parallel_alignment() -> None:

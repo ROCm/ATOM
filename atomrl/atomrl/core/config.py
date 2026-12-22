@@ -319,6 +319,9 @@ class MegatronConfig:
     build_optimizer: bool = True
     # Bind each Ray actor to CPUs on the NUMA node local to its assigned GPU.
     numa_affinity: bool = False
+    # megatron and megatron_lumen_dsv4 only, with the distributed optimizer:
+    # offload parameters and gradients to pinned host memory between passes.
+    param_offload: bool = False
     # Optimizer CPU offload: move Adam states (exp_avg/exp_avg_sq) to CPU memory.
     # Frees ~2x model-size GPU memory at the cost of slower optimizer steps.
     optimizer_cpu_offload: bool = False
@@ -336,7 +339,7 @@ class MegatronConfig:
     # PP layer distribution: override uniform layer-per-stage split.
     num_layers_in_first_pipeline_stage: int | None = None
     num_layers_in_last_pipeline_stage: int | None = None
-    # R3 routing replay (MoE only)
+    # Megatron engine field; the trainer's R3 switch is moe.r3.enabled.
     moe_enable_routing_replay: bool = False
 
 
@@ -986,22 +989,13 @@ class QuantizationConfig:
 
 @dataclass
 class R3Config:
-    # Production R3 is vLLM + hard_assignment only. ``assert_supported_r3``
-    # fail-closes ATOM backends and replay_mode=distribution.
+    # Replay the rollout's top-k expert ids in both the old-logprob and update
+    # forwards. Megatron requires this switch. ATOM needs ray_http and workers
+    # with return_routed_experts; both ATOM and vLLM require hard_assignment.
     enabled: bool = False
     record_router_logits: bool = False
     replay_mode: str = "hard_assignment"
-    # Rollout Routing Replay (arXiv 2510.11370): take the top-k expert ids the
-    # ROLLOUT engine actually selected and replay them in the training forward
-    # and backward, instead of re-deriving routing from the trainer's own
-    # hidden states. ``enabled`` above is the older trainer-internal replay
-    # (old-logprob forward -> update), which is a different mechanism.
-    #
-    # This is the only thing that removes train/rollout expert-selection flips
-    # rather than making them less likely: on Qwen3-30B-A3B, 6.4% of
-    # (token, layer) decisions change under a mere bf16->fp32 router recompute,
-    # so only ~4% of tokens route identically through all 48 layers, and forcing
-    # the gate to fp32 on both sides measured as no improvement at all.
+    # FSDP also accepts this switch for the same rollout routing replay.
     rollout_replay: bool = False
     # Print ``r3_verify/*`` (same-weight train vs rollout log-prob mismatch).
     # Off by default; independent of ``enabled``.
@@ -1187,8 +1181,14 @@ class WeightSyncConfig:
     def validate_fp8_quantization_location(
         self,
         rollout_quantization: str | None,
+        rollout_fp8_checkpoint: bool = False,
     ) -> None:
-        """Validate cross-component requirements for an explicit FP8 location."""
+        """Validate cross-component requirements for an explicit FP8 location.
+
+        ``rollout_fp8_checkpoint`` says the rollout model path is a block-FP8
+        checkpoint. Loaded as is (no ``vllm_cfg.quantization``), the rollout takes
+        the trainer's FP8 weights in that checkpoint's layout, over CUDA IPC only.
+        """
         location = self.fp8_quantization_location
         if location is None and not self.fp8_quantize:
             return
@@ -1199,10 +1199,19 @@ class WeightSyncConfig:
                 "weight_sync.backend='rdma' (separated) or 'auto' (colocated "
                 f"CUDA IPC), got {self.backend!r}"
             )
+        if rollout_fp8_checkpoint and not rollout_quantization:
+            if self.backend != "auto":
+                raise ValueError(
+                    "a rollout loading a block-FP8 checkpoint takes FP8 weight "
+                    "sync over colocated CUDA IPC only (weight_sync.backend='auto'), "
+                    f"got {self.backend!r}"
+                )
+            return
         if rollout_quantization != "fp8_per_block":
             raise ValueError(
                 "weight_sync.fp8_quantization_location requires "
-                "policy.generation.vllm_cfg.quantization='fp8_per_block'"
+                "policy.generation.vllm_cfg.quantization='fp8_per_block' or a "
+                "rollout model path that is a block-FP8 checkpoint"
             )
 
 

@@ -167,7 +167,7 @@ def test_validation_uses_configured_miles_sampling(monkeypatch) -> None:
     monkeypatch.setattr(
         math_reward,
         "compute_math_reward",
-        lambda responses, ground_truths: (
+        lambda responses, ground_truths, **_: (
             torch.ones(len(responses)),
             [{"acc": True}] * len(responses),
         ),
@@ -642,6 +642,7 @@ def test_force_on_policy_ratio_moves_rollout_is_into_the_loss() -> None:
         "rollout_is": "token",
         "rollout_is_threshold": "1e9",
         "rollout_is_seq_reduction": "sum",
+        "rollout_log_probs_verified": True,
     }
 
 
@@ -836,7 +837,7 @@ def test_the_prompt_clip_metric_reads_the_rollouts_cap(monkeypatch) -> None:
         max_response_length=4096,
     )
     trainer._critic_worker = None
-    trainer._add_verl_metrics({}, SimpleNamespace(meta={}), {}, [], [])
+    trainer._add_verl_metrics({}, SimpleNamespace(meta={}, ragged={}), {}, [], [])
     assert seen["max_prompt_length"] == 512
 
 
@@ -1460,6 +1461,10 @@ def test_generation_metrics_follow_balanced_rows() -> None:
             "rewards": torch.tensor([0.0, 0.0, 1.0, 1.0]),
         },
         meta={"response_lengths": response_lengths},
+        ragged={
+            "rollout_latency": [0.1, 0.2, 0.9, 0.3],
+            "rollout_num_preempted": [0, 0, 3, 1],
+        },
     )
     trainer._balance_rows_across_workers(batch, 2)
     assert batch.meta["response_lengths"] == [0, 2, 0, 2]
@@ -1474,6 +1479,9 @@ def test_generation_metrics_follow_balanced_rows() -> None:
     assert metrics["prompt_length/mean"] == 4.0
     assert metrics["timing_per_token_ms/gen"] == 250.0
     assert metrics["global_seqlen/max"] == 6.0
+    assert metrics["timing_s/agent_loop/slowest/generate_sequences"] == 0.9
+    assert metrics["timing_s/agent_loop/slowest/num_preempted"] == 3
+    assert metrics["timing_s/agent_loop/slowest/prompt_length"] == 2
     assert batch["response_mask"].sum().item() == 2
 
 

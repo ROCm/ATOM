@@ -61,7 +61,11 @@ from atomrl.insight.api.identity import (
 )
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
-from atomrl.trainer.option_paths import TrainerPath, check_setup
+from atomrl.trainer.option_paths import (
+    TrainerPath,
+    check_setup,
+    lumen_dsv4_fp8_actor,
+)
 from atomrl.utils.metrics import MetricsTracker
 from atomrl.utils.profiler import DistProfiler
 from atomrl.workers import AtomActorWorker, RefPolicyWorker
@@ -414,6 +418,22 @@ def _merge_left_padded(parts: list[torch.Tensor], value: float) -> torch.Tensor:
             t = torch.cat([pad, t], dim=1)
         widened.append(t)
     return torch.cat(widened, dim=0)
+
+
+def _replicas_without(reports: list[list[dict[str, Any]]], feature: str) -> dict:
+    """The replicas with a rank that lacks ATOM capability *feature*, each with
+    why, where ATOM says (``unavailable``). *reports* holds every rank's
+    ``get_worker_capabilities`` reply, by replica."""
+    missing = {}
+    for replica, ranks in enumerate(reports):
+        reasons = {
+            str(rank.get("unavailable", {}).get(feature, "not reported"))
+            for rank in ranks
+            if feature not in rank.get("features", ())
+        }
+        if reasons:
+            missing[replica] = "; ".join(sorted(reasons))
+    return missing
 
 
 def _requests_topk(sampling_params: dict[str, Any]) -> bool:
@@ -1046,7 +1066,7 @@ class RLTrainer:
             engine_kwargs["moe_backend"] = str(vcfg.moe_backend)
         if str(vcfg.linear_backend) not in ("auto", ""):
             engine_kwargs["linear_backend"] = str(vcfg.linear_backend)
-        if bool(getattr(self.config.moe.r3, "enabled", False)):
+        if self._r3_wants_routes:
             # Patched vLLM/MILES captures [seq_len-1, num_layers, top_k]
             # expert ids on the rollout engine. Fail-fast validation happens
             # when assembling each response below.
@@ -1064,9 +1084,6 @@ class RLTrainer:
             quant_cfg = vllm_quantization_config(engine_kwargs["quantization"])
             if quant_cfg is not None:
                 engine_kwargs["quantization_config"] = quant_cfg
-        if self._r3_rollout_replay:
-            # makes the engine attach the selected expert ids to every completion
-            engine_kwargs["enable_return_routed_experts"] = True
         from atomrl.algorithms.score_centering import vllm_engine_kwargs
 
         engine_kwargs.update(vllm_engine_kwargs(self.config.algorithm.score_centering))
@@ -1174,7 +1191,17 @@ class RLTrainer:
         self, model_name: str, vcfg: Any, atom_cfg: Any
     ) -> None:
         """Build colocated ATOM rollout replicas + client on the Ray controller path."""
-        from atomrl.engine.inference.atom_ray_server import ATOMReplicaManager
+        import ray
+
+        from atomrl.engine.inference.atom_ray_server import (
+            DSV4_ATOM_ENGINE_KWARGS,
+            DSV4_ATOM_ENV,
+            DSV4_ATOM_FORMATS,
+            ATOMReplicaManager,
+        )
+        from atomrl.engine.inference.checkpoint_fp8_export import (
+            is_fp8_block_checkpoint,
+        )
         from atomrl.engine.inference.vllm_http_engine import VLLMHttpEngine
 
         seed = self.config.seed if getattr(vcfg, "seed", None) is None else vcfg.seed
@@ -1186,11 +1213,37 @@ class RLTrainer:
         if quant_cfg is None and vllm_quant in {"fp8_per_block", "per_block_fp8"}:
             quant_cfg = {"global_quant_config": "per_block_fp8"}
 
+        weight_sync = self.config.weight_sync
+        fp8_checkpoint = is_fp8_block_checkpoint(model_name)
+        fp8_sync = weight_sync.resolve_fp8_quantize()
+        if fp8_sync and (quant_cfg or not fp8_checkpoint):
+            raise ValueError(
+                "an ATOM rollout takes FP8 weight sync only in the format of the "
+                "block-FP8 checkpoint it loads, which it then does not quantize: "
+                "point policy.model_name at such a checkpoint and leave "
+                "atom_cfg.online_quant_config and vllm_cfg.quantization unset"
+            )
+        if self._lumen_dsv4_fp8_actor and not fp8_sync:
+            raise ValueError(
+                "a Lumen DSV4 FP8 actor with an ATOM rollout needs "
+                "weight_sync.fp8_quantization_location=trainer: ATOM would "
+                "requantize BF16 weights with block scales of amax/448, not the "
+                "power-of-two scales the actor's fake quant rounds with"
+            )
+        weight_sync.validate_fp8_quantization_location(
+            "fp8_per_block" if quant_cfg else None,
+            rollout_fp8_checkpoint=fp8_checkpoint,
+        )
+        atom_tp = int(getattr(atom_cfg, "tensor_parallel_size", 1) or 1)
+        if bool(getattr(vcfg, "use_shm", False)) and (fp8_sync or atom_tp > 1):
+            raise ValueError(
+                "ATOM weight sync over shared memory takes BF16 into a TP=1 replica "
+                "only; set vllm_cfg.use_shm=false"
+            )
+
         engine_kwargs: dict[str, Any] = {
             "model": model_name,
-            "tensor_parallel_size": int(
-                getattr(atom_cfg, "tensor_parallel_size", 1) or 1
-            ),
+            "tensor_parallel_size": atom_tp,
             "data_parallel_size": int(getattr(atom_cfg, "data_parallel_size", 1) or 1),
             "enable_expert_parallel": int(
                 getattr(atom_cfg, "expert_parallel_size", 1) or 1
@@ -1216,10 +1269,37 @@ class RLTrainer:
             engine_kwargs["max_model_len"] = int(max_model_len)
         if quant_cfg:
             engine_kwargs["online_quant_config"] = quant_cfg
+        if self._r3_wants_routes:
+            # ATOM attaches [prompt + response - 1, num_layers, top_k] expert
+            # ids to every completion; checked per replica below.
+            engine_kwargs["enable_return_routed_experts"] = True
 
         extra = getattr(atom_cfg, "engine_kwargs", {}) or {}
         if extra:
             engine_kwargs.update(dict(extra))
+
+        env_vars: dict[str, str] = {}
+        if self._lumen_dsv4_fp8_actor:
+            # The actor's fake quant rounds in these formats, so the rollout
+            # has to run in them.
+            conflicts = {
+                name: engine_kwargs[name]
+                for name, value in DSV4_ATOM_ENGINE_KWARGS.items()
+                if engine_kwargs.get(name, value) != value
+            }
+            conflicts.update(
+                (name, os.environ[name])
+                for name, value in DSV4_ATOM_ENV.items()
+                if os.environ.get(name, value) != value
+            )
+            if conflicts:
+                raise ValueError(
+                    "a Lumen DSV4 FP8 actor rounds the way an ATOM rollout with "
+                    f"{DSV4_ATOM_ENGINE_KWARGS} and {DSV4_ATOM_ENV} does; got "
+                    f"{conflicts} from atom_cfg, atom_cfg.engine_kwargs or the environment"
+                )
+            engine_kwargs.update(DSV4_ATOM_ENGINE_KWARGS)
+            env_vars.update(DSV4_ATOM_ENV)
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
         if colocation_wg is not self._actor_wg:
@@ -1233,8 +1313,39 @@ class RLTrainer:
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
             launch_hook=self.launch_hook,
+            env_vars=env_vars,
         )
         mgr.create()
+
+        if self._lumen_dsv4_fp8_actor:
+            formats = ray.get([s.rollout_formats.remote() for s in mgr.servers])
+            wrong = {r: f for r, f in enumerate(formats) if f != DSV4_ATOM_FORMATS}
+            if wrong:
+                raise RuntimeError(
+                    f"ATOM replicas run in {wrong}, not the {DSV4_ATOM_FORMATS} a Lumen "
+                    "DSV4 FP8 actor's fake quant follows: ATOM has no FP8 KV cache "
+                    "for DeepSeek-V4 on this GPU, or it predates one of these options"
+                )
+
+        needed = []
+        if fp8_sync:
+            needed.append(
+                (
+                    "checkpoint_format_weight_update",
+                    "take FP8 weights in the checkpoint's format",
+                )
+            )
+        if self._r3_wants_routes:
+            needed.append(("return_routed_experts", "return routed experts for R3"))
+        if needed:
+            reports = mgr.collective_rpc("get_worker_capabilities")
+            for feature, what in needed:
+                missing = _replicas_without(reports, feature)
+                if missing:
+                    raise RuntimeError(
+                        f"ATOM replicas cannot {what} (capability {feature}), "
+                        f"by replica: {missing}"
+                    )
         self._ray_rollout_mgr = mgr
         self._ray_vllm_engine = VLLMHttpEngine(
             mgr,
@@ -1272,6 +1383,20 @@ class RLTrainer:
         return bool(getattr(r3, "rollout_replay", False))
 
     @property
+    def _lumen_dsv4_fp8_actor(self) -> bool:
+        return lumen_dsv4_fp8_actor(self.config)
+
+    @property
+    def _r3_wants_routes(self) -> bool:
+        """Whether the rollout must return the expert ids it selected.
+
+        Megatron MILES R3 uses ``enabled`` while the FSDP replay path uses
+        ``rollout_replay``; both consume the same per-completion expert ids.
+        """
+        r3 = getattr(getattr(self.config, "moe", None), "r3", None)
+        return bool(getattr(r3, "enabled", False)) or self._r3_rollout_replay
+
+    @property
     def _r3_print_train_rollout_mismatch(self) -> bool:
         """Whether to print same-weight train vs rollout log-prob mismatch."""
         moe = getattr(self.config, "moe", None)
@@ -1297,7 +1422,12 @@ class RLTrainer:
         ``[batch, seq_len-1, num_layers, top_k]`` and align with the left-padded
         token/log-prob positions.
         """
-        want_lp = bool(self.config.policy.generation.vllm_cfg.calculate_log_probs)
+        # Log-probs are expected only when this request asks for them: the training
+        # rollout's own params do with calculate_log_probs; validation passes params
+        # without "logprobs", and the rollout rightly returns none.
+        want_lp = bool(self.config.policy.generation.vllm_cfg.calculate_log_probs) and (
+            sampling_params is None or sampling_params.get("logprobs") is not None
+        )
         expanded = [
             ids
             for ids in self._ray_rollout_prompt_ids(prompts)
@@ -1324,7 +1454,9 @@ class RLTrainer:
                 )
                 for i, result in zip(room, generated):
                     results[i] = result
-        return self._assemble_ray_rollout(results, want_topk=_requests_topk(sp))
+        return self._assemble_ray_rollout(
+            results, want_lp=want_lp, want_topk=_requests_topk(sp)
+        )
 
     def _max_prompt_length(self) -> int:
         """Prompt tokens kept for the rollout (``policy.max_prompt_length``)."""
@@ -1386,6 +1518,7 @@ class RLTrainer:
     def _assemble_ray_rollout(
         self,
         results: list[dict[str, Any]],
+        want_lp: bool | None = None,
         want_topk: bool = False,
     ) -> tuple[
         torch.Tensor,
@@ -1397,19 +1530,16 @@ class RLTrainer:
         """Left-pad the replicas' token-out results into one block of rows.
 
         Returns ``(sequences, seq_mask, prompt_lengths, rollout_log_probs,
-        ragged)`` in the order of ``results``. ``want_topk``: the request asked
-        vLLM for the sampler top-k head (score centering), so every result must
-        carry it.
+        ragged)`` in the order of ``results``. ``want_lp`` defaults to
+        ``calculate_log_probs``. ``want_topk``: the request asked vLLM for the
+        sampler top-k head (score centering), so every result must carry it.
         """
         vcfg = self.config.policy.generation.vllm_cfg
         pad_id = self._tokenizer.pad_token_id or 0
-        want_lp = bool(vcfg.calculate_log_probs)
-        # Megatron MILES R3 uses ``enabled`` while the FSDP replay path uses
-        # ``rollout_replay``. Both consume the same per-completion expert ids,
-        # so retain the ragged payload for either mode.
-        want_r3 = bool(
-            getattr(self.config.moe.r3, "enabled", False) or self._r3_rollout_replay
-        )
+        if want_lp is None:
+            want_lp = bool(vcfg.calculate_log_probs)
+        want_r3 = self._r3_wants_routes
+        backend = "ATOM" if getattr(self, "_ray_use_atom", False) else "vLLM"
         # Score centering: the sampler head rides as a per-row ragged payload
         # (so DAPO filtering / slicing reindex it with the rows) and is
         # densified to [B, S-1, k] when the training batch is built.
@@ -1423,13 +1553,27 @@ class RLTrainer:
         resp_lps: list[list[float]] = []
         response_routes: list[torch.Tensor] = []
         response_topk: list[tuple[torch.Tensor, torch.Tensor]] = []
+        num_preempted: list[int] = []
+        latency: list[float] = []
         for row, res in enumerate(results):
             p_ids = res["prompt_token_ids"]
             g_ids = res["token_ids"]
             seqs_tok.append(list(p_ids) + list(g_ids))
             plens.append(len(p_ids))
+            if backend == "ATOM":
+                num_preempted.append(int(res.get("num_preempted") or 0))
+                latency.append(float(res.get("latency") or 0.0))
             if want_lp:
-                resp_lps.append(res.get("logprobs") or [0.0] * len(g_ids))
+                lps = res.get("logprobs")
+                if lps is None and not g_ids:
+                    lps = []
+                if lps is None or len(lps) != len(g_ids):
+                    raise RuntimeError(
+                        f"calculate_log_probs is on but the {backend} rollout returned "
+                        f"{'no' if lps is None else len(lps)} log-probs for {len(g_ids)} "
+                        "response tokens"
+                    )
+                resp_lps.append(lps)
             if want_topk:
                 from atomrl.algorithms.score_centering import validate_topk_rows
 
@@ -1452,9 +1596,9 @@ class RLTrainer:
                 raw_routes = res.get("routed_experts")
                 if raw_routes is None:
                     raise RuntimeError(
-                        "moe.r3.enabled=true but vLLM returned no routed_experts. "
-                        "The rollout image must include the MILES vLLM patch and "
-                        "enable_return_routed_experts support."
+                        f"R3 is on but the {backend} rollout returned no "
+                        "routed_experts; it must run with enable_return_routed_experts "
+                        "(vLLM: the MILES patch in the rollout image)."
                     )
                 routes = torch.as_tensor(raw_routes)
                 expected = len(p_ids) + len(g_ids) - 1
@@ -1463,7 +1607,7 @@ class RLTrainer:
                     routes = routes[:expected]
                 if routes.ndim != 3 or routes.shape[0] != expected:
                     raise ValueError(
-                        "vLLM routed_experts shape mismatch: expected "
+                        f"{backend} routed_experts shape mismatch: expected "
                         f"[{expected}, num_layers, top_k], got {tuple(routes.shape)}"
                     )
                 response_routes.append(routes.to(dtype=torch.int16, device="cpu"))
@@ -1509,6 +1653,10 @@ class RLTrainer:
             ragged["rollout_routing"] = response_routes
         if want_topk:
             ragged["rollout_topk"] = response_topk
+        if backend == "ATOM":
+            # Per sample, for the timing_s/agent_loop metrics.
+            ragged["rollout_num_preempted"] = num_preempted
+            ragged["rollout_latency"] = latency
         return sequences, seq_mask, prompt_lengths, rollout_lp, ragged
 
     def _ray_sampling_params(self, want_logprobs: bool) -> dict[str, Any]:
@@ -1671,31 +1819,25 @@ class RLTrainer:
         """Can every actor find an IPC peer sitting on its own GPU?
 
         The sender addresses ``replica rank//TP, tp-rank rank%TP``
-        (``actor_worker.update_weights_ipc_send``), so what matters is whether
-        the rollout side publishes a socket per TP worker:
-
-        * vLLM's ``vLLMColocateWorkerExtension._get_zmq_handle`` keys on
-          ``self.local_rank``, so a TP=N replica exposes N endpoints and any
-          ``replicas * TP == actors`` layout pairs up one-to-one.
-        * ATOM's ``ATOMRayServer._get_zmq_handle`` is hardcoded to ``rank-0``,
-          i.e. one endpoint per replica whatever TP is, so only TP=1 works
-          there. That single-backend limitation used to gate both engines,
-          which silently sent every TP>1 vLLM run down the safetensors path --
-          54.8 GB through /dev/shm per step on the 4-layer DSv4 slice.
+        (``actor_worker.update_weights_ipc_send``), and both rollout sides
+        publish a socket per TP worker: vLLM's
+        ``vLLMColocateWorkerExtension._get_zmq_handle`` keys on
+        ``self.local_rank``, and ATOM's per-GPU sync
+        (``ATOMRayServer._update_weights_per_gpu_ipc_sync``) connects one per
+        TP rank. So any ``replicas * TP == actors`` layout pairs up one-to-one.
         """
         workers = int(self._actor_wg.num_workers)
         replicas = int(getattr(mgr, "num_replicas", 0) or 0)
-        if replicas == workers:
-            return True
         tp = int(getattr(mgr, "tensor_parallel_size", 1) or 1)
-        return bool(getattr(self, "_ray_use_vllm", False)) and replicas * tp == workers
+        return replicas * tp == workers
 
     def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
 
-        The training actors (senders) and colocated vLLM workers (receivers) run
-        concurrently: each actor all-gathers its full BF16 weights and streams
-        them over CUDA IPC to its own replica's socket.
+        The training actors (senders) and colocated rollout workers (receivers)
+        run concurrently: each actor gathers the full weights tensor by tensor and
+        streams them over CUDA IPC to its own replica's socket, as BF16 or, with
+        ``weight_sync.fp8_quantize``, as block-FP8 (``update_weights_ipc_send``).
 
         When the rollout engine cannot expose one IPC endpoint per actor, falls
         back to a safetensors-on-disk path: actors export HF weights, the engine
@@ -1768,14 +1910,12 @@ class RLTrainer:
         if sleeping:
             rollout_engine.wake(tags=["weights"])
         # 2) start receivers + senders concurrently, then join both.
-        # Keyword, and only when it is on: `prequantized_fp8` exists on the vLLM
-        # server, not on ATOMRayServer.update_weights_from_ipc(use_shm, version).
-        # Passing it positionally broke every ATOM rollout (release examples 4, 5
-        # and 9) with "TypeError: too many positional arguments" from inside Ray's
-        # arg validation -- far from the cause. Off is the default, so this keeps
-        # ATOM on its existing two-arg call; on, it is a vLLM-only feature and
-        # weight_sync.validate_fp8_quantization_location already requires a vLLM
-        # fp8_per_block model.
+        # Keyword, and only when it is on: a pinned ATOMRayServer that predates
+        # `prequantized_fp8` takes (use_shm, version) only, and a third
+        # positional argument fails inside Ray's arg validation, far from the
+        # cause. Setup has already checked that the rollout can take FP8
+        # (weight_sync.validate_fp8_quantization_location, and for ATOM its
+        # checkpoint_format_weight_update capability).
         recv_kw = {"prequantized_fp8": True} if fp8_sync else {}
         recv = [
             s.update_weights_from_ipc.remote(use_shm, version, **recv_kw)
@@ -5679,6 +5819,13 @@ class RLTrainer:
         dp_rank_mapping = self._actor_wg.dp_rank_mapping
         if dp_rank_mapping is not None:
             dp_size = len(set(dp_rank_mapping))
+            # An empty shard returns from update_policy before entering the
+            # engine. Its peers would wait for it in the first collective.
+            if 0 < batch.batch_size < dp_size:
+                raise ValueError(
+                    f"Cannot split {batch.batch_size} training rows across "
+                    f"{dp_size} data-parallel ranks without empty shards"
+                )
             unique_chunks = batch.split(dp_size)
             chunk_refs = [ray.put(c) for c in unique_chunks]
             obj_refs = [chunk_refs[dp_rank_mapping[i]] for i in range(n)]
@@ -5696,6 +5843,8 @@ class RLTrainer:
             )
             if not chunks:
                 return {"loss": 0.0}
+            if batch.batch_size and any(c.batch_size == 0 for c in chunks):
+                raise ValueError("Actor dispatch produced an empty training shard")
             if len(chunks) == 1 and n == 1:
                 refs = [self._actor_wg.call_single_async(0, "update_policy", chunks[0])]
             elif len(chunks) == n:
@@ -5722,6 +5871,13 @@ class RLTrainer:
         merged: dict[str, float] = {}
         keys = set().union(*(o.keys() for o in outputs))
         for key in keys:
+            # PP and packed Megatron compute both clip fractions over the
+            # response tokens counted by ppo_kl_tok, not over rows or ranks.
+            if key in ("actor/pg_clipfrac", "actor/pg_clipfrac_lower"):
+                tokens = sum(o["ppo_kl_tok"] for o in outputs if key in o)
+                clipped = sum(o[key] * o["ppo_kl_tok"] for o in outputs if key in o)
+                merged[key] = clipped / tokens if tokens else 0.0
+                continue
             vals = [float(o[key]) for o in outputs if key in o]
             merged[key] = float(sum(vals) / max(1, len(vals)))
         return merged
@@ -5761,6 +5917,37 @@ class RLTrainer:
             "actor/perf/micro_batch_max_reserved_gb": max_reserved / gb,
         }
 
+    @staticmethod
+    def _agent_loop_sample_metrics(batch: DataProto) -> dict[str, float]:
+        """Per-sample agent_loop metrics, from ATOM's per-request stats.
+
+        The slowest sample is the one with the longest latency. Every per-row
+        value comes off ``batch``: the actor update reorders its rows in place,
+        so the step's own length lists no longer line up with them.
+        """
+        latency = batch.ragged.get("rollout_latency")
+        if not latency:
+            return {}
+        preempted = batch.ragged["rollout_num_preempted"]
+        response_lengths = batch.meta["response_lengths"]
+        seq_lengths = batch.tensors["attention_mask"].sum(dim=1).tolist()
+        slowest = max(range(len(latency)), key=latency.__getitem__)
+        prefix = "timing_s/agent_loop"
+        metrics: dict[str, float] = {}
+        for name, values in (
+            ("generate_sequences", latency),
+            ("num_preempted", preempted),
+        ):
+            metrics[f"{prefix}/{name}/max"] = float(max(values))
+            metrics[f"{prefix}/{name}/mean"] = sum(values) / len(values)
+            metrics[f"{prefix}/{name}/min"] = float(min(values))
+            metrics[f"{prefix}/slowest/{name}"] = float(values[slowest])
+        metrics[f"{prefix}/slowest/prompt_length"] = float(
+            seq_lengths[slowest] - response_lengths[slowest]
+        )
+        metrics[f"{prefix}/slowest/response_length"] = float(response_lengths[slowest])
+        return metrics
+
     def _add_verl_metrics(
         self,
         metrics: dict[str, float],
@@ -5776,6 +5963,8 @@ class RLTrainer:
             compute_timing_metrics,
         )
 
+        # The generation metrics view omits ragged per-sample rollout stats.
+        sample_metrics = self._agent_loop_sample_metrics(batch)
         batch = _generation_metrics_batch(batch, response_lengths)
         batch.meta["max_prompt_length"] = self._max_prompt_length()
         batch.meta["max_response_length"] = int(self.config.policy.max_response_length)
@@ -5848,6 +6037,8 @@ class RLTrainer:
         metrics["timing_s/agent_loop/slowest/response_length"] = float(
             max(response_lengths, default=0)
         )
+        # Per-sample values replace the phase totals where the rollout has them.
+        metrics.update(sample_metrics)
 
         for name in ("save_checkpoint", "start_profile", "stop_profile"):
             metrics.setdefault(f"timing_s/{name}", 0.0)
@@ -5972,6 +6163,9 @@ class RLTrainer:
                 "rollout_is": rc.rollout_is,
                 "rollout_is_threshold": rc.rollout_is_threshold,
                 "rollout_is_seq_reduction": rc.rollout_is_seq_reduction,
+                # check_setup requires the Ray token-out path here. Its
+                # assembler checks that every response token has a log-prob.
+                "rollout_log_probs_verified": True,
             }
         return True
 
@@ -6222,6 +6416,11 @@ class RLTrainer:
                     "responses": responses,
                     "ground_truths": ground_truths_expanded,
                     "algo_config": self._to_plain_dict(self.config.algorithm),
+                    # _assemble_ray_rollout checked each completion's count;
+                    # an exact zero on a response token is not missing data.
+                    "rollout_log_probs_verified": (
+                        use_ray_rollout and rollout_lp is not None
+                    ),
                     # verl-aligned packed training forward divides logits by the
                     # sampling temperature (logits.div_(temperature)); pass it so
                     # the worker applies the same convention as old/ref log-probs.

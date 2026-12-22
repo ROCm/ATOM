@@ -25,7 +25,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +40,7 @@ from atomrl.algorithms.loss_functions import (
 )
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName
-from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
+from atomrl.engine.training.base_engine import BaseEngine, BaseEngineCtx, EngineRegistry
 from atomrl.engine.training.bridges.core import load_hf_safetensors, pp_layer_range
 from atomrl.engine.training.bridges.gpt import (
     GPTDims,
@@ -595,20 +595,33 @@ class MegatronEngine(BaseEngine):
         self._step = 0
         self.mode: str | None = None
 
-    # -- offload (Ray path: never offload) --
+    # -- offload --
     @property
     def is_param_offload_enabled(self) -> bool:
-        return False
+        return bool(self.engine_config.get("param_offload", False))
 
     @property
     def is_optimizer_offload_enabled(self) -> bool:
         return bool(self.engine_config.get("optimizer_cpu_offload", False))
 
     def train_mode(self, **kwargs):
-        return nullcontext()
+        """Parameters and gradients on the GPU inside, offloaded on exit with ``param_offload``."""
+        return BaseEngineCtx(self, "train", **kwargs)
 
     def eval_mode(self, **kwargs):
-        return nullcontext()
+        """Parameters on the GPU inside, offloaded on exit with ``param_offload``."""
+        return BaseEngineCtx(self, "eval", **kwargs)
+
+    @contextmanager
+    def _params_on_gpu(self):
+        if not self.is_param_offload_enabled:
+            yield
+            return
+        self.to("cuda", model=True, optimizer=False, grad=False)
+        try:
+            yield
+        finally:
+            self.to("cpu", model=True, optimizer=False, grad=False)
 
     def _validate_r3_runtime_capabilities(self) -> None:
         _validate_dsv4_r3_runtime_capabilities(
@@ -1062,7 +1075,30 @@ class MegatronEngine(BaseEngine):
     def to(
         self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True
     ) -> None:
-        return
+        """Move the DDP parameter and gradient buffers between the GPU and pinned host memory.
+
+        Offloading always takes the gradients too; reloading zeroes them. The
+        optimizer state is not moved: with ``optimizer_cpu_offload`` Megatron's
+        HybridDeviceOptimizer owns its placement. Frozen parameters and module
+        buffers are not in the DDP buffers and stay on the GPU.
+        """
+        super().to(device, model=model, optimizer=optimizer, grad=grad)
+        if not model or self._ddp is None:
+            return
+        buffers = list(self._ddp.buffers) + list(self._ddp.expert_parallel_buffers)
+        if any(buffer.param_data is None for buffer in buffers):
+            raise RuntimeError(
+                "param_offload needs the distributed optimizer, which keeps parameters in DDP buffers"
+            )
+        for buffer in buffers:
+            if device == "cpu":
+                buffer.offload_to_cpu(move_params=True, move_grads=True)
+            else:
+                buffer.reload_from_cpu(move_params=True, move_grads=grad)
+        if torch.cuda.is_available():
+            # Megatron's host copies are non-blocking; finish them before returning the memory.
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
     # ------------------------------------------------------------------
     def _forward_logits(self, ids: torch.Tensor, model=None) -> torch.Tensor:
@@ -1742,18 +1778,22 @@ class MegatronEngine(BaseEngine):
         want_entropy: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """No-grad per-token log-prob (+ optional entropy), chunked over the
-        sequence to bound the ``[chunk, V]`` softmax memory."""
-        cs = (
-            self._logprob_chunk_size
-            if (self._logprob_chunk_size and self._logprob_chunk_size > 0)
-            else logits.shape[0]
-        )
+        sequence to bound the ``[chunk, V]`` softmax memory.
+
+        The log-prob is computed as ``_token_logprob_train`` computes it, so an
+        update on the same weights and logits reproduces it bit for bit."""
+        fused = bool(self._logprob_chunk_size and self._logprob_chunk_size > 0)
+        cs = self._logprob_chunk_size if fused else logits.shape[0]
         cs = max(1, cs)
         lps, ents = [], []
         for s in range(0, logits.shape[0], cs):
             lg = logits[s : s + cs]
-            lsm = torch.log_softmax(lg, dim=-1)
-            lps.append(lsm.gather(-1, targets[s : s + cs].view(-1, 1)).squeeze(-1))
+            tg = targets[s : s + cs]
+            lsm = torch.log_softmax(lg, dim=-1) if want_entropy or not fused else None
+            if fused:
+                lps.append(_FusedTokenLogProb.apply(lg, tg))
+            else:
+                lps.append(lsm.gather(-1, tg.view(-1, 1)).squeeze(-1))
             if want_entropy:
                 ents.append(-(lsm.exp() * lsm).sum(-1))
         lp = torch.cat(lps, dim=0)
@@ -1854,6 +1894,51 @@ class MegatronEngine(BaseEngine):
         if want_ent:
             tensors["entropy"] = ent_out
         return DataProto(tensors=tensors, meta=dict(batch.meta))
+
+    def _pp_schedule_rows(
+        self, attention_mask: torch.Tensor, *, training: bool
+    ) -> tuple[list[tuple[int, int, int]], int]:
+        """Agree on real model calls before any replay or pipeline state changes."""
+        rows = []
+        for r, mask in enumerate(attention_mask):
+            start, length = self._real_block(mask)
+            if length >= 2:
+                rows.append((r, start, length))
+
+        count = len(rows)
+        strict = training or self._r3_enabled
+        invalid = count == 0 or count != len(attention_mask)
+        ep = getattr(self, "_ep_size", 1) > 1
+        if dist.is_initialized() and (strict or ep):
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            if not strict:
+                # TP can span multiple EP groups. All can pad to the same maximum.
+                maximum = torch.tensor(count, device=device)
+                dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
+                return rows, int(maximum.item())
+            failed = torch.tensor(int(invalid), device=device)
+            if ep:
+                from megatron.core import parallel_state as mpu
+
+                # MAX(count, -count) gives both bounds to every EP peer.
+                bounds = torch.tensor([count, -count], device=device)
+                dist.all_reduce(
+                    bounds,
+                    op=dist.ReduceOp.MAX,
+                    group=mpu.get_expert_model_parallel_group(),
+                )
+                failed |= bounds[0] != -bounds[1]
+            # A failed EP group must stop the others too: they share PP/TP
+            # collectives and the final DP gradient reduction.
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            invalid = bool(failed.item())
+        if strict and invalid:
+            operation = "update_policy" if training else "R3 compute_log_probs"
+            raise RuntimeError(
+                f"{operation}: every rank needs nonempty rows of at least two "
+                "tokens and the same microbatch count within each EP group"
+            )
+        return rows, count
 
     def _equalize_chunk_count(
         self, chunks: list[tuple[int, int]]
@@ -2047,16 +2132,25 @@ class MegatronEngine(BaseEngine):
 
         B = seqs.shape[0]
         is_last_pp = mpu.is_pipeline_last_stage()
+        rows, num_microbatches = self._pp_schedule_rows(am, training=False)
+        lp_out = torch.zeros(B, max(S - 1, 0), dtype=torch.float32)
+        ent_out = torch.zeros_like(lp_out) if want_ent else None
+        tensors = {"log_probs": lp_out, "input_ids": batch["input_ids"]}
+        if want_ent:
+            tensors["entropy"] = ent_out
+        if num_microbatches == 0:
+            return DataProto(tensors=tensors, meta=dict(batch.meta))
         r3_routes = self._r3_routes(batch)
 
         micro_batches = []
-        for r in range(B):
-            start, L = self._real_block(am[r])
-            if L < 2:
-                micro_batches.append((r, start, 0, None))
-                continue
+        for r, start, L in rows:
             ids = seqs[r, start : start + L].to("cuda")
             micro_batches.append((r, start, L, ids))
+        # Only non-replay evaluation can pad. Run the model even for padding
+        # so that these ranks participate in every expert dispatch.
+        if num_microbatches > len(rows):
+            pad_ids = seqs.new_zeros(2).to("cuda")
+            micro_batches += [(-1, 0, 2, pad_ids)] * (num_microbatches - len(rows))
 
         results = []
 
@@ -2069,9 +2163,8 @@ class MegatronEngine(BaseEngine):
             want_ent_local,
             output_tensor,
         ):
-            if L < 2:
-                results.append((row_idx, start, L, None, None))
-                return torch.tensor(0.0, device="cuda"), {}
+            if row_idx < 0:
+                return output_tensor.new_zeros((), dtype=torch.float32), {}
             logits = (
                 _flatten_pipeline_logits(output_tensor, L).float() / temperature_local
             )
@@ -2087,29 +2180,18 @@ class MegatronEngine(BaseEngine):
                     ent.cpu() if ent is not None else None,
                 )
             )
-            return torch.tensor(0.0, device="cuda"), {}
+            return output_tensor.new_zeros((), dtype=torch.float32), {}
 
         mb_iter = iter(micro_batches)
         input_alignment = max(
             1, int(getattr(self, "_input_sequence_alignment", self._tp_size))
         )
         schedule_sequence_length = (
-            (S + input_alignment - 1) // input_alignment
+            (max(S, 2) + input_alignment - 1) // input_alignment
         ) * input_alignment
 
         def _forward_step(data_iterator, model):
             r, start, L, ids = next(data_iterator)
-            if L < 2:
-                dummy = torch.zeros(
-                    schedule_sequence_length,
-                    1,
-                    self._dims.hidden,
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                )
-                return dummy, _partial(
-                    _logprob_loss_func, r, start, L, None, temperature, want_ent
-                )
             padded_ids = _pad_token_ids_to_pipeline_length(
                 ids, schedule_sequence_length
             )
@@ -2142,7 +2224,7 @@ class MegatronEngine(BaseEngine):
                     forward_step_func=_forward_step,
                     data_iterator=mb_iter,
                     model=[self.module],
-                    num_microbatches=B,
+                    num_microbatches=num_microbatches,
                     seq_length=schedule_sequence_length,
                     micro_batch_size=1,
                     forward_only=True,
@@ -2154,24 +2236,19 @@ class MegatronEngine(BaseEngine):
             if r3_routes is not None:
                 self._r3_clear()
 
-        lp_out = torch.zeros(B, S - 1, dtype=torch.float32)
-        ent_out = torch.zeros(B, S - 1, dtype=torch.float32) if want_ent else None
         if is_last_pp:
             for row_idx, start, L, tok_lp, ent in results:
-                if L < 2:
-                    continue
                 lp_out[row_idx, start : start + L - 1] = tok_lp
                 if want_ent and ent is not None:
                     ent_out[row_idx, start : start + L - 1] = ent
 
-        tensors = {"log_probs": lp_out, "input_ids": batch["input_ids"]}
-        if want_ent:
-            tensors["entropy"] = ent_out
         return DataProto(tensors=tensors, meta=dict(batch.meta))
 
     # ---- engine-level DAPO/GRPO update (actor delegates here) ----
     def engine_update_policy(self, batch: DataProto) -> dict[str, float]:
-        if batch.batch_size == 0:
+        if batch.batch_size == 0 and (
+            self._pp_size <= 1 or batch.meta.get("task_type") == "sft"
+        ):
             return {"loss": 0.0, "lr": self._cur_lr(), "grad_norm": 0.0}
         meta = dict(batch.meta)
         if meta.get("task_type") == "sft":
@@ -2359,6 +2436,23 @@ class MegatronEngine(BaseEngine):
         if ref_kl is not None:
             loss = loss + ref_kl.coeff * ref_kl.value
         return loss
+
+    @staticmethod
+    def _grpo_clipped(
+        cfg_fn: Callable[[str, Any], Any],
+        token_lp: torch.Tensor,
+        old_lp: torch.Tensor,
+        adv: torch.Tensor,
+    ) -> torch.Tensor:
+        """Tokens whose clipped term the GRPO loss takes, with the bounds
+        ``_row_policy_loss`` gives it (``actor/pg_clipfrac``)."""
+        ratio = torch.exp(torch.clamp(token_lp - old_lp, min=-20.0, max=20.0))
+        bounded = torch.clamp(
+            ratio,
+            1.0 - float(cfg_fn("clip_ratio", 0.2)),
+            1.0 + float(cfg_fn("clip_ratio_high", 0.28)),
+        )
+        return -adv * bounded > -adv * ratio
 
     def _engine_update_policy_rowwise(
         self,
@@ -2608,7 +2702,7 @@ class MegatronEngine(BaseEngine):
                 S,
             )
 
-            chunk_loss = torch.tensor(0.0, device="cuda")
+            chunk_loss = logits.new_zeros((), dtype=torch.float32)
             for r_local in range(chunk_B):
                 r_global = cs + r_local
                 sl = int(packed.seq_lens[r_local].item())
@@ -2690,16 +2784,12 @@ class MegatronEngine(BaseEngine):
                         ppo_kl_tok += tok
                         neg_kl = torch.clamp(row_lp_t - old_lp, min=-20.0, max=20.0)
                         ratio = torch.exp(neg_kl)
-                        clip_low = float(
-                            _cfg(
-                                "clip_ratio_low",
-                                (
-                                    _cfg("clip_ratio", 0.2)
-                                    if algo_name == AlgorithmName.GRPO.value
-                                    else 0.2
-                                ),
-                            )
+                        low_key = (
+                            "clip_ratio"
+                            if algo_name == AlgorithmName.GRPO.value
+                            else "clip_ratio_low"
                         )
+                        clip_low = float(_cfg(low_key, 0.2))
                         clip_high = float(_cfg("clip_ratio_high", 0.28))
                         pg1 = -adv * ratio
                         pg2 = -adv * torch.clamp(
@@ -2784,18 +2874,13 @@ class MegatronEngine(BaseEngine):
         self._validate_r3_runtime_capabilities()
         from functools import partial as _partial
 
-        from megatron.core import parallel_state as mpu
         from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 
-        mpu.is_pipeline_last_stage()
+        rows, _ = self._pp_schedule_rows(am, training=True)
         r3_routes = self._r3_routes(batch)
 
         micro_batches = []
-        for r in range(B):
-            start, L = self._real_block(am[r])
-            if L < 2:
-                micro_batches.append({"row": r, "start": start, "L": 0, "ids": None})
-                continue
+        for r, start, L in rows:
             ids = seqs[r, start : start + L].to("cuda")
             micro_batches.append({"row": r, "start": start, "L": L, "ids": ids})
 
@@ -2803,16 +2888,13 @@ class MegatronEngine(BaseEngine):
         n_rows = [0]
         ppo_kl = [0.0, 0.0]  # sum, tok
         rc_kl = [0.0, 0.0]  # sum, tok
+        pg_clip = [0.0]  # clipped response tokens (GRPO)
 
         def _train_loss_func(mb, output_tensor):
             r = mb["row"]
             start = mb["start"]
             L = mb["L"]
             ids = mb["ids"]
-
-            if L < 2:
-                dummy = torch.tensor(0.0, device="cuda", requires_grad=True)
-                return dummy, {}
 
             logits = _flatten_pipeline_logits(output_tensor, L).float() / temperature
             token_lp = self._token_logprob_train(logits[:-1], ids[1:]).view(1, -1)
@@ -2883,6 +2965,9 @@ class MegatronEngine(BaseEngine):
                     tok = float(mask.sum())
                     ppo_kl[0] += float(((old_lp - token_lp) * mask).sum())
                     ppo_kl[1] += tok
+                    if algo_name == AlgorithmName.GRPO.value:
+                        clipped = self._grpo_clipped(_cfg, token_lp, old_lp, adv)
+                        pg_clip[0] += float((clipped.float() * mask).sum())
                     if rlp is not None:
                         rc_kl[0] += float(((rlp - token_lp) * mask).sum())
                         rc_kl[1] += tok
@@ -2901,16 +2986,6 @@ class MegatronEngine(BaseEngine):
 
         def _forward_step(data_iterator, model):
             mb = next(data_iterator)
-            if mb["L"] < 2:
-                dummy = torch.zeros(
-                    schedule_sequence_length,
-                    1,
-                    self._dims.hidden,
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                    requires_grad=True,
-                )
-                return dummy, _partial(_train_loss_func, mb)
             ids = mb["ids"]
             L = mb["L"]
             padded_ids = _pad_token_ids_to_pipeline_length(
@@ -2983,6 +3058,8 @@ class MegatronEngine(BaseEngine):
         if ppo_kl[1] > 0:
             metrics["ppo_kl_sum"] = ppo_kl[0]
             metrics["ppo_kl_tok"] = ppo_kl[1]
+            if algo_name == AlgorithmName.GRPO.value:
+                metrics["actor/pg_clipfrac"] = pg_clip[0] / ppo_kl[1]
         if rc_kl[1] > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl[0]
             metrics["rollout_corr_kl_tok"] = rc_kl[1]
@@ -3091,9 +3168,15 @@ class MegatronEngine(BaseEngine):
         2. EP all-gather fused expert tensors (weight1/weight2)
         3. PP broadcast each stage's params to all PP ranks
         4. Convert the full model to HF key space via ``megatron_to_hf``
+
+        With ``param_offload`` the parameters are reloaded first; the caller
+        offloads them once the stream is consumed.
         """
         assert self.module is not None
         from megatron.core import parallel_state as mpu
+
+        if self.is_param_offload_enabled:
+            self.to("cuda", model=True, optimizer=False, grad=False)
 
         tp_size = mpu.get_tensor_model_parallel_world_size()
         tp_group = mpu.get_tensor_model_parallel_group() if tp_size > 1 else None
@@ -3231,6 +3314,10 @@ class MegatronEngine(BaseEngine):
         return {"model": model_state, "optimizer": optimizer_state}
 
     def save_dist_checkpoint(self, local_path: str, global_step: int = 0) -> bool:
+        with self._params_on_gpu():
+            return self._save_dist_checkpoint(local_path, global_step)
+
+    def _save_dist_checkpoint(self, local_path: str, global_step: int) -> bool:
         """Save directly from each rank's owned optimizer buffers.
 
         The optimizer state uses DP-zero gather/scatter because the
@@ -3300,7 +3387,14 @@ class MegatronEngine(BaseEngine):
         HybridDeviceOptimizer._atomrl_safe_fp32_restore = True
 
     def load_dist_checkpoint(self, local_path: str) -> int:
-        """Restore a checkpoint saved by :meth:`save_dist_checkpoint`."""
+        """Restore a checkpoint saved by :meth:`save_dist_checkpoint`.
+
+        The parameters must be on the GPU: ``load_state_dict`` copies into them.
+        """
+        with self._params_on_gpu():
+            return self._load_dist_checkpoint(local_path)
+
+    def _load_dist_checkpoint(self, local_path: str) -> int:
         import megatron.core.dist_checkpointing as dc
 
         self._patch_hybrid_optimizer_checkpoint_load()

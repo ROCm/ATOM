@@ -66,6 +66,44 @@ def _never(_cfg: AtomRLConfig, _path: TrainerPath) -> bool:
     return False
 
 
+def _ray_http(_cfg: AtomRLConfig, path: TrainerPath) -> bool:
+    return path.rollout == "ray_http"
+
+
+def _atom_rollout(cfg: AtomRLConfig) -> bool:
+    return str(cfg.policy.generation_backend).lower() == "atom"
+
+
+def _megatron_replay_requested(cfg: AtomRLConfig) -> bool:
+    backend = str(cfg.policy.training_backend).lower().replace("-", "_")
+    if backend not in ("megatron", "megatron_native", "megatron_lumen_dsv4"):
+        return False
+    return (
+        cfg.moe.r3.rollout_replay
+        or cfg.policy.training.megatron_cfg.moe_enable_routing_replay
+    )
+
+
+def _megatron_param_offload(cfg: AtomRLConfig, path: TrainerPath) -> bool:
+    backend = str(cfg.policy.training_backend).lower()
+    return (
+        path.trainer == "rl"
+        and backend in ("megatron", "megatron_lumen_dsv4")
+        and cfg.policy.training.megatron_cfg.use_distributed_optimizer
+    )
+
+
+def lumen_dsv4_fp8_actor(cfg: AtomRLConfig) -> bool:
+    """Whether the actor is Lumen's DSV4 engine training in FP8, whose fake quant
+    follows the rollout's FP8 formats."""
+    policy = getattr(cfg, "policy", None)
+    if str(getattr(policy, "training_backend", "")).lower() != "megatron_lumen_dsv4":
+        return False
+    quant = getattr(getattr(cfg, "quantization", None), "training", None)
+    fp8 = str(getattr(quant, "fp8", None) or "").strip().lower()
+    return fp8 not in ("", "bf16")
+
+
 def _rollout_log_probs(cfg: AtomRLConfig, path: TrainerPath) -> bool:
     return (
         path.trainer == "rl"
@@ -132,6 +170,17 @@ OPTIONS: dict[str, Option] = {
         lambda cfg: cfg.policy.training.megatron_cfg.freeze_moe_router,
         _megatron_native,
         "RLTrainer with policy.training_backend='megatron_native'",
+    ),
+    "policy.training.megatron_cfg.param_offload": Option(
+        lambda cfg: cfg.policy.training.megatron_cfg.param_offload,
+        _megatron_param_offload,
+        "RLTrainer with megatron or megatron_lumen_dsv4 and "
+        "use_distributed_optimizer=true; megatron_native does not offload parameters",
+    ),
+    "moe.r3.rollout_replay or megatron_cfg.moe_enable_routing_replay": Option(
+        _megatron_replay_requested,
+        lambda cfg, _path: cfg.moe.r3.enabled,
+        "moe.r3.enabled=true to replay rollout routes on Megatron",
     ),
     "policy.max_prompt_length": Option(
         lambda cfg: cfg.policy.max_prompt_length > 0,
@@ -211,6 +260,22 @@ OPTIONS: dict[str, Option] = {
         "policy.max_total_sequence_length, answered with an empty response, "
         "does not have; set max_prompt_length below it",
     ),
+    "moe.r3 with policy.generation_backend='atom'": Option(
+        lambda cfg: bool(cfg.moe.r3.enabled or cfg.moe.r3.rollout_replay)
+        and _atom_rollout(cfg),
+        _ray_http,
+        "RLTrainer's Ray rollout with policy.generation.atom_cfg.transport="
+        "ray_http, whose ATOM servers return the routed experts; the "
+        "in-process AtomEngine does not",
+    ),
+    "quantization.training.fp8 on megatron_lumen_dsv4 with "
+    "policy.generation_backend='atom'": Option(
+        lambda cfg: lumen_dsv4_fp8_actor(cfg) and _atom_rollout(cfg),
+        _ray_http,
+        "RLTrainer's Ray rollout with policy.generation.atom_cfg.transport="
+        "ray_http, whose ATOM servers run in the FP8 formats the actor's fake "
+        "quant follows; the in-process AtomEngine does not",
+    ),
 }
 
 
@@ -233,6 +298,18 @@ def check_setup(cfg: AtomRLConfig, path: TrainerPath) -> None:
     KL to its loss (``kl_coeff`` above 0), a ``kl_penalty`` that loss cannot
     form."""
     refuse_unhonoured(cfg, path)
+    if _atom_rollout(cfg) and _ray_http(cfg, path):
+        atom = cfg.policy.generation.atom_cfg
+        # Workers bind their IPC endpoints using the typed field, while
+        # servers see the merged engine_kwargs.
+        tp = atom.tensor_parallel_size
+        override = atom.engine_kwargs.get("tensor_parallel_size", tp)
+        if tp < 1 or override != tp:
+            raise ValueError(
+                "atom_cfg.tensor_parallel_size must be positive and cannot be "
+                "overridden by atom_cfg.engine_kwargs.tensor_parallel_size "
+                f"(got {tp} and {override!r})"
+            )
     if cfg.algorithm.reference_kl_coeff > 0.0:
         from atomrl.algorithms.loss_functions import reference_kl_kind
 

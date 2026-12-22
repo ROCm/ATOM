@@ -382,6 +382,25 @@ def test_dsv4_indexer_launch_tuning_reaches_engine_config() -> None:
 
 
 @pytest.mark.parametrize("worker_type", [AtomActorWorker])
+@pytest.mark.parametrize(
+    ("backend", "expected"), [("ATOM", "atom"), ("vllm", "vllm"), (None, "")]
+)
+def test_the_rollout_engine_reaches_dsv4_engine_config(
+    worker_type, backend, expected
+) -> None:
+    worker = object.__new__(worker_type)
+    worker.config = (
+        {} if backend is None else {"policy": {"generation_backend": backend}}
+    )
+
+    engine_config = worker._build_engine_config(
+        "megatron_lumen_dsv4", {"megatron_cfg": {}}, {}
+    )
+
+    assert engine_config["generation_backend"] == expected
+
+
+@pytest.mark.parametrize("worker_type", [AtomActorWorker])
 def test_precision_aware_optimizer_reaches_dsv4_engine_config(worker_type) -> None:
     worker = object.__new__(worker_type)
     worker.config = {}

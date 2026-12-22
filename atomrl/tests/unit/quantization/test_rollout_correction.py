@@ -9,6 +9,7 @@ import math
 import pytest
 import torch
 from atomrl.algorithms.rollout_correction import (
+    compute_offpolicy_metrics,
     compute_rollout_correction_and_add_to_batch,
 )
 from atomrl.core.config import RolloutCorrectionConfig
@@ -105,8 +106,7 @@ def test_apply_rollout_correction_on_dataproto() -> None:
 
 
 def test_trainer_side_is_fills_positions_the_rollout_did_not_report() -> None:
-    """An exact 0.0 inside the response mask takes old_log_probs, so its IS
-    weight is 1; a 0.0 outside the mask stays."""
+    """Only an unverified legacy rollout treats a response zero as missing."""
     batch = DataProto(
         tensors={
             "old_log_probs": torch.tensor([[-0.5, -0.4, -0.3]]),
@@ -251,3 +251,36 @@ def test_weights_for_a_shard_without_response_tokens(level) -> None:
     )
     assert metrics == {}
     assert weights.shape == ratios.shape and not weights.any()
+
+
+def test_verified_rollout_zero_is_real_for_is_and_probability_gap() -> None:
+    batch = DataProto(
+        tensors={
+            "old_log_probs": torch.tensor([[-2.0, math.log(0.5), -0.3, 0.0]]),
+            "rollout_log_probs": torch.tensor([[0.0, 0.0, -0.3]]),
+            "response_mask": torch.tensor([[0, 1, 1]]),
+        },
+        meta={"rollout_log_probs_verified": True},
+    )
+    batch, metrics = compute_rollout_correction_and_add_to_batch(
+        batch, RolloutCorrectionConfig(rollout_is="token")
+    )
+    assert batch["rollout_log_probs"][0, 1].item() == 0.0
+    torch.testing.assert_close(
+        batch["rollout_is_weights"], torch.tensor([[0.0, 0.5, 1.0]])
+    )
+    assert metrics["rollout_corr/probs_diff_max"] == pytest.approx(0.5)
+    assert metrics["rollout_corr/probs_diff_mean"] == pytest.approx(0.25)
+
+
+def test_offpolicy_metrics_report_the_token_probability_gap() -> None:
+    old = torch.log(torch.tensor([[0.9, 0.5, 1e-6, 0.2]]))
+    rollout = torch.log(torch.tensor([[0.8, 0.5, 1e-4, 0.9]]))
+    mask = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
+
+    metrics = compute_offpolicy_metrics(old, rollout, mask)
+
+    assert metrics["probs_diff_max"] == pytest.approx(0.1, rel=1e-5)
+    assert metrics["probs_diff_mean"] == pytest.approx(
+        (0.1 + 0.0 + (1e-4 - 1e-6)) / 3, rel=1e-5
+    )

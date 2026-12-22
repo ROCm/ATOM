@@ -151,17 +151,28 @@ def compute_score(solution_str: str, ground_truth: str) -> dict:
     """Compute reward for a single (solution, ground_truth) pair.
 
     Take the last 300 chars and extract the answer after the last ``Answer:``
-    line. If that marker is absent, accept the last LaTeX ``\boxed{...}``
+    line; Markdown bold around the label or the answer (``**Answer:** 16``,
+    ``**Answer: 16**``) is not part of it. If that marker is absent, accept the
+    last LaTeX ``\boxed{...}``
     expression used by standard math benchmark outputs. Normalize both sides
     and compare as strings; no symbolic ``math_verify`` fallback is used.
 
     Returns dict with keys: score (float), acc (bool), pred (str).
     """
-    solution_str = solution_str[-300:]
-
+    # Only unwrap paired bold markers. A dangling multiplication sign in
+    # "Answer: 16 *" is part of an unfinished expression, not formatting.
+    solution_str = re.sub(
+        r"(?i)\*\*(Answer(?:[ \t]*:.*?)?)\*\*", r"\1", solution_str[-300:]
+    )
     match = re.findall(r"(?i)Answer\s*:\s*([^\n]+)", solution_str)
-    boxed = last_boxed_only_string(solution_str)
-    extracted = match[-1] if match else remove_boxed(boxed) if boxed else "[INVALID]"
+    if match:
+        extracted = re.sub(r"^\*\*(.+)\*\*\.?$", r"\1", match[-1].strip())
+        # The validation prompt explicitly asks for "Answer: \boxed{answer}."
+        if extracted.startswith(r"\boxed{") and extracted.endswith("}."):
+            extracted = extracted[:-1]
+    else:
+        boxed = last_boxed_only_string(solution_str)
+        extracted = remove_boxed(boxed) if boxed else "[INVALID]"
     pred = normalize_final_answer(extracted)
     gt = normalize_final_answer(ground_truth)
 

@@ -57,6 +57,7 @@ def _export_rank(rank: int, store_path: str, sync_dir: str) -> None:
             _engine=_ShardedEngine(init_device_mesh("cpu", (_WORLD,))),
             rank=rank,
             _ensure_weight_http_server=lambda _output_dir: "",
+            _offload_exported_params=lambda: None,
         )
         AtomActorWorker.export_state_dict_safetensors(worker, sync_dir)
     finally:
