@@ -129,7 +129,8 @@ def _config(kv=_MORIIO_P, pp=2, tp=1, pcp=1, dcp=1, sp=1, dp=1, pp_rank=1):
 
 @pytest.fixture
 def nccl_env(monkeypatch):
-    monkeypatch.delenv("ATOM_PP_LAST_ASYNC_OUT", raising=False)
+    for name in ("ATOM_PP_LAST_ASYNC_OUT", "ATOM_PP_MAX_INFLIGHT"):
+        monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
 
@@ -185,6 +186,26 @@ def test_the_last_stage_takes_the_deferral_from_its_config(
 ):
     if env is not None:
         nccl_env.setenv("ATOM_PP_LAST_ASYNC_OUT", env)
+    stage = _stage(nccl_env, pp_rank, ipc)
+    assert stage.is_last is (pp_rank == 1)
+    assert stage.pp_last_async_out is on
+    # NCCL keeps the stage count in flight (ATOM_PP_MAX_INFLIGHT sets more).
+    assert stage.pp_max_inflight == (4 if ipc else 2)
+
+
+def test_the_round_two_recipe_takes_twice_the_stages_in_flight(nccl_env):
+    """Our P's round-2 env (ATOM_PP_MAX_INFLIGHT = 2 x stages): the head
+    keeps 4 in flight over NCCL beside the deferring last stage."""
+    nccl_env.setenv("ATOM_PP_LAST_ASYNC_OUT", "1")
+    nccl_env.setenv("ATOM_PP_MAX_INFLIGHT", "4")
+    head, last = _stage(nccl_env, 0, False), _stage(nccl_env, 1, False)
+    assert head.pp_max_inflight == 4 and not head.pp_last_async_out
+    assert last.pp_last_async_out
+
+
+def _stage(monkeypatch, pp_rank, ipc):
+    """`PPEngineCoreProc.__init__` for stage `pp_rank` of `_config()`, its
+    engine core, transport and metrics stood in for."""
 
     def engine_core_init(self, config, input_address, output_address):
         self.label = "stage"
@@ -196,17 +217,13 @@ def test_the_last_stage_takes_the_deferral_from_its_config(
 
     # The class's own module and base: modules imported under the stub are dropped.
     module = PPEngineCoreProc.__init__.__globals__
-    nccl_env.setitem(module, "PPStageTransport", MagicMock())
-    nccl_env.setitem(module, "PPLoopMetrics", MagicMock())
-    nccl_env.setitem(module, "worker_engine_role", lambda config: "prefill")
-    nccl_env.setitem(module, "stages_push_load_terminals", lambda config: False)
-    nccl_env.setitem(module, "pp_ipc_enabled", lambda config: ipc)
-    nccl_env.setattr(PPEngineCoreProc.__bases__[0], "__init__", engine_core_init)
-    stage = PPEngineCoreProc(_config(pp_rank=pp_rank), "in", "out")
-    assert stage.is_last is (pp_rank == 1)
-    assert stage.pp_last_async_out is on
-    # NCCL keeps the stage count in flight (ATOM_PP_MAX_INFLIGHT sets more).
-    assert stage.pp_max_inflight == (4 if ipc else 2)
+    monkeypatch.setitem(module, "PPStageTransport", MagicMock())
+    monkeypatch.setitem(module, "PPLoopMetrics", MagicMock())
+    monkeypatch.setitem(module, "worker_engine_role", lambda config: "prefill")
+    monkeypatch.setitem(module, "stages_push_load_terminals", lambda config: False)
+    monkeypatch.setitem(module, "pp_ipc_enabled", lambda config: ipc)
+    monkeypatch.setattr(PPEngineCoreProc.__bases__[0], "__init__", engine_core_init)
+    return PPEngineCoreProc(_config(pp_rank=pp_rank), "in", "out")
 
 
 def _script_loop(monkeypatch, script):
