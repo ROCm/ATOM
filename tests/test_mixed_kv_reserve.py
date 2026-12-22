@@ -556,7 +556,7 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     }
     runner.model = lambda *args: torch.zeros(1)
     runner.use_mrope = runner.mark_trace = False
-    runner.verify_head = None
+    runner.verify_head = runner._step_override = None
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
     runner.profiled_activation_bytes = 7
     runner._bucket_ubatches = lambda *args: None
