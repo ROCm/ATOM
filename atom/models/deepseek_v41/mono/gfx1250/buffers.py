@@ -339,7 +339,7 @@ LKEYS_ROLE = {
     },
 }
 
-# the scorer's row width: the widest index bound a step may have. TP8 (c1): 1M tokens at compression 1 (the AgentX trace's
+# the scorer's row width (the manifest's): the widest index bound a step may have. TP8 (c1): 1M tokens at compression 1 (the AgentX trace's
 # longest context is 996,579; 16.7% of its decode steps run past 512K). Only layer 20 (ratio 1) binds
 # it; layers 2 / 8 / 14 (ratio 2) bound ctx / 2. A runtime stride only (the layer table's ilw / bstride): the kernel's code is
 # the same for any capacity, a step's work follows its own bound. Past 8192 x 16 rows layer 20's top-512 takes a third tree
@@ -347,7 +347,7 @@ LKEYS_ROLE = {
 # (index_plan.NLMAX: the block tree's 131072 blocks = 8192 x 4 x 4 leave no margin, so every step's bound must stay <= ILW:
 # StepInputs.precheck, SingleStepRound.service and _serves).
 # TP4: 512K tokens (AgentX trajectories run 314K-400K).
-ILW = 1048576 if TP == 8 else 524288
+ILW = _abi.K["index_plan"].ILW
 BCOLS = ILW // 16  # block-table columns a request (16-token pages)
 
 
@@ -358,9 +358,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
     S, FS, MS, HF = K["attention"], K["front"], K["moe"], K["head"]
     M = K["step"]
     T, H = T_MAX, FS.H
-    _XH_BYTES = max(
-        T * HF.HID * 2 + HF.HID * 2, 16 * ((T + 15) // 16) * (3 * HF.HID + HF.HID // 32)
-    )  # + the MXFP8 rows and their codes past the bf16 rows (front.xh_out: X8O = 16 MTH 2 H, codes at X8O + 16 MTH H): TR 33..48 overran the old size into the neighbours, TR 96 past the allocation
+    E, ES = K["engram"], M.ES
     QV = (
         S.QV_MAX
     )  # (host allocation: the widest of the plan's LDS layouts at T_MAX, recorded at export)
@@ -392,10 +390,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "ypart": 256 * T * 32 * 4,
         "out": T * S.HID * 4,
         "opart": 256 * T * 80 * 4,
-        "tpout": 256
-        * 3
-        * ((T * 10 + 2) // 3)
-        * 4,  # TPG * 3 words a CTA (attention.tp_allreduce: TPG = (10 TR + 2) // 3): 480 words at T 48 (the old constant), 960 at T 96
+        "tpout": S.TP_ALLREDUCE_BYTES,  # (attention.tp_allreduce)
         "x8": T * S.HID,
         "xs": T * S.HID // 32 * 4,
         # FFN front, MoE
@@ -406,8 +401,8 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "comb": T * 64,
         "Rout": T * 4 * H * 2,
         "xn": T * H * 2,
-        "fx8": T * H * 3 // 2 if TP == 8 else T * H,  # (TP8 a4w4: the x4 face as well)
-        "fxs": T * H // 32 * 2 if TP == 8 else T * H // 32,
+        "fx8": MS.X8_BYTES,
+        "fxs": MS.X8_SCALE_BYTES,
         "part": G * 32 * 4,
         "plog": G * FS.NE * 4
         + M.plog_extra(T),  # + the plog regions that grow with the rows (step.plog_map)
@@ -418,9 +413,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "ncomb": T * 64,
         "ids": T * FS.TOPK * 4,
         "wts": T * FS.TOPK * 4,
-        "mout": (T * (FS.TOPK + 1) + 1)
-        * H
-        * 4,  # the routed picks (bf16, row * TOPK + k) then the shared expert's rows f32 at NP + row (moe.moe_combine / dn_row): (NP + T) rows of H f32 + 1; was the 48-row literal (337 rows): a step past 48 rows wrote past it into the next scratch buffer
+        "mout": MS.MOE_OUT_BYTES,  # the routed picks (bf16) then the shared expert's rows f32 (moe.moe_combine / dn_row)
         "mid8": MS.MID8_BYTES,
         "midc": MS.MIDC_BYTES,
         "aRout": T * 4 * H * 2,
@@ -428,10 +421,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "anpre": T * 16,
         "anpost": T * 16,
         "ancomb": T * 64,
-        "tp2out": 256
-        * 3
-        * ((T * 10 + 2) // 3)
-        * 4,  # TPG * 3 words a CTA (attention.tp_allreduce: TPG = (10 TR + 2) // 3): 480 words at T 48 (the old constant), 960 at T 96
+        "tp2out": S.TP_ALLREDUCE_BYTES,
         "cyc": 256 * 32 * 8 * 2,
         "y1": T * H * 2,
         "y2": T * H * 2,
@@ -458,15 +448,15 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "dcomb": T * 64,
         "eng8": 2
         * T
-        * 6144,  # 2 slots x up to T rows (the wide entry A: engram._enga_share, slot stride 16 MT rows); was T * 6144 (MT 1: 2 x 16 rows)
-        "engs": 2 * T * 192,
-        "engkv": 2 * T * 25600 * 2,  # (engentry) a slot an Engram layer
+        * E.EK,  # 2 slots x up to T rows (the wide entry A: engram._enga_share, slot stride 16 MT rows)
+        "engs": 2 * T * (E.EK // 32),
+        "engkv": 2 * T * E.EN * 2,  # (engentry) a slot an Engram layer
         "engpart": 768 * 16 * 4,
         "mroute": T * FS.TOPK * 4,
         "mchist": M.MC_BYTES,  # (c1 layout + the 16-row layout)
-        "englook": 2 * 64 * 8,
+        "englook": ES.NSLOT * ES.LW * 8,  # an int64 record a slot
         # step tail
-        "xh": _XH_BYTES,
+        "xh": HF.XH_BYTES,  # the bf16 rows, then the MXFP8 rows and their codes (front.xh_out)
         "logits": T * HF.VR * 4,
         "s0": T * 5 * 24,  # sample records
         "s1": T * 5 * 256 * 4,
@@ -477,7 +467,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "outtok": T * 4,
         "verdict": 3 * _D.MAX_REQ * 4,
         "anc": _D.MAX_REQ * 4,
-        "dh": _XH_BYTES,
+        "dh": HF.XH_BYTES,
         "dlog": T * HF.VR * 4,
         "mids": TD_MAX * 4,
         "mids64": TD_MAX * 8,

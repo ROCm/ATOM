@@ -19,7 +19,6 @@ import torch
 
 from atom.models.deepseek_v41.mono.gfx1250 import abi as WP
 from atom.models.deepseek_v41.mono.gfx1250 import buffers
-from atom.models.deepseek_v41.mono.gfx1250.abi import TP as _TP
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS
 from atom.models.deepseek_v41.mono.gfx1250.derived import Derived, StorageIndex
 from atom.models.deepseek_v41.mono.gfx1250.weights import draft as draft_weights
@@ -27,9 +26,8 @@ from atom.models.deepseek_v41.mono.gfx1250.weights import layer as layer_weights
 from atom.models.deepseek_v41.mono.gfx1250.weights import planes
 from atom.mono.runtime.consensus import MonoUnsupported
 
-_LL = (
-    4 if _TP == 8 else 1
-)  # 32-bit words per selection slot: TP8 (LL1x) 16 B {real, tag, prow, tag}; other TP: one 4 B word
+# 32-bit words a selection slot: 1 (the pool row), or 4: the tagged {real, tag, pool row, tag} slot
+SELECTION_SLOT_WORDS = WP.K["topk"].SELECTION_SLOT_WORDS
 
 logger = logging.getLogger("atom")
 
@@ -40,10 +38,8 @@ CTX_TAP_AT = (
 T = buffers.T_MAX
 ILW = buffers.ILW  # the scorer's row width: the widest bound a step may have
 BCOLS = buffers.BCOLS  # block-table columns a request (16-token pages)
-ENG_W, ENG_N = (
-    6144,
-    25600,
-)  # Engram: embedding width; kv rows (4 x 5120 keys, then the 5120-wide value)
+# Engram: embedding width; kv rows (4 x 5120 keys, then the 5120-wide value)
+ENG_W, ENG_N = WP.K["engram"].EK, WP.K["engram"].EN
 
 
 class StepTables:
@@ -67,13 +63,13 @@ class StepTables:
         self.step = {
             "kmeta": z32(T * 4),
             "knsel": z32(T),
-            "ksel": z32(T * 512 * _LL),  # (ll1) 16 B a slot {real, tag, prow, tag}
+            "ksel": z32(T * 512 * SELECTION_SLOT_WORDS),
             "kvw": z32(T, -1),
             "rpos": torch.zeros(T, dtype=torch.int64, device=dev),
             "kmeta_d": z32(T * 4),
             "kvw_d": z32(T, -1),
             "rpos_d": torch.zeros(T, dtype=torch.int64, device=dev),
-            "ksel_d": z32(NDR * T * 512 * _LL),
+            "ksel_d": z32(NDR * T * 512 * SELECTION_SLOT_WORDS),
             "knsel_d": z32(T),
             "rcos": torch.zeros(T * 32, dtype=torch.float32, device=dev),
             "rsin": torch.zeros(T * 32, dtype=torch.float32, device=dev),
@@ -155,8 +151,8 @@ class StepTables:
             assert len(full) + len(cand) <= M.TK.MF_SLOTS, (full, cand)
             self.isel = {i: z32((T + 1) * 512, -1) for i in self.selecting}
             self.irow = {
-                i: z32((T + 1) * 512 * _LL) for i in self.selecting
-            }  # (ll1) 16 B a slot
+                i: z32((T + 1) * 512 * SELECTION_SLOT_WORDS) for i in self.selecting
+            }
             self.ilog = torch.zeros((T + 1) * ILW, dtype=torch.float32, device=dev)
             self.ibmax = torch.zeros(
                 (T + 1) * (ILW // 8), dtype=torch.float32, device=dev
@@ -541,7 +537,8 @@ class StepTables:
         else:
             j = min(Ly - NL, NDR - 1)
             p.update(
-                ksel=self.step["ksel_d"].data_ptr() + j * T * 512 * 4 * _LL,
+                ksel=self.step["ksel_d"].data_ptr()
+                + j * T * 512 * 4 * SELECTION_SLOT_WORDS,
                 knsel=self.step["knsel_d"].data_ptr(),
                 kring=0,
                 lflags=0,

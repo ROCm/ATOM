@@ -257,9 +257,10 @@ def _base_model(model):
 # (idx-dedup rank split: the step kernel's IXR_OFF = STOP + WMAP_OFF + WMAP_BYTES, past the pfdefer first-failure records and the
 # waitmap) the selections' exchange area: [SERVE_MAX_ROWS + 24 rows][512] LL words, zeroed once (its tags carry the step epoch).
 # Allocated whatever the gate (host only); unread while the gate is off
-IXR_BYTES = (D.SERVE_MAX_ROWS + 24) * 512 * 8
+IXR_BYTES = abi.K["step"].IXR_BYTES
+_WAITMAP_END = abi.device.WMAP_OFF + abi.device.WMAP_BYTES  # past the STOP word
 RECV_BYTES = (
-    (2 * abi.recv_half() + 8192 + 65536 + IXR_BYTES + (2 << 20) - 1)
+    (2 * abi.recv_half() + _WAITMAP_END + IXR_BYTES + (2 << 20) - 1)
     // (2 << 20)
     * (2 << 20)
 )
