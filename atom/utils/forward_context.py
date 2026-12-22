@@ -711,14 +711,11 @@ class AttentionMetaData:
     # Recorded when a "q" prefill's indexer writes the three above on a side
     # stream; the layer's sparse MLA waits on it and clears it.
     index_exchange_done: torch.cuda.Event | None = None
-    # A DCP sparse prefill taking the "kv" transport: the step's gathered-KV
-    # layout; None takes "q".
-    dcp_sparse_prefill_kv: "DcpSparsePrefillKV | None" = None
-    # A row-parallel DSA prefill step's plan (`DsaRowParallel`,
-    # atom/model_ops/dsa_row_parallel.py), set by the attention builder; the
-    # indexer and sparse MLA take the row-parallel path when it is set (and
-    # `dcp_sparse_prefill_kv` is then None).
-    dsa_row_parallel: "DsaRowParallel | None" = None
+    # A DCP sparse prefill's transport, picked by the attention builder each
+    # step: None takes "q"; the step's gathered-KV layout takes "kv"; a
+    # `DsaRowParallel` (atom/model_ops/dsa_row_parallel.py) runs the step
+    # row-parallel over that gathered KV.
+    dcp_sparse_prefill_kv: "DcpSparsePrefillKV | DsaRowParallel | None" = None
     # Whether this prefill runs sparse (DSA) MLA, decided once a step by the
     # attention builder: the indexer, MLA and PCP all follow it.
     run_sparse: bool = False

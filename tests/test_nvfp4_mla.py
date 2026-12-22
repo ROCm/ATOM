@@ -421,7 +421,6 @@ def test_forward_impl_writes_and_decodes_through_the_layer_kv_format(
         slot_mapping=torch.arange(tokens),
         dtype_q=torch.bfloat16,
         run_sparse=False,
-        dsa_row_parallel=None,
         has_cached=False,
         dcp_sparse_prefill_kv=None,
     )

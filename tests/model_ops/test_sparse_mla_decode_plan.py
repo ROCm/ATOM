@@ -555,7 +555,7 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
         _build_token_block_tables=lambda *a: None,
         _decode_index_rows=lambda *a: None,
         _mtp_index_rows=lambda rows: None,
-        _has_dense_prefill_layer=True,
+        _has_dense_mla_layer=True,
     )
     batch = SimpleNamespace(
         total_seqs_num_decode=3,

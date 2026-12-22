@@ -28,6 +28,7 @@ from atom.model_ops.dcp_ops import (
     triton_dcp_sparse_prefill_kv_index,
     triton_filter_and_convert_dcp_index_prefill,
 )
+from atom.model_ops.dsa_row_parallel import DsaRowParallel
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
@@ -391,8 +392,9 @@ def sparse_attn_indexer(
             cache_layout=indexer_module._index_cache_layout,
         )
         return
-    row_parallel = attn_metadata.dsa_row_parallel
-    if row_parallel is not None and context.is_prefill:
+    if context.is_prefill and isinstance(
+        attn_metadata.dcp_sparse_prefill_kv, DsaRowParallel
+    ):
         return _row_parallel_select(
             indexer_module,
             q_quant,
@@ -400,7 +402,7 @@ def sparse_attn_indexer(
             weights_mqa,
             kv_cache,
             attn_metadata,
-            row_parallel,
+            attn_metadata.dcp_sparse_prefill_kv,
             topk_indices,
             topk_tokens,
             weights_scale,
@@ -588,15 +590,10 @@ def _row_parallel_select(
     interleave_size,
 ):
     """A row-parallel prefill step (`dsa_row_parallel`): score this rank's
-    rows -- the rows its attention runs -- and map their whole top-k to rows
-    of the step's gathered KV. Nothing is exchanged or filtered."""
+    rows -- the rows its attention runs, `plan.split`, which the builder also
+    built the index rows on -- and map their whole top-k to rows of the
+    step's gathered KV. Nothing is exchanged or filtered."""
     rows = metadata.index_rows
-    split = rows.split
-    if split.stripe or (split.first, split.end) != (plan.first, plan.end):
-        raise RuntimeError(
-            f"a row-parallel prefill plans rows [{plan.first}, {plan.end}) but "
-            f"the indexer scores {split}"
-        )
     topk_indices = score_topk(
         (
             (query.unsqueeze(1), query_scale.unsqueeze(1))
@@ -605,15 +602,15 @@ def _row_parallel_select(
         ),
         weights,
         _index_cache(indexer, kv_cache, metadata, True),
-        rows._replace(split=split._replace(world=1)),
+        rows._replace(split=plan.split._replace(world=1)),
         topk=topk,
         weight_scale=weight_scale,
         stable=stable,
         out=topk_indices[: rows.out_rows],
     )
-    own = slice(plan.first, plan.end)
+    own = slice(plan.split.first, plan.split.end)
     triton_dcp_sparse_prefill_kv_index(
-        metadata.sparse_kv_indptr[plan.first : plan.end + 1],
+        metadata.sparse_kv_indptr[own.start : own.stop + 1],
         metadata.batch_id_per_q_token[own],
         topk_indices[own],
         plan.kv,

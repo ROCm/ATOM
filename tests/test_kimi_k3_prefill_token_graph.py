@@ -736,7 +736,6 @@ def _metadata(path, bucket=5):
         has_cached=has_cached,
         mla_chunk_meta=chunks if path == "chunked" else None,
         run_sparse=False,
-        dsa_row_parallel=None,
         slot_mapping=slots,
         cu_seqlens_q=cu_new,
         cu_seqlens_k=cu_full if has_cached else cu_new,

@@ -506,7 +506,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     _indexer_fp4 = False
     mtp_keeps_selection = False
     kv_format = None
-    _dsa_row_parallel = False
+    # True or False once decided; None until the first prefill.
+    _dsa_row_parallel: bool | None = False
     _dsa_row_parallel_logged = False
 
     def _global_num_draft_layers(self) -> int:
@@ -796,7 +797,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     sparse_metadata_rebuild=self.sparse_dcp_metadata_rebuild,
                 ),
             )
-        self._dsa_row_parallel = self._resolve_dsa_row_parallel(config)
+        # Decided at the first prefill (`_resolve_dsa_row_parallel`).
+        self._dsa_row_parallel = None
 
         max_seqlen_qo = getattr(model_runner, "num_spec_tokens", 0) + 1
         (
@@ -2622,25 +2624,33 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
 
     @functools.cached_property
-    def _has_dense_prefill_layer(self) -> bool:
-        """Whether an MLA layer that forwards under a prefill's metadata is
-        dense, so takes the dense cached-prefix branch even on a sparse step:
-        the target's, or a drafter's that runs as a prefill. A block drafter
-        (DSpark) runs its pass as a decode (`context.is_prefill = False`).
-
-        No MLA layer found answers yes. Scanned once, at the first cached
-        sparse prefill, when the runner's model and drafter are in place."""
+    def _target_mla_layers(self) -> list:
+        """Every MLA layer that forwards under this builder's metadata: the
+        target's, and a drafter's unless it is a block drafter (DSpark), whose
+        pass plans its own block and runs as a decode. Scanned once, when first
+        asked (after the runner's model and drafter are in place)."""
         runner = self.model_runner
         models = [runner.model]
+        # A runner without a speculative method builds no drafter.
         drafter = getattr(runner, "drafter", None)
         if drafter is not None and not drafter.is_block_drafter:
             models.append(drafter.model)
-        impls = [
+        return [
             module
             for model in models
+            if model is not None
             for module in model.modules()
             if isinstance(module, MLAAttention)
         ]
+
+    @functools.cached_property
+    def _has_dense_mla_layer(self) -> bool:
+        """Whether a layer of `_target_mla_layers` is dense. A cached sparse
+        prefill then still builds the dense cached-prefix metadata (that layer
+        takes the dense branch even on a sparse step), and a sparse MTP verify
+        step still plans the dense persistent MLA work. No MLA layer found
+        answers yes."""
+        impls = self._target_mla_layers
         return not impls or any(not impl.is_sparse_mla for impl in impls)
 
     def _attach_selection(
@@ -2880,16 +2890,21 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             local_heads=kv_plan is not None,
         )
 
-    def _resolve_dsa_row_parallel(self, config) -> bool:
+    def _resolve_dsa_row_parallel(self) -> bool:
         """Whether this builder plans row-parallel DSA prefill steps
-        (`ATOM_DSA_ROW_PARALLEL_PREFILL`); warns when the switch is on and
-        this configuration cannot."""
+        (`ATOM_DSA_ROW_PARALLEL_PREFILL`), decided once at the first prefill:
+        the memory profile's dummy run, after the weights load and before any
+        live step. Every consumer reads this answer: the builder's steps, and
+        each sparse MLA layer, which it turns on (`dsa_row_parallel.turn_on`)
+        for the profile's hold. Warns when the switch is on and this
+        configuration or a layer cannot run it. Every DCP rank runs the same
+        model, so every rank answers alike."""
         if not envs.ATOM_DSA_ROW_PARALLEL_PREFILL:
             return False
         why = dsa_row_parallel.builder_blocker(
             is_sparse=self.is_sparse,
             dcp_world_size=self.dcp_world_size,
-            kv_cache_dtype=config.kv_cache_dtype,
+            kv_cache_dtype=self.model_runner.config.kv_cache_dtype,
             mla_page_size=self.block_size,
             indexer_fp4=self._indexer_fp4,
             index_kpool=self.index_kpool,
@@ -2897,6 +2912,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 self.sparse_dcp_metadata_rebuild and not self.dcp_sparse_prefill_nonps
             ),
         )
+        sparse = []
+        if why is None:
+            # Every sparse MLA layer forwarding under this builder's metadata.
+            sparse = [impl for impl in self._target_mla_layers if impl.is_sparse_mla]
+            why = None if sparse else "no sparse MLA layer"
+            for impl in sparse:
+                why = why or dsa_row_parallel.layer_blocker(impl)
         if why is not None:
             logger.warning("%s=1 ignored: %s", dsa_row_parallel.ENV, why)
             return False
@@ -2905,9 +2927,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             warm_dcp_sparse_prefill_kv_index,
         )
 
+        for impl in sparse:
+            dsa_row_parallel.turn_on(impl)
         self._dsa_row_parallel_max_kv_rows = dcp_sparse_prefill_kv_max_tokens_env()
-        self._dsa_row_parallel_layers = None
-        # The "kv" transport warms the same index kernel unless it is off.
+        # A step a prefill token graph holds replays the recording, which runs
+        # the default path: the largest bucket the runner records.
+        self._dsa_row_parallel_graph_rows = (
+            max(self.model_runner.prefill_token_buckets(), default=0)
+            if self.supports_token_graph
+            else 0
+        )
+        # The "kv" transport warms the same index kernel at init unless it is
+        # off; dummy runs build no plan, so the first live step would JIT it.
         if self._dcp_sparse_prefill_mode == "q":
             warm_dcp_sparse_prefill_kv_index(
                 self.dcp_world_size,
@@ -2916,44 +2947,23 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 self.device,
             )
         logger.info(
-            "Row-parallel DSA prefill: steps of >= %d new tokens and <= %d "
-            "gathered KV rows",
+            "Row-parallel DSA prefill: steps of >= %d new tokens, past the "
+            "prefill token-graph buckets (%d), and <= %d gathered KV rows",
             dsa_row_parallel.MIN_TOKENS,
+            self._dsa_row_parallel_graph_rows,
             self._dsa_row_parallel_max_kv_rows,
         )
         return True
 
-    def _dsa_row_parallel_layers_ready(self) -> bool:
-        """Whether every sparse MLA layer forwarding under this builder's
-        prefill metadata can run a row-parallel step, decided at the first
-        step that would take one (after the weights load). Every DCP rank runs
-        the same model, so every rank answers alike."""
-        if self._dsa_row_parallel_layers is None:
-            runner = self.model_runner
-            models = [runner.model]
-            # A runner without a speculative method builds no drafter.
-            drafter = getattr(runner, "drafter", None)
-            if drafter is not None and not drafter.is_block_drafter:
-                models.append(drafter.model)
-            sparse = [
-                module
-                for model in models
-                if model is not None
-                for module in model.modules()
-                if isinstance(module, MLAAttention) and module.is_sparse_mla
-            ]
-            why = "no sparse MLA layer" if not sparse else None
-            for impl in sparse:
-                why = why or impl.dsa_row_parallel_blocker()
-            if why is not None:
-                logger.warning("%s=1 ignored: %s", dsa_row_parallel.ENV, why)
-            self._dsa_row_parallel_layers = why is None
-        return self._dsa_row_parallel_layers
-
     def _dsa_row_parallel_step(
-        self, batch: PrefillBatch, attn_metadata: AttentionMetaData, staged
+        self,
+        batch: PrefillBatch,
+        attn_metadata: AttentionMetaData,
+        staged,
+        split: RowSplit,
     ) -> "dsa_row_parallel.DsaRowParallel | None":
-        """This step's row-parallel plan, or None to run the default path.
+        """This step's row-parallel plan over this rank's rows ``split`` (the
+        index rows' own), or None to run the default path.
 
         Every input is the step's batch, identical across the DCP group, so
         every rank decides alike and gathers the same rows."""
@@ -2964,18 +2974,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             or tokens < dsa_row_parallel.MIN_TOKENS
             # A prefill a token graph holds replays the recording, which runs
             # the default path.
-            or (
-                tokens <= max(envs.ATOM_TOKEN_GRAPH_SIZES, default=0)
-                and self.supports_token_graph
-            )
+            or tokens <= self._dsa_row_parallel_graph_rows
             or attn_metadata.ubatches
             or staged.pcp_split
             or staged.index_rows.passes is not None
+            # The indexer scores the index rows' split: one row a token.
             or staged.index_rows.rows != tokens
             or len(batch.block_tables) < bs
         ):
-            return None
-        if not self._dsa_row_parallel_layers_ready():
             return None
         from atom.model_ops.dcp_ops import dcp_sparse_prefill_kv_plan
 
@@ -2991,7 +2997,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         if kv is None:
             return None
-        split = RowSplit.of(tokens, self.dcp_rank, world)
         host = self.model_runner.forward_vars["sparse_kv_indptr"].np[: tokens + 1]
         own, kv_base = dsa_row_parallel.own_kv_indptr(host, split.first, split.end)
         n = split.end - split.first
@@ -3017,9 +3022,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         return dsa_row_parallel.DsaRowParallel(
             num_tokens=tokens,
-            first=split.first,
-            end=split.end,
-            stride=split.stride,
+            split=split,
             kv=kv,
             kv_base=kv_base,
             kv_indptr=plan_rows.sparse_kv_indptr,
@@ -3035,6 +3038,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):
         sparse_mtp_templates.forget()
         super()._finish_prefill_batch(batch, attn_metadata, prefix)
+        if self._dsa_row_parallel is None:
+            self._dsa_row_parallel = self._resolve_dsa_row_parallel()
         bs = batch.scheduled_bs
         var = self.model_runner.forward_vars
         staged = self._sparse_prefill_staged.pop(prefix)
@@ -3044,13 +3049,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 gathers = self._dcp_pass_gathers(attn_metadata, bs, prefix, passes)
             elif self.dcp_world_size > 1:
                 self._build_dcp_indexer_prefill_meta(attn_metadata, bs, prefix)
+            # This rank's index rows, and a row-parallel step's rows.
+            split = RowSplit.of(
+                staged.index_rows.rows, self.dcp_rank, self.dcp_world_size
+            )
             row_parallel = (
-                self._dsa_row_parallel_step(batch, attn_metadata, staged)
+                self._dsa_row_parallel_step(batch, attn_metadata, staged, split)
                 if self._dsa_row_parallel and not prefix
                 else None
             )
             if row_parallel is not None:
-                attn_metadata.dsa_row_parallel = row_parallel
+                # The step's DCP sparse prefill transport: rows.
+                attn_metadata.dcp_sparse_prefill_kv = row_parallel
             elif self._dcp_sparse_prefill_mode == "q":
                 self._sparse_prefill_work_plan(
                     attn_metadata,
@@ -3067,7 +3077,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     attn_metadata, batch.scheduled_tokens, staged.sparse_counts, prefix
                 )
             self._finish_prefill_index_rows(
-                attn_metadata, bs, staged.index_rows, staged.total_kv, prefix, gathers
+                attn_metadata,
+                bs,
+                staged.index_rows,
+                staged.total_kv,
+                prefix,
+                split,
+                gathers,
             )
 
         if self._prefill_reads_token_csr(attn_metadata):
@@ -3084,7 +3100,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if (
             attn_metadata.has_cached
             and attn_metadata.run_sparse
-            and not self._has_dense_prefill_layer
+            and not self._has_dense_mla_layer
         ):
             return
 
@@ -3801,12 +3817,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         staged: StagedIndexRows,
         total_kv: int,
         prefix: str,
+        split: RowSplit,
         gathers: list[DcpGather] | None = None,
     ) -> None:
         """A prefill's index rows (`IndexRows`) over the ``prefix`` set's
         uploaded bounds: FP8 against the requests' keys gathered end to end,
         FP4 a request's rows together off its pages. Under DCP this rank's
-        share of them.
+        share of them, ``split``.
 
         Reads `cu_seqlen_ks` as `_apply_pcp_reindex` leaves it, so runs after.
         """
@@ -3821,7 +3838,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         rows = staged.rows
         ends = var[f"{prefix}index_row_ends"].gpu[:rows]
-        split = RowSplit.of(rows, self.dcp_rank, self.dcp_world_size)
         if not self._indexer_fp4:
             keys = ConcatKeys(
                 block_tables=attn_metadata.block_tables,
@@ -4239,7 +4255,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 self.set_mla_persistent_worker_buffers(running_bs, max_seqlen_q)
                 if batch.is_dummy_run
                 or not SKIP_UNREAD_DENSE_PLAN
-                or self._has_dense_prefill_layer
+                or self._has_dense_mla_layer
                 else {}
             )
             # Plan the sparse per-token work over the REAL tokens only, as the

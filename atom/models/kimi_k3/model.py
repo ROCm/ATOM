@@ -30,6 +30,7 @@ from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.tp_rows import TpRowShard
+from atom.model_ops import dsa_row_parallel
 from atom.model_ops.attention_mla import (
     MLAModules,
     qrep_tp_override,
@@ -1154,14 +1155,10 @@ class KimiFullAttention(nn.Module):
         )
         if self.indexer is not None:
             self.indexer.quantized_q = self.fuse_qknorm_quant
-        if (
-            envs.ATOM_DSA_ROW_PARALLEL_PREFILL
-            and self.indexer is not None
-            and not self.fuse_qknorm_quant
-        ):
+        if self.indexer is not None and not self.fuse_qknorm_quant:
             # A long sparse prefill may run row-parallel (dsa_row_parallel):
             # q reaches the attention unscaled, so a rank projects its own rows.
-            self.attn.impl.dsa_row_parallel = True
+            dsa_row_parallel.opt_in(self.attn.impl)
         # input_layernorm fuses its activation quant only when BOTH consumers of
         # the normed hidden state -- fused_qkv_a_proj and g_proj -- run with the
         # same fusable RMSNorm quant scheme (else a mismatched consumer mis-GEMMs).
