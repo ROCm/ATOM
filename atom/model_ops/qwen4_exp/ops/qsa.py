@@ -21,6 +21,10 @@ Source provenance:
   `qwen3_8_flash_next/nvidia/ops/qsa.py`.
 - Index expansion: adapted from the GLM pooled-index algorithm, kept local
   without changing the other model's implementation.
+- gfx950 Gluon sparse attention and index scoring / top-k
+  (`qsa_gluon_gfx950.py`, `qsa_indexer_gluon_gfx950.py`): adapted from
+  TokenSpeed's tokenspeed-kernel-amd 0.1.4; MIT licensed, Copyright (c) 2026
+  LightSeek Foundation (full notice in those files).
 """
 
 import torch
@@ -35,6 +39,16 @@ from aiter.ops.triton.utils.fast_launch import fast_launch
 from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
     qsa_gfx1250_supports,
     qsa_sparse_paged_gqa_gfx1250,
+)
+from atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 import (
+    gluon_qsa_supports,
+    qsa_gluon_paged_gqa_gfx950,
+)
+from atom.model_ops.qwen4_exp.ops.qsa_indexer_gluon_gfx950 import (
+    GLUON_INDEXER_MIN_COLUMNS,
+    gluon_indexer_supports,
+    qsa_gluon_block_topk_gfx950,
+    qsa_gluon_select_groups_gfx950,
 )
 from atom.model_ops.qwen4_exp.ops.qsa_split_k import reduce_split_k, split_k_buffers
 from atom.utils import envs
@@ -325,6 +339,10 @@ def qsa_store_quantized_rows(
 
 def _is_gfx1250() -> bool:
     return get_gfx_runtime() == "gfx1250"
+
+
+def _is_gfx950() -> bool:
+    return get_gfx_runtime() == "gfx950"
 
 
 def _prev_pow2(n: int) -> int:
@@ -2084,6 +2102,59 @@ def qsa_select_paged_groups(
     )
     rows = q.shape[0]
     groups = torch.empty((rows, block_topk), dtype=torch.int32, device=q.device)
+    if (
+        envs.ATOM_QSA_GLUON_INDEXER
+        and rows > 0
+        and columns >= GLUON_INDEXER_MIN_COLUMNS
+        and _is_gfx950()
+        and gluon_indexer_supports(
+            q, compressed_k_cache, compressed_k_scale, page_table, block_topk
+        )
+    ):
+        # gfx950 Gluon block scorer + radix top-k (BF16 keys). With one query
+        # row per request (a plain decode, the MTP draft) the stacked Triton
+        # scorer is as fast, so only the selection is the Gluon kernel's.
+        if rows != page_table.shape[0]:
+            qsa_gluon_select_groups_gfx950(
+                q,
+                compressed_k_cache,
+                page_table,
+                token_to_request,
+                query_positions,
+                context_lens,
+                groups,
+                columns,
+                block_topk,
+                compress_ratio,
+                q.shape[2] ** 0.5,
+                logits_workspace_bytes,
+            )
+            return groups, output_width
+        rows_per_chunk = max(1, logits_workspace_bytes // max(columns * 4, 1))
+        for row_start in range(0, rows, rows_per_chunk):
+            row_slice = slice(row_start, min(row_start + rows_per_chunk, rows))
+            logits, _ = qsa_paged_mqa_logits(
+                q[row_slice],
+                compressed_k_cache,
+                page_table,
+                token_to_request[row_slice],
+                query_positions[row_slice],
+                context_lens,
+                compress_ratio,
+                max_columns=columns,
+                allow_flydsl=allow_flydsl,
+                compressed_k_scale=compressed_k_scale,
+            )
+            qsa_gluon_block_topk_gfx950(
+                logits,
+                token_to_request[row_slice],
+                query_positions[row_slice],
+                context_lens,
+                groups[row_slice],
+                compress_ratio,
+                block_topk,
+            )
+        return groups, output_width
     # Chunk over query rows so the FP32 logits buffer stays within budget.
     rows_per_chunk = max(1, logits_workspace_bytes // max(columns * 4, 1))
     for row_start in range(0, rows, rows_per_chunk):
@@ -2467,6 +2538,34 @@ def qsa_sparse_paged_gqa(
             get_cu_num(),
             k_scale=k_scale,
             v_scale=v_scale,
+        )
+    if (
+        envs.ATOM_QSA_GLUON_ATTN
+        and kv_splits is None
+        and q.shape[0] > 0
+        and _is_gfx950()
+        and gluon_qsa_supports(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            k_scale if kv_fp8 else None,
+            v_scale if kv_fp8 else None,
+        )
+    ):
+        return qsa_gluon_paged_gqa_gfx950(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_request,
+            scale,
+            _table_width_bucket(block_table.shape[1]),
+            get_cu_num(),
+            k_scale=k_scale if kv_fp8 else None,
+            v_scale=v_scale if kv_fp8 else None,
         )
     # Split-K reduction requires contiguous output head dimensions.
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)

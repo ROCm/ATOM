@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The gfx950 Gluon QSA kernels against the portable Triton ones and torch."""
+
+import pytest
+import torch
+from aiter.jit.utils.chip_info import get_cu_num
+
+from atom.model_ops.qwen4_exp.ops import qsa
+from atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 import (
+    gluon_qsa_supports,
+    qsa_gluon_paged_gqa_gfx950,
+)
+from atom.model_ops.qwen4_exp.ops.qsa_indexer_gluon_gfx950 import (
+    gluon_indexer_supports,
+    qsa_gluon_block_scores_gfx950,
+    qsa_gluon_select_groups_gfx950,
+)
+
+pytestmark = pytest.mark.arch("gfx950")
+
+
+# -- sparse attention ---------------------------------------------------------
+
+
+def _attn_case(num_tokens, num_requests, context, width, invalid_frac, heads, seed):
+    num_heads, num_kv_heads = heads
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    page, head_dim = 16, 256
+    pages_per_req = (context + page - 1) // page
+    pages = num_requests * pages_per_req + 5
+    shape = (pages, page, num_kv_heads, head_dim)
+    k = (torch.randn(*shape, generator=g) * 0.5).to(torch.bfloat16)
+    v = (torch.randn(*shape, generator=g) * 0.5).to(torch.bfloat16)
+    q = torch.randn(num_tokens, num_heads, head_dim, generator=g).to(torch.bfloat16)
+    table = torch.randperm(pages, generator=g)[: num_requests * pages_per_req]
+    table = table.view(num_requests, pages_per_req).to(torch.int32)
+    token_to_req = (torch.arange(num_tokens) * num_requests // num_tokens).to(
+        torch.int32
+    )
+    rows = []
+    for _ in range(num_tokens):
+        row = torch.full((width,), -1, dtype=torch.int32)
+        n = min(width, context)
+        row[:n] = torch.randperm(context, generator=g)[:n].to(torch.int32)
+        row[torch.rand(width, generator=g) < invalid_frac] = -1
+        rows.append(row)
+    idx = torch.stack(rows)
+    return [x.to("cuda") for x in (q, k, v, idx, table, token_to_req)]
+
+
+def _fp8_rows(cache):
+    scale = cache.float().abs().amax(-1).clamp_min(1e-12) / qsa.FP8_MAX
+    rows = (cache.float() / scale[..., None]).clamp(-qsa.FP8_MAX, qsa.FP8_MAX)
+    return rows.to(qsa.FP8_DTYPE), scale.contiguous()
+
+
+_ATTN_CASES = [
+    # num_tokens, num_requests, context, width, invalid_frac, (q heads, kv heads)
+    (64, 16, 8192, 2051, 0.02, (12, 1)),  # MTP 3 verify at 16 requests, split
+    (288, 72, 16384, 2051, 0.02, (12, 1)),  # MTP 3 verify at 72 requests
+    (8, 2, 100, 103, 0.1, (12, 1)),  # short context, head + tail widths
+    (4, 1, 30, 31, 0.0, (24, 2)),  # selection narrower than one tile
+    (2100, 1, 4096, 2051, 0.0, (12, 1)),  # prefill chunk, no split
+]
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("case", _ATTN_CASES)
+def test_gluon_attention_matches_portable_kernel(monkeypatch, case, fp8):
+    *shape, heads = case
+    q, k, v, idx, table, token_to_req = _attn_case(
+        *shape, heads, seed=shape[0] + shape[3]
+    )
+    token_to_req[min(1, q.shape[0] - 1)] = -1  # an unmapped row comes out zero
+    kwargs = {"softmax_scale": 256**-0.5}
+    if fp8:
+        k, kwargs["k_scale"] = _fp8_rows(k)
+        v, kwargs["v_scale"] = _fp8_rows(v)
+    portable = qsa.qsa_sparse_paged_gqa(
+        q, k, v, idx, table, token_to_req, kv_splits=1, **kwargs
+    )
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "1")
+    dispatched = qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req, **kwargs)
+    assert gluon_qsa_supports(
+        q, k, v, idx, table, kwargs.get("k_scale"), kwargs.get("v_scale")
+    )
+    direct = qsa_gluon_paged_gqa_gfx950(
+        q,
+        k,
+        v,
+        idx,
+        table,
+        token_to_req,
+        kwargs["softmax_scale"],
+        qsa._table_width_bucket(table.shape[1]),
+        get_cu_num(),
+        k_scale=kwargs.get("k_scale"),
+        v_scale=kwargs.get("v_scale"),
+    )
+    torch.testing.assert_close(dispatched, direct, rtol=0, atol=0)
+    torch.testing.assert_close(direct, portable, rtol=1e-2, atol=4e-3)
+    assert not direct[min(1, q.shape[0] - 1)].any()
+
+
+def test_gluon_attention_switch_off_keeps_portable_kernel(monkeypatch):
+    q, k, v, idx, table, token_to_req = _attn_case(8, 2, 256, 259, 0.0, (12, 1), seed=3)
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "0")
+    out = qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req)
+    ref = qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req, kv_splits=1)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+def test_gluon_attention_rejects_unsupported_layouts():
+    q, k, v, idx, table, _ = _attn_case(8, 2, 256, 259, 0.0, (24, 2), seed=4)
+    assert gluon_qsa_supports(q, k, v, idx, table, None, None)
+    k_t = k.transpose(1, 2).contiguous().transpose(1, 2)  # heads not packed
+    assert not gluon_qsa_supports(q, k_t, v, idx, table, None, None)
+    q40 = torch.randn(8, 40, 256, device="cuda").to(torch.bfloat16)  # group 20
+    assert not gluon_qsa_supports(q40, k, v, idx, table, None, None)
+    assert not gluon_qsa_supports(q, k, v, idx[:, :8], table, None, None)
+
+
+# -- index scoring and top-k --------------------------------------------------
+
+INDEX_HEADS, INDEX_DIM, RATIO = 4, 128, 4
+
+
+def _index_case(rows_per_request, page_size, contexts, padded_rows=3, seed=0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    width = max(-(-(ctx // RATIO) // page_size) for ctx in contexts) + 2
+    pages = len(contexts) * width + 5
+    table = torch.full((len(contexts), width), -1, dtype=torch.int32, device="cuda")
+    order = torch.randperm(pages, generator=g, device="cuda").to(torch.int32)
+    for req, ctx in enumerate(contexts):
+        used = -(-(ctx // RATIO) // page_size)
+        table[req, :used] = order[req * width : req * width + used]
+    keys = torch.randn(pages, page_size, 1, INDEX_DIM, generator=g, device="cuda")
+    keys = keys.to(torch.bfloat16)
+    requests, positions = [], []
+    for req, ctx in enumerate(contexts):
+        requests += [req] * rows_per_request
+        positions += range(ctx - rows_per_request, ctx)
+    requests += [-1] * padded_rows
+    positions += [0] * padded_rows
+    num_rows = len(requests)
+    q = torch.randn(num_rows, INDEX_HEADS, INDEX_DIM, generator=g, device="cuda")
+    q = q.to(torch.bfloat16)
+    token_to_request = torch.tensor(requests, dtype=torch.int32, device="cuda")
+    query_positions = torch.tensor(positions, dtype=torch.int64, device="cuda")
+    context_lens = torch.tensor(contexts, dtype=torch.int32, device="cuda")
+    return q, keys, table, token_to_request, query_positions, context_lens
+
+
+def _reference_scores(q, keys, table, token_to_request, query_positions, context_lens):
+    page_size = keys.shape[1]
+    logits = torch.full(
+        (q.shape[0], table.shape[1] * page_size), -float("inf"), device="cuda"
+    )
+    visible = torch.zeros(q.shape[0], dtype=torch.int64, device="cuda")
+    for row in range(q.shape[0]):
+        req = int(token_to_request[row])
+        if req < 0:
+            continue
+        n = min(
+            (int(query_positions[row]) + 1) // RATIO, int(context_lens[req]) // RATIO
+        )
+        visible[row] = n
+        groups = torch.arange(n, device="cuda")
+        k = keys[table[req, groups // page_size].long(), groups % page_size, 0]
+        scores = torch.relu(q[row].float() @ k.float().T).sum(0) / INDEX_DIM**0.5
+        logits[row, :n] = scores
+    return logits, visible
+
+
+def _assert_same_selection(got, want, scores):
+    """Equal group sets per row; a group may differ only at a tied threshold."""
+    for row in range(got.shape[0]):
+        a = set(got[row].tolist())
+        b = set(want[row].tolist())
+        if a == b:
+            continue
+        assert -1 not in a ^ b, f"row {row}: different counts of selected groups"
+        threshold = scores[row, sorted(b - {-1})].min()
+        for group in a ^ b:
+            assert scores[row, group] == threshold, f"row {row}, group {group}"
+
+
+@pytest.mark.parametrize("page_size", [16, 64])
+def test_gluon_block_scores_match_reference(page_size):
+    case = _index_case(4, page_size, [40003, 37, 19990, 8, 65536, 515])
+    q, keys, table = case[:3]
+    assert gluon_indexer_supports(q, keys, None, table, 512)
+    ref, visible = _reference_scores(*case)
+    logits = torch.empty(
+        (q.shape[0], table.shape[1] * page_size), dtype=torch.float32, device="cuda"
+    )
+    qsa_gluon_block_scores_gfx950(
+        *case, logits, RATIO, INDEX_DIM**0.5, large_tile=False
+    )
+    columns = torch.arange(logits.shape[1], device="cuda")
+    seen = columns[None, :] < visible[:, None]
+    torch.testing.assert_close(logits[seen], ref[seen], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("rows_per_request", [1, 4])
+@pytest.mark.parametrize("block_topk", [512, 2048])
+def test_gluon_selection_matches_portable(monkeypatch, rows_per_request, block_topk):
+    page_size = 64
+    # One row per request and no padded rows: the Triton scorer feeds the
+    # Gluon top-k; otherwise both are the Gluon kernels.
+    case = _index_case(
+        rows_per_request,
+        page_size,
+        [40003, 37, 19990, 8, 65536, 515],
+        padded_rows=0 if rows_per_request == 1 else 3,
+    )
+    ref, _ = _reference_scores(*case)
+    token_topk = block_topk * RATIO
+    selected = {}
+    for flag in ("1", "0"):
+        monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", flag)
+        groups, width = qsa.qsa_select_paged_groups(
+            *case, token_topk, compress_ratio=RATIO
+        )
+        selected[flag] = (groups, width)
+    assert selected["1"][1] == selected["0"][1]
+    _assert_same_selection(selected["1"][0], selected["0"][0], ref)
+
+
+def test_gluon_select_groups_chunks_rows(monkeypatch):
+    """A workspace smaller than the batch's scores runs several row chunks."""
+    page_size, block_topk = 64, 512
+    case = _index_case(4, page_size, [40003, 19990, 65536])
+    q, table = case[0], case[2]
+    columns = table.shape[1] * page_size
+    ref, _ = _reference_scores(*case)
+    groups = torch.empty((q.shape[0], block_topk), dtype=torch.int32, device="cuda")
+    qsa_gluon_select_groups_gfx950(
+        *case,
+        groups,
+        columns,
+        block_topk,
+        RATIO,
+        INDEX_DIM**0.5,
+        logits_workspace_bytes=columns * 4 * 5,
+    )
+    monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", "0")
+    want, _ = qsa.qsa_select_paged_groups(
+        *case, block_topk * RATIO, compress_ratio=RATIO
+    )
+    _assert_same_selection(groups, want, ref)
+
+
+def test_gluon_indexer_rejects_quantized_and_odd_topk():
+    case = _index_case(1, 64, [40003])
+    q, keys, table = case[:3]
+    assert not gluon_indexer_supports(q, keys, torch.ones(1), table, 512)
+    assert not gluon_indexer_supports(q, keys, None, table, 384)
+    small_pages = keys.view(-1, 2, 1, INDEX_DIM)
+    assert not gluon_indexer_supports(q, small_pages, None, table, 512)

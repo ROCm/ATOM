@@ -63,6 +63,7 @@ include-package-data = true
 atom = [
     "mesh/target/release/libmesh.so",
     "benchmarks/results/schemas/*.json",
+    "model_ops/qwen4_exp/ops/*.ll",
 ]
 
 [project.entry-points."vllm.platform_plugins"]
