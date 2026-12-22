@@ -6,6 +6,7 @@ online to MXFP4, only when asked, only on gfx950 and only with online
 quantization on; the mono fallback draft runs MXFP4 experts through ATOM's MoE."""
 
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,22 @@ _ONLINE = {
 def impl():
     with atom_without_aiter() as load:
         yield load("atom.models.qwen4_exp_mtp"), load("atom.config")
+
+
+def test_the_online_spec_is_mxfp4(impl, monkeypatch):
+    """1x32 blocks of FP4 (the stand-in AITER dtypes are all one mock, so the
+    dtype table is a real one here: MXFP8 would read "fp8")."""
+    mtp, _ = impl
+    quant_spec = sys.modules["atom.quant_spec"]
+    assert mtp.LayerQuantConfig is quant_spec.LayerQuantConfig
+    monkeypatch.setattr(quant_spec, "d_dtypes", {"fp4x2": "fp4x2", "fp8": "fp8"})
+    mtp._mxfp4_online_spec.cache_clear()
+    try:
+        spec = mtp._mxfp4_online_spec()
+    finally:
+        mtp._mxfp4_online_spec.cache_clear()
+    assert spec.quant_type == quant_spec.QuantType.per_1x32
+    assert spec.quant_dtype == "fp4x2"
 
 
 def _quant_config(config, online):
