@@ -613,7 +613,7 @@ async fn a_pairs_streamed_ttft_includes_the_wait_for_the_first_token() {
     let _guard = metrics::set_default_local_recorder(&recorder);
     let response = route_pair_generate(true, vec![chunk(&[11]), complete(&[], "eos")]).await;
     assert_ttft_at_least_300_ms(response, &metrics).await;
-    // The ATOM pair counts each leg it sends, P after its rank mapping.
+    // The ATOM pair counts both legs it sends (this pair's rank mapping keeps P).
     let rendered = metrics.render();
     for pool in ["prefill", "decode"] {
         let line = format!(r#"mesh_selected_dp_rank_total{{pool="{pool}","#);
