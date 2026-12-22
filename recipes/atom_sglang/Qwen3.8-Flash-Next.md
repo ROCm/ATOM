@@ -440,7 +440,9 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
   runs ATOM's loader (`auto`, `pt`, `safetensors`, `npcache`, `fastsafetensors`
   or `instanttensor`, not `dummy`, `sharded_state`, `remote` or
   `remote_instance`; a remote-URL model path resolves `--load-format auto` to
-  `remote`); `ATOM_ENGRAM_UVA` is left at its default `1`; the GPU is
+  `remote`) and SGLang's weight cache is off (`--weight-cache-mode off`, the
+  default; `client` and `daemon` load through an IPC cache that skips ATOM's
+  loader); `ATOM_ENGRAM_UVA` is left at its default `1`; the GPU is
   gfx950 or gfx942; and page-locking succeeds.
   The page-locked table is userptr memory (ROCr's default, which ATOM leaves),
   and memory compaction can migrate it and stall decode: set
@@ -452,10 +454,11 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
   logs `PLE n-gram table: in HBM (<cause>)` (causes:
   `plugin mode, ple_host_table off`, `ATOM_ENGRAM_UVA=0`, `host table not
   validated on <arch>`, `dummy load`). With `--ple-offload-embedding` passed, a
-  TP size other than 1 or a load format that does not run ATOM's loader also
-  logs `PLE n-gram table: ple_host_table off (<reason>)` before it, naming the
-  TP size or the load format; at TP1 with a supported load format that line does
-  not appear. `ATOM_ENGRAM_UVA=0` and an arch that is not validated are
+  TP size other than 1, a load format that does not run ATOM's loader or a
+  weight cache that is not off also logs
+  `PLE n-gram table: ple_host_table off (<reason>)` before it, naming the TP
+  size, the load format or the weight cache mode; at TP1 with a supported load
+  format and the weight cache off that line does not appear. `ATOM_ENGRAM_UVA=0` and an arch that is not validated are
   separate placement refusals: each logs only its own `in HBM` line. A failed
   pin is a warning, `page-locking the n-gram table on the host failed; falling
   back to HBM`. Only TP1 has been run; there is no TP2 / TP4 run and no

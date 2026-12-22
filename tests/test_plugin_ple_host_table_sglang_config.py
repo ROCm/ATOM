@@ -73,18 +73,20 @@ def _server_args(**overrides):
 _NO_LOAD_FORMAT = object()
 
 
-def _sglang_modules(resolved):
+def _sglang_modules(resolved, weight_cache_mode="off"):
     """The SGLang and ATOM-plugin modules the entry point imports, with
     `get_model().load_format` the `resolved` value (an exception makes
     `get_model()` raise; `_NO_LOAD_FORMAT` makes it return an object without a
-    `load_format` field)."""
+    `load_format` field) and `get_model().weight_cache_mode` the given one."""
 
     def get_model():
         if isinstance(resolved, Exception):
             raise resolved
         if resolved is _NO_LOAD_FORMAT:
             return SimpleNamespace()
-        return SimpleNamespace(load_format=resolved)
+        return SimpleNamespace(
+            load_format=resolved, weight_cache_mode=weight_cache_mode
+        )
 
     def zero():
         return 0
@@ -134,8 +136,8 @@ def _sglang_modules(resolved):
 
 @pytest.fixture
 def generate(monkeypatch):
-    """`generate(server_args, resolved)`: the `PluginConfig` the SGLang entry
-    point builds when `get_model().load_format` is `resolved`."""
+    """`generate(server_args, resolved, weight_cache_mode)`: the `PluginConfig`
+    the SGLang entry point builds when `get_model().load_format` is `resolved`."""
     for name in ("Config", "CompilationConfig", "ParallelConfig"):
         monkeypatch.setattr(atom_config, name, _Recorder, raising=False)
     monkeypatch.setattr(
@@ -143,11 +145,11 @@ def generate(monkeypatch):
     )
     monkeypatch.setattr(torch.distributed, "get_rank", lambda *_: 0)
 
-    def run(server_args, resolved):
+    def run(server_args, resolved, weight_cache_mode="off"):
         monkeypatch.setattr(
             plugin_config, "get_sglang_server_args", lambda: server_args
         )
-        for name, module in _sglang_modules(resolved).items():
+        for name, module in _sglang_modules(resolved, weight_cache_mode).items():
             monkeypatch.setitem(sys.modules, name, module)
         config = plugin_config._generate_atom_config_from_sglang_config(None)
         return config.plugin_config
@@ -185,6 +187,16 @@ def test_a_model_config_without_a_load_format_leaves_the_table_off(generate):
     TP1 startup keeps the table in HBM instead of raising."""
     args = _server_args(load_format="auto", ple_offload_embedding=True)
     assert generate(args, _NO_LOAD_FORMAT).ple_host_table is False
+
+
+@pytest.mark.parametrize("weight_cache_mode", ["daemon", "client"])
+def test_a_weight_cache_that_is_not_off_leaves_the_table_off(
+    generate, weight_cache_mode
+):
+    """The IPC cache loader skips load_weights; `get_model().load_format`
+    stays `auto`."""
+    args = _server_args(load_format="auto", ple_offload_embedding=True)
+    assert generate(args, "auto", weight_cache_mode).ple_host_table is False
 
 
 @pytest.mark.parametrize("flag", [None, False])

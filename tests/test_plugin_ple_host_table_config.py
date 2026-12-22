@@ -19,6 +19,7 @@ from atom.plugin.config import (
     PluginConfig,
     _sglang_load_format,
     _sglang_ple_host_table,
+    _sglang_weight_cache_mode,
 )
 
 # Written out, not read from the implementation: each is a `LoadFormat` that
@@ -44,6 +45,9 @@ class _LoadFormat(str, Enum):
     REMOTE_INSTANCE = "remote_instance"
 
 
+_MISSING = object()
+
+
 class _LoaderClass:
     """A loader class as `load_format`, which SGLang builds the loader from."""
 
@@ -51,7 +55,8 @@ class _LoaderClass:
 @pytest.fixture
 def runtime_context(monkeypatch):
     """A stub `sglang.srt.runtime_context` whose `get_model().load_format` is
-    `resolve(load_format)`; `resolve(error)` makes `get_model()` raise."""
+    `resolve(load_format, weight_cache_mode)`; `resolve(error)` makes `get_model()`
+    raise, and `_MISSING` leaves that field off the object."""
     state = {}
 
     def get_model():
@@ -68,11 +73,14 @@ def runtime_context(monkeypatch):
     ):
         monkeypatch.setitem(sys.modules, name, mod)
 
-    def resolve(load_format):
+    def resolve(load_format, weight_cache_mode="off"):
         if isinstance(load_format, Exception):
             state["model"] = load_format
-        else:
-            state["model"] = SimpleNamespace(load_format=load_format)
+            return
+        fields = {"load_format": load_format, "weight_cache_mode": weight_cache_mode}
+        state["model"] = SimpleNamespace(
+            **{name: value for name, value in fields.items() if value is not _MISSING}
+        )
 
     return resolve
 
@@ -144,6 +152,34 @@ def test_a_load_that_may_skip_load_weights_does_not_ask_with_offload_on(
     assert "load format" in caplog.text
 
 
+def test_the_weight_cache_off_with_the_other_conditions_asks(runtime_context):
+    runtime_context("auto", "off")
+    assert _sglang_weight_cache_mode() == "off"
+    assert _sglang_ple_host_table(True, 1) is True
+
+
+@pytest.mark.parametrize("weight_cache_mode", ["daemon", "client", "", None])
+def test_a_weight_cache_that_is_not_off_does_not_ask_and_says_why(
+    runtime_context, caplog, weight_cache_mode
+):
+    """SGLang's IPC cache loader maps the daemon's weights and skips
+    load_weights, while `get_model().load_format` stays `auto`."""
+    runtime_context("auto", weight_cache_mode)
+    with caplog.at_level("INFO", logger="atom"):
+        assert _sglang_ple_host_table(True, 1) is False
+    assert "weight cache mode" in caplog.text
+
+
+def test_an_sglang_without_a_weight_cache_mode_keeps_the_table_off(
+    runtime_context, caplog
+):
+    runtime_context("auto", _MISSING)
+    assert _sglang_weight_cache_mode() is None
+    with caplog.at_level("INFO", logger="atom"):
+        assert _sglang_ple_host_table(True, 1) is False
+    assert "weight cache mode" in caplog.text
+
+
 def test_without_offload_the_load_format_is_not_read(runtime_context):
     runtime_context(RuntimeError())
     assert _sglang_ple_host_table(None, 1) is False
@@ -165,4 +201,5 @@ def test_an_unreadable_load_format_keeps_the_table_off(runtime_context, caplog):
 def test_an_sglang_without_runtime_context_keeps_the_table_off(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", None)
     assert _sglang_load_format() is None
+    assert _sglang_weight_cache_mode() is None
     assert _sglang_ple_host_table(True, 1) is False
