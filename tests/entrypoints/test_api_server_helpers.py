@@ -209,7 +209,8 @@ class TestMultimodalInputs:
         from atom.entrypoints.openai.protocol import ChatMessage
 
         messages = [ChatMessage(role="user", content=[part])]
-        monkeypatch.setattr(api_server, "_get_engine_config", lambda: None)
+        config = SimpleNamespace(hf_config=SimpleNamespace(architectures=None))
+        monkeypatch.setattr(api_server, "_get_engine_config", lambda: config)
         monkeypatch.setattr(api_server, "_get_multimodal_processor", lambda: None)
         assert api_server._has_multimodal_content(messages)
         with pytest.raises(ValueError, match="supported modalities: image"):

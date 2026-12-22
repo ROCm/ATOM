@@ -73,8 +73,7 @@ def get_native_multimodal_processor(atom_config, tokenizer, encoder):
 
 def keeps_alpha(atom_config: Config) -> bool:
     """Whether the input builder is handed images with their alpha."""
-    hf_config = getattr(atom_config, "hf_config", None)
-    architectures = getattr(hf_config, "architectures", None) or []
+    architectures = atom_config.hf_config.architectures or []
     return bool(architectures) and architectures[0] in _MULTIMODAL_ARCH_KEEPS_ALPHA
 
 

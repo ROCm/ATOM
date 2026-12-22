@@ -1144,13 +1144,16 @@ def test_the_chat_api_refuses_a_server_path_before_any_work(monkeypatch):
 def test_the_processor_gets_decoded_images(monkeypatch):
     """Its media loader would read any source it is given, server paths
     included."""
+    from types import SimpleNamespace
+
     seen = {}
 
     def prepare(_config, _processor, _conversation, media, *_args, **_kwargs):
         seen.update(media)
         return [1], {}
 
-    monkeypatch.setattr(api_server, "_get_engine_config", lambda: None)
+    config = SimpleNamespace(hf_config=SimpleNamespace(architectures=None))
+    monkeypatch.setattr(api_server, "_get_engine_config", lambda: config)
     monkeypatch.setattr(api_server, "_get_multimodal_processor", lambda: None)
     monkeypatch.setattr(api_server, "prepare_multimodal_inputs", prepare)
     api_server._prepare_multimodal_inputs([_user(_image(PNG))], {})

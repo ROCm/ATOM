@@ -1243,6 +1243,8 @@ def test_image_inputs_take_the_template_order_where_it_sorts(monkeypatch, sorts)
         bound.extend(m.get("tool_call_id") for m in messages if m["role"] == "tool")
         raise RuntimeError("bound")
 
+    config = SimpleNamespace(hf_config=SimpleNamespace(architectures=None))
+    monkeypatch.setattr(api_server, "_get_engine_config", lambda: config)
     monkeypatch.setattr(api_server, "tool_results_sorted", sorts)
     monkeypatch.setattr(api_server, "preserve_tool_call_arguments", True)
     monkeypatch.setattr(api_server, "apply_chat_template", sorting)
