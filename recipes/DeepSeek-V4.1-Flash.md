@@ -362,6 +362,8 @@ DSpark proposer of a served step
   `noretry` must be non-zero (and readable) and the device must not report
   xnack+. A host where it is 0 or unreadable finds no object and serves the
   native path.
+  A device that cannot run an object (its ISA or wave width, fewer than its
+  256 workgroups resident, a CU mask) takes the native path too.
   Anything else is refused at load (`V4.1 single-launch step off: <why>`).
 - **Memory.** The kernel reads the routed experts in place, as the
   production MoE keeps them (no second copy). Its own buffers a rank: scratch
