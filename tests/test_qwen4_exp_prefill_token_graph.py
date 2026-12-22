@@ -380,7 +380,9 @@ class _ForwardLayer:
     def _core_rows(
         self, query, key, value, hidden_states, positions, rows=None, kv_stored=False
     ):
-        self.direct.append((query, key, value, hidden_states, positions, rows))
+        self.direct.append(
+            (query, key, value, hidden_states, positions, rows, kv_stored)
+        )
         return torch.ones_like(query)
 
 
@@ -477,6 +479,41 @@ def test_a_qsa_layer_that_cannot_record_calls_its_core_directly(
     (core,) = layer.direct
     assert core[5] == rows and core[3] is hidden and core[4] is positions
     assert torch.equal(out, torch.ones(8, H * D))
+
+
+@pytest.mark.parametrize("rows", [None, "shard"])
+def test_a_fused_decode_prologue_hands_its_query_to_the_core(monkeypatch, m, rows):
+    """When `_gqa_prologue` normed, rotated and stored a step (a decode with
+    an FP8 KV cache), `forward` hands its query to `_core_rows` with no key
+    and `kv_stored`, and runs neither the separate norm nor mRoPE. A
+    sequence-parallel row cut never asks for the prologue."""
+    _qsa_forward_step(monkeypatch, m, "eager")
+    layer = _ForwardLayer(may_take_region=False)
+    fused = torch.full((8, H, D), 3.0)
+    asked = []
+
+    def prologue(q, k, value, positions, num_tokens):
+        asked.append(num_tokens)
+        return fused
+
+    def separate(*args):
+        raise AssertionError("the separate norm / mRoPE ran")
+
+    layer._gqa_prologue = prologue
+    if rows is None:
+        layer.qk_norm = separate
+        monkeypatch.setattr(m.qsa, "qsa_apply_mrope", separate)
+    hidden, positions = torch.randn(8, 2 * D), torch.arange(8)
+    m.qsa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)
+
+    (core,) = layer.direct
+    if rows is None:
+        assert asked == [8]
+        assert core[0] is fused and core[1] is None and core[6] is True
+    else:
+        assert not asked
+        assert core[1] is not None and core[6] is False
+    assert core[2].shape == (8, 1, D)
 
 
 # ---------------------------------------------------------- PLE forward --
