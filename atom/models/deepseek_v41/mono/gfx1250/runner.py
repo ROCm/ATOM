@@ -54,11 +54,9 @@ from atom.utils.forward_context import RoundService, get_forward_context
 logger = logging.getLogger("atom")
 
 
-# The TileRT-structured step (the step kernel: one row cluster a request, the mix partials' [8]-row layout) is the
-# c1 shape: one request (6 rows). Wider steps take the production path.
-MAX_STEP_ROWS = (
-    6 if D.TP == 8 else D.SERVE_MAX_ROWS
-)  # the widest step the serving config builds (TP8: one request a step, 6 rows; else dims.SERVE_MAX_ROWS: one source; up to 16 requests = 96)
+# The widest step the serving config builds (``dims.SERVE_MAX_ROWS``); a width up to it with no object is declined
+# (``prepare``), and every declined or wider step takes the production path.
+MAX_STEP_ROWS = D.SERVE_MAX_ROWS
 ROT_N = 4  # (TP8) the cluster rotations (whole-cluster shifts 0..3 reach every split of the 8 cluster groups)
 
 

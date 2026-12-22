@@ -27,10 +27,12 @@ SUPPORTED_TP = (4, 8)
 SUPPORTED_FORMAT_PAIRS = (("fp4", "fp4"), ("bf16", "fp4"))
 SPEC_TOKENS = 5
 ROWS_PER_REQ = SPEC_TOKENS + 1  # a request's verify rows: the anchor and its 5 drafts
-try:  # the manifest's request capacity (16: 96 rows); no manifest: refused by ``config_refusal``
+try:  # the manifest's request capacity
     MAX_REQUESTS = _abi.dims.MAX_REQ
-except MonoUnsupported:
-    MAX_REQUESTS = 16
+except (
+    MonoUnsupported
+):  # no constants for this deployment: no step is served (``config_refusal`` says why)
+    MAX_REQUESTS = 0
 MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
 NL, NDR = 40, 3  # target layers, draft stages
 
