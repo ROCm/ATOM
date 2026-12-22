@@ -637,9 +637,7 @@ impl SessionAffinityPolicy {
             self.table.bind(key, worker, now, moved, false, None);
         }
         MeshMetrics::record_decode_cache_prediction(held[pick], tokens.len());
-        let mut decision = RouteDecision::branch(branch);
-        decision.estimated_hit_ratio = Some(held[pick] as f64 / tokens.len() as f64);
-        Some((Some(pick), decision))
+        Some((Some(pick), RouteDecision::branch(branch)))
     }
 }
 
