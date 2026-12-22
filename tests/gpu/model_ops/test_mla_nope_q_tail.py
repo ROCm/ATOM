@@ -4,7 +4,7 @@
 """`NopeQTail` (AITER's fused_bf16_bmm_rope_cat_quant_pad_cache_mla) against the
 default decode q path it replaces (the W_K BMM, then
 fused_qk_rope_concat_and_cache_mla), byte for byte. Selection and fallbacks
-are checked on CPU in tests/test_mla_decode_qtail.py."""
+are checked on CPU in tests/model_ops/test_mla_nope_q_tail.py."""
 
 from types import SimpleNamespace
 
