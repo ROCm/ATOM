@@ -592,6 +592,7 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
     stub.BCOLS, stub.ILW = 1 << 14, 1 << 20
     with mock.patch.dict(sys.modules, {stub.__name__: stub}):
         sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.step_shape", None)
         from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
     sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
 
@@ -641,6 +642,7 @@ def test_round_queues_the_draft_after_the_previous_draft_ids_copy(host):
     stub.BCOLS, stub.ILW = 1 << 14, 1 << 20
     with mock.patch.dict(sys.modules, {stub.__name__: stub}):
         sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.step_shape", None)
         from atom.models.deepseek_v41.mono.gfx1250 import round as rounds
     sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
 
@@ -678,6 +680,7 @@ def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
     stub.BCOLS, stub.ILW = 524288 // 16, 524288
     with mock.patch.dict(sys.modules, {stub.__name__: stub}):
         sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.step_shape", None)
         from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
     sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
 
@@ -738,6 +741,7 @@ def _round_class():
     stub.BCOLS, stub.ILW = 524288 // 16, 524288
     with mock.patch.dict(sys.modules, {stub.__name__: stub}):
         sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
+        sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.step_shape", None)
         from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
     sys.modules.pop("atom.models.deepseek_v41.mono.gfx1250.round", None)
     return SingleStepRound
@@ -869,3 +873,36 @@ def test_the_engram_preparer_passes_its_flag_to_the_uva_lookup(monkeypatch, flag
     lookup = hosts[0].device_lookup
     assert lookup.func is runtime.EngramUva
     assert lookup.keywords == {"side_stream_collective": flag}
+
+
+def test_the_step_shape_is_one_check_before_and_after_the_layout(host):
+    """``step_shape_refusal``: the request count, top-k, the index bound and the block table, from the batch alone (the
+    verify rows past its token count) and from the laid-out spans."""
+    import numpy as np
+
+    stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.tables")
+    stub.BCOLS, stub.ILW = 64, 1024
+    name = "atom.models.deepseek_v41.mono.gfx1250.step_shape"
+    with mock.patch.dict(sys.modules, {stub.__name__: stub}):
+        sys.modules.pop(name, None)
+        from atom.models.deepseek_v41.mono.gfx1250.step_shape import step_shape_refusal
+    sys.modules.pop(name, None)
+
+    def batch(context, requests=2, top_k=-1):
+        return SimpleNamespace(
+            total_seqs_num=requests,
+            top_ks=np.full(requests, top_k),
+            context_lens=np.full(requests, context),
+        )
+
+    def spans(end):
+        return [SimpleNamespace(end=end)]
+
+    assert step_shape_refusal(batch(1018), 16) is None
+    assert step_shape_refusal(batch(1019), 16) == "index bound 1025 > 1024"
+    assert step_shape_refusal(batch(1019), 16, spans(1019)) is None
+    assert step_shape_refusal(batch(1), 16, spans(1025)) == "index bound 1025 > 1024"
+    assert step_shape_refusal(batch(1), 8, spans(513)) == "block table 2 x 65"
+    assert step_shape_refusal(batch(1, top_k=5), 16) == "top_k"
+    for requests in (0, host.config.MAX_REQUESTS + 1):
+        assert step_shape_refusal(batch(1, requests), 16).startswith("request count")

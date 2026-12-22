@@ -12,8 +12,9 @@ import torch
 
 from atom.models.deepseek_v41.mono.gfx1250 import xnack
 from atom.models.deepseek_v41.mono.gfx1250.abi import TP
-from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, ROWS_PER_REQ
-from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ENG_W, ILW
+from atom.models.deepseek_v41.mono.gfx1250.config import ROWS_PER_REQ
+from atom.models.deepseek_v41.mono.gfx1250.step_shape import step_shape_refusal
+from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ENG_W
 from atom.models.deepseek_v41.mono.gfx1250.tables import T as T_MAX
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.sampling_params import SAMPLER_EPS, is_greedy
@@ -93,26 +94,13 @@ class StepInputs:
     """``SingleStepRunner``'s per-step input preparation (it owns ``tables``, ``scratch``, ``drafter``)."""
 
     def precheck(self, batch, forward_context) -> bool:
-        """Can the kernel serve this step's request shapes (no device work, nothing staged)? The same limits
-        ``_sampling`` / ``_host_inputs`` refuse with MonoUnsupported, checked before the step commits to the kernel (an
+        """Can the kernel serve this step's request shapes (no device work, nothing staged)? Checked
+        (``step_shape.step_shape_refusal``) before the step commits to the kernel (an
         exception after the Engram rows are staged left the worker without a fallback: a 4.4k-token prompt with 4096
         outputs past the index bound). Identical on every rank (the batch and its spans are).
         """
-        why = None
-        if (
-            batch is not None
-            and (np.asarray(batch.top_ks[: batch.total_seqs_num]) > 0).any()
-        ):
-            why = "top_k"
-        md = getattr(forward_context, "attn_metadata", None)
-        if why is None and self.tables.idx and md is not None:
-            step, geom = md.step, md.cache.geometry
-            end = max((sp.end for sp in step.requests), default=1)
-            bt = step.block_tables
-            if any(end // r > ILW for r in (1, 2)):
-                why = f"index bound {end} > {ILW}"
-            elif -(-end // geom.block_size) > BCOLS or bt.shape[0] > MAX_REQUESTS:
-                why = f"block table {bt.shape[0]} x {-(-end // geom.block_size)}"
+        md = forward_context.attn_metadata
+        why = step_shape_refusal(batch, md.cache.geometry.block_size, md.step.requests)
         if why is None:
             self._precheck_why = None
         else:
@@ -158,17 +146,7 @@ class StepInputs:
         self._ctx_rope_rows()
         key = [rows, input_ids.data_ptr(), gk, geom.block_size, self.tables._geom_key]
         if self.tables.idx:
-            # the step's furthest position, from the host spans (no device read): a row at position p sees (p + 1) // r
-            # compressed rows, p < span.end
-            end = max((sp.end for sp in step.requests), default=1)
-            for r in (1, 2):
-                if end // r > ILW:
-                    raise MonoUnsupported(f"index bound {end // r} > {ILW}")
             bt = step.block_tables
-            if -(-end // geom.block_size) > BCOLS or bt.shape[0] > MAX_REQUESTS:
-                raise MonoUnsupported(
-                    f"block table: {bt.shape[0]} requests x {-(-end // geom.block_size)} columns > {MAX_REQUESTS} x {BCOLS}"
-                )
             key += [
                 t.data_ptr()
                 for t in (
@@ -500,16 +478,13 @@ class StepInputs:
         (``is_greedy``) -> argmax drafts and the argmax match; else the drafts are sampled from q (logits / temperature) and verified against p (the top-p set of logits / temperature) by the
         probability ratio. q is the kernel's own (``qlog``) when the request's drafts came from the last kernel launch
         (``hasq``, its row there ``qsrc``), else the one-hot rule. Noise seeds mix a step counter and the batch row.
-        Top-k is not in the kernel: refused."""
+        Top-k is not in the kernel (``step_shape_refusal``)."""
         if batch is None:
             raise MonoUnsupported(
                 "single-launch step: no batch for the sampling parameters"
             )
         temps = np.asarray(batch.temperatures[:req], dtype=np.float32)
         top_ps = np.asarray(batch.top_ps[:req], dtype=np.float32)
-        top_ks = np.asarray(batch.top_ks[:req])
-        if (top_ks > 0).any():
-            raise MonoUnsupported(f"single-launch step: top_k {top_ks.tolist()}")
         rids = list(batch.req_ids[:req])
         self._step_no = getattr(self, "_step_no", 0) + 1
         n = req * ROWS_PER_REQ

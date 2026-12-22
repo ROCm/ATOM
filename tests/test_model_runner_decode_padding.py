@@ -215,11 +215,13 @@ def test_an_off_ladder_decode_the_round_gave_the_single_launch_is_offered_to_it(
     tables = ModuleType(f"{name}.tables")
     tables.BCOLS, tables.ILW = 1 << 14, 1 << 20
     monkeypatch.setitem(sys.modules, tables.__name__, tables)
-    monkeypatch.delitem(sys.modules, f"{name}.round", raising=False)
+    for module in ("round", "step_shape"):
+        monkeypatch.delitem(sys.modules, f"{name}.{module}", raising=False)
     from atom.models.deepseek_v41.mono.gfx1250 import dispatch
     from atom.models.deepseek_v41.mono.gfx1250 import round as rounds
 
-    monkeypatch.delitem(sys.modules, f"{name}.round", raising=False)
+    for module in ("round", "step_shape"):
+        monkeypatch.delitem(sys.modules, f"{name}.{module}", raising=False)
     requests, rows = 9, 54
     mode = modules.forward_context.ForwardMode.decide(
         batch=SimpleNamespace(

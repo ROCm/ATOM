@@ -24,13 +24,12 @@ The launch reads Engram's staged rows: its runner stages them in full on its ste
 
 from __future__ import annotations
 
-import numpy as np
 import torch
 
 from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
 from atom.model_engine.token_constraints import has_constraints
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, ROWS_PER_REQ
-from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ILW
+from atom.models.deepseek_v41.mono.gfx1250.step_shape import step_shape_refusal
 from atom.utils.forward_context import RoundService
 
 
@@ -79,32 +78,26 @@ class SingleStepRound(DecodeRound):
         if isinstance(batch, CaptureBatch):
             # a graph capture records the production path
             return False
-        n = batch.total_seqs_num
         if (
             batch.is_dummy_run
             or batch.total_seqs_num_prefill
-            or not 1 <= n <= MAX_REQUESTS
             or max_q_len != ROWS_PER_REQ
             or has_constraints(batch)
             or batch.any_logprobs
             or batch.multimodal_data
             or batch.replaying
-            or (np.asarray(batch.top_ks[:n]) > 0).any()
         ):
             return False
+        # the step's shape is part of the decision here, before the layout: a device-round step the launch then declines
+        # cannot fall back (its layout has no plans for the production path: ``service`` raises). Declined here, the
+        # forward is no device-round step: the runner takes the previous verdict on the host and the production path runs.
+        if step_shape_refusal(batch, self.builder.cache.geometry.block_size):
+            return False
+        n = batch.total_seqs_num
         # a batch between two graph capture sizes runs padded to the larger one, and the launch declines a padded step
         # (``service``'s running_tokens check, here before the layout)
         sizes = self.builder.model_runner.capture_sizes
         if n not in sizes and n < max(sizes):
-            return False
-        # the index capacity: a device-round step the launch then declines cannot fall back (its layout has no plans for the
-        # production path: ``service`` raises), so the bound is part of the decision here, at every TP (ILW is the TP's: TP4
-        # 524288, a 524207-token prompt's decode crosses it within 14 steps). A decode step's span ends at most ROWS_PER_REQ
-        # rows past the sequence's token count (the verify rows; the device advance only moves it lower). Declined here, the
-        # forward is no device-round step: the runner takes the previous verdict on the host and the production path runs.
-        end = int(np.max(batch.context_lens[:n])) + ROWS_PER_REQ
-        block = self.builder.cache.geometry.block_size
-        if end > ILW or -(-end // block) > BCOLS:
             return False
         return self.hook.ready(n * ROWS_PER_REQ)
 
@@ -143,13 +136,8 @@ class SingleStepRound(DecodeRound):
             and running_tokens == running_bs * ROWS_PER_REQ
             and len(spans) * ROWS_PER_REQ
             == running_tokens  # (no cudagraph padding: a batch of 3 requests under capture sizes [1, 2, 4] runs as 4 -> running_tokens 24 while the launch reads 18 rows; step_override takes the production path then, so the round must not have laid the step out for the launch alone)
-            and len(spans) <= MAX_REQUESTS  # 8 up to a 48-row serve config
             and self._serves(batch, max_q_len)
         )
-        if served:
-            end = max((span.end for span in spans), default=1)
-            block = self.builder.cache.geometry.block_size
-            served = end <= ILW and -(-end // block) <= BCOLS
         on = self.device is not None and self.device.state.on
         if not served:
             if on:
