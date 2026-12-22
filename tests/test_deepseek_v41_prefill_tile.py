@@ -59,6 +59,7 @@ def test_builder_hands_the_tile_to_its_prefill_tail_and_ubatch_steps(monkeypatch
         builder.max_bs, builder.max_num_batched_tokens = 4, tokens
         builder.engram = None
         builder._decoder_replays = True
+        builder._prefill_window_fusion = False
         buffers = helpers.metadata_buffers(4, tokens, 4, "cpu", geo)
         builder.model_runner = SimpleNamespace(forward_vars=buffers)
         buffers.update(
