@@ -13,7 +13,7 @@ Each name is one of:
 - ``PEER``: the TP group's receive buffers (``recv0..``: one a TP rank), the step epoch word (``tpep``) flips them, no host clear;
 - ``WEIGHT``: the model's tensors, or a layout the runner derives from them once (planes, head tiles, f32 norms);
 - ``STEP``: per-step inputs the runner refreshes before the launch (graph-static addresses): the step metadata
-  (``write_step_meta`` / ``write_draft_step_meta``), the input ids / anchors, the cache pool;
+  (``inputs.StepInputs``), the input ids / anchors, the cache pool;
 - ``STATE``: owned by the runner, kept across steps, never cleared by the host after construction: the draft
   distribution the step's prob drafter kept for the next step's verification (``qlog`` / ``qids``);
 - ``VALUE``: (a layer row) a number, not a pointer: flags, ring starts, capacities, strides (``StepTables``).

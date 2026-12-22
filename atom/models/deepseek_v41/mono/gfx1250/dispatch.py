@@ -5,8 +5,8 @@
 
 The step kernel does the whole decode step -- target forward, LM head, sampling, verify, the draft's context KV, its
 three stages, head and Markov -- so a served step bypasses ``ModelRunner``'s sampler, rejection sampler and the
-DSpark proposer's ``DraftGraph`` as well as the target forward (``SingleStepModel.step_ready``; the runner's three
-call sites ask it). Until the runner binds a width, every step keeps the production path.
+DSpark proposer's ``DraftGraph`` as well as the target forward (``SingleStepModel.step_override``,
+which ``ModelRunner.run_model`` offers each decode step). Until the runner binds a width, every step keeps the production path.
 """
 
 import logging
@@ -79,7 +79,7 @@ class SingleStepModel(StepOverrideModel, nn.Module):
             runner = self._single.runner
             if drafts is not None and runner is not None and batch is not None:
                 # a decode batch the production drafter sampled for: its requests' kept q no longer match (a prefill
-                # batch's requests have none)
+                # batch's are dropped before its forward: ``SingleStepRound.consumes_device_verdict``)
                 runner.forget_drafts(batch.req_ids[: batch.total_seqs_num])
             return drafts
 
@@ -170,7 +170,7 @@ class SingleStepModel(StepOverrideModel, nn.Module):
 
     def forward(self, input_ids, positions, inputs_embeds=None):
         # a production forward: not the single launch's step. An eager decode keeps the batch ``step_override``
-        # declined (``served_propose`` drops those requests' kernel q); a prefill's batch has no requests to drop
+        # declined (``served_propose`` drops those requests' kernel q); a prefill's were dropped before its forward
         self._served = None
         if get_forward_context().context.is_prefill:
             self._decode_batch = None

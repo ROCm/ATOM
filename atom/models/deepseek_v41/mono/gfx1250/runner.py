@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The single-launch step's runner: per-width objects, the bound pointer tables, one launch a step.
+"""The single-launch step's runner: per-width objects, the bound pointer tables, two launches a step.
 
-What ``ModelRunner`` asks of it on a served step (``ModelRunner._single_step``):
-- ``run_step(running_bs, forward_context)``: the step metadata (``write_step_meta`` / ``write_draft_step_meta``) and the
-  one launch, on the current stream (graph-capturable: every pointer it binds stays put);
+What ``ModelRunner`` asks of it on a served step (``SingleStepModel.step_override``):
+- ``run_step(input_ids, running_bs, forward_context, batch)``: the step's inputs and the launch of the target through
+  verification, on the current stream (graph-capturable: every pointer it binds stays put); ``launch_draft`` issues the
+  draft's launch after the step's output copies are queued;
 - ``verify_outputs(bs)``: the rejection sampler's ``(output_token_ids [bs, k + 1] int32, -1 past the emitted tokens;
   verdict [3, bs] int32: accepted drafts, rejected drafts, anchor row)``;
 - ``draft_ids(bs)``: the next step's draft tokens, as ``Drafter.propose`` returns them.

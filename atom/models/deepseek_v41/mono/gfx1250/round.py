@@ -103,6 +103,11 @@ class SingleStepRound(DecodeRound):
         return self.hook.ready(n * ROWS_PER_REQ)
 
     def consumes_device_verdict(self, batch, max_seqlen_q) -> bool:
+        runner = self.model.single_runner
+        if runner is not None and batch.total_seqs_num_prefill:
+            # a prefilled request's drafts are the production drafter's. One preempted since the last launch is still in
+            # the kernel's q, of the drafts that launch made: its next verification must not read that
+            runner.forget_drafts(batch.req_ids[: batch.total_seqs_num_prefill])
         if self.device is None:
             return False
         # every forward: the device round keeps its history of the requests it served

@@ -772,6 +772,31 @@ def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
     assert rnd.service(batch(524288 - 5), spans, 2, 12, **kw) is RoundService.NONE
 
 
+def test_a_prefilled_request_drops_its_kernel_q():
+    """A request preempted after the last launch and prefilled again has the production drafter's drafts: the launch
+    must not verify them against the q it kept. The prefill batch's requests are dropped before its forward, the mixed
+    batch's decode requests and the other running requests are not."""
+    rnd = object.__new__(_round_class())
+    dropped = []
+    rnd.model = SimpleNamespace(
+        single_runner=SimpleNamespace(forget_drafts=dropped.extend)
+    )
+    rnd.device = None
+
+    def batch(ids, prefills):
+        return SimpleNamespace(req_ids=ids, total_seqs_num_prefill=prefills)
+
+    assert not rnd.consumes_device_verdict(batch([1, 2], 0), 6)
+    assert dropped == []
+    rnd.consumes_device_verdict(batch([7, 8], 2), 900)
+    assert dropped == [7, 8]
+    rnd.consumes_device_verdict(batch([9, 1, 2], 1), 900)
+    assert dropped == [7, 8, 9]
+    # before the runner exists there is nothing kept
+    rnd.model = SimpleNamespace(single_runner=None)
+    assert not rnd.consumes_device_verdict(batch([7], 1), 900)
+
+
 def _round_class():
     """``SingleStepRound`` imported with the tables module stubbed (as above)."""
     stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.tables")
