@@ -135,6 +135,15 @@ def test_paired_schedule_launch_keywords(modules, monkeypatch, case, paired):
             "this Triton has no Gluon CDNA4 API; the kernel module is not loaded"
         )
     mod = sys.modules[launcher.__module__]
+    # The CPU job loads Triton as a stand-in: give the host-side math real ints.
+    monkeypatch.setattr(
+        mod,
+        "triton",
+        SimpleNamespace(
+            cdiv=lambda a, b: -(-a // b),
+            next_power_of_2=lambda n: 1 << (n - 1).bit_length(),
+        ),
+    )
     attn, merge = _Launches(), _Launches()
     monkeypatch.setattr(mod, "_qsa_gluon_paged_gqa_gfx950", attn)
     monkeypatch.setattr(mod, "_qsa_gluon_merge_gfx950", merge)
