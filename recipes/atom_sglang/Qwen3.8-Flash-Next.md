@@ -451,11 +451,15 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
   `n-gram table page-locked on the host, <size> GiB on this rank`. A refusal
   logs `PLE n-gram table: in HBM (<cause>)` (causes:
   `plugin mode, ple_host_table off`, `ATOM_ENGRAM_UVA=0`, `host table not
-  validated on <arch>`, `dummy load`) and, with `--ple-offload-embedding` passed,
-  `PLE n-gram table: ple_host_table off (<reason>)` naming the TP size or the
-  load format; a failed pin logs `page-locking the n-gram table on the host
-  failed; falling back to HBM`. Only TP1 has been run; there is no TP2 / TP4
-  run and no accuracy or performance result.
+  validated on <arch>`, `dummy load`). With `--ple-offload-embedding` passed, a
+  TP size other than 1 or a load format that does not run ATOM's loader also
+  logs `PLE n-gram table: ple_host_table off (<reason>)` before it, naming the
+  TP size or the load format; at TP1 with a supported load format that line does
+  not appear. `ATOM_ENGRAM_UVA=0` and an arch that is not validated are
+  separate placement refusals: each logs only its own `in HBM` line. A failed
+  pin is a warning, `page-locking the n-gram table on the host failed; falling
+  back to HBM`. Only TP1 has been run; there is no TP2 / TP4 run and no
+  accuracy or performance result.
 - Validation covers text requests, concurrent mixed lengths, long prompts,
   slot reuse, and eager fallback above the largest captured batch followed by
   graph replay. It does not establish
