@@ -10,7 +10,7 @@ from typing_extensions import Self
 
 from atom.distributed.group_agreement import group_agree
 from atom.mono.runtime.consensus import MonoUnsupported
-from atom.mono.runtime.hip_fabric import FabricRuntime, probe_transport
+from atom.mono.runtime.hip_fabric import FabricRuntime
 from atom.mono.runtime.hip_ipc import (
     close_ipc_handle,
     get_allocation_base,
@@ -168,7 +168,7 @@ class PeerView:
         npes: int = 1,
         group=None,
         what: str = "peer memory",
-        transport: str | None = "ipc",
+        transport: str = "ipc",
         fabric_nbytes: int | None = None,
     ):
         if not 0 <= rank < npes:
@@ -181,9 +181,13 @@ class PeerView:
         self._remote_bases: list[int] = []
         self._remote_maps: list = []
         self._safety_barrier_complete = False
-        # HIP IPC unless the caller asks otherwise: None picks by where the ranks are (a host-id gather over the group), one
-        # host HIP IPC, several hosts fabric handles (``hip_fabric``)
-        self.transport = probe_transport(npes, group, transport)
+        # "ipc": HIP IPC, the ranks on one host. "fabric": fabric handles (``hip_fabric``), the group over several
+        # hosts. The caller decides from its deployment (``Config.is_multinode_tp``)
+        if transport not in ("ipc", "fabric"):
+            raise ValueError(
+                f"peer transport must be 'ipc' or 'fabric', got {transport!r}"
+            )
+        self.transport = transport
         if self.transport == "fabric" and fabric_nbytes is None:
             raise ValueError(
                 "a fabric peer group needs fabric_nbytes (the size of the allocation each rank exports)"
@@ -364,9 +368,23 @@ class PeerView:
 class SymmetricPeerBuffer(PeerView):
     """Allocate one symmetric buffer and exchange its address with every rank.
 
-    Remote HIP IPC mappings are closed by :meth:`close`. The local allocation is
-    uncached memory viewed by ``storage``, kept until the process exits
-    (``uncached``).
+    Remote mappings are closed by :meth:`close`; the local allocation is viewed by
+    ``storage`` and kept until the process exits.
+
+    ``transport="ipc"``: the allocation is uncached memory, or fine-grained with
+    ``fine_grained`` (``uncached``).
+
+    ``transport="fabric"``: the allocation is pinned HIP fabric memory with no
+    allocation flags (``FabricRuntime.allocate``), neither the uncached nor the
+    fine-grained allocation whatever ``fine_grained`` says. Measured with that
+    allocation between two MI455X hosts, a 16 B non-temporal store carrying its
+    tag and polled volatile by the peer: one way across trays p50 2.07 us, p99
+    2.15 us; an all-to-all round of 8 GPUs p50 about 3.95 us, p99 about 4.4 us;
+    20000 rounds a group without a tag / data mismatch or a timeout. That covers
+    a hand-off whose tag and data are in one 16 B store: not an order between
+    separate stores, nor many waves polling at once. The gfx1250 single-launch
+    step's data hand-offs over this buffer are of that form, each a store of at
+    most 16 B carrying its tag (its STOP words are single flags without one).
     """
 
     def __init__(
@@ -376,7 +394,7 @@ class SymmetricPeerBuffer(PeerView):
         npes: int = 1,
         group=None,
         fine_grained: bool = False,
-        transport: str | None = "ipc",
+        transport: str = "ipc",
     ):
         if nbytes <= 0:
             raise ValueError(f"nbytes must be positive, got {nbytes}")

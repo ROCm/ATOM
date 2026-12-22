@@ -16,7 +16,6 @@ from dataclasses import dataclass
 FABRIC_HANDLE_BYTES = 64  # hipMemFabricHandle_t::data (HIP_IPC_HANDLE_SIZE)
 HANDLE_TYPE_FABRIC = 0x8  # hipMemHandleTypeFabric
 ALLOC_TYPE_PINNED = 0x1  # hipMemAllocationTypePinned (the type used for peer buffers)
-ALLOC_TYPE_UNCACHED = 0x40000000  # hipMemAllocationTypeUncached (not used over fabric)
 LOCATION_DEVICE = 1  # hipMemLocationTypeDevice
 ACCESS_READ_WRITE = 3  # hipMemAccessFlagsProtReadWrite
 GRANULARITY_RECOMMENDED = 1  # hipMemAllocationGranularityRecommended
@@ -50,46 +49,6 @@ class _AccessDesc(ctypes.Structure):
 
 class _FabricHandle(ctypes.Structure):
     _fields_ = [("data", ctypes.c_ubyte * FABRIC_HANDLE_BYTES)]
-
-
-def host_id() -> str:
-    """Identity of this host: hostname plus boot id (a container hostname alone can repeat across hosts)."""
-    import socket
-
-    try:
-        with open("/proc/sys/kernel/random/boot_id") as f:
-            boot = f.read().strip()
-    except OSError:
-        boot = ""
-    return f"{socket.gethostname()}/{boot}"
-
-
-def choose_transport(hosts, explicit: str | None = None) -> str:
-    """``"ipc"`` if every rank's host id in ``hosts`` is the same, else ``"fabric"``; ``explicit`` overrides."""
-    if explicit is not None:
-        if explicit not in ("ipc", "fabric"):
-            raise ValueError(
-                f"peer transport must be 'ipc' or 'fabric', got {explicit!r}"
-            )
-        return explicit
-    return "fabric" if len(set(hosts)) > 1 else "ipc"
-
-
-def probe_transport(
-    npes: int, group=None, explicit: str | None = None, gather=None
-) -> str:
-    """:func:`choose_transport` over the group's real host ids. Collective (one ``all_gather_object``) unless
-    ``explicit`` is given or ``npes`` is 1. ``gather(out, obj, group=)`` defaults to ``torch.distributed``.
-    """
-    if explicit is not None or npes <= 1:
-        return choose_transport((), explicit)
-    if gather is None:
-        import torch.distributed as dist
-
-        gather = dist.all_gather_object
-    hosts = [None] * npes
-    gather(hosts, host_id(), group=group)
-    return choose_transport(hosts)
 
 
 def fabric_supported() -> bool:

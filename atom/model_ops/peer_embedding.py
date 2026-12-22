@@ -17,8 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from atom.config import get_current_atom_config
 from atom.mono.runtime.consensus import MonoUnsupported
-from atom.mono.runtime.hip_fabric import probe_transport
 from atom.mono.runtime.lifecycle import closed_with
 from atom.mono.runtime.peer_memory import PeerView
 
@@ -71,7 +71,7 @@ class PeerEmbedding:
         self.ranks = embed.tp_size
         # A TP group spanning hosts has no peer-mapped shards: the embedding's vocab shard
         # is a normal allocation, so refuse here rather than map it over a fabric transport.
-        if probe_transport(self.ranks, group) == "fabric":
+        if get_current_atom_config().is_multinode_tp:
             # the vocab shard is the module's own allocation, not a fabric one
             raise MonoUnsupported(
                 "the embedding's shards are not fabric allocations (the TP group spans hosts)"

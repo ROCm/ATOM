@@ -212,7 +212,12 @@ def build_runner(monkeypatch, prepare):
     return (
         runner_mod,
         started,
-        lambda: runner_mod.SingleStepRunner(None, None, None, cache),
+        lambda: runner_mod.SingleStepRunner(
+            None,
+            None,
+            SimpleNamespace(is_multinode_tp=False, speculative_config=None),
+            cache,
+        ),
     )
 
 

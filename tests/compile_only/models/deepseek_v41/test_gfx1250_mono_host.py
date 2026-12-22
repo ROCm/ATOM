@@ -748,13 +748,15 @@ def test_round_lays_out_with_the_runners_advances(host):
 # ====================================================================================================
 
 
-def test_a_peer_embedding_over_a_fabric_group_is_refused(monkeypatch):
+def test_a_peer_embedding_over_a_multinode_group_is_refused(monkeypatch):
     import torch
 
     from atom.model_ops import peer_embedding
 
     monkeypatch.setattr(
-        peer_embedding, "probe_transport", lambda ranks, group: "fabric"
+        peer_embedding,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(is_multinode_tp=True),
     )
     monkeypatch.setattr(
         peer_embedding,

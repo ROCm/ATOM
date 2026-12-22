@@ -7,11 +7,11 @@
 - ``gfx1250/abi.py``: the layout constants read through the loader, and its refusals;
 - the rank-runtime object set: one object serves every rank, per-width / per-KV-format lookup;
 - ``gfx1250/config.py``: the KV / index format-pair and TP refusals;
-- ``hip_fabric``: the peer transport choice (one host IPC, several hosts fabric handles) and fabric-handle support;
+- ``hip_fabric``: fabric-handle support;
 
 The HIP runtime, aiter and the GPU are stubbed or not needed: modules are loaded by path where their package chain needs the full runtime.
 The host side on the real stack is tests/compile_only/models/deepseek_v41/test_gfx1250_mono_host.py, the GPU part tests/gpu/models/deepseek_v41/test_gfx1250_mono_gpu.py.
-- ``peer_memory``: ``PeerView``'s fabric exchange and close, over a stub ``FabricRuntime`` and a fake gather;
+- ``peer_memory``: ``PeerView``'s fabric exchange and close, over a stub ``FabricRuntime`` and a fake gather, and the transport the runner asks for;
 - ``dispatch.install_single_step`` (the installed path) and the worker's NUMA-balancing opt-out (syscalls stubbed);
 - ``weights.draft``: the two LM head layouts, against an independent unpacking.
 """
@@ -1420,43 +1420,8 @@ def test_every_cu_mask_variable_refuses_the_step(cfg, monkeypatch, name):
 
 
 # ====================================================================================================
-# hip_fabric: transport choice and fabric-handle support
+# hip_fabric: fabric-handle support
 # ====================================================================================================
-
-
-def _group(hosts):
-    """Fake group: every rank's gathered host id is the matching entry of ``hosts``."""
-
-    def gather(out, obj, group=None):
-        out[:] = hosts
-
-    return gather
-
-
-def test_one_host_many_visible_devices_is_ipc():
-    assert hf.probe_transport(4, "g", gather=_group(["h0"] * 4)) == "ipc"
-
-
-def test_one_host_one_visible_device_per_rank_is_ipc():
-    # per-rank CUDA_VISIBLE_DEVICES: device_count()==1 on every rank, same host (the old heuristic chose fabric)
-    assert hf.probe_transport(8, "g", gather=_group(["h0"] * 8)) == "ipc"
-
-
-def test_two_hosts_is_fabric():
-    assert (
-        hf.probe_transport(8, "g", gather=_group(["h0"] * 4 + ["h1"] * 4)) == "fabric"
-    )
-
-
-def test_explicit_overrides_and_skips_gather():
-    def boom(*a, **k):
-        raise AssertionError("no collective with an explicit transport")
-
-    assert hf.probe_transport(8, "g", "ipc", gather=boom) == "ipc"
-    assert hf.probe_transport(2, "g", "fabric", gather=boom) == "fabric"
-    assert hf.probe_transport(1, None, gather=boom) == "ipc"
-    with pytest.raises(ValueError):
-        hf.choose_transport(["h0"], "rdma")
 
 
 def _fake_hip_ipc(monkeypatch, lib):
@@ -2085,3 +2050,59 @@ def test_a_second_stop_ends_the_process_rather_than_wait_or_tear_down(
     monkeypatch.setattr(runner_mod, "os", types.SimpleNamespace(_exit=leave))
     with pytest.raises(SystemExit):
         runner._stopsafe("second")
+
+
+# ====================================================================================================
+# runner: the peer transport is the deployment's
+# ====================================================================================================
+
+
+@pytest.mark.parametrize("multinode, transport", [(False, "ipc"), (True, "fabric")])
+def test_the_runner_maps_its_peers_by_the_deployment(
+    runner_mod, monkeypatch, multinode, transport
+):
+    """``SingleStepRunner.__init__`` over stand-ins, up to the peer buffer it makes."""
+
+    class Mapped(Exception):
+        pass
+
+    device = mock.MagicMock()
+    device.zeros.return_value.numel.return_value = 0
+    peer = mock.Mock(side_effect=Mapped)
+    for name, value in {
+        "torch": device,
+        "abi": mock.MagicMock(K={"attention": types.SimpleNamespace(KG_RING=1)}),
+        "buffers": types.SimpleNamespace(
+            T_MAX=12,
+            check_catalog=lambda k: [],
+            scratch_bytes=lambda k, layers: {"outh": 0},
+        ),
+        "prebuilt_co": mock.Mock(**{"source_present.return_value": False}),
+        "xnack": mock.Mock(),
+        "get_tensor_model_parallel_world_size": lambda: runner_mod.TP,
+        "get_tensor_model_parallel_rank": lambda: 0,
+        "get_tp_group": mock.Mock(),
+        "sim_acc_words": lambda rates: None,
+        "SymmetricPeerBuffer": peer,
+        "EngramStaging": mock.Mock(),
+    }.items():
+        monkeypatch.setattr(runner_mod, name, value)
+    cache = mock.Mock()
+    cache.geometry = types.SimpleNamespace(index_fp4=False, kv_dtype="bf16")
+    cache.geometry.window = lambda layer, pages: types.SimpleNamespace(ring_slots=1)
+    atom_config = types.SimpleNamespace(
+        is_multinode_tp=multinode, speculative_config=None
+    )
+    with pytest.raises(Mapped):
+        runner_mod.SingleStepRunner(None, None, atom_config, cache)
+    assert peer.call_args.kwargs["transport"] == transport
+
+
+def test_a_peer_view_takes_a_named_transport_only():
+    from atom.mono.runtime import peer_memory
+
+    with (
+        mock.patch.object(peer_memory, "torch"),
+        pytest.raises(ValueError, match="'ipc' or 'fabric'"),
+    ):
+        peer_memory.PeerView(None, transport=None)

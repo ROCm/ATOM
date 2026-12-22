@@ -379,14 +379,15 @@ class SingleStepRunner(StepInputs):
         )
         self._outh_ready = (torch.cuda.Event(), torch.cuda.Event())
         # fine-grained, not uncached: the step's few-word peer pushes (Markov, sampling) waited ~80-100 us each for an
-        # uncached store to become visible (fine-grained receive buffers did not)
+        # uncached store to become visible (fine-grained receive buffers did not). A TP group over two hosts maps fabric
+        # memory instead (``SymmetricPeerBuffer``)
         self.peer = SymmetricPeerBuffer(
             RECV_BYTES,
             rank=self.rank,
             npes=TP,
             group=get_tp_group().cpu_group,
             fine_grained=True,
-            transport=None,  # by the ranks' hosts: TP8 runs over two
+            transport="fabric" if atom_config.is_multinode_tp else "ipc",
         )
         self.recv = [int(a) for a in self.peer.addresses.tolist()]
         self._recv_rot = [
