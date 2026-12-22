@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Kimi-K3's prefill checkpoints, written by cutting the recurrence at them.
+"""Kimi-K3.1's prefill checkpoints, written by cutting the recurrence at them.
 
 FlashKDA keeps only final states, so the head path re-runs each interior
 checkpoint's head, ``[cu[row], cu[row] + off)`` from the row's initial state,

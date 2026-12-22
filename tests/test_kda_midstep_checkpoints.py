@@ -363,6 +363,7 @@ def test_finish_prefill_hands_every_layer_the_steps_route(
     b.model_runner.mamba_k_cache = torch.empty(1, 64)
     b.device = "cpu"
     b._kda_off_main = off_main
+    b._has_state_fork = False
     meta = SimpleNamespace(
         non_spec_query_start_loc=torch.tensor([0, 44]), has_state_fork=False
     )
@@ -683,7 +684,7 @@ def test_a_paged_step_hands_aiter_the_pool_and_gathers_nothing(monkeypatch, k3_m
     layer._chunk_kimi_delta_attn = chunk_kimi_delta_attn
     output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
     [kw] = calls
-    assert kw["state_cache"] is pool and "initial_state" not in kw
+    assert kw["state_cache"] is pool and kw["initial_state"] is None
     assert kw["state_indices"].tolist() == [0, 1]
     assert kw["has_initial_state"].tolist() == [True, False]
     assert kw["cu_seqlens"] is cu and not kw["output_final_state"]

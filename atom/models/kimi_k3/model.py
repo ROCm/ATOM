@@ -12,7 +12,7 @@ import logging
 import math
 import weakref
 from collections.abc import Callable
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from typing import ClassVar
 
 import torch
@@ -1488,10 +1488,14 @@ class KimiKDAAttention(nn.Module):
         self.layer_num = _extract_layer_idx(prefix)
         self.activation = "silu"
         self.base_linear_attention = True
-        # aiter's KDA recurrence, bound once (`_tile_conv` binds on first use).
+        # aiter's KDA recurrence and token x channel tile conv, bound once.
+        from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
+            causal_conv1d_split_qkv_triton_tile_fn,
+        )
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
         self._chunk_kimi_delta_attn = chunk_kimi_delta_attn
+        self._tile_conv = causal_conv1d_split_qkv_triton_tile_fn
 
         # Register under a stable name so the kda_attention_with_output custom op
         # can recover this module from the forward context. The op is the
@@ -1778,8 +1782,36 @@ class KimiKDAAttention(nn.Module):
         cu_seqlens: torch.Tensor | None,
         output_final_state: bool,
     ):
-        # Main's route: main's own call, argument for argument, so Kimi-K3,
-        # GLM-5.3-Flash and the plugins need nothing new from aiter.
+        return self._chunk_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            output_final_state=output_final_state,
+        )
+
+    def _chunk_kda(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        *,
+        cu_seqlens,
+        initial_state=None,
+        out=None,
+        state_cache=None,
+        state_indices=None,
+        has_initial_state=None,
+        output_final_state=False,
+        cu_seqlens_cpu=None,
+    ):
+        """The one FlashKDA call. Off main's route (paged and split) the
+        kernels read and write the pool's slots (ROCm/aiter#9375)."""
         return self._chunk_kimi_delta_attn(
             q=q,
             k=k,
@@ -1806,42 +1838,6 @@ class KimiKDAAttention(nn.Module):
             # fused decode kernel writes. Without it the state comes back
             # K-first and decode reads it transposed.
             state_v_first=True,
-        )
-
-    def _chunk_kda(
-        self,
-        q,
-        k,
-        v,
-        g,
-        beta,
-        *,
-        cu_seqlens,
-        out,
-        state_cache,
-        state_indices,
-        has_initial_state,
-        output_final_state=False,
-        cu_seqlens_cpu=None,
-    ):
-        """`_run_kda`'s call off main's route (paged and split): the kernels
-        read and write the pool's slots (ROCm/aiter#9375)."""
-        return self._chunk_kimi_delta_attn(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta.float(),  # fp32, as `_run_kda` explains
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            output_final_state=output_final_state,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            use_beta_sigmoid_in_kernel=True,
-            safe_gate=self._kda_gate_lower_bound is not None,
-            lower_bound=self._kda_gate_lower_bound,
-            cu_seqlens=cu_seqlens,
-            state_v_first=True,
             out=out,
             state_cache=state_cache,
             state_indices=state_indices,
@@ -1867,17 +1863,6 @@ class KimiKDAAttention(nn.Module):
         )
         return out
 
-    @cached_property
-    def _tile_conv(self):
-        """aiter's token x channel tile conv, for a step off main's path
-        (`_kda_route`). Bound on first use, so main's route
-        (Kimi-K3, GLM-5.3-Flash, the plugins) needs nothing new from aiter."""
-        from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
-            causal_conv1d_split_qkv_triton_tile_fn,
-        )
-
-        return causal_conv1d_split_qkv_triton_tile_fn
-
     def _conv(
         self, mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main=False
     ):
@@ -1897,7 +1882,9 @@ class KimiKDAAttention(nn.Module):
                 cache_indices=md.non_spec_state_indices_tensor,
                 has_initial_state=md.has_initial_state,
                 activation=self.activation,
-                # aiter memoizes its chunk schedule here, once a step
+                # For Kimi's width-4 channel-contiguous conv on gfx950 aiter runs
+                # its sliding-window kernel, which ignores this; passing it only
+                # bypasses aiter's provider routing.
                 metadata=md,
             )
         return causal_conv1d_fn(
@@ -1941,14 +1928,15 @@ class KimiKDAAttention(nn.Module):
         mixed_qkv,
         conv_state,
         ssm_state,
+        route,
     ) -> torch.Tensor:
         """An eager prefill's recurrence, each request's final state and the
-        step's checkpoints; returns ``[1, T, heads, head_dim]``. ``initial`` is
-        None off main's path (``kda_route`` paged or split), else the gathered
-        initial states. The builder plans a split (``kda_split``) only for a
-        step it routes "split", so the route needs no second read here."""
+        step's checkpoints; returns ``[1, T, heads, head_dim]``. ``route`` is
+        the step's `_kda_route`, read once by `_forward_impl`: "split" and
+        "paged" run on the pool in place (``initial`` None), "main" on the
+        gathered initial states."""
         ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
-        if initial is None and ckpt is not None and "kda_split" in ckpt:
+        if route == "split":
             return run_checkpoint_split(
                 self,
                 q,
@@ -1964,7 +1952,7 @@ class KimiKDAAttention(nn.Module):
             )
         state_indices = kda_metadata.non_spec_state_indices_tensor
         query_start_loc = kda_metadata.non_spec_query_start_loc
-        if initial is None:
+        if route == "paged":
             # The kernels wrote the final states into the pool.
             kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
             head_states = ssm_state
@@ -1977,7 +1965,7 @@ class KimiKDAAttention(nn.Module):
                 q, k, v, gate, beta, initial, query_start_loc, True
             )
             head_states = last_state
-        if initial is not None:
+        if route == "main":
             # last_state already has ssm_state's dtype (fla preserves the
             # initial_state dtype; the gathered initial is allocated as such),
             # so no .to() cast is needed.
@@ -2141,7 +2129,8 @@ class KimiKDAAttention(nn.Module):
         query_start_loc = kda_metadata.non_spec_query_start_loc
 
         if kda_metadata.num_prefills > 0:
-            off_main = _kda_route(kda_metadata) != "main"  # read once a layer
+            route = _kda_route(kda_metadata)  # read once a layer
+            off_main = route != "main"
             q, k, v = self._conv(
                 mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main
             )
@@ -2172,6 +2161,7 @@ class KimiKDAAttention(nn.Module):
                 mixed_qkv,
                 conv_state,
                 ssm_state,
+                route,
             )
             # o_norm only reads this tensor, so keep the contiguous KDA output
             # instead of materializing an identical copy into `out`.
@@ -2486,7 +2476,8 @@ class KimiKDAAttention(nn.Module):
         state_indices_in = kda_metadata.non_spec_state_indices_in_tensor
         if state_indices_in is None:
             state_indices_in = kda_metadata.non_spec_state_indices_tensor
-        off_main = _kda_route(kda_metadata) != "main"
+        route = _kda_route(kda_metadata)
+        off_main = route != "main"
         q, k, v = self._conv(
             mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main
         )
@@ -2517,6 +2508,7 @@ class KimiKDAAttention(nn.Module):
             mixed_qkv,
             conv_state,
             ssm_state,
+            route,
         ).squeeze(0)
         short = mixed_qkv.shape[0] - kda_out.shape[0]
         if short > 0:
