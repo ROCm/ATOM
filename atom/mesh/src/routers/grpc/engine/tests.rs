@@ -1399,8 +1399,9 @@ mod g_worker_failures {
         }
     }
 
-    /// A request the worker refuses as the request's own is answered as a client error
-    /// and not retried, and the session's next request is the worker's still.
+    /// A request the worker refuses as the request's own, here a 400 or 422, is answered
+    /// with that status and not retried, and the session's next request is the worker's
+    /// still.
     #[tokio::test]
     async fn a_request_s_own_error_keeps_its_status_and_its_session() {
         use Answer::{Error, Failed, Refused};
@@ -1425,6 +1426,23 @@ mod g_worker_failures {
             assert_eq!(generate(&router, false).await, status, "{named}");
             assert_eq!(generate(&router, false).await, StatusCode::OK, "{named}");
             assert_eq!(calls(&fakes), [2, 0], "{named}");
+        }
+    }
+
+    /// A 408 or 429 that SGLang's error message names is the request's own as well: the
+    /// policy is not told, so the session's next request is the worker's still. Of the
+    /// request's own answers these alone are retried, as over HTTP, and the retry is the
+    /// worker's too.
+    #[tokio::test]
+    async fn a_request_s_own_408_or_429_is_retried_on_its_worker() {
+        for http_status in ["408", "429"] {
+            let script = [Answer::Error(http_status)];
+            let (router, fakes) = pair_of(RuntimeType::Sglang, &script).await;
+            let named = format!("an error message naming a {http_status}");
+            assert_eq!(generate(&router, false).await, StatusCode::OK, "{named}");
+            assert_eq!(calls(&fakes), [2, 0], "{named}");
+            assert_eq!(generate(&router, false).await, StatusCode::OK, "{named}");
+            assert_eq!(calls(&fakes), [3, 0], "{named}");
         }
     }
 
