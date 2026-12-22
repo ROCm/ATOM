@@ -158,6 +158,20 @@ def test_other_deployments_are_refused(native, overrides, reason):
     assert not mono_config.refused_by_switch_only(config)
 
 
+@pytest.mark.parametrize("family", ["qwen_fp8block", None])
+def test_the_block_fp8_checkpoint_is_refused_under_the_weight_cache(
+    native, monkeypatch, family
+):
+    """The block-FP8 experts are extended in place: under ATOM_PRELOAD the daemon would keep every mapped original as
+    well. The Quark checkpoint is served there."""
+    monkeypatch.setenv("ATOM_PRELOAD", "1")
+    if family:
+        monkeypatch.setattr(mono_config, "checkpoint_family", lambda c: family)
+        assert "ATOM_PRELOAD" in mono_config.config_refusal(_atom_config())
+    else:
+        assert mono_config.config_refusal(_atom_config()) is None
+
+
 def test_a_compute_partition_is_refused(native, monkeypatch):
     monkeypatch.setattr(deployment, "_cu_count", lambda: 128)
     assert "128 CUs" in mono_config.config_refusal(_atom_config())
@@ -192,15 +206,22 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
     geometry, the drafter's layer, the target's layers), and wraps the target and the drafter.
     """
 
-    hub_id, seen = "amd/Qwen3.8-Flash-Next-Quark-MXFP4", []
+    hub_id, seen, families = "amd/Qwen3.8-Flash-Next-Quark-MXFP4", [], []
     monkeypatch.setattr(
         dispatch, "local_model_dir", lambda m: str(tmp_path) if m == hub_id else m
     )
     monkeypatch.setattr(dispatch, "load_geometry", lambda d: seen.append(d) or "geo")
+    # the target's programs and weights follow the checkpoint family the configuration names
+    monkeypatch.setattr(dispatch, "checkpoint_family", lambda c: "family-of-config")
 
     class Runner:
         def __init__(self, *args, **kwargs):
             seen.append(args[-1])
+
+    class Target(Runner):
+        def __init__(self, *args, family, **kwargs):
+            super().__init__(*args, **kwargs)
+            families.append(family)
 
     class Wrapped:
         def __init__(self, draft, runner):
@@ -213,7 +234,7 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
         monkeypatch.setitem(sys.modules, name, m)
 
     mtp = type("Qwen4ExpMTP", (), {})
-    module("atom.models.qwen38.mono.runner", TargetRunner=Runner)
+    module("atom.models.qwen38.mono.runner", TargetRunner=Target)
     module("atom.models.qwen38.mono.draft_runner", DraftRunner=Runner)
     module("atom.models.qwen38.mono.draft_model", MonoDraftModel=Wrapped)
     module("atom.models.qwen4_exp_mtp", Qwen4ExpMTP=mtp)
@@ -226,6 +247,7 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
     assert isinstance(out, dispatch.MonoTargetModel)
     assert isinstance(drafter.model, Wrapped) and drafter.model.draft is draft
     assert seen == [str(tmp_path)] * 3
+    assert families == ["family-of-config"]
 
 
 def test_install_refused_by_what_the_loaded_parts_show_leaves_both_models(

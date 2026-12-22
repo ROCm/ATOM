@@ -115,6 +115,7 @@ from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
+from atom.utils.omp_threads import one_omp_thread
 from atom.utils.pci_topology import gpu_pci_bdf
 
 logger = logging.getLogger("atom")
@@ -1481,8 +1482,8 @@ class MooncakeConnector(KVConnectorBase):
                 # Every engine uses the reachable control address. Each
                 # engine's device filter independently selects its RDMA rail.
                 local_ip_for_device=lambda _device: self.local_ip,
-                # Same thread setup as the send workers that used to run
-                # this registration (_make_send_executor).
+                # The CUDA device the send workers that used to run this
+                # registration select (_init_send_thread).
                 thread_initializer=lambda: torch.cuda.set_device(self._cuda_device),
             )
             logger.info(
@@ -1710,12 +1711,22 @@ class MooncakeConnector(KVConnectorBase):
             self.rpc_port,
         )
 
+    def _init_send_thread(self) -> None:
+        """A send worker's thread setup: the connector's CUDA device and one
+        OpenMP thread. A staged transfer pins its gather index in the worker
+        (`_execute_staged_transfer`): a host copy of one int64 per token row
+        or page. Over more than ATen's grain size (32768 elements) that copy
+        would give the worker an OpenMP team of torch's intra-op size, as an
+        offload save or load thread's mask ops would
+        (`OffloadWorkerMixin._init_worker_common`)."""
+        torch.cuda.set_device(self._cuda_device)
+        one_omp_thread()
+
     def _make_send_executor(self) -> ThreadPoolExecutor:
         return ThreadPoolExecutor(
             max_workers=self._num_send_workers,
             thread_name_prefix="mooncake-send-worker",
-            initializer=torch.cuda.set_device,
-            initargs=(self._cuda_device,),
+            initializer=self._init_send_thread,
         )
 
     # -----------------------------------------------------------------
