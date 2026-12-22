@@ -34,6 +34,7 @@ from torch import nn
 from atom.model_loader.loader import WeightsMapper
 from atom.model_ops.qwen4_exp.sp_sdma import get_sdma_collectives
 from atom.plugin.sglang.attention_backend.attention_gdn import SGLangGDNForwardContext
+from atom.plugin.sglang.models.base_model_wrapper import sglang_logits_head
 from atom.plugin.sglang.qwen4_exp_bridge import (
     qwen4_exp_metadata_from_forward_batch,
 )
@@ -467,20 +468,21 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
         if not self.pp_group.is_last_rank:
             return hidden
+        lm_head = sglang_logits_head(self.lm_head, self.logits_processor)
         # Speculative target exports flattened HC into EAGLE via
         # hidden_states_before_norm. Logits still mix first (same as Native
-        # compute_logits), so the existing ParallelLMHead path is unchanged.
+        # compute_logits).
         if torch.is_tensor(hidden) and hidden.ndim == 3:
             flat = flatten_qwen4_exp_hc(hidden)
             mixed, _ = self.model.hyper_connection_mixer.mix(flat)
             return self.logits_processor(
                 input_ids,
                 mixed,
-                self.lm_head,
+                lm_head,
                 forward_batch,
                 hidden_states_before_norm=flat,
             )
-        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+        return self.logits_processor(input_ids, hidden, lm_head, forward_batch)
 
 
 # SGLang discovers this module's EntryClass. Checkpoint architectures field

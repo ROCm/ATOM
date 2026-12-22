@@ -68,6 +68,49 @@ class _ComputeLogitsHeadAdapter(nn.Module):
         return logits.reshape(logits.shape[0], -1)
 
 
+class LocalLogitsHead:
+    """An ATOM ``lm_head`` that SGLang's logits processor calls for the projection.
+
+    SGLang multiplies a plain head's weight itself (``torch.matmul``), which never
+    reaches AITER's tuned GEMM dispatch. It calls a head only when it looks
+    LoRA-wrapped, hence ``set_lora`` / ``apply_lora``. The logits are this rank's vocab
+    shard, as before, so SGLang still all-gathers them over TP. Every other attribute
+    is the wrapped head's.
+    """
+
+    def __init__(self, lm_head: nn.Module) -> None:
+        self._lm_head = lm_head
+
+    def set_lora(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def apply_lora(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        head = self._lm_head
+        return head.local_logits(hidden_states.to(head.weight.dtype))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lm_head, name)
+
+
+def sglang_logits_head(lm_head: nn.Module, logits_processor: LogitsProcessor) -> Any:
+    """The head to pass to ``logits_processor`` for ATOM's ``lm_head``.
+
+    ``LocalLogitsHead`` where SGLang would compute ``hidden @ weight.T`` in the weight's
+    dtype. SGLang keeps its own projection for FP32 logits, for an RL on-policy target
+    and for a head with a bias, which it leaves out.
+    """
+    if (
+        logits_processor.use_fp32_lm_head
+        or logits_processor.rl_on_policy_target is not None
+        or lm_head.bias is not None
+    ):
+        return lm_head
+    return LocalLogitsHead(lm_head)
+
+
 class _AtomCausalLMBaseForSglang(nn.Module):
     """Base ATOM model wrapper conforming to sglang's model interface.
 
