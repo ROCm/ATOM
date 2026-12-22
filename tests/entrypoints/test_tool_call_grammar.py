@@ -1145,6 +1145,14 @@ UNREADABLE = [
         "definitions": {"Q": {"$id": "http://e/x", "y": {}}},
         "y": {"type": "number", "$defs": 5},
     },
+    # The same, through an array index spelled `01`, stepped as `1` is.
+    {
+        "type": "object",
+        "properties": {"v": {"$ref": "#/examples/01/default"}},
+        "examples": [{}, {"default": {"$id": "http://e/x", "$ref": "#/y"}}],
+        "definitions": {"Q": {"$id": "http://e/x", "y": {}}},
+        "y": {"type": "number"},
+    },
     # Nested past Python's recursion limit: in a keyword no check reads, and
     # in the ones the safety walk reads.
     {
