@@ -222,8 +222,6 @@ def _binds_any(module, ids: set[int]) -> bool:
 def defining_module(value) -> str | None:
     """Read provenance without invoking an instance's attribute hooks."""
     value_type = type(value)
-    if issubclass(value_type, types.ModuleType):
-        return value.__name__
     if not issubclass(
         value_type,
         (type, types.FunctionType, types.BuiltinFunctionType, types.MethodType),

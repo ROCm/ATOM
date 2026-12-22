@@ -188,9 +188,9 @@ BASE_TOKEN_SKEW = 32
 #: The key of -inf: NaN, -inf and ids past the vocabulary. Every live key is
 #: above it.
 MASKED_KEY = 0x007F
-#: Vector-memory stores a group's epilogue issues a wave (two key quads, two
-#: low quads, the statistics), one more with the run maxima' word: the stores
-#: the wait for the next group's inputs leaves in flight.
+#: Global stores per wave in the direct epilogue (two key quads, two low
+#: quads, the statistics), plus one when run maxima are enabled. The combined
+#: VMEM counter can leave these stores in flight while waiting for input copies.
 EPILOGUE_VMEM_STORES = 5
 #: The kernel's arguments its entry reads (`kernargs.stage_args`): every one,
 #: so a single scalar wait goes ahead of the first group's copies; the last,
