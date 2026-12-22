@@ -154,6 +154,29 @@ def test_gluon_kernels_stay_off_other_archs(monkeypatch):
     assert calls == []
 
 
+def test_dispatchers_say_why_gluon_is_unavailable(monkeypatch):
+    """With the Gluon API missing, both dispatchers ask _gluon_on_gfx950 (which
+    warns) and give the switch-off result."""
+    q, k, v, idx, table, token_to_req = _attn_case(8, 2, 256, 259, 0.0, (12, 1), 7)
+    case = _index_case(4, 64, [40003, 19990])
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "0")
+    monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", "0")
+    attn_off = qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req)
+    index_off = qsa.qsa_select_paged_groups(*case, 2048, compress_ratio=RATIO)
+    warned = []
+    monkeypatch.setattr(qsa, "_GLUON_UNAVAILABLE", "no Gluon CDNA4 API")
+    monkeypatch.setattr(qsa, "_warn_gluon_unavailable", lambda: warned.append(1))
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "1")
+    out = qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req)
+    torch.testing.assert_close(out, attn_off, rtol=0, atol=0)
+    assert len(warned) == 1
+    monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", "1")
+    groups, count = qsa.qsa_select_paged_groups(*case, 2048, compress_ratio=RATIO)
+    assert len(warned) == 2
+    assert count == index_off[1]
+    torch.testing.assert_close(groups, index_off[0], rtol=0, atol=0)
+
+
 def test_gluon_gates_need_the_validated_triton_api(monkeypatch):
     """A Triton without Gluon's cdna4.buffer API keeps both Triton paths."""
     import atom.model_ops.qwen4_exp.ops.qsa_gluon_gfx950 as attn_mod
