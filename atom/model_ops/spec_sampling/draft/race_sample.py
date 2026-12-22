@@ -4,14 +4,16 @@
 """The race draft: a lossless DSpark Markov block sampled with no selection.
 
 On by default under ``ATOM_SPEC_LOSSLESS_SAMPLING`` on gfx950 (`RACE_ARCHS`)
-wherever the draft keeps its LM head TP-sharded (`race_enabled`;
-``ATOM_SPEC_LOSSLESS_RACE=0`` keeps `dspark_markov_sample`'s top-n q, which
-also drafts every block the race does not take). Only blocks of up to
-`race_max_rows` rows race: past it the dense logits it writes and the verify
-reads cost more than the selection they save, and the block takes the top-n
-draft. The host decides which blocks race (`DraftQStaging`, by the block's
-batch) and stages each raced request's race rows (its slot in the race's own
-slot map); the verify re-decides exactly the requests staged so.
+where the draft keeps its LM head TP-sharded over vocab shards of at most
+`RACE_REF_SHARD` (16160) ids, i.e. DeepSeek-V4.1 at TP8; at TP4 and TP2 the
+top-n draft runs (`race_enabled`; ``ATOM_SPEC_LOSSLESS_RACE=0`` keeps
+`dspark_markov_sample`'s top-n q, which also drafts every block the race
+does not take). Only blocks of up to `race_max_rows` rows race: past it the
+dense logits it writes and the verify reads cost more than the selection
+they save, and the block takes the top-n draft. The host decides which
+blocks race (`DraftQStaging`, by the block's batch) and stages each raced
+request's race rows (its slot in the race's own slot map); the verify
+re-decides exactly the requests staged so.
 
 q is ``softmax(l / T)`` over the WHOLE vocab, ``l`` the Markov logits -- no
 reach cut, no top-n, no top-k / top-p on the draft side (the verify still

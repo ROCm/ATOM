@@ -1121,10 +1121,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
     # instead of the top-n draft. On by default wherever it applies (gfx950,
-    # RACE_ARCHS; a draft that keeps its LM head TP-sharded; no confidence
-    # scheduler); "0" keeps
-    # the top-n draft. Read when the drafter binds its target
-    # (DSparkLossless.bind_target, after load). See race_sample.py.
+    # RACE_ARCHS; a draft that keeps its LM head TP-sharded over vocab shards
+    # of at most 16160 ids, i.e. DSv4.1 at TP8 -- TP4 and TP2 use the top-n
+    # draft; no confidence scheduler); "0" keeps the top-n draft. Read when
+    # the drafter binds its target (DSparkLossless.bind_target, after load). See race_sample.py.
     "ATOM_SPEC_LOSSLESS_RACE": lambda: _flag_env("ATOM_SPEC_LOSSLESS_RACE", "1"),
     # The most rows a block races under ATOM_SPEC_LOSSLESS_RACE; a larger block
     # takes the top-n draft. Unset: race_sample.race_max_rows (16 rows on a

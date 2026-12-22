@@ -64,7 +64,8 @@ _Q_SLOT_OVERSUBSCRIBE = 2
 #: The race draft's slots, as a multiple of the rows a block races: a slot
 #: holds one raced request's dense q rows from its draft until its verify, and
 #: expires as a q slot does (`DraftQSlots`), its request then verified with no
-#: q (`DraftQStaging`). About 10 MiB a rank on DeepSeek-V4.1 at TP2, 4 and 8.
+#: q (`DraftQStaging`). 9.9 MiB a rank on DeepSeek-V4.1 at TP8, the only
+#: shard it arms on (`RACE_REF_SHARD`; TP4 and TP2 use the top-n draft).
 _RACE_SLOT_OVERSUBSCRIBE = 2
 
 
