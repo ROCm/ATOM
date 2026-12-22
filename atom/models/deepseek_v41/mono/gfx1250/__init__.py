@@ -12,7 +12,10 @@ import logging
 import torch
 
 from atom.models.deepseek_v41.mono.gfx1250 import abi, xnack
-from atom.models.deepseek_v41.mono.gfx1250.config import config_refusal
+from atom.models.deepseek_v41.mono.gfx1250.config import (
+    config_refusal,
+    step_objects_refusal,
+)
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.mono.runtime import prebuilt_co
 from atom.mono.runtime.consensus import MonoUnsupported, tp_uniform_local_validation
@@ -44,26 +47,37 @@ def refusal(atom_config, drafter=None) -> str | None:
     return why
 
 
-def host_refusal() -> str | None:
-    """Why none of the prebuilt objects run on this host (its xnack mode), or
-    None. Asked once ``refusal`` has passed: the manifest is readable."""
+def host_refusal(atom_config) -> str | None:
+    """Why this host cannot run the deployment's prebuilt objects (its xnack
+    mode, its device: ``config.admission_refusal``), or None. Asked once
+    ``refusal`` has passed: the manifest is readable."""
     off = xnack.xnack_off_codegen()
-    objects = prebuilt_co.load_manifest(abi.PREBUILT_DIR).objects
-    if any(entry["build_key"].get("xnack_off_codegen") == off for entry in objects):
-        return None
-    return xnack.REQUIRES
+    manifest = prebuilt_co.load_manifest(abi.PREBUILT_DIR)
+    if not any(
+        entry["build_key"].get("xnack_off_codegen") == off for entry in manifest.objects
+    ):
+        return xnack.REQUIRES
+    try:
+        return step_objects_refusal(
+            manifest,
+            int(atom_config.tensor_parallel_size),
+            atom_config.kv_cache_dtype == "fp4",
+            torch.cuda.get_device_properties(torch.cuda.current_device()),
+        )
+    except MonoUnsupported as why:  # an object that is missing or damaged
+        return str(why)
 
 
 def single_step_planned(atom_config, drafter=None) -> bool:
     """Whether this deployment runs the single-launch step: everything that can
     refuse it without a KV cache (the deployment, the manifest, the CU mask, the
-    host's xnack mode), agreed over the TP ranks (collective). The metadata
+    host's xnack mode, what its device keeps resident), agreed over the TP ranks (collective). The metadata
     builder takes the answer once, before it lays out the Engram staging, and
     ``install_single_step`` reads it there; a refusal after it is an error
     (``dispatch.refused_after_planning``)."""
     if not enabled():
         return False
-    why = refusal(atom_config, drafter) or host_refusal()
+    why = refusal(atom_config, drafter) or host_refusal(atom_config)
     if is_vllm() or is_sglang():
         # refused with every rank (``common_refusals``), and a plugin's host need
         # not have set up the TP group the agreement below runs over

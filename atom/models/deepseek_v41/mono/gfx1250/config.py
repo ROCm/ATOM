@@ -86,6 +86,32 @@ def admission_refusal(
     return None
 
 
+def step_objects_refusal(manifest, tp: int, kv_fp4: bool, props) -> str | None:
+    """Why this device cannot run the target and draft objects of one deployment (``admission_refusal`` of each, every
+    width), or None."""
+    binaries = []
+    for entry in manifest.objects:
+        key, launch = entry["build_key"], entry["launch"]
+        if (
+            key.get("part") not in ("target", "draft")
+            or key["tp"] != tp
+            or key["kv_fp4"] != kv_fp4
+        ):
+            continue
+        elf = manifest.code_object(entry)
+        binaries.append(
+            (
+                elf,
+                _query.entry_symbol(elf),
+                launch["grid"][0],
+                launch["block"][0],
+                launch["smem_dynamic"],
+                launch["cluster"][0],
+            )
+        )
+    return admission_refusal(binaries, props)
+
+
 def format_pair_refusal(kv_dtype, index_dtype, index_layout="natural") -> str | None:
     """Why the prebuilt objects do not cover this KV / index cache format pair, or None. FP4 index cache is served in
     the natural layout only."""

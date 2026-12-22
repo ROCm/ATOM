@@ -1640,16 +1640,17 @@ def test_install_wraps_opts_out_of_numa_and_installs_the_decode_round(monkeypatc
 
 
 @pytest.mark.parametrize(
-    "drafter, off, planned",
+    "drafter, off, device, planned",
     [
-        (None, True, True),
+        (None, True, None, True),
         # an armed lossless drafter: the launch drafts and verifies inside the kernel and publishes no q
-        (types.SimpleNamespace(lossless=object()), True, False),
-        (None, False, False),  # a host that is not xnack-off: no object runs
+        (types.SimpleNamespace(lossless=object()), True, None, False),
+        (None, False, None, False),  # a host that is not xnack-off: no object runs
+        (None, True, "device holds 192 of the step's 256 CTAs", False),
     ],
 )
 def test_the_verdict_takes_every_refusal_that_needs_no_cache(
-    monkeypatch, drafter, off, planned
+    monkeypatch, drafter, off, device, planned
 ):
     from atom.models.deepseek_v41.mono import gfx1250
 
@@ -1667,7 +1668,17 @@ def test_the_verdict_takes_every_refusal_that_needs_no_cache(
         cpu_group=None, world_size=1
     )
     monkeypatch.setitem(sys.modules, parallel_state.__name__, parallel_state)
-    assert gfx1250.single_step_planned(object(), drafter) is planned
+    asked = []
+    monkeypatch.setattr(
+        gfx1250, "step_objects_refusal", lambda *args: asked.append(args) or device
+    )
+    monkeypatch.setattr(
+        gfx1250.torch.cuda, "get_device_properties", lambda index: "props"
+    )
+    monkeypatch.setattr(gfx1250.torch.cuda, "current_device", lambda: 0)
+    config = types.SimpleNamespace(tensor_parallel_size=4, kv_cache_dtype="fp4")
+    assert gfx1250.single_step_planned(config, drafter) is planned
+    assert asked in ([], [(manifest, 4, True, "props")])
 
 
 @pytest.fixture
@@ -1882,7 +1893,6 @@ def runner_mod(monkeypatch):
         NDR=3,
         NL=40,
         ROWS_PER_REQ=6,
-        admission_refusal=None,
     )
     stub(f"{GFX1250}.device_query", entry_symbol=None)
     stub(f"{GFX1250}.inputs", StepInputs=object, sim_acc_words=None)
@@ -1963,6 +1973,9 @@ def _stoppable_runner(mod, monkeypatch, stream):
     r._adv_next = r._ts_owed = False
     r._ev_verify = types.SimpleNamespace(record=nothing)
     r._qrow_next = 0
+    r._gk_hist, r._code_end_rows, r._rot_changes = (), None, 0
+    r._hm_prev = r._am_prev = r._ac_prev = 0
+    r._englook_set = False
     r._stop_host = torch.zeros(16, dtype=torch.int32)
     r._launch_args = lambda: ()
     r._call_launcher = lambda rows, part, fn, args: stream.issued.append(fn)
@@ -2122,7 +2135,6 @@ def test_the_runner_maps_its_peers_by_the_deployment(
         "get_tp_group": mock.Mock(),
         "sim_acc_words": lambda rates: None,
         "SymmetricPeerBuffer": peer,
-        "EngramStaging": mock.Mock(),
     }.items():
         monkeypatch.setattr(runner_mod, name, value)
     cache = mock.Mock()

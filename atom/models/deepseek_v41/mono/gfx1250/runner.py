@@ -39,9 +39,7 @@ from atom.models.deepseek_v41.mono.gfx1250.config import (
     NDR,
     NL,
     ROWS_PER_REQ,
-    admission_refusal,
 )
-from atom.models.deepseek_v41.mono.gfx1250.device_query import entry_symbol
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs, sim_acc_words
 from atom.models.deepseek_v41.mono.gfx1250.poll_watch import OutputGuard, StepTimeout
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
@@ -607,10 +605,6 @@ class SingleStepRunner(StepInputs):
                 for ent in ents:
                     self._co.gate(ent)
                 fns = [self._co.load(ent) for ent in ents]
-                # whether this rank's device runs them (ISA, wave width, resident CTAs)
-                why = self._admission(ents)
-                if why is not None:
-                    raise MonoUnsupported(why)
                 launch = tuple(ent["name"] for ent in ents)
             # a refusal is agreed on by every rank; any other exception is a bug and raises
             except MonoUnsupported as ex:
@@ -625,24 +619,6 @@ class SingleStepRunner(StepInputs):
                 self.rank,
             )
         return True
-
-    def _admission(self, ents) -> str | None:
-        """``config.admission_refusal`` of these prebuilt objects on this rank's device."""
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
-        binaries = []
-        for ent in ents:
-            elf, launch = self._co.code_object(ent), ent["launch"]
-            binaries.append(
-                (
-                    elf,
-                    entry_symbol(elf),
-                    launch["grid"][0],
-                    launch["block"][0],
-                    launch["smem_dynamic"],
-                    launch["cluster"][0],
-                )
-            )
-        return admission_refusal(binaries, props)
 
     def _agreed_refuse(self, error, what: str) -> None:
         """Every TP rank's verdict on ``what`` (collective over the CPU group): a refusal on any rank raises

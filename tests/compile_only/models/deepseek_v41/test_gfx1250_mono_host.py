@@ -364,6 +364,43 @@ def test_every_kernel_is_asked_and_a_load_failure_refuses(host):
     assert why is not None and "cannot load step_kernel" in why and "209" in why
 
 
+def test_a_deployment_is_admitted_by_its_own_step_objects(host, monkeypatch):
+    """The verdict asks about every width of the deployment's TP and KV format, and about no preparation object."""
+
+    def entry(name, part, tp=4, kv_fp4=True):
+        key = {"part": part, "tp": tp}
+        if part != "prep":
+            key["kv_fp4"] = kv_fp4
+        launch = {
+            "grid": [256, 1, 1],
+            "block": [512, 1, 1],
+            "smem_dynamic": 1000,
+            "cluster": [16, 1, 1],
+        }
+        return {"name": name, "build_key": key, "launch": launch}
+
+    manifest = SimpleNamespace(
+        objects=[
+            entry("t6", "target"),
+            entry("d6", "draft"),
+            entry("bf16", "target", kv_fp4=False),
+            entry("tp8", "target", tp=8),
+            entry("prep", "prep"),
+        ],
+        code_object=lambda ent: ent["name"],
+    )
+    monkeypatch.setattr(host.config._query, "entry_symbol", lambda elf: f"sym-{elf}")
+    asked = []
+    monkeypatch.setattr(
+        host.config, "admission_refusal", lambda binaries, props: asked.extend(binaries)
+    )
+    host.config.step_objects_refusal(manifest, 4, True, "props")
+    assert asked == [
+        ("t6", "sym-t6", 256, 512, 1000, 16),
+        ("d6", "sym-d6", 256, 512, 1000, 16),
+    ]
+
+
 @pytest.mark.parametrize("name", ["HSA_CU_MASK", "ROC_GLOBAL_CU_MASK", "HIP_CU_MASK"])
 @pytest.mark.parametrize(
     "gpu, mask, refused",
