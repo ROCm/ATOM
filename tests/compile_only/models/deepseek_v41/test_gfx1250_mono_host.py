@@ -6,6 +6,7 @@ object choice, the TP the step follows, the deployment gate, device admission, d
 """
 
 import importlib
+import importlib.util
 import sys
 import types
 from types import SimpleNamespace
@@ -658,3 +659,43 @@ def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
     assert not state.on and not state.first and state.advance_from is None
     spans = [SimpleNamespace(end=524288 + 1)] * 2
     assert rnd.service(batch(524288 - 5), spans, 2, 12, **kw) is RoundService.NONE
+
+
+# ====================================================================================================
+# Engram's TP reassembly and the peer embedding under the single-launch step
+# ====================================================================================================
+
+
+def test_the_step_is_not_planned_where_the_gfx1250_package_is_absent(monkeypatch):
+    from atom.model_ops.attentions.deepseek_v41 import backend
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: (
+            None if name == "atom.models.deepseek_v41.mono.gfx1250" else real(name, *a)
+        ),
+    )
+    runner = SimpleNamespace(config=SimpleNamespace(), drafter=None)
+    assert backend._single_step_planned(runner) is False
+
+
+def test_a_peer_embedding_over_a_fabric_group_is_refused(monkeypatch):
+    import torch
+
+    from atom.model_ops import peer_embedding
+
+    monkeypatch.setattr(
+        peer_embedding, "probe_transport", lambda ranks, group: "fabric"
+    )
+    monkeypatch.setattr(
+        peer_embedding,
+        "PeerView",
+        mock.Mock(side_effect=AssertionError("mapped before the refusal")),
+    )
+    embed = SimpleNamespace(
+        weight=torch.zeros(4, 8, dtype=torch.bfloat16), tp_size=2, tp_rank=0
+    )
+    with pytest.raises(peer_embedding.MonoUnsupported, match="not fabric allocations"):
+        peer_embedding.PeerEmbedding(embed, group=object())
