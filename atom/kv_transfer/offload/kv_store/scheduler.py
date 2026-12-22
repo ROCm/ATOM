@@ -22,7 +22,10 @@ import time
 from typing import Any
 
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
-from atom.kv_transfer.offload._offload_common import max_pending_saves
+from atom.kv_transfer.offload._offload_common import (
+    max_pending_saves,
+    max_pending_saves_configured,
+)
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
 from atom.kv_transfer.offload.kv_store.keys import (
     DIGEST_BYTES,
@@ -184,6 +187,9 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
     # Workers publish one source-safe group per chunk once its GPU pack is
     # done (the block GPU connector), separately from the store terminal.
     _supports_early_block_release = True
+    # One object per chunk and rank: a request's saves go out batch by batch,
+    # each behind the forward that computed it, not one after another.
+    _overlapping_saves = True
     # How logs name the backend.
     LABEL = "KV store offload"
 
@@ -210,15 +216,12 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             chunk_size=store_cfg.chunk_tokens,
             lookup_client=lookup_client,
         )
-        extra = kvc.get("kv_connector_extra_config", kvc) or {}
         # Unbounded unless asked for, in the connector config or through
-        # OFFLOAD_MAX_PENDING_SAVES: one save per request is in flight at most
-        # either way.
-        asked = (
-            "max_pending_saves" in extra or envs.OFFLOAD_MAX_PENDING_SAVES is not None
-        )
+        # OFFLOAD_MAX_PENDING_SAVES, which counts saves, several per request.
         self._max_pending_saves = (
-            max_pending_saves(kvc, envs.OFFLOAD_COPY_WORKERS) if asked else None
+            max_pending_saves(kvc, envs.OFFLOAD_COPY_WORKERS)
+            if max_pending_saves_configured(kvc)
+            else None
         )
         logger.info(
             "%s scheduler: namespace=%s world=%d chunk=%d %s "
@@ -281,7 +284,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         if time.monotonic() < self._saves_paused_until:
             return False
         cap = self._max_pending_saves
-        return cap is None or len(self._save_inflight) < cap
+        return cap is None or self._saves_in_flight_count() < cap
 
     def _store_finished(self, operation: SaveOperationId, *, succeeded: bool) -> None:
         if succeeded:

@@ -2403,8 +2403,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
     # Running-plus-queued save bound. None means unset: the connector then
-    # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
-    # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
+    # derives max(2, 2 * OFFLOAD_COPY_WORKERS) (a state tier's stores x PP where
+    # the tier spans the stages, and no bound on its KV saves), and the
+    # scheduler's state tier behind a connector that sets none uses 2. A
+    # kv_connector_extra_config "max_pending_saves" takes precedence.
     "OFFLOAD_MAX_PENDING_SAVES": lambda: _optional_int_env("OFFLOAD_MAX_PENDING_SAVES"),
     # Retries of one request's failed chunked (dense / KV-store) save, counted
     # since its last stored save, before the save is dropped and the request's

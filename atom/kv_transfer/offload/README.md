@@ -587,6 +587,13 @@ reverse).
 
 ### Completion protocol and failure handling
 
+- The scheduler emits one save per dispatched batch, however many of the
+  request's earlier ones are in flight (`_overlapping_saves`): each covers
+  chunks no earlier one does and completes on its own operation id, the
+  request's blocks stay deferred until its last one reports, and an abandon
+  drops them all. A save from below the newest one's end -- a retry, or a
+  range a failed load reopened -- waits until none of the request's saves is
+  in flight, so no two overlap.
 - Every save ends in exactly one store terminal per worker. A failure after
   all of its GPU reads have finished (a failed put, no usable slot, the source
   read deadline below) also reports the source quiescent and every chunk it
@@ -1701,7 +1708,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_MIN_LOAD_TOKENS` | 8192 | Don't reload a hit smaller than this; recompute is cheaper. |
 | `OFFLOAD_COPY_WORKERS` | 1 | SAVE daemon threads. |
 | `OFFLOAD_LOAD_WORKERS` | 1 | LOAD daemon threads. One is enough until the CPU tier serves real traffic; past that, requests park inside `retrieve` and the scheduler admits fewer of them. Each thread costs one more `gpu_staging_buffer_bytes` per rank. |
-| `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`, × `pipeline_parallel_size` on Kimi-K3's connector | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
+| `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`; a state tier's stores take it × `pipeline_parallel_size` where the tier spans the pipeline, and its KV saves are bounded only when set | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
 | `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. |
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |

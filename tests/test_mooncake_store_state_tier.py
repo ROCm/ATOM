@@ -69,7 +69,9 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 )
 from atom.kv_transfer.offload.mooncake_store.pool import TransferSlotPool
 from atom.model_engine import state_offload
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import chained_block_hashes
+from atom.model_engine.scheduler import Scheduler
 
 UNIT = 24  # bytes of one PAGE unit
 UNITS = 8
@@ -186,22 +188,61 @@ def test_the_store_classes_resolve_to_k3_for_a_k3_model(cluster, role):
         c.close()
 
 
-def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(cluster):
-    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+@pytest.mark.parametrize("cap", [None, 2])
+def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(
+    cluster, monkeypatch, cap
+):
+    """No early release: KV saves are capped only on request; stall and pause hold."""
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    extra = _extra() if cap is None else {**_extra(), "max_pending_saves": cap}
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(extra=extra))
     try:
         assert isinstance(scheduler, StateOffloadFace)
         assert scheduler.has_state_tier
         assert not scheduler.supports_early_load
-        assert scheduler._max_pending_saves >= 1
+        assert not scheduler._early_release
+        assert scheduler._max_pending_saves == cap and scheduler.max_pending_saves >= 1
+        scheduler._save_inflight = dict.fromkeys(map(str, range(cap or 64)))
+        assert scheduler._may_emit_save() is (cap is None)
+        scheduler._save_inflight = {}
         assert scheduler._may_emit_save()
         # The Store's back-off after a failed save still holds saves.
         scheduler._saves_paused_until = float("inf")
         assert not scheduler._may_emit_save()
         scheduler._saves_paused_until = 0.0
-        scheduler._save_inflight = dict.fromkeys(
-            map(str, range(scheduler._max_pending_saves))
-        )
+        scheduler._save_stalled = True
         assert not scheduler._may_emit_save()
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("cap", [None, 4])
+def test_every_finished_request_sends_its_save_unless_capped(cluster, monkeypatch, cap):
+    """At PP8 20 finished requests are held whether or not their save went out,
+    so all 20 go out at once unless an operator caps them."""
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    extra = _extra() if cap is None else {**_extra(), "max_pending_saves": cap}
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config("kv_producer", pp=8, extra=extra)
+    )
+    try:
+        seqs = [_seq(100 + i, 16) for i in range(20)]
+        for seq in seqs:
+            scheduler.update_state_after_alloc(seq)
+            seq.num_cached_tokens = 16
+            scheduler.request_finished(seq)
+        saves = [r for r in scheduler.build_connector_meta().requests if r.save_spec]
+        assert sorted(r.req_id for r in saves) == [s.id for s in seqs[: cap or 20]]
+        counters = scheduler.__dict__.get("_perf_counters", {})
+        assert counters.get("save_cap_block_steps", 0) == (0 if cap is None else 1)
+        # One save per request in flight; sent or not, each request holds its blocks.
+        assert not scheduler.build_connector_meta().requests
+        assert all(scheduler.should_defer_free(seq) for seq in seqs)
+        # The state leg keeps its bound.
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == (cap or 16)
     finally:
         scheduler.close()
 
@@ -264,7 +305,10 @@ def test_state_keys_are_per_worker_and_groups_per_checkpoint():
 
 
 def _bind_state(scheduler, *, can_load=True, holders=()):
-    """Bind `scheduler` to an engine with copy checkpoints and a state index."""
+    """Bind `scheduler` to an engine with copy checkpoints and a state index.
+
+    K3's: no draft window (`state_rebuild`, which a real `BlockManager` always
+    sets, None here), so the state stores keep the save bound."""
     index = state_offload.StateOffloadIndex(can_load=can_load)
     spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=holders)
     coordinator = SimpleNamespace(store=SimpleNamespace(spec=spec))
@@ -273,6 +317,8 @@ def _bind_state(scheduler, *, can_load=True, holders=()):
             paged_state_checkpoints=coordinator,
             state_offload=index,
             hash_block_size=BLOCK,
+            state_rebuild=None,
+            num_state_slots=0,
         )
     )
     return index
@@ -355,6 +401,60 @@ def test_under_pp_only_the_stages_holding_state_are_asked(cluster):
             store_k3.state_key_prefixes(namespace, rank, 4, LAYOUT_ID)[0]
             for rank in (2, 3)
         ]
+    finally:
+        scheduler.close()
+
+
+# --- the window's stores -------------------------------------------------------
+
+WINDOW = StateRebuild(tokens=48, resume_read_tokens=40)
+
+
+@pytest.mark.parametrize(
+    "rebuild, can_store, can_load, set_cap, env_cap, slots, want",
+    [
+        (WINDOW, True, True, None, None, 160, 160),  # one in flight per state slot
+        (WINDOW, True, False, None, None, 160, 160),  # a store-only kv_producer too
+        (WINDOW, True, True, None, None, 4, 16),  # never below the pipeline's bound
+        (None, True, True, None, None, 160, 16),  # K3 keeps the save bound
+        (WINDOW, False, True, None, None, 160, 16),  # a load-only engine stores none
+        (WINDOW, True, True, 4, None, 160, 4),  # a set bound is taken as given
+        (WINDOW, True, True, None, 8, 160, 8),
+    ],
+)
+def test_a_window_state_stores_at_least_one_image_in_flight_per_state_slot(
+    cluster, monkeypatch, rebuild, can_store, can_load, set_cap, env_cap, slots, want
+):
+    """A window image stays pinned from its hand-out until the last stage
+    gathered it, a pipeline round trip later."""
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    if env_cap is None:
+        monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", str(env_cap))
+    extra = _extra() if set_cap is None else {**_extra(), "max_pending_saves": set_cap}
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(pp=8, extra=extra))
+    try:
+        kv_cap = scheduler._max_pending_saves
+        spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=())
+        scheduler.bind_block_manager(
+            SimpleNamespace(
+                paged_state_checkpoints=SimpleNamespace(
+                    store=SimpleNamespace(spec=spec)
+                ),
+                state_offload=state_offload.StateOffloadIndex(
+                    can_store=can_store, can_load=can_load
+                ),
+                hash_block_size=BLOCK,
+                state_rebuild=rebuild,
+                num_state_slots=slots,
+            )
+        )
+        assert scheduler.max_pending_saves == want
+        assert scheduler._max_pending_saves == kv_cap, "KV saves keep their bound"
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == want
     finally:
         scheduler.close()
 

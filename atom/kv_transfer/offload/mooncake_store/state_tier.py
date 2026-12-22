@@ -21,7 +21,10 @@ from concurrent.futures import Future
 import torch
 
 from atom.kv_transfer.offload import config as offcfg
-from atom.kv_transfer.offload._offload_common import _SAVE_ABANDON_MARGIN_S
+from atom.kv_transfer.offload._offload_common import (
+    _SAVE_ABANDON_MARGIN_S,
+    max_pending_saves_configured,
+)
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     _SAVE_STALL_DEFAULT_S,
     KimiK3OffloadConnector,
@@ -518,11 +521,16 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def bind_block_manager(self, block_manager) -> None:
         """Images are also found by key, in the KV lookup's RPC: the engine
-        index knows only those this process stored."""
+        index knows only those this process stored. A draft window's images
+        are stored with at least one in flight per state slot
+        (`_bound_window_stores`); K3's under the save bound."""
         super().bind_block_manager(block_manager)
         coordinator = block_manager.paged_state_checkpoints
         index = block_manager.state_offload
-        if coordinator is None or index is None or not index.can_load:
+        if coordinator is None or index is None:
+            return
+        self._bound_window_stores(block_manager, index)
+        if not index.can_load:
             return
         hbs = block_manager.hash_block_size
         chunk = state_tier_chunk_tokens(self._config)
@@ -539,6 +547,34 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         ]
         self._lookup_client.backend.image_probe = StoreImageProbe(
             self._namespace, world, holders, spec.layout_id, hbs, chunk
+        )
+
+    def _bound_window_stores(self, block_manager, index) -> None:
+        """Raise the state stores' bound to at least one a state slot, for a
+        draft window (`BlockManager.state_rebuild`) this engine stores.
+
+        Each prompt-end anchor keeps the window as an image the next turn
+        resumes from. An image stays pinned from its hand-out until the stage
+        holding it gathered it, a pipeline round trip later, so under the save
+        bound (`max(2, 2 x OFFLOAD_COPY_WORKERS) x pp_size`, 4 at PP2) the
+        images queue unpinned, HBM spends them before their turn, and the
+        next turn rebuilds the window. An explicit `max_pending_saves` or
+        `OFFLOAD_MAX_PENDING_SAVES` is taken as given, and KV saves keep their
+        own bound. A stalled Store can then pin up to `num_state_slots` images
+        until the stale-pin reclaim (`reclaim_stale_state_store_pins`).
+        """
+        if block_manager.state_rebuild is None or not index.can_store:
+            return
+        kvc = getattr(self._config, "kv_transfer_config", None) or {}
+        if max_pending_saves_configured(kvc):
+            return
+        slots = int(block_manager.num_state_slots)
+        self._max_pending_state_stores = max(self._max_pending_state_stores, slots)
+        logger.info(
+            "%s: up to %d draft window stores in flight (%d state slots)",
+            self.LABEL,
+            self._max_pending_state_stores,
+            slots,
         )
 
     def get_num_new_matched_tokens(self, seq):

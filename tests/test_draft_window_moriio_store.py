@@ -68,6 +68,7 @@ from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.per_request_state import StateRebuild
+from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
 from atom.spec_decode import draft_window as dw
@@ -308,14 +309,17 @@ def stage_worker(cluster, monkeypatch):
         worker.close()
 
 
-def _head_scheduler(spec):
-    """The PP head's Store scheduler, bound as its engine binds it."""
+def _head_scheduler(spec, *, slots=0):
+    """The PP head's Store scheduler, bound as its engine binds it: the
+    window's rebuild as `Config` derives it, ``slots`` live state slots."""
     scheduler = store_tier.MooncakeStoreStateScheduler(_leaf(_p(), "mooncake_store"))
     scheduler.bind_block_manager(
         SimpleNamespace(
             paged_state_checkpoints=SimpleNamespace(store=SimpleNamespace(spec=spec)),
             state_offload=state_offload.StateOffloadIndex(can_load=True),
             hash_block_size=BLOCK,
+            state_rebuild=dw.state_rebuild(_p()),
+            num_state_slots=slots,
         )
     )
     return scheduler
@@ -375,6 +379,94 @@ def test_a_ring_image_goes_out_of_the_target_units_and_into_another_slot(
     ):
         assert torch.equal(got, want)
     assert not any(view.any() for view in ring.state_entry_views(1))
+
+
+# --- P's saves -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("env", [None, "4"])
+def test_p_heads_kv_saves_are_uncapped_and_the_windows_stores_take_a_slot_each(
+    cluster, monkeypatch, env
+):
+    """P's PP head (PP2, the window kept on the Store, no early release): KV
+    saves have no count bound and go out batch by batch, each held until its
+    own report; the window's image stores keep PP2's bound of 4 until the
+    head binds its block manager, then take at least one a state slot. An
+    operator's OFFLOAD_MAX_PENDING_SAVES=4 keeps 4 on both, as before."""
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    if env is None:
+        monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", env)
+    spec = SimpleNamespace(layout_id=JOINT, pipeline_holders=(1,))
+    scheduler = _head_scheduler(spec, slots=512)
+    try:
+        assert not scheduler._early_release and scheduler._overlapping_saves
+        assert scheduler._max_pending_saves == (None if env is None else 4)
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == (512 if env is None else 4)
+    finally:
+        scheduler.close()
+
+
+def _p_window_block_manager(slots=8):
+    """P's block manager over a draft window: PAGE checkpoints of the ring,
+    and the state index its Store tier attaches."""
+    spec = PagedStateCheckpointSpec(10, 25, JOINT, image_bytes=25)
+    manager = BlockManager(
+        MockConfig(
+            kv_cache_block_size=4,
+            num_kvcache_blocks=64,
+            enable_prefix_caching=True,
+            pool_entries={"state": slots},
+            state_checkpoint_interval_tokens=-1,
+            state_rebuild=StateRebuild(tokens=48, resume_read_tokens=40),
+        ),
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(spec.layout_id), checkpoint_spec=spec
+        ),
+    )
+    index = state_offload.StateOffloadIndex()
+    manager.state_offload = index
+    manager.paged_state_checkpoints.attach_offload(index)
+    return manager, index
+
+
+def test_a_passes_window_images_all_go_out_at_once_pinned(cluster, monkeypatch):
+    """Every READY image a pass nominates is handed out in that pass, each
+    pinned until its report, with none left waiting for HBM to evict it
+    (as in the P/D fork)."""
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    manager, index = _p_window_block_manager()
+    store = manager.paged_state_checkpoints.store
+    for h in range(6):
+        assert store.begin_store(1000 + h, src_slot=h) is not None
+    store.complete_inflight()
+    assert len(store.store_backlog) == 6
+    scheduler = store_tier.MooncakeStoreStateScheduler(_leaf(_p(), "mooncake_store"))
+    try:
+        assert scheduler.max_pending_saves == 4  # max(2, 2 x 1) x PP2
+        scheduler.bind_block_manager(manager)
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == manager.num_state_slots == 8
+        handed = manager.take_state_stores(engine._state_store_pending_cap())
+        assert sorted(op.prefix_hash for op, _units in handed) == list(
+            range(1000, 1006)
+        )
+        assert not store.store_backlog and index.stores_attempted == 6
+        assert all(
+            store.records[store.lookup(h)].pin_count == 1 for h in range(1000, 1006)
+        )
+        for op, _units in handed:
+            manager.release_state_store_source(op)
+            manager.settle_state_store(op, ok=True)
+        assert not store.has_offload_pins()
+        assert all(index.could_serve(h) for h in range(1000, 1006))
+    finally:
+        scheduler.close()
 
 
 # --- D ------------------------------------------------------------------------

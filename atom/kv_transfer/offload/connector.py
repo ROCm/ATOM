@@ -500,8 +500,7 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
 
         `Scheduler._state_store_pending_cap` reads this off `self.kv_connector`
         -- which is this shell -- so it must appear here rather than only on the
-        `_impl`, or the scheduler falls back to the bare env default of 2 and
-        the two legs pin different amounts of the same pool.
+        `_impl`, or the scheduler falls back to the bare env default of 2.
         """
         return getattr(self._impl, "max_pending_saves", None)
 
