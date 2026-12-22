@@ -176,6 +176,7 @@ from .serving_chat import (
     build_chat_response,
     build_chat_response_multi,
     normalize_chat_tools,
+    react_to_stop,
     request_tools,
     resolve_thinking,
     stream_chat_response,
@@ -3886,17 +3887,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                         # `ReasoningFilter`. Do not add a skip path back: it
                         # would feed an unseparated chain of thought straight
                         # into the tool parser.
-                        segments = reasoning_filter.process(new_text)
-                        if reasoning_filter.hit_stop and not finished:
-                            finished = cut = True  # the seq is aborted below
-                        if finished:
-                            segments.extend(
-                                reasoning_filter.flush(
-                                    stopped=ended_by_stop(engine_reason)
-                                )
-                            )
-                        if reasoning_filter.hit_stop:
-                            engine_reason = "stop_sequence"
+                        # A cut seq is aborted below.
+                        segments, finished, engine_reason, cut = react_to_stop(
+                            reasoning_filter, new_text, finished, engine_reason
+                        )
 
                         for field, text in segments:
                             if not text:
@@ -4298,15 +4292,10 @@ async def responses_create(raw_request: Request):
                         finished = chunk_data.get("finished", False)
                         reason = chunk_data.get("finish_reason")
 
-                        segments = reasoning_filter.process(new_text)
-                        if reasoning_filter.hit_stop and not finished:
-                            finished = cut = True  # the seq is aborted below
-                        if finished:
-                            segments.extend(
-                                reasoning_filter.flush(stopped=ended_by_stop(reason))
-                            )
-                        if reasoning_filter.hit_stop:
-                            reason = "stop_sequence"
+                        # A cut seq is aborted below.
+                        segments, finished, reason, cut = react_to_stop(
+                            reasoning_filter, new_text, finished, reason
+                        )
 
                         for field, text in segments:
                             if not text:

@@ -392,27 +392,46 @@ def create_chat_chunk(
     return data_frame(chunk)
 
 
-def _chat_deltas(reader, parser, text, finished, finish_reason):
+def react_to_stop(reader, text, finished, finish_reason):
+    """Read one chunk's ``text`` through ``reader`` (a `ReasoningFilter`).
+    Returns ``(segments, finished, finish_reason, cut)``: ``cut`` where the
+    answer reached a client stop string before the engine ended the seq (the
+    caller aborts it). The cut is decided before the flush and the reason set
+    after it, because the flush can reach a stop too. Every stream (Chat,
+    Messages, Responses) reacts to a stop through this."""
     segments = reader.process(text)
-    finished = finished or reader.hit_stop  # nothing after a stop string is read
+    cut = reader.hit_stop and not finished  # nothing after a stop string is read
+    finished = finished or cut
     if finished:
         segments.extend(reader.flush(stopped=ended_by_stop(finish_reason)))
+    if reader.hit_stop:
+        finish_reason = "stop_sequence"
+    return segments, finished, finish_reason, cut
+
+
+def _chat_deltas(reader, parser, text, finished, finish_reason):
+    """``(deltas, finished, finish_reason, cut)``, as `react_to_stop`."""
+    segments, finished, finish_reason, cut = react_to_stop(
+        reader, text, finished, finish_reason
+    )
+    deltas = []
     for field, value in segments:
         if field == "reasoning_content":
             if value:
-                yield field, {field: value}
+                deltas.append((field, {field: value}))
         else:
             for kind, data in parser.process(value):
                 if kind == "content":
-                    yield kind, {"content": data}
+                    deltas.append((kind, {"content": data}))
                 elif kind in ("tool_call_start", "tool_call_args"):
-                    yield kind, {"tool_calls": [data]}
+                    deltas.append((kind, {"tool_calls": [data]}))
     if finished:
         for kind, data in parser.flush():
             if kind == "content":
-                yield kind, {"content": data}
+                deltas.append((kind, {"content": data}))
             elif kind in ("tool_call_start", "tool_call_args"):
-                yield kind, {"tool_calls": [data]}
+                deltas.append((kind, {"tool_calls": [data]}))
+    return deltas, finished, finish_reason, cut
 
 
 def _logprob_frames(pending, make_chunk, request_id, model, index=0, held_text=""):
@@ -584,19 +603,21 @@ async def stream_chat_response(
                 kv_transfer_params_value = chunk_data["kv_transfer_params"]
 
             try:
-                done = bool(chunk_data.get("finished"))
-                for kind, delta in _chat_deltas(
-                    reasoning_filter, tool_parser, new_text, done, engine_finish_reason
-                ):
+                # A cut seq (the answer reached a client stop string) is
+                # aborted in `finally`.
+                deltas, done, engine_finish_reason, cut = _chat_deltas(
+                    reasoning_filter,
+                    tool_parser,
+                    new_text,
+                    bool(chunk_data.get("finished")),
+                    engine_finish_reason,
+                )
+                for kind, delta in deltas:
                     has_tool_calls |= kind == "tool_call_args"
                     if pending is None:
                         yield make_chunk(request_id, model, delta=delta)
                     else:
                         pending.append(delta)
-                if reasoning_filter.hit_stop:
-                    # The answer reached a client stop string: the seq is
-                    # aborted in `finally` unless the engine had ended it.
-                    engine_finish_reason, cut, done = "stop_sequence", not done, True
                 if pending is not None:
                     for frame in _logprob_frames(
                         pending,
@@ -962,23 +983,21 @@ async def stream_chat_response_fanout(
                 kv_transfer_params_value = chunk_data["kv_transfer_params"]
 
             try:
-                done = bool(chunk_data.get("finished"))
-                for kind, delta in _chat_deltas(
+                deltas, done, engine_finish_reasons[idx], cut = _chat_deltas(
                     reasoning_filters[idx],
                     tool_parsers[idx],
                     new_text,
-                    done,
+                    bool(chunk_data.get("finished")),
                     engine_finish_reasons[idx],
-                ):
+                )
+                for kind, delta in deltas:
                     has_tool_calls[idx] |= kind == "tool_call_args"
                     if pending is None:
                         yield make_chunk(request_id, model, delta=delta, index=idx)
                     else:
                         pending[idx].append(delta)
-                if reasoning_filters[idx].hit_stop:
-                    if not done:  # reached a client stop string: end this sibling
-                        cleanup_stream(seq_ids[idx], aborted=True)
-                    engine_finish_reasons[idx], done = "stop_sequence", True
+                if cut:  # reached a client stop string: end this sibling
+                    cleanup_stream(seq_ids[idx], aborted=True)
                 if pending is not None:
                     for frame in _logprob_frames(
                         pending[idx],
