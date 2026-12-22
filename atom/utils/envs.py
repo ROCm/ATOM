@@ -2449,6 +2449,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
+    # Opt-in (default off). Mooncake Store only: a request's KV saves go out
+    # batch by batch, several in flight at once, and next to a state tier its
+    # KV saves take no count bound unless one is set. Off: one save of a
+    # request in flight, and a state tier's KV saves share its stores' bound.
+    "ATOM_STORE_UNCAPPED_SAVES": lambda: _flag_env("ATOM_STORE_UNCAPPED_SAVES"),
+    # On by default. A draft window on the Mooncake Store may have one image
+    # store in flight per state slot; 0: its image stores take the state
+    # stores' bound alone.
+    "ATOM_STORE_WINDOW_STORES_PER_SLOT": lambda: _flag_env(
+        "ATOM_STORE_WINDOW_STORES_PER_SLOT", "1"
+    ),
     # Opt-in (default off). Mooncake Store only: a load's in-place unpacks are
     # enqueued on the forward's stream without a host fence; their slots come
     # back once each window's event completed.
@@ -2478,9 +2489,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) (a state tier's stores x PP where
-    # the tier spans the stages, and no bound on its KV saves), and the
-    # scheduler's state tier behind a connector that sets none uses 2. A
-    # kv_connector_extra_config "max_pending_saves" takes precedence.
+    # the tier spans the stages, which its KV saves share unless
+    # ATOM_STORE_UNCAPPED_SAVES lifts it), and the scheduler's state tier
+    # behind a connector that sets none uses 2. A kv_connector_extra_config
+    # "max_pending_saves" takes precedence.
     "OFFLOAD_MAX_PENDING_SAVES": lambda: _optional_int_env("OFFLOAD_MAX_PENDING_SAVES"),
     # Retries of one request's failed chunked (dense / KV-store) save, counted
     # since its last stored save, before the save is dropped and the request's

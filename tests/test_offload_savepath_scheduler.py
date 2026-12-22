@@ -4,13 +4,15 @@
 
 """The KV-store scheduler's saves, batch by batch.
 
-Under PP the save frontier moves as each batch is dispatched; a store save
-per batch then rides the next metadata, right behind the forward that computed
-it, however many of the request's earlier saves are still in flight.
+Under PP the save frontier moves as each batch is dispatched; with
+ATOM_STORE_UNCAPPED_SAVES a store save per batch then rides the next metadata,
+right behind the forward that computed it, however many of the request's
+earlier saves are still in flight. Off (the default), a request keeps one save
+in flight and a state tier's KV saves share its stores' bound, as before.
 
 The first four tests are the P/D fork's; the rest hold the parts of
-this tree the fork does not have (the failed-save retry budget, lease reclaim)
-and the bounds to that machinery.
+this tree the fork does not have (the failed-save retry budget, lease reclaim,
+the switch) and the bounds to that machinery.
 """
 
 from __future__ import annotations
@@ -24,6 +26,10 @@ import test_mooncake_store_offload as offload
 import test_mooncake_store_state_tier as state_tier
 
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.offload._offload_common import (
+    max_pending_saves,
+    max_pending_saves_configured,
+)
 from atom.kv_transfer.offload.dense.connector import DenseOffloadScheduler
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadScheduler
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
@@ -37,6 +43,13 @@ from atom.kv_transfer.offload.mooncake_store.state_tier import (
 aiter_arch = offload.aiter_arch
 cluster = offload.cluster
 CHUNK = offload.CHUNK
+
+
+@pytest.fixture(autouse=True)
+def uncapped_saves(monkeypatch):
+    """Most of these tests are of the saves that overlap, which are
+    ATOM_STORE_UNCAPPED_SAVES's; a test of the default clears it."""
+    monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", "1")
 
 
 @pytest.fixture
@@ -168,12 +181,115 @@ def test_an_abandoned_request_drops_every_save_in_flight(store_scheduler):
 # --- this tree's paths ---------------------------------------------------------
 
 
-def test_only_a_store_keyed_per_chunk_overlaps_a_requests_saves():
-    """LMCache's chunked transports keep one save of a request in flight."""
-    assert MooncakeStoreOffloadScheduler._overlapping_saves
-    assert MooncakeStoreStateScheduler._overlapping_saves
+@pytest.mark.parametrize("uncapped", [False, True])
+def test_only_a_store_keyed_per_chunk_overlaps_a_requests_saves(
+    store_scheduler, monkeypatch, uncapped
+):
+    """LMCache's chunked transports keep one save of a request in flight; the
+    Store's overlap them only under ATOM_STORE_UNCAPPED_SAVES."""
+    if not uncapped:
+        monkeypatch.delenv("ATOM_STORE_UNCAPPED_SAVES")
+    kv_store = store_scheduler(offload._config("kv_producer"))
+    tier = store_scheduler(
+        state_tier._k3_config("kv_producer", pp=2), MooncakeStoreStateScheduler
+    )
+    assert kv_store._overlapping_saves is uncapped
+    assert tier._overlapping_saves is uncapped
     assert not DenseOffloadScheduler._overlapping_saves
     assert not KimiK3OffloadScheduler._overlapping_saves
+
+
+def test_a_null_cap_in_the_connector_config_sets_no_bound(monkeypatch):
+    """As `max_pending_saves` reads it: a state tier's KV saves are then lifted
+    under ATOM_STORE_UNCAPPED_SAVES, and a window's image stores raised."""
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    null = {"kv_connector_extra_config": {"max_pending_saves": None}}
+    assert not max_pending_saves_configured(null)
+    assert max_pending_saves(null, 1, pp_size=2) == 4
+    assert max_pending_saves_configured({"max_pending_saves": 3})
+    monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", "5")
+    assert max_pending_saves_configured(null)
+
+
+def test_off_a_request_keeps_one_save_in_flight(store_scheduler, monkeypatch):
+    """The default: a request's next save goes out once its last reported."""
+    monkeypatch.delenv("ATOM_STORE_UNCAPPED_SAVES")
+    scheduler = store_scheduler(offload._config("kv_producer"))
+    seq = offload._seq(95, 48)
+    scheduler.update_state_after_alloc(seq)
+    first, second, third = _save_each_batch(scheduler, seq, (16, 32, 48))
+    assert len(first) == 1 and second == third == []
+    assert scheduler._saves_in_flight(str(seq.id)) == [first[0].save_operation]
+    assert not scheduler._save_followers
+    _stored(scheduler, first[0].save_operation)
+    [rest] = scheduler.build_connector_meta().requests
+    assert rest.save_spec.skip_leading_tokens == 16
+    assert len(rest.chunk_hashes) == 6 * DIGEST_BYTES
+
+
+def _p_state_tier(store_scheduler, monkeypatch, *, cap=None):
+    """P's PP head over the Store state tier: PP2, one copy worker."""
+    if cap is None:
+        monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", str(cap))
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    return store_scheduler(
+        state_tier._k3_config("kv_producer", pp=2), MooncakeStoreStateScheduler
+    )
+
+
+def _a_long_prefill_then_finished_requests(scheduler, finished):
+    """A 64-token prompt prefilled in 4 batches, then ``finished`` 8-token
+    requests done; what the next build sends of the finished ones."""
+    long = offload._seq(1, 64)
+    scheduler.update_state_after_alloc(long)
+    _save_each_batch(scheduler, long, (8, 16, 24, 32))
+    shorts = [offload._seq(10 + i, 8, offset=1000 * (i + 1)) for i in range(finished)]
+    for seq in shorts:
+        scheduler.update_state_after_alloc(seq)
+        seq.num_cached_tokens = 8
+        scheduler.request_finished(seq)
+    sent = sorted(r.req_id for r in scheduler.build_connector_meta().requests)
+    return long, shorts, sent
+
+
+def test_off_the_state_tiers_kv_saves_take_its_bound_one_a_request(
+    store_scheduler, monkeypatch
+):
+    """The default on P (as before the port): KV saves next to the window's
+    state tier are capped at max(2, 2 x 1) x PP2 = 4, one save a request, so a
+    long prefill holds one slot and three finished requests' saves go out."""
+    monkeypatch.delenv("ATOM_STORE_UNCAPPED_SAVES")
+    scheduler = _p_state_tier(store_scheduler, monkeypatch)
+    assert scheduler._max_pending_saves == 4 == scheduler.max_pending_saves
+    long, shorts, sent = _a_long_prefill_then_finished_requests(scheduler, 4)
+    assert len(scheduler._saves_in_flight(str(long.id))) == 1
+    assert sent == [10, 11, 12]  # the fourth waits for a slot
+    assert scheduler._perf_counters["save_cap_block_steps"] >= 1
+    assert all(scheduler.should_defer_free(seq) for seq in shorts)
+
+
+def test_on_the_state_tiers_kv_saves_go_out_uncapped(store_scheduler, monkeypatch):
+    scheduler = _p_state_tier(store_scheduler, monkeypatch)
+    assert scheduler._max_pending_saves is None and scheduler.max_pending_saves == 4
+    long, _shorts, sent = _a_long_prefill_then_finished_requests(scheduler, 4)
+    assert len(scheduler._saves_in_flight(str(long.id))) == 4
+    assert sent == [10, 11, 12, 13]
+
+
+def test_on_an_operators_cap_counts_saves_so_four_is_stricter_than_off(
+    store_scheduler, monkeypatch
+):
+    """Under ATOM_STORE_UNCAPPED_SAVES, OFFLOAD_MAX_PENDING_SAVES=4 counts
+    saves: one long prefill's per-batch saves fill it and the finished
+    requests' wait (off, three would have gone out). No A/B against off."""
+    scheduler = _p_state_tier(store_scheduler, monkeypatch, cap=4)
+    assert scheduler._max_pending_saves == 4
+    long, shorts, sent = _a_long_prefill_then_finished_requests(scheduler, 3)
+    assert len(scheduler._saves_in_flight(str(long.id))) == 4
+    assert sent == []
+    assert all(scheduler.should_defer_free(seq) for seq in shorts)
 
 
 def test_failures_one_retry_covers_count_once_against_the_retry_budget(
@@ -330,6 +446,11 @@ def _check_in_flight(scheduler, seqs, pending):
         assert followers and sid in scheduler._save_inflight
     assert set(scheduler._save_emitted_end) <= set(scheduler._save_inflight)
     assert scheduler._saves_in_flight_count() == sum(map(len, by_sid.values()))
+    if not scheduler._overlapping_saves:
+        assert not scheduler._save_followers
+        assert all(len(ranges) == 1 for ranges in by_sid.values())
+    cap = scheduler._max_pending_saves
+    assert cap is None or scheduler._saves_in_flight_count() <= cap
 
 
 def _replay(scheduler, rng, events, *, early_release=True):
@@ -480,11 +601,14 @@ _REPLAY_SEEDS = int(os.environ.get("ATOM_TEST_SAVE_REPLAY_SEEDS", "12"))
 
 @pytest.mark.parametrize("seed", range(_REPLAY_SEEDS))
 @pytest.mark.parametrize("tier", ["kv_store", "state_tier"])
+@pytest.mark.parametrize("uncapped", [True, False])
 def test_random_interleavings_store_every_chunk_and_leave_nothing(
-    store_scheduler, monkeypatch, seed, tier
+    store_scheduler, monkeypatch, seed, tier, uncapped
 ):
     monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "1000")
     monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    if not uncapped:  # one save a request; the state tier's KV saves capped
+        monkeypatch.delenv("ATOM_STORE_UNCAPPED_SAVES")
     if tier == "kv_store":
         scheduler = store_scheduler(offload._config("kv_producer"))
     else:

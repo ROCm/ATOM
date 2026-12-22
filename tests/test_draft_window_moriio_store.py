@@ -492,28 +492,97 @@ def test_without_the_image_check_a_store_load_is_not_summed(
 # --- P's saves -----------------------------------------------------------------
 
 
+@pytest.mark.parametrize("uncapped", [False, True])
 @pytest.mark.parametrize("env", [None, "4"])
-def test_p_heads_kv_saves_are_uncapped_and_the_windows_stores_take_a_slot_each(
-    cluster, monkeypatch, env
+def test_p_heads_kv_saves_and_its_windows_image_stores(
+    cluster, monkeypatch, env, uncapped
 ):
-    """P's PP head (PP2, the window kept on the Store, no early release): KV
-    saves have no count bound and go out batch by batch, each held until its
-    own report; the window's image stores keep PP2's bound of 4 until the
-    head binds its block manager, then take at least one a state slot. An
-    operator's OFFLOAD_MAX_PENDING_SAVES=4 keeps 4 on both, as before."""
+    """P's PP head as its engine builds it: `multi` over the fabric producer and
+    the Store's scheduler connector, PP2, the window kept on the Store, no early
+    release. The window's image stores take PP2's bound of 4 until the head
+    binds its block manager, then one a state slot (512), unless an operator's
+    OFFLOAD_MAX_PENDING_SAVES=4 holds both at 4. KV saves: one a request in
+    flight, under that same bound of 4, unless ATOM_STORE_UNCAPPED_SAVES lifts
+    it and sends a save every batch, each held until its own report (an
+    operator's 4 then counts saves)."""
+    from atom.kv_transfer.disaggregation.multi import multi_connector
+    from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+
     monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", "1" if uncapped else "0")
+    monkeypatch.delenv("ATOM_STORE_WINDOW_STORES_PER_SLOT", raising=False)
     if env is None:
         monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
     else:
         monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", env)
-    spec = SimpleNamespace(layout_id=JOINT, pipeline_holders=(1,))
-    scheduler = _head_scheduler(spec, slots=512)
+    scheduler = KVConnectorFactory.create_connector(
+        _leaf(_p(), "mooncake_store"), role="scheduler"
+    )
+    fabric = SimpleNamespace(
+        is_offload=False, is_producer=True, cancels_undispatched_loads=False
+    )
+    monkeypatch.setattr(
+        multi_connector,
+        "_build_subconnectors",
+        lambda config, role: [fabric, scheduler],
+    )
+    multi = multi_connector.MultiConnectorScheduler(SimpleNamespace())
     try:
-        assert not scheduler._early_release and scheduler._overlapping_saves
-        assert scheduler._max_pending_saves == (None if env is None else 4)
+        assert isinstance(scheduler, store_tier.MooncakeStoreStateScheduler)
+        assert not scheduler._early_release
+        assert scheduler._overlapping_saves is uncapped
+        kv_cap = None if uncapped and env is None else 4
+        assert scheduler._max_pending_saves == kv_cap
         engine = object.__new__(Scheduler)
-        engine.kv_connector = scheduler
+        engine.kv_connector = multi
+        assert engine._state_store_pending_cap() == 4  # before the bind
+        multi.bind_block_manager(
+            SimpleNamespace(
+                paged_state_checkpoints=SimpleNamespace(
+                    store=SimpleNamespace(
+                        spec=SimpleNamespace(layout_id=JOINT, pipeline_holders=(1,))
+                    )
+                ),
+                state_offload=state_offload.StateOffloadIndex(can_load=True),
+                hash_block_size=BLOCK,
+                state_rebuild=dw.state_rebuild(_p()),
+                num_state_slots=512,
+            )
+        )
         assert engine._state_store_pending_cap() == (512 if env is None else 4)
+        assert scheduler._max_pending_saves == kv_cap, "KV saves keep their own"
+        # A 3-block prompt prefilled a block a batch.
+        seq = SimpleNamespace(
+            id=7,
+            token_ids=list(range(3 * BLOCK)),
+            num_prompt_tokens=3 * BLOCK,
+            num_cached_tokens=0,
+            block_table=[0, 1, 2],
+            offload_loaded=False,
+            offload_load_failed=False,
+        )
+        scheduler.update_state_after_alloc(seq)
+        sent = []
+        for end in (BLOCK, 2 * BLOCK, 3 * BLOCK):
+            seq.num_cached_tokens = end
+            meta = scheduler.build_connector_meta()
+            sent += [r.save_operation for r in meta.requests]
+        assert len(sent) == (3 if uncapped else 1)
+        assert scheduler._saves_in_flight(str(seq.id)) == sent
+        scheduler.request_finished(seq)
+        for operation in reversed(sent):  # each completes on its own report
+            assert scheduler.should_defer_free(seq)
+            scheduler.process_completions(
+                KVConnectorOutput(finished_saving={operation})
+            )
+        if not uncapped:  # the rest of the prompt goes out once the first reported
+            [rest] = scheduler.build_connector_meta().requests
+            assert rest.save_spec.skip_leading_tokens == BLOCK
+            assert scheduler.should_defer_free(seq)
+            scheduler.process_completions(
+                KVConnectorOutput(finished_saving={rest.save_operation})
+            )
+        assert not scheduler.should_defer_free(seq)
     finally:
         scheduler.close()
 

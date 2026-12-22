@@ -53,6 +53,8 @@ _ATOM_ENV_VARS = [
     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
     "ATOM_PP_CUDAGRAPH",
     "ATOM_PP_LAST_ASYNC_OUT",
+    "ATOM_STORE_UNCAPPED_SAVES",
+    "ATOM_STORE_WINDOW_STORES_PER_SLOT",
 ]
 
 _PROFILER_DETAIL_VARS = [
@@ -592,3 +594,29 @@ def test_pp_last_async_out_flag(monkeypatch, value, expected):
     """`VAR=` clears it inline, as every flag read by `_flag_env`."""
     monkeypatch.setenv("ATOM_PP_LAST_ASYNC_OUT", value)
     assert _get_envs().ATOM_PP_LAST_ASYNC_OUT is expected
+
+
+def test_store_save_switches_default_to_the_saves_before_the_port():
+    """Off: one KV save a request in flight, a state tier's KV saves under its
+    stores' bound; on: a draft window's image stores one a state slot."""
+    envs = _get_envs()
+    assert envs.ATOM_STORE_UNCAPPED_SAVES is False
+    assert envs.ATOM_STORE_WINDOW_STORES_PER_SLOT is True
+    doc = (Path(__file__).parents[1] / "docs" / "environment_variables.md").read_text()
+    for name in ("ATOM_STORE_UNCAPPED_SAVES", "ATOM_STORE_WINDOW_STORES_PER_SLOT"):
+        assert f"**{name}**" in doc
+
+
+@pytest.mark.parametrize(
+    "name, value, expected",
+    [
+        ("ATOM_STORE_UNCAPPED_SAVES", "1", True),
+        ("ATOM_STORE_UNCAPPED_SAVES", "", False),
+        ("ATOM_STORE_WINDOW_STORES_PER_SLOT", "0", False),
+        ("ATOM_STORE_WINDOW_STORES_PER_SLOT", "off", False),
+        ("ATOM_STORE_WINDOW_STORES_PER_SLOT", "1", True),
+    ],
+)
+def test_store_save_switches(monkeypatch, name, value, expected):
+    monkeypatch.setenv(name, value)
+    assert getattr(_get_envs(), name) is expected

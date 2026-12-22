@@ -812,7 +812,8 @@ class OffloadSchedulerMixin(ABC):
         `OFFLOAD_MAX_PENDING_SAVES` setting, else the default derived from
         `OFFLOAD_COPY_WORKERS`. The state leg
         (`Scheduler._state_store_pending_cap`) reads it; a state tier answers
-        its stores' own bound instead (`KimiK3StateScheduling`).
+        its stores' own bound instead (`KimiK3StateScheduling`, whose
+        `_max_pending_saves` is its KV saves' cap).
         None when the connector does not bound its save queue (`_may_emit_save`
         always True, as on dense) -- the scheduler then falls back to the env
         reader. Exposed so the scheduler never reaches through the delegating
@@ -1269,9 +1270,15 @@ def max_pending_saves(kvc, save_workers: int, pp_size: int = 1) -> int:
 
 
 def max_pending_saves_configured(kvc) -> bool:
-    """Whether the connector config or `OFFLOAD_MAX_PENDING_SAVES` sets the bound."""
+    """Whether the connector config or `OFFLOAD_MAX_PENDING_SAVES` sets the bound.
+
+    A `"max_pending_saves": null` sets nothing, as `max_pending_saves` reads it.
+    """
     extra = (kvc or {}).get("kv_connector_extra_config", kvc or {}) or {}
-    return "max_pending_saves" in extra or envs.OFFLOAD_MAX_PENDING_SAVES is not None
+    return (
+        extra.get("max_pending_saves") is not None
+        or envs.OFFLOAD_MAX_PENDING_SAVES is not None
+    )
 
 
 # Seconds added on top of LMCache's own pin timeout before the engine reclaims a

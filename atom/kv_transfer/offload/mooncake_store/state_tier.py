@@ -53,6 +53,7 @@ from atom.model_engine.state_offload import (
     state_key_prefixes,
     state_tier_chunk_tokens,
 )
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -899,6 +900,10 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         margin = min(_SAVE_ABANDON_MARGIN_S, timeout / 5)
         return min(_SAVE_STALL_DEFAULT_S, timeout - margin)
 
+    def _kv_saves_uncapped(self) -> bool:
+        # With the saves that overlap (`KVStoreOffloadScheduler`), one switch.
+        return envs.ATOM_STORE_UNCAPPED_SAVES
+
     def _stamp_state_dispatch(self, transfers) -> None:
         if transfers and self._state_dispatched_at is None:
             self._state_dispatched_at = time.monotonic()
@@ -962,8 +967,13 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         `OFFLOAD_MAX_PENDING_SAVES` is taken as given, and KV saves keep their
         own bound. A stalled Store can then pin up to `num_state_slots` images
         until the stale-pin reclaim (`reclaim_stale_state_store_pins`).
+        ATOM_STORE_WINDOW_STORES_PER_SLOT=0 leaves the save bound alone.
         """
-        if block_manager.state_rebuild is None or not index.can_store:
+        if (
+            block_manager.state_rebuild is None
+            or not index.can_store
+            or not envs.ATOM_STORE_WINDOW_STORES_PER_SLOT
+        ):
             return
         kvc = getattr(self._config, "kv_transfer_config", None) or {}
         if max_pending_saves_configured(kvc):

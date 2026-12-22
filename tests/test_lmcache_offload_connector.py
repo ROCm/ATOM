@@ -6654,15 +6654,27 @@ def test_the_two_state_channels_are_routed_and_drained():
     assert s.take_state_reports() == (set(), set())
 
 
-def test_kv_saves_are_capped_only_with_early_release_or_on_request(monkeypatch):
-    """Without early release an unsent save holds its request as long as a sent
-    one, so only an operator's cap applies there; the stall gate always does."""
+@pytest.mark.parametrize("uncapped", [None, "1"])
+def test_k3_on_lmcache_caps_its_kv_saves_at_the_state_stores_bound(
+    monkeypatch, uncapped
+):
+    """LMCache's K3 tier keeps its KV-save cap (16 at PP8) whatever
+    ATOM_STORE_UNCAPPED_SAVES says (a Mooncake Store switch), and the stall
+    gate holds below it; an early-release layout and an operator's cap too."""
     monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
     monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    if uncapped is None:
+        monkeypatch.delenv("ATOM_STORE_UNCAPPED_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", uncapped)
     s = _built_k3(monkeypatch)
-    s._save_inflight = dict.fromkeys(map(str, range(64)))
-    assert s._max_pending_saves is None and s._may_emit_save() is True
+    assert s._max_pending_saves == 16 == s.max_pending_saves
+    s._save_inflight = dict.fromkeys(map(str, range(15)))
+    assert s._may_emit_save() is True
     s._save_stalled = True
+    assert s._may_emit_save() is False
+    s._save_stalled = False
+    s._save_inflight["15"] = None
     assert s._may_emit_save() is False
 
     class EarlyRelease(KimiK3OffloadScheduler):

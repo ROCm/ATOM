@@ -763,10 +763,25 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._max_pending_state_stores = max_pending_saves(
             kvc, envs.OFFLOAD_COPY_WORKERS, pp_size=pp_size
         )
-        # Without early release an unsent KV save pins its request as long as a
-        # sent one (`should_defer_free`), so KV saves are capped only on request.
-        capped = self._early_release or max_pending_saves_configured(kvc)
+        # Without early release a finished request keeps its blocks until its
+        # last KV save reports, sent or not (`should_defer_free`), so the cap on
+        # KV saves holds finished requests' blocks, and their prefixes in HBM,
+        # for longer. Lifting it frees the blocks sooner and loses that
+        # retention: the next turn's prefix then comes from the tier, whose
+        # load path must keep up (`_kv_saves_uncapped`). Kept with early
+        # release or an operator's cap.
+        capped = (
+            self._early_release
+            or max_pending_saves_configured(kvc)
+            or not self._kv_saves_uncapped()
+        )
         self._max_pending_saves = self._max_pending_state_stores if capped else None
+        logger.info(
+            "%s: KV saves capped at %s, state stores at %d",
+            type(self).__name__,
+            self._max_pending_saves,
+            self._max_pending_state_stores,
+        )
         self._save_inflight_since: dict[object, float] = {}
         self._save_stalled = False
         self._warned_save_stalled = False
@@ -836,11 +851,20 @@ class KimiK3StateScheduling(StateOffloadFace):
 
     @property
     def max_pending_saves(self) -> int:
-        """The state stores' bound, read by `Scheduler._state_store_pending_cap`."""
+        """The state stores' bound (`_max_pending_state_stores`), read by
+        `Scheduler._state_store_pending_cap`; the KV saves' own cap is
+        `_max_pending_saves`, the same number unless lifted (None)."""
         return self._max_pending_state_stores
 
+    def _kv_saves_uncapped(self) -> bool:
+        """Whether this tier's KV saves go without a count bound when no
+        operator sets one. LMCache's keep the state stores' bound; the
+        Mooncake Store's lift it under ATOM_STORE_UNCAPPED_SAVES."""
+        return False
+
     def _may_emit_save(self) -> bool:
-        """Nothing new goes out while the backend is stalled, nor past a set cap."""
+        """Nothing new goes out while the backend is stalled, nor past the cap
+        on KV saves in flight (when there is one)."""
         cap = self._max_pending_saves
         return (
             not self._save_stalled
@@ -874,8 +898,10 @@ class KimiK3StateScheduling(StateOffloadFace):
     def _refresh_save_stall(self) -> None:
         """Decide whether the save path has stopped draining.
 
-        Ages are tracked off `_save_inflight` rather than stamped at emission,
-        so this needs no hook inside the base class's save loop.
+        Ages are tracked off the saves in flight (`_save_inflight` and its
+        `_save_followers`) rather than stamped at emission, so this needs no
+        hook inside the base class's save loop. Stalled is the oldest save in
+        flight older than `_save_stall_s`, whatever later ones completed.
         """
         now = time.monotonic()
         # A long prefill can emit many consecutive saves for the same request,
@@ -899,10 +925,11 @@ class KimiK3StateScheduling(StateOffloadFace):
         if self._save_stalled and not self._warned_save_stalled:
             self._warned_save_stalled = True
             logger.warning(
-                "kimi_k3 offload: no save completed in %.0fs (%d in flight); "
-                "releasing the blocks of requests whose save was never sent.",
-                now - oldest,
+                "kimi_k3 offload: the oldest of %d saves in flight is %.0fs "
+                "old; no new save goes out, and requests whose save was never "
+                "sent release their blocks.",
                 self._saves_in_flight_count(),
+                now - oldest,
             )
 
     def abandon_save(self, req_id) -> None:

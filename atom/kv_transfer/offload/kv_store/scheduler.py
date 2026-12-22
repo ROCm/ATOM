@@ -187,9 +187,6 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
     # Workers publish one source-safe group per chunk once its GPU pack is
     # done (the block GPU connector), separately from the store terminal.
     _supports_early_block_release = True
-    # One object per chunk and rank: a request's saves go out batch by batch,
-    # each behind the forward that computed it, not one after another.
-    _overlapping_saves = True
     # How logs name the backend.
     LABEL = "KV store offload"
 
@@ -216,8 +213,13 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             chunk_size=store_cfg.chunk_tokens,
             lookup_client=lookup_client,
         )
+        # One object per chunk and rank, so a request's saves may go out batch
+        # by batch, each behind the forward that computed it, several in
+        # flight: only under ATOM_STORE_UNCAPPED_SAVES. Off, one at a time.
+        self._overlapping_saves = envs.ATOM_STORE_UNCAPPED_SAVES
         # Unbounded unless asked for, in the connector config or through
-        # OFFLOAD_MAX_PENDING_SAVES, which counts saves, several per request.
+        # OFFLOAD_MAX_PENDING_SAVES, which counts saves in flight (several a
+        # request where they overlap).
         self._max_pending_saves = (
             max_pending_saves(kvc, envs.OFFLOAD_COPY_WORKERS)
             if max_pending_saves_configured(kvc)
@@ -225,13 +227,14 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         )
         logger.info(
             "%s scheduler: namespace=%s world=%d chunk=%d %s "
-            "max_pending_saves=%s abandon_timeout=%.0fs",
+            "max_pending_saves=%s overlapping_saves=%s abandon_timeout=%.0fs",
             self.LABEL,
             namespace,
             world,
             store_cfg.chunk_tokens,
             endpoint,
             self._max_pending_saves,
+            self._overlapping_saves,
             store_cfg.save_abandon_timeout_s,
         )
 

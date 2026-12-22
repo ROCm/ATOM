@@ -232,13 +232,16 @@ def test_the_store_classes_resolve_to_k3_for_a_k3_model(cluster, role):
         c.close()
 
 
+@pytest.mark.parametrize("uncapped", [False, True])
 @pytest.mark.parametrize("cap", [None, 2])
 def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(
-    cluster, monkeypatch, cap
+    cluster, monkeypatch, cap, uncapped
 ):
     """Early loads (`test_mooncake_store_coherent_state`), no early release:
-    KV saves are capped only on request; stall and pause hold."""
+    KV saves take the state stores' bound (2 here), lifted only under
+    ATOM_STORE_UNCAPPED_SAVES with no cap set; stall and pause hold."""
     monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", "1" if uncapped else "0")
     extra = _extra() if cap is None else {**_extra(), "max_pending_saves": cap}
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(extra=extra))
     try:
@@ -247,9 +250,12 @@ def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(
         assert scheduler.supports_early_load
         assert not scheduler._supports_early_block_release
         assert not scheduler._early_release
-        assert scheduler._max_pending_saves == cap and scheduler.max_pending_saves >= 1
-        scheduler._save_inflight = dict.fromkeys(map(str, range(cap or 64)))
-        assert scheduler._may_emit_save() is (cap is None)
+        assert scheduler._overlapping_saves is uncapped
+        want = None if uncapped and cap is None else (cap or 2)
+        assert scheduler._max_pending_saves == want
+        assert scheduler.max_pending_saves == (cap or 2)
+        scheduler._save_inflight = dict.fromkeys(map(str, range(want or 64)))
+        assert scheduler._may_emit_save() is (want is None)
         scheduler._save_inflight = {}
         assert scheduler._may_emit_save()
         # The Store's back-off after a failed save still holds saves.
@@ -262,12 +268,17 @@ def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(
         scheduler.close()
 
 
+@pytest.mark.parametrize("uncapped", [False, True])
 @pytest.mark.parametrize("cap", [None, 4])
-def test_every_finished_request_sends_its_save_unless_capped(cluster, monkeypatch, cap):
-    """At PP8 20 finished requests are held whether or not their save went out,
-    so all 20 go out at once unless an operator caps them."""
+def test_every_finished_request_sends_its_save_unless_capped(
+    cluster, monkeypatch, cap, uncapped
+):
+    """At PP8 20 finished requests are held whether or not their save went out.
+    Under ATOM_STORE_UNCAPPED_SAVES all 20 go out at once unless an operator
+    caps them; off, the state stores' bound of 16 caps them."""
     monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
     monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", "1" if uncapped else "0")
     extra = _extra() if cap is None else {**_extra(), "max_pending_saves": cap}
     scheduler = store_k3.MooncakeStoreStateScheduler(
         _k3_config("kv_producer", pp=8, extra=extra)
@@ -278,10 +289,11 @@ def test_every_finished_request_sends_its_save_unless_capped(cluster, monkeypatc
             scheduler.update_state_after_alloc(seq)
             seq.num_cached_tokens = 16
             scheduler.request_finished(seq)
+        sent = cap or (20 if uncapped else 16)
         saves = [r for r in scheduler.build_connector_meta().requests if r.save_spec]
-        assert sorted(r.req_id for r in saves) == [s.id for s in seqs[: cap or 20]]
+        assert sorted(r.req_id for r in saves) == [s.id for s in seqs[:sent]]
         counters = scheduler.__dict__.get("_perf_counters", {})
-        assert counters.get("save_cap_block_steps", 0) == (0 if cap is None else 1)
+        assert counters.get("save_cap_block_steps", 0) == (0 if sent == 20 else 1)
         # One save per request in flight; sent or not, each request holds its blocks.
         assert not scheduler.build_connector_meta().requests
         assert all(scheduler.should_defer_free(seq) for seq in seqs)
@@ -539,23 +551,38 @@ WINDOW = StateRebuild(tokens=48, resume_read_tokens=40)
 
 
 @pytest.mark.parametrize(
-    "rebuild, can_store, can_load, set_cap, env_cap, slots, want",
+    "rebuild, can_store, can_load, set_cap, env_cap, slots, per_slot, want",
     [
-        (WINDOW, True, True, None, None, 160, 160),  # one in flight per state slot
-        (WINDOW, True, False, None, None, 160, 160),  # a store-only kv_producer too
-        (WINDOW, True, True, None, None, 4, 16),  # never below the pipeline's bound
-        (None, True, True, None, None, 160, 16),  # K3 keeps the save bound
-        (WINDOW, False, True, None, None, 160, 16),  # a load-only engine stores none
-        (WINDOW, True, True, 4, None, 160, 4),  # a set bound is taken as given
-        (WINDOW, True, True, None, 8, 160, 8),
+        (WINDOW, True, True, None, None, 160, "1", 160),  # one per state slot
+        (WINDOW, True, True, None, None, 160, None, 160),  # on by default
+        (WINDOW, True, False, None, None, 160, "1", 160),  # a store-only producer
+        (WINDOW, True, True, None, None, 4, "1", 16),  # never below the PP bound
+        (None, True, True, None, None, 160, "1", 16),  # K3 keeps the save bound
+        (WINDOW, False, True, None, None, 160, "1", 16),  # a load-only engine
+        (WINDOW, True, True, 4, None, 160, "1", 4),  # a set bound taken as given
+        (WINDOW, True, True, None, 8, 160, "1", 8),
+        (WINDOW, True, True, None, None, 160, "0", 16),  # switched off
     ],
 )
 def test_a_window_state_stores_at_least_one_image_in_flight_per_state_slot(
-    cluster, monkeypatch, rebuild, can_store, can_load, set_cap, env_cap, slots, want
+    cluster,
+    monkeypatch,
+    rebuild,
+    can_store,
+    can_load,
+    set_cap,
+    env_cap,
+    slots,
+    per_slot,
+    want,
 ):
     """A window image stays pinned from its hand-out until the last stage
-    gathered it, a pipeline round trip later."""
+    gathered it, a pipeline round trip later (ATOM_STORE_WINDOW_STORES_PER_SLOT)."""
     monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    if per_slot is None:
+        monkeypatch.delenv("ATOM_STORE_WINDOW_STORES_PER_SLOT", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_STORE_WINDOW_STORES_PER_SLOT", per_slot)
     if env_cap is None:
         monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
     else:
