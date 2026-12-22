@@ -15,7 +15,6 @@ import torch.multiprocessing as mp
 
 from atom.model_ops.spec_sampling.draft.race_sample import (
     RaceBlock,
-    race_mark_rows,
     race_sample_block,
     race_work,
 )
@@ -49,9 +48,26 @@ def _inputs(num_rows, seed):
     return base, w1, w2, anchor, temps
 
 
+def _work(num_rows, tp_size, custom_all_gather=False):
+    """A rank's race work for ``num_rows`` rows, each row's race rows at
+    ``row * STEPS`` (row 1 with none: it writes q but no race rows)."""
+    row_base = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
+    if num_rows > 1:
+        row_base[1] = -1
+    return race_work(
+        STEPS,
+        num_rows,
+        num_rows * STEPS,
+        VOCAB // tp_size,
+        row_base,
+        DEV,
+        custom_all_gather=custom_all_gather,
+    )
+
+
 def _block(base, w1, w2, anchor, temps, seeds, tp_rank, tp_size, work, group):
     """``len(seeds)`` blocks on one rank: each block's (ids, store
-    probs/ids/meta, lse, logits)."""
+    probs/ids/meta, row stats, logits)."""
     num_rows = base.shape[0]
     shard = VOCAB // tp_size
     own = base[:, :, tp_rank * shard : (tp_rank + 1) * shard].contiguous().to(DEV)
@@ -81,7 +97,10 @@ def _block(base, w1, w2, anchor, temps, seeds, tp_rank, tp_size, work, group):
         race_sample_block(*args)
         torch.cuda.synchronize()
         results.append(
-            [t.clone().cpu() for t in (ids, *store, work.store.lse, work.store.logits)]
+            [
+                t.clone().cpu()
+                for t in (ids, *store, work.store.row_stats, work.store.logits)
+            ]
         )
     return results
 
@@ -94,7 +113,7 @@ def _emulated(base, w1, w2, anchor, temps, seeds, tp_size):
     for s in seeds:
         ranks = []
         for r in range(tp_size):
-            work = race_work(STEPS, num_rows, num_rows * STEPS, shard, DEV)
+            work = _work(num_rows, tp_size)
             store = SparseQStore.allocate(num_rows * STEPS, 1, DEV)
             ids = torch.zeros(num_rows, STEPS + 1, dtype=torch.int64, device=DEV)
             ids[:, 0] = anchor.to(DEV)
@@ -127,7 +146,7 @@ def _emulated(base, w1, w2, anchor, temps, seeds, tp_size):
             [
                 [
                     t.clone().cpu()
-                    for t in (ids, *store, work.store.lse, work.store.logits)
+                    for t in (ids, *store, work.store.row_stats, work.store.logits)
                 ]
                 for _, ids, store, work in ranks
             ]
@@ -142,9 +161,7 @@ def _worker(tp_rank, tp_size, init_method, out_dir, call):
     )
     try:
         base, w1, w2, anchor, temps, seeds = call
-        work = race_work(
-            STEPS, base.shape[0], base.shape[0] * STEPS, VOCAB // tp_size, DEV
-        )
+        work = _work(base.shape[0], tp_size)
         res = _block(
             base, w1, w2, anchor, temps, seeds, tp_rank, tp_size, work, _Group(tp_size)
         )
@@ -183,7 +200,7 @@ def test_race_ranks_draw_what_the_emulated_ranks_draw(tp_size, num_rows):
     for b in range(len(seeds)):
         for r in range(tp_size):
             for name, g, w in zip(
-                ("ids", "q ids", "q probs", "q meta", "lse", "logits"),
+                ("ids", "q ids", "q probs", "q meta", "row stats", "logits"),
                 got[r][b],
                 want[b][r],
             ):
@@ -209,24 +226,43 @@ def test_race_records_take_the_gather_the_work_names(custom):
             return x.clone()
 
     base, w1, w2, anchor, temps = _inputs(2, 3)
-    work = race_work(STEPS, 2, 2 * STEPS, VOCAB, DEV, custom_all_gather=custom)
+    work = _work(2, 1, custom_all_gather=custom)
     _block(base, w1, w2, anchor, temps, [7], 0, 1, work, _Recording())
     assert seen == [custom] * STEPS
 
 
-def test_race_marks_its_rows_and_a_top_n_block_unmarks_them():
-    """A raced block sets ``raced`` on each row it stores; a top-n block over
-    some of those rows (`race_mark_rows`, a -1 base stores nothing) clears
-    exactly theirs."""
-    num_rows = 5
-    base, w1, w2, anchor, temps = _inputs(num_rows, 3)
-    work = race_work(STEPS, num_rows, 4 * num_rows * STEPS, VOCAB, DEV)
-    _block(base, w1, w2, anchor, temps, [7], 0, 1, work, None)
-    want = torch.zeros_like(work.store.raced)
-    want[: num_rows * STEPS] = 1
-    assert torch.equal(work.store.raced, want)
-    rows = torch.tensor([STEPS, -1, 4 * STEPS], dtype=torch.int32, device=DEV)
-    race_mark_rows(work, rows, STEPS)
-    want[STEPS : 2 * STEPS] = 0
-    want[4 * STEPS : 5 * STEPS] = 0
-    assert torch.equal(work.store.raced, want)
+def test_a_row_without_race_rows_writes_its_q_row_but_no_race_rows():
+    """A row staged no race rows (-1) still drafts and stores its one-entry
+    q row; it writes nothing into the race store, which only rows with race
+    rows do."""
+    num_rows = 3
+    base, w1, w2, anchor, temps = _inputs(num_rows, 5)
+    temps = torch.ones(num_rows)
+    work = _work(num_rows, 1)
+    work.store.logits.fill_(123.0)
+    work.store.row_stats.fill_(123.0)
+
+    class _One:
+        world_size = 1
+
+        def all_gather(self, x, dim=0, use_custom=False):
+            return x.clone()
+
+    ids_skip, _, probs, _, stats, logits = _block(
+        base, w1, w2, anchor, temps, [7], 0, 1, work, _One()
+    )[0]
+    skipped = slice(STEPS, 2 * STEPS)  # row 1's rows (its race base is -1)
+    assert (logits[skipped] == 123.0).all() and (stats[skipped] == 123.0).all()
+    for row in (0, 2):
+        rows = slice(row * STEPS, (row + 1) * STEPS)
+        assert not (logits[rows] == 123.0).any()
+    assert (probs[:, 0] > 0).all(), "every row stores its q(x)"
+    # the same block with every row's race rows staged: the ids and q(x) a
+    # row stores do not depend on whether it has race rows
+    all_rows = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
+    full = race_work(STEPS, num_rows, num_rows * STEPS, VOCAB, all_rows, DEV)
+    ids_full, _, probs_full, _, _, _ = _block(
+        base, w1, w2, anchor, temps, [7], 0, 1, full, _One()
+    )[0]
+    assert torch.equal(ids_skip, ids_full)
+    assert torch.equal(probs, probs_full), "q(x) of a row with no race row"

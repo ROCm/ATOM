@@ -1121,10 +1121,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
     # instead of the top-n draft. On by default wherever it applies (gfx950,
-    # RACE_ARCHS; a draft that keeps its LM head TP-sharded; no confidence
-    # scheduler); "0" keeps
-    # the top-n draft. Read when the drafter binds its target
-    # (DSparkLossless.bind_target, after load). See race_sample.py.
+    # RACE_ARCHS; a draft that keeps its LM head TP-sharded over vocab shards
+    # of at most 16160 ids, i.e. DSv4.1 at TP8 -- TP4 and TP2 use the top-n
+    # draft; no confidence scheduler); "0" keeps the top-n draft. Read when
+    # the drafter binds its target (DSparkLossless.bind_target, after load). See race_sample.py.
     "ATOM_SPEC_LOSSLESS_RACE": lambda: _flag_env("ATOM_SPEC_LOSSLESS_RACE", "1"),
     # The most rows a block races under ATOM_SPEC_LOSSLESS_RACE; a larger block
     # takes the top-n draft. Unset: race_sample.race_max_rows (16 rows on a
@@ -1150,9 +1150,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_RACE_HEAD": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_RACE_HEAD", "1"
     ),
-    # Debug: after each fused race head, race_sample's launches race the s it
-    # stored (race_check_block) and tally the ids / lse / q(x) differences,
-    # logged every ATOM_SPEC_LOSSLESS_RACE_CHECK eager blocks. Unset: off.
+    # Debug: after each fused race head, race_sample's launches race the
+    # logits it stored (race_check_block) and tally the ids / row max / log Z
+    # / q(x) differences at its race rows, logged every
+    # ATOM_SPEC_LOSSLESS_RACE_CHECK eager blocks. Unset: off.
     "ATOM_SPEC_LOSSLESS_RACE_CHECK": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_RACE_CHECK", min_value=1
     ),
@@ -1165,11 +1166,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS", min_value=1
     ),
-    # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (5 words
-    # a row) cross the TP ranks by aiter's custom all-gather wherever the TP
-    # group's communicator takes them, whatever ATOM_USE_CUSTOM_ALL_GATHER
-    # says (race_sample.race_custom_gather). On by default; "0" sends them
-    # through RCCL. Read when the drafter binds its target.
+    # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (an
+    # 8-word record a row) cross the TP ranks by aiter's custom all-gather
+    # wherever the TP group's communicator takes them, whatever
+    # ATOM_USE_CUSTOM_ALL_GATHER says (race_sample.race_custom_gather). On by
+    # default; "0" sends them through RCCL. A block the fused V4.1 draft head
+    # races crosses the ranks inside that launch and reads neither. Read when
+    # the drafter binds its target.
     "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "1"
     ),

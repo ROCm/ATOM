@@ -326,7 +326,7 @@ class DSparkMarkovHead(nn.Module):
                         that q stored at q_store[base + k]     (lossless)
             x_k      <- raced over all of softmax(logits_k / T), the one
                         entry (x_k, q(x_k)) at q_store[base + k] and the
-                        dense logits / T at sampling.race      (race, small B)
+                        dense logits at sampling.race          (race, small B)
 
         Kimi-K3's loop: one for greedy and lossless, so the column convention
         and the noise counters cannot drift apart. V4, V4.1 and MiniMax-M3.1
@@ -361,23 +361,17 @@ class DSparkMarkovHead(nn.Module):
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
         out_ids[:, 0] = anchor_ids
         race = None if sampling is None else sampling.race
-        if race is not None:
-            from atom.model_ops.spec_sampling.draft.race_sample import (
-                race_mark_rows,
-            )
-
-            if bs > race.race_rows:
-                # Past the race's batch: the top-n draft below, its rows
-                # marked so for the verify (a recording holds one side).
-                race_mark_rows(race, sampling.q_row_base[:bs], num_draft)
-                race = None
-        if race is not None:
+        # A block of up to the race's rows races; a larger one takes the
+        # top-n draft below. The host stages race rows on the same rule
+        # (`DraftQStaging.stage`, by the step's `running_bs`, this ``bs``).
+        if race is not None and bs <= race.race_rows:
             from aiter.dist.parallel_state import get_tp_group
 
             from atom.model_ops.spec_sampling.draft.race_sample import (
                 race_sample_block,
             )
 
+            # Armed only on a TP-sharded head (`DSparkLossless.bind_target`).
             race_sample_block(
                 base_logits,
                 out_ids[:, 0],
@@ -389,9 +383,9 @@ class DSparkMarkovHead(nn.Module):
                 sampling.temperatures[:bs],
                 sampling.seed,
                 position_stride,
-                sampling.race,
-                0 if shard is None else shard.vocab_start_idx,
-                None if shard is None else get_tp_group(),
+                race,
+                shard.vocab_start_idx,
+                get_tp_group(),
             )
             return out_ids[:, 1:]
         for k in range(num_draft):

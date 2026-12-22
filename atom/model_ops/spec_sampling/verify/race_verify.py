@@ -7,33 +7,35 @@
 rows: its statistics and renorm leave each slot's p_f parameters (row max,
 1 / Z_f, floor key, argmax; pending floors finished by the chain launch) and
 p_f(x), q(x) at the draft. Its chain's decisions read q at the stored entry
-alone, so they are replaced here, every rank alike, for each sampled request:
+alone, so they are replaced here, every TP rank alike, for each sampled
+request the race drafted (its race row base, staged by the host, not -1):
 
-1. `_race_pass` -- one program a (slot, block of this rank's vocab shard):
+1. `_race_pass` -- one program a (slot, block of this rank's vocab shard;
+   the shard read from the gathered ``(num_tokens, 1, vocab_size)`` logits,
+   or in place where the rank's LM head wrote it, `logits.PeerShardLogits`):
    slot i of request b (``i < S`` a draft position, ``i == S`` the bonus)
    with ``w_i`` the block rule's weight after i drafts (1 by the token rule),
-   ``r(y) = relu(w_i p_f^i(y) - q_i(y))`` (q from the stored ``s`` and lse,
-   0 at the bonus), its partial ``sum r`` and the race of ``log r(y) - log
-   E_y`` (and of ``log p_f^i(y) - log E_y``, the fallback where r has no
-   mass), each block's best folded by ``atomic_max``.
-2. The slots' records cross the TP ranks: the last program of each slot
-   pushes its record into every rank's peer buffer (`RaceVerifyWork.open_peers`;
-   64-bit words, each carrying the verify's tag in its high half, so a word
-   is its own flag; alternate verifies use alternate halves), and
-   `_race_decide` pulls them (one rank: no exchange; without a peer buffer
-   the caller's all-gather).
-3. `_race_decide` -- one program a request: ``R_i`` summed over the ranks in
-   rank order, the accept coins, the stop ``tau`` (token rule: the first
-   rejection; block rule: ``max{j + 1 : u_j <= h_j}``, ``h_j = R_{j+1} /
-   (R_{j+1} + 1 - w_{j+1})``, ``h = w`` at the last draft; forced acceptance:
-   the first coin not under its position's rate), the token at ``tau`` the
-   winning race id, and the request's output row and outcome rewritten.
+   ``r(y) = relu(w_i p_f^i(y) - q_i(y))`` (``q = exp((l - M) / T - log Z)``
+   from the race store, 0 at the bonus), its partial ``sum r`` and the race
+   of ``log r(y) - log E_y`` (and of ``log p_f^i(y) - log E_y``, the
+   fallback where r has no mass), each block's best folded by
+   ``atomic_max``. The slot's last program pushes the slot's record into
+   every rank's peer buffer (`RaceVerifyWork.open_peers`; 64-bit words, each
+   carrying the verify's tag in its high half, so a word is its own flag;
+   alternate verifies use alternate halves).
+2. `_race_decide` -- one program a request: the ranks' records pulled from
+   the peer buffer, ``R_i`` summed over the ranks in rank order, the accept
+   coins, the stop ``tau`` (token rule: the first rejection; block rule:
+   ``max{j + 1 : u_j <= h_j}``, ``h_j = R_{j+1} / (R_{j+1} + 1 - w_{j+1})``,
+   ``h = w`` at the last draft; forced acceptance: the first coin not under
+   its position's rate), the token at ``tau`` the winning race id, and the
+   request's output row and outcome rewritten.
 
-Greedy requests, and requests the top-n draft drafted (a draft block past
-`race_max_rows`: ``RaceStore.raced`` unset at their first q row), keep the
-chain's verdict: exact match, and the ratio verify of a top-n q. The choice
-is a request's, never the verify batch's: one verify can hold requests
-drafted by blocks of either kind. Coins and races are
+Greedy requests and requests the top-n draft drafted keep the chain's
+verdict: exact match, and the ratio verify of a top-n q. The choice is a
+request's, never the verify batch's: one verify can hold requests drafted by
+blocks of either kind. The host skips both launches where no request of the
+verify was raced (`DSparkLossless.after_ratio_verify`). Coins and races are
 Philox words keyed by the step, the request's noise stream, the slot and
 (races) the global id, so every rank decides alike.
 """
@@ -46,7 +48,7 @@ import torch
 import triton
 import triton.language as tl
 
-from atom.model_ops.packed_argmax import EMPTY, EMPTY_K, pack_max_id
+from atom.model_ops.packed_argmax import EMPTY, EMPTY_K, pack_max_id, unpack_id
 from atom.model_ops.spec_sampling.draft.race_sample import _exp1
 from atom.model_ops.spec_sampling.verify.logits import PeerShardLogits
 from atom.sampling_params import SAMPLER_EPS
@@ -80,19 +82,25 @@ class _Address:
 
 class RacePeers(NamedTuple):
     """The ranks' peer buffers: this rank's words (``local``), every rank's
-    address (rank order, padded to `MAX_RANKS`), this rank's index, and the
-    owner keeping the mappings."""
+    address (rank order, padded to `MAX_RANKS`), and the owner keeping the
+    mappings."""
 
     local: torch.Tensor
     addresses: tuple
-    rank: int
     owner: object
 
 
 class RaceVerifyWork:
-    """Per-rank buffers of the race verify, for ``max_slots`` slots."""
+    """Per-rank buffers of the race verify, for ``max_slots`` slots of
+    ``num_spec_steps + 1`` a request over a ``vocab_shard``-id shard, and
+    the launch sizes those fix."""
 
-    def __init__(self, max_slots: int, num_spec_steps: int, device):
+    def __init__(self, max_slots: int, num_spec_steps: int, vocab_shard: int, device):
+        assert (
+            num_spec_steps + 1 <= SLOTS
+        ), f"{num_spec_steps} drafts: at most {SLOTS - 1}"
+        self.num_spec_steps = num_spec_steps
+        self.vocab_shard = vocab_shard
         self.records = torch.zeros((max_slots, REC), dtype=torch.float32, device=device)
         self.best = torch.full((max_slots, 2), EMPTY, dtype=torch.int64, device=device)
         self.mass = torch.zeros((max_slots,), dtype=torch.float32, device=device)
@@ -101,14 +109,19 @@ class RaceVerifyWork:
             (max(num_spec_steps, 1),), dtype=torch.float32, device=device
         )
         self.rates_of = None  # the synthetic rates ``rates`` holds
+        # the launch sizes, taken once
+        self.num_blocks = triton.cdiv(vocab_shard, BLOCK)
+        self.num_steps_pow2 = triton.next_power_of_2(max(num_spec_steps, 1))
+        self.slots_per_req_pow2 = triton.next_power_of_2(num_spec_steps + 1)
         # every rank's records of a peer exchange, laid as a gather's
         self.gathered = None
         self.peers = None
         self.verifies = 0
 
     def open_peers(self, group, tp_rank: int, tp_size: int) -> None:
-        """A peer buffer ``[2, max_slots, W, REC]`` int64 over ``group`` (its CPU
-        group): the records cross ranks inside the kernels. Collective."""
+        """A peer buffer ``(2, max_slots, tp_size, REC)`` int64 over ``group``
+        (its CPU group): the records cross ranks inside the kernels.
+        Collective."""
         from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
             open_sample_peers,
         )
@@ -129,7 +142,6 @@ class RaceVerifyWork:
         self.peers = RacePeers(
             peers.bytes.view(torch.int64),
             tuple(_Address(a) for a in addresses),
-            tp_rank,
             owner,
         )
         self.gathered = torch.zeros(
@@ -150,12 +162,12 @@ def _weight(px_ptr, qx_ptr, slot0, i, BLOCK_RULE: tl.constexpr):
 
 
 @triton.jit
-def _raced(temps_ptr, q_row_base_ptr, raced_ptr, b):
-    """Whether request ``b`` is re-decided here: sampled, its drafts raced."""
+def _raced(temps_ptr, race_row_base_ptr, b):
+    """Whether request ``b`` is re-decided here: sampled, its drafts raced
+    (a race row base staged)."""
     temp = tl.load(temps_ptr + b)
-    base = tl.load(q_row_base_ptr + b)
-    flag = tl.load(raced_ptr + tl.maximum(base, 0))
-    return (temp > _EPS) & (base >= 0) & (flag != 0)
+    base = tl.load(race_row_base_ptr + b)
+    return (temp > _EPS) & (base >= 0)
 
 
 @triton.jit
@@ -176,10 +188,9 @@ def _race_pass(
     target_ptr,
     bonus_ptr,
     row_stride,
-    s_ptr,
-    lse_ptr,
-    raced_ptr,
-    q_row_base_ptr,
+    race_logits_ptr,
+    row_stats_ptr,
+    race_row_base_ptr,
     temps_ptr,
     stream_ptr,
     row_max_ptr,
@@ -191,36 +202,36 @@ def _race_pass(
     mass_ptr,
     counter_ptr,
     rec_ptr,
-    p0,
-    p1,
-    p2,
-    p3,
-    p4,
-    p5,
-    p6,
-    p7,
+    peer0,
+    peer1,
+    peer2,
+    peer3,
+    peer4,
+    peer5,
+    peer6,
+    peer7,
     step,
     vocab_shard,
     vocab_size,
     vocab_offset,
     num_steps,
-    n_blocks,
+    num_blocks,
     tag,
-    me,
+    tp_rank,
     max_slots,
     BLOCK_RULE: tl.constexpr,
     KEY32: tl.constexpr,
     BLOCK: tl.constexpr,
-    W: tl.constexpr,
+    TP_SIZE: tl.constexpr,
     PEER: tl.constexpr,
 ):
     slot = tl.program_id(0)
     blk = tl.program_id(1)
-    spr = num_steps + 1
-    b = slot // spr
-    i = slot % spr
+    slots_per_req = num_steps + 1
+    b = slot // slots_per_req
+    i = slot % slots_per_req
     temp = tl.load(temps_ptr + b)
-    if _raced(temps_ptr, q_row_base_ptr, raced_ptr, b):
+    if _raced(temps_ptr, race_row_base_ptr, b):
         offs = blk * BLOCK + tl.arange(0, BLOCK)
         vmask = offs < vocab_shard
         # the slot's token row: a draft's target row, or the bonus row
@@ -245,14 +256,18 @@ def _race_pass(
         floor = tl.load(floor_ptr + slot)
         p = tl.where(vmask & (key >= floor), tl.exp2((lf - m) * scale) * inv_z, 0.0)
         q = tl.zeros_like(p)
-        base = tl.load(q_row_base_ptr + b)
-        if (i < num_steps) & (base >= 0):
-            q_row = (base + i).to(tl.int64)
-            s = tl.load(
-                s_ptr + q_row * vocab_shard + offs, mask=vmask, other=float("-inf")
+        if i < num_steps:
+            race_row = (tl.load(race_row_base_ptr + b) + i).to(tl.int64)
+            draft_logits = tl.load(
+                race_logits_ptr + race_row * vocab_shard + offs,
+                mask=vmask,
+                other=float("-inf"),
             )
-            q = tl.exp(s - tl.load(lse_ptr + q_row))
-        w = _weight(px_ptr, qx_ptr, b * spr, i, BLOCK_RULE)
+            draft_max = tl.load(row_stats_ptr + race_row * 2)
+            draft_log_z = tl.load(row_stats_ptr + race_row * 2 + 1)
+            # the draft's q as it drew from it (`race_sample._publish`)
+            q = tl.exp((draft_logits - draft_max) / temp - draft_log_z)
+        w = _weight(px_ptr, qx_ptr, b * slots_per_req, i, BLOCK_RULE)
         r = tl.maximum(w * p - q, 0.0)
         r = tl.where(vmask, r, 0.0)
         tl.atomic_add(mass_ptr + slot, tl.sum(r, axis=0), sem="relaxed")
@@ -268,7 +283,7 @@ def _race_pass(
         # request not raced writes none: every rank skips it alike, and its
         # `_race_decide` pulls nothing.
         arrived = tl.atomic_add(counter_ptr + slot, 1, sem="acq_rel", scope="gpu")
-        if arrived == n_blocks - 1:
+        if arrived == num_blocks - 1:
             b1 = tl.atomic_xchg(
                 best_ptr + slot * 2, EMPTY_K, sem="acquire", scope="gpu"
             )
@@ -278,23 +293,37 @@ def _race_pass(
             ms = tl.atomic_xchg(mass_ptr + slot, 0.0, sem="acquire", scope="gpu")
             if PEER:
                 # alternate verifies (tags) write alternate halves of the buffer
-                pslot = slot + (tag & 1) * max_slots
+                peer_slot = slot + (tag & 1) * max_slots
                 r0 = ms.to(tl.int32, bitcast=True)
                 r1 = (b1 & 0xFFFFFFFF).to(tl.int32)
                 r2 = (b1 >> 32).to(tl.int32)
                 r3 = (b2 & 0xFFFFFFFF).to(tl.int32)
                 r4 = (b2 >> 32).to(tl.int32)
-                _push_slot(p0, tag, pslot, me, r0, r1, r2, r3, r4, W)
-                if W > 1:
-                    _push_slot(p1, tag, pslot, me, r0, r1, r2, r3, r4, W)
-                if W > 2:
-                    _push_slot(p2, tag, pslot, me, r0, r1, r2, r3, r4, W)
-                    _push_slot(p3, tag, pslot, me, r0, r1, r2, r3, r4, W)
-                if W > 4:
-                    _push_slot(p4, tag, pslot, me, r0, r1, r2, r3, r4, W)
-                    _push_slot(p5, tag, pslot, me, r0, r1, r2, r3, r4, W)
-                    _push_slot(p6, tag, pslot, me, r0, r1, r2, r3, r4, W)
-                    _push_slot(p7, tag, pslot, me, r0, r1, r2, r3, r4, W)
+                _push_slot(peer0, tag, peer_slot, tp_rank, r0, r1, r2, r3, r4, TP_SIZE)
+                if TP_SIZE > 1:
+                    _push_slot(
+                        peer1, tag, peer_slot, tp_rank, r0, r1, r2, r3, r4, TP_SIZE
+                    )
+                if TP_SIZE > 2:
+                    _push_slot(
+                        peer2, tag, peer_slot, tp_rank, r0, r1, r2, r3, r4, TP_SIZE
+                    )
+                    _push_slot(
+                        peer3, tag, peer_slot, tp_rank, r0, r1, r2, r3, r4, TP_SIZE
+                    )
+                if TP_SIZE > 4:
+                    _push_slot(
+                        peer4, tag, peer_slot, tp_rank, r0, r1, r2, r3, r4, TP_SIZE
+                    )
+                    _push_slot(
+                        peer5, tag, peer_slot, tp_rank, r0, r1, r2, r3, r4, TP_SIZE
+                    )
+                    _push_slot(
+                        peer6, tag, peer_slot, tp_rank, r0, r1, r2, r3, r4, TP_SIZE
+                    )
+                    _push_slot(
+                        peer7, tag, peer_slot, tp_rank, r0, r1, r2, r3, r4, TP_SIZE
+                    )
             rec = rec_ptr + slot * _REC
             tl.store(rec, ms)
             tl.store(
@@ -309,10 +338,10 @@ def _race_pass(
 
 
 @triton.jit
-def _push_slot(dst, tag, slot, me, w0, w1, w2, w3, w4, W: tl.constexpr):
-    """A slot's record words into one rank's buffer ``[slots, W, REC]``,
-    each word tagged in its high half."""
-    p = dst + (slot * W + me) * _REC
+def _push_slot(dst, tag, slot, tp_rank, w0, w1, w2, w3, w4, TP_SIZE: tl.constexpr):
+    """A slot's record words into one rank's buffer ``(slots, TP_SIZE,
+    REC)``, each word tagged in its high half."""
+    p = dst + (slot * TP_SIZE + tp_rank) * _REC
     hi = tag.to(tl.int64) << 32
     tl.atomic_xchg(p, hi | (w0.to(tl.int64) & 0xFFFFFFFF), sem="relaxed", scope="sys")
     tl.atomic_xchg(
@@ -335,21 +364,23 @@ def _pull_request(
     g_ptr,
     tag,
     slot0,
-    pslot0,
-    spr,
+    peer_slot0,
+    slots_per_req,
     num_slots,
-    W: tl.constexpr,
-    SPR: tl.constexpr,
+    TP_SIZE: tl.constexpr,
+    SLOTS_PER_REQ_POW2: tl.constexpr,
 ):
-    """The W ranks' records of a request's slots from this rank's buffer,
+    """The ranks' records of a request's slots from this rank's buffer,
     spinning until each word carries ``tag``, laid into ``g_ptr`` as a
-    gather would (``[W * num_slots, REC]`` fp32)."""
-    offs_w = tl.arange(0, W)
-    offs_s = tl.arange(0, SPR)
-    m = (offs_s[None, :] < spr) & (offs_w[:, None] < W)
-    src = buf_ptr + ((pslot0 + offs_s[None, :]) * W + offs_w[:, None]) * _REC
-    dst = g_ptr + (offs_w[:, None] * num_slots + slot0 + offs_s[None, :]) * _REC
-    zero = tl.zeros([W, SPR], tl.int64)
+    gather would (``(TP_SIZE * num_slots, REC)`` fp32)."""
+    offs_rank = tl.arange(0, TP_SIZE)
+    offs_s = tl.arange(0, SLOTS_PER_REQ_POW2)
+    m = (offs_s[None, :] < slots_per_req) & (offs_rank[:, None] < TP_SIZE)
+    src = buf_ptr + ((peer_slot0 + offs_s[None, :]) * TP_SIZE + offs_rank[:, None]) * (
+        _REC
+    )
+    dst = g_ptr + (offs_rank[:, None] * num_slots + slot0 + offs_s[None, :]) * _REC
+    zero = tl.zeros([TP_SIZE, SLOTS_PER_REQ_POW2], tl.int64)
     want = tag.to(tl.int64)
     for word in tl.static_range(5):
         v = tl.atomic_add(src + word, zero, mask=m, sem="relaxed", scope="sys")
@@ -366,22 +397,23 @@ def _pull_request(
 
 
 @triton.jit
-def _best_over_ranks(g_ptr, slot, num_slots, word, W: tl.constexpr):
+def _best_over_ranks(g_ptr, slot, num_slots, word, TP_SIZE: tl.constexpr):
+    """The slot's best race id over the ranks' records, -1 where no rank
+    raced anything."""
     best = EMPTY_K
-    for j in tl.static_range(W):
+    for j in tl.static_range(TP_SIZE):
         r = g_ptr + (j * num_slots + slot) * _REC
         lo = tl.load(r + word).to(tl.int32, bitcast=True)
         hi = tl.load(r + word + 1).to(tl.int32, bitcast=True)
         v = (hi.to(tl.int64) << 32) | (lo.to(tl.int64) & 0xFFFFFFFF)
         best = tl.maximum(best, v)
-    idx = (0xFFFFFFFF - (best & 0xFFFFFFFF)).to(tl.int32)
-    return tl.where(best == EMPTY_K, -1, idx)
+    return tl.where(best == EMPTY_K, -1, unpack_id(best))
 
 
 @triton.jit
-def _mass_over_ranks(g_ptr, slot, num_slots, W: tl.constexpr):
+def _mass_over_ranks(g_ptr, slot, num_slots, TP_SIZE: tl.constexpr):
     total = 0.0
-    for j in tl.static_range(W):
+    for j in tl.static_range(TP_SIZE):
         total += tl.load(g_ptr + (j * num_slots + slot) * _REC)
     return total
 
@@ -393,8 +425,7 @@ def _race_decide(
     stride_out,
     outcome_ptr,
     temps_ptr,
-    q_row_base_ptr,
-    raced_ptr,
+    race_row_base_ptr,
     stream_ptr,
     px_ptr,
     qx_ptr,
@@ -408,23 +439,33 @@ def _race_decide(
     num_steps,
     tag,
     max_slots,
-    W: tl.constexpr,
+    TP_SIZE: tl.constexpr,
     BLOCK_RULE: tl.constexpr,
     FORCED: tl.constexpr,
-    SP: tl.constexpr,
+    NUM_STEPS_POW2: tl.constexpr,
     PEER: tl.constexpr,
-    SPR: tl.constexpr,
+    SLOTS_PER_REQ_POW2: tl.constexpr,
 ):
     b = tl.program_id(0)
-    if _raced(temps_ptr, q_row_base_ptr, raced_ptr, b):
-        spr = num_steps + 1
-        num_slots = batch_size * spr
-        slot0 = b * spr
+    if _raced(temps_ptr, race_row_base_ptr, b):
+        slots_per_req = num_steps + 1
+        num_slots = batch_size * slots_per_req
+        slot0 = b * slots_per_req
         if PEER:
-            pslot0 = slot0 + (tag & 1) * max_slots
-            _pull_request(buf_ptr, g_ptr, tag, slot0, pslot0, spr, num_slots, W, SPR)
+            peer_slot0 = slot0 + (tag & 1) * max_slots
+            _pull_request(
+                buf_ptr,
+                g_ptr,
+                tag,
+                slot0,
+                peer_slot0,
+                slots_per_req,
+                num_slots,
+                TP_SIZE,
+                SLOTS_PER_REQ_POW2,
+            )
         stream = tl.load(stream_ptr + b)
-        offs = tl.arange(0, SP)
+        offs = tl.arange(0, NUM_STEPS_POW2)
         coins = tl.rand(step, ((stream * _SLOTS + offs.to(tl.int64)) | _ACCEPT))
         tau = 0
         w = 1.0
@@ -441,7 +482,7 @@ def _race_decide(
                 stopped = stopped | (1 - keep.to(tl.int32))
             elif BLOCK_RULE:
                 if j + 1 < num_steps:
-                    mass = _mass_over_ranks(g_ptr, slot0 + j + 1, num_slots, W)
+                    mass = _mass_over_ranks(g_ptr, slot0 + j + 1, num_slots, TP_SIZE)
                     denom = mass + 1.0 - w_next
                     h = tl.where(denom > 0.0, mass / denom, 1.0)
                 else:
@@ -455,11 +496,11 @@ def _race_decide(
                 stopped = stopped | (1 - keep.to(tl.int32))
             w = w_next
         slot = slot0 + tau
-        mass = _mass_over_ranks(g_ptr, slot, num_slots, W)
+        mass = _mass_over_ranks(g_ptr, slot, num_slots, TP_SIZE)
         y = tl.where(
             mass > 0.0,
-            _best_over_ranks(g_ptr, slot, num_slots, 1, W),
-            _best_over_ranks(g_ptr, slot, num_slots, 3, W),
+            _best_over_ranks(g_ptr, slot, num_slots, 1, TP_SIZE),
+            _best_over_ranks(g_ptr, slot, num_slots, 3, TP_SIZE),
         )
         unsound = tl.load(inv_z_ptr + slot) <= 0.0
         y = tl.where(unsound | (y < 0), tl.load(argmax_ptr + slot), y)
@@ -474,14 +515,14 @@ def _race_decide(
 
 
 def race_verify_fixup(
-    out: torch.Tensor,  # [B, S + 1] int32, the chain's
-    verify_outcome: torch.Tensor,  # [3, B] int32, the chain's
-    logits: torch.Tensor,  # (num_tokens, num_vocab_shards, shard) as verified
-    target_index: torch.Tensor,  # [B * S] int64: each draft's target logits row
-    bonus_index: torch.Tensor,  # [B] int64: each request's bonus logits row
+    out: torch.Tensor,  # (batch_size, num_steps + 1) int32, the chain's
+    verify_outcome: torch.Tensor,  # (3, batch_size) int32, the chain's
+    logits: torch.Tensor,  # (num_tokens, 1, vocab_size) as the TP head gathers them
+    target_index: torch.Tensor,  # (batch_size * num_steps,) int64: target logits rows
+    bonus_index: torch.Tensor,  # (batch_size,) int64: each request's bonus logits row
     renorm,  # RenormedProbs tensors of the verify's scratch
     race_store,  # draft.race_sample.RaceStore of this rank
-    q_row_base: torch.Tensor,
+    race_row_base: torch.Tensor,  # (batch_size,) int32, -1: not raced
     temperatures: torch.Tensor,
     noise_stream_ids: torch.Tensor,
     step: int,
@@ -489,45 +530,42 @@ def race_verify_fixup(
     synthetic_rates,
     work: RaceVerifyWork,
     tp_rank: int,
-    gather,  # records [slots, REC] -> [W * slots, REC] (None: one rank)
-    world: int,
+    tp_size: int,
 ) -> None:
-    assert out.shape[1] <= SLOTS, f"{out.shape[1] - 1} drafts: at most {SLOTS - 1}"
+    """The raced requests' verdicts and tokens re-decided from their dense
+    q, in place, every rank alike; the records cross the ranks through the
+    work's peer buffer (`RaceVerifyWork.open_peers`)."""
+    assert work.peers is not None, "the race verify's peers are opened at arm time"
     work.verifies += 1
-    rec = race_verify_pass(
+    race_verify_pass(
         out,
         logits,
         target_index,
         bonus_index,
         renorm,
         race_store,
-        q_row_base,
+        race_row_base,
         temperatures,
         noise_stream_ids,
         step,
         block,
         work,
         tp_rank,
-        world,
+        tp_size,
     )
-    if work.peers is not None and world > 1:
-        gathered = None
-    else:
-        gathered = rec if gather is None else gather(rec)
     race_verify_decide(
-        gathered,
+        None,
         out,
         verify_outcome,
         renorm,
         temperatures,
-        q_row_base,
-        race_store.raced,
+        race_row_base,
         noise_stream_ids,
         step,
         block,
         synthetic_rates,
         work,
-        world,
+        tp_size,
     )
 
 
@@ -538,45 +576,42 @@ def race_verify_pass(
     bonus_index,
     renorm,
     race_store,
-    q_row_base,
+    race_row_base,
     temperatures,
     noise_stream_ids,
     step,
     block,
     work,
     tp_rank,
-    world,
+    tp_size,
 ):
-    """This rank's slot records (`_race_pass`), to be gathered."""
-    batch_size, spr = out.shape
-    num_steps = spr - 1
-    num_slots = batch_size * spr
-    shard = logits.shape[2]
-    vocab_size = (
-        shard * logits.shape[1] if world == 1 else race_store.logits.shape[1] * world
-    )
-    vocab_offset = tp_rank * race_store.logits.shape[1]
-    # this rank's shard of each token's logits: where its LM head wrote it
-    # when the shards lie in the ranks' peer buffers (`PeerShardLogits`)
+    """This rank's slot records (`_race_pass`): pushed to every rank's peer
+    buffer where the work has one, else returned for the caller to gather
+    (the tests' emulated ranks)."""
+    batch_size, slots_per_req = out.shape
+    num_steps = slots_per_req - 1
+    assert num_steps == work.num_spec_steps
+    num_slots = batch_size * slots_per_req
+    vocab_shard = work.vocab_shard
+    vocab_offset = tp_rank * vocab_shard
     if isinstance(logits, PeerShardLogits):
+        # this rank's shard where its LM head wrote it, in its peer buffer
+        assert logits.local.shape[1] == vocab_shard, (logits.shape, vocab_shard)
         local = logits.local
     else:
-        local = logits[:, tp_rank if logits.shape[1] > 1 else 0]
-        if logits.shape[1] == 1 and world > 1:
-            local = local[:, vocab_offset:]
-    shard = race_store.logits.shape[1]
-    n_blocks = triton.cdiv(shard, BLOCK)
-    peer = work.peers is not None and world > 1
-    addresses = work.peers.addresses if peer else (work.records,) * 8
-    _race_pass[(num_slots, n_blocks)](
+        assert logits.shape[1] == 1, "the race verifies a TP head's gathered logits"
+        # this rank's shard of each token's gathered logits
+        local = logits[:, 0, vocab_offset:]
+    peer = work.peers is not None
+    addresses = work.peers.addresses if peer else (work.records,) * MAX_RANKS
+    _race_pass[(num_slots, work.num_blocks)](
         local,
         target_index,
         bonus_index,
         local.stride(0),
         race_store.logits,
-        race_store.lse,
-        race_store.raced,
-        q_row_base,
+        race_store.row_stats,
+        race_row_base,
         temperatures,
         noise_stream_ids,
         renorm.row_max,
@@ -590,18 +625,18 @@ def race_verify_pass(
         work.records,
         *addresses,
         step,
-        shard,
-        vocab_size,
+        vocab_shard,
+        vocab_shard * tp_size,
         vocab_offset,
         num_steps,
-        n_blocks,
+        work.num_blocks,
         _tag(work),
         tp_rank,
         work.records.shape[0],
         BLOCK_RULE=block,
         KEY32=logits.dtype == torch.float32,
         BLOCK=BLOCK,
-        W=world,
+        TP_SIZE=tp_size,
         PEER=peer,
         num_warps=8,
     )
@@ -614,18 +649,19 @@ def race_verify_decide(
     verify_outcome,
     renorm,
     temperatures,
-    q_row_base,
-    raced,
+    race_row_base,
     noise_stream_ids,
     step,
     block,
     synthetic_rates,
     work,
-    world,
+    tp_size,
 ):
-    """Every rank alike: the requests' verdicts and tokens (`_race_decide`)."""
-    batch_size, spr = out.shape
-    num_steps = spr - 1
+    """Every rank alike: the requests' verdicts and tokens (`_race_decide`),
+    the records pulled from the peer buffer (``gathered`` None) or, for the
+    tests' emulated ranks, read from ``gathered``."""
+    batch_size, slots_per_req = out.shape
+    num_steps = slots_per_req - 1
     forced = synthetic_rates is not None
     if forced and work.rates_of != tuple(synthetic_rates):
         work.rates_of = tuple(synthetic_rates)
@@ -639,8 +675,7 @@ def race_verify_decide(
         out.stride(0),
         verify_outcome,
         temperatures,
-        q_row_base,
-        raced,
+        race_row_base,
         noise_stream_ids,
         renorm.px,
         renorm.qx,
@@ -654,12 +689,12 @@ def race_verify_decide(
         num_steps,
         _tag(work),
         work.records.shape[0],
-        W=world,
+        TP_SIZE=tp_size,
         BLOCK_RULE=block,
         FORCED=forced,
-        SP=triton.next_power_of_2(max(num_steps, 1)),
+        NUM_STEPS_POW2=work.num_steps_pow2,
         PEER=peer,
-        SPR=triton.next_power_of_2(spr),
+        SLOTS_PER_REQ_POW2=work.slots_per_req_pow2,
         num_warps=1,
     )
 
@@ -667,46 +702,48 @@ def race_verify_decide(
 def race_verify_warmup(
     work: RaceVerifyWork,
     race_store,
-    num_steps: int,
     tp_rank: int,
-    world: int,
+    tp_size: int,
     block: bool,
     device,
     peer_logits=None,
 ) -> None:
     """Compile `_race_pass` and `_race_decide` before serving, every rank
-    alike (with and without forced acceptance), so no rank's first verify
-    compiles while its peers spin for its records; on the gathered logits'
-    layout and, given the drafter's `peer_logits.PeerVerifyLogits`, on its
+    alike (with and without forced acceptance), at the specialization
+    serving runs (the peer exchange), so no rank's first verify compiles
+    while its peers spin for its records; on the gathered logits' layout
+    and, given the drafter's `peer_logits.PeerVerifyLogits`, on its
     buffer's (the rank's own shard, at its row stride). One request with no
-    q row (``q_row_base`` -1): nothing is raced, so nothing is written or
-    pulled."""
-    spr = num_steps + 1
-    vocab = race_store.logits.shape[1] * world
-    out = torch.zeros((1, spr), dtype=torch.int32, device=device)
+    race row (``race_row_base`` -1): nothing is raced, so nothing is
+    written or pulled."""
+    num_steps = work.num_spec_steps
+    slots_per_req = num_steps + 1
+    vocab_size = work.vocab_shard * tp_size
+    out = torch.zeros((1, slots_per_req), dtype=torch.int32, device=device)
     outcome = torch.zeros((3, 1), dtype=torch.int32, device=device)
-    logits = torch.zeros((spr, 1, vocab), dtype=torch.bfloat16, device=device)
+    logits = torch.zeros(
+        (slots_per_req, 1, vocab_size), dtype=torch.bfloat16, device=device
+    )
     # each index its own allocation and int64, as served (the drafter's
     # target / bonus logits index buffers, spec_decode/drafter.py): the
     # same dtype and alignment, so the same specialization compiles
     target = torch.arange(num_steps, dtype=torch.int64, device=device)
     bonus = torch.full((1,), num_steps, dtype=torch.int64, device=device)
     renorm = RenormedRows(
-        row_max=torch.zeros(spr, dtype=torch.float32, device=device),
-        inv_z_f=torch.ones(spr, dtype=torch.float32, device=device),
-        floor_key=torch.zeros(spr, dtype=torch.int32, device=device),
-        px=torch.ones(spr, dtype=torch.float32, device=device),
-        qx=torch.ones(spr, dtype=torch.float32, device=device),
-        argmax=torch.zeros(spr, dtype=torch.int32, device=device),
-        draft_token=torch.zeros(spr, dtype=torch.int32, device=device),
+        row_max=torch.zeros(slots_per_req, dtype=torch.float32, device=device),
+        inv_z_f=torch.ones(slots_per_req, dtype=torch.float32, device=device),
+        floor_key=torch.zeros(slots_per_req, dtype=torch.int32, device=device),
+        px=torch.ones(slots_per_req, dtype=torch.float32, device=device),
+        qx=torch.ones(slots_per_req, dtype=torch.float32, device=device),
+        argmax=torch.zeros(slots_per_req, dtype=torch.int32, device=device),
+        draft_token=torch.zeros(slots_per_req, dtype=torch.int32, device=device),
     )
     no_row = torch.full((1,), -1, dtype=torch.int32, device=device)
     temps = torch.ones(1, dtype=torch.float32, device=device)
     streams = torch.zeros(1, dtype=torch.int64, device=device)
-    gather = None if world == 1 else (lambda rec: rec.repeat(world, 1))
     layouts = [logits]
     if peer_logits is not None:
-        layouts.append(peer_logits.warmup_logits(spr))
+        layouts.append(peer_logits.warmup_logits(slots_per_req))
     for step_logits in layouts:
         for rates in (None, (1.0,) * num_steps):
             race_verify_fixup(
@@ -725,8 +762,7 @@ def race_verify_warmup(
                 rates,
                 work,
                 tp_rank,
-                gather,
-                world,
+                tp_size,
             )
     torch.cuda.synchronize(device)
 

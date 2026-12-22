@@ -1115,7 +1115,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
     runner._local_tbo_eligibility = lambda batch: (False, False, 0, 0)
     runner._producer_graph_shapes = lambda: None
     runner._cut_ubatches = lambda mode, batch: mode
-    runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
+    runner.prepare_sample = lambda batch, group, *_: (None, None, None, True, False)
     runner.h2d_groups = {"token_inputs": Mock(), "spec_decode": Mock()}
     lengths = batch.num_scheduled_tokens
     cu = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
