@@ -1278,3 +1278,24 @@ def test_two_pool_providers_are_refused():
         _sched([_PoolProvider(), _PoolProvider()]).make_block_pool(None, 8)
     with pytest.raises(ValueError, match="at most one"):
         _worker([_PoolProvider(), _PoolProvider()]).kv_pool_memory(None, 0)
+
+
+def test_state_reorders_reach_only_the_tier_sub():
+    """Under `kv_connector: multi` the supersede demotes/rewarms have one route:
+    the sub hosting the state tier. Without it `publish_reorders` sees False and
+    turns the retirement off."""
+    sent = []
+
+    def recorder(tag):
+        return lambda demotes, rewarms: sent.append((tag, demotes, rewarms)) or True
+
+    moriio = FakeSchedSub(is_producer=True)
+    shell = SimpleNamespace(
+        has_state_tier=False, enqueue_state_reorders=recorder("shell")
+    )
+    tier = SimpleNamespace(has_state_tier=True, enqueue_state_reorders=recorder("tier"))
+    assert _sched([moriio, shell, tier]).enqueue_state_reorders([11], [12])
+    assert sent == [("tier", [11], [12])]
+    # No tier sub (the `[producer]`-only shape): nothing carries them.
+    assert not _sched([moriio, shell]).enqueue_state_reorders([11], [12])
+    assert sent == [("tier", [11], [12])]
