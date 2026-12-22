@@ -27,10 +27,11 @@ except for the n-gram table, which comes from ``--fp8-source``:
 
 Both checkpoints must have the same n-gram shard names, and ``--out`` must be
 new or empty. Files in subdirectories keep their relative paths. Everything is
-checked (index entries, files, tensor names, the FP8 rows' dtype and the
-scale's shape, read from the headers) before ``--out`` is created; if writing
-fails anyway, what was written is removed, so a retry starts clean. Needs
-``torch`` and ``safetensors``; reads each FP8 shard once and writes ~48 GiB.
+checked (index entries, files, tensor names, the FP8 rows' dtype and their
+shape against ``--base``'s, the scale's shape, read from the headers) before
+``--out`` is created; if writing fails anyway, what was written is removed, so
+a retry starts clean. Needs ``torch`` and ``safetensors``; reads each FP8 shard
+once and writes ~48 GiB.
 """
 
 import argparse
@@ -137,9 +138,14 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
 
     # Everything below the headers is checked before `out` is created, so a
     # refusal leaves nothing behind.
+    base_shapes = {}
     for file, names in by_file.items():
         with safe_open(os.path.join(base, file), "pt") as f:
             missing = set(names) - set(f.keys())
+            if not missing:
+                base_shapes.update(
+                    (n, f.get_slice(n).get_shape()) for n in names if n in base_shards
+                )
         if missing:
             raise ValueError(f"{base}/{file}: lacks {sorted(missing)[:4]}")
     handles = {}
@@ -155,6 +161,12 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
         dtype, shape = header.get_dtype(), header.get_shape()
         if name in src_shards and dtype != "F8_E4M3":
             raise ValueError(f"{name}: expected float8_e4m3fn rows, got {dtype}")
+        if name in src_shards and list(shape) != list(base_shapes[name]):
+            # ATOM's loader would reject the shard only after ~48 GiB is written
+            raise ValueError(
+                f"{name}: --fp8-source shape {tuple(shape)} differs from "
+                f"--base {tuple(base_shapes[name])}"
+            )
         if name not in src_shards and math.prod(shape) != 1:
             raise ValueError(f"{name}: expected a per-tensor scale, got {tuple(shape)}")
 

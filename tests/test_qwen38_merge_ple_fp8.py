@@ -234,6 +234,50 @@ def test_merge_refuses_a_scale_that_is_not_per_tensor(
     assert not out.exists()
 
 
+def test_merge_refuses_fp8_rows_shaped_unlike_the_base(checkpoints, tmp_path):
+    """ATOM's loader rejects a shard whose shape is not the base's; the merge
+    refuses it from the headers instead of writing the output first."""
+    base, _, out, _, fp8 = checkpoints
+    bad = tmp_path / "bad"
+    tensors = {**dict(zip(SHARDS, fp8)), SCALE: torch.ones(1)}
+    tensors[SHARDS[1]] = torch.zeros(4, 4, dtype=torch.float8_e4m3fn)
+    _write(bad, {"z.safetensors": tensors}, {})
+    with pytest.raises(
+        ValueError, match=r"shape \(4, 4\) differs from --base \(4, 8\)"
+    ):
+        tool.merge(str(base), str(bad), str(out))
+    assert not out.exists()
+
+
+def test_merge_refuses_two_ngram_tables(tmp_path):
+    """Two n-gram prefixes, each with its own scale: not the one table the
+    tool knows how to take."""
+    other = f"{P.replace('layers.1', 'layers.2')}"
+    names = SHARDS + [f"{other}.shard_{i}.weight" for i in range(3)]
+    base = tmp_path / "base"
+    _write(
+        base,
+        {"a.safetensors": {n: torch.zeros(4, 8, dtype=torch.bfloat16) for n in names}},
+        {},
+    )
+    src = tmp_path / "src"
+    _write(
+        src,
+        {
+            "z.safetensors": {
+                **{n: torch.zeros(4, 8, dtype=torch.float8_e4m3fn) for n in names},
+                SCALE: torch.ones(1),
+                f"{other}.weight_scale": torch.ones(1),
+            }
+        },
+        {},
+    )
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="expected one n-gram weight_scale"):
+        tool.merge(str(base), str(src), str(out))
+    assert not out.exists()
+
+
 def test_merge_refuses_a_base_without_the_table(checkpoints, tmp_path):
     _, src, out, other, _ = checkpoints
     plain = tmp_path / "plain"
