@@ -258,16 +258,18 @@ def test_the_builder_adds_the_blocks_to_its_one_transfer(split_on, monkeypatch, 
 
     assert len(transfers) == 1
     split = got.pop("kda_split", None)
-    # The heads stay planned either way.
+    # The heads' rows stay in the one transfer either way.
     assert got["kda_cu"].tolist() == [0, 512, 1537, 2561]
-    assert torch.equal(
-        got["kda_tokens"], torch.cat([torch.arange(1537), torch.arange(512, 1536)])
-    )
     assert sorted(got) == sorted(
         ["rows", "slots", "offs", "is_end", "runtime", "h_rows"]
-        + ["kda_rows", "kda_cu", "kda_tokens"]
+        + ["kda_rows", "kda_cu"]
+        + ([] if split_on else ["kda_tokens"])
     )
     if not split_on:
+        assert torch.equal(
+            got["kda_tokens"],
+            torch.cat([torch.arange(1537), torch.arange(512, 1536)]),
+        )
         assert split is None
         return
     first, second = split.blocks
@@ -332,7 +334,7 @@ def test_the_route_is_kimis_own_attribute_with_mains_as_default(k3):
         (True, False, None, "paged"),
         (True, False, {"rows": None}, "paged"),
         (True, False, {"kda_tokens": None}, "main"),
-        (True, False, {"kda_tokens": None, "kda_split": None}, "split"),
+        (True, False, {"kda_split": None}, "split"),
     ],
     ids=["glm-or-bf16-pool", "fork", "none", "end-only", "heads", "split"],
 )
