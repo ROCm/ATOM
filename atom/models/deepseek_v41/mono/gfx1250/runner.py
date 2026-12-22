@@ -150,8 +150,8 @@ def _stop_area_live(self):
         return [0] * 18
 
 
-# What a diagnostic read, a report or the loading of a step's objects raises (torch / HIP,
-# the object loader, a malformed record): the step refuses or the report goes on, nothing else is hidden.
+# What a diagnostic read or a report raises (torch / HIP, a constant the manifest lacks, a malformed record): the report
+# or the STOP drain goes on. The loading of the step's objects catches MonoUnsupported alone.
 _STEP_ERRORS = (
     MonoUnsupported,
     RuntimeError,
@@ -603,8 +603,8 @@ class SingleStepRunner(StepInputs):
                 if why is not None:
                     raise MonoUnsupported(why)
                 launch = tuple(ent["name"] for ent in ents)
-            # any failure refuses the step: MonoUnsupported or a load error
-            except _STEP_ERRORS as ex:
+            # a refusal is agreed on by every rank; any other exception is a bug and raises
+            except MonoUnsupported as ex:
                 error = ex
             self._agreed_refuse(error, f"the {rows}-row step's prebuilt objects")
             self._fast[rows] = fns
@@ -692,7 +692,7 @@ class SingleStepRunner(StepInputs):
                         adv,
                     )
                     self._prep_compile(pkey, geom, args)
-        except _STEP_ERRORS as ex:
+        except MonoUnsupported as ex:
             logger.error(
                 "V4.1 single-launch step: the preparation launch's prebuilt object: %s (rank %d)",
                 ex,

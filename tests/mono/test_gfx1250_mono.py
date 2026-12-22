@@ -107,6 +107,7 @@ def fake_hip(monkeypatch):
 
 
 LDR_OBJ = b"object bytes"
+REAL_HIP = prebuilt_co._hip  # (``fake_hip`` stands in for it in every test)
 
 
 LDR_KEY = {"tp": 4, "TR": 6, "rank": 0, "part": "target"}
@@ -463,6 +464,35 @@ def test_load_failure_refused(tmp_path, fake_hip, call):
     man = _manifest(tmp_path)
     with pytest.raises(MonoUnsupported, match="load failed: .*hipErrorFake"):
         man.load(man.find(**LDR_KEY))
+
+
+def test_load_lets_a_bug_raise(tmp_path, fake_hip, monkeypatch):
+    def bug(self, elf, launch):
+        raise TypeError("a bug")
+
+    monkeypatch.setattr(prebuilt_co.Launcher, "__init__", bug)
+    man = _manifest(tmp_path)
+    with pytest.raises(TypeError, match="a bug"):
+        man.load(man.find(**LDR_KEY))
+
+
+@pytest.mark.parametrize(
+    "library, match",
+    [(OSError("bad object"), "bad object"), (object(), "hipModuleLoadData")],
+    ids=["unloadable", "no-entry-point"],
+)
+def test_unusable_hip_runtime_refused(monkeypatch, library, match):
+    def load(path):
+        if isinstance(library, OSError):
+            raise library
+        return library
+
+    monkeypatch.setattr(
+        "atom.model_ops.engram.host_memory._mapped_libraries", lambda prefix: ["hip"]
+    )
+    monkeypatch.setattr(prebuilt_co.ctypes, "CDLL", load)
+    with pytest.raises(MonoUnsupported, match=match):
+        REAL_HIP.__wrapped__()
 
 
 def _stems(d):

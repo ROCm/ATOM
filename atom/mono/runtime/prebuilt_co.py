@@ -81,20 +81,31 @@ _ATTR_CLUSTER = 4  # hipLaunchAttributeClusterDimension
 
 @functools.cache
 def _hip():
-    """The HIP runtime this process already runs (torch's: its streams and device memory are what a launch names)."""
+    """The HIP runtime this process already runs (torch's: its streams and device memory are what a launch names); a
+    process without one, or one without cluster launches, is refused."""
     from atom.model_ops.engram.host_memory import _mapped_libraries
 
     paths = _mapped_libraries("libamdhip64.so")
     if not paths:
         raise MonoUnsupported("prebuilt objects: no HIP runtime in this process")
-    hip = ctypes.CDLL(paths[0])  # (a handle of its own: the signatures below stay here)
     vp, u = ctypes.c_void_p, ctypes.c_uint
     vpp = ctypes.POINTER(vp)
-    hip.hipModuleLoadData.argtypes = [vpp, ctypes.c_char_p]
-    hip.hipModuleGetFunction.argtypes = [vpp, vp, ctypes.c_char_p]
-    hip.hipModuleLaunchKernel.argtypes = [vp, *[u] * 7, vp, vpp, vpp]
-    hip.hipDrvLaunchKernelEx.argtypes = [ctypes.POINTER(_LaunchConfig), vp, vpp, vpp]
-    hip.hipGetErrorName.restype = ctypes.c_char_p
+    try:
+        hip = ctypes.CDLL(
+            paths[0]
+        )  # (a handle of its own: the signatures below stay here)
+        hip.hipModuleLoadData.argtypes = [vpp, ctypes.c_char_p]
+        hip.hipModuleGetFunction.argtypes = [vpp, vp, ctypes.c_char_p]
+        hip.hipModuleLaunchKernel.argtypes = [vp, *[u] * 7, vp, vpp, vpp]
+        hip.hipDrvLaunchKernelEx.argtypes = [
+            ctypes.POINTER(_LaunchConfig),
+            vp,
+            vpp,
+            vpp,
+        ]
+        hip.hipGetErrorName.restype = ctypes.c_char_p
+    except (OSError, AttributeError) as ex:  # it does not load, or lacks an entry point
+        raise MonoUnsupported(f"prebuilt objects: {paths[0]}: {ex}") from ex
     return hip
 
 
@@ -279,8 +290,8 @@ class Manifest:
         elf = self.code_object(entry)
         try:
             return Launcher(elf, entry["launch"])
-        # no HIP runtime, one without cluster launches, or the device refuses the code object
-        except (MonoUnsupported, AttributeError, RuntimeError, OSError) as ex:
+        # no usable HIP runtime (``_hip``), or HIP refuses the code object (an error status: ``_checked``; OSError)
+        except (MonoUnsupported, RuntimeError, OSError) as ex:
             raise MonoUnsupported(
                 f"prebuilt object {name}: load failed: {type(ex).__name__}: {ex}"
             ) from ex

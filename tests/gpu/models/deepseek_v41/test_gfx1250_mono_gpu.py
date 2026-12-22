@@ -379,6 +379,32 @@ def test_prepare_refuses_a_device_that_cannot_run_the_objects(monkeypatch):
     assert runner.builds == {}
 
 
+def test_prepare_lets_a_bug_raise(monkeypatch):
+    runner, _ = _preparing_runner(monkeypatch, None)
+
+    def bug(ent):
+        raise TypeError("a bug")
+
+    runner._co.load = bug
+    with pytest.raises(TypeError, match="a bug"):
+        runner.prepare(6)
+    assert runner.builds == {}
+
+
+def test_prepare_startup_lets_a_bug_raise(monkeypatch):
+    from atom.models.deepseek_v41.mono.gfx1250 import runner as runner_mod
+
+    class Bug:
+        @property
+        def step(self):
+            raise TypeError("a bug")
+
+    runner = object.__new__(runner_mod.SingleStepRunner)
+    runner.tables = SimpleNamespace(idx=True, comp=True)
+    with pytest.raises(TypeError, match="a bug"):
+        runner.prepare_startup(None, Bug(), None)
+
+
 @pytest.mark.arch("gfx1250")
 def test_a_whole_gfx1250_admits_every_shipped_step_object(host):
     """The HIP occupancy query on the real device: each shipped step object's CTAs are all resident."""
