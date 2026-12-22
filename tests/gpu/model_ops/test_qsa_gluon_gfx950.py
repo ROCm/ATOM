@@ -292,6 +292,38 @@ def test_gluon_selection_prefill_chunks(monkeypatch, rows, block_topk):
     _assert_same_selection(selected["1"][0], selected["0"][0], ref)
 
 
+def test_gluon_selection_checks_metadata_like_triton(monkeypatch):
+    """The Gluon branch rejects the metadata qsa_paged_mqa_logits rejects."""
+    monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", "1")
+    q, keys, table, token_to_request, positions, context_lens = _index_case(
+        4, 64, [40003, 19990]
+    )
+    strided = torch.stack([positions, positions], 1)[:, 0]
+    assert not strided.is_contiguous()
+    with pytest.raises(ValueError, match="query_positions"):
+        qsa.qsa_select_paged_groups(
+            q,
+            keys,
+            table,
+            token_to_request,
+            strided,
+            context_lens,
+            2048,
+            compress_ratio=RATIO,
+        )
+    with pytest.raises(ValueError, match="context_lens"):
+        qsa.qsa_select_paged_groups(
+            q,
+            keys,
+            table,
+            token_to_request,
+            positions,
+            context_lens[:1],
+            2048,
+            compress_ratio=RATIO,
+        )
+
+
 def test_gluon_selection_ties_keep_smallest_ids():
     """All-zero keys tie every score: each row keeps its smallest visible ids."""
     page_size, block_topk = 64, 512

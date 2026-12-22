@@ -2115,10 +2115,10 @@ def qsa_select_paged_groups(
         _check_vector("token_to_request", token_to_request, rows)
         _check_vector("query_positions", query_positions, rows)
         _check_vector("context_lens", context_lens, page_table.shape[0])
-        # gfx950 Gluon block scorer + radix top-k (BF16 keys). With one query
-        # row per request (a plain decode, the MTP draft) the Triton scorer
-        # (stacked up to 256 rows, MFMA above) is as fast, so only the
-        # selection is the Gluon kernel's.
+        # gfx950 Gluon block scorer + radix top-k (BF16 keys). When there are as
+        # many query rows as page-table rows (one row per request: a plain
+        # decode, the MTP draft) the existing scorer (stacked up to 256 rows;
+        # MFMA or FlyDSL above) is as fast, so only the selection is Gluon's.
         if rows != page_table.shape[0]:
             qsa_gluon_select_groups_gfx950(
                 q,
