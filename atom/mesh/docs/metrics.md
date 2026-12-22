@@ -116,7 +116,7 @@ Defaults are the CLI defaults.
 | | `no_session` | No `x-session-id` header: the least-loaded worker (in a prefill pool, the least prefill load). | |
 | `dp_session` | `hit`, `new`, `inherit`, `rebind`, `expired` | As `dp_sticky`, on DP ranks with room for the request (`max_num_seqs`, and on the gRPC P/D pipeline `max_pool_tokens`); a new session goes to the least-loaded rank with room. See [session affinity](#session-affinity). | |
 | | `full` | The session's rank has no room: the least-loaded rank with room. | |
-| | `overflow` | No other rank has room: the session stays on its rank. | |
+| | `overflow` | No other rank has room: a bound session stays on its rank; a new session, or a request without one, goes to the least-loaded healthy rank. | |
 | | `no_session` | No session header: the least-loaded rank with room. | |
 | `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless the stores the worker reads were asked and none answered |
 | | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless the stores it reads were asked and none answered |
@@ -223,8 +223,8 @@ the one the request is sent to, after DP rank mapping, so ranks behind one URL
 are different workers. It is counted when the request is sent: a reserved
 worker that receives nothing, such as the decode worker after a failed prefill
 or an unexecuted external-processing reservation, neither counts nor becomes
-the session's previous worker. `rebind`, `expired` and `rebalance` name the affinity result
-that moved the session; an expired session reassigned to its old worker counts
+the session's previous worker. `rebind`, `expired`, `rebalance` and `full` (`dp_session`:
+its rank had no room) name the affinity result that moved the session; an expired session reassigned to its old worker counts
 nothing. `rank_mapping` means the pin held, but
 `--atom-pd-rank-mapping-policy idx2idx` mapped the prefill request to a
 different DP rank than the previous one. Under idx2idx the planner selects
