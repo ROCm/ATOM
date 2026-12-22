@@ -391,8 +391,10 @@ DSpark proposer of a served step
   unset on ROCm 10.3, whose ROCr loads no code object with the first at `0`
   (seen on MI355X, see
   [environment_variables.md](../docs/environment_variables.md)).
-- **Steps it does not serve** take the production path; it says why once per
-  kind in the log (`not served (...)`). These are:
+- **Steps it does not serve** take the production path. Top-k, a table or index
+  bound and a request count that is not a capture size log why once per kind
+  (`not served (...)`), a width without objects logs `no prebuilt objects`; the
+  others are not logged. These are:
   - prefill;
   - steps with structured output, logprobs or top-k;
   - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`);
