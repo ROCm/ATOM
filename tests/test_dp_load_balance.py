@@ -1248,6 +1248,21 @@ def test_a_producer_abort_hands_the_prefix_and_debt_to_its_follower():
     assert _rank_hits(router, follower.prompt_hash_chain, 2)[0][owner] == 109_952
 
 
+def test_a_follower_keeps_only_the_resumable_part_when_its_producer_aborts():
+    """The follower keeps the part the aborted producer did not compute, as
+    far as a resume restores it: 8192 held, its anchor at 7936."""
+    mgr = _make_spread_mgr(n_ranks=2, tier=_store_tier())
+    mgr._record_ready_payload({"prefix_resume": _resume(8192)})
+    (owner,) = _route(mgr, [_chain_seq(1, 8192)])
+    mgr._mark_seq_prefill_complete(1)
+    assert _route(mgr, [_chain_seq(2, 16384)]) == [owner]
+    follower = _chain_seq(3, 20_000)
+    assert _route(mgr, [follower]) == [owner]
+    assert _est(mgr, follower) == 16128
+    mgr._release_seq(2)
+    assert mgr._seq_load[3][2] == 20_000 - 7936
+
+
 def test_an_aborted_move_does_not_replace_a_local_prefill_producer():
     from atom.kv_transfer.disaggregation.factory import OffloadTierProfile
 

@@ -847,7 +847,7 @@ class PrefixSpreadRouter:
                 retained = min(
                     credited,
                     max(
-                        edge.start * edge.hbs,
+                        self.tier.resumable_local(edge.start * edge.hbs),
                         self._independent_credit.get(successor, 0),
                     ),
                 )
