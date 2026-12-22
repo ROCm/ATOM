@@ -164,6 +164,7 @@ def test_a_worker_is_labelled_under_its_engine_core(
         monkeypatch.setattr(async_proc, helper, lambda *args: None)
     monkeypatch.setattr(async_proc, "local_device_index", lambda config, rank: rank)
     monkeypatch.setattr(async_proc, "numa_bind_to_node", lambda gpu, label: None)
+    monkeypatch.setattr(async_proc, "cap_worker_threads", lambda config: None)
     monkeypatch.setattr(async_proc, "install_gc_pause_metrics", installed.append)
     monkeypatch.setattr(
         async_proc, "MessageQueue", SimpleNamespace(create_from_handle=queue_reached)
