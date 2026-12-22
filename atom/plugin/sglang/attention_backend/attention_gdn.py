@@ -32,6 +32,7 @@ from atom.plugin.sglang.attention_backend.backend_resolver import (
 from atom.plugin.sglang.attention_backend.gdn_replayssm import (
     note_full_state_write,
     prepare_layer,
+    replay_runtime,
     replayssm_enabled,
 )
 from atom.plugin.sglang.patches.qwen4_exp_gdn_pad import (
@@ -735,7 +736,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             max_query_len=draft_token_num,
             use_qk_l2norm_in_kernel=True,
             is_kda=False,
-            route=envs.ATOM_REPLAYSSM_ROUTE,
+            route=replay_runtime().route,
             o=output_blocks.view(bs * draft_token_num, *output_blocks.shape[2:]),
         )
 

@@ -329,6 +329,15 @@ def test_a_session_is_not_sent_to_a_rank_its_next_turn_would_leave(
     assert counters["follows"] == int(not migrate)
 
 
+# A Store tier as `session_move_tier` reads one: 512-token floor, 256 chunks.
+_STORE = OffloadTierProfile(
+    loads=True,
+    min_load_tokens=512,
+    load_chunk_tokens=256,
+    lowers_hbm_hit_to_chunk=True,
+)
+
+
 @pytest.mark.parametrize("warm, charged", [(False, 300), (True, 300 - 256)])
 def test_a_moved_session_keeps_the_prefix_its_new_rank_holds(
     monkeypatch, warm, charged
@@ -337,19 +346,9 @@ def test_a_moved_session_keeps_the_prefix_its_new_rank_holds(
     prefix is charged only past it; the Store floor (512) applies to what
     lies beyond, so a cold rank, with 256 tokens of history to load, is
     charged the whole prompt."""
-    from atom.model_engine.dp_routing.policies import tier_move_credit
-
     mgr = _mgr(monkeypatch)
     mgr._session_migrate_margin = 0.1
-    store = OffloadTierProfile(
-        loads=True,
-        min_load_tokens=512,
-        load_chunk_tokens=256,
-        lowers_hbm_hit_to_chunk=True,
-    )
-    mgr._session_policy = functools.partial(
-        mgr._session_policy, moved_credit=tier_move_credit(store)
-    )
+    mgr._move_tier = _STORE
     first = _Seq(1, 256, session="s")
     assert _route(mgr, first, explicit_rank=0) == 0
     _finish(mgr, first)
@@ -459,3 +458,118 @@ def test_confirmed_hits_require_every_ancestor():
     assert router.confirmed_hits(seq, 2) == {0: 256}
     router.pending[(root, 0)] = 123
     assert router.confirmed_hits(seq, 2) == {}
+
+
+def _resume(interval, needs=True):
+    """An engine's `PrefixResume`: a state resumed only from a checkpoint
+    (Kimi-K3's KDA), the hash blocks here, anchors on a 256-token grid."""
+    from atom.kv_transfer.offload.tier import PrefixResume
+
+    return PrefixResume(needs, interval, 0, HBS, 256, HBS, 0, False)
+
+
+@pytest.mark.parametrize(
+    "resume,charged",
+    [(_resume(0, needs=False), 256), (_resume(0), 8448), (_resume(8192), 512)],
+)
+def test_a_returning_session_is_credited_only_what_its_state_resumes(
+    monkeypatch, resume, charged
+):
+    """Checkpointing off, its rank resumes nothing; on, the previous prompt's
+    end anchor (7936 of 8192). The policy exists before READY narrows it."""
+    mgr = _mgr(monkeypatch, owner_tokens=0)
+    mgr._get_dp_policy()
+    mgr._record_ready_payload({"prefix_resume": resume})
+    first = _Seq(1, 8192, session="s")
+    owner = _route(mgr, first)
+    _finish(mgr, first)
+    assert _route(mgr, _Seq(2, 8448, session="s")) == owner
+    assert _count(mgr, "affinity_owner_hit_total") == 1
+    assert mgr._seq_load[2][2] == charged
+
+
+@pytest.mark.parametrize(
+    "resume,gained",
+    [
+        (_resume(0, needs=False), 65_536),
+        # The anchor of the 65536-token prefix: 65408 floored to 256.
+        (_resume(8192), 65_280),
+        # Checkpointing off: the owner's prefix restores nothing, so the
+        # session stays on the lightest rank, the prefix refused as too small.
+        (_resume(0), 0),
+    ],
+)
+def test_a_session_follows_a_prefix_only_for_what_its_state_resumes(
+    monkeypatch, resume, gained
+):
+    mgr = _mgr(monkeypatch)
+    mgr._record_ready_payload({"prefix_resume": resume})
+    _, owner = _first_session(mgr)
+    mgr._rank_tokens[owner] = 20_000
+    rank = _route(mgr, _Seq(2, 70_000, session="child"))
+    assert mgr._seq_load[2][2] == 70_000 - gained
+    if gained:
+        assert rank == owner
+        assert _counters(mgr) == {**NOTHING, "follows": 1, "gained_tokens": gained}
+    else:
+        assert rank == 1 - owner
+        assert _counters(mgr) == {**NOTHING, "refused_threshold": 1}
+
+
+@pytest.mark.parametrize(
+    "resume,charged",
+    [
+        # 8192 held, the tier adds nothing past it.
+        (_resume(0, needs=False), 8448 - 8192),
+        # Checkpointing off: neither the held prefix nor a load resumes.
+        (_resume(0), 8448),
+        # On: the held prefix's anchor (7936); the load reaches no further.
+        (_resume(8192), 8448 - 7936),
+    ],
+)
+def test_a_moved_session_is_credited_what_a_resume_restores_of_its_new_ranks_prefix(
+    monkeypatch, resume, charged
+):
+    """A session spilled onto a rank that holds 8192 tokens of its prompt is
+    credited that prefix, and the Store load past it, only as far as a resume
+    restores them; READY arrives after the policy is built."""
+    mgr = _mgr(monkeypatch, owner_tokens=0)
+    mgr._session_migrate_margin = 0.1
+    mgr._move_tier = _STORE
+    first = _Seq(1, 8192, session="s")
+    assert _route(mgr, first, explicit_rank=0) == 0
+    _finish(mgr, first)
+    other = _Seq(2, 8192, session="other")
+    assert _route(mgr, other, explicit_rank=1) == 1
+    _finish(mgr, other)
+    mgr._record_ready_payload({"prefix_resume": resume})
+    mgr._rank_reqs[:] = [10, 0]
+    assert _route(mgr, _Seq(3, 8448, session="s")) == 1
+    assert _count(mgr, "affinity_spill_total") == 1
+    assert mgr._seq_load[3][2] == charged
+
+
+def test_equal_credit_goes_to_the_rank_holding_more_of_the_prompt(monkeypatch):
+    """Two ranks whose prefixes a resume restores equally far (both to the
+    65536 anchor on its 256 grid): the longer prefix wins, not the lower rank."""
+    mgr = _mgr(monkeypatch, n_ranks=3)
+    mgr._record_ready_payload({"prefix_resume": _resume(8192)})
+    for seq_id, at, tokens in ((1, 0, 65536 + HBS), (2, 1, 65536 + 2 * HBS)):
+        seq = _Seq(seq_id, tokens, session=f"s{seq_id}")
+        assert _route(mgr, seq, explicit_rank=at) == at
+        _finish(mgr, seq)
+    mgr._rank_tokens[:] = [20_000, 20_000, 0]
+    assert _route(mgr, _Seq(3, 70_000, session="child")) == 1
+    assert mgr._seq_load[3][2] == 70_000 - 65_536
+
+
+@pytest.mark.parametrize("owner_tokens,names_switch", [(0, False), (16384, True)])
+def test_the_checkpointing_off_warning_names_the_prefix_owner_switch_only_when_set(
+    monkeypatch, caplog, owner_tokens, names_switch
+):
+    mgr = _mgr(monkeypatch, owner_tokens=owner_tokens)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": _resume(0)})
+    (message,) = [record.getMessage() for record in caplog.records]
+    assert message.startswith("Session affinity credits no session history")
+    assert (SWITCH in message) is names_switch

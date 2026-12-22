@@ -249,14 +249,17 @@ class SituAndMul(nn.Module):
         beta: float = 1.0,
         linear_beta: float | None = None,
         fused_quant: bool = False,
+        e8m0_scale: bool = False,
     ):
         super().__init__()
         self.beta = beta
         self.linear_beta = linear_beta
-        # Fuse per-token FP8 quant into the activation only when the consuming
-        # down_proj runs a8w8 per-token FP8 AND linear_beta is set (the aiter
-        # kernel always applies the linear-beta tanh to the up half).
-        self.fused_quant = fused_quant and linear_beta is not None
+        # Fuse down_proj's FP8 quant into the activation. The per-token (aiter)
+        # kernel always applies the linear-beta tanh, so it needs linear_beta.
+        self.e8m0_scale = e8m0_scale
+        self.fused_quant = fused_quant and (e8m0_scale or linear_beta is not None)
+        # the E8M0 scale's layout: column-major for a preshuffled down_proj
+        self.transpose_scale = e8m0_scale and envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         from atom.model_ops.kimi_k3 import situ_and_mul_maybe_quant
@@ -264,7 +267,12 @@ class SituAndMul(nn.Module):
         # Always (activation, scale): (fp8, scale) when fused, else (bf16, None),
         # so KimiMLP takes the same down_proj(x_scale=) call site.
         return situ_and_mul_maybe_quant(
-            x, self.beta, self.linear_beta, quant=self.fused_quant
+            x,
+            self.beta,
+            self.linear_beta,
+            quant=self.fused_quant,
+            e8m0_scale=self.e8m0_scale,
+            transpose_scale=self.transpose_scale,
         )
 
 
@@ -276,13 +284,18 @@ class KimiRMSNormGated(nn.Module):
         quant_type: QuantType | None = None,
         quant_dtype: torch.dtype | None = None,
         weight_dtype: torch.dtype | None = None,
+        e8m0_scale: bool = False,
     ):
         super().__init__()
         self.weight = atom_parameter(torch.ones(hidden_size, dtype=weight_dtype))
         self.variance_epsilon = eps
-        # When ``quant_type`` names a fusable per-token scheme, the per-head
-        # sigmoid-gated norm also emits (quantized, scale) so the consuming
-        # o_proj skips its standalone quant; otherwise it returns a bf16 tensor.
+        self.e8m0_scale = e8m0_scale
+        # the E8M0 scale's layout: column-major for a preshuffled o_proj
+        self.transpose_scale = e8m0_scale and envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+        # When ``quant_type`` names a fusable scheme (per-token FP8, or per-1x128
+        # FP8 with ``e8m0_scale``), the per-head sigmoid-gated norm also emits
+        # (quantized, scale) so the consuming o_proj skips its standalone quant;
+        # otherwise it returns a bf16 tensor.
         self.quant_type = quant_type
         self.quant_dtype = quant_dtype
 
@@ -297,6 +310,8 @@ class KimiRMSNormGated(nn.Module):
             quant_type=self.quant_type,
             quant_dtype=self.quant_dtype,
             is_prefill=is_prefill,
+            e8m0_scale=self.e8m0_scale,
+            transpose_scale=self.transpose_scale,
         )
 
 
@@ -346,18 +361,21 @@ class KimiMLP(nn.Module):
         if config.hidden_act != "situ":
             raise ValueError(f"Unsupported Kimi-K3 activation: {config.hidden_act}")
         # Fuse SiTUv2 + activation quant when down_proj is a8w8 per-token FP8
-        # (ptpc_fp8): the fused kernel emits (fp8, scale) so down_proj skips its
-        # standalone quant. gate_up/down share a scheme, so probe down_proj.
+        # (ptpc_fp8) or per-1x128 FP8 with E8M0 scales: the fused kernel emits
+        # (fp8, scale) so down_proj skips its standalone quant. gate_up/down share
+        # a scheme, so probe down_proj.
         down_type, down_dtype = effective_layer_quant(
             quant_config, f"{prefix}.down_proj"
         )
-        self._fuse_act_quant = (
-            down_type == QuantType.per_Token and down_dtype == dtypes.fp8
+        down_e8m0_scale = _is_e8m0_blockscale(quant_config, down_type)
+        self._fuse_act_quant = down_dtype == dtypes.fp8 and (
+            down_type == QuantType.per_Token or down_e8m0_scale
         )
         self.act_fn = SituAndMul(
             beta=getattr(config, "activation_situ_beta", None) or 1.0,
             linear_beta=getattr(config, "activation_situ_linear_beta", None),
             fused_quant=self._fuse_act_quant,
+            e8m0_scale=down_e8m0_scale,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1545,15 +1563,20 @@ class KimiKDAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.f_b_proj",
         )
-        # rmsnorm_gated fuses only per-token FP8; otherwise o_proj quantizes itself.
+        # rmsnorm_gated fuses per-token FP8, and E8M0 per-1x128 FP8 when a head is
+        # one 128-wide group; otherwise o_proj quantizes itself.
         o_type, o_dtype = effective_layer_quant(quant_config, f"{prefix}.o_proj")
-        o_norm_fuses_quant = o_type == QuantType.per_Token and o_dtype == dtypes.fp8
+        o_e8m0 = _is_e8m0_blockscale(quant_config, o_type) and self.head_dim == 128
+        o_norm_fuses_quant = o_dtype == dtypes.fp8 and (
+            o_type == QuantType.per_Token or o_e8m0
+        )
         self.o_norm = KimiRMSNormGated(
             self.head_dim,
             eps=config.rms_norm_eps,
             quant_type=o_type if o_norm_fuses_quant else None,
             quant_dtype=o_dtype if o_norm_fuses_quant else None,
             weight_dtype=control_dtype,
+            e8m0_scale=o_e8m0,
         )
         self.o_proj = RowParallelLinear(
             self.proj_size,
@@ -2198,7 +2221,7 @@ class KimiKDAAttention(nn.Module):
             rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
             is_prefill=kda_metadata.num_prefills > 0,
         )
-        # A fused per-token quant makes o_norm return (quantized, scale); feed it
+        # A fused quant makes o_norm return (quantized, scale); feed it
         # straight to o_proj's x_scale path. Otherwise it is a bf16 tensor.
         if isinstance(normed, tuple):
             o_fp8, o_scale = normed
@@ -2346,7 +2369,7 @@ class KimiKDAAttention(nn.Module):
             rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
             is_prefill=True,
         )
-        # A fused per-token quant makes o_norm return (quantized, scale); feed it
+        # A fused quant makes o_norm return (quantized, scale); feed it
         # straight to o_proj's x_scale path. Otherwise it is a bf16 tensor.
         if isinstance(normed, tuple):
             o_fp8, o_scale = normed

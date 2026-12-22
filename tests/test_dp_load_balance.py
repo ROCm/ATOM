@@ -11,14 +11,14 @@
 # here works on the CPU-only / mocked CI runner without any sys.modules stub;
 # conftest.py supplies the atom.* / zmq stubs the import chain needs.
 
-import functools
 import pickle
 from threading import Event, Lock, Thread
 
 import pytest
-from conftest import with_min_load
+from conftest import atom_config_double, with_min_load
 from wait_helpers import WAIT_S
 
+from atom.kv_transfer.offload.tier import OffloadTierProfile
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.engine_core_mgr import (
     DP_LB_STRATEGIES,
@@ -1249,6 +1249,21 @@ def test_a_producer_abort_hands_the_prefix_and_debt_to_its_follower():
     assert _rank_hits(router, follower.prompt_hash_chain, 2)[0][owner] == 109_952
 
 
+def test_a_follower_keeps_only_the_resumable_part_when_its_producer_aborts():
+    """The follower keeps the part the aborted producer did not compute, as
+    far as a resume restores it: 8192 held, its anchor at 7936."""
+    mgr = _make_spread_mgr(n_ranks=2, tier=_store_tier())
+    mgr._record_ready_payload({"prefix_resume": _resume(8192)})
+    (owner,) = _route(mgr, [_chain_seq(1, 8192)])
+    mgr._mark_seq_prefill_complete(1)
+    assert _route(mgr, [_chain_seq(2, 16384)]) == [owner]
+    follower = _chain_seq(3, 20_000)
+    assert _route(mgr, [follower]) == [owner]
+    assert _est(mgr, follower) == 16128
+    mgr._release_seq(2)
+    assert mgr._seq_load[3][2] == 20_000 - 7936
+
+
 def test_an_aborted_move_does_not_replace_a_local_prefill_producer():
     from atom.kv_transfer.disaggregation.factory import OffloadTierProfile
 
@@ -1529,6 +1544,329 @@ def test_partial_store_hit_does_not_hide_recomputed_prefill(monkeypatch):
     assert _est(mgr, moved) == 8192
     assert mgr._seq_load[moved.id][2] == 4096
     assert _count(mgr, "prefix_moved_tokens") == 8192
+
+
+def _store_tier():
+    """The profile a 256-token-chunk Mooncake Store gives DP routing."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    config = atom_config_double(
+        kv_transfer_config={
+            "kv_connector": "mooncake_store",
+            "kv_role": "offload",
+            "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 256},
+        },
+        offload_min_load_tokens=512,
+    )
+    return KVConnectorFactory.offload_tier(config)
+
+
+def _resume(
+    interval, *, needs=True, tail=0, backoff=128, grid=256, replay=0, kv_only=False
+):
+    """An engine's `PrefixResume`: by default a state resumed only from a
+    checkpoint (Kimi-K3's KDA), 128-token hash blocks, anchors on a 256 grid."""
+    from atom.kv_transfer.offload.tier import PrefixResume
+
+    return PrefixResume(needs, interval, tail, backoff, grid, 128, replay, kv_only)
+
+
+def _moved_charge(tier, resume, history, extended):
+    """What a continuation of a `history`-token prompt, moved to a cold rank,
+    is queued once every rank's READY reported `resume`."""
+    mgr = _make_spread_mgr(n_ranks=2, tier=tier)
+    for _rank in range(2):
+        mgr._record_ready_payload({"prefix_resume": resume})
+    owner = _chain_seq(1, history)
+    placed = mgr._prefix_router.place(owner, 0, 2)
+    mgr._charge_seq_load_locked(owner, 0, credit=placed.credit)
+    mgr._mark_seq_prefill_complete(1)
+    mgr._rank_tokens = [100_000, 0]
+    seq = _chain_seq(2, extended)
+    assert _route(mgr, [seq]) == [1]
+    return mgr._seq_load[seq.id][2]
+
+
+_RESTORABLE_STORE_CASES = [
+    # No state: the whole hit loads.
+    (_resume(0, needs=False), 256),
+    # A replayed state: the load, less the replay below it (`replay_start`).
+    (_resume(0, needs=False, replay=128), 384),
+    # Rebuilt on a fresh slot `tail` tokens before the prompt's end, floored
+    # to the chunk (`_rebuild_boundary`): 8448 - 128 -> 8192, - 512 -> 7936.
+    (_resume(0, tail=128), 256),
+    (_resume(0, tail=512), 512),
+    # Checkpointing off: the connector refuses the KV-only load, and the
+    # destination prefills everything.
+    (_resume(0), 8448),
+    # On: the producer's prompt-end anchor, a hash block below its last
+    # full one, floored to the chunk.
+    (_resume(8192), 512),
+    (_resume(-1), 512),
+]
+
+
+@pytest.mark.parametrize("resume,queued", _RESTORABLE_STORE_CASES)
+def test_a_store_hit_is_credited_only_up_to_a_restorable_state(resume, queued):
+    """An unchanged 8192-token history extended to 8448 on a cold rank is
+    queued what the destination will prefill."""
+    assert _moved_charge(_store_tier(), resume, 8192, 8448) == queued
+
+
+@pytest.mark.parametrize("resume,queued", _RESTORABLE_STORE_CASES)
+def test_a_moved_session_is_credited_only_up_to_a_restorable_state(resume, queued):
+    """The same continuation as a session moved off its crowded owner by a
+    Store's `session_migrate_margin` is queued the same: the move tier is
+    narrowed by READY, which here arrives after the session policy is built."""
+    mgr = _make_mgr(2, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    mgr._move_tier = _store_tier()
+    (owner,) = _route(mgr, [_chain_seq(1, 8192, session="s")])
+    for _rank in range(2):
+        mgr._record_ready_payload({"prefix_resume": resume})
+    mgr._rank_reqs = [12 if r == owner else 0 for r in range(2)]
+    seq = _chain_seq(2, 8448, session="s")
+    assert _route(mgr, [seq]) == [1 - owner]
+    assert mgr._dp_route_counters["affinity_spill_total"] == 1
+    assert mgr._seq_load[seq.id][2] == queued
+
+
+def test_a_replayed_store_hit_at_the_minimum_load_is_loaded_as_the_scheduler_does():
+    """The scheduler weighs the 512-token hit against the 512 minimum before
+    the replay (`_decide_load_after_alloc`), loads it, and prefills the 600
+    tokens from 512 - 128: the router queues the same 216."""
+    resume = _resume(0, needs=False, replay=128)
+    assert _moved_charge(_store_tier(), resume, 512, 600) == 600 - (512 - 128)
+
+
+@pytest.mark.parametrize(
+    "resume,queued",
+    [
+        (_resume(8192, needs=False, backoff=128, grid=128), 256),
+        # Anchors on a 128 grid, images only at 512-token chunk boundaries: an
+        # anchor is never stored, the 8192 rung below the hit is.
+        (_resume(8192, backoff=128, grid=128), 16640 - 8192),
+        (_resume(-1, backoff=128, grid=128), 16640),
+        # Rungs every 8064 = 15 * 512 + 384 tokens are off the chunk grid too:
+        # nothing is stored. (Credited on the rung grid instead, the hit would
+        # load floor(16256 / 8064) * 8064 = 16128 -> 15872 tokens, queuing 768.)
+        (_resume(8064, backoff=128, grid=128), 16640),
+        # Hash block as large as the chunk: every anchor is on the grid.
+        (_resume(8192, backoff=512, grid=512), 16640 - 15872),
+        # Anchors floored to the chunk (`ATOM_SCHED_ANCHOR_TIER_CHUNK`): stored,
+        # even with no interval, at 16384 - 128 floored to 512.
+        (_resume(-1, backoff=128, grid=512), 16640 - 15872),
+    ],
+)
+def test_an_lmcache_mp_hit_is_credited_only_at_a_stored_state_image(resume, queued):
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+    tier = OffloadTierProfile(True, 512, load_chunk_tokens=512)
+    assert _moved_charge(tier, resume, 16384, 16640) == queued
+
+
+_LOCAL_CREDIT_CASES = [
+    (_resume(0, needs=False), 8192),
+    (_resume(0, needs=False, replay=128), 8064),
+    # Checkpointing off: `_gated_hit` finds no checkpoint even in HBM, and a
+    # rebuild applies only past the HBM hit (`_rebuild_boundary`).
+    (_resume(0), 0),
+    (_resume(0, tail=128), 0),
+    # On: the producer's prompt-end anchor, as for a tier hit.
+    (_resume(8192), 7936),
+    # An anchor under one step of its grid stays on its hash block.
+    (_resume(8192, grid=16384), 8064),
+]
+
+
+@pytest.mark.parametrize("resume,credit", _LOCAL_CREDIT_CASES)
+def test_a_session_moved_over_a_copied_pool_is_credited_what_a_resume_restores(
+    resume, credit
+):
+    """No offload tier (umbp_pool): the moved session's matching history is
+    credited as a rank's own prefix, up to where a resume restores it."""
+    mgr = _make_mgr(2, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    (owner,) = _route(mgr, [_chain_seq(1, 8192, session="s")])
+    mgr._record_ready_payload({"prefix_resume": resume})
+    mgr._rank_reqs = [12 if r == owner else 0 for r in range(2)]
+    seq = _chain_seq(2, 8448, session="s")
+    assert _route(mgr, [seq]) == [1 - owner]
+    assert mgr._seq_load[seq.id][2] == 8448 - credit
+
+
+@pytest.mark.parametrize("resume,credit", _LOCAL_CREDIT_CASES)
+def test_a_local_hit_is_credited_only_where_its_state_resumes(resume, credit):
+    mgr = _make_spread_mgr(n_ranks=2, tier=_store_tier())
+    mgr._record_ready_payload({"prefix_resume": resume})
+    (owner,) = _route(mgr, [_chain_seq(1, 8192)])
+    mgr._mark_seq_prefill_complete(1)
+    seq = _chain_seq(2, 8448)
+    assert _route(mgr, [seq]) == [owner]
+    assert _est(mgr, seq) == credit
+
+
+@pytest.mark.parametrize("held,credit", [(0, 8192), (8192, 0)])
+def test_a_rebuild_is_credited_only_past_the_ranks_own_hbm_hit(held, credit):
+    """`_rebuild_boundary` rebuilds only past the HBM hit. With checkpointing
+    off a rank already holding the boundary (8448 - 128 floored to 8192)
+    resumes nothing, so it is credited no rebuilt load."""
+    tier = _store_tier().with_prefix_resume(_resume(0, tail=128))
+    router = _make_spread_mgr(n_ranks=2, tier=tier)._prefix_router
+    # The last rank to prefill the prefix (rank 0) owns it.
+    for seq_id, rank in enumerate([1, 0] if held else [0], 1):
+        seq = _chain_seq(seq_id, 8192)
+        router.charge(seq.id, router.place(seq, rank, 2).credit)
+        router.prefill_complete(seq.id)
+    assert router.place(_chain_seq(9, 8448), 1, 2).credit == credit
+
+
+def test_a_moved_request_goes_to_the_idle_rank_credited_the_most():
+    """Rebuilt state, checkpointing off: idle rank 1 holds the whole prefix
+    and resumes nothing, cold rank 2 loads 8192 and rebuilds past it."""
+    mgr = _make_spread_mgr(n_ranks=3, tier=_store_tier())
+    mgr._record_ready_payload({"prefix_resume": _resume(0, tail=128)})
+    # The last rank to prefill the prefix (rank 0) owns it.
+    for seq_id, rank in ((1, 1), (2, 0)):
+        seq = _chain_seq(seq_id, 8192)
+        placed = mgr._prefix_router.place(seq, rank, 3)
+        mgr._charge_seq_load_locked(seq, rank, credit=placed.credit)
+        mgr._mark_seq_prefill_complete(seq_id)
+    mgr._rank_tokens = [100_000, 0, 0]
+    seq = _chain_seq(3, 8448)
+    assert _route(mgr, [seq]) == [2]
+    assert mgr._seq_load[seq.id][2] == 256
+
+
+@pytest.mark.parametrize(
+    "store,kv_only,credit,loaded",
+    [(False, False, 8064, 3840), (True, False, 8064, 4096), (False, True, 4096, 0)],
+)
+def test_a_replayed_load_on_a_rank_holding_part_of_the_prefix_starts_at_its_hit(
+    store, kv_only, credit, loaded
+):
+    """A 4224-token hit, off the 256-token chunk grid. A tier that keeps the
+    HBM hit (LMCache MP) loads from its next chunk, 4352, to 8192; the Store
+    lowers it to 4096 and loads from there. Either way the prefill starts the
+    replay below the load's end, 8192 - 128. A bounded replay's KV-only load
+    is refused there (`replay_unaligned_hbm`): it replays from the hit."""
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+    tier = _store_tier() if store else OffloadTierProfile(True, 512, 256)
+    resume = _resume(0, needs=False, replay=128, kv_only=kv_only)
+    tier = tier.with_prefix_resume(resume)
+    router = _make_spread_mgr(n_ranks=2, tier=tier)._prefix_router
+    for seq_id, rank, tokens in ((1, 0, 8192), (2, 1, 4224)):
+        seq = _chain_seq(seq_id, tokens)
+        router.charge(seq.id, router.place(seq, rank, 2).credit)
+        router.prefill_complete(seq.id)
+    route = router.place(_chain_seq(3, 8448), 1, 2)
+    assert (route.credit, route.moved_tokens) == (credit, loaded)
+
+
+def test_ranks_reporting_different_prefix_resumes_refuse_to_start():
+    mgr = _make_spread_mgr(n_ranks=2, tier=_store_tier())
+    mgr._record_ready_payload({"prefix_resume": _resume(8192)})
+    with pytest.raises(ValueError, match="DP ranks disagree"):
+        mgr._record_ready_payload({"prefix_resume": _resume(-1)})
+
+
+@pytest.mark.parametrize(
+    "tier_chunk,resume,warned",
+    [
+        (None, _resume(0), "least_tokens"),
+        (None, _resume(0, tail=128), "rebuilt on the load"),
+        (512, _resume(-1, backoff=128, grid=128), "chunk grid only"),
+        (512, _resume(-1, tail=128, backoff=128, grid=128), None),
+    ],
+)
+def test_startup_warnings_keep_the_credit_a_rebuilt_state_still_gets(
+    caplog, tier_chunk, resume, warned
+):
+    """A state rebuilt on a tier load is still credited that load: no warning
+    says otherwise, or advises a policy that would drop it."""
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+    tier = (
+        _store_tier()
+        if tier_chunk is None
+        else OffloadTierProfile(True, 512, load_chunk_tokens=tier_chunk)
+    )
+    mgr = _make_spread_mgr(n_ranks=2, tier=tier)
+    with caplog.at_level("WARNING", logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": resume})
+    messages = [record.getMessage() for record in caplog.records]
+    if warned is None:
+        assert not messages
+    else:
+        assert len(messages) == 1 and warned in messages[0], messages
+
+
+@pytest.mark.parametrize("strategy", ["prefix_spread", "share_cache"])
+def test_the_checkpointing_off_warning_says_what_placement_still_does(caplog, strategy):
+    """`prefix_spread` still keeps a request on its prefix's rank, for no
+    reuse; `share_cache` places by backlog and cost, so it is not told to
+    switch policy."""
+    from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
+    from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+
+    mgr = _make_mgr(2, strategy=strategy)
+    if strategy == "prefix_spread":
+        mgr._prefix_router = PrefixSpreadRouter(32768, _store_tier(), max_seqs=256)
+    else:
+        mgr._prefix_router = ShareCacheRouter(_store_tier(), backlog_req_equiv=0)
+    with caplog.at_level("WARNING", logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": _resume(0)})
+    (message,) = [record.getMessage() for record in caplog.records]
+    assert message.startswith("Shared-prefix DP routing credits no cached prefix")
+    keeps = strategy == "prefix_spread"
+    assert ("least_tokens" in message) is keeps
+    assert ("requests in flight" in message) is not keeps
+
+
+def test_a_manager_without_a_prefix_router_records_the_prefix_resume():
+    """`least_tokens` builds no router, yet every engine's READY carries a
+    `PrefixResume`: it is kept for the placements that credit a session."""
+    mgr = _make_mgr(2, strategy="least_tokens")
+    assert mgr._prefix_router is None
+    for _rank in range(2):
+        mgr._record_ready_payload({"prefix_resume": _resume(0)})
+    assert mgr._prefix_credit.resume == _resume(0)
+    assert mgr._resumable_local(8192) == 0
+
+
+def test_share_cache_keeps_the_owner_edge_its_local_credit_was_resumed_at():
+    """The engine reports the anchor it resumed at as the reuse: a local
+    credit above it would read as a stale edge and drop the owner's holder."""
+    from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+
+    router = ShareCacheRouter(
+        _store_tier().with_prefix_resume(_resume(8192)), backlog_req_equiv=0
+    )
+    first = _chain_seq(1, 8192)
+    router.charge(first.id, router.place(first, 0, 2).credit)
+    router.prefill_complete(first.id)
+    seq = _chain_seq(2, 8448)
+    assert router.place(seq, 0, 2).credit == 7936
+    assert not router.note_reuse(seq.id, 7936)
+
+
+@pytest.mark.parametrize(
+    "resume,credit",
+    [(_resume(0, needs=False), 8192), (_resume(0), 0), (_resume(8192), 7936)],
+)
+def test_share_cache_credits_only_a_restorable_state(resume, credit):
+    from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+
+    router = ShareCacheRouter(
+        _store_tier().with_prefix_resume(resume), backlog_req_equiv=0
+    )
+    first = _chain_seq(1, 8192)
+    router.charge(first.id, router.place(first, 0, 2).credit)
+    router.prefill_complete(first.id)
+    moved = router.place(_chain_seq(2, 8448), 1, 2)
+    local = router.place(_chain_seq(3, 8448), 0, 2)
+    assert (local.credit, moved.credit, moved.moved_tokens) == (credit,) * 3
 
 
 def test_reset_keeps_the_prefix_index_across_batches():
@@ -2623,6 +2961,15 @@ def test_a_crowded_rank_moves_its_session_to_the_emptiest_over_a_shared_pool():
     assert _route(mgr, [_FakeSeq("s-2", dp_session_id="s")]) == [emptiest]
 
 
+# A Store tier: 512-token load floor, 256-token chunks.
+_MOVE_STORE = OffloadTierProfile(
+    loads=True,
+    min_load_tokens=512,
+    load_chunk_tokens=256,
+    lowers_hbm_hit_to_chunk=True,
+)
+
+
 @pytest.mark.parametrize(
     "tier, history, prompt, charged",
     [
@@ -2643,24 +2990,11 @@ def test_a_crowded_rank_moves_its_session_to_the_emptiest_over_a_shared_pool():
 def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
     tier, history, prompt, charged
 ):
-    from atom.kv_transfer.offload.tier import OffloadTierProfile
-    from atom.model_engine.dp_routing.policies import tier_move_credit
-
     mgr = _make_mgr(4, session_affinity=True)
     mgr._session_migrate_margin = 0.25
     if tier:
-        # As `with_move_credit` binds it for a Store that set the margin.
-        mgr._session_policy = functools.partial(
-            mgr._session_policy,
-            moved_credit=tier_move_credit(
-                OffloadTierProfile(
-                    loads=True,
-                    min_load_tokens=512,
-                    load_chunk_tokens=256,
-                    lowers_hbm_hit_to_chunk=True,
-                )
-            ),
-        )
+        # As `session_move_tier` reads it for a Store that set the margin.
+        mgr._move_tier = _MOVE_STORE
     (owner,) = _route(mgr, [_FakeSeq("s-0", history, dp_session_id="s")])
     emptiest = (owner + 1) % 4
     mgr._rank_reqs = [
@@ -2690,23 +3024,10 @@ def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
 def test_a_moved_session_is_credited_the_history_its_prompt_still_starts_with(
     tier, history, prompt, rewritten, charged
 ):
-    from atom.kv_transfer.offload.tier import OffloadTierProfile
-    from atom.model_engine.dp_routing.policies import tier_move_credit
-
     mgr = _make_mgr(4, session_affinity=True)
     mgr._session_migrate_margin = 0.25
     if tier:
-        mgr._session_policy = functools.partial(
-            mgr._session_policy,
-            moved_credit=tier_move_credit(
-                OffloadTierProfile(
-                    loads=True,
-                    min_load_tokens=512,
-                    load_chunk_tokens=256,
-                    lowers_hbm_hit_to_chunk=True,
-                )
-            ),
-        )
+        mgr._move_tier = _MOVE_STORE
     (owner,) = _route(mgr, [_chain_seq("s-0", history, session="s")])
     emptiest = (owner + 1) % 4
     mgr._rank_reqs = [

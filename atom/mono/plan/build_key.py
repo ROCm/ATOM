@@ -22,6 +22,7 @@ kernel's directory -- an edit there kept the old binary.
 import enum
 import functools
 import hashlib
+import re
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 
@@ -79,12 +80,19 @@ def kernel_symbol(stem, **params):
     """An Itanium-mangled ATOM symbol, without importing the GPU compiler.
 
     Match AITER kernel-signature rendering: keep parameter order, encode
-    booleans as 0/1, and replace minus signs for the amdhsa assembler.
+    booleans as 0/1, and replace minus signs for the amdhsa assembler. Every
+    other non-word character (the decimal point of a float such as 1e-4,
+    rendered ``0.0001``) becomes ``_`` too, so the name is one word that
+    ``launcher`` reads back.
     """
-    signature = "_".join(
-        f"{key}{int(value) if isinstance(value, bool) else value}"
-        for key, value in params.items()
-    ).replace("-", "_")
+    signature = re.sub(
+        r"\W",
+        "_",
+        "_".join(
+            f"{key}{int(value) if isinstance(value, bool) else value}"
+            for key, value in params.items()
+        ),
+    )
     name = f"{stem}_{signature}"
     return f"_ZN4atom{len(name)}{name}E"
 

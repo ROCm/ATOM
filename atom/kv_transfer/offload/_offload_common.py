@@ -36,10 +36,12 @@ from atom.kv_transfer.disaggregation.types import (
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.load_math import (
     chunk_floor,
+    load_start,
     loadable_hit,
     tier_load_tokens,
 )
 from atom.utils import envs
+from atom.utils.omp_threads import one_omp_thread
 
 logger = logging.getLogger("atom")
 _VALID_KV_ROLES = {"offload", "kv_both", "kv_producer", "kv_consumer"}
@@ -311,8 +313,19 @@ class OffloadWorkerMixin:
         # private `_max_workers`.
         self.save_workers = n_save
         self.load_workers = n_load
+        # A save or a load hashes tokens and moves bytes; its torch CPU ops are
+        # a mask's fill and sum and, in a DeepSeek-V4 save, one host copy of
+        # the SLOT frame (a load borrows the stored frame and copies it to the
+        # device). Left at torch's default, the first of those over
+        # more than ATen's grain size (32768 elements: a prompt that long)
+        # gives the thread an OpenMP team of torch's intra-op size, whose idle
+        # workers busy-wait in every rank at once: a token-keyed save then
+        # stalls the decode steps beside it, and under GNU libgomp a tier load
+        # whose team is the process's only one takes twice as long.
         self._save_executor = ThreadPoolExecutor(
-            max_workers=n_save, thread_name_prefix=f"{thread_name_prefix}-save"
+            max_workers=n_save,
+            thread_name_prefix=f"{thread_name_prefix}-save",
+            initializer=one_omp_thread,
         )
         # The engine decided whether rings are consumed (`progress_doorbell.serve`):
         # its channel's address, or None.
@@ -321,7 +334,9 @@ class OffloadWorkerMixin:
         else:
             load_pool = ThreadPoolExecutor
         self._load_executor = load_pool(
-            max_workers=n_load, thread_name_prefix=f"{thread_name_prefix}-load"
+            max_workers=n_load,
+            thread_name_prefix=f"{thread_name_prefix}-load",
+            initializer=one_omp_thread,
         )
         self._lock = threading.Lock()
         self._done_save: set[SaveCompletionId] = set()
@@ -1042,7 +1057,7 @@ class OffloadSchedulerMixin(ABC):
         lmc: int,
         chunk: int,
     ) -> bool:
-        boundary = ((hbm + chunk - 1) // chunk) * chunk
+        boundary = load_start(hbm, chunk)
         remaining_after_boundary = lmc - boundary
         min_load = int(self._min_load_tokens)
         if boundary <= hbm or not tier_load_tokens(hbm, lmc, chunk, min_load):

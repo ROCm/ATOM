@@ -415,8 +415,9 @@ class _Nvfp4TailRows:
 
     PAD = 31
 
-    def __init__(self, stage_decode):
-        self.stage_decode = stage_decode.__get__(self)
+    def __init__(self, fmt):
+        self.for_decode = fmt.for_decode.__get__(self)
+        self.stage_decode = fmt.stage_decode.__get__(self)
         self.cache = SimpleNamespace(pad_row=self.PAD)
         self.finished = []
 
@@ -439,8 +440,21 @@ def nvfp4_runner(monkeypatch):
         aiter_mla.AiterMLAMetadataBuilder, "_kv_pool_layers", lambda self: 0
     )
     runner, builder = make_runner(monkeypatch, "mla", tbo=False, kv_format="nvfp4")
-    builder.kv_format = _Nvfp4TailRows(fmt.stage_decode)
+    builder.kv_format = _Nvfp4TailRows(fmt)
     return runner, builder
+
+
+def test_nvfp4_warmup_publishes_common_metadata_before_kv_allocation(monkeypatch):
+    runner, builder = nvfp4_runner(monkeypatch)
+    builder.kv_format.cache = None
+    batch = decode_batch(3)
+    batch.is_dummy_run = True
+    start_decode(runner, builder, batch, 1)
+    md, _ = builder.prepare_decode(batch, 4, 4, 1)
+    assert md.context_lens[:3].tolist() == batch.context_lens.tolist()
+    assert md.kv_format_step is None
+    assert not builder.kv_format.finished
+    finish(runner)
 
 
 def test_an_nvfp4_decode_stages_each_rows_tail_row(monkeypatch):

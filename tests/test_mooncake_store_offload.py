@@ -307,6 +307,10 @@ class FakeStore:
         self.calls.append(("remove", key, force))
         return 0 if self.objects.pop(key, None) is not None else -704
 
+    def batch_remove(self, keys, force=False):
+        self.calls.append(("batch_remove", list(keys), force))
+        return [0 if self.objects.pop(key, None) is not None else -704 for key in keys]
+
     def close(self):
         self.closed = True
         self._maybe_raise("close")
@@ -527,11 +531,14 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
         local_engine_count=0,
     )
     try:
-        # What the manager builds its session policy with carries the credit.
-        credit = getattr(mgr._session_policy, "keywords", {}).get("moved_credit")
+        # The class itself, so READY's prefix-owner warning reads it as such.
+        from atom.model_engine.dp_routing.policies import SessionPolicy
+
+        assert mgr._session_policy is SessionPolicy
         if margin is None:
-            assert credit is None
+            assert mgr._move_tier is None
         else:
+            credit = mgr._move_credit
             from atom.kv_transfer.offload.mooncake_store.config import (
                 store_chunk_tokens,
             )
@@ -585,7 +592,7 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(beside_a_sto
     )
     try:
         assert mgr._session_migrate_margin == 0.2
-        assert "moved_credit" not in getattr(mgr._session_policy, "keywords", {})
+        assert mgr._move_tier is None
     finally:
         mgr.close()
         mgr.ctx.term()
@@ -2173,7 +2180,9 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
     backend = scheduler._lookup_client.backend
     asked = []
     monkeypatch.setattr(
-        backend, "_exists_on", lambda pools, keys: asked.append(tuple(keys)) or []
+        backend,
+        "_exists_on",
+        lambda pools, keys, method="exists": asked.append((method, tuple(keys))) or [],
     )
     try:
         seq = _seq(70, num_tokens)
@@ -2181,6 +2190,8 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
         sync_asked, asked[:] = asked[:], []
         backend.renew_keys(backend.renew_key_snapshot(seq, start, end))
         assert asked == sync_asked
+        # Both renew paths ask with the leasing `exists`.
+        assert all(method == "exists" for method, _ in sync_asked + asked)
         chunk = backend._chunk_tokens
         if start // chunk < min(end // chunk, num_tokens // chunk):
             assert sync_asked  # the comparison is not vacuous

@@ -55,6 +55,7 @@ from atom.utils.forward_context import (
 )
 from atom.utils.tbo import NUM_TBO_UBATCHES
 
+from .a8w4_attention import configured_a8w4_attention
 from .cache import PagedAttentionCache
 from .checkpoints import StateCopies
 from .metadata import (
@@ -107,6 +108,16 @@ class DeepseekV41Backend(AttentionBackend):
     @staticmethod
     def get_builder_cls():
         return DeepseekV41MetadataBuilder
+
+
+# Where the fused SWA window producer was measured (`_prefill_window_fusion`).
+_WINDOW_FUSION_ARCHES = ("gfx950", "gfx1250")
+
+
+def _gfx_runtime():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
 
 
 class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
@@ -205,6 +216,19 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.max_num_batched_tokens,
             )
             self.add_step_planner(score_planner)
+        # Producer-side SWA window fusion for FP8 KV and A8W4 (FP4 KV) prefill,
+        # TP or DP attention, decoder bounded replay on or off, on the arches it
+        # was measured on. Plugins publish their own steps, and TBO and
+        # disaggregated decode were not measured: those keep the plain snapshot
+        # and the deferred commit.
+        fp8 = self.geometry.kv_dtype == "fp8"
+        self._prefill_window_fusion = (
+            model_runner.config.plugin_config is None
+            and not model_runner.config.disagg_is_decode
+            and not model_runner.config.enable_tbo
+            and _gfx_runtime() in _WINDOW_FUSION_ARCHES
+            and (fp8 or configured_a8w4_attention(model_runner.config, self.device))
+        )
         # Prefill TBO microbatches publish their steps into `ub{i}_` copies of
         # the step buffers, owned by the runner like every other builder's
         # (V4, MLA, MHA): one set per microbatch. Reuse is fenced twice. The
@@ -644,6 +668,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # H2D publication retains their fixed addresses across sleep/wake.
         self.cache = self.copies = None
 
+    def recapture_block_reason(self) -> str | None:
+        if self.cache is None:
+            return "KV cache is not bound (e.g. engine is sleeping)"
+        return None
+
     def close(self):
         if self.engram is not None:
             self.engram.close()
@@ -856,6 +885,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             publication_group=group,
             query_prefix_ready=True,
         )
+        step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
         step.request_resumes = resumes
         ubatch_slices = ubatch_slices or ()
         ubatch_groups = tuple(

@@ -28,6 +28,7 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.capabilities import (
     WEIGHT_RELOAD_FEATURE,
     pcp_group_size_of,
@@ -45,10 +46,12 @@ from atom.model_engine.collective_rpc import (
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.policies import (
     LoadPolicy,
+    PrefixCredit,
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
-    with_move_credit,
+    session_move_tier,
+    tier_move_credit,
 )
 from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
@@ -339,12 +342,19 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # What a cached prefix is credited by, narrowed by the engines' READY
+    # (`_narrow_prefix_credit`); immutable, replaced rather than changed.
+    _prefix_credit = PrefixCredit()
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
+    # The offload tier a moved session's history loads from, narrowed by the
+    # engines' READY like the prefix credit (`_narrow_prefix_credit`); None
+    # when no Store set the margin (`session_move_tier`).
+    _move_tier = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -468,7 +478,9 @@ class CoreManager:
         # Last prompt length observed for each sticky session. A later turn is
         # credited the part of it the new prompt still starts with
         # (`SessionPolicy._history`), so only new or changed tokens are prefill
-        # debt, not the complete cached conversation on every turn.
+        # debt, not the complete cached conversation on every turn -- plus, for
+        # a state resumed only at a checkpoint or replayed below the hit, what
+        # a resume cannot restore of it (`_resumable_local`).
         self._dp_session_prompt_tokens: dict[str, int] = {}
         self._dp_route_counters = {
             "affinity_new_total": 0,
@@ -495,16 +507,13 @@ class CoreManager:
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
         )
-        self._session_policy = with_move_credit(
-            session_policy(
-                config,
-                session_affinity=self._dp_session_affinity_enabled,
-                routable_engines=self._routable_engine_count,
-                load_reqs=lambda: self._rank_reqs,
-                label=label,
-            ),
+        self._move_tier = session_move_tier(config, self._session_migrate_margin)
+        self._session_policy = session_policy(
             config,
-            self._session_migrate_margin,
+            session_affinity=self._dp_session_affinity_enabled,
+            routable_engines=self._routable_engine_count,
+            load_reqs=lambda: self._rank_reqs,
+            label=label,
         )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
@@ -859,11 +868,15 @@ class CoreManager:
 
     def _record_ready_payload(self, data) -> None:
         """Fold one rank's READY facts into the manager's view of capacity,
-        and of the weight syncs some engine cannot take."""
+        of the weight syncs some engine cannot take, and of the prefix credit
+        its placements may give."""
         if not data:
             return
         for feature, reason in data.get("weight_syncs_unavailable", {}).items():
             self._weight_syncs_unavailable.setdefault(feature, reason)
+        resume = data.get("prefix_resume")
+        if resume is not None:
+            self._narrow_prefix_credit(resume)
         reported = data.get("max_pool_tokens")
         if reported is None:
             return
@@ -871,6 +884,37 @@ class CoreManager:
             self.max_pool_tokens = reported
         else:
             self.max_pool_tokens = min(self.max_pool_tokens, reported)
+
+    def _narrow_prefix_credit(self, resume: PrefixResume) -> None:
+        """Hand the engines' `PrefixResume` to DP routing
+        (`PrefixCredit.narrowed`), once: every rank must report the same."""
+        reported = self._prefix_credit.resume
+        if reported is not None:
+            if resume != reported:
+                raise ValueError(
+                    "DP ranks disagree on what resuming a cached prefix needs "
+                    f"({reported} vs {resume}); DP routing needs one "
+                    "configuration on every rank"
+                )
+            return
+        self._prefix_credit = self._prefix_credit.narrowed(
+            resume,
+            self._prefix_router,
+            session_affinity=self._dp_session_affinity_enabled,
+            prefix_owner=self._session_policy is not SessionPolicy,
+        )
+        if self._move_tier is not None:
+            self._move_tier = self._move_tier.with_prefix_resume(resume)
+
+    def _resumable_local(self, tokens: int) -> int:
+        """`PrefixCredit.resumable_local`, read per placement so a session
+        policy built before READY sees the narrowing."""
+        return self._prefix_credit.resumable_local(tokens)
+
+    def _move_credit(self, held: int, history: int, prompt: int) -> int:
+        """`tier_move_credit` through `_move_tier`, read per placement so a
+        session policy built before READY sees the narrowing."""
+        return tier_move_credit(self._move_tier, held, history, prompt)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
@@ -954,9 +998,6 @@ class CoreManager:
                         break
                     elif request_type == EngineCoreRequestType.STREAM:
                         stream_outputs = data  # List of (seq_id, RequestOutput) tuples
-                        logger.debug(
-                            f"{self.label}: Received STREAM message with {len(stream_outputs)} outputs"
-                        )
                         # Delivered only through the per-seq callbacks below.
                         # These also used to go onto stream_outputs_queue,
                         # which nothing ever read, so every RequestOutput
@@ -967,6 +1008,12 @@ class CoreManager:
                         # logger.debug() can drop them, so check the level
                         # once per step rather than twice per chunk.
                         dbg = logger.isEnabledFor(logging.DEBUG)
+                        if dbg:
+                            logger.debug(
+                                "%s: Received STREAM message with %d outputs",
+                                self.label,
+                                len(stream_outputs),
+                            )
                         for seq_id, request_output in stream_outputs:
                             # A sampled token means this sequence's prompt
                             # prefill has completed. Keep the request count
@@ -1257,9 +1304,12 @@ class CoreManager:
 
     def _add_prepared_requests(self, seqs: list[Sequence]):
         tracing.bind_sequences(seqs)
-        logger.debug(
-            f"{self.label}: Add request, sequence ids: {[seq.id for seq in seqs]}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s: Add request, sequence ids: %s",
+                self.label,
+                [seq.id for seq in seqs],
+            )
         hints = None
         if self.pp_size == 1 and self._routable_engine_count > 1:
             # A bad rank hint refuses the batch before a callback is registered.
@@ -1272,7 +1322,7 @@ class CoreManager:
         if self.pp_size > 1 or self._routable_engine_count == 1:
             # Pipeline parallel (dp=1): requests enter only at stage 0, which
             # drives the pipeline downstream. Else the single routable engine.
-            logger.debug(f"{self.label}: Add {len(seqs)} requests to engine 0")
+            logger.debug("%s: Add %d requests to engine 0", self.label, len(seqs))
             try:
                 self._send_request(0, _add_frame(seqs))
             except Exception:
@@ -1329,8 +1379,6 @@ class CoreManager:
             # of recomputing it.
             sharing = KVConnectorFactory.pool_sharing(config)
             if sharing and sharing.get("loads"):
-                from atom.kv_transfer.offload.tier import OffloadTierProfile
-
                 tier = OffloadTierProfile(
                     loads=True, min_load_tokens=0, load_chunk_tokens=1
                 )
@@ -1575,7 +1623,7 @@ class CoreManager:
             sends = self._drain_pending_locked()
         if not sends:
             return
-        added = []
+        added = [] if logger.isEnabledFor(logging.DEBUG) else None
         failed: list[tuple[int, list]] = []
         send_error: Exception | None = None
         for dp_rank, rank_seqs in sends:
@@ -1583,7 +1631,8 @@ class CoreManager:
                 self._send_request(
                     dp_rank, pickle.dumps((EngineCoreRequestType.ADD, rank_seqs))
                 )
-                added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
+                if added is not None:
+                    added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
             except Exception as exc:
                 logger.exception(
                     "%s: backpressure send to rank%d failed; re-queued %d seq(s)",
@@ -1862,6 +1911,10 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
+                    resumable_local=self._resumable_local,
+                    moved_credit=(
+                        None if self._move_tier is None else self._move_credit
+                    ),
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)
@@ -3134,7 +3187,7 @@ class DisaggCoreManager(CoreManager):
     def add_request(self, seqs: list[Sequence]):
         """Fan-out: send every new sequence to BOTH prefill and decode."""
         tracing.bind_sequences(seqs, unsupported="pd")
-        logger.debug(f"{self.label}: fan-out {len(seqs)} seqs to prefill and decode")
+        logger.debug("%s: fan-out %d seqs to prefill and decode", self.label, len(seqs))
         # Register stream callbacks before sending (decode will produce output).
         for seq in seqs:
             if seq.stream_callback is not None:

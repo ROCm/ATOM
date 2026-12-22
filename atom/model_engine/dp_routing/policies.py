@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""DP placement policies and their request-lifecycle hooks."""
+"""DP placement policies and their request-lifecycle hooks, and the prefix
+credit they give once the engines' READY says what a resume can restore
+(`PrefixCredit`)."""
 
 from __future__ import annotations
 
-import functools
+import logging
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
+from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.dp_routing.route import Route
+
+logger = logging.getLogger("atom")
 
 
 class LoadPolicy:
@@ -41,16 +47,16 @@ class LoadPolicy:
         pass
 
 
-def tier_move_credit(tier: Any) -> Callable[[int, int, int], int]:
-    """`SessionPolicy.moved_credit` for a history an offload tier loads: the
-    new rank's `local` prefix, plus what the tier loads past it (its load
-    floor and chunk, as shared-prefix routing counts them)."""
-
-    def credit(local: int, history: int, prompt: int) -> int:
-        loaded = tier.loadable_tokens(local, min(history, prompt), prompt)
-        return tier.credited_tokens(local, loaded)
-
-    return credit
+def tier_move_credit(
+    tier: OffloadTierProfile, held: int, history: int, prompt: int
+) -> int:
+    """The prefill a session moved to a rank holding `held` tokens of its
+    prompt skips where `tier` loads its `history`: the part of `held` a resume
+    restores, plus what the tier loads past it, as shared-prefix routing
+    credits a tier hit (`PrefixSpreadRouter._credit`)."""
+    local = tier.resumable_local(held)
+    loaded = tier.loadable_tokens(local, min(history, prompt), prompt, resident=held)
+    return tier.credited_tokens(local, loaded, resident=held)
 
 
 def chain_overlap_tokens(old: Any, new: Any) -> int | None:
@@ -72,15 +78,15 @@ def chain_overlap_tokens(old: Any, new: Any) -> int | None:
     return lo * int(new.hash_block_size)
 
 
-def session_move_credit(
-    config: Any, margin: float | None
-) -> Callable[[int, int, int], int] | None:
-    """`SessionPolicy.moved_credit` for a manager whose sessions may move
-    (`margin` set), or None to credit the whole matched history. A pool copied
-    between ranks (umbp_pool) is credited all of it, a routing estimate: only
-    blocks in the pool's shared part copy; an offload Store that set the
-    margin loads what its tier serves. A Store offers a margin only for a role
-    that loads, so its tier loads (`mooncake_store.config.pool_sharing`)."""
+def session_move_tier(config: Any, margin: float | None) -> OffloadTierProfile | None:
+    """The offload tier a moved session's history loads from, for a manager
+    whose sessions may move (`margin` set), or None to credit the whole matched
+    history. A pool copied between ranks (umbp_pool) is credited all of it, a
+    routing estimate: only blocks in the pool's shared part copy; an offload
+    Store that set the margin loads what its tier serves. A Store offers a
+    margin only for a role that loads, so its tier loads
+    (`mooncake_store.config.pool_sharing`). The manager narrows the profile by
+    the engines' READY (`OffloadTierProfile.with_prefix_resume`)."""
     if margin is None:
         return None
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -88,19 +94,7 @@ def session_move_credit(
     source = KVConnectorFactory.pool_sharing_source(config)
     if not KVConnectorFactory.is_offload_backend(source):
         return None
-    return tier_move_credit(KVConnectorFactory.offload_tier(config))
-
-
-def with_move_credit(
-    factory: Callable[..., Any], config: Any, margin: float | None
-) -> Callable[..., Any]:
-    """`factory` (what a manager builds its session policy with) with
-    `moved_credit` bound from `session_move_credit`, or `factory` itself when a
-    moved session is credited its whole history."""
-    credit = session_move_credit(config, margin)
-    if credit is None:
-        return factory
-    return functools.partial(factory, moved_credit=credit)
+    return KVConnectorFactory.offload_tier(config)
 
 
 class SessionPolicy(LoadPolicy):
@@ -119,13 +113,17 @@ class SessionPolicy(LoadPolicy):
     the previous prompt the new one still starts with, by the prompts' hash
     chains, kept for the most recent sessions up to `CHAIN_BUDGET` hashes;
     without one, a prompt shorter than the last was compacted and is credited
-    no history. On its owner that is the credit. A moved session is credited
-    the prefill its new rank skips (`_moved_credit`): the rank's own cached
+    no history. `resumable_local` turns a prefix a rank holds into the part a
+    resume can restore its per-request state at (`OffloadTierProfile.
+    resumable_local`, narrowed by the engines' READY). On its owner the
+    credit is that part of the history. A moved session is credited the
+    prefill its new rank skips (`_moved_credit`): the rank's own cached
     prefix where the policy knows it (`_local_prefix`) and that history;
-    `moved_credit(local, history, prompt)` is that credit where a tier loads
-    the history past `local` (its load floor and chunk); None credits all of
-    it, an estimate for a copied pool (umbp_pool), whose blocks still in the
-    old owner's private part are recomputed.
+    `moved_credit(held, history, prompt)` is that credit where a tier loads
+    the history past the rank's own `held` prefix (`tier_move_credit`, read
+    per placement so the READY narrowing applies); None credits what a
+    resume restores of both, an estimate for a copied pool (umbp_pool),
+    whose blocks still in the old owner's private part are recomputed.
     """
 
     stateful = True
@@ -142,6 +140,7 @@ class SessionPolicy(LoadPolicy):
         parent_ignored: Callable[[], None],
         rank_reqs: Callable[[], list[int]] | None = None,
         margin: float = 0.1,
+        resumable_local: Callable[[int], int] = int,
         moved_credit: Callable[[int, int, int], int] | None = None,
     ) -> None:
         super().__init__(lightest)
@@ -152,6 +151,7 @@ class SessionPolicy(LoadPolicy):
         self.parent_ignored = parent_ignored
         self.rank_reqs = rank_reqs
         self.margin = margin
+        self.resumable_local = resumable_local
         self.moved_credit = moved_credit
         # Each session's last prompt hash chain, least recently charged
         # first, `chain_hashes` in all.
@@ -186,14 +186,19 @@ class SessionPolicy(LoadPolicy):
             return min(history, shared)
         return min(history, prompt)
 
+    def _owner_credit(self, session: str, seq: Any) -> int:
+        """The prefill a later turn on its owner skips (class docstring)."""
+        prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
+        return self.resumable_local(self._history(session, seq, prompt))
+
     def _moved_credit(self, session: str, seq: Any, rank: int) -> int:
         """The prefill a session moved to `rank` skips (class docstring)."""
         prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
         history = self._history(session, seq, prompt)
-        local = self._local_prefix(seq, rank)
+        held = self._local_prefix(seq, rank)
         if self.moved_credit is None:
-            return max(local, history)
-        return self.moved_credit(local, history, prompt)
+            return self.resumable_local(max(held, history))
+        return self.moved_credit(held, history, prompt)
 
     def select(self, seq: Any, explicit_rank: int | None) -> Route:
         session = getattr(seq, "dp_session_id", None)
@@ -206,8 +211,7 @@ class SessionPolicy(LoadPolicy):
                 self.prompts.pop(session, None)
                 self._keep_chain(session, None)
             elif owner is not None:
-                prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
-                credit = self._history(session, seq, prompt)
+                credit = self._owner_credit(session, seq)
             owner = explicit_rank
             decision = "explicit_total"
         elif owner is None or not 0 <= owner < self.rank_count:
@@ -223,11 +227,10 @@ class SessionPolicy(LoadPolicy):
                 decision = "affinity_spill_total"
                 credit = self._moved_credit(session, seq, owner)
             else:
-                prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
-                credit = self._history(session, seq, prompt)
+                credit = self._owner_credit(session, seq)
         self.owners[session] = owner
         if credit is None:
-            credit = self.prompts.get(session, 0)
+            credit = self.resumable_local(self.prompts.get(session, 0))
         return Route(owner, decision, credit)
 
     def charge(self, seq: Any, credit: int) -> int:
@@ -304,3 +307,79 @@ class ShareCachePolicy(PrefixPolicy):
     def charge(self, seq: Any, credit: int) -> int:
         seq.dp_est_cached_tokens = hit = super().charge(seq, credit)
         return hit
+
+
+@dataclass(frozen=True)
+class PrefixCredit:
+    """The engines' `PrefixResume` and a tier-less profile narrowed by it, which
+    a session's history is credited through (`resumable_local`). The prefix
+    router credits through its own tier, narrowed by `narrowed` too."""
+
+    resume: PrefixResume | None = None
+    profile: OffloadTierProfile = field(default_factory=OffloadTierProfile)
+
+    def resumable_local(self, tokens: int) -> int:
+        """The part of `tokens` of a rank's own history a resume restores."""
+        return self.profile.resumable_local(tokens)
+
+    def narrowed(
+        self,
+        resume: PrefixResume,
+        router: Any,
+        *,
+        session_affinity: bool,
+        prefix_owner: bool,
+    ) -> PrefixCredit:
+        """This credit under the engines' `resume`, applied once; narrows
+        `router`'s tier in place when there is a prefix router, and says at
+        startup what the narrowing turns off, and what the router's placement
+        still does (`KEEPS_PREFIX_RANK`)."""
+        credit = PrefixCredit(resume, self.profile.with_prefix_resume(resume))
+        if router is None:
+            if session_affinity and not credit.profile.credits_local:
+                owner = (
+                    ", and ATOM_DP_SESSION_PREFIX_OWNER_TOKENS moves no new session"
+                    if prefix_owner
+                    else ""
+                )
+                logger.warning(
+                    "Session affinity credits no session history%s: the "
+                    "model's per-request state is resumed only from a "
+                    "checkpoint, and state checkpointing is off "
+                    "(--state-checkpoint-interval-tokens resolves to 0)",
+                    owner,
+                )
+            return credit
+        before = router.tier
+        router.tier = tier = before.with_prefix_resume(resume)
+        if tier.rebuild_tail_tokens:
+            if before.credits_local and not tier.credits_local:
+                logger.warning(
+                    "Shared-prefix DP routing credits no prefix a rank holds "
+                    "itself: state checkpointing is off "
+                    "(--state-checkpoint-interval-tokens resolves to 0). A tier "
+                    "load is still credited up to where the state is rebuilt "
+                    "on the load"
+                )
+        elif before.credits_local and not tier.credits_local:
+            placement = (
+                " Placement still keeps a request on its prefix's rank, for no "
+                "reuse: use --dp-load-balance least_tokens, or turn "
+                "checkpointing on"
+                if router.KEEPS_PREFIX_RANK
+                else " Placement balances on backlog and requests in flight"
+            )
+            logger.warning(
+                "Shared-prefix DP routing credits no cached prefix: the "
+                "model's per-request state is resumed only from a checkpoint, "
+                "and state checkpointing is off "
+                "(--state-checkpoint-interval-tokens resolves to 0).%s",
+                placement,
+            )
+        elif before.restores_state and not tier.restores_state:
+            logger.warning(
+                "Shared-prefix DP routing credits no offload tier load: the "
+                "tier keeps state images on its chunk grid only, and no "
+                "checkpoint interval places one there"
+            )
+        return credit
