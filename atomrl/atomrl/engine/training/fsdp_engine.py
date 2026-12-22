@@ -188,6 +188,7 @@ class FSDP2Engine(BaseEngine):
             "param_dtype": mp.get("param_dtype", self.engine_config.model_dtype),
             "reduce_dtype": mp.get("reduce_dtype", "fp32"),
             "reshard_after_forward": self.engine_config.reshard_after_forward,
+            "dcp_path": self.engine_config.dcp_path,
             "param_offload": self.engine_config.param_offload,
         }
 
@@ -336,6 +337,10 @@ class FSDP2Engine(BaseEngine):
                     if not forward_only:
                         loss.backward()
 
+            # Padding micro-batches only keep the collectives aligned; their
+            # rows are copies, so per-row outputs must not grow the batch.
+            if mb.get("_padding_micro_batch"):
+                meta = {k: v for k, v in meta.items() if k != "model_output"}
             output_lst.append(meta)
 
             # verl-aligned (VERL_EMPTY_CACHE_PER_MICRO_BATCH): free the allocator's
@@ -612,6 +617,7 @@ class FSDP2Engine(BaseEngine):
                         dummy["response_mask"] = torch.zeros_like(
                             dummy["response_mask"]
                         )
+                    dummy["_padding_micro_batch"] = True
                     batches.append(dummy)
         return batches
 

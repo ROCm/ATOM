@@ -47,6 +47,9 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
 # the GPU (``gpu_worker_env``).
 HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+# Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
+# copy, read once, as a process opens the GPU (``gpu_worker_env``).
+_SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
 # The size, in MiB, from which HIP copies between pageable host memory and a
 # GPU (either direction) by registering the caller's own pages rather than
 # through its staging buffer, read once, as a process opens the GPU
@@ -55,6 +58,23 @@ _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
 # 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
 # (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
+# The caching allocator's settings, under every name torch reads them by.
+ALLOC_CONF_ENVS = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+)
+
+
+def expandable_segments() -> bool:
+    """Whether the caching allocator maps expandable segments: memory no CUDA
+    IPC handle exports. Spaces around a key or value are tolerated."""
+    for name in ALLOC_CONF_ENVS:
+        for option in os.environ.get(name, "").split(","):
+            key, _, value = option.partition(":")
+            if key.strip() == "expandable_segments" and value.strip().lower() == "true":
+                return True
+    return False
 
 
 def _apply(values: Mapping[str, str | None]) -> None:
@@ -127,7 +147,7 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
-def gpu_worker_env() -> dict[str, str]:
+def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
@@ -145,11 +165,20 @@ def gpu_worker_env() -> dict[str, str]:
     ``atom/model_ops/engram/host_memory.py``). Nothing migrates GTT pages.
     The thunk allocates them on one GPU, not on the NUMA node of the GPU that
     reads them, and they count against TTM's limit (half the RAM); a launcher
-    that wants userptr memory sets the variable itself."""
-    return {
+    that wants userptr memory sets the variable itself.
+
+    Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
+    launcher set it: with the driver's per-pair recommended engine, a GPU
+    pulling experts from several peers can put two of the pulls on one SDMA
+    engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
+    affected."""
+    env = {
         HOST_MEMORY_ENV: os.environ.get(HOST_MEMORY_ENV, "0"),
         **pageable_copy_env(),
     }
+    if dwdp:
+        env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
+    return env
 
 
 def setup_api_server_metrics() -> None:

@@ -3,10 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Raw pointer access, the counterpart of ``ops``' buffer-resource loads: an
 address's LDS (address space 3) or global (1) pointer, LDS loads and stores of
-4 to 16 bytes, the LDS transposing read, a volatile LDS poll of another wave's
-(tag, value) hand-off, the uniform invariant scalar load, and the pieces such
-code needs (a vmcnt wait, the row broadcast of a 64-bit word, the saturating
-u16-pair difference)."""
+4 to 16 bytes, a lane's global loads of an element, a word or a quad at its
+own address,
+the LDS transposing read, a volatile LDS poll of another wave's (tag, value)
+hand-off, the uniform invariant and volatile scalar loads, and
+the pieces such code needs (a vmcnt wait, the row broadcast of a 64-bit
+word)."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
@@ -17,9 +19,12 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from atom.mono.device import target
 from atom.mono.device.ops import traced
 
 DPP_ROW_NEWBCAST = 0x150  # + n: lane n of each 16-lane row to the row
+# the s_waitcnt vmcnt field's largest count (gfx9)
+VMCNT_MAX = 63
 
 
 def raw(v):
@@ -34,6 +39,21 @@ def lds_ptr(addr):
 
 def g_ptr(addr):
     return _llvm.inttoptr(_ir.Type.parse("!llvm.ptr<1>"), raw(fx.Int64(addr)))
+
+
+def g_ld_words(addr, num_words: int, alignment: int):
+    """A lane's global load of ``num_words`` i32 words (1 or 4) at its own
+    64-bit ``addr``, ``alignment`` the bytes the caller guarantees: a word, or
+    a quad of them."""
+    if num_words == 1:
+        return fx.Int32(_llvm.load(T.i32, g_ptr(addr), alignment=alignment))
+    return Vec(_llvm.load(T.vec(num_words, T.i32), g_ptr(addr), alignment=alignment))
+
+
+def g_ld(addr, dtype, alignment: int):
+    """A lane's global load of one ``dtype`` element at its own 64-bit
+    ``addr``, ``alignment`` the bytes the caller guarantees."""
+    return _llvm.load(dtype, g_ptr(addr), alignment=alignment)
 
 
 def ld128(addr):
@@ -111,17 +131,37 @@ def ld_inv_i32(addr):
     return fx.Int32(_llvm.LoadOp(T.i32, p, alignment=4, invariant=True).result)
 
 
-def waitcnt_vm(n):
-    _llvm.inline_asm(
-        None, [], f"s_waitcnt vmcnt({n})", "~{memory}", has_side_effects=True
+#: `scalar_load`'s types: each one's LLVM type (its name in `T`, read in the
+#: traced kernel's context) and alignment.
+_SCALAR_TYPES = {
+    fx.Int32: ("i32", 4),
+    fx.Int64: ("i64", 8),
+    fx.Float32: ("f32", 4),
+}
+
+
+def scalar_load(addr, dtype):
+    """A uniform ``dtype`` (``Int32``, ``Int64`` or ``Float32``) at ``addr``
+    of memory nothing writes while the kernel runs, by an ``s_load`` issued
+    where it is traced (volatile: LLVM neither sinks it to its first use nor
+    hoists it to the kernel's entry): counted by lgkmcnt, outside the vector
+    loads' in-order vmcnt, and waited for only where it is used."""
+    type_name, alignment = _SCALAR_TYPES[dtype]
+    p = _llvm.inttoptr(_ir.Type.parse("!llvm.ptr<4>"), raw(fx.Int64(addr)))
+    return dtype(
+        _llvm.load(getattr(T, type_name), p, alignment=alignment, volatile_=True)
     )
 
 
-def sub_sat_u16x2(a, b):
-    """Each 16-bit half of word ``a`` minus that of ``b``, saturated at 0
-    (``v_pk_sub_u16`` clamp)."""
-    v2 = T.vec(2, T.i16)
-    d = _llvm.USubSat(
-        _llvm.bitcast(v2, raw(fx.Int32(a))), _llvm.bitcast(v2, raw(fx.Int32(b)))
-    ).result
-    return fx.Int32(_llvm.bitcast(T.i32, d))
+def waitcnt_vm(loads_after, stores_after=0):
+    """`ops.vector_memory_landed` as an inline asm with a memory clobber (no
+    load or store moves across it): every vector-memory op of this wave
+    landed but the last ``loads_after`` loads and ``stores_after`` stores it
+    issued; a count past the field's `VMCNT_MAX` waits until that many (the
+    counters retire in issue order: a stricter wait, the same ops landed)."""
+    if target.has_split_counters():
+        loads, stores = min(loads_after, VMCNT_MAX), min(stores_after, VMCNT_MAX)
+        wait = f"s_wait_loadcnt {loads}\n\ts_wait_storecnt {stores}"
+    else:
+        wait = f"s_waitcnt vmcnt({min(loads_after + stores_after, VMCNT_MAX)})"
+    _llvm.inline_asm(None, [], wait, "~{memory}", has_side_effects=True)

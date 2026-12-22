@@ -1196,6 +1196,7 @@ class TestDraftBlock:
         atom_config = SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             compilation_config=SimpleNamespace(static_forward_context={}),
+            enable_dwdp=False,
         )
         with v41_dspark_draft_forward_context(atom_config, cache=cache, block=block):
             forward = get_forward_context()
@@ -1465,13 +1466,13 @@ class _ToyWrapper(torch.nn.Module):
 @pytest.fixture
 def target_forward(monkeypatch):
     """ATOM's forward context as a target forward sees it."""
-    from atom.spec_decode import drafter
+    from atom.spec_decode import aux_capture
 
     context = SimpleNamespace(
         is_draft=False, ubatch_token_order=None, ubatch_token_offset=0
     )
     monkeypatch.setattr(
-        drafter, "get_forward_context", lambda: SimpleNamespace(context=context)
+        aux_capture, "get_forward_context", lambda: SimpleNamespace(context=context)
     )
     return context
 

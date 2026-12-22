@@ -31,6 +31,7 @@ impl PolicyFactory {
                 request_token_equivalent,
                 rebalance_factor,
                 rebalance_slack,
+                migrate_gap,
             } => {
                 let affinity = affinity.clone();
                 if scope == SessionAffinityScope::Prefill {
@@ -43,7 +44,17 @@ impl PolicyFactory {
                         },
                     ));
                 }
-                Arc::new(SessionAffinityPolicy::dp_sticky_scoped(affinity, scope))
+                // Migration is a decode/regular pool setting: an encode pool
+                // that inherits the main policy keeps its bindings.
+                let migrate_gap = match scope {
+                    SessionAffinityScope::Decode | SessionAffinityScope::Regular => *migrate_gap,
+                    _ => None,
+                };
+                Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
+                    affinity,
+                    scope,
+                    migrate_gap,
+                ))
             }
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
@@ -85,15 +96,22 @@ impl PolicyFactory {
             })),
             PolicyConfig::LeastLoad {
                 request_token_equivalent,
-            } => Arc::new(LeastLoadPolicy::new(*request_token_equivalent)),
+                order,
+            } => Arc::new(LeastLoadPolicy::with_order(
+                *request_token_equivalent,
+                *order,
+            )),
         }
     }
 
     /// Create a policy by name (for dynamic loading), a `dp_sticky` with its
-    /// own `affinity` table in the regular scope.
+    /// own `affinity` table in the regular scope and `migrate_gap`: the main
+    /// policy's `dp_sticky` migrate_gap, None when the main policy is not
+    /// `dp_sticky`.
     pub(crate) fn create_by_name(
         name: &str,
         affinity: &SessionSettings,
+        migrate_gap: Option<usize>,
     ) -> Option<Arc<dyn LoadBalancingPolicy>> {
         match name.to_lowercase().as_str() {
             "random" => Some(Arc::new(RandomPolicy::new())),
@@ -101,6 +119,7 @@ impl PolicyFactory {
             "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
                 affinity.clone(),
                 SessionAffinityScope::Regular,
+                migrate_gap,
             ))),
             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
@@ -126,19 +145,25 @@ mod tests {
     }
 
     fn by_name(name: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
-        PolicyFactory::create_by_name(name, &SessionSettings::default())
+        PolicyFactory::create_by_name(name, &SessionSettings::default(), None)
     }
 
     #[test]
-    fn only_a_prefill_dp_sticky_asks_for_request_text() {
+    fn dp_sticky_asks_for_request_text_only_where_it_can_move_sessions() {
         let dp_sticky = PolicyConfig::dp_sticky();
         let affinity = SessionSettings::default();
-        let prefill = |config| {
-            PolicyFactory::create_from_config(config, &affinity, SessionAffinityScope::Prefill)
-        };
-        assert!(prefill(&dp_sticky).needs_request_text());
+        let scoped = |config, scope| PolicyFactory::create_from_config(config, &affinity, scope);
+        assert!(scoped(&dp_sticky, SessionAffinityScope::Prefill).needs_request_text());
         assert!(!create(&dp_sticky).needs_request_text());
-        let prefill = prefill(&PolicyConfig::RoundRobin);
+        let mut gap = PolicyConfig::dp_sticky();
+        if let PolicyConfig::DpSticky { migrate_gap, .. } = &mut gap {
+            *migrate_gap = Some(4);
+        }
+        // The gap applies to decode and regular pools only, never to encode.
+        assert!(scoped(&gap, SessionAffinityScope::Regular).needs_request_text());
+        assert!(scoped(&gap, SessionAffinityScope::Decode).needs_request_text());
+        assert!(!scoped(&gap, SessionAffinityScope::Encode).needs_request_text());
+        let prefill = scoped(&PolicyConfig::RoundRobin, SessionAffinityScope::Prefill);
         assert_eq!(prefill.name(), "round_robin");
         assert!(!prefill.needs_request_text());
     }
@@ -251,6 +276,7 @@ mod tests {
                 "least_load",
                 PolicyConfig::LeastLoad {
                     request_token_equivalent: 512,
+                    order: Default::default(),
                 },
             ),
         ];

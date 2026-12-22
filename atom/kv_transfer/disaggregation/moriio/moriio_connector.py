@@ -2311,11 +2311,12 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 local_block_ids=block_ids,
                 kv_transfer_params=req.kv_transfer_params,
             )
-        logger.debug(
-            "Built connector metadata with %d recv requests: %s",
-            len(self._reqs_need_recv),
-            list(self._reqs_need_recv.keys()),
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Built connector metadata with %d recv requests: %s",
+                len(self._reqs_need_recv),
+                list(self._reqs_need_recv.keys()),
+            )
         self._reqs_need_recv.clear()
         return meta
 

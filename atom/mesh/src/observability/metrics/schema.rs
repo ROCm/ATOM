@@ -283,6 +283,8 @@ pub mod names {
     pub const ROUTE_SELECTED_WORKER_ACTIVE_REQUESTS: &str =
         "mesh_route_selected_worker_active_requests";
     pub const SESSION_WORKER_CHANGE_TOTAL: &str = "mesh_session_worker_change_total";
+    pub const SESSION_REBALANCE_PROMPT_TOKENS_TOTAL: &str =
+        "mesh_session_rebalance_prompt_tokens_total";
     pub const SELECTED_DP_RANK_TOTAL: &str = "mesh_selected_dp_rank_total";
     pub const ROUTE_CACHE_TOKENS_TOTAL: &str = "mesh_route_cache_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_TOKENS_TOTAL: &str = "mesh_route_cache_estimate_tokens_total";
@@ -535,19 +537,25 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::SESSION_WORKER_CHANGE_TOTAL,
         kind: MetricKind::Counter,
-        help: "Session requests dispatched to a different worker (URL and DP rank) than the previous request, by pool, reason (rebind/expired/rank_mapping)",
+        help: "Session requests dispatched to a different worker (URL and DP rank) than the previous request, by pool, reason (rebind/expired/rebalance/rank_mapping)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SESSION_REBALANCE_PROMPT_TOKENS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Prompt tokens of dp_sticky session requests moved by --dp-sticky-migrate-gap in a decode or regular pool, by pool, counted on HTTP routers when the moved request is sent: the prefix the old worker's cache held, sent or recomputed again. A prefill-pool rebalance does not add to it",
         status: MetricStatus::Active,
     },
     MetricSpec {
         name: names::SELECTED_DP_RANK_TOTAL,
         kind: MetricKind::Counter,
-        help: "Dispatched requests after rank mapping by pool, worker (base URL), dp_rank (HTTP routers)",
+        help: "Dispatched requests after rank mapping by pool, worker (base URL), dp_rank (HTTP and gRPC routers)",
         status: MetricStatus::Active,
     },
     MetricSpec {
         name: names::ROUTE_CACHE_TOKENS_TOTAL,
         kind: MetricKind::Counter,
-        help: "Tokens of routed requests whose response reported cached tokens by pool (regular/prefill), kind (prompt/cached) (HTTP routers)",
+        help: "Tokens of routed requests whose response reported cached tokens by pool (regular/prefill), kind (prompt/cached) (HTTP routers; gRPC routers: an ATOM worker's answer)",
         status: MetricStatus::Active,
     },
     MetricSpec {

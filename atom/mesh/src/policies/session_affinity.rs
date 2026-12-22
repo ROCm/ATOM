@@ -19,7 +19,11 @@
 //! With a [`SessionProfile::prefill`] rebalance factor, an established session
 //! that was not inherited is also placed again (`rebalance`) when its worker's
 //! prefill load exceeds the least load among the workers it may move to times
-//! the factor, plus the slack.
+//! the factor, plus the slack. With a [`SessionProfile::decode`] gap, any
+//! established session, inherited ones included, is placed again
+//! (`rebalance`) when its worker carries at least the gap in in-flight
+//! requests more than the least-loaded worker it may move to. Either move
+//! costs the session the prefix its old worker's cache held.
 
 use std::{
     borrow::Cow,
@@ -37,7 +41,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use super::{
     dp_sticky::{prefill_load, prompt_tokens},
     utils::PeriodicTask,
-    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
+    KvTiers, LoadBalancingPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
 };
 use crate::{
     config::{SessionKeys, SessionParentMode, SessionSettings},
@@ -114,6 +118,12 @@ struct StickyAssignment {
     /// Prompt tokens of the session's last request, when a prefill profile
     /// sizes prompts.
     prompt_tokens: Option<usize>,
+    /// Prompt tokens of a decode-gap move, counted when the session's first
+    /// request on its new worker is sent (`record_dispatch`). Placing the
+    /// session again first (a failure on the new worker, or a failed prefill
+    /// under idx2idx) drops them; otherwise the next request sent there counts
+    /// them.
+    moved_tokens: Option<usize>,
 }
 
 /// What the table holds for a session when a request arrives.
@@ -228,6 +238,7 @@ impl SessionTable {
                 entry.failed = false;
                 entry.inherited = inherited;
                 entry.prompt_tokens = prompt_tokens;
+                entry.moved_tokens = None;
             }
             Entry::Vacant(entry) => {
                 *self.counts().entry(worker.clone()).or_insert(0) += 1;
@@ -240,6 +251,7 @@ impl SessionTable {
                     avoid: Vec::new(),
                     inherited,
                     prompt_tokens,
+                    moved_tokens: None,
                 });
             }
         }
@@ -343,11 +355,34 @@ impl SessionTable {
         }
     }
 
-    /// Record where a request of `key` was sent. Returns
-    /// why the session moved when this worker differs from the one its previous
-    /// request was sent to.
-    fn record_dispatch(&self, key: &str, worker: WorkerIdentity) -> Option<&'static str> {
-        let mut entry = self.assignments.get_mut(key)?;
+    /// A decode-gap move of `key` carries `tokens` prompt tokens, counted
+    /// when the moved request is sent.
+    fn note_moved_tokens(&self, key: &str, tokens: usize) {
+        if let Some(mut entry) = self.assignments.get_mut(key) {
+            entry.moved_tokens = Some(tokens);
+        }
+    }
+
+    /// Record where a request of `key` was sent. Returns why the session moved
+    /// when this worker differs from the one its previous request was sent to,
+    /// and, independently, a decode-gap move's prompt tokens, once, when the
+    /// moved request is sent (also when it is the session's first dispatch).
+    fn record_dispatch(
+        &self,
+        key: &str,
+        worker: WorkerIdentity,
+    ) -> (Option<&'static str>, Option<usize>) {
+        let Some(mut entry) = self.assignments.get_mut(key) else {
+            return (None, None);
+        };
+        // Only the request sent to the worker the move bound takes the move's
+        // tokens: an older request of the session still sent to the old
+        // worker leaves them for the moved one.
+        let moved_tokens = if entry.worker == worker {
+            entry.moved_tokens.take()
+        } else {
+            None
+        };
         // Without a reassignment, rank mapping moved the pinned session, or another
         // in-flight request of the session took the reassignment.
         let reason = entry
@@ -359,7 +394,7 @@ impl SessionTable {
             .as_ref()
             .is_some_and(|previous| *previous != worker);
         entry.dispatched = Some(worker);
-        moved.then_some(reason)
+        (moved.then_some(reason), moved_tokens)
     }
 
     /// Drop idle bindings.
@@ -464,6 +499,17 @@ pub(crate) struct SessionProfile {
     pub inherit_parent: bool,
     /// A PD prefill pool's charging and rebalancing; `None` elsewhere.
     pub prefill: Option<PrefillProfile>,
+    /// Decode-load migration (`--dp-sticky-migrate-gap`); `None` off.
+    pub decode: Option<DecodeProfile>,
+}
+
+/// When a session moves by in-flight request load: an established session
+/// moves at its next request when its worker carries at least `gap` in-flight
+/// requests more than the least-loaded worker a move may pick. The move costs
+/// the session the prefix its worker's cache held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodeProfile {
+    pub gap: usize,
 }
 
 /// How the table charges and moves sessions in a PD prefill pool: a placement
@@ -605,11 +651,14 @@ impl SessionAffinityPolicy {
         (Some(index), decision)
     }
 
-    /// Whether an established session bound to `workers[index]` moves: only
-    /// with a prefill rebalance factor, only a session that was not inherited,
-    /// and only when its worker's prefill load exceeds the least load among the
-    /// workers a move may pick (usable, and outside `avoid` unless every usable
-    /// worker is in it) times the factor, plus the slack.
+    /// Whether an established session bound to `workers[index]` moves. With a
+    /// decode gap: any session, inherited ones included, when its worker
+    /// carries at least the gap in in-flight requests more than the least
+    /// loaded worker a move may pick. With a prefill rebalance factor: a
+    /// session that was not inherited, when its worker's prefill load exceeds
+    /// the least load among the workers a move may pick times the factor, plus
+    /// the slack. A move may pick a usable worker outside `avoid`, or any usable
+    /// worker when every one is in it. Neither: never.
     fn should_rebalance(
         &self,
         key: &str,
@@ -617,6 +666,15 @@ impl SessionAffinityPolicy {
         index: usize,
         avoid: &[WorkerIdentity],
     ) -> bool {
+        if let Some(decode) = self.profile.decode {
+            // Inherited sessions too: a parent's fan-out lands its subagents on
+            // one worker, which is where decode load piles up.
+            let Some(least) = least_movable_load(workers, avoid, |worker| worker.load()) else {
+                return false;
+            };
+            // A difference, not `least + gap`: a huge gap cannot overflow.
+            return workers[index].load().saturating_sub(least) >= decode.gap;
+        }
         let Some(prefill) = self.profile.prefill else {
             return false;
         };
@@ -626,21 +684,12 @@ impl SessionAffinityPolicy {
         if self.table.is_inherited(key) {
             return false;
         }
-        let load = |worker: &Arc<dyn Worker>| {
-            prefill_load(worker.as_ref(), prefill.request_token_equivalent)
-        };
-        let candidates: Vec<usize> =
-            excluding(workers, avoid).unwrap_or_else(|| (0..workers.len()).collect());
-        let Some(least) = candidates
-            .into_iter()
-            .map(|candidate| &workers[candidate])
-            .filter(|worker| worker.is_available())
-            .map(load)
-            .min()
-        else {
+        let load = |worker: &dyn Worker| prefill_load(worker, prefill.request_token_equivalent);
+        let Some(least) = least_movable_load(workers, avoid, load) else {
             return false;
         };
-        load(&workers[index]) as f64 > least as f64 * factor + prefill.rebalance_slack as f64
+        load(workers[index].as_ref()) as f64
+            > least as f64 * factor + prefill.rebalance_slack as f64
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -697,6 +746,24 @@ impl SessionAffinityPolicy {
     }
 }
 
+/// The least load among the workers a move may pick: the usable workers
+/// outside `avoid`, or every usable worker when none outside it is. None when
+/// no worker is usable.
+fn least_movable_load<L: Ord>(
+    workers: &[Arc<dyn Worker>],
+    avoid: &[WorkerIdentity],
+    load: impl Fn(&dyn Worker) -> L,
+) -> Option<L> {
+    let candidates: Vec<usize> =
+        excluding(workers, avoid).unwrap_or_else(|| (0..workers.len()).collect());
+    candidates
+        .into_iter()
+        .map(|candidate| workers[candidate].as_ref())
+        .filter(|worker| worker.is_available())
+        .map(load)
+        .min()
+}
+
 /// The indexes of `workers` not in `avoid`, if one of them is available.
 fn excluding(workers: &[Arc<dyn Worker>], avoid: &[WorkerIdentity]) -> Option<Vec<usize>> {
     if avoid.is_empty() {
@@ -738,10 +805,11 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let prompt = self.profile.prefill.and_then(|_| prompt_tokens(info));
         // Read before a hit forgets them: a rebalance measures against, and moves
         // away from, the workers the session failed on since its last hit.
-        let rebalances = self
-            .profile
-            .prefill
-            .is_some_and(|prefill| prefill.rebalance_factor.is_some());
+        let rebalances = self.profile.decode.is_some()
+            || self
+                .profile
+                .prefill
+                .is_some_and(|prefill| prefill.rebalance_factor.is_some());
         let avoided = if rebalances {
             self.table.avoided(&key)
         } else {
@@ -756,17 +824,28 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let _assign_guard = self.assign_lock.lock().await;
         match self.table.lookup(&key, workers, now) {
             Lookup::Hit(index) if self.should_rebalance(&key, workers, index, &avoided) => {
-                self.place(
-                    &key,
-                    workers,
-                    info,
-                    now,
-                    AFFINITY_REBALANCE,
-                    &avoided,
-                    prompt,
-                    Some(index),
-                )
-                .await
+                let placed = self
+                    .place(
+                        &key,
+                        workers,
+                        info,
+                        now,
+                        AFFINITY_REBALANCE,
+                        &avoided,
+                        prompt,
+                        Some(index),
+                    )
+                    .await;
+                // Decode-gap moves only; a prefill rebalance is not this
+                // counter's. Counted when the moved request is sent.
+                if self.profile.decode.is_some()
+                    && placed.0.is_some_and(|selected| selected != index)
+                {
+                    if let Some(tokens) = prompt_tokens(info) {
+                        self.table.note_moved_tokens(&key, tokens);
+                    }
+                }
+                placed
             }
             Lookup::Hit(index) => self.hit(&key, index, prompt),
             Lookup::Miss { result, avoid } => {
@@ -805,11 +884,14 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let Some(key) = self.binding_key(headers) else {
             return;
         };
-        if let Some(reason) = self
+        let (reason, moved_tokens) = self
             .table
-            .record_dispatch(&key, WorkerIdentity::from_worker(worker))
-        {
+            .record_dispatch(&key, WorkerIdentity::from_worker(worker));
+        if let Some(reason) = reason {
             MeshMetrics::record_session_worker_change(pool, reason);
+        }
+        if let Some(tokens) = moved_tokens {
+            MeshMetrics::record_session_rebalance_tokens(pool, tokens as u64);
         }
     }
 
@@ -833,8 +915,10 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         self.profile.name
     }
 
+    /// A decode-load migration reports the moved prompt's size, from the
+    /// routing text when the request comes without tokens.
     fn needs_request_text(&self) -> bool {
-        self.inner.needs_request_text()
+        self.inner.needs_request_text() || self.profile.decode.is_some()
     }
 
     fn needs_tokens(&self) -> bool {
@@ -845,12 +929,16 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         self.inner.wants_tokens()
     }
 
-    fn update_loads(&self, loads: &HashMap<String, isize>) {
+    fn update_loads(&self, loads: &SampledLoads) {
         self.inner.update_loads(loads);
     }
 
     fn reset(&self) {
         self.inner.reset();
+    }
+
+    fn set_kv_tiers(&self, tiers: &KvTiers) {
+        self.inner.set_kv_tiers(tiers);
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -868,7 +956,11 @@ mod tests {
     };
 
     fn dp_sticky(config: SessionAffinityConfig) -> SessionAffinityPolicy {
-        SessionAffinityPolicy::dp_sticky_scoped(config.settings(), SessionAffinityScope::Regular)
+        SessionAffinityPolicy::dp_sticky_scoped(
+            config.settings(),
+            SessionAffinityScope::Regular,
+            None,
+        )
     }
 
     fn workers() -> Vec<Arc<dyn Worker>> {
@@ -1273,12 +1365,16 @@ mod tests {
             false
         }
 
-        fn update_loads(&self, _loads: &HashMap<String, isize>) {
+        fn update_loads(&self, _loads: &SampledLoads) {
             self.record("update_loads");
         }
 
         fn reset(&self) {
             self.record("reset");
+        }
+
+        fn set_kv_tiers(&self, _tiers: &KvTiers) {
+            self.record("set_kv_tiers");
         }
 
         fn as_any(&self) -> &dyn std::any::Any {
@@ -1310,13 +1406,14 @@ mod tests {
         {
             let policy = SessionAffinityPolicy::new(
                 SessionSettings::default(),
-                Arc::new(crate::policies::dp_sticky::LeastSessionsPolicy),
+                Arc::new(crate::policies::dp_sticky::LeastInFlightPolicy),
                 SessionAffinityScope::Regular,
                 SessionProfile {
                     name: "profiled",
                     result_as_branch: true,
                     inherit_parent,
                     prefill: None,
+                    decode: None,
                 },
             );
             let parent = request("parent", None);
@@ -1352,6 +1449,7 @@ mod tests {
                 result_as_branch: false,
                 inherit_parent: false,
                 prefill: None,
+                decode: None,
             },
         );
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:8000").build());
@@ -1371,8 +1469,10 @@ mod tests {
         policy.needs_request_text();
         policy.needs_tokens();
         policy.wants_tokens();
-        policy.update_loads(&HashMap::new());
+        policy.update_loads(&SampledLoads::default());
         policy.reset();
+        let index = Arc::new(crate::kv_events::KvEventMonitor::start().unwrap());
+        policy.set_kv_tiers(&KvTiers::new(index, None, Default::default()));
 
         assert_eq!(
             *inner.calls.lock(),
@@ -1386,6 +1486,7 @@ mod tests {
                 "wants_tokens",
                 "update_loads",
                 "reset",
+                "set_kv_tiers",
             ]
         );
         assert_eq!(policy.name(), "profiled");

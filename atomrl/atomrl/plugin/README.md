@@ -106,10 +106,13 @@ Pass hook functions by their dotted import path via CLI arguments:
 python train.py \
   --custom-megatron-init-path atomrl.plugin.vime.hooks.custom_megatron_init \
   --custom-model-provider-path atomrl.plugin.vime.hooks.custom_model_provider \
-  --rollout-function-path atomrl.plugin.vime.hooks.generate_rollout \
-  --custom-update-weight-post-write-path \
-      atomrl.plugin.vime.hooks.custom_update_weight_post_write
+  --rollout-function-path atomrl.plugin.vime.hooks.generate_rollout
 ```
+
+Weight sync needs no hook: with `ATOMRL_PLUGIN_ROLLOUT=atom` the plugin patches
+the host's `update_weights` to reload ATOM after every disk export.
+`--custom-update-weight-post-write-path` stays free for the host's own publish
+hook.
 
 ### Hook reference
 
@@ -120,7 +123,6 @@ python train.py \
 | `--rollout-function-path` | `generate_rollout` | Replaces vLLM rollout with ATOM |
 | `--custom-megatron-before-train-step-hook-path` | `custom_megatron_before_train_step_hook` | Resets FP8 state |
 | `--custom-megatron-before-log-prob-hook-path` | `custom_megatron_before_log_prob_hook` | Resets FP8 state |
-| `--custom-update-weight-post-write-path` | `custom_update_weight_post_write` | Reloads ATOM from the new HF checkpoint on rank zero |
 
 ### FP8 setup
 
@@ -189,4 +191,4 @@ than the public unit suite. They install each host stack in an isolated
 4. **Frozen signatures** — hook function signatures are dictated by the host
    framework and must not change.
 
-For the full design rationale, see [docs/plugin-integration.md](../docs/plugin-integration.md).
+For the full design rationale, see [docs/plugin-integration.md](../../docs/plugin-integration.md).
