@@ -533,6 +533,9 @@ class SingleStepRunner(StepInputs):
         # every width built now (each a compile or a disk-cache load, its trace, then every rank's vote: ``prepare``), not
         # on its first step: a width first met mid-serve stalled every request for its JIT (~18 s cold). The runner itself
         # is made at startup (``SingleStepModel.startup``), so this is before the first request.
+        # the zeroed receive buffer words settled before any rank can pass the widths' agreement below and launch
+        # (a runner built inside a forward has no startup synchronize after it)
+        torch.cuda.current_stream().synchronize()
         t0 = time.perf_counter()
         for rows in range(ROWS_PER_REQ, buffers.T_MAX + 1, ROWS_PER_REQ):
             if rows in self._widths:  # (any other width is declined at its step)

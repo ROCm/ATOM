@@ -6,7 +6,8 @@
 class StepOverrideModel:
     """Base of a mono routing wrapper whose runner serves whole decode steps.
 
-    ``ModelRunner.run_model`` offers it each decode step (``step_override``). It returns None and the production path
+    ``ModelRunner.run_model`` offers it each decode step (``step_override``), replayed by a graph or run eagerly; a
+    prefill, a dummy step and a graph capture are never offered. It returns None and the production path
     runs, or the step's served outputs: ``verify_outputs(bs)``, the rejection sampler's ``(output_token_ids [bs, k + 1],
     verdict [3, bs])``, and ``output_stream``, the stream those outputs are ready on (the output copy waits for it, not
     for whatever the model queued after them)."""

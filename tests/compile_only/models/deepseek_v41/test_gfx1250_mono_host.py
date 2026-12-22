@@ -444,7 +444,9 @@ def served(host, monkeypatch):
         def compute_logits(self, hidden_states):
             return hidden_states
 
-    fc = SimpleNamespace(spec_decode_metadata=object())
+    fc = SimpleNamespace(
+        spec_decode_metadata=object(), context=SimpleNamespace(is_prefill=False)
+    )
     monkeypatch.setattr(host.dispatch, "get_forward_context", lambda: fc)
     monkeypatch.setattr(host.dispatch, "LazyRunner", _Lazy)
     drafter = _Drafter()
@@ -506,7 +508,9 @@ def test_a_served_step_drafts_from_the_kernel_and_a_production_step_from_the_dra
     assert m.step_override(torch.zeros(48), 7, _batch(total_seqs_num=7)) is None
     assert runner.steps == 1
     # a prefill (production forward) keeps the running requests' kernel q
+    served.fc.context.is_prefill = True
     m(torch.zeros(3, dtype=torch.long), torch.zeros(3, dtype=torch.long))
+    served.fc.context.is_prefill = False
     assert drafter.propose(next_token_ids=torch.zeros(1)) == "production"
     assert runner.forgot == []
     # a production decode step (logprobs): its requests' kept q no longer match their drafts
@@ -516,6 +520,14 @@ def test_a_served_step_drafts_from_the_kernel_and_a_production_step_from_the_dra
     assert drafter.kv == 1
     assert drafter.propose(next_token_ids=torch.zeros(1)) == "production"
     assert runner.forgot == ["a"]
+    # an eager decode the step declined: its forward keeps the batch, so those requests' kept q are dropped
+    runner.forgot.clear()
+    batch = _batch(any_logprobs=True, total_seqs_num=1, req_ids=["e"])
+    assert m.step_override(torch.zeros(6), 1, batch) is None
+    m(torch.zeros(6, dtype=torch.long), torch.zeros(6, dtype=torch.long))
+    assert drafter.propose(next_token_ids=torch.zeros(1)) == "production"
+    assert runner.forgot == ["e"]
+    runner.forgot[:] = ["a"]
     # a constrained replay declines the drafts served before it
     batch = _batch(
         structured_requests=[1], total_seqs_num=1, req_ids=["current", "other"]
@@ -573,11 +585,9 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
     rnd = object.__new__(SingleStepRound)
     rnd.hook = SimpleNamespace(ready=lambda rows: 0 < rows <= 24)
     rnd.device = None
-    eager = False
     rnd.builder = SimpleNamespace(
         cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16)),
         model_runner=SimpleNamespace(capture_sizes=[4, 3, 2, 1]),
-        step_needs_eager=lambda batch: eager,
     )
     batch = SimpleNamespace(
         any_logprobs=False,
@@ -601,13 +611,12 @@ def test_round_does_not_serve_a_cudagraph_padded_step(host):
     }
     assert rnd.service(batch, spans, 4, 24, **kw) is RoundService.NONE
     assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.LEAN
-    # a step no graph replays (its backend asks for an eager one, or more requests than the largest graph) runs the production
-    # forward, which reads the plans a lean layout leaves out
-    eager = True
-    assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.NONE
-    eager = False
+    # more requests than the largest graph capture size: the step runs eagerly, unpadded, and the launch serves it
     rnd.builder.model_runner.capture_sizes = [2, 1]
-    assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.NONE
+    assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.LEAN
+    # no graph capture at all (the runner's [0])
+    rnd.builder.model_runner.capture_sizes = [0]
+    assert rnd.service(batch, spans, 3, 18, **kw) is RoundService.LEAN
 
 
 def test_round_queues_the_draft_after_the_previous_draft_ids_copy(host):
@@ -671,7 +680,6 @@ def test_round_hands_an_unserved_device_round_step_to_the_production_path(host):
     rnd.builder = SimpleNamespace(
         cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16)),
         model_runner=SimpleNamespace(capture_sizes=[2, 1]),
-        step_needs_eager=lambda batch: False,
     )
 
     def batch(context):

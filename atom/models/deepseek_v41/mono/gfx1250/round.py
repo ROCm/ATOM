@@ -49,9 +49,10 @@ class _Hook:
         }
 
     def ready(self, rows) -> bool:
-        """The launch serves ``rows``: its runner exists (built at startup, ``SingleStepModel.startup``; without graph
-        capture, by the first step it served, inside the forward that has the step's metadata; never from here) and the
-        width is built."""
+        """The launch serves ``rows``: its runner exists and the width is built. The runner is built at startup
+        (``SingleStepModel.startup``), never from here; without graph capture there is no startup, and
+        ``SingleStepModel.step_override`` builds it inside the first decode step's forward, which the round, finding no
+        runner, has laid out for the production path."""
         return self.model.single_runner is not None and self.model.step_ready(rows)
 
     @property
@@ -91,11 +92,10 @@ class SingleStepRound(DecodeRound):
             or (np.asarray(batch.top_ks[:n]) > 0).any()
         ):
             return False
-        # the launch is offered the steps a graph replays (``ModelRunner.run_model``): any other runs the production forward,
-        # which needs the plans a step laid out for the launch does not have
-        if n not in self.builder.model_runner.capture_sizes or (
-            self.builder.step_needs_eager(batch)
-        ):
+        # a batch between two graph capture sizes runs padded to the larger one, and the launch declines a padded step
+        # (``service``'s running_tokens check, here before the layout)
+        sizes = self.builder.model_runner.capture_sizes
+        if n not in sizes and n < max(sizes):
             return False
         # the index capacity: a device-round step the launch then declines cannot fall back (its layout has no plans for the
         # production path: ``service`` raises), so the bound is part of the decision here, at every TP (ILW is the TP's: TP4

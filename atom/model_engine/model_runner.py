@@ -3884,6 +3884,22 @@ class ModelRunner:
         if self.sp_mega_moe is not None:
             self.sp_mega_moe.before_step(sp_local_len(forward_mode.running_tokens))
 
+        # A model that runs whole decode steps (`StepOverrideModel`) is offered
+        # each one, whether a graph would replay it or it runs eagerly. Where it
+        # serves the step it ran target, sampling, verify and drafts: no hidden
+        # states, and postprocess reads its outputs. (A TR_HYBRID step replays
+        # its token graph.)
+        if (
+            self._step_override is not None
+            and not is_prefill
+            and not batch.is_dummy_run
+            and not self._tr_hybrid_active()
+        ):
+            with record_function(label):
+                self._served = self._step_override(input_ids, context.running_bs, batch)
+            if self._served is not None:
+                return None
+
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
             # peer prefill / bs above the largest captured graph). Either may
@@ -4045,13 +4061,6 @@ class ModelRunner:
                     # model_output is always a plain Tensor; drafter aux capture
                     # (if any) already wrote its own buffers inside the forward.
                     return model_output[:running_tokens]
-
-                if self._step_override is not None:
-                    # The model ran the whole step (target, sampling, verify,
-                    # drafts): no hidden states; postprocess reads its outputs.
-                    self._served = self._step_override(input_ids, running_bs, batch)
-                    if self._served is not None:
-                        return None
 
                 self.req_graph.replay(
                     key=request_bucket(

@@ -107,8 +107,8 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         ):
             self._told_padded = True  # (once)
             logger.warning(
-                "V4.1 single-launch step: not served (%d rows in a step of %d requests: a request count that is no graph "
-                "capture size), the production path runs",
+                "V4.1 single-launch step: not served (%d rows in a step of %d requests: padded to a graph capture size, "
+                "or fewer than 6 rows a request), the production path runs",
                 n,
                 running_bs,
             )
@@ -176,8 +176,11 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         return self._single.runner
 
     def forward(self, input_ids, positions, inputs_embeds=None):
-        # a production forward (prefill, or an eager decode): not the single launch's step
-        self._served = self._decode_batch = None
+        # a production forward: not the single launch's step. An eager decode keeps the batch ``step_override``
+        # declined (``served_propose`` drops those requests' kernel q); a prefill's batch has no requests to drop
+        self._served = None
+        if get_forward_context().context.is_prefill:
+            self._decode_batch = None
         return self.model(input_ids, positions, inputs_embeds=inputs_embeds)
 
     def compute_logits(self, hidden_states):

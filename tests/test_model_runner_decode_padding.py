@@ -62,6 +62,7 @@ def test_runner_model_height_and_sampling_rows(
     monkeypatch.setattr(modules.parallel_state, "get_pcp_group", lambda: group)
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.use_mrope = mrope
+    runner._step_override = None
     runner.sp_mega_moe = Mock()
     runner.config = SimpleNamespace(prefill_context_parallel_size=1)
     runner._detailed_label_suffix = lambda batch: ""
@@ -198,3 +199,125 @@ def test_runner_model_height_and_sampling_rows(
     for name, (original, values) in original_metadata.items():
         assert getattr(metadata, name) is original
         torch.testing.assert_close(original, values)
+
+
+def test_an_off_ladder_decode_the_round_gave_the_single_launch_is_offered_to_it(
+    monkeypatch, modules
+):
+    """More requests than the largest graph capture size: the step runs eagerly. The single-launch round
+    (``gfx1250/round.py``) still gives it to the launch, and ``run_model`` offers it: the launch runs, not the model's
+    forward, which would find a layout without the production path's plans."""
+    import sys
+    from types import ModuleType
+
+    name = "atom.models.deepseek_v41.mono.gfx1250"
+    # round.py reads two constants from tables.py, whose import needs the GPU kernels
+    tables = ModuleType(f"{name}.tables")
+    tables.BCOLS, tables.ILW = 1 << 14, 1 << 20
+    monkeypatch.setitem(sys.modules, tables.__name__, tables)
+    monkeypatch.delitem(sys.modules, f"{name}.round", raising=False)
+    from atom.models.deepseek_v41.mono.gfx1250 import dispatch
+    from atom.models.deepseek_v41.mono.gfx1250 import round as rounds
+
+    monkeypatch.delitem(sys.modules, f"{name}.round", raising=False)
+    requests, rows = 9, 54
+    mode = modules.forward_context.ForwardMode.decide(
+        batch=SimpleNamespace(
+            has_prefill=False,
+            total_tokens_num=rows,
+            total_seqs_num=requests,
+            final_prefill_requests=lambda: 0,
+        ),
+        dp_size=1,
+        dp_group=None,
+        enforce_eager=False,
+        step_needs_eager=False,
+        capture_sizes=np.array([1, 2, 4, 8], np.int32),
+        is_block_drafter=True,
+        tbo_on=False,
+        local_tbo=(False, False, 0, 0),
+        max_seqlen_q=6,
+        running_tokens_per_dp_rank=np.zeros(1, dtype=np.int32),
+    )
+    assert not mode.use_cudagraph
+    assert (mode.running_bs, mode.running_tokens) == (requests, rows)
+
+    launched = []
+
+    class Launch:
+        def precheck(self, batch, forward_context):
+            return True
+
+        def run_step(self, input_ids, running_bs, forward_context, batch):
+            launched.append((input_ids.numel(), running_bs))
+
+    class Lazy:
+        def __init__(self, create, what):
+            self.runner = Launch()
+
+        def ready(self, rows):
+            return True
+
+    monkeypatch.setattr(dispatch, "LazyRunner", Lazy)
+    inner = torch.nn.Linear(1, 1)
+    inner.forward = Mock(side_effect=AssertionError("the production forward ran"))
+    model = dispatch.SingleStepModel(inner, None, None)
+    batch = SimpleNamespace(
+        is_dummy_run=False,
+        total_tokens_num=rows,
+        total_seqs_num=requests,
+        total_seqs_num_prefill=0,
+        structured_requests={},
+        any_logprobs=False,
+        required_channel=None,
+        multimodal_data={},
+        replaying={},
+        top_ks=np.full(requests, -1),
+        context_lens=np.full(requests, 100),
+    )
+    round_ = object.__new__(rounds.SingleStepRound)
+    round_.device = None
+    round_.hook = SimpleNamespace(ready=lambda rows: True)
+    round_.builder = SimpleNamespace(
+        cache=SimpleNamespace(geometry=SimpleNamespace(block_size=16)),
+        model_runner=SimpleNamespace(capture_sizes=[1, 2, 4, 8]),
+    )
+    service = round_.service(
+        batch,
+        [SimpleNamespace(end=100)] * requests,
+        mode.running_bs,
+        mode.running_tokens,
+        max_q_len=6,
+        decode=True,
+        tentative=True,
+        is_prefill=False,
+        resumes=None,
+        image_rows=False,
+    )
+    assert service is modules.forward_context.RoundService.LEAN
+    ctx = SimpleNamespace(
+        context=SimpleNamespace(
+            scheduled_bs=requests,
+            running_bs=requests,
+            is_prefill=False,
+            positions=torch.arange(rows),
+            forward_mode=mode,
+        ),
+        attn_metadata=SimpleNamespace(
+            served_by_round=service, cu_seqlens_q=torch.arange(requests + 1) * 6
+        ),
+        spec_decode_metadata=object(),
+        ubatch_slices=None,
+    )
+    monkeypatch.setattr(modules.runner, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(dispatch, "get_forward_context", lambda: ctx)
+    runner = modules.runner.ModelRunner.__new__(modules.runner.ModelRunner)
+    runner.model, runner._step_override = model, model.step_override
+    runner.sp_mega_moe = None
+    runner.config = SimpleNamespace(prefill_context_parallel_size=1)
+    runner._detailed_label_suffix = lambda batch: ""
+    runner._tr_hybrid_active = lambda: False
+
+    assert runner.run_model(torch.arange(rows), batch) is None
+    assert launched == [(rows, requests)]
+    assert runner._served is model.single_runner
