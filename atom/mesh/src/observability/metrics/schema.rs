@@ -591,7 +591,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::DECODE_CTX_TERM_CHANGED_TOTAL,
         kind: MetricKind::Counter,
-        help: "dp_session cache model: final decisions whose rank the cost without the context term would never pick",
+        help: "dp_session cache model: final decisions whose rank the cost without the context term would never pick; with --dp-session-late-bind counted only at a decode leg offered several ranks (vLLM pull-after-prefill), never where the planned rank is kept",
         status: MetricStatus::Active,
     },
     MetricSpec {
