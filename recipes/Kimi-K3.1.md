@@ -61,7 +61,8 @@ before them were taken at `dbaffe23ed` plus
 - The KDA prefill: the token x channel tile conv
   (`causal_conv1d_split_qkv_triton_tile_fn`, ROCm/aiter#3803) and FlashKDA on a
   paged `state_cache`/`out` (`chunk_kimi_delta_attn`,
-  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)).
+  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375), `0832c584e` or
+  later).
 - The DSpark block read: aiter's Gluon gate `unified_attention_gluon_supported`
   ([ROCm/aiter#8478](https://github.com/ROCm/aiter/pull/8478), in aiter main
   since 2026-12-04). ATOM calls it directly; an older aiter raises
@@ -71,11 +72,6 @@ before them were taken at `dbaffe23ed` plus
   each expert of a stacked MXFP4 MoE weight larger than 4 GiB; K3.1's w1 is
   9.9 GB at TP1 and 4.9 GB at TP2. Without it, experts that start past 4 GiB
   read the wrong weights.
-- The KDA prefill: aiter's `causal_conv1d_split_qkv_triton_tile_fn`, and
-  `chunk_kimi_delta_attn` taking `out`, `state_cache`, `state_indices`,
-  `has_initial_state` and `cu_seqlens_cpu` on FlashKDA and off it:
-  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375) (`0832c584e`) or
-  later.
 
 After updating AITER, rebuild its JIT modules before starting the server: an
 existing `aiter/jit/module_*.so` is loaded without being compared to its

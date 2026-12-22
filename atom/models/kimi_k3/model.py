@@ -1523,8 +1523,7 @@ class KimiKDAAttention(nn.Module):
             prefix=f"{prefix}.in_proj",
         )
         # Keep beta separate so the fused in-proj output width remains the
-        # tile-aligned 4 * local_proj_size. Beta is widened to fp32 in _run_kda
-        # and _chunk_kda.
+        # tile-aligned 4 * local_proj_size. Beta is widened to fp32 in _chunk_kda.
         self.b_proj = ColumnParallelLinear(
             self.hidden_size,
             self.num_heads,
@@ -2049,8 +2048,8 @@ class KimiKDAAttention(nn.Module):
         # (feature-contiguous, which the slice preserves).
         mixed_qkv = fused_in[..., : 3 * lp]
         out_gate = fused_in[..., 3 * lp : 4 * lp]
-        # beta is widened to fp32 where the recurrence is called (_run_kda on
-        # main's route, _chunk_kda and run_checkpoint_split off it): the KDA
+        # beta is widened to fp32 where the recurrence is called (_chunk_kda,
+        # and run_checkpoint_split's token recurrence): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
         beta = fused_in[..., 4 * lp : 4 * lp + nlh].unsqueeze(0)
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
