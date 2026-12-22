@@ -142,6 +142,7 @@ impl ConfigValidator {
         }
 
         Self::validate_compatibility(config)?;
+        Self::validate_dp_session_cache_model(config)?;
 
         let retry_cfg = config.effective_retry_config();
         let cb_cfg = config.effective_circuit_breaker_config();
@@ -365,6 +366,35 @@ impl ConfigValidator {
                 field: "dp_session_cache_pool_scale".to_string(),
                 value: cache.pool_scale.to_string(),
                 reason: "Must be a finite number > 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Only the gRPC P/D pipeline claims the cache model's leases, on its decode pool;
+    /// anywhere else the model never learns a rank and places nothing.
+    fn validate_dp_session_cache_model(config: &RouterConfig) -> ConfigResult<()> {
+        let cached = |policy: &PolicyConfig| {
+            matches!(policy, PolicyConfig::DpSession { cache: Some(_), .. })
+        };
+        let main = &config.policy;
+        let (decode, others) = match &config.mode {
+            RoutingMode::PrefillDecode { encode, .. } => (
+                cached(config.mode.get_decode_policy(main)),
+                cached(config.mode.get_prefill_policy(main))
+                    || (!encode.urls.is_empty() && cached(config.mode.get_encode_policy(main))),
+            ),
+            RoutingMode::Regular { .. } => (false, cached(main)),
+        };
+        if others {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-cache-model models only a P/D decode pool's ranks"
+                    .to_string(),
+            });
+        }
+        if decode && !matches!(config.connection_mode, ConnectionMode::Grpc { .. }) {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-cache-model needs gRPC P/D workers".to_string(),
             });
         }
         Ok(())
@@ -819,20 +849,35 @@ mod tests {
     }
 
     #[test]
-    fn dp_session_cache_model_values_must_be_positive() {
+    fn dp_session_cache_model_needs_grpc_pd_and_positive_values() {
         let dp = |cache: Option<DpSessionCacheConfig>| PolicyConfig::DpSession {
             sent_room: true,
             stay_slack: 4,
             cache: cache.map(Box::new),
         };
         let config = |policy: PolicyConfig| RouterConfig {
-            policy,
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: Some(policy),
+                encode: Default::default(),
+            },
+            connection_mode: ConnectionMode::Grpc { port: None },
             ..Default::default()
         };
-        config(dp(Some(DpSessionCacheConfig::default())))
-            .validate()
-            .unwrap();
+        let model = Some(DpSessionCacheConfig::default());
+        config(dp(model)).validate().unwrap();
         config(dp(None)).validate().unwrap();
+        let refused = |config: RouterConfig| config.validate().unwrap_err().to_string();
+        let mut http = config(dp(model));
+        http.connection_mode = ConnectionMode::Http;
+        assert!(refused(http).contains("needs gRPC"));
+        let regular = RouterConfig {
+            policy: dp(model),
+            ..Default::default()
+        };
+        assert!(refused(regular).contains("decode pool"));
         for bad in [
             DpSessionCacheConfig {
                 unit_tokens: 0,
@@ -847,8 +892,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let error = config(dp(Some(bad))).validate().unwrap_err().to_string();
-            assert!(error.contains("dp_session_cache_"), "{error}");
+            assert!(refused(config(dp(Some(bad)))).contains("dp_session_cache_"));
         }
     }
 
