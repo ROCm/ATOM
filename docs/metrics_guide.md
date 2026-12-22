@@ -407,6 +407,30 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | `atom:lmcache_lazy_evicted_unsaved_blocks` | Counter, blocks | `save_policy: lazy`: unsaved blocks HBM evicted because no clean block was left. Each is a prefix lost from both tiers; non-zero means demotions do not keep up or the tier refuses them. |
 | `atom:lmcache_lazy_demotions_failed` | Counter | `save_policy: lazy`: demotions reported failed (the tier refused a chunk, a fence or store error, an unhealthy engine). Their blocks stay unsaved and are retried after a 1 s pause. |
 
+#### Load lanes (`ATOM_MAX_PARKED_LOADS`)
+
+The chunked offload tiers' load lanes under a bound on parked loads, the
+`load_lanes_*` keys `[OFFLOAD-PERF]` prints (`docs/environment_variables.md`,
+`ATOM_MAX_PARKED_LOADS`). All 0 where no bound is bound. The counters are
+cumulative since start, in milliseconds or holds: difference two scrapes for a
+window, e.g. the share of time the gate was closed is
+Δ`full_ms` / Δ`sampled_ms`, the lanes held on average Δ`held_ms` / Δ`sampled_ms`,
+the mean hold Δ`hold_ms` / Δ`hold_n`.
+
+| Metric | Type / unit | Definition |
+| --- | --- | --- |
+| `atom:load_lanes_in_flight` | Gauge, requests | Requests holding a load lane now (a load queued for dispatch, waiting for its hand-off prefill, or not yet terminal on every PP stage), less holds presumed lost. |
+| `atom:load_lanes_limit` | Gauge, requests | The bound L the scheduler admits loads to. |
+| `atom:load_lanes_blocks` | Gauge, blocks | KV blocks the lanes' holders own now. |
+| `atom:load_lanes_hold_max_ms` | Gauge, ms | Longest hold that ended (the longest of any rank). |
+| `atom:load_lanes_sampled_ms` | Counter, ms | Time the lanes were sampled over: the denominator of the three below. |
+| `atom:load_lanes_held_ms` | Counter, lane-ms | Lanes held, integrated over time. |
+| `atom:load_lanes_full_ms` | Counter, ms | Time the held lanes were at the bound (the gate closed). |
+| `atom:load_lanes_blocks_ms` | Counter, block-ms | The holders' KV blocks, integrated over time. |
+| `atom:load_lanes_hold_n` / `atom:load_lanes_hold_ms` | Counter, holds / ms | Holds that ended, and their total length. |
+| `atom:load_lanes_stale` | Counter, holds | Holds presumed lost: held 60 s without a terminal report from every stage, then no longer counted. |
+| `atom:load_lanes_stale_ended` | Counter, holds | Of those, holds that ended after all (a late report or a cancel). `stale - stale_ended` holds were never seen to end. |
+
 ### Process and exporter health
 
 `gc_collections`, `gc_collected`, `gc_uncollectable` and `gc_threshold`

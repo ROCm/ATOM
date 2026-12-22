@@ -839,6 +839,47 @@ def test_a_lane_held_past_the_stale_limit_stops_counting(monkeypatch, caplog):
     assert statistics["load_lanes_in_flight"] == 0
 
 
+def test_a_hold_presumed_lost_that_ends_says_it_was_slow(monkeypatch, caplog):
+    """The stale mark cannot tell a lost report from a slow load (a joint
+    load may wait up to the Store's 300 s save-abandon window for its image):
+    a hold past the mark that ends after all is logged as such, apart from
+    the warning, and counted in `stale_ended`. A hold that never ends stays
+    `stale` alone; a hold that ends before the mark is neither."""
+    connector, clock = _clocked_tier(monkeypatch, 8)
+    slow, lost, quick = (_load_seq(i, num_prompt_tokens=16) for i in (1, 2, 3))
+    for seq in (slow, lost, quick):
+        _arm_load(connector, seq)
+    connector.build_connector_meta()
+    operations = {
+        seq.id: connector._active_load_operations[str(seq.id)][1]
+        for seq in (slow, lost, quick)
+    }
+    assert connector.load_finished(operations[quick.id])
+    assert connector.load_lanes().in_flight == 2
+
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        clock[0] += connector._LANE_HOLD_STALE_S + 1
+        assert connector.load_lanes().in_flight == 0
+        clock[0] += 120
+        assert connector.load_finished(operations[slow.id])
+        statistics = connector.get_statistics()
+
+    assert caplog.text.count("load lane held") == 2  # each warned once
+    messages = [record.getMessage() for record in caplog.records]
+    ended = [message for message in messages if "presumed lost" in message]
+    assert ended == [
+        (
+            f"load lane of request {slow.id}, presumed lost at the 60 s stale mark, "
+            "ended after 181 s: a late terminal report or a cancel, not a lost one"
+        )
+    ]
+    assert statistics["load_lanes_stale"] == 2
+    assert statistics["load_lanes_stale_ended"] == 1  # `lost` never ended
+    assert statistics["load_lanes_hold_n"] == 2
+    assert statistics["load_lanes_hold_max_ms"] == 181_000
+    assert statistics["load_lanes_in_flight"] == 0
+
+
 def test_the_tier_takes_a_lane_where_its_decision_after_allocation_loads(
     monkeypatch,
 ):
@@ -1199,3 +1240,101 @@ def test_a_replay_holds_l_and_keeps_the_lanes_busy(monkeypatch, rate, kept):
     if rate > 7.4:
         assert held_seats > 100  # without the bound the workers' queue grows
     assert landed >= kept * seats
+
+
+# -- the lanes on /metrics ------------------------------------------------------
+
+
+def _scrape(*rank_metrics):
+    """The unlabelled series `/metrics` serves for these ranks' metric pushes,
+    through the engine's DP aggregation (`LLMEngine.get_metrics_statistics`)."""
+    from aiter_stub import stubbed_aiter
+    from prometheus_client.parser import text_string_to_metric_families
+
+    from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
+
+    with stubbed_aiter():
+        from atom.model_engine.llm_engine import LLMEngine
+
+    engine = SimpleNamespace(
+        core_mgr=SimpleNamespace(
+            latest_metrics=dict(enumerate(rank_metrics)),
+            get_dp_router_statistics=dict,
+        )
+    )
+    exporter, _, _ = create_metrics_exporter()
+    exporter.update(LLMEngine.get_metrics_statistics(engine))
+    return {
+        sample.name: sample.value
+        for family in text_string_to_metric_families(exporter.render().decode())
+        for sample in family.samples
+        if not sample.labels
+    }
+
+
+def test_the_lanes_reach_the_scrape_under_their_statistics_names(monkeypatch):
+    """The gate's readouts are read off the scrape sysprof records every 10 s,
+    not only off `[OFFLOAD-PERF]`: each `load_lanes_<key>` a rank pushes
+    arrives as `atom:load_lanes_<key>` (a counter's with `_total`), every one
+    of them and nothing else, through the engine's aggregation."""
+    from queue import Queue
+
+    from atom.model_engine.engine_utility import EngineUtilityHandler
+
+    connector, lookup = _dense_tier(monkeypatch)
+    engine = _dense_engine(monkeypatch, connector, 2)
+    blockers = _hold_both_lanes(engine, lookup)
+    pushed = EngineUtilityHandler(None, Queue(), scheduler=engine).collect_metrics()
+    lanes = {
+        key: value
+        for key, value in pushed["offload"].items()
+        if key.startswith("load_lanes_")
+    }
+
+    scraped = _scrape(pushed)
+
+    exported = {
+        name.removeprefix("atom:").removesuffix("_total"): value
+        for name, value in scraped.items()
+        if name.startswith("atom:load_lanes_")
+    }
+    assert exported == lanes
+    assert scraped["atom:load_lanes_in_flight"] == 2
+    assert scraped["atom:load_lanes_limit"] == 2
+    assert scraped["atom:load_lanes_blocks"] == sum(
+        len(seq.block_table) for seq in blockers
+    )
+    assert scraped["atom:load_lanes_stale_total"] == 0
+
+
+def test_the_ranks_lanes_add_up_and_the_longest_hold_is_any_ranks_longest():
+    """Over DP ranks the lanes, bounds and cumulative timings sum, so that a
+    gate-closed share reads Δfull / Δsampled over them all; the longest hold is
+    the longest of any rank. Where no bound is bound the series read 0."""
+
+    def rank(limit, held, full_ms, longest):
+        return {
+            "enabled": True,
+            "offload": {
+                "load_lanes_in_flight": held,
+                "load_lanes_limit": limit,
+                "load_lanes_sampled_ms": 1000,
+                "load_lanes_full_ms": full_ms,
+                "load_lanes_hold_n": 4,
+                "load_lanes_hold_max_ms": longest,
+            },
+        }
+
+    scraped = _scrape(rank(8, 8, 600, 700), rank(8, 3, 0, 1200))
+
+    assert scraped["atom:load_lanes_in_flight"] == 11
+    assert scraped["atom:load_lanes_limit"] == 16
+    assert scraped["atom:load_lanes_full_ms_total"] == 600
+    assert scraped["atom:load_lanes_sampled_ms_total"] == 2000
+    assert scraped["atom:load_lanes_hold_n_total"] == 8
+    assert scraped["atom:load_lanes_hold_max_ms"] == 1200
+
+    unbound = _scrape({"enabled": True, "offload": {"loads_pending": 3}})
+    assert unbound["atom:lmcache_loads_pending"] == 3
+    assert unbound["atom:load_lanes_limit"] == 0
+    assert unbound["atom:load_lanes_in_flight"] == 0

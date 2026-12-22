@@ -58,7 +58,9 @@ class _LaneHolds:
     reached the bound, `blocks_ms` the KV blocks the holders own; `hold_n`,
     `hold_ms` and `hold_max_ms` the holds that ended; `stale` the holds
     stopped counting (`ChunkedOffloadSchedulerBase._LANE_HOLD_STALE_S`),
-    looked for once a second.
+    looked for once a second, and `stale_ended` those of them that ended
+    after all -- a load slower than the mark, or a cancel -- each logged:
+    `stale - stale_ended` holds were never seen to end, the reports lost.
     """
 
     _STALE_CHECK_S = 1.0
@@ -81,6 +83,7 @@ class _LaneHolds:
                 "hold_ms",
                 "hold_max_ms",
                 "stale",
+                "stale_ended",
             ),
             0.0,
         )
@@ -105,7 +108,18 @@ class _LaneHolds:
         if since.keys() != holders:
             for sid in [sid for sid in since if sid not in holders]:
                 held = (now - since.pop(sid)) * 1e3
-                self.stale.discard(sid)
+                if sid in self.stale:
+                    # Not lost after all: tells a slow load from a lost report.
+                    self.stale.discard(sid)
+                    totals["stale_ended"] += 1
+                    logger.warning(
+                        "load lane of request %s, presumed lost at the %.0f s "
+                        "stale mark, ended after %.0f s: a late terminal report "
+                        "or a cancel, not a lost one",
+                        sid,
+                        stale_s,
+                        held / 1e3,
+                    )
                 totals["hold_n"] += 1
                 totals["hold_ms"] += held
                 totals["hold_max_ms"] = max(totals["hold_max_ms"], held)
@@ -1345,7 +1359,10 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     # its way back, or a hand-off never resumed -- and stops counting against
     # the bound, with a warning, so that it cannot keep a lane for good. Far
     # past any load the lanes serve: 12-22, a p90 of 0.6 s, and a queue of 100
-    # parked loads under arm C cleared in about 13 s.
+    # parked loads under arm C cleared in about 13 s. Yet short of the windows a
+    # slow load may still legitimately end in (a joint load's park, the Store's
+    # save-abandon window, 300 s by default): a hold presumed lost that ends
+    # after all is logged as such and counted in `stale_ended` (`_LaneHolds`).
     _LANE_HOLD_STALE_S = 60.0
     # The clock the holds are timed on.
     _lane_clock = staticmethod(time.monotonic)
