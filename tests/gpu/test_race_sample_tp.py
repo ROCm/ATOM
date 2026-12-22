@@ -24,6 +24,8 @@ DEV = "cuda"
 STEPS = 5
 VOCAB = 4096
 RANK = 64
+#: What the q and race stores start filled with (both are `torch.empty`).
+UNWRITTEN = -7
 
 
 class _Group:
@@ -51,11 +53,12 @@ def _inputs(num_rows, seed):
 def _work(num_rows, tp_size, custom_all_gather=False):
     """A rank's race work for ``num_rows`` rows, each row's race rows at
     ``row * STEPS`` (row 1 with none: it drafts, but writes no q or race
-    rows)."""
+    rows). The race store starts filled with `UNWRITTEN`, so rows nothing
+    writes compare alike."""
     row_base = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
     if num_rows > 1:
         row_base[1] = -1
-    return race_work(
+    work = race_work(
         STEPS,
         num_rows,
         num_rows * STEPS,
@@ -64,21 +67,26 @@ def _work(num_rows, tp_size, custom_all_gather=False):
         DEV,
         custom_all_gather=custom_all_gather,
     )
+    work.store.logits.fill_(UNWRITTEN)
+    work.store.row_stats.fill_(UNWRITTEN)
+    return work
 
 
-def _block(
-    base, w1, w2, anchor, temps, seeds, tp_rank, tp_size, work, group, q_fill=None
-):
+def _q_store(num_rows):
+    """A q store filled with `UNWRITTEN`: rows the race does not write keep it."""
+    store = SparseQStore.allocate(num_rows * STEPS, 1, DEV)
+    for t in store:
+        t.fill_(UNWRITTEN)
+    return store
+
+
+def _block(base, w1, w2, anchor, temps, seeds, tp_rank, tp_size, work, group):
     """``len(seeds)`` blocks on one rank: each block's (ids, store
-    probs/ids/meta, row stats, logits). ``q_fill``: a value the q store is
-    filled with before the first block."""
+    probs/ids/meta, row stats, logits)."""
     num_rows = base.shape[0]
     shard = VOCAB // tp_size
     own = base[:, :, tp_rank * shard : (tp_rank + 1) * shard].contiguous().to(DEV)
-    store = SparseQStore.allocate(num_rows * STEPS, 1, DEV)
-    if q_fill is not None:
-        for t in store:
-            t.fill_(q_fill)
+    store = _q_store(num_rows)
     q_row_base = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
     seed = torch.zeros(1, dtype=torch.int32, device=DEV)
     ids = torch.zeros(num_rows, STEPS + 1, dtype=torch.int64, device=DEV)
@@ -121,7 +129,7 @@ def _emulated(base, w1, w2, anchor, temps, seeds, tp_size):
         ranks = []
         for r in range(tp_size):
             work = _work(num_rows, tp_size)
-            store = SparseQStore.allocate(num_rows * STEPS, 1, DEV)
+            store = _q_store(num_rows)
             ids = torch.zeros(num_rows, STEPS + 1, dtype=torch.int64, device=DEV)
             ids[:, 0] = anchor.to(DEV)
             own = base[:, :, r * shard : (r + 1) * shard].contiguous().to(DEV)
@@ -248,8 +256,6 @@ def test_a_row_without_race_rows_drafts_but_writes_no_q_or_race_rows():
     base, w1, w2, anchor, temps = _inputs(num_rows, 5)
     temps = torch.ones(num_rows)
     work = _work(num_rows, 1)
-    work.store.logits.fill_(123.0)
-    work.store.row_stats.fill_(123.0)
 
     class _One:
         world_size = 1
@@ -258,12 +264,13 @@ def test_a_row_without_race_rows_drafts_but_writes_no_q_or_race_rows():
             return x.clone()
 
     ids_skip, q_ids, probs, meta, stats, logits = _block(
-        base, w1, w2, anchor, temps, [7], 0, 1, work, _One(), q_fill=-7
+        base, w1, w2, anchor, temps, [7], 0, 1, work, _One()
     )[0]
     skipped = slice(STEPS, 2 * STEPS)  # row 1's rows (its race base is -1)
-    assert (logits[skipped] == 123.0).all() and (stats[skipped] == 123.0).all()
+    assert (logits[skipped] == UNWRITTEN).all()
+    assert (stats[skipped] == UNWRITTEN).all()
     for got in (q_ids, probs, meta):
-        assert (got[skipped] == -7).all(), "no q row written"
+        assert (got[skipped] == UNWRITTEN).all(), "no q row written"
     # the same block with every row's race rows staged: every row drafts the
     # same ids, and the rows with race rows store the same q rows
     all_rows = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
