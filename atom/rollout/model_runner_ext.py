@@ -14,6 +14,7 @@ from aiter.dist.utils import get_distributed_init_method, update_environment_var
 from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.model_engine.model_runner import ModelRunner
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput
+from atom.model_loader.weight_iterator import safetensors_weights_iterator
 from atom.rollout.capabilities import CapabilityProviderMixin
 from atom.rollout.memory_manager import MemoryManagerMixin
 from atom.rollout.rdma_weight_receiver import RDMAWeightReceiverMixin
@@ -139,6 +140,20 @@ class RLHFModelRunner(
             self.verify_head = None
             return
         super()._bind_verify_head()
+
+    def update_weights_from_disk(
+        self, model_path: str, require_full: bool = False
+    ) -> int:
+        """Overwrite the weights with the safetensors checkpoint at *model_path*.
+
+        One ``update_weights`` call, so the checkpoint is one sync; it holds
+        the whole checkpoint in host memory while it writes. ``load_model`` is
+        not rerun, since its post-processing would run again on weights it
+        already processed. *require_full*: see ``_complete_sync``.
+        """
+        return self.update_weights(
+            safetensors_weights_iterator(model_path), require_full=require_full
+        )
 
     def _setup_device_and_distributed(self, rank: int, config):
         """Override to set up DP-isolated NCCL worlds.

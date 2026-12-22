@@ -64,6 +64,7 @@ UTILITY_MANAGED_RUNNER_METHODS = frozenset(
         "update_weights",
         "update_weights_from_shm",
         "update_weights_from_ipc",
+        "update_weights_from_disk",
         RECEIVE_WEIGHTS_RDMA_CMD,
         DISCARD_WEIGHT_SYNC_CMD,
         "release_memory",
