@@ -1536,6 +1536,23 @@ _V4_PRO_LAYOUT = {
 }
 
 
+def _mega_topology(monkeypatch, moe_ops, *, two_node):
+    """`mega` under EP on one node (EP8) or on two (EP16, gfx950)."""
+    monkeypatch.setattr(
+        importlib.import_module("atom.config"), "_runs_internode_mega", lambda: True
+    )
+    config = SimpleNamespace(
+        moe_backend="mega",
+        enable_expert_parallel=True,
+        sequence_parallel_size=1,
+        fake_eplb=False,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=16 if two_node else 8, data_parallel_size_local=8
+        ),
+    )
+    monkeypatch.setattr(moe_ops, "get_current_atom_config", lambda: config)
+
+
 @pytest.mark.parametrize("fused", [False, True])
 def test_mega_method_refuses_a_concurrent_shared_stream_on_a_fused_route(
     monkeypatch, atom_modules, fused
@@ -1543,6 +1560,7 @@ def test_mega_method_refuses_a_concurrent_shared_stream_on_a_fused_route(
     """Only a layout AITER builds a fused MegaMoEV2 route for refuses; other
     MoE methods always allow the side stream. The experts ask their method."""
     moe_ops = atom_modules.moe
+    _mega_topology(monkeypatch, moe_ops, two_node=False)
     queried = _stub_fused_route_query(monkeypatch, fused)
     method = object.__new__(moe_ops.MegaMxfp4MoEMethod)
     method.moe = _V4_PRO_MOE
@@ -1566,6 +1584,7 @@ def test_mega_route_query_asks_for_the_layers_activation(monkeypatch, atom_modul
     from aiter import ActivationType
 
     moe_ops = atom_modules.moe
+    _mega_topology(monkeypatch, moe_ops, two_node=False)
     queried = _stub_fused_route_query(monkeypatch, True)
     moe = SimpleNamespace(
         ep_size=4,
@@ -1602,11 +1621,17 @@ def test_mega_route_query_asks_for_the_layers_activation(monkeypatch, atom_modul
         {"w2_bias": torch.zeros(4, 8)},
     ],
 )
-def test_mega_refuses_experts_with_biases(atom_modules, bias):
+@pytest.mark.parametrize("internode", [False, True])
+def test_mega_refuses_experts_with_biases(atom_modules, bias, internode):
     """MegaMoE reads no expert bias, so a biased SwiGLU layer (GPT-OSS) is
     refused by ATOM at load instead of running with its biases dropped."""
     import atom.model_ops.fused_moe.flydsl_mega_experts as mega
 
+    impl = mega.MEGA_V2
+    if internode:
+        from atom.model_ops.fused_moe.megamoe_internode_experts import MEGA_INTERNODE
+
+        impl = MEGA_INTERNODE
     layer = SimpleNamespace(
         prefix="model.layers.0.mlp.experts",
         activation=ActivationType.Swiglu,
@@ -1616,12 +1641,12 @@ def test_mega_refuses_experts_with_biases(atom_modules, bias):
     with pytest.raises(
         NotImplementedError, match="mega does not support MoE experts with biases"
     ):
-        mega.MegaFusedExperts(layer, model_dim=16, inter_dim=8, mtpr=256)
+        mega.MegaFusedExperts(layer, model_dim=16, inter_dim=8, mtpr=256, impl=impl)
 
     unbiased = SimpleNamespace(
         prefix=layer.prefix, has_bias=False, w13_bias=None, w2_bias=None
     )
-    mega.MegaFusedExperts(unbiased, model_dim=16, inter_dim=8, mtpr=256)
+    mega.MegaFusedExperts(unbiased, model_dim=16, inter_dim=8, mtpr=256, impl=impl)
 
 
 def test_m31_experts_built_from_the_text_config_take_mega_a4w4(
@@ -1700,6 +1725,7 @@ def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
     """NVFP4 / BF16 experts that `_online_quant` switches to the Mega method
     answer by it at model init, not by the source method they still hold."""
     moe_ops = atom_modules.moe
+    _mega_topology(monkeypatch, moe_ops, two_node=False)
     queried = _stub_fused_route_query(monkeypatch, fused)
     source = object.__new__(moe_ops.Nvfp4MoEMethod)
     experts = SimpleNamespace(
@@ -1713,6 +1739,35 @@ def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
 
     assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is not fused
     assert queried == [_V4_PRO_LAYOUT]
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_experts_quantizing_online_into_internode_mega_keep_one_stream(
+    monkeypatch, atom_modules, fused
+):
+    """The Mega method keeps one stream on two-node EP16 (MegaMoEInternode),
+    whatever the single-node fused-route query would say."""
+    moe_ops = atom_modules.moe
+    _mega_topology(monkeypatch, moe_ops, two_node=True)
+    queried = _stub_fused_route_query(monkeypatch, fused)
+    experts = SimpleNamespace(
+        quant_method=object.__new__(moe_ops.Nvfp4MoEMethod),
+        swiglu_limit=10.0,
+        moe_config=_V4_PRO_MOE,
+        hidden_size=7168,
+        intermediate_size_per_partition=3072,
+        _online_quant_method_cls=lambda: moe_ops.MegaMxfp4MoEMethod,
+    )
+
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is False
+    method = object.__new__(moe_ops.MegaMxfp4MoEMethod)
+    method.moe = _V4_PRO_MOE
+    method.hidden_size = 7168
+    method.intermediate_size = 3072
+    experts.quant_method = method
+    experts._online_quant_method_cls = lambda: None
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is False
+    assert queried == []
 
 
 @pytest.mark.parametrize(

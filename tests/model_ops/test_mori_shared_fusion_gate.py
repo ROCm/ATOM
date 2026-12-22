@@ -50,7 +50,8 @@ def _fused(
         enable_dp_attention=dp_attention,
         enable_expert_parallel=ep,
     )
-    monkeypatch.setattr(topk, "get_current_atom_config", lambda: config)
+    for module in (topk, impl.mori):
+        monkeypatch.setattr(module, "get_current_atom_config", lambda: config)
     return topk.is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(None)
 
 
@@ -120,6 +121,7 @@ def test_a_layer_eplb_does_not_place_is_refused_on_megamoe_mori(
     layer actually gets."""
     monkeypatch.setattr(impl.topk.envs, "ATOM_MORI_V2", transport != "v1")
     monkeypatch.setattr(impl.mori_v2, "_MEGA_STAGE1_FUSED", transport == "v2 compact")
+    monkeypatch.setattr(impl.mori, "get_current_atom_config", atom_config_double)
     layout = impl.layout.MoEExpertLayout.make(
         num_routed=128,
         num_fused_shared_experts=1,

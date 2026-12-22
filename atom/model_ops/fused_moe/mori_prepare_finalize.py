@@ -9,6 +9,7 @@ from aiter import QuantType
 from aiter.jit.utils.chip_info import get_cu_num
 
 import atom.model_ops.fused_moe.modular_kernel as mk
+from atom.config import get_current_atom_config, is_internode_mega
 from atom.model_ops.fused_moe.config import FusedMoEQuantConfig
 from atom.model_ops.fused_moe.expert_layout import SharedExpertMode
 from atom.model_ops.fused_moe.routed_rows import RoutedRowsWire
@@ -42,7 +43,11 @@ def use_mori_low_latency(requested: bool, internode: bool) -> bool:
 
 def accepts_local_replica_shared_expert() -> bool:
     """Whether MoRI's EP dispatch takes a fused LOCAL_REPLICA shared expert's
-    rows. v1's does; under ATOM_MORI_V2 MegaMoE dispatches, and answers."""
+    rows. v1's does; under ATOM_MORI_V2 MegaMoE dispatches, and answers; on
+    two-node MegaMoE (``is_internode_mega``) MegaMoEInternode dispatches and
+    takes no shared expert."""
+    if is_internode_mega(get_current_atom_config()):
+        return False
     if not envs.ATOM_MORI_V2:
         return True
     # Imported here: the module reads and checks the MegaMoE settings at import.

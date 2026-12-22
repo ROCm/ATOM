@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import atom_config_double
 
 import atom.model_ops.moe as moe_mod
 
@@ -124,7 +125,9 @@ def test_a4w4_still_refuses_when_ep_triton_is_declined(monkeypatch):
 
 def test_mega_backend_keeps_decode_triton_off(monkeypatch):
     monkeypatch.setattr(
-        moe_mod, "get_current_atom_config", lambda: SimpleNamespace(eplb_enable=False)
+        moe_mod,
+        "get_current_atom_config",
+        lambda: atom_config_double(moe_backend="mega", eplb_enable=False),
     )
     monkeypatch.setattr(moe_mod, "get_gfx", lambda: "gfx1250")
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)

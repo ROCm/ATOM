@@ -2417,6 +2417,56 @@ def _hf_architecture_factor(hf_config) -> tuple:
     return (_hf_config_fields(hf_config), _hf_config_fields(text_config))
 
 
+def _runs_internode_mega() -> bool:
+    """Internode MegaMoE is validated on gfx950 (MI355X) only; elsewhere `mega`
+    keeps the single-node method."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() == "gfx950"
+
+
+def is_internode_mega(config: "Config") -> bool:
+    """Select the internode implementation of `mega` from the DP topology, on
+    gfx950.
+
+    Not is_multinode_dp, which is also true of a worker's own rank > 0, and not
+    under --fake-eplb, whose workers shrink data_parallel_size_local to the
+    visible devices of one node (`_resolve_dp_engine_count`).
+    """
+    pc = config.parallel_config
+    return (
+        config.moe_backend == "mega"
+        and config.sequence_parallel_size == 1
+        and pc.data_parallel_size_local < pc.data_parallel_size
+        and not config.fake_eplb
+        and _runs_internode_mega()
+    )
+
+
+def validate_internode_mega_topology(
+    *,
+    use_ep: bool,
+    tp_size: int,
+    dp_size: int,
+    ep_size: int,
+    local_ep_size: int,
+    pp_size: int = 1,
+    pcp_size: int = 1,
+) -> None:
+    """Validate requested and resolved topology against the same EP16 contract."""
+    if (
+        not use_ep
+        or (tp_size, pp_size, pcp_size) != (1, 1, 1)
+        or dp_size != 16
+        or ep_size != 16
+        or local_ep_size != 8
+    ):
+        raise ValueError(
+            "internode MegaMoE requires two-node EP16: TP/PP/PCP=1, "
+            "DP=EP=16, eight local EP ranks, and real expert sharding"
+        )
+
+
 def _m3_attn_qout_kernel() -> bool:
     """MiniMax-M3's attention -> o_proj MXFP8 hand-off kernel is available
     (``attn_qout.kernel_served``); False without a usable aiter."""
@@ -3193,6 +3243,39 @@ class Config:
         # Under Ulysses SP, `mega` selects SP MegaMoE (sp_mega_moe.py) instead.
         if self.moe_backend != "mega" or self.sequence_parallel_size > 1:
             return
+        if is_internode_mega(self):
+            pc = self.parallel_config
+            tp = self.tensor_parallel_size
+            if self.enable_dp_attention:
+                # Under DP attention, layout_engines folds TP ranks into DP.
+                eff_tp = 1
+                eff_dp = pc.data_parallel_size * tp
+                eff_local = pc.data_parallel_size_local * tp
+            else:
+                eff_tp = tp
+                eff_dp = pc.data_parallel_size
+                eff_local = pc.data_parallel_size_local
+            validate_internode_mega_topology(
+                use_ep=self.enable_expert_parallel,
+                tp_size=eff_tp,
+                pp_size=self.pipeline_parallel_size,
+                pcp_size=self.prefill_context_parallel_size,
+                dp_size=eff_dp,
+                ep_size=eff_dp,
+                local_ep_size=eff_local,
+            )
+            if not self.enable_dp_attention:
+                raise ValueError(
+                    "internode MegaMoE requires enable_dp_attention to shard "
+                    "experts across DP ranks"
+                )
+            if self.enable_tbo or self.enable_tbo_decode:
+                raise ValueError(
+                    "internode MegaMoE supports one in-flight forward per "
+                    "instance; disable TBO"
+                )
+            if self.eplb_enable:
+                raise ValueError("internode MegaMoE does not support EPLB")
         if not self.enable_expert_parallel:
             # Pure TP runs the same kernel in its TP mode.
             if (
@@ -4470,6 +4553,9 @@ class Config:
         factors.append(
             ("moe_backend", getattr(self, "moe_backend", None) or "standard")
         )
+        # `is_internode_mega` gates on `not fake_eplb`, changing whether shared
+        # experts fuse into the routed MoE op on two-node DP=16 launches.
+        factors.append(("fake_eplb", self.fake_eplb))
         # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
         # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
         # switch is on and the installed aiter has the small-M entries.

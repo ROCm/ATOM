@@ -28,6 +28,7 @@ def _hash(spec=None):
         max_num_batched_tokens=16384,
         kv_cache_dtype="fp8",
         speculative_config=spec,
+        fake_eplb=False,
     )
     return Config.compute_hash(cfg)
 
