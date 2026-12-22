@@ -113,7 +113,7 @@ def bind(target_base, draft, tp_group, reg) -> dict[str, torch.Tensor]:
     """The tensors by kernel name. ``target_base``: the V4.1 base model the draft shares its embedding and head with
     (``share_with_target``; its ``embed``, ``head``, ``norm``);
     ``draft``: the ``DeepseekV41DSpark`` (``mtp`` stages); ``tp_group``: the TP process group; ``reg``: the
-    ``gfx1250.derived.Derived`` every copy is made through (rebuilt after a weight sync).
+    ``gfx1250.derived.Derived`` every copy is made through.
     """
     cfg = draft.config
     out = {}

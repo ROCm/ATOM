@@ -216,7 +216,6 @@ def test_block_must_name_its_tp(tmp_path):
     [
         ({"schema": 2}, "schema"),
         ({"kind": "other"}, "kind"),
-        ({"toolchain": {"flydsl_version": "1.0"}}, "flydsl"),
         ({"toolchain": {}}, "flydsl"),
         ({"target": {"arch": "gfx950"}}, "gfx950"),
         ({"target": {}}, "built for"),
@@ -229,8 +228,17 @@ def test_manifest_mismatch_refused(tmp_path, over, match):
 
 def test_flydsl_absent_refused(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "flydsl", None)
-    with pytest.raises(MonoUnsupported, match="flydsl"):
-        _manifest(tmp_path)
+    monkeypatch.setitem(sys.modules, "flydsl.compiler", None)
+    man = _manifest(tmp_path)
+    with pytest.raises(MonoUnsupported, match="load failed: .*flydsl"):
+        man.load(man.find(**LDR_KEY))
+
+
+def test_another_flydsl_version_loads(tmp_path, fake_flydsl, monkeypatch):
+    """The builder's version is a record: FlyDSL's own object schema decides at load."""
+    monkeypatch.setattr(sys.modules["flydsl"], "__version__", "10.0")
+    man = _manifest(tmp_path)
+    assert man.load(man.find(**LDR_KEY)) == ("module", _path(man))
 
 
 def test_missing_manifest_refused(tmp_path):
@@ -482,7 +490,8 @@ def test_object_size_differs_from_its_json_refused(tmp_path):
         ({"file": "other.o"}, "file name"),
         ({"o_sha256": None}, "o_sha256"),
         ({"o_bytes": None}, "o_sha256"),
-        ({"toolchain": {"flydsl_version": "1.0"}}, "flydsl"),
+        ({"toolchain": {"flydsl_version": "1.0"}}, "disagree on toolchain"),
+        ({"toolchain": {}}, "no flydsl_version"),
         ({"target": {"arch": "gfx950"}}, "gfx950"),
         ({"abi": None}, "abi reference"),
         ({"abi": {"tp": "4"}}, "abi reference"),

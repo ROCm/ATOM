@@ -51,11 +51,8 @@ def make_host(monkeypatch):
     from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
     from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
     from atom.models.deepseek_v41.mono.kernels.dims import Dims
-    from atom.mono.runtime import deployment, prebuilt_co
+    from atom.mono.runtime import deployment
 
-    # these tests read the shipped manifest's constants whatever FlyDSL the image carries: the loader's own
-    # toolchain refusal is tested in tests/mono (a fake FlyDSL), not here
-    monkeypatch.setattr(prebuilt_co, "_check_toolchain", lambda path, data: None)
     real_device_refusal = config.device_refusal
     # the deployment tests must not depend on the GPU they run on: the device gate stands down
     monkeypatch.setattr(deployment, "_gfx", lambda: "gfx1250")

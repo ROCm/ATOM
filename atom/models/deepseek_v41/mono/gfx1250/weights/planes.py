@@ -96,8 +96,8 @@ def checkpoint_bytes(weight, shuffled: bool):
 
 def checkpoint_weight(linear, reg, name: str):
     """A loaded FP8 linear's weight as checkpoint row-major bytes ``[N, K]`` (uint8): the parameter itself when stored
-    so (read in place), else its unshuffled copy, made through ``reg`` (``gfx1250.derived.Derived``: rebuilt
-    after a weight sync)."""
+    so (read in place), else its unshuffled copy, made through ``reg`` (``gfx1250.derived.Derived``).
+    """
     w = linear.weight
     if not stored_preshuffled(linear):
         return w.data.view(torch.uint8)
@@ -123,7 +123,7 @@ def _pack_shared_from(
 
 def pack_shared(shared, reg, name: str):
     """The FP8 shared expert plane of one MoE block's ``shared_experts`` module (gate_up_proj, w2), made through
-    ``reg`` (rebuilt after a weight sync)."""
+    ``reg``."""
     gu, w2 = shared.gate_up_proj, shared.w2
     return reg.derive(
         name,

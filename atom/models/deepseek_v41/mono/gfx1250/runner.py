@@ -471,7 +471,7 @@ class SingleStepRunner(StepInputs):
         )
         logger.info(
             "V4.1 single-launch step tables: fp %d, tp %d, ctx %d pointers, %d layer rows, %d derived tensors "
-            "(%.2f GiB, rebuilt after a weight sync) (rank %d)",
+            "(%.2f GiB) (rank %d)",
             self.tables.fptab.numel(),
             self.tables.tp.numel(),
             self.tables.ctxtab.numel(),

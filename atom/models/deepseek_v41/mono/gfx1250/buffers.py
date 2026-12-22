@@ -19,7 +19,7 @@ Each name is one of:
 - ``VALUE``: (a layer row) a number, not a pointer: flags, ring starts, capacities, strides (``StepTables``).
 
 Every WEIGHT pointer the runner binds lies in a parameter / buffer of the model (read in place), or in a tensor derived
-from them through ``StepTables.reg`` (rebuilt after a weight sync) or registered there as a constant -- checked at bind
+from them through ``StepTables.reg`` or registered there as a constant -- checked at bind
 (``StepTables._check_weights``).
 """
 

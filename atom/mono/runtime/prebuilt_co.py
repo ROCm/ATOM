@@ -185,7 +185,7 @@ class Manifest:
             import flydsl.compiler as flyc
 
             return flyc.load_module(path)
-        except Exception as ex:  # schema / host triple / device load
+        except Exception as ex:  # no FlyDSL / object schema / host triple / device load
             raise MonoUnsupported(
                 f"prebuilt object {name}: load failed: {type(ex).__name__}: {ex}"
             ) from ex
@@ -194,19 +194,12 @@ class Manifest:
 _CACHE: dict = {}
 
 
-def _check_toolchain(path: str, data: dict) -> None:
-    """The FlyDSL version the objects were built with is this process's, and the target is gfx1250."""
-    want = (data.get("toolchain") or {}).get("flydsl_version")
-    try:
-        import flydsl
-
-        have = getattr(flydsl, "__version__", None)
-    except ImportError:
-        have = None
-    if not want or have != want:
-        raise MonoUnsupported(
-            f"prebuilt objects: {path}: built with flydsl {want}, this process has {have}"
-        )
+def _check_target(path: str, data: dict) -> None:
+    """The objects are gfx1250's and name the FlyDSL that built them. That version is a record: an object links HIP and
+    libc only, and ``flyc.load_module`` refuses one whose object schema is not the running FlyDSL's (``Manifest.load``).
+    """
+    if not (data.get("toolchain") or {}).get("flydsl_version"):
+        raise MonoUnsupported(f"prebuilt objects: {path}: no flydsl_version")
     target = (data.get("target") or {}).get("arch")
     if target != "gfx1250":
         raise MonoUnsupported(f"prebuilt objects: {path}: built for {target}")
@@ -244,7 +237,7 @@ def _check_entry(directory: str, stem: str, ent: dict, index: dict) -> None:
         )
     if not ent.get("o_sha256") or not isinstance(ent.get("o_bytes"), int):
         raise MonoUnsupported(f"prebuilt objects: {where}: no o_sha256 / o_bytes")
-    _check_toolchain(where, ent)
+    _check_target(where, ent)
     if (ent["toolchain"]["flydsl_version"], ent["target"]["arch"]) != (
         index["toolchain"]["flydsl_version"],
         index["target"]["arch"],
@@ -273,7 +266,7 @@ def load_manifest(directory: str) -> Manifest:
             f"prebuilt objects: {index_path} is schema {index.get('schema')} kind {index.get('kind')!r} "
             f"(schema {SCHEMA} / {KIND} expected)"
         )
-    _check_toolchain(index_path, index)
+    _check_target(index_path, index)
     jsons, objs = set(), set()
     try:
         names = os.listdir(directory)

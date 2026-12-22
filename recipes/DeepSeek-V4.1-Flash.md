@@ -387,10 +387,12 @@ DSpark proposer of a served step
   - a width or KV format with no prebuilt object (BF16 KV above 6 rows, more
     than 16 requests at TP4, more than one at TP8).
 - **Objects.** The step is a set of prebuilt code objects
-  (`gfx1250/prebuilt/`); nothing is built at run time.
+  (`gfx1250/prebuilt/`); nothing is built at run time. They were built with
+  FlyDSL 0.5.3 and load under any FlyDSL with the same object schema (3).
 
-Measured on MI455X (TP4, `--level 0`, same machine, original path as the
-reference):
+Measured on MI455X with the earlier step that built its kernel at run time (FP8
+index cache), not with these objects (TP4, `--level 0`, same machine, original
+path as the reference):
 
 | | single launch | original |
 |---|---|---|

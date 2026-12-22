@@ -76,7 +76,7 @@ def _cast(t, out):
 
 def as_dtype(reg, name, t, dtype):
     """``t`` (a parameter / buffer) as ``dtype``, contiguous: the tensor itself when it already is (read in place),
-    else a converted copy made through ``reg`` (rebuilt after a weight sync)."""
+    else a converted copy made through ``reg``."""
     if t.dtype == dtype and t.is_contiguous():
         return t.data
     return reg.derive(
