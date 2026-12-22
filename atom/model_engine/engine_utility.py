@@ -25,6 +25,7 @@ from atom.model_engine.collective_rpc import (
     RpcPayload,
     checked_timeout,
 )
+from atom.model_engine.recapture import RECAPTURE_CMD, UtilityRecapture
 from atom.model_engine.sequence import BlockTable, SequenceStatus
 from atom.utils import envs
 
@@ -226,6 +227,7 @@ class EngineUtilityHandler:
         "release_memory": "_handle_release_memory",
         "resume_memory": "_handle_resume_memory",
         "clear_kv_cache": "_handle_clear_kv_cache",
+        RECAPTURE_CMD: "_handle_recapture",
         "configure_hidden_states": "_handle_configure_hidden_states",
         "start_profile": "_handle_start_profile",
         "stop_profile": "_handle_stop_profile",
@@ -256,6 +258,7 @@ class EngineUtilityHandler:
         self.scheduler = scheduler
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
+        self._recapture = UtilityRecapture()
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
@@ -981,26 +984,37 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
-    def _utility_on_every_rank(
+    def _call_every_rank(
         self, cmd: str, method: str, *call_args, timeout: float = 300.0
-    ) -> dict:
-        """Run an EngineCore-owned worker operation and hear every TP rank."""
+    ) -> tuple[list | None, dict | None]:
+        """Run an EngineCore-owned worker operation on every TP rank, returning
+        ``(replies, None)`` on success or ``(None, error_reply)`` on failure."""
         payload = RpcPayload(
             request_id=f"{cmd}-{uuid.uuid4().hex}",
             args=call_args,
         )
         try:
             replies = self.runner_mgr.utility_rpc(method, payload, timeout=timeout)
-        except Exception as exc:  # noqa: BLE001 - returned as the utility error
-            return self._error_reply(cmd, exc)
+        except Exception as exc:
+            logger.exception(f"{self.label}: {cmd} utility_rpc failed")
+            return None, self._error_reply(cmd, exc)
         failed = [reply for reply in replies if not reply.ok]
         if failed:
-            return {
+            return None, {
                 "cmd": cmd,
                 "error": "; ".join(
                     f"TP rank {reply.tp_rank}: {reply.error}" for reply in failed
                 ),
             }
+        return replies, None
+
+    def _utility_on_every_rank(
+        self, cmd: str, method: str, *call_args, timeout: float = 300.0
+    ) -> dict:
+        """Run an EngineCore-owned worker operation and hear every TP rank."""
+        replies, err = self._call_every_rank(cmd, method, *call_args, timeout=timeout)
+        if err is not None:
+            return err
         return {"cmd": cmd, "result": replies[0].value}
 
     def _together_on_every_rank(self, cmd: str, method: str, timeout: float) -> dict:
@@ -1040,14 +1054,26 @@ class EngineUtilityHandler:
         its retry into. The fence, not residency, is what keeps serving off.
         """
         tags = args.get("tags", ["weights", "kv_cache"])
-        reply = self._utility_on_every_rank(
+        replies, reply = self._call_every_rank(
             "resume_memory",
             "resume_memory",
             tags,
             timeout=_remaining_timeout(args, 300.0),
         )
-        logger.info(f"{self.label}: resume_memory completed, tags={tags}")
+        if reply is None:
+            if self._recapture.note_resume(replies):
+                self.push_metrics()
+            reply = {"cmd": "resume_memory", "result": True}
+            logger.info(f"{self.label}: resume_memory completed, tags={tags}")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_recapture(self, args: dict) -> dict:
+        """Record this engine's CUDA graphs again over the KV pool it holds."""
+        reply, push = self._recapture.handle(self, args, _remaining_timeout)
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        if push:
+            self.push_metrics()
         return reply
 
     def _handle_clear_kv_cache(self, args: dict) -> dict:
@@ -1415,6 +1441,7 @@ class EngineUtilityHandler:
                 "mtp": mtp,
                 "cache": cache,
                 "offload": offload,
+                "graphs_fault": self._recapture.fault_name(),
             }
             if kv_pool is not None:
                 reusable = kv_pool.num_reusable_free

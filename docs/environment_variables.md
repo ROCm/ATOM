@@ -194,6 +194,12 @@ Experimental. `ATOM_PRELOAD=1` keeps a launch's loaded weights (and drafter) on 
 |----------|------|---------|-------------|
 | **ATOM_EXTENSIONS** | str | unset (none) | Allow-list of extensions (entry point group `atom.extensions`) loaded before model build in native LLM serving (`ModelRunner.__init__`) and in vLLM, SGLang, and RTP-LLM plugin mode, comma-separated and loaded in that order; `*` or `all` loads every installed one. Unset or empty loads nothing. Not read by the diffusion server (`PipelineRunner`). A name that is not installed refuses the start (`ATOM_EXTENSIONS=0` is the extension "0", not "off": unlike aiter's `AITER_PLUGINS`). See [extensions.md](extensions.md). |
 
+## Recapture
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_ENABLE_RECAPTURE** | bool | 0 (false) | Opt-in switch for in-place CUDA graph recapture (`POST /recapture` returns `404` when unset or `0`). When set to `1`/`true`, the HTTP server exposes `POST /recapture` and each `ModelRunner` calls `aiter.dist.parallel_state.set_custom_all_reduce_recapture()` once before its first capture so custom all-reduce uses the copy-in capture path and exports no IPC graph buffers across recapture rounds (ROCm/aiter#9134). Leave unset in non-recapture serving to keep the registered custom all-reduce capture path and `AITER_FLY_AR_PULL`. See [serving_benchmarking_guide.md](serving_benchmarking_guide.md#recapture-drain-and-record-the-cuda-graphs-again). |
+
 ## Custom collectives
 
 | Variable | Type | Default | Description |
