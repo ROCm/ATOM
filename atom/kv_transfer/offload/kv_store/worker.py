@@ -179,6 +179,18 @@ def _timeable(stream: Any) -> bool:
     return isinstance(stream, torch.cuda.Stream) and torch.cuda.is_available()
 
 
+def _wait_on_host(event: Any) -> None:
+    """Wait on the host until ``event`` completed, as a copy thread does for
+    its own GPU work: `atom.utils.host_wait.wait_event` where this tree has
+    it (it polls with sleeps under ATOM_HOST_WAIT_POLL_US, else it is the
+    `synchronize()` it replaces), else `event.synchronize()`, which spins a
+    core for the wait under HIP's defaults."""
+    if _wait_event is None:
+        event.synchronize()
+    else:
+        _wait_event(event)
+
+
 @dataclass(eq=False)
 class _DeferredUnpack:
     """One window unpacked without a host fence: its slots wait for ``event``."""
@@ -1670,16 +1682,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._end_pieces(save)
 
     def _wait_for_pack(self, done: Any) -> None:
-        """Wait on the host until the event behind a pack completed.
-
-        `event.synchronize()` spins a core for the wait under HIP's defaults;
-        where `atom.utils.host_wait.wait_event` exists it takes the wait (it
-        polls with sleeps once ATOM_HOST_WAIT_POLL_US is set).
-        """
-        if _wait_event is None:
-            done.synchronize()
-        else:
-            _wait_event(done)
+        """Wait on the host until the event behind a pack completed
+        (`_wait_on_host`: it polls with sleeps once ATOM_HOST_WAIT_POLL_US is
+        set)."""
+        _wait_on_host(done)
 
     def _settle_piece(self, save: _SaveInPieces, piece: _Piece) -> None:
         """Wait for ``piece``'s pack, put what the store lacks, return its slots."""
@@ -2409,7 +2415,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Return the slots of every queued unpack the device has run, and wait
         for the oldest ones until at most ``keep`` are left. Milliseconds waited.
 
-        An event that cannot be waited on leaves its slots quarantined.
+        An event that cannot be waited on leaves its slots quarantined. The
+        wait is a host wait (`_wait_on_host`), polled under
+        ATOM_HOST_WAIT_POLL_US like the fenced unpack's.
         """
         pending = self._pending_unpacks() if pending is None else pending
         waited = 0.0
@@ -2419,7 +2427,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 break
             t0 = time.perf_counter()
             try:
-                done.synchronize()
+                _wait_on_host(done)
             except Exception:  # the slots stay out of use
                 logger.exception("%s: a queued unpack did not fence", self.LABEL)
                 pool.quarantine(slots, reason="a queued unpack did not fence")
@@ -2621,12 +2629,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     def _wait_deferred_writers(self, blocks: frozenset) -> None:
         """Wait on the host for the deferred unpacks that write any of
         ``blocks``: a block freed while its unpack was still queued may be
-        handed to another request before the kernel ran."""
+        handed to another request before the kernel ran. A host wait
+        (`_wait_on_host`), polled under ATOM_HOST_WAIT_POLL_US."""
         with self._deferred_lock:
             writers = [entry for entry in self._deferred if entry.blocks & blocks]
         for entry in writers:
             t0 = time.perf_counter()
-            entry.event.synchronize()
+            _wait_on_host(entry.event)
             self._unpack_stats.note_reap_wait((time.perf_counter() - t0) * 1000)
 
     def _drain_deferred(self) -> None:
@@ -2640,7 +2649,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         pool = self._pool
         for entry in entries:
             try:
-                entry.event.synchronize()
+                _wait_on_host(entry.event)
             except Exception:  # noqa: BLE001  # the slots stay out of use
                 if pool is not None:
                     pool.quarantine(

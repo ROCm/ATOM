@@ -25,6 +25,7 @@ from atom.kv_transfer.offload import atom_lmcache_staging as staging
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
 from atom.kv_transfer.offload.mooncake_store.pool import TransferSlotPool
+from atom.utils import host_wait
 
 aiter_arch = offload.aiter_arch
 cluster = offload.cluster
@@ -735,3 +736,73 @@ def test_a_run_whose_unpack_raises_fails_the_load_and_settles_its_window(
         expected = [i for i in expected if i not in (7, 8, 11, 12)]
     assert _free(pool) == expected
     pool.release(held)
+
+
+# --- host waits (ATOM_HOST_WAIT_POLL_US) ---------------------------------------------
+
+
+@pytest.fixture
+def host_sleeps(monkeypatch):
+    """The sleeps a polled host wait took between its queries."""
+    slept = []
+    monkeypatch.setattr(host_wait.time, "sleep", slept.append)
+    return slept
+
+
+@pytest.mark.parametrize("poll_us", [0, 500])
+def test_a_pipelined_loads_stream_waits_are_host_waits(
+    cluster, make_in_place_worker, monkeypatch, host_sleeps, poll_us
+):
+    """The queued unpacks' waits (`_settle_unpacks`: out of slots, and before
+    the report) are host waits like the fenced unpack's: the `synchronize()`
+    they were by default, and under ATOM_HOST_WAIT_POLL_US queries that sleep
+    in between, never a `synchronize()` (the P/D fork's load waits through
+    its `wait_event`)."""
+    monkeypatch.setenv("ATOM_HOST_WAIT_POLL_US", str(poll_us))
+    worker, codec, device, load, objects = _five_windows(
+        cluster, make_in_place_worker, monkeypatch, "pipelined"
+    )
+    device.auto = True  # each query lets the device run one more step
+    worker._do_load_req(load)
+    synchronized = [entry for entry in device.log if entry[0] == "wait"]
+    if poll_us:
+        assert synchronized == []
+        assert host_sleeps and set(host_sleeps) == {poll_us / 1e6}
+    else:
+        assert synchronized and host_sleeps == []
+    assert worker.get_finished().finished_loading == {load.load_operation}
+    assert len(worker._pool._free["load"]) == 8
+    _assert_loaded(codec, load, objects)
+
+
+@pytest.mark.parametrize("poll_us", [0, 500])
+def test_a_deferred_windows_host_waits_poll_under_the_knob(
+    cluster, make_in_place_worker, monkeypatch, host_sleeps, poll_us
+):
+    """The deferred unpack's host waits -- a fenced copy waiting for the
+    deferred windows that write its blocks (`_wait_deferred_writers`), and
+    close settling every deferred window (`_drain_deferred`) -- synchronize by
+    default and poll under ATOM_HOST_WAIT_POLL_US."""
+    monkeypatch.setenv("ATOM_HOST_WAIT_POLL_US", str(poll_us))
+    worker, _gpu, codec, device = _worker(
+        make_in_place_worker, monkeypatch, "deferred", padded=False
+    )
+    pool = worker._pool
+    load = offload._load_req(49, hbm=8, lmc=72, block_ids=list(range(100, 118)))
+    objects = _store_chunks(cluster, load, range(1, 9), worker._chunk_bytes)
+    worker._do_load_req(load)
+    assert worker.get_finished().finished_loading == {load.load_operation}
+    first, second = worker._deferred  # two four-chunk windows, neither ran
+    device.auto = True
+    worker._wait_deferred_writers(first.blocks)
+    assert first.event.done and not second.event.done
+    worker._drain_deferred()
+    assert not worker._deferred and second.event.done
+    synchronized = [entry for entry in device.log if entry[0] == "wait"]
+    if poll_us:
+        assert synchronized == []
+        assert host_sleeps and set(host_sleeps) == {poll_us / 1e6}
+    else:
+        assert len(synchronized) == 3 and host_sleeps == []
+    assert len(pool._free["load"]) == 16
+    _assert_loaded(codec, load, objects)
