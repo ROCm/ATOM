@@ -253,6 +253,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
+    # Opt-in gate for in-place CUDA graph recapture: exposes HTTP POST /recapture
+    # (404 when off) and switches custom all-reduce to copy-in before first capture.
+    "ATOM_ENABLE_RECAPTURE": lambda: os.getenv("ATOM_ENABLE_RECAPTURE", "0").lower()
+    in {"1", "true"},
     "ATOM_TRACE_VERSION": lambda: os.getenv("ATOM_TRACE_VERSION", "unknown"),
     # Opt-in single-HCA engine pool: "auto" or explicit comma-separated HCAs.
     "ATOM_MOONCAKE_MATCHED_RAILS": lambda: os.getenv("ATOM_MOONCAKE_MATCHED_RAILS", ""),
@@ -1118,6 +1122,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
+    # The most tokens a lossless TP draft position samples on every rank (the
+    # replicated launch); unset: `REPLICATED_MAX_TOKENS` on gfx950, where it was
+    # measured, 0 on any other GPU; 0: owner launches only.
+    "ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS": lambda: _optional_int_env(
+        "ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", min_value=0
+    ),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft
@@ -1152,9 +1162,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_REPLAYSSM_CACHE_LEN": lambda: int(
         os.getenv("ATOM_REPLAYSSM_CACHE_LEN", "16")
     ),
-    # "auto" | "serial" | "ut".  The UT-transform verify route only beats the
-    # serial one at verify windows >= ~12 tokens (measured on gfx950), so
-    # "auto" keeps practical MTP windows on the serial route.
+    # "auto" | "serial" | "ut" | "mm".  Resolved once per record pool
+    # (`resolve_replayssm_route`): in native ATOM, "auto" takes the gfx950
+    # matrix-product verify ("mm") on its measured shape (Qwen3.8 TP1: GDN,
+    # 48 v-heads per rank, K = V = 128, 4-token window, fp32 checkpoint, BF16
+    # records, 16-record ring); the SGLang plugin takes "mm" only when set to
+    # "mm".  Elsewhere "auto" picks per step, the UT transform at windows >= 12
+    # tokens (where it beats the serial kernel on gfx950) and serial below.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
     # Set to 1 to run the SGLang plugin's GDN verify under ReplaySSM (MTP
     # target-verify) conv, SiLU, q/k/v split and gating in one Triton launch
@@ -1388,8 +1402,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # across the TP ranks (reduce-scatter + all-gather instead of all-reduce),
     # so the replicated HC norm/GEMM work is split TP ways. The target model
     # additionally never shards forwards of at most HC_QUANT_ROWS_MAX (1024)
-    # tokens, so they keep the fused HC FP8 quant; the MTP drafter (no fused
-    # quant) follows this value alone. 0 disables.
+    # tokens, so they keep the fused HC FP8 quant (except the graph-captured
+    # mixes ATOM_QWEN4_EXP_HC_MFMA covers); the MTP drafter (no fused quant)
+    # follows this value alone. 0 disables.
     "ATOM_QWEN4_EXP_SP_MIN_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_QWEN4_EXP_SP_MIN_TOKENS", 1024
     ),
@@ -1398,6 +1413,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overlapped with the hyper-connections. gfx942 only; needs mori with CCO
     # SDMA, FlyDSL and aiter's SdmaComm (fallback: docs/environment_variables.md).
     "ATOM_QWEN4_EXP_SP_SDMA": lambda: _flag_env("ATOM_QWEN4_EXP_SP_SDMA", "0"),
+    # Qwen3.8-Flash-Next on gfx950: target-model hyper-connection mixes of
+    # 3..36 tokens in CUDA-graph forwards (capture buckets of at most 36 rows:
+    # MTP 3 verify at batch <= 8 with the default capture sizes) take two
+    # FlyDSL MFMA launches (`hc_mfma`) instead of five; eager forwards and the
+    # SGLang / RTP-LLM plugins' graphs (no `in_hipgraph`) keep the five. 0
+    # keeps the five-launch path everywhere.
+    "ATOM_QWEN4_EXP_HC_MFMA": lambda: _flag_env("ATOM_QWEN4_EXP_HC_MFMA", "1"),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"

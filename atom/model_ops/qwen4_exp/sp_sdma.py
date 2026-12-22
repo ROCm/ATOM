@@ -47,6 +47,7 @@ import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.distributed.group_agreement import group_agree
+from atom.model_ops.qwen4_exp.flydsl_handles import CompiledLaunches
 
 logger = logging.getLogger("atom")
 
@@ -230,7 +231,7 @@ def _build_kernels(rank: int, world: int):
             grid=(1, 1, 1), block=[_WAVE, 1, 1], stream=stream
         )
 
-    return flyc, fx, push_all_run, push_one_run, wait_all_run, reset_all_run
+    return fx, push_all_run, push_one_run, wait_all_run, reset_all_run
 
 
 class _MoriSdma:
@@ -249,14 +250,13 @@ class _MoriSdma:
         # then move no bytes and waits would never return.
         self.queues = self._dev_comm.sdma_num_queue
         (
-            self._flyc,
             self._fx,
             self._push_all_jit,
             self._push_one_jit,
             self._wait_all_jit,
             self._reset_all_jit,
         ) = _build_kernels(self.rank, self.world)
-        self._compiled = {}
+        self._compiled = CompiledLaunches()
         self.received = 0
 
     def reset(self, value: int = 0) -> None:
@@ -269,12 +269,7 @@ class _MoriSdma:
 
     def _launch(self, jit_fn, *args) -> None:
         stream = self._fx.Stream(torch.cuda.current_stream())
-        fn = self._compiled.get(jit_fn)
-        if fn is None:
-            # flyc.compile also runs the launcher once; that run is this call.
-            self._compiled[jit_fn] = self._flyc.compile(jit_fn, *args, stream)
-        else:
-            fn(*args, stream)
+        self._compiled(jit_fn, jit_fn, *args, stream)
 
     def push_all(self, dst_table: torch.Tensor, src: int, dst_off: int, nbytes: int):
         self._launch(

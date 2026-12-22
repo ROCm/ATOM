@@ -45,7 +45,8 @@ else:
 # unconditional rates the config carries.
 _SYNTHETIC_COND_CACHE: dict[tuple[tuple[float, ...], torch.device], torch.Tensor] = {}
 # Base seed for the per-step synthetic RNG. The forced accept/reject sample MUST be
-# identical on every TP rank: sampled_tokens is broadcast from rank 0 while
+# identical on every TP rank: sampled_tokens is broadcast from rank 0 (unless
+# `RejectionSampler.ids_agree` says every rank already holds the same ids) while
 # num_bonus_tokens stays local, so a per-rank torch.rand would desync the two and
 # make the anchor gather read a rejected (-1) column -> the draft model then
 # embeds an invalid id (HSA out-of-bounds). A dedicated device generator re-seeded
@@ -214,6 +215,22 @@ class RejectionSampler(nn.Module):
         the LM head gives such a step logits on rather than a verify head's
         ids, and the draft publishes the verify's q rows on."""
         return not all_greedy and lossless is not None
+
+    @staticmethod
+    def ids_agree(all_greedy: bool, lossless) -> bool:
+        """Whether `verify` hands every TP rank the same ids for such a step,
+        as a verify head that says so (`VerifyHead.ids_agree`): the runner
+        then broadcasts none. A step verified by the probability ratio
+        (`verifies_by_ratio`): each rank reads the logits bit for bit (the
+        head all-gathers its vocab shards) and the q rows every rank stored
+        alike (`dspark_markov_sample_tp`), with the same Philox step and noise
+        streams, and the verify's kernels count in integers and sum floats in
+        a fixed order -- the reason the spec status is never broadcast. Only
+        where the draft says its ranks agree (`DSparkLossless.ids_agree`: the
+        sharded op); a draft over gathered logits keeps the broadcast."""
+        return RejectionSampler.verifies_by_ratio(all_greedy, lossless) and bool(
+            lossless.ids_agree
+        )
 
     def verify(
         self,
