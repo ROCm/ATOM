@@ -3,11 +3,14 @@
 
 import logging
 import os
+import time
 
 import torch
 import torch.distributed as dist
+from torch import nn
 
 from atom.distributed.group_agreement import group_max_each
+from atom.model_ops.lora import carries_adapters
 from atom.process_env import expandable_segments
 from atom.rollout.weight_sync_record import is_calibrated
 from atom.utils.forward_context import reset_forward_context, set_kv_cache_data
@@ -29,6 +32,54 @@ _POOL_VIEW_ATTRS = (
     "index_cache",
     "kv_cache_scale",
 )
+
+
+# The largest pinned chunk `_reserve_kept_host_memory` allocates at once.
+_KEPT_HOST_CHUNK_BYTES = 4 << 30
+
+
+def kv_pool_owners(runner) -> tuple:
+    """The attention builders whose KV pools *runner*'s sleep releases."""
+    return tuple(
+        owner
+        for owner in (
+            getattr(runner, "attn_metadata_builder", None),
+            getattr(runner, "draft_kv_builder", None),
+        )
+        if owner is not None
+    )
+
+
+def holds_kv_cache(runner) -> bool:
+    """Whether *runner* has a KV cache allocated: its paged pool, or pools a
+    builder allocated itself, as DeepSeek-V4.1's attention does."""
+    if getattr(runner, "kv_cache", None) is not None:
+        return True
+    return any(_builder_holds_pools(owner) for owner in kv_pool_owners(runner))
+
+
+def _builder_holds_pools(owner) -> bool:
+    holds = getattr(owner, "holds_kv_pools", None)
+    if callable(holds):
+        return holds()
+    return bool(getattr(owner, "has_private_kv_pools", False))
+
+
+def allocates_weights_on_sync(runner) -> bool:
+    """Whether *runner*'s wake leaves the discarded weights for the sync to
+    allocate (`Config.allocate_weights_on_sync`)."""
+    return bool(
+        getattr(getattr(runner, "config", None), "allocate_weights_on_sync", False)
+    )
+
+
+def sleep_keeps_kv_cache(runner) -> bool:
+    """Whether *runner*'s sleeps leave its KV pool allocated
+    (`Config.sleep_keeps_kv_cache`), or everything
+    (`sleep_keeps_memory_resident`)."""
+    return sleep_keeps_memory_resident(runner) or bool(
+        getattr(getattr(runner, "config", None), "sleep_keeps_kv_cache", False)
+    )
 
 
 def sleep_keeps_memory_resident(runner) -> bool:
@@ -53,11 +104,30 @@ def sleep_keeps_memory_resident(runner) -> bool:
 
 def kv_release_refusal(runner) -> str | None:
     """Why this runner must refuse a KV release before it touches storage."""
-    if sleep_keeps_memory_resident(runner):
+    if sleep_keeps_kv_cache(runner):
         return None
     if runner.config.kv_transfer_config:
         return "a KV connector holds registrations for the pool"
     return runner.attn_metadata_builder.kv_release_refusal
+
+
+def weight_release_refusal(runner) -> str | None:
+    """Why *runner* must refuse a weight release before it touches storage. A
+    sleep that keeps the weights resident releases none, and a runner whose
+    wake writes them back itself says so in `restores_released_weights`."""
+    model = getattr(runner, "model", None)
+    if model is None or sleep_keeps_memory_resident(runner):
+        return None
+    if getattr(runner, "restores_released_weights", False):
+        return None
+    if not carries_adapters(model):
+        return None
+    return (
+        "a weight sync of a model with LoRA adapters writes the adapters alone, so "
+        "its base has to stay as loaded. Keep the weights resident "
+        "(Config.sleep_keeps_memory_resident, with CUDA graphs) or release only the "
+        "KV cache"
+    )
 
 
 def _world_cpu_group():
@@ -68,6 +138,32 @@ def _world_cpu_group():
     from aiter.dist.parallel_state import get_world_group
 
     return get_world_group().cpu_group
+
+
+def guards_recaptures(config) -> bool:
+    """Whether a rollout runner guards its recaptures after a sleep against what
+    they leave on the device: one capture stream, RCCL's MSCCL off, and torch's
+    BLAS workspaces and custom all-reduce's graph buffers freed with the graphs.
+    On DeepSeek-V4.1, where each of those leaks was measured, and under any of
+    the switches for sleeps beside a co-located trainer (`sleep_keep_params`,
+    `allocate_weights_on_sync`, `sleep_keeps_kv_cache`); any other run
+    recaptures as before."""
+    if any(
+        getattr(config, name, None)
+        for name in (
+            "sleep_keep_params",
+            "allocate_weights_on_sync",
+            "sleep_keeps_kv_cache",
+        )
+    ):
+        return True
+    hf = getattr(config, "hf_config", None)
+    if hf is None:
+        return False
+    from atom.utils import get_hf_text_config
+    from atom.utils.selector import Family, attn_family
+
+    return attn_family(get_hf_text_config(hf)) is Family.CSA2
 
 
 def release_cudagraphs(runner) -> None:
@@ -100,7 +196,87 @@ def release_cudagraphs(runner) -> None:
     # is how the recapture came to be skipped there along with the release.
     runner._graphs_released_for_sleep = True
     logger.info(f"{runner.label}: CUDA graphs released for sleep")
+    if guards_recaptures(getattr(runner, "config", None)):
+        _clear_blas_workspaces()
+        _close_graph_buffer_handles()
     _warn_if_recapture_will_fault(runner)
+
+
+def _tp_device_communicator():
+    """The TP group's device communicator, or None."""
+    try:
+        from aiter.dist.parallel_state import get_tp_group
+
+        group = get_tp_group()
+    except (ImportError, AssertionError):
+        return None
+    return getattr(group, "device_communicator", None)
+
+
+def _close_graph_buffer_handles() -> None:
+    """Close the IPC handles custom all-reduce opened for the released graphs.
+
+    Each capture opens the peers' graph buffers, and a peer's open handle keeps
+    a buffer allocated after its owner frees it, recapture after recapture:
+    0.18 GiB each on DeepSeek-V4.1 at TP8 with decode graphs to 64, 1.97 GiB at
+    TP4 with decode graphs to 512 and prefill token graphs. An aiter that can
+    close them alone offers `release_graph_buffers`. Otherwise only closing the
+    communicator closes them, so it is closed and built again -- a collective,
+    which every TP rank reaches here at once."""
+    comm = _tp_device_communicator()
+    old = getattr(comm, "ca_comm", None)
+    if old is None or getattr(old, "disabled", True):
+        return
+    release = getattr(old, "release_graph_buffers", None)
+    if release is not None:
+        release()
+        return
+    start = time.perf_counter()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    old.close()
+    new = type(old)(group=comm.cpu_group, device=comm.device)
+    # Set once per process by `set_custom_all_reduce_recapture`.
+    if not getattr(old, "enable_register_for_capturing", True):
+        new.enable_register_for_capturing = False
+    for holder in _communicators_holding(old, _aiter_groups()) + [comm]:
+        holder.ca_comm = new
+    logger.info(
+        f"custom all-reduce rebuilt to close its graph buffers' IPC handles "
+        f"in {time.perf_counter() - start:.2f} s"
+    )
+
+
+def _aiter_groups() -> list:
+    """Every live aiter process group."""
+    try:
+        from aiter.dist import parallel_state
+    except ImportError:
+        return []
+    groups = (ref() for ref in list(getattr(parallel_state, "_groups", {}).values()))
+    return [group for group in groups if group is not None]
+
+
+def _communicators_holding(ca, groups) -> list:
+    """The device communicators of *groups* that hold *ca*: a group built with
+    `reuse_from` shares its source's. Looked up through the groups, not the
+    garbage collector: ATOM freezes it after start-up, and the referrers of a
+    frozen object are out of its sight."""
+    comms = (getattr(group, "device_communicator", None) for group in groups)
+    return [comm for comm in comms if getattr(comm, "ca_comm", None) is ca]
+
+
+def _clear_blas_workspaces() -> None:
+    """Free the cuBLAS / hipBLASLt workspaces torch keeps: one for every stream a
+    GEMM ran on, never freed, 76 MiB each on MI355X. A sleep hands that memory
+    back with the graphs; the next GEMM on a stream allocates its workspace
+    again."""
+    clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+    if clear is None:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    clear()
 
 
 def _release_draft_graphs(runner) -> bool:
@@ -211,6 +387,46 @@ class MemoryManagerMixin:
     def _init_memory_manager(self) -> None:
         # Only a release that dropped the pool leaves work for a KV wake.
         self._kv_cache_num_blocks: int | None = None
+        # Discarded parameters a wake left for the sync to allocate
+        # (`Config.allocate_weights_on_sync`): name -> (shape, dtype); and the
+        # kept parameters still in host memory.
+        self._weight_placeholders = {}
+        self._kept_waiting = []
+        self._weights_kept_on_host = []
+        self._weights_kept_whole = set()
+        self._placeholder_seconds = 0.0
+
+    def _reserve_kept_host_memory(self) -> None:
+        """Pinned host buffers for the parameters a weight-discarding sleep
+        keeps (`Config.sleep_keep_params`): allocated once, in a few large
+        chunks, and reused by every sleep. Page-locking each parameter at
+        every sleep took minutes on a host a trainer had pinned already."""
+        self._kept_host = {}
+        keep = tuple(
+            getattr(getattr(self, "config", None), "sleep_keep_params", None) or ()
+        )
+        if not keep or getattr(self, "model", None) is None:
+            return
+        kept = [
+            (name, param, -(-param.numel() * param.element_size() // 256) * 256)
+            for name, param in self.model.named_parameters()
+            if any(pattern in name for pattern in keep)
+        ]
+        remaining = sum(size for _, _, size in kept)
+        chunk, used = None, 0
+        for name, param, size in kept:
+            if chunk is None or used + size > chunk.numel():
+                chunk = torch.empty(
+                    max(size, min(remaining, _KEPT_HOST_CHUNK_BYTES)),
+                    dtype=torch.uint8,
+                    pin_memory=torch.cuda.is_available(),
+                )
+                used = 0
+            nbytes = param.numel() * param.element_size()
+            view = chunk[used : used + nbytes].view(param.dtype).view(param.shape)
+            self._kept_host[name] = view
+            used += size
+            remaining -= size
 
     def _weight_memory_modules(self):
         return (m for m in self.model.modules() if hasattr(m, "resume_weight_memory"))
@@ -222,7 +438,9 @@ class MemoryManagerMixin:
         private = builder.has_private_kv_pools
         if private:
             builder.clear_private_kv_pools()
-        kv = self.kv_cache
+        # Absent where every builder allocates its own pool (DeepSeek-V4.1):
+        # the runner then has no shared one to set.
+        kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
         if kv is not None:
@@ -245,6 +463,11 @@ class MemoryManagerMixin:
             if reason is not None:
                 raise RuntimeError(f"cannot release KV memory: {reason}")
 
+        if "weights" in tags:
+            reason = weight_release_refusal(self)
+            if reason is not None:
+                raise RuntimeError(f"cannot release the weights: {reason}")
+
         # Synchronize ALL GPU streams before releasing memory to prevent
         # use-after-free: the tokenIDProcessor.async_copy_stream may have
         # pending async D2H copies, and clear_kv_cache's zero_() kernel
@@ -266,7 +489,16 @@ class MemoryManagerMixin:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
-        logger.info(f"{self.label}: GPU memory released, tags={tags}")
+        held = ""
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            held = (
+                f"; {torch.cuda.memory_allocated() / (1 << 30):.1f} GiB still "
+                f"allocated, {torch.cuda.memory_reserved() / (1 << 30):.1f} GiB "
+                f"reserved, {free / (1 << 30):.1f} of {total / (1 << 30):.1f} GiB "
+                f"free on the device"
+            )
+        logger.info(f"{self.label}: GPU memory released, tags={tags}{held}")
         return {"weights_discarded": self._weights_discarded}
 
     def resume_memory(self, tags: list[str] | None = None) -> bool | dict[str, bool]:
@@ -288,13 +520,23 @@ class MemoryManagerMixin:
                 self._resume_weights()
             if saved_blocks is not None:
                 self._resume_kv_cache(saved_blocks)
+            if "kv_cache" in tags:
+                # Nothing runs on a parameter no sync has allocated yet.
+                self.allocate_weight_placeholders()
             resumed = True
         finally:
             # One vote, including ranks that failed to restore weights or
             # never released KV. Capture runs collective warmup forwards, so
             # it must wait for every rank even when wake is split by tag.
+            # With the pool kept through the sleep, waking the weights alone
+            # finds both on the device, but a co-located trainer still holds its
+            # memory then; capturing on what was left hung in the driver. The KV
+            # wake comes once the trainer has let go.
             pending = self._weights_discarded or (
-                "kv_cache" not in tags and self._kv_cache_num_blocks is not None
+                "kv_cache" not in tags
+                and (
+                    self._kv_cache_num_blocks is not None or sleep_keeps_kv_cache(self)
+                )
             )
             group = _world_cpu_group()
             try:
@@ -340,15 +582,37 @@ class MemoryManagerMixin:
         release_cudagraphs(self)
         # Keep what a full sync may leave unwritten, including calibrated
         # scales. Graph warmup also needs integer indices before the sync.
+        # What no sync sends though it was loaded (`Config.sleep_keep_params`)
+        # waits in pinned host memory.
+        if getattr(self, "_kept_host", None) is None:
+            self._reserve_kept_host_memory()
+        self._weights_kept_whole = set()
+        self._weights_kept_on_host = []
+        self._kept_waiting = []
+        # A wake no sync followed left these unallocated: their shapes are here.
+        pending = getattr(self, "_weight_placeholders", None) or {}
+        self._weight_placeholders = {}
+        kept, unallocated = set(), {}
+        for name, param in self.model.named_parameters():
+            if name in pending:
+                unallocated[param] = pending[name][0]
+            host = self._kept_host.get(name)
+            if host is None:
+                continue
+            if param.data_ptr() != host.data_ptr():
+                host.copy_(param.data)
+                param.data = host
+            kept.add(param)
+            self._weights_kept_on_host.append(param)
         params = self._params_a_full_sync_rewrites()
         if self._released_weight_meta is None:
             self._released_weight_meta = {}
         for name, param in params.items():
-            if is_calibrated(name) or param.dtype == torch.int64:
+            if param in kept or is_calibrated(name) or param.dtype == torch.int64:
                 continue
             if param in self._released_weight_meta:
                 continue
-            self._released_weight_meta[param] = param.shape
+            self._released_weight_meta[param] = unallocated.get(param, param.shape)
             param.data = torch.empty(0, dtype=param.dtype, device="cpu")
         for module in self._weight_memory_modules():
             module.release_weight_memory()
@@ -366,12 +630,52 @@ class MemoryManagerMixin:
         if self._released_weight_meta is not None:
             # Weights were discarded — allocate empty GPU tensors with the
             # correct shape so that weight sync (SHM or IPC) can copy_ into
-            # them.  This avoids the CPU→GPU round-trip entirely.
-            for param, shape in list(self._released_weight_meta.items()):
-                param.data = torch.empty(shape, dtype=param.dtype, device=self.device)
-                del self._released_weight_meta[param]
+            # them.  This avoids the CPU→GPU round-trip entirely. Or leave
+            # them to the sync, unless a module reads its weights on waking.
+            meta = self._released_weight_meta
+            kept = self._weights_kept_on_host
+            count, held = len(meta), len(kept)
+            gib = sum(s.numel() * p.dtype.itemsize for p, s in meta.items()) / (1 << 30)
+            start = time.perf_counter()
+            # Whole as they were: the sync that makes the rest whole owes none.
+            self._weights_kept_whole |= {id(param) for param in kept}
+            if allocates_weights_on_sync(self) and not any(
+                True for _ in self._weight_memory_modules()
+            ):
+                # The kept ones too: copying them back allocates as much.
+                self._defer_weight_allocation(
+                    {
+                        name: (meta[param], param.dtype)
+                        for name, param in self.model.named_parameters()
+                        if param in meta
+                    }
+                )
+                self._kept_waiting = list(kept)
+                self._weights_kept_on_host = []
+                meta.clear()
+                placed = (
+                    f"{count} weights ({gib:.1f} GiB) left for the sync, "
+                    f"{held} kept ones waiting in host memory"
+                )
+            else:
+                # One at a time, so that a wake which failed part way resumes.
+                for param, shape in list(meta.items()):
+                    param.data = torch.empty(
+                        shape, dtype=param.dtype, device=self.device
+                    )
+                    del meta[param]
+                while kept:
+                    kept[-1].data = kept[-1].data.to(self.device)
+                    kept.pop()
+                placed = (
+                    f"{count} weight placeholders ({gib:.1f} GiB) allocated, "
+                    f"{held} kept ones back from host memory"
+                )
             torch.cuda.synchronize()
-            logger.info(f"{self.label}: Weight placeholders allocated on {self.device}")
+            logger.info(
+                f"{self.label}: {placed} on {self.device}, in "
+                f"{time.perf_counter() - start:.2f}s"
+            )
         else:
             for param in self.model.parameters():
                 param.data = param.data.to(self.device, non_blocking=False)
@@ -381,17 +685,96 @@ class MemoryManagerMixin:
             module.resume_weight_memory()
         self._released_weight_meta = None
 
-    def _release_kv_cache(self) -> None:
-        if (
-            self.kv_cache is None
-            and not self.attn_metadata_builder.has_private_kv_pools
-        ):
+    def _defer_weight_allocation(self, meta: dict) -> None:
+        """Leave the parameters *meta* describes for the sync to allocate, and
+        index them by every module that encloses them."""
+        self._weight_placeholders = dict(meta)
+        self._placeholder_seconds = 0.0
+        self._placeholder_params = {n for n, _ in self.model.named_parameters()}
+        self._placeholder_containers = {
+            n
+            for n, m in self.model.named_modules()
+            if isinstance(m, (nn.ModuleList, nn.ModuleDict))
+        }
+        index = {}
+        for name in meta:
+            parts = name.split(".")
+            for depth in range(1, len(parts)):
+                index.setdefault(".".join(parts[:depth]), []).append(name)
+        self._placeholder_index = index
+
+    def allocate_weight_placeholders(self, names=None) -> None:
+        """Allocate the weights a wake left unallocated
+        (`Config.allocate_weights_on_sync`): those a sync batch naming *names*
+        writes, or all of them and the kept ones waiting in host memory.
+
+        A name is a parameter's own, or one the sync resolves to a parameter it
+        does not name -- a shard of a fused projection, one expert of a stacked
+        buffer. For those the batch allocates what the nearest enclosing module
+        with a pending parameter holds, never a container of layers.
+        """
+        pending = getattr(self, "_weight_placeholders", None) or {}
+        waiting = getattr(self, "_kept_waiting", None) or []
+        if not pending and not waiting:
             return
-        if sleep_keeps_memory_resident(self):
+        if names is None:
+            wanted = set(pending)
+        else:
+            wanted = set()
+            for name in names:
+                if name in pending:
+                    wanted.add(name)
+                    continue
+                if name in self._placeholder_params:
+                    continue
+                parts = name.split(".")[:-1]
+                while parts:
+                    prefix = ".".join(parts)
+                    if prefix in self._placeholder_containers:
+                        break
+                    under = [
+                        n
+                        for n in self._placeholder_index.get(prefix, ())
+                        if n in pending
+                    ]
+                    if under:
+                        wanted.update(under)
+                        break
+                    parts.pop()
+        start = time.perf_counter()
+        if wanted:
+            for name, param in self.model.named_parameters():
+                if name in wanted:
+                    shape, dtype = pending.pop(name)
+                    param.data = torch.empty(shape, dtype=dtype, device=self.device)
+        self._placeholder_seconds += time.perf_counter() - start
+        if names is None:
+            # Apart: a slow allocation waits on memory just freed, a slow copy
+            # on the host link.
+            start = time.perf_counter()
+            moved = [torch.empty_like(p.data, device=self.device) for p in waiting]
+            allocated = time.perf_counter() - start
+            for param, device_copy in zip(waiting, moved):
+                device_copy.copy_(param.data)
+                param.data = device_copy
+            torch.cuda.synchronize()
+            copied = time.perf_counter() - start - allocated
+            self._kept_waiting = []
+            logger.info(
+                f"{self.label}: the sync allocated the discarded weights in "
+                f"{self._placeholder_seconds:.2f}s; the {len(waiting)} kept ones "
+                f"took {allocated:.2f}s to allocate and {copied:.2f}s to copy back"
+            )
+
+    def _release_kv_cache(self) -> None:
+        if not holds_kv_cache(self):
+            return
+        if sleep_keeps_kv_cache(self):
             self.clear_kv_cache()
             logger.info(
                 f"{self.label}: sleep keeps the KV pool resident "
-                f"(Config.sleep_keeps_memory_resident); contents cleared"
+                f"(Config.sleep_keeps_memory_resident / sleep_keeps_kv_cache); "
+                f"contents cleared"
             )
             return
         # The graphs captured the base of the pool this is about to free.
@@ -434,9 +817,8 @@ class MemoryManagerMixin:
 
         # A builder's pools hold views of the same buffer, so dropping only the
         # runner's reference frees nothing.
-        self.attn_metadata_builder.release_kv_pools()
-        if hasattr(self, "draft_kv_builder"):
-            self.draft_kv_builder.release_kv_pools()
+        for owner in kv_pool_owners(self):
+            owner.release_kv_pools()
 
         self.kv_cache = None
         # A builder may already have removed its own views (DeepSeek-V4).

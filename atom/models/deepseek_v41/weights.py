@@ -126,6 +126,8 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
                 **kwargs,
             )
 
+    # Routed experts are native FP4, or BF16 (`config.quantization_format`).
+    bf16_experts = getattr(config, "expert_dtype", "fp4") == "bf16"
     # The format of a backbone linear the FP4PTPC conversion covers
     # (`layers.converted_linear_spec`).
     backbone_linear = per_channel_linear if config.fp4ptpc else linear
@@ -218,7 +220,8 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
                     f"{ffn}.experts.{expert}.{proj}",
                     n,
                     k,
-                    fp4=True,
+                    quantized=not bf16_experts,
+                    fp4=not bf16_experts,
                     scope=scope,
                     tp_axis=axis,
                     expert_id=expert,

@@ -1,0 +1,14 @@
+base dprime1:m20261217040038 step=389.08 generation=116.25 old=38.29 fb=42.23 adam=120.19 train_rest=10.87 other=25.90 sync=35.35
+base dprime2:m20261217050719 step=384.45 generation=117.59 old=30.24 fb=42.05 adam=121.23 train_rest=11.78 other=25.77 sync=35.78
+base dprime3:m20261217061818 step=398.09 generation=122.08 old=40.67 fb=42.12 adam=122.33 train_rest=10.56 other=25.96 sync=34.37
+cand l1r128a:m20261218192637 step=373.25 generation=84.19 old=42.08 fb=41.96 adam=127.22 train_rest=15.31 other=27.10 sync=35.39
+cand l1r128b:m20261218200300 step=367.00 generation=83.19 old=49.08 fb=42.16 adam=120.76 train_rest=9.72 other=27.05 sync=35.04
+| segment | base mean (SD, n) | cand mean (SD, n) | cand - base | F1 |
+| step | 390.54 (6.94, 3) | 370.12 (4.42, 2) | -20.41 | 183.5 |
+| generation | 118.64 (3.05, 3) | 83.69 (0.71, 2) | -34.95 | 35.4 |
+| old | 36.40 (5.46, 3) | 45.58 (4.95, 2) | +9.18 | 38.7 |
+| fb | 42.13 (0.09, 3) | 42.06 (0.14, 2) | -0.07 | 25.2 |
+| adam | 121.25 (1.07, 3) | 123.99 (4.56, 2) | +2.74 | 47.5 |
+| train_rest | 11.07 (0.63, 3) | 12.52 (3.95, 2) | +1.45 | 0.0 |
+| other | 25.88 (0.09, 3) | 27.08 (0.03, 2) | +1.20 | 0.5 |
+| sync | 35.17 (0.72, 3) | 35.21 (0.25, 2) | +0.05 | 36.3 |

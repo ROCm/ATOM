@@ -24,6 +24,7 @@ from atom.distributed.simulated_tp import apply_simulated_tp, reject_simulated_t
 from atom.distributed.ulysses_sp import check_aiter_sp_api, sp_is_enabled
 from atom.model_engine.tp_multinode import managed_store_client
 from atom.model_loader.loader import load_model
+from atom.model_ops.lora import carries_adapters
 from atom.models.registry import support_model_arch_dict
 from atom.spec_decode.factory import build_drafter
 from atom.utils import resolve_obj_by_qualname
@@ -152,9 +153,12 @@ def build_model(config: Config, model_class: type, device: torch.device) -> nn.M
     """Construct the model on ``device``, without its weights."""
     torch.set_default_device(device)
     try:
-        return model_class(config)
+        model = model_class(config)
     finally:
         torch.set_default_device(None)
+    if getattr(config, "lora_config", None) is not None and not carries_adapters(model):
+        raise ValueError(f"lora_config: {model_class.__name__} takes no LoRA adapters")
+    return model
 
 
 def load_weights(model: nn.Module, config: Config, units=None) -> set[str]:

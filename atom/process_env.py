@@ -214,6 +214,28 @@ def setup_model_runner_process(
         os.environ[polling_env.ENV] = str(mono_poll_sleep_units)
 
 
+def setup_rollout_runner_msccl(config) -> bool:
+    """An RL rollout's model runner that guards its recaptures
+    (``RLHFModelRunner``, ``guards_recaptures``), before it builds its
+    communicators: RCCL's MSCCL off where its sleeps recapture the CUDA graphs,
+    unless the environment already chose. A small collective recorded on MSCCL's
+    path leaves device memory behind when its graph is destroyed -- 200 MiB a
+    cycle for 500 recorded all-reduces on MI355X, none with MSCCL off -- so every
+    sleep / wake would take more. Whether it set the variable."""
+    if getattr(config, "enforce_eager", True) or getattr(
+        config, "sleep_keeps_memory_resident", False
+    ):
+        return False
+    if "RCCL_MSCCL_ENABLE" in os.environ:
+        return False
+    os.environ["RCCL_MSCCL_ENABLE"] = "0"
+    logger.info(
+        "RCCL_MSCCL_ENABLE=0: this runner's sleeps recapture its CUDA graphs, "
+        "and graphs that recorded MSCCL collectives leak device memory"
+    )
+    return True
+
+
 def setup_weight_cache_rank_process(*, master_addr: str, master_port: str) -> None:
     """A weight cache daemon's rank process (one that holds a GPU's weights,
     or writes them for a `load`), before it joins its group:

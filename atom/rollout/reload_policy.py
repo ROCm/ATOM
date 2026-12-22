@@ -8,6 +8,7 @@ formats a reload can rewrite."""
 import torch
 
 from atom.model_ops.fused_moe.expert_layout import is_expert_parallel
+from atom.model_ops.lora import carries_adapters
 from atom.rollout.weight_sync_record import is_calibrated
 
 
@@ -109,6 +110,27 @@ def synced_experts_refusal(module: torch.nn.Module) -> str | None:
     return ask() if callable(ask) else None
 
 
+def expert_parallel_refusal(module: torch.nn.Module) -> str | None:
+    """Why a sync cannot write this expert-parallel MoE, or None. A rank that
+    holds a plain share of the experts takes the ones it holds, each into the
+    local slot ``expert_map`` gives it."""
+    if getattr(module, "num_redundant_experts", 0):
+        return "carry redundant expert replicas, which are filled after loading"
+    if not is_expert_parallel(module):
+        return None
+    if getattr(module, "num_fused_shared_experts", 0):
+        return (
+            "are expert-parallel with a fused shared expert, whose slot a sync "
+            "addresses by its global id"
+        )
+    if requantizes_synced_experts(module):
+        return (
+            "are expert-parallel with FP8 experts a sync requantizes, which "
+            "it addresses by their global ids"
+        )
+    return None
+
+
 class ReloadPolicyMixin:
     """What a weight updater asks before a sync's first write. Its host, a
     ModelRunner, gives it the model (``_sync_target_model``), ``config`` and
@@ -144,10 +166,22 @@ class ReloadPolicyMixin:
                 unreloadable.append(f"{prefix}.{name}" if prefix else name)
         return unreloadable
 
+    def _syncs_adapters_only(self) -> bool:
+        """Whether this model carries LoRA adapters, which a sync then writes
+        alone: the base stays as loaded, in whatever format it has."""
+        model = self._sync_target_model()
+        # Asked on every batch of a sync, so the module walk is done once per
+        # model, keyed on it as `_get_param_to_module_mapping` is.
+        if getattr(self, "_adapters_only_of", (None,))[0] is not model:
+            self._adapters_only_of = (model, carries_adapters(model))
+        return self._adapters_only_of[1]
+
     def _reload_refusal(self) -> str | None:
         """Why this model's weights cannot be reloaded in place, if they cannot.
 
-        Asked before any sync writes, whatever carries it.
+        Asked before any sync writes, whatever carries it. A model that carries
+        adapters is synced through them alone, which write themselves; what
+        the base holds, or how its experts are placed, is no sync's to change.
         """
         pcp = self.config.prefill_context_parallel_size
         if pcp > 1:
@@ -157,6 +191,8 @@ class ReloadPolicyMixin:
                 f"tensor by it as by a TP rank, so some workers would load "
                 f"another rank's shard"
             )
+        if self._syncs_adapters_only():
+            return None
         model = self._sync_target_model()
         if self.attn_family.is_mla:
             return (
@@ -165,18 +201,13 @@ class ReloadPolicyMixin:
                 "kv_b_proj and leaves them as they were"
             )
         expert_parallel = [
-            prefix
+            (prefix, why)
             for prefix, module in model.named_modules()
-            if is_expert_parallel(module)
+            if (why := expert_parallel_refusal(module))
         ]
         if expert_parallel:
-            return (
-                f"{len(expert_parallel)} MoE layer(s), {expert_parallel[0]!r} "
-                f"among them, are expert-parallel or carry redundant expert "
-                f"replicas: incoming expert ids then address a rank's local "
-                f"slots through expert_map, and the replicas are filled after "
-                f"loading, neither of which the updater tracks"
-            )
+            prefix, why = expert_parallel[0]
+            return f"{len(expert_parallel)} MoE layer(s), {prefix!r} among them, {why}"
         refused_experts = [
             (prefix, why)
             for prefix, module in model.named_modules()

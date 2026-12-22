@@ -41,6 +41,11 @@ class Callback(ABC):
     ) -> None:
         """Invoked after ``weight_sync`` with metrics from the finished step."""
 
+    def on_params_parking(self, trainer: RLTrainer, step: int) -> None:
+        """Invoked once a step, after its update, just before the actors park their parameters
+        in host memory for the rollout (``offload_params_during_rollout``): the updated
+        parameters' last moment on the device before the next step."""
+
 
 class LoggingCallback(Callback):
     """Emit structured logs for rolling metrics every ``interval`` steps."""
@@ -74,11 +79,36 @@ class CheckpointCallback(Callback):
         checkpoint_dir: str,
         save_interval: int,
         save_total_limit: int = 3,
+        save_optimizer: bool = True,
     ) -> None:
         self.checkpoint_dir = checkpoint_dir
         self.save_interval = max(1, int(save_interval))
         self.save_total_limit = max(1, int(save_total_limit))
+        self.save_optimizer = bool(save_optimizer)
         self._manager = CheckpointManager()
+        self._actor_shards_saved_at: int | None = None
+
+    def on_params_parking(self, trainer: RLTrainer, step: int) -> None:
+        # By `on_step_end` the parameters are in host memory, their device views empty, and the
+        # rollout holds the memory they would need to come back.
+        global_step = int(step) + 1
+        if global_step % self.save_interval != 0 or not self._ray_controller(trainer):
+            return
+        self._save_ray_actor_shards(trainer, global_step)
+
+    @staticmethod
+    def _rollout_state(trainer: RLTrainer) -> dict[str, Any]:
+        """``{"rollout": ...}`` with what a resumed run needs to draw the prompts this one would
+        draw next (``RLTrainer._rollout_resume_state``), for a trainer that keeps it."""
+        state = getattr(trainer, "_rollout_resume_state", None)
+        return {"rollout": state()} if callable(state) else {}
+
+    @staticmethod
+    def _ray_controller(trainer: RLTrainer) -> bool:
+        return (
+            bool(getattr(trainer, "_use_ray_controller", False))
+            and getattr(trainer, "_actor_wg", None) is not None
+        )
 
     def on_step_end(
         self, trainer: RLTrainer, step: int, metrics: dict[str, float]
@@ -100,10 +130,7 @@ class CheckpointCallback(Callback):
         ``step`` is the number of completed steps. Every rank must call this.
         """
         global_step = int(step)
-        if (
-            getattr(trainer, "_use_ray_controller", False)
-            and getattr(trainer, "_actor_wg", None) is not None
-        ):
+        if self._ray_controller(trainer):
             self._save_ray_controller_checkpoint(trainer, global_step, metrics)
             return
 
@@ -116,6 +143,7 @@ class CheckpointCallback(Callback):
             "step": global_step,
             "metrics": metrics,
             "algo": trainer.config.algorithm.name,
+            **self._rollout_state(trainer),
         }
 
         model = getattr(trainer, "_actor_model", None) or getattr(
@@ -191,12 +219,11 @@ class CheckpointCallback(Callback):
         if trainer._is_distributed:
             torch.distributed.barrier()
 
-    def _save_ray_controller_checkpoint(
-        self, trainer: RLTrainer, global_step: int, metrics: dict[str, float]
-    ) -> None:
+    def _save_ray_actor_shards(self, trainer: RLTrainer, global_step: int) -> None:
+        if self._actor_shards_saved_at == global_step:
+            return
         ckpt_root = Path(self.checkpoint_dir)
-        step_dir = ckpt_root / f"global_step_{global_step}"
-        actor_dir = step_dir / "actor"
+        actor_dir = ckpt_root / f"global_step_{global_step}" / "actor"
         # See _prune_old_checkpoints above: free the old checkpoint before the
         # new one is written so peak usage is one checkpoint, not two.
         ckpt_root.mkdir(parents=True, exist_ok=True)
@@ -210,14 +237,32 @@ class CheckpointCallback(Callback):
             max(0, self.save_total_limit - 1),
         )
         actor_dir.mkdir(parents=True, exist_ok=True)
+        kwargs = {} if self.save_optimizer else {"model_only": True}
         trainer._actor_wg.execute_all_sync(
-            "save_checkpoint", str(actor_dir), global_step=global_step
+            "save_checkpoint", str(actor_dir), global_step=global_step, **kwargs
         )
+        self._actor_shards_saved_at = global_step
+
+    def _save_ray_controller_checkpoint(
+        self, trainer: RLTrainer, global_step: int, metrics: dict[str, float]
+    ) -> None:
+        ckpt_root = Path(self.checkpoint_dir)
+        step_dir = ckpt_root / f"global_step_{global_step}"
+        if self._actor_shards_saved_at != global_step and getattr(
+            trainer, "_actor_params_parked", False
+        ):
+            raise RuntimeError(
+                f"global_step {global_step}: the actors' parameters are parked in host memory and "
+                "were not saved before they parked (CheckpointCallback.on_params_parking)"
+            )
+        self._save_ray_actor_shards(trainer, global_step)
         meta = {
             "step": global_step,
             "metrics": metrics,
             "algo": trainer.config.algorithm.name,
             "format": "verl_ray_sharded",
+            "model_only": not self.save_optimizer,
+            **self._rollout_state(trainer),
         }
         self._manager.save(meta, step_dir / f"checkpoint_{global_step}.pt", global_step)
         (ckpt_root / "latest_checkpointed_iteration.txt").write_text(

@@ -3230,17 +3230,22 @@ class MegatronEngine(BaseEngine):
         )
         return {"model": model_state, "optimizer": optimizer_state}
 
-    def save_dist_checkpoint(self, local_path: str, global_step: int = 0) -> bool:
+    def save_dist_checkpoint(
+        self, local_path: str, global_step: int = 0, model_only: bool = False
+    ) -> bool:
         """Save directly from each rank's owned optimizer buffers.
 
         The optimizer state uses DP-zero gather/scatter because the
         precision-aware HybridDeviceOptimizer stores param-shaped CPU state
-        rather than bucket-shaped state.
+        rather than bucket-shaped state. ``model_only`` leaves the optimizer out.
         """
         import megatron.core.dist_checkpointing as dc
 
-        force_gloo_dp_zero_gather(self.optimizer)
-        state = self._dist_sharded_state_dict(is_loading=False)
+        if model_only:
+            state = {"model": self.module.sharded_state_dict()}
+        else:
+            force_gloo_dp_zero_gather(self.optimizer)
+            state = self._dist_sharded_state_dict(is_loading=False)
         state["global_step"] = int(global_step)
         if self.lr_scheduler is not None:
             state["lr_scheduler"] = self.lr_scheduler.state_dict()

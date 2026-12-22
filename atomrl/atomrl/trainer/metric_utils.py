@@ -187,6 +187,13 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         metrics["response_length/clip_ratio"] = (
             (response_length == max_resp_len).float().mean().detach().item()
         )
+        # A response cut at the budget has no final answer to score, so accuracy over the rest
+        # separates "solves more" from "runs out of budget less often".
+        unclipped = non_aborted & (response_length != max_resp_len)
+        if token_level_scores is not None and unclipped.any():
+            metrics["response_length/accuracy_unclipped"] = (
+                (seq_score[unclipped] > 0).float().mean().detach().item()
+            )
 
     na_resp_len = response_length[non_aborted] if non_aborted.any() else response_length
     if na_resp_len.numel() > 0:

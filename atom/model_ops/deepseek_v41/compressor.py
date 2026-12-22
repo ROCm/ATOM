@@ -143,6 +143,18 @@ class Compressor(nn.Module):
         without it the accumulator is rounded to BF16 before the pool that
         the published model specifies in FP32 ever sees it.
         """
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            from kl_fixed_bf import fixed
+
+            z = fixed(
+                x.reshape(-1, x.shape[-1]).contiguous(),
+                self.wkv_gate.weight,
+                torch.bfloat16 if self.ratio == 1 else torch.float32,
+            )
+            z = z.view(*x.shape[:-1], -1)
+            return (z, None) if self.ratio == 1 else z.chunk(2, -1)
         if self.ratio == 1:
             return self.wkv_gate(x), None
         # Zero-copy halves; both readers take a row stride and need only unit

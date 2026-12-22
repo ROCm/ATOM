@@ -1,0 +1,4 @@
+## SEGMENT FPLAIN1-cal exit=143
+atomrl.trainer.rl_trainer: Ray resume complete. Next training log will be global_step=101.
+atomrl.trainer.callbacks: step=101 actor/entropy=0.0961187 actor/grad_norm=0.022876 actor/lr=3e-05 actor/ppo_kl=-0.000518552 pg_clipfrac=0.013927 mismatch/frac_abs_gt_0.1=0.092673 mismatch/k3_kl=0.997054 prompt_length/mean=169.531 prompt_length/max=424 prompt_length/min=98 response_length/accuracy_unclipped=0.8337 reward/accuracy=0.739258
+atomrl.trainer.callbacks: step=102 actor/entropy=0.0915287 actor/grad_norm=0.0227305 actor/lr=3e-05 actor/ppo_kl=3.74373e-05 pg_clipfrac=0.0139995 mismatch/frac_abs_gt_0.1=0.0948058 mismatch/k3_kl=1.63487 prompt_length/mean=177.227 prompt_length/max=1024 prompt_length/min=97 response_length/accuracy_unclipped=0.771949 reward/accuracy=0.704102

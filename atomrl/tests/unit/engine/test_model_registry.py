@@ -151,6 +151,8 @@ def test_registered_families_are_ordered_specific_before_general():
     names = MODEL_REGISTRY.names
     assert names[-1] == "gpt_dense"
     assert names.index("deepseek_v4") < names.index("gpt_moe")
+    # DSv4's detection also matches "deepseek_v41".
+    assert names.index("deepseek_v41") < names.index("deepseek_v4")
 
 
 def test_caps_defaults_are_the_permissive_ones():
@@ -190,6 +192,41 @@ def test_dsv4_supplies_construction_hooks():
     assert spec.build_config is not None
     assert spec.build_layer_spec is not None
     assert spec.sequence_alignment is not None
+
+
+def test_dsv4_hooks_call_functions_the_bridge_has():
+    """The DSv4 hooks are lambdas over ``bridges.dsv4``, so a missing function
+    surfaces only when a DSv4 run builds its model. Every ``dsv4.<name>`` the
+    spec and the native engine use must exist, and the config builder must take
+    every keyword the engine passes it."""
+    import ast
+    import inspect
+    import re
+    from pathlib import Path
+
+    from atomrl.engine.training import megatron_native_engine
+    from atomrl.engine.training.bridges import dsv4
+
+    sources = [
+        Path(m.__file__).read_text() for m in (model_specs, megatron_native_engine)
+    ]
+    used = {
+        name for src in sources for name in re.findall(r"\bdsv4\.([A-Za-z_]\w*)", src)
+    }
+    assert {"build_dsv4_config", "build_dsv4_spec", "load_dsv4_dist_checkpoint"} <= used
+    assert [name for name in sorted(used) if not hasattr(dsv4, name)] == []
+
+    calls = [
+        node
+        for node in ast.walk(ast.parse(sources[1]))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "build_config"
+    ]
+    assert calls
+    params = inspect.signature(dsv4.build_dsv4_config).parameters
+    for call in calls:
+        assert [kw.arg for kw in call.keywords if kw.arg not in params] == []
 
 
 def test_resolve_has_experts_honours_the_config_override():
@@ -235,7 +272,13 @@ def test_every_registered_family_is_covered_by_these_tests():
     """
     covered = {s.name for s in _all_specs()}
     assert covered == set(MODEL_REGISTRY.names)
-    for family in ("deepseek_v4", "deepseek_v3", "gpt_moe", "gpt_dense"):
+    for family in (
+        "deepseek_v41",
+        "deepseek_v4",
+        "deepseek_v3",
+        "gpt_moe",
+        "gpt_dense",
+    ):
         assert family in covered, f"{family} is not covered by the per-family tests"
 
 

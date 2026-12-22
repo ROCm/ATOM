@@ -453,3 +453,92 @@ def test_existing_kimi_k25_configs_still_load(name: str) -> None:
     cfg = AtomRLConfig.from_yaml(KIMI_K25_CONFIG_DIR / name)
     assert cfg.algorithm.spec_distill.sequential_mode is None
     assert cfg.algorithm.spec_distill.draft_type == "eagle3"
+
+
+def test_dsv41_fullparam_fullsync_serves_and_syncs_bf16_experts_with_rollout_routes() -> (
+    None
+):
+    cfg = AtomRLConfig.from_yaml(
+        REPO_ROOT
+        / "examples"
+        / "DAPO"
+        / "configs"
+        / "grpo_dsv41_flash_ray_atom_megatron_2node_fullparam_miles_fullsync.yaml"
+    )
+    meg, atom = cfg.policy.training.megatron_cfg, cfg.policy.generation.atom_cfg
+
+    assert cfg.policy.model_name.endswith("DeepSeek-V4.1-Flash-bf16experts")
+    assert meg.dsv41_train_routed_experts and meg.dsv41_sync_routed_experts
+    assert meg.moe_router_freeze_gate and meg.offload_params_during_rollout
+    assert (atom.tensor_parallel_size, atom.expert_parallel_size) == (
+        8,
+        meg.expert_model_parallel_size,
+    )
+    assert atom.sleep_keeps_weights is False and atom.enable_prefix_caching is False
+    assert atom.engine_kwargs["enable_decoder_swa_bounded_replay"] is False
+    assert list(atom.engine_kwargs["sleep_keep_params"]) == [
+        "attn.indexer.",
+        "ffn.gate.",
+        "vision.",
+        "aligner.",
+        "image_",
+    ]
+    assert cfg.weight_sync.backend == "ipc_tensors"
+    assert cfg.moe.r3.enabled is True and cfg.moe.r3.replay_mode == "hard_assignment"
+    assert (cfg.policy.train_global_batch_size, cfg.policy.gen_batch_size) == (128, 16)
+    assert cfg.algorithm.loss_agg_mode == "seq-mean-token-mean"
+
+
+def test_dsv41_fullparam_fast_run_changes_only_system_settings() -> None:
+    from dataclasses import asdict
+
+    def flat(d, prefix=""):
+        for k, v in d.items():
+            if isinstance(v, dict):
+                yield from flat(v, f"{prefix}{k}.")
+            else:
+                yield f"{prefix}{k}", v
+
+    configs = REPO_ROOT / "examples" / "DAPO" / "configs"
+    base = dict(
+        flat(
+            asdict(
+                AtomRLConfig.from_yaml(
+                    configs
+                    / "grpo_dsv41_flash_ray_atom_megatron_2node_fullparam_miles_fullsync.yaml"
+                )
+            )
+        )
+    )
+    fast = dict(
+        flat(
+            asdict(
+                AtomRLConfig.from_yaml(
+                    configs
+                    / "grpo_dsv41_flash_ray_atom_megatron_2node_fullparam_miles_fullsync_fast.yaml"
+                )
+            )
+        )
+    )
+
+    assert {k for k in base.keys() | fast.keys() if base.get(k) != fast.get(k)} == {
+        "policy.generation.atom_cfg.gpu_memory_utilization",
+        "policy.generation.vllm_cfg.enforce_eager",
+        "policy.training.megatron_cfg.expert_optimizer_stream.master",
+    }
+
+
+@pytest.mark.parametrize("backend", ["vllm", "atom"])
+def test_r3_takes_routes_from_a_vllm_or_an_atom_rollout(backend):
+    from atomrl.moe.r3_scope import assert_supported_r3
+
+    assert_supported_r3(replay_mode="hard_assignment", generation_backend=backend)
+
+
+def test_r3_refuses_a_rollout_that_returns_no_routes_and_distribution_replay():
+    from atomrl.moe.r3_scope import assert_supported_r3
+
+    with pytest.raises(RuntimeError, match="generation_backend in"):
+        assert_supported_r3(replay_mode="hard_assignment", generation_backend="sglang")
+    with pytest.raises(RuntimeError, match="hard_assignment"):
+        assert_supported_r3(replay_mode="distribution", generation_backend="atom")

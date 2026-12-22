@@ -40,6 +40,7 @@ from atomrl.engine.training.megatron_base_engine import (
     moe_dispatcher_kwargs,
 )
 from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+from atomrl.engine.training.model_registry import ModelCaps
 from atomrl.insight.api import markers
 from atomrl.insight.api.stages import STAGE_OLD_LOG_PROB, STAGE_REF
 from atomrl.trainer.rl_trainer import RLTrainer
@@ -216,6 +217,54 @@ def test_dist_checkpoint_save_writes_verification_manifest(
     assert engine.optimizer.get_parameter_state_dp_zero._atomrl_gloo is True
 
 
+@pytest.mark.parametrize("engine_type", ["native", "megatron"])
+def test_a_model_only_dist_checkpoint_never_builds_the_optimizer_state(
+    monkeypatch,
+    tmp_path,
+    engine_type,
+) -> None:
+    """Full-parameter Adam streamed to disk has no optimizer state a save could gather."""
+    from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+
+    saved = {}
+    fake_megatron = ModuleType("megatron")
+    fake_megatron.__path__ = []
+    fake_core = ModuleType("megatron.core")
+    fake_core.__path__ = []
+    fake_dc = ModuleType("megatron.core.dist_checkpointing")
+    fake_dc.save = lambda state, path: saved.update(state)
+    fake_core.dist_checkpointing = fake_dc
+    fake_megatron.core = fake_core
+    monkeypatch.setitem(sys.modules, "megatron", fake_megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_core)
+    monkeypatch.setitem(sys.modules, "megatron.core.dist_checkpointing", fake_dc)
+    monkeypatch.delenv("ATOMRL_VERIFY_CHECKPOINT_ROUNDTRIP", raising=False)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    cls = (
+        MegatronNativeEngine
+        if engine_type == "native"
+        else megatron_engine.MegatronEngine
+    )
+    engine = cls.__new__(cls)
+    engine.module = SimpleNamespace(
+        sharded_state_dict=lambda: {"weight": torch.tensor([1.0])}
+    )
+    engine.optimizer = SimpleNamespace(
+        sharded_state_dict=lambda *a, **k: pytest.fail(
+            "built the optimizer's sharded state"
+        ),
+    )
+    engine._dist_sharded_state_dict = lambda is_loading: pytest.fail(
+        "built the optimizer's sharded state"
+    )
+    engine.lr_scheduler = None
+
+    assert engine.save_dist_checkpoint(str(tmp_path), global_step=4, model_only=True)
+    assert set(saved) == {"model", "global_step"}
+    assert saved["global_step"] == 4
+
+
 def test_r3_validation_accepts_uint8_ids_for_256_experts() -> None:
     engine = object.__new__(megatron_engine.MegatronEngine)
     engine._dims = SimpleNamespace(num_experts=256)
@@ -255,6 +304,132 @@ def test_row_policy_loss_aligns_pre_shifted_response_mask_after_left_padding() -
     assert token_log_probs.grad[0, 0].item() == 0.0
     assert token_log_probs.grad[0, 1].item() != 0.0
     assert token_log_probs.grad[0, 2].item() != 0.0
+
+
+def test_row_policy_loss_reports_the_train_rollout_gap_a_signed_mean_cancels() -> None:
+    engine = object.__new__(MegatronBaseEngine)
+    tensors = {
+        "old_log_probs": torch.zeros(1, 5),
+        "response_mask": torch.tensor([[0, 0, 0, 1, 1]]),
+        "advantages": torch.ones(1),
+        "rollout_log_probs": torch.tensor([[0.0, 0.0, 0.0, 0.2, -0.2]]),
+    }
+
+    _, stats = engine._row_policy_loss(
+        tensors,
+        r=0,
+        start=2,
+        token_lp=torch.zeros(1, 3),
+        algo_name="grpo",
+        cfg_fn=lambda name, default: default,
+        bnt=None,
+        dp=1,
+        loss_agg_mode="token-mean",
+        global_batch_size=1,
+    )
+
+    assert abs(stats["rc_kl_sum"]) < 1e-6
+    assert abs(stats["mismatch_abs_sum"] - 0.4) < 1e-6 and stats["mismatch_tok"] == 2
+
+
+def _dapo_row_loss(tensors, token_lp, from_update):
+    engine = object.__new__(MegatronBaseEngine)
+    settings = {"old_log_prob_from_update": from_update, "clip_ratio_c": 10.0}
+    return engine._row_policy_loss(
+        tensors,
+        r=0,
+        start=0,
+        token_lp=token_lp,
+        algo_name="dapo",
+        cfg_fn=lambda name, default: settings.get(name, default),
+        bnt=6,
+        dp=1,
+        loss_agg_mode="token-mean",
+        global_batch_size=1,
+    )
+
+
+def _policy_case(seed):
+    g = torch.Generator().manual_seed(seed)
+    current = torch.randn(1, 6, generator=g) - 2.0
+    tensors = {
+        "response_mask": torch.tensor([[0, 1, 1, 1, 1, 1]]),
+        "advantages": torch.tensor([[0.0, 1.5, -0.7, 0.3, -2.0, 0.9]]),
+        "rollout_log_probs": current + 0.01 * torch.randn(1, 6, generator=g),
+    }
+    return current, tensors
+
+
+def test_pi_old_from_the_update_gives_the_loss_and_gradient_of_a_separate_pass_of_the_same_policy() -> (
+    None
+):
+    """With one optimizer step a batch, a separate log-prob pass computes the policy being updated;
+    taking pi_old from the update's own forward is that pass with no forward-to-forward noise.
+    """
+    current, tensors = _policy_case(0)
+    runs = []
+    for from_update in (False, True):
+        token_lp = current.clone().requires_grad_()
+        t = (
+            dict(tensors)
+            if from_update
+            else {**tensors, "old_log_probs": current.clone()}
+        )
+        loss, stats = _dapo_row_loss(t, token_lp, from_update)
+        loss.backward()
+        runs.append((loss.detach(), token_lp.grad, stats))
+    (want, want_grad, want_stats), (got, got_grad, got_stats) = runs
+
+    assert torch.equal(got, want) and torch.equal(
+        got_grad, want_grad
+    )  # same values: exactly
+    assert (
+        got_stats["ppo_kl_sum"] == 0.0
+        and got_stats["rc_kl_sum"] == want_stats["rc_kl_sum"]
+    )
+
+
+def test_pi_old_from_the_update_matches_a_separate_pass_to_within_its_noise() -> None:
+    """A separate pass in another microbatch layout differs from the update's forward by noise
+    (|d log p| <= 1e-3 here, ppo_kl <= 2e-4 on V4.1); the gradients then differ by about that
+    much, relatively: the ratio exp(d log p) scales each token's term."""
+    current, tensors = _policy_case(1)
+    noise = 1e-3 * (
+        2 * torch.rand(1, 6, generator=torch.Generator().manual_seed(2)) - 1
+    )
+    grads = []
+    for t, from_update in (
+        ({**tensors, "old_log_probs": current + noise}, False),
+        (dict(tensors), True),
+    ):
+        token_lp = current.clone().requires_grad_()
+        _dapo_row_loss(t, token_lp, from_update)[0].backward()
+        grads.append(token_lp.grad)
+
+    torch.testing.assert_close(grads[1], grads[0], rtol=2e-3, atol=0)
+
+
+def test_the_clipped_tokens_are_counted_as_verl_counts_pg_clipfrac() -> None:
+    current, tensors = _policy_case(
+        6
+    )  # advantages [0, 1.5, -0.7, 0.3, -2.0, 0.9], token 0 masked
+    old = current.clone()
+    old[0, 1] -= 1.0  # ratio e > 1 + 0.28 on a positive advantage: clipped
+    old[0, 2] -= 1.0  # ratio e on a negative advantage: only a low ratio clips there
+    old[0, 4] += 1.0  # ratio 1/e < 1 - 0.2 on a negative advantage: clipped
+    old[0, 0] -= 1.0  # outside the response
+    _, stats = _dapo_row_loss(
+        {**tensors, "old_log_probs": old}, current.clone().requires_grad_(), False
+    )
+    assert stats["clip_sum"] == 2.0 and stats["ppo_kl_tok"] == 5.0
+
+
+def test_without_pi_old_and_without_the_switch_a_row_has_no_loss() -> None:
+    current, tensors = _policy_case(3)
+    assert _dapo_row_loss(dict(tensors), current.clone().requires_grad_(), False) == (
+        None,
+        None,
+    )
 
 
 def test_row_policy_loss_aligns_token_indexed_response_mask_after_left_padding() -> (
@@ -1082,6 +1257,98 @@ def test_native_pp_grpo_passes_sequence_normalization_under_dp_cp(
     torch.testing.assert_close(log_probs.grad, torch.full_like(log_probs, -0.5))
 
 
+def _native_pp_update(monkeypatch, per_schedule):
+    """One `_pp_update_policy` of three one-row microbatches through a schedule that runs
+    each microbatch and scales its loss by 1/num_microbatches, as Megatron's does; returns
+    the log-prob gradient and, per schedule, (microbatches, finalize hook it saw)."""
+    log_probs = torch.tensor([[0.1, -0.2], [0.3, 0.0], [-0.4, 0.2]], requires_grad=True)
+    calls = []
+    engine = object.__new__(MegatronNativeEngine)
+
+    def forward_backward(
+        *, forward_step_func, data_iterator, model, num_microbatches, **_
+    ):
+        calls.append((num_microbatches, engine._tfcfg.finalize_model_grads_func))
+        out = []
+        for _ in range(num_microbatches):
+            output, loss_func = forward_step_func(data_iterator, model)
+            scaled, metrics = loss_func(output)
+            (scaled / num_microbatches).backward()
+            out.append(metrics)
+        return out
+
+    pipeline_parallel = ModuleType("megatron.core.pipeline_parallel")
+    pipeline_parallel.get_forward_backward_func = lambda: forward_backward
+    megatron, megatron_core = ModuleType("megatron"), ModuleType("megatron.core")
+    megatron.core, megatron_core.pipeline_parallel = megatron_core, pipeline_parallel
+    monkeypatch.setitem(sys.modules, "megatron", megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", megatron_core)
+    monkeypatch.setitem(
+        sys.modules, "megatron.core.pipeline_parallel", pipeline_parallel
+    )
+
+    def finalize(*_):
+        return None
+
+    engine.engine_config = {"microbatches_per_schedule": per_schedule}
+    engine._tfcfg = SimpleNamespace(finalize_model_grads_func=finalize)
+    engine._pp, engine._cp, engine._ep = 2, 1, 1
+    engine._is_moe, engine._is_last_stage = False, True
+    engine._r3_enabled, engine._r3_store = False, None
+    engine.module = SimpleNamespace(train=lambda: None)
+    engine._ddp = SimpleNamespace(zero_grad_buffer=lambda: None)
+    engine.optimizer = SimpleNamespace(
+        zero_grad=lambda: None, step=lambda: (True, torch.tensor(1.0), None)
+    )
+    engine._pp_setup_config = lambda: None
+    engine.get_data_parallel_size = lambda: 1
+    engine._collect_rows = lambda seqs, am: [(i, 0, 3) for i in range(3)]
+    engine._build_microbatches = lambda seqs, rows: [
+        {"rows": [r], "ids_list": [seqs[r[0]]]} for r in rows
+    ]
+    engine._pad_mbs_for_ep = lambda mbs: mbs
+    engine._pp_forward_model = lambda model, mb: (
+        torch.zeros(1, 1, requires_grad=True),
+        [mb["rows"][0][0]],
+    )
+    engine._cp_row_logprob_entropy = lambda logits, ids, row, **_: (
+        log_probs[row],
+        None,
+    )
+    engine._sched_step = engine._cur_lr = lambda: 1.0e-6
+    batch = DataProto(
+        tensors={
+            "input_ids": torch.ones(3, 3, dtype=torch.long),
+            "attention_mask": torch.ones(3, 3, dtype=torch.long),
+            "old_log_probs": torch.zeros(3, 2),
+            "advantages": torch.tensor([1.0, -0.5, 2.0]),
+            "response_mask": torch.tensor([[0, 1, 1]] * 3),
+        },
+        meta={
+            "algorithm": "grpo",
+            "dp_size": 1,
+            "algo_config": {"loss_agg_mode": "token-mean", "grpo": {"clip_ratio": 0.2}},
+        },
+    )
+
+    engine._pp_update_policy(batch)
+
+    assert engine._tfcfg.finalize_model_grads_func is finalize
+    return log_probs.grad, calls, finalize
+
+
+def test_native_pp_update_can_run_one_microbatch_per_schedule(monkeypatch) -> None:
+    """What keeps the first stage to one microbatch's activations: one schedule per
+    microbatch, the gradients finalized once, by the last, and summing to the same."""
+    whole, whole_calls, finalize = _native_pp_update(monkeypatch, None)
+    split, split_calls, finalize = _native_pp_update(monkeypatch, 1)
+
+    assert [n for n, _ in whole_calls] == [3]
+    assert [n for n, _ in split_calls] == [1, 1, 1]
+    assert [f is finalize for _, f in split_calls] == [False, False, True]
+    torch.testing.assert_close(split, whole)
+
+
 def test_actor_optimizer_config_propagates_optimizer_type() -> None:
     actor = AtomActorWorker(rank=0, world_size=1, config={})
 
@@ -1486,3 +1753,583 @@ def test_drop_rope_tables_empties_yarn_rope_cache(monkeypatch):
     assert info().currsize >= 2
     drop_rope_tables()
     assert info().currsize == 0
+
+
+def _engine():
+    return object.__new__(MegatronBaseEngine)
+
+
+def test_a_row_without_advantage_adds_exactly_zero_to_the_gradient() -> None:
+    """What lets algorithm.skip_zero_advantage leave such a row out of the update: with no KL or
+    entropy term its loss has no gradient, the dual clip included."""
+    current, tensors = _policy_case(4)
+    tensors["advantages"] = torch.zeros(1, 6)
+    old = current + 0.3 * torch.randn(1, 6, generator=torch.Generator().manual_seed(5))
+    token_lp = current.clone().requires_grad_()
+    loss, _ = _dapo_row_loss({**tensors, "old_log_probs": old}, token_lp, False)
+    loss.backward()
+
+    assert torch.equal(token_lp.grad, torch.zeros(1, 6))
+
+
+def test_a_row_trains_only_with_a_loss_token_of_nonzero_advantage() -> None:
+    mask = torch.tensor([[0, 1, 1, 1, 1, 1]])
+    cases = [
+        (
+            {"advantages": torch.tensor([[2.0, 0, 0, 0, 0, 0]]), "response_mask": mask},
+            False,
+        ),
+        (
+            {
+                "advantages": torch.tensor([[0, 0, 0, 0, -0.5, 0]]),
+                "response_mask": mask,
+            },
+            True,
+        ),
+        (
+            {
+                "advantages": torch.tensor([[0, 1.0, 1.0, 1.0, 1.0, 1.0]]),
+                "response_mask": torch.zeros(1, 6),
+            },
+            False,
+        ),
+        ({"advantages": torch.zeros(1), "response_mask": mask}, False),
+        ({"advantages": torch.tensor([0.25]), "response_mask": mask}, True),
+        ({"response_mask": mask}, False),
+    ]
+    for tensors, trains in cases:
+        assert _engine()._row_trains(tensors, 0, 0, 7) is trains, tensors
+
+
+def test_a_skipped_row_counts_in_pg_clipfrac_and_the_train_rollout_gap_as_a_trained_one() -> (
+    None
+):
+    """A row without advantage left out of the update keeps the statistics the update would have
+    given it: pi_old is the policy being updated, so its log-probs stand in for the forward.
+    """
+    current, tensors = _policy_case(7)
+    tensors = {**tensors, "advantages": torch.zeros(1, 6), "old_log_probs": current}
+    _, trained = _dapo_row_loss(tensors, current.clone().requires_grad_(), False)
+    skipped = _engine()._skipped_row_stats(tensors, 0, 0, 7)
+
+    assert skipped["n"] == 1 and skipped["loss"] == 0.0
+    for key in ("ppo_kl_sum", "ppo_kl_tok", "clip_sum", "rc_kl_sum", "rc_kl_tok"):
+        assert skipped[key] == pytest.approx(trained[key], abs=1e-6), key
+    assert {k for k in skipped if k.startswith("mismatch_")} == {
+        k for k in trained if k.startswith("mismatch_")
+    }
+    for key in (k for k in trained if k.startswith("mismatch_")):
+        assert skipped[key] == pytest.approx(trained[key], abs=1e-6), key
+
+
+def test_without_pi_old_a_skipped_row_counts_its_tokens_but_no_gap() -> None:
+    _, tensors = _policy_case(8)
+    tensors["advantages"] = torch.zeros(1, 6)
+    stats = _engine()._skipped_row_stats(tensors, 0, 0, 7)
+    assert (
+        stats["ppo_kl_tok"] == 5.0
+        and stats["rc_kl_tok"] == 0.0
+        and stats["clip_sum"] == 0.0
+    )
+
+
+def test_skipping_rows_without_advantage_is_refused_off_the_native_engine() -> None:
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(policy=SimpleNamespace(training_backend="fsdp"))
+    with pytest.raises(ValueError, match="megatron_native"):
+        trainer._check_skip_zero_advantage()
+    trainer.config.policy.training_backend = "megatron_native"
+    trainer._check_skip_zero_advantage()
+
+
+def _zero_advantage_batch(algorithm, loss_agg_mode, skip):
+    """Six rows, one left-padded, three without advantage; the whole batch's normalizers in meta."""
+    g = torch.Generator().manual_seed(9)
+    rows, width = 6, 9
+    ids = torch.randint(1, 50, (rows, width), generator=g)
+    attention = torch.ones(rows, width, dtype=torch.long)
+    attention[0, :2] = 0
+    response = torch.zeros(rows, width - 1)
+    response[:, 3:] = 1.0
+    advantages = torch.tensor([1.0, 0.0, -0.5, 0.0, 0.0, 0.7], dtype=torch.float64)
+    old = torch.randn(rows, width - 1, generator=g, dtype=torch.float64) - 2.0
+    meta = {
+        "algorithm": algorithm,
+        "batch_num_tokens": int(response.sum()),
+        "dp_size": 1,
+        "global_batch_size": rows,
+        "algo_config": {
+            "skip_zero_advantage": skip,
+            algorithm: {"loss_agg_mode": loss_agg_mode, "clip_ratio_c": 10.0},
+        },
+    }
+    tensors = {
+        "input_ids": ids,
+        "attention_mask": attention,
+        "response_mask": response,
+        "advantages": advantages,
+        "old_log_probs": old,
+    }
+    return DataProto(tensors=tensors, meta=meta)
+
+
+def _update_loss_and_grads(batch):
+    """The update's loss and each row's gradient through `_update_plan` and `_bin_policy_loss`, two
+    rows a microbatch, each microbatch's loss divided by their count as Megatron's schedule does.
+    """
+    engine = object.__new__(MegatronNativeEngine)
+    engine._cp, engine._r3_enabled = 1, False
+    plan = engine._update_plan(batch)
+    seqs, mask = batch.tensors["input_ids"], batch.tensors["attention_mask"]
+    token_lp = {}
+    for row in engine._collect_rows(seqs, mask):
+        g = torch.Generator().manual_seed(100 + row[0])
+        token_lp[row] = (
+            torch.randn(1, row[2] - 1, generator=g, dtype=torch.float64) - 2.0
+        ).requires_grad_()
+    bins = [plan.rows[i : i + 2] for i in range(0, len(plan.rows), 2)]
+    total = 0.0
+    for rows in bins:
+        loss, _ = engine._bin_policy_loss(
+            plan, rows, [token_lp[r] for r in rows], len(bins)
+        )
+        if loss is not None:
+            total = total + loss / len(bins)
+    leaves = list(token_lp.values())
+    grads = torch.autograd.grad(total, leaves, allow_unused=True)
+    return plan, total, dict(zip(token_lp, grads))
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "loss_agg_mode"),
+    [("dapo", "token-mean"), ("grpo", "seq-mean-token-mean")],
+)
+def test_leaving_out_rows_without_advantage_keeps_the_loss_and_gradient(
+    algorithm, loss_agg_mode
+) -> None:
+    """The rows without advantage leave the update, the normalizers stay the whole batch's (token
+    count for token-mean, row count for seq-mean-token-mean), so the loss agrees to rounding (1e-12
+    relative, float64; the microbatches differ) and every trained row's gradient bit for bit. An
+    update that normalized by the rows it trains would scale both up and fail here."""
+    full_plan, full, full_grads = _update_loss_and_grads(
+        _zero_advantage_batch(algorithm, loss_agg_mode, skip=False)
+    )
+    plan, loss, grads = _update_loss_and_grads(
+        _zero_advantage_batch(algorithm, loss_agg_mode, skip=True)
+    )
+
+    assert [r[0] for r in plan.skipped] == [1, 3, 4] and not full_plan.skipped
+    assert (plan.bnt, plan.global_batch_size) == (
+        full_plan.bnt,
+        full_plan.global_batch_size,
+    )
+    torch.testing.assert_close(loss, full, rtol=1e-12, atol=0)
+    for row, grad in full_grads.items():
+        if row in plan.skipped:
+            assert grads[row] is None and torch.equal(grad, torch.zeros_like(grad))
+        else:
+            assert torch.equal(grads[row], grad), row
+
+
+def test_skipping_rows_without_advantage_is_refused_where_the_router_counts_every_token() -> (
+    None
+):
+    class TopKRouter(torch.nn.Module):
+        def __init__(self, **config):
+            super().__init__()
+            base = {
+                "moe_router_enable_expert_bias": True,
+                "moe_router_bias_update_rate": 0.0,
+                "moe_aux_loss_coeff": 0.0,
+                "moe_z_loss_coeff": None,
+            }
+            self.config = SimpleNamespace(**{**base, **config})
+
+    engine = object.__new__(MegatronNativeEngine)
+    engine._r3_enabled = False
+    batch = _zero_advantage_batch("dapo", "token-mean", skip=True)
+    for config, refused in (
+        ({}, None),
+        ({"moe_router_bias_update_rate": 1e-3}, "expert-bias update"),
+        ({"moe_aux_loss_coeff": [0.0, 1e-4]}, "auxiliary loss"),
+        ({"moe_z_loss_coeff": 1e-3}, "z-loss"),
+    ):
+        engine.module = torch.nn.Sequential(TopKRouter(**config))
+        if refused is None:
+            assert [r[0] for r in engine._update_plan(batch).skipped] == [1, 3, 4]
+        else:
+            with pytest.raises(ValueError, match=refused):
+                engine._update_plan(batch)
+
+
+def test_skipping_rows_without_advantage_is_allowed_under_routing_replay() -> None:
+    """moe.r3 takes each row's routes by its batch row index, so it leaves the same rows out."""
+    engine = object.__new__(MegatronNativeEngine)
+    engine._cp, engine._r3_enabled = 1, True
+    plan = engine._update_plan(_zero_advantage_batch("dapo", "token-mean", skip=True))
+    assert [r[0] for r in plan.skipped] == [1, 3, 4]
+    assert [r[0] for r in plan.rows] == [0, 2, 5]
+
+
+class _ReplayedRouter(torch.nn.Module):
+    def __init__(self, layer_number, router_replay):
+        super().__init__()
+        self.layer_number = layer_number
+        self.router_replay = router_replay.RouterReplay()
+
+
+class _ReplayedMoE(torch.nn.Module):
+    """Token by token: an embedding as wide as the vocabulary, then on each layer a mix of the
+    experts the token's router replays (elementwise scales, weighted by the router's scores of
+    them). With no matmul a token's logits do not depend on what else its microbatch packs.
+    """
+
+    num_experts, topk, layers = 8, 2, 2
+
+    def __init__(self, router_replay, vocab=50):
+        super().__init__()
+        g = torch.Generator().manual_seed(3)
+        self.embed = torch.randn(vocab, vocab, generator=g, dtype=torch.float64)
+        self.scales = torch.randn(
+            self.layers, self.num_experts, vocab, generator=g, dtype=torch.float64
+        )
+        self.routers = torch.nn.ModuleList(
+            _ReplayedRouter(layer + 1, router_replay) for layer in range(self.layers)
+        )
+
+    def forward(self, input_ids, routes=None, **_):
+        h = self.embed[input_ids[0]]
+        for layer, router in enumerate(self.routers):
+            if routes is None:
+                scores, experts = router.router_replay.get_replay_topk(
+                    h[:, : self.num_experts], self.topk
+                )
+            else:
+                experts = routes[0, :, layer]
+                scores = h[:, : self.num_experts].gather(1, experts)
+            weights = scores.softmax(-1).unsqueeze(-1)
+            h = h + (weights * self.scales[layer][experts]).sum(1) * h
+        return h.unsqueeze(0)
+
+
+@pytest.mark.parametrize(
+    ("dynamic_batch", "caps"),
+    [
+        (False, None),
+        (True, None),
+        (  # DSv4.1's: routes passed to the forward, bins padded to their longest row
+            True,
+            ModelCaps(
+                packed_stream_is_single_sequence=True,
+                replays_routes_in_forward=True,
+                pads_packed_sequences=True,
+            ),
+        ),
+    ],
+)
+def test_under_routing_replay_a_kept_row_has_the_same_log_probs_bit_for_bit(
+    monkeypatch, dynamic_batch, caps
+) -> None:
+    """Leaving the rows without advantage out under moe.r3 changes which rows each microbatch
+    packs, and where; a kept row still replays its own routes, so its log-probs through
+    `_pp_forward_model` are bit for bit the whole batch's. Routes taken by a row's place in the
+    microbatches would replay another row's and fail here, as replaying shifted routes does.
+    """
+    router_replay = pytest.importorskip("megatron.core.transformer.moe.router_replay")
+    pytest.importorskip("megatron.core.packed_seq_params")
+    from atomrl.engine.training.megatron_r3_replay import (
+        clear_replay,
+        clear_stale_instances,
+        routes_from_batch,
+    )
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
+    to = torch.Tensor.to
+    # `_build_microbatches` moves each row's ids to "cuda".
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to",
+        lambda self, *a, **k: self if a == ("cuda",) and not k else to(self, *a, **k),
+    )
+    clear_stale_instances()
+    model = _ReplayedMoE(router_replay)
+
+    def log_probs(skip, shift=0):
+        batch = _zero_advantage_batch("dapo", "token-mean", skip=skip)
+        rows, width = batch.tensors["input_ids"].shape
+        g = torch.Generator().manual_seed(11)
+        picks = [
+            torch.randperm(model.num_experts, generator=g)[: model.topk]
+            for _ in range(rows * (width - 1) * model.layers)
+        ]
+        routes = torch.stack(picks).view(rows, width - 1, model.layers, model.topk)
+        batch.tensors["rollout_routed_experts"] = routes.roll(shift, dims=0)
+        engine = object.__new__(MegatronNativeEngine)
+        engine._cp = engine._tp = 1
+        engine._sp = False
+        engine._spec = caps and SimpleNamespace(
+            caps=caps, sequence_alignment=None, output_head=None
+        )
+        engine._tfcfg = SimpleNamespace(fp8=None)
+        engine._dynamic_batch, engine._max_tokens_per_gpu = dynamic_batch, 20
+        engine._logprob_chunk_size = 0
+        engine._vocab_size = None  # set by initialize()
+        engine._r3_enabled, engine._r3_append, engine._r3_layer_indices = (
+            True,
+            True,
+            None,
+        )
+        engine._num_experts, engine.module = model.num_experts, model
+        plan = engine._update_plan(batch)
+        engine._r3_batch_routes = routes_from_batch(batch)
+        clear_replay()
+        mbs = engine._build_microbatches(plan.seqs, plan.rows)
+        out = {}
+        for mb in mbs:
+            output, layouts = engine._pp_forward_model(model, mb)
+            logits = engine._packed_logits(output, plan.temperature)
+            for k, row in enumerate(mb["rows"]):
+                out[row[0]] = engine._cp_row_logprob_entropy(
+                    logits,
+                    mb["ids_list"][k],
+                    layouts[k],
+                    training=True,
+                    want_entropy=False,
+                )[0]
+        clear_replay()
+        return plan, [[r[0] for r in mb["rows"]] for mb in mbs], out
+
+    try:
+        full_plan, full_bins, full = log_probs(skip=False)
+        plan, bins, kept = log_probs(skip=True)
+        _, _, shifted = log_probs(skip=False, shift=1)
+    finally:
+        clear_stale_instances()
+
+    assert not full_plan.skipped and [r[0] for r in plan.skipped] == [1, 3, 4]
+    assert sorted(kept) == [0, 2, 5] and bins != full_bins
+    for row, lp in kept.items():
+        assert torch.equal(lp, full[row]), row
+        assert not torch.equal(shifted[row], full[row]), row
+
+
+def test_a_row_that_trains_without_pi_old_is_refused() -> None:
+    """The rows the log-prob pass leaves out must be ones without advantage; a row with advantage
+    there would train against a pi_old that was never computed."""
+    current, tensors = _policy_case(10)
+    tensors = {
+        **tensors,
+        "old_log_probs": current,
+        "old_log_probs_rows": torch.tensor([False]),
+    }
+    with pytest.raises(RuntimeError, match="left it out of the log-prob pass"):
+        _dapo_row_loss(tensors, current.clone().requires_grad_(), False)
+
+
+def test_a_row_without_pi_old_counts_its_tokens_but_not_a_train_rollout_gap() -> None:
+    _, tensors = _policy_case(12)
+    tensors = {
+        **tensors,
+        "advantages": torch.zeros(1, 6),
+        "old_log_probs": torch.zeros(1, 6),
+        "old_log_probs_rows": torch.tensor([False]),
+    }
+    stats = _engine()._skipped_row_stats(tensors, 0, 0, 7)
+    assert stats["ppo_kl_tok"] == 5.0 and stats["rc_kl_tok"] == 0.0
+    assert not any(k.startswith("mismatch_") for k in stats)
+
+
+def test_the_update_never_reads_pi_old_of_the_rows_it_leaves_out() -> None:
+    """With the log-prob pass leaving out the rows without advantage, their old_log_probs are
+    filler: the loss and every trained row's gradient are bit for bit those with their real pi_old.
+    """
+    batch = _zero_advantage_batch("dapo", "token-mean", skip=True)
+    _, loss, grads = _update_loss_and_grads(batch)
+    filler = _zero_advantage_batch("dapo", "token-mean", skip=True)
+    rows = torch.ones(filler.batch_size, dtype=torch.bool)
+    rows[[1, 3, 4]] = False
+    filler.tensors["old_log_probs"][~rows] = 0.0
+    filler.tensors["old_log_probs_rows"] = rows
+    plan, filler_loss, filler_grads = _update_loss_and_grads(filler)
+
+    assert [r[0] for r in plan.skipped] == [1, 3, 4]
+    assert torch.equal(filler_loss, loss)
+    for row, grad in grads.items():
+        assert (grad is None and filler_grads[row] is None) or torch.equal(
+            filler_grads[row], grad
+        )
+
+
+class _AdamWStep:
+    """The Megatron optimizer `_pp_update_policy` steps, as torch's AdamW."""
+
+    def __init__(self, param):
+        self.param = param
+        self.adam = torch.optim.AdamW([param], lr=0.01, weight_decay=0.1)
+        self.param_groups = self.adam.param_groups
+
+    def zero_grad(self):
+        self.adam.zero_grad(set_to_none=False)
+
+    def step(self):
+        norm = self.param.grad.norm()
+        self.adam.step()
+        return True, norm, None
+
+
+class _Scheduler:
+    def __init__(self):
+        self.steps = 0
+
+    def step(self, increment):
+        self.steps += increment
+
+
+def _zero_advantage_update(monkeypatch, skip, pad_to, seen=None, finalize=None):
+    """One `_pp_update_policy` of three rows, none with advantage, after an AdamW step that left
+    momentum. With `skip` the rows leave the update, and the EP lockstep pads the rank to
+    `pad_to` microbatches of no row (0: no peer has any). `seen` collects the microbatches the
+    model runs; `finalize` stands for Megatron's gradient finalize. Returns the parameter, its
+    optimizer state, the scheduler's steps and the metrics."""
+    w = torch.nn.Parameter(
+        torch.tensor([[0.1, -0.2], [0.3, 0.0], [-0.4, 0.2]], dtype=torch.float64)
+    )
+    optimizer = _AdamWStep(w)
+    w.grad = torch.full_like(w, 0.5)
+    optimizer.adam.step()
+
+    def forward_backward(
+        *, forward_step_func, data_iterator, model, num_microbatches, **_
+    ):
+        out = []
+        for _ in range(num_microbatches):
+            output, loss_func = forward_step_func(data_iterator, model)
+            scaled, metrics = loss_func(output)
+            (scaled / num_microbatches).backward()
+            out.append(metrics)
+        return out
+
+    pipeline_parallel = ModuleType("megatron.core.pipeline_parallel")
+    pipeline_parallel.get_forward_backward_func = lambda: forward_backward
+    megatron, megatron_core = ModuleType("megatron"), ModuleType("megatron.core")
+    megatron.core, megatron_core.pipeline_parallel = megatron_core, pipeline_parallel
+    monkeypatch.setitem(sys.modules, "megatron", megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", megatron_core)
+    monkeypatch.setitem(
+        sys.modules, "megatron.core.pipeline_parallel", pipeline_parallel
+    )
+
+    engine = object.__new__(MegatronNativeEngine)
+    engine.engine_config = {}
+    engine._tfcfg = SimpleNamespace(finalize_model_grads_func=finalize)
+    engine._pp, engine._cp, engine._ep = 1, 1, 1
+    engine._is_moe, engine._is_last_stage = False, True
+    engine._r3_enabled, engine._r3_store = False, None
+    engine.module = torch.nn.Module()
+    engine.module.w = w
+    engine._ddp = SimpleNamespace(zero_grad_buffer=lambda: None)
+    engine.optimizer, engine.lr_scheduler = optimizer, _Scheduler()
+    engine._pp_setup_config = lambda: None
+    engine.get_data_parallel_size = lambda: 1
+    engine._collect_rows = lambda seqs, am: [(i, 0, 3) for i in range(3)]
+    engine._build_microbatches = lambda seqs, rows: [
+        {"rows": [r], "ids_list": [seqs[r[0]]]} for r in rows
+    ]
+    engine._dummy_microbatch = lambda: {
+        "rows": [],
+        "ids_list": [torch.zeros(2, dtype=torch.long)],
+    }
+    engine._pad_mbs_for_ep = lambda mbs: mbs + [
+        engine._dummy_microbatch() for _ in range(pad_to - len(mbs))
+    ]
+
+    def forward_model(model, mb):
+        if seen is not None:
+            seen.append(mb)
+        return w * 1.0, [r[0] for r in mb["rows"]]
+
+    engine._pp_forward_model = forward_model
+    engine._cp_row_logprob_entropy = lambda logits, ids, row, **_: (
+        w[row] - 1.0,
+        None,
+    )
+    batch = DataProto(
+        tensors={
+            "input_ids": torch.ones(3, 3, dtype=torch.long),
+            "attention_mask": torch.ones(3, 3, dtype=torch.long),
+            "old_log_probs": torch.full((3, 2), -1.0, dtype=torch.float64),
+            "advantages": torch.zeros(3),
+            "response_mask": torch.tensor([[0, 1, 1]] * 3),
+        },
+        meta={
+            "algorithm": "grpo",
+            "dp_size": 1,
+            "algo_config": {
+                "loss_agg_mode": "token-mean",
+                "skip_zero_advantage": skip,
+                "grpo": {"clip_ratio": 0.2},
+            },
+        },
+    )
+
+    metrics = engine._pp_update_policy(batch)
+
+    return (
+        w.detach().clone(),
+        optimizer.adam.state[w],
+        engine.lr_scheduler.steps,
+        metrics,
+    )
+
+
+@pytest.mark.parametrize("pad_to", [0, 3])
+def test_a_rank_without_rows_to_train_steps_the_optimizer_as_without_the_skip(
+    monkeypatch, pad_to
+) -> None:
+    """A batch whose rows all lack advantage has a zero gradient, and still an optimizer step:
+    AdamW moves the parameter by its momentum and weight decay, counts the step, and the
+    schedule steps. Left out under skip_zero_advantage, the rows give way to microbatches of no
+    row -- one when the whole batch is out (0), the EP lockstep's when peers have rows (3) --
+    and the parameter, both moments and the step count come out bit for bit as without the
+    skip."""
+    w_full, state_full, steps_full, metrics_full = _zero_advantage_update(
+        monkeypatch, skip=False, pad_to=pad_to
+    )
+    w_skip, state_skip, steps_skip, metrics_skip = _zero_advantage_update(
+        monkeypatch, skip=True, pad_to=pad_to
+    )
+
+    assert metrics_skip["zero_adv/skipped_rows"] == 3.0
+    assert metrics_skip["grad_norm"] == metrics_full["grad_norm"] == 0.0
+    assert torch.equal(w_skip, w_full)
+    for key in ("exp_avg", "exp_avg_sq", "step"):
+        assert torch.equal(state_skip[key], state_full[key]), key
+    assert int(state_skip["step"]) == 2 and steps_skip == steps_full == 1
+
+
+def test_with_no_row_on_any_rank_no_microbatch_runs_and_the_optimizer_still_steps(
+    monkeypatch,
+) -> None:
+    """When skip_zero_advantage leaves the whole batch out on every rank, no microbatch reaches
+    the model: fillers alone route too few tokens to give every expert group one, and TE's
+    Triton grouped GEMM refuses an empty group (`M must be positive`, a full-parameter run's
+    step 48). The zeroed gradient is finalized once and the optimizer steps on it as without
+    the skip."""
+    w_full, state_full, steps_full, _ = _zero_advantage_update(
+        monkeypatch, skip=False, pad_to=0
+    )
+    seen, finalized = [], []
+    w_skip, state_skip, steps_skip, metrics = _zero_advantage_update(
+        monkeypatch, skip=True, pad_to=0, seen=seen, finalize=finalized.append
+    )
+
+    assert seen == [] and len(finalized) == 1
+    assert metrics["zero_adv/skipped_rows"] == 3.0 and metrics["grad_norm"] == 0.0
+    assert torch.equal(w_skip, w_full)
+    for key in ("exp_avg", "exp_avg_sq", "step"):
+        assert torch.equal(state_skip[key], state_full[key]), key
+    assert steps_skip == steps_full == 1

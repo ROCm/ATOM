@@ -1,0 +1,412 @@
+--- a/miles/backends/megatron_utils/actor.py
++++ b/miles/backends/megatron_utils/actor.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ import atexit
+ import logging
+ import os
+@@ -333,6 +334,17 @@
+ 
+         self._asleep = True
+         print_memory("after offload model")
++        if not getattr(self, "_pair_hbm_checked", False):
++            import time as _pair_clock
++            _t = _pair_clock.monotonic()
++            _first = _free = torch.cuda.mem_get_info()[0]
++            while _free < 180 * 2**30 and _pair_clock.monotonic()-_t < 60:
++                _pair_clock.sleep(0.2)
++                _free = torch.cuda.mem_get_info()[0]
++            _audit.event("startup_free",rank=self._rank,initial=_first,free=_free,wait_s=_pair_clock.monotonic()-_t)
++            if _free < 180 * 2**30:
++                raise RuntimeError("Timed out waiting for asynchronous training HBM release")
++            self._pair_hbm_checked = True
+ 
+         if should_log_cpu_memory:
+             log_cpu_memory(self._last_rollout_id, self.args, "after_offload_train")
+@@ -423,6 +435,7 @@
+     ):
+         self._heartbeat.bump()
+         self._last_rollout_id = rollout_id
++        _audit.event("rank_start",rollout_id,rank=self._rank)
+         if self.args.offload_train and self._asleep:
+             self.wake_up()
+ 
+@@ -432,6 +445,7 @@
+                     self.args, rollout_data_ref, witness_info=witness_info
+                 )
+                 stack.enter_context(store_get_result)
++                _audit.event("rank_rows",rollout_id,rank=self._rank,indices=[int(i) for i in rollout_data.get("sample_indices",[])],lengths=[int(i) for i in rollout_data.get("response_lengths",[])])
+                 if self.args.debug_rollout_only:
+                     log_rollout_data(rollout_id, self.args, rollout_data)
+                     return TrainStepOutput(outcome=TrainStepOutcome.NORMAL)
+@@ -448,6 +462,7 @@
+                     attempt=attempt,
+                 )
+ 
++            _audit.device_done("rank_done",rollout_id,rank=self._rank,outcome=str(result.outcome))
+             return result
+ 
+     @with_logs
+@@ -559,6 +574,7 @@
+                                 m.stage = "replay_forward"
+                             else:
+                                 m.stage = "record"
++                    _audit.event("old_start",rollout_id,rank=self._rank)
+                     rollout_data.update(
+                         self.compute_log_prob(
+                             data_iterator,
+@@ -567,6 +583,7 @@
+                             store_prefix="",
+                         )
+                     )
++                    _audit.event("old_done",rollout_id,rank=self._rank)
+                     for m in all_replay_managers:
+                         if self._use_rollout_replay(m):
+                             m.clear_all_forward()
+@@ -824,7 +841,9 @@
+ 
+         with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
+             print_memory("before update_weights")
++            _audit.event("push_start",getattr(self,"_last_rollout_id",None),rank=self._rank,engines=len(rollout_engines))
+             self.weight_updater.update_weights()
++            _audit.device_done("push_done",getattr(self,"_last_rollout_id",None),rank=self._rank,version=self.weight_updater.weight_version)
+             print_memory("after update_weights")
+ 
+             if is_multi_lora_enabled(self.args):
+--- a/miles/backends/megatron_utils/checkpoint.py
++++ b/miles/backends/megatron_utils/checkpoint.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ import logging
+ import os
+ import re
+@@ -219,6 +220,16 @@
+         bridge = AutoBridge.from_pretrained(load_path, trust_remote_code=True)
+         bridge.load_weights(ddp_model, load_path, memory_efficient=True)
+     torch.cuda.synchronize()
++    import os
++    from pathlib import Path
++    rank = torch.distributed.get_rank()
++    _audit.event('weights_loaded',rank=rank)
++    if rank in (0,8) and str(load_path)=="/probe/stage/bf16":
++        print("PAIR_COW advisory begin",rank,flush=True)
++        for path in sorted(Path(load_path).glob("*.safetensors")):
++            with path.open("rb") as reader:
++                os.posix_fadvise(reader.fileno(),0,0,os.POSIX_FADV_DONTNEED)
++        print("PAIR_COW advisory done",rank,flush=True)
+ 
+ 
+ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
+--- a/miles/backends/megatron_utils/model.py
++++ b/miles/backends/megatron_utils/model.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++import miles_evidence as _audit
+ 
+ import dataclasses
+ import gc
+@@ -566,6 +567,7 @@
+ 
+     # Forward pass.
+     forward_backward_func = get_forward_backward_func()
++    _audit.event("fb_start",rollout_id,microbatches=num_microbatches,step_id=step_id)
+     losses_reduced = forward_backward_func(
+         forward_step_func=forward_step,
+         data_iterator=data_iterator,
+@@ -576,6 +578,7 @@
+         decoder_seq_length=args.decoder_seq_length,
+         forward_only=False,
+     )
++    _audit.event("fb_done",rollout_id,step_id=step_id)
+ 
+     outcome = TrainStepOutcome.NORMAL
+     grad_norm = 0.0
+@@ -629,7 +632,9 @@
+             )
+         else:
+             # Update parameters.
++            _audit.event("adam_start",rollout_id,step_id=step_id)
+             update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
++            _audit.event("adam_done",rollout_id,step_id=step_id,success=bool(update_successful),grad=float(grad_norm) if grad_norm is not None else None)
+ 
+             # Update learning rate.
+             assert update_successful
+--- a/miles/backends/training_utils/weight_update/updater.py
++++ b/miles/backends/training_utils/weight_update/updater.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ """Backend-neutral weight-update driver.
+ 
+ The updater owns the lifecycle: it builds the HF weight iterator against the
+@@ -121,6 +122,7 @@
+             ), "the LoRA checksum manifest is recorded on one rank, which must hold the full adapter"
+         with timer("update_weights_implementation"):
+             pbar = tqdm(desc=f"[{protocol.group_name}] Update weights", total=0) if protocol.is_sender else None
++            _audit_n=0; _send_ns=0; _block_start=_audit.time.monotonic_ns(); _send_bytes=0
+             for bucket in self._hf_weight_iterator.iter_hf_weights(
+                 self.weights_getter(),
+                 include_base=sync_base,
+@@ -130,9 +132,16 @@
+                 if protocol.is_sender:
+                     if driver and checksums is not None:
+                         record_lora_checksums(bucket, checksums)
++                    _send_bytes += sum(t.numel()*t.element_size() for _,t in bucket)
++                    _st = _audit.time.monotonic_ns()
+                     protocol.send_bucket(bucket)
++                    _audit_n += 1
++                    _send_ns += _audit.time.monotonic_ns() - _st
++                    if _audit_n % 128 == 0:
++                        _audit.event("send_progress",version=self.weight_version,sent=_audit_n,host_send_ns=_send_ns,logical_bytes=_send_bytes,stream_ns=_audit.time.monotonic_ns()-_block_start)
+                     pbar.update(1)
+             protocol.after_base_weights()
++            _audit.event("buckets",version=self.weight_version,rank=dist.get_rank(),sent=_audit_n,sender=bool(protocol.is_sender),host_send_ns=_send_ns,logical_bytes=_send_bytes,stream_ns=_audit.time.monotonic_ns()-_block_start)
+             dist.barrier(group=get_gloo_group())
+ 
+         with timer("finalize_and_resume_engines"):
+@@ -140,6 +149,7 @@
+             if protocol.use_weight_update_session and driver:
+                 end_weight_update(protocol.rollout_engines, expected_lora_checksums=checksums)
+                 set_weight_version(protocol.rollout_engines, self.weight_version)
++                _audit.event("published",version=self.weight_version,engines=len(protocol.rollout_engines))
+                 resume_engines(protocol.rollout_engines)
+             dist.barrier(group=get_gloo_group())
+ 
+--- a/miles/ray/rollout/rollout_executor.py
++++ b/miles/ray/rollout/rollout_executor.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ import asyncio
+ import logging
+ import time
+@@ -123,8 +124,11 @@
+             dashboard_hooks.report_data_buffer(get_buffer_length())
+         with timer("rollout"):
+             data, metadata, metrics = await self._get_rollout_data(rollout_id=rollout_id)
++        _audit.event('capture_start',rollout_id)
+         save_debug_rollout_data(self.args, data, rollout_id=rollout_id, evaluation=False, metadata=metadata)
++        _audit.event('capture_done',rollout_id)
+         log_rollout_data(rollout_id, self.args, data, metrics, time.time() - start_time)
++        _audit_samples=data
+         data = convert_samples_to_train_data(
+             self.args,
+             data,
+@@ -132,6 +136,7 @@
+             custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
+             custom_reward_post_process_func=self.custom_reward_post_process_func,
+         )
++        _audit.rows(rollout_id,_audit_samples,data,self.weight_version); del _audit_samples
+         sample_indices = data.get("sample_indices")
+         if self.args.delay_split_train_data_by_dp:
+             data_ref = object_store.get_instance().put(value=data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
+--- a/miles/rollout/generate_utils/generate_endpoint_utils.py
++++ b/miles/rollout/generate_utils/generate_endpoint_utils.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ """
+ Utils to integrate SGLang's `/generate` endpoint with RL things like Sample.
+ """
+@@ -106,6 +107,13 @@
+ 
+     # TODO handle multi-turn cases (may need concat instead of assignment)
+     sample.rollout_routed_experts = get_routed_experts_from_response(args, output, len(sample.tokens) - 1)
++    if args.use_rollout_routing_replay:
++        _routes = sample.rollout_routed_experts
++        _expected = (len(sample.tokens)-1, args.num_layers, 6)
++        if _routes is None or _routes.shape != _expected:
++            raise ValueError(f"Missing or malformed rollout routes: expected {_expected}, got {getattr(_routes,'shape',None)}")
++        _audit.event("route_payload", index=sample.index, shape=list(_routes.shape),
++                     sha256=_audit.hashlib.sha256(memoryview(_routes)).hexdigest())
+     sample.rollout_indexer_topk = get_indexer_topk_from_response(args, output, sample)
+ 
+     # TODO may unify (currently there are both methods inside Sample and separate functions)
+--- a/miles_plugins/models/deepseek_v4/ops/kernel/tilelang_indexer_fwd.py
++++ b/miles_plugins/models/deepseek_v4/ops/kernel/tilelang_indexer_fwd.py
+@@ -18,7 +18,7 @@
+     heads,
+     index_dim,
+     block_N=256,
+-    num_stages=3,
++    num_stages=1,
+     threads=512,
+     block_Q=None,
+ ):
+--- a/miles_plugins/models/deepseek_v4/ops/kernel/tilelang_sparse_mla_bwd.py
++++ b/miles_plugins/models/deepseek_v4/ops/kernel/tilelang_sparse_mla_bwd.py
+@@ -178,7 +178,7 @@
+ 
+                 # P = exp2(scores * sm_scale_log2e - LSE)
+                 for h_i, bi_i in T.Parallel(block_H, BS):
+-                    acc_p[h_i, bi_i] = T.exp2(
++                    acc_p[h_i, bi_i] = T.call_extern("float32", "exp2f", 
+                         acc_p[h_i, bi_i] * sm_scale_mul_reciprocal_log2 - Lse[by, s_i, bz * block_H + h_i]
+                     )
+ 
+@@ -237,7 +237,7 @@
+                 T.atomic_add(
+                     dAttnSink[bz * block_H + h_i],
+                     -Delta[by, s_i, bz * block_H + h_i]
+-                    * T.exp2(AttnSink[bz * block_H + h_i] * 1.44269504 - Lse[by, s_i, bz * block_H + h_i]),
++                    * T.call_extern("float32", "exp2f", AttnSink[bz * block_H + h_i] * 1.44269504 - Lse[by, s_i, bz * block_H + h_i]),
+                 )
+ 
+     return sparse_mqa_bwd_kernel
+--- a/miles_plugins/models/deepseek_v41/deepseek_v41.py
++++ b/miles_plugins/models/deepseek_v41/deepseek_v41.py
+@@ -37,8 +37,8 @@
+ from miles_plugins.models.deepseek_v41.engram import DeepSeekV41Engram
+ from miles_plugins.models.deepseek_v41.ops.compressor import DeepSeekV41Compressor
+ from miles_plugins.models.deepseek_v41.ops.indexer import DeepSeekV41Indexer
+-from miles_plugins.models.deepseek_v41.ops.kvnorm import compressed_kv_stored, kv_norm_rope_fp8
+-from miles_plugins.models.deepseek_v41.ops.quant import fake_quant_compressed_kv
++from miles_plugins.models.deepseek_v41.ops.kvnorm import compressed_kv_stored, kv_norm_rope
++from miles_plugins.models.deepseek_v41.ops.quant import fake_quant_compressed_kv, fake_quant_fp8
+ from miles_plugins.models.deepseek_v41.ops.rope import apply_rotary_emb
+ 
+ V41_CONFIG_FIELDS = (
+@@ -499,7 +499,7 @@
+         q = self.linear_q_up_proj(qr)[0].unflatten(-1, (self.n_local_heads, self.head_dim)).clone()
+         apply_rotary_emb(q[..., -rd:], freqs_cis)
+ 
+-        kv = kv_norm_rope_fp8(self.linear_kv_proj(x)[0], self.kv_layernorm.weight, self.eps, freqs_cis, rd)
++        kv = kv_norm_rope(self.linear_kv_proj(x)[0], self.kv_layernorm.weight, self.eps, freqs_cis, rd)
+ 
+         q_positions = get_q_positions_for_cp(seqlen, cp_size=cp, cp_group=self.cp_group, device=x.device)
+         topk_idxs = get_window_topk_idxs_cp(q_positions, window_size=self.window_size, cp_size=cp, bsz=bsz)
+@@ -521,8 +521,6 @@
+                     rt.index_k[self.layer_id] = index_k
+                 latent = latent.clone(memory_format=torch.contiguous_format)
+                 apply_rotary_emb(latent[..., -rd:], freqs_compress)
+-                latent = fake_quant_compressed_kv(latent)
+-                latent = compressed_kv_stored(latent, rd)
+                 if cp > 1:
+                     latent = all_gather_cp(latent, dim=1, cp_group=self.cp_group)
+                 rt.latent[self.layer_id] = latent
+@@ -545,7 +543,7 @@
+         o = sparse_attn_tilelang(q, kv, self.core_attention.attn_sink, topk_idxs, self.softmax_scale)
+         apply_rotary_emb(o[..., -rd:], freqs_cis, inverse=True)
+ 
+-        o = o.view(bsz, seqlen, self.n_local_groups, -1)
++        o = fake_quant_fp8(o.view(bsz, seqlen, self.n_local_groups, -1))
+         wo_a = self.linear_o_group_proj.view(self.n_local_groups, self.o_lora_rank, -1)
+         o = torch.einsum("bsgd,grd->bsgr", o, wo_a)
+         out, _ = self.linear_proj(o.flatten(2))
+--- a/miles_plugins/models/deepseek_v41/ops/indexer.py
++++ b/miles_plugins/models/deepseek_v41/ops/indexer.py
+@@ -85,7 +85,7 @@
+     def index_keys(self, latent: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
+         k = self.k_norm(F.linear(latent, self.linear_wk.weight)).clone()
+         apply_rotary_emb(k[..., -self.rope_head_dim :], freqs_cis)
+-        return fake_quant_fp4(k)
++        return k
+ 
+     @torch.no_grad()
+     def forward(
+@@ -103,7 +103,6 @@
+         q, _ = self.linear_wq_b(qr)
+         q = q.view(bsz, seqlen, self.index_n_heads, self.index_head_dim).clone()
+         apply_rotary_emb(q[..., -rd:], freqs_cis)
+-        q = fake_quant_fp4(q)
+         weights, _ = self.linear_weights_proj(x)
+         weights = weights * (self.softmax_scale * self.index_n_heads**-0.5)
+ 
+--- a/miles_plugins/optimizers/nvme_stream.py
++++ b/miles_plugins/optimizers/nvme_stream.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ """NVMe streaming of Megatron's DistributedOptimizer state.
+ 
+ The fp32 main params and Adam moments live in per-bucket files on node-local NVMe
+@@ -399,12 +400,18 @@
+     def step(self) -> bool:
+         started = time.monotonic()
+         read = written = 0
++        _rd=_wr=0
+         for bucket in self.buckets:
++            _a=time.monotonic_ns()
+             read += bucket.fetch()
++            _rd+=time.monotonic_ns()-_a
+             self._sync_lr_wd(bucket.adam, bucket.group_indices)
+             bucket.adam.step()
+             self._copy_main_to_model_params(bucket.entries)
++            _a=time.monotonic_ns()
+             written += bucket.flush()
++            _wr+=time.monotonic_ns()-_a
++        _audit.event("nvme",read=read,written=written,read_ns=_rd,write_ns=_wr)
+         if self._fp32_adam is not None:
+             self._sync_lr_wd(self._fp32_adam, self._fp32_group_indices)
+             self._fp32_adam.step()
+--- a/train.py
++++ b/train.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ import asyncio
+ import logging
+ import os
+@@ -25,7 +26,9 @@
+     assert not args.fully_async, "--fully-async requires the async driver: run train_async.py"
+     configure_logger(args, source=MainProcessIdentity())
+     maybe_start_periodic_pyspy_dump()
++    _audit.event("placement_start")
+     _worker_manager = launch_worker_manager(args)
++    _audit.event("placement_done")
+     object_store.init_instance(args, contribute_segment=False)
+     init_tracking(args)
+ 
+@@ -57,6 +60,7 @@
+     maybe_start_mini_ft_controller(args)
+ 
+     # always update weight first so that sglang has the loaded weights from training.
++    _audit.event("initial_sync")
+     await update_weights(actor_model, rollout_executor)
+ 
+     if args.check_weight_update_equal:
+@@ -69,6 +73,7 @@
+ 
+     if args.offload_rollout:
+         await inference_controller.onload_kv()
++    _audit.event("ready",args.start_rollout_id)
+ 
+     # special case for eval-only
+     if args.num_rollout == 0 and args.eval_interval is not None:
+@@ -106,8 +111,10 @@
+             await inference_controller.prepare_eval()
+             await rollout_executor.eval.remote(rollout_id)
+ 
++        _audit.event("generation_start",rollout_id)
+         await inference_controller.prepare_rollout(rollout_id)
+         rollout_data_pack = await rollout_executor.get.remote(rollout_id)
++        _audit.event("generation_done",rollout_id)
+ 
+         if args.offload_rollout:
+             if args.colocate_memory_peak_device == "gpu":
+@@ -131,7 +138,9 @@
+                 if args.offload_train:
+                     await actor_model.offload()
+         else:
++            _audit.event("train_start",rollout_id)
+             await actor_model.train(rollout_id, rollout_data_pack)
++        _audit.event("train_done",rollout_id)
+         remove_rollout_data_refs(args, rollout_data_pack)
+ 
+         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
+@@ -150,9 +159,12 @@
+             await offload_train()
+             if args.offload_rollout:
+                 await inference_controller.onload_weights()
++        _audit.event("sync_start",rollout_id)
+         await update_weights(actor_model, rollout_executor, rollout_id=rollout_id)
++        _audit.event("sync_done",rollout_id)
+         if args.offload_rollout:
+             await inference_controller.onload_kv()
++        _audit.event('ready',rollout_id+1)
+ 
+         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
+             await inference_controller.prepare_eval()
+@@ -172,6 +184,7 @@
+     await rollout_executor.dispose.remote()
+     await inference_controller.dispose()
+     await actor_model.dispose()
++    _audit.event("disposed")
+     if critic_model is not None:
+         await critic_model.dispose()
+ 

@@ -608,6 +608,11 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """Restore a live private pool to its initial contents on rollout reset."""
         self.reset_cache_after_capture()
 
+    def holds_kv_pools(self) -> bool:
+        """Whether this builder holds pools it allocated itself, outside the
+        runner's paged buffer, that `release_kv_pools` frees."""
+        return self.has_private_kv_pools
+
     def release_kv_pools(self) -> None:
         """Drop the backing of every pool this builder holds, keeping the
         declarations. A rollout sleep frees the runner's paged buffer, and a

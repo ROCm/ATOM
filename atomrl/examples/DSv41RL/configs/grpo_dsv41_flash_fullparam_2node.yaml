@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# DeepSeek-V4.1-Flash full-parameter GRPO on two MI355X nodes (16 GPUs), the algorithm and workload of
+# Miles' DSv4.1 page (full parameters): DAPO-Math, 16 prompts x 8 responses,
+# 2K responses with thinking, temperature 0.8, lr 1e-6 constant, clip 0.2 / 0.28, no KL, BF16 rollout,
+# routing replayed from the rollout (R3). run_dsv41.sh fills in the model, data and NVMe paths.
+#
+# Measured (80 steps, validation set of 256 problems x 4 samples at steps 0 / 40 / 80):
+#   this config                                  161.0 s a step (median), validation 0.496 / 0.663 / 0.771
+#   + algorithm.skip_zero_advantage=true          ~153 s a step, validation 0.492 / 0.674 / 0.764
+# A 10-step check of each on another pair of nodes: 167.5 s and 152.9 s (steps 3-10).
+#
+# What a node needs besides its 8 GPUs:
+#   * Host memory: ~2.3 TB in use (measured during a sync; the nodes have 2.9 TB): 1.09 TB pinned for
+#     the routed experts' fp32 master (33.97B parameters a GPU, 4 bytes each), 0.61 TB for the
+#     trainer's BF16 parameters parked during the rollout, the rest the processes.
+#   * Local NVMe at OPTSTATE_DIR: ~1.09 TB a node for the routed experts' BF16 moments, all read and
+#     written once a step (135.9 GB each way a GPU). Not a network file system.
+#   * ATOM_NATIVE_GROUP32_BF16=1 (the examples.yaml entries set it; set it yourself to run
+#     run_dsv41.sh alone) and what run_dsv41.sh sets: GPU_MAX_HW_QUEUES=4, no prefill token graphs
+#     (ATOM_TOKEN_GRAPH_SIZES=), ATOM_UTILITY_TIMEOUT_S=900; and the patched Megatron-Core.
+#
+#   * Training: Megatron-Native PP2 x EP8, full recompute, everything trained but the indexers and the
+#     router's gate and expert bias, fp32 gradients. The routed experts step from streamed state
+#     (master in host memory, moments on NVMe); the trainer's parameters are parked in host memory
+#     during the rollout. BF16 GEMMs, the sparse-attention and hyper-connection kernels and the fused
+#     MoE permute in the forward and backward; the allocator cache is emptied between passes.
+#   * Rollout: two TP8 ATOM replicas with expert parallelism in the trainer's EP layout, serving the
+#     release with its FP4 experts dequantized to BF16 (tools/convert_bf16_experts.py) and its FP8
+#     dense linears dequantized at load. CUDA graphs for decode; ATOM returns each token's experts,
+#     which the trainer replays in its log-prob and update forwards.
+#   * Sync: every trained tensor, zero-copy (`ipc_tensors`): each GPU hands ATOM handles of its own
+#     parameters for the 20 layers it trains, and the other stage's 20 layers arrive bucket by bucket.
+#     ATOM allocates its weights during the sync and keeps its KV pools across sleeps; before waking
+#     them it waits until the trainer's freed memory has settled.
+
+cluster:
+  num_nodes: 2
+  gpus_per_node: 8
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    actor:
+      num_workers: 16
+      dispatch_mode: dp_compute_proto
+      process_on_nodes: [8, 8]
+
+policy:
+  model_name: "DeepSeek-V4.1-Flash-bf16experts"   # run_dsv41.sh: $MODEL_PATH
+  training_backend: megatron_native
+  generation_backend: atom
+  max_total_sequence_length: 3072
+  max_response_length: 2048
+  train_global_batch_size: 128          # 16 prompts x 8 generations, one optimizer step
+  gen_batch_size: 16
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 3072
+  learning_rate: 1.0e-6
+  lr_warmup_steps: 0
+  weight_decay: 0.1
+  max_grad_norm: 1.0
+  adam_beta1: 0.9
+  adam_beta2: 0.98
+  lr_decay_style: constant
+  training:
+    optimizer_dtype: bf16
+    megatron_cfg:
+      release_grads_between_updates: true  # the colocated rollout wakes into them
+      use_distributed_optimizer: true
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 2
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      deterministic_mode: true
+      recompute_granularity: full
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      moe_aux_loss_coeff: 0.0
+      log_probs_chunk_size: 1024
+      enable_dynamic_batch: false
+      dsv41_train_routed_experts: true
+      dsv41_sync_routed_experts: true
+      moe_router_freeze_gate: true
+      offload_params_during_rollout: true
+      dsv41_bf16_gemm: true
+      dsv41_sparse_attention_kernel: true
+      dsv41_mhc_kernel: true
+      moe_permute_fusion: true
+      empty_cache_between_passes: true
+      expert_optimizer_stream:
+        dir: optstate                   # run_dsv41.sh: $OPTSTATE_DIR, local NVMe
+        master: host
+        moments: disk
+        moment_dtype: bf16
+        check: true
+      dsv41_quant_points:
+        window_kv_fp8: false
+        compressed_kv_fp4: false
+        indexer_fp4: false
+        attn_out_fp8: true
+        linear_act_fp8: false
+    fsdp_cfg:
+      param_offload: false
+      optimizer_offload: false
+  generation:
+    chat_template_kwargs:
+      thinking_mode: thinking
+    atom_cfg:
+      transport: ray_http
+      tensor_parallel_size: 8
+      expert_parallel_size: 8
+      kv_cache_dtype: bf16
+      gpu_memory_utilization: 0.556
+      sleep_keeps_weights: false
+      enable_prefix_caching: false
+      online_quant_config: {}
+      engine_kwargs:
+        index_cache_dtype: fp8
+        enable_decoder_swa_bounded_replay: false
+        sleep_keeps_memory_resident: false
+        sleep_keeps_kv_cache: true
+        allocate_weights_on_sync: true
+        sleep_keep_params: ["attn.indexer.", "ffn.gate.", "vision.", "aligner.", "image_"]  # never synced
+        kv_cache_block_size: 16
+        compilation_config:
+          level: 0
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      gpu_memory_utilization: 0.40
+      max_model_len: 3072
+      dtype: bfloat16
+      enforce_eager: false
+      enable_chunked_prefill: true
+      max_num_batched_tokens: 8192
+      max_num_seqs: 64
+      quantization: ""
+      calculate_log_probs: true
+      enable_sleep_mode: true
+      update_weights_bucket_megabytes: 512
+      temperature: 0.8
+      top_p: 1.0
+      top_k: -1
+
+weight_sync:
+  backend: ipc_tensors
+  bucket_size_mb: 1024     # the other stage's layers, a bucket a round
+  settle_before_kv_wake_s: 30
+
+moe:
+  r3:
+    enabled: true
+    replay_mode: hard_assignment
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  loss_agg_mode: seq-mean-token-mean
+  clip_ratio_high: 0.28
+  skip_zero_advantage: false
+  grpo:
+    num_generations: 8
+    kl_coeff: 0.0
+    clip_ratio: 0.2
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: ""
+
+reward:
+  dataset: "data/dsv41rl/dapo17k_train.parquet"   # run_dsv41.sh: $TRAIN_FILE
+  shuffle: true
+  shuffle_seed: 10086
+
+# The validation set: 256 DAPO-Math problems kept out of the training stream, 4 samples each with the
+# training's sampling, at step 0 and every 40 steps (prepare_data.py).
+val_dataset: "data/dsv41rl/dapo17k_heldout256.parquet"   # run_dsv41.sh: $VAL_FILE
+val_steps: 40
+val_before_train: true
+val_batch_size: 0
+eval:
+  enabled: false
+  num_samples: 0
+  num_generations: 4
+  temperature: 0.8
+  top_p: 1.0
+
+checkpointing:
+  checkpoint_dir: ""
+  save_steps: 1000
+  save_total_limit: 0
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 80
+seed: 10086

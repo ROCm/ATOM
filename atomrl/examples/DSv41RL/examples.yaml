@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# DeepSeek-V4.1-Flash RL examples. `bash examples/run.sh list` shows them; run one from the
+# checkout's root with the checkout's ATOM mounted, since the rollout needs its DeepSeek-V4.1
+# changes:
+#
+#   bash atomrl/examples/run.sh dsv41-flash-fullparam-2node --site <site> --atom-src "$PWD"
+#
+# Under the data root (README.md says how each is made): models/DeepSeek-V4.1-Flash-bf16experts
+# (tools/convert_bf16_experts.py), megatron_dsv4/ (../DAPO/dsv41/megatron/build_megatron_dsv4.sh,
+# run on the host: it starts a container of its own), and the DAPO-Math split under data/dsv41rl/
+# (`prepare`: prepare_data.py).
+#
+# Full-parameter references are step-1 values on the DAPO-Math split, from three runs (two with
+# zero-advantage rows skipped) on two pairs of nodes; the tolerances cover their spread. Both smokes
+# pass through run.sh on two nodes, 144.9 s and 135.4 s a step (medians of steps 3-10).
+#
+# The LoRA examples (dsv41-flash-lora-*) run on one node from the release checkpoint
+# (models/DeepSeek-V4.1-Flash). Their smoke run is 7 steps and holds step 6 to the mean of three
+# runs: timing_s/step within 8% / 10%, the three runs' step 6 spanning 1% / 2.5% and steps 2-6
+# spanning 8% / 16%; mismatch/abs_diff within 5% (spread 0.5% / 2%); kl within 10x; k3_kl is
+# recorded, not judged, since a single step's k3 jumps 3-11x (0.0197 at the first example's step
+# 7, 0.0476 at the second's step 4, 0.0153 at the first's step 6) while its median stays put,
+# which leaves the train/rollout gap to mismatch/abs_diff. Their full run is 25 steps with
+# the 128-problem validation before step 1 and after step 25. Both smokes pass through
+# run.sh on one node, 208.9 / 208.5 s and 117.9 / 117.8 s a step (two runs each, means of steps
+# 2-6). Routed-expert LoRA in
+# ATOM needs aiter's FlyDSL MoE stage 1 to take pre_act_hook; for an aiter without it, ATOM
+# loads the copy in aiter_patch/ that ATOM_AITER_FLYDSL_MOE_KERNELS names.
+
+images:
+  dsv41:
+    ref: rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b
+    atomrl_mount: /opt/atomrl/ATOM/atomrl
+    atom_mount: /opt/atomrl/ATOM
+    env: {RL_ROOT: /opt/atomrl}
+
+defaults:
+  image: dsv41
+  command: bash {ex_dir}/run_dsv41.sh
+  prepare: >-
+    python3 {examples}/DAPO/tools/prepare_data.py --data-root {data_root} &&
+    python3 {ex_dir}/prepare_data.py --data-root {data_root}
+  status: unvalidated
+  env:
+    CONFIG: "{config}"
+
+examples:
+  - id: dsv41-flash-fullparam-2node
+    title: "DeepSeek-V4.1-Flash full-parameter GRPO, Miles' DSv4.1 recipe, 16 GPUs on two nodes, PP2 x EP8, colocated ATOM"
+    tier: t2
+    status: validated
+    nodes: 2
+    needs: [rdma]
+    # ATOM dequantizes the release's FP8 dense linears to BF16 at load: a BF16 rollout, as Miles'.
+    env: &fullparam_env {ATOM_NATIVE_GROUP32_BF16: "1"}
+    requires: &fullparam_requires
+      - models/DeepSeek-V4.1-Flash-bf16experts
+      - megatron_dsv4/megatron
+      - data/dsv41rl/dapo17k_train.parquet
+      - data/dsv41rl/dapo17k_heldout256.parquet
+    notes: >-
+      Each node needs ~2.3 TB of host memory (the routed experts' fp32 master, 1.09 TB, is pinned
+      there, and the trainer's parameters, 0.61 TB, are parked there during the rollout) and
+      ~1.1 TB of local NVMe at OPTSTATE_DIR for the experts' BF16 moments (set it in the site's
+      env and mounts; the default, <data_root>/optstate, is only right on local NVMe). 140.6 s a step
+      (median of steps 2-79 of an 80-step run); validation accuracy 0.492 -> 0.804 in 80 steps.
+    smoke:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 10
+      timeout_min: 90
+      stall_min: 30
+      env: {VAL_FILE: ""}
+      overrides: [val_before_train=false, val_steps=0]
+      checks:
+        last_step: true
+        metrics:
+          # 0.118, 0.126, 0.138
+          - {name: grad_norm, ref: 0.127, band: 2}
+          # 0.00161, 0.00163, 0.00167
+          - {name: mismatch/k3_kl, ref: 0.00164, rtol: 0.5}
+          # 0.319, 0.323, 0.326
+          - {name: entropy, ref: 0.323, rtol: 0.25}
+    full:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 80
+      timeout_min: 360
+      stall_min: 30
+
+  - id: dsv41-flash-fullparam-zeroadv-2node
+    title: "As dsv41-flash-fullparam-2node, rows without advantage left out of the log-prob and update passes"
+    tier: t2
+    status: validated
+    nodes: 2
+    needs: [rdma]
+    env: *fullparam_env
+    requires: *fullparam_requires
+    notes: >-
+      The same as dsv41-flash-fullparam-2node with algorithm.skip_zero_advantage=true: a GRPO
+      group whose responses all score the same has zero advantage, so with no KL term its rows
+      give no gradient and are not forwarded. ~74% of the rows at the start; 125.8 s a step
+      (median of steps 2-79 of an 80-step run); validation accuracy 0.494 -> 0.782 in 80 steps.
+    smoke:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 10
+      timeout_min: 90
+      stall_min: 30
+      env: {VAL_FILE: ""}
+      overrides: [val_before_train=false, val_steps=0, algorithm.skip_zero_advantage=true]
+      checks:
+        last_step: true
+        metrics:
+          # 0.104, 0.122 (the rows that train only)
+          - {name: grad_norm, ref: 0.113, band: 2}
+          # 0.00176, 0.00178
+          - {name: mismatch/k3_kl, ref: 0.00177, rtol: 0.5}
+          - {name: zero_adv/skipped_rows, info: true}
+          - {name: entropy, info: true}
+    full:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 80
+      timeout_min: 360
+      stall_min: 30
+      overrides: [algorithm.skip_zero_advantage=true]
+
+  - id: dsv41-flash-fullparam-milesd22-2node
+    title: "As dsv41-flash-fullparam-2node on Miles' public DSv4.1 convergence example: its problems, order and scorer, 81 steps"
+    tier: t2
+    status: unvalidated
+    nodes: 2
+    needs: [rdma]
+    env:
+      <<: *fullparam_env
+      TRAIN_FILE: "{data_root}/data/dsv41rl/miles_d22_train.parquet"
+      VAL_FILE: "{data_root}/data/dsv41rl/miles_d22_heldout.parquet"
+    requires:
+      - models/DeepSeek-V4.1-Flash-bf16experts
+      - megatron_dsv4/megatron
+      - data/dsv41rl/miles_d22_train.parquet
+      - data/dsv41rl/miles_d22_heldout.parquet
+    notes: >-
+      The full-parameter example with only the problems, their order and the scorer changed to those of
+      Miles' convergence example (Miles docs, DeepSeek-V4.1 Flash, section 5): Miles' dapo-math-17k prompts
+      in the order Miles' --rollout-shuffle gives them (seed 42), read in order (reward.shuffle=false), and
+      reward.scorer=miles_math (sympy and pylatexenc must be importable where the scorer runs). Make the two
+      parquets with tools/prepare_miles_d22.py from Miles' dapo-math-17k.jsonl and the DAPO-Math split
+      (`prepare`). The held-out set is AtomRL's 256 problems in Miles' wording less the 20 among Miles'
+      first 81 x 16. Two 81-step runs: training accuracy 0.538 -> 0.841 and 0.533 -> 0.813 (means of
+      steps 1-5 and 77-81), 140.3 / 142.6 s a step (medians); report/miles-mi355x.zh.md (section 3)
+      compares them with Miles.
+    smoke:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 10
+      timeout_min: 90
+      stall_min: 30
+      env: {VAL_FILE: ""}
+      overrides: [val_before_train=false, val_steps=0, reward.scorer=miles_math, reward.shuffle=false]
+      checks:
+        last_step: true
+    full:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 81
+      timeout_min: 420
+      stall_min: 30
+      overrides: [reward.scorer=miles_math, reward.shuffle=false]
+
+  # ---- LoRA, one node ----
+  - id: dsv41-flash-lora-routed-1node
+    aliases: ["L1"]
+    title: "DeepSeek-V4.1-Flash LoRA r32 on layers 20-39 incl. routed experts, verl #8403's DAPO, 8 GPUs, EP8 + two colocated ATOM TP4 replicas"
+    tier: t2
+    status: validated
+    requires: &lora_requires
+      - models/DeepSeek-V4.1-Flash
+      - megatron_dsv4/megatron
+      - data/dsv41rl/dapo17k_train.parquet
+      - data/dsv41rl/dapo17k_heldout128.parquet
+    env: &lora_env
+      MODEL_PATH: "{data_root}/models/DeepSeek-V4.1-Flash"
+      VAL_FILE: "{data_root}/data/dsv41rl/dapo17k_heldout128.parquet"
+      ATOM_AITER_FLYDSL_MOE_KERNELS: "{ex_dir}/aiter_patch/moe_kernels.py"
+    notes: >-
+      203.0 s a step (median of steps 2-24, median of three runs); validation accuracy
+      0.505 -> 0.676 in 25 steps (median of three runs).
+    smoke:
+      config: configs/dapo_dsv41_flash_lora_routed_1node.yaml
+      steps: 7
+      timeout_min: 90
+      stall_min: 40
+      checks:
+        step: 6
+        metrics:
+          # 208.6, 208.0, 206.4
+          - {name: timing_s/step, ref: 207.7, rtol: 0.08}
+          # 0.04475, 0.04454, 0.04465
+          - {name: mismatch/abs_diff, ref: 0.04465, rtol: 0.05}
+          # 0.00630, 0.00653, 0.00634
+          - {name: mismatch/k3_kl, ref: 0.00639, info: true}
+          # 0.00545, 0.00565, 0.00550
+          - {name: rollout_corr/kl, ref: 0.00553, band: 10}
+          - {name: actor/entropy, info: true}
+    full:
+      config: configs/dapo_dsv41_flash_lora_routed_1node.yaml
+      steps: 25
+      timeout_min: 240
+      stall_min: 60
+      overrides: &val25 [val_before_train=true, val_steps=25]
+      checks:
+        step: 25
+        metrics:
+          # 0.6904, 0.6758, 0.6729 (from 0.5000, 0.5205, 0.5049)
+          - {name: val-core/acc/mean@8, min: 0.62}
+          - {name: timing_s/step, info: true}
+
+  - id: dsv41-flash-lora-routed-zeroadv-1node
+    aliases: ["L2"]
+    title: "As dsv41-flash-lora-routed-1node, rows without advantage left out of the log-prob and update passes"
+    tier: t2
+    status: validated
+    requires: *lora_requires
+    env: *lora_env
+    notes: >-
+      algorithm.skip_zero_advantage=true; rollout_corr and k3 then cover the trained rows only.
+      118.6 s a step (median of steps 2-24, median of three runs); validation accuracy
+      0.506 -> 0.679 in 25 steps (median of three runs).
+    smoke:
+      config: configs/dapo_dsv41_flash_lora_routed_zeroadv_1node.yaml
+      steps: 7
+      timeout_min: 90
+      stall_min: 40
+      checks:
+        step: 6
+        metrics:
+          # 111.0, 108.3, 110.9
+          - {name: timing_s/step, ref: 110.1, rtol: 0.10}
+          # 0.0395, 0.03976, 0.0404
+          - {name: mismatch/abs_diff, ref: 0.03989, rtol: 0.05}
+          # 0.00525, 0.00538, 0.00608
+          - {name: mismatch/k3_kl, ref: 0.00557, info: true}
+          # 0.00484, 0.00487, 0.00472
+          - {name: rollout_corr/kl, ref: 0.00481, band: 10}
+          - {name: zero_adv/skipped_rows, info: true}
+          - {name: actor/entropy, info: true}
+    full:
+      config: configs/dapo_dsv41_flash_lora_routed_zeroadv_1node.yaml
+      steps: 25
+      timeout_min: 240
+      stall_min: 60
+      overrides: *val25
+      checks:
+        step: 25
+        metrics:
+          # 0.6787, 0.6836, 0.6670 (from 0.5254, 0.5059, 0.5049)
+          - {name: val-core/acc/mean@8, min: 0.62}
+          - {name: timing_s/step, info: true}

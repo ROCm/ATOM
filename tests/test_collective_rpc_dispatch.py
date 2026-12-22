@@ -273,12 +273,17 @@ _DIRECT_UPDATES = [
         "update_weights_ipc",
         {"ipc_handle": "h", "bucket_meta": {"w": 1}, "is_last": False},
     ),
+    ("update_weights_ipc_tensors", {"handles": {"g": [("w", "h")]}, "is_last": False}),
     ("receive_weights_rdma", {"group_name": "g", "version": 3}),
 ]
 _DIRECT_UPDATE_CALLS = {
     "update_weights": ("update_weights", (["t"], False)),
     "update_weights_shm": ("update_weights_from_shm", ("s", {"w": 1}, True)),
     "update_weights_ipc": ("update_weights_from_ipc", ("h", {"w": 1}, False, None)),
+    "update_weights_ipc_tensors": (
+        "update_weights_from_ipc_tensors",
+        ({"g": [("w", "h")]}, False),
+    ),
     "receive_weights_rdma": ("receive_weights_rdma", ("g", 3)),
 }
 
@@ -307,6 +312,7 @@ def test_a_direct_update_runs_on_every_rank(cmd, args):
         ("update_weights", False),
         ("update_weights_shm", True),
         ("update_weights_ipc", True),
+        ("update_weights_ipc_tensors", True),
         ("receive_weights_rdma", False),
     ],
 )

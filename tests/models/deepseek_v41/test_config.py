@@ -66,7 +66,7 @@ def test_the_published_quantization_blocks_are_accepted(raw_config):
         ("weight_block_size", [128, 128], "weight_block_size must be"),
         ("scale_fmt", "e8m0", "native scales must be ue8m0"),
         ("activation_scheme", "static", "dynamic FP8 activations"),
-        ("expert_dtype", "fp8", "routed experts must use native fp4"),
+        ("expert_dtype", "fp8", "routed experts must be native fp4 or bf16"),
     ],
 )
 def test_every_unsupported_quantization_field_is_refused(
@@ -95,6 +95,19 @@ def test_fp4ptpc_reads_as_native_outside_its_converted_linears(raw_config):
     assert native.fp4ptpc is False and ptpc.fp4ptpc is True
     assert native.quantization_config == raw_config["quantization_config"]
     assert quantization_format(ptpc.quantization_config) == "native"
+
+
+def test_bf16_routed_experts_reach_the_text_config(raw_config):
+    """The native checkpoint with BF16 routed experts, as a full-parameter
+    trainer holds them; the text config carries the expert dtype that V4's
+    routed-expert detection reads first."""
+    bf16 = {**raw_config["quantization_config"], "expert_dtype": "bf16"}
+    assert quantization_format(bf16) == "native"
+    assert normalize_hf_config(raw_config).expert_dtype == "fp4"
+    config = normalize_hf_config({**raw_config, "quantization_config": bf16})
+    assert config.expert_dtype == "bf16" and config.fp4ptpc is False
+    with pytest.raises(ValueError, match="FP4PTPC keeps the native fp4"):
+        quantization_format({**FP4PTPC_QUANTIZATION, "expert_dtype": "bf16"})
 
 
 def test_topology_resolves_four_physical_owners(raw_config):

@@ -1,0 +1,13 @@
+base tunebase1:m20261218161906 step=302.99 generation=71.62 old=16.02 fb=42.59 adam=95.23 train_rest=14.98 other=27.45 sync=35.09
+base tunebase2:m20261218165132 step=307.11 generation=71.47 old=15.71 fb=42.55 adam=100.75 train_rest=12.44 other=28.38 sync=35.81
+cand tunewb4a:m20261218154745 step=296.38 generation=71.72 old=15.22 fb=42.15 adam=97.35 train_rest=12.23 other=27.96 sync=29.74
+cand tunewb4b:m20261218172458 step=291.76 generation=71.52 old=15.47 fb=42.72 adam=96.14 train_rest=9.72 other=27.71 sync=28.47
+| segment | base mean (SD, n) | cand mean (SD, n) | cand - base | F1 |
+| step | 305.05 (2.91, 2) | 294.07 (3.26, 2) | -10.98 | 183.5 |
+| generation | 71.54 (0.11, 2) | 71.62 (0.14, 2) | +0.08 | 35.4 |
+| old | 15.87 (0.22, 2) | 15.35 (0.18, 2) | -0.52 | 38.7 |
+| fb | 42.57 (0.03, 2) | 42.44 (0.40, 2) | -0.13 | 25.2 |
+| adam | 97.99 (3.90, 2) | 96.75 (0.86, 2) | -1.24 | 47.5 |
+| train_rest | 13.71 (1.80, 2) | 10.98 (1.77, 2) | -2.73 | 0.0 |
+| other | 27.91 (0.66, 2) | 27.83 (0.17, 2) | -0.08 | 0.5 |
+| sync | 35.45 (0.51, 2) | 29.10 (0.89, 2) | -6.35 | 36.3 |

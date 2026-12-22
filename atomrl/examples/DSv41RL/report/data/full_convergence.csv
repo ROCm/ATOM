@@ -1,0 +1,23 @@
+run,label,metric,step_or_window,value,source
+f-fp80-plain,MI355X full-parameter,val_acc,0,0.4922,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,val_acc,40,0.6943,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,val_acc,80,0.8037,f-fp80-plain
+f-fp80-zeroadv2,MI355X full-parameter + train only rows with gradient,val_acc,0,0.4941,f-fp80-zeroadv2
+f-fp80-zeroadv2,MI355X full-parameter + train only rows with gradient,val_acc,40,0.7090,f-fp80-zeroadv2
+f-fp80-zeroadv2,MI355X full-parameter + train only rows with gradient,val_acc,80,0.7822,f-fp80-zeroadv2
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,1-5,0.512,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,6-10,0.527,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,11-15,0.528,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,16-20,0.491,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,21-25,0.511,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,26-30,0.561,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,31-35,0.656,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,36-40,0.709,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,41-45,0.633,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,46-50,0.694,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,51-55,0.705,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,56-60,0.622,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,61-65,0.722,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,66-70,0.723,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,71-75,0.723,f-fp80-plain
+f-fp80-plain,MI355X full-parameter,train_reward_5step_mean,76-80,0.684,f-fp80-plain

@@ -3,7 +3,11 @@
 
 import contextlib
 import logging
+import re
+import threading
+import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 
 import torch
@@ -15,6 +19,8 @@ from atom.model_loader.weight_names import (
     shared_expert_slot_name,
 )
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
+from atom.model_ops.lora import AdapterActivity, ExpertLoRAFactor, LoRAFactor
+from atom.rollout.memory_manager import release_cudagraphs
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     REQUANTIZED_EXPERT_BUFFERS,
@@ -26,6 +32,9 @@ from atom.rollout.weight_bucket import bucket_entries, decode_bucket
 from atom.rollout.weight_sync_record import WeightSyncRecord
 
 logger = logging.getLogger("atom")
+
+# A dotted component that is a number, as a trainer numbers each expert.
+_NUMBERED = re.compile(r"\.(\d+)(?=\.)")
 
 # The fused buffers a routed-expert weight can land in, and the shard ids that
 # together make up one expert's slice of each. Re-establishing the layout works
@@ -94,6 +103,13 @@ def _one_update(method):
 def _synchronize(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+
+
+def _ipc_storage(handle) -> str:
+    """The storage a tensor's IPC handle maps: the 8th field of torch's
+    `reduce_tensor` args, or the handle itself where it carries no such field."""
+    args = handle[1] if isinstance(handle, tuple) and len(handle) > 1 else None
+    return repr(args[7] if isinstance(args, tuple) and len(args) > 7 else handle)
 
 
 def _unwrap_once(module) -> torch.nn.Module | None:
@@ -282,8 +298,77 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     tgt_suffix,
                 ):
                     found.append(shard_id)
+            # A shard the mapping names but this parameter does not hold (a
+            # ratio-1 V4.1 compressor ships no gate) is no part of it whole.
+            sizes = getattr(param_to_module[atom_name][0], "output_sizes", None)
+            if sizes is not None:
+                found = [s for s in found if not isinstance(s, int) or s < len(sizes)]
             shards = self._cached_packed_shards[atom_name] = tuple(found)
         return shards
+
+    def _refuse_unscaled_fp8(
+        self, name: str, tensor: torch.Tensor, param_to_module: dict
+    ) -> None:
+        """Refuse an FP8 tensor for a wider parameter: written, it would be
+        cast without its scale (a checkpoint's FP8 dense weight into the BF16
+        one ATOM_NATIVE_GROUP32_BF16 loads)."""
+        if not tensor.is_floating_point() or tensor.element_size() != 1:
+            return
+        entry = param_to_module.get(name)
+        if entry is None:
+            resolved = self._resolve_packed_name(name, param_to_module)
+            entry = None if resolved is None else param_to_module[resolved[0]]
+        if entry is not None and entry[2].element_size() > 1:
+            raise ValueError(
+                f"{name} arrived as {tensor.dtype} for a {entry[2].dtype} "
+                f"parameter, which would take it without its scale; send it "
+                f"unquantised"
+            )
+
+    def _param_name(self, name: str, param_to_module: dict) -> str:
+        """*name*, or the parameter the model's own load renames it to
+        (``weights_mapper``, as DeepSeek-V4.1's ``.gate.bias``) where it names
+        none as sent."""
+        if name in param_to_module:
+            return name
+        mapper = getattr(self._sync_target_model(), "weights_mapper", None)
+        mapped = mapper._map_name(name) if mapper is not None else None
+        return mapped if mapped in param_to_module else name
+
+    def _names_an_adapter(self, name: str, param_to_module: dict) -> bool:
+        """Whether *name* resolves to an adapter factor, directly or as one
+        shard of a factor a packed projection's checkpoint parts share."""
+        entry = param_to_module.get(name)
+        if entry is None and self._resolve_expert_adapter(name, param_to_module):
+            return True
+        if entry is None:
+            resolved = self._resolve_packed_name(name, param_to_module)
+            entry = None if resolved is None else param_to_module[resolved[0]]
+        return entry is not None and isinstance(entry[0], LoRAFactor)
+
+    @staticmethod
+    def _resolve_expert_adapter(
+        name: str, param_to_module: dict
+    ) -> tuple[str, int] | None:
+        """(parameter name, expert id) of one expert's adapter factor, which a
+        trainer names ``<experts>.<e>.<factor>.weight`` and ATOM stacks as
+        ``<experts>.<factor>.weight`` (`ExpertLoRAFactor`); None otherwise."""
+        for index in _NUMBERED.finditer(name):
+            stacked = name[: index.start()] + name[index.end() :]
+            entry = param_to_module.get(stacked)
+            if entry is not None and isinstance(entry[0], ExpertLoRAFactor):
+                return stacked, int(index.group(1))
+        return None
+
+    def _apply_expert_adapter(self, name: str, tensor, param_to_module: dict) -> str:
+        resolved = self._resolve_expert_adapter(name, param_to_module)
+        if resolved is None:
+            return "skipped"
+        stacked, expert = resolved
+        module, param_name, param = param_to_module[stacked]
+        self._synced_by_module(module, param_name, tensor, expert)
+        self._sync.credit_part(param, expert, module.held)
+        return "updated"
 
     def _names_a_shard_of_itself(self, name: str, param_to_module: dict) -> bool:
         resolved = self._resolve_packed_name(name, param_to_module)
@@ -414,8 +499,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     ) -> str:
         """A name that is not a parameter of the model as ATOM built it.
 
-        Either one expert of a fused MoE, or one shard of a packed module.
+        Either one expert of a fused MoE, one expert's adapter factor, or one
+        shard of a packed module.
         """
+        result = self._apply_expert_adapter(name, tensor, param_to_module)
+        if result != "skipped":
+            return result
         name = self._fused_shared_expert_name(name, param_to_module) or name
         result = self._apply_expert_weight(name, tensor, param_to_module)
         if result == "skipped":
@@ -479,8 +568,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         time and nothing says so. On Qwen3-30B-A3B that is 96 tensors per
         replica per sync, 48 layers x 2.
 
-        Returns 'updated' or 'skipped'. Never 'updated' for a combination
-        this path does not implement: see _check_expert_sync_supported.
+        Returns 'updated', 'skipped', or 'elsewhere' for an expert another
+        expert-parallel rank holds. Never 'updated' for a combination this
+        path does not implement: see _check_expert_sync_supported.
         """
         fused = self._apply_fused_expert_weight(name, tensor, param_to_module)
         if fused != "skipped":
@@ -503,6 +593,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 continue
 
             self._check_expert_sync_supported(name, param_name)
+            slot = self._local_expert_slot(module, expert_id)
+            if slot is None:
+                return "elsewhere"
             if self._requantizes_sent(name, module, param_name, param, tensor):
                 self._load_into_param(
                     param,
@@ -523,9 +616,18 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             # The layout these buffers must end up in is re-established once
             # per sync -- see _finalize_expert_weight_sync.
             arrived = self._expert_relayout_pending.setdefault((module, param_name), {})
-            arrived.setdefault(expert_id, set()).add(shard_id)
+            arrived.setdefault(slot, set()).add(shard_id)
             return "updated"
         return "skipped"
+
+    @staticmethod
+    def _local_expert_slot(module: torch.nn.Module, expert_id: int) -> int | None:
+        """The slot of *module*'s expert buffers that global *expert_id* loads
+        into, or None where another expert-parallel rank holds it."""
+        if getattr(module, "expert_map", None) is None:
+            return expert_id
+        slot = int(module._map_global_expert_id_to_local_expert_id(expert_id))
+        return None if slot < 0 else slot
 
     def _apply_fused_expert_weight(
         self,
@@ -569,6 +671,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"{self.label}: {name} resolves to the fused expert buffer "
                 f"{atom_name}, which needs a 3D (experts, out, in) tensor; got "
                 f"{tuple(tensor.shape)}."
+            )
+        if getattr(module, "expert_map", None) is not None:
+            raise NotImplementedError(
+                f"{self.label}: {name} covers every expert, but {atom_name} is "
+                f"expert-parallel and holds this rank's alone; send one tensor "
+                f"per expert, or this rank's buffer under its own name."
             )
         requantize = self._requantizes_sent(name, module, param_name, param, tensor)
         if requantize:
@@ -1190,20 +1298,37 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """
         sync = self._open_sync()
         param_to_module = self._get_param_to_module_mapping()
-        named_tensors = list(named_tensors)
+        named_tensors = [
+            (self._param_name(name, param_to_module), tensor)
+            for name, tensor in named_tensors
+        ]
+        self._allocate_weight_placeholders([name for name, _ in named_tensors])
         with _refused_if_it_raises(self.label):
-            for name, _ in named_tensors:
+            adapters_only = self._syncs_adapters_only()
+            for name, tensor in named_tensors:
                 if name not in param_to_module and name.endswith("weight_scale_inv"):
                     raise ValueError(
                         f"{name} is the scale of a prequantised weight, which "
                         f"this model has no parameter for; send the weights "
                         f"unquantised, and ATOM requantises them"
                     )
+                if adapters_only and not self._names_an_adapter(name, param_to_module):
+                    raise ValueError(
+                        f"{name} is no LoRA adapter of this model, which takes "
+                        f"its adapters alone in a sync: the base stays as loaded"
+                    )
+                expert = self._resolve_expert_adapter(name, param_to_module)
+                if expert is not None:
+                    why = param_to_module[expert[0]][0].refusal(expert[1], tensor.shape)
+                    if why is not None:
+                        raise ValueError(f"{name}: {why}")
+                self._refuse_unscaled_fp8(name, tensor, param_to_module)
                 sync.take(name)
 
         updated = 0
         skipped = 0
         ignored_scales = 0
+        elsewhere = 0
         unwritten: list[str] = []
 
         for name, tensor in named_tensors:
@@ -1215,6 +1340,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     updated += 1
                 elif result == "accumulated":
                     pass
+                elif result == "elsewhere":
+                    elsewhere += 1
                 elif result == "unwritten":
                     skipped += 1
                     unwritten.append(name)
@@ -1294,8 +1421,16 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             "updated": updated,
             "skipped": skipped,
             "ignored_scales": ignored_scales,
+            "elsewhere": elsewhere,
             "unwritten": unwritten,
         }
+
+    def _allocate_weight_placeholders(self, names=None) -> None:
+        """The memory manager's `allocate_weight_placeholders`, where the
+        updater is mixed into a runner that has one."""
+        allocate = getattr(self, "allocate_weight_placeholders", None)
+        if allocate is not None:
+            allocate(names)
 
     def _refuse_unwritten(self, counts: dict) -> None:
         """Fail an update that left a parameter it named stale.
@@ -1353,6 +1488,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         whole again.
         """
         sync = self._sync
+        # What no batch wrote is allocated too: the model's derived weights,
+        # and those a partial sync leaves for `require_full` to report.
+        self._allocate_weight_placeholders()
         self._relayout_rewritten_experts()
         if sync is not None:
             self._after_weight_update()
@@ -1397,23 +1535,56 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         _synchronize(self.device)
         for hook in hooks:
             hook()
+        self._recapture_if_a_path_changed(model)
+
+    def _recapture_if_a_path_changed(self, model) -> None:
+        """Recapture the graphs if this sync moved a module onto another path
+        (`AdapterActivity`): what a graph replays was chosen when it was
+        captured. Live graphs mean the weights and the KV pool are on the device,
+        so they are recaptured here; graphs a sleep released are recaptured at
+        the wake."""
+        if not any(
+            isinstance(m, AdapterActivity) and m.changed for m in model.modules()
+        ):
+            return
+        if getattr(self, "enforce_eager", True) or getattr(
+            self, "_graphs_released_for_sleep", False
+        ):
+            return
+        logger.info(f"{self.label}: recapturing CUDA graphs for the adapters' new path")
+        release_cudagraphs(self)
+        self.capture_cudagraph()
+        self._graphs_released_for_sleep = False
 
     def _params_a_full_sync_rewrites(self) -> dict[str, torch.nn.Parameter]:
         """The parameters the checkpoint wrote at load, the ones a trainer's
         checkpoint holds: one ATOM builds or derives itself is no trainer's to
         send. Every parameter if no checkpoint was read, as under a dummy load
-        or weights imported from another engine."""
+        or weights imported from another engine. A model that carries adapters
+        is synced through them alone, so its adapters."""
         model = self._sync_target_model()
+        if self._syncs_adapters_only():
+            return {
+                f"{prefix}.{name}": param
+                for prefix, module in model.named_modules()
+                if isinstance(module, LoRAFactor)
+                for name, param in module.named_parameters(recurse=False)
+            }
+        kept = getattr(self, "_weights_kept_whole", ())
         loaded = self._checkpoint_param_names
         if loaded is None:
-            return dict(model.named_parameters())
+            return {n: p for n, p in model.named_parameters() if id(p) not in kept}
         # By object: a tied parameter is loaded under either of its names.
         held = {
             id(param)
             for name, param in model.named_parameters(remove_duplicate=False)
             if name in loaded
         }
-        return {n: p for n, p in model.named_parameters() if id(p) in held}
+        return {
+            n: p
+            for n, p in model.named_parameters()
+            if id(p) in held and id(p) not in kept
+        }
 
     def _write_batch(
         self,
@@ -1426,7 +1597,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         prepare: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> int:
         """Write one batch of a sync, completing the sync if it is the last;
-        the number of parameters written. Every path ends here."""
+        the number of parameters written, counting the experts another
+        expert-parallel rank holds: every rank sent a batch accounts for all of
+        it alike. Every path ends here."""
         counts = self._apply_named_tensors(named_tensors, prepare)
         if complete:
             self._complete_sync(require_full, clear_kv_cache)
@@ -1435,9 +1608,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         logger.info(
             f"{self.label}: {path} weight update done - "
             f"updated={counts['updated']}, skipped={counts['skipped']}, "
-            f"ignored_scales={counts['ignored_scales']}, is_last={complete}"
+            f"ignored_scales={counts['ignored_scales']}, "
+            f"elsewhere={counts['elsewhere']}, is_last={complete}"
         )
-        return counts["updated"]
+        return counts["updated"] + counts["elsewhere"]
 
     @_one_update
     @_discard_sync_state_on_error
@@ -1534,6 +1708,111 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             )
         finally:
             shm.close()
+
+    @_one_update
+    @_discard_sync_state_on_error
+    def update_weights_from_ipc_tensors(
+        self, handles: dict, is_last: bool = True, require_full: bool = False
+    ) -> int:
+        """Write the sender's tensors on this rank's GPU straight from its
+        memory (`load_weights_via_ipc_tensors`).
+
+        ``handles``: ``{device_key: [(name, handle), ...]}``. Only this GPU's
+        are opened: nothing is staged, and no rank maps another GPU's memory
+        (on ROCm a handle opened from another GPU faults).
+
+        Returns:
+            Number of parameters updated in this round.
+        """
+        from atom.rollout.weight_sync import device_key, rebuild_ipc_handle
+
+        if getattr(self, "_ipc_round_stats", None) is None:
+            self.wait_for_ipc_closes()  # a new sync: the last one's handles first
+        start = time.perf_counter()
+        with _refused_if_it_raises(self.label):
+            own = handles.get(device_key(self.device), ()) if handles else ()
+            tensors = [
+                (name, rebuild_ipc_handle(handle, device_id=self.device.index))
+                for name, handle in own
+            ]
+        opened = time.perf_counter()
+        try:
+            return self._write_batch(
+                "IPC tensors", tensors, complete=is_last, require_full=require_full
+            )
+        finally:
+            written = time.perf_counter()
+            # The sender frees or moves these once the round returns.
+            if getattr(self.config, "close_ipc_handles_in_background", False):
+                torch.cuda.current_stream().synchronize()
+                self._close_in_background(tensors, is_last)
+            del tensors
+            if self.device.type == "cuda":
+                try:
+                    torch.cuda.ipc_collect()
+                except (AttributeError, RuntimeError) as e:
+                    logger.debug("torch.cuda.ipc_collect skipped: %s", e)
+            self._time_ipc_round(own, start, opened, written, is_last)
+
+    def _close_in_background(self, tensors: list, is_last: bool) -> None:
+        """Let a worker thread drop a round's IPC tensors, so that the last
+        reference to each storage -- which closes its handle -- goes there. The
+        round's copies are done (the caller synchronized), so nothing reads
+        them; the last round's job logs how long closing took."""
+        closer = getattr(self, "_ipc_closer", None)
+        if closer is None:
+            closer = self._ipc_closer = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="atom-ipc-close"
+            )
+            self._ipc_close_time = 0.0
+        submitted = time.perf_counter()
+
+        def close():
+            begin = time.perf_counter()
+            tensors.clear()
+            self._ipc_close_time += time.perf_counter() - begin
+            if is_last:
+                logger.info(
+                    f"{self.label}: IPC handles closed in the background: "
+                    f"{self._ipc_close_time:.2f}s, the last "
+                    f"{time.perf_counter() - submitted:.2f}s after the sync"
+                )
+                self._ipc_close_time = 0.0
+
+        closer.submit(close)
+
+    def wait_for_ipc_closes(self) -> None:
+        """Block until every handle a past round left to the worker is closed."""
+        closer = getattr(self, "_ipc_closer", None)
+        if closer is not None and not threading.current_thread().name.startswith(
+            "atom-ipc-close"
+        ):
+            closer.submit(lambda: None).result()
+
+    def _time_ipc_round(self, own, start, opened, written, is_last) -> None:
+        """Add a round's host time to the sync's, by phase -- opening the
+        handles, writing, closing them -- and log the sum with the last round,
+        whose writing is the sync's completion."""
+        closed = time.perf_counter()
+        stats = getattr(self, "_ipc_round_stats", None)
+        if stats is None:
+            stats = self._ipc_round_stats = dict.fromkeys(
+                ("rounds", "tensors", "storages", "open", "write", "close"), 0
+            )
+        stats["rounds"] += 1
+        stats["tensors"] += len(own)
+        stats["storages"] += len({_ipc_storage(handle) for _, handle in own})
+        stats["open"] += opened - start
+        stats["write"] += 0 if is_last else written - opened
+        stats["close"] += closed - written
+        if is_last:
+            logger.info(
+                f"{self.label}: IPC sync of {stats['tensors']} tensors from "
+                f"{stats['storages']} storages in {stats['rounds']} rounds: opening "
+                f"{stats['open']:.2f}s, writing {stats['write']:.2f}s, closing "
+                f"{stats['close']:.2f}s, completing {written - opened:.2f}s"
+            )
+            self._ipc_round_stats = None
 
     @_one_update
     @_discard_sync_state_on_error

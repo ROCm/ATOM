@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# A two-node site for the DSv41RL examples, after ../site.example.yaml (which explains every
+# key); pass it with --site. What the full-parameter examples need beyond a plain two-node site:
+#   * OPTSTATE_DIR: a directory on each node's local NVMe, ~1.1 TB free, at the same path on both
+#     and listed under `mounts`. The routed experts' BF16 moments are all read and written there
+#     once a step (135.9 GB each way a GPU); a network file system would not keep up.
+#   * Host memory: ~2.3 TB a node in use: the routed experts' fp32 master (1.09 TB, pinned) and
+#     the trainer's parameters parked during the rollout (0.61 TB).
+#     run.sh starts two-node containers with `--ulimit memlock=-1` already.
+#   * The RDMA NICs for NCCL between the nodes (the weight sync stays inside each node).
+
+data_root: /data/atomrl          # models/, data_cached/, megatron_dsv4/, logs/; same path on both
+docker: docker
+container: atomrl-dsv41
+mounts:
+  - /nvme/atomrl_optstate        # local NVMe on each node
+
+hosts:
+  - name: node0
+    address: local
+    ip: 10.0.0.1
+  - name: node1
+    address: node1
+    ip: 10.0.0.2
+
+exec: [ssh, -o, BatchMode=yes, "{host}", "bash -c {qcmd}"]
+
+# One entry per NIC the training traffic may use. Measured with eight AMD Pollara (ionic) NICs a
+# node: their verbs provider has to be visible inside the container, e.g. through the image's
+# `run_args` below.
+rdma:
+  interface: ens3
+  hca: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+  gid_index: 1
+  env:
+    NCCL_DMABUF_ENABLE: "1"
+    NCCL_NET_GDR_LEVEL: "3"
+
+env:
+  OPTSTATE_DIR: /nvme/atomrl_optstate
+
+images:
+  dsv41:
+    run_args:
+      - -v
+      - /opt/ionic/libionic-rdmav34.so:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro
+      - -v
+      - /opt/ionic/libionic.so.1:/usr/lib/x86_64-linux-gnu/libionic.so.1:ro
+      - -v
+      - /opt/ionic/ionic.driver:/etc/libibverbs.d/ionic.driver:ro

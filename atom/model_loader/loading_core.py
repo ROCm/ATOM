@@ -534,10 +534,17 @@ def _report_coverage(
     expected_param_names = {n for n in params_dict if kept is None or not kept(n)}
     unloaded = sorted(expected_param_names - loaded_param_names)
     # Filter known-OK skips: post-load-derived params (e.g. FusedMoE shuffle
-    # output buffers, weight_scale params merged from multiple checkpoint scales).
+    # output buffers, weight_scale params merged from multiple checkpoint scales)
+    # and LoRA adapters, which start at zero and are written by a weight sync.
     # Heuristic: anything ending in `_shuffled`, `_packed`, etc. Conservative
     # default = report everything else.
-    suppressed_suffixes = ("_shuffled", "_packed", "_meta_for_quant")
+    suppressed_suffixes = (
+        "_shuffled",
+        "_packed",
+        "_meta_for_quant",
+        ".lora_A.weight",
+        ".lora_B.weight",
+    )
     truly_unloaded = [
         n for n in unloaded if not any(n.endswith(s) for s in suppressed_suffixes)
     ]

@@ -62,6 +62,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from atom.model_ops.lora import add_grouped_lora, has_adapter
 from atom.model_ops.utils import atom_parameter
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.utils import envs, forward_context
@@ -124,6 +125,17 @@ class Indexer(nn.Module):
 
     def project_keys(self, latent, rope, positions):
         """The BF16 index key. Whatever the plane stores it as is the cache's."""
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            from kl_fixed_bf import fixed
+
+            key = fixed(
+                latent.reshape(-1, latent.size(-1)).contiguous(),
+                self.wk.weight,
+                torch.bfloat16,
+            )
+            return rope(self.k_norm(key.view(*latent.shape[:-1], -1)), positions)
         return rope(self.k_norm(self.wk(latent)), positions)
 
     def write_keys(self, latent, cache, step, rope):
@@ -188,7 +200,16 @@ class Indexer(nn.Module):
                 quantize_query_fp4(query[0], rope, positions, layout=units.layout),
                 weights,
             )
-        weights = self.weights_proj(hidden)[0]
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            from kl_fixed_bf import fixed
+
+            weights = fixed(
+                hidden[0].contiguous(), self.weights_proj.weight, torch.bfloat16
+            )
+        else:
+            weights = self.weights_proj(hidden)[0]
         return rope(query, positions)[0], weights
 
     def score(self, query, weights, cache, step):
@@ -439,6 +460,11 @@ class Attention(nn.Module):
         not ship those symbols leaves them unset. Either case stays on the
         unfused path. The loader calls this hook; the parent block does not.
         """
+        if has_adapter(self.wo_a):
+            # its adapter adds to the BF16 output the epilogue would quantize
+            self._fuse_woa_quant = False
+            _log_woa_quant_path(False, "wo_a carries a LoRA adapter")
+            return
         if batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported is None:
             self._fuse_woa_quant = False
             _log_woa_quant_path(False, "aiter has no fused epilogue")
@@ -488,6 +514,7 @@ class Attention(nn.Module):
                 rows, self.groups, self.o_rank, dtype=output.dtype, device=output.device
             )
             torch.bmm(x.transpose(0, 1), w.transpose(1, 2), out=y.transpose(0, 1))
+            add_grouped_lora(self.wo_a, y, x)
             return self.wo_b(y.view(*output.shape[:-2], -1))
         x_fp8, x_scale = inverse_rope_group_quant(
             output.reshape(rows, self.heads, self.head_dim),
@@ -507,19 +534,42 @@ class Attention(nn.Module):
         if self._fuse_woa_quant:
             # wo_a GEMM emits the (e4m3, e8m0) pair wo_b reads directly, so the
             # standalone quantize_fp8 between wo_a and wo_b is removed.
-            y8, y_scale = batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
-                x_fp8, wo_a_w, x_scale, wo_a_ws
-            )
+            import os
+
+            if os.environ.get("KL_EXACT") == "1":
+                from kl_canonical import fused
+
+                y8, y_scale = fused(
+                    batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant,
+                    x_fp8,
+                    wo_a_w,
+                    x_scale,
+                    wo_a_ws,
+                )
+            else:
+                y8, y_scale = batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
+                    x_fp8, wo_a_w, x_scale, wo_a_ws
+                )
             return self.wo_b(
                 y8.view(*leading_shape, -1),
                 x_scale=y_scale.view(*leading_shape, -1),
             )
-        y = batched_gemm_a8w8_mxscale_bpreshuffle(
+        import os
+
+        grouped_mm = batched_gemm_a8w8_mxscale_bpreshuffle
+        if os.getenv("KL_WOA_ROWS") == "128" and has_adapter(self.wo_a):
+            from atom.model_ops.kl_grouped import fixed_grouped
+
+            grouped_mm = fixed_grouped
+        y = grouped_mm(
             x_fp8,
             wo_a_w,
             x_scale,
             wo_a_ws,
             dtype=dtype,
+        )
+        add_grouped_lora(
+            self.wo_a, y.view(-1, self.groups, self.o_rank), x_fp8, x_scale
         )
         return self.wo_b(y.view(*leading_shape, -1))
 

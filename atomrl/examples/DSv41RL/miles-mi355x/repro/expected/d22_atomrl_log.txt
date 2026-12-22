@@ -1,0 +1,8 @@
+atomrl_r1_callbacks.txt: 81 steps
+  perf/time_per_step median steps 2-81: 140.339 s (steps 2-80: 140.283 s)
+  wall between callback lines, median steps 2-81: 141.0 s
+  validation accuracy: step 0 59.0%, step 40 71.9%, step 80 79.9%
+atomrl_r2_callbacks.txt: 81 steps
+  perf/time_per_step median steps 2-81: 142.575 s (steps 2-80: 142.468 s)
+  wall between callback lines, median steps 2-81: 143.0 s
+  validation accuracy: step 0 58.6%, step 40 70.8%, step 80 79.2%

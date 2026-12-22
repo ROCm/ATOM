@@ -312,6 +312,8 @@ class MegatronConfig:
     # Dynamic-batch packing: concat multiple sequences into one packed TE forward.
     enable_dynamic_batch: bool = False
     max_tokens_per_gpu: int = 0  # per-forward token budget (0 -> 21504)
+    # The log-prob forward's budget (0 -> max_tokens_per_gpu).
+    log_prob_max_tokens_per_gpu: int = 0
     # Main's native-Megatron initialization controls. Keep these available
     # without replacing the DSV4 engine's scheduling/offload controls below.
     dist_checkpoint_path: str | None = None
@@ -338,6 +340,77 @@ class MegatronConfig:
     num_layers_in_last_pipeline_stage: int | None = None
     # R3 routing replay (MoE only)
     moe_enable_routing_replay: bool = False
+    # DeepSeek-V4.1: the rollout's activation quantization points the training
+    # forward reproduces (``QuantPoints`` field -> bool); unset ones keep the
+    # release's.
+    dsv41_quant_points: dict | None = None
+    # DeepSeek-V4.1 LoRA (``models.deepseek_v41.lora.LoRASpec``): rank, alpha, targets, merge.
+    # Unset or rank 0: the non-expert parameters train in full.
+    dsv41_lora: dict | None = None
+    # DeepSeek-V4.1: add the sparse-attention kv gradient up in a fixed order (a sort-based
+    # index_put, 74% of the GPU time of a 2K-position update) rather than with atomics. Forwards
+    # and log-probs are deterministic either way; only that gradient's rounding varies run to run.
+    dsv41_deterministic_kv_grad: bool = False
+    # DeepSeek-V4.1: break ties in the expert routing's and the sparse attention's top-k to the
+    # lowest index (a stable sort). Some ROCm torch builds pick among equal scores differently from
+    # one call to the next, which leaves even the log-prob forward nondeterministic.
+    dsv41_stable_topk: bool = True
+    # DeepSeek-V4.1 with recompute_granularity full: also checkpoint each part of a layer inside
+    # its recompute (Engram, the attention half, the FFN half). Holds one part's activations at a
+    # time rather than the layer's (~98 GB a layer at 64K positions) for a third forward of each.
+    dsv41_recompute_parts: bool = True
+    # DeepSeek-V4.1: train the routed experts too (full-parameter RL). Their optimizer state
+    # (fp32 master and moments, ~272 GB a rank at EP8 x PP2) cannot stay on the GPU.
+    dsv41_train_routed_experts: bool = False
+    # With trained routed experts, the weight sync carries them. Off only to bring the training
+    # side up against a rollout engine that cannot take them yet (not a valid RL run).
+    dsv41_sync_routed_experts: bool = True
+    # Freeze the MoE router's gate weight (Megatron's TransformerConfig field; DeepSeek-V4.1
+    # bridge). Miles' full-parameter V4.1 recipe requires it.
+    moe_router_freeze_gate: bool = False
+    # Megatron-Native: step the expert-parallel parameters from optimizer state streamed off
+    # the GPU (``engine.training.disk_adam``; keys in ``disk_adam.options``). Unset: they go to
+    # Megatron's distributed optimizer with everything else.
+    expert_optimizer_stream: dict | None = None
+    # Colocated rollout: park the trainer's parameters in pinned host memory from each weight
+    # sync until the next log-prob pass (and from start-up until the first one), so the rollout
+    # engine wakes into their device memory. ~600 GB of host memory a node for V4.1 at EP8 x PP2.
+    offload_params_during_rollout: bool = False
+    # DeepSeek-V4.1: "atom" runs the sparse attention of the log-prob forward (no gradient: the
+    # old-policy log-probs) through ATOM's BF16 prefill kernel instead of this model's fp32 gather.
+    dsv41_logprob_attention: str = "reference"
+    # DeepSeek-V4.1: "atom" runs the log-prob forward's hyper-connection seams (the old-policy
+    # log-probs, no gradient) as ATOM's delayed-mHC kernel; the update keeps this model's.
+    dsv41_logprob_mhc: str = "reference"
+    # DeepSeek-V4.1: torch.compile the hyper-connection split (a 20-round Sinkhorn on [.., 4, 4],
+    # ~110 small kernels a call, twice a layer) in the training process.
+    dsv41_compile_hc: bool = False
+    # DeepSeek-V4.1: run the fp32 GEMMs whose operands are bf16 values (the compressor's
+    # projections, the output head) as bf16 GEMMs that accumulate and return fp32, ~6x faster
+    # with the same result up to summation order; their gradients take two bf16 GEMMs each.
+    dsv41_bf16_gemm: bool = False
+    # DeepSeek-V4.1: run the sparse attention (forward and backward) as fused Triton kernels,
+    # which round P to bf16 before P.V, instead of the fp32 gather (~5x faster, a third of its
+    # memory at an update chunk; ~2e-3 from it, as ATOM's prefill kernel is).
+    dsv41_sparse_attention_kernel: bool = False
+    # DeepSeek-V4.1: run the hyper-connections (mHC), forward and backward, as fused Triton kernels
+    # instead of ~100 small ops a sublayer (hc_pre bit for bit, the rest an fp32 rounding apart).
+    dsv41_mhc_kernel: bool = False
+    # DeepSeek-V4.1: replicas of the frozen routed experts on the EP ranks with the least load, to
+    # even out the experts' work: {"slots": replicas a rank, "counts": a JSON of each layer's tokens
+    # per expert (what ATOMRL_EXPERT_COUNTS writes), "min_imbalance": only the layers whose busiest
+    # rank carries at least this times the mean (default 1.0)}. Only with LoRA (frozen experts).
+    dsv41_expert_replicas: dict | None = None
+    # Return the allocator's cache to the device after the log-prob forward and before the
+    # optimizer step. With a colocated rollout that sleeps, what the passes leave cached is the
+    # room it wakes into: the log-prob pass's cache otherwise stacks under the update's, and the
+    # optimizer's first step places its states in the update's cached segments, which then stay
+    # held for good (13 GiB of a V4.1 rank's 160 at one sequence a microbatch).
+    empty_cache_between_passes: bool = False
+    # Microbatches of one update in each pipeline schedule (unset: all of them). The
+    # first stage holds the activations of up to PP microbatches at once; schedules of
+    # one microbatch keep it to one, at the cost of no overlap between microbatches.
+    microbatches_per_schedule: int | None = None
 
 
 # The MegatronConfig options only megatron_native implements. The actor worker
@@ -371,6 +444,17 @@ class AtomConfig:
     enable_prefix_caching: bool = False
     online_quant_config: dict | None = None
     engine_kwargs: dict[str, Any] = field(default_factory=dict)
+    # A sleep moves the weights to pinned host memory and back instead of
+    # discarding them (ATOMRL_ATOM_SLEEP_KEEPS_WEIGHTS for every replica). A
+    # model whose sync leaves weights out needs it to sleep at all: V4.1 does not
+    # sync its frozen routed experts, so it would wake from ATOM's own sleep
+    # without them.
+    sleep_keeps_weights: bool = False
+    # AtomRL's ModelRunner for every replica (model_runner_nocustomar): what
+    # DeepSeek-V4.1 needs from a colocated ATOM (its FP8 linears requantized on a
+    # sync, the weights kept through a sleep) and tokens scored at the sampling
+    # temperature. None: on for a DeepSeek-V4.1 checkpoint, ATOM's own otherwise.
+    atomrl_model_runner: bool | None = None
 
 
 @dataclass
@@ -480,6 +564,9 @@ class TrainingConfig:
 class GenerationConfig:
     atom_cfg: AtomConfig = field(default_factory=AtomConfig)
     vllm_cfg: VLLMConfig = field(default_factory=VLLMConfig)
+    # Passed to the chat template of prompts (training and validation),
+    # e.g. {reasoning_effort: low} for DeepSeek-V4.1, whose template defaults to high.
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -587,6 +674,8 @@ class DAPOConfig:
     clip_ratio_high: float = 0.28
     clip_ratio_c: float = 3.0
     dynamic_sampling: bool = True
+    # false: a group's advantages are its rewards less their mean (verl's norm_adv_by_std_in_grpo)
+    norm_adv_by_std: bool = True
     token_level_pg: bool = True
     overlong_reward_shaping: bool = True
     loss_mode: str = (
@@ -839,6 +928,20 @@ class AlgorithmConfig:
     use_kl_in_reward: bool = (
         False  # apply KL penalty to token rewards before advantages
     )
+    # Take pi_old from the update's own forward (its log-probs, detached) instead of a separate
+    # log-prob pass. With one optimizer step a batch (the Ray path's single update) pi_old is the
+    # policy being updated: the ratio is 1 and the gradient the same. The trainer refuses it where
+    # pi_old would differ from that policy or is read before the update.
+    old_log_prob_from_update: bool = False
+    # Leave out of the update the rows with no loss token of nonzero advantage (a GRPO group that
+    # is all right or all wrong): without a KL or entropy term they add exactly zero to the
+    # gradient, and the loss is still normalized over the whole batch. Their tokens still count in
+    # pg_clipfrac, and the train-rollout gap is taken against pi_old for them.
+    skip_zero_advantage: bool = False
+    # With skip_zero_advantage the Ray path's log-prob pass computes pi_old only for the rows that
+    # train, so the train-rollout gap (rollout_corr, k3) covers those rows. On, it still computes
+    # every row's, a forward-only pass over the rows without advantage, and the gap covers them all.
+    score_zero_advantage_rows: bool = False
     # Policy loss registry (verl/trainer/ppo/core_algos.py L50-85)
     loss_mode: str = ""  # "" = use algorithm default; or "vanilla", "gspo", etc.
     loss_agg_mode: str = (
@@ -986,8 +1089,8 @@ class QuantizationConfig:
 
 @dataclass
 class R3Config:
-    # Production R3 is vLLM + hard_assignment only. ``assert_supported_r3``
-    # fail-closes ATOM backends and replay_mode=distribution.
+    # Production R3 is hard_assignment from a vLLM or ATOM rollout. ``assert_supported_r3``
+    # fail-closes other backends and replay_mode=distribution.
     enabled: bool = False
     record_router_logits: bool = False
     replay_mode: str = "hard_assignment"
@@ -1028,7 +1131,9 @@ class RewardConfig:
     # The REWARD_REGISTRY scorer every trainer scores math rollouts with
     # (score_math_responses): "dapo" (math_reward.compute_score, string match on
     # the last Answer: line or \boxed{}, +-1) or "hf_math_verify" (NeMo-RL's
-    # symbolic Math-Verify check, 1 / 0) in ``num_workers`` spawned processes.
+    # symbolic Math-Verify check, 1 / 0) in ``num_workers`` spawned processes,
+    # or "miles_math" (Miles' --rm-type math: the last \boxed{} graded by
+    # grade_answer_verl, 1 / 0).
     scorer: str = "dapo"
     num_workers: int = 8
 
@@ -1068,6 +1173,40 @@ class EvalConfig:
     # moves with the training set and its metrics are not comparable across
     # runs. A slice listed here stays the same from run to run.
     extra_slices: list = field(default_factory=list)
+    # Response budgets to validate at as well, after the one training uses, each logged under
+    # ``val@<budget>/``: a policy trained under a tight budget may only have learned to stop sooner.
+    extra_max_tokens: list[int] = field(default_factory=list)
+
+
+@dataclass
+class TrainInferDumpConfig:
+    """Write, for the first ``steps`` steps of a Ray-controller run, every response token's log-prob
+    as the rollout engine sampled it and as the trainer scored it (twice, to see whether the trainer
+    repeats itself), plus ``greedy_repeats`` greedy generations of the same prompts, whose common
+    prefixes give the rollout engine's own run-to-run noise. Read by
+    ``python -m atomrl.utils.train_infer_diff <dir>``. Empty ``dir``: off."""
+
+    dir: str = ""
+    steps: int = 1
+    greedy_repeats: int = 2
+
+
+@dataclass
+class SpikeDumpConfig:
+    """Write a Ray-controller step's batch when the step spikes, to look at a step that no other run
+    with the same seed repeats: ``grad_norm`` past its threshold (the norm before clipping), or
+    ``k3`` past its (the larger of ``mismatch/k3_kl`` and ``rollout_corr/k3_kl``); 0 leaves that
+    metric out. In go the ``rows`` rows with the largest token gap between the trainer's pi_old and
+    the rollout's log-probs, each with its prompt and response tokens, prompt index (one-round
+    steps), ground truth, reward, advantage and its ``tokens`` largest gaps; ``max_dumps`` steps a
+    run at most. Empty ``dir``: off."""
+
+    dir: str = ""
+    grad_norm: float = 0.0
+    k3: float = 0.0
+    rows: int = 32
+    tokens: int = 32
+    max_dumps: int = 10
 
 
 @dataclass
@@ -1094,6 +1233,9 @@ class CheckpointConfig:
     save_steps: int = 50
     save_total_limit: int = 3
     resume: bool = True
+    # False saves the policy's weights alone, which cannot be resumed from: for a run whose
+    # optimizer state is too large to save (full-parameter Adam streamed to disk).
+    save_optimizer: bool = True
 
 
 @dataclass
@@ -1153,12 +1295,26 @@ class WeightSyncConfig:
 
     enabled: bool = True
     # auto preserves the legacy selection; production choices are
-    # shared_folder and rdma.
-    backend: str = "auto"  # auto | shared_folder | rdma
+    # shared_folder and rdma. ipc_tensors: colocated, each rollout rank maps the
+    # trainer's own tensors on its GPU (a family with ModelSpec.export_local_weights).
+    backend: str = "auto"  # auto | shared_folder | rdma | ipc_tensors
     shared_folder: str = "/volumes/oss1/atomrl_weight_sync"
     bucket_size_mb: int = 1024
     timeout_s: int = 600
     verify_full_load: bool = True
+    # A sleeping colocated rollout wakes its KV cache before the trainer parks its parameters
+    # (`offload_params_during_rollout`), when the card holds both: memory the driver has just
+    # been handed back is reclaimed at ~20 GB/s before it can be handed out again, and a KV wake
+    # into the parameters' memory waited on it (3-32 s for DeepSeek-V4.1's 72 GiB a card).
+    wake_kv_before_offload: bool = False
+    # Before the KV wake that follows parking the parameters, wait up to this many seconds for
+    # every card's free memory to stop rising. The driver goes on reclaiming what the actors have
+    # just handed back, and a colocated ATOM that allocates meanwhile is held in the driver: a
+    # graph recapture of DeepSeek-V4.1 on two nodes stalled past ATOM's 300 s there. 0: no wait.
+    settle_before_kv_wake_s: float = 0.0
+    # Colocated vLLM, DeepSeek-V4: send each rollout TP rank only its slice of
+    # every routed expert instead of the whole tensor for vLLM to cut.
+    expert_tp_slice: bool = False
     fp8_quantize: bool = (
         False  # Quantize BF16 weights to FP8 per-block before sync (halves transfer size)
     )
@@ -1396,10 +1552,15 @@ class AtomRLConfig:
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
     insight: InsightConfig = field(default_factory=InsightConfig)
+    train_infer_dump: TrainInferDumpConfig = field(default_factory=TrainInferDumpConfig)
+    dump_on_spike: SpikeDumpConfig = field(default_factory=SpikeDumpConfig)
     num_training_steps: int = 1000
     seed: int = 42
     val_dataset: str = ""
     val_steps: int = 0  # validate every N steps; 0 = no validation
+    # Validate once before the first step of a run that starts from step 0 (logged as
+    # step 0), as verl's trainer.val_before_train: the baseline the later ones compare to.
+    val_before_train: bool = False
     val_batch_size: int = 16
 
     def __post_init__(self) -> None:

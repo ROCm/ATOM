@@ -108,9 +108,15 @@ def test_a_partial_named_expert_buffer_is_refused():
     ("layer", "reason"),
     [
         ({"dtype": torch.float8_e4m3fnuz}, "full-precision write cannot produce"),
-        ({"expert_map": torch.zeros(EXPERTS, dtype=torch.int32)}, "expert-parallel"),
+        (
+            {
+                "expert_map": torch.zeros(EXPERTS, dtype=torch.int32),
+                "num_redundant_experts": 2,
+            },
+            "redundant expert",
+        ),
     ],
-    ids=["quantized", "expert-parallel"],
+    ids=["quantized", "expert-parallel-redundant"],
 )
 def test_a_named_expert_buffer_is_refused_before_it_is_written(layer, reason):
     """The plain dispatch would have written it and reported updated=1."""

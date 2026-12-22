@@ -258,6 +258,24 @@ def native_quant_linear(
             "no split_k and BF16 output"
         )
     if not fp4 and _aiter_fp8_gemm is not None:
+        if (
+            m > 0
+            and weight_preshuffled
+            and weight_group_rows == 32
+            and __import__("os").environ.get("KL_EXACT") == "1"
+        ):
+            # Constant-M kernel for group32 FP8 projections. Preserve the
+            # original quantized values, scales and every real row.
+            from kl_canonical import project
+
+            flat = project(
+                _aiter_fp8_gemm,
+                x.view(m, k),
+                weight,
+                x_scale.view(m, k // 32),
+                weight_scale,
+            )
+            return flat.view(*x.shape[:-1], n)
         batched = x.ndim > 2
         output = _aiter_fp8_gemm(
             x.view(m, k) if batched else x,

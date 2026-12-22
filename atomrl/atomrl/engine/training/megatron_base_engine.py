@@ -37,6 +37,7 @@ from atomrl.core.types import AlgorithmName
 from atomrl.engine.training.base_engine import BaseEngine
 from atomrl.engine.training.bridges.gpt import GPTDims
 from atomrl.engine.training.packing import selected_log_probs
+from atomrl.utils.torch_functional import mm_bf16_f32, mm_f32_bf16
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -59,6 +60,14 @@ def _reported_row_loss(
     ):
         return reduce_reported_loss(total)
     return total / max(1, rows)
+
+
+def _has_pi_old(t, r) -> bool:
+    """Whether the batch's ``old_log_probs`` hold row `r`'s pi_old: with
+    ``algorithm.skip_zero_advantage`` the log-prob pass may leave out the rows without advantage,
+    and ``old_log_probs_rows`` marks the rows it computed."""
+    rows = t.get("old_log_probs_rows")
+    return rows is None or bool(rows[r])
 
 
 def _response_mask_is_token_indexed(tensors: dict[str, torch.Tensor]) -> bool:
@@ -305,6 +314,189 @@ def drop_rope_tables() -> None:
             clear()
 
 
+def _head_weight(weight: torch.Tensor, bf16: bool) -> torch.Tensor:
+    return weight.to(torch.bfloat16) if bf16 else weight.float()
+
+
+def _head_logits(hidden: torch.Tensor, w: torch.Tensor, bf16: bool) -> torch.Tensor:
+    """``hidden @ w.T`` in fp32 for ``w`` from ``_head_weight``."""
+    if bf16:
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            from kl_fixed_bf import fixed
+
+            return torch.cat(
+                [
+                    fixed(hidden.bfloat16().contiguous(), part, torch.bfloat16)
+                    for part in w.chunk(4)
+                ],
+                1,
+            ).float()
+        return mm_bf16_f32(hidden.to(torch.bfloat16), w.t())
+    return hidden.float() @ w.t()
+
+
+class _HeadTokenLogProb(torch.autograd.Function):
+    """``log p(target)`` under ``hidden @ weight.T / temperature``, a chunk of
+    positions at a time, each chunk's logits recomputed in backward: never more
+    than one ``[chunk, V]`` alive, where ``_FusedTokenLogProb`` keeps ``[L, V]``.
+    ``bf16``: hidden and weight hold bf16 values, and the GEMMs run in bf16
+    accumulating in fp32 (``mm_bf16_f32``; the gradients ``mm_f32_bf16``)."""
+
+    @staticmethod
+    def forward(ctx, hidden, weight, target, temperature, chunk, bf16):
+        w = _head_weight(weight, bf16)
+        out = torch.empty(hidden.shape[0], dtype=torch.float32, device=hidden.device)
+        for s in range(0, hidden.shape[0], chunk):
+            logits = _head_logits(hidden[s : s + chunk], w, bf16) / temperature
+            tgt = logits.gather(-1, target[s : s + chunk].unsqueeze(-1)).squeeze(-1)
+            import os
+
+            if os.environ.get("KL_EXACT") == "1":
+                from kl_normalizer import normalizer
+
+                out[s : s + chunk] = tgt - normalizer(logits)
+            else:
+                out[s : s + chunk] = tgt - torch.logsumexp(logits, dim=-1)
+        ctx.save_for_backward(hidden, weight, target)
+        ctx.temperature, ctx.chunk, ctx.bf16 = temperature, chunk, bf16
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_lp):
+        hidden, weight, target = ctx.saved_tensors
+        t, chunk, bf16 = ctx.temperature, ctx.chunk, ctx.bf16
+        w = _head_weight(weight, bf16)
+        want_w = ctx.needs_input_grad[1]
+        grad_h = torch.empty(hidden.shape, dtype=torch.float32, device=hidden.device)
+        grad_w = (
+            torch.zeros(weight.shape, dtype=torch.float32, device=weight.device)
+            if want_w
+            else None
+        )
+        for s in range(0, hidden.shape[0], chunk):
+            h = hidden[s : s + chunk]
+            g = torch.softmax(_head_logits(h, w, bf16) / t, dim=-1).neg_()
+            g.scatter_add_(
+                -1, target[s : s + chunk].unsqueeze(-1), torch.ones_like(g[:, :1])
+            )
+            g.mul_(grad_lp[s : s + chunk].unsqueeze(-1) / t)
+            if bf16:
+                grad_h[s : s + chunk] = mm_f32_bf16(g, w)
+                if want_w:
+                    grad_w.add_(mm_f32_bf16(g.t(), h.to(torch.bfloat16)))
+            else:
+                grad_h[s : s + chunk] = g @ w
+                if want_w:
+                    grad_w.addmm_(g.t(), h.float())
+        return (
+            grad_h.to(hidden.dtype),
+            grad_w.to(weight.dtype) if want_w else None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class HeadLogits:
+    """The logits ``hidden @ weight.T / temperature`` of ``hidden`` [L, d], never
+    materialized: what a family whose last stage returns its final hidden states
+    (``ModelSpec.output_head``) hands the log-prob helpers. Sliced along positions
+    like the ``[L, V]`` tensor it stands for; at 32K positions and a 129K vocab
+    that tensor is 17 GB in fp32 before its gradient. ``bf16``: as for
+    ``_HeadTokenLogProb``."""
+
+    def __init__(
+        self,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        temperature: float,
+        bf16: bool = False,
+    ) -> None:
+        self.hidden, self.weight, self.temperature, self.bf16 = (
+            hidden,
+            weight,
+            temperature,
+            bf16,
+        )
+
+    @property
+    def shape(self) -> torch.Size:
+        return torch.Size((self.hidden.shape[0], self.weight.shape[0]))
+
+    @property
+    def device(self) -> torch.device:
+        return self.hidden.device
+
+    def __getitem__(self, rows) -> HeadLogits:
+        if not isinstance(rows, slice):
+            raise TypeError("HeadLogits slices positions only")
+        return HeadLogits(self.hidden[rows], self.weight, self.temperature, self.bf16)
+
+    def sum(self) -> torch.Tensor:
+        """A scalar on the autograd graph, for a loss of zero (`logits.sum() * 0.0`)."""
+        return self.hidden.float().sum()
+
+    def token_logprob(self, targets: torch.Tensor, chunk: int) -> torch.Tensor:
+        return _HeadTokenLogProb.apply(
+            self.hidden, self.weight, targets, self.temperature, chunk, self.bf16
+        )
+
+    @torch.no_grad()
+    def logprob_entropy(self, targets: torch.Tensor, chunk: int, want_entropy: bool):
+        w = _head_weight(self.weight, self.bf16)
+        lps, ents = [], []
+        for s in range(0, self.hidden.shape[0], chunk):
+            import os
+
+            scaled = (
+                _head_logits(self.hidden[s : s + chunk], w, self.bf16)
+                / self.temperature
+            )
+            if os.environ.get("KL_EXACT") == "1":
+                from kl_normalizer import normalizer
+
+                lsm = scaled - normalizer(scaled)[:, None]
+            else:
+                lsm = torch.log_softmax(scaled, dim=-1)
+            lps.append(lsm.gather(-1, targets[s : s + chunk].view(-1, 1)).squeeze(-1))
+            if want_entropy:
+                ents.append(-(lsm.exp() * lsm).sum(-1))
+        return torch.cat(lps), (torch.cat(ents) if want_entropy else None)
+
+
+class _HostStash:
+    """A device tensor's bytes in pinned host memory, in chunks of 1 GiB: torch rounds a pinned
+    allocation up to a power of two, which for one 68 GB buffer would pin 128 GB."""
+
+    CHUNK = 1 << 30
+
+    def __init__(self, nbytes: int):
+        self.nbytes = nbytes
+        self.chunks = [
+            torch.empty(
+                min(self.CHUNK, nbytes - a),
+                dtype=torch.uint8,
+                pin_memory=torch.cuda.is_available(),
+            )
+            for a in range(0, nbytes, self.CHUNK)
+        ]
+
+    def save(self, flat: torch.Tensor) -> None:
+        for a, chunk in zip(range(0, self.nbytes, self.CHUNK), self.chunks):
+            chunk.copy_(flat[a : a + chunk.numel()], non_blocking=True)
+        if flat.is_cuda:
+            torch.cuda.current_stream(flat.device).synchronize()
+
+    def load(self, flat: torch.Tensor) -> None:
+        for a, chunk in zip(range(0, self.nbytes, self.CHUNK), self.chunks):
+            flat[a : a + chunk.numel()].copy_(chunk, non_blocking=True)
+        if flat.is_cuda:
+            torch.cuda.current_stream(flat.device).synchronize()
+
+
 class MegatronBaseEngine(BaseEngine):
     """Shared implementation for concrete Megatron-Core engines."""
 
@@ -355,6 +547,51 @@ class MegatronBaseEngine(BaseEngine):
 
     def train_mode(self, **kwargs):
         return nullcontext()
+
+    def _grad_buffers(self) -> list[Any]:
+        if self._ddp is None:
+            return []
+        return [
+            *getattr(self._ddp, "buffers", []),
+            *getattr(self._ddp, "expert_parallel_buffers", []),
+        ]
+
+    def offload_params(self) -> float:
+        """Move the DDP buffers' parameters to pinned host memory until `onload_params`, and
+        free their device memory; return the bytes moved. For a colocated rollout that needs
+        the device while the trainer waits: nothing reads a parameter between a weight sync
+        and the next log-prob pass. Every parameter is a view of its buffer, so the storage is
+        shrunk in place (as `release_grad_buffers` does) and the views come back with it.
+        """
+        moved = 0
+        for buf in self._grad_buffers():
+            storage = (
+                buf.param_data.untyped_storage() if buf.param_data is not None else None
+            )
+            if storage is None or not storage.nbytes():
+                continue
+            stash = getattr(buf, "_atomrl_param_stash", None)
+            if stash is None:
+                stash = buf._atomrl_param_stash = _HostStash(storage.nbytes())
+            stash.save(buf.param_data.view(torch.uint8))
+            moved += storage.nbytes()
+            storage.resize_(0)
+        return float(moved)
+
+    def onload_params(self) -> float:
+        """Bring back what `offload_params` moved; return the bytes moved (0 if nothing was off)."""
+        moved = 0
+        for buf in self._grad_buffers():
+            stash = getattr(buf, "_atomrl_param_stash", None)
+            storage = (
+                buf.param_data.untyped_storage() if buf.param_data is not None else None
+            )
+            if stash is None or storage is None or storage.nbytes():
+                continue
+            storage.resize_(stash.nbytes)
+            stash.load(buf.param_data.view(torch.uint8))
+            moved += stash.nbytes
+        return float(moved)
 
     def eval_mode(self, **kwargs):
         return nullcontext()
@@ -554,8 +791,17 @@ class MegatronBaseEngine(BaseEngine):
 
         Takes the model's bf16 logits directly: the op upcasts one row chunk at a
         time (``chunk_rows``, else ``log_probs_chunk_size``) and saves only the input
-        for backward, so no fp32 ``[L, V]`` copy or softmax is kept.
+        for backward, so no fp32 ``[L, V]`` copy or softmax is kept. ``HeadLogits``
+        (a family whose last stage returns its final hidden states) score through
+        their head, at the temperature they were built with.
         """
+        if isinstance(logits, HeadLogits):
+            if extra_ids is not None or temperature != 1.0:
+                raise NotImplementedError(
+                    "HeadLogits carry their temperature and no sampler head"
+                )
+            cs = chunk_rows or self._logprob_chunk_size
+            return logits.token_logprob(targets, cs if cs and cs > 0 else 1024), None
         if chunk_rows is None:
             cs = self._logprob_chunk_size
             chunk_rows = cs if cs and cs > 0 else max(1, logits.shape[0])
@@ -580,7 +826,18 @@ class MegatronBaseEngine(BaseEngine):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """No-grad per-token log-prob (+ optional entropy) of ``softmax(logits / T)``,
         chunked over the sequence. Takes the model's bf16 logits: each ``[chunk, V]``
-        slice is upcast to fp32 and temperature-scaled here, so no full fp32 copy."""
+        slice is upcast to fp32 and temperature-scaled here, so no full fp32 copy.
+        ``HeadLogits`` score through their head, at the temperature they were built with.
+        """
+        if isinstance(logits, HeadLogits):
+            if temperature != 1.0:
+                raise NotImplementedError("HeadLogits carry their temperature")
+            cs = (
+                self._logprob_chunk_size
+                if (self._logprob_chunk_size and self._logprob_chunk_size > 0)
+                else 1024
+            )
+            return logits.logprob_entropy(targets, cs, want_entropy)
         cs = (
             self._logprob_chunk_size
             if (self._logprob_chunk_size and self._logprob_chunk_size > 0)
@@ -599,6 +856,88 @@ class MegatronBaseEngine(BaseEngine):
         lp = torch.cat(lps, dim=0)
         ent = torch.cat(ents, dim=0) if want_entropy else None
         return lp, ent
+
+    @staticmethod
+    def _row_columns(t, r, start, Lm, dev) -> dict:
+        """The per-token columns of row `r` from `start` that its loss reads -- ``old_lp``,
+        ``mask`` (float), ``adv``, ``ris``, ``ref_lp``, ``rlp``, None where the batch has none --
+        cut to their common width (at most `Lm`, the row's log-prob columns), kept as ``width``.
+        """
+
+        def _col(name, shift):
+            x = t.get(name)
+            if x is None:
+                return None
+            x = x[r].to(dev)
+            s0 = start + (1 if shift else 0)
+            return x[s0:].reshape(1, -1)
+
+        cols = {
+            "old_lp": _col("old_log_probs", shift=False),
+            # Trainer masks are normally width S-1 and already aligned to log-prob
+            # columns. Preserve compatibility with token-indexed width-S masks.
+            "mask": _col("response_mask", shift=_response_mask_is_token_indexed(t)),
+            "ris": _col("rollout_is_weights", shift=False),
+            "ref_lp": _col("ref_log_probs", shift=False),
+            "rlp": _col("rollout_log_probs", shift=False),
+        }
+        adv_t = t.get("advantages")
+        if adv_t is None:
+            cols["adv"] = None
+        elif adv_t.dim() == 1:
+            cols["adv"] = adv_t[r].to(dev).view(1, 1).expand(1, Lm).float()
+        else:
+            cols["adv"] = adv_t[r].to(dev)[start:].reshape(1, -1).float()
+        width = min([Lm] + [v.shape[-1] for v in cols.values() if v is not None])
+        cols = {k: (v[..., :width] if v is not None else None) for k, v in cols.items()}
+        if cols["mask"] is not None:
+            cols["mask"] = cols["mask"].float()
+        cols["width"] = width
+        return cols
+
+    def _row_trains(self, t, r, start, length) -> bool:
+        """Whether row `r` (`length` tokens from `start`) has a loss token of nonzero advantage.
+        Without a KL or entropy term, a row without one adds exactly zero to the gradient.
+        """
+        cols = self._row_columns(t, r, start, length - 1, torch.device("cpu"))
+        if cols["adv"] is None:
+            return False
+        nonzero = cols["adv"] != 0
+        if cols["mask"] is not None:
+            nonzero &= cols["mask"] != 0
+        return bool(nonzero.any())
+
+    def _skipped_row_stats(self, t, r, start, length) -> dict:
+        """`_row_policy_loss`'s statistics for a row left out of the update for having no advantage:
+        its loss tokens still count in ``ppo_kl_tok``, pg_clipfrac's denominator (none of them is
+        clipped, and pi_old is the policy being updated, so its PPO-KL is 0), and its train-rollout
+        gap is taken against pi_old where the batch has it. It counts as a row of zero loss in the
+        mean loss reported."""
+        stats = {
+            "loss": 0.0,
+            "n": 1,
+            "ppo_kl_sum": 0.0,
+            "ppo_kl_tok": 0.0,
+            "rc_kl_sum": 0.0,
+            "rc_kl_tok": 0.0,
+            "sc": {},
+            **dict.fromkeys(_ON_POLICY_STATS, 0.0),
+            "clip_sum": 0.0,
+        }
+        cols = self._row_columns(t, r, start, length - 1, torch.device("cpu"))
+        mask = cols["mask"]
+        if mask is None:
+            return stats
+        tok = float(mask.sum())
+        stats["ppo_kl_tok"] = tok
+        if cols["old_lp"] is not None and cols["rlp"] is not None and _has_pi_old(t, r):
+            from atomrl.workers.actor_worker import AtomActorWorker
+
+            delta = (cols["rlp"] - cols["old_lp"]) * mask
+            stats["rc_kl_sum"] = float(delta.sum())
+            stats["rc_kl_tok"] = tok
+            stats.update(AtomActorWorker._mismatch_metrics(delta, mask, tok))
+        return stats
 
     def _row_policy_loss(
         self,
@@ -647,7 +986,9 @@ class MegatronBaseEngine(BaseEngine):
 
         old_lp = None if force_on_policy else _col("old_log_probs", shift=False)
         if old_lp is None and not force_on_policy:
-            return None, None
+            if not cfg_fn("old_log_prob_from_update", False):
+                return None, None
+            old_lp = token_lp.detach()
         # Trainer masks are normally width S-1 and already aligned to log-prob
         # columns. Preserve compatibility with token-indexed width-S masks.
         resp_mask = _col(
@@ -657,6 +998,11 @@ class MegatronBaseEngine(BaseEngine):
         adv_t = t.get("advantages")
         if adv_t is None:
             return None, None
+        if not _has_pi_old(t, r):
+            raise RuntimeError(
+                f"row {r} trains but the batch left it out of the log-prob pass: "
+                "the rows skipped there must be the ones without advantage"
+            )
         if adv_t.dim() == 1:
             adv = adv_t[r].to(dev).view(1, 1).expand(1, Lm).float()
         else:
@@ -682,6 +1028,8 @@ class MegatronBaseEngine(BaseEngine):
         ris = ris[..., :Le] if ris is not None else None
         ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
         rlp = rlp0[..., :Le] if rlp0 is not None else None
+        if getattr(self, "_kl_trace", None) is not None:
+            self._kl_trace.add(r, start, token_lp, old_lp, rlp, mask)
         rlp_reported = rlp
         unreported = None
         if force_on_policy and in_loss_is and rlp is not None and q_head0 is None:
@@ -702,14 +1050,23 @@ class MegatronBaseEngine(BaseEngine):
                 in_loss_is.get("rollout_is_seq_reduction", "sum"),
             )
 
+        if algo_name == AlgorithmName.DAPO.value:
+            clip_low = float(cfg_fn("clip_ratio_low", 0.2))
+            clip_high = float(cfg_fn("clip_ratio_high", 0.28))
+        elif algo_name == AlgorithmName.GRPO.value:
+            clip_low = float(cfg_fn("clip_ratio", 0.2))
+            clip_high = float(cfg_fn("clip_ratio_high", 0.28))
+        else:
+            clip_low = clip_high = float(cfg_fn("clip_ratio", 0.2))
+
         def clip_loss():
             if algo_name == AlgorithmName.DAPO.value:
                 return asymmetric_clip_loss(
                     token_lp,
                     old_lp,
                     adv,
-                    float(cfg_fn("clip_ratio_low", 0.2)),
-                    float(cfg_fn("clip_ratio_high", 0.28)),
+                    clip_low,
+                    clip_high,
                     mask=mask,
                     clip_ratio_c=float(cfg_fn("clip_ratio_c", 0.0)),
                     batch_num_tokens=bnt,
@@ -721,8 +1078,8 @@ class MegatronBaseEngine(BaseEngine):
                     token_lp,
                     old_lp,
                     adv,
-                    float(cfg_fn("clip_ratio", 0.2)),
-                    float(cfg_fn("clip_ratio_high", 0.28)),
+                    clip_low,
+                    clip_high,
                     mask=mask,
                     batch_num_tokens=bnt,
                     dp_size=dp,
@@ -734,7 +1091,7 @@ class MegatronBaseEngine(BaseEngine):
                 token_lp,
                 old_lp,
                 adv,
-                float(cfg_fn("clip_ratio", 0.2)),
+                clip_low,
                 mask=mask,
             )
 
@@ -774,6 +1131,7 @@ class MegatronBaseEngine(BaseEngine):
             "rc_kl_tok": 0.0,
             "sc": sc_stats,
             **dict.fromkeys(_ON_POLICY_STATS, 0.0),
+            "clip_sum": 0.0,
         }
         if mask is not None:
             with torch.no_grad():
@@ -789,9 +1147,19 @@ class MegatronBaseEngine(BaseEngine):
                 if force_on_policy and ris is not None:
                     stats["ris_sum"] = float((ris * mask).sum())
                     stats["ris_tok"] = tok
+                # verl's pg_clipfrac: the tokens whose clipped term is the one taken
+                ratio = torch.exp(token_lp - old_lp)
+                clipped = ((adv > 0) & (ratio > 1 + clip_high)) | (
+                    (adv < 0) & (ratio < 1 - clip_low)
+                )
+                stats["clip_sum"] = float((clipped.float() * mask).sum())
                 if rlp is not None:
-                    stats["rc_kl_sum"] = float(((rlp - token_lp) * mask).sum())
+                    from atomrl.workers.actor_worker import AtomActorWorker
+
+                    delta = (rlp - token_lp) * mask
+                    stats["rc_kl_sum"] = float(delta.sum())
                     stats["rc_kl_tok"] = tok
+                    stats.update(AtomActorWorker._mismatch_metrics(delta, mask, tok))
                 if force_on_policy and rlp is not None:
                     # NeMo-RL's definition reads the rollout as reported: an
                     # exact 0.0 the fill took for a gap may be a real mismatch.
@@ -1053,6 +1421,7 @@ class MegatronBaseEngine(BaseEngine):
         ppo_kl_tok = 0.0
         rc_kl_sum = 0.0
         rc_kl_tok = 0.0
+        clip_sum = 0.0
         n_rows = 0
         sc = ScoreCentering.from_algo_config(algo_cfg_full)
         sc_acc: dict[str, float] = {}
@@ -1060,13 +1429,14 @@ class MegatronBaseEngine(BaseEngine):
         on_policy_sums = dict.fromkeys(_ON_POLICY_STATS, 0.0)
 
         def _accum(stats):
-            nonlocal loss_accum, ppo_kl_sum, ppo_kl_tok, rc_kl_sum, rc_kl_tok, n_rows
+            nonlocal loss_accum, ppo_kl_sum, ppo_kl_tok, rc_kl_sum, rc_kl_tok, clip_sum, n_rows
             loss_accum += stats["loss"]
             n_rows += 1
             ppo_kl_sum += stats["ppo_kl_sum"]
             ppo_kl_tok += stats["ppo_kl_tok"]
             rc_kl_sum += stats["rc_kl_sum"]
             rc_kl_tok += stats["rc_kl_tok"]
+            clip_sum += stats.get("clip_sum", 0.0)
             _accum_sc(sc_acc, stats["sc"])
             for key in _ON_POLICY_STATS:
                 on_policy_sums[key] += stats[key]
@@ -1206,6 +1576,7 @@ class MegatronBaseEngine(BaseEngine):
         if ppo_kl_tok > 0:
             metrics["ppo_kl_sum"] = ppo_kl_sum
             metrics["ppo_kl_tok"] = ppo_kl_tok
+            metrics["clip_sum"] = clip_sum
         if rc_kl_tok > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok

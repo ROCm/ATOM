@@ -122,6 +122,7 @@ def test_it_reports_only_safe_methods_that_actually_exist():
             "clear_kv_cache",
             "release_memory",
             "update_weights_from_ipc",
+            "update_weights_from_ipc_tensors",
         )
     ).get_worker_capabilities()
     # The other methods need EngineUtilityHandler to maintain engine state
@@ -229,6 +230,16 @@ def test_a_worker_advertises_only_the_memory_sleep_can_free():
         report = runner.get_worker_capabilities()
         assert ("kv_release" in report["unavailable"]) is refused
         assert ("kv_release" in report["features"]) is not refused
+
+
+def test_a_worker_with_adapters_withholds_only_the_weight_release(monkeypatch):
+    """Asked before a joint sleep preempts anything. Its sync still runs."""
+    from atom.rollout import memory_manager
+
+    monkeypatch.setattr(memory_manager, "carries_adapters", lambda model: True)
+    report = _Runner().get_worker_capabilities()
+    assert {"weight_reload", "kv_release"} <= set(report["features"])
+    assert "LoRA adapters" in report["unavailable"]["weight_release"]
 
 
 def test_the_report_is_plain_data():

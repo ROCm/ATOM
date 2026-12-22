@@ -327,6 +327,7 @@ def test_compute_rewards_full_can_score_quietly(caplog) -> None:
 
 
 def test_ray_controller_resume_skips_the_prompts_already_generated() -> None:
+    """From the cursor the checkpoint kept: here 3 dynamic-sampling rounds past one a step."""
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(train_global_batch_size=2048, gen_batch_size=384),
@@ -343,13 +344,14 @@ def test_ray_controller_resume_skips_the_prompts_already_generated() -> None:
     trainer._atom_engine = None
     trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
     trainer._resume_step = 60
+    trainer._resumed_prompt_cursor = 63 * 384
     trainer._prompt_cursor = 0
     trainer._rollout_pipeline = None
     trainer.callbacks = []
 
     trainer._train_with_ray_controller()  # resumes at the last step: no step runs
 
-    assert trainer._prompt_cursor == 60 * 384
+    assert trainer._prompt_cursor == 63 * 384
 
 
 def test_merge_left_padded_widens_narrow_blocks_in_front() -> None:
@@ -488,6 +490,64 @@ def test_extract_prompt_gt_adds_validation_answer_format() -> None:
         r"Put the final answer on its own line as: Answer: \boxed{answer}."
     )
     assert ground_truth == "2"
+
+
+def test_single_turn_prompts_take_the_generation_chat_template_kwargs() -> None:
+    """DeepSeek-V4.1's template thinks at reasoning effort high unless told otherwise."""
+    seen = []
+
+    class Tokenizer:
+        chat_template = "configured"
+
+        @staticmethod
+        def apply_chat_template(messages, *, tokenize, add_generation_prompt, **kwargs):
+            seen.append(kwargs)
+            return messages[0]["content"]
+
+    trainer = object.__new__(RLTrainer)
+    trainer._tokenizer = Tokenizer()
+    kwargs = {"thinking_mode": "thinking", "reasoning_effort": "low"}
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(generation=SimpleNamespace(chat_template_kwargs=kwargs))
+    )
+
+    trainer._extract_prompt_gt(
+        {"prompt": [{"role": "user", "content": "Solve 1+1."}], "label": "2"}
+    )
+    trainer._extract_prompt_gt(
+        {"prompt": [{"role": "user", "content": "Solve 1+1."}], "label": "2"},
+        ensure_answer_format=True,
+    )
+
+    assert seen == [kwargs, kwargs]
+
+
+@pytest.mark.parametrize(
+    "enabled, start_step, want", [(True, 0, [-1]), (True, 5, []), (False, 0, [])]
+)
+def test_val_before_train_validates_a_fresh_run_once_as_step_0(
+    enabled, start_step, want
+) -> None:
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(val_before_train=enabled)
+    calls = []
+    trainer.run_validation = lambda step=None: calls.append(step) or {
+        "val/score_mean": 0.5
+    }
+
+    trainer._validate_before_training(start_step)
+
+    assert calls == want
+
+
+def test_both_training_loops_validate_before_their_first_step() -> None:
+    import inspect
+
+    for loop in (RLTrainer.train, RLTrainer._train_with_ray_controller):
+        source = inspect.getsource(loop)
+        assert source.index(
+            "self._validate_before_training(start_step)"
+        ) < source.index("for step in range(start_step, total_steps)"), loop.__name__
 
 
 @pytest.mark.parametrize("old_seq_len", [6, 7])
@@ -1138,7 +1198,9 @@ def test_the_rollout_kind_reads_the_engines_own_transport(
 
 def test_the_ray_setup_picks_its_rollout_from_the_rollout_kind() -> None:
     """The setup and the option check used to decide the transport each."""
-    source = inspect.getsource(RLTrainer._setup_ray_controller)
+    source = inspect.getsource(RLTrainer._setup_ray_controller) + inspect.getsource(
+        RLTrainer._setup_ray_rollout_engine
+    )
     assert 'self._rollout_kind == "ray_http"' in source
     assert ".transport" not in source
 
@@ -3343,3 +3405,64 @@ def test_megatron_native_only_options_are_listed_once() -> None:
     assert actor_worker._NATIVE_ONLY_DEFAULTS == {
         name: default for name, (_, default) in declared(MegatronConfig).items()
     }
+
+
+def _old_from_update_trainer(
+    *,
+    backend="megatron_native",
+    bypass=False,
+    rollout_is=None,
+    rollout_rs="",
+    kl_ctrl=None,
+    dump=False,
+    r3_check=False,
+):
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(training_backend=backend),
+        quantization=SimpleNamespace(
+            rollout_correction=SimpleNamespace(
+                bypass_mode=bypass, rollout_is=rollout_is, rollout_rs=rollout_rs
+            )
+        ),
+        moe=SimpleNamespace(r3=SimpleNamespace(print_train_rollout_mismatch=r3_check)),
+    )
+    trainer._kl_ctrl = kl_ctrl
+    trainer._train_infer_dump_due = lambda step: dump
+    return trainer
+
+
+def test_pi_old_from_the_update_is_allowed_on_the_ray_path_with_one_update_a_batch() -> (
+    None
+):
+    _old_from_update_trainer()._check_old_log_prob_from_update(0, ray_path=True)
+
+
+@pytest.mark.parametrize(
+    "ray_path,settings,why",
+    [
+        (False, {}, "PPO epochs"),
+        (True, {"backend": "fsdp2"}, "needs pi_old in the batch"),
+        (True, {"bypass": True}, "bypass_mode"),
+        (True, {"rollout_is": "token"}, "IS / RS"),
+        (True, {"rollout_rs": "seq_mean_k3"}, "IS / RS"),
+        (True, {"kl_ctrl": object()}, "use_kl_in_reward"),
+        (True, {"dump": True}, "train/infer dump"),
+        (True, {"r3_check": True}, "R3 verification"),
+    ],
+)
+def test_pi_old_from_the_update_is_refused_where_pi_old_differs_or_is_read_first(
+    ray_path, settings, why
+) -> None:
+    trainer = _old_from_update_trainer(**settings)
+    with pytest.raises(ValueError, match=why):
+        trainer._check_old_log_prob_from_update(0, ray_path=ray_path)
+
+
+def test_both_trainer_paths_consult_the_switch_before_their_log_prob_pass() -> None:
+    import inspect
+
+    source = inspect.getsource(RLTrainer)
+    assert source.count("if self.config.algorithm.old_log_prob_from_update:") == 2
+    assert "self._check_old_log_prob_from_update(step, ray_path=True)" in source
+    assert "self._check_old_log_prob_from_update(step, ray_path=False)" in source

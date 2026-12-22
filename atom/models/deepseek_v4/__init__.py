@@ -451,7 +451,7 @@ class DeepseekV4Args:
 
     # Quantization (PR1 ignores; PR2+ uses)
     dtype: Literal["bf16", "fp8"] = "bf16"
-    expert_dtype: Literal["fp4", "fp8"] | None = None
+    expert_dtype: Literal["fp4", "fp8", "bf16"] | None = None
     scale_fmt: Literal["ue8m0"] | None = None
 
     # V4QuantizationConfig — Linear layers auto-build the right (FP8 / FP4
@@ -679,7 +679,7 @@ def make_v4_quant_config(
     # produced a per_1x128 fp8 spec for ``ffn.experts``, we honor it; only
     # when the parser yields no information do we fall back to V4-Pro's FP4.
     routed_spec = _detect_v4_routed_quant_spec(
-        hf_config, base, fp4_spec, fp8_block_spec
+        hf_config, base, fp4_spec, fp8_block_spec, no_spec
     )
 
     # V4-Flash-FP8 ships ``wo_a`` already dequanted to BF16 on disk (no
@@ -744,7 +744,7 @@ def make_v4_quant_config(
     return base
 
 
-def _detect_v4_routed_quant_spec(hf_config, base, fp4_spec, fp8_block_spec):
+def _detect_v4_routed_quant_spec(hf_config, base, fp4_spec, fp8_block_spec, no_spec):
     """Detect V4 routed-expert quant scheme from HF config + parser output.
 
     Resolution order:
@@ -762,8 +762,9 @@ def _detect_v4_routed_quant_spec(hf_config, base, fp4_spec, fp8_block_spec):
          strings containing "fp4"/"mxfp4" → FP4; "fp8" → FP8 block.
       4. **V4-Pro default fallback** — historical V4 default (FP4 e2m1).
 
-    Returns the chosen ``LayerQuantConfig`` (always either ``fp4_spec`` or
-    ``fp8_block_spec`` — never None).
+    Returns the chosen ``LayerQuantConfig``: ``fp4_spec`` or
+    ``fp8_block_spec``, or ``no_spec`` for an ``expert_dtype`` of bf16 — never
+    None.
     """
 
     # ── 1. HF config expert_dtype hint ──
@@ -774,6 +775,8 @@ def _detect_v4_routed_quant_spec(hf_config, base, fp4_spec, fp8_block_spec):
             return fp4_spec
         if "fp8" in ed:
             return fp8_block_spec
+        if ed in ("bf16", "bfloat16"):
+            return no_spec
 
     # ── 2. Parser-derived spec ──
     # Probe a representative routed-expert layer name. The parser's pattern

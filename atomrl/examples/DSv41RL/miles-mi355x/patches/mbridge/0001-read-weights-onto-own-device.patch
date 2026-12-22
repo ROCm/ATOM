@@ -1,0 +1,20 @@
+--- a/mbridge/models/ext/deepseek_v3/dequant_fp8_safetensor_io.py
++++ b/mbridge/models/ext/deepseek_v3/dequant_fp8_safetensor_io.py
+@@ -31,7 +31,7 @@
+             file_to_weight_map[filename].append(name)
+         for filename, weight_names in file_to_weight_map.items():
+             safetensor_file = os.path.join(hf_dir, filename)
+-            with safe_open(safetensor_file, framework="pt", device="cuda") as f:
++            with safe_open(safetensor_file, framework="pt", device=f"cuda:{torch.cuda.current_device()}") as f:
+                 for name in weight_names:
+                     weight = f.get_tensor(name)
+                     scale_inv_name = f"{name}_scale_inv"
+@@ -48,7 +48,7 @@
+                                         hf_dir, weight_to_file_map[scale_inv_name]
+                                     ),
+                                     framework="pt",
+-                                    device="cuda",
++                                    device=f"cuda:{torch.cuda.current_device()}",
+                                 ) as f2:
+                                     scale_inv = f2.get_tensor(scale_inv_name)
+                             ret[name] = weight_dequant(weight, scale_inv)

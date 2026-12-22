@@ -1,0 +1,18 @@
+--- a/csrc/core.cpp
++++ b/csrc/core.cpp
+@@ -162,6 +162,15 @@
+         CURESULT_CHECK(cuMemUnmap((CUdeviceptr) ptr, metadata.allocation_size));
+         CURESULT_CHECK(cuMemRelease(metadata.allocHandle));
+ 
++#if defined(USE_ROCM)
++        // On the tested HIP runtime the physical backing stays live until the
++        // virtual reservation is released. Reacquire that address immediately;
++        // do not let the caller continue with invalid tensor pointers.
++        CURESULT_CHECK(hipMemAddressFree((hipDeviceptr_t)ptr, metadata.allocation_size));
++        void* reserved = nullptr;
++        CURESULT_CHECK(hipMemAddressReserve(&reserved, metadata.allocation_size, 0, ptr, 0));
++        SIMPLE_CHECK(reserved == ptr, "HIP did not restore the requested address");
++#endif
+         metadata.state = AllocationState::PAUSED;
+ 
+ #ifdef TMS_DEBUG_LOG

@@ -1,0 +1,44 @@
+--- a/megatron/core/distributed/param_and_grad_buffer.py
++++ b/megatron/core/distributed/param_and_grad_buffer.py
+@@ -1330,13 +1330,7 @@
+                             device=torch.cuda.current_device(),
+                             requires_grad=False,
+                         )
+-                with grad_mem_alloc_context():
+-                    self.grad_data = torch.zeros(
+-                        self.numel,
+-                        dtype=self.grad_dtype,
+-                        device=torch.cuda.current_device(),
+-                        requires_grad=False,
+-                    )
++
+ 
+         self.grad_data_size = 0
+         self.param_data_size = 0
+@@ -1507,6 +1501,26 @@
+                                     "storage into DDP param_data."
+                                 )
+ 
++        if not shared_param_grad_buffer:
++            if self.numel > 1000000000:
++                torch.cuda.synchronize()
++                torch.cuda.empty_cache()
++                print("PAIR_DDP remapped", self.numel, self.param_dtype, self.grad_dtype, torch.cuda.mem_get_info(), flush=True)
++            with mem_alloc_context():
++                with grad_mem_alloc_context():
++                    self.grad_data = torch.zeros(
++                        self.numel,
++                        dtype=self.grad_dtype,
++                        device=torch.cuda.current_device(),
++                        requires_grad=False,
++                    )
++
++        for param, param_name in params_with_names[::-1]:
++            # Get parameter indices computed in previous loop.
++            param_start_index, param_end_index, bucket_id = self.param_index_map[param]
++            nvfp4_packed_param_start_index = None
++            if self.has_nvfp4_params:
++                nvfp4_packed_param_start_index, _, _ = self.nvfp4_packed_param_index_map[param]
+             # Grad buffer always uses full-numel offsets from param_index_map.
+             param.main_grad = self._get(
+                 param.data.shape, param_start_index, buffer_type=BufferType.GRAD

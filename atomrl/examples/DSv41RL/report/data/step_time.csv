@@ -1,0 +1,8 @@
+comparison,side,row,hardware,step_s,gen_s,old_logprob_s,update_s,sync_s,gen_plus_sync_s,logprob_plus_train_s,statistic,source
+lora,MI355X,L1 (with routed-expert LoRA),8x MI355X,203.0,62.7,39.8,90.5,9.4,72.2,130.3,median over 3 runs of each run's median of steps 2-24,f-lora-l1-051 f-lora-l1-068 f-lora3-l1-051
+lora,MI355X,L1 (with routed-expert LoRA),8x MI355X,206.4,,,,,,,25-step mean incl. step 1 excl. validation eval; median over 3 runs,f-lora-l1-051 f-lora-l1-068 f-lora3-l1-051
+lora,MI355X,train only rows with gradient (with routed-expert LoRA),8x MI355X,118.6,63.0,13.5,32.6,10.0,73.0,46.1,median over 3 runs of each run's median of steps 2-24,f-lora-l2-044 f-lora-l2-064 f-lora3-l2-044
+lora,MI355X,train only rows with gradient (with routed-expert LoRA),8x MI355X,124.4,,,,,,,25-step mean incl. step 1 excl. validation eval; median over 3 runs,f-lora-l2-044 f-lora-l2-064 f-lora3-l2-044
+full,MI355X,full-parameter GRPO,16x MI355X,140.6,32.4,5.4,69.0,33.7,66.2,74.4,median of steps 2-79 excl. step 40 (77 steps),f-fp80-plain
+full,MI355X,full-parameter GRPO + train only rows with gradient,16x MI355X,125.8,32.1,3.2,58.4,31.1,63.2,61.6,median of steps 2-79 excl. step 40 (77 steps),f-fp80-zeroadv2
+full,MI355X,optimizer state fully on NVMe; generation without CUDA graph,16x MI355X,420.0,158.6,11.8,163.3,85.9,244.5,175.1,wall clock steps 2-7 from log timestamps (earlier configuration),f-2n-fs2

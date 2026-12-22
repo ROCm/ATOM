@@ -1,0 +1,29 @@
+inputs: miles=r3_as_miles_readings.json (png sha256 R3rows-ee7d9..., censored k=[])
+        R2=atomrl_r2_callbacks.txt: 81 step lines (duplicates 0), key reward/accuracy; A_k = step k+1; missing k=[]
+
+G0 pearson(dA,dM)=0.9417 over n=80 differences (dropped 0 touching censored/missing: []) -> PASS (>= 0.5)
+   first 10 differences: pearson=0.9255 n=10 (early-stop rule < 0.2)
+G1 mean d=0.0580 over n=81 paired steps; 90% CI [0.0513, 0.0671] (seed 20261219, 10000 resamples, block 5, 90% percentile CI) -> FAIL (inside +-0.04)
+G2 rise A=0.1462 M=0.1213 (paired k: first 21 of 0..20, last 21 of 60..80); diff=0.0249 90% CI [0.0086, 0.0432] (block bootstrap within each window) -> PASS (inside +-0.06)
+        R1=atomrl_r1_callbacks.txt: 81 step lines (duplicates 0); missing k=[]
+G3 sd(d)=0.0393 (n=81) vs 1.25*sd(A1-A2)=0.0433 (sd=0.0346, n=81; on Miles-paired k only: sd=0.0346, n=81) -> PASS
+   G3 analytic reference: NA (per-problem p_hat not available from the trainer log; pass --phat)
+
+report-only:
+   pearson(A,M) levels over 81 paired steps = 0.9386; mean|d|=0.0584 max|d|=0.1563 sd(d)=0.0393
+   mean A k=0-4 0.5328, k=76-80 0.8125
+   R2 rollout_corr/kl              0.00125..0.00207 (median 0.00168, n=81)
+   R2 mismatch/k3_kl               0.00140..0.04674 (median 0.00174, n=81)
+   R2 mismatch/abs_diff            0.01791..0.02638 (median 0.02270, n=81)
+   R2 actor/grad_norm              0.05089..0.27457 (median 0.13270, n=81)
+   R2 response_length/mean         898.45300..1861.59000 (median 1365.30000, n=81)
+   R2 response_length/clip_ratio   0.10156..0.70312 (median 0.39062, n=81)
+   R2 prompt_length/mean           136.50000..219.81200 (median 165.37500, n=81)
+   R2 reward/mean                  0.31250..0.90625 (median 0.67969, n=81)
+   R2 actor/grad_norm at step 1 = 0.14399
+   pearson(dA1,dA2)=0.9387 (n=80) [self-pairing analogue of G0]; pearson(dA2,dM)=0.9269 (n=80)
+   R1 vs Miles: mean d=0.0737 sd(d)=0.0413 n=81
+   same-problem-order sanity: prompt_length/mean equal at 81/81 common steps (differs at [])
+
+SUMMARY G0=PASS(0.942) G1=FAIL[0.051,0.067] G2=PASS[0.009,0.043] G3=PASS
+CONCLUSION G0 passes: same problems paired, difference 0.058 (90% CI [0.051, 0.067]), outside noise; failed: G1

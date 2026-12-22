@@ -2459,17 +2459,20 @@ class CoreManager:
     def broadcast_utility_command_sync(
         self,
         cmd: str,
-        timeout: float = 300.0,
+        timeout: float | None = None,
         **kwargs,
     ):
         """Run *cmd* on every engine and return their replies in DP order.
 
-        Raises if an engine reports an error or does not answer in time.
+        Raises if an engine reports an error or does not answer in time
+        (*timeout*, by default ``ATOM_UTILITY_TIMEOUT_S``).
 
         ``dp_sync=True``: every DP engine holds the command until all do and then runs
         it in the same round of its loop, for a command that runs collectives across
         the DP engines. Not for weight updates or KV changes.
         """
+        if timeout is None:
+            timeout = envs.ATOM_UTILITY_TIMEOUT_S
         owns_sync = getattr(self._weight_sync_context, "active", False)
         if cmd == FINISH_WEIGHT_SYNC_CMD:
             raise ValueError(

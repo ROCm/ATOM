@@ -182,6 +182,10 @@ def test_per_request_verify_lengths_are_served(native, schedule, ragged):
             {"hf_config": _hf_with("fp4ptpc", True)},
             "FP4PTPC checkpoint's per-channel FP8 linears",
         ),
+        ({"hf_config": _hf_with("expert_dtype", "bf16")}, "bf16 routed experts"),
+        ({"enable_return_routed_experts": True}, "routed experts are returned"),
+        # the kernels compute the adapted projections without their adapters
+        ({"lora_config": SimpleNamespace(rank=16, alpha=32)}, "LoRA adapters"),
     ],
 )
 def test_unsupported_deployment_is_refused(native, overrides, reason):
@@ -287,6 +291,10 @@ def test_switches_refuse(native, monkeypatch):
     monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
     monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "1")
     assert mono_config.config_refusal(_atom_config()) == "ATOM_DSV41_SIDE_STREAMS"
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    # The kernels read the native FP8 dense weights the switch dequantizes.
+    monkeypatch.setenv("ATOM_NATIVE_GROUP32_BF16", "1")
+    assert mono_config.config_refusal(_atom_config()) == "ATOM_NATIVE_GROUP32_BF16"
 
 
 @pytest.mark.parametrize("arch", ["gfx942", "gfx1250"])

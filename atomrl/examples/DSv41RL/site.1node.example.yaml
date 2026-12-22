@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# A one-node site for the DSv41RL LoRA examples, after ../site.example.yaml (which explains every
+# key); pass it with --site. On the machine itself no site file is needed: run.sh takes the data
+# root from $DATA_ROOT. The node needs 8 MI355X; the data root holds models/DeepSeek-V4.1-Flash,
+# megatron_dsv4/ and data/dsv41rl/ (README.md).
+
+data_root: /data/atomrl          # models/, data_cached/, megatron_dsv4/, logs/
+docker: docker
+container: atomrl-dsv41
+
+hosts:
+  - name: node0
+    address: node0               # handed to `exec` as {host}
+    ip: 10.0.0.1
+
+exec: [ssh, -o, BatchMode=yes, "{host}", "bash -c {qcmd}"]
+# A scheduler that runs argv on an allocated node instead, e.g.:
+# exec: [srun, --jobid, "{host}", bash, -c, "{cmd}"]

@@ -83,6 +83,14 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
+from atom.model_ops.routed_expert_lora import (
+    fused_moe_with_adapters,
+    routed_lora_active,
+)
+from atom.model_ops.routed_experts import (
+    record_routed_experts,
+    routed_experts_recorder,
+)
 from atom.model_ops.topK import (
     init_aiter_topK_meta_data,
     is_rocm_aiter_fuse_routed_scaling_factor,
@@ -1075,6 +1083,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
                 global_num_experts=global_num_experts,
                 expert_map=expert_map,
                 expert_mask=layer.expert_mask,
+                moe_extra_args={"swiglu_limit": getattr(layer, "swiglu_limit", 0.0)},
                 x_scale=x_scale,
             )
         return fused_moe(
@@ -1086,6 +1095,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
             expert_mask=layer.expert_mask,
             activation=activation,
             num_local_tokens=scheduled_tokens_gpu,
+            swiglu_limit=getattr(layer, "swiglu_limit", 0.0),
         )
 
 
@@ -2613,6 +2623,57 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 "swiglu_limit": getattr(layer, "swiglu_limit", 10.0),
             }
 
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            if (
+                self.fused_experts is not None
+                or use_triton_now
+                or herd_topk
+                or x_scale is not None
+                or apply_router_weight_on_input
+            ):
+                raise RuntimeError("Unexpected routing implementation")
+            if hasattr(layer, "lora_gate_up_A"):
+                from frozen.active_deterministic import (
+                    fused_moe_with_adapters as exact_moe,
+                )
+            else:
+                from frozen.deterministic import fused_moe_deterministic as exact_moe
+            return exact_moe(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                expert_mask=layer.expert_mask,
+                num_local_tokens=scheduled_tokens_gpu,
+                swiglu_limit=moe_extra_args["swiglu_limit"],
+                interleaved=self.is_guinterleave,
+                hidden_pad=self.hidden_pad,
+                intermediate_pad=self.intermediate_pad or 0,
+            )
+        if routed_lora_active(layer):
+            if self.fused_experts is not None or use_triton_now or herd_topk:
+                raise NotImplementedError(
+                    "routed-expert LoRA runs aiter's FlyDSL experts without an EP "
+                    "transport, Triton experts or HERD routing"
+                )
+            if x_scale is not None or apply_router_weight_on_input:
+                raise NotImplementedError(
+                    "routed-expert LoRA takes BF16 rows, routing weights on output"
+                )
+            return fused_moe_with_adapters(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                expert_mask=layer.expert_mask,
+                num_local_tokens=scheduled_tokens_gpu,
+                swiglu_limit=moe_extra_args["swiglu_limit"],
+                interleaved=self.is_guinterleave,
+                hidden_pad=self.hidden_pad,
+                intermediate_pad=self.intermediate_pad or 0,
+            )
         if self.fused_experts is None:
             # Serves prefill as well as decode: the gfx1250 gluon kernel's
             # prefill bug is fixed, and process_weights_after_loading no longer
@@ -6353,14 +6414,20 @@ class FusedMoE(torch.nn.Module):
         """`(topk_weights, topk_ids, placed)`: the logical routes
         (`select_experts`), or, where `may_place` (no gather moves the rows
         before the experts) and the layer's `fused_route` takes the step, the
-        placed ones in its one launch."""
-        if may_place and self.fused_route is not None:
+        placed ones in its one launch. A recorded forward routes logically
+        (`routed_experts`): placed ids are physical."""
+        if (
+            may_place
+            and self.fused_route is not None
+            and routed_experts_recorder() is None
+        ):
             routes = self.fused_route(router_logits)
             if routes is not None:
                 return *routes, True
         topk_weights, topk_ids = self.quant_method.select_experts(
             self, hidden_states, router_logits
         )
+        record_routed_experts(self, topk_ids)
         return topk_weights, topk_ids, False
 
     def _run_experts(

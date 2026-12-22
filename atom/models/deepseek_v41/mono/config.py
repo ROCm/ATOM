@@ -113,6 +113,20 @@ def config_refusal(atom_config, *, supported_dpa=SUPPORTED_DPA) -> str | None:
         + [
             # the kernels read the native 32x32 FP8 dense weights
             (not hf.fp4ptpc, "an FP4PTPC checkpoint's per-channel FP8 linears"),
+            (not envs.ATOM_NATIVE_GROUP32_BF16, "ATOM_NATIVE_GROUP32_BF16"),
+            # and the native FP4 routed experts
+            (
+                getattr(hf, "expert_dtype", "fp4") == "fp4",
+                f"{getattr(hf, 'expert_dtype', None)} routed experts",
+            ),
+            # the mono MoE routes in its kernel and records no routed experts
+            (
+                not getattr(atom_config, "enable_return_routed_experts", False),
+                "routed experts are returned",
+            ),
+            # the kernels compute the adapted projections from the base weights
+            # alone, never reading an adapter
+            (getattr(atom_config, "lora_config", None) is None, "LoRA adapters"),
             (
                 atom_config.kv_cache_dtype in ("bf16", "fp8"),
                 f"kv cache {atom_config.kv_cache_dtype}",

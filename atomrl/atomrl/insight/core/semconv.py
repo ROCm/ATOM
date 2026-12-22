@@ -18,6 +18,8 @@ PHASES = ("gather", "pack", "transfer", "install", "verify", "resume")
 BACKEND_IPC = "ipc"
 BACKEND_RDMA = "rdma"  # the RCCL broadcast, weight_sync.backend: rdma
 BACKEND_SHARED_FOLDER = "shared_folder"
+# The trainer's own tensors mapped by a colocated rollout, weight_sync.backend: ipc_tensors
+BACKEND_IPC_TENSORS = "ipc_tensors"
 BACKEND_UNKNOWN = "unknown"
 
 # The keys each weight-sync path merges into _last_weight_sync_metrics, by
@@ -35,6 +37,8 @@ _PHASE_KEYS = {
     "timing/weight_sync_rdma_recv_verify_s": "verify",
     # Shared folder
     "timing/weight_sync_export_s": "transfer",
+    # IPC tensors
+    "timing/weight_sync_ipc_tensors_s": "transfer",
 }
 _FIELD_KEYS = {
     "weight_sync/bytes": "bytes",
@@ -51,6 +55,8 @@ def weight_sync_backend(metrics: Mapping[str, Any]) -> str:
         return BACKEND_RDMA
     if metrics.get("weight_sync/backend_shared_folder"):
         return BACKEND_SHARED_FOLDER
+    if "timing/weight_sync_ipc_tensors_s" in metrics:
+        return BACKEND_IPC_TENSORS
     if (
         "timing/weight_sync_gather_s" in metrics
         or "timing/weight_sync_send_s" in metrics

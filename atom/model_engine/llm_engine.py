@@ -1162,6 +1162,8 @@ class InputOutputProcessor:
                 "ttft": ttft,  # Time to first token in seconds
                 "tpot": tpot,  # Time per output token in seconds
             }
+            if getattr(req, "routed_experts_chunks", None):
+                outputs[req.id]["routed_experts"] = req.routed_experts()
         return outputs
 
     def has_pending_requests(self):

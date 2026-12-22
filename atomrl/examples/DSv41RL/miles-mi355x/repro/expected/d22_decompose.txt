@@ -1,0 +1,14 @@
+atomrl_r1_callbacks.txt max deviation from integer counts 0.0002  neg ct steps 0
+atomrl_r2_callbacks.txt max deviation from integer counts 0.0001  neg ct steps 0
+R3: N=10368 untrunc share s=0.5404 acc_untrunc u=0.9764 (5471.0/5603) credit_trunc t=0.1990 (948.0/4765) acc=0.6191
+   steps 1-5: s=0.402 u=1.000 t=0.141
+   steps 77-81: s=0.670 u=0.991 t=0.303
+R1: N=10368 untrunc share s=0.6508 acc_untrunc u=0.9667 (6522/6747) credit_trunc t=0.1825 (661/3621) acc=0.6928
+   steps 1-5: s=0.450 u=0.993 t=0.165
+   steps 77-81: s=0.828 u=0.989 t=0.127
+R2: N=10368 untrunc share s=0.6233 acc_untrunc u=0.9712 (6276/6462) credit_trunc t=0.1905 (744/3906) acc=0.6771
+   steps 1-5: s=0.442 u=0.993 t=0.168
+   steps 77-81: s=0.809 u=0.977 t=0.115
+R1-R3: dacc=+0.0737 = share term +0.0862 + untrunc-acc term -0.0058 + trunc-credit term -0.0066
+R2-R3: dacc=+0.0580 = share term +0.0646 + untrunc-acc term -0.0030 + trunc-credit term -0.0035
+adapters consistent with csv: 81 log lines, 81 readings

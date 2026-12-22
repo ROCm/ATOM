@@ -1,0 +1,1 @@
+EXTRACT ok steps=81/81 trainlog_matched=0 g2=formal mean(first5)=0.4859 mean(last5)=0.7641 source=events-slim.jsonl

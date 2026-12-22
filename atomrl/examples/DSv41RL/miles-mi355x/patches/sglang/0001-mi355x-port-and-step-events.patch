@@ -1,0 +1,857 @@
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -896,6 +896,10 @@
+ )
+ async def generate_request(obj: GenerateReqInput, request: Request):
+     """Handle a generate request."""
++    # This dedicated RL engine has the server-side routed-experts capturer enabled
++    # only when Miles requests routing replay. The typed router strips its opt-in.
++    if obj.return_logprob and _global_state.tokenizer_manager.server_args.enable_return_routed_experts:
++        obj.return_routed_experts = True
+     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
+         apply_header_overrides(obj, request.headers)
+     if obj.stream:
+--- a/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
++++ b/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+@@ -75,6 +75,95 @@
+     return flash_mla.get_mla_metadata()[0]
+ 
+ 
++from sglang.kernels.ops.attention.dsv4.sm90_fp4_indexer import fp4_index_logits_decode
++from sglang.srt.layers.attention.dsv4.dsv41_sparse import _rope_fq4, token_req_indices
++from sglang.srt.layers.attention.dsv4.indexer import select_candidate_blocks
++from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
++_TORCH_INDEXER_SCORE_BUDGET_BYTES = 1 << 30
++def _low_ratio_compression_metadata(
++    compress_ratio: int, seq_lens_casual: torch.Tensor, raw_out_loc: torch.Tensor
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Ratio 1/2 counterpart of the triton c4/c128 metadata; a completed group's
++    latent lives at raw_out_loc // ratio, -1 for a token that completes none."""
++    num_write_tokens = raw_out_loc.shape[0]
++    completes_group = seq_lens_casual[:num_write_tokens] % compress_ratio == 0
++    out_loc = torch.where(
++        completes_group, raw_out_loc.to(torch.int64) // compress_ratio, -1
++    )
++    topk_lengths_clamp1 = (seq_lens_casual // compress_ratio).clamp_min(1)
++    return out_loc, topk_lengths_clamp1.to(torch.int32)
++
++
++def _low_ratio_sparse_buffers(
++    topk_lengths_clamp1: torch.Tensor, topk: int, is_prefill: bool
++) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
++    """Fixed-shape top-k buffers the index_source layers fill in place. The
++    extra_topk_length the kernel reads comes from positions, not from the indexer."""
++    sparse_topk_lengths = torch.clamp(topk_lengths_clamp1, max=topk)
++    page_indices = _pad_last_dim(
++        torch.full(
++            (topk_lengths_clamp1.size(0), topk),
++            -1,
++            dtype=torch.int32,
++            device=topk_lengths_clamp1.device,
++        )
++    )
++    raw_indices = torch.empty_like(page_indices) if is_prefill else None
++    return sparse_topk_lengths, page_indices, raw_indices
++
++
++def _mask_topk_scores(
++    scores: torch.Tensor,
++    indices: torch.Tensor,
++    offsets: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Keep masked indexer scores out of attention even when top-k underfills."""
++    columns = indices.to(torch.int64)
++    if offsets is not None:
++        columns = columns - offsets[:, None]
++    selected_scores = scores.gather(1, columns.clamp(0, scores.shape[1] - 1))
++    valid = (
++        (columns >= 0) & (columns < scores.shape[1]) & (selected_scores > -torch.inf)
++    )
++    return indices.masked_fill(~valid, -1)
++
++
++def _paired_window(q, layer, scale, sink, pool, swa, si, sl, extra, ei, el, ratio):
++    """Paged, token-chunked reference for non-speculative HIP SGLang decode and prefill."""
++    from sglang.kernels.ops.attention.dsv4.dequant_k_cache import dequantize_k_cache_paged
++    heads = layer.tp_q_head_num
++    if q.ndim == 4:
++        assert q.size(1)==1
++        q=q[:,0]
++    assert q.ndim==3 and q.shape[-1]==512 and 0 < heads <= q.shape[1]
++    assert si.shape[0]==q.shape[0] and ratio in (0,1,2)
++    assert (extra is not None)==(ratio!=0)
++    def gather(cache,indices,lengths,page,begin,end):
++        idx=indices[begin:end].reshape(end-begin,-1)
++        lengths=lengths[begin:end].reshape(end-begin,1)
++        valid=(idx>=0) & (torch.arange(idx.size(1),device=idx.device)[None,:]<lengths)
++        addr=idx.masked_fill(~valid,0).contiguous().view(-1)
++        raw=cache.view(torch.uint8)
++        assert raw.ndim==2 and raw.is_contiguous()
++        kv=dequantize_k_cache_paged(raw,addr,page).reshape(end-begin,idx.shape[1],512)
++        return kv.masked_fill_(~valid[...,None],0),valid
++    # SGLang pads to 64 for FlashMLA. Only the deployed per-rank heads are consumed.
++    output=torch.zeros_like(q)
++    for beg in range(0,q.shape[0],128):
++        end=min(q.shape[0],beg+128)
++        k,mask=gather(swa,si,sl,pool.swa_kv_pool.page_size,beg,end)
++        if extra is not None:
++            more,keep=gather(extra,ei,el,pool.page_size//ratio,beg,end)
++            k=torch.cat([k,more],1)
++            mask=torch.cat([mask,keep],1)
++        k=k.float()
++        scores=torch.bmm(q[beg:end,:heads].float(),k.transpose(1,2))*scale
++        scores.masked_fill_(~mask[:,None,:], -torch.inf)
++        z=sink[:heads].float().view(1,heads,1).expand(end-beg,-1,-1)
++        probs=torch.softmax(torch.cat([scores,z],-1),dim=-1)[...,:-1]
++        output[beg:end,:heads].copy_(torch.bmm(probs,k))
++    return output
++
+ def _create_dummy_paged_compress_data(compress_ratio: int):
+     return None
+ 
+@@ -180,7 +269,44 @@
+     def positions(self) -> torch.Tensor:
+         return self.positions_casual
+ 
++    def sparse_page_indices(self, compress_ratio: Literal[1, 2, 4]) -> torch.Tensor:
++        """Top-k slots into the ratio's extra cache, -1 padded; the indexer fills them."""
++        if compress_ratio == 1:
++            return self.c1_sparse_page_indices
++        elif compress_ratio == 2:
++            return self.c2_sparse_page_indices
++        elif compress_ratio == 4:
++            return self.c4_sparse_page_indices
++        raise ValueError(f"invalid {compress_ratio=}")
++
++
++    def sparse_raw_indices(
++        self, compress_ratio: Literal[1, 2, 4]
++    ) -> Optional[torch.Tensor]:
++        """The same top-k as request-local compressed positions, for the sparse
++        prefill workspace; allocated for prefill metadata only."""
++        if compress_ratio == 1:
++            return self.c1_sparse_raw_indices
++        elif compress_ratio == 2:
++            return self.c2_sparse_raw_indices
++        elif compress_ratio == 4:
++            return self.c4_sparse_raw_indices
++        raise ValueError(f"invalid {compress_ratio=}")
++
++
++    def sparse_topk_lengths(self, compress_ratio: Literal[1, 2, 4]) -> torch.Tensor:
++        if compress_ratio == 1:
++            return self.c1_sparse_topk_lengths
++        elif compress_ratio == 2:
++            return self.c2_sparse_topk_lengths
++        elif compress_ratio == 4:
++            return self.c4_sparse_topk_lengths
++        raise ValueError(f"invalid {compress_ratio=}")
++
++
+     def get_flashmla_metadata(self, compress_ratio: Literal[0, 4, 128]):
++        if compress_ratio in (1,2):
++            return _create_flashmla_metadata()
+         if compress_ratio == 0:
+             return self.c0_flashmla_metadata
+         elif compress_ratio == 4:
+@@ -482,11 +608,289 @@
+         pin_tensor = torch.tensor(x, dtype=torch.int32, pin_memory=True)
+         return pin_tensor.to(self.device, non_blocking=True)
+ 
++    def _low_ratio_compress_torch(self, layer, x, req, pos, projected=None) -> None:
++        core = self.forward_metadata.core_metadata
++        num_tokens = pos.shape[0]
++        kv, score = projected if projected is not None else layer.compressor.project(x)
++        if not num_tokens:
++            return
++        if layer.compress_ratio == 1:
++            self._low_ratio_write_group(layer, kv, core.c1_out_loc[:num_tokens], pos)
++            return
++
++        partner_kv, partner_score = self._low_ratio_pair_partners(
++            layer_id=layer.layer_id,
++            kv=kv,
++            score=score,
++            req=req,
++            pos=pos,
++            pad=core.raw_out_loc[:num_tokens] == 0,
++        )
++        pooled = layer.compressor.pool_pairs(
++            torch.stack([partner_kv, kv], dim=1),
++            torch.stack([partner_score, score], dim=1),
++        )
++        group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
++        out_loc = core.c2_out_loc[:num_tokens]
++        slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))
++        self._low_ratio_write_group(layer, pooled, slots, group_pos)
++
++
++    def _low_ratio_pair_partners(
++        self, *, layer_id, kv, score, req, pos, pad
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        """Read the preceding token, then publish this batch's trailing ring window.
++
++        Each request occupies consecutive rows and positions. Keeping only its
++        last ring_size rows gives every write a distinct live slot, including
++        when a prefill chunk is longer than the ring. Reads precede all writes
++        so wrapping cannot overwrite a cross-chunk partner.
++        """
++        state = self.token_to_kv_pool.get_attention_compress_states(layer_id)
++        ring = state.ring_size
++        num_tokens = pos.shape[0]
++        if not num_tokens:
++            return kv, score
++
++        read_pos = (pos - 1).masked_fill(pad, -1)
++        carried = state.get_state_by_state_loc(
++            state.translate_from_req_position_to_state_loc(req, read_pos)
++        )
++        in_batch = torch.zeros_like(pad)
++        in_batch[1:] = (
++            (req[1:] == req[:-1]) & (pos[1:] == pos[:-1] + 1) & ~pad[1:] & ~pad[:-1]
++        )
++        partner_kv = torch.where(in_batch[:, None], torch.roll(kv, 1, 0), carried.kv)
++        partner_score = torch.where(
++            in_batch[:, None], torch.roll(score, 1, 0), carried.score
++        )
++
++        keep = ~pad
++        if num_tokens > ring:
++            keep[:-ring] &= (req[:-ring] != req[ring:]) | pad[ring:]
++        write_pos = pos.masked_fill(~keep, -1)
++        state.set_state_by_state_loc(
++            state.translate_from_req_position_to_state_loc(req, write_pos),
++            KVAndScore.from_kv_score(kv=kv, score=score),
++        )
++        return partner_kv, partner_score
++
++
++    def _low_ratio_write_group(
++        self, layer, pooled, slots, group_pos, *, fuse_index_store=False
++    ) -> None:
++        pool = self.token_to_kv_pool
++        latent = layer.compressor.finish(pooled)
++        freqs = layer.freqs_cis[group_pos]
++        # Index keys come from the pre-RoPE latent, so publish them first. Stored
++        # as fp4 (per-32 ue8m0, no hadamard), matching the reference indexer.
++        if layer.indexer is not None and layer.indexer.owns_k:
++            if (
++                fuse_index_store
++                and latent.is_cuda
++                and torch.version.cuda is not None
++                and latent.dtype == torch.bfloat16
++                and layer.indexer.index_head_dim == 128
++            ):
++                from sglang.kernels.ops.attention.dsv4.rope_pack_indexer import (
++                    rope_fake_quant_pack_indexer,
++                )
++
++                indexer = layer.indexer
++                k = indexer.k_norm(indexer.forward_wk(latent))
++                rope_fake_quant_pack_indexer(
++                    k,
++                    freqs,
++                    indexer.rope_head_dim,
++                    cache=pool.get_index_k_with_scale_buffer(layer.layer_id),
++                    loc=slots,
++                )
++            else:
++                pool.set_index_k_fp4(
++                    layer_id=layer.layer_id,
++                    loc=slots,
++                    cache_k=layer.indexer.index_keys(latent, freqs),
++                )
++        # The FlashMLA cache requantizes the FP4/E4M3 latent into its FP8 layout.
++        latent = _rope_fq4(latent, freqs, layer.rope_head_dim, compressed_kv=True)
++        pool.set_extra_key_buffer_fused(
++            layer_id=layer.layer_id, loc=slots, cache_k=latent
++        )
++
++
++    def _low_ratio_index_topk_torch(self, layer, x, q_lora, req, pos) -> None:
++        pool = self.token_to_kv_pool
++        core = self.forward_metadata.core_metadata
++        ratio = layer.compress_ratio
++        indexer = layer.indexer
++        # Attention scans sparse_topk_lengths slots and skips -1 entries.
++        page_indices = core.sparse_page_indices(ratio)
++        raw_indices = core.sparse_raw_indices(ratio)
++        page_indices.fill_(-1)
++        if raw_indices is not None:
++            raw_indices.fill_(-1)
++        q = indexer.queries(q_lora, layer.freqs_cis[pos])
++        weights = indexer.head_weights(x)
++        # A compressed position is visible once the query has passed its last token.
++        compress_lens = (pos + 1) // ratio
++        topk = indexer.index_topk
++        publish = [] if indexer.is_candidate_source else None
++        consume = self.candidate_masks if indexer.uses_candidates else None
++        for b, r in enumerate(torch.unique_consecutive(req).tolist()):
++            tok = (req == r).nonzero().squeeze(1)
++            lens = compress_lens[tok]
++            lc = int(lens.max().item())
++            if lc == 0:
++                # Consumers address masks by request position, including empty requests.
++                if publish is not None:
++                    publish.append(
++                        torch.zeros(0, 0, dtype=torch.bool, device=pos.device)
++                    )
++                continue
++            j = torch.arange(lc, device=pos.device)
++            slots_j = self.req_to_token[r, j * ratio].to(torch.int64) // ratio
++            # Dequantize only this request's visible K rows; the full table is
++            # pool-sized.
++            index_k = pool.get_low_ratio_index_k_dequant(layer.layer_id, slots_j)
++            k = min(topk, lc)
++            # Every step below is per query row; chunk rows so the [rows, heads, lc]
++            # bf16 scores stay under the budget (16 GiB at once for a 16k-token prompt).
++            rows_per_chunk = max(
++                1,
++                _TORCH_INDEXER_SCORE_BUDGET_BYTES // (q.shape[1] * lc * 2),
++            )
++            masks = [] if publish is not None else None
++            for start in range(0, tok.numel(), rows_per_chunk):
++                rows = slice(start, start + rows_per_chunk)
++                tok_c, lens_c = tok[rows], lens[rows]
++                s = indexer.scores(q[tok_c], index_k, weights[tok_c])
++                s = s.masked_fill(j[None, :] >= lens_c[:, None], -torch.inf)
++                if masks is not None:
++                    masks.append(
++                        select_candidate_blocks(
++                            s,
++                            lens_c[:, None],
++                            topk_blocks=indexer.candidate_topk_blocks,
++                            block_size=indexer.candidate_block_size,
++                        )
++                    )
++                elif consume is not None:
++                    s = s.masked_fill(~consume[b][rows], -torch.inf)
++                idx = s.topk(k, dim=-1, sorted=False).indices
++                if consume is not None and masks is None:
++                    idx = _mask_topk_scores(s, idx)
++                    idx = idx.masked_fill(idx < 0, lc)
++                idx = idx.sort(dim=-1).values
++                reach = idx < lens_c[:, None]
++                page_indices[tok_c, :k] = torch.where(
++                    reach, slots_j[idx.clamp_max(lc - 1)], -1
++                ).to(torch.int32)
++                if raw_indices is not None:
++                    raw_indices[tok_c, :k] = torch.where(reach, idx, -1).to(torch.int32)
++            if masks is not None:
++                publish.append(torch.cat(masks) if len(masks) > 1 else masks[0])
++        if publish is not None:
++            self.candidate_masks = publish
++
++
++    def _low_ratio_index_topk_sm90_decode(self, layer, x, q_lora, req, pos) -> None:
++        """Hopper decode indexer: one token per request, every request scored at
++        once against its visible compressed positions straight off the fp4 page
++        table (Triton), then the same candidate / top-k contract as the DeepGEMM
++        path: level-one candidate blocks where the layer publishes or consumes them,
++        and -1 padded slots with the valid prefix first."""
++        pool = self.token_to_kv_pool
++        core = self.forward_metadata.core_metadata
++        ratio = layer.compress_ratio
++        indexer = layer.indexer
++        page_indices = core.sparse_page_indices(ratio)
++        raw_indices = core.sparse_raw_indices(ratio)
++        page_indices.fill_(-1)
++        if raw_indices is not None:
++            raw_indices.fill_(-1)
++        bs = req.shape[0]
++        assert pos.shape[0] == bs, (
++            f"decode expects one token per request, {pos.shape=} {bs=}"
++        )
++        if bs == 0:
++            return
++        lens = (pos + 1) // ratio
++        lmax = min(3072, self.req_to_token.shape[1]) // ratio
++        if lmax == 0:
++            return
++        q = indexer.queries(q_lora, layer.freqs_cis[pos])
++        weights = indexer.head_weights(x)
++        j = torch.arange(lmax, device=pos.device)
++        valid = j[None, :] < lens[:, None]
++        slots = (
++            self.req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64)
++            // ratio
++        )
++        slots = slots.masked_fill(~valid, 0)
++        table = pool.get_index_k_with_scale_buffer(layer.layer_id)
++        s = fp4_index_logits_decode(
++            q, weights, slots, lens, table, table.shape[1] // 68
++        )
++        if indexer.is_candidate_source:
++            self.candidate_masks = select_candidate_blocks(
++                s,
++                lens[:, None],
++                topk_blocks=indexer.candidate_topk_blocks,
++                block_size=indexer.candidate_block_size,
++            )
++        elif indexer.uses_candidates:
++            # Published this step by the candidate-source layer's decode pass above.
++            consume = self.candidate_masks
++            assert torch.is_tensor(consume) and consume.shape[0] == bs, (
++                "candidate mask missing for decode"
++            )
++            s = s.masked_fill(~consume[:, :lmax], -torch.inf)
++        k = min(indexer.index_topk, lmax)
++        idx = s.topk(k, dim=-1, sorted=False).indices
++        if indexer.uses_candidates and not indexer.is_candidate_source:
++            idx = _mask_topk_scores(s, idx)
++            idx = idx.masked_fill(idx < 0, lmax)
++        idx = idx.sort(dim=-1).values
++        reach = idx < lens[:, None]
++        page_indices[:bs, :k] = torch.where(
++            reach, slots.gather(1, idx.clamp_max(lmax - 1)), -1
++        ).to(torch.int32)
++        if raw_indices is not None:
++            raw_indices[:bs, :k] = torch.where(reach, idx, -1).to(torch.int32)
++
++
++    def forward_low_ratio_sources(self, *, layer, x, q_lora, positions, forward_batch,
++                                  run_compressor=True, run_indexer=True):
++        if forward_batch.forward_mode.is_idle():
++            return
++        ratio=layer.compress_ratio
++        assert ratio in (1,2) and not self.mtp_enabled
++        is_decode=forward_batch.forward_mode.is_decode()
++        assert is_decode or forward_batch.forward_mode.is_extend()
++        core=self.forward_metadata.core_metadata
++        pos=positions.to(torch.int64)
++        req=token_req_indices(forward_batch, num_tokens=pos.numel())
++        assert req.numel()==pos.numel()==core.raw_out_loc.numel()
++        loc,lens=_low_ratio_compression_metadata(ratio,core.seq_lens_casual,core.raw_out_loc)
++        setattr(core,f"c{ratio}_out_loc",loc)
++        if layer.compressor is not None and run_compressor:
++            self._low_ratio_compress_torch(layer,x,req,pos)
++        if layer.indexer is not None and run_indexer:
++            n,p,r=_low_ratio_sparse_buffers(lens,layer.indexer.index_topk,not is_decode)
++            setattr(core,f"c{ratio}_sparse_topk_lengths",n)
++            setattr(core,f"c{ratio}_sparse_page_indices",p)
++            setattr(core,f"c{ratio}_sparse_raw_indices",r)
++            if is_decode:
++                self._low_ratio_index_topk_sm90_decode(layer,x,q_lora,req,pos)
++            else:
++                self._low_ratio_index_topk_torch(layer,x,q_lora,req,pos)
++
+     def init_forward_metadata_indexer(self, core_attn_metadata: DSV4AttnMetadata):
+         return PagedIndexerMetadata(
+             page_size=self.page_size,
+             page_table=core_attn_metadata.page_table,
+             c4_seq_lens=core_attn_metadata.c4_topk_lengths_raw,
++            use_topk_v2=self.dsa_topk_backend.should_use_topk_v2(),
+         )
+ 
+     def init_forward_metadata_decode(
+@@ -1512,7 +1916,12 @@
+             swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
+ 
+             extra_k_cache, extra_indices, extra_topk_lengths = None, None, None
+-            if compress_ratio == 4:
++            if compress_ratio in (1,2):
++                extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
++                assert extra_k_cache is not None
++                extra_indices = core_attn_metadata.sparse_page_indices(compress_ratio)
++                extra_topk_lengths = core_attn_metadata.sparse_topk_lengths(compress_ratio)
++            elif compress_ratio == 4:
+                 extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
+                 extra_indices = core_attn_metadata.c4_sparse_page_indices
+                 extra_topk_lengths = core_attn_metadata.c4_sparse_topk_lengths
+@@ -1521,7 +1930,10 @@
+                 extra_indices = core_attn_metadata.c128_page_indices
+                 extra_topk_lengths = core_attn_metadata.c128_topk_lengths_clamp1
+ 
+-            swa_window_size = token_to_kv_pool.swa_window_size
++            return _paired_window(q,layer,self.softmax_scale,attn_sink,token_to_kv_pool,
++                                  swa_k_cache,core_attn_metadata.swa_page_indices,
++                                  core_attn_metadata.swa_topk_lengths,extra_k_cache,
++                                  extra_indices,extra_topk_lengths,compress_ratio)
+             assert swa_k_cache.ndim == 2
+             k_cache_total_dim = token_to_kv_pool.swa_kv_pool.kv_cache_total_dim
+             swa_k_cache = swa_k_cache[:, : swa_window_size * k_cache_total_dim].view(
+@@ -1530,6 +1942,8 @@
+ 
+             if extra_k_cache is not None:
+                 page_sizes = {
++                    1: token_to_kv_pool.page_size,
++                    2: token_to_kv_pool.page_size // 2,
+                     4: token_to_kv_pool.page_size // 4,
+                     128: token_to_kv_pool.page_size // 128,
+                 }
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -563,6 +563,7 @@
+         self.group = group
+         self.dirty = False
+         self.registered = False
++        self.hip_delta = 0
+         if layout == "shared":
+             self.fd = self._open_shared_fd(nbytes, name)
+             self.mm = mmap.mmap(
+@@ -597,6 +598,17 @@
+             if int(err) != 0:
+                 raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+             self.registered = True
++            if torch.version.hip:
++                lib = ctypes.CDLL("libamdhip64.so")
++                translate = lib.hipHostGetDevicePointer
++                translate.argtypes = [ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p,ctypes.c_uint]
++                translate.restype = ctypes.c_int
++                mapped = ctypes.c_void_p()
++                rc = translate(ctypes.byref(mapped),ctypes.c_void_p(self.bytes.data_ptr()),0)
++                if rc != 0 or not mapped.value:
++                    raise RuntimeError(f"Engram HIP host mapping failed {rc=}")
++                self.hip_delta = mapped.value - self.bytes.data_ptr()
++                logger.info("PAIR_ENGRAM mapped bytes=%d separate=%s",nbytes,bool(self.hip_delta))
+ 
+     @staticmethod
+     def choose_layout(requested: str) -> str:
+@@ -718,6 +730,16 @@
+         self.weight.weight_loader = self._load_rows
+         self.scale.weight_loader = self._load_rows
+ 
++    def _gather_address(self, tensor):
++        address = tensor.data_ptr()
++        if self.host_table is not None and torch.version.hip:
++            host = self.host_table
++            offset = address - host.bytes.data_ptr()
++            if not host.registered or offset < 0 or offset + tensor.numel()*tensor.element_size() > host.nbytes:
++                raise RuntimeError("Engram lookup tensor outside its registered shard")
++            address += host.hip_delta
++        return address
++
+     def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int):
+         layout = _HostTable.choose_layout(
+             envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
+@@ -769,8 +791,8 @@
+                 return self._empty(indices)
+             out = self._empty(indices)
+             engram_gather(
+-                self.weight.data_ptr(),
+-                self.scale.data_ptr(),
++                self._gather_address(self.weight),
++                self._gather_address(self.scale),
+                 indices.reshape(-1),
+                 out.view(-1, self.dim),
+                 self.dim,
+@@ -822,8 +844,8 @@
+             return values.to(torch.bfloat16).masked_fill(~owned.unsqueeze(-1), 0)
+         out = self._empty(indices)
+         engram_gather(
+-            self.weight.data_ptr(),
+-            self.scale.data_ptr(),
++            self._gather_address(self.weight),
++            self._gather_address(self.scale),
+             indices.reshape(-1),
+             out.view(-1, self.dim),
+             self.dim,
+--- a/python/sglang/srt/layers/sampler.py
++++ b/python/sglang/srt/layers/sampler.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ import logging
+ from functools import partial
+ from typing import Callable, Dict, List, Optional, Tuple
+@@ -125,6 +126,7 @@
+             return torch.empty((0,), dtype=torch.int64, device=logits.device)
+ 
+         # Preprocess logits (custom processors and NaN handling)
++        _audit.observe("logits",logits); _audit.probe_end()
+         logits = self._preprocess_logits(logits, sampling_info)
+         return_sampling_mask = any(sampling_info.return_sampling_masks or [])
+ 
+@@ -735,6 +737,7 @@
+     Note: For deterministic sampling from logprobs, use Sampler._sample_from_logprobs instead.
+     """
+     if sampling_seed is None:
++        _audit.probs_check(probs)
+         sampled_index = torch.multinomial(probs, num_samples=1)
+     else:
+         # Deterministic sampling: convert probs to logprobs and use gumbel trick
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1,3 +1,4 @@
++import miles_evidence as _audit
+ # Copyright 2023-2024 SGLang Team
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -4480,6 +4481,7 @@
+ 
+         old_version = get_serving().weight_version
+         get_context().override("scheduler.weight_version", weight_version=new_version)
++        _audit.event("engine_version",version=new_version,tp=self.ps.tp_rank)
+ 
+         live_reqs = {
+             *self.collect_inflight_reqs(),
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++import miles_evidence as _audit
+ 
+ import hashlib
+ import logging
+@@ -314,10 +315,12 @@
+             self._weight_update_in_progress
+         ), "update_weights_from_tensor requires an open begin_weight_update session"
+         with self._observe_weight_load("tensor"):
++            _rpc_a = _audit.time.monotonic_ns()
+             monkey_patch_torch_reductions()
+             named_tensors = MultiprocessingSerializer.deserialize(
+                 recv_req.serialized_named_tensors[self.tp_worker.ps.tp_rank]
+             )
++            _rpc_b = _audit.time.monotonic_ns()
+             load_format = recv_req.load_format
+             if load_format == "flattened_bucket":
+                 # Names live inside the bucket metadata, so the LoRA split must
+@@ -333,6 +336,7 @@
+             else:
+                 base_tensors, lora_tensors = _split_lora_named_tensors(named_tensors)
+                 named_tensors = base_tensors
++            _rpc_c = _audit.time.monotonic_ns()
+             self._stash_lora_tensors(lora_tensors)
+             success, message = True, "Success"
+             if base_tensors:
+@@ -349,11 +353,13 @@
+                 if success:
+                     self._weight_update_loaded = True
+             if success:
++                _rpc_d = _audit.time.monotonic_ns()
+                 self.flush_cache_after_weight_update(recv_req)
+                 self.record_weight_version_after_update(recv_req.weight_version)
+             else:
+                 logger.error(message)
+             torch.distributed.barrier(group=self.tp_cpu_group)
++            _audit.rpc_elapsed(_rpc_a,_rpc_b,_rpc_c,_rpc_d if success else _rpc_c)
+             return UpdateWeightsFromTensorReqOutput(success=success, message=message)
+ 
+     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
+@@ -423,10 +429,12 @@
+             run_post_load = not self._weight_update_loaded
+             for _, runner in self.get_model_runners(self._weight_update_selector):
+                 runner.end_weight_update(run_post_load=run_post_load)
++                _audit.sample_model(runner.model,False)
+         success, message = self._apply_lora_stash(recv_req.expected_lora_checksums)
+         self._weight_update_in_progress = False
+         if success:
+             self.record_weight_version_after_update(self._weight_update_pending_version)
++        _audit.device_done("engine_sync",None,success=bool(success),version=self._weight_update_pending_version,tp=getattr(getattr(self.scheduler,"ps",None),"tp_rank",None))
+         self._weight_update_pending_version = None
+         torch.distributed.barrier(group=self.tp_cpu_group)
+         return EndWeightUpdateReqOutput(success=success, message=message)
+@@ -525,6 +533,7 @@
+ 
+         if GPU_MEMORY_TYPE_WEIGHTS in tags:
+             self._assert_weight_cache_inactive("release_memory_occupation")
++            _audit.sample_model(self.tp_worker.model_runner.model,True)
+             self.stashed_model_static_state = _export_static_state(
+                 self.tp_worker.model_runner.model
+             )
+@@ -532,7 +541,7 @@
+             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+ 
+         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
++            _audit.event("graph_retained",action="pause",tp=self.tp_worker.ps.tp_rank,allocated=torch.cuda.memory_allocated(),reserved=torch.cuda.memory_reserved())
+ 
+         torch.get_device_module().synchronize()
+ 
+@@ -548,7 +557,7 @@
+             self.offload_tags.remove(tag)
+ 
+         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
++            _audit.event("graph_retained",action="resume",tp=self.tp_worker.ps.tp_rank,allocated=torch.cuda.memory_allocated(),reserved=torch.cuda.memory_reserved())
+ 
+         if GPU_MEMORY_TYPE_WEIGHTS in tags:
+             self._assert_weight_cache_inactive("resume_memory_occupation")
+@@ -562,6 +571,7 @@
+ 
+         if GPU_MEMORY_TYPE_KV_CACHE in tags:
+             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
++            _audit.clear_padding(self.tp_worker.model_runner.token_to_kv_pool)
+             scheduler = self.scheduler
+             if scheduler is not None:
+                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++import miles_evidence as _audit
+ 
+ import concurrent.futures
+ import functools
+@@ -699,6 +700,10 @@
+             tp_rank=self.attn_tp_rank,
+             tp_size=self.attn_tp_size,
+         )
++        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
++        self._plain_wqb = isinstance(self.wq_b.quant_method, UnquantizedLinearMethod)
++        first = (self.wqkv_a,) if fuse else (self.wq_a, self.wkv)
++        self._plain_attn_input = any(isinstance(proj.quant_method, UnquantizedLinearMethod) for proj in first)
+         self.kv_norm = RMSNorm(self.head_dim, eps=self.eps)
+         self.wo_a = ColumnParallelLinear(
+             self.n_heads * self.head_dim // self.n_groups,
+@@ -937,7 +942,7 @@
+         )
+ 
+         self.use_fused_qk_norm_rope = (
+-            _is_hip and envs.SGLANG_OPT_USE_FUSED_QK_NORM_ROPE.get()
++            _is_hip and self.q_head_norm and envs.SGLANG_OPT_USE_FUSED_QK_NORM_ROPE.get()
+         )
+ 
+         # KV cache write is always fused into the K kernel
+@@ -1271,7 +1276,7 @@
+             qkv_a = None
+ 
+         if self.use_fused_qk_norm_rope:
+-            if _is_gfx95_supported:
++            if _is_gfx95_supported and not self._plain_wqb:
+                 q_for_wqb, q_lora = _fused_rmsnorm_fp8_quant(
+                     q_lora,
+                     self.q_norm.weight,
+@@ -1378,7 +1383,7 @@
+         # projections and be collected inside forward_core_compressor below --
+         # the projections are what hides it. No-op unless the CP+TBO path armed
+         # _cp_prefetch_comm_stream.
+-        if _is_hip and self.compressor is not None:
++        if _is_hip and self.compressor is not None and self.compress_ratio in (4,128):
+             self.compressor.prelaunch_kv_score(x, forward_batch)
+             if self.indexer is not None:
+                 self.indexer.compressor.prelaunch_kv_score(x, forward_batch)
+@@ -1422,7 +1427,7 @@
+         )
+ 
+         if do_fused_store:
+-            if _is_gfx95_supported:
++            if _is_gfx95_supported and not self._plain_wqb:
+                 q_for_wqb, q_lora = _fused_rmsnorm_fp8_quant(
+                     q_lora,
+                     self.q_norm.weight,
+@@ -1522,6 +1527,7 @@
+         else:
+             if not early_sources:
+                 q_lora = self.q_norm(q_lora)
++            if self.layer_id == 0: _audit.observe("0.q_lora",q_lora); _audit.observe("0.rope",self.freqs_cis[:3072])
+             q = self._compute_q_b(q_lora, positions, q_out)
+             if unified:
+                 # unified_kv prefill: keep bf16 kv; the backend writes
+@@ -1751,6 +1757,15 @@
+         # (no DSA-CP), pass `q` as a sentinel for the `k is v` assert; the
+         # attention path doesn't read it once `save_kv_cache=False`.
+         attn_k = kv if kv is not None else q
++        if self.layer_id == 0 and _audit.probe_buf is not None:
++            _audit.observe("0.q",q)
++            _audit.observe("0.sink",self._attn_sink_local)
++            _audit.observe("0.x",x)
++            from sglang.kernels.ops.attention.dsv4.dequant_k_cache import dequantize_k_cache_paged
++            _pool = get_token_to_kv_pool()
++            _loc = attn_backend.get_swa_out_cache_loc(forward_batch)
++            _audit.observe("0.loc_max", _loc)
++            _audit.observe("0.store",dequantize_k_cache_paged(_pool.get_swa_raw_buffer(0),_loc,_pool.swa_kv_pool.page_size))
+         from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+             is_unified_kv_triton,
+         )
+@@ -1794,6 +1809,7 @@
+                     save_kv_cache=save_kv_cache,
+                 )
+             o = o[:, tp_slice, :]
++            if self.layer_id == 0: _audit.observe('0.window',o)
+         if _is_npu:
+             cos4, sin4 = self._get_npu_rope_position_cache(
+                 positions, o.dtype, inverse=True
+@@ -1850,10 +1866,12 @@
+             wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+             o = torch.einsum("tgd,grd->tgr", o, wo_a)
+ 
++        if self.layer_id == 0: _audit.observe('0.wo_a',o)
+         o, _ = self.wo_b(o.flatten(1))
+         if self.attn_tp_size > 1 and self.attn_tp_size < get_parallel().tp_size:
+             o = attn_tp_all_reduce(o)
+ 
++        if self.layer_id == 0: _audit.observe('0.wo_b',o)
+         return o
+ 
+     # ---- TBO op decomposition (prefill two-batch-overlap) ----
+@@ -2258,7 +2276,7 @@
+                 forward_batch=forward_batch,
+             )
+             if not norm_fused:
+-                if _use_aiter and _is_gfx95_supported:
++                if _use_aiter and _is_gfx95_supported and not self.self_attn._plain_attn_input:
+                     x_quant, hidden_states = _fused_rmsnorm_fp8_quant(
+                         hidden_states,
+                         self.input_layernorm.weight,
+@@ -2466,6 +2484,7 @@
+         if stats_stream is not None:
+             torch.cuda.current_stream().wait_stream(stats_stream)
+         hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
++        _audit.observe(f"{self.layer_id}.attn",x)
+ 
+         residual = hidden_states
+         x, ffn_pre, ffn_post, ffn_comb = self._hc_mix_and_combine(
+@@ -2483,6 +2502,7 @@
+         if stats_stream is not None:
+             torch.cuda.current_stream().wait_stream(stats_stream)
+         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
++        _audit.observe(f"{self.layer_id}.moe",x); _audit.observe(f"{self.layer_id}.out",hidden_states)
+         return hidden_states, ffn_pre
+ 
+     def _run_moe_ffn_dp_sync(
+@@ -2682,7 +2702,7 @@
+             forward_batch=forward_batch,
+         )
+         if not norm_fused:
+-            if _use_aiter and _is_gfx95_supported:
++            if _use_aiter and _is_gfx95_supported and not self.self_attn._plain_attn_input:
+                 x_quant, hidden_states = _fused_rmsnorm_fp8_quant(
+                     hidden_states,
+                     self.input_layernorm.weight,
+@@ -3154,6 +3174,7 @@
+                 )
+             else:
+                 hash_ids = self.engram_hasher(input_ids, forward_batch)
++        _audit.probe_begin(forward_batch)
+         prefetched_engram_kv = None
+         if (
+             self.engram_prefetch_stream is not None
+@@ -3192,6 +3213,7 @@
+                 positions = tail.positions
+                 if hash_ids is not None:
+                     hash_ids = tail.rows(hash_ids)
++            _audit.observe(f"{i}.in",hidden_states)
+             engram = self.layers[i].engram
+             if engram is not None:
+                 before_engram = hidden_states
+@@ -3219,6 +3241,7 @@
+                         before_engram,
+                         hidden_states,
+                     )
++            _audit.observe(f"{i}.embed",hidden_states)
+             if capture_dspark and i in self.dspark_layers_to_capture:
+                 # The draft head reads the attention input of its target layers.
+                 aux = hidden_states
+@@ -4192,6 +4215,10 @@
+             futures = []
+             weight_names = []
+             for name, loaded_weight in weights:
++                if len(futures) >= 128:
++                    for _pending in futures:
++                        _pending.result()
++                    futures.clear()
+                 if (
+                     self.wo_a_fp8
+                     and name.endswith(".wo_a.weight")
+@@ -4593,7 +4620,10 @@
+                 emitted = True
+                 yield name, _dequant_fp8(tensor, scale)
+             else:
+-                bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
++                if tensor.device.type == "cpu" and tensor.dtype == torch.bfloat16:
++                    bucket["weight"] = tensor.detach().clone()
++                else:
++                    bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
+             continue
+ 
+         if name.endswith(".wo_a.scale"):

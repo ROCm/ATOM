@@ -92,6 +92,21 @@ def _relay_to_every_gpu(
         torch.cuda.synchronize(i)
 
 
+def device_key(device: torch.device | int) -> str:
+    """The physical GPU behind ``device``: the same in every process, whatever
+    devices each one sees. `load_weights_via_ipc_tensors` matches the sender's
+    tensors to the runner on their GPU by it."""
+    return str(torch.cuda.get_device_properties(device).uuid)
+
+
+def ipc_tensor_handles(named_tensors) -> list[tuple[str, tuple[Callable, tuple]]]:
+    """``[(name, handle)]`` for `load_weights_via_ipc_tensors`: a CUDA IPC
+    handle of each tensor itself (a view keeps its offset), nothing copied."""
+    from torch.multiprocessing.reductions import reduce_tensor
+
+    return [(name, reduce_tensor(tensor)) for name, tensor in named_tensors]
+
+
 def _abort_weight_sync(core_mgr, path: str) -> None:
     """Best-effort close of a sync whose sender stopped before its last bucket."""
     if not core_mgr.claim_weight_sync_abort():
@@ -205,6 +220,47 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
         shm.unlink()
 
     logger.info(f"load_weights_via_shm: done – {total_params} params via SHM")
+
+
+@_serialized_weight_sync
+def load_weights_via_ipc_tensors(core_mgr, rounds) -> int:
+    """Load weights from the sender's own GPU tensors, none of them copied
+    first.
+
+    ``rounds`` yields ``{device_key: [(name, handle), ...]}``: for each GPU,
+    the `ipc_tensor_handles` of the tensors the runner on that GPU writes. A
+    runner opens only its own GPU's handles and writes each tensor straight
+    from the sender's memory, so nothing is staged and no GPU receives another
+    GPU's tensors; every runner writes as many as its peers. The sender keeps
+    a round's tensors alive and unchanged until that round is applied, which
+    it is before the next one is taken from ``rounds``. A final empty round
+    completes the sync. The number of parameters each runner wrote.
+    """
+    logger.info("load_weights_via_ipc_tensors: starting weight update")
+    start_time = time.time()
+    total_params = 0
+    started = False
+    completed = False
+    try:
+        for handles in rounds:
+            started = True
+            replies = core_mgr.broadcast_utility_command_sync(
+                "update_weights_ipc_tensors", handles=handles, is_last=False
+            )
+            total_params += replies[0]["result"]
+        started = True
+        core_mgr.broadcast_utility_command_sync(
+            "update_weights_ipc_tensors", handles={}, is_last=True
+        )
+        completed = True
+    finally:
+        if started and not completed:
+            _abort_weight_sync(core_mgr, "update_weights_ipc_tensors")
+    logger.info(
+        f"load_weights_via_ipc_tensors: done – {total_params} params per runner "
+        f"in {time.time() - start_time:.2f}s"
+    )
+    return total_params
 
 
 @_serialized_weight_sync
