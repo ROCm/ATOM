@@ -196,7 +196,7 @@ def build_runner(monkeypatch, prepare):
         "get_tensor_model_parallel_world_size": lambda: runner_mod.TP,
         "get_tensor_model_parallel_rank": lambda: 0,
         "get_tp_group": mock.Mock(),
-        "sim_acc_words": lambda rates: None,
+        "forced_acceptance_words": lambda rates: None,
         "SymmetricPeerBuffer": peer,
         "OutputGuard": mock.Mock(),
         "StepTables": mock.MagicMock(),
@@ -230,7 +230,7 @@ def test_the_launch_watch_starts_after_every_width_and_holds_the_runner_weakly(
         monkeypatch, lambda self, rows: events.append((rows, len(started)))
     )
     runner = build()
-    assert runner.served_widths == frozenset(runner.builds)
+    assert runner.served_widths == frozenset(runner.loaded_object_names)
     assert events == [(6, 0), (12, 0)]  # no thread while a width is being prepared
     (watch,) = started
     assert watch["target"] is runner_mod._launch_watch and watch["daemon"]
@@ -329,14 +329,16 @@ def _preparing_runner(monkeypatch):
             raise error
 
     monkeypatch.setattr(
-        runner_mod.xnack, "find_object", lambda co, off, part, **key: {"name": part}
+        runner_mod.xnack,
+        "find_object",
+        lambda manifest, xnack_off, part, **key: {"name": part},
     )
     runner = object.__new__(runner_mod.SingleStepRunner)
-    runner._widths, runner.builds, runner._fast = frozenset({6}), {}, {}
+    runner._widths, runner.loaded_object_names, runner._fast = frozenset({6}), {}, {}
     runner.index_fp4 = runner.kv_fp4 = runner._xnack_off = True
     runner.rank = 0
     runner._agreed_refuse = agreed
-    runner._co = SimpleNamespace(
+    runner._manifest = SimpleNamespace(
         gate=lambda ent: None,
         load=lambda ent: ent["name"],
     )
@@ -346,7 +348,7 @@ def _preparing_runner(monkeypatch):
 def test_prepare_loads_both_launches(monkeypatch):
     runner = _preparing_runner(monkeypatch)
     assert runner.prepare(6) is True
-    assert runner.builds == {6: ("target", "draft")}
+    assert runner.loaded_object_names == {6: ("target", "draft")}
 
 
 def test_prepare_lets_a_bug_raise(monkeypatch):
@@ -355,10 +357,10 @@ def test_prepare_lets_a_bug_raise(monkeypatch):
     def bug(ent):
         raise TypeError("a bug")
 
-    runner._co.load = bug
+    runner._manifest.load = bug
     with pytest.raises(TypeError, match="a bug"):
         runner.prepare(6)
-    assert runner.builds == {}
+    assert runner.loaded_object_names == {}
 
 
 def test_prepare_startup_lets_a_bug_raise(monkeypatch):

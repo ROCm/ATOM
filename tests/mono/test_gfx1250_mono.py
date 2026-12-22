@@ -781,7 +781,7 @@ def test_constants_sections(abi):
     assert abi.available() and abi.unavailable_reason() == ""
     assert abi.dims.H == 7168 and abi.dims.NL == 40
     assert abi.device.RECV_OFF == 64
-    assert abi.WP.SW == 2
+    assert abi.plan_constants.SW == 2
     assert abi.K["tail"].TAIL_N == 9
     assert abi.recv_half() == 4096
     assert abi.K["tail"] is abi.K["tail"]
@@ -811,7 +811,7 @@ def test_missing_constant_refused(abi):
     with pytest.raises(MonoUnsupported, match=r"kernels\.tail\.NOPE"):
         _ = abi.K["tail"].NOPE
     with pytest.raises(MonoUnsupported, match=r"plan\.NOPE"):
-        _ = abi.WP.NOPE
+        _ = abi.plan_constants.NOPE
 
 
 def test_missing_section_refused(tmp_path, monkeypatch):
@@ -1893,9 +1893,10 @@ def runner_mod(monkeypatch):
         NDR=3,
         NL=40,
         ROWS_PER_REQ=6,
+        SPEC_TOKENS=5,
     )
     stub(f"{GFX1250}.device_query", entry_symbol=None)
-    stub(f"{GFX1250}.inputs", StepInputs=object, sim_acc_words=None)
+    stub(f"{GFX1250}.inputs", StepInputs=object, forced_acceptance_words=None)
     stub(f"{GFX1250}.tables", StepTables=None)
     stub("atom.mono.runtime.peer_memory", SymmetricPeerBuffer=None)
     stub(
@@ -1928,7 +1929,7 @@ class _LaunchStream:
 
 
 def _stoppable_runner(mod, monkeypatch, stream):
-    """A runner with what ``launch`` (TP4: deferred readout), ``launch_draft`` and ``_stopsafe`` read."""
+    """A runner with what ``launch`` (TP4: deferred readout), ``launch_draft`` and ``_stop_run`` read."""
 
     class DrainEvent:
         def record(self, st=None):
@@ -1961,20 +1962,20 @@ def _stoppable_runner(mod, monkeypatch, stream):
             return types.SimpleNamespace(copy_=nothing)
 
     r = object.__new__(mod.SingleStepRunner)
-    r.rank, r._stop, r._lstream = 0, Stop(), stream
-    r._stopsafe_on, r._stopping_thread = False, None
+    r.rank, r._stop, r._launch_stream = 0, Stop(), stream
+    r._is_stopped, r._stopping_thread = False, None
     r._stop_claim, r._stop_drained = threading.Lock(), threading.Event()
-    r._blk, r._draft_pending, r._out_slot = (0.0, "", 0), None, 1
+    r._blocked_call, r._draft_pending, r._out_slot = (0.0, "", 0), None, 1
     r.verify_ready = types.SimpleNamespace(synchronize=nothing)
-    r._istep_hoist = lambda *a: (None, None, "key")
+    r._prepare_before_wait = lambda *a: (None, None, "key")
     r._sampling_publish = r._device_inputs = r._wait_stop_ready = nothing
     r._fast, r._graphs, r._seen = {6: ("target", "draft")}, {}, {}
     r._eng_rows = r._eng_staged = None
-    r._adv_next = r._ts_owed = False
+    r._has_pending_advance = r._has_unread_timestamps = False
     r._ev_verify = types.SimpleNamespace(record=nothing)
     r._qrow_next = 0
-    r._gk_hist, r._code_end_rows, r._rot_changes = (), None, 0
-    r._hm_prev = r._am_prev = r._ac_prev = 0
+    r._recent_launches, r._code_end_rows, r._num_rotation_changes = (), None, 0
+    r._reported_hint_expiries = r._reported_tag_waits = r._reported_tag_checks = 0
     r._englook_set = False
     r._stop_host = torch.zeros(16, dtype=torch.int32)
     r._launch_args = lambda: ()
@@ -2014,7 +2015,11 @@ def test_a_launch_woken_by_the_watch_threads_stop_issues_nothing_and_waits(
     watch = []
 
     def wait_for_the_previous_launch():
-        runner._blk = (time.perf_counter() - 100, runner_mod._STOPSAFE_WATCH[0], 6)
+        runner._blocked_call = (
+            time.perf_counter() - 100,
+            runner_mod._WATCHED_WAITS[0],
+            6,
+        )
         watch.append(_in_thread(runner._blocked_watch, 0.0))
         assert stream.draining.wait(5)  # the watch thread's drain has begun
 
@@ -2041,7 +2046,7 @@ def test_a_stop_during_a_launch_is_drained_again_behind_what_it_queued(
     runner = _stoppable_runner(runner_mod, monkeypatch, stream)
 
     def issue(rows, part, fn, args):
-        watch, raised = _in_thread(runner._stopsafe, "watch")
+        watch, raised = _in_thread(runner._stop_run, "watch")
         watch.join(5)
         assert not watch.is_alive() and not raised
         stream.issued.append(fn)
@@ -2058,7 +2063,7 @@ def test_no_launch_and_no_draft_after_a_stop(runner_mod, monkeypatch):
     stream = _LaunchStream()
     stream.idle.set()
     runner = _stoppable_runner(runner_mod, monkeypatch, stream)
-    runner._stopsafe("test")
+    runner._stop_run("test")
     runner._draft_pending = ("draft", (), 6)
     with pytest.raises(RuntimeError, match="nothing more is launched"):
         runner.launch_draft()
@@ -2073,11 +2078,11 @@ def test_a_stop_from_inside_its_own_stop_returns(runner_mod, monkeypatch):
     runner = _stoppable_runner(runner_mod, monkeypatch, stream)
 
     def read(r):
-        r._stopsafe("from inside the stop")
+        r._stop_run("from inside the stop")
         return [0] * 18
 
     monkeypatch.setattr(runner_mod, "_stop_area_live", read)
-    thread, raised = _in_thread(runner._stopsafe, "test")
+    thread, raised = _in_thread(runner._stop_run, "test")
     thread.join(5)
     assert not thread.is_alive() and not raised
     assert stream.drains == [0]
@@ -2100,7 +2105,7 @@ def test_a_second_stop_ends_the_process_rather_than_wait_or_tear_down(
 
     monkeypatch.setattr(runner_mod, "os", types.SimpleNamespace(_exit=leave))
     with pytest.raises(SystemExit):
-        runner._stopsafe("second")
+        runner._stop_run("second")
 
 
 # ====================================================================================================
@@ -2133,7 +2138,7 @@ def test_the_runner_maps_its_peers_by_the_deployment(
         "get_tensor_model_parallel_world_size": lambda: runner_mod.TP,
         "get_tensor_model_parallel_rank": lambda: 0,
         "get_tp_group": mock.Mock(),
-        "sim_acc_words": lambda rates: None,
+        "forced_acceptance_words": lambda rates: None,
         "SymmetricPeerBuffer": peer,
     }.items():
         monkeypatch.setattr(runner_mod, name, value)

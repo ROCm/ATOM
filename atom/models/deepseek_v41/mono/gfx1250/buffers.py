@@ -24,6 +24,7 @@ from them through ``StepTables.reg`` or registered there as a constant -- checke
 """
 
 from atom.models.deepseek_v41.mono.gfx1250.abi import TP
+from atom.models.deepseek_v41.mono.gfx1250.config import ROWS_PER_REQ
 
 SCRATCH, PEER, WEIGHT, STEP, STATE, VALUE = (
     "scratch",
@@ -189,7 +190,7 @@ TPTRS_ROLE = {
     "mw2": WEIGHT,  # the Markov sampler's
     "mids": SCRATCH,  # draft tokens out (the next step's dids)
     "mids64": SCRATCH,  # the same as int64 -> ``draft_ids`` (no widening launch after the draft)
-    # the verify's Engram commit and first positions (prep writes it, the target's verify reads it: ``kernels.prep``)
+    # the verify's Engram commit and first positions (prep writes it, the target's verify reads it)
     "tcom": SCRATCH,
     # the verify's outputs for the host, a 2-slot pair (sample.OUT_SLOT_BYTES / VER_SLOT_BYTES): ``verify_outputs``
     "outsl": SCRATCH,
@@ -207,7 +208,7 @@ TPTRS_ROLE = {
 from atom.models.deepseek_v41.mono.gfx1250 import abi as _abi
 
 _RKS_ON = bool(
-    _abi.WP.rks_alloc
+    _abi.plan_constants.rks_alloc
 )  # (router-union e: tail.TPTRS gets 'rks' under the same condition)
 if _RKS_ON:
     TPTRS_ROLE["rks"] = SCRATCH
@@ -345,7 +346,7 @@ LKEYS_ROLE = {
 # the same for any capacity, a step's work follows its own bound. Past 8192 x 16 rows layer 20's top-512 takes a third tree
 # level, past 8 x 8192 x 4 rows its top-2048 blocks too (topk.selection_levels); NLMAX = 3 levels hold exactly 1M
 # (index_plan.NLMAX: the block tree's 131072 blocks = 8192 x 4 x 4 leave no margin, so every step's bound must stay <= ILW:
-# StepInputs.precheck, SingleStepRound.service and _serves).
+# ``step_shape.step_shape_refusal``).
 # TP4: 512K tokens (AgentX trajectories run 314K-400K).
 ILW = _abi.K["index_plan"].ILW
 BCOLS = ILW // 16  # block-table columns a request (16-token pages)
@@ -476,8 +477,8 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         **(
             {"rks": 6 * 12 * (16384 + 64)} if _RKS_ON else {}
         ),  # (router-union e) front.RKS_BYTES: the widest step's 72 task pairs x (RKS_UNIT + a 64 B ready-flag slot)
-        "outsl": 2 * _D.MAX_REQ * 6 * 4 + 2 * 3 * _D.MAX_REQ * 4,
-        "outh": 2 * _D.MAX_REQ * 6 * 4
+        "outsl": 2 * _D.MAX_REQ * ROWS_PER_REQ * 4 + 2 * 3 * _D.MAX_REQ * 4,
+        "outh": 2 * _D.MAX_REQ * ROWS_PER_REQ * 4
         + 2
         * 3
         * _D.MAX_REQ

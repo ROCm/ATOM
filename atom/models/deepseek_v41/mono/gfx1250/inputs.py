@@ -12,7 +12,7 @@ import torch
 
 from atom.models.deepseek_v41.mono.gfx1250 import xnack
 from atom.models.deepseek_v41.mono.gfx1250.abi import TP
-from atom.models.deepseek_v41.mono.gfx1250.config import ROWS_PER_REQ
+from atom.models.deepseek_v41.mono.gfx1250.config import ROWS_PER_REQ, SPEC_TOKENS
 from atom.models.deepseek_v41.mono.gfx1250.step_shape import step_shape_refusal
 from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ENG_W
 from atom.models.deepseek_v41.mono.gfx1250.tables import T as T_MAX
@@ -24,15 +24,15 @@ logger = logging.getLogger("atom")
 # the prob drafter's temperature as a multiple of the request's (T_d = T * scale; single launch only: the production
 # DSpark sampler drafts at the request's temperature). Lossless for any value: the drafts are sampled from q = softmax(z / T_d) and verified
 # against that same q. Fixed at 1 (T_d = T).
-DRAFT_TSCALE = 1.0
+DRAFT_TEMPERATURE_SCALE = 1.0
 
-# forced acceptance's marker in a request's bonus row (``kernels.sample.SIM_MAGIC``; that row verifies no draft, so its
+# forced acceptance's marker in a request's bonus row (the value the sample kernel tests for; that row verifies no draft, so its
 # sp words 5..7 -- hasq, qsrc, seed_acc -- are free)
-SIM_MAGIC = 0x53494D41
+FORCED_ACCEPTANCE_MAGIC = 0x53494D41
 
 
-def static_sampling_columns(temps, top_ps, rows=T_MAX, draft_tscale=1.0):
-    """The sampling columns that hold while a step's request set and their parameters do (``_sampling_prep``), each
+def static_sampling_columns(temps, top_ps, rows=T_MAX, draft_temperature_scale=1.0):
+    """The sampling columns that hold while a step's request set and their parameters do (``_prepare_sampling``), each
     request's over its ``ROWS_PER_REQ`` verify tokens: the inverse temperature (column 0, and 4 for the drafts), the
     top-p (1) and the greedy flag (3); tokens past the batch greedy. Greedy is ``is_greedy``; a sampled token's inverse
     temperature is ``1 / max(T, SAMPLER_EPS)`` in fp32, on the clamp ``ModelRunner`` makes.
@@ -47,14 +47,14 @@ def static_sampling_columns(temps, top_ps, rows=T_MAX, draft_tscale=1.0):
     for c, v in (
         (0, inv_t),
         (1, np.where(greedy, np.float32(1), top_ps)),
-        (4, inv_t / np.float32(draft_tscale)),
+        (4, inv_t / np.float32(draft_temperature_scale)),
     ):
         sp[:n, c] = np.repeat(v, ROWS_PER_REQ)
     sp.view(np.int32)[:n, 3] = np.repeat(greedy.astype(np.int32), ROWS_PER_REQ)
     return sp
 
 
-def sim_acc_words(rates, drafts=ROWS_PER_REQ - 1):
+def forced_acceptance_words(rates, drafts=SPEC_TOKENS):
     """ATOM's forced acceptance (``SpeculativeConfig.synthetic_acceptance_rates``: per-position *unconditional* rates,
     ``rejection_sampler.acceptance_length_to_rates``) -> the kernel's ``(nf, fr)``: the conditional rate of draft p is 1
     for p < nf, fr at p = nf, 0 past it -- what ``rejection_synthetic_sample_kernel`` walks (``_get_synthetic_cond_rates``).
@@ -205,12 +205,12 @@ class StepInputs:
         md = forward_context.attn_metadata
         cache, step = md.cache, md.step
         rows = input_ids.numel()
-        req = rows // 6
+        req = rows // ROWS_PER_REQ
         geom = cache.geometry
         window = geom.window(0, cache.num_pages)
         # the sampling parameters, the step metadata, the plans and the per-row copies / fills: one launch (the prep
         # kernel)
-        self._prep_one(input_ids, step, geom, window, rows, req)
+        self._launch_preparation(input_ids, step, geom, window, rows, req)
 
     def _ctx_rope_rows(self):
         """f32 copies of the draft's RoPE rows, made once (a gather a step otherwise)."""
@@ -230,10 +230,10 @@ class StepInputs:
             )
         return self._sp_pin
 
-    def _prep_takes_engram(self, est, stg) -> bool:
+    def _runs_engram_stage(self, est, staging) -> bool:
         """Whether the prep kernel's launch runs the Engram stage's compress and snapshot (``EngramStaging._snapshot``):
         a verify step (cursor candidates staged) on the one-launch preparation, integer rows of 4 / 8 bytes. ``est``: the
-        step's Engram inputs (``EngramStep``), ``stg``: the staging (``EngramStaging``).
+        step's Engram inputs (``EngramStep``), ``staging``: the staging (``EngramStaging``).
         """
         st = est
         if (
@@ -257,61 +257,64 @@ class StepInputs:
         return all(
             t.element_size() in (4, 8) and not t.dtype.is_floating_point for t in ts
         ) and (
-            stg.compressed.dtype == torch.int32 and stg.snapshot.dtype == torch.int64
+            staging.compressed.dtype == torch.int32
+            and staging.snapshot.dtype == torch.int64
         )
 
-    def _prep_one(self, input_ids, step, geom, window, rows, req) -> None:
-        """the prep kernel's launch (idx and comp tables): its build keyed by the integer widths of its buffers."""
-        er = self._eng_prep
+    def _launch_preparation(self, input_ids, step, geom, window, rows, req) -> None:
+        """the prep kernel's launch (idx and comp tables): its object keyed by the integer widths of its buffers."""
+        er = self._preparation_engram_rows
         src = None if er is None else (er.staging.step, er.staging, er.width)
         # the device round's advance in this launch (``round.SingleStepRound.laid_out``: this step's positions are the
         # previous verdict's, the host laid them out as if no draft had been rejected)
-        adv = self._adv
-        pkey, args, ncom = self._prep_call(
+        adv = self._is_advance_step
+        pkey, args, num_commit_requests = self._preparation_arguments(
             input_ids, step, geom, window, rows, req, src, adv
         )
-        self._com = ncom > 0
-        self._prep_launcher(pkey, geom, args)(*args)
+        self._has_kernel_commit = num_commit_requests > 0
+        self._preparation_launcher(pkey, geom, args)(*args)
 
-    def _prep_launcher(self, pkey, geom, args):
-        """The preparation launch's CompiledFunction for ``pkey``: compiled at startup (``prepare_startup``); a key it did
-        not foresee is compiled here, before its first launch, counted (``serve_compiles``) and logged -- a serve-time
-        trace / compile, which startup exists to avoid."""
-        fn = self._prep_fast.get(pkey)
+    def _preparation_launcher(self, pkey, geom, args):
+        """The preparation launch's ``Launcher`` for ``pkey``: loaded at startup (``prepare_startup``); a key it did not
+        foresee is found, checked and loaded here, before its first launch, counted (``num_serve_time_loads``) and logged
+        -- a serve-time load, which startup exists to avoid."""
+        fn = self._preparation_launchers.get(pkey)
         if fn is None:
-            self.serve_compiles += 1
+            self.num_serve_time_loads += 1
             logger.warning(
-                "V4.1 single-launch step: the preparation launch (engram %s, adv %d) compiled while serving, not at startup "
-                "(rank %d, %d serve-time compiles)",
+                "V4.1 single-launch step: the preparation launch (engram %s, adv %d) loaded while serving, not at startup "
+                "(rank %d, %d serve-time loads)",
                 pkey[1],
                 pkey[2],
                 self.rank,
-                self.serve_compiles,
+                self.num_serve_time_loads,
             )
-            fn = self._prep_compile(pkey, geom, args)
+            fn = self._load_preparation_launcher(pkey, geom, args)
         return fn
 
-    def _prep_compile(self, pkey, geom, args):
+    def _load_preparation_launcher(self, pkey, geom, args):
         """The preparation launch's prebuilt object for ``pkey`` = (widths, eng, adv): found in the manifest by its key
-        string (``prep_key``) and TP, gated and loaded. No entry (a width / Engram layout the export did not foresee) refuses
+        string (``prep_key``) and TP, its gate checked, then loaded. No entry (a width / Engram layout the export did not foresee) refuses
         mono: the message carries the key to export."""
         ent = xnack.find_object(
-            self._co,
+            self._manifest,
             bool(self._xnack_off),
             part="prep",
             prep_key=prep_key(pkey),
-            **self._co.prep_scope(TP),
+            **self._manifest.prep_scope(TP),
         )
-        self._co.gate(ent)
-        fn = self._co.load(ent)
-        self._prep_fast[pkey] = fn
+        self._manifest.gate(ent)
+        fn = self._manifest.load(ent)
+        self._preparation_launchers[pkey] = fn
         return fn
 
-    def _prep_call(self, input_ids, step, geom, window, rows, req, src, adv):
+    def _preparation_arguments(
+        self, input_ids, step, geom, window, rows, req, src, adv
+    ):
         """the prep kernel's launch for a step: ``(build key, arguments, requests whose Engram commit the target's
         verify makes)``. ``src``: the Engram stage's inputs ``(EngramStep, EngramStaging, width)`` when this launch runs
-        it (``_prep_takes_engram``), else None; ``adv``: the device round's advance in this launch. The one computation of
-        the key, for a served step (``_prep_one``) and for startup (``prepare_startup``).
+        it (``_runs_engram_stage``), else None; ``adv``: the device round's advance in this launch. The one computation of
+        the key, for a served step (``_launch_preparation``) and for startup (``prepare_startup``).
         """
         S = self.tables.step
         ids = input_ids.view(-1)
@@ -336,11 +339,11 @@ class StepInputs:
         eng, ex = None, (0,) * 10 + (0, 0, 0, 0)
         # the target's verify commits the accepted prefix's Engram cursor (sample.commit: ATOM's _commit_cursors) when
         # this launch stages the candidates of every request of the step, int64 rows (``committed_in_kernel``)
-        ccur, ncom, cw = 0, 0, 0
+        commit_cursor_pointer, num_commit_requests, commit_cursor_width = 0, 0, 0
         if src is not None:
             # the Engram stage (EngramStaging._snapshot: engram_compress + engram_snapshot) in this launch
-            est, stg, w_ = src
-            tabs = stg.uva.hash_tables
+            est, staging, w_ = src
+            tabs = staging.uva.hash_tables
             hist = est.cursor[:, 1:]
             bufs.update(
                 eids=est.input_ids,
@@ -369,17 +372,21 @@ class StepInputs:
                 and cand.shape[2] == cur.shape[1]
                 and step.scheduled_bs == req
             ):
-                ccur, ncom, cw = cur.data_ptr(), req, int(cur.shape[1])
+                commit_cursor_pointer, num_commit_requests, commit_cursor_width = (
+                    cur.data_ptr(),
+                    req,
+                    int(cur.shape[1]),
+                )
             ex = (
                 tabs.lookup.data_ptr(),
                 est.input_ids.data_ptr(),
                 est.live.data_ptr(),
                 est.dead.data_ptr(),
-                stg.compressed.data_ptr(),
+                staging.compressed.data_ptr(),
                 est.cu_seqlens.data_ptr(),
                 hist.data_ptr(),
                 est.history_index.data_ptr(),
-                stg.snapshot.data_ptr(),
+                staging.snapshot.data_ptr(),
                 est.candidates.data_ptr(),
                 hist.stride(0),
                 w_,
@@ -453,16 +460,16 @@ class StepInputs:
             sp_pin.numel(),
             *ex,
             P(self.scratch["tcom"]),
-            ccur,
-            ncom,
-            cw,
+            commit_cursor_pointer,
+            num_commit_requests,
+            commit_cursor_width,
             P(self.scratch["verdict"]),
             torch.cuda.current_stream(),
         )
-        return (widths, eng, adv), args, ncom
+        return (widths, eng, adv), args, num_commit_requests
 
     def _sampling(self, batch, req) -> None:
-        self._sampling_publish(self._sampling_prep(batch, req))
+        self._sampling_publish(self._prepare_sampling(batch, req))
 
     def _sampling_publish(self, sp) -> None:
         # staged in a fixed pinned buffer; ``_device_inputs`` copies it (non-blocking: a pageable copy waited for the
@@ -470,7 +477,7 @@ class StepInputs:
         # step later only after that step's first launch, which follows the copy, has completed (``verify_ready``).
         self._sp_pin_rows().numpy()[:] = sp
 
-    def _sampling_prep(self, batch, req):
+    def _prepare_sampling(self, batch, req):
         """The host-private half of ``_sampling``: fills the cached host array, returns it; ``_sampling_publish``
         writes it into the pinned staging (the only part that must wait for the previous launch, ``verify_ready``).
         Each target row's sampling from its request (``ScheduledBatch`` temperatures / top_ps / top_ks), as the
@@ -498,7 +505,7 @@ class StepInputs:
             sc = self._sp_static = (
                 skey,
                 static_sampling_columns(
-                    temps, top_ps, self.K["sample"].SP_ROWS, DRAFT_TSCALE
+                    temps, top_ps, self.K["sample"].SP_ROWS, DRAFT_TEMPERATURE_SCALE
                 ),
                 rr * 0x85EBCA77,
                 rr * 0x27D4EB2F + 0x165667B1,
@@ -520,12 +527,12 @@ class StepInputs:
         )
         # the output slot of this launch (``SingleStepRunner.verify_outputs``; sample.OUT_SLOT_ROW: never a served row)
         ints[self.K["sample"].OUT_SLOT_ROW, 7] = self._out_slot
-        sim = self.sim_acc
+        sim = self.forced_acceptance
         if sim is not None:
-            # forced acceptance: each request's bonus row carries (SIM_MAGIC, nf, fr) -- it verifies no draft, so the
+            # forced acceptance: each request's bonus row carries (FORCED_ACCEPTANCE_MAGIC, nf, fr) -- it verifies no draft, so the
             # three words are its own sampling's unused ones (hasq, qsrc, seed_acc); rewritten each step (above)
-            b = slice(ROWS_PER_REQ - 1, n, ROWS_PER_REQ)
-            ints[b, 5] = SIM_MAGIC
+            b = slice(SPEC_TOKENS, n, ROWS_PER_REQ)
+            ints[b, 5] = FORCED_ACCEPTANCE_MAGIC
             ints[b, 6] = sim[0]
             sp[b, 7] = sim[1]
         # this launch's drafts (and their q in qlog / qids) by request: committed once the launch is issued

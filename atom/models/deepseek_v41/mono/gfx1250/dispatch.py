@@ -40,7 +40,7 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         super().__init__()
         self.model = model
         self._drafter = drafter
-        # the serving metadata builder: its Engram step inputs name the preparation launch's build at startup
+        # the serving metadata builder: its Engram step inputs name the preparation launch's object at startup
         self._builder = metadata_builder
 
         def create(cache=None):
@@ -145,10 +145,9 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         return runner if runner.precheck(batch, fc) else None
 
     def startup(self, input_ids, attn_metadata) -> None:
-        """Before the first request (``StepOverrideModel.startup``): the runner (every width's two launchers compiled,
-        each agreed on by every rank: ``SingleStepRunner.prepare``) and its preparation launch's builds
-        (``prepare_startup``), so the first request of a width pays no build, trace or compile -- without this, the
-        process's first decode step built all 16 widths (over 100 s) and each width's first steps traced.
+        """Before the first request (``StepOverrideModel.startup``): the runner (every covered width's two objects found,
+        checked and loaded, each agreed on by every rank: ``SingleStepRunner.prepare``) and its preparation launch's
+        objects (``prepare_startup``), so the first request of a width pays no load.
         """
         if self._single.start(attn_metadata.cache):
             try:

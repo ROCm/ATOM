@@ -53,12 +53,12 @@ def xnack_off_codegen() -> bool:
     return off
 
 
-def find_object(co, off: bool, **build_key) -> dict:
-    """``co.find(**build_key)`` (``xnack_off_codegen`` = ``off`` in the key): where it finds no object on a host that is
+def find_object(manifest, xnack_off: bool, **build_key) -> dict:
+    """``manifest.find(**build_key)`` (``xnack_off_codegen`` = ``xnack_off`` in the key): where it finds no object on a host that is
     not xnack-off, the refusal names that requirement."""
     try:
-        return co.find(xnack_off_codegen=off, **build_key)
+        return manifest.find(xnack_off_codegen=xnack_off, **build_key)
     except MonoUnsupported as ex:
-        if off:
+        if xnack_off:
             raise
         raise MonoUnsupported(f"{ex} ({REQUIRES})") from ex

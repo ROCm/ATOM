@@ -17,9 +17,8 @@ import logging
 
 import torch
 
-from atom.models.deepseek_v41.mono.gfx1250 import abi as WP
-from atom.models.deepseek_v41.mono.gfx1250 import buffers
-from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS
+from atom.models.deepseek_v41.mono.gfx1250 import abi, buffers
+from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, SPEC_TOKENS
 from atom.models.deepseek_v41.mono.gfx1250.derived import Derived, StorageIndex
 from atom.models.deepseek_v41.mono.gfx1250.weights import draft as draft_weights
 from atom.models.deepseek_v41.mono.gfx1250.weights import layer as layer_weights
@@ -27,7 +26,7 @@ from atom.models.deepseek_v41.mono.gfx1250.weights import planes
 from atom.mono.runtime.consensus import MonoUnsupported
 
 # 32-bit words a selection slot: 1 (the pool row), or 4: the tagged {real, tag, pool row, tag} slot
-SELECTION_SLOT_WORDS = WP.K["topk"].SELECTION_SLOT_WORDS
+SELECTION_SLOT_WORDS = abi.K["topk"].SELECTION_SLOT_WORDS
 
 logger = logging.getLogger("atom")
 
@@ -39,7 +38,7 @@ T = buffers.T_MAX
 ILW = buffers.ILW  # the scorer's row width: the widest bound a step may have
 BCOLS = buffers.BCOLS  # block-table columns a request (16-token pages)
 # Engram: embedding width; kv rows (4 x 5120 keys, then the 5120-wide value)
-ENG_W, ENG_N = WP.K["engram"].EK, WP.K["engram"].EN
+ENG_W, ENG_N = abi.K["engram"].EK, abi.K["engram"].EN
 
 
 class StepTables:
@@ -89,9 +88,11 @@ class StepTables:
         # STATE (buffers.STATE): the prob drafter's q of the last kernel step, read by the next step's verification
         self.state = {
             "qlog": torch.zeros(
-                MAX_REQUESTS * 5 * K["markov"].VR, dtype=torch.float32, device=dev
+                MAX_REQUESTS * SPEC_TOKENS * K["markov"].VR,
+                dtype=torch.float32,
+                device=dev,
             ),
-            "qids": z32(MAX_REQUESTS * 5, -1),
+            "qids": z32(MAX_REQUESTS * SPEC_TOKENS, -1),
         }
         self.pool = self.dummy  # cache.pool, bound by bind_pool
         # the indexer (IDX: the FULL / REINDEX layers' scorer and top-512 selection; their selections are the later
@@ -544,7 +545,7 @@ class StepTables:
                 lflags=0,
             )
         # the same-code switch bits of this row (the plan's SWITCHES: bit, the rows that carry it); a bit whose switch the build made constant is folded in the kernel whatever this row says
-        p["lflags"] |= WP.lflags_switches(Ly, NL, NDR)
+        p["lflags"] |= abi.lflags_switches(Ly, NL, NDR)
         return [
             p.get(k, 0 if k in self.zero_keys else self.dummy.data_ptr())
             for k in M.LKEYS

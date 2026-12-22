@@ -6,7 +6,7 @@
 The prebuilt objects (``prebuilt/``) carry the step kernels; the host builds the pointer tables, scratch and receive buffers
 they read. Every size, offset and name list that agreement needs is recorded in the prebuilt manifest (``abi_constants``, read from ``prebuilt/index.json``) by the exporter, from the very source the objects were built from, so constants and objects cannot drift. This module
 exposes them under the names the host uses: ``dims`` (model / deployment dimensions), ``K[<module>]`` (per-kernel
-constants), ``device`` (receive-buffer offsets), ``WP`` (the build knobs the host reads) and ``RECV_HALF``.
+constants), ``device`` (receive-buffer offsets), ``plan_constants`` (the build knobs the host reads) and ``RECV_HALF``.
 
 Importing it never fails; the first constant read does, with ``MonoUnsupported`` when the manifest is missing or was built
 for another TP (the deployment then serves the native path). A manifest holds one ``abi_constants`` block a TP (``by_tp``);
@@ -69,9 +69,9 @@ def tp_refusal(tp: int | None = None) -> str | None:
     return None if man.has_tp(tp) else _no_tp_objects(man, tp)
 
 
-def _ns(d):
+def _namespace(d):
     if isinstance(d, dict):
-        return SimpleNamespace(**{k: _ns(v) for k, v in d.items()})
+        return SimpleNamespace(**{k: _namespace(v) for k, v in d.items()})
     return d
 
 
@@ -79,15 +79,15 @@ class _Lazy:
     """A namespace read from ``constants()[section]`` on first attribute access."""
 
     def __init__(self, *path: str) -> None:
-        self.__dict__["_path"], self.__dict__["_ns"] = path, None
+        self.__dict__["_path"], self.__dict__["_namespace"] = path, None
 
     def __getattr__(self, name):
-        ns = self.__dict__["_ns"]
+        ns = self.__dict__["_namespace"]
         if ns is None:
             d = constants()
             for p in self.__dict__["_path"]:
                 d = d[p]
-            ns = self.__dict__["_ns"] = _ns(d)
+            ns = self.__dict__["_namespace"] = _namespace(d)
         try:
             return getattr(ns, name)
         except AttributeError:
@@ -113,13 +113,13 @@ class _Kernels:
 
 class _Step:
     def __init__(self, ns) -> None:
-        self._ns = ns
+        self._namespace = ns
 
     def _plog_extra(self, T):
         # the table lists the widths the deployment's objects cover; the region is the same at every width
         # (every exported table is flat), so rows past the widest listed take its entry (a TP8 table of
         # 6 rows serves the 48-row scratch); an unlisted width inside the range still refuses
-        rows = self._ns.plog_extra_by_rows
+        rows = self._namespace.plog_extra_by_rows
         try:
             widest = max(int(k) for k in vars(rows))
             return getattr(rows, str(min(int(T), widest)))
@@ -130,16 +130,16 @@ class _Step:
 
     def __getattr__(self, name):
         if name == "stop_off":
-            return lambda rows=None: self._ns.STOP_OFF
+            return lambda rows=None: self._namespace.STOP_OFF
         if name == "plog_extra":
             return self._plog_extra
-        return getattr(self._ns, name)
+        return getattr(self._namespace, name)
 
 
 K = _Kernels()
 dims = _Lazy("dims")
 device = _Lazy("device")
-WP = _Lazy("plan")
+plan_constants = _Lazy("plan")
 
 
 def recv_half() -> int:
@@ -154,34 +154,41 @@ def lflags_switches(layer: int, nl: int, ndr: int) -> int:
     return int(tab[layer])
 
 
-def rs_rows(tr: int, owner: int, tp: int, rows_per_request: int = 6) -> tuple[int, int]:
+def rs_rows(
+    num_rows: int, owner: int, tp: int, rows_per_request: int = 6
+) -> tuple[int, int]:
     """(idx-dedup rank split) rank ``owner``'s rows of the indexer chain: (first row, row count). Requests go to the ranks
     in contiguous runs, the lower ranks taking the extra ones; every row is on exactly one rank.
     """
-    nreq = tr // rows_per_request
+    nreq = num_rows // rows_per_request
     cnt = [-(-(nreq - p) // tp) for p in range(tp)]
     return rows_per_request * sum(cnt[:owner]), rows_per_request * cnt[owner]
 
 
-def rs_shape_of(tr: int, rank: int, tp: int, rows_per_request: int = 6) -> int:
-    """(idx-dedup rank split) which of the two row-count shapes rank ``rank`` has at ``tr`` rows: 1 when ``nreq % tp`` is not 0 and
+def rs_shape_of(num_rows: int, rank: int, tp: int, rows_per_request: int = 6) -> int:
+    """(idx-dedup rank split) which of the two row-count shapes rank ``rank`` has at ``num_rows`` rows: 1 when ``nreq % tp`` is not 0 and
     the rank is past the ones taking the extra request (its ``rs_rows`` count is the smaller), else 0.
     """
-    rem = (tr // rows_per_request) % tp
+    rem = (num_rows // rows_per_request) % tp
     return 1 if rem and rank >= rem else 0
 
 
-def rs_shape(tr: int, rank: int, part: str, rows_per_request: int = 6) -> int:
-    """The ``rs_shape`` of the prebuilt step object rank ``rank`` runs at ``tr`` rows, a build-key field in place of the rank: the one
+def rs_shape(num_rows: int, rank: int, part: str, rows_per_request: int = 6) -> int:
+    """The ``rs_shape`` of the prebuilt step object rank ``rank`` runs at ``num_rows`` rows, a build-key field in place of the rank: the one
     object a width serves every rank, or two (``plan.rs_split``: the widths of a part the manifest has both shapes for, where the
     indexer split gives ranks different row counts). Any other width is shape 0. A set without ``plan.rs_split`` (objects built
     one a rank) is refused: the host puts the rank in the fp table (ATAB "rank"), those objects are not built for it.
     """
-    return _rs_shape(constants()["plan"], tr, rank, part, TP, rows_per_request)
+    return _rs_shape(constants()["plan"], num_rows, rank, part, TP, rows_per_request)
 
 
 def _rs_shape(
-    plan: dict, tr: int, rank: int, part: str, tp: int, rows_per_request: int = 6
+    plan: dict,
+    num_rows: int,
+    rank: int,
+    part: str,
+    tp: int,
+    rows_per_request: int = 6,
 ) -> int:
     split = plan.get("rs_split")
     if not isinstance(split, dict):
@@ -189,8 +196,8 @@ def _rs_shape(
             "prebuilt objects: the manifest has no plan.rs_split (objects built one a rank, not rank-runtime)"
         )
     return (
-        rs_shape_of(tr, rank, tp, rows_per_request)
-        if tr in (split.get(part) or ())
+        rs_shape_of(num_rows, rank, tp, rows_per_request)
+        if num_rows in (split.get(part) or ())
         else 0
     )
 

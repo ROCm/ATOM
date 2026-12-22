@@ -49,9 +49,9 @@ class _Hook:
         }
 
     def ready(self, rows) -> bool:
-        """The launch serves ``rows``: its runner exists and the width is built. The runner is built at startup
+        """The launch serves ``rows``: its runner exists and the width is loaded. The runner is made at startup
         (``SingleStepModel.startup``), never from here; without graph capture there is no startup, and
-        ``SingleStepModel.step_override`` builds it inside the first decode step's forward, which the round, finding no
+        ``SingleStepModel.step_override`` makes it inside the first decode step's forward, which the round, finding no
         runner, has laid out for the production path."""
         return self.model.single_runner is not None and self.model.step_ready(rows)
 

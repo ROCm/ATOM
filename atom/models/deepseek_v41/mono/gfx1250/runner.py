@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The single-launch step's runner: per-width builds, the bound pointer tables, one launch a step.
+"""The single-launch step's runner: per-width objects, the bound pointer tables, one launch a step.
 
 What ``ModelRunner`` asks of it on a served step (``ModelRunner._single_step``):
 - ``run_step(running_bs, forward_context)``: the step metadata (``write_step_meta`` / ``write_draft_step_meta``) and the
@@ -13,7 +13,8 @@ What ``ModelRunner`` asks of it on a served step (``ModelRunner._single_step``):
 Construction (collective over the TP group, ``LazyRunner``): the prebuilt objects' manifest, the scratch
 (``buffers.scratch_bytes``, once at the widest step), the peer receive buffers (``SymmetricPeerBuffer``), the weight and
 step tables, then every covered width's objects (``prepare``). A refusal on any rank is ``MonoUnsupported`` on every
-rank, and ``LazyRunner`` keeps the production path."""
+rank; the step was planned by then, so ``SingleStepModel`` makes it an error (``dispatch.refused_after_planning``).
+"""
 
 import contextlib
 import logging
@@ -39,8 +40,12 @@ from atom.models.deepseek_v41.mono.gfx1250.config import (
     NDR,
     NL,
     ROWS_PER_REQ,
+    SPEC_TOKENS,
 )
-from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs, sim_acc_words
+from atom.models.deepseek_v41.mono.gfx1250.inputs import (
+    StepInputs,
+    forced_acceptance_words,
+)
 from atom.models.deepseek_v41.mono.gfx1250.poll_watch import OutputGuard, StepTimeout
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
 from atom.mono.runtime import prebuilt_co
@@ -51,10 +56,10 @@ from atom.utils.forward_context import RoundService, get_forward_context
 logger = logging.getLogger("atom")
 
 
-# The widest step the serving config builds (``dims.SERVE_MAX_ROWS``); a width up to it with no object is declined
+# The widest step the serving config runs (``dims.SERVE_MAX_ROWS``); a width up to it with no object is declined
 # (``prepare``), and every declined or wider step takes the production path.
 MAX_STEP_ROWS = D.SERVE_MAX_ROWS
-ROT_N = 4  # (TP8) the cluster rotations (whole-cluster shifts 0..3 reach every split of the 8 cluster groups)
+NUM_ROTATIONS = 4  # (TP8) the cluster rotations (whole-cluster shifts 0..3 reach every split of the 8 cluster groups)
 
 
 LAUNCH_NOTE_S = 30  # a host call of the launch path blocked this long: one line every LAUNCH_NOTE_S (``_blocked``), whichever call it is
@@ -77,22 +82,22 @@ _POLL_SITES = (
 
 
 def _site_name(i):
-    _hxs = abi.device
-    nm = _hxs._SITE_NAMES.__dict__.get(str(i))
+    device_constants = abi.device
+    nm = device_constants._SITE_NAMES.__dict__.get(str(i))
     if nm:
         return f"{nm}(site {i})" if i >= 64 else nm
     return f"wait_count/get/wait_flags site {i - 32}" if 32 <= i < 64 else "?"
 
 
-def _clk_sample(self, exit_ticks):
+def _sample_clock_offset(self, exit_ticks):
     """one device -> host clock sample: the host's perf_counter (CLOCK_MONOTONIC, one clock for the node's ranks) when it saw the
     launch's STOP copy complete, minus the launch's last CTA exit stamp (100 MHz steady counter). The copy's lag only adds, so the offset is estimated by
     the minimum; after 32 samples the min / median / p90 - min are logged once (the precision of the cross-rank failure order).
     """
-    t = self._stop_obs
+    t = self._stop_seen_time
     if t is None or exit_ticks <= 0:
         return
-    sm = self._clk_offs
+    sm = self._clock_offsets
     if len(sm) < 256:
         sm.append(t - exit_ticks * 1e-8)
         if len(sm) == 32:
@@ -106,12 +111,12 @@ def _clk_sample(self, exit_ticks):
             )
 
 
-def _clk_off(self):
-    sm = self._clk_offs
+def _clock_offset(self):
+    sm = self._clock_offsets
     return (min(sm), len(sm)) if sm else (None, 0)
 
 
-_STOPSAFE_WATCH = (
+_WATCHED_WAITS = (
     "the previous launch's event (verify_ready)",
     "the STOP reading at hand-out (settle_outputs)",
 )  # the watch thread's unbounded waits
@@ -122,10 +127,10 @@ def _stop_area_live(self):
     failure itself) + [17] a checksum of those records (their clocks change while waits keep running out: a crawl), read NOW by copies
     on a stream of their own (beside a running kernel); zeros on a failed read."""
     try:
-        _hxf = abi.device
+        device_constants = abi.device
         side = torch.cuda.Stream()
         buf = torch.zeros(16, dtype=torch.int32, pin_memory=True)
-        so_ = self.K["step"].stop_off() + _hxf.FFS_OFF
+        so_ = self.K["step"].stop_off() + device_constants.FFS_OFF
         ffb = torch.zeros(256 * 4, dtype=torch.int32, pin_memory=True)
         with torch.cuda.stream(side):
             buf.copy_(self._stop, non_blocking=True)
@@ -190,8 +195,8 @@ def _poll_expiry_report(self, why, stop_words=None):
             sw[0] & 0xFFFFFFFF,
         )
         try:  # the per-CTA first-failure records written at the failure itself, in this rank's receive buffer past its STOP word (a side-stream copy: the kernel may still be running)
-            _hxf = abi.device
-            so_ = self.K["step"].stop_off() + _hxf.FFS_OFF
+            device_constants = abi.device
+            so_ = self.K["step"].stop_off() + device_constants.FFS_OFF
             side_ = torch.cuda.Stream()
             ffb = torch.zeros(256 * 4, dtype=torch.int32, pin_memory=True)
             with torch.cuda.stream(side_):
@@ -202,7 +207,7 @@ def _poll_expiry_report(self, why, stop_words=None):
             side_.synchronize()
             ffr = ffb.view(256, 4)
             ffl, fft = [], []
-            off_, n_ = _clk_off(self)
+            off_, n_ = _clock_offset(self)
             for cta in range(256):
                 ex_, hi_, clo_, chi_ = (int(x) & 0xFFFFFFFF for x in ffr[cta])
                 if hi_:
@@ -275,14 +280,20 @@ class SingleStepRunner(StepInputs):
         self._step_no = 0  # the sampling noise's step counter
         self._qrow, self._qrow_next = {}, {}  # request -> its row in the kernel's q
         self._precheck_why = None  # the last refusal kind logged (``precheck``)
-        self._eng_prep = None  # the Engram stage the preparation launch runs
-        self._lstream = None  # the launches' stream (``_call_launcher``)
-        self._stop_obs = None  # host time a STOP copy was seen complete
-        self._clk_offs = []  # device to host clock samples (``_clk_sample``)
-        self._gk_hist = ()  # the last launches' (rows, adv)
+        self._preparation_engram_rows = (
+            None  # the Engram stage the preparation launch runs
+        )
+        self._launch_stream = None  # the launches' stream (``_call_launcher``)
+        self._stop_seen_time = None  # host time a STOP copy was seen complete
+        self._clock_offsets = (
+            []
+        )  # device to host clock samples (``_sample_clock_offset``)
+        self._recent_launches = ()  # the last launches' (rows, adv)
         self._code_end_rows = None  # the width of the recorded code end PCs
-        self._hm_prev = self._am_prev = self._ac_prev = 0  # counters last reported
-        self._rot_changes = 0
+        self._reported_hint_expiries = self._reported_tag_waits = (
+            self._reported_tag_checks
+        ) = 0  # counters last reported
+        self._num_rotation_changes = 0
         self._englook_set = False  # the Engram lookup words are written
         self._verdict_anchors = self._verdict_ref = None  # the last verify's verdict
         if get_tensor_model_parallel_world_size() != TP:
@@ -292,25 +303,24 @@ class SingleStepRunner(StepInputs):
         self.rank = get_tensor_model_parallel_rank()
         # forced acceptance (--spec-decode-acceptance-length / -rate): the kernel's verify draws it (``_sampling``)
         spec = atom_config.speculative_config
-        self.sim_acc = sim_acc_words(
+        self.forced_acceptance = forced_acceptance_words(
             None if spec is None else spec.synthetic_acceptance_rates
         )
-        if self.sim_acc is not None:
+        if self.forced_acceptance is not None:
             logger.info(
                 "V4.1 single-launch step: forced acceptance, %d drafts then one with probability %.4f",
-                *self.sim_acc,
+                *self.forced_acceptance,
             )
         self.device = torch.device("cuda", torch.cuda.current_device())
         # the serving cache: passed at startup (``SingleStepModel.startup``), else the forward's (a deployment without
-        # graph capture builds the runner at its first decode step)
+        # graph capture makes the runner at its first decode step)
         if cache is None:
             cache = get_forward_context().attn_metadata.cache
         window = cache.geometry.window(0, cache.num_pages)
         # the step is the prebuilt objects (prebuilt/: .co + .json each, index.json). The constants the host tables share
-        # with them are the manifest's (abi); any mismatch of manifest, toolchain or build key refuses mono here
-        # (MonoUnsupported: the native path serves)
+        # with them are the manifest's (abi); any mismatch of manifest or build key is refused here (MonoUnsupported)
         self.K = abi.K
-        self._co = prebuilt_co.load_manifest(abi.PREBUILT_DIR)
+        self._manifest = prebuilt_co.load_manifest(abi.PREBUILT_DIR)
         abi.constants()
         # the kernel's ring slots (window + block width) and pool row width (bf16 elements) are compile-time constants
         AS = self.K["attention"]
@@ -369,8 +379,12 @@ class SingleStepRunner(StepInputs):
                 POLL_EXPIRY_OFF
                 + (
                     65536 + 40 * 256 * 32 + 256 * 16 * 4 * 4
-                    if abi.WP.params.barstamp
-                    else 65536 + 40 * 256 * 32 if abi.WP.params.awsplit else 16896
+                    if abi.plan_constants.params.barstamp
+                    else (
+                        65536 + 40 * 256 * 32
+                        if abi.plan_constants.params.awsplit
+                        else 16896
+                    )
                 ),
             ),
             dtype=torch.uint8,
@@ -389,10 +403,10 @@ class SingleStepRunner(StepInputs):
             transport="fabric" if atom_config.is_multinode_tp else "ipc",
         )
         self.recv = [int(a) for a in self.peer.addresses.tolist()]
-        self._recv_rot = [
+        self._rotated_receive_addresses = [
             self.recv[(self.rank + k) % TP] for k in range(TP)
         ]  # the kernel's receive list, this rank's first
-        # the STOP word, past the kernel's two parity halves (kernels.step.STOP_OFF; device.fail_ctx): zeroed once, never
+        # the STOP word, past the kernel's two parity halves (the manifest's step.STOP_OFF): zeroed once, never
         # a step; a kernel poll that times out writes it on every rank, and the host fails the run at the next launch
         STOP_OFF = self.K["step"].stop_off()
         if STOP_OFF + 64 > RECV_BYTES:
@@ -402,14 +416,14 @@ class SingleStepRunner(StepInputs):
         # the STOP word (+0) and, from +16, one word a rank: the site + 1 that rank's poll_fail stopped the step at (device.poll_fail writes it on every rank's buffer)
         self._stop = self.peer.storage[STOP_OFF : STOP_OFF + 64].view(torch.int32)
         self._stop.zero_()
-        IXO = self.K[
+        exchange_offset = self.K[
             "step"
         ].IXR_OFF  # (idx-dedup) the rank split's exchange area: zeroed once (no stale tag of another process can match)
-        if IXO + IXR_BYTES > RECV_BYTES:
+        if exchange_offset + IXR_BYTES > RECV_BYTES:
             raise MonoUnsupported(
                 "receive buffer too small for the indexer exchange area"
             )
-        self.peer.storage[IXO : IXO + IXR_BYTES].zero_()
+        self.peer.storage[exchange_offset : exchange_offset + IXR_BYTES].zero_()
         self._stop_host = torch.zeros(16, dtype=torch.int32, pin_memory=True)
         # (the output guard) a ring of pinned readings of the STOP area, one a served step, kept until that step's ids are handed out
         # (``settle_outputs``): a step that timed out hands no token out
@@ -435,26 +449,35 @@ class SingleStepRunner(StepInputs):
         SPF = self.K["sample"]
         if SPF.COM_NEXIT < self.K["attention"].CTAS:
             raise MonoUnsupported("tcom: fewer exit stamps than the step's CTAs")
-        self._ts_words = (SPF.COM_T0, SPF.COM_EXIT + SPF.COM_NEXIT)
-        self._ts_host = torch.zeros(
-            self._ts_words[1] - self._ts_words[0], dtype=torch.int64, pin_memory=True
+        self._timestamp_words = (SPF.COM_T0, SPF.COM_EXIT + SPF.COM_NEXIT)
+        self._timestamps_host = torch.zeros(
+            self._timestamp_words[1] - self._timestamp_words[0],
+            dtype=torch.int64,
+            pin_memory=True,
         )
-        self._ts_owed = False
-        self._ts_lite_owed = False
-        self._rot, self._rot_hist, self._rot_left, self._rot_rid = (
+        self._has_unread_timestamps = False
+        self._has_unread_rotation_stamps = False
+        (
+            self._rot,
+            self._rotation_votes,
+            self._num_rotation_votes_left,
+            self._voted_request_ids,
+        ) = (
             0,
             [],
-            (self.ROT_VOTE if D.TP == 8 else 0),
+            (self.NUM_ROTATION_VOTES if D.TP == 8 else 0),
             None,
         )  # (TP8: the step's cluster rotation; this request's votes; votes left; the request. TP4: rot stays 0)
         if D.TP == 8:
-            self._lite_host = torch.zeros(
+            self._rotation_stamps_host = torch.zeros(
                 256, dtype=torch.int32, pin_memory=True
             )  # (kt-lite stamps: the receive buffer past the STOP word)
             lo_ = self.K["step"].stop_off() + self.K["step"].LITE_PAD
             if lo_ + 1024 > RECV_BYTES:
                 raise MonoUnsupported("receive buffer too small for the kt-lite stamps")
-            self._lite_src = self.peer.storage[lo_ : lo_ + 1024].view(torch.int32)
+            self._rotation_stamps_source = self.peer.storage[lo_ : lo_ + 1024].view(
+                torch.int32
+            )
         logger.info(
             "V4.1 single-launch step: %.1f MB scratch, %.1f MB receive (rank %d)",
             sum(t.numel() for t in self.scratch.values()) / 2**20,
@@ -483,7 +506,9 @@ class SingleStepRunner(StepInputs):
         )
         self.model, self.drafter = model, drafter
         self.base = _base_model(model)
-        self.builds = {}
+        self.loaded_object_names = (
+            {}
+        )  # rows -> the width's (target, draft) object names
         self._widths = abi.format_widths(
             self.kv_fp4
         )  # the widths the manifest has objects for in this KV format
@@ -491,12 +516,12 @@ class SingleStepRunner(StepInputs):
         # the step's device preparation and first launch are captured as one graph a width (``launch``): the ~20 small
         # preparation operations cost ~0.3 ms of host time and GPU gaps a step otherwise
         self._graphs, self._seen = {}, {}
-        self._fast = {}  # rows -> the width's two CompiledFunctions (``prepare``)
-        self._prep_fast = (
+        self._fast = {}  # rows -> the width's two Launchers (``prepare``)
+        self._preparation_launchers = (
             {}
-        )  # the preparation launch's build key -> its CompiledFunction (``_prep_launcher``)
-        self.serve_compiles = 0  # builds / traces after startup (``_prep_launcher``): 0 when startup prepared every key
-        self._first_t = (
+        )  # the preparation launch's build key -> its Launcher (``_preparation_launcher``)
+        self.num_serve_time_loads = 0  # loads after startup (``_preparation_launcher``): 0 when startup loaded every key
+        self._first_launches = (
             set()
         )  # (rows, part) launched once (``_call_launcher``: the first launch's per-rank stamps)
         # the step is two launches (``prepare``): target .. verification, then the draft; the verdict's copies and the
@@ -506,11 +531,11 @@ class SingleStepRunner(StepInputs):
         # LAUNCH_NOTE_S while a blocking call (the previous launch's event wait, the STOP copy wait, the
         # launch itself) does not return, so a hung step says whether the HOST is stuck (in which call) or its kernel is (the host is then
         # past them, in the STOP wait). Two attribute writes a call; nothing else on the path.
-        self._blk = (0.0, "", 0)
-        # a stop is final (``_stopsafe``): ``launch`` and ``launch_draft`` read ``_stopsafe_on`` and issue nothing once
-        # it is set. The first caller of ``_stopsafe`` (``_stopping_thread``) stops and drains; ``_stop_drained`` is set
+        self._blocked_call = (0.0, "", 0)
+        # a stop is final (``_stop_run``): ``launch`` and ``launch_draft`` read ``_is_stopped`` and issue nothing once
+        # it is set. The first caller of ``_stop_run`` (``_stopping_thread``) stops and drains; ``_stop_drained`` is set
         # when its drain is over
-        self._stopsafe_on = False
+        self._is_stopped = False
         self._stop_claim = threading.Lock()
         self._stopping_thread = None
         self._stop_drained = threading.Event()
@@ -520,7 +545,9 @@ class SingleStepRunner(StepInputs):
         self.output_stream = self._verify_stream = torch.cuda.Stream()
         self._eng_rows = None
         self._eng_staged = None
-        self._adv = self._adv_next = self._com = False
+        self._is_advance_step = self._has_pending_advance = self._has_kernel_commit = (
+            False
+        )
         # the verify's outputs for the host: a 2-slot pair the kernel writes (sample.OUT_SLOT_*), the step's slot in sparam
         # row OUT_SLOT_ROW word 7 (``_sampling``); the draft launch waits until the step's output copies are queued
         # (``launch_draft``: SingleStepRound.committed, else draft_ids, else the next launch)
@@ -534,20 +561,21 @@ class SingleStepRunner(StepInputs):
         self.first_positions = torch.zeros(
             buffers.T_MAX // ROWS_PER_REQ, dtype=torch.int32, device="cuda"
         )
-        # every width built now (each a compile or a disk-cache load, its trace, then every rank's vote: ``prepare``), not
-        # on its first step: a width first met mid-serve stalled every request for its JIT (~18 s cold). The runner itself
-        # is made at startup (``SingleStepModel.startup``), so this is before the first request.
+        # every covered width's objects found, checked and loaded now, then agreed on by every rank (``prepare``), not on
+        # the width's first step. The runner is made at startup (``SingleStepModel.startup``), before the first request.
         # the zeroed receive buffer words settled before any rank can pass the widths' agreement below and launch
-        # (a runner built inside a forward has no startup synchronize after it)
+        # (a runner made inside a forward has no startup synchronize after it)
         torch.cuda.current_stream().synchronize()
         t0 = time.perf_counter()
         for rows in range(ROWS_PER_REQ, buffers.T_MAX + 1, ROWS_PER_REQ):
             if rows in self._widths:  # (any other width is declined at its step)
                 self.prepare(rows)
-        self.served_widths = frozenset(self.builds)  # the decode round reads it a step
+        self.served_widths = frozenset(
+            self.loaded_object_names
+        )  # the decode round reads it a step
         logger.info(
-            "V4.1 single-launch step: %d widths built in %.1f s (rank %d)",
-            len(self.builds),
+            "V4.1 single-launch step: %d widths loaded in %.1f s (rank %d)",
+            len(self.loaded_object_names),
             time.perf_counter() - t0,
             self.rank,
         )
@@ -560,7 +588,7 @@ class SingleStepRunner(StepInputs):
         ).start()
 
     def prepare(self, rows: int) -> bool:
-        if rows % 6 or not 0 < rows <= MAX_STEP_ROWS:
+        if rows % ROWS_PER_REQ or not 0 < rows <= MAX_STEP_ROWS:
             return False
         if rows not in self._widths:
             # declined, step by step (the native path serves it; mono stays on for the covered widths): same on every rank (the manifest's)
@@ -573,20 +601,20 @@ class SingleStepRunner(StepInputs):
                     sorted(self._widths),
                 )
             return False
-        if rows not in self.builds:
+        if rows not in self.loaded_object_names:
             # The width's two launches (target .. verification, then the draft; the host reads the verdict between) are
             # prebuilt objects of this (tp, rows, rs_shape, part): found by build key in the manifest (the key carries the
             # build key; one object serves every rank, the rank is a value in the fp table (ATAB "rank"): only the indexer rank split's
-            # row-count shape, ``abi.rs_shape``, is rank dependent), gated, sha256-checked and loaded (no trace, no compile). Then every
+            # row-count shape, ``abi.rs_shape``, is rank dependent), its gate and sha256 checked, then loaded. Then every
             # rank's verdict agreed on the TP group's CPU group before any rank serves the width: a width any rank has no
-            # matching object for refuses mono on every rank (MonoUnsupported: the native path serves), never a mixed set.
+            # matching object for is refused on every rank (MonoUnsupported), never a mixed set.
             t_pre = time.perf_counter()
             key = {
                 "tp": TP,
                 "TR": rows,
                 "NL": NL,
                 "ndr": NDR,
-                "trd": rows // 6 * 5,
+                "trd": rows // ROWS_PER_REQ * SPEC_TOKENS,
                 "index_fp4": self.index_fp4,
                 "kv_fp4": self.kv_fp4,
             }
@@ -594,7 +622,7 @@ class SingleStepRunner(StepInputs):
             try:
                 ents = [
                     xnack.find_object(
-                        self._co,
+                        self._manifest,
                         bool(self._xnack_off),
                         part=pt,
                         rs_shape=abi.rs_shape(rows, self.rank, pt),
@@ -603,15 +631,15 @@ class SingleStepRunner(StepInputs):
                     for pt in ("target", "draft")
                 ]
                 for ent in ents:
-                    self._co.gate(ent)
-                fns = [self._co.load(ent) for ent in ents]
+                    self._manifest.gate(ent)
+                fns = [self._manifest.load(ent) for ent in ents]
                 launch = tuple(ent["name"] for ent in ents)
             # a refusal is agreed on by every rank; any other exception is a bug and raises
             except MonoUnsupported as ex:
                 error = ex
             self._agreed_refuse(error, f"the {rows}-row step's prebuilt objects")
             self._fast[rows] = fns
-            self.builds[rows] = launch
+            self.loaded_object_names[rows] = launch
             logger.info(
                 "V4.1 single-launch step: %d rows prepared (loaded, agreed) in %.2f s (rank %d)",
                 rows,
@@ -622,7 +650,7 @@ class SingleStepRunner(StepInputs):
 
     def _agreed_refuse(self, error, what: str) -> None:
         """Every TP rank's verdict on ``what`` (collective over the CPU group): a refusal on any rank raises
-        ``MonoUnsupported`` on every rank naming each refusing rank and why -- mono off, the native path serves.
+        ``MonoUnsupported`` on every rank naming each refusing rank and why.
         """
         tp_uniform_local_validation(
             error, group=get_tp_group().cpu_group, world_size=TP, context=what
@@ -642,12 +670,12 @@ class SingleStepRunner(StepInputs):
 
     def prepare_startup(self, input_ids, md, builder) -> None:
         """Before the first request (``SingleStepModel.startup``, after the graph captures): the preparation launch's
-        builds (the prep kernel, keyed by its buffers' integer widths, the Engram stage and the device round's advance:
-        ``_prep_call``) compiled for both advances, from a decode capture batch's metadata on the serving buffers
+        objects (the prep kernel, keyed by its buffers' integer widths, the Engram stage and the device round's advance:
+        ``_preparation_arguments``) loaded for both advances, from a decode capture batch's metadata on the serving buffers
         (``md``; ``input_ids`` the serving buffer) -- the same buffers, hence the same key, a served step names -- and
         agreed on by every rank. The Engram stage's inputs are the builder's for a served decode step
-        (``_engram_step``: its fixed buffers). A served step whose key this did not foresee still compiles, counted and
-        logged (``_prep_launcher``)."""
+        (``_engram_step``: its fixed buffers). A served step whose key this did not foresee loads its object then, counted and
+        logged (``_preparation_launcher``)."""
         t0 = time.perf_counter()
         error = None
         try:
@@ -663,10 +691,10 @@ class SingleStepRunner(StepInputs):
                 staging = None if engram is None else engram.host.overlap
                 if staging is not None and self.tables.engram:
                     est = builder._engram_step(step, cache, input_ids, True)
-                    if est is not None and self._prep_takes_engram(est, staging):
+                    if est is not None and self._runs_engram_stage(est, staging):
                         src = (est, staging, rows)
                 for adv in (False, True):
-                    pkey, args, _ = self._prep_call(
+                    pkey, args, _ = self._preparation_arguments(
                         input_ids,
                         step,
                         geom,
@@ -676,7 +704,7 @@ class SingleStepRunner(StepInputs):
                         src,
                         adv,
                     )
-                    self._prep_compile(pkey, geom, args)
+                    self._load_preparation_launcher(pkey, geom, args)
         except MonoUnsupported as ex:
             logger.error(
                 "V4.1 single-launch step: the preparation launch's prebuilt object: %s (rank %d)",
@@ -686,10 +714,10 @@ class SingleStepRunner(StepInputs):
             error = ex
         self._agreed_refuse(error, "the preparation launch's prebuilt objects")
         logger.info(
-            "V4.1 single-launch step: startup ready, %d widths, %d preparation builds %s, in %.2f s (rank %d)",
+            "V4.1 single-launch step: startup ready, %d widths, %d preparation objects %s, in %.2f s (rank %d)",
             len(self._fast),
-            len(self._prep_fast),
-            sorted((bool(k[1]), k[2]) for k in self._prep_fast),
+            len(self._preparation_launchers),
+            sorted((bool(k[1]), k[2]) for k in self._preparation_launchers),
             time.perf_counter() - t0,
             self.rank,
         )
@@ -697,7 +725,7 @@ class SingleStepRunner(StepInputs):
     def _launch_args(self) -> tuple:
         T_ = self.tables
         return (
-            *self._recv_rot[
+            *self._rotated_receive_addresses[
                 :4
             ],  # (the kernel's four receive arguments, ROTATED: recv0 this rank's, recv k rank (rank + k) % TP's; ranks past 4: the pointer table, rotated the same)
             self.scratch["cnt"].data_ptr(),
@@ -718,15 +746,15 @@ class SingleStepRunner(StepInputs):
             ]
         return ids
 
-    def _istep_hoist(self, input_ids, forward_context, batch):
+    def _prepare_before_wait(self, input_ids, forward_context, batch):
         """The host-private part of the launch's preparation, before the wait for the previous
-        launch: (sampling-words array, Engram rows, graph key). None = not hoistable (the width not built yet, the cache
+        launch: (sampling-words array, Engram rows, graph key). None = not hoistable (the width not loaded yet, the cache
         geometry changing: the in-line order runs); an exception the in-line order would raise is returned, raised after the
         wait. Writes no buffer a running launch reads: the sampling words reach the pinned staging only at the publish step
         (after the wait); the host inputs write a device buffer only on a geometry change, excluded here.
         """
         rows = input_ids.numel()
-        if rows not in self.builds or batch is None:
+        if rows not in self.loaded_object_names or batch is None:
             return None
         cache = forward_context.attn_metadata.cache
         if (
@@ -740,7 +768,7 @@ class SingleStepRunner(StepInputs):
         try:
             if not self.prepare(rows):
                 return MonoUnsupported(f"single-launch step: {rows} rows")
-            sp = self._sampling_prep(batch, rows // ROWS_PER_REQ)
+            sp = self._prepare_sampling(batch, rows // ROWS_PER_REQ)
             engs, key = self._host_inputs(input_ids, forward_context)
         except MonoUnsupported as ex:
             return ex
@@ -751,26 +779,29 @@ class SingleStepRunner(StepInputs):
         (ModelRunner's sampled-id and status D2H on its copy stream, ``verify_outputs``' copies): queued after the draft,
         a copy stream that shares the main stream's hardware queue ran them -- and every later operation -- after the
         draft (profiler: +30 us a step between the draft's end and the next target)."""
-        if self._stopsafe_on:
+        if self._is_stopped:
             self._refuse_stopped()
         p = self._draft_pending
         if p is None:
             return
         self._draft_pending = None
-        self._blk = (time.perf_counter(), "the draft launcher's call", p[2])
+        self._blocked_call = (time.perf_counter(), "the draft launcher's call", p[2])
         self._call_launcher(p[2], 1, p[0], p[1])
-        self._blk = (0.0, "", 0)
+        self._blocked_call = (0.0, "", 0)
 
     def _call_launcher(self, rows, part, fn, args) -> None:
         """A launcher's call; a width's FIRST real (eager) call of each launcher (part 0 target, 1 draft) stamped per rank:
         time.time() and perf_counter() (CLOCK_MONOTONIC: one clock for the node's ranks) before and after the
-        call -- the ranks' stamps of a width's first launch must be < 1 s apart, and the call itself must not trace
-        (ms, not seconds: the CompiledFunction prepared by ``prepare``)."""
-        self._lstream = args[-1]  # the launches' stream (the drain event's)
-        if (rows, part) in self._first_t or torch.cuda.is_current_stream_capturing():
+        call -- the ranks' stamps of a width's first launch must be < 1 s apart, and the call itself takes ms, not
+        seconds (its ``Launcher`` was loaded by ``prepare``)."""
+        self._launch_stream = args[-1]  # the launches' stream (the drain event's)
+        if (
+            rows,
+            part,
+        ) in self._first_launches or torch.cuda.is_current_stream_capturing():
             fn(*args)
             return
-        self._first_t.add((rows, part))
+        self._first_launches.add((rows, part))
         w0, p0 = time.time(), time.perf_counter()
         fn(*args)
         p1 = time.perf_counter()
@@ -787,7 +818,7 @@ class SingleStepRunner(StepInputs):
 
     def _blocked_watch(self, noted: float) -> float:
         """One check of the launch watch (``_launch_watch``); -> the time of the last note."""
-        since, what, rows = self._blk
+        since, what, rows = self._blocked_call
         now = time.perf_counter()
         if since and now - max(since, noted) >= LAUNCH_NOTE_S:
             noted = now
@@ -800,11 +831,11 @@ class SingleStepRunner(StepInputs):
             )
         if (
             since
-            and what in _STOPSAFE_WATCH
+            and what in _WATCHED_WAITS
             and now - since >= LAUNCH_WATCHDOG_S
-            and not self._stopsafe_on
+            and not self._is_stopped
         ):
-            self._stopsafe_on = True  # before the report: a main thread that wakes meanwhile issues nothing
+            self._is_stopped = True  # before the report: a main thread that wakes meanwhile issues nothing
             # the main thread waits in an unbounded event wait behind a launch that does not return (the
             # _wait_stop_ready watchdog is never reached from there): name the sites from the live STOP area, set STOP, drain
             with torch.cuda.device(
@@ -815,10 +846,10 @@ class SingleStepRunner(StepInputs):
                     f"launch not returning after {LAUNCH_WATCHDOG_S} s ({what})",
                     _stop_area_live(self),
                 )
-                self._stopsafe(f"launch not returning ({what})")
+                self._stop_run(f"launch not returning ({what})")
         return noted
 
-    def _stopsafe(self, why) -> None:
+    def _stop_run(self, why) -> None:
         """The run fails (why): before the error leaves the runner -- and the process frees the buffers the queued launches
         still use -- nothing more is launched, this rank's STOP word is set if no device wait set it (a side-stream copy beside the running
         kernel: the queued launches' STOP-aware waits end at their next cold round), and the launches' stream is drained, bounded by
@@ -827,7 +858,7 @@ class SingleStepRunner(StepInputs):
         Nothing while a graph captures."""
         if torch.cuda.is_current_stream_capturing():
             return
-        self._stopsafe_on = True
+        self._is_stopped = True
         self._draft_pending = None
         with self._stop_claim:
             first = self._stopping_thread is None
@@ -873,7 +904,7 @@ class SingleStepRunner(StepInputs):
 
     def _drain_launches(self, t0: float) -> bool:
         """Whether what is queued on the launches' stream now has run by ``t0 + STOP_DRAIN_S`` (an event query)."""
-        st = self._lstream or torch.cuda.current_stream()
+        st = self._launch_stream or torch.cuda.current_stream()
         ev = torch.cuda.Event()
         ev.record(st)
         while not ev.query():
@@ -884,13 +915,13 @@ class SingleStepRunner(StepInputs):
 
     def _refuse_stopped(self) -> None:
         """A launch asked for after a stop: wait for the stop's drain (and drain again), then raise."""
-        self._stopsafe("a launch after a stop")
+        self._stop_run("a launch after a stop")
         raise RuntimeError(
             f"V4.1 single-launch step: the run has stopped (rank {self.rank}): nothing more is launched"
         )
 
     def _stop_and_drain(self, why) -> None:
-        """The first stop (``_stopsafe``): STOP set, the launches' stream drained, else the process ends."""
+        """The first stop (``_stop_run``): STOP set, the launches' stream drained, else the process ends."""
         t0 = time.perf_counter()
         with torch.cuda.device(self._stop.device):
             words = _stop_area_live(self)
@@ -901,7 +932,7 @@ class SingleStepRunner(StepInputs):
                     with torch.cuda.stream(side):
                         self._stop[0:1].copy_(src, non_blocking=True)
                     side.synchronize()
-                # stopsafe must go on to the drain
+                # the stop must go on to the drain
                 except _STEP_ERRORS as ex:
                     logger.error(
                         "V4.1 stopsafe (rank %d): the host STOP write failed: %r",
@@ -957,13 +988,13 @@ class SingleStepRunner(StepInputs):
         import time as _t
 
         t0 = _t.perf_counter()
-        self._stop_obs = None  # a fresh observation of the copy's completion (the loop waited, still in its spin phase): a device -> host clock sample
+        self._stop_seen_time = None  # a fresh observation of the copy's completion (the loop waited, still in its spin phase): a device -> host clock sample
         if not self._stop_ready.query():
             while not self._stop_ready.query():
                 if _t.perf_counter() - t0 > 0.005:
                     break
             else:
-                self._stop_obs = _t.perf_counter()
+                self._stop_seen_time = _t.perf_counter()
         while not self._stop_ready.query():
             dt = (
                 _t.perf_counter() - t0
@@ -982,7 +1013,7 @@ class SingleStepRunner(StepInputs):
                 _poll_expiry_report(
                     self, f"launch not returning after {LAUNCH_WATCHDOG_S} s", words
                 )
-                self._stopsafe("launch not returning (STOP copy)")
+                self._stop_run("launch not returning (STOP copy)")
                 raise RuntimeError(
                     f"V4.1 single-launch step: the previous launch did not return within {LAUNCH_WATCHDOG_S} s (rank {self.rank}; a wait the STOP word cannot end)"
                 )
@@ -1003,16 +1034,16 @@ class SingleStepRunner(StepInputs):
             # graph key -- runs BEFORE the wait for the previous target launch, in the shadow of that launch and of the draft
             # behind it: after the wait only the pinned staging write, the STOP check and the replay stay on the critical path
             # (stream order and every value unchanged)
-            pre = self._istep_hoist(input_ids, forward_context, batch)
+            pre = self._prepare_before_wait(input_ids, forward_context, batch)
         if not torch.cuda.is_current_stream_capturing():
-            self._blk = (
+            self._blocked_call = (
                 time.perf_counter(),
                 "the previous launch's event (verify_ready)",
                 input_ids.numel(),
             )
             self.verify_ready.synchronize()
-            self._blk = (0.0, "", 0)
-        if self._stopsafe_on:  # (the watch thread stops a launch this wait was behind)
+            self._blocked_call = (0.0, "", 0)
+        if self._is_stopped:  # (the watch thread stops a launch this wait was behind)
             self._refuse_stopped()
         rows = input_ids.numel()
         if pre is not None:
@@ -1032,42 +1063,53 @@ class SingleStepRunner(StepInputs):
             self._englook(self._eng_staged)
 
         def first():  # the step's device preparation (the Engram stage first) and its first launch
-            self._eng_prep = None
+            self._preparation_engram_rows = None
             if er is not None:
                 # (englook) the entry hashes the snapshot and looks the rows up itself: of the Engram stage only the
                 # snapshot and the cursor advance
                 st = er.staging
                 # a verify step on the one-launch preparation (the prep kernel): its compress and snapshot run in that
                 # launch (no cursor advance in between: a verify step's _advance_cursor launches nothing)
-                self._eng_prep = (
-                    er if self._prep_takes_engram(er.staging.step, er.staging) else None
+                self._preparation_engram_rows = (
+                    er if self._runs_engram_stage(er.staging.step, er.staging) else None
                 )
-                st.stage_without_lookup(er.width, snapshot=self._eng_prep is None)
+                st.stage_without_lookup(
+                    er.width, snapshot=self._preparation_engram_rows is None
+                )
                 # join Engram's side stream BEFORE the launch: the step kernel occupies every WGP and spins on its peers,
                 # so a side-stream collective (the embedding all-gather) queued behind it on one GPU while its peers' step
                 # kernels wait for this GPU's is a cross-GPU circular wait; the launch also reads the embedding rows
-                self._blk = (time.perf_counter(), "Engram's side-stream join", rows)
+                self._blocked_call = (
+                    time.perf_counter(),
+                    "Engram's side-stream join",
+                    rows,
+                )
                 er.join()
-                self._blk = (0.0, "", 0)
+                self._blocked_call = (0.0, "", 0)
             self._device_inputs(input_ids, forward_context, engs)
-            self._blk = (time.perf_counter(), "the target launcher's call", rows)
+            self._blocked_call = (
+                time.perf_counter(),
+                "the target launcher's call",
+                rows,
+            )
             self._call_launcher(
                 rows,
                 0,
                 launches[0],
                 (*self._launch_args(), torch.cuda.current_stream()),
             )  # (args read here: a TP8 capture per rotation binds its own rot)
-            self._blk = (0.0, "", 0)
+            self._blocked_call = (0.0, "", 0)
 
-        # the device round's advance runs in this step's preparation (``advances``): its own build, so its own graph
+        # the device round's advance runs in this step's preparation (``advances``): its own object, so its own graph
         # (only on the device-round step the round laid out for it: a flag left by a step the launch did not serve lapses)
         md = forward_context.attn_metadata
-        adv = self._adv = (
-            bool(self._adv_next) and md.served_by_round is RoundService.DEVICE
+        adv = self._is_advance_step = (
+            bool(self._has_pending_advance)
+            and md.served_by_round is RoundService.DEVICE
         )
-        self._adv_next = False
+        self._has_pending_advance = False
         gk = (rows, adv)
-        self._gk_hist = (self._gk_hist + (gk,))[
+        self._recent_launches = (self._recent_launches + (gk,))[
             -4:
         ]  # the last launches' (rows, adv): a STOP seen here was written by step N-1's target or step N-2's draft
 
@@ -1078,50 +1120,59 @@ class SingleStepRunner(StepInputs):
             # the previous step's STOP copy (never waited for while a graph captures -- the check then runs at the next eager
             # launch), before this step's launch
             if not torch.cuda.is_current_stream_capturing():
-                self._blk = (
+                self._blocked_call = (
                     time.perf_counter(),
                     "the previous launch's STOP copy (_wait_stop_ready)",
                     rows,
                 )
                 self._wait_stop_ready()
-                self._blk = (0.0, "", 0)
+                self._blocked_call = (0.0, "", 0)
             stop = int(self._stop_host[0])
-            _hm = int(
+            hint_expiries = int(
                 self._stop_host[12]
             )  # the arrival flags' hint-bound expiries so far (device.hint_miss): > 0 = a 20 ms fallback happened
-            if _hm != self._hm_prev:
+            if hint_expiries != self._reported_hint_expiries:
                 logger.error(
                     "V4.1 rflag hint expiries (rank %d): %d so far (+%d since the last report; each cost up to 20 ms)",
                     self.rank,
-                    _hm,
-                    _hm - self._hm_prev,
+                    hint_expiries,
+                    hint_expiries - self._reported_hint_expiries,
                 )
-                self._hm_prev = _hm
-            _am, _ac = int(self._stop_host[13]), int(
+                self._reported_hint_expiries = hint_expiries
+            tag_waits, tag_checks = int(self._stop_host[13]), int(
                 self._stop_host[14]
             )  # recv_owner (a') waves that waited the LDS tag / checks
-            if _ac != self._ac_prev and _ac - self._ac_prev >= 4096:
+            if (
+                tag_checks != self._reported_tag_checks
+                and tag_checks - self._reported_tag_checks >= 4096
+            ):
                 logger.warning(
                     "V4.1 aprdiag (rank %d): (a') misses %d / checks %d (+%d / +%d)",
                     self.rank,
-                    _am,
-                    _ac,
-                    _am - self._am_prev,
-                    _ac - self._ac_prev,
+                    tag_waits,
+                    tag_checks,
+                    tag_waits - self._reported_tag_waits,
+                    tag_checks - self._reported_tag_checks,
                 )
-                self._am_prev, self._ac_prev = _am, _ac
+                self._reported_tag_waits, self._reported_tag_checks = (
+                    tag_waits,
+                    tag_checks,
+                )
             # the previous target launch's GPU time, prep's entry to its last CTA's exit (its stamps were copied with the STOP
             # word, waited for just above: a hung launch still blocks there, as its end event did; a timed-out poll ends it)
-            if self._ts_owed and not torch.cuda.is_current_stream_capturing():
-                self._ts_owed = False
-                ts = self._ts_host
+            if (
+                self._has_unread_timestamps
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                self._has_unread_timestamps = False
+                ts = self._timestamps_host
                 ms = (int(ts[1:].max()) - int(ts[0])) / 1e5  # (steady counter: 100 MHz)
-                _clk_sample(self, int(ts[1:].max()))
+                _sample_clock_offset(self, int(ts[1:].max()))
                 if (
                     ms > 18000.0
                 ):  # (a timed-out poll costs >= POLL_TICKS = 20 s; the first launch's module-load rank skew stays below it)
                     _poll_expiry_report(self, "launch > 18 s")
-                    self._stopsafe("launch > 18 s")
+                    self._stop_run("launch > 18 s")
                     raise RuntimeError(
                         f"V4.1 single-launch step: a step took {ms:.0f} ms on the GPU (a device poll timed out, "
                         f"rank {self.rank}, STOP word {stop & 0xFFFFFFFF:#x}); its outputs are invalid"  # (the STOP word below never printed once this fired)
@@ -1131,10 +1182,10 @@ class SingleStepRunner(StepInputs):
                     "V4.1 single-launch step (rank %d): STOP seen at the launch of %s; the stopped launch is step N-1's target or step N-2's draft, (rows, adv) oldest..this step: %s",
                     self.rank,
                     gk,
-                    list(self._gk_hist),
+                    list(self._recent_launches),
                 )
                 _poll_expiry_report(self, "STOP word")
-                self._stopsafe("STOP word")
+                self._stop_run("STOP word")
                 # a step's poll timed out (a peer's message never came): its outputs are not this step's; stop the run
                 raise RuntimeError(
                     f"V4.1 single-launch step: a device poll timed out (STOP generation {stop & 0x7FFFFFFF:#x}, "
@@ -1149,17 +1200,20 @@ class SingleStepRunner(StepInputs):
                     else None
                 )
                 if (
-                    rid != self._rot_rid
+                    rid != self._voted_request_ids
                 ):  # (a new request: the hardware queue drew its split anew; vote its first steps' classes)
                     (
-                        self._rot_rid,
-                        self._rot_hist,
-                        self._rot_left,
-                        self._ts_lite_owed,
-                    ) = (rid, [], self.ROT_VOTE, False)
-                if self._ts_lite_owed and not torch.cuda.is_current_stream_capturing():
-                    self._ts_lite_owed = False
-                    self._rot_vote(self._lite_host)
+                        self._voted_request_ids,
+                        self._rotation_votes,
+                        self._num_rotation_votes_left,
+                        self._has_unread_rotation_stamps,
+                    ) = (rid, [], self.NUM_ROTATION_VOTES, False)
+                if (
+                    self._has_unread_rotation_stamps
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    self._has_unread_rotation_stamps = False
+                    self._vote_rotation(self._rotation_stamps_host)
 
         _defer = D.TP != 8 and not torch.cuda.is_current_stream_capturing()
         if not _defer:
@@ -1176,35 +1230,39 @@ class SingleStepRunner(StepInputs):
             off = self.K["step"].CODE_END_OFF
             self.scratch["cyc"][off : off + 32].zero_()
         self._code_end_rows = rows
-        ggk = gk
+        graph_key = gk
         if D.TP == 8:
-            ggk = ggk + (
+            graph_key = graph_key + (
                 self._rot,
             )  # (TP8: a graph a rotation: the launch's rot argument is baked into it)
-        g = self._graphs.get(ggk)
+        g = self._graphs.get(graph_key)
         if g is not None and g[0] == key:
             g[1].replay()
-            self._com = g[2]
-        elif self._seen.get(ggk) == key:
+            self._has_kernel_commit = g[2]
+        elif self._seen.get(graph_key) == key:
             # the same addresses / shapes as the width's previous (eager) step: capture its preparation and first
             # launch, then replay -- a key change (a reallocation, a geometry or plan-capacity change) recaptures
             t_cap = time.perf_counter()
             if D.TP == 8:
                 cur = self._rot
                 for rot in range(
-                    ROT_N
+                    NUM_ROTATIONS
                 ):  # every rotation at once: a later switch replays a graph that exists (the capture only records)
                     self._rot = rot
                     gr = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(gr, capture_error_mode="thread_local"):
                         first()
-                    self._graphs[ggk[:-1] + (rot,)] = (key, gr, self._com)
+                    self._graphs[graph_key[:-1] + (rot,)] = (
+                        key,
+                        gr,
+                        self._has_kernel_commit,
+                    )
                 self._rot = cur
             else:
                 gr = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(gr, capture_error_mode="thread_local"):
                     first()
-                self._graphs[ggk] = (key, gr, self._com)
+                self._graphs[graph_key] = (key, gr, self._has_kernel_commit)
             dt_cap = time.perf_counter() - t_cap
             # (the capture's host time and its start on the node's one clock, perf_counter = CLOCK_MONOTONIC: once per
             # (rows, adv), each well under the kernel polls' bound, the ranks' starts close)
@@ -1216,9 +1274,9 @@ class SingleStepRunner(StepInputs):
                 dt_cap * 1e3,
                 t_cap,
             )
-            self._graphs[ggk][1].replay()
+            self._graphs[graph_key][1].replay()
         else:
-            self._seen[ggk] = key
+            self._seen[graph_key] = key
             first()
         if _defer:
             _readout()
@@ -1234,14 +1292,14 @@ class SingleStepRunner(StepInputs):
     # The step's 16 clusters (256 CTAs) are dispatched by the hardware queue to two halves of the GPU. Which clusters share a half
     # is set whenever the queue starts again after it was drained (drawn anew each time; steady while the queue stays busy), and
     # the step runs 3-5% slower for some splits (layers 1800 / 1840 / 1890 us). The launch's ``rot`` argument rotates the kernel's
-    # role index by whole clusters (kernels.device.rot_bid: role cluster = (hardware cluster + rot) % 16); every role computes what
+    # role index by whole clusters (role cluster = (hardware cluster + rot) % 16); every role computes what
     # it always did. Each target launch stamps every CTA's start (the steady counter is the same on every XCD): the 8 cluster
     # groups' mean start offsets show 4 early / 4 late groups (+-0.1 us); the late window's first group is the class c (0..7).
-    # Rotation (-c) % 4 puts the late window on the groups {0..3} | {4..7}, the fastest split. The last ROT_VOTE steps' classes vote
+    # Rotation (-c) % 4 puts the late window on the groups {0..3} | {4..7}, the fastest split. The last NUM_ROTATION_VOTES steps' classes vote
     # (a single step's class is wrong ~3 % of the time).
-    ROT_VOTE = 5
+    NUM_ROTATION_VOTES = 5
 
-    def _rot_vote(self, w) -> None:
+    def _vote_rotation(self, w) -> None:
         import numpy as np
 
         a = w.numpy().astype(np.int64) & 0xFFFFFFFF
@@ -1264,23 +1322,25 @@ class SingleStepRunner(StepInputs):
                 win @ g / (np.linalg.norm(win, axis=1) * np.linalg.norm(g) + 1e-12)
             )
         )
-        h = self._rot_hist
+        h = self._rotation_votes
         h.append(c % 4)
-        self._rot_left -= 1
+        self._num_rotation_votes_left -= 1
         p = max(range(4), key=h.count)
         if (
-            h.count(p) >= 3 or len(h) >= self.ROT_VOTE
+            h.count(p) >= 3 or len(h) >= self.NUM_ROTATION_VOTES
         ):  # (decided: the request's split is steady from here on)
-            self._rot_left = 0
+            self._num_rotation_votes_left = 0
             d = (-p) % 4
-            self._rot_changes = self._rot_changes + int(d != self._rot)
+            self._num_rotation_changes = self._num_rotation_changes + int(
+                d != self._rot
+            )
             logger.info(
                 "V4.1 single-launch step: cluster class %d, rotation %d -> %d (rank %d, %d rotation changes so far)",
                 p,
                 self._rot,
                 d,
                 self.rank,
-                self._rot_changes,
+                self._num_rotation_changes,
             )
             self._rot = d
 
@@ -1378,16 +1438,18 @@ class SingleStepRunner(StepInputs):
             self._outh_ready[sl].record()
             self._stop_host.copy_(self._stop, non_blocking=True)
             self._guard.start(self._stop)
-            a_, b_ = self._ts_words
-            self._ts_host.copy_(
+            a_, b_ = self._timestamp_words
+            self._timestamps_host.copy_(
                 self.scratch["tcom"].view(torch.int64)[a_:b_], non_blocking=True
             )
             if (
-                D.TP == 8 and self._rot_left > 0
+                D.TP == 8 and self._num_rotation_votes_left > 0
             ):  # (TP8 kt-lite stamps: only while this request's classes are being voted)
-                self._lite_host.copy_(self._lite_src, non_blocking=True)
-                self._ts_lite_owed = True
-            self._ts_owed = True
+                self._rotation_stamps_host.copy_(
+                    self._rotation_stamps_source, non_blocking=True
+                )
+                self._has_unread_rotation_stamps = True
+            self._has_unread_timestamps = True
             self._stop_ready.record()
         hb = self.scratch["outh"]
         # the host copy of the outputs (pinned, written by the step), readable once the event ``host_ready`` has completed
@@ -1416,26 +1478,26 @@ class SingleStepRunner(StepInputs):
         ids belong to (the previous forward's when ``deferred``) and raise if a poll of it timed out -- a timed-out step's ids never
         leave. The launch-start check of the previous step's STOP stays (it stops the run at the next launch).
         """
-        self._blk = (
+        self._blocked_call = (
             time.perf_counter(),
-            _STOPSAFE_WATCH[1],
+            _WATCHED_WAITS[1],
             0,
         )  # its reading's event wait is unbounded: the watch thread's
         try:
             self._guard.handed_out(deferred)
         except StepTimeout:
-            self._blk = (0.0, "", 0)
+            self._blocked_call = (0.0, "", 0)
             _poll_expiry_report(self, "STOP word at hand-out")
-            self._stopsafe("STOP word at hand-out")
+            self._stop_run("STOP word at hand-out")
             raise
-        self._blk = (0.0, "", 0)
+        self._blocked_call = (0.0, "", 0)
 
     def committed_in_kernel(self, anchors) -> bool:
         """Whether the last launch's verify committed the Engram cursors at ``anchors`` (sample.commit: its preparation
         staged every request's candidates, int64 rows) -- the runner's own verdict, as ``verify_outputs`` gave it.
         """
         return bool(
-            self._com
+            self._has_kernel_commit
             and anchors is not None
             and anchors.data_ptr() == self._verdict_anchors
         )
@@ -1451,7 +1513,7 @@ class SingleStepRunner(StepInputs):
             and anchors.data_ptr() == self._verdict_anchors
             and tuple(anchors.shape) == (requests,)
         )
-        self._adv_next = ok
+        self._has_pending_advance = ok
         return ok
 
     def draft_ids(self, bs: int):
@@ -1461,8 +1523,8 @@ class SingleStepRunner(StepInputs):
         self.launch_draft()
         return (
             self.scratch["mids64"]
-            .view(torch.int64)[: MAX_REQUESTS * 5]
-            .view(MAX_REQUESTS, 5)[:bs]
+            .view(torch.int64)[: MAX_REQUESTS * SPEC_TOKENS]
+            .view(MAX_REQUESTS, SPEC_TOKENS)[:bs]
         )
 
 

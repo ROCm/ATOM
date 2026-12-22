@@ -38,8 +38,8 @@ NL, NDR = 40, 3  # target layers, draft stages
 
 
 def device_refusal() -> str | None:
-    """Why the process's environment cannot run the single-launch step, from what is known before anything is built, or
-    None (no GPU: nothing to refuse here). What the built code objects ask of the device -- their ISA and wave width, and
+    """Why the process's environment cannot run the single-launch step, from what is known before any object is loaded, or
+    None (no GPU: nothing to refuse here). What the prebuilt code objects ask of the device -- their ISA and wave width, and
     the CTAs it keeps resident -- is ``admission_refusal``; that is also what refuses an A0 (its ISA is not the code
     object's)."""
     import torch
@@ -58,7 +58,7 @@ def device_refusal() -> str | None:
 def admission_refusal(
     binaries, props, blocks_per_cu=_query.blocks_per_cu
 ) -> str | None:
-    """Why the device cannot run the step's built code objects, or None. The step is ``CTAS`` persistent CTAs that wait
+    """Why the device cannot run the step's prebuilt code objects, or None. The step is ``CTAS`` persistent CTAs that wait
     for each other (``device.handoff``, a device-wide counter): a device that cannot keep all of them resident makes
     every handoff run out its poll (``POLL_TICKS``) and the results are wrong, so such a device takes the production
     path instead. ``binaries``: ``(elf, symbol, grid, threads, dyn_smem, cluster)`` for each kernel; ``props`` the
