@@ -270,6 +270,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._sender = Sender(self) if self._save_batch_chunks else None
         if self._sender is not None:  # the serial path keeps `_do_save_req` as is
             self._do_save_req = self._do_save_pipelined
+        # ATOM_STORE_STRIDED_PACK: saves into padded slots pack where they lie
+        # (`_strided_pack`) instead of through the staging buffer.
+        self._strided_pack_on = envs.ATOM_STORE_STRIDED_PACK
         timeout = self._store_cfg.save_abandon_timeout_s
         self._source_read_window_s = timeout - min(
             _MAX_SOURCE_READ_MARGIN_S, timeout / 5
@@ -545,9 +548,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # instead stages it 48 MB at a time, with a copy per chunk and a
         # stream handshake per group, each a GIL round trip against the
         # forward thread. A codec with ``supports_strided_restore`` (the
-        # DSV4/M3 PAGE codec) also restores a run of padded slots in place;
-        # saves into padded slots still stage. The fused kernel exists only on
-        # the GPU.
+        # DSV4/M3 PAGE codec) also restores a run of padded slots in place,
+        # and with ``supports_strided_pack`` packs one in place too
+        # (ATOM_STORE_STRIDED_PACK; else saves into padded slots stage). The
+        # fused kernel exists only on the GPU.
         self._in_place = self._codec.has_fused_chunk_major_staging
         self._warm_copies(pool, gpu_connector)
         self._next_stats_log_at = time.monotonic() + _STATS_LOG_INTERVAL_S
@@ -693,6 +697,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return received_at - self._source_read_window_s
         # On one clock a dispatch never comes after its receipt.
         return min(float(dispatched_at), received_at)
+
+    def _strided_pack(self) -> bool:
+        """Whether saves pack padded Store slots in place: asked for
+        (ATOM_STORE_STRIDED_PACK) and the codec can (`supports_strided_pack`,
+        the DSV4/M3 PAGE codec)."""
+        return self._strided_pack_on and bool(
+            getattr(self._codec, "supports_strided_pack", False)
+        )
 
     def _source_read_deadline(self, req: LMCacheReqMeta) -> float | None:
         """When a save must stop starting GPU reads of its source blocks.
@@ -871,6 +883,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     break
                 segments_run += 1
                 run = pool.contiguous_view(slots) if self._in_place else None
+                stride = None
+                if run is None and self._in_place and self._strided_pack():
+                    # Padded slots, packed where they lie (ATOM_STORE_STRIDED_PACK).
+                    run = pool.strided_view(slots)
+                    stride = None if run is None else pool.slot_stride
                 t_pack0 = time.perf_counter()
                 try:
                     if run is not None:
@@ -880,6 +897,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             req.block_ids,
                             pack=True,
                             producer_event=producer_event,
+                            chunk_stride_bytes=stride,
                         )
                     else:
                         with gpu_connector.track_save_source(req.save_operation):
@@ -1295,7 +1313,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     ) -> None:
         """Pack ``window``'s KV blocks into ``run``, or unpack it into them.
         With ``chunk_stride_bytes``, ``run`` holds padded Store slots and is
-        unpacked in place; each slot's padding is skipped, not read.
+        packed or unpacked in place; each slot's padding is skipped.
 
         Returns once the copy is done. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
@@ -1322,7 +1340,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             [groups], device=codec.device, stream=stream
         )
         if chunk_stride_bytes is not None:
-            codec.chunk_major_strided_buffer_to_gpu_prepared(
+            strided = (
+                codec.gpu_to_chunk_major_strided_buffer_prepared
+                if pack
+                else codec.chunk_major_strided_buffer_to_gpu_prepared
+            )
+            strided(
                 run,
                 owner,
                 0,

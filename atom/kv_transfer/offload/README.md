@@ -458,9 +458,10 @@ load: owners --batch_get_into--> run of slots of the registered pool --unpack (T
 
 A window whose slots are one run of the HBM pool is one chunk-major buffer, and
 the dense codec packs or unpacks it in place with one kernel and one stream
-sync. The DSV4/M3 PAGE codec also restores (load only) a run of padded slots in
-place, reading each slot at the pool's slot stride and skipping the padding;
-saves into padded slots still go through staging. A window whose slots are
+sync. The DSV4/M3 PAGE codec also restores a run of padded slots in place,
+reading each slot at the pool's slot stride and skipping the padding, and with
+`ATOM_STORE_STRIDED_PACK=1` packs one in place the same way
+(`supports_strided_pack`); off, saves into padded slots go through staging. A window whose slots are
 scattered (quarantined slots broke the region up) goes through the block GPU
 connector's staging buffer instead: pack, then a copy into each slot (and the
 reverse).

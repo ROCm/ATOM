@@ -395,6 +395,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_KV_OFFLOAD_EXTRA_CONFIG", ""
     ),
     "ATOM_STORE_SAVE_BATCH_CHUNKS": lambda: _int_env("ATOM_STORE_SAVE_BATCH_CHUNKS", 0),
+    # Opt-in (default off): a KV-store save into padded Store slots (a chunk
+    # that is no page multiple) packs them in place with the PAGE codec's
+    # strided pack, instead of through the block GPU connector's staging buffer.
+    "ATOM_STORE_STRIDED_PACK": lambda: _flag_env("ATOM_STORE_STRIDED_PACK"),
     # On by default: where PP stages push their load terminals to the head
     # (one rank a stage, `stages_push_load_terminals`), a KV-store worker's save
     # reports go there too instead of waiting for the stage's next KV poll.

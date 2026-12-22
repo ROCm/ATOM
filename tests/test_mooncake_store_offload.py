@@ -5115,6 +5115,111 @@ class FakeStridedCodec(FakeInPlaceCodec):
         self.calls.append(("strided", items_per_chunk, chunk_stride_bytes))
 
 
+class FakeStridedPackCodec(FakeStridedCodec):
+    """Also packs padded Store slots in place, as the PAGE codec does."""
+
+    supports_strided_pack = True
+
+    def gpu_to_chunk_major_strided_buffer_prepared(
+        self, buf, owner, index, *, stream, items_per_chunk, chunk_stride_bytes
+    ):
+        assert stream is owner.stream
+        if self.fail:
+            raise RuntimeError("pack failed")
+        for chunk, blocks in enumerate(owner.groups[index]):
+            assert len(blocks) == items_per_chunk
+            data = b"".join(strided_pattern(block) for block in blocks)
+            start = chunk * chunk_stride_bytes
+            buf[start : start + len(data)].copy_(
+                torch.frombuffer(bytearray(data), dtype=torch.uint8)
+            )
+        self.calls.append(("strided_pack", items_per_chunk, chunk_stride_bytes))
+
+
+def strided_pattern(block: int) -> bytes:
+    return bytes((block * 13 + i) % 241 for i in range(FakeStridedCodec.block_bytes))
+
+
+def _strided_pack_worker(make_in_place_worker, monkeypatch, *, on=True, **sizes):
+    if on:
+        monkeypatch.setenv("ATOM_STORE_STRIDED_PACK", "1")
+    else:
+        monkeypatch.delenv("ATOM_STORE_STRIDED_PACK", raising=False)
+    chunk_bytes = 2 * FakeStridedCodec.block_bytes  # 3072 in a 4096-byte slot
+    worker, gpu, codec, stream = make_in_place_worker(
+        codec=FakeStridedPackCodec(), chunk_bytes=chunk_bytes, **sizes
+    )
+    worker._chunk_bytes = chunk_bytes
+    return worker, gpu, codec, stream
+
+
+def test_the_save_thread_packs_padded_slots_in_place(
+    cluster, make_in_place_worker, monkeypatch
+):
+    worker, gpu, codec, _stream = _strided_pack_worker(
+        make_in_place_worker, monkeypatch, save_slots=16
+    )
+    request = _save_req(150, 6 * CHUNK)
+    worker._do_save_req(request)  # the save thread's path, the pipeline's too
+
+    assert gpu.calls == []  # never through the staging copy
+    assert [call for call in codec.calls if call[0] == "strided_pack"] == [
+        ("strided_pack", 2, SLOT)
+    ] * 2
+    objects = cluster.objects[MASTER]
+    for index in range(6):
+        expected = strided_pattern(2 * index) + strided_pattern(2 * index + 1)
+        assert objects[_key(request.chunk_hashes, index)] == expected
+    output = worker.get_finished()
+    assert output.finished_saving == {request.save_operation}
+
+
+def test_padded_slots_stage_unless_the_strided_pack_is_asked_for(
+    cluster, make_in_place_worker, monkeypatch
+):
+    worker, gpu, codec, _stream = _strided_pack_worker(
+        make_in_place_worker, monkeypatch, on=False, save_slots=16
+    )
+
+    def staged(slots, starts, ends, *, block_ids, producer_event=None):
+        # The staging copy: each chunk packed, then copied into its slot.
+        gpu.calls.append(("from", list(starts)))
+        for slot, start, end in zip(slots, starts, ends, strict=True):
+            blocks = block_ids[start // BLOCK : end // BLOCK]
+            data = b"".join(strided_pattern(block) for block in blocks)
+            slot.tensor.copy_(torch.frombuffer(bytearray(data), dtype=torch.uint8))
+
+    monkeypatch.setattr(gpu, "batched_from_gpu", staged)
+    request = _save_req(151, 6 * CHUNK)
+    worker._do_save_req(request)
+    assert not worker._strided_pack()
+    assert [call for call in codec.calls if call[0] == "strided_pack"] == []
+    assert len(gpu.calls) == 2  # each window through the staging copy
+    # The bytes the strided pack stores (above) are the staged path's.
+    objects = cluster.objects[MASTER]
+    for index in range(6):
+        expected = strided_pattern(2 * index) + strided_pattern(2 * index + 1)
+        assert objects[_key(request.chunk_hashes, index)] == expected
+    assert worker.get_finished().finished_saving == {request.save_operation}
+
+
+def test_a_strided_pack_reads_back_through_the_strided_restore(
+    cluster, make_in_place_worker, monkeypatch
+):
+    worker, gpu, codec, _stream = _strided_pack_worker(
+        make_in_place_worker, monkeypatch, save_slots=16, load_slots=16
+    )
+    worker._do_save_req(_save_req(152, 6 * CHUNK))
+    worker.get_finished()
+    destination = list(range(100, 112))
+    load = _load_req(152, hbm=0, lmc=6 * CHUNK, block_ids=destination)
+    worker._do_load_req(load)
+    assert gpu.calls == []
+    for source, block in enumerate(destination):
+        assert codec.kv[block] == strided_pattern(source)
+    assert worker.get_finished().finished_loading == {load.load_operation}
+
+
 def test_in_place_load_restores_padded_slots_without_staging(
     cluster, make_in_place_worker
 ):
