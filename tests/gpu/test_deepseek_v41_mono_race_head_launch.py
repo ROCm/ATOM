@@ -392,11 +392,3 @@ def test_race_head_at_a_low_temperature_draws_and_stores_its_q(temperature, gap)
         assert abs(drawn[TIE[0]] - n / 2) < 4.5 * math.sqrt(n / 4), drawn
     else:
         assert abs(drawn[TIE[1]] - n * p_low) < 4.5 * math.sqrt(n * p_low), drawn
-
-
-def test_a_head_task_is_one_race_tile():
-    # the head draws race_sample's ids only where a task (one block) is a tile
-    from atom.model_ops.dspark_markov_stage1 import BLOCK_V
-    from atom.models.deepseek_v41.mono.kernels import draft_head as dh
-
-    assert dh.VT == BLOCK_V

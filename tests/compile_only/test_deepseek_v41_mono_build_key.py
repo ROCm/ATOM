@@ -220,3 +220,11 @@ def test_moe_symbol_names_its_parallel_program(fields, tag):
     """A standalone K2b's symbol tells apart the programs its key does: the MoE
     TP under DP attention (``dtp``) is not the TP attention's (``tp``)."""
     assert MoeBuild(tokens=6, **fields).parallel == tag
+
+
+def test_a_head_task_is_one_race_tile():
+    """One task of the race head (one block) is one `race_sample` tile, where
+    the head draws `race_sample`'s ids bit for bit."""
+    from atom.model_ops.dspark_markov_stage1 import BLOCK_V
+
+    assert dh.VT == BLOCK_V
