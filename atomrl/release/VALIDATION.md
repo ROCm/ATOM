@@ -36,9 +36,9 @@ SHA-256 hashes of the installed Triton `RECORD` text after CRLF to LF conversion
 (`72760d267bda4564e8f6f83c17bb900ee97395c853ea4b4e5268696bc14f8e17`).
 On 2026-12-15, a CPU-only container started from 261209b ran the two
 AITER pip commands from `docker/Dockerfile.release` in this change, with
-`AITER_USE_SYSTEM_TRITON=1` and the then-pinned checkout `b50e5d39` already present.
-The installer reported that it kept the system Triton. Before and after the
-editable install, the version and normalized hash matched the base above.
+`AITER_USE_SYSTEM_TRITON=1` and the image's own AITER checkout `b50e5d39`
+already present. The installer reported that it kept the system Triton. Before
+and after the editable install, the version and normalized hash matched the base above.
 The raw `RECORD` SHA-256 was unchanged as well
 (`ac4a03a23484beb544e2374cb0274dbd45b7481e03c4e48c98148fb8da439182`).
 This checks the install on the existing release without rebuilding the image.
@@ -133,8 +133,9 @@ examples include compiling the AITER modules.
 | DAPO Qwen3-30B-A3B fully async, ATOM, two nodes | PASS | 0.00171 | 0.00157 ×/÷3 | +8.8% | 29.3 min |
 | GRPO Qwen3-30B-A3B, ATOM, two nodes | PASS | 0.00184 | 0.0017 ×/÷3 | +8.4% | 30.4 min |
 
-On 2026-12-17, the release recipe at `9d82aa8` (`docker/Dockerfile.release`
-and `release/` other than this file have not changed since) was built without
+On 2026-12-17, the release recipe at `9d82aa8` (since then,
+`docker/Dockerfile.release` and `release/` have changed only in this file and in
+which commit `release/build_image.sh` records) was built without
 GPUs with `release/build_image.sh` on its default base (registry digest
 `sha256:d25fe72536cb…`) in 26 minutes, and given its AITER kernels with
 `release/precompile_kernels.sh` (image `3ac805a6b8e5`). A first build stopped

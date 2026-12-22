@@ -63,6 +63,24 @@ def test_archive_build_preserves_atom_commit(tmp_path):
     assert f"ATOM_COMMIT={commit}" in _build_args(script, ATOM_COMMIT=commit)
 
 
+def test_export_inside_another_work_tree_keeps_atom_commit(tmp_path):
+    # An export unpacked in a CI workspace or a parent repository is not a
+    # checkout of its own: the outer repository's HEAD is not its commit.
+    for args in (
+        ["init", "-q"],
+        ["commit", "-q", "--allow-empty", "-m", "outer", "--no-gpg-sign"],
+    ):
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+            cwd=tmp_path,
+            env=_clean_env(),
+            check=True,
+        )
+    script = _release_script(tmp_path / "export")
+    commit = "1234567890abcdef" * 2 + "12345678"
+    assert f"ATOM_COMMIT={commit}" in _build_args(script, ATOM_COMMIT=commit)
+
+
 def test_build_detects_clean_and_dirty_checkout(tmp_path):
     script = _release_script(tmp_path)
 
