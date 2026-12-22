@@ -125,21 +125,26 @@ def shard_view(logits, peer):
 
 @triton.jit
 def _shard_flag_sync(
-    counter_ptr, flags_ptr, peers_ptr, me, FLAG_OFF: tl.constexpr, W: tl.constexpr
+    counter_ptr,
+    flags_ptr,
+    peers_ptr,
+    tp_rank,
+    FLAG_OFF: tl.constexpr,
+    TP_SIZE: tl.constexpr,
 ):
-    """This rank's verify count into every rank's flag ``me`` (one vector
+    """This rank's verify count into every rank's flag ``tp_rank`` (one vector
     release store at system scope: the GEMM that wrote the shard ran
     before), then wait until every rank's flag in ours reaches it. The int32
     count wraps: a flag is behind while its wrapping difference from the
     tag is negative, and no rank gets more than a verify ahead of another,
     so a peer already a verify ahead passes, across the wrap too."""
-    offs = tl.arange(0, W)
+    offs = tl.arange(0, TP_SIZE)
     tag = tl.load(counter_ptr) + 1
     tl.store(counter_ptr, tag)
     bases = tl.load(peers_ptr + offs).to(tl.pointer_type(tl.int32))
     tl.atomic_xchg(
-        bases + FLAG_OFF + me * FLAG_WORDS,
-        tl.zeros([W], tl.int32) + tag,
+        bases + FLAG_OFF + tp_rank * FLAG_WORDS,
+        tl.zeros([TP_SIZE], tl.int32) + tag,
         sem="release",
         scope="sys",
     )
@@ -268,7 +273,7 @@ class PeerVerifyLogits:
             self.peers,
             self.tp_rank,
             FLAG_OFF=self.flag_offset,
-            W=self.tp_size,
+            TP_SIZE=self.tp_size,
             num_warps=1,
         )
 

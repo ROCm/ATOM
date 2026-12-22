@@ -120,10 +120,10 @@ class StatsPush(NamedTuple):
     (`peer_logits.PeerVerifyLogits`): it stores them into every rank's
     ``stats`` (the regions of its verify parity ``half``, each rank's at the
     same offsets of its buffer, ``peer_bases`` the device address of the
-    ranks' buffer bases, int64 each, this one ``rank``), and the verify
+    ranks' buffer bases, int64 each, this one ``tp_rank``), and the verify
     waits on ``sync`` (every rank's statistics in) before it reads them."""
 
-    rank: int
+    tp_rank: int
     peer_bases: int
     stats: object
     half: int

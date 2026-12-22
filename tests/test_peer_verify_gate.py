@@ -272,9 +272,10 @@ def test_a_gathered_verify_is_viewed_as_the_peer_shards(load):
 def test_the_ratio_verify_takes_the_shard_view(load, monkeypatch, armed):
     """`RejectionSampler._verify_by_ratio` hands the verify the per-shard
     view of gathered logits where the drafter has a peer buffer, the logits
-    as they are where it has none."""
+    as they are where it has none; the drafter's pass after it
+    (`after_ratio_verify`, the race's) the logits as the head left them."""
     rs = load("atom.model_ops.rejection_sampler")
-    seen = []
+    seen, after = [], []
     monkeypatch.setattr(rs, "ratio_verify", lambda *args: seen.append(args[4]))
 
     class _Ratio(SimpleNamespace):
@@ -283,7 +284,7 @@ def test_the_ratio_verify_takes_the_shard_view(load, monkeypatch, armed):
 
     lossless = SimpleNamespace(
         verify_inputs=lambda bs, sampling: _Ratio(),
-        after_ratio_verify=lambda *args: None,
+        after_ratio_verify=lambda *args: after.append(args[1]),
         peer_logits=_Peer(tp_size=8) if armed else None,
     )
     sampler = SimpleNamespace(_ratio_scratch=None, _ratio_synthetic_rates=None)
@@ -299,6 +300,8 @@ def test_the_ratio_verify_takes_the_shard_view(load, monkeypatch, armed):
         assert got.shape == (12, 8, 8) and got.data_ptr() == logits.data_ptr()
     else:
         assert got is logits
+    (handed,) = after
+    assert handed is logits
 
 
 def test_the_race_warmup_builds_the_peer_layout_too(load, monkeypatch):
@@ -319,12 +322,10 @@ def test_the_race_warmup_builds_the_peer_layout_too(load, monkeypatch):
             warmed.append(num_tokens)
             return peer_view
 
-    store = SimpleNamespace(logits=torch.zeros(2, 16))
+    work = SimpleNamespace(num_spec_steps=5, vocab_shard=16)
     for buffer in (None, _Buffer()):
         seen.clear()
-        rv.race_verify_warmup(
-            object(), store, 5, 1, 8, False, "cpu", peer_logits=buffer
-        )
+        rv.race_verify_warmup(work, object(), 1, 8, False, "cpu", peer_logits=buffer)
         # with and without forced acceptance, each layout
         assert len(seen) == (2 if buffer is None else 4)
         assert all(logits.shape == (6, 1, 16 * 8) for logits in seen[:2])
