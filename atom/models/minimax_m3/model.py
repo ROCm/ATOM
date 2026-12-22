@@ -33,6 +33,10 @@ from atom.model_ops.base_attention import (
     _flydsl_plan_max_batch,
 )
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
+from atom.model_ops.fused_moe.flydsl_mega_experts import (
+    attach_mega_shared_expert,
+    prepare_mega_shared_scales,
+)
 from atom.model_ops.fused_moe.sp_mega_moe import tp_mega_moe_selected
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
@@ -195,19 +199,20 @@ def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
 
 
 # AITER's MegaMoeTP applies SwiGLU-OAI with these fixed constants to the routed
-# and the shared expert alike (`aiter/ops/flydsl/kernels/act.py`).
-TP_MEGA_SWIGLU_ALPHA, TP_MEGA_SWIGLU_BETA = 1.702, 1.0
+# and the shared expert alike (`aiter/ops/flydsl/kernels/act.py`), and so does
+# MegaMoEV2's shared_in to the shared expert.
+MEGA_SWIGLU_ALPHA, MEGA_SWIGLU_BETA = 1.702, 1.0
 
 
 def _check_tp_mega_activation(config: PretrainedConfig) -> None:
     """Refuse TP MegaMoE for a SwiGLU alpha / beta its kernels do not apply:
     the shared MLP would honour the override and MegaMoE would not."""
-    alpha = getattr(config, "swiglu_alpha", TP_MEGA_SWIGLU_ALPHA)
-    beta = getattr(config, "swiglu_beta", TP_MEGA_SWIGLU_BETA)
-    if (alpha, beta) != (TP_MEGA_SWIGLU_ALPHA, TP_MEGA_SWIGLU_BETA):
+    alpha = getattr(config, "swiglu_alpha", MEGA_SWIGLU_ALPHA)
+    beta = getattr(config, "swiglu_beta", MEGA_SWIGLU_BETA)
+    if (alpha, beta) != (MEGA_SWIGLU_ALPHA, MEGA_SWIGLU_BETA):
         raise ValueError(
             f"--moe-backend mega on pure TP applies SwiGLU alpha="
-            f"{TP_MEGA_SWIGLU_ALPHA}, beta={TP_MEGA_SWIGLU_BETA}; this config sets "
+            f"{MEGA_SWIGLU_ALPHA}, beta={MEGA_SWIGLU_BETA}; this config sets "
             f"alpha={alpha}, beta={beta} (use --moe-backend standard)"
         )
 
@@ -538,6 +543,33 @@ class MiniMaxM3MoE(nn.Module):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
+        # An EP layer's routed MegaMoE call may compute the shared expert too
+        # (AITER's shared_in: SwiGLU-OAI, 1x32 scales, A8W4); the experts then
+        # hold it in `_shared_in_expert` and fold the routed scale into the
+        # top-k weights, and `_forward` neither runs it nor scales or adds.
+        if self._shared_in_fits():
+            attach_mega_shared_expert(
+                self.experts,
+                self.shared_experts,
+                is_draft_layer=False,
+                tp_size=tp_size,
+                use_dual_stream=False,
+            )
+
+    def _shared_in_fits(self) -> bool:
+        """What MegaMoEV2's shared_in computes: a separate shared expert with
+        the SwiGLU constants its kernels apply, the routed experts' clamp, and
+        a routed scale the experts' sigmoid routing folds as `combine` scales."""
+        shared, experts = self.shared_experts, self.experts
+        return (
+            shared is not None
+            and not self.tp_mega
+            and (shared.swiglu_alpha, shared.swiglu_beta)
+            == (MEGA_SWIGLU_ALPHA, MEGA_SWIGLU_BETA)
+            and shared.swiglu_limit == experts.swiglu_limit
+            and experts.scoring_func == "sigmoid"
+            and experts.routed_scaling_factor == self.routed_scaling_factor
+        )
 
     def process_weights_after_loading(self) -> None:
         """TP MegaMoE's copy of the shared expert. The loader processes a
@@ -645,7 +677,10 @@ class MiniMaxM3MoE(nn.Module):
         """Once every weight is final (`run_post_load_hooks`): keep the
         decode-size chain only where it is still wanted and aiter takes this
         block's weights (one eager step, outside any graph capture); else
-        MegaMoE on every step."""
+        MegaMoE on every step. An attached shared expert's scales in AITER's
+        order (`prepare_mega_shared_scales`)."""
+        if not self.tp_mega:
+            prepare_mega_shared_scales(self.experts)
         # (Decided afresh on every load: a weight-cache hit restores the
         # exporting process's buffers. And the pairing was made at
         # construction: an online quant recipe (ptpc FP8) can turn the next
@@ -732,6 +767,9 @@ class MiniMaxM3MoE(nn.Module):
             hidden_states=hidden_states,
             router_logits=router_logits,
         )
+        if self.experts._shared_in_expert is not None:
+            # Scaled routed + shared already (`attach_mega_shared_expert`).
+            return routed_output
         shared_output = None
         if self.shared_experts is not None:
             shared_output = self.shared_experts(hidden_states)

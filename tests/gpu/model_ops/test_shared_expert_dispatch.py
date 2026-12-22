@@ -27,6 +27,7 @@ class _FakeMoELayer(SimpleNamespace):
     __hash__ = object.__hash__
     shared_dispatch_base = FusedMoE.shared_dispatch_base
     shared_expert_weight = FusedMoE.shared_expert_weight
+    _shared_in_expert = FusedMoE._shared_in_expert
 
 
 def _dispatch_layer(*, ep_rank: int = 1) -> _FakeMoELayer:
