@@ -1755,10 +1755,13 @@ def test_tile_head_dequantizes_to_the_head_within_e4m3_rounding(draft):
     unit = torch.exp2((code - 127).float())
     # E4M3: half an ulp is |x| / 16 for normals, 2^-10 units below them
     assert ((got - x).abs() <= torch.maximum(x.abs() / 16, unit / 1024)).all()
-    # the smallest code that holds its block: the scaled maximum is in (224, 448]
-    amax = x.reshape(v, h // 32, 32).abs().amax(-1).clamp_min(1e-10)
+    # the smallest code that holds its block: the scaled maximum is in (224, 448];
+    # an all-zero block takes code 127
+    amax = x.reshape(v, h // 32, 32).abs().amax(-1)
+    block_code = code.reshape(v, h // 32, 32)[..., 0]
     top = amax / unit.reshape(v, h // 32, 32)[..., 0]
-    assert ((top > 224) & (top <= 448)).all()
+    assert ((top > 224) & (top <= 448))[amax > 0].all()
+    assert (block_code[amax == 0] == 127).all()
     assert (got[3] == 0).all()
     assert got[5, 7] == pytest.approx(-3e4, rel=1 / 16)
     assert got[6, 40] == 448 and (got[6, 64:96] == -896).all()

@@ -20,6 +20,7 @@ from atom.models.deepseek_v41.mono.gfx1250.weights.planes import (
     checkpoint_weight,
 )
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.weights.mx import quantize_mxfp8
 
 
 def _gather_rows(shard: torch.Tensor, group, out: torch.Tensor) -> torch.Tensor:
@@ -44,8 +45,7 @@ def _whole(reg, name, shard, rows, group):
 def _tile_head(w: torch.Tensor, out=None) -> torch.Tensor:
     """(h8) ``[V/tp][H]`` bf16 -> the MXFP8 head's uint8 ``[V/16][H/128 x 2112]``: per (16-row tile, 128-col step) 32 lanes x
     64 B FP8 E4M3 (lane l: row l % 16, the 16-col chunks (l // 16) * 16 + c * 32, c = 0..3) then 16 rows x 4 E8M0 codes
-    (byte q: 32-col block q of the step). Codes as the device's e8m0_of: ceil(log2(max(amax, 1e-10) / 448)) + 127 in
-    [1, 254]; values w * 2^(127 - code) clamped to +-448, round-to-nearest-even E4M3. Into ``out`` (uint8
+    (byte q: 32-col block q of the step). Values and codes as ``quantize_mxfp8``. Into ``out`` (uint8
     ``[V/16][H/128 x 2112]``) when given; every byte written."""
     v, h = w.shape
     nt, ns = v // 16, h // 128
@@ -57,17 +57,7 @@ def _tile_head(w: torch.Tensor, out=None) -> torch.Tensor:
         0, nt, 256
     ):  # (in tile chunks: the fp32 copy of a 331 MB shard at once is 662 MB)
         t1 = min(nt, t0 + 256)
-        x = (
-            w[t0 * 16 : t1 * 16].float().view(t1 - t0, 16, ns, 4, 32)
-        )  # [tile][row][step][block][32]
-        am = x.abs().amax(-1).clamp_min(1e-10) / 448.0  # [tile][row][step][block]
-        m, e = torch.frexp(am)  # am = m 2^e, m in [0.5, 1)
-        code = (e - (m == 0.5).to(e.dtype) + 127).clamp(1, 254)  # ceil(log2 am) + 127
-        q = (
-            (x * torch.exp2((127 - code).float()).unsqueeze(-1))
-            .clamp(-448.0, 448.0)
-            .to(torch.float8_e4m3fn)
-        )
+        q, code = quantize_mxfp8(w[t0 * 16 : t1 * 16])  # [row][col], [row][col / 32]
         q = q.view(torch.uint8).view(t1 - t0, 16, ns, 128)  # [tile][row][step][col]
         # lane l = hh * 16 + r: cols hh * 16 + c * 32 + (0..15), c = 0..3
         d = q.view(t1 - t0, 16, ns, 4, 2, 16).permute(
@@ -75,7 +65,7 @@ def _tile_head(w: torch.Tensor, out=None) -> torch.Tensor:
         )  # [tile][step][hh][row][c][16]
         out[t0:t1, :, :2048] = d.reshape(t1 - t0, ns, 2048)
         out[t0:t1, :, 2048:] = (
-            code.to(torch.uint8).permute(0, 2, 1, 3).reshape(t1 - t0, ns, 64)
+            code.view(t1 - t0, 16, ns, 4).permute(0, 2, 1, 3).reshape(t1 - t0, ns, 64)
         )
     return res
 
