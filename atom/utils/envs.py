@@ -2344,6 +2344,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_WORKER_TORCH_THREADS": lambda: os.getenv(
         "ATOM_WORKER_TORCH_THREADS", ""
     ).strip(),
+    # Host waits on GPU work (atom/utils/host_wait.py), all off by default. 1:
+    # model-runner workers and P/D send processes take
+    # hipDeviceScheduleBlockingSync before their first queue.
+    "ATOM_HIP_BLOCKING_SYNC": lambda: _flag_env("ATOM_HIP_BLOCKING_SYNC", "0"),
+    # > 0: the background waits (Store save / load fences, the state tier's
+    # staged copies, the last PP stage's sampled ids, the P/D send relay) poll
+    # query() with this many us of sleep in between; 0 = synchronize().
+    "ATOM_HOST_WAIT_POLL_US": lambda: _int_env("ATOM_HOST_WAIT_POLL_US", 0),
+    # > 0: the same for a PP stage's forward thread waiting at its
+    # forward_vars slot gate (`ModelRunner._gate_staging_reuse`).
+    "ATOM_GATE_WAIT_POLL_US": lambda: _int_env("ATOM_GATE_WAIT_POLL_US", 0),
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.
@@ -2355,6 +2366,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # boundary below); negative is an error.
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
+    ),
+    # The PP head's GIL switch interval in seconds; unset or 0 keeps CPython's 5 ms.
+    "ATOM_HEAD_SWITCH_INTERVAL": lambda: _finite_float_env(
+        "ATOM_HEAD_SWITCH_INTERVAL", 0.0, allow_zero=True
     ),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.

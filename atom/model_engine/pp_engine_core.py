@@ -8,6 +8,7 @@
 
 import logging
 import queue
+import sys
 import time
 from collections import deque
 
@@ -124,6 +125,14 @@ class PPEngineCoreProc(EngineCore):
             tracing.shutdown()
 
     def _head_busy_loop(self):
+        # ATOM_HEAD_SWITCH_INTERVAL (off by default): a shorter GIL switch
+        # interval, so a thread of the head (a Store lookup answering
+        # admissions, the input and KV output threads) waits less than
+        # CPython's 5 ms for each GIL hand-back while the head loop is busy.
+        switch_interval = envs.ATOM_HEAD_SWITCH_INTERVAL
+        if switch_interval > 0:
+            sys.setswitchinterval(switch_interval)
+            logger.info(f"{self.label}: GIL switch interval {switch_interval} s")
         shutdown = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0

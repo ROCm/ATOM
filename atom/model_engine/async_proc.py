@@ -65,6 +65,7 @@ from atom.utils import (
     worker_process_name,
 )
 from atom.utils.gc_utils import maybe_attach_gc_debug_callback, tune_gc
+from atom.utils.host_wait import setup_worker_host_waits
 from atom.utils.numa_utils import cap_worker_threads, numa_bind_to_node
 from atom.utils.zmq_push import PushSender
 
@@ -196,6 +197,10 @@ class AsyncIOProc:
         config = args[0]
         # Before the worker's first ATen call (cap_worker_threads' docstring).
         cap_worker_threads(config)
+        # Before the runner's first GPU queue: under ATOM_HIP_BLOCKING_SYNC its
+        # waits then sleep. Reads the host-wait knobs once, so a malformed one
+        # fails here rather than at a serving worker's first wait.
+        setup_worker_host_waits()
         self.label = f"AsyncIOProc({label})"
         self.rank = rank
 
