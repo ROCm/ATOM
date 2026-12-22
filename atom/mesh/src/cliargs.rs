@@ -470,7 +470,8 @@ pub struct CliArgs {
 
     /// Fraction of inference requests (0 to 1) that log their routing decisions
     /// at info level under target mesh::route; above 0, the x-mesh-route-trace
-    /// request header logs a single request regardless. HTTP routers only
+    /// request header logs a single request regardless. HTTP routers and the gRPC router's
+    /// dispatches (not Envoy external processing)
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Logging")]
     pub route_log_sample_rate: f64,
 
