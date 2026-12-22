@@ -182,8 +182,8 @@ def node_at(path: list[str], root, lists: bool = True):
     `referencing` reads, names nothing here."""
     node = root
     for part in path:
-        key = index_key(part)
         if isinstance(node, list):
+            key = index_key(part)
             index = lists and key.isascii() and key.isdigit()
             if not index or len(key) > len(str(len(node))) or int(key) >= len(node):
                 return None
