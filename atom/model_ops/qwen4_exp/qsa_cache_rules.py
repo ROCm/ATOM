@@ -141,8 +141,9 @@ def qsa_raw_rows(block_size: int, compress_ratio: int, num_spec: int = 0) -> int
     rows stay resident. A step reads its open group's rows (at most
     `compress_ratio - 1`) from the cache and writes up to `num_spec + 1` rows
     that a rejected draft rolls back, so the window must hold
-    `compress_ratio + num_spec` rows; a narrower one keeps every token. A full page (the prefix cache's unit) ends on a group
-    boundary, so no cached page needs its raw rows again.
+    `compress_ratio + num_spec` rows; a narrower one keeps every token. A
+    full page (the prefix cache's unit) ends on a group boundary, so no cached
+    page needs its raw rows again.
     """
     window = envs.ATOM_QSA_RAW_WINDOW
     if window <= 0:

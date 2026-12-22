@@ -271,6 +271,7 @@ def test_target_metadata_puts_match_the_reference_fill(prep_ops, batch):
 BATCH, WIDTH, PAGES = 3, 16, 48
 TARGET_LAYER = 3  # a QSA layer
 UNWRITTEN = -7
+RAW_EARLIER = 7.0
 # request 0 text, 1 an image request (its MRoPE offset), 2 padding (slots -1) over real pages
 CONTEXT, DELTA, PADDED = [130, 515, 300], [0, -300, 0], 2
 
@@ -362,6 +363,8 @@ def test_target_program_writes_the_rope_position_cache(programs, monkeypatch, ca
     t.io = [torch.zeros(BATCH * spec, G.hc_width, dtype=torch.bfloat16, device="cuda") for _ in range(2)]  # fmt: skip
     kernels.io.update(x.data_ptr() for x in t.io)
     pools = _pools(fp8=True, cached=cached)
+    # Earlier steps' raw keys: the step's own (zero weights: zero keys) land only in its rows' window rows.
+    pools.raw_key_cache.fill_(RAW_EARLIER)
     t._gdn_layers, t._qsa_layers = {}, {TARGET_LAYER: pools}
     embedding = torch.zeros(8, G.hidden, dtype=torch.bfloat16, device="cuda")
     t.model = SimpleNamespace(model=SimpleNamespace(
@@ -388,6 +391,22 @@ def test_target_program_writes_the_rope_position_cache(programs, monkeypatch, ca
     torch.cuda.synchronize()
     if cached:
         assert torch.equal(pools.rope_position_cache, want)
+    assert torch.equal(pools.raw_key_cache, _window_writes(slots, rows))
+
+
+def _window_writes(slots, rows):
+    """The raw cache after a step of zero raw keys over ``RAW_EARLIER``: token ``t`` of page ``p`` in row
+    ``t % raw_rows`` of ``p`` (``qsa_cache_rules.qsa_raw_rows``), padded rows nowhere.
+    """
+    from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
+
+    raw_rows = qsa_raw_rows(64, 4, 3)
+    want = torch.full(
+        (PAGES * raw_rows, 1, 128), RAW_EARLIER, dtype=torch.bfloat16, device="cuda"
+    )
+    valid = slots >= 0
+    want[slots[valid] // 64 * raw_rows + rows[valid] % raw_rows] = 0
+    return want.view(PAGES, raw_rows, 1, 128)
 
 
 @pytest.mark.parametrize("spec", [1, mono_config.SPEC])
@@ -404,6 +423,7 @@ def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spe
     d.geo, d.idx, d.kernels, d.checked = G, G.layers, kernels, set()
     d.layer = _zero_layer(programs, kernels, G.layers, "mtp", spec)
     d.qsa = _pools(fp8=False, cached=True)
+    d.qsa.raw_key_cache.fill_(RAW_EARLIER)
     d.io = torch.zeros(BATCH, G.hc_width, dtype=torch.bfloat16, device="cuda")
     table, slots, rows = _addressing(spec)
     positions = _mrope(rows, 1)
@@ -424,6 +444,7 @@ def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spe
         assert d.serve(model, positions, hidden, selected) is not None
     torch.cuda.synchronize()
     assert torch.equal(d.qsa.rope_position_cache, want)
+    assert torch.equal(d.qsa.raw_key_cache, _window_writes(slots, rows))
 
 
 # ------------------------------------------------------------------ the PLE n-gram table in page-locked host memory
