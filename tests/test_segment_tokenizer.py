@@ -987,10 +987,39 @@ def test_chunking_off(chunk_tok, monkeypatch):
 
 
 def test_a_pre_tokenizer_joining_words_turns_chunking_off(monkeypatch):
-    """A piece that spans `<letter> <letter>` would differ cut there: the
-    probes see it and keep the cache, without chunks."""
+    """A piece that spans `<letter> <letter>` would differ cut there:
+    `_chunks_exact` refuses its Split regex (not a known cut-safe split) and
+    keeps the cache, without chunks."""
     monkeypatch.setenv("ATOM_TOKENIZE_CHUNK_CHARS", "16384")
-    pre = pre_tokenizers.Sequence(
+    pre = _joining_pre_tokenizer()
+    tok = _chunk_tokenizer(pre)
+    assert not seg_mod._chunks_exact(json.loads(tok._tokenizer.to_str()))
+    seg = SegmentTokenizer.maybe_create(tok, 10**8)
+    assert seg is not None and seg._chunk_chars == 0
+    doc = _long("all", 40_000, 4)
+    assert seg.encode(doc) == tok.encode(doc)
+
+
+def test_probes_that_differ_turn_chunking_off(monkeypatch):
+    """The probe backstop: a tokenizer `_chunks_exact` accepts (forced here)
+    whose chunked probes differ from the plain encoder gets no chunks, and
+    the cache stays on with exact ids."""
+    monkeypatch.setenv("ATOM_TOKENIZE_CHUNK_CHARS", "16384")
+    monkeypatch.setattr(seg_mod, "_chunks_exact", lambda description: True)
+    tok = _chunk_tokenizer(_joining_pre_tokenizer())
+    seg = SegmentTokenizer.maybe_create(tok, 10**8)
+    assert seg is not None and seg.enabled
+    assert not seg._chunk_probes_match()
+    assert seg._chunk_chars == 0
+    seg._verified = seg_mod._VERIFY_FIRST  # no plain-encoder backstop
+    doc = _long("all", 40_000, 4)
+    assert seg.encode(doc) == tok.encode(doc)
+    assert seg.enabled
+
+
+def _joining_pre_tokenizer():
+    """A Split that keeps `<letter> <letter>` in one piece, then byte-level."""
+    return pre_tokenizers.Sequence(
         [
             pre_tokenizers.Split(
                 tokenizers.Regex(r"\p{L}+ \p{L}+"), behavior="isolated", invert=False
@@ -998,11 +1027,6 @@ def test_a_pre_tokenizer_joining_words_turns_chunking_off(monkeypatch):
             pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
         ]
     )
-    tok = _chunk_tokenizer(pre)
-    seg = SegmentTokenizer.maybe_create(tok, 10**8)
-    assert seg is not None and seg._chunk_chars == 0
-    doc = _long("all", 40_000, 4)
-    assert seg.encode(doc) == tok.encode(doc)
 
 
 def _fizz_tokenizer():
@@ -1082,6 +1106,23 @@ def test_a_merge_across_the_cut_without_a_regex_split_is_not_chunked(monkeypatch
         (
             {
                 "normalizer": {"type": "NFKC"},
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False},
+            },
+            False,
+        ),
+        (
+            {
+                "normalizer": {"type": "Sequence", "normalizers": [{"type": "NFC"}]},
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False},
+            },
+            True,
+        ),
+        (
+            {
+                "normalizer": {
+                    "type": "Sequence",
+                    "normalizers": [{"type": "NFC"}, {"type": "Lowercase"}],
+                },
                 "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False},
             },
             False,
