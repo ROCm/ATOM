@@ -15,7 +15,7 @@
 # the first two, ATOM on the other two.
 #
 # B2's split for the dense 32B, following NeMo-RL v0.8's
-# grpo-qwen3-32b-8n4g-async-1off recipe (the GB200 row with 32 GPUs, 16 + 16):
+# grpo-qwen3-32b-8n4g-async-1off recipe (32 GPUs, 16 + 16):
 #   64 prompts x 32 generations = 2048 samples, one optimizer step per step,
 #   trajectories at most one step old (controller.ray.one_step_off_policy),
 #   token-level importance-sampling correction without truncation,
