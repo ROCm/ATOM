@@ -2,11 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The gfx1250 DeepSeek-V4.1 single-launch step's host side on the real aiter stack, without a GPU: the xnack-off
-code-generation choice, the TP the step follows, the deployment gate, device admission, dispatch and round.
+object choice, the TP the step follows, the deployment gate, device admission, dispatch and round.
 """
 
 import importlib
-import os
 import sys
 import types
 from types import SimpleNamespace
@@ -15,8 +14,6 @@ from unittest import mock
 import pytest
 
 from atom.mono.runtime import prebuilt_co
-
-ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
 
 
 def atom_config(**overrides):
@@ -114,7 +111,6 @@ def device(monkeypatch, xnack):
             lambda i: SimpleNamespace(gcnArchName=arch),
         )
 
-    monkeypatch.delenv(ENV, raising=False)
     set_arch()
     return set_arch
 
@@ -161,15 +157,20 @@ def test_a_stale_setting_is_cleared_where_the_driver_retries(
     assert xnack.xnack_off_codegen() is False
 
 
-def test_codegen_sets_the_variable_only_around_the_builds(monkeypatch, xnack):
-    monkeypatch.delenv(ENV, raising=False)
-    with xnack.codegen(True):
-        assert os.environ[ENV] == "0"
-    assert ENV not in os.environ
-    monkeypatch.setenv(ENV, "0")  # a stale setting is cleared inside, restored after
-    with xnack.codegen(False):
-        assert ENV not in os.environ
-    assert os.environ[ENV] == "0"
+def test_a_host_that_is_not_xnack_off_finds_no_object_and_says_why(xnack):
+    from atom.mono.runtime.consensus import MonoUnsupported
+
+    class Co:
+        def find(self, **key):
+            raise MonoUnsupported(f"0 entries for {key}")
+
+    with pytest.raises(MonoUnsupported, match="need xnack-off code generation"):
+        xnack.find_object(Co(), False, part="target")
+    with pytest.raises(
+        MonoUnsupported
+    ) as ex:  # an xnack-off host's refusal is the loader's own
+        xnack.find_object(Co(), True, part="target")
+    assert "xnack-off code generation" not in str(ex.value)
 
 
 def test_noretry_parameter_reader(monkeypatch, tmp_path, xnack):

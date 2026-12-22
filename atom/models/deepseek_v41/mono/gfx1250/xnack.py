@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Which code generation the step kernel's FlyDSL builds use for xnack (LLVM reads it from the environment at each
-compile: set only around those builds, ``codegen``)."""
+"""Which prebuilt object variant matches this host's xnack mode: ``xnack_off_codegen`` is part of each object's build
+key (nothing is built at run time)."""
 
 import logging
 import os
-from contextlib import contextmanager
 
 import torch
 
-from atom.process_env import scoped_env
+from atom.mono.runtime.consensus import MonoUnsupported
 
 logger = logging.getLogger("atom")
+
+REQUIRES = "the prebuilt objects need xnack-off code generation: amdgpu noretry != 0 and no xnack+"
 
 NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
 
@@ -28,39 +29,36 @@ def _amdgpu_noretry() -> int | None:
         return None
 
 
-CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
-
-
 def xnack_off_codegen() -> bool:
-    """Whether the step kernel's builds use xnack-off code generation (no s_wait_xcnt after loads that overwrite their
-    address registers, no REPLAY_MODE setreg): FlyDSL's LLVM reads LLVM_GFX1250_ANY_XNACK_CODEGEN for gfx1250 code
-    objects with xnack "any" (the code object loads the same either way; the kernel's memory is HBM / pinned host / peer
-    buffers, all resident, so no retry fault is expected). Chosen by the process's actual xnack mode: the device's
-    gcnArchName (plain "gfx1250" and rocminfo "XNACK enabled: NO" with HSA_XNACK
-    unset, 1 and 0); a device reporting xnack+ keeps the default code generation. It is also kept where the amdgpu driver
-    retries faults (``noretry`` 0) or the parameter cannot be read: the shorter code measured faster on platforms whose
-    ``noretry`` is not 0 (-19 us a step on TP4) and slower on one that retries (+30.3 us a step).
-    The variable is set only around the step kernels' own builds (``codegen``), never for the process: any other kernel
-    the process compiles (aiter, Triton, ...) may touch memory that relies on a retried fault.
+    """Whether this host runs the step kernels' xnack-off objects (built without s_wait_xcnt after loads that overwrite
+    their address registers and without the REPLAY_MODE setreg: the kernel's memory is HBM / pinned host / peer buffers,
+    all resident, so no retry fault is expected). Chosen by the process's actual xnack mode: the device's gcnArchName
+    (plain "gfx1250" and rocminfo "XNACK enabled: NO" with HSA_XNACK unset, 1 and 0); a device reporting xnack+ is not
+    off. It is also not off where the amdgpu driver retries faults (``noretry`` 0) or the parameter cannot be read: the
+    shorter code is slower on a platform that retries (+30.3 us a step). Every shipped object is the xnack-off variant,
+    so such a host finds none (``find_object``) and the native path serves.
     """
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
     noretry = _amdgpu_noretry()
     off = "xnack+" not in arch and noretry not in (None, 0)
     logger.info(
-        "V4.1 mono: %s code generation for the step kernels' builds (HSA_XNACK=%s, %s, noretry=%s)",
-        "xnack-off" if off else "default xnack",
+        "V4.1 mono: %s objects (HSA_XNACK=%s, %s, noretry=%s)",
+        "xnack-off" if off else "no matching xnack-off",
         os.environ.get("HSA_XNACK"),
         arch,
         noretry,
     )
+    if not off:
+        logger.warning("V4.1 mono: %s", REQUIRES)
     return off
 
 
-@contextmanager
-def codegen(off: bool):
-    """LLVM_GFX1250_ANY_XNACK_CODEGEN for the builds / compiles inside: "0" when ``off`` (``xnack_off_codegen``), unset
-    otherwise; the process's own value (normally unset) restored after (``atom.process_env.scoped_env``). FlyDSL reads it at each call (it enters the
-    FlyDSL cache key and the step kernel's build key), so the CompiledFunctions made inside keep it; the serve path calls
-    those, never the jit wrappers."""
-    with scoped_env(**{CODEGEN_ENV: "0" if off else None}):
-        yield
+def find_object(co, off: bool, **build_key) -> dict:
+    """``co.find(**build_key)`` (``xnack_off_codegen`` = ``off`` in the key): where it finds no object on a host that is
+    not xnack-off, the refusal names that requirement."""
+    try:
+        return co.find(xnack_off_codegen=off, **build_key)
+    except MonoUnsupported as ex:
+        if off:
+            raise
+        raise MonoUnsupported(f"{ex} ({REQUIRES})") from ex

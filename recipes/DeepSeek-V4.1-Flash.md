@@ -353,6 +353,10 @@ DSpark proposer of a served step
 - **Deployment.** TP4, DSpark with 5 speculative tokens, FP4 or BF16 KV
   cache, FP4 index cache (`--index-cache-dtype fp4`), 1 to 16 requests (6 to
   96 verify rows a step), no DSpark confidence schedule or ragged verify.
+  The prebuilt objects need xnack-off code generation: the amdgpu module's
+  `noretry` must be non-zero (and readable) and the device must not report
+  xnack+. A host where it is 0 or unreadable finds no object and serves the
+  native path.
   Anything else is refused at load (`V4.1 single-launch step off: <why>`).
 - **Memory.** The kernel reads the routed experts in place, as the
   production MoE keeps them (no second copy). Its own buffers a rank: ~77 MB

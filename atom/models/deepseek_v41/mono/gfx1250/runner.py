@@ -267,8 +267,7 @@ RECV_BYTES = (
 
 class SingleStepRunner(StepInputs):
     def __init__(self, model, drafter, atom_config, cache=None) -> None:
-        # xnack-off code generation for the step kernels' builds only (``xnack.codegen`` around each: ``prepare``,
-        # ``_prep_compile``), never process-wide
+        # ``xnack_off_codegen`` selects which prebuilt object variant matches this host (nothing is built at run time)
         self._xnack_off = xnack.xnack_off_codegen()
         if get_tensor_model_parallel_world_size() != TP:
             raise MonoUnsupported(
@@ -574,13 +573,16 @@ class SingleStepRunner(StepInputs):
                 "trd": rows // 6 * 5,
                 "index_fp4": self.index_fp4,
                 "kv_fp4": self.kv_fp4,
-                "xnack_off_codegen": bool(self._xnack_off),
             }
             fns = launch = error = None
             try:
                 ents = [
-                    self._co.find(
-                        part=pt, rs_shape=abi.rs_shape(rows, self.rank, pt), **key
+                    xnack.find_object(
+                        self._co,
+                        bool(self._xnack_off),
+                        part=pt,
+                        rs_shape=abi.rs_shape(rows, self.rank, pt),
+                        **key,
                     )
                     for pt in ("target", "draft")
                 ]

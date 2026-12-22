@@ -10,6 +10,7 @@ import logging
 import numpy as np
 import torch
 
+from atom.models.deepseek_v41.mono.gfx1250 import xnack
 from atom.models.deepseek_v41.mono.gfx1250.abi import TP
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, ROWS_PER_REQ
 from atom.models.deepseek_v41.mono.gfx1250.tables import BCOLS, ENG_W, ILW
@@ -316,10 +317,11 @@ class StepInputs:
         """The preparation launch's prebuilt object for ``pkey`` = (widths, eng, adv): found in the manifest by its key
         string (``prep_key``) and TP, gated and loaded. No entry (a width / Engram layout the export did not foresee) refuses
         mono: the message carries the key to export."""
-        ent = self._co.find(
+        ent = xnack.find_object(
+            self._co,
+            bool(self._xnack_off),
             part="prep",
             prep_key=prep_key(pkey),
-            xnack_off_codegen=bool(self._xnack_off),
             **self._co.prep_scope(TP),
         )
         self._co.gate(ent)
