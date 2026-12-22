@@ -84,6 +84,7 @@ def test_gluon_attention_matches_portable_kernel(monkeypatch, case, fp8, page):
     if fp8:
         k, kwargs["k_scale"] = _fp8_rows(k)
         v, kwargs["v_scale"] = _fp8_rows(v)
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "0")
     portable = qsa.qsa_sparse_paged_gqa(
         q, k, v, idx, table, token_to_req, kv_splits=1, **kwargs
     )
@@ -152,6 +153,77 @@ def test_gluon_kernels_stay_off_other_archs(monkeypatch):
         case = _index_case(rows, 64, [40003, 19990], padded_rows=0)
         qsa.qsa_select_paged_groups(*case, 2048, compress_ratio=RATIO)
     assert calls == []
+
+
+def _spy_gluon_launchers(monkeypatch):
+    """Wrap the three Gluon launchers; returns the list of names called."""
+    calls = []
+    for name in (
+        "qsa_gluon_paged_gqa_gfx950",
+        "qsa_gluon_select_groups_gfx950",
+        "qsa_gluon_block_topk_gfx950",
+    ):
+        kernel = getattr(qsa, name)
+
+        def spy(*args, _kernel=kernel, _name=name, **kwargs):
+            calls.append(_name)
+            return _kernel(*args, **kwargs)
+
+        monkeypatch.setattr(qsa, name, spy)
+    return calls
+
+
+def test_gluon_attention_skips_explicit_kv_splits(monkeypatch):
+    """An explicit kv_splits keeps the Triton split-K kernel; without it the
+    same call takes the Gluon kernel."""
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "1")
+    calls = _spy_gluon_launchers(monkeypatch)
+    q, k, v, idx, table, token_to_req = _attn_case(8, 2, 256, 259, 0.0, (12, 1), 8)
+    for splits in (1, 2):
+        qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req, kv_splits=splits)
+    assert calls == []
+    qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req)
+    assert calls == ["qsa_gluon_paged_gqa_gfx950"]
+
+
+def test_gluon_indexer_skips_narrow_scores(monkeypatch):
+    """Below GLUON_INDEXER_MIN_COLUMNS score columns the Triton path runs; with
+    the minimum lowered the same call takes the Gluon kernels."""
+    monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", "1")
+    calls = _spy_gluon_launchers(monkeypatch)
+    case = _index_case(4, 64, [16000, 9000])
+    columns = case[2].shape[1] * case[1].shape[1]
+    assert 0 < columns < qsa.GLUON_INDEXER_MIN_COLUMNS
+    narrow = qsa.qsa_select_paged_groups(*case, 2048, compress_ratio=RATIO)
+    assert calls == []
+    monkeypatch.setattr(qsa, "GLUON_INDEXER_MIN_COLUMNS", columns)
+    wide = qsa.qsa_select_paged_groups(*case, 2048, compress_ratio=RATIO)
+    assert calls == ["qsa_gluon_select_groups_gfx950"]
+    assert wide[1] == narrow[1]
+    _assert_same_selection(wide[0], narrow[0], _reference_scores(*case)[0])
+
+
+def test_dispatchers_say_why_gluon_is_unavailable(monkeypatch):
+    """With the Gluon API missing, both dispatchers ask _gluon_on_gfx950 (which
+    warns) and give the switch-off result."""
+    q, k, v, idx, table, token_to_req = _attn_case(8, 2, 256, 259, 0.0, (12, 1), 7)
+    case = _index_case(4, 64, [40003, 19990])
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "0")
+    monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", "0")
+    attn_off = qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req)
+    index_off = qsa.qsa_select_paged_groups(*case, 2048, compress_ratio=RATIO)
+    warned = []
+    monkeypatch.setattr(qsa, "_GLUON_UNAVAILABLE", "no Gluon CDNA4 API")
+    monkeypatch.setattr(qsa, "_warn_gluon_unavailable", lambda: warned.append(1))
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "1")
+    out = qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, token_to_req)
+    torch.testing.assert_close(out, attn_off, rtol=0, atol=0)
+    assert len(warned) == 1
+    monkeypatch.setenv("ATOM_QSA_GLUON_INDEXER", "1")
+    groups, count = qsa.qsa_select_paged_groups(*case, 2048, compress_ratio=RATIO)
+    assert len(warned) == 2
+    assert count == index_off[1]
+    torch.testing.assert_close(groups, index_off[0], rtol=0, atol=0)
 
 
 def test_gluon_gates_need_the_validated_triton_api(monkeypatch):
