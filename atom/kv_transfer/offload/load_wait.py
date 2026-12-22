@@ -389,8 +389,15 @@ class OffloadLoadWait:
     def _ship_connector_meta(self) -> None:
         """Dispatch whatever loads the connector releases now, outside a batch
         (the loads the pre-phase started; with `ATOM_STORE_ASYNC_RENEW`, a load
-        whose lease renewal just finished). No RPC when there is nothing."""
+        whose lease renewal just finished). No RPC when there is nothing.
+
+        The state loads queued since the last pass go out first, as before
+        every other build: a joint load's KV leg and its state load leave in
+        one metadata (`Scheduler._publish_state_loads`)."""
         engine = self._engine
+        publish = getattr(engine.scheduler, "_publish_state_loads", None)
+        if publish is not None:  # a test double's scheduler may have none
+            publish()
         meta = engine.scheduler.kv_connector.build_connector_meta()
         if connector_metadata_has_work(meta):
             engine.runner_mgr.call_func("process_kvconnector_output", meta)

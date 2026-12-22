@@ -836,6 +836,7 @@ class KimiK3StateScheduling(StateOffloadFace):
     def build_connector_meta(self) -> LMCacheOffloadMetadata:
         self._refresh_save_stall()
         meta = super().build_connector_meta()
+        self._take_state_loads_of_kv_legs(meta)
         # Drained, not copied: a second submission would write the same entry
         # into a group the first transfer is already filling.
         meta.state_loads = self._pending_state_loads
@@ -848,6 +849,32 @@ class KimiK3StateScheduling(StateOffloadFace):
         meta.state_touches = self._pending_state_touches
         self._pending_state_touches = []
         return meta
+
+    def _take_state_loads_of_kv_legs(self, meta) -> None:
+        """Every KV leg ``meta`` carries leaves with its state load, if any.
+
+        The scheduler hands a pass's state loads over right before it builds
+        (`Scheduler._publish_state_loads`). A build without that hand-over (a
+        drain that publishes nothing new, a dispatch outside a batch) would
+        ship a joint load's KV leg alone: the workers arm no joint park for it
+        (`KimiK3OffloadConnector._arm_joint_loads` pairs the legs of one
+        metadata), its completion resumes the request, and the state load,
+        sent later, writes a slot that is already running. So the state loads
+        of this metadata's KV legs still queued in the block manager are taken
+        here."""
+        take = getattr(
+            getattr(self, "_block_manager", None), "take_state_loads_of", None
+        )
+        if take is None:
+            return
+        kv_legs = [
+            request.req_id
+            for request in meta.requests
+            if getattr(request, "load_spec", None) is not None
+        ]
+        loads = take(kv_legs) if kv_legs else []
+        if loads:
+            self.enqueue_state_loads(loads)
 
     @property
     def max_pending_saves(self) -> int:

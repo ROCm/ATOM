@@ -3096,6 +3096,18 @@ class BlockManager:
         out, self._state_loads = self._state_loads, []
         return out
 
+    def take_state_loads_of(self, req_ids) -> list[tuple]:
+        """`take_state_loads` for the requests ``req_ids`` alone: the state
+        loads of the KV legs a metadata is about to carry, which must leave
+        with them (`KimiK3StateScheduling.build_connector_meta`)."""
+        if self.state_offload is None or not self._state_loads:
+            return []
+        wanted = set(req_ids)
+        out = [entry for entry in self._state_loads if entry[0] in wanted]
+        if out:
+            self._state_loads = [e for e in self._state_loads if e[0] not in wanted]
+        return out
+
     def _chain_parent_hash(self, seq: Sequence, start: int) -> int | None:
         """Return the chained hash of block ``start - 1``, or ``None`` on a gap.
 

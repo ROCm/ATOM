@@ -135,6 +135,65 @@ def test_an_early_joint_load_ships_its_kv_and_state_legs_in_one_metadata(
     assert [(rid, int(hh)) for rid, hh, _group in meta.state_loads] == [(seq.id, h)]
 
 
+def test_a_build_without_the_publish_still_ships_both_legs_together(
+    cluster, state_engine
+):
+    """A metadata built with no `_publish_state_loads` first (a drain that
+    publishes nothing new, a dispatch outside a batch) carries a joint load's
+    KV leg with its state load, not alone: alone, the workers arm no joint
+    park, the KV completion resumes the request and the image lands later in
+    a slot already running."""
+    engine, tier, index = state_engine.engine, state_engine.tier, state_engine.index
+    seq = stateful_seq(list(range(PROMPT)))
+    h = _tier_holds(cluster, tier, seq, chunks=5, image_at=5 * CHUNK)
+    index.note_stored(h)
+    engine.add(seq)
+    offload._await_store_lookup(tier, seq)
+    assert engine._early_load_tier_prefixes() == 1
+    meta = tier.build_connector_meta()  # no publish first
+    [kv] = [r for r in meta.requests if r.load_spec is not None]
+    assert kv.req_id == seq.id
+    assert [(rid, int(hh)) for rid, hh, _group in meta.state_loads] == [(seq.id, h)]
+    # Taken from the block manager: the next publish hands it over no twice.
+    assert engine.block_manager.take_state_loads() == []
+    assert tier.build_connector_meta().state_loads == []
+
+
+def test_the_build_takes_no_state_load_without_its_kv_leg(cluster, state_engine):
+    """Only the state loads of KV legs the metadata carries: another queued
+    one (its leg not in this build) stays for the scheduler's publish."""
+    engine, tier, index = state_engine.engine, state_engine.tier, state_engine.index
+    seq = stateful_seq(list(range(PROMPT)))
+    h = _tier_holds(cluster, tier, seq, chunks=5, image_at=5 * CHUNK)
+    index.note_stored(h)
+    engine.add(seq)
+    offload._await_store_lookup(tier, seq)
+    assert engine._early_load_tier_prefixes() == 1
+    queued = engine.block_manager._state_loads
+    queued.append(("other", 0x123, 7))
+    meta = tier.build_connector_meta()
+    assert [rid for rid, _h, _g in meta.state_loads] == [seq.id]
+    assert engine.block_manager._state_loads == [("other", 0x123, 7)]
+
+
+def test_the_load_waits_dispatch_publishes_the_state_loads_before_its_build():
+    """`OffloadLoadWait._ship_connector_meta`, outside a batch, hands the
+    pass's state loads over before it builds, as every other build site."""
+    from atom.kv_transfer.offload import load_wait
+
+    calls = []
+    scheduler = SimpleNamespace(
+        _publish_state_loads=lambda: calls.append("publish"),
+        kv_connector=SimpleNamespace(
+            build_connector_meta=lambda: calls.append("build")
+        ),
+    )
+    hook = object.__new__(load_wait.OffloadLoadWait)
+    hook._engine = SimpleNamespace(scheduler=scheduler)
+    hook._ship_connector_meta()
+    assert calls == ["publish", "build"]
+
+
 def test_an_early_joint_load_without_its_image_is_not_parked(cluster, state_engine):
     """No image at any boundary the KV reaches: a stateful request cannot
     resume from the KV alone, so the early admission is taken back (the
