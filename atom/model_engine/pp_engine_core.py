@@ -48,6 +48,55 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
     return envs.ATOM_PP_MAX_INFLIGHT or (2 * pp_size if ipc_boundary else pp_size)
 
 
+def _nccl_async_out_refusal(config) -> str | None:
+    """Why a last stage over the NCCL boundary keeps synchronous output under
+    ATOM_PP_LAST_ASYNC_OUT (None: it may defer)."""
+    from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
+
+    if not pd_producer_configured(config):
+        return "not a prefill-only P/D producer (a mooncake or moriio kv_producer)"
+    sizes = {
+        "TP": config.tensor_parallel_size,
+        "PCP": config.prefill_context_parallel_size,
+        "DCP": config.decode_context_parallel_size,
+        "SP": config.sequence_parallel_size,
+        "DP": config.parallel_config.data_parallel_size,
+    }
+    wide = [f"{name}={size}" for name, size in sizes.items() if size != 1]
+    if wide:
+        return f"more than one rank a stage ({', '.join(wide)})"
+    return None
+
+
+def pp_last_async_out_over_nccl(config) -> bool:
+    """ATOM_PP_LAST_ASYNC_OUT: over the NCCL stage boundary, the last stage of a
+    prefill-only P/D producer with one rank a stage (TP, PCP, DCP, SP and DP
+    all 1, as the IPC boundary asks) reports a batch's sampled ids after
+    launching the next forward (`_downstream_busy_loop`), as the IPC
+    boundary's last stage always does.
+
+    Nothing of the boundary changes: the next forward's receive lands in the
+    resident buffer the deferred forward read, but NCCL orders it behind
+    every kernel already queued on the stage's stream, and the deferred ids'
+    copy is queued there before the next forward's work. The forward_vars
+    ring keeps a slot per stage: the loop collects a batch right after
+    launching the next, so at most two forwards are uncollected, and the
+    ring's slot event holds a third back in any case. Set on anything else,
+    the flag is refused with a warning and the stage reports synchronously.
+    """
+    if not envs.ATOM_PP_LAST_ASYNC_OUT or config.pipeline_parallel_size <= 1:
+        return False
+    refusal = _nccl_async_out_refusal(config)
+    if refusal is not None:
+        logger.warning(
+            "ATOM_PP_LAST_ASYNC_OUT is set, but this server is %s: its last PP "
+            "stage reports each batch's sampled ids synchronously",
+            refusal,
+        )
+        return False
+    return True
+
+
 class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
@@ -64,9 +113,19 @@ class PPEngineCoreProc(EngineCore):
         ipc = pp_ipc_enabled(config)
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
         self._asks_in_wait = self.is_head and envs.ATOM_POOL_ASK_ASYNC
-        # Over the IPC boundary the last stage collects a batch's sampled ids
-        # after launching the next forward (`_downstream_busy_loop`).
-        self.pp_last_async_out = self.is_last and ipc
+        # Over the IPC boundary, or over NCCL where ATOM_PP_LAST_ASYNC_OUT
+        # asks, the last stage collects a batch's sampled ids after launching
+        # the next forward (`_downstream_busy_loop`).
+        self.pp_last_async_out = self.is_last and (
+            ipc or pp_last_async_out_over_nccl(config)
+        )
+        if self.pp_last_async_out and not ipc:
+            logger.info(
+                "PP stage %d/%d: the last stage reports sampled ids after "
+                "launching the next forward over NCCL (ATOM_PP_LAST_ASYNC_OUT)",
+                self.pp_rank,
+                self.pp_size,
+            )
         super().__init__(config, input_address, output_address)
         # Every stage's manager has a rank 0, so its stall warnings name the stage.
         self.runner_mgr.label = f"{self.runner_mgr.label}[PP{self.pp_rank}]"
@@ -569,8 +628,10 @@ class PPEngineCoreProc(EngineCore):
         shutdown = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0
-        # (batch, forward output) not reported yet, oldest first: over the IPC
-        # boundary the last stage reports a batch after launching the next one.
+        # (batch, forward output) not reported yet, oldest first: a deferring
+        # last stage (`pp_last_async_out`: the IPC boundary, or
+        # ATOM_PP_LAST_ASYNC_OUT over NCCL) reports a batch after launching
+        # the next one.
         async_last = getattr(self, "pp_last_async_out", False)
         if async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)

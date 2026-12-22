@@ -261,6 +261,38 @@ def _draft_lossless(runner):
     return None if drafter is None else drafter.lossless
 
 
+def _defers_pp_last_output(
+    runner, need_logprobs, constraints, spec_decode_metadata, drafter
+) -> bool:
+    """Does a deferring last PP stage's step (`ModelRunner._pp_last_async_out`)
+    return before its sampled ids reach the host (`_defer_pp_last_output`)?
+
+    Only where the output `pp_collect_output` builds is the synchronous one
+    field for field: one id a request and zero counts (no drafts verified,
+    nothing deferred a step), no logprobs, no constraint state, nothing the
+    model settles before its ids leave (`_settle_outputs`), no drafts and no
+    `dspark_ell`. A drafter qualifies only where it writes context K/V alone
+    (`Drafter.context_kv_only`, a P/D producer's DSpark): after sampling it
+    commits the target step, which reads no sampled id, and proposes nothing.
+    One that proposes keeps the synchronous path: `prepare_draft_ids` reads
+    its drafts on the host.
+    """
+    return bool(
+        not need_logprobs
+        and constraints is None
+        and spec_decode_metadata is None
+        and not runner.tokenID_processor.is_deferred_out
+        and getattr(runner, "_settle_outputs", None) is None
+        and (
+            drafter is None
+            or (
+                drafter.context_kv_only
+                and getattr(drafter, "verify_scheduler", None) is None
+            )
+        )
+    )
+
+
 def _needs_id_sync(
     is_deferred_out: bool, has_drafter: bool, ids_agree: bool = False
 ) -> bool:
@@ -1071,8 +1103,9 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
-    # Last PP stage under the IPC boundary: return before the sampled ids
-    # reach the host, once the stage loop asks (`set_pp_async_out`).
+    # Last PP stage whose loop collects its outputs late (the IPC boundary, or
+    # ATOM_PP_LAST_ASYNC_OUT over NCCL): return before the sampled ids reach
+    # the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
     # A PP stage's forward_vars slot gate polls its event this often (us)
     # instead of synchronizing (ATOM_GATE_WAIT_POLL_US, read once at start;
@@ -4697,13 +4730,16 @@ class ModelRunner:
         self.forward_done_event.record(
             None if self._served is None else self._served.output_stream
         )
-        if (
-            self._pp_last_async_out
-            and not need_logprobs
-            and constraints is None
-            and not hasattr(self, "drafter")
+        drafter = getattr(self, "drafter", None)
+        if self._pp_last_async_out and _defers_pp_last_output(
+            self, need_logprobs, constraints, spec_decode_metadata, drafter
         ):
-            return self._defer_pp_last_output(batch, sampled_tokens)
+            pending = self._defer_pp_last_output(batch, sampled_tokens)
+            if drafter is not None:
+                # What `_draft_or_commit` runs for a context-only drafter: the
+                # target step's commit, which reads no sampled id; no drafts.
+                self._commit_target_step(batch, anchors)
+            return pending
         # The ids about to leave must belong to a step the model still stands behind (a step that timed out raises here).
         if self._settle_outputs is not None:
             self._settle_outputs(self.tokenID_processor.is_deferred_out)
@@ -4774,7 +4810,6 @@ class ModelRunner:
         # ordering ambiguity). The worker already fired this map in propose() via
         # verify_scheduler.record_ell(batch.req_ids).
         dspark_ell = None
-        drafter = getattr(self, "drafter", None)
         verify_scheduler = getattr(drafter, "verify_scheduler", None)
         if verify_scheduler is not None:
             dspark_ell = verify_scheduler.ell_nonblocking()

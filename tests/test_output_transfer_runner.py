@@ -4,7 +4,7 @@
 """Runner wiring only; storage and protocol tests do not require this import."""
 
 import weakref
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -528,6 +528,215 @@ def test_last_pp_stage_defers_ids_and_collects_them_in_order(monkeypatch):
     assert (first.req_ids, first.token_ids) == ([7, 9], [(11,), (12,)])
     assert (second.req_ids, second.token_ids) == ([8], [(13,)])
     assert first.num_rejected.tolist() == [0, 0] and first.draft_token_ids is None
+
+
+class _DeviceIds:
+    """Sampled ids still on the device: logs every copy and host read."""
+
+    def __init__(self, values, log):
+        self.values, self.log = values, log
+
+    def to(self, device, non_blocking=False):
+        self.log.append(("d2h", non_blocking))
+        return self.values.clone()
+
+    def tolist(self):
+        self.log.append(("host read",))
+        return self.values.tolist()
+
+    def view(self, *shape):
+        return self.values.view(*shape)
+
+
+def _last_stage_step(monkeypatch, async_out, drafter):
+    """One sampling step through the last PP stage's `postprocess`: its result,
+    the log of its device and host operations, and the runner."""
+    log = []
+    cu_seqlens_q = torch.tensor([0, 5, 9])
+    metadata = SimpleNamespace(cu_seqlens_q=cu_seqlens_q)
+
+    class Event:
+        def __init__(self, name="ids copied"):
+            self.name = name
+
+        def record(self, stream=None):
+            log.append(("record", self.name))
+
+        def synchronize(self):
+            log.append(("wait", self.name))
+
+    monkeypatch.setattr(runner_module.torch.cuda, "Event", Event)
+    monkeypatch.setattr(
+        runner_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(spec_decode_metadata=None, attn_metadata=metadata),
+    )
+    monkeypatch.setattr(
+        runner_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    processor = SimpleNamespace(
+        is_deferred_out=False,
+        prev_batch=None,
+        zero_spec_counts=torch.zeros(8, dtype=torch.int32),
+    )
+    processor.prepare_sampled_ids = MethodType(
+        runner_module.tokenIDProcessor.prepare_sampled_ids, processor
+    )
+    ids = _DeviceIds(torch.tensor([11, 12], dtype=torch.int32), log)
+    runner = SimpleNamespace(
+        tokenID_processor=processor,
+        sampler=mock.Mock(return_value=ids),
+        forward_done_event=Event("forward done"),
+        attn_metadata_builder=SimpleNamespace(
+            commit_speculative_state=lambda md, rows: log.append(
+                ("commit", md is metadata, rows.tolist())
+            )
+        ),
+        propose_draft_token_ids=mock.Mock(return_value=np.array([[3, 4], [5, 6]])),
+        _draft_input_ids=lambda batch, hidden: hidden,
+        _served=None,
+        _settle_outputs=None,
+        _tp_seeded=None,
+        structured_output=None,
+        _pp_last_async_out=async_out,
+        _pp_pending_out=[],
+    )
+    if drafter is not None:
+        runner.drafter = SimpleNamespace(
+            lossless=None,
+            context_kv_only=drafter == "context-only",
+            verify_scheduler=None,
+            prepare_inputs=lambda bs: cu_seqlens_q[1 : bs + 1] - 1,
+        )
+    for name in (
+        "_defer_pp_last_output",
+        "_commit_target_step",
+        "_draft_or_commit",
+        "_join_draft_kv",
+    ):
+        method = getattr(runner_module.ModelRunner, name)
+        setattr(runner, name, MethodType(method, runner))
+    bs = 2
+    batch = SimpleNamespace(
+        req_ids=[7, 9],
+        total_seqs_num=bs,
+        is_mixed=False,
+        temperatures=np.zeros(bs, np.float32),
+        return_logprobs=[False] * bs,
+        any_logprobs=False,
+        required_channel=None,
+        structured_requests=None,
+        num_spec_step=0,
+    )
+    out = runner_module.ModelRunner.postprocess(
+        runner,
+        batch,
+        torch.zeros(bs),
+        None,
+        None,
+        True,
+        runner_module.LmHeadOutput(None, torch.zeros(bs, 8)),
+        hidden_states=torch.zeros(9, 4),
+    )
+    return out, log, runner
+
+
+def _output_fields(out):
+    fields = dict(vars(out))
+    fields.pop("_req_id_to_idx")
+    return {
+        k: (v.dtype, v.tolist()) if isinstance(v, np.ndarray) else v
+        for k, v in fields.items()
+    }
+
+
+@pytest.mark.parametrize("drafter", [None, "context-only"])
+def test_last_pp_stage_reads_no_sampled_id_before_returning(monkeypatch, drafter):
+    """The deferring last stage only queues the ids' copy, then a context-only
+    drafter's commit; the host waits for them in collect alone."""
+    out, log, runner = _last_stage_step(monkeypatch, True, drafter)
+    assert out == runner_module.PP_OUTPUT_PENDING
+    commit = [("commit", True, [4, 8])] if drafter else []
+    assert log == [
+        ("record", "forward done"),
+        ("d2h", True),
+        ("record", "ids copied"),
+        *commit,
+    ]
+    runner.propose_draft_token_ids.assert_not_called()
+    log.clear()
+    collected = runner_module.ModelRunner.pp_collect_output(runner)
+    assert log == [("wait", "ids copied")]
+    assert collected.token_ids == [(11,), (12,)]
+
+
+@pytest.mark.parametrize("drafter", [None, "context-only"])
+def test_deferred_last_stage_output_matches_the_synchronous_one(monkeypatch, drafter):
+    """The deferred output is the synchronous one (ids, order, counts), and a
+    context-only drafter commits the same rows."""
+    sync_out, sync_log, _ = _last_stage_step(monkeypatch, False, drafter)
+    assert ("host read",) in sync_log
+    pending, log, runner = _last_stage_step(monkeypatch, True, drafter)
+    assert pending == runner_module.PP_OUTPUT_PENDING
+    deferred = runner_module.ModelRunner.pp_collect_output(runner)
+    assert _output_fields(deferred) == _output_fields(sync_out)
+    assert deferred.req_ids == [7, 9] and deferred.token_ids == [(11,), (12,)]
+    commits = [entry for entry in log if entry[0] == "commit"]
+    assert commits == [entry for entry in sync_log if entry[0] == "commit"]
+
+
+def test_a_proposing_drafter_keeps_the_synchronous_output(monkeypatch):
+    """Its draft ids reach the host in `prepare_draft_ids`, so it is not deferred."""
+    out, log, runner = _last_stage_step(monkeypatch, True, "proposing")
+    assert out.draft_token_ids.tolist() == [[3, 4], [5, 6]]
+    assert ("host read",) in log and runner._pp_pending_out == []
+
+
+_DEFERS = {
+    "need_logprobs": False,
+    "constraints": None,
+    "spec": None,
+    "deferred": False,
+    "settle": None,
+}
+
+
+@pytest.mark.parametrize(
+    "case, defers",
+    [
+        ({}, True),
+        ({"drafter": "context-only"}, True),
+        ({"need_logprobs": True}, False),
+        ({"constraints": object()}, False),
+        # a verify step: its rows carry drafts the collect would not strip
+        ({"spec": object()}, False),
+        # ids that reach the host a step late are not this step's
+        ({"deferred": True}, False),
+        # the model settles a served step before its ids leave
+        ({"settle": lambda deferred: None}, False),
+        ({"drafter": "proposing"}, False),
+        # a confidence schedule's ell rides on the synchronous output
+        ({"drafter": "context-only", "verify_scheduler": object()}, False),
+    ],
+)
+def test_only_a_step_whose_output_collect_rebuilds_whole_defers(case, defers):
+    """The deferral holds only where `pp_collect_output` rebuilds the
+    synchronous output; every other step keeps the synchronous path."""
+    knobs = {**_DEFERS, "drafter": None, **case}
+    drafter = None
+    if knobs["drafter"] is not None:
+        drafter = SimpleNamespace(
+            context_kv_only=knobs["drafter"] == "context-only",
+            verify_scheduler=knobs.get("verify_scheduler"),
+        )
+    runner = SimpleNamespace(
+        tokenID_processor=SimpleNamespace(is_deferred_out=knobs["deferred"]),
+        _settle_outputs=knobs["settle"],
+    )
+    got = runner_module._defers_pp_last_output(
+        runner, knobs["need_logprobs"], knobs["constraints"], knobs["spec"], drafter
+    )
+    assert got is defers
 
 
 @pytest.mark.parametrize("relay", [False, True])

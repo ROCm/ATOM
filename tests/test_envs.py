@@ -52,6 +52,7 @@ _ATOM_ENV_VARS = [
     "ATOM_USE_FLYDSL_GATHER_KV_B_PROJ",
     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
     "ATOM_PP_CUDAGRAPH",
+    "ATOM_PP_LAST_ASYNC_OUT",
 ]
 
 _PROFILER_DETAIL_VARS = [
@@ -208,6 +209,9 @@ class TestEnvsDefaults:
 
     def test_pp_cudagraph_default_disabled(self):
         assert _get_envs().ATOM_PP_CUDAGRAPH is False
+
+    def test_pp_last_async_out_default_disabled(self):
+        assert _get_envs().ATOM_PP_LAST_ASYNC_OUT is False
 
     def test_unknown_attr_raises(self):
         with pytest.raises(AttributeError):
@@ -578,3 +582,13 @@ def test_host_cpu_knobs_are_documented():
     doc = (Path(__file__).parents[1] / "docs" / "environment_variables.md").read_text()
     assert [name for name, _ in _HOST_CPU_KNOBS if f"**{name}**" not in doc] == []
     assert "**OMP_WAIT_POLICY**" in doc
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("1", True), ("true", True), ("0", False), ("", False), ("off", False)],
+)
+def test_pp_last_async_out_flag(monkeypatch, value, expected):
+    """`VAR=` clears it inline, as every flag read by `_flag_env`."""
+    monkeypatch.setenv("ATOM_PP_LAST_ASYNC_OUT", value)
+    assert _get_envs().ATOM_PP_LAST_ASYNC_OUT is expected

@@ -2374,6 +2374,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",
+    # Over the NCCL stage boundary, a prefill-only P/D producer's last stage
+    # with one rank a stage reports a batch's sampled ids after launching the
+    # next forward, as the IPC boundary's always does
+    # (`pp_engine_core.pp_last_async_out_over_nccl`). Opt-in: unmeasured.
+    "ATOM_PP_LAST_ASYNC_OUT": lambda: _flag_env("ATOM_PP_LAST_ASYNC_OUT"),
     # How the layers split across PP stages when VLLM_PP_LAYER_PARTITION (an
     # explicit list, which always wins) is unset: "even" (default) by count;
     # "kv_balanced" for the split whose largest per-stage KV bytes per token is

@@ -243,9 +243,9 @@ Counters on every stage of a pipeline-parallel engine, always on when
 | `recv_wait` | runner, host | Receiving the upstream hidden states (IPC ring or NCCL), up to the model call. 0 on stage 0. |
 | `launch` | runner, host | Issuing the model forward. |
 | `send` | runner, host | Handing the outputs to the next stage. Over the IPC boundary: the aux pack and the ring copy, including a wait for a free slot. Over NCCL: the previous step's `commit_pp_send_work` and the async send. 0 on the last stage. |
-| `post` | runner, host | The rest of the forward: KV hooks and, on the last stage, LM head, sampling and postprocess. On a last stage without the IPC boundary it includes the host wait for the sampled ids (`.tolist()`), so there it follows device time. |
+| `post` | runner, host | The rest of the forward: KV hooks and, on the last stage, LM head, sampling and postprocess. On a last stage that reports synchronously (neither the IPC boundary nor `ATOM_PP_LAST_ASYNC_OUT`) it includes the host wait for the sampled ids (`.tolist()`), so there it follows device time. |
 | `connector` | runner, host | `process_kvconnector_output`, the KV connector metadata dispatch outside any forward. |
-| `out_wait` | runner, host | Last stage over the IPC boundary (`ATOM_PP_IPC`) only: the wait in `pp_collect_output` for a step's sampled ids to reach the host. 0 everywhere else. |
+| `out_wait` | runner, host | A last stage that reports after the next launch (the IPC boundary, `ATOM_PP_IPC`, or `ATOM_PP_LAST_ASYNC_OUT` over NCCL) only: the wait in `pp_collect_output` for a step's sampled ids to reach the host. 0 everywhere else. |
 | `gpu_recv_wait` | runner, device | With `ATOM_ENABLE_METRICS_DEVICE_TIMER=1`: device time from the receive to the model forward's start, the wait for the upstream hidden states plus their copy-out. 0 on stage 0. |
 | `gpu_forward` | runner, device | With the device timer: the model forward alone. |
 | `loop_util` | engine loop | Utility queue, metrics push, input queue and hold check. |
@@ -255,7 +255,7 @@ Counters on every stage of a pipeline-parallel engine, always on when
 | `loop_connector` | engine loop | Dispatching a batch's KV connector metadata to the runner. |
 | `loop_rpc` | engine loop | The forward RPC: the runner's whole `forward` plus the round trip. |
 | `loop_kv` | engine loop | The KV status poll after a batch (KV transfer only). |
-| `loop_report` | engine loop | The last stage's completions to the head; over the IPC boundary this includes `pp_collect_output`. |
+| `loop_report` | engine loop | The last stage's completions to the head; where it reports after the next launch (the IPC boundary, or `ATOM_PP_LAST_ASYNC_OUT`) this includes `pp_collect_output`. |
 
 Reading them:
 
