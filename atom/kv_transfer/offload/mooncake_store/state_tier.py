@@ -485,8 +485,15 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     # `multi` routes the state face to the sub that says it hosts the tier.
     has_state_tier = True
-    # Neither has run under a joint KV-and-state load.
-    supports_early_load = False
+    # Loads start on any tick (`Scheduler._early_load_tier_prefixes`): a joint
+    # load's image is queued at admission and published right before the next
+    # metadata is built, by a batch or by the idle dispatch alike
+    # (`_publish_state_loads`), so its KV leg and its image leave in one
+    # metadata and the workers' joint park holds the request until both
+    # report. The renewal before the load stays synchronous (below), which is
+    # what keeps the two legs in one build.
+    supports_early_load = True
+    # Early block release has not run under a joint KV-and-state load.
     _supports_early_block_release = False
     # A parked renewal would hold the KV leg while the state leg lands.
     supports_async_renew = False

@@ -187,11 +187,13 @@ def test_the_store_classes_resolve_to_k3_for_a_k3_model(cluster, role):
 
 
 def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(cluster):
+    """Early loads (`test_mooncake_store_coherent_state`), no early release."""
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
         assert isinstance(scheduler, StateOffloadFace)
         assert scheduler.has_state_tier
-        assert not scheduler.supports_early_load
+        assert scheduler.supports_early_load
+        assert not scheduler._supports_early_block_release
         assert scheduler._max_pending_saves >= 1
         assert scheduler._may_emit_save()
         # The Store's back-off after a failed save still holds saves.
@@ -847,6 +849,28 @@ def test_the_tier_drives_the_codec_and_reports(k3_worker):
     tier.drain()
     assert tier.get_finished() == ({"r1"}, set())
     assert torch.equal(backend.slots[1, 0], backend.units[3])
+
+
+def test_a_state_load_rings_the_kv_progress_doorbell_once_reported(
+    k3_worker, monkeypatch
+):
+    """As a KV load job does: an engine holding its step for an early joint
+    load wakes when the leg that lands last is the state's."""
+    from atom.kv_transfer import progress_doorbell
+
+    worker, _backend, _store = k3_worker()
+    tier = worker._state_tier
+    assert tier.codec.put(77, [3, 4])
+    seen = []
+    monkeypatch.setattr(progress_doorbell, "ring", lambda: seen.append(1))
+    tier.submit_load("r1", 77, 1)
+    tier.submit_load("r2", 78, 2)  # a miss rings too
+    tier.drain()
+    deadline = time.monotonic() + 5
+    while len(seen) < 2 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert len(seen) == 2
+    assert tier.get_finished() == ({"r1"}, {"r2"})
 
 
 # --- load terminals a PP stage pushes to the head ------------------------------

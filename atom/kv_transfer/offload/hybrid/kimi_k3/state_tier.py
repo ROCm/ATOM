@@ -17,7 +17,11 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
-from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_save_fence
+from atom.kv_transfer.offload._offload_common import (
+    SaveLifecycle,
+    _ring_kv_progress,
+    wait_save_fence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +160,12 @@ class StateOffloadTier:
                 self._loads_unreported.discard(req_id)
             raise
         self._register(future)
+        # Rings the engine's KV progress doorbell once the load has reported,
+        # as a KV load job does (`LoadExecutor`): a joint load's park resolves
+        # on whichever leg lands last, and an engine holding its step for the
+        # load (`load_wait.OffloadLoadWait`) then wakes for it. A no-op where
+        # the engine serves no doorbell (a PP head, or no early-loading tier).
+        future.add_done_callback(_ring_kv_progress)
 
     def loads_unreported(self) -> set[str]:
         """The requests whose state load is still to report: not lost."""
