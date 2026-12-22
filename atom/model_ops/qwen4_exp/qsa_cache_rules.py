@@ -13,7 +13,7 @@ from collections.abc import Iterable
 
 import torch
 
-from atom.utils import envs
+from atom.utils import envs, get_hf_text_config
 
 QSA_CACHE_FORMATS = ("bf16", "fp8", "fp4")
 
@@ -92,10 +92,20 @@ def qsa_page_segments(config) -> dict:
     draft = getattr(spec, "method", None) == "mtp" and qsa_draft_rows(
         qsa_cache_formats(config)
     )
-    return {
+    segments = {
         "image_input": qsa_caches_rope_positions(config),
         "draft_kv": "bf16" if draft else "target",
     }
+    # A window of the raw index keys packs fewer rows into a page's blob.
+    block = config.kv_cache_block_size
+    rows = qsa_raw_rows(
+        block,
+        int(get_hf_text_config(config.hf_config).indexer_compress_ratio),
+        getattr(spec, "num_speculative_tokens", None) or 0,
+    )
+    if rows != block:
+        segments["raw_rows"] = rows
+    return segments
 
 
 def _shape_and_dtype(shape, dtype) -> str:
@@ -121,17 +131,17 @@ def qsa_paged_layout_id(
     )
 
 
-def qsa_raw_rows(block_size: int, num_spec: int = 0) -> int:
+def qsa_raw_rows(block_size: int, compress_ratio: int, num_spec: int = 0) -> int:
     """Rows a page of `block_size` tokens keeps in the raw index-key cache
     (`ATOM_QSA_RAW_WINDOW`; 0, or a window of at least the page: every token).
 
     A raw key is read only to pool the compression group it belongs to, so once
     that group closes its row is dead. With a window, a page keeps `window`
     rows and token `t` lives in row `t % window`: a request's newest `window`
-    rows stay resident. A step reads its open group's rows (at most 3) from the
-    cache and writes up to `num_spec + 1` rows that a rejected draft rolls
-    back, so the window must hold `num_spec + 4` rows; a narrower one keeps
-    every token. A full page (the prefix cache's unit) ends on a group
+    rows stay resident. A step reads its open group's rows (at most
+    `compress_ratio - 1`) from the cache and writes up to `num_spec + 1` rows
+    that a rejected draft rolls back, so the window must hold
+    `compress_ratio + num_spec` rows; a narrower one keeps every token. A full page (the prefix cache's unit) ends on a group
     boundary, so no cached page needs its raw rows again.
     """
     window = envs.ATOM_QSA_RAW_WINDOW
@@ -141,7 +151,11 @@ def qsa_raw_rows(block_size: int, num_spec: int = 0) -> int:
         raise ValueError(
             f"ATOM_QSA_RAW_WINDOW={window}: 0, or a power of two of at least 16"
         )
-    if window >= block_size or block_size % window or window < num_spec + 4:
+    if (
+        window >= block_size
+        or block_size % window
+        or window < compress_ratio + num_spec
+    ):
         # A page the window does not tile, or a speculative step the window
         # cannot hold beside its open group, keeps every token.
         return block_size

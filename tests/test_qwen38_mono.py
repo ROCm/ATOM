@@ -346,7 +346,13 @@ def test_pools_refuse_another_layout_or_dtype():
 
     blocks, bs = 3, 64
     kv = torch.zeros(blocks, bs, 2, 256, dtype=torch.bfloat16)
-    raw = torch.zeros(blocks, step_meta.qsa_raw_rows(bs), 1, 128, dtype=torch.bfloat16)
+    raw = torch.zeros(
+        blocks,
+        step_meta.qsa_raw_rows(bs, 4, step_meta.SPEC - 1),
+        1,
+        128,
+        dtype=torch.bfloat16,
+    )
     cmp = torch.zeros(blocks, bs // 4, 1, 128, dtype=torch.bfloat16)
     step_meta.QSAPools(G, kv, kv.clone(), raw, cmp)
     if raw.shape[1] != bs:

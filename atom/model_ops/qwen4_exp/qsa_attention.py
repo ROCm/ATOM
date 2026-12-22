@@ -887,7 +887,7 @@ class Qwen4ExpAttention(nn.Module):
             k_cache,
             v_cache,
             query.new_zeros(
-                (pages, qsa_raw_rows(block), 1, self.indexer.index_head_dim)
+                (pages, qsa_raw_rows(block, ratio), 1, self.indexer.index_head_dim)
             ),
             compressed,
             torch.zeros((pages, block, 1, 3), device=device, dtype=torch.int64),

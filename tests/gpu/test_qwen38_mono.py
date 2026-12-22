@@ -310,7 +310,7 @@ def _pools(fp8, cached):
 
     scale = torch.ones(PAGES, 64, 2, device="cuda") if fp8 else None
     raw = torch.zeros(
-        PAGES, qsa_raw_rows(64), 1, 128, dtype=torch.bfloat16, device="cuda"
+        PAGES, qsa_raw_rows(64, 4, 3), 1, 128, dtype=torch.bfloat16, device="cuda"
     )
     compressed = torch.zeros(PAGES, 16, 1, 128, dtype=torch.bfloat16, device="cuda")
     rope = torch.full((PAGES, 64, 1, 3), UNWRITTEN, dtype=torch.int64, device="cuda")
