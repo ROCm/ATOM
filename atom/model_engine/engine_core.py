@@ -456,10 +456,15 @@ class EngineCore:
         runners cannot take to the reason. CoreManager merges every engine's
         and refuses such a sync before any engine runs it: under PP, one
         stage's runners alone may be the ones that cannot.
+
+        `prefix_resume` is what a resume at a cached prefix needs here
+        (`BlockManager.prefix_resume`), which DP routing credits by.
         """
         payload = {}
         if self.scheduler is not None:
-            payload["max_pool_tokens"] = self.scheduler.block_manager.max_pool_tokens
+            block_manager = self.scheduler.block_manager
+            payload["max_pool_tokens"] = block_manager.max_pool_tokens
+            payload["prefix_resume"] = block_manager.prefix_resume
         if self._weight_syncs_unavailable:
             payload["weight_syncs_unavailable"] = self._weight_syncs_unavailable
         return payload or None
