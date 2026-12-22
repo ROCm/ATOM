@@ -70,14 +70,20 @@ def _server_args(**overrides):
     return args
 
 
+_NO_LOAD_FORMAT = object()
+
+
 def _sglang_modules(resolved):
     """The SGLang and ATOM-plugin modules the entry point imports, with
     `get_model().load_format` the `resolved` value (an exception makes
-    `get_model()` raise)."""
+    `get_model()` raise; `_NO_LOAD_FORMAT` makes it return an object without a
+    `load_format` field)."""
 
     def get_model():
         if isinstance(resolved, Exception):
             raise resolved
+        if resolved is _NO_LOAD_FORMAT:
+            return SimpleNamespace()
         return SimpleNamespace(load_format=resolved)
 
     def zero():
@@ -172,6 +178,13 @@ def test_an_unreadable_resolved_load_format_does_not_fall_back_to_the_raw_one(
     args = _server_args(load_format="auto", ple_offload_embedding=True)
     error = ValueError("config namespace 'model' not published")
     assert generate(args, error).ple_host_table is False
+
+
+def test_a_model_config_without_a_load_format_leaves_the_table_off(generate):
+    """An SGLang whose `get_model()` has no `load_format` leaf: the opted-in
+    TP1 startup keeps the table in HBM instead of raising."""
+    args = _server_args(load_format="auto", ple_offload_embedding=True)
+    assert generate(args, _NO_LOAD_FORMAT).ple_host_table is False
 
 
 @pytest.mark.parametrize("flag", [None, False])
