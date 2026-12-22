@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""ATOM_KV_RECLAIM: the KV-ready barrier never touches the default device group."""
+"""The KV-ready barrier never touches the default device group."""
 
 import torch
 
@@ -22,15 +22,7 @@ def _record(monkeypatch):
     return calls
 
 
-def test_off_keeps_the_default_group_barrier(monkeypatch):
-    monkeypatch.delenv("ATOM_KV_RECLAIM", raising=False)
-    calls = _record(monkeypatch)
-    group_agreement.kv_ready_barrier("world_cpu")
-    assert calls == [("barrier", None)]
-
-
-def test_on_syncs_the_device_then_waits_on_the_cpu_group(monkeypatch):
-    monkeypatch.setenv("ATOM_KV_RECLAIM", "1")
+def test_syncs_the_device_then_waits_on_the_cpu_group(monkeypatch):
     calls = _record(monkeypatch)
     group_agreement.kv_ready_barrier("world_cpu")
     assert calls == [("sync", None), ("barrier", "world_cpu")]
