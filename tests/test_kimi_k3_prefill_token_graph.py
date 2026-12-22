@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import inspect
 import sys
 from itertools import pairwise
 from types import MethodType, ModuleType, SimpleNamespace
@@ -337,10 +338,9 @@ def test_one_test_decides_a_regions_live_rows(
     assert live_prefill_rows(context, rows) == live
 
 
-def test_an_eager_indexer_call_runs_in_the_ops_own_frame(monkeypatch, step):
-    """An eager call pays no frame the op did not have on main: the body runs
-    in `sparse_attn_indexer`'s own frame, the recording's break only past one
-    `tr_graph` test."""
+def test_an_eager_indexer_call_runs_the_body_directly(monkeypatch, step):
+    """An eager call runs `_sparse_attn_indexer_body` straight from the op:
+    no region wrapper and no re-entry into the op."""
     import sys
 
     with atom_without_aiter() as load:
@@ -359,13 +359,15 @@ def test_an_eager_indexer_call_runs_in_the_ops_own_frame(monkeypatch, step):
     callers = []
 
     def write(q, k, weights, cache, slots, *norm):
-        callers.append(sys._getframe(1).f_code.co_name)
+        callers.append(
+            (sys._getframe(1).f_code.co_name, sys._getframe(2).f_code.co_name)
+        )
         return q, weights
 
     monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
     step.tr_graph = None
     ix.sparse_attn_indexer(**_indexer_args())
-    assert callers == ["sparse_attn_indexer"]
+    assert callers == [("_sparse_attn_indexer_body", "sparse_attn_indexer")]
 
 
 @pytest.mark.parametrize(
@@ -397,8 +399,10 @@ def test_the_indexer_breaks_a_prefill_recording_alone(
     )
     step.attn_metadata = SimpleNamespace(slot_mapping=None)
     assert ix.sparse_attn_indexer(**_indexer_args()) is None
-    # The region runs the op with `breaks=False`: no way back into the break.
-    assert breaks == (["sparse_attn_indexer"] if broken else [])
+    # The region runs the body, which has no way back into the break, and the
+    # op's schema carries no flag for it.
+    assert breaks == (["_sparse_attn_indexer_body"] if broken else [])
+    assert "breaks" not in inspect.signature(ix.sparse_attn_indexer).parameters
 
 
 def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
