@@ -316,15 +316,16 @@ def test_the_indexer_writes_a_padded_replays_live_rows(
         (False, False, True, 3, 5, 5, None),  # a decode
         (True, False, False, 3, 5, 5, None),  # a prefill not padded to a bucket
         (True, False, None, 3, 5, 5, None),  # no forward mode (a capture step)
+        (True, False, True, 0, 5, 5, None),  # none scheduled: `scheduled_rows`
     ],
 )
 def test_one_test_decides_a_regions_live_rows(
-    prefill, dummy, token_graph, scheduled, running, rows, live
+    step, prefill, dummy, token_graph, scheduled, running, rows, live
 ):
     # `sparse_attn_indexer` and `_attention_live_rows` both ask it.
     from atom.utils.region_graph import live_prefill_rows
 
-    context = SimpleNamespace(
+    step.context = SimpleNamespace(
         is_prefill=prefill,
         is_dummy_run=dummy,
         scheduled_tokens=scheduled,
@@ -335,7 +336,7 @@ def test_one_test_decides_a_regions_live_rows(
             else SimpleNamespace(prefill_token_graph=token_graph)
         ),
     )
-    assert live_prefill_rows(context, rows) == live
+    assert live_prefill_rows(rows) == live
 
 
 def test_an_eager_indexer_call_runs_the_body_directly(monkeypatch, step):

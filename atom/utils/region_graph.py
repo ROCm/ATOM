@@ -73,11 +73,12 @@ def _recorder() -> "_Recorder | None":
     return getattr(_local, "recorder", None)
 
 
-def live_prefill_rows(context, rows: int) -> int | None:
-    """The rows a padded prefill replay scheduled, when a region is handed
+def live_prefill_rows(rows: int) -> int | None:
+    """`scheduled_rows` of a padded prefill replay, when a region is handed
     ``rows``, the bucket's: all a sparse step's metadata covers. None when
-    there is nothing to cut: not such a replay, a dummy run, or another
-    forward's rows under one (a drafter's)."""
+    there is nothing to cut: not such a replay, a dummy run, another
+    forward's rows under one (a drafter's), or every row scheduled."""
+    context = forward_context.get_forward_context().context
     mode = context.forward_mode
     if (
         context.is_prefill
@@ -85,9 +86,9 @@ def live_prefill_rows(context, rows: int) -> int | None:
         and mode is not None
         and mode.prefill_token_graph
         and rows == context.running_tokens
-        and context.scheduled_tokens < rows
     ):
-        return context.scheduled_tokens
+        live = scheduled_rows(rows)
+        return live if live < rows else None
     return None
 
 

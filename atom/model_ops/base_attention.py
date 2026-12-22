@@ -1248,7 +1248,7 @@ def _attention_live_rows(
     replay it attends the scheduled rows alone, which is all the step's sparse
     metadata covers; the pad rows come back zero."""
     fwd_ctx = get_forward_context()
-    rows = live_prefill_rows(fwd_ctx.context, q.shape[0])
+    rows = live_prefill_rows(q.shape[0])
     if rows is None:
         return _attention(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
     # The model opts only a layer with an unscaled query in

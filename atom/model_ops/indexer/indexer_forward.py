@@ -207,7 +207,7 @@ def _sparse_attn_indexer_body(
     if (
         forward_context.tr_graph is not None
         and context.is_prefill
-        and (live := live_prefill_rows(context, hidden_states.shape[0])) is not None
+        and (live := live_prefill_rows(hidden_states.shape[0])) is not None
     ):
         # Later readers keep the bucket's slots.
         hidden_states, q_input, k, weights = (
