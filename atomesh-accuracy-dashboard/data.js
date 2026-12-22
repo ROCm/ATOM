@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797872437198,
+  "lastUpdate": 1797924477477,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -7804,6 +7804,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8931,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50842760827 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1251 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "wanzhenchn@gmail.com",
+            "name": "wanzhenchn",
+            "username": "wanzhenchn"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "812a17b388f998c3a592540c18b052713154d881",
+          "message": "refactor(mesh): dp_sticky moves sessions by one rule over one load signal (#4695)\n\n`dp_sticky` moves an established session by two rules that grew apart.\nIn a prefill pool, `--dp-sticky-rebalance-factor` /\n`--dp-sticky-rebalance-slack` move it when its worker's prefill load\nexceeds `least * F + S`. In a decode or regular pool,\n`--dp-sticky-migrate-gap N` moves it when its worker carries at least\n`N` in-flight requests more than the least-loaded one. Each rule has its\nown profile on the session table (`PrefillProfile`, `DecodeProfile`),\nits own inner placement policy (`LeastPrefillLoadPolicy`,\n`LeastInFlightPolicy`) and its own branch of `should_rebalance`. With a\nrule set, every request of an established session reads its binding two\nto four times to learn that it stays.\n\nBoth are one rule over two loads: a session leaves its worker when the\nworker's load exceeds `least * factor + slack` among the workers a move\nmay pick.\n\n## Changes\n\n- **One load signal.** `LoadSignal` is what a pool's workers are\ncompared by: in-flight requests (`Worker::load`) in a regular, decode or\nencode pool, the prefill load in a PD prefill pool. `DpStickyPlacement {\nload }` places by it and replaces `LeastInFlightPolicy` and\n`LeastPrefillLoadPolicy`, under the names they reported\n(`least_in_flight`, `least_prefill_load`).\n- **One move rule.** `SessionProfile` carries the pool's `LoadSignal`\nand an optional `MoveRule { factor, slack, moves_inherited,\ncounts_moved_tokens }` in place of its `prefill` and `decode` fields.\nThe prefill rebalance is `(F, S)` and leaves inherited sessions where\nthey are; the migrate gap is `(1, N - 1)`, moves inherited sessions and\ncounts the moved prompt tokens. `SessionAffinityPolicy::stays` is the\none place that applies it.\n- **One access to the binding for a request that stays.**\n`SessionTable::lookup` takes the stay-or-leave decision as a closure,\nruns it on the binding it already holds and returns the hit's charge\nwith it. Before, such a request read the binding twice in a prefill pool\nor under a migrate gap, and four times under a rebalance factor (the\navoid list, the hit, the inherited flag, the charge). The least load a\nmove may pick is found in one pass without allocating, and is not read\nwhile the session's own worker is within the slack (under a migrate gap\n`N`: while it carries fewer than `N` in-flight requests). Finding the\nbound worker among the candidates compares the DP rank before the URL:\nthe URLs of two ranks of one engine differ only in their last\ncharacters, so comparing them first runs almost to the end of the string\nfor every rank passed.\n\nFlags, config fields, metrics, branch names and routing decisions are\nunchanged.\n\n## Performance\n\nRouting decisions do not change, so a deployment's throughput, TTFT and\ninteractivity are what they were. What the refactor lowers is the\nrouter's own cost of routing a request of an established session, the\ncommon request:\n\n- prefill pool with a rebalance factor: **25% to 29% less** (514 → 362\nns at 8 DP ranks);\n- prefill pool without one: **16% to 29% less** (345 → 286 ns);\n- decode pool with a migrate gap, loaded ranks: **12% to 14% less** (415\n→ 355 ns);\n- decode pool with a migrate gap, every rank within the slack: 28% to\n59% less (417 → 298 ns; the scan of the pool is skipped);\n- decode pool without a gap: 8% less, 24% at 64 ranks (the rank is\ncompared before the URL).\n\n`bench_established_sessions` (new, `#[ignore]`): 2,000 established\nsessions over DP ranks, one thread, release build, ns per request;\n`main` is main with the same test added. Each figure is the fastest of\n14 runs of 5 rounds of 100,000 requests on a shared x86 host.\n\n| case | DP ranks | main | this PR | change |\n|---|---|---|---|---|\n| decode pool, no migrate gap | 8 | 310 | 285 | −8% |\n| decode pool, no migrate gap | 16 | 325 | 299 | −8% |\n| decode pool, no migrate gap | 64 | 462 | 351 | −24% |\n| decode pool, gap 4, every rank idle (within the slack) | 8 | 417 | 298\n| −28% |\n| decode pool, gap 4, every rank idle (within the slack) | 16 | 480 |\n310 | −35% |\n| decode pool, gap 4, every rank idle (within the slack) | 64 | 894 |\n364 | −59% |\n| decode pool, gap 4, 20 in flight a rank | 8 | 415 | 355 | −14% |\n| decode pool, gap 4, 20 in flight a rank | 16 | 481 | 425 | −12% |\n| decode pool, gap 4, 20 in flight a rank | 64 | 902 | 784 | −13% |\n| prefill pool, no rebalance factor | 8 | 345 | 286 | −17% |\n| prefill pool, no rebalance factor | 16 | 359 | 300 | −16% |\n| prefill pool, no rebalance factor | 64 | 501 | 354 | −29% |\n| prefill pool, rebalance factor 1.5 | 8 | 514 | 362 | −29% |\n| prefill pool, rebalance factor 1.5 | 16 | 589 | 436 | −26% |\n| prefill pool, rebalance factor 1.5 | 64 | 1128 | 841 | −25% |\n\n## Test plan\n\n- The existing `dp_sticky` and `session_affinity` tests run unchanged;\nthe two tests that build a `SessionProfile` by hand name the new fields.\n- New unit tests in `policies/dp_sticky.rs` for what the one rule left\nunpinned: a pool with a migrate gap sizes every prompt and charges none,\nat a hit and at an inherited placement; a session that leaves its worker\nis placed away from the workers it failed on; a factor that is not a\nnumber moves no session.\n- The mesh CI job: the lib tests, `routing_tests`, the ext-proc and\nno-bridge checks. `cargo fmt --check` is the pre-commit hook.\n\n---------\n\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T14:49:55+08:00",
+          "tree_id": "13906dabb9132fe0553315ec9ee17ab8402e8071",
+          "url": "https://github.com/ROCm/ATOM/commit/812a17b388f998c3a592540c18b052713154d881"
+        },
+        "date": 1797924476436,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9492,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50994063059 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9454 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.9045,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50994063059 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1797 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8946,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/50994063059 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612211455 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1501 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
