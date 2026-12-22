@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: MIT
 """Checked publication of persistent host buffers on an owner's stream.
 
-The owner supplies its existing reuse event; this module owns no ring. CPU
-writes must follow begin() or acquire_write(), before publish(). Tensor aliases
-can still write around this protocol: producers must migrate with their buffers.
+When running on GPU with the pinned-host staging ring enabled (default 8 slots),
+CPU writes are staged synchronously into rotating pinned-host slots while H2D
+DMA and scatter execute in FIFO order on the owner's compute stream into fixed
+GPU destinations (HIP/CUDA graph capture safe). CPU writes must follow begin()
+or acquire_write(), before publish(). Tensor aliases can still write around
+this protocol: producers must migrate with their buffers.
 """
 
 from __future__ import annotations
 
+import logging
 import operator
 import threading
 from dataclasses import dataclass
@@ -15,6 +19,36 @@ from functools import wraps
 from typing import Any
 
 import torch
+
+logger = logging.getLogger("atom")
+
+_DIRECT_BOUNCE_BYTES = 2 << 20  # 2 MiB per ring slot for unpacked direct copies
+_LAST_ASYNC_OWNER = threading.local()
+
+
+def notify_unbound_h2d(device) -> None:
+    """Record that an unbound GPU ``CpuGpuBuffer.copy_to_gpu`` ran on this thread.
+
+    When an async-ring ``PublicationOwner`` on ``device`` skips
+    ``completion.synchronize()`` at ``begin()``, an unbound single-slot
+    ``CpuGpuBuffer`` (for example ``PagedAttentionCache._cursor_staging`` or
+    ``tentative_staging``) would otherwise let the next step's host writes race
+    its in-flight DMA. Marking the owner forces the next ``begin()`` (or
+    ``_wait_sources()``) to drain the unbound copy first.
+    """
+    owner = getattr(_LAST_ASYNC_OWNER, "owner", None)
+    if owner is None or not owner._async_ring or owner.device != device:
+        return
+    owner._unbound_h2d_pending = True
+    if torch.cuda.is_current_stream_capturing():
+        return
+    stream = torch.cuda.current_stream(device)
+    if owner._state != "active" or (
+        owner._stream_id is not None and stream.stream_id != owner._stream_id
+    ):
+        ev = torch.cuda.Event()
+        ev.record(stream)
+        owner._unbound_h2d_events.append(ev)
 
 
 class PublicationError(RuntimeError):
@@ -130,7 +164,7 @@ class PublicationOwner:
     an auxiliary group in the same forward must not reset it.
     """
 
-    def __init__(self, device, completion=None, *, registry=None):
+    def __init__(self, device, completion=None, *, registry=None, ring_slots=None):
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -148,6 +182,43 @@ class PublicationOwner:
         self._get_current_stream = getattr(torch._C, "_cuda_getCurrentStream", None)
         self._bindings = []
         self._groups = []
+
+        # Zero-barrier multi-slot pinned-host staging ring: fixed GPU
+        # destinations, single owner compute stream (HIP/CUDA graph safe).
+        from atom.utils import envs
+
+        if ring_slots is None:
+            resolved_slots = (
+                envs.ATOM_H2D_STAGING_RING_SLOTS
+                if self.device.type == "cuda" and envs.ATOM_H2D_ASYNC_RING
+                else 1
+            )
+        else:
+            resolved_slots = max(1, int(ring_slots))
+        self._async_ring = self.device.type == "cuda" and resolved_slots > 1
+        self._ring_depth = resolved_slots if self._async_ring else 1
+        self._ring_idx = 0
+        self._first_begin = True
+        self._slot_used_h2d = False
+        self._direct_off = 0
+        self._direct_cap = _DIRECT_BOUNCE_BYTES
+        self._unbound_h2d_pending = False
+        self._unbound_h2d_events = []
+        self.direct_fallback_count = 0
+        self._direct_fallback_warned = False
+        if self._async_ring:
+            self._slot_h2d_done = [torch.cuda.Event() for _ in range(self._ring_depth)]
+            self._direct_host = torch.empty(
+                (self._ring_depth, self._direct_cap),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=True,
+            )
+            self._direct_host_np = self._direct_host.numpy()
+        else:
+            self._slot_h2d_done = None
+            self._direct_host = None
+            self._direct_host_np = None
 
     def bind(self, buffer, name, *, unit="rows"):
         if self._state != "idle":
@@ -241,13 +312,50 @@ class PublicationOwner:
         if self._state not in ("idle", "sealed"):
             raise PublicationError(f"cannot begin: owner is {self._state}")
         stream = self._current_stream()
-        if self.completion is not None:
-            # The caller records constructor uploads/slot clones before first use.
-            try:
+        try:
+            if self._async_ring:
+                _LAST_ASYNC_OWNER.owner = self
+                if self._first_begin:
+                    # Cover constructor uploads / slot clones before first use.
+                    if self.completion is not None and not self.completion.query():
+                        self.completion.synchronize()
+                    self._first_begin = False
+                elif self._unbound_h2d_pending:
+                    # An unbound single-slot CpuGpuBuffer copied since the last
+                    # drain: wait for it before host writes reuse that buffer.
+                    if self.completion is not None and not self.completion.query():
+                        self.completion.synchronize()
+                    for ev in self._unbound_h2d_events:
+                        if not ev.query():
+                            ev.synchronize()
+                    self._unbound_h2d_events.clear()
+                    self._unbound_h2d_pending = False
+                elif (
+                    self.completion is not None
+                    and self._stream_id is not None
+                    and stream is not None
+                    and stream.stream_id != self._stream_id
+                ):
+                    # Order GPU destination writes when switching compute streams.
+                    stream.wait_event(self.completion)
+                if self._unbound_h2d_pending:
+                    for ev in self._unbound_h2d_events:
+                        if not ev.query():
+                            ev.synchronize()
+                    self._unbound_h2d_events.clear()
+                    self._unbound_h2d_pending = False
+                self._ring_idx = (self._ring_idx + 1) % self._ring_depth
+                ev = self._slot_h2d_done[self._ring_idx]
+                if not ev.query():
+                    ev.synchronize()
+                self._slot_used_h2d = False
+                self._direct_off = 0
+            elif self.completion is not None:
+                # The caller records constructor uploads/slot clones before first use.
                 self.completion.synchronize()
-            except BaseException:
-                self._state = "failed"
-                raise
+        except BaseException:
+            self._state = "failed"
+            raise
         self.epoch += 1
         self._stream = stream
         self._stream_id = None if stream is None else stream.stream_id
@@ -270,6 +378,8 @@ class PublicationOwner:
         """Seal preparation and cover every queued source read."""
         self._check_active()
         try:
+            if self._async_ring and self._slot_used_h2d:
+                self._slot_h2d_done[self._ring_idx].record(self._stream)
             if self.completion is not None:
                 self.completion.record(self._stream)
         except BaseException:
@@ -291,7 +401,24 @@ class PublicationOwner:
     def _wait_sources(self):
         self._check_active()
         try:
-            if self.completion is not None:
+            if self._async_ring:
+                if self._unbound_h2d_pending:
+                    if self._stream is not None:
+                        self._stream.synchronize()
+                    for ev in self._unbound_h2d_events:
+                        if not ev.query():
+                            ev.synchronize()
+                    self._unbound_h2d_events.clear()
+                    self._unbound_h2d_pending = False
+                if self._slot_used_h2d:
+                    self._slot_h2d_done[self._ring_idx].record(self._stream)
+                self._ring_idx = (self._ring_idx + 1) % self._ring_depth
+                ev = self._slot_h2d_done[self._ring_idx]
+                if not ev.query():
+                    ev.synchronize()
+                self._slot_used_h2d = False
+                self._direct_off = 0
+            elif self.completion is not None:
                 self.completion.record(self._stream)
                 self.completion.synchronize()
         except BaseException:
@@ -353,6 +480,19 @@ class BufferPublication:
         self._single = None
         # At most four private prefix pairs per binding, with FIFO eviction.
         self._prefixes = {}
+        self._is_contig = (
+            self._source_view.is_contiguous() and self._destination_view.is_contiguous()
+        )
+        self._source_u8_np = (
+            self._source_view.reshape(-1).view(torch.uint8).numpy()
+            if owner._async_ring and self._is_contig
+            else None
+        )
+        self._dest_u8 = (
+            self._destination_view.reshape(-1).view(torch.uint8)
+            if owner._async_ring and self._is_contig
+            else None
+        )
 
     def acquire_write(self, *, republish_reason=None):
         """Wait before rewriting a borrowed source, never afterwards."""
@@ -384,10 +524,59 @@ class BufferPublication:
             )
         return _count(count, self.capacity, self.name)
 
+    def _record_direct_fallback(self, reason: str, nbytes: int) -> None:
+        owner = self.owner
+        owner.direct_fallback_count += 1
+        if not owner._direct_fallback_warned:
+            owner._direct_fallback_warned = True
+            logger.warning(
+                "H2D async ring fell back to synchronous stream drain for %s "
+                "(%s, %d bytes, bounce cap %d bytes); further fallbacks are "
+                "counted in PublicationOwner.direct_fallback_count.",
+                self.name,
+                reason,
+                nbytes,
+                owner._direct_cap,
+            )
+
     def _copy(self, count):
+        if not count:
+            return
+        owner = self.owner
+        if owner._async_ring:
+            nbytes = count * self.bytes_per_count
+            if self._is_contig:
+                aligned = -(-owner._direct_off // 16) * 16
+                if aligned + nbytes <= owner._direct_cap:
+                    slot = owner._ring_idx
+                    end = aligned + nbytes
+                    owner._direct_host_np[slot, aligned:end] = self._source_u8_np[
+                        :nbytes
+                    ]
+                    h_buf = owner._direct_host[slot, aligned:end]
+                    self._dest_u8[:nbytes].copy_(h_buf, non_blocking=True)
+                    owner._slot_used_h2d = True
+                    owner._direct_off = end
+                    return
+                self._record_direct_fallback("oversize", nbytes)
+                self._dest_u8[:nbytes].copy_(
+                    self._source_view[:count].reshape(-1).view(torch.uint8),
+                    non_blocking=True,
+                )
+                owner._stream.synchronize()
+                return
+            self._record_direct_fallback("non-contiguous", nbytes)
+            if count == self.capacity:
+                self._destination_view.copy_(self._source_view, non_blocking=True)
+            else:
+                self._destination_view[:count].copy_(
+                    self._source_view[:count], non_blocking=True
+                )
+            owner._stream.synchronize()
+            return
         if count == self.capacity:
             self._destination_view.copy_(self._source_view, non_blocking=True)
-        elif count:
+        else:
             prefix = self._prefixes.get(count)
             if prefix is None:
                 prefix = (self._source_view[:count], self._destination_view[:count])
@@ -483,7 +672,9 @@ class PublicationGroup:
         else:
             from atom.utils.packed_h2d import PackedCopy
 
-            backend, reason = PackedCopy.create(self.members, self.owner.device)
+            backend, reason = PackedCopy.create(
+                self.members, self.owner.device, owner=self.owner
+            )
         self._backend, self.fallback_reason = backend, reason
         self.transport = "packed" if backend is not None else "direct"
         return self.transport

@@ -272,6 +272,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per run of adjacent destination pages instead of one per token.
     # 0 = per-token path.
     "ATOM_PD_MLA_STAGING": lambda: _flag_env("ATOM_PD_MLA_STAGING", "1"),
+    # Enable the multi-slot pinned-host H2D staging ring in PublicationOwner /
+    # PackedCopy so CPU metadata preparation writes into rotating pinned host
+    # slots without stalling on the previous step's GPU completion event.
+    "ATOM_H2D_ASYNC_RING": lambda: _flag_env("ATOM_H2D_ASYNC_RING", "1"),
+    # Number of pinned-host staging ring slots (default 8; <= 1 disables ring).
+    "ATOM_H2D_STAGING_RING_SLOTS": lambda: max(
+        1, int(os.getenv("ATOM_H2D_STAGING_RING_SLOTS", "8") or "8")
+    ),
     # Decode (`kv_consumer`, DCP > 1) only: give prefill stages partitions of a
     # GPU landing pool, first come, first served (see mooncake/landing.py). A stage
     # writes a rank's MLA rows packed into one slot with one RDMA descriptor,

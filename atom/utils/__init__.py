@@ -759,8 +759,14 @@ class CpuGpuBuffer:
         if self._publication is not None:
             return self._publication.copy_to_gpu(n, republish_reason=republish_reason)
         if n is None:
-            return self.gpu.copy_(self.cpu, non_blocking=True)
-        return self.gpu[:n].copy_(self.cpu[:n], non_blocking=True)
+            out = self.gpu.copy_(self.cpu, non_blocking=True)
+        else:
+            out = self.gpu[:n].copy_(self.cpu[:n], non_blocking=True)
+        if self.gpu.device.type == "cuda":
+            from atom.utils.h2d import notify_unbound_h2d
+
+            notify_unbound_h2d(self.gpu.device)
+        return out
 
     def copy_to_cpu(self, n: int | None = None) -> torch.Tensor:
         """NOTE: Because this method is non-blocking, explicit synchronization
