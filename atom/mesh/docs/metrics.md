@@ -210,8 +210,9 @@ the least-loaded worker (`no_session`). Its branches:
   message. A status that stands for a server error (`UNKNOWN`,
   `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE`, `DATA_LOSS`)
   and an error message that names no client error are failures; any other is
-  the request's own, answered 400 or with the status the message names, and
-  not retried. Of a vLLM or SGLang P/D pair, a leg whose call does not open is
+  the request's own, answered 400 or with the status the message names: the
+  session stays, and of these answers only a 408 or 429 is retried, as over
+  HTTP. Of a vLLM or SGLang P/D pair, a leg whose call does not open is
   reported, and what fails after it opened arrives in the stream. For HTTP and
   PD routing a body that breaks after a successful status is not a failure, nor
   for gRPC a stream that breaks after its first answer; ext_proc also reports
