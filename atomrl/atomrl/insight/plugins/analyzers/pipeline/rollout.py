@@ -312,6 +312,17 @@ class Rollout:
                 engine_coverage,
             )
         counts = [row["preempted"] for row in preemptions_per_sync]
+        # Only partial rollout pauses the engine for a sync. In the other modes
+        # there is nothing to count, which isn't the same as lost records.
+        fully_async = config(data, "controller.ray.fully_async", {}) or {}
+        never_pauses = (
+            fully_async.get("enabled") is False
+            or fully_async.get("partial_rollout") is False
+        ) and not any(event.name == "pause" for event in data.events("engine"))
+        if counts:
+            preemptions_reason = "approximate_boundary_counter_difference"
+        else:
+            preemptions_reason = "engine_not_paused_at_sync" if never_pauses else None
         metrics["rl.rollout.preemptions_per_sync"] = metric(
             sum(counts) / len(counts) if counts else None,
             "requests/replica",
@@ -319,7 +330,7 @@ class Rollout:
             len(counts),
             # Counter difference between the pause and resume snapshots, read
             # at the collector's resolution; P3 brings the exact count.
-            "approximate_boundary_counter_difference" if counts else None,
+            preemptions_reason,
             {"fraction": None, "basis": "pause_resume_boundaries"},
         )
         metrics["rl.rollout.kv_usage_p50"] = metric(

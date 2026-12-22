@@ -145,6 +145,55 @@ def test_engine_tokens_before_first_poll_are_boundary_tokens():
     assert metrics["rl.rollout.kv_usage_max"]["value"] == pytest.approx(0.4)
 
 
+def fully_async(**options):
+    return {"config": {"snapshot": {"controller.ray.fully_async": options}}}
+
+
+@pytest.mark.parametrize(
+    "manifest, name, reason",
+    [
+        (fully_async(enabled=False), "poll", "engine_not_paused_at_sync"),
+        (
+            fully_async(enabled=True, partial_rollout=False),
+            "poll",
+            "engine_not_paused_at_sync",
+        ),
+        # Partial rollout pauses, so no pair means records are missing.
+        (fully_async(enabled=True, partial_rollout=True), "poll", "missing_data"),
+        # A recorded pause without its resume is missing data in any mode.
+        (fully_async(enabled=False), "pause", "missing_data"),
+        # The mode isn't recorded.
+        ({}, "poll", "missing_data"),
+    ],
+)
+def test_preemptions_say_why_there_is_no_sample(manifest, name, reason):
+    records = [poll(0, 0, 40), poll(1, 1, 100, 60, name=name)]
+    data = dataset(records, window=(0, 2), manifest=manifest)
+    metrics = Rollout({}).analyze(data, {}).values["metrics"]
+    preemptions = metrics["rl.rollout.preemptions_per_sync"]
+    assert preemptions["value"] is None
+    assert preemptions["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    "manifest, advice",
+    [
+        (fully_async(enabled=True, partial_rollout=False), "consider partial rollout"),
+        # Partial rollout isn't an option of one-step off-policy by itself.
+        (fully_async(enabled=False), "fully async mode with partial rollout"),
+    ],
+)
+def test_drain_hint_fits_the_mode(manifest, advice):
+    results = run_analysis(
+        dataset(async_step(5.5), window=(0, 11), manifest=manifest),
+        builtin_registry(),
+        ["bottleneck"],
+    )
+    evidence = results["bottleneck"].values["tables"]["pipeline_evidence"]
+    drain = next(row for row in evidence if row["kind"] == "sync_drain")
+    assert advice in drain["hint"]
+
+
 def group(seq, finished, tokens, kept=True):
     return event(
         seq,

@@ -12,6 +12,7 @@ from typing import Any
 from atomrl.insight.api.analysis import AnalysisResult, DataRequirements
 from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.analysis_utils import (
+    config,
     gpu_count,
     indexed,
     metric,
@@ -52,6 +53,11 @@ class Bottleneck:
         def per_step(seconds: float) -> float | None:
             return seconds / step_count if step_count else None
 
+        data = indexed(dataset)
+        hints = dict(_HINTS)
+        if (config(data, "controller.ray.fully_async", {}) or {}).get("enabled"):
+            hints["sync_drain"] = _FULLY_ASYNC_DRAIN_HINT
+
         # Where the learner's step time goes; overheads and waits are evidence
         # of their own kind, not stages to speed up.
         evidence = [
@@ -61,7 +67,7 @@ class Bottleneck:
                 "seconds": seconds,
                 "seconds_per_step": per_step(seconds),
                 "share": seconds / total if number(total) and total > 0 else None,
-                "hint": _HINTS.get(_EVIDENCE_KIND.get(name, name)),
+                "hint": hints.get(_EVIDENCE_KIND.get(name, name)),
             }
             for name, seconds in stages.items()
             if number(seconds) and seconds > 0
@@ -87,7 +93,6 @@ class Bottleneck:
             )
         evidence.sort(key=lambda row: (-row["seconds"], row["kind"]))
         estimates = []
-        data = indexed(dataset)
         async_mode = bool(
             data.events("group")
             or data.events("rollout_state")
@@ -239,11 +244,14 @@ _EVIDENCE_KIND = {
 }
 _WAITS = ("wait_rollout", "sync_drain", "sync_pause")
 _OVERHEADS = ("update_weights", "blocked_validation", "sync_pause")
+_FULLY_ASYNC_DRAIN_HINT = (
+    "learner waits for in-flight groups before syncing: consider partial rollout"
+)
 _HINTS = {
     "rollout_starved": "learner waits for groups: more rollout capacity or a "
     "larger staleness budget",
-    "sync_drain": "learner waits for in-flight groups before syncing: consider "
-    "partial rollout",
+    "sync_drain": "learner waits for in-flight groups before syncing: fully "
+    "async mode with partial rollout avoids this wait",
     "sync_pause": "learner waits for the engine to pause before syncing",
     "staleness_budget": "rollout blocked by the staleness budget: the learner "
     "is the limit",
