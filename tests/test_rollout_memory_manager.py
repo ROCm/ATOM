@@ -220,6 +220,7 @@ def test_wake_rebinds_a_new_routed_experts_capture(monkeypatch):
     runner._return_routed_experts = True
     runner._routed_experts_geo = (2, 2)
     runner._routed_experts_capturer = None
+    runner.req_graph = None
     runner._get_models_with_kv = lambda: [runner.model]
     allocated = []
 
