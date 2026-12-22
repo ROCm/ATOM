@@ -50,7 +50,8 @@ def _inputs(num_rows, seed):
 
 def _work(num_rows, tp_size, custom_all_gather=False):
     """A rank's race work for ``num_rows`` rows, each row's race rows at
-    ``row * STEPS`` (row 1 with none: it writes q but no race rows)."""
+    ``row * STEPS`` (row 1 with none: it drafts, but writes no q or race
+    rows)."""
     row_base = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
     if num_rows > 1:
         row_base[1] = -1
@@ -231,10 +232,12 @@ def test_race_records_take_the_gather_the_work_names(custom):
     assert seen == [custom] * STEPS
 
 
-def test_a_row_without_race_rows_writes_its_q_row_but_no_race_rows():
-    """A row staged no race rows (-1) still drafts and stores its one-entry
-    q row; it writes nothing into the race store, which only rows with race
-    rows do."""
+def test_a_row_without_race_rows_drafts_but_writes_no_q_or_race_rows():
+    """A row staged no race rows (-1) still drafts the ids it would with
+    them, but writes neither its q row nor the race store: ``l`` at its draft
+    was never stored, and its verify reads no q (`DraftQStaging` gives a
+    raced request without a race slot the -1 q base). The rows with race
+    rows store theirs as they would with every row staged."""
     num_rows = 3
     base, w1, w2, anchor, temps = _inputs(num_rows, 5)
     temps = torch.ones(num_rows)
@@ -248,21 +251,24 @@ def test_a_row_without_race_rows_writes_its_q_row_but_no_race_rows():
         def all_gather(self, x, dim=0, use_custom=False):
             return x.clone()
 
-    ids_skip, _, probs, _, stats, logits = _block(
+    ids_skip, q_ids, probs, meta, stats, logits = _block(
         base, w1, w2, anchor, temps, [7], 0, 1, work, _One()
     )[0]
     skipped = slice(STEPS, 2 * STEPS)  # row 1's rows (its race base is -1)
     assert (logits[skipped] == 123.0).all() and (stats[skipped] == 123.0).all()
-    for row in (0, 2):
-        rows = slice(row * STEPS, (row + 1) * STEPS)
-        assert not (logits[rows] == 123.0).any()
-    assert (probs[:, 0] > 0).all(), "every row stores its q(x)"
-    # the same block with every row's race rows staged: the ids and q(x) a
-    # row stores do not depend on whether it has race rows
+    unwritten = [t.cpu() for t in SparseQStore.allocate(num_rows * STEPS, 1, DEV)]
+    for got, fresh in zip((q_ids, probs, meta), unwritten):
+        assert torch.equal(got[skipped], fresh[skipped]), "no q row written"
+    # the same block with every row's race rows staged: every row drafts the
+    # same ids, and the rows with race rows store the same q rows
     all_rows = (torch.arange(num_rows, dtype=torch.int32) * STEPS).to(DEV)
     full = race_work(STEPS, num_rows, num_rows * STEPS, VOCAB, all_rows, DEV)
-    ids_full, _, probs_full, _, _, _ = _block(
+    ids_full, _, probs_full, _, _, logits_full = _block(
         base, w1, w2, anchor, temps, [7], 0, 1, full, _One()
     )[0]
     assert torch.equal(ids_skip, ids_full)
-    assert torch.equal(probs, probs_full), "q(x) of a row with no race row"
+    assert (probs_full[:, 0] > 0).all()
+    for row in (0, 2):
+        rows = slice(row * STEPS, (row + 1) * STEPS)
+        assert torch.equal(logits[rows], logits_full[rows])
+        assert torch.equal(probs[rows], probs_full[rows])
