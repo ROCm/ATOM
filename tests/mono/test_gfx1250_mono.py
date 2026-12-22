@@ -2142,11 +2142,21 @@ def poll_watch():
     )
 
 
-def _guard(poll_watch, num_slots=4):
+def _guard(poll_watch, num_slots=4, tp_size=4):
     slots = [
         (torch.zeros(16, dtype=torch.int32), _SlotEvent()) for _ in range(num_slots)
     ]
-    return poll_watch.OutputGuard(2, slots)
+    return poll_watch.OutputGuard(2, tp_size, slots)
+
+
+@pytest.mark.parametrize("tp_size", [4, 8])
+def test_the_timeout_names_the_site_of_every_tp_rank(poll_watch, tp_size):
+    guard = _guard(poll_watch, tp_size=tp_size)
+    words = _stop_words(3, rank=tp_size - 1, site=9)
+    words[4] = 2  # rank 0 stopped at site 1
+    guard.start(words)
+    with pytest.raises(poll_watch.StepTimeout, match=f"0: 1, {tp_size - 1}: 9" + r"\}"):
+        guard.handed_out(deferred=False)
 
 
 @pytest.mark.parametrize("next_served", [False, True])

@@ -25,10 +25,10 @@ class OutputGuard:
     a step's ids pass ``handed_out`` before they leave, and a timed-out step's never do. Readings go through a ring of
     pinned slots (``slots``), a full ring settles its oldest first."""
 
-    def __init__(self, rank: int, slots) -> None:
-        """``slots``: ``(buf, event)`` pairs, ``buf`` a pinned int32 [16] (the STOP area: [0] the STOP word, [4 + rank]
+    def __init__(self, rank: int, tp_size: int, slots) -> None:
+        """``tp_size``: the TP ranks, one site word each in the STOP area. ``slots``: ``(buf, event)`` pairs, ``buf`` a pinned int32 [16] (the STOP area: [0] the STOP word, [4 + rank]
         the site + 1 that rank stopped at), ``event`` a CUDA event."""
-        self.rank, self.handouts = rank, 0
+        self.rank, self.tp_size, self.handouts = rank, tp_size, 0
         self.free = deque(slots)
         self.pending = deque()  # (hand-out index, buf, event), oldest first
 
@@ -48,7 +48,7 @@ class OutputGuard:
         self.free.append((buf, event))
         stop = words[0]
         if stop != 0:
-            sites = {r: w - 1 for r, w in enumerate(words[4:8]) if w}
+            sites = {r: w - 1 for r, w in enumerate(words[4 : 4 + self.tp_size]) if w}
             raise StepTimeout(
                 f"V4.1 single-launch step: a device poll timed out (STOP generation {stop & 0x7FFFFFFF:#x}, rank "
                 f"{self.rank}, stopped sites by rank {sites}): the step computed on stale peer data, its token ids "

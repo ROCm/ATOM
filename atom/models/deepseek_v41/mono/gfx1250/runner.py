@@ -417,6 +417,7 @@ class SingleStepRunner(StepInputs):
         # (``settle_outputs``): a step that timed out hands no token out
         self._guard = OutputGuard(
             self.rank,
+            TP,
             [
                 (
                     torch.zeros(16, dtype=torch.int32, pin_memory=True),
