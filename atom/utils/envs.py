@@ -752,7 +752,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # At a request's teardown keep at most this many state images on its prompt
     # chain in each tier (HBM, CPU state tier), the deepest ones; older ones
     # are demoted (HBM) or retired by the next stores that land (CPU tier).
-    # 0 (default) keeps every image.
+    # Paged state checkpoints only. 0 (default) keeps every image.
     "ATOM_STATE_CHECKPOINTS_PER_PATH": lambda: _nonnegative_int_env(
         "ATOM_STATE_CHECKPOINTS_PER_PATH", 0
     ),

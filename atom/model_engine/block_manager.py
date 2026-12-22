@@ -3,7 +3,7 @@
 
 import array
 import logging
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from itertools import islice
@@ -240,6 +240,7 @@ class BlockManager:
     # without `__init__` (tests) runs the uncapped paths.
     publishes_prompt_only: bool = False
     state_images_per_path: int = 0
+    path_images_demoted_hbm: int = 0
 
     def __init__(
         self,
@@ -645,19 +646,18 @@ class BlockManager:
         # teardown instead of competing with prompt KV in the LRU.
         self.publishes_prompt_only: bool = envs.ATOM_PREFIX_CACHE_PROMPT_ONLY
         # ATOM_STATE_CHECKPOINTS_PER_PATH=N (>0): at teardown, keep the N
-        # deepest state images on the request's prompt chain in each tier;
-        # older ones are demoted (HBM: evicted before any cached block; CPU
-        # tier: retired by the next stores that land, index and codec together).
+        # deepest paged state images on the request's prompt chain in each
+        # tier; older ones are demoted (HBM: evicted before any cached block;
+        # CPU tier: queued on the index, each retired by a later landing store).
         self.state_images_per_path: int = envs.ATOM_STATE_CHECKPOINTS_PER_PATH
-        # CPU-tier images past the cap, retired one per landing store
-        # (`_next_tier_retirement`); `_tier_retire_seen` keeps one image from
-        # being queued twice.
-        self._tier_retire_queue: deque[int] = deque(maxlen=8192)
-        self._tier_retire_seen: OrderedDict[int, None] = OrderedDict()
+        if self.state_images_per_path > 0 and self.paged_state_checkpoints is None:
+            logger.warning(
+                "ATOM_STATE_CHECKPOINTS_PER_PATH=%d has no effect: this model "
+                "keeps no paged state checkpoints.",
+                self.state_images_per_path,
+            )
+            self.state_images_per_path = 0
         self.path_images_demoted_hbm = 0
-        self.path_images_queued_tier = 0
-        self.path_images_retired_tier = 0
-        self._path_cap_log_at = monotonic() + 60.0
         if self.publishes_prompt_only or self.state_images_per_path > 0:
             logger.info(
                 "prefix cache: prompt-only publish %s, state images per path %d",
@@ -725,6 +725,9 @@ class BlockManager:
                 continue
             for k, v in fates_fn().items():
                 totals[k] = totals.get(k, 0) + v
+        if self.path_images_demoted_hbm:
+            # HBM images the per-path cap demoted (`_cap_path_images`).
+            totals["path_cap_demoted"] = self.path_images_demoted_hbm
         return totals
 
     def _note_index_change(self, h: int) -> None:
@@ -2664,15 +2667,11 @@ class BlockManager:
                     or index.is_loading(retire)
                 ):
                     retire = -1
-            if (
-                retire < 0
-                and self.state_images_per_path > 0
-                and index.retires_superseded
-            ):
+            if retire < 0 and self.state_images_per_path > 0:
                 # The per-path cap's queue (`_cap_path_images`): what the
                 # parent chain above found nothing for, which is every store
                 # filed midstep (it carries no parent).
-                retire = self._next_tier_retirement(int(op.prefix_hash))
+                retire = index.next_retirement(int(op.prefix_hash))
             if retire != parent:
                 op = replace(op, supersedes=retire)
             handed.append((op, units))
@@ -4336,7 +4335,8 @@ class BlockManager:
         Per tier: HBM images (READY or still being copied, which this request
         just filed) and CPU-tier images (indexed, or this request's own that
         are still on their way) are counted separately, each against the cap.
-        A CPU-tier image past the cap is queued and retired by the next store
+        A CPU-tier image past the cap is queued on the index
+        (`StateOffloadIndex.queue_retirement`) and retired by a later store
         that lands (`take_state_stores` sets it as that store's `supersedes`,
         `settle_state_store` demotes it in the index and the codec together).
         """
@@ -4362,47 +4362,8 @@ class BlockManager:
             if in_tier or h in own:
                 if kept_tier < cap:
                     kept_tier += 1
-                elif (
-                    in_tier
-                    and index.retires_superseded
-                    and h not in self._tier_retire_seen
-                    and not index.is_shared(h)
-                ):
-                    self._tier_retire_seen[h] = None
-                    if len(self._tier_retire_seen) > 16384:
-                        self._tier_retire_seen.popitem(last=False)
-                    self._tier_retire_queue.append(h)
-                    self.path_images_queued_tier += 1
-        now = monotonic()
-        if now >= self._path_cap_log_at:
-            self._path_cap_log_at = now + 60.0
-            logger.info(
-                "state images per path %d: hbm_demoted=%d tier_queued=%d "
-                "tier_retired=%d tier_queue=%d",
-                cap,
-                self.path_images_demoted_hbm,
-                self.path_images_queued_tier,
-                self.path_images_retired_tier,
-                len(self._tier_retire_queue),
-            )
-
-    def _next_tier_retirement(self, prefix_hash: int) -> int:
-        """The oldest queued CPU-tier image still worth retiring, or -1."""
-        index = self.state_offload
-        queue = self._tier_retire_queue
-        while queue:
-            h = queue.popleft()
-            # A later image under the same hash may be queued again.
-            self._tier_retire_seen.pop(h, None)
-            if (
-                h != prefix_hash
-                and h in index.hashes
-                and not index.is_shared(h)
-                and not index.is_loading(h)
-            ):
-                self.path_images_retired_tier += 1
-                return h
-        return -1
+                elif in_tier:
+                    index.queue_retirement(h)
 
     def _release_live_or_transfer_slots(self, slots) -> None:
         """Hand back live slots to the pool, transfer slots to their own list."""

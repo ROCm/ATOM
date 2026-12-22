@@ -4,7 +4,6 @@
 """Prompt-only prefix publishing (ATOM_PREFIX_CACHE_PROMPT_ONLY) and the
 per-path state image cap (ATOM_STATE_CHECKPOINTS_PER_PATH)."""
 
-from collections import OrderedDict, deque
 from types import SimpleNamespace
 
 from conftest import MockConfig
@@ -70,6 +69,20 @@ class TestPromptOnlyPublish:
         # can_allocate never hands back the last block: 3 blocks, a hit of 2.
         assert bm.can_allocate(seq_factory(prompt + [7])) == 3
 
+    def test_a_preempted_request_republishes_only_its_prompt(
+        self, monkeypatch, seq_factory
+    ):
+        bm = _bm(monkeypatch, prompt_only=True)
+        prompt, generated = list(range(8)), list(range(100, 112))
+        seq = seq_factory(prompt)
+        _run_turn(bm, seq, generated)
+        bm.deallocate(seq)
+        # Re-prefill the prompt and the output in one forward, as after a
+        # preemption: the forward runs past the prompt's last full block.
+        bm.allocate(seq, bm.can_allocate(seq))
+        bm.hash_blocks(seq, seq.num_tokens - seq.num_cached_tokens)
+        assert bm.can_allocate(seq_factory(prompt + generated)) == 2
+
 
 class _Store:
     """The HBM store's surface `_cap_path_images` reads."""
@@ -97,12 +110,6 @@ def _capped_manager(cap, chain, store, index):
     )
     bm.state_offload = index
     bm.full_prompt_chain = lambda seq: list(chain)
-    bm._tier_retire_queue = deque(maxlen=8192)
-    bm._tier_retire_seen = OrderedDict()
-    bm.path_images_demoted_hbm = 0
-    bm.path_images_queued_tier = 0
-    bm.path_images_retired_tier = 0
-    bm._path_cap_log_at = float("inf")
     return bm
 
 
@@ -134,14 +141,14 @@ class TestStateImagesPerPath:
         index = _capped_index((1, 2, 3, 4))
         bm = _capped_manager(2, (1, 2, 3, 4), _Store(held=()), index)
         bm._cap_path_images(_SEQ, ())
-        assert list(bm._tier_retire_queue) == [2, 1]
+        assert list(index._retire_queue) == [2, 1]
         handed = [StateStoreOperationId(h, 1) for h in (50, 51, 52)]
         bm.paged_state_checkpoints.take_offload_stores = lambda max_inflight: [
             (op, ()) for op in handed
         ]
         out = [op.supersedes for op, _ in bm.take_state_stores(4)]
         assert out == [2, 1, -1]
-        assert bm.path_images_retired_tier == 2
+        assert index.path_cap_retired == 2
 
     def test_own_images_in_flight_count_against_the_cap(self):
         # 4 is this request's own store, not yet indexed: it is kept, so 3 is
@@ -149,7 +156,7 @@ class TestStateImagesPerPath:
         index = _capped_index((1, 2, 3))
         bm = _capped_manager(2, (1, 2, 3, 4), _Store(held=()), index)
         bm._cap_path_images(_SEQ, (4,))
-        assert list(bm._tier_retire_queue) == [2, 1]
+        assert list(index._retire_queue) == [2, 1]
 
     def test_a_shared_or_loading_tier_image_is_not_retired(self):
         index = _capped_index((1, 2, 3))
@@ -158,7 +165,7 @@ class TestStateImagesPerPath:
             index.complete_load(req)
         bm = _capped_manager(1, (1, 2, 3), _Store(held=()), index)
         bm._cap_path_images(_SEQ, ())
-        assert list(bm._tier_retire_queue) == [2]
+        assert list(index._retire_queue) == [2]
         assert index.request_load("c", 2)  # loading by the time a store lands
         bm.paged_state_checkpoints.take_offload_stores = lambda max_inflight: [
             (StateStoreOperationId(50, 1), ())
@@ -171,7 +178,7 @@ class TestStateImagesPerPath:
         bm = _capped_manager(1, (1, 2), _Store(held=()), index)
         bm._cap_path_images(_SEQ, ())
         bm._cap_path_images(_SEQ, ())
-        assert list(bm._tier_retire_queue) == [1]
+        assert list(index._retire_queue) == [1]
 
     def test_an_uncapped_tier_is_left_alone(self):
         index = StateOffloadIndex()  # the Mooncake Store's: retires nothing
@@ -179,7 +186,20 @@ class TestStateImagesPerPath:
             index.note_stored(h)
         bm = _capped_manager(1, (1, 2, 3), _Store(held=()), index)
         bm._cap_path_images(_SEQ, ())
-        assert not bm._tier_retire_queue
+        assert not index._retire_queue
+
+    def test_a_store_never_retires_its_own_image(self):
+        index = _capped_index((1, 2))
+        assert not index.queue_retirement(9)  # not in the tier
+        assert index.queue_retirement(1) and index.queue_retirement(2)
+        assert index.next_retirement(1) == 2
+        assert index.next_retirement(3) == -1
+
+    def test_without_paged_checkpoints_the_cap_is_off(self, monkeypatch):
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINTS_PER_PATH", "2")
+        bm = BlockManager(MockConfig(enable_prefix_caching=True))
+        assert bm.paged_state_checkpoints is None
+        assert bm.state_images_per_path == 0
 
     def test_off_by_default(self, monkeypatch):
         monkeypatch.delenv("ATOM_STATE_CHECKPOINTS_PER_PATH", raising=False)
