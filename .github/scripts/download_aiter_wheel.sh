@@ -6,9 +6,8 @@
 # De-inlined from atom-test.yaml / atomesh-accuracy-validation.yaml (identical
 # blocks). Inputs via env: ATOM_PYTHON_TAG (required), GITHUB_TOKEN (required);
 # S3_MAIN_MANIFEST_URL / API_URL / AITER_TEST_WORKFLOW_ID are overridable.
-# AITER_ROCM (e.g. 10.3) selects the manifest's wheel for that ROCm line;
-# unset, it follows the com.amd.rocm.version label of ATOM_BASE_IMAGE (or
-# ATOM_BASE_NIGHTLY_IMAGE), and ROCm 7 keeps the default build.
+# AITER_ROCM (e.g. 10.3) picks the manifest's wheel for that ROCm line; unset,
+# it follows the base image's com.amd.rocm.version label (7.x: default wheel).
 # Output: ${AITER_WHEEL_OUTPUT_DIR:-aiter-whl}/amd_aiter*.whl.
 set -euo pipefail
 : "${ATOM_PYTHON_TAG:?ATOM_PYTHON_TAG must be set}"
@@ -23,7 +22,7 @@ AITER_WHEEL_OUTPUT_DIR="${AITER_WHEEL_OUTPUT_DIR:-aiter-whl}"
 AITER_ROCM="${AITER_ROCM:-}"
 BASE_IMAGE="${ATOM_BASE_IMAGE:-${ATOM_BASE_NIGHTLY_IMAGE:-}}"
 if [ "$AITER_WHEEL_DOWNLOAD_MODE" = resolve ] && [ -z "$AITER_ROCM" ] && [ -n "$BASE_IMAGE" ]; then
-  # An image without the label predates it, so it is a ROCm 7 image.
+  # An unlabeled image predates the label, so it is ROCm 7.
   if ! base_rocm=$(timeout 120 docker buildx imagetools inspect "$BASE_IMAGE" \
     --format '{{with .Image.Config.Labels}}{{index . "com.amd.rocm.version"}}{{end}}'); then
     echo "ERROR: cannot read the ROCm label of ${BASE_IMAGE}; set AITER_ROCM to choose the wheel" >&2
@@ -32,7 +31,7 @@ if [ "$AITER_WHEEL_DOWNLOAD_MODE" = resolve ] && [ -z "$AITER_ROCM" ] && [ -n "$
   echo "Base image ${BASE_IMAGE}: ROCm ${base_rocm:-unlabeled}"
   case "$base_rocm" in
     ""|7.*) ;;
-    *) AITER_ROCM=$(echo "$base_rocm" | cut -d. -f1-2) ;;
+    *) AITER_ROCM=${base_rocm%.*} ;;
   esac
 fi
 AITER_WHEEL_DOWNLOAD_MAX_ATTEMPTS="${AITER_WHEEL_DOWNLOAD_MAX_ATTEMPTS:-3}"
@@ -184,7 +183,7 @@ download_from_s3_manifest() {
     return 1
   fi
 
-  # The GitHub artifacts are ROCm 7.2 builds; they say nothing of another line's.
+  # The GitHub artifacts are ROCm 7.2 builds.
   if [ -n "$AITER_ROCM" ]; then
     :
   elif find_latest_artifact; then
