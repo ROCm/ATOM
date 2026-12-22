@@ -188,12 +188,16 @@ class DraftQStaging:
         draft and samples the target alone); one the top-n draft drew, or with
         no q row, gets no race row."""
         race = self._race
-        race.slots.verify_bases(req_ids, race.verify_row_base)
-        q_base = self._verify[:bs]
         race_base = race.verify_row_base[:bs]
+        q_base = self._verify[:bs]
         has_q = q_base >= 0
         raced = np.zeros(bs, dtype=bool)
         raced[has_q] = self._q_slot_raced[q_base[has_q] // self.slots.rows_per_slot]
+        if not raced.any():
+            # every draft of the verify is top-n: no race slot to look up
+            race_base[:] = -1
+            return
+        race.slots.verify_bases(req_ids, race.verify_row_base)
         q_base[raced & (race_base < 0)] = -1
         race_base[~raced] = -1
         self._verify_races = bool((race_base >= 0).any())
@@ -201,8 +205,9 @@ class DraftQStaging:
     def _claim_race_rows(self, req_ids, bs: int, skip, running_bs) -> None:
         """The race destinations of a drafting step: where its block races,
         every request that claimed a q slot claims a race slot too; else none
-        does, and the requests give theirs back. Each claimed q slot records
-        which draft wrote it."""
+        does. Each claimed q slot records which draft wrote it. A block past
+        the race's bound touches no race slot: one its requests still hold
+        is read by no verify (their q slots say top-n) and expires like any."""
         race = self._race
         block_races = (bs if running_bs is None else running_bs) <= race.max_rows
         q_base = self._dest[:bs]
@@ -213,7 +218,6 @@ class DraftQStaging:
             race.slots.claim_bases(req_ids, race.row_base, skip)
         else:
             race.row_base[:bs] = -1
-            race.slots.release(req_ids)
         race.row_base[bs:hi] = -1
 
     @property

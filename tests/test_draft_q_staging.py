@@ -331,20 +331,37 @@ def test_a_raced_block_gives_its_sampled_requests_race_rows_and_a_verify_reads_t
 
 def test_a_block_past_the_races_rows_drafts_top_n_and_its_verify_reads_no_race_rows():
     """The step's draft block runs ``running_bs`` rows: past the race's rows
-    it drafts top-n, its requests hold no race rows (those they held are
-    given back) and their next verify reads their q rows alone and does not
-    race."""
+    it drafts top-n, its requests get no race rows, and their next verify
+    reads their q rows alone, looks no race slot up and does not race."""
     st, a = race_staging()
     race_stage(st, batch(["a"]))
     assert "a" in st._race.slots
     race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
     assert a.race_row_base[0] == -1
-    assert "a" not in st._race.slots
     q_rows = a.q_row_base[0]
+
+    def no_lookup(*args):
+        raise AssertionError("a verify of top-n drafts looked a race slot up")
+
+    st._race.slots.verify_bases = no_lookup
     race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
     assert a.verify_q_row_base[0] == q_rows
     assert a.verify_race_row_base[0] == -1
     assert not st.verify_races
+
+
+def test_a_request_raced_again_after_a_top_n_block_keeps_its_race_slot():
+    """A block past the race's rows gives no race slot back: a request that
+    races again drafts into the one it held."""
+    st, a = race_staging()
+    race_stage(st, batch(["a"]))
+    raced = a.race_row_base[0]
+    race_stage(st, batch(["a"]), running_bs=RACE_ROWS + 1)
+    race_stage(st, batch(["a"]))
+    assert a.race_row_base[0] == raced
+    assert a.verify_race_row_base[0] == -1, "its last draft was top-n"
+    race_stage(st, batch(["a"]))
+    assert a.verify_race_row_base[0] == raced and st.verify_races
 
 
 def test_a_raced_request_whose_race_slot_expired_is_verified_with_no_q():

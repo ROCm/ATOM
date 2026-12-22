@@ -94,15 +94,6 @@ class DraftQSlots:
             for i, slot in zip(keep, claimed):
                 out[i] = slot * q_rows
 
-    def release(self, req_ids) -> None:
-        """Free the slots of those of ``req_ids`` that own one: their next
-        verify gets -1, as an expired entry's would."""
-        slots = self._slot_of
-        for req_id in req_ids:
-            slot = slots.pop(req_id, None)
-            if slot is not None:
-                self._free.append(slot)
-
     def _claim(self) -> int:
         if self._free:
             return self._free.pop()
