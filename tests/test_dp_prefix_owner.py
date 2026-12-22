@@ -24,6 +24,7 @@ import pytest
 
 from atom.config import KVEventsConfig
 from atom.kv_transfer.disaggregation.factory import OffloadTierProfile
+from atom.kv_transfer.offload.tier import PrefixResume
 from atom.model_engine.dp_routing.policies import SessionPolicy
 from atom.model_engine.dp_routing.prefix_owner import (
     PrefixOwnerSessionPolicy,
@@ -463,8 +464,6 @@ def test_confirmed_hits_require_every_ancestor():
 def _resume(interval, needs=True):
     """An engine's `PrefixResume`: a state resumed only from a checkpoint
     (Kimi-K3's KDA), the hash blocks here, anchors on a 256-token grid."""
-    from atom.kv_transfer.offload.tier import PrefixResume
-
     return PrefixResume(needs, interval, 0, HBS, 256, HBS, 0, False)
 
 
@@ -516,27 +515,31 @@ def test_a_session_follows_a_prefix_only_for_what_its_state_resumes(
         assert _counters(mgr) == {**NOTHING, "refused_threshold": 1}
 
 
+@pytest.mark.parametrize("store", [True, False])
 @pytest.mark.parametrize(
     "resume,charged",
     [
-        # 8192 held, the tier adds nothing past it.
         (_resume(0, needs=False), 8448 - 8192),
-        # Checkpointing off: neither the held prefix nor a load resumes.
+        # A replayed state: the held prefix less the replay.
+        (PrefixResume(False, 0, 0, HBS, 256, HBS, 128, False), 8448 - 8064),
+        # Checkpointing off: the held prefix resumes nothing.
         (_resume(0), 8448),
-        # On: the held prefix's anchor (7936); the load reaches no further.
+        # On: the held prefix's anchor, 8192 - 128 floored to 256.
         (_resume(8192), 8448 - 7936),
     ],
 )
 def test_a_moved_session_is_credited_what_a_resume_restores_of_its_new_ranks_prefix(
-    monkeypatch, resume, charged
+    monkeypatch, store, resume, charged
 ):
-    """A session spilled onto a rank that holds 8192 tokens of its prompt is
-    credited that prefix, and the Store load past it, only as far as a resume
-    restores them; READY arrives after the policy is built."""
-    mgr = _mgr(monkeypatch, owner_tokens=0)
+    """A session whose 256-token history is under the Store's floor spills onto
+    a rank that holds 8192 tokens of its prompt, over the Store or a copied
+    pool (umbp_pool, no tier): it is credited that prefix only as far as a
+    resume restores it; READY arrives after the policy is built."""
+    mgr = _mgr(monkeypatch)
     mgr._session_migrate_margin = 0.1
-    mgr._move_tier = _STORE
-    first = _Seq(1, 8192, session="s")
+    if store:
+        mgr._move_tier = _STORE
+    first = _Seq(1, 256, session="s")
     assert _route(mgr, first, explicit_rank=0) == 0
     _finish(mgr, first)
     other = _Seq(2, 8192, session="other")

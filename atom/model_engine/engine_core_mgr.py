@@ -50,6 +50,7 @@ from atom.model_engine.dp_routing.policies import (
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
+    narrowed_move_tier,
     session_move_tier,
     tier_move_credit,
 )
@@ -507,7 +508,10 @@ class CoreManager:
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
         )
-        self._move_tier = session_move_tier(config, self._session_migrate_margin)
+        self._move_tier = session_move_tier(
+            config,
+            self._session_migrate_margin if self._dp_session_affinity_enabled else None,
+        )
         self._session_policy = session_policy(
             config,
             session_affinity=self._dp_session_affinity_enabled,
@@ -904,7 +908,7 @@ class CoreManager:
             prefix_owner=self._session_policy is not SessionPolicy,
         )
         if self._move_tier is not None:
-            self._move_tier = self._move_tier.with_prefix_resume(resume)
+            self._move_tier = narrowed_move_tier(self._move_tier, resume)
 
     def _resumable_local(self, tokens: int) -> int:
         """`PrefixCredit.resumable_local`, read per placement so a session

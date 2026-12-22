@@ -49,8 +49,9 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
 
     `counters`: the new sessions placed, how many of them followed a prefix
     (`follows`), how many a prefix on another rank did not move (`refused_
-    threshold`, `refused_guard`: either load guard above), and the prefix tokens the followers found
-    beyond what the lightest rank held (`gained_tokens`: an estimate of the
+    threshold`, `refused_guard`: either load guard above), and the prefix
+    tokens the followers found beyond what the lightest rank held
+    (`gained_tokens`: an estimate of the
     prefill saved, not completed cache hits). A follow is a new session to the
     manager like any other (`affinity_new_total`).
     """

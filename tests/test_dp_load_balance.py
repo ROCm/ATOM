@@ -1631,6 +1631,31 @@ def test_a_moved_session_is_credited_only_up_to_a_restorable_state(resume, queue
     assert mgr._seq_load[seq.id][2] == queued
 
 
+@pytest.mark.parametrize(
+    "resume,warns",
+    [
+        # Anchors on a 128 grid, rungs every 8064 tokens: neither on the
+        # Store's 256-token chunks, so no state image is ever stored there.
+        (_resume(8064, backoff=128, grid=128), True),
+        (_resume(8192), False),
+        # Rebuilt on the load: still credited up to the rebuild.
+        (_resume(8064, tail=128, backoff=128, grid=128), False),
+        # Nothing credited at all: `PrefixCredit.narrowed` says so instead.
+        (_resume(0), False),
+    ],
+)
+def test_session_moves_warn_at_startup_when_no_store_load_can_restore_the_state(
+    caplog, resume, warns
+):
+    mgr = _make_mgr(2, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    mgr._move_tier = _store_tier()
+    with caplog.at_level("WARNING", logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": resume})
+    lines = [r.getMessage() for r in caplog.records]
+    assert sum("Session moves" in line for line in lines) == int(warns)
+
+
 def test_a_replayed_store_hit_at_the_minimum_load_is_loaded_as_the_scheduler_does():
     """The scheduler weighs the 512-token hit against the 512 minimum before
     the replay (`_decide_load_after_alloc`), loads it, and prefills the 600

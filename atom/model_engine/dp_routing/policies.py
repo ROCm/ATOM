@@ -80,13 +80,13 @@ def chain_overlap_tokens(old: Any, new: Any) -> int | None:
 
 def session_move_tier(config: Any, margin: float | None) -> OffloadTierProfile | None:
     """The offload tier a moved session's history loads from, for a manager
-    whose sessions may move (`margin` set), or None to credit the whole matched
-    history. A pool copied between ranks (umbp_pool) is credited all of it, a
-    routing estimate: only blocks in the pool's shared part copy; an offload
-    Store that set the margin loads what its tier serves. A Store offers a
-    margin only for a role that loads, so its tier loads
+    whose sessions may move (`margin` set), or None to credit the matched
+    history as a rank's own prefix. A pool copied between ranks (umbp_pool) is
+    credited so, a routing estimate: only blocks in the pool's shared part
+    copy; an offload Store that set the margin loads what its tier serves. A
+    Store offers a margin only for a role that loads, so its tier loads
     (`mooncake_store.config.pool_sharing`). The manager narrows the profile by
-    the engines' READY (`OffloadTierProfile.with_prefix_resume`)."""
+    the engines' READY (`narrowed_move_tier`)."""
     if margin is None:
         return None
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -95,6 +95,28 @@ def session_move_tier(config: Any, margin: float | None) -> OffloadTierProfile |
     if not KVConnectorFactory.is_offload_backend(source):
         return None
     return KVConnectorFactory.offload_tier(config)
+
+
+def narrowed_move_tier(
+    tier: OffloadTierProfile, resume: PrefixResume
+) -> OffloadTierProfile:
+    """`tier` under the engines' `resume` (`with_prefix_resume`), saying at
+    startup when that leaves a moved session no Store load to be credited
+    while a rank's own prefix still is (with no prefix credited at all,
+    `PrefixCredit.narrowed` already says so)."""
+    narrowed = tier.with_prefix_resume(resume)
+    if (
+        tier.restores_state
+        and not narrowed.restores_state
+        and not narrowed.rebuild_tail_tokens
+        and narrowed.credits_local
+    ):
+        logger.warning(
+            "Session moves (mooncake_store.session_migrate_margin) credit no "
+            "Store load: the tier keeps state images on its chunk grid only, "
+            "and no checkpoint interval places one there"
+        )
+    return narrowed
 
 
 class SessionPolicy(LoadPolicy):
@@ -122,8 +144,9 @@ class SessionPolicy(LoadPolicy):
     `moved_credit(held, history, prompt)` is that credit where a tier loads
     the history past the rank's own `held` prefix (`tier_move_credit`, read
     per placement so the READY narrowing applies); None credits what a
-    resume restores of both, an estimate for a copied pool (umbp_pool),
-    whose blocks still in the old owner's private part are recomputed.
+    resume restores of the longer of the two, an estimate for a copied pool
+    (umbp_pool), whose blocks still in the old owner's private part are
+    recomputed.
     """
 
     stateful = True
@@ -188,14 +211,14 @@ class SessionPolicy(LoadPolicy):
 
     def _owner_credit(self, session: str, seq: Any) -> int:
         """The prefill a later turn on its owner skips (class docstring)."""
-        prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
+        prompt = seq.num_prompt_tokens
         return self.resumable_local(self._history(session, seq, prompt))
 
     def _moved_credit(self, session: str, seq: Any, rank: int) -> int:
         """The prefill a session moved to `rank` skips (class docstring)."""
-        prompt = int(getattr(seq, "num_prompt_tokens", 0) or 0)
+        prompt = seq.num_prompt_tokens
         history = self._history(session, seq, prompt)
-        held = self._local_prefix(seq, rank)
+        held =self._local_prefix(seq, rank)
         if self.moved_credit is None:
             return self.resumable_local(max(held, history))
         return self.moved_credit(held, history, prompt)
