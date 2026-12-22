@@ -38,7 +38,7 @@ def _gluon_prefill_target():
     from atom.model_ops.fla_ops.gdn_flydsl import backend
 
     if not (
-        envs.ATOM_QWEN4_EXP_GDN_PREFILL_GLUON
+        envs.ATOM_GDN_PREFILL_GLUON
         and backend("prefill") != "triton"
         and get_gfx_runtime() == "gfx950"
     ):
@@ -57,7 +57,7 @@ def _gluon_prefill_ok(q, k, v, ckpt, gdn_metadata):
     that publishes every chunk-boundary state, or whose interior checkpoint
     targets read that `h` instead of planned snapshots, keeps the Triton
     kernel."""
-    if getattr(gdn_metadata, "prefill_chunk_counts", None) is None:
+    if gdn_metadata.prefill_chunk_counts is None:
         return None
     gluon = _gluon_prefill_target()
     if gluon is None or gdn_metadata.keep_intermediate_states:

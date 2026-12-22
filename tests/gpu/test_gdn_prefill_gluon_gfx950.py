@@ -238,7 +238,7 @@ def test_dispatch_gate(monkeypatch):
         return attention_gdn._gluon_prefill_ok(q, k, v, ckpt, md)
 
     attention_gdn._gluon_prefill_target.cache_clear()
-    monkeypatch.setenv("ATOM_QWEN4_EXP_GDN_PREFILL_GLUON", "1")
+    monkeypatch.setenv("ATOM_GDN_PREFILL_GLUON", "1")
     try:
         assert ok()
         assert not ok(counts=None)  # not planned by Qwen4Exp's builder
@@ -246,9 +246,6 @@ def test_dispatch_gate(monkeypatch):
         assert ok(ckpt={"interior_host": [False]})  # end targets only
         assert not ok(ckpt={"interior_host": [True]})  # reads the narrowed h
         assert ok(ckpt={"interior_host": [True], "snap_idx": None})
-        # Metadata built elsewhere (no `prefill_chunk_counts` field at all).
-        bare = types.SimpleNamespace(keep_intermediate_states=False)
-        assert attention_gdn._gluon_prefill_ok(q, k, v, None, bare) is None
         assert not attention_gdn._gluon_prefill_ok(
             q.float(),
             k.float(),
@@ -258,7 +255,7 @@ def test_dispatch_gate(monkeypatch):
                 prefill_chunk_counts=[2], keep_intermediate_states=False
             ),
         )
-        monkeypatch.setenv("ATOM_QWEN4_EXP_GDN_PREFILL_GLUON", "0")
+        monkeypatch.setenv("ATOM_GDN_PREFILL_GLUON", "0")
         attention_gdn._gluon_prefill_target.cache_clear()
         assert not ok()
     finally:

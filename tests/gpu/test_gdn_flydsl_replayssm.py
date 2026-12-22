@@ -110,6 +110,7 @@ def _finish_prefill(monkeypatch, *, replayssm, enabled):
         gdn_metadata=SimpleNamespace(
             non_spec_query_start_loc=cu,
             flydsl_prefill_metadata=None,
+            prefill_chunk_counts=None,
             ssm_checkpoints=None,
         )
     )
@@ -122,6 +123,8 @@ def _finish_prefill(monkeypatch, *, replayssm, enabled):
     builder.finish_prefill(batch, attn_metadata, 2, 8)
     assert attn_metadata.qsa_metadata == "qsa"
     assert attn_metadata.ple_metadata == "ple"
+    # The Gluon GDN prefill's plan: 64-token chunks per sequence, on the host.
+    assert attn_metadata.gdn_metadata.prefill_chunk_counts == [1, 1]
     return builds, attn_metadata.gdn_metadata.flydsl_prefill_metadata, cu
 
 
@@ -240,6 +243,7 @@ def _replayssm_prefill(monkeypatch, *, flydsl, keep, checkpoint):
         ssm_conv_state_len=3,
         keep_intermediate_states=keep,
         flydsl_prefill_metadata=schedule,
+        prefill_chunk_counts=None,
     )
     context = SimpleNamespace(
         attn_metadata=SimpleNamespace(gdn_metadata=metadata),
