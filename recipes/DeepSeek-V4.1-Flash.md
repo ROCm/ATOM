@@ -373,8 +373,9 @@ DSpark proposer of a served step
 - **Host memory.** On a ROCm runtime older than 10.3, start ATOM with
   `HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0`: without them,
   migrations of paged host memory evicted the GPU queues on gfx1250 (stalls,
-  and hangs of the persistent kernel). ATOM sets neither, and ROCm 10.3 must
-  run without them (see `HSA_USERPTR_FOR_PAGED_MEM` in
+  and hangs of the persistent kernel). ATOM sets neither. Leave them
+  unset on ROCm 10.3, whose ROCr loads no code object with the first at `0`
+  (seen on MI355X, see
   [environment_variables.md](../docs/environment_variables.md)).
 - **Steps it does not serve** take the production path; it says why once per
   kind in the log (`not served (...)`). These are:
