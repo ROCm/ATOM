@@ -244,8 +244,12 @@ def _duplicated_atom_classes():
         if not (name == "atom" or name.startswith("atom.")):
             continue
         for attr, value in list(vars(module).items()):
+            # Check the actual type before reading class attributes. An
+            # instance can run user code when asked for __class__ or __module__.
+            if not issubclass(type(value), type):
+                continue
             origin = getattr(value, "__module__", None)
-            if not isinstance(value, type) or not isinstance(origin, str):
+            if not isinstance(origin, str):
                 continue
             if not (origin == "atom" or origin.startswith("atom.")):
                 continue
