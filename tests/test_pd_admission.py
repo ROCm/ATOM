@@ -1299,13 +1299,16 @@ def test_a_remote_request_left_to_prefill_locally_waits(build, monkeypatch):
     assert seq.id in batch.req_ids
 
 
+@pytest.mark.parametrize("parked_ahead", [False, True])
 def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
-    build, monkeypatch, seq_factory
+    build, monkeypatch, seq_factory, parked_ahead
 ):
     """Held by the delayer, a P/D decode walks past local prefills to reach
-    receives, but each one spends a bypass credit: a tick looks at most
-    `_prefix_bypass_limit` of them deep and leaves their order alone. A receive
-    behind more of them is admitted on a tick the delayer allows."""
+    receives, but each one spends a bypass credit, once: a tick looks at most
+    `_prefix_bypass_limit` of them deep and leaves their order alone, also
+    behind a receive parked on a shared-prefix fetch (whose wait makes the
+    loop head charge them). A receive behind more of them is admitted on a
+    tick the delayer allows."""
     sched, request = build(
         options={"enabled": False}, max_num_seqs=64, max_num_batched_tokens=4096
     )
@@ -1313,9 +1316,18 @@ def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
     sched.set_prefill_delayer(delayer)
     bound = sched._prefix_bypass_limit()
     assert bound == 16
+    parked = [request()] if parked_ahead else []
     locals_ = [seq_factory(list(range(4))) for _ in range(bound + 4)]
     remote = request()
-    sched.extend([*locals_, remote])
+    queue = [*parked, *locals_, remote]
+    sched.extend(queue)
+    pending = {seq.id for seq in parked}
+    shared_prefix_pending = sched.block_manager.shared_prefix_pending
+    monkeypatch.setattr(
+        sched.block_manager,
+        "shared_prefix_pending",
+        lambda seq: seq.id in pending or shared_prefix_pending(seq),
+    )
     looked_at = []
     is_remote_receive = sched._is_remote_receive
     monkeypatch.setattr(
@@ -1323,20 +1335,20 @@ def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
         "_is_remote_receive",
         lambda seq: looked_at.append(seq) or is_remote_receive(seq),
     )
+    # `bound` walked past; without a parked receive ahead, the next one is
+    # looked at and left in place, behind one the loop head stops first.
+    walked = locals_[: bound + (0 if parked_ahead else 1)]
 
-    batch, _ = sched.schedule()
-    # `bound` walked past, the next one looked at and left in place.
-    assert looked_at == locals_[: bound + 1]
-    assert batch.total_seqs_num_prefill == 0
-    assert list(sched.waiting) == [*locals_, remote]  # order kept
-    assert remote.status == SequenceStatus.WAITING
-    assert not remote.block_table
+    for _ in range(2):  # the next held tick looks no deeper
+        looked_at.clear()
+        batch, _ = sched.schedule()
+        assert [seq for seq in looked_at if seq in locals_] == walked
+        assert batch.total_seqs_num_prefill == 0
+        assert list(sched.waiting) == queue  # order kept
+        assert remote.status == SequenceStatus.WAITING
+        assert not remote.block_table
 
-    looked_at.clear()
-    sched.schedule()  # the next held tick looks no deeper
-    assert looked_at == locals_[: bound + 1]
-    assert list(sched.waiting) == [*locals_, remote]
-
+    pending.clear()  # the parked receive's prefix has landed
     delayer.allow = True
     batch, _ = sched.schedule()
     assert all(seq.id in batch.req_ids for seq in locals_)

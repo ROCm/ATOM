@@ -2207,8 +2207,10 @@ class Scheduler:
         return walk is not None and walk.walk_past(seq.id, time.monotonic())
 
     def _prefix_bypass_limit(self) -> int:
-        """How many heads whose tier lookup is in flight Phase 2 walks past; the
-        prefillable-work probe must reach as far as Phase 2 does."""
+        """How many heads Phase 2 walks past while one is parked: behind a
+        tier-lookup waiter or a walked-past blocked head, and, on a held P/D
+        decode tick, the local prefills it passes to reach receives. The
+        prefillable-work probes must reach as far as Phase 2 does."""
         return min(16, self.max_num_seqs)
 
     def _head_waits_on_tier_lookup(self, seq: Sequence) -> bool:
@@ -3274,9 +3276,9 @@ class Scheduler:
             # head spends the bypass budget -- except an early load in flight,
             # which is walked past for free (`_spends_bypass`, which the
             # probes charge by too).
-            if len(prefix_waiters) > early_waiting and self._spends_bypass(
-                self.waiting[0]
-            ):
+            parked = len(prefix_waiters) > early_waiting
+            charged_at_head = parked and self._spends_bypass(self.waiting[0])
+            if charged_at_head:
                 if prefix_bypass_left == 0:
                     break
                 prefix_bypass_left -= 1
@@ -3327,15 +3329,17 @@ class Scheduler:
 
             if receives_only and not self._is_remote_receive(seq):
                 # A local prefill: it keeps its place until the delayer allows.
-                # Walking past one spends a bypass credit, so a held tick looks
-                # at most `_prefix_bypass_limit` of them deep; a receive behind
-                # more waits for a tick the delayer allows.
-                if prefix_bypass_left == 0:
-                    self.waiting.appendleft(seq)
-                    break
-                prefix_bypass_left -= 1
+                # Walking past one spends a bypass credit, once (here unless
+                # the loop head already did), so a held tick looks at most
+                # `_prefix_bypass_limit` of them deep; a receive behind more
+                # waits for a tick the delayer allows.
+                if not charged_at_head:
+                    if prefix_bypass_left == 0:
+                        self.waiting.appendleft(seq)
+                        break
+                    prefix_bypass_left -= 1
                 prefix_waiters.append(seq)
-                early_waiting += 1  # charged here, not again at the loop head
+                early_waiting += 1  # never charged again at the loop head
                 continue
 
             if len(self.running) >= self.max_num_seqs:
