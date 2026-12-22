@@ -185,8 +185,11 @@ def test_memory_guard_skips_a_bucket_any_pcp_rank_cannot_fit(monkeypatch, model_
         free.fill_(5 << 30)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    from atom.model_engine.recapture import RunnerRecapture
+
     runner = SimpleNamespace(
         rank=0,
+        _recapture=RunnerRecapture(),
         config=SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_size=1),
             hf_config=SimpleNamespace(hidden_size=6144),

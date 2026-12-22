@@ -14,7 +14,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import LazyValue
 from torch import nn
 
-from atom.model_loader.loader import WeightsMapper, load_model_in_plugin_mode
+from atom.model_loader.loader import WeightsMapper
 from atom.plugin.sglang.runtime import (
     SGLangForwardBatchMetadata,
     SGLangPluginRuntime,
@@ -238,13 +238,27 @@ class KimiK25ForConditionalGeneration(_SglangKimiK25ForConditionalGeneration):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         del weights
+        from atom import extensions
+        from atom.plugin.prepare import load_and_install_model_in_plugin_mode
+
+        orig_lm = self.language_model._atom_lm
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            return load_model_in_plugin_mode(
-                model=self,
-                config=self.atom_config,
+            loaded, installed = load_and_install_model_in_plugin_mode(
+                self,
+                self.atom_config,
+                install_target=orig_lm,
                 prefix="",
                 weights_mapper=self.hf_to_atom_mapper,
             )
+            if installed is not orig_lm:
+                # Preserve non-registering alias (see __init__) so state_dict()
+                # never gains duplicate parameter subtrees.
+                self.language_model.__dict__["_atom_lm"] = installed
+            if extensions.loaded_extensions():
+                text_lm = installed.language_model
+                self.language_model.model = text_lm.model
+                self.language_model.lm_head = text_lm.lm_head
+            return loaded
 
 
 EntryClass = [KimiK25ForConditionalGeneration]
