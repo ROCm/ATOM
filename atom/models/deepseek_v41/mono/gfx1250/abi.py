@@ -4,7 +4,8 @@
 """The host's view of the prebuilt step objects: the layout constants the host tables and buffers must agree on with them.
 
 The prebuilt objects (``prebuilt/``) carry the step kernels; the host builds the pointer tables, scratch and receive buffers
-they read. Every size, offset and name list that agreement needs is recorded in the prebuilt manifest (``abi_constants``, read from ``prebuilt/index.json``) by the exporter, from the very source the objects were built from, so constants and objects cannot drift. This module
+they read. Every size, offset and name list that agreement needs is read from the manifest shipped with the objects
+(``abi_constants`` in ``prebuilt/index.json``); the host code holds no second copy of them. This module
 exposes them under the names the host uses: ``dims`` (model / deployment dimensions), ``K[<module>]`` (per-kernel
 constants), ``device`` (receive-buffer offsets), ``plan_constants`` (the build knobs the host reads) and ``RECV_HALF``.
 
