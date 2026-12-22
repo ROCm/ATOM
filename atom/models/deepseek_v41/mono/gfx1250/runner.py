@@ -10,11 +10,10 @@ What ``ModelRunner`` asks of it on a served step (``ModelRunner._single_step``):
   verdict [3, bs] int32: accepted drafts, rejected drafts, anchor row)``;
 - ``draft_ids(bs)``: the next step's draft tokens, as ``Drafter.propose`` returns them.
 
-Construction (collective over the TP group, ``LazyRunner``): the kernel modules (``kernels/``: the whole step is
-``kernels.step``), the scratch (``buffers.scratch_bytes``, once at the widest step),
-the peer receive buffers (``SymmetricPeerBuffer``). The weight tables
-and the step metadata (``buffers``: WEIGHT / STEP) are not bound yet, so construction still refuses at its end and
-``LazyRunner`` keeps the production path."""
+Construction (collective over the TP group, ``LazyRunner``): the prebuilt objects' manifest, the scratch
+(``buffers.scratch_bytes``, once at the widest step), the peer receive buffers (``SymmetricPeerBuffer``), the weight and
+step tables, then every covered width's objects (``prepare``). A refusal on any rank is ``MonoUnsupported`` on every
+rank, and ``LazyRunner`` keeps the production path."""
 
 import contextlib
 import dataclasses
@@ -41,7 +40,9 @@ from atom.models.deepseek_v41.mono.gfx1250.config import (
     NDR,
     NL,
     ROWS_PER_REQ,
+    admission_refusal,
 )
+from atom.models.deepseek_v41.mono.gfx1250.device_query import entry_symbol
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs, sim_acc_words
 from atom.models.deepseek_v41.mono.gfx1250.poll_watch import OutputGuard, StepTimeout
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
@@ -593,13 +594,11 @@ class SingleStepRunner(StepInputs):
                 ]
                 for ent in ents:
                     self._co.gate(ent)
-                    if (
-                        TP == 8 and (ent.get("gate") or {}).get("admission") != "pass"
-                    ):  # (TP8) the device verdict is the manifest's
-                        raise MonoUnsupported(
-                            f"prebuilt object {ent.get('name')}: no admission verdict"
-                        )
                 fns = [self._co.load(ent) for ent in ents]
+                # whether this rank's device runs them (ISA, wave width, resident CTAs)
+                why = self._admission(ents)
+                if why is not None:
+                    raise MonoUnsupported(why)
                 launch = tuple(ent["name"] for ent in ents)
             # any failure refuses the step: MonoUnsupported or a load error
             except _STEP_ERRORS as ex:
@@ -614,6 +613,24 @@ class SingleStepRunner(StepInputs):
                 self.rank,
             )
         return True
+
+    def _admission(self, ents) -> str | None:
+        """``config.admission_refusal`` of these prebuilt objects on this rank's device."""
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        binaries = []
+        for ent in ents:
+            elf, launch = self._co.code_object(ent), ent["launch"]
+            binaries.append(
+                (
+                    elf,
+                    entry_symbol(elf),
+                    launch["grid"][0],
+                    launch["block"][0],
+                    launch["smem_dynamic"],
+                    launch["cluster"][0],
+                )
+            )
+        return admission_refusal(binaries, props)
 
     def _agreed_refuse(self, error, what: str) -> None:
         """Every TP rank's verdict on ``what`` (collective over the CPU group): a refusal on any rank raises

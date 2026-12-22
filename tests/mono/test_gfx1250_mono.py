@@ -341,6 +341,21 @@ def test_load_ok(tmp_path, fake_flydsl):
     assert fake_flydsl == [_path(man)]
 
 
+def test_code_object_is_the_embedded_elf(tmp_path):
+    """The device ELF is picked by size and md5 out of a host object that is an ELF itself."""
+    elf = b"\x7fELF device code"
+    obj = b"\x7fELF host object" + elf + b" trailing"
+    ent = _entry(obj=obj, elf_bytes=len(elf), elf_md5=hashlib.md5(elf).hexdigest())
+    man = _manifest(tmp_path, objects=[ent])
+    got = man.find(**LDR_KEY)
+    assert man.code_object(got) == elf
+    for bad in ({"elf_md5": "0" * 32}, {"elf_bytes": None}, {"elf_bytes": 3}):
+        with pytest.raises(MonoUnsupported, match="no device code object"):
+            man.code_object({**got, **bad})
+    with pytest.raises(MonoUnsupported, match="No such file"):
+        man.code_object({**got, "file": "gone.o"})
+
+
 def test_load_missing_object_refused(tmp_path, fake_flydsl):
     man = _manifest(tmp_path)
     os.remove(_path(man))
@@ -555,6 +570,12 @@ def test_shipped_directory_is_consistent():
         assert ent["file"] == stem + ".o" and os.path.getsize(o) == ent["o_bytes"]
         assert prebuilt_co._digest(o, "sha256") == ent["o_sha256"]
         assert str(ent["abi"]["tp"]) in idx["abi_constants"]["by_tp"]
+        # (what the device admission reads: the embedded device ELF and the launch's shape)
+        assert prebuilt_co.Manifest(here, idx, []).code_object(ent)
+        if ent["build_key"].get("part") in ("target", "draft"):
+            launch = ent["launch"]
+            assert launch["grid"][0] == 256 and launch["cluster"][0] == 16
+            assert launch["block"][0] > 0 and launch["smem_dynamic"] > 0
 
 
 # ====================================================================================================

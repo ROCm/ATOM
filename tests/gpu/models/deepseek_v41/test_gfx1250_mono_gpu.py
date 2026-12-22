@@ -234,3 +234,82 @@ def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
     monkeypatch.setattr(backend, "_single_step_planned", lambda r: planned)
     builder_cls(runner)
     assert got == {"side_stream_collective": not planned}
+
+
+def _preparing_runner(monkeypatch, why):
+    """A runner with only what ``prepare`` reads: two prebuilt objects, and ``why`` for the device's verdict."""
+    from atom.models.deepseek_v41.mono.gfx1250 import runner as runner_mod
+
+    asked = []
+
+    def refusal(binaries, props):
+        asked.append(binaries)
+        return why
+
+    def agreed(error, what):
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(runner_mod, "admission_refusal", refusal)
+    monkeypatch.setattr(runner_mod, "entry_symbol", lambda elf: f"sym-{elf}")
+    monkeypatch.setattr(
+        runner_mod.xnack, "find_object", lambda co, off, part, **key: {"name": part}
+    )
+    launch = {
+        "grid": [256, 1, 1],
+        "block": [512, 1, 1],
+        "smem_dynamic": 1000,
+        "cluster": [16, 1, 1],
+    }
+    runner = object.__new__(runner_mod.SingleStepRunner)
+    runner._widths, runner.builds, runner._fast = None, {}, {}
+    runner.index_fp4 = runner.kv_fp4 = runner._xnack_off = True
+    runner.rank = 0
+    runner._agreed_refuse = agreed
+    runner._co = SimpleNamespace(
+        gate=lambda ent: ent.update(launch=launch),
+        load=lambda ent: ent["name"],
+        code_object=lambda ent: ent["name"],
+    )
+    return runner, asked
+
+
+def test_prepare_asks_the_device_about_both_launches(monkeypatch):
+    runner, asked = _preparing_runner(monkeypatch, None)
+    assert runner.prepare(6) is True
+    assert asked == [
+        [
+            ("target", "sym-target", 256, 512, 1000, 16),
+            ("draft", "sym-draft", 256, 512, 1000, 16),
+        ]
+    ]
+    assert runner.builds == {6: ("target", "draft")}
+
+
+def test_prepare_refuses_a_device_that_cannot_run_the_objects(monkeypatch):
+    from atom.mono.runtime.consensus import MonoUnsupported
+
+    runner, _ = _preparing_runner(monkeypatch, "device holds 192 of the step's 256")
+    with pytest.raises(MonoUnsupported, match="holds 192"):
+        runner.prepare(6)
+    assert runner.builds == {}
+
+
+@pytest.mark.arch("gfx1250")
+def test_a_whole_gfx1250_admits_every_shipped_step_object(host):
+    """The HIP occupancy query on the real device: each shipped step object's CTAs are all resident."""
+    import os
+
+    from atom.models.deepseek_v41.mono.gfx1250 import runner as runner_mod
+    from atom.mono.runtime import prebuilt_co
+
+    here = os.path.join(os.path.dirname(runner_mod.__file__), "prebuilt")
+    manifest = prebuilt_co.load_manifest(here)
+    steps = [
+        o for o in manifest.objects if o["build_key"].get("part") in ("target", "draft")
+    ]
+    assert steps
+    runner = object.__new__(runner_mod.SingleStepRunner)
+    runner._co = manifest
+    refused = {o["name"]: runner._admission([o]) for o in steps}
+    assert {k: v for k, v in refused.items() if v is not None} == {}

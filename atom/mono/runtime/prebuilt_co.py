@@ -141,6 +141,26 @@ class Manifest:
                 f"prebuilt object {entry.get('name')}: build gate {verdict!r}"
             )
 
+    def code_object(self, entry: dict) -> bytes:
+        """The device code object (an ELF) ``entry``'s host object embeds byte for byte: what the runtime is asked
+        about the kernel before it runs. Found by its size and md5 in the ``.json``."""
+        name, size = entry.get("name"), entry.get("elf_bytes")
+        path = os.path.join(self.object_dir(), entry.get("file") or "")
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as ex:
+            raise MonoUnsupported(f"prebuilt object {name}: {ex}") from ex
+        at = data.find(b"\x7fELF") if isinstance(size, int) else -1
+        while at >= 0:
+            elf = data[at : at + size]
+            if hashlib.md5(elf).hexdigest() == entry.get("elf_md5"):
+                return elf
+            at = data.find(b"\x7fELF", at + 1)
+        raise MonoUnsupported(
+            f"prebuilt object {name}: no device code object with its .json's elf_bytes / elf_md5"
+        )
+
     def load(self, entry: dict):
         name = entry.get("name")
         tp = (entry.get("abi") or {}).get("tp")
