@@ -694,6 +694,39 @@ def test_round_lays_out_with_the_runners_advances(host):
     assert len(calls) == 2
 
 
+def test_launch_watch_follows_a_live_runner_and_ends_with_it(host, monkeypatch):
+    """The launch watch thread checks the runner every period while it lives, holds no strong reference between checks and
+    returns once the runner is gone."""
+    import gc
+    import weakref
+
+    from atom.models.deepseek_v41.mono.gfx1250 import runner as runner_mod
+
+    noted = []  # what each check was handed (no reference to the runner kept)
+
+    class Fake:
+        def _blocked_watch(self, was):
+            noted.append(was)
+            return was + 1.0
+
+    held = [Fake()]
+    ref = weakref.ref(held[0])
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:  # the runner is dropped while the watch sleeps
+            held.clear()
+            gc.collect()
+            assert ref() is None
+
+    monkeypatch.setattr(runner_mod.time, "sleep", sleep)
+    runner_mod._launch_watch(ref)  # returns: the referent is dead
+    assert sleeps == [5.0, 5.0, 5.0]
+    assert noted == [0.0, 1.0]  # checked while alive, the result carried forward
+    assert ref() is None
+
+
 # ====================================================================================================
 # Engram's TP reassembly and the peer embedding under the single-launch step
 # ====================================================================================================
