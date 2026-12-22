@@ -580,17 +580,6 @@ class ATOMRayServer:
             f"ipc:///tmp/lumen-colocate-zmq-{job_id}-replica-{replica_rank}-rank-0.sock"
         )
 
-    def _counts_are_exact(self) -> bool:
-        """Whether ATOM's per-bucket ``updated`` can be compared for equality.
-
-        Only on a BF16 rollout. With online quantization on, a fused parameter's
-        shards accumulate in a staging buffer and are requantized when the last
-        one arrives, so ATOM counts one update for the group and nothing for the
-        shards ahead of it -- a bucket that ends mid-group reports fewer updates
-        than it holds, with nothing wrong. See assert_bucket_fully_applied.
-        """
-        return not (self.engine_kwargs.get("online_quant_config") or {})
-
     def _update_weights_from_ipc_sync(self, version: int | None = None) -> None:
         from atom.rollout.weight_sync import rebuild_ipc_handle
         from atomrl.engine.inference.bucketed_weight_transfer import (
@@ -614,7 +603,9 @@ class ATOMRayServer:
             stats = {"buckets": 0, "weights": 0}
             first_metadata = socket.recv_pyobj()
             check_bucket_version(first_metadata, version)
-            # An oversized first tensor can arrive with its own IPC handle.
+            # Direct handles bypass the actor slot, but ATOM still repacks them.
+            # Allow a larger first tensor before the engine fixes its bucket size.
+            # For later tensors the ATOM sender sizes the slot to the largest weight.
             for meta in first_metadata["bucket_meta"].values():
                 nbytes = meta["dtype"].itemsize * torch.Size(meta["shape"]).numel()
                 bucket_size = max(bucket_size, nbytes)
@@ -627,7 +618,8 @@ class ATOMRayServer:
                     direct = {}
                     for name, meta in raw.items():
                         if meta.get("handle") is not None:
-                            # Keep imported storage alive through the read fence.
+                            # The engine enqueues each copy before advancing this
+                            # iterator. Hold the imports until the read fence below.
                             direct[name] = rebuild_ipc_handle(
                                 meta["handle"], device_id=0
                             )

@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
 """Exercise the Actor -> ATOMRayServer -> native IPC packer boundary."""
 
 import asyncio
@@ -97,7 +100,13 @@ def _receive(handle, world_size):
     assert seen == list(expected)
 
 
-@pytest.mark.parametrize("world_size", [1, 2])
+@pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(1, marks=pytest.mark.gpu),
+        pytest.param(2, marks=pytest.mark.multigpu),
+    ],
+)
 def test_atom_ipc_reuses_actor_buffer(tmp_path, monkeypatch, world_size):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size} GPUs")
