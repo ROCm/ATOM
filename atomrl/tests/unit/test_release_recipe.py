@@ -97,11 +97,19 @@ def test_release_uses_pinned_aiter_with_system_triton(tmp_path):
     assert "export AITER_USE_SYSTEM_TRITON=1;" in layer.split(install)[0]
 
 
-def test_release_moves_aiter_with_its_submodules():
+@pytest.mark.parametrize(
+    "recipe_path",
+    [
+        "docker/Dockerfile.release",
+        # Copies the release recipe's AITER step.
+        "examples/SDDD/Kimi_K3_SDDD_MI355_ATOM/docker/Dockerfile",
+    ],
+)
+def test_release_moves_aiter_with_its_submodules(recipe_path):
     # The image is judged after its AITER checkout moves to the pin with its
     # submodules; a checkout at a new revision keeps the old submodules
     # unless they are updated too.
-    path = Path(__file__).resolve().parents[2] / "docker" / "Dockerfile.release"
+    path = Path(__file__).resolve().parents[2] / recipe_path
     recipe = path.read_text().replace("\\\n", " ")
     install = 'pip install --no-build-isolation --no-deps -e "${AITER_DIR}"'
     runs = [line for line in recipe.splitlines() if line.startswith("RUN ")]
