@@ -69,6 +69,7 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 )
 from atom.kv_transfer.offload.mooncake_store.pool import TransferSlotPool
 from atom.model_engine import state_offload
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import chained_block_hashes
 from atom.model_engine.scheduler import Scheduler
 
@@ -304,7 +305,10 @@ def test_state_keys_are_per_worker_and_groups_per_checkpoint():
 
 
 def _bind_state(scheduler, *, can_load=True, holders=()):
-    """Bind `scheduler` to an engine with copy checkpoints and a state index."""
+    """Bind `scheduler` to an engine with copy checkpoints and a state index.
+
+    K3's: no draft window (`state_rebuild`, which a real `BlockManager` always
+    sets, None here), so the state stores keep the save bound."""
     index = state_offload.StateOffloadIndex(can_load=can_load)
     spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=holders)
     coordinator = SimpleNamespace(store=SimpleNamespace(spec=spec))
@@ -313,6 +317,8 @@ def _bind_state(scheduler, *, can_load=True, holders=()):
             paged_state_checkpoints=coordinator,
             state_offload=index,
             hash_block_size=BLOCK,
+            state_rebuild=None,
+            num_state_slots=0,
         )
     )
     return index
@@ -395,6 +401,60 @@ def test_under_pp_only_the_stages_holding_state_are_asked(cluster):
             store_k3.state_key_prefixes(namespace, rank, 4, LAYOUT_ID)[0]
             for rank in (2, 3)
         ]
+    finally:
+        scheduler.close()
+
+
+# --- the window's stores -------------------------------------------------------
+
+WINDOW = StateRebuild(tokens=48, resume_read_tokens=40)
+
+
+@pytest.mark.parametrize(
+    "rebuild, can_store, can_load, set_cap, env_cap, slots, want",
+    [
+        (WINDOW, True, True, None, None, 160, 160),  # one in flight per state slot
+        (WINDOW, True, False, None, None, 160, 160),  # a store-only kv_producer too
+        (WINDOW, True, True, None, None, 4, 16),  # never below the pipeline's bound
+        (None, True, True, None, None, 160, 16),  # K3 keeps the save bound
+        (WINDOW, False, True, None, None, 160, 16),  # a load-only engine stores none
+        (WINDOW, True, True, 4, None, 160, 4),  # a set bound is taken as given
+        (WINDOW, True, True, None, 8, 160, 8),
+    ],
+)
+def test_a_window_state_stores_at_least_one_image_in_flight_per_state_slot(
+    cluster, monkeypatch, rebuild, can_store, can_load, set_cap, env_cap, slots, want
+):
+    """A window image stays pinned from its hand-out until the last stage
+    gathered it, a pipeline round trip later."""
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    if env_cap is None:
+        monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", str(env_cap))
+    extra = _extra() if set_cap is None else {**_extra(), "max_pending_saves": set_cap}
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(pp=8, extra=extra))
+    try:
+        kv_cap = scheduler._max_pending_saves
+        spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=())
+        scheduler.bind_block_manager(
+            SimpleNamespace(
+                paged_state_checkpoints=SimpleNamespace(
+                    store=SimpleNamespace(spec=spec)
+                ),
+                state_offload=state_offload.StateOffloadIndex(
+                    can_store=can_store, can_load=can_load
+                ),
+                hash_block_size=BLOCK,
+                state_rebuild=rebuild,
+                num_state_slots=slots,
+            )
+        )
+        assert scheduler.max_pending_saves == want
+        assert scheduler._max_pending_saves == kv_cap, "KV saves keep their bound"
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == want
     finally:
         scheduler.close()
 

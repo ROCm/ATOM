@@ -803,7 +803,9 @@ class EngineArgs:
             help="Size the per-request STATE pools (draft window rings, state "
             "checkpoints) as if for this many sequences instead of "
             "--max-num-seqs, so the admission seat cap and the state slots "
-            "can be set apart. Default: --max-num-seqs.",
+            "can be set apart. Default: --max-num-seqs. On the Mooncake Store "
+            "a draft window's image stores take at least one in flight per "
+            "state slot (see OFFLOAD_MAX_PENDING_SAVES).",
         )
         parser.add_argument(
             "--gpu-memory-utilization",

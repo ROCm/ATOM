@@ -5439,7 +5439,10 @@ class Scheduler:
         process-wide `OFFLOAD_MAX_PENDING_SAVES` setting and
         `OFFLOAD_COPY_WORKERS`; a state tier answers its stores' own bound
         there (`KimiK3StateScheduling`), apart from the cap its KV saves take
-        only when one is set. Falls back to the env reader for a connector
+        only when one is set, and for a draft window on the Mooncake Store
+        with no bound set, at least `BlockManager.num_state_slots`
+        (`MooncakeStoreStateScheduler._bound_window_stores`). Falls back to
+        the env reader for a connector
         (or test double) that never bounded its save queue (`max_pending_saves`
         is None, as on dense) and, under `kv_connector: multi`, reaches the
         bound through the state-tier sub -- `MultiConnectorScheduler` bounds
