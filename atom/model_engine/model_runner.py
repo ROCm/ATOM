@@ -125,6 +125,7 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     SubPoolSpec,
     page_entry_bytes,
     plan_pools,
+    state_pool_seqs,
 )
 from atom.model_ops.decode_input_ids import (
     NEW_SEQUENCE,
@@ -2605,7 +2606,7 @@ class ModelRunner:
             old_state = self.state_runtime
             try:
                 # Geometry only; the profiler backs a bounded scratch pool.
-                self.pool_plan = plan_pools(specs, total, config.max_num_seqs)
+                self.pool_plan = plan_pools(specs, total, state_pool_seqs(config))
                 self.state_runtime = self._state_runtime_for_plan(self.pool_plan)
                 mixed_peak, mixed_non_torch = profile_mixed_memory(self)
             finally:
@@ -2660,7 +2661,7 @@ class ModelRunner:
         # publishes the counts, then every consumer looks up the class it
         # declared itself.
         try:
-            plan = plan_pools(specs, available_for_kv, config.max_num_seqs)
+            plan = plan_pools(specs, available_for_kv, state_pool_seqs(config))
         except InsufficientPoolBudget as exc:
             # Minimum gpu_memory_utilization that makes the budget just cover the
             # per-request pools. Rounded UP to the next 0.01 so the printed value

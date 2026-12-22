@@ -209,6 +209,19 @@ def merge_specs(specs: list[SubPoolSpec]) -> dict[str, SubPoolSpec]:
     return merged
 
 
+def state_pool_seqs(config) -> int:
+    """How many sequences the per-request STATE pools are sized for:
+    `--max-num-state-seqs` when set, else `--max-num-seqs`. Kept apart so the
+    admission seat cap can be lowered without shrinking the draft window rings
+    and state checkpoints (a smaller cap alone would also cut those slots)."""
+    seqs = getattr(config, "max_num_state_seqs", None)
+    if seqs is None:
+        return config.max_num_seqs
+    if seqs < 1:
+        raise ValueError(f"--max-num-state-seqs must be >= 1, got {seqs}")
+    return seqs
+
+
 def plan_pools(
     specs: list[SubPoolSpec], available_bytes: int, max_num_seqs: int
 ) -> PoolPlan:
