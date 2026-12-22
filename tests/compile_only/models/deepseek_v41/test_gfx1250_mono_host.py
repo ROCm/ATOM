@@ -56,6 +56,7 @@ def make_host(monkeypatch):
     real_device_refusal = config.device_refusal
     # the deployment tests must not depend on the GPU they run on: the device gate stands down
     monkeypatch.setattr(deployment, "_gfx", lambda: "gfx1250")
+    monkeypatch.setattr(deployment, "_fabric_supported", lambda: True)
     monkeypatch.setattr(deployment, "is_vllm", lambda: False)
     monkeypatch.setattr(deployment, "is_sglang", lambda: False)
     monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: False)
@@ -207,6 +208,7 @@ def test_the_supported_deployments_are_served_and_others_refused(host):
         {},
         {"kv_cache_dtype": "bf16"},
         {"tensor_parallel_size": 8},
+        {"tensor_parallel_size": 8, "is_multinode_tp": True},
     ):
         assert config.config_refusal(atom_config(**change), Dims) is None
     spec = SimpleNamespace
@@ -224,6 +226,7 @@ def test_the_supported_deployments_are_served_and_others_refused(host):
         ({"speculative_config": None}, "speculative method None"),
         ({"enable_expert_parallel": True}, "expert parallel"),
         ({"pipeline_parallel_size": 2}, "PP > 1"),
+        ({"is_multinode_tp": True}, "TP group spans nodes"),
         (
             {"dspark": spec(confidence_schedule=True, ragged=True)},
             "DSpark confidence schedule",
@@ -495,7 +498,9 @@ def test_a_served_step_drafts_from_the_kernel_and_a_production_step_from_the_dra
     assert drafter.propose(next_token_ids=torch.zeros(8)) == ("kernel", 8)
     assert runner.forgot == []
     # a step not 6 rows a request (ragged, or cudagraph padded) is not served
+    assert not m._told_padded
     assert m.step_override(torch.zeros(42), 8, _batch()) is None
+    assert m._told_padded  # (said once in the log)
     assert m.step_override(torch.zeros(48), 7, _batch(total_seqs_num=7)) is None
     assert runner.steps == 1
     # a prefill (production forward) keeps the running requests' kernel q

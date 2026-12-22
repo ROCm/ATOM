@@ -168,7 +168,7 @@ class PeerView:
         npes: int = 1,
         group=None,
         what: str = "peer memory",
-        transport: str | None = None,
+        transport: str | None = "ipc",
         fabric_nbytes: int | None = None,
     ):
         if not 0 <= rank < npes:
@@ -181,7 +181,8 @@ class PeerView:
         self._remote_bases: list[int] = []
         self._remote_maps: list = []
         self._safety_barrier_complete = False
-        # one host: HIP IPC; ranks on several hosts: fabric handles (``hip_fabric``), by a host-id gather over the group
+        # HIP IPC unless the caller asks otherwise: None picks by where the ranks are (a host-id gather over the group), one
+        # host HIP IPC, several hosts fabric handles (``hip_fabric``)
         self.transport = probe_transport(npes, group, transport)
         if self.transport == "fabric" and fabric_nbytes is None:
             raise ValueError(
@@ -375,7 +376,7 @@ class SymmetricPeerBuffer(PeerView):
         npes: int = 1,
         group=None,
         fine_grained: bool = False,
-        transport: str | None = None,
+        transport: str | None = "ipc",
     ):
         if nbytes <= 0:
             raise ValueError(f"nbytes must be positive, got {nbytes}")

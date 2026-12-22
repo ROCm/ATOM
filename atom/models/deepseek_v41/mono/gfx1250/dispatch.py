@@ -33,6 +33,8 @@ class SingleStepModel(StepOverrideModel, nn.Module):
     A served step also sampled, verified and drafted: the drafter's ``compute_draft_kv`` and ``propose`` are wrapped
     at install so that on a served step they do nothing / return the kernel's drafts."""
 
+    _told_padded = False
+
     def __init__(
         self, model: nn.Module, drafter, atom_config, metadata_builder=None
     ) -> None:
@@ -98,6 +100,18 @@ class SingleStepModel(StepOverrideModel, nn.Module):
         # the launch reads input_ids as 6 rows a request: any other step (a padded one, a ragged verify) takes the
         # production path
         n = input_ids.numel()
+        if (
+            n != running_bs * ROWS_PER_REQ
+            and self._single.runner is not None
+            and not self._told_padded
+        ):
+            self._told_padded = True  # (once)
+            logger.warning(
+                "V4.1 single-launch step: not served (%d rows in a step of %d requests: a request count that is no graph "
+                "capture size), the production path runs",
+                n,
+                running_bs,
+            )
         runner = (
             self.single_step_runner(batch, n)
             if n == running_bs * ROWS_PER_REQ

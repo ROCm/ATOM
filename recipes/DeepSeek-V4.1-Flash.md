@@ -361,7 +361,7 @@ DSpark proposer of a served step
 (`atom/models/deepseek_v41/mono/gfx1250/`).
 
 - **Deployment.** TP4 (1 to 16 requests, 6 to 96 verify rows a step) and TP8
-  (one request, 6 rows), DSpark with 5 speculative tokens, FP4 index cache
+  (one request, 6 rows; one host or two), DSpark with 5 speculative tokens, FP4 index cache
   (`--index-cache-dtype fp4`), no DSpark confidence schedule or ragged verify.
   Prebuilt objects ship for the KV formats a width is served in: at TP4 the FP4
   KV cache has all 16 widths (6, 12, ..., 96 rows) and the BF16 KV cache has
@@ -397,7 +397,10 @@ DSpark proposer of a served step
   - steps with structured output, logprobs or top-k;
   - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`);
   - a width or KV format with no prebuilt object (BF16 KV above 6 rows, more
-    than 16 requests at TP4, more than one at TP8).
+    than 16 requests at TP4, more than one at TP8);
+  - a request count that is not a capture size: start the server with
+    `--cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]'` to
+    serve every count from 1 to 16.
 - **Objects.** The step is a set of prebuilt code objects
   (`gfx1250/prebuilt/`, one `.co` each), loaded and launched through the HIP
   runtime; nothing is built at run time and FlyDSL is not used to load them.

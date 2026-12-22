@@ -386,6 +386,7 @@ class SingleStepRunner(StepInputs):
             npes=TP,
             group=get_tp_group().cpu_group,
             fine_grained=True,
+            transport=None,  # by the ranks' hosts: TP8 runs over two
         )
         self.recv = [int(a) for a in self.peer.addresses.tolist()]
         self._recv_rot = [

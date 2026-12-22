@@ -478,6 +478,16 @@ def test_source_present(monkeypatch):
     assert not prebuilt_co.source_present("")
 
 
+def test_a_kernels_directory_without_source_is_no_source_tree(tmp_path, monkeypatch):
+    """What an update leaves of a removed package: its directory with ``__pycache__`` alone."""
+    (tmp_path / "left_1222" / "__pycache__").mkdir(parents=True)
+    (tmp_path / "kept_1222").mkdir()
+    (tmp_path / "kept_1222" / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert not prebuilt_co.source_present("left_1222")
+    assert prebuilt_co.source_present("kept_1222")
+
+
 def _stems(d):
     return sorted(os.path.splitext(f)[0] for f in os.listdir(d) if f.endswith(".co"))
 

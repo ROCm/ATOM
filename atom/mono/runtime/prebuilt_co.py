@@ -56,11 +56,13 @@ _PARAM = {"int64": "q", "int32": "i", "float": "f"}
 
 def source_present(package: str) -> bool:
     """Whether ``package`` (the kernel source package of a model) is importable: a tree with the kernel source builds from it,
-    one without runs the prebuilt objects."""
+    one without runs the prebuilt objects. A directory left with no source (its ``__pycache__`` after an update) is a
+    namespace package, which has no ``origin``: not a source tree."""
     try:
-        return importlib.util.find_spec(package) is not None
+        spec = importlib.util.find_spec(package)
     except (ImportError, ValueError):
         return False
+    return spec is not None and spec.origin is not None
 
 
 class _LaunchAttribute(ctypes.Structure):
@@ -253,9 +255,9 @@ class Manifest:
     def gate(self, entry: dict) -> None:
         gate = entry.get("gate") or {}
         verdict = gate.get("build_gate")
-        if verdict != "pass" and not gate.get(
-            "production_allows"
-        ):  # (the source build applies no build gate: the exporter marks what it allows)
+        # (the step kernels address scratch, spilled registers, which ``build_gate`` refuses: the exporter marks the ones it
+        # accepts, and the verdict stays in the .json)
+        if verdict != "pass" and not gate.get("production_allows"):
             raise MonoUnsupported(
                 f"prebuilt object {entry.get('name')}: build gate {verdict!r}"
             )

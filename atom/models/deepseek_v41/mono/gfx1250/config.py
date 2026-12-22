@@ -102,7 +102,11 @@ def config_refusal(atom_config, dims) -> str | None:
     shared = [
         c
         for c in common_refusals(
-            atom_config, dims, SUPPORTED_TP, fabric_peer_buffers=True
+            atom_config,
+            dims,
+            SUPPORTED_TP,
+            # TP8 runs over two 4-GPU hosts; TP4 is one host's, and is not run over more
+            fabric_peer_buffers=int(atom_config.tensor_parallel_size) == 8,
         )
         if not (isinstance(c[1], str) and c[1].startswith(drop))
     ]

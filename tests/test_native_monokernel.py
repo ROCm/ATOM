@@ -185,7 +185,7 @@ def test_peer_buffer_allocation_failure_is_collective(monkeypatch):
     with pytest.raises(
         MonoUnsupported, match="allocation/export failed.*rank 0 allocation failed"
     ):
-        runtime.SymmetricPeerBuffer(256, rank=0, npes=2, group=group, transport="ipc")
+        runtime.SymmetricPeerBuffer(256, rank=0, npes=2, group=group)
 
     assert len(gathers) == 1
     assert gathers[0][1] is group
@@ -248,7 +248,7 @@ def test_peer_buffer_remote_open_failure_is_collective(monkeypatch):
 
     group = object()
     with pytest.raises(MonoUnsupported, match="open failed.*rank 0 open failed"):
-        runtime.SymmetricPeerBuffer(256, rank=0, npes=3, group=group, transport="ipc")
+        runtime.SymmetricPeerBuffer(256, rank=0, npes=3, group=group)
 
     assert len(gathers) == 2
     assert all(call_group is group for _, call_group in gathers)
