@@ -131,25 +131,29 @@ def test_compute_hash_does_not_depend_on_its_argument_type():
 
 
 def test_a_block_and_the_slice_it_is_compared_against_share_a_type():
-    """`BlockManager` publishes a slice of `seq.token_ids` into a block, then
-    compares a fresh slice against it to confirm a cache hit. Two types there
-    means the hit is rejected and the prefix is recomputed, silently."""
+    """`BlockManager` hashes slices of `seq.token_ids`, and confirms a hash
+    hit by comparing the indexed block's int32 bytes (`Block.token_bytes`) with
+    a fresh slice's `tobytes()`. Both sides come from the same `array("i")`;
+    another typecode (e.g. `array("q")`) packs to different bytes, so the hit
+    would be rejected and the prefix recomputed, silently."""
     seq = _seq(range(8))
     published = seq.token_ids[0:4]
     fresh = seq.token_ids[0:4]
     assert published == fresh
-    assert published != list(fresh)  # control: the mismatch is real
+    # control: the bytes the hit check compares really differ for another typecode
+    assert published.tobytes() != array.array("q", fresh).tobytes()
 
 
 # --- the two boundaries that refuse the wrong type -----------------------
 
 
 def test_a_block_refuses_to_store_a_list():
-    """`Block.token_ids` is what a hash hit is verified against, and the pool
-    holds one per block -- 94602 of them on a V4-Flash-DSpark tp1. A list costs
-    twice: the verify always reads as a collision, and the collector walks one
-    slot per token on every gen-2 pass, 207.7ms of stop-the-world against 5.6
-    at that pool size (`/app/logs_claude/o27_branch_gc_heap.py`)."""
+    """`Block.update` packs the tokens into the int32 bytes a hash hit is
+    verified against (`Block.token_bytes`), and the pool keeps one such record
+    per block. A list would cost twice: it packs to nothing comparable, so every
+    verify would read as a collision, and as a stored container the collector
+    would walk one slot per token on every gen-2 pass. `update` accepts only an
+    `array("i")` or its bytes."""
     block = Block(0)
     block.update(7, new_token_ids([1, 2, 3]))
     assert block.token_ids == new_token_ids([1, 2, 3])

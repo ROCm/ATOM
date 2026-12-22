@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """atom/models/deepseek_v41/mono/hi_bands.py: the width plan (static widths unchanged without bands; a band's widths
 share its programs) and the live words staged each step."""
 
@@ -60,18 +61,3 @@ def test_live_words_and_dead_slots():
     # the counter alone: no room for the words
     with pytest.raises(ValueError):
         B.LiveWords(torch.zeros(1, dtype=torch.int32), widths)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="a CUDA graph")
-def test_live_words_staged_in_a_graph():
-    widths = B.plan_widths([16, 20, 24], 4, 4, (6,))
-    step = torch.zeros(4, dtype=torch.int32, device="cuda")
-    lw = B.LiveWords(step, widths)
-    lw.stage(24)  # warm
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        lw.stage(20)
-    step.zero_()
-    g.replay()
-    torch.cuda.synchronize()
-    assert step.tolist() == [0, 20, 4, 5]

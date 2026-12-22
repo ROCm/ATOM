@@ -25,9 +25,15 @@ from atom.kv_transfer.offload._offload_common import validated_kv_role
 from atom.kv_transfer.offload.kv_store import scheduler as _store_scheduler
 from atom.kv_transfer.offload.kv_store.scheduler import (  # noqa: F401  # re-exported
     _LOOKUP_STATS_INTERVAL_S,
+    _SAVE_RETRY_MAX_S,
+    LOOKUP_BACKOFF_S,
+    LOOKUP_RECONNECT_INTERVAL_S,
+    LOOKUP_WARNING_INTERVAL_S,
     KVStoreOffloadScheduler,
+    LookupWarnings,
     StoreLookupBase,
     monotonic_clock_id,
+    pause_lookups,
     prompt_chunk_hashes,
 )
 from atom.kv_transfer.offload.lookup_client import LookupPinStatus
@@ -53,25 +59,29 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-# Seconds lookups do not ask a pool the scheduler could not reach. Connecting
-# blocks the scheduler thread (Mooncake's setup holds the GIL, and retries a
-# master that does not answer for minutes), so a missing master must not cost
-# that on every step.
-_RECONNECT_INTERVAL_S = 30.0
-# The same for a pool that failed a lookup: a master that is down holds each
-# call for seconds, a hung one for coro_rpc's 30 s request timeout.
-_LOOKUP_BACKOFF_S = 10.0
-# Either pause lasts at least this many times as long as the failed call
-# blocked the scheduler thread (`_StoreLookup._pause`).
-_LOOKUP_BACKOFF_FACTOR = 10.0
-# Seconds between two warnings about one pool's failing lookups.
-_LOOKUP_WARNING_INTERVAL_S = 60.0
+# Lookups pause a pool after a failed call (`pause_lookups`): Mooncake's setup
+# holds the GIL and retries a master that does not answer for minutes, a
+# master that is down holds each call for seconds, a hung one for coro_rpc's
+# 30 s request timeout.
 # A hit older than this is looked up again right before its load is
 # dispatched. Only the lookup's read lease (10 s by default) keeps the chunks
 # from eviction, and a request can wait far longer than that for KV blocks.
 _LOOKUP_REUSE_S = 1.0
 # Store lookups an arrival batch may queue at once (`offer_lookups`).
 _MAX_OFFERS_PER_BATCH = 64
+# ATOM_STORE_COEVICT_ORPHANS: seconds a truncating hole must have been seen
+# before the rank objects past it are removed. A slower PP stage still writing
+# that chunk is not a hole: saves put a prompt's chunks tail first, and a failed
+# save is retried after at most `_SAVE_RETRY_MAX_S`, so the grace outlasts that
+# pause plus a put. A premature removal costs only a re-put by the next prefill
+# of the prefix, which checks each rank's chunks again before it puts.
+_COEVICT_HOLE_GRACE_S = _SAVE_RETRY_MAX_S + 5.0
+# A hole not seen by any lookup for longer than this is treated as new again.
+_COEVICT_HOLE_STALE_S = 2 * _COEVICT_HOLE_GRACE_S
+# Holes remembered for that grace, oldest dropped first.
+_COEVICT_HOLES_CAP = 4096
+# Orphan removals queued at once on the removal worker; more are skipped.
+_COEVICT_QUEUE_LIMIT = 64
 
 
 def require_monotonic_clock_id() -> str:
@@ -132,7 +142,7 @@ class _StoreLookup(StoreLookupBase):
     A pool's Store client is opened on the first lookup that asks it, not at
     construction: every PP stage builds a scheduler, and only the head ever
     schedules. A pool the scheduler cannot reach, or that fails a lookup, is
-    not asked for a while (``_RECONNECT_INTERVAL_S``, ``_LOOKUP_BACKOFF_S``).
+    not asked for a while (``LOOKUP_RECONNECT_INTERVAL_S``, ``LOOKUP_BACKOFF_S``).
     """
 
     def __init__(
@@ -155,12 +165,31 @@ class _StoreLookup(StoreLookupBase):
             for index, pool in enumerate(self._pools):
                 pool.executor = DaemonExecutor(f"mooncake-store-lookup-{index}")
         # Per pool master: when its next warning may be logged.
-        self._next_warning_at: dict[str, float] = {}
+        self._warnings = LookupWarnings("Mooncake Store offload")
         # A state tier's images, asked in the same RPC as the chunks
         # (`state_tier.StoreImageProbe`), found ones kept by lookup id.
         self.image_probe = None
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         self._found_lock = threading.Lock()
+        # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
+        self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
+        self._coevict_lock = threading.Lock()
+        self._coevict_executor: DaemonExecutor | None = None
+        self._coevict_refused = False
+        # Hole key -> (first, last) time.monotonic() it was seen truncating a hit.
+        self._holes: OrderedDict[str, tuple[float, float]] = OrderedDict()
+        self._next_coevict_warning_at = 0.0
+        # Orphan objects removed, refused or failed, and skipped (queue full).
+        self.orphan_removed = 0
+        self.orphan_remove_failed = 0
+        self.orphan_remove_skipped = 0
+        if self._coevict:
+            logger.info(
+                "Mooncake Store offload: ATOM_STORE_COEVICT_ORPHANS on: lookups "
+                "lease only the hit's chunks and remove the rank objects past a "
+                "hit another rank truncated (hole seen >= %.0fs, not forced)",
+                _COEVICT_HOLE_GRACE_S,
+            )
 
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
         """Tokens of ``seq``'s prompt prefix the Store holds on every rank.
@@ -172,7 +201,8 @@ class _StoreLookup(StoreLookupBase):
         Store keys chain from `Sequence.cache_seed`, the source of the media
         salt, so the lookup takes no salt argument.
         """
-        started = time.perf_counter()
+        debug = logger.isEnabledFor(logging.DEBUG)
+        started = time.perf_counter() if debug else 0.0
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         chunks = len(hashes) // DIGEST_BYTES
         if not chunks:
@@ -180,13 +210,43 @@ class _StoreLookup(StoreLookupBase):
         keys = self._rank_keys(hashes, 0, chunks)
         probe = self.image_probe
         images, image_keys = probe.keys(seq) if probe is not None else ([], [])
+        if self._coevict:
+            return self._lookup_coevict(
+                hashes, chunks, keys, images, image_keys, lookup_id, started
+            )
         merged = self._ask(keys + image_keys)
         if merged is None:
             return None
         merged, image_codes = merged[: len(keys)], merged[len(keys) :]
-        # Per rank, the run of chunks from chunk 0 some pool holds: at least
-        # `held` (an unanswered key counts as absent), at most `bound` (as
-        # present).
+        decided = self._hit_chunks(merged, chunks, lookup_id)
+        if decided is None:
+            return None
+        hit_chunks, held = decided
+        self._count_lookup(sum(present - hit_chunks for present in held))
+        hit = hit_chunks * self._chunk_tokens
+        if debug:
+            logger.debug(
+                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d elapsed_ms=%.2f",
+                lookup_id,
+                chunks,
+                len(keys),
+                hit,
+                (time.perf_counter() - started) * 1000,
+            )
+        if probe is not None and lookup_id is not None:
+            self._keep_found_images(lookup_id, probe.present(images, image_codes))
+        return hit
+
+    def _hit_chunks(
+        self, merged: list[int | None], chunks: int, lookup_id: str | None
+    ) -> tuple[int, list[int]] | None:
+        """The hit in chunks and each rank's held run, from merged chunk codes
+        over ``chunks`` chunks; None when keys no pool answered decide it.
+
+        Per rank, the run of chunks from chunk 0 some pool holds: at least
+        `held` (an unanswered key counts as absent), at most `bound` (as
+        present). The hit is the shortest over ranks.
+        """
         held, bound = self._rank_prefixes(merged, chunks)
         hit_chunks = min(held)
         if min(bound) != hit_chunks:
@@ -199,25 +259,257 @@ class _StoreLookup(StoreLookupBase):
                 min(bound),
             )
             return None
-        self._count_lookup(sum(present - hit_chunks for present in held))
-        hit = hit_chunks * self._chunk_tokens
-        logger.debug(
-            "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d elapsed_ms=%.2f",
-            lookup_id,
-            chunks,
-            len(keys),
-            hit,
-            (time.perf_counter() - started) * 1000,
+        return hit_chunks, held
+
+    def _keep_found_images(self, lookup_id: str, found: list[int]) -> None:
+        with self._found_lock:
+            self._found_images[lookup_id] = found
+            self._found_images.move_to_end(lookup_id)
+            # A lookup whose request never reaches admission leaves one.
+            while len(self._found_images) > _FOUND_IMAGES_CAP:
+                self._found_images.popitem(last=False)
+
+    # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
+    def _lookup_coevict(
+        self,
+        hashes: bytes,
+        chunks: int,
+        keys: list[str],
+        images: list[int],
+        image_keys: list[str],
+        lookup_id: str | None,
+        started: float,
+    ) -> int | None:
+        """`lookup` with ``ATOM_STORE_COEVICT_ORPHANS``: no lease past the hit,
+        and the rank objects past a truncated hit removed.
+
+        1. Every pool is asked for every chunk key with ``batch_probe_key``
+           and no lease mode, which leaves the keys' lease deadlines -- the
+           master's eviction order -- as they were. The hit is computed from
+           that answer exactly as `lookup` does. Then only every rank's chunks
+           ``[0, hit)`` (and the state images) are asked with the leasing
+           ``batch_is_exist``, which grants the read lease the load relies
+           on; a chunk lost between the two calls shortens the hit, never
+           lengthens it. A chunk past the first hole of any rank is never
+           leased by a lookup, so it ages out in the master's lease order
+           instead of being kept alive by every probe of its prefix.
+        2. A hit some rank truncated leaves the other ranks' chunks past it
+           (and the truncating rank's own past its hole) unusable: a chunk key
+           is the content hash of its chunk chained from chunk 0 (and the
+           sequence's cache seed, the media salt), so the object of chunk
+           ``k`` serves only prompts whose chunks ``0..k`` are the same, and
+           every such prompt needs chunk ``hit`` on every rank too. Those
+           objects are removed, per pool, as that pool reported them present,
+           on a background worker (`_remove_orphans`). Nothing below index
+           ``hit`` is ever removed.
+
+           The removal waits until each truncating hole was seen at least
+           `_COEVICT_HOLE_GRACE_S` earlier: a hole may be a chunk a slower PP
+           stage is still putting. It is not forced, so an object under a read
+           lease -- a save's own existence check that decided not to put it,
+           a load another server dispatched -- is refused and stays. It runs
+           only when every configured pool answered the probe: a pool paused,
+           unreached or tainted would make its ranks' keys look absent.
+           Exceptions to "nobody else needs it": a different cache seed or
+           layout namespace yields different keys altogether, so nothing is
+           shared across them; a removal that races a re-put of the hole
+           chunk costs one re-put of the removed chunks by the next prefill,
+           whose save checks every rank's chunks again before it puts.
+        """
+        merged, pools, per_pool = self._ask_each(keys, method="probe")
+        if merged is None:
+            return None
+        if self._holes:
+            # A remembered hole this probe found present was repaired (before
+            # either pass can return early): if it opens again, a new save is
+            # writing it and its grace starts over.
+            with self._coevict_lock:
+                for key, code in zip(keys, merged):
+                    if code == 1:
+                        self._holes.pop(key, None)
+        decided = self._hit_chunks(merged, chunks, lookup_id)
+        if decided is None:
+            return None
+        probe_hit, held = decided
+        # Lease what the load reads: every rank's chunks [0, hit), and the
+        # state images.
+        hit_chunks = probe_hit
+        lease_keys = self._rank_keys(hashes, 0, hit_chunks) + image_keys
+        leased = self._ask(lease_keys) if lease_keys else []
+        if leased is None:
+            return None
+        if hit_chunks:
+            decided = self._hit_chunks(
+                leased[: len(lease_keys) - len(image_keys)], hit_chunks, lookup_id
+            )
+            if decided is None:
+                return None
+            hit_chunks = decided[0]
+        image_codes = leased[len(lease_keys) - len(image_keys) :]
+        self._count_lookup(sum(present - probe_hit for present in held))
+        # Every configured pool answered every key: a pool not asked, or one
+        # that erred on a key, may hold what the merge calls absent.
+        # And none is tainted, also not one first found tainted during this
+        # lookup: its answer is synthetic zeros, not absence.
+        complete = (
+            len(pools) == len(self._pools)
+            and not any(pool.tainted for pool in self._pools)
+            and all(
+                answer is not None and min(answer, default=0) >= 0
+                for answer in per_pool
+            )
         )
+        if complete and probe_hit < chunks:
+            self._coevict_orphans(keys, chunks, probe_hit, held, pools, per_pool)
+        hit = hit_chunks * self._chunk_tokens
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d probe_hit=%d "
+                "elapsed_ms=%.2f",
+                lookup_id,
+                chunks,
+                len(keys),
+                hit,
+                probe_hit * self._chunk_tokens,
+                (time.perf_counter() - started) * 1000,
+            )
+        probe = self.image_probe
         if probe is not None and lookup_id is not None:
-            found = probe.present(images, image_codes)
-            with self._found_lock:
-                self._found_images[lookup_id] = found
-                self._found_images.move_to_end(lookup_id)
-                # A lookup whose request never reaches admission leaves one.
-                while len(self._found_images) > _FOUND_IMAGES_CAP:
-                    self._found_images.popitem(last=False)
+            self._keep_found_images(lookup_id, probe.present(images, image_codes))
         return hit
+
+    def _coevict_orphans(
+        self,
+        keys: list[str],
+        chunks: int,
+        hit: int,
+        held: list[int],
+        pools: list[_PoolLookups],
+        per_pool: list[list[int] | None],
+    ) -> None:
+        """Queue the removal of each pool's objects of chunks ``[hit, chunks)``.
+
+        Only once every hole truncating the hit (the key of chunk ``hit`` on
+        each rank whose run ends there) was first seen `_COEVICT_HOLE_GRACE_S`
+        ago or earlier; a lookup with orphans remembers the holes it sees.
+        """
+        work = []
+        for pool, codes in zip(pools, per_pool):
+            orphans = [
+                keys[rank * chunks + index]
+                for rank in range(self._world)
+                for index in range(hit, chunks)
+                if codes[rank * chunks + index] == 1
+            ]
+            if orphans:
+                work.append((pool, orphans))
+        if not work:
+            return
+        now = time.monotonic()
+        holes = [
+            keys[rank * chunks + hit]
+            for rank in range(self._world)
+            if held[rank] == hit
+        ]
+        with self._coevict_lock:
+            ripe = True
+            for hole in holes:
+                first, last = self._holes.get(hole, (now, now))
+                if now - last > _COEVICT_HOLE_STALE_S:
+                    # Not seen for a while: a fresh put may be under way since,
+                    # so the grace starts again.
+                    first = now
+                self._holes[hole] = (first, now)
+                self._holes.move_to_end(hole)
+                ripe = ripe and now - first >= _COEVICT_HOLE_GRACE_S
+            while len(self._holes) > _COEVICT_HOLES_CAP:
+                self._holes.popitem(last=False)
+            if not ripe:
+                return
+            for hole in holes:
+                self._holes.pop(hole, None)
+            executor = self._coevict_executor
+            if executor is None and not self._coevict_refused:
+                try:
+                    executor = self._coevict_executor = DaemonExecutor(
+                        "mooncake-store-coevict", limit=_COEVICT_QUEUE_LIMIT
+                    )
+                except RuntimeError:
+                    # The OS refused the thread (a thread or pids limit). The
+                    # lookup still returns its hit; orphans are only counted
+                    # as skipped from now on.
+                    self._coevict_refused = True
+                    logger.warning(
+                        "Mooncake Store offload: no thread for orphan removal; "
+                        "orphans are left to the Store's eviction from now on",
+                        exc_info=True,
+                    )
+            if executor is None:
+                self.orphan_remove_skipped += sum(len(o) for _, o in work)
+                return
+        for pool, orphans in work:
+            if executor.submit(self._remove_orphans, pool, orphans) is None:
+                with self._coevict_lock:
+                    self.orphan_remove_skipped += len(orphans)
+
+    def _remove_orphans(self, pool: _PoolLookups, orphans: list[str]) -> None:
+        """Remove ``orphans`` from ``pool``, unforced; failures are counted and
+        logged (at most once a minute), never raised.
+
+        Runs on the removal worker, beside lookups on the same client. Mooncake
+        allows that: the binding releases the GIL for ``batch_remove`` /
+        ``batch_probe_key`` / ``batch_is_exist``, and each is one master RPC
+        through ``MasterClient::invoke_batch_rpc``, which takes the shared
+        coro_io client pool under a shared lock (``RpcClientPool::GetClientPool``)
+        and counts in-flight calls atomically. No pool state of this class
+        (pause, taint) is touched here."""
+        client, failure = pool.client, None
+        try:
+            if client is None:
+                raise RuntimeError("the pool's client is closed")
+            codes = client.remove_many(orphans, force=False)
+        # pybind maps C++ exceptions to RuntimeError (or ValueError, OSError).
+        except (RuntimeError, ValueError, OSError) as exc:  # counted, logged below
+            codes, failure = None, exc
+        removed = sum(1 for code in codes or () if code == 0)
+        failed = len(orphans) - removed
+        with self._coevict_lock:
+            self.orphan_removed += removed
+            self.orphan_remove_failed += failed
+            now = time.monotonic()
+            warn = failed and now >= self._next_coevict_warning_at
+            if warn:
+                self._next_coevict_warning_at = now + LOOKUP_WARNING_INTERVAL_S
+        if not failed:
+            return
+        if codes is None:
+            message = f"raised {failure!r}"
+        else:
+            first = next(code for code in codes if code != 0)
+            message = f"refused {failed}, first {store_client.describe(first)}"
+        (logger.warning if warn else logger.debug)(
+            "Mooncake Store offload: removing %d orphan object(s) from the pool "
+            "at %s %s; ignored",
+            len(orphans),
+            pool.pool.master,
+            message,
+        )
+
+    def _count_lookup(self, stranded: int) -> None:
+        logged_at = self._next_stats_at
+        super()._count_lookup(stranded)
+        if self._coevict and self._next_stats_at != logged_at:
+            with self._coevict_lock:
+                counts = (
+                    self.orphan_removed,
+                    self.orphan_remove_failed,
+                    self.orphan_remove_skipped,
+                )
+            logger.info(
+                "[OFFLOAD-LOOKUP-STATS] orphan_removed=%d orphan_remove_failed=%d "
+                "orphan_remove_skipped=%d",
+                *counts,
+            )
 
     def take_found_images(self, lookup_id: str) -> list[int]:
         """The state images `lookup_id`'s last lookup found, once."""
@@ -264,19 +556,31 @@ class _StoreLookup(StoreLookupBase):
         for pool in self._pools:
             if pool.executor is not None:
                 pool.executor.shutdown()
+        if self._coevict_executor is not None:
+            self._coevict_executor.shutdown()
 
     def _ask(self, keys: list[str]) -> list[int | None] | None:
         """Per key: 1 if a pool holds it, 0 if a pool answered and none holds
         it, None if no pool answered. None when no pool answered any key.
         """
+        return self._ask_each(keys)[0]
+
+    def _ask_each(
+        self, keys: list[str], method: str = "exists"
+    ) -> tuple[list[int | None] | None, list[_PoolLookups], list[list[int] | None]]:
+        """`_ask` with the client's ``method`` (`_exists_on`), also returning
+        the pools asked and each one's answer (None where it gave none)."""
         answers: list[list[int]] = []
         if any(pool.tainted for pool in self._pools):
             answers.append([0] * len(keys))
         pools = self._pools_to_ask()
-        if pools:
-            answers += [
-                answer for answer in self._exists_on(pools, keys) if answer is not None
-            ]
+        per_pool = self._exists_on(pools, keys, method=method) if pools else []
+        answers += [answer for answer in per_pool if answer is not None]
+        return self._merge(answers), pools, per_pool
+
+    @staticmethod
+    def _merge(answers: list[list[int]]) -> list[int | None] | None:
+        """`_ask`'s merge of per-pool codes; None when no pool answered."""
         if not answers:
             return None
         merged: list[int | None] = []
@@ -304,18 +608,22 @@ class _StoreLookup(StoreLookupBase):
         ]
 
     def _exists_on(
-        self, pools: list[_PoolLookups], keys: list[str]
+        self, pools: list[_PoolLookups], keys: list[str], method: str = "exists"
     ) -> list[list[int] | None]:
         """Each pool's codes for ``keys``, concurrently.
 
         None for a pool that raised or could not say whether it carries the
         taint marker, and all 0 for one that does. A pool that raised or
-        answered an error is paused (`_pause`).
+        answered an error is paused (`pause_lookups`). ``method`` is the client's
+        ``exists`` (leasing) or ``probe`` (no lease).
         """
         asked = [STORE_TAINT_KEY, *keys]
         asked_at = time.monotonic()
         futures = (
-            [pool.executor.submit(pool.client.exists, asked) for pool in pools]
+            [
+                pool.executor.submit(getattr(pool.client, method), asked)
+                for pool in pools
+            ]
             if all(pool.executor is not None for pool in pools)
             else None
         )
@@ -325,7 +633,7 @@ class _StoreLookup(StoreLookupBase):
                 taint, *codes = (
                     futures[index].result()
                     if futures is not None
-                    else pool.client.exists(asked)
+                    else getattr(pool.client, method)(asked)
                 )
             except Exception as exc:  # noqa: BLE001  # the pool is not asked a while
                 self._warn(
@@ -334,7 +642,7 @@ class _StoreLookup(StoreLookupBase):
                     "asked for %.0fs",
                     pool.pool.master,
                     len(keys),
-                    self._pause(pool, _LOOKUP_BACKOFF_S, asked_at),
+                    pause_lookups(pool, LOOKUP_BACKOFF_S, asked_at),
                     exc_info=exc,
                 )
                 answers.append(None)
@@ -362,26 +670,12 @@ class _StoreLookup(StoreLookupBase):
                     len(errors),
                     len(asked),
                     store_client.describe(errors[0]),
-                    self._pause(pool, _LOOKUP_BACKOFF_S, asked_at),
+                    pause_lookups(pool, LOOKUP_BACKOFF_S, asked_at),
                 )
             # A pool that cannot say whether it carries the marker answers
             # nothing: what it holds may be what a late write reached.
             answers.append(None if taint < 0 else codes)
         return answers
-
-    @staticmethod
-    def _pause(pool: _PoolLookups, floor_s: float, since: float) -> float:
-        """Pause ``pool`` after a failed call that started at ``since``.
-
-        For ``floor_s`` or `_LOOKUP_BACKOFF_FACTOR` times as long as the call
-        blocked, whichever is longer, counted from now: a failed setup can
-        return minutes after it started, and a pause counted from before it
-        would already be over. Returns the seconds paused.
-        """
-        now = time.monotonic()
-        pause = max(floor_s, _LOOKUP_BACKOFF_FACTOR * (now - since))
-        pool.paused_until = now + pause
-        return pause
 
     def _connect(self, pool: _PoolLookups) -> bool:
         """Open ``pool``'s client; on failure pause it and return False."""
@@ -396,7 +690,7 @@ class _StoreLookup(StoreLookupBase):
                 rdma_devices="",
             )
         except Exception:
-            pause = self._pause(pool, _RECONNECT_INTERVAL_S, started)
+            pause = pause_lookups(pool, LOOKUP_RECONNECT_INTERVAL_S, started)
             logger.warning(
                 "Mooncake Store offload: the scheduler cannot reach the Store "
                 "pool at %s; lookups do not ask it for the next %.0fs",
@@ -413,13 +707,8 @@ class _StoreLookup(StoreLookupBase):
     def _warn(
         self, pool: _PoolLookups, message: str, *args: Any, exc_info: Any = None
     ) -> None:
-        """At most one warning per pool and `_LOOKUP_WARNING_INTERVAL_S`."""
-        now = time.monotonic()
-        if now < self._next_warning_at.get(pool.pool.master, 0.0):
-            logger.debug("Mooncake Store offload: " + message, *args)
-            return
-        self._next_warning_at[pool.pool.master] = now + _LOOKUP_WARNING_INTERVAL_S
-        logger.warning("Mooncake Store offload: " + message, *args, exc_info=exc_info)
+        """At most one warning per pool and `LOOKUP_WARNING_INTERVAL_S`."""
+        self._warnings.warn(pool.pool.master, message, *args, exc_info=exc_info)
 
 
 class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):

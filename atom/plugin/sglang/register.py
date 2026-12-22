@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+import hashlib
 import logging
 import os
 
+from atom import extensions
 from atom.plugin.sglang.models.kimi_k3_processor import (
     register_kimi_k3_text_only_processor,
 )
@@ -248,10 +250,73 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     qsa_config._atom_keep_full_attn = True
 
 
+_PATCHED_SGLANG_HASH_CLS: type | None = None
+
+
+def _install_sglang_compile_hash_patch() -> None:
+    """Fold ``atom.extensions.compile_cache_key()`` into SGLang's
+    ``InductorAdaptor.compute_hash`` so piecewise compilation isolates both
+    ``TORCHINDUCTOR_CACHE_DIR`` and ``TRITON_CACHE_DIR`` per extension set and
+    compile-cache factors, without modifying SGLang's source."""
+    global _PATCHED_SGLANG_HASH_CLS
+    from functools import wraps
+
+    from sglang.srt.compilation.compiler_interface import InductorAdaptor
+
+    if _PATCHED_SGLANG_HASH_CLS is InductorAdaptor:
+        return
+
+    original_compute_hash = InductorAdaptor.compute_hash
+
+    @wraps(original_compute_hash)
+    def compute_hash_with_extensions(self, *args, **kwargs) -> str:
+        base_hash = original_compute_hash(self, *args, **kwargs)
+        ext_key = extensions.compile_cache_key()
+        return hashlib.md5(
+            str((base_hash, ("extensions", ext_key))).encode(),
+            usedforsecurity=False,
+        ).hexdigest()[:10]
+
+    InductorAdaptor.compute_hash = compute_hash_with_extensions
+    _PATCHED_SGLANG_HASH_CLS = InductorAdaptor
+
+
+def _scope_sglang_compile_cache() -> None:
+    """Isolate SGLang's Inductor and Triton caches per extension set and
+    compile-cache factors without modifying SGLang's source. No-op when no
+    extension is loaded."""
+    # Guard before `compile_cache_key()`, which freezes `_keyed` in this process.
+    if not extensions.loaded_extensions():
+        return
+    ext_key = extensions.compile_cache_key()
+    _install_sglang_compile_hash_patch()
+    tag = (
+        "ext_"
+        + hashlib.md5(
+            str(("extensions", ext_key)).encode(), usedforsecurity=False
+        ).hexdigest()[:10]
+    )
+    from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+
+    base = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or default_cache_dir()
+    if os.path.basename(os.path.normpath(base)) == tag:
+        return
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(base, tag)
+
+
 def register_plugin() -> None:
     """Install ATOM patches that must run before SGLang parses server args."""
+    from atom.plugin.prepare import _set_framework_backbone
 
+    _set_framework_backbone("sglang")
     setup_sglang_plugin_process(_aiter_gpu_archs())
+    extensions.load_extensions()
+    _scope_sglang_compile_cache()
+    from atom.plugin.sglang.patches.rejection_sampling_opt_out_patch import (
+        register_rejection_sampling_opt_out,
+    )
+
+    register_rejection_sampling_opt_out()
     _install_model_config_quant_patch()
     _install_loader_quant_patch()
     _register_tc_piecewise_attention_split_ops()

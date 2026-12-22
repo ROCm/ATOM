@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Model-owned publication and graphs, using the native region graph protocol."""
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import torch
 
 from atom.distributed.group_agreement import group_agree
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
+from atom.sampling_params import is_greedy
 from atom.utils.forward_context import get_forward_context, request_bucket
 from atom.utils.region_graph import ReqGraph
 
@@ -119,7 +121,7 @@ class V4MonoEngine:
         fc, mode = context.context, context.context.forward_mode
         allow_auto = bool(
             batch is not None
-            and (batch.temperatures == 0).all()
+            and is_greedy(batch.temperatures).all()
             and not any(batch.return_logprobs)
         )
         if mode.use_cudagraph and not fc.is_prefill and mode.running_tokens_are_unified:

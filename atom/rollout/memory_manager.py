@@ -161,6 +161,8 @@ class MemoryManagerMixin:
       - self.req_graph — the decode `ReqGraph` (CUDA graph state)
       - self.allocate_kv_cache(num_blocks) — method
       - self.capture_cudagraph() — method
+      - self._cap_torch_allocator(primed_cache) — method, and
+        self.primed_cache_bytes (the torch cap a failed recapture sets again)
       - self.get_num_blocks() — method
 
     and calls ``_init_memory_manager()`` before any release.
@@ -220,7 +222,13 @@ class MemoryManagerMixin:
         logger.info(f"{self.label}: GPU memory released, tags={tags}")
         return {"weights_discarded": self._weights_discarded}
 
-    def resume_memory(self, tags: list[str] | None = None) -> bool:
+    def resume_memory(self, tags: list[str] | None = None) -> bool | dict[str, bool]:
+        """Resume released GPU memory and recapture CUDA graphs if needed.
+
+        Returns ``True`` on the mixin; ``RLHFModelRunner.resume_memory``
+        overrides this to return ``{"graphs_failed": bool}`` so the engine
+        utility handler knows whether wake restored CUDA graphs.
+        """
 
         if tags is None:
             tags = ["weights", "kv_cache"]
@@ -323,6 +331,11 @@ class MemoryManagerMixin:
                 # needs a list to still be there.
                 if isinstance(getattr(module, "kv_cache", None), list):
                     module.kv_cache = [torch.tensor([])]
+                # State a module derived from the pool (a launch plan holding
+                # its views) that none of the names above covers.
+                release_refs = getattr(module, "release_kv_pool_refs", None)
+                if callable(release_refs):
+                    release_refs()
 
         set_kv_cache_data({})
 
@@ -425,6 +438,10 @@ class MemoryManagerMixin:
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except Exception:
             logger.exception(f"{self.label}: CUDA graph recapture failed")
+            # The capture lifted the torch cap (ATOM_TORCH_CAP_HEADROOM_GIB);
+            # eager serving must not run without it. Its primed cache, if any,
+            # counts toward the peak (`apply` bounds it by what is still free).
+            self._cap_torch_allocator(self.primed_cache_bytes)
             # Fall back to eager mode rather than crashing
             self.enforce_eager = True
             self.req_graph = None
