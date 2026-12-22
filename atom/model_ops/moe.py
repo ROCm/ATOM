@@ -4325,14 +4325,16 @@ class FusedMoE(torch.nn.Module):
                     "Shared-expert fusion is only wired up for the MXFP4 MoE path, "
                     f"got {type(self.quant_method).__name__}"
                 )
-            # The MXFP4 route (`_select_logical_all2all`) scores no shared column,
-            # and `place_experts` appends it at a constant weight.
+            # Only MXFP4 / NVFP4 (which always becomes MXFP4) reach here. Their
+            # route (`_select_logical_all2all`) scores no shared column, and
+            # `place_experts` appends it at a constant weight.
             if self.shared_expert_scoring_func is not None:
                 raise NotImplementedError(
                     "A gated shared expert (shared_expert_scoring_func="
                     f"{self.shared_expert_scoring_func!r}) cannot be fused into "
-                    "the all2all dispatch: its gate would be dropped. Set "
-                    "ATOM_FUSE_SHARED_EXPERT=0 and run without EPLB."
+                    "the all2all dispatch: its gate would be dropped. Run "
+                    "without EPLB on the MoRI dispatch with "
+                    "ATOM_FUSE_SHARED_EXPERT=0 (the RCCL dispatch does not read it)."
                 )
 
         # Override weight padding alignment before create_weights consumes it.

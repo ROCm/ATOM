@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Unplaced V4.1 decoder experts keep the ordinary EP weight allocation."""
+"""DP8 + EP8 `FusedMoE` construction: unplaced V4.1 decoder experts keep the
+ordinary EP weight allocation, and the all2all fusion route refuses a gated
+shared expert."""
 
 import contextlib
 import importlib
@@ -9,11 +11,14 @@ import pytest
 import torch
 
 
-def _build_layer(moe, monkeypatch, rank, enable_eplb, backend, **layer_kwargs):
+def _build_layer(
+    moe, monkeypatch, rank, enable_eplb, backend, fused=None, **layer_kwargs
+):
     """A real `FusedMoE` on DP8 + EP8, its shared expert fused unless the
-    all2all backend is ``none``."""
-    fused = backend != "none"
-    if fused:
+    all2all backend is ``none`` (or as ``fused`` says)."""
+    if fused is None:
+        fused = backend != "none"
+    if backend != "none":
         monkeypatch.setattr(moe, "_has_module", lambda name: True)
         monkeypatch.setattr(moe.envs, "ATOM_DISABLE_MORI_EP", False)
         monkeypatch.setattr(moe.envs, "ATOM_MORI_V2", True)
@@ -113,7 +118,9 @@ def test_unplaced_layer_allocates_no_redundant_weights(
 
 # LOCAL_REPLICA (no EPLB) and EPLB_ROUTED (EPLB): both append the shared column
 # after routing, which on the MXFP4 route scores no shared gate.
-@pytest.mark.parametrize("enable_eplb", [False, True])
+@pytest.mark.parametrize(
+    "enable_eplb", [False, True], ids=["local_replica", "eplb_routed"]
+)
 def test_all2all_fusion_refuses_a_gated_shared_expert(
     atom_modules, monkeypatch, enable_eplb
 ):
@@ -129,15 +136,25 @@ def test_all2all_fusion_refuses_a_gated_shared_expert(
         )
 
 
-def test_unfused_layer_keeps_its_gated_shared_expert(atom_modules, monkeypatch):
-    # Without all2all fusion the shared expert stays a separate MLP, its gate
-    # applied by the model: nothing to refuse.
+@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "legacy_aiter"])
+def test_gated_shared_expert_off_the_all2all_route_is_kept(
+    atom_modules, monkeypatch, fused
+):
+    # Unfused, the model applies the gate; LEGACY_AITER scores the shared
+    # column in routing. Neither is refused.
+    moe = atom_modules.moe
+    monkeypatch.setattr(moe, "init_aiter_topK_meta_data", lambda **kw: None)
     layer = _build_layer(
-        atom_modules.moe,
+        moe,
         monkeypatch,
         0,
         False,
         "none",
+        fused=fused,
         shared_expert_scoring_func="sigmoid",
     )
+    expected = (
+        moe.SharedExpertMode.LEGACY_AITER if fused else moe.SharedExpertMode.NONE
+    )
+    assert layer.expert_layout.mode is expected
     assert layer.shared_expert_scoring_func == "sigmoid"
