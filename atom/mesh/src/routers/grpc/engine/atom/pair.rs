@@ -83,13 +83,21 @@ impl AtomPairs {
     }
 
     /// The available ranks of `decode`'s instance (with `late_group_all`, every decode
-    /// worker), by URL and DP rank. The context term's maximum is over these, as at plan
-    /// time over the planner's healthy ranks: an unavailable rank's KV is not known to
-    /// still be running.
+    /// worker of `decode`'s model and connection mode, as the planner's decode pool), by
+    /// URL and DP rank. The context term's maximum is over these, as at plan time over the
+    /// planner's healthy ranks: an unavailable rank's KV is not known to still be running.
     fn instance_ranks(&self, decode: &Arc<dyn Worker>) -> Vec<Arc<dyn Worker>> {
         let base = base_url(decode);
+        let same_pool = |rank: &Arc<dyn Worker>| {
+            rank.model_id() == decode.model_id()
+                && std::mem::discriminant(rank.connection_mode())
+                    == std::mem::discriminant(decode.connection_mode())
+        };
         let mut ranks: Vec<_> = (self.workers.get_decode_workers().into_iter())
-            .filter(|rank| (self.late_group_all || base_url(rank) == base) && rank.is_available())
+            .filter(|rank| {
+                (self.late_group_all && same_pool(rank) || base_url(rank) == base)
+                    && rank.is_available()
+            })
             .collect();
         ranks.sort_by_key(|rank| (base_url(rank), rank.dp_rank()));
         ranks

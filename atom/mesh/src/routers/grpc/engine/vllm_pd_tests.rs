@@ -1918,6 +1918,23 @@ mod late_bind {
             }
         }
         dw.sort_by_key(|w| (w.base_url().to_string(), w.dp_rank()));
+        // Another model's decode and an HTTP decode are not in this request's pool.
+        for (url, model, mode) in [
+            (
+                "grpc://other:1",
+                "other-model",
+                ConnectionMode::Grpc { port: None },
+            ),
+            ("http://http-decode:1", "", ConnectionMode::Http),
+        ] {
+            let mut builder = DPAwareWorkerBuilder::new_with_type(url, 0, 1, WorkerType::Decode)
+                .connection_mode(mode)
+                .runtime_type(RuntimeType::Vllm);
+            if !model.is_empty() {
+                builder = builder.model_id(model);
+            }
+            registry.register(Arc::new(builder.build()) as Arc<dyn Worker>);
+        }
         let binder = Arc::new(FixedBinder {
             pick: Some(3),
             offered: Mutex::default(),
