@@ -4,7 +4,10 @@
 """The gfx1250 DeepSeek-V4.1 single-launch step's host side where its modules need a GPU: aiter's blockscale
 GEMM, the mono dispatch and the step's sampling columns."""
 
+import importlib
+import importlib.util
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -121,3 +124,113 @@ def test_sampling_columns_take_the_runners_greedy_test_and_clamp(host):
     assert (sp[rows:, [0, 1, 4]] == 1).all() and (
         sp.view(np.int32)[rows:, 3] == 1
     ).all()
+
+
+# The tests below import modules (the runner, the attention backend) whose import reaches triton's driver.
+
+
+def test_launch_watch_follows_a_live_runner_and_ends_with_it(monkeypatch):
+    """The launch watch thread checks the runner every period while it lives, holds no strong reference between checks and
+    returns once the runner is gone."""
+    import gc
+    import weakref
+
+    from atom.models.deepseek_v41.mono.gfx1250 import runner as runner_mod
+
+    noted = []  # what each check was handed (no reference to the runner kept)
+
+    class Fake:
+        def _blocked_watch(self, was):
+            noted.append(was)
+            return was + 1.0
+
+    held = [Fake()]
+    ref = weakref.ref(held[0])
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:  # the runner is dropped while the watch sleeps
+            held.clear()
+            gc.collect()
+            assert ref() is None
+
+    monkeypatch.setattr(runner_mod.time, "sleep", sleep)
+    runner_mod._launch_watch(ref)  # returns: the referent is dead
+    assert sleeps == [5.0, 5.0, 5.0]
+    assert noted == [0.0, 1.0]  # checked while alive, the result carried forward
+    assert ref() is None
+
+
+def test_the_step_is_not_planned_where_the_gfx1250_package_is_absent(monkeypatch):
+    from atom.model_ops.attentions.deepseek_v41 import backend
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: (
+            None if name == "atom.models.deepseek_v41.mono.gfx1250" else real(name, *a)
+        ),
+    )
+    runner = SimpleNamespace(config=SimpleNamespace(), drafter=None)
+    assert backend._single_step_planned(runner) is False
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
+    monkeypatch, planned
+):
+    from atom.model_ops.attentions.deepseek_v41 import backend
+
+    got = {}
+    preparer = mock.Mock()
+    preparer.from_checkpoint.side_effect = lambda *a, **k: got.update(k) or "engram"
+    geometry = SimpleNamespace(
+        index_fp4=False,
+        compress_ratios=[],
+        window_fp8=False,
+        ring_slots=1,
+        layer_ratios=[],
+    )
+    runner = SimpleNamespace(
+        block_size=64,
+        forward_vars={"positions": SimpleNamespace()},
+        config=SimpleNamespace(
+            hf_config=SimpleNamespace(engram_layer_ids=[1]),
+            speculative_config=None,
+            kv_cache_dtype="fp4",
+            index_cache_dtype="bf16",
+            index_cache_layout="natural",
+            enable_tbo=False,
+            load_dummy=False,
+            gpu_memory_utilization=0.9,
+            model="m",
+        ),
+    )
+
+    def common_init(self, model_runner):
+        self.max_bs, self.max_num_batched_tokens = 2, 12
+        self.device, self.block_table_cols = "cpu", 4
+
+    builder_cls = backend.DeepseekV41MetadataBuilder
+    monkeypatch.setattr(backend.CommonAttentionBuilder, "__init__", common_init)
+    monkeypatch.setattr(
+        backend.DeepseekV4AttentionMetadataBuilder,
+        "_state_slot_buffers",
+        lambda *a, **k: {},
+    )
+    monkeypatch.setattr(backend, "build_v41_pool_geometry", lambda *a, **k: geometry)
+    for name in ("_compress_plan_buffers", "_visible_buffers", "_engram_rows_buffer"):
+        monkeypatch.setattr(builder_cls, name, staticmethod(lambda *a, **k: {}))
+    monkeypatch.setattr(builder_cls, "_page_bound", lambda self, u: 1)
+    monkeypatch.setattr(
+        backend,
+        "ScoreWorkspace",
+        lambda *a, **k: SimpleNamespace(packed=True, capacity=1),
+    )
+    monkeypatch.setattr(backend, "local_model_dir", lambda m: "dir")
+    monkeypatch.setattr(backend, "EngramInputPreparer", preparer)
+    monkeypatch.setattr(backend, "_single_step_planned", lambda r: planned)
+    builder_cls(runner)
+    assert got == {"side_stream_collective": not planned}
