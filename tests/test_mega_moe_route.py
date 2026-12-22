@@ -11,6 +11,7 @@ these tests do not claim to validate GPU collectives or graph replay numerics.
 import sys
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
@@ -19,6 +20,7 @@ with atom_without_aiter() as _load:
     mega = _load("atom.model_ops.fused_moe.flydsl_mega_experts")
     modular_kernel = _load("atom.model_ops.fused_moe.modular_kernel")
     moe = _load("atom.model_ops.moe")
+    pcp_utils = _load("atom.distributed.pcp_utils")
 
 LARGE_CAPACITY = 16384
 SMALL_ROWS = 32
@@ -34,6 +36,7 @@ def _context(rows, **overrides):
         "running_tokens_are_unified": True,
         "running_tokens_across_dp": None,
         "is_prefill": False,
+        "pcp_split": False,
         "is_dummy_run": False,
         "is_draft": False,
     }
@@ -457,6 +460,25 @@ def test_pcp_merge_hints_the_gathered_padded_rows(runtime, pcp, prefill_rows):
     runtime.run(context, rows=prefill_rows, layer=layer)
 
     assert _events(runtime, "hint") == [padded, padded]
+
+
+@pytest.mark.parametrize("pcp", [2, 4, 8])
+def test_pcp_merge_hints_each_gathered_tbo_micro_batch(runtime, pcp):
+    runtime.pcp = pcp
+    runtime.tbo = True
+    layer = _layer(pcp_merge=True)
+    slices, groups = pcp_utils.cut_pcp_prefill_ubatches(np.array([5001, 4999]), 2, pcp)
+    for i, ubatch in enumerate(slices):
+        runtime.ubatch = i
+        # The micro-batch context counts local rows. MoE gathers equal shards.
+        local = ubatch.running_tokens
+        context = _context(
+            local, is_prefill=True, pcp_split=True, running_tokens_across_dp=(local,)
+        )
+        runtime.run(context, rows=pcp * local, world=pcp, layer=layer)
+
+    assert _events(runtime, "hint") == [group.pad_total for group in groups]
+    assert _events(runtime, "exclusive") == [0, 1]
 
 
 def test_unpadded_hint_is_refused_by_the_route_bounds(runtime):

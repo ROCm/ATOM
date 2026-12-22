@@ -8,14 +8,11 @@ former out-of-tree FlyDSL ``kernels.mega_moe.MegaMoE`` binding: the kernel now
 lives inside aiter, so there is no ``ATOM_FLYDSL_KERNELS_PATH`` and no
 ``FUSED_MEGA_*`` env var to set.
 
-One ``MegaMoEV2`` instance serves every call, at the configured capacity
-(``max_num_tokens``, its ``max_tok_per_rank``, a power of two). Every call
-passes the max rows over the EP ranks (``_max_tokens_hint``, group-agreed and
-counting graph padding), from which AITER runs its fused small-input or
-large-input route; AITER refuses at construction a layout or capacity its
-fused routes do not cover. The large-input route holds one protocol slot per
-Mega MoE layer built, target and draft (``_mega_layer_slots``); each layer
-selects the slot it was given when it was built (``register_mega_layer``).
+Layers with the same configuration share a ``MegaMoEV2`` instance. Every
+rank passes the same ``max_tokens``, the largest row count across EP ranks
+including padding. AITER uses it to select a fused small- or large-input
+route. Each target and draft layer gets its own large-input state slot
+in build order (``register_mega_layer``).
 
 Weight prep uses aiter's own shuffles (``aiter.ops.shuffle``):
   w1/w1_scale: ``shuffle_weight_a16w4(., 16, gate_up=True)`` /
@@ -169,19 +166,24 @@ def _warn_shared_expert_layout(reason: str) -> None:
 
 
 def _shared_in_limit_violation(layer, *, model_dim, inter_dim, weights=None):
-    """AITER's ``shared_in_limit_violation`` for ``layer``'s Mega instance (its
-    activation and clamp, the routed dims) and, given, the shared expert's
-    ``(gate_up, gate_up_scale, down, down_scale)``."""
+    """An attached shared expert must work for every call of this layer."""
     from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
 
-    return shared_in_limit_violation(
-        model_dim=model_dim,
-        inter_dim=inter_dim,
-        act=mega_act(layer),
-        swiglu_limit=mega_swiglu_limit(layer),
-        weights=weights,
-        device=None if weights is None else weights[0].device,
-    )
+    quant = layer.quant_method.mega_quant(layer.moe_config)
+    for large_input in (False, True):
+        reason = shared_in_limit_violation(
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            act=mega_act(layer),
+            swiglu_limit=mega_swiglu_limit(layer),
+            large_input=large_input,
+            fp4_rows=not large_input and quant == "a4w4",
+            weights=weights,
+            device=None if weights is None else weights[0].device,
+        )
+        if reason is not None:
+            return reason
+    return None
 
 
 def check_mega_shared_expert(layer, *, model_dim: int, inter_dim: int) -> None:
@@ -189,7 +191,7 @@ def check_mega_shared_expert(layer, *, model_dim: int, inter_dim: int) -> None:
     attached shared expert (``attach_mega_shared_expert``; the model's forward
     then runs it apart) when its weights are past AITER's limits
     (``shared_in_limit_violation``), with a warning once per reason."""
-    shared_expert = layer.__dict__.get("_shared_in_expert")
+    shared_expert = layer._shared_in_expert
     if shared_expert is None:
         return
     gate_up, down = shared_expert.gate_up_proj, shared_expert.w2
@@ -432,7 +434,7 @@ def mega_route(
     return MegaRoute(mtpr, key_args)
 
 
-def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
+def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool, tbo_rows: int | None) -> int:
     """This call's max rows over the EP ranks, identical on every rank: the
     ``max_tokens`` from which AITER picks the fused route.
 
@@ -450,10 +452,9 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     row). ``mtpr`` where no row count is known (no context) or
     every rank's is 0: the capacity bounds every rank's rows.
 
-    ``pcp_merge``: every PCP rank runs the experts over the same rows, which a
-    split pass gathers from the PCP shards of the step's rows padded to a PCP
-    multiple. The padded count bounds both such a pass and one that holds the
-    step's rows already, so every rank hints it whatever its own pass.
+    PCP normally reports the whole step. A split PCP micro-batch reports
+    only its local shard, but the MoE input already contains the padded
+    group gathered by every PCP rank.
     """
     context = fc.context
     if context is None:
@@ -462,6 +463,8 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     if is_plugin_mode():
         if context.running_tokens_across_dp:
             rows = min(max(int(r) for r in context.running_tokens_across_dp), mtpr)
+    elif pcp_merge and tbo_rows is not None and context.pcp_split:
+        return tbo_rows or mtpr
     elif context.running_tokens_are_unified:
         rows = int(context.running_tokens)
     elif context.running_tokens_across_dp:
@@ -675,11 +678,14 @@ def run_mega_moe(
         w2_scale=layer._mega_w2_scale,
     )
     from atom.utils.forward_context import get_forward_context
+    from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
 
+    tbo = tbo_active()
     max_tokens = _max_tokens_hint(
         get_forward_context(),
         mtpr=mtpr,
         pcp_merge=layer.moe_parallel_config.pcp_merge,
+        tbo_rows=run_tokens if tbo else None,
     )
     if mega.large_m_available:
         # The weights are bound above; select this layer's protocol slot.
@@ -689,8 +695,6 @@ def run_mega_moe(
     wts = topk_weights.to(torch.float32).contiguous()
     ids = topk_ids.to(torch.int32).contiguous()
     shared_expert = layer._shared_in_expert
-
-    from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
 
     def forward():
         with torch.inference_mode(False), torch.no_grad():
@@ -710,7 +714,7 @@ def run_mega_moe(
                 ),
             )
 
-    if not tbo_active():
+    if not tbo:
         return forward()
     # The fused kernels keep every CTA resident and wait on the peer ranks, so
     # under TBO each launch runs alone, with no comm-stream work of the other

@@ -50,12 +50,29 @@ def env(modules, monkeypatch):
     weights.SharedExpertInput = _SharedExpertInput
 
     def shared_in_limit_violation(
-        *, model_dim, inter_dim, act, swiglu_limit, weights=None, device=None
+        *,
+        model_dim,
+        inter_dim,
+        act,
+        swiglu_limit,
+        large_input=False,
+        fp4_rows=False,
+        weights=None,
+        device=None,
     ):
-        state.limits.append((model_dim, inter_dim, act, swiglu_limit, weights, device))
+        state.limits.append(
+            SimpleNamespace(
+                dims=(model_dim, inter_dim),
+                act=act,
+                swiglu_limit=swiglu_limit,
+                weights=weights,
+                device=device,
+                route=(large_input, fp4_rows),
+            )
+        )
         if swiglu_limit <= 0:
             return "shared_in requires a positive clamp"
-        return None if weights is None else state.weight_violation
+        return state.weight_violation if weights is not None and large_input else None
 
     weights.shared_in_limit_violation = shared_in_limit_violation
     monkeypatch.setitem(sys.modules, weights.__name__, weights)
@@ -116,6 +133,7 @@ def _layer(modules, **overrides):
     torch.nn.Module.__init__(layer)
     values = {
         "quant_method": object.__new__(modules.moe.MegaMxfp4MoEMethod),
+        "moe_config": SimpleNamespace(a_quant_dtype=None),
         "_comm_fused_moe": None,
         "reduce_results": False,
         "moe_parallel_config": SimpleNamespace(pcp_merge=False, dp_logical_ratio=1),
@@ -249,7 +267,13 @@ def test_zero_clamp_prevents_attachment_at_construction(modules, env):
     layer = _layer(modules, swiglu_limit=0.0)
     assert not _attach(modules, layer, _Expert(modules))
     assert layer._shared_in_expert is None
-    assert env.limits == [(64, 32, "silu", 0.0, None, None)]
+    (call,) = env.limits
+    assert (call.dims, call.act, call.swiglu_limit, call.weights) == (
+        (64, 32),
+        "silu",
+        0.0,
+        None,
+    )
 
 
 @pytest.mark.parametrize("violation", [None, "down holds 4096 x 1 B"])
@@ -262,16 +286,17 @@ def test_loaded_weights_past_aiters_limits_detach(modules, env, caplog, violatio
     env.weight_violation = violation
     with caplog.at_level(logging.WARNING, logger="atom"):
         modules.mega.check_mega_shared_expert(layer, model_dim=64, inter_dim=32)
-    (call,) = env.limits
     gate_up, down = expert.gate_up_proj, expert.w2
-    assert call[:4] == (64, 32, "silu", 7.0)
-    assert call[4] == (
-        gate_up.weight,
-        gate_up.weight_scale,
-        down.weight,
-        down.weight_scale,
-    )
-    assert call[5] == gate_up.weight.device
+    assert len(env.limits) == 2
+    for call in env.limits:
+        assert (call.dims, call.act, call.swiglu_limit) == ((64, 32), "silu", 7.0)
+        assert call.weights == (
+            gate_up.weight,
+            gate_up.weight_scale,
+            down.weight,
+            down.weight_scale,
+        )
+        assert call.device == gate_up.weight.device
     assert (layer._shared_in_expert is None) == (violation is not None)
     warned = [r for r in caplog.records if "shared_in" in r.getMessage()]
     assert len(warned) == (violation is not None)
@@ -374,13 +399,15 @@ def test_moe_init_hands_every_condition_to_one_attach_call(
     assert kwargs == {"tp_size": 1, **expected}
 
 
+@pytest.mark.parametrize("quant", ["a8w4", "a4w4"])
 @pytest.mark.parametrize(
     "violation", [None, "invalid down weight"], ids=["accept", "reject"]
 )
 def test_post_load_check_controls_v4_shared_expert(
-    modules, env, monkeypatch, violation
+    modules, env, monkeypatch, violation, quant
 ):
-    """The loaded weights decide whether V4 runs the shared MLP separately."""
+    """A violation on just the large route keeps the shared MLP separate."""
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", quant)
     layer = _layer(
         modules,
         w13_weight=torch.zeros(1, dtype=torch.uint8),
@@ -390,6 +417,8 @@ def test_post_load_check_controls_v4_shared_expert(
     )
     expert = _Expert(modules)
     assert _attach(modules, layer, expert)
+    routes = [(False, quant == "a4w4"), (True, False)]
+    assert [call.route for call in env.limits] == routes
 
     # Skip GPU packing, but go through the same post-load dispatch as the loader.
     monkeypatch.setattr(modules.mega, "build_mega_weights", lambda layer: None)
@@ -400,7 +429,8 @@ def test_post_load_check_controls_v4_shared_expert(
     env.limits.clear()
     env.weight_violation = violation
     method.process_weights_after_loading(layer)
-    assert len(env.limits) == 1
+    assert [call.dims for call in env.limits] == [(64, 32), (64, 32)]
+    assert [call.route for call in env.limits] == routes
     assert layer._shared_in_expert is (expert if violation is None else None)
 
     moe = modules.deepseek_v4.MoE.__new__(modules.deepseek_v4.MoE)

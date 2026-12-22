@@ -1624,6 +1624,66 @@ def test_m31_experts_built_from_the_text_config_take_mega_a4w4(
     assert moe_ops.MegaMxfp4MoEMethod.mega_quant(layer.moe_config) == "a4w4"
 
 
+def test_mega_slots_follow_weight_creation_order(monkeypatch, atom_modules):
+    """Loading MXFP4 and converting to it online must share one slot sequence."""
+    from atom.model_ops.fused_moe import flydsl_mega_experts as mega
+
+    moe = atom_modules.moe
+    monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
+    monkeypatch.setenv("ATOM_ONLINE_QUANT_STREAMING", "0")
+    parallel = _moe_parallel(monkeypatch, atom_modules, tp=1, dp=2, ep=True)
+    monkeypatch.setattr(moe.FusedMoEParallelConfig, "make", lambda *_: parallel)
+    monkeypatch.setattr(moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(moe, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(
+        moe,
+        "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
+        lambda *args, **kwargs: False,
+    )
+    config = atom_config_double(
+        moe_backend="mega",
+        enable_expert_parallel=True,
+        enable_dp_attention=True,
+        torch_dtype=torch.bfloat16,
+        fake_eplb=False,
+        max_num_batched_tokens=16,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
+    target = moe.LayerQuantConfig(
+        quant_type=QuantType.per_1x32, quant_dtype=moe.dtypes.fp4x2
+    )
+    source = moe.LayerQuantConfig.no_quant()
+
+    def build(layer_id, *, online=False):
+        def spec(name, *, use_online_quant=False, **kwargs):
+            return source if online and not use_online_quant else target
+
+        return moe.FusedMoE(
+            num_experts=8,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=256,
+            tp_size=1,
+            dp_size=2,
+            layer_id=layer_id,
+            prefix=f"model.layers.{layer_id}.experts",
+            quant_config=SimpleNamespace(
+                online_quant=online, get_layer_quant_config=spec
+            ),
+        )
+
+    pending = build(9, online=True)
+    first = build(4)
+    assert not hasattr(pending, "mega_slot")
+    # Skip GPU conversion but let the online switch allocate its target weights.
+    monkeypatch.setattr(pending, "_online_quant_row_local_batched", lambda **kw: None)
+    pending._online_quant()
+    last = build(2)
+    assert isinstance(pending.quant_method, moe.MegaMxfp4MoEMethod)
+    assert [first.mega_slot, pending.mega_slot, last.mega_slot] == [0, 1, 2]
+
+
 def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
     atom_modules,
 ):
