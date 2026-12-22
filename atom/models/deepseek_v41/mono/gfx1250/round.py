@@ -145,46 +145,6 @@ class SingleStepRound(DecodeRound):
             end = max((span.end for span in spans), default=1)
             block = self.builder.cache.geometry.block_size
             served = end <= ILW and -(-end // block) <= BCOLS
-        if (
-            decode and tentative and not is_prefill
-        ):  # (telemetry, no behaviour: decode steps the round was offered / served / declined)
-            cn = self.__dict__.setdefault(
-                "_c16cnt",
-                {
-                    "offered": 0,
-                    "served": 0,
-                    "n>max": 0,
-                    "padded": 0,
-                    "other": 0,
-                    "w": {},
-                },
-            )
-            cn["offered"] += 1
-            if served:
-                cn["served"] += 1
-                cn["w"][len(spans)] = cn["w"].get(len(spans), 0) + 1
-            elif len(spans) > MAX_REQUESTS:
-                cn["n>max"] += 1
-            elif (
-                running_tokens != running_bs * ROWS_PER_REQ
-                or len(spans) * ROWS_PER_REQ != running_tokens
-            ):
-                cn["padded"] += 1
-            elif not hasattr(batch, "any_logprobs"):
-                cn["synth"] = (
-                    cn.get("synth", 0) + 1
-                )  # a graph capture's synthetic batch (backend.build_for_cudagraph_capture: no real request)
-            elif (
-                self.model.single_runner is None
-            ):  # no runner yet: only a deployment without graph capture (startup builds it otherwise) -- its first decode step, where step_override creates the runner and serves the step on the launch (its production layout)
-                cn["boot"] = cn.get("boot", 0) + 1
-            else:
-                cn["other"] += 1
-            if cn["offered"] % 500 == 0:
-                print(
-                    f"V4.1 mono step counters: offered {cn['offered']} served {cn['served']} declined {cn['offered'] - cn['served']} (n>{MAX_REQUESTS} requests {cn['n>max']}, cudagraph-padded {cn['padded']}, capture-synthetic {cn.get('synth', 0)}, runner-bootstrap {cn.get('boot', 0)}, other {cn['other']}); served by requests {dict(sorted(cn['w'].items()))}",
-                    flush=True,
-                )
         on = self.device is not None and self.device.state.on
         if not served:
             if on:
