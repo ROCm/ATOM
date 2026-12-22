@@ -71,8 +71,8 @@ from atom.utils import envs
 REC = 8
 _REC = tl.constexpr(REC)
 #: Words of a tile's statistics a row: max ``l``, ``sum exp((l - max) / T)``,
-#: its best key (relative to that max), that id and ``l`` there.
-TILE_STATS = 5
+#: its best key (relative to that max) and that id.
+TILE_STATS = 4
 _TILE_STATS = tl.constexpr(TILE_STATS)
 _EPS = tl.constexpr(SAMPLER_EPS)
 _NO_ID = tl.constexpr(2147483647)
@@ -274,21 +274,24 @@ def _publish(
     row_stats_ptr,
     stride_q,
 ):
-    """The position's ids into ``out``; for a row with a q row, its one-entry
-    store row (the draft, ``q(x)``); for a row with a race row, its
-    ``(M, log Z)``."""
+    """The position's ids into ``out``; for a row with a race row, its
+    ``(M, log Z)`` and, where it has a q row too, its one-entry store row
+    (the draft, ``q(x)``). A row with a q row but no race row writes no q:
+    ``l`` at its draft was never stored, and its verify reads no q either
+    (its q slot marked raced, no race slot: `DraftQStaging` stages it the
+    -1 q base, the first draft rejected)."""
     tl.store(out_ptr + offs_row * stride_out, idx, mask=row_mask)
+    race_base = tl.load(race_row_base_ptr + offs_row, mask=row_mask, other=-1)
+    raced = row_mask & (race_base >= 0)
+    race_row = (race_base + position).to(tl.int64)
     base = tl.load(q_row_base_ptr + offs_row, mask=row_mask, other=-1)
-    live = row_mask & (base >= 0)
+    live = raced & (base >= 0)
     q_row = (base + position).to(tl.int64)
     q_x = tl.where(greedy, 1.0, tl.exp((l_x - row_max) / temps - log_z))
     tl.store(q_ids_ptr + q_row * stride_q, idx, mask=live)
     tl.store(q_probs_ptr + q_row * stride_q, q_x, mask=live)
     tl.store(q_meta_ptr + q_row * 2, idx * 0 + 1, mask=live)
     tl.store(q_meta_ptr + q_row * 2 + 1, idx * 0, mask=live)
-    race_base = tl.load(race_row_base_ptr + offs_row, mask=row_mask, other=-1)
-    raced = row_mask & (race_base >= 0)
-    race_row = (race_base + position).to(tl.int64)
     tl.store(row_stats_ptr + race_row * 2, row_max, mask=raced)
     tl.store(row_stats_ptr + race_row * 2 + 1, log_z, mask=raced)
 
@@ -415,16 +418,12 @@ def _race_step(
     tile_key = tl.max(key, axis=1)
     hit = (key == tile_key[:, None]) & v_mask[None, :]
     tile_id = tl.min(tl.where(hit, gid[None, :], _NO_ID), axis=1)
-    # ``l`` at the tile's winner, carried with it: a row with no race row
-    # (nothing stored) still publishes its q(x) from it
-    tile_logit = tl.sum(tl.where(gid[None, :] == tile_id[:, None], vals, 0.0), axis=1)
     tile_z = tl.sum(tl.where(v_mask[None, :], tl.exp(rel), 0.0), axis=1)
     ts = tile_stats_ptr + (offs_row * v_tiles + tile) * _TILE_STATS
     tl.store(ts, tile_max, mask=row_mask)
     tl.store(ts + 1, tile_z, mask=row_mask)
     tl.store(ts + 2, tile_key, mask=row_mask)
     tl.store(ts + 3, tile_id.to(tl.float32, bitcast=True), mask=row_mask)
-    tl.store(ts + 4, tile_logit, mask=row_mask)
     # the row tile's last program reduces its tiles into this rank's record
     arrived = tl.atomic_add(counter_ptr + row_tile, 1, sem="acq_rel", scope="gpu")
     if arrived == v_tiles - 1:
@@ -439,7 +438,6 @@ def _race_step(
         tid = tl.load(tsp + 3, mask=tmask, other=0.0, cache_modifier=".cg").to(
             tl.int32, bitcast=True
         )
-        tlogit = tl.load(tsp + 4, mask=tmask, other=0.0, cache_modifier=".cg")
         rank_max = tl.max(tm, axis=1)
         shift = tl.where(tmask, (tm - rank_max[:, None]) / temps[:, None], 0.0)
         rank_z = tl.sum(tl.where(tmask, tz * tl.exp(shift), 0.0), axis=1)
@@ -448,9 +446,14 @@ def _race_step(
         best = tl.max(packed, axis=1)
         rank_key = tl.max(adjusted, axis=1)
         best_id = unpack_id(best)
-        # ids are distinct over the tiles: one tile holds the best
-        logit_best = tl.max(
-            tl.where(packed == best[:, None], tlogit, float("-inf")), axis=1
+        # ``l`` at the best id, as this pass stored it: only a row with race
+        # rows has it, and only such a row publishes its q(x) (`_publish`)
+        local = tl.where(best == EMPTY_K, 0, best_id - vocab_offset)
+        logit_best = tl.load(
+            logits_store_ptr + race_row * vocab_shard + local,
+            mask=raced,
+            other=0.0,
+            cache_modifier=".cg",
         )
         rec = record_ptr + offs_row * _REC
         tl.store(rec, rank_key, mask=row_mask)
