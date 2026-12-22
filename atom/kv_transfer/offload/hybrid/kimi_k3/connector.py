@@ -448,8 +448,10 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         """Hand this step's state loads to the tier's executor.
 
         No producer fence, unlike the save path: a load writes the entry, the
-        owning request is parked so no forward touches it, and unpack
-        synchronizes the producing stream before it returns.
+        owning request is parked so no forward touches it, and the codec's
+        write lands before the forward that resumes it (an unpack that
+        synchronizes, or a scatter queued on the forward's stream before the
+        load reports: `StoreStateCodec.get`).
         """
         loads = getattr(metadata, "state_loads", None)
         if not loads:

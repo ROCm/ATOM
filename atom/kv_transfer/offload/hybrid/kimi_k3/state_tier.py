@@ -25,8 +25,9 @@ from atom.kv_transfer.offload._offload_common import (
 
 logger = logging.getLogger(__name__)
 
-#: A load waiting longer than this for its lane is worth a line: it is time
-#: added straight to TTFT, and the in-flight *count* cannot show it.
+#: A load taking longer than this from submission to its report is worth a
+#: line: it is time added straight to TTFT, and the in-flight *count* cannot
+#: show it.
 _LOAD_WAIT_WARN_MS = 50.0
 
 
@@ -145,7 +146,7 @@ class StateOffloadTier:
 
         Its own lane, so a load is never behind a backlog of stores. What the
         two lanes still share is the staging-memory budget; see `__init__`.
-        `_do_load` warns when that remaining wait crosses `_LOAD_WAIT_WARN_MS`.
+        `_do_load` warns when a load takes `_LOAD_WAIT_WARN_MS` to its report.
         Past `deadline` (monotonic) the codec writes nothing into the slot: the
         engine may have handed an aborted request's slot to another request.
         """
@@ -285,28 +286,25 @@ class StateOffloadTier:
         ok = False
         try:
             with self._staging_budget:
-                # Measure the wait *after* acquiring the lane, not before. The
-                # semaphore acquire is the lane contention this metric exists to
-                # surface: under `staging_lanes=1` a load blocks here for a full
-                # ~55 MiB gather+D2H behind an in-flight store. Sampling
-                # `submitted_at` above the `with` timed only the executor-queue
-                # wait and was structurally blind to the acquire -- the one thing
-                # it was added to see. Now `waited_ms` spans both.
-                if submitted_at is not None:
-                    waited_ms = max(0.0, monotonic() - submitted_at) * 1000.0
-                    if waited_ms >= _LOAD_WAIT_WARN_MS:
-                        logger.warning(
-                            "state offload: a state load waited %.0fms for its "
-                            "lane (oldest store outstanding %.1fs). This is TTFT.",
-                            waited_ms,
-                            self.oldest_store_age_s(),
-                        )
                 ok = bool(self.codec.get(h, slot, deadline=deadline))
         except Exception:  # a failed load is a normal path
             # Same reasoning as `_do_store`, and here a miss is expected:
             # LMCache's LRU can drop bytes under a hash the index still
             # advertises. The report below is what retracts the claim.
             logger.warning("state offload: load of hash %d failed", h, exc_info=True)
+        if submitted_at is not None:
+            # Up to its report: the executor's queue, the staging semaphore
+            # (under `staging_lanes=1` a whole store's gather) and the codec's
+            # own waits -- a Store load's for a lane and its get -- all count.
+            took_ms = max(0.0, monotonic() - submitted_at) * 1000.0
+            if took_ms >= _LOAD_WAIT_WARN_MS:
+                logger.warning(
+                    "state offload: a state load took %.0fms from submission to "
+                    "its report, its lane wait included (oldest store "
+                    "outstanding %.1fs). This is TTFT.",
+                    took_ms,
+                    self.oldest_store_age_s(),
+                )
         with self._lock:
             if ok:
                 self._done.add(req_id)

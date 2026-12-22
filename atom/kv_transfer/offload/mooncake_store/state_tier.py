@@ -3,8 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """A per-request state tier on the Mooncake Store: KV chunks plus checkpoint
-images of a copy-checkpointed state (Kimi-K3's KDA state), one image object
-per (PP stage, TP rank) and prefix hash, moved GPUDirect from an HBM lane.
+images of a copy-checkpointed state (Kimi-K3's KDA state, or a DSpark draft
+window kept as state), one image object per (PP stage, TP rank) and prefix
+hash, moved GPUDirect from HBM lanes. A load's scatter is queued on the
+forward's stream, which waits on no device work (`StoreStateCodec.get`).
 
 The tier's worker and scheduler halves are the ones Kimi-K3 runs over LMCache
 (`hybrid.kimi_k3`), mixed in front of the Store's; only the codec is the
@@ -14,7 +16,9 @@ from __future__ import annotations
 
 import logging
 import queue
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
 
@@ -49,10 +53,25 @@ from atom.model_engine.state_offload import (
 
 logger = logging.getLogger("atom")
 
-#: One lane per tier thread: `StateOffloadTier` runs one store and one load.
-STATE_LANES = 2
-#: Seconds a state transfer waits for a free lane before it fails.
+#: The lanes `StateOffloadTier`'s store thread packs into and puts from: it
+#: runs one store at a time.
+STATE_LANES = 1
+#: The lanes a load gets its image into. A lane comes back once the scatter
+#: queued from it on the forward's stream has run, so this many loads can sit
+#: queued behind the forwards before the next waits for the oldest of them.
+STATE_LOAD_LANES = 4
+#: Seconds a store waits for its lane, or a load for a load lane, before it
+#: fails.
 LANE_WAIT_S = 30.0
+#: Every lane starts on this alignment: the gather and the scatter built at
+#: warm-up (`StagedTransfer.warm`, over an aligned buffer) then serve every
+#: lane, whatever the image's size.
+_LANE_ALIGN = 4096
+#: Seconds between two looks at the oldest queued scatter while a load waits
+#: for a lane: a poll, not a device wait.
+_LANE_POLL_S = 0.001
+#: Seconds between two warnings of one kind about failed state loads.
+_LOAD_WARNING_INTERVAL_S = 30.0
 
 
 class _DeviceBlob:
@@ -60,6 +79,32 @@ class _DeviceBlob:
 
     def __init__(self, tensor: torch.Tensor) -> None:
         self.tensor = tensor
+
+
+class _QueuedScatter:
+    """A load's scatter queued on a stream from load lane `lane`: the lane and
+    `owner` (what the scatter reads besides the lane: its uploaded segment
+    addresses) are kept until `done`, an event recorded behind it on
+    `stream`, has completed."""
+
+    __slots__ = ("done", "lane", "owner", "stream")
+
+    def __init__(self, lane: int, done, owner, stream) -> None:
+        self.lane = lane
+        self.done = done
+        self.owner = owner
+        self.stream = stream
+
+
+def _same_stream(a, b) -> bool:
+    """Whether `a` and `b` are one stream: `torch.cuda.Stream` objects compare
+    by the stream they wrap (`current_stream()` makes a new object a call)."""
+    if a is b:
+        return True
+    try:
+        return bool(a == b)
+    except Exception:  # noqa: BLE001  # an object that cannot say is another
+        return False
 
 
 # A worker's image keys (`state_key_prefixes`, `state_image_key`) are named
@@ -118,7 +163,19 @@ class StoreImageProbe:
 
 class StoreStateCodec:
     """`StateByteCodec`'s contract over the Store, which evicts on its own; a
-    lane that RDMA work may still reach is retired, as KV slots are quarantined."""
+    lane that RDMA work may still reach is retired, as KV slots are quarantined.
+
+    A store packs its image into the store lane and puts it from there. A load
+    gets its image into a load lane and queues the scatter into the request's
+    slot on the forward's stream (`forward_stream`), reporting as soon as it
+    is queued, as a KV window's in-place unpack: whatever reads the slot is
+    the request's next forward, enqueued on that stream after the report, so
+    behind the scatter. Nothing waits on the device: on a PP producer's last
+    stage those waits lasted as long as the forwards queued ahead of them.
+    The lane comes back once an event recorded behind the scatter completed.
+    Without a forward stream (a backend that stages on side streams) a load
+    scatters on the codec's own stream and waits for it, as before.
+    """
 
     _max_entries = None
 
@@ -133,27 +190,54 @@ class StoreStateCodec:
         group_prefix: str,
         device,
         lanes: int = STATE_LANES,
+        load_lanes: int = STATE_LOAD_LANES,
+        forward_stream: Callable[[], object] | None = None,
         on_unsettled_put: Callable[[str], None] | None = None,
         load_refusal: Callable[[], str | None] | None = None,
+        warn: Callable[..., None] | None = None,
     ) -> None:
         self._backend = backend
         self._staged = staged
         self.entry_bytes = int(entry_bytes)
         if self.entry_bytes <= 0:
             raise ValueError("state entry bytes must be > 0")
+        if int(lanes) < 1 or int(load_lanes) < 1:
+            raise ValueError("a state codec needs a store lane and a load lane")
         self._client = client
         self._key_prefix = key_prefix
         self._group_prefix = group_prefix
         self._on_unsettled_put = on_unsettled_put
         self._load_refusal = load_refusal
+        # The forward's stream as the worker knows it now; None where the
+        # backend stages on side streams.
+        self._forward_stream = forward_stream or (lambda: None)
+        self._warn = warn
+        # Store lanes first, then load lanes, each on its own aligned stride.
+        self._store_lanes = int(lanes)
+        self._load_lanes = int(load_lanes)
+        stride = -(-self.entry_bytes // _LANE_ALIGN) * _LANE_ALIGN
         self._lanes = torch.empty(
-            (int(lanes), self.entry_bytes), dtype=torch.uint8, device=device
+            (self._store_lanes + self._load_lanes, stride),
+            dtype=torch.uint8,
+            device=device,
         )
         client.register(self._lanes.data_ptr(), self._lanes.numel())
+        self._on_device = self._lanes.is_cuda
         self._free: queue.SimpleQueue[int] = queue.SimpleQueue()
-        for lane in range(int(lanes)):
+        for lane in range(self._store_lanes):
             self._free.put(lane)
+        self._load_free: queue.SimpleQueue[int] = queue.SimpleQueue()
+        for lane in range(self._store_lanes, self._store_lanes + self._load_lanes):
+            self._load_free.put(lane)
         self._retired = 0
+        self._retired_loads = 0
+        # Loads' scatters queued and not yet seen to have run, oldest first.
+        # The lock also orders a load's queueing against a stream switch
+        # (`follow_forward_stream`).
+        self._queued: deque[_QueuedScatter] = deque()
+        self._queued_lock = threading.Lock()
+        self._next_warning_at: dict[str, float] = {}
+        self._warned_verify = False
         self._closed = False
 
     def key(self, h: int) -> str:
@@ -162,7 +246,19 @@ class StoreStateCodec:
     def _group(self, h: int) -> str:
         return f"{self._group_prefix}/{int(h) & _HASH_MASK:016x}"
 
+    def _lane(self, lane: int) -> torch.Tensor:
+        """Lane `lane`'s image bytes: a contiguous view of its first
+        `entry_bytes`."""
+        return self._lanes[lane, : self.entry_bytes]
+
+    def _is_load_lane(self, lane: int) -> bool:
+        return lane >= self._store_lanes
+
+    def _free_lane(self, lane: int) -> None:
+        (self._load_free if self._is_load_lane(lane) else self._free).put(lane)
+
     def _take_lane(self) -> int:
+        """A store lane, waiting at most `LANE_WAIT_S` for it."""
         try:
             return self._free.get(timeout=LANE_WAIT_S)
         except queue.Empty:
@@ -172,23 +268,40 @@ class StoreStateCodec:
             ) from None
 
     def _retire(self, lane: int, why: str) -> None:
-        self._retired += 1
+        loads = self._is_load_lane(lane)
+        if loads:
+            self._retired_loads += 1
+        else:
+            self._retired += 1
         logger.error(
-            "Mooncake Store state tier: lane %d retired for good: %s", lane, why
+            "Mooncake Store state tier: %s lane %d retired for good: %s",
+            "load" if loads else "store",
+            lane,
+            why,
         )
-        if self._exhausted():
+        if loads and self._loads_exhausted():
             logger.error(
-                "Mooncake Store state tier: every lane is retired; state images "
-                "are neither stored nor loaded for the life of the process"
+                "Mooncake Store state tier: every load lane is retired; state "
+                "images are not loaded for the life of the process"
+            )
+        elif not loads and self._exhausted():
+            logger.error(
+                "Mooncake Store state tier: every store lane is retired; state "
+                "images are not stored for the life of the process"
             )
 
     def _exhausted(self) -> bool:
-        return self._retired >= self._lanes.shape[0]
+        """Every store lane retired: nothing is stored any more."""
+        return self._retired >= self._store_lanes
+
+    def _loads_exhausted(self) -> bool:
+        """Every load lane retired: nothing is loaded any more."""
+        return self._retired_loads >= self._load_lanes
 
     def _settle(self, lane: int, code: int, seconds: float) -> bool:
         """Free `lane` if no NIC access can still reach it, else retire it."""
         if store_client.buffer_settled(code, seconds):
-            self._free.put(lane)
+            self._free_lane(lane)
             return True
         self._retire(
             lane,
@@ -202,7 +315,7 @@ class StoreStateCodec:
             self._on_unsettled_put(why)
 
     def _refused(self) -> bool:
-        if self._exhausted():
+        if self._loads_exhausted():
             return True
         return self._load_refusal is not None and self._load_refusal() is not None
 
@@ -216,6 +329,21 @@ class StoreStateCodec:
             h,
         )
         return True
+
+    def _load_failed(self, kind: str, detail: str, h: int) -> bool:
+        """Warn of a failed load, once per kind and interval; False."""
+        message = (
+            "Mooncake Store state tier: a state image load failed (%s: %s), "
+            "hash=%x; the request recomputes"
+        )
+        if self._warn is not None:
+            self._warn(f"state_load:{kind}", message, kind, detail, h)
+            return False
+        now = time.monotonic()
+        if now >= self._next_warning_at.get(kind, 0.0):
+            self._next_warning_at[kind] = now + _LOAD_WARNING_INTERVAL_S
+            logger.warning(message, kind, detail, h)
+        return False
 
     def put(self, h: int, unit_ids, on_source_released=None, deadline=None) -> bool:
         if self._exhausted():
@@ -233,7 +361,7 @@ class StoreStateCodec:
             # bytes would go out under this key, found by every instance.
             self._free.put(lane)
             return False
-        blob = _DeviceBlob(self._lanes[lane])
+        blob = _DeviceBlob(self._lane(lane))
         try:
             self._staged.pack_units(self._backend, unit_ids, blob)
         except BaseException:
@@ -247,7 +375,7 @@ class StoreStateCodec:
         try:
             [code] = self._client.put(
                 [key],
-                [self._lanes[lane].data_ptr()],
+                [self._lane(lane).data_ptr()],
                 [self.entry_bytes],
                 group_ids=[self._group(h)],
             )
@@ -264,19 +392,31 @@ class StoreStateCodec:
         return code == 0
 
     def get(self, h: int, slot, deadline=None) -> bool:
+        """Get image `h` into a load lane and queue its scatter into `slot` on
+        the forward's stream; True once queued (see the class docstring).
+
+        Fails closed, into a recompute: no lane within `LANE_WAIT_S`, a get
+        that is not the whole image, a load refusal (a taint mark) before or
+        during the get, and a deadline passed before the scatter is queued
+        each fail with nothing written into the slot. A raising get retires
+        its lane (RDMA may still write it); a raising scatter frees it once
+        the device is idle.
+        """
         if self._refused():
             return False
-        lane = self._take_lane()
+        lane = self._take_load_lane(h)
+        if lane is None:
+            return False
         if self._past(deadline, h, "load"):
-            self._free.put(lane)
+            self._free_lane(lane)
             return False
         clock = store_client.CallClock()
         try:
             [code] = self._client.get(
-                [self.key(h)], [self._lanes[lane].data_ptr()], [self.entry_bytes]
+                [self.key(h)], [self._lane(lane).data_ptr()], [self.entry_bytes]
             )
         except store_client.CallRefused:
-            self._free.put(lane)
+            self._free_lane(lane)
             raise
         except BaseException:
             # A get's late RDMA writes only this lane, never the owners'.
@@ -287,17 +427,198 @@ class StoreStateCodec:
             return False
         if self._past(deadline, h, "load"):
             # The engine may have handed the slot to another request.
-            self._free.put(lane)
+            self._free_lane(lane)
             return False
+        if self._refused():
+            # A taint mark placed while the get ran: what it read may be
+            # garbage, so none of it reaches the slot.
+            self._free_lane(lane)
+            return self._load_failed("store_distrusted", "marked during the get", h)
         try:
-            self._staged.unpack(
-                _DeviceBlob(self._lanes[lane]), self._backend.state_entry_views(slot)
-            )
+            views = self._backend.state_entry_views(slot)
+        except BaseException:
+            self._free_lane(lane)
+            raise
+        stream = self._forward_stream()
+        if stream is None:
+            return self._unpack_now(lane, views, h, slot)
+        try:
+            owner = self._staged.scatter_on(self._lane(lane), views, stream)
+            done = self._record_done(stream)
+        except BaseException:
+            self._free_once_device_idle(lane)
+            raise
+        self._queue(_QueuedScatter(lane, done, owner, stream))
+        self._verify_loaded(h, slot, stream)
+        return True
+
+    def _unpack_now(self, lane: int, views, h: int, slot) -> bool:
+        """The scatter on the codec's own stream, waited for: where no forward
+        stream orders the slot's reader after it."""
+        try:
+            self._staged.unpack(_DeviceBlob(self._lane(lane)), views)
         finally:
             # `unpack` synchronized, or drained the device before raising.
-            self._free.put(lane)
-        # A taint mark placed while the get ran: what it read may be garbage.
-        return not self._refused()
+            self._free_lane(lane)
+        self._verify_loaded(h, slot, None)
+        return True
+
+    @staticmethod
+    def _record_done(stream):
+        """An event at the current end of `stream`."""
+        done = torch.cuda.Event()
+        done.record(stream)
+        return done
+
+    def _queue(self, entry: _QueuedScatter) -> None:
+        """Keep `entry` until its scatter ran. If the forwards moved to another
+        stream since the load read it, the one they run on now waits for the
+        scatter; a switch after this is handled by `follow_forward_stream`.
+        Both under one lock, so neither misses the other."""
+        with self._queued_lock:
+            self._queued.append(entry)
+            current = self._forward_stream()
+            if current is None or _same_stream(current, entry.stream):
+                return
+            try:
+                current.wait_event(entry.done)
+                return
+            except Exception:
+                logger.exception(
+                    "Mooncake Store state tier: the forwards' stream could not "
+                    "wait for a state scatter; waiting for it here"
+                )
+        # Nothing orders the slot's reader after the scatter: wait for it.
+        entry.done.synchronize()
+
+    def follow_forward_stream(self, stream) -> None:
+        """Work `stream` runs from now waits for every scatter still queued on
+        another one, whose loads may have reported already: the stream the
+        forwards move to (`set_forward_stream`), and the stream of the thread
+        a load's report leaves from (`get_finished`), which enqueues the
+        forwards that read the slot. Nothing on a stream the scatters are on.
+        """
+        if stream is None:
+            return
+        with self._queued_lock:
+            for entry in self._queued:
+                if not _same_stream(entry.stream, stream):
+                    stream.wait_event(entry.done)
+
+    def order_this_thread_after_queued(self) -> None:
+        """`follow_forward_stream` for the calling thread's current stream:
+        the forwards it enqueues from now run behind every queued scatter."""
+        if self._on_device and self.queued_scatters():
+            self.follow_forward_stream(self._current_stream())
+
+    def _current_stream(self):
+        return torch.cuda.current_stream(self._lanes.device)
+
+    def queued_scatters(self) -> int:
+        """Loads whose scatter is not yet seen to have run."""
+        with self._queued_lock:
+            return len(self._queued)
+
+    def _release_ran_scatters(self) -> None:
+        """Free the lanes of queued scatters that ran, in any order, without
+        waiting. A device that cannot say retires them all."""
+        ran = []
+        with self._queued_lock:
+            if not self._queued:
+                return
+            try:
+                ran = [entry for entry in self._queued if entry.done.query()]
+            except Exception:  # the device failed: nothing is reused
+                logger.exception(
+                    "Mooncake Store state tier: a queued state scatter could not "
+                    "be queried"
+                )
+                self._retire_queued_locked("its scatter could not be queried")
+                return
+            for entry in ran:
+                self._queued.remove(entry)
+        for entry in ran:
+            self._load_free.put(entry.lane)
+
+    def _retire_queued_locked(self, why: str) -> None:
+        while self._queued:
+            self._retire(self._queued.popleft().lane, why)
+
+    def _take_load_lane(self, h: int) -> int | None:
+        """A load lane, the lanes of scatters that ran freed first. With none
+        free, waits for the oldest queued scatter to run (polling its event,
+        not waiting on the device); None after `LANE_WAIT_S`."""
+        deadline = time.monotonic() + LANE_WAIT_S
+        while True:
+            self._release_ran_scatters()
+            try:
+                return self._load_free.get_nowait()
+            except queue.Empty:
+                pass
+            if self._loads_exhausted():
+                return None
+            now = time.monotonic()
+            if now >= deadline:
+                self._load_failed(
+                    "lane_timeout",
+                    f"no load lane came free in {LANE_WAIT_S:.0f}s "
+                    f"({self._retired_loads} retired, "
+                    f"{self.queued_scatters()} scatters queued)",
+                    h,
+                )
+                return None
+            with self._queued_lock:
+                oldest = self._queued[0] if self._queued else None
+            if oldest is None:
+                # Every free lane is in another load's get: wait for one back.
+                try:
+                    return self._load_free.get(timeout=min(deadline - now, 0.05))
+                except queue.Empty:
+                    continue
+            self._wait_ran(oldest, deadline)
+
+    def _wait_ran(self, entry: _QueuedScatter, deadline: float) -> None:
+        """Until `entry`'s scatter ran, or `deadline`."""
+        while time.monotonic() < deadline:
+            try:
+                if entry.done.query():
+                    return
+            except Exception:  # noqa: BLE001  # `_release_ran_scatters` retires them
+                return
+            time.sleep(_LANE_POLL_S)
+
+    def _free_once_device_idle(self, lane: int) -> None:
+        """After a scatter raised: free its lane once nothing queued can still
+        read it, or retire it when the device cannot be fenced."""
+        try:
+            if self._lanes.is_cuda:
+                torch.cuda.synchronize(self._lanes.device)
+        except Exception:
+            logger.exception(
+                "Mooncake Store state tier: the device did not fence after a "
+                "state scatter failed"
+            )
+            self._retire(lane, "a scatter failed and the device did not fence")
+            return
+        self._free_lane(lane)
+
+    def _verify_loaded(self, h: int, slot, stream) -> None:
+        """`ATOM_STATE_IMAGE_VERIFY`: the backend compares the slot with its
+        image's sums as stored, behind the scatter (`verify_loaded_image`). A
+        check that raises costs the check, never the load."""
+        verify = getattr(self._backend, "verify_loaded_image", None)
+        if verify is None:
+            return
+        try:
+            verify(h, slot, stream)
+        except Exception:
+            if not self._warned_verify:
+                self._warned_verify = True
+                logger.warning(
+                    "Mooncake Store state tier: a loaded image could not be "
+                    "verified",
+                    exc_info=True,
+                )
 
     def touch(self, h: int) -> TouchResult:
         return self.touch_many([h])[0]
@@ -310,18 +631,44 @@ class StoreStateCodec:
             TouchResult.GONE if code == 0 else TouchResult.PRESENT for code in found
         ]
 
+    def _settle_queued(self) -> bool:
+        """Wait for every queued scatter to run; False if the device could
+        not say (their lanes are then retired)."""
+        while True:
+            with self._queued_lock:
+                if not self._queued:
+                    return True
+                entry = self._queued[0]
+            try:
+                entry.done.synchronize()
+            except Exception:
+                logger.exception(
+                    "Mooncake Store state tier: a queued state scatter did not "
+                    "fence at close"
+                )
+                with self._queued_lock:
+                    self._retire_queued_locked("its scatter did not fence")
+                return False
+            with self._queued_lock:
+                if self._queued and self._queued[0] is entry:
+                    self._queued.popleft()
+            self._load_free.put(entry.lane)
+
     def close(self) -> None:
         """Unregister the lanes, unless a retired one may still be reached;
-        after the tier's threads are joined, before the client closes."""
+        after the tier's threads are joined, before the client closes. A
+        scatter still queued reads its lane: waited for first."""
         if self._closed:
             return
         self._closed = True
-        if self._retired:
+        self._settle_queued()
+        retired = self._retired + self._retired_loads
+        if retired:
             pool_mod._UNSETTLED_ALLOCATIONS.append(self._lanes)
             logger.warning(
                 "Mooncake Store state tier: %d retired lane(s); its %d bytes stay "
                 "registered and allocated for the life of the process",
-                self._retired,
+                retired,
                 self._lanes.numel(),
             )
         else:
@@ -475,9 +822,45 @@ class MooncakeStoreStateConnector(
             key_prefix=key_prefix,
             group_prefix=group_prefix,
             device=device,
+            # Where a load queues its scatter: the forward's stream, as the KV
+            # worker's in-place copies stage on it (None on a side-stream
+            # backend, where a load waits for its own scatter).
+            forward_stream=lambda: self._forward_stream,
             on_unsettled_put=self._distrust_store,
             load_refusal=lambda: self._load_refusal(self._client),
+            warn=self._warn_rate_limited,
         )
+
+    def get_finished(self):
+        """Also: before a state load's report leaves, this thread's stream
+        waits for every scatter still queued on another one (none on the
+        forward's: a same-stream order needs no wait). The forwards that read a
+        reported slot are enqueued after this, so they run behind its scatter
+        even where a runner moved the forwards without saying so."""
+        out = super().get_finished()
+        codec = getattr(getattr(self, "_state_tier", None), "codec", None)
+        order = getattr(codec, "order_this_thread_after_queued", None)
+        if order is not None:
+            order()
+        return out
+
+    def set_forward_stream(self, stream) -> None:
+        """Also: the stream the forwards move to waits for every state scatter
+        still queued on another one (`StoreStateCodec.follow_forward_stream`):
+        their loads may have reported, and the requests' next forwards run on
+        the new one. A runner that reports the same stream before each forward
+        moves nothing."""
+        previous = self._forward_stream
+        super().set_forward_stream(stream)
+        current = self._forward_stream
+        if current is None or (
+            previous is not None and _same_stream(previous, current)
+        ):
+            return
+        codec = getattr(getattr(self, "_state_tier", None), "codec", None)
+        follow = getattr(codec, "follow_forward_stream", None)
+        if follow is not None:
+            follow(current)
 
 
 class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadScheduler):

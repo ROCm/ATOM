@@ -27,6 +27,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     METADATA,
     SLOT,
     FakeGPUConnector,
+    FakeStream,
     _completed_match,
     _config,
     _extra,
@@ -103,6 +104,44 @@ class CpuStaged:
             n = s.numel() * s.element_size()
             s.reshape(-1).view(torch.uint8).copy_(src.tensor[offset : offset + n])
             offset += n
+
+    def scatter_on(self, src, segments, stream):
+        """The queued scatter, run at once; records the stream it was given."""
+        self.scattered = getattr(self, "scattered", []) + [stream]
+        self.unpack(SimpleNamespace(tensor=src), segments)
+        return ("owner",)
+
+
+class QueuedDone:
+    """The event behind a scatter queued on the forward's stream: `ran` says
+    whether the device got to it; every look is counted."""
+
+    def __init__(self, ran: bool) -> None:
+        self.ran, self.queries, self.waited = ran, 0, 0
+
+    def query(self):
+        self.queries += 1
+        return self.ran
+
+    def synchronize(self):
+        self.waited += 1
+        self.ran = True
+
+
+def _queue_on_forward_stream(worker, monkeypatch, *, ran=True):
+    """Give `worker` a forward stream for its state loads' scatters, and fake
+    events behind them (`worker.dones`, each made `ran`)."""
+    worker._forward_stream = FakeStream()
+    worker.dones = []
+
+    def record_done(_stream):
+        worker.dones.append(QueuedDone(ran))
+        return worker.dones[-1]
+
+    monkeypatch.setattr(
+        store_k3.StoreStateCodec, "_record_done", staticmethod(record_done)
+    )
+    return worker._forward_stream
 
 
 class Backend:
@@ -466,6 +505,7 @@ def test_a_checkpoint_round_trips_through_the_store(k3_worker):
     assert torch.equal(backend.slots[3, 1], backend.units[2])
     assert not codec.get(0xABD, 2)  # a miss
     assert codec._free.qsize() == store_k3.STATE_LANES
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
 
     # Stored once: a second store finds it and only releases its source.
     puts = sum(1 for call in store.calls if call[0] == "put")
@@ -476,8 +516,14 @@ def test_a_checkpoint_round_trips_through_the_store(k3_worker):
 
 def test_the_tier_unregisters_its_lanes_at_close(k3_worker):
     worker, _backend, store = k3_worker()
-    lanes = worker._state_tier.codec._lanes.data_ptr()
-    assert store.registered.get(lanes) == store_k3.STATE_LANES * 2 * UNIT
+    codec = worker._state_tier.codec
+    lanes = codec._lanes.data_ptr()
+    # A store lane and the load lanes, each on an aligned stride.
+    n = store_k3.STATE_LANES + store_k3.STATE_LOAD_LANES
+    assert store.registered.get(lanes) == n * store_k3._LANE_ALIGN
+    # Every lane as aligned as the allocation's base (512 B from the device's
+    # caching allocator): one build of each kernel serves them all.
+    assert (codec._lane(n - 1).data_ptr() - lanes) % store_k3._LANE_ALIGN == 0
     worker.close()
     assert ("unregister", lanes) in store.calls
 
@@ -528,7 +574,8 @@ def test_a_raising_get_retires_only_its_lane(k3_worker):
     store.raise_on = "get"
     with pytest.raises(RuntimeError, match="get blew up"):
         codec.get(1, 0)
-    assert codec._free.qsize() == store_k3.STATE_LANES - 1
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES - 1
+    assert codec._free.qsize() == store_k3.STATE_LANES  # stores keep theirs
     assert worker._store_distrusted is None
 
 
@@ -555,6 +602,8 @@ def test_a_load_from_a_marked_store_is_refused_before_and_after_its_get(
     store.batch_get_into = get_then_mark
     assert not codec.get(1, 0)
     assert codec._free.qsize() == store_k3.STATE_LANES
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+    assert not _backend.slots[0].any()  # nothing it read reached the slot
 
 
 def test_a_transfer_waits_for_a_lane_then_fails(k3_worker, monkeypatch):
@@ -695,11 +744,284 @@ def test_with_every_lane_retired_nothing_waits_for_one(k3_worker, monkeypatch):
     monkeypatch.setattr(store_k3, "LANE_WAIT_S", 3600.0)
     for _ in range(store_k3.STATE_LANES):
         codec._retire(codec._take_lane(), "test")
+    for _ in range(store_k3.STATE_LOAD_LANES):
+        codec._retire(codec._load_free.get_nowait(), "test")
     released = []
     calls = len(store.calls)
     assert not codec.put(1, [0, 1], on_source_released=lambda: released.append(1))
     assert not codec.get(1, 0)
     assert released == [1] and len(store.calls) == calls
+
+
+# --- a load's scatter, queued on the forward's stream --------------------------
+
+
+def test_a_load_queues_its_scatter_and_waits_on_no_device_work(k3_worker, monkeypatch):
+    """On the forward's stream behind the forwards queued there, reported at
+    once: on a production PP producer each load waited seconds on a side stream."""
+    worker, backend, _store = k3_worker()
+    stream = _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    tier = worker._state_tier
+    codec = tier.codec
+    assert codec.put(0xABC, [5, 2])
+    tier.submit_load("r1", 0xABC, 3)
+    tier.drain()
+    assert tier.get_finished() == ({"r1"}, set())
+    assert codec._staged.scattered == [stream]
+    assert torch.equal(backend.slots[3, 0], backend.units[5])
+    assert torch.equal(backend.slots[3, 1], backend.units[2])
+    [done] = worker.dones
+    assert stream.synchronized == 0 and done.waited == 0
+    assert codec.queued_scatters() == 1
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES - 1
+    # Its lane comes back once the scatter is seen to have run.
+    codec._release_ran_scatters()
+    assert codec.queued_scatters() == 1
+    done.ran = True
+    codec._release_ran_scatters()
+    assert codec.queued_scatters() == 0
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_loads_fill_the_lanes_then_wait_for_the_oldest_scatter(k3_worker, monkeypatch):
+    """A load with no lane free polls the oldest queued scatter's event: no
+    device wait, and it goes on as soon as that one ran."""
+    worker, backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2]) and codec.put(2, [3, 4])
+    for slot in range(store_k3.STATE_LOAD_LANES):
+        assert codec.get(1, slot)
+    assert codec.queued_scatters() == store_k3.STATE_LOAD_LANES
+    oldest = worker.dones[0]
+    threading.Timer(0.05, setattr, (oldest, "ran", True)).start()
+    started = time.monotonic()
+    assert codec.get(2, 1)
+    assert time.monotonic() - started >= 0.04
+    assert oldest.queries > 1 and oldest.waited == 0
+    assert torch.equal(backend.slots[1, 0], backend.units[3])
+    assert codec.queued_scatters() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_load_with_no_lane_in_time_fails_and_says_so(k3_worker, monkeypatch, caplog):
+    worker, _backend, store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2])
+    for slot in range(store_k3.STATE_LOAD_LANES):
+        assert codec.get(1, slot)
+    monkeypatch.setattr(store_k3, "LANE_WAIT_S", 0.0)
+    gets = sum(1 for call in store.calls if call[0] == "get")
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not codec.get(1, 0)
+    assert "a state image load failed (lane_timeout" in caplog.text
+    assert sum(1 for call in store.calls if call[0] == "get") == gets
+    assert codec.queued_scatters() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_raising_scatter_fails_the_load_and_frees_its_lane(
+    k3_worker, monkeypatch, caplog
+):
+    worker, _backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    tier = worker._state_tier
+    codec = tier.codec
+    assert codec.put(1, [5, 2])
+
+    def raising(*_args):
+        raise RuntimeError("scatter blew up")
+
+    codec._staged.scatter_on = raising
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        tier.submit_load("r1", 1, 0)
+        tier.drain()
+    assert tier.get_finished() == (set(), {"r1"})
+    assert "load of hash 1 failed" in caplog.text
+    assert codec.queued_scatters() == 0
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_mark_placed_during_the_get_scatters_nothing(k3_worker, cluster, monkeypatch):
+    worker, backend, store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [0, 1])
+    real_get = store.batch_get_into
+
+    def get_then_mark(*args):
+        codes = real_get(*args)
+        cluster.objects[MASTER][keys.STORE_TAINT_KEY] = b""
+        return codes
+
+    store.batch_get_into = get_then_mark
+    assert not codec.get(1, 2)
+    assert not getattr(codec._staged, "scattered", [])
+    assert not backend.slots[2].any()
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_load_past_its_deadline_after_the_get_scatters_nothing(
+    k3_worker, monkeypatch
+):
+    worker, backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(77, [3, 4])
+    get = codec._client.get
+
+    def slow_get(*args, **kwargs):
+        time.sleep(0.2)
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(codec._client, "get", slow_get)
+    assert not codec.get(77, 1, deadline=time.monotonic() + 0.05)
+    assert not getattr(codec._staged, "scattered", [])
+    assert not backend.slots[1].any()
+    assert codec.queued_scatters() == 0
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_the_stream_the_forwards_move_to_waits_for_queued_scatters(
+    k3_worker, monkeypatch
+):
+    """Their loads may have reported: the requests' next forwards run on the
+    new stream, so it waits for every scatter still queued on the old one."""
+    worker, _backend, _store = k3_worker()
+    first = _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2]) and codec.get(1, 0)
+    [done] = worker.dones
+    second = FakeStream()
+    worker.set_forward_stream(second)
+    assert worker._forward_stream is second and second.waited == [done]
+    worker.set_forward_stream(second)  # the same stream: nothing more to wait
+    assert second.waited == [done]
+    # A scatter seen to have run is no longer waited for.
+    done.ran = True
+    codec._release_ran_scatters()
+    worker.set_forward_stream(first)
+    assert first.waited == []
+
+
+def test_a_switch_while_a_load_scatters_has_the_new_stream_wait(k3_worker, monkeypatch):
+    """The forwards move on after the load read the stream and before it
+    queued: the queueing sees it under the switch's lock."""
+    worker, _backend, _store = k3_worker()
+    first = _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2])
+    second = FakeStream()
+    scatter = codec._staged.scatter_on
+
+    def scatter_then_switch(src, segments, stream):
+        owner = scatter(src, segments, stream)
+        worker._forward_stream = second
+        return owner
+
+    codec._staged.scatter_on = scatter_then_switch
+    assert codec.get(1, 0)
+    assert codec._staged.scattered == [first]
+    assert second.waited == worker.dones and first.waited == []
+
+
+def test_a_loads_report_leaves_after_its_thread_waits_for_the_scatter(
+    k3_worker, monkeypatch
+):
+    """The thread `get_finished` reports from enqueues the forwards that read
+    the slot: its stream waits for the queued scatters it is not running, so
+    a runner that moved the forwards without saying so still runs them
+    behind the scatter. Nothing to wait on the forward's own stream."""
+    worker, _backend, _store = k3_worker()
+    forward = _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    tier = worker._state_tier
+    codec = tier.codec
+    codec._on_device = True  # what a GPU codec is
+    current = {"stream": forward}
+    monkeypatch.setattr(codec, "_current_stream", lambda: current["stream"])
+    assert codec.put(0xABC, [5, 2])
+    tier.submit_load("r1", 0xABC, 3)
+    tier.drain()
+    worker.get_finished()
+    assert forward.waited == []  # one stream: its order is enough
+    other = FakeStream()
+    current["stream"] = other
+    worker.get_finished()
+    assert other.waited == worker.dones
+    # A scatter that ran is waited for by nobody.
+    worker.dones[0].ran = True
+    codec._release_ran_scatters()
+    third = FakeStream()
+    current["stream"] = third
+    worker.get_finished()
+    assert third.waited == []
+
+
+def test_close_waits_for_queued_scatters_before_the_lanes_go(k3_worker, monkeypatch):
+    worker, _backend, store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    lanes = codec._lanes.data_ptr()
+    assert codec.put(1, [5, 2]) and codec.get(1, 0)
+    [done] = worker.dones
+    worker.close()
+    assert done.waited == 1 and ("unregister", lanes) in store.calls
+
+
+def test_a_device_that_cannot_say_retires_the_queued_lanes(k3_worker, monkeypatch):
+    worker, _backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2]) and codec.get(1, 0)
+    [done] = worker.dones
+
+    def lost():
+        raise RuntimeError("device lost")
+
+    done.query = lost
+    codec._release_ran_scatters()
+    assert codec.queued_scatters() == 0 and codec._retired_loads == 1
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES - 1
+    kept = list(pool_mod._UNSETTLED_ALLOCATIONS)
+    worker.close()  # the retired lane outlives the tier
+    assert len(pool_mod._UNSETTLED_ALLOCATIONS) == len(kept) + 1
+
+
+def test_a_queued_loads_image_is_checked_behind_its_scatter(k3_worker, monkeypatch):
+    """`ATOM_STATE_IMAGE_VERIFY`'s hook (`verify_loaded_image`): handed the
+    stream the scatter is on, after it; a check that raises costs the check."""
+    checked = []
+
+    class Checked(Backend):
+        def verify_loaded_image(self, h, slot, stream):
+            checked.append((h, slot, stream, self.slots[slot].clone()))
+
+    worker, backend, _store = k3_worker(backend=Checked())
+    stream = _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [5, 2]) and codec.get(0xABC, 3)
+    [(h, slot, on, ring)] = checked
+    assert (h, slot, on) == (0xABC, 3, stream)
+    assert torch.equal(ring[0], backend.units[5])
+
+    def raising(*_args):
+        raise RuntimeError("check blew up")
+
+    backend.verify_loaded_image = raising
+    assert codec.get(0xABC, 2)
+
+
+def test_without_a_forward_stream_a_load_waits_for_its_own_scatter(k3_worker):
+    """A backend that stages on side streams has no stream to order the
+    slot's reader after a queued scatter: the load unpacks and waits, as
+    before, and its lane is back at once."""
+    worker, backend, _store = k3_worker()
+    assert worker._forward_stream is None
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [5, 2]) and codec.get(0xABC, 3)
+    assert not getattr(codec._staged, "scattered", [])
+    assert torch.equal(backend.slots[3, 0], backend.units[5])
+    assert codec.queued_scatters() == 0
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
 
 
 def test_the_tier_warms_its_transfers_once_built(k3_worker, monkeypatch):
