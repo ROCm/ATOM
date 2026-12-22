@@ -31,6 +31,9 @@ export VLLM_USE_V1=1
 export HIP_FORCE_DEV_KERNARG=1
 export HSA_NO_SCRATCH_RECLAIM=1
 export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
+# FSDP2's fused reduce-scatter copy-in (torch._chunk_cat) aborts with
+# HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION in the first Qwen3-30B-A3B backward.
+export ATOMRL_FSDP_CHUNK_CAT_FALLBACK="${ATOMRL_FSDP_CHUNK_CAT_FALLBACK:-1}"
 
 # Clean GPU visibility — let Ray manage device assignment (runbook §7.2)
 unset CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES 2>/dev/null || true

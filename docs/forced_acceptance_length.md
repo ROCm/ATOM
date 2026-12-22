@@ -228,7 +228,8 @@ acceptance on the greedy pair (requests admitted greedy). A P/D producer, which
 verifies nothing, starts as before.
 
 The accept/reject sample has to be bit-identical on every TP rank. `sampled_tokens`
-is broadcast from rank 0 while `num_bonus_tokens` stays local, so a per-rank
+is broadcast from rank 0 (unless the step's verify says every rank holds the
+same ids, `RejectionSampler.ids_agree`) while `num_bonus_tokens` stays local, so a per-rank
 `torch.rand` would desync the two and leave the anchor gather reading a rejected
 column — the draft then embeds an invalid token ID and the run dies on an HSA
 out-of-bounds fault. A dedicated device generator, re-seeded each step from a
