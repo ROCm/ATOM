@@ -236,7 +236,8 @@ class PrefixSpreadRouter:
         """Use a work placement rule with the common prefix/producer index.
 
         Every candidate gets its own HBM credit plus precisely the missing
-        prefix the configured tier can load. Pending producers only supply
+        prefix the configured tier can load, each as far as a resume restores
+        the request's state (`_credit`). Pending producers only supply
         local credit; the tier supplies completed prefixes. `decisions` names
         the counters for a hit on a producer's rank, on the tier, and a miss.
         """

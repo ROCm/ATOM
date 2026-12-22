@@ -77,8 +77,9 @@ class LockstepCostPlacement:
     below it are not pulled level with each other. The last term is the
     request's own wait before its prefill -- its tier load, and the prefill
     queued ahead of it on r -- shared by the in-flight requests a lockstep step
-    serves. It keeps a request on the rank that holds its prefix in HBM unless
-    the queue there costs it more than loading the prefix elsewhere; the
+    serves. It keeps a request on the rank that holds its prefix in HBM, as
+    far as `_credit` credits that prefix, unless the queue there costs it
+    more than loading the prefix elsewhere; the
     balance terms do not see ranks below the busiest, so without the queue
     part a cheap request would wait behind its owner's whole queue. The
     constants were fitted on DeepSeek-V4.1-Flash DEP8 with an agentic
