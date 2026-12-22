@@ -1,6 +1,7 @@
 """The FlyDSL CP FP4 scorer (ATOM_M3_CP_SCORE_FLYDSL=1) against the Triton
 `_context_score`: bit-identical scores on every live slot, dead slots untouched,
-for every rank of a simulated group (gfx1250 only)."""
+for every rank of a simulated group (gfx1250 only), its workgroups split evenly
+over the requests or dealt by context length (ATOM_M3_CP_DEAL=1)."""
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 if get_gfx_runtime() != "gfx1250":
     pytest.skip("the FlyDSL CP scorer is gfx1250-only", allow_module_level=True)
 
+from atom.model_ops.minimax_m3 import indexer_cp_deal
 from atom.model_ops.minimax_m3 import indexer_cp_score_flydsl as fly
 from atom.model_ops.minimax_m3.index_fp4 import index_fp4_store
 from atom.model_ops.minimax_m3.indexer_context_parallel import (
@@ -92,13 +94,31 @@ CASES = [
     (1, [110000], 131072, 8, 4, 4, "rand"),
     (2, [300000, 8192], 1 << 20, 8, 4, 4, "rand"),
     (1, [1 << 20], 1 << 20, 8, 4, 4, "rand"),
+    # a long context, short ones and pad requests; more than 32 requests
+    (8, [900001, 4000, 129, 65536, 5, 0, 0, 0], 1 << 20, 8, 4, 4, "rand"),
+    (33, [150000 - 4500 * i for i in range(33)], 1 << 18, 8, 4, 4, "rand"),
 ]
+SPLITS = pytest.mark.parametrize("deal", [False, True], ids=["even", "dealt"])
 
 
+@pytest.fixture
+def built(monkeypatch):
+    """The scorer's build keys, in launch order."""
+    keys, build = [], fly.build
+    monkeypatch.setattr(fly, "build", lambda *key: keys.append(key) or build(*key))
+    return keys
+
+
+@SPLITS
 @pytest.mark.parametrize("case", range(len(CASES)))
-def test_flydsl_scores_match_triton(case, monkeypatch):
+def test_flydsl_scores_match_triton(case, deal, built, monkeypatch):
     bs, lens, bound, mq, heads, world, mode = CASES[case]
     bound_blocks = -(-bound // PAGE)
+    local = -(-bound_blocks // world)
+    dealt = deal and not indexer_cp_deal.refusal(
+        bs, fly.programs_per_request(bs, local), local
+    )
+    monkeypatch.setenv("ATOM_M3_CP_DEAL", str(int(deal)))
     payload, scale, bt, seq = _cache(bs, lens, bound_blocks, case, mode)
     g = torch.Generator(device=DEV).manual_seed(case + 1)
     q = torch.randn(bs * mq, heads, D, device=DEV, dtype=torch.bfloat16, generator=g)
@@ -113,9 +133,10 @@ def test_flydsl_scores_match_triton(case, monkeypatch):
         monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "1")
         got = torch.full_like(ref, float("nan"))
         fly.cp_scores_fp4(
-            q, payload, scale, bt, seq, bound, rank, world, mq, D**-0.5, got
+            q, payload, scale, bt, seq, bound, rank, world, mq, D**-0.5, got, deal=deal
         )
         via = indexer_context_scores(*args, index_scale=scale)
+        assert [key[-1] > 0 for key in built[-2:]] == [dealt] * 2
         torch.cuda.synchronize()
         rb = torch.clamp((seq.long() + PAGE - 1) // PAGE, max=bound_blocks)
         live = torch.clamp((rb - rank + world - 1) // world, min=0)
@@ -130,9 +151,11 @@ def test_flydsl_scores_match_triton(case, monkeypatch):
         assert torch.isnan(got[~m]).all(), f"rank {rank}: a dead slot was written"
 
 
-def test_flydsl_scores_graph_replay(monkeypatch):
+@SPLITS
+def test_flydsl_scores_graph_replay(deal, monkeypatch):
     """Captured once, replayed with other lengths and contents: the grid
-    depends only on the batch, so the replay must still match."""
+    depends only on the batch, so the replay must still match (dealt: the launch
+    deals the replayed step's lengths)."""
     monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "1")
     bs, bound, mq, heads, world = 8, 1 << 20, 8, 4, 4
     bb = bound // PAGE
@@ -140,11 +163,16 @@ def test_flydsl_scores_graph_replay(monkeypatch):
     q = torch.randn(bs * mq, heads, D, device=DEV, dtype=torch.bfloat16)
     local = -(-bb // world)
     out = torch.empty((heads, bs * mq, local), dtype=torch.float32, device=DEV)
-    fly.cp_scores_fp4(q, payload, scale, bt, seq, bound, 1, world, mq, D**-0.5, out)
+    args = (q, payload, scale, bt, seq, bound, 1, world, mq, D**-0.5, out)
+    fly.cp_scores_fp4(*args, deal=deal)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        fly.cp_scores_fp4(q, payload, scale, bt, seq, bound, 1, world, mq, D**-0.5, out)
-    for lens in ([1, 129, 70000, 200000, 4096, 5, 130000, 999], [199999] * 8):
+        fly.cp_scores_fp4(*args, deal=deal)
+    for lens in (
+        [1, 129, 70000, 200000, 4096, 5, 130000, 999],
+        [199999] * 8,
+        [200000, 0, 0, 0, 0, 0, 0, 0],
+    ):
         seq.copy_(torch.tensor(lens, dtype=torch.int32))
         q.normal_()
         out.fill_(float("nan"))
