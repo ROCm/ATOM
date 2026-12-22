@@ -8,6 +8,7 @@ the receiver's ring on a copy stream, ordered by interprocess events (`PPIpcSend
 from __future__ import annotations
 
 import ctypes
+import importlib.metadata
 import logging
 import pickle
 
@@ -56,7 +57,17 @@ def pp_ipc_enabled(config) -> bool:
         return False
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx_runtime() == "gfx950"
+    return get_gfx_runtime() == "gfx950" and not rocm_sdk_installed()
+
+
+def rocm_sdk_installed() -> bool:
+    """ROCm 10's pip SDK. Its interprocess events hang with the GPU busy
+    (tests/gpu/test_pp_ipc_ring.py), so there the boundary stays on NCCL."""
+    try:
+        importlib.metadata.version("rocm-sdk-core")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return True
 
 
 # ---- gloo messages ------------------------------------------------------------

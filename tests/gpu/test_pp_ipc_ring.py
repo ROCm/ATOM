@@ -11,7 +11,10 @@ import sys
 import time
 from types import SimpleNamespace
 
+import pytest
 import torch
+
+from atom.distributed.pp_ipc import rocm_sdk_installed
 
 H, AUX = 256, 3 * 256
 # A short-row stress: PP_IPC_RING_TRANSFERS=1000000 PP_IPC_RING_ROWS=16 PP_IPC_RING_BUSY=0
@@ -129,6 +132,9 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     dist.destroy_process_group()
 
 
+@pytest.mark.skipif(
+    rocm_sdk_installed(), reason="hangs on ROCm 10.3; pp_ipc_enabled keeps NCCL there"
+)
 def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path):
     n = int(os.environ.get("PP_IPC_RING_TRANSFERS", "1500"))
     result = tmp_path / "result.txt"

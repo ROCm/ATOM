@@ -40,6 +40,7 @@ def _env(monkeypatch):
     for name in ("ATOM_PP_IPC", "ATOM_PP_MAX_INFLIGHT"):
         monkeypatch.delenv(name, raising=False)
     _arch(monkeypatch, "gfx950")
+    monkeypatch.setattr(pp_ipc, "rocm_sdk_installed", lambda: False)
 
 
 def _arch(monkeypatch, arch):
@@ -79,6 +80,11 @@ def test_other_arches_and_the_off_switch_keep_nccl(monkeypatch):
     assert not pp_ipc.pp_ipc_enabled(_config())
     _arch(monkeypatch, "gfx950")
     monkeypatch.setenv("ATOM_PP_IPC", "0")
+    assert not pp_ipc.pp_ipc_enabled(_config())
+
+
+def test_rocm10_keeps_nccl(monkeypatch):
+    monkeypatch.setattr(pp_ipc, "rocm_sdk_installed", lambda: True)
     assert not pp_ipc.pp_ipc_enabled(_config())
 
 
