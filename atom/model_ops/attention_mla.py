@@ -827,7 +827,8 @@ def _dsa_row_parallel_prefill(*args):
 class MLAAttention(nn.Module):
     # (heads, padded heads, floor) already logged, so each decode width logs once.
     _decode_widths_logged: ClassVar[set[tuple[int, int, int]]] = set()
-    # Decode q writer (`mla_fused.q_out_writer`), chosen at init; None: default.
+    # Decode q writer (`mla_fused.q_out_writer`), chosen once after the weights
+    # load (`_configure_dcp_prefill_routes`); None: default.
     _decode_q_writer = None
     # The MLA KV format's per-layer binding when it is not the FP8 pool's
     # (`Nvfp4MlaLayer` under `--kv-cache-dtype nvfp4`), set by the metadata
