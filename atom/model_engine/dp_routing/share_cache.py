@@ -79,8 +79,9 @@ class LockstepCostPlacement:
     below it are not pulled level with each other. The third term is the
     request's own wait before its prefill -- its tier load, and the prefill
     queued ahead of it on r -- shared by the in-flight requests a lockstep step
-    serves. It keeps a request on the rank that holds its prefix in HBM unless
-    the queue there costs it more than loading the prefix elsewhere; the
+    serves. It keeps a request on the rank that holds its prefix in HBM, as
+    far as `_credit` credits that prefix, unless the queue there costs it
+    more than loading the prefix elsewhere; the
     balance terms do not see ranks below the busiest, so without the queue
     part a cheap request would wait behind its owner's whole queue. The final
     term is a capped head-of-line queue guard: when a rank is draining a very
@@ -199,6 +200,8 @@ class ShareCacheRouter(PrefixSpreadRouter):
         "share_cache_cold_total": "Requests placed without a known prefix.",
         "share_cache_stale_total": "Actual reuse reports corrected stale prefix hints.",
     }
+    # The prefix owner only breaks ties of the placement score.
+    KEEPS_PREFIX_RANK = False
 
     def __init__(self, tier, backlog_req_equiv: int | None = None) -> None:
         super().__init__(idle_tokens=0, tier=tier, max_seqs=0)
