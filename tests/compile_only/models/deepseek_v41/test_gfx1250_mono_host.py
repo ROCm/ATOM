@@ -62,7 +62,8 @@ def make_host(monkeypatch):
     monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: False)
     monkeypatch.setattr(deployment, "_uses_tr_hybrid", lambda c: False)
     monkeypatch.setattr(deployment, "pcp_group_size_of", lambda c: 1)
-    monkeypatch.delenv("HSA_CU_MASK", raising=False)
+    for name in deployment.CU_MASK_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(config, "device_refusal", lambda *args, **kwargs: None)
     return SimpleNamespace(
         torch=torch,
@@ -363,17 +364,18 @@ def test_every_kernel_is_asked_and_a_load_failure_refuses(host):
     assert why is not None and "cannot load step_kernel" in why and "209" in why
 
 
+@pytest.mark.parametrize("name", ["HSA_CU_MASK", "ROC_GLOBAL_CU_MASK", "HIP_CU_MASK"])
 @pytest.mark.parametrize(
     "gpu, mask, refused",
     [(True, "0:0-191", True), (True, "  ", False), (False, "0:0-191", False)],
 )
-def test_a_cu_mask_in_the_environment_refuses(host, monkeypatch, gpu, mask, refused):
+def test_a_cu_mask_in_the_environment_refuses(
+    host, monkeypatch, name, gpu, mask, refused
+):
     monkeypatch.setattr(host.torch.cuda, "is_available", lambda: gpu)
-    monkeypatch.setenv("HSA_CU_MASK", mask)
+    monkeypatch.setenv(name, mask)
     why = host.real_device_refusal()
-    assert (
-        (why is not None and f"HSA_CU_MASK={mask}" in why) if refused else why is None
-    )
+    assert (why is not None and f"{name}={mask}" in why) if refused else why is None
 
 
 class _Lazy:

@@ -11,12 +11,14 @@ so a deployment is served only if the objects exist for its KV / index format pa
 one reason and takes the native path.
 """
 
-import os
-
 from atom.models.deepseek_v41.mono.gfx1250 import abi as _abi
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as _query
 from atom.mono.runtime.consensus import MonoUnsupported
-from atom.mono.runtime.deployment import common_refusals, first_refusal
+from atom.mono.runtime.deployment import (
+    common_refusals,
+    cu_mask_variables,
+    first_refusal,
+)
 
 # the TPs the step is written for; a deployment is served only if the manifest has objects and constants for its TP
 # (``abi.tp_refusal``: "no prebuilt objects for TP 8" when it has none)
@@ -45,9 +47,9 @@ def device_refusal() -> str | None:
     # a CU mask in this process's environment: the launch's 16-CTA clusters do not dispatch on a masked device (HSA_CU_MASK = 192 CUs hangs
     # even a kernel with no handoff), and HSA / torch / the occupancy query all still
     # report the unmasked device -- a refusal of the environment, not a switch
-    mask = os.environ.get("HSA_CU_MASK", "").strip()
-    if mask:
-        return f"HSA_CU_MASK={mask} (a masked device does not dispatch the step's clusters of {_abi.dims.CL})"
+    for name, value in cu_mask_variables():
+        if value.strip():
+            return f"{name}={value.strip()} (a masked device does not dispatch the step's clusters of {_abi.dims.CL})"
     return None
 
 

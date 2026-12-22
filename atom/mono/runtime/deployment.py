@@ -4,12 +4,25 @@
 shares (one TP group on one node, decode steps in the model's own graph), which
 a model's own list extends."""
 
+import os
+
 from atom.config import CompilationLevel
 from atom.model_engine.capabilities import pcp_group_size_of
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.shard import shard_refusal
 from atom.plugin.prepare import is_sglang, is_vllm
 from atom.utils import resolve_obj_by_qualname
+
+CU_MASK_VARIABLES = ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK")
+
+
+def cu_mask_variables() -> list[tuple[str, str]]:
+    """``(name, value)`` of every CU-mask variable this process's environment
+    sets (non-empty). A device masked this way still reports all its CUs, so a
+    launch that needs a number of them asks here."""
+    return [
+        (name, os.environ[name]) for name in CU_MASK_VARIABLES if os.environ.get(name)
+    ]
 
 
 def _fabric_supported() -> bool:

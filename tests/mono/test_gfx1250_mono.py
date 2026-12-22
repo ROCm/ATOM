@@ -1268,6 +1268,8 @@ def cfg():
             m.__path__ = []
             sys.modules[name] = m
 
+    from atom.mono.runtime import deployment
+
     def stub(name, **attrs):
         saved[name] = sys.modules.get(name)
         sys.modules[name] = types.SimpleNamespace(**attrs)
@@ -1284,6 +1286,7 @@ def cfg():
     stub(
         "atom.mono.runtime.deployment",
         common_refusals=lambda *a, **k: [],
+        cu_mask_variables=deployment.cu_mask_variables,
         first_refusal=lambda checks: next((w for ok, w in checks if not ok), None),
     )
     # ``from pkg import name`` reads the attribute of the parent package first
@@ -1385,6 +1388,35 @@ def test_bf16_kv_is_not_refused_for_max_num_seqs(cfg, monkeypatch, seqs):
         max_num_seqs=seqs,
     )
     assert cfg.config_refusal(atom_config, None) is None
+
+
+def test_cu_mask_variables_names_every_one_set(monkeypatch):
+    from atom.mono.runtime import deployment
+
+    for name in deployment.CU_MASK_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert deployment.cu_mask_variables() == []
+    monkeypatch.setenv("HIP_CU_MASK", "0:0-127")
+    monkeypatch.setenv("ROC_GLOBAL_CU_MASK", "")
+    monkeypatch.setenv("HSA_CU_MASK", "0:0-191")
+    assert deployment.cu_mask_variables() == [
+        ("HSA_CU_MASK", "0:0-191"),
+        ("HIP_CU_MASK", "0:0-127"),
+    ]
+
+
+@pytest.mark.parametrize("name", ["HSA_CU_MASK", "ROC_GLOBAL_CU_MASK", "HIP_CU_MASK"])
+def test_every_cu_mask_variable_refuses_the_step(cfg, monkeypatch, name):
+    from atom.mono.runtime import deployment
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for other in deployment.CU_MASK_VARIABLES:
+        monkeypatch.delenv(other, raising=False)
+    assert cfg.device_refusal() is None
+    monkeypatch.setenv(name, "  ")
+    assert cfg.device_refusal() is None
+    monkeypatch.setenv(name, "0:0-191")
+    assert cfg.device_refusal().startswith(f"{name}=0:0-191 ")
 
 
 # ====================================================================================================
