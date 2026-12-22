@@ -191,8 +191,8 @@ def test_supported_shapes_compile_and_match(l, p, r):
 
 
 def test_kv_only_partitions():
-    # R1 with DP attention. M=64 leaves the second M partition with no
-    # GEMM tile, but it still writes the KV cache for rows 16:32 and 48:64.
+    # R1 with DP attention. At M=64 the second M partition has no GEMM
+    # tile. It owns rows 16:32 and 48:64 and writes only their valid slots.
     exercise_case(Case(m=64, h=128, neox=False, scale=1.0), kv_replays=512)
 
 
