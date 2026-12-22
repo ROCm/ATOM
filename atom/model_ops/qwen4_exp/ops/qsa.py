@@ -870,10 +870,11 @@ def qsa_norm_rope(
 ) -> torch.Tensor | None:
     """Gemma RMSNorm (``1 + weight``) + interleaved mRoPE of ``x [rows, heads,
     dim]`` (unit inner stride) in one launch, the arithmetic of
-    `GemmaRMSNorm` + `qsa_apply_mrope`: the dense result, or with ``cache``
-    ``[pages, page, heads, dim]`` and ``slots`` the rows written straight into
-    the cache (as `qsa_store_rows`, skipping negative slots) and None
-    returned."""
+    `GemmaRMSNorm` + `qsa_apply_mrope`: the dense result, or with a BF16
+    ``cache`` ``[pages, page, heads, dim]`` and ``slots`` the rows written
+    straight into the cache (as `qsa_store_rows`, skipping negative slots) and
+    None returned. An FP8 cache keeps per-row scales this store does not
+    write (`qsa_store_quantized_rows`), so it is refused."""
     if x.ndim != 3:
         raise ValueError("x must be [rows, heads, dim]")
     rows, heads, dim = x.shape
@@ -894,6 +895,8 @@ def qsa_norm_rope(
         raise ValueError(
             "cache must be [pages, page, heads, dim] like x, contiguous in dim"
         )
+    if store and cache.dtype != torch.bfloat16:
+        raise ValueError("cache must be BF16: an FP8 cache needs its row scales")
     if store:
         flat = cache.view(
             cache.shape[0] * cache.shape[1], cache.shape[2], cache.shape[3]

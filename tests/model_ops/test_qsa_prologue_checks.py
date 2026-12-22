@@ -90,6 +90,10 @@ NORM_ROPE_CASES = {
         },
         "cache must be",
     ),
+    "cache-fp8": (
+        {"cache": torch.zeros(PAGES, PAGE, HEADS, DIM).to(torch.float8_e4m3fn)},
+        "cache must be BF16",
+    ),
 }
 
 

@@ -277,3 +277,69 @@ def test_the_prologue_runs_only_on_fp8_decode_steps_with_qsa_metadata(
     assert torch.equal(slots, torch.arange(TOKENS))
     assert k_cache is layer.k_cache and k_scale is layer.k_scale_cache
     assert v_cache is layer.v_cache and v_scale is layer.v_scale_cache
+
+
+# ---------------------------------------------- the compressed-key store --
+
+
+@pytest.mark.parametrize("index_cache", ["bf16", "fp8"])
+def test_pooled_keys_take_the_fused_store_only_into_a_bf16_cache(
+    modules, qa, monkeypatch, index_cache
+):
+    """The real `_select_tokens` with the indexer switch on: pooled keys go
+    through `qsa_norm_rope` into a BF16 compressed cache, but an FP8 one
+    (`--index-cache-dtype fp8`) keeps the separate norm + quantized store,
+    which also writes the per-row scales."""
+    monkeypatch.setenv("ATOM_QSA_INDEXER_NORM_ROPE", "1")
+    layer = _layer(qa)
+    assert layer.indexer.fused_norm_rope is True
+    args, scales = _caches(modules, "fp8")
+    if index_cache == "fp8":
+        compressed = torch.zeros(2, 4, 1, INDEX_DIM).to(modules.qsa.FP8_DTYPE)
+        args = (*args[:3], compressed, None)
+        scales["compressed_key_scale"] = torch.ones(2, 4, 1, dtype=torch.float32)
+    layer.bind_caches(*args, **scales)
+    _step(modules, qa, monkeypatch, "decode")
+
+    calls = []
+    pooled = torch.zeros(TOKENS, INDEX_DIM, dtype=torch.bfloat16)
+    raw_key = torch.zeros(TOKENS, 1, INDEX_DIM, dtype=torch.bfloat16)
+    index_q = torch.zeros(TOKENS, INDEX_HEADS, INDEX_DIM, dtype=torch.bfloat16)
+    normalized = torch.ones(TOKENS, INDEX_DIM, dtype=torch.bfloat16)
+
+    def record(name, result=None):
+        def call(*args, **kwargs):
+            calls.append((name, args, kwargs))
+            return result
+
+        return call
+
+    monkeypatch.setattr(layer.indexer, "project_qk", lambda h, p: (index_q, raw_key))
+    monkeypatch.setattr(
+        qa, "qsa_compress_groups", lambda *a, **k: (pooled, torch.zeros(TOKENS, 3))
+    )
+    monkeypatch.setattr(qa, "qsa_store_rows", record("store_rows"))
+    monkeypatch.setattr(qa, "qsa_norm_rope", record("norm_rope"))
+    monkeypatch.setattr(
+        layer.indexer, "normalize_compressed_keys", record("normalize", normalized)
+    )
+    monkeypatch.setattr(qa, "qsa_store_quantized_rows", record("store_quantized"))
+    monkeypatch.setattr(qa, "qsa_select_paged_tokens", record("select", "selected"))
+
+    hidden = torch.zeros(TOKENS, 64, dtype=torch.bfloat16)
+    positions = torch.zeros(3, TOKENS, dtype=torch.long)
+    assert layer._select_tokens(hidden, positions, _qsa(modules)) == "selected"
+
+    names = [name for name, _, _ in calls]
+    stores = [(n, a, k) for n, a, k in calls if n not in ("store_rows", "select")]
+    if index_cache == "bf16":
+        assert names.count("norm_rope") == 1 and "normalize" not in names
+        ((_, _, kwargs),) = stores
+        assert kwargs["cache"] is layer.compressed_key_cache
+        return
+    assert "norm_rope" not in names
+    assert [n for n, _, _ in stores] == ["normalize", "store_quantized"]
+    cache, scale, _, keys = stores[1][1]
+    assert cache is layer.compressed_key_cache
+    assert scale is layer.compressed_key_scale
+    assert keys is normalized
