@@ -627,11 +627,13 @@ def _copy_prev_ids(
         token_idx = _group_token(
             group, num_tokens, num_waves * (lane % tokens_per_wave), wave
         )
-        byte = _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4
         if const_expr(target.has_async_lds_load()):
-            # the token clamped into the batch: in bounds
-            _async_copy(prev_ids + Int64(byte), destination, 4)
+            # The token is clamped into the batch. Form the raw address
+            # without the buffer instruction's 32-bit byte displacement.
+            byte = _prev_id_words(Int64(token_idx), prev_ids_stride, int64_prev_ids) * 4
+            _async_copy(prev_ids + byte, destination, 4)
         else:
+            byte = _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4
             lds_dma(rsrc(prev_ids), byte, destination, 4)
 
 
@@ -644,8 +646,8 @@ def _first_prev_ids(sources, group, wave, num_waves: int, tables: Tables) -> lis
     ids = []
     for j in range_constexpr(_w1_rows(tables.markov_rank, tables.layout, num_waves)):
         token_idx = _group_token(group, num_tokens, num_waves * j, wave)
-        word_offset = _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids)
-        ids.append(scalar_load(prev_ids + Int64(word_offset * 4), Int32))
+        word_offset = _prev_id_words(Int64(token_idx), prev_ids_stride, int64_prev_ids)
+        ids.append(scalar_load(prev_ids + word_offset * 4, Int32))
     # the scheduler moves nothing across: one scalar wait for all, where
     # they are read
     rocdl.sched_barrier(0)
@@ -856,7 +858,7 @@ def _copy_inputs(
     if const_expr(target.has_async_lds_load()):
         # the token clamped into the batch: in bounds
         _async_copy(
-            temperatures + Int64(temperature_token_idx * 4), temperature_buffer, 4
+            temperatures + Int64(temperature_token_idx) * 4, temperature_buffer, 4
         )
     else:
         lds_dma(rsrc(temperatures), temperature_token_idx * 4, temperature_buffer, 4)
@@ -1924,7 +1926,7 @@ def _build(
             )
 
         def flush_previous_trip(next_group, trip):
-            # This trip's barrier published the group staged two trips back.
+            # This trip's barrier published the stage written in the preceding trip.
             if fx.Int32(trip) > 0:
                 flush(next_group - 2)
 
@@ -2033,8 +2035,8 @@ def _build(
             )
             staging = staging_of(last_group)
             if const_expr(staged):
-                # the last trip's flush read this group's stage: every wave
-                # past it before any writes it again
+                # If a trip flushed this stage, every wave must finish
+                # reading it before the last group's epilogue reuses it.
                 ordered_barrier()
             if rare:
                 _epilogue(lane_logits, top, epilogue_context, outputs, True, staging)

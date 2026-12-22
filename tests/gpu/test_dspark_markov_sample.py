@@ -46,11 +46,17 @@ from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     GROUP_TOKENS,
     MASKED_KEY,
+    STAT_WORDS,
     TABLE_OFFSET_BYTES,
+    cta_grid,
+    logit_format,
+    markov_logits_and_tile_stats,
     plane_ids,
+    tile_count,
 )
 from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, MAX_UNITS
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+from atom.mono.runtime.code_objects import compute_units
 from atom.sampling_params import SAMPLER_EPS
 from gpu.test_dspark_markov_argmax import _ids, _tables
 from tests.test_markov_cut_rule import (
@@ -192,6 +198,46 @@ def test_the_planes_hold_the_markov_logits(vocab_size, format_name, markov_rank)
     pad = work.planes[0, :num_tokens, vocab_size:].to(torch.int32) & 0xFFFF
     assert pad.numel() == num_tokens * (plane_ids(vocab_size) - vocab_size)
     assert bool((pad == MASKED_KEY).all())
+
+
+@pytest.mark.arch("gfx1250")
+def test_previous_id_prefetch_offsets_past_two_gib():
+    rank = 256
+    num_tokens = GROUP_TOKENS + 1
+    base, prev_ids, w1, w2 = tables(num_tokens, VOCAB_SIZE, rank)
+    prev_ids = prev_ids.to(torch.int32)
+    groups_per_cta, _, _ = cta_grid(
+        num_tokens,
+        tile_count(VOCAB_SIZE),
+        rank,
+        compute_units(base.device.index),
+        logit_format(base.dtype),
+        "c",
+    )
+    assert groups_per_cta == 2  # The second group uses the prefetch.
+    # The first ID in that group is exactly 2 GiB from the view's base.
+    stride = (1 << 31) // (GROUP_TOKENS * prev_ids.element_size())
+    storage = torch.empty(GROUP_TOKENS * stride + 1, dtype=prev_ids.dtype, device=DEV)
+    strided_ids = storage[::stride]
+    strided_ids.copy_(prev_ids)
+    temperatures = torch.linspace(0.3, 1.5, num_tokens, device=DEV)
+    outputs = []
+    for ids in (prev_ids, strided_ids):
+        keys = torch.empty(
+            (num_tokens, plane_ids(VOCAB_SIZE)), dtype=torch.int16, device=DEV
+        )
+        lows = torch.empty_like(keys)
+        stats = torch.empty(
+            (num_tokens, tile_count(VOCAB_SIZE), STAT_WORDS),
+            dtype=torch.float32,
+            device=DEV,
+        )
+        markov_logits_and_tile_stats(
+            base, ids, w1, w2, temperatures, keys, lows, None, stats
+        )
+        outputs.append((keys, lows, stats.view(torch.int32)))
+    for contiguous, strided in zip(*outputs):
+        assert torch.equal(contiguous, strided)
 
 
 def _strided(table, pad):
