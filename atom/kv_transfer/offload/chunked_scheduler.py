@@ -1355,17 +1355,23 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
 
         Every PP stage's worker runs a load whole on one thread of its load
         executor, `OFFLOAD_LOAD_WORKERS` wide (`_init_worker_common`): the
-        windows of one load follow each other, pipelined or not
-        (`ATOM_STORE_LOAD_PIPELINE` overlaps a load's gets and unpacks, not
-        two loads), so that many loads run at once per stage and the rest
-        wait in the executor's FIFO. Each load runs on every stage, which take
-        it with a batch in dispatch order.
+        windows of one load follow each other on that thread in every Store
+        load mode, so that many loads run at once per stage and the rest wait
+        in the executor's FIFO. Each load runs on every stage, which take it
+        with a batch in dispatch order.
 
         A request holds a lane from its admission with a load
         (`update_state_after_alloc`, so a park counts in its own pass) until
         the load is terminal on every stage or cancelled: queued for dispatch,
         waiting for its handoff prefill, or dispatched. None where nothing
-        loads (a save-only role).
+        loads (a save-only role). Where a load reports once its unpacks are
+        queued on the forward stream (`ATOM_STORE_LOAD_PIPELINE=2`,
+        `ATOM_STORE_DEFER_UNPACK`), its thread and its lane are free from that
+        report; the windows still queued keep load pool slots, which the next
+        load may wait for, inside its own lane. A joint load (a state tier's
+        KV leg and its image) reports once both legs landed (the workers'
+        joint park), so it holds its lane until then; a state-only load (its
+        KV resident) runs on the state tier's own thread and holds none.
         """
         if not self._do_load:
             return None
