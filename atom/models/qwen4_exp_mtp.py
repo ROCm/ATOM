@@ -3,6 +3,8 @@
 """Qwen3.8-Flash-Next's shared-projection, multi-stream MTP drafter."""
 
 import copy
+import functools
+import logging
 
 import torch
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
@@ -25,6 +27,7 @@ from atom.models.qwen4_exp import (
     moe_pad_align,
 )
 from atom.quant_spec import LayerQuantConfig
+from atom.utils import envs
 
 
 def _mtp_weights_quantized(model: str) -> bool:
@@ -47,6 +50,9 @@ def _mtp_weights_quantized(model: str) -> bool:
     return not mtp or any("_scale" in n.rsplit(".", 1)[-1] for n in mtp)
 
 
+logger = logging.getLogger("atom")
+
+
 def _moe_needs_quantized_weights() -> bool:
     """Whether this GPU has no unquantized (BF16) fused MoE kernel.
 
@@ -57,12 +63,49 @@ def _moe_needs_quantized_weights() -> bool:
     return get_gfx_runtime() == "gfx1250"
 
 
+def _mtp_experts_mxfp4() -> bool:
+    """``ATOM_QWEN38_MTP_EXPERTS_MXFP4=1`` on gfx950, whose MXFP4 MoE kernels the
+    online-quantized experts run on; elsewhere the experts stay BF16."""
+    if not envs.ATOM_QWEN38_MTP_EXPERTS_MXFP4:
+        return False
+    gfx = get_gfx_runtime()
+    if gfx != "gfx950":
+        logger.warning(
+            "ATOM_QWEN38_MTP_EXPERTS_MXFP4 ignored on %s: MTP experts stay BF16", gfx
+        )
+        return False
+    return True
+
+
+@functools.cache
+def _mxfp4_online_spec() -> LayerQuantConfig:
+    from atom.quant_spec import get_quant_parser
+
+    return (
+        get_quant_parser("online_quant")
+        .parse({"global_quant_config": "mxfp4"})
+        .global_spec
+    )
+
+
 class _UnquantizedMTPQuantizationConfig(_Qwen4ExpQuantizationConfig):
-    """Resolves every MTP layer as excluded from quantization."""
+    """Resolves every MTP layer as excluded from quantization.
+
+    With ``ATOM_QWEN38_MTP_EXPERTS_MXFP4=1`` the drafter's routed experts are
+    the exception: they quantize online to MXFP4 at load and run the target's
+    MXFP4 MoE kernels. The draft only proposes tokens, so the output is
+    unchanged; the acceptance rate is what it can move."""
 
     def get_layer_quant_config(
         self, layer_name, use_online_quant=False, *, check_children=False
     ):
+        if (
+            use_online_quant
+            and _mtp_experts_mxfp4()
+            and layer_name.startswith("mtp.")
+            and layer_name.endswith(".mlp.experts")
+        ):
+            return _mxfp4_online_spec()
         if layer_name.startswith("mtp."):
             return LayerQuantConfig(quant_dtype=self.torch_dtype)
         return super().get_layer_quant_config(

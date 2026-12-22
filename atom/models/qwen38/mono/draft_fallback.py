@@ -26,6 +26,7 @@ from atom.models.qwen38.mono.kernels import qsa_index
 from atom.models.qwen38.mono.kernels.qsa_epilogue import qsa_norm_rope_cache
 from atom.models.qwen38.mono.step_meta import draft_attention_fused
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -63,7 +64,7 @@ def native(model, experts, positions, hidden, selected_rows):
         ]
     hc = layer.mlp_hyper_connection
     mixed, (streams, raw) = hc.mix_fused(streams, (block, raw))
-    if mixed.shape[0] == 1:
+    if mixed.shape[0] == 1 and experts is not None:
         mlp = layer.mlp
         logits = mlp.gate(mixed)
         weights, ids = _select(mlp.experts, mixed, logits[:, :512])
@@ -88,7 +89,7 @@ def _select(experts, mixed, logits):
     )
 
 
-def prepare_experts(model) -> NativeExperts:
+def prepare_experts(model) -> NativeExperts | None:
     """The one-row fallback's experts (``draft_experts.NativeExperts``), built and run once at startup, before warm-up
     and graph capture: their CK stages come from aiter's MoE configuration (checked by name) and load on first use, so
     neither a changed configuration nor the load can surface in the middle of serving.
@@ -96,6 +97,15 @@ def prepare_experts(model) -> NativeExperts:
     layer = model.layers[0]
     validate_layer(layer)
     ex = layer.mlp.experts
+    if ex.w13_weight.dtype != torch.bfloat16:
+        # MXFP4 experts (ATOM_QWEN38_MTP_EXPERTS_MXFP4=1): every fallback draft
+        # row runs ATOM's MoE; the mono draft program loads its own BF16 experts
+        # from the checkpoint.
+        logger.info(
+            "Qwen mono fallback draft: experts %s through ATOM's MoE",
+            ex.w13_weight.dtype,
+        )
+        return None
     assert ex.top_k == 10 and ex.renormalize and ex.scoring_func == "softmax"
     assert ex.expert_map is None and not ex.apply_router_weight_on_input
     experts = NativeExperts(ex.w13_weight, ex.w2_weight, 10)
@@ -184,7 +194,10 @@ def validate_layer(layer):
     # the checkpoint's draft layer unquantized
     quant = layer._attn_input_quant_dtype()
     w13, w2 = layer.mlp.experts.w13_weight, layer.mlp.experts.w2_weight
-    if quant is not None or not w13.dtype == w2.dtype == torch.bfloat16:
+    experts_ok = (
+        w13.dtype == w2.dtype == torch.bfloat16 or envs.ATOM_QWEN38_MTP_EXPERTS_MXFP4
+    )
+    if quant is not None or not experts_ok:
         raise MonoUnsupported(
             f"draft layer attention input {quant}, experts {w13.dtype} / {w2.dtype}"
         )
