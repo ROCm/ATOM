@@ -276,6 +276,7 @@ def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
         window_fp8=False,
         ring_slots=1,
         layer_ratios=[],
+        kv_dtype="fp4",
     )
     runner = SimpleNamespace(
         block_size=64,
@@ -287,6 +288,8 @@ def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
             index_cache_dtype="bf16",
             index_cache_layout="natural",
             enable_tbo=False,
+            plugin_config=None,
+            disagg_is_decode=True,  # (no prefill here: no window fusion to decide)
             load_dummy=False,
             gpu_memory_utilization=0.9,
             model="m",
