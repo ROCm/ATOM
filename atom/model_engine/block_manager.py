@@ -236,6 +236,12 @@ class _CachedWalk:
 
 
 class BlockManager:
+    # Off unless `__init__` reads the env; class defaults so a manager built
+    # without `__init__` (tests) runs the uncapped paths.
+    publishes_prompt_only: bool = False
+    state_images_per_path: int = 0
+    path_images_demoted_hbm: int = 0
+
     def __init__(
         self,
         config: Config,
@@ -634,6 +640,30 @@ class BlockManager:
         # forward's start for the conv window, or the forward started off the
         # block grid. Each is a checkpoint the cutting ladder would have kept.
         self.midstep_positions_unreadable: int = 0
+        # ATOM_PREFIX_CACHE_PROMPT_ONLY: a request's generated tokens are never
+        # published to the prefix index (agentic traffic resends the prompt,
+        # not the model's output), so its decode blocks go back vacant at
+        # teardown instead of competing with prompt KV in the LRU.
+        self.publishes_prompt_only: bool = envs.ATOM_PREFIX_CACHE_PROMPT_ONLY
+        # ATOM_STATE_CHECKPOINTS_PER_PATH=N (>0): at teardown, keep the N
+        # deepest paged state images on the request's prompt chain in each
+        # tier; older ones are demoted (HBM: evicted before any cached block;
+        # CPU tier: queued on the index, each retired by a later landing store).
+        self.state_images_per_path: int = envs.ATOM_STATE_CHECKPOINTS_PER_PATH
+        if self.state_images_per_path > 0 and self.paged_state_checkpoints is None:
+            logger.warning(
+                "ATOM_STATE_CHECKPOINTS_PER_PATH=%d has no effect: this model "
+                "keeps no paged state checkpoints.",
+                self.state_images_per_path,
+            )
+            self.state_images_per_path = 0
+        self.path_images_demoted_hbm = 0
+        if self.publishes_prompt_only or self.state_images_per_path > 0:
+            logger.info(
+                "prefix cache: prompt-only publish %s, state images per path %d",
+                self.publishes_prompt_only,
+                self.state_images_per_path,
+            )
 
     @classmethod
     def compute_hash(cls, token_ids: array.array, prefix: int = -1):
@@ -695,6 +725,9 @@ class BlockManager:
                 continue
             for k, v in fates_fn().items():
                 totals[k] = totals.get(k, 0) + v
+        if self.path_images_demoted_hbm:
+            # HBM images the per-path cap demoted (`_cap_path_images`).
+            totals["path_cap_demoted"] = self.path_images_demoted_hbm
         return totals
 
     def _note_index_change(self, h: int) -> None:
@@ -2634,6 +2667,11 @@ class BlockManager:
                     or index.is_loading(retire)
                 ):
                     retire = -1
+            if retire < 0 and self.state_images_per_path > 0:
+                # The per-path cap's queue (`_cap_path_images`): what the
+                # parent chain above found nothing for, which is every store
+                # filed midstep (it carries no parent).
+                retire = index.next_retirement(op)
             if retire != parent:
                 op = replace(op, supersedes=retire)
             handed.append((op, units))
@@ -2670,6 +2708,9 @@ class BlockManager:
             self.paged_state_checkpoints.settle_offload_store(op)
         if self.state_offload is None:
             return
+        # The per-path cap's retirement for this store (`take_state_stores`),
+        # taken whatever the outcome: the store has reported.
+        cap_retire = self.state_offload.take_retirement(op)
         if ok and reclaimed:
             # The stale reclaimer took this store's units back before it
             # reported, and nothing can say whether the worker had stopped
@@ -2697,7 +2738,12 @@ class BlockManager:
             # and then the grandparent is still the session's tier fallback.
             superseded = int(op.supersedes)
             parent = self.state_offload.parent_of(int(op.prefix_hash))
-            if (
+            if cap_retire >= 0:
+                # The per-path cap kept the path's deeper images
+                # (`_cap_path_images`), so no parent has to be in the tier.
+                if self.state_offload.demote(cap_retire):
+                    self.state_offload.path_cap_retired += 1
+            elif (
                 superseded >= 0
                 and superseded != int(op.prefix_hash)
                 and parent in self.state_offload.hashes
@@ -2899,9 +2945,21 @@ class BlockManager:
         # A finished or preempted seq has had its block table released; the
         # deferred publish paths can still reach it with a stale token count.
         end = min(end, len(seq.block_table))
-        if start >= end and not (
-            seq.replays_hit and until and base + num_new_tokens == until
+        # Prompt-only publish: nothing at or past the prompt's last full
+        # block is published. A forward that ran past that point (decode, or a
+        # preempted request re-prefilling its output) keeps no checkpoint
+        # either: its position is past the last hash it could be filed under.
+        capped = False
+        if self.publishes_prompt_only:
+            prompt_end = seq.num_prompt_tokens // hbs
+            if end > prompt_end:
+                end = prompt_end
+                capped = True
+        if start >= end and (
+            capped or not (seq.replays_hit and until and base + num_new_tokens == until)
         ):
+            if capped:
+                self.commit_midstep(seq)
             return
         h = self._chain_parent_hash(seq, start)
         if h is None:
@@ -2947,7 +3005,7 @@ class BlockManager:
         pos = base + num_new_tokens
         kept = (
             self.checkpointers_at(seq, pos, next_forward_tokens, aimed, snapshot_step)
-            if pos > seq.scheduled_checkpoint_pos
+            if pos > seq.scheduled_checkpoint_pos and not capped
             else []
         )
         for cache in kept:
@@ -3023,6 +3081,16 @@ class BlockManager:
         if not self.enable_prefix_caching:
             return
         base = seq.num_hashed_tokens
+        if self.publishes_prompt_only:
+            # Generated blocks are never published (see `hash_blocks`). What
+            # can be left below the cap is a prompt block the prefill did not
+            # name (it forwarded only the tail past a hit): registered here,
+            # never checkpointed, since the state is past that position.
+            hbs = self.hash_block_size
+            prompt_end = seq.num_prompt_tokens // hbs * hbs
+            if committed_kv_len > prompt_end:
+                committed_kv_len = prompt_end
+                next_forward_tokens = 0
         if committed_kv_len > base:
             self.hash_blocks(
                 seq,
@@ -4200,6 +4268,11 @@ class BlockManager:
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
+            own_images = (
+                self.paged_state_checkpoints.images_stored_by(seq)
+                if self.state_images_per_path > 0
+                else ()
+            )
             resumed, stored = self.paged_state_checkpoints.rerank_checkpoints(seq)
             if self.state_offload is not None:
                 self.state_offload.on_release(
@@ -4208,6 +4281,8 @@ class BlockManager:
                     stored,
                     self.paged_state_checkpoints.restored_more_than_once,
                 )
+            if self.state_images_per_path > 0:
+                self._cap_path_images(seq, own_images)
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
         # publishing it would file a hash over bytes nobody wrote. Before the
@@ -4258,6 +4333,51 @@ class BlockManager:
 
         seq.offload_joint.load_hash = -1
         seq.offload_joint.reset_joint()
+
+    def _cap_path_images(self, seq: Sequence, own_images: tuple[int, ...]) -> None:
+        """Keep the `state_images_per_path` deepest state images on `seq`'s path.
+
+        The path is the request's prompt hash chain: every image filed under one
+        of its hashes is a resume point some later request on this path could
+        use, and agentic traffic resumes at the deepest one (the newest prompt
+        end), falling back one step only when its prompt diverges inside the
+        anchor's block. Images below the kept ones are demoted, never released:
+        a request that shares the prefix may still restore them, which moves
+        them back to the warm end. Shared images (restored more than once) are
+        protected by `demote` / `is_shared` as before.
+
+        Per tier: HBM images (READY or still being copied, which this request
+        just filed) and CPU-tier images (indexed, or this request's own that
+        are still on their way) are counted separately, each against the cap.
+        A CPU-tier image past the cap is queued on the index
+        (`StateOffloadIndex.queue_retirement`) and retired by a later store
+        that lands (`take_state_stores` sets it as that store's `supersedes`,
+        `settle_state_store` demotes it in the index and the codec together).
+        """
+        cap = self.state_images_per_path
+        coordinator = self.paged_state_checkpoints
+        if cap <= 0 or coordinator is None or not seq.has_per_req_cache:
+            return
+        chain = self.full_prompt_chain(seq)
+        if not chain:
+            return
+        store = coordinator.store
+        index = self.state_offload
+        tier_hashes = index.hashes if index is not None else ()
+        own = set(own_images) if index is not None and index.can_store else set()
+        kept_hbm = kept_tier = 0
+        for h in reversed(chain):
+            if store.contains_or_pending(h):
+                if kept_hbm < cap:
+                    kept_hbm += 1
+                elif store.demote(h):
+                    self.path_images_demoted_hbm += 1
+            in_tier = h in tier_hashes
+            if in_tier or h in own:
+                if kept_tier < cap:
+                    kept_tier += 1
+                elif in_tier:
+                    index.queue_retirement(h)
 
     def _release_live_or_transfer_slots(self, slots) -> None:
         """Hand back live slots to the pool, transfer slots to their own list."""

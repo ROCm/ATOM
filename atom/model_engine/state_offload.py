@@ -36,6 +36,9 @@ _TIER_TOUCH_INTERVAL_S = 0.5
 #: Images whose resume count `StateOffloadIndex` keeps for `is_shared`.
 _USES_CAP = 1 << 14
 
+#: Images `StateOffloadIndex.queue_retirement` holds at once.
+_RETIRE_QUEUE_CAP = 1 << 13
+
 
 class StateOffloadIndex:
     """What is believed to be in LMCache, and what is being fetched back.
@@ -104,6 +107,15 @@ class StateOffloadIndex:
         # codec evicts in this index's order. The Mooncake Store evicts on its
         # own and has its own policy (`SupersededImages`).
         self.retires_superseded = max_cpu_entries is not None and max_cpu_entries > 0
+        # Images a per-path cap (`ATOM_STATE_CHECKPOINTS_PER_PATH`) put past
+        # its limit, oldest first, each retired by the next store that lands
+        # (`next_retirement`), and the image each store in flight retires,
+        # keyed by `(prefix_hash, generation)` (`take_retirement`). Bounded;
+        # an image dropped from either is just kept.
+        self._retire_queue: OrderedDict[int, None] = OrderedDict()
+        self._retiring: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self.path_cap_queued = 0
+        self.path_cap_retired = 0
         # req_id -> hash, for loads offered and not yet settled. Keyed by
         # request because that is what comes back, on the same
         # `finished_loading`/`failed_loading` channel a KV load uses.
@@ -245,6 +257,51 @@ class StateOffloadIndex:
         self._demote_wanted[h] = None
         self.superseded_demoted += 1
         return True
+
+    def queue_retirement(self, h: int) -> bool:
+        """Queue `h` to be retired by a later landing store (`next_retirement`).
+        Only on a tier that retires images, and never a shared image or one
+        already queued."""
+        h = int(h)
+        if (
+            not self.retires_superseded
+            or h in self._retire_queue
+            or h not in self.hashes
+            or self.is_shared(h)
+        ):
+            return False
+        self._retire_queue[h] = None
+        if len(self._retire_queue) > _RETIRE_QUEUE_CAP:
+            self._retire_queue.popitem(last=False)
+        self.path_cap_queued += 1
+        return True
+
+    def next_retirement(self, op) -> int:
+        """The oldest queued image still worth retiring, for the state store
+        `op` to retire when it lands (`take_retirement`), or -1. Shared,
+        loading and no longer indexed images, and `op`'s own, are dropped from
+        the queue."""
+        storing = int(op.prefix_hash)
+        while self._retire_queue and self.retires_superseded:
+            h, _ = self._retire_queue.popitem(last=False)
+            if (
+                h != storing
+                and h in self.hashes
+                and not self.is_shared(h)
+                and not self.is_loading(h)
+            ):
+                self._retiring[(storing, int(op.generation))] = h
+                if len(self._retiring) > _RETIRE_QUEUE_CAP:
+                    self._retiring.popitem(last=False)
+                return h
+        return -1
+
+    def take_retirement(self, op) -> int:
+        """The image `next_retirement` gave the state store `op`, or -1.
+        Forgotten either way: `op` has reported."""
+        if not self._retiring:
+            return -1
+        return self._retiring.pop((int(op.prefix_hash), int(op.generation)), -1)
 
     def _undemote(self, h: int) -> None:
         """A request resumes from, or loads, an image this index demoted: back
@@ -544,6 +601,16 @@ class StateOffloadIndex:
             # Demoted images used again after the demote went out, whose
             # rewarm was handed to the workers.
             "superseded_rewarmed": self.superseded_rewarmed,
+            # Per-path cap (`ATOM_STATE_CHECKPOINTS_PER_PATH`): images queued
+            # past the cap, and those retired by a landing store.
+            **(
+                {
+                    "path_cap_queued": self.path_cap_queued,
+                    "path_cap_retired": self.path_cap_retired,
+                }
+                if self.path_cap_queued
+                else {}
+            ),
             # Hit refresh. `touch_misses`: images a touch found gone, which
             # left the index (one a load was already offered on also counts in
             # `loads_failed`). `loads_deferred_for_verify`: admission passes
