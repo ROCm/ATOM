@@ -71,8 +71,8 @@ logger = logging.getLogger("atom")
 
 def _single_step_planned(model_runner) -> bool:
     """Whether the gfx1250 single-launch decode step will wrap this runner's
-    model (``mono.gfx1250``; its install runs right after this builder is
-    made)."""
+    model (``mono.gfx1250``). Taken once, here: its install, right after this
+    builder is made, reads the builder's copy."""
     from atom.models.deepseek_v41.mono import gfx1250
 
     return gfx1250.single_step_planned(
@@ -297,6 +297,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if score_planner is not None:
             score_planner.workspace = self.score_workspace
+        # the single-launch decode step's one verdict: the Engram staging below
+        # and the step's install (``install_single_step``) both read it
+        self.single_step_planned = _single_step_planned(model_runner)
         self.cache = self.copies = self.engram = None
         self.dummy_weights = bool(model_runner.config.load_dummy)
         if not self.dummy_weights and self.config.engram_layer_ids:
@@ -308,7 +311,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 # a persistent single-launch decode step (gfx1250 mono) cannot
                 # share the GPU with a side-stream collective: decided here,
                 # before the staging's storage and IPC registration
-                side_stream_collective=not _single_step_planned(model_runner),
+                side_stream_collective=not self.single_step_planned,
             )
 
     step_planners = ()

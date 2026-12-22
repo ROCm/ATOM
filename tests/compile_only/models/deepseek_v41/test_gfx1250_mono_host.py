@@ -537,22 +537,33 @@ def test_a_served_step_drafts_from_the_kernel_and_a_production_step_from_the_dra
     assert runner.forgot == ["a", "current"]
 
 
-def test_install_keeps_the_model_where_the_step_is_off_or_refused(host, monkeypatch):
+def test_install_keeps_the_model_where_the_step_is_not_planned(host, monkeypatch):
     monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
     assert not host.gfx1250.enabled()
+    assert not host.gfx1250.single_step_planned(atom_config())
     inner = host.nn.Linear(1, 1)
     out = host.dispatch.install_single_step(
-        inner, atom_config(kv_cache_dtype="fp8"), drafter=None
+        inner,
+        atom_config(),
+        None,
+        SimpleNamespace(single_step_planned=False),
     )
     assert out is inner
-    # an armed lossless drafter: the launch drafts and verifies inside the kernel and publishes no q
-    monkeypatch.setattr(host.gfx1250, "config_refusal", lambda cfg, dims: None)
-    assert (
-        host.dispatch.install_single_step(
-            inner, atom_config(), SimpleNamespace(lossless=object())
-        )
-        is inner
+
+
+def test_a_refusal_after_planning_is_an_error(served, host):
+    """The Engram staging was laid out for the step: a runner or preparation refusal does not fall back."""
+    model = served.model
+
+    def refuse(*args):
+        raise host.dispatch.MonoUnsupported("window ring 7 slots")
+
+    model._single = SimpleNamespace(
+        start=lambda cache: True, runner=SimpleNamespace(prepare_startup=refuse)
     )
+    metadata = SimpleNamespace(cache=None)
+    with pytest.raises(RuntimeError, match="window ring 7 slots.*ATOM_MONO_ENABLE=0"):
+        model.startup(None, metadata)
 
 
 def test_the_single_step_model_settles_through_its_runner(host):

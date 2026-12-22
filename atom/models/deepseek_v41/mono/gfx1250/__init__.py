@@ -7,11 +7,18 @@ stages and the step tail in a single persistent kernel.
 Switched like the gfx950 mono decode: on (``ATOM_MONO_ENABLE``, default 1) on a gfx1250 device for the deployment it is
 written for (``config.config_refusal``)."""
 
+import logging
+
 import torch
 
+from atom.models.deepseek_v41.mono.gfx1250 import abi, xnack
 from atom.models.deepseek_v41.mono.gfx1250.config import config_refusal
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
+from atom.mono.runtime import prebuilt_co
+from atom.mono.runtime.consensus import MonoUnsupported, tp_uniform_local_validation
 from atom.utils import envs
+
+logger = logging.getLogger("atom")
 
 
 def enabled() -> bool:
@@ -36,8 +43,37 @@ def refusal(atom_config, drafter=None) -> str | None:
     return why
 
 
+def host_refusal() -> str | None:
+    """Why none of the prebuilt objects run on this host (its xnack mode), or
+    None. Asked once ``refusal`` has passed: the manifest is readable."""
+    off = xnack.xnack_off_codegen()
+    objects = prebuilt_co.load_manifest(abi.PREBUILT_DIR).objects
+    if any(entry["build_key"].get("xnack_off_codegen") == off for entry in objects):
+        return None
+    return xnack.REQUIRES
+
+
 def single_step_planned(atom_config, drafter=None) -> bool:
-    """Whether ``install_single_step`` will wrap this deployment's model. Known
-    before the model runner builds its metadata builder, which is where the
-    Engram staging's TP reassembly is chosen."""
-    return enabled() and refusal(atom_config, drafter) is None
+    """Whether this deployment runs the single-launch step: everything that can
+    refuse it without a KV cache (the deployment, the manifest, the CU mask, the
+    host's xnack mode), agreed over the TP ranks (collective). The metadata
+    builder takes the answer once, before it lays out the Engram staging, and
+    ``install_single_step`` reads it there; a refusal after it is an error
+    (``dispatch.refused_after_planning``)."""
+    if not enabled():
+        return False
+    why = refusal(atom_config, drafter) or host_refusal()
+    from aiter.dist.parallel_state import get_tp_group
+
+    group = get_tp_group()
+    try:
+        tp_uniform_local_validation(
+            None if why is None else MonoUnsupported(why),
+            group=group.cpu_group,
+            world_size=group.world_size,
+            context="deployment",
+        )
+    except MonoUnsupported as refused:
+        logger.info("V4.1 single-launch step off: %s", refused)
+        return False
+    return True

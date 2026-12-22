@@ -1622,11 +1622,12 @@ def test_install_wraps_opts_out_of_numa_and_installs_the_decode_round(monkeypatc
     stub = types.ModuleType("atom.models.deepseek_v41.mono.gfx1250.round")
     stub.SingleStepRound = Round
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
-    monkeypatch.setattr(dispatch, "refusal", lambda cfg, drafter: None)
     opted, rounds = [], []
     monkeypatch.setattr(dispatch, "opt_out_of_numa_balancing", opted.append)
     model = torch.nn.Linear(1, 1)
-    builder = types.SimpleNamespace(use_decode_round=rounds.append)
+    builder = types.SimpleNamespace(
+        single_step_planned=True, use_decode_round=rounds.append
+    )
 
     wrapped = dispatch.install_single_step(model, object(), None, builder)
 
@@ -1636,6 +1637,37 @@ def test_install_wraps_opts_out_of_numa_and_installs_the_decode_round(monkeypatc
     (installed,) = rounds
     assert isinstance(installed, Round)
     assert installed.hook is wrapped and installed.builder is builder
+
+
+@pytest.mark.parametrize(
+    "drafter, off, planned",
+    [
+        (None, True, True),
+        # an armed lossless drafter: the launch drafts and verifies inside the kernel and publishes no q
+        (types.SimpleNamespace(lossless=object()), True, False),
+        (None, False, False),  # a host that is not xnack-off: no object runs
+    ],
+)
+def test_the_verdict_takes_every_refusal_that_needs_no_cache(
+    monkeypatch, drafter, off, planned
+):
+    from atom.models.deepseek_v41.mono import gfx1250
+
+    monkeypatch.setattr(gfx1250, "enabled", lambda: True)
+    monkeypatch.setattr(gfx1250, "config_refusal", lambda cfg, dims: None)
+    monkeypatch.setattr(gfx1250.xnack, "xnack_off_codegen", lambda: off)
+    manifest = types.SimpleNamespace(
+        objects=[{"build_key": {"xnack_off_codegen": True}}]
+    )
+    monkeypatch.setattr(
+        gfx1250.prebuilt_co, "load_manifest", lambda directory: manifest
+    )
+    parallel_state = types.ModuleType("aiter.dist.parallel_state")
+    parallel_state.get_tp_group = lambda: types.SimpleNamespace(
+        cpu_group=None, world_size=1
+    )
+    monkeypatch.setitem(sys.modules, parallel_state.__name__, parallel_state)
+    assert gfx1250.single_step_planned(object(), drafter) is planned
 
 
 @pytest.fixture

@@ -372,10 +372,13 @@ DSpark proposer of a served step
   `noretry` must be non-zero (and readable) and the device must not report
   xnack+. A host where it is 0 or unreadable finds no object and serves the
   native path.
-  A device that cannot run an object (its ISA or wave width, fewer than its
-  256 workgroups resident, a CU mask: `HSA_CU_MASK`, `ROC_GLOBAL_CU_MASK` or
+  A deployment with a CU mask (`HSA_CU_MASK`, `ROC_GLOBAL_CU_MASK` or
   `HIP_CU_MASK`) takes the native path too.
-  Anything else is refused at load (`V4.1 single-launch step off: <why>`).
+  These are decided at load (`V4.1 single-launch step off: <why>`). A refusal
+  found later (the KV cache geometry, the Engram layout, a device that cannot
+  run an object: its ISA or wave width, fewer than its 256 workgroups
+  resident) stops the startup with an error; `ATOM_MONO_ENABLE=0` then serves
+  the native path.
 - **LM head.** The target's BF16 LM head is quantized to MXFP8 at load; the
   native path and the draft head keep BF16.
 - **Memory.** The kernel reads the routed experts in place, as the

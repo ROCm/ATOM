@@ -15,7 +15,6 @@ import torch
 from torch import nn
 
 from atom.model_engine.token_constraints import has_constraints
-from atom.models.deepseek_v41.mono.gfx1250 import refusal
 from atom.models.deepseek_v41.mono.gfx1250.config import MAX_ROWS, ROWS_PER_REQ
 from atom.models.deepseek_v41.mono.gfx1250.numa_opt_out import opt_out_of_numa_balancing
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -50,7 +49,10 @@ class SingleStepModel(StepOverrideModel, nn.Module):
                 SingleStepRunner,
             )
 
-            return SingleStepRunner(model, drafter, atom_config, cache)
+            try:
+                return SingleStepRunner(model, drafter, atom_config, cache)
+            except MonoUnsupported as why:
+                raise refused_after_planning(why) from why
 
         self._single = LazyRunner(create, "V4.1 single-launch step")
         self._served = None  # this step's runner when the single launch served it
@@ -157,12 +159,8 @@ class SingleStepModel(StepOverrideModel, nn.Module):
                 self._single.runner.prepare_startup(
                     input_ids, attn_metadata, self._builder
                 )
-            except (
-                MonoUnsupported
-            ) as why:  # a preparation object the export lacks: mono off, the native path serves
-                logger.warning("%s off: %s", self._single.what, why)
-                self._single.enabled, self._single.runner = False, None
-                return
+            except MonoUnsupported as why:
+                raise refused_after_planning(why) from why
             # the runner's buffers were made and zeroed on this stream, outside any forward: settled before any step
             torch.cuda.current_stream().synchronize()
 
@@ -193,20 +191,28 @@ class SingleStepModel(StepOverrideModel, nn.Module):
             return getattr(self.model, name)
 
 
+def refused_after_planning(why: MonoUnsupported) -> RuntimeError:
+    """A refusal once the metadata builder has laid the Engram staging out for the single launch (no side-stream
+    collective): the native path would gather every Engram layer on the main stream for the life of the server, so it
+    is an error instead."""
+    return RuntimeError(
+        f"V4.1 single-launch step: {why}. The deployment was set up for the step, so the native path does not take its "
+        "place: remove the cause, or start with ATOM_MONO_ENABLE=0"
+    )
+
+
 def install_single_step(
-    model: nn.Module, atom_config, drafter, metadata_builder=None
+    model: nn.Module, atom_config, drafter, metadata_builder
 ) -> nn.Module:
-    why = refusal(atom_config, drafter)
-    if why is not None:
-        logger.info("V4.1 single-launch step off: %s", why)
+    # the builder's verdict (``gfx1250.single_step_planned``, logged there where it refused)
+    if not metadata_builder.single_step_planned:
         return model
     # this worker process owns the step's GPU-mapped host memory (see numa_opt_out)
     opt_out_of_numa_balancing("gfx1250 single step")
     wrapped = SingleStepModel(model, drafter, atom_config, metadata_builder)
-    if metadata_builder is not None and hasattr(metadata_builder, "use_decode_round"):
-        # (imported here: it imports Triton)
-        from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
+    # (imported here: it imports Triton)
+    from atom.models.deepseek_v41.mono.gfx1250.round import SingleStepRound
 
-        # the builder's decode round on the launch's steps: lean host prep, the device-side round advance
-        metadata_builder.use_decode_round(SingleStepRound(wrapped, metadata_builder))
+    # the builder's decode round on the launch's steps: lean host prep, the device-side round advance
+    metadata_builder.use_decode_round(SingleStepRound(wrapped, metadata_builder))
     return wrapped
