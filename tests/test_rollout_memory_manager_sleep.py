@@ -21,6 +21,7 @@ batch, and prefill holds its token buckets. Each is asked separately below,
 because a gate they shared is what left the others behind.
 """
 
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +29,7 @@ import torch
 from conftest import atom_config_double
 from torch import nn
 
+from atom.process_env import ALLOC_CONF_ENVS
 from atom.rollout import memory_manager
 from atom.rollout.memory_manager import (
     MemoryManagerMixin,
@@ -78,6 +80,8 @@ class _Runner(MemoryManagerMixin):
         # pass less to stand in for a peer holding memory at wake time.
         self._available_blocks = available_blocks
         self.sizings = 0
+        self.caps = []
+        self.primed_cache_bytes = 0
 
     def _get_models_with_kv(self):
         return [self.model]
@@ -92,6 +96,9 @@ class _Runner(MemoryManagerMixin):
 
     def capture_cudagraph(self):
         self.captures += 1
+
+    def _cap_torch_allocator(self, primed_cache=0):
+        self.caps.append(primed_cache)
 
 
 @pytest.fixture(autouse=True)
@@ -205,6 +212,39 @@ def test_default_wake_recaptures_the_graphs_it_released():
 
     assert runner.captures == 1
     assert not hasattr(runner, "_graphs_backup_keys")
+
+
+def test_a_failed_recapture_sets_the_torch_cap_again(monkeypatch):
+    """The capture lifted the cap; the eager fallback must not serve without
+    it, and counts the cache the failed capture primed toward the peak."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        runner_module = load("atom.model_engine.model_runner")
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.profiled_activation_bytes = 7
+    applied = []
+    monkeypatch.setattr(
+        runner_module.torch_reserved_cap,
+        "apply",
+        lambda headroom, room=0, cached=0: applied.append((room, cached)),
+    )
+    # The real method, on this stand-in
+    runner._cap_torch_allocator = types.MethodType(
+        runner_module.ModelRunner._cap_torch_allocator, runner
+    )
+
+    def fail():
+        runner.primed_cache_bytes = 5  # primed, then the capture failed
+        raise RuntimeError("out of memory in capture")
+
+    runner.capture_cudagraph = fail
+    runner.release_memory()
+    runner.resume_memory()
+    _report_weights_on_device(runner)
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.enforce_eager and applied == [(7, 5)]
 
 
 def test_a_wake_allocates_the_size_it_slept_at_however_little_is_free():
@@ -511,8 +551,30 @@ def test_releasing_under_expandable_segments_names_the_way_out(monkeypatch, capl
     assert "expandable_segments" in caplog.text
 
 
+@pytest.mark.parametrize("name", ALLOC_CONF_ENVS)
+def test_the_warning_reads_every_allocator_config_name(monkeypatch, caplog, name):
+    """torch reads the allocator settings under three names, the first one
+    set. Each turns expandable segments on, and an explicit False does not."""
+    for other in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(other, raising=False)
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+
+    monkeypatch.setenv(name, "expandable_segments:True")
+    with caplog.at_level("WARNING", logger="atom"):
+        runner.release_memory(tags=["kv_cache"])
+    assert "expandable_segments" in caplog.text
+
+    caplog.clear()
+    monkeypatch.setenv(name, "expandable_segments:False")
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    with caplog.at_level("WARNING", logger="atom"):
+        runner.release_memory(tags=["kv_cache"])
+    assert "expandable_segments" not in caplog.text
+
+
 def test_no_warning_when_the_allocator_is_not_configured_that_way(monkeypatch, caplog):
-    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    for name in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(name, raising=False)
     runner = _Runner(enforce_eager=False, keep_resident=False)
 
     with caplog.at_level("WARNING", logger="atom"):

@@ -320,7 +320,7 @@ def _exchange_via_all_gather(keys: torch.Tensor, group) -> torch.Tensor:
     ]
 
 
-def warmup_exchange(device, max_mailbox_rows: int) -> None:
+def warmup_exchange(device, max_mailbox_rows: int, before_collective=None) -> None:
     """Run one eager all-to-all so capture never sees NCCL's lazy setup.
 
     NCCL establishes peer connections on a group's first collective. Doing that
@@ -357,6 +357,8 @@ def warmup_exchange(device, max_mailbox_rows: int) -> None:
     probe = torch.zeros((world, 1, 1), dtype=torch.int64, device=device)
     group = get_indexer_cp_group()
     received = torch.empty_like(probe)
+    if before_collective is not None:
+        before_collective()
     dist.all_to_all_single(received, probe, group=group.device_group)
     if _can_all_gather(probe, group):
         _exchange_via_all_gather(probe, group)

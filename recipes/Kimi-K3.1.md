@@ -164,6 +164,7 @@ PP: a kv_consumer with PP > 1 is rejected at startup.
 
 ```bash
 # On both nodes: the validated run had mono off and ReplaySSM on.
+# --max-num-seqs 64: at the default 512 the per-request caches (~35 GB) do not fit.
 export AITER_LOG_LEVEL=WARNING ATOM_MONO_ENABLE=0 ATOM_ENABLE_REPLAYSSM=1
 
 # Prefill (producer)
@@ -172,6 +173,7 @@ python -m atom.entrypoints.openai_server \
   -tp 1 --pipeline-parallel-size 8 --enforce-eager \
   --kv_cache_dtype fp8 --block-size 128 --enable_prefix_caching \
   --state-checkpoint-interval-tokens -1 --max-num-batched-tokens 8192 \
+  --max-num-seqs 64 \
   --method dspark --draft-model /data/Kimi-K3.1-Pro-DSpark-preview \
   --num-speculative-tokens 4 --server-port 8010 \
   --kv-transfer-config '{"kv_connector":"mooncake","kv_role":"kv_producer",
@@ -183,6 +185,7 @@ python -m atom.entrypoints.openai_server \
   -tp 8 --decode-context-parallel-size 8 \
   --kv_cache_dtype fp8 --block-size 128 --enable_prefix_caching \
   --state-checkpoint-interval-tokens -1 --max-num-batched-tokens 2048 \
+  --max-num-seqs 64 \
   --method dspark --draft-model /data/Kimi-K3.1-Pro-DSpark-preview \
   --num-speculative-tokens 4 --server-port 8020 \
   --kv-transfer-config '{"kv_connector":"mooncake","kv_role":"kv_consumer",
@@ -203,6 +206,10 @@ What was checked, on each of the eight decode ranks:
   the decode's indexer picked its keys from the transferred index cache.
 
 Transfer cost: the DSA index pages are gathered onto each decode rank's shard
-before they are written, but the MLA rows still cross per token (one RDMA
-write per token, MLA region and decode rank), so P->D transfer time grows
-linearly with the prompt. Staging the MLA rows on this path is future work.
+before they are written. By default (`ATOM_PD_MLA_STAGING=1`) the MLA rows are
+gathered into the KV staging pool and written as one descriptor per run of
+adjacent destination pages, per MLA region and staging slot, instead of one
+per token. The count still grows with the prompt, but far slower. The pool
+takes 8 MiB per send worker (128 MiB at the default 16) from each Kimi
+prefill GPU's KV budget; `ATOM_PD_MLA_STAGING=0` turns staging off and gives
+the memory back. The KDA state is written direct.

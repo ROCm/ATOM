@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """The routed MoE as device functions in the attention style: two device-wide phases over all 256 CTAs (faster than one
@@ -130,17 +131,15 @@ def sched_barrier():
 
 def wmma_fp4(a, sa, b, sb, c):
     """__builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(4, a, 0, b, 0, c, 0, 0, sa, 0, 0, sb): A FP4 (8 dwords used of
-    16), B FP8."""
-    r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(hx.vty(8, F32.ir_type), hx._v(a), hx._v(b), hx._v(c), hx._v(I32(sa)),
-                                              hx._v(I32(sb)), fmtA=4, fmtB=0)
+    16), B FP8; sa / sb each a ``hx.scale_operand``."""
+    r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(hx.vty(8, F32.ir_type), hx._v(a), hx._v(b), hx._v(c),
+                                              hx._v(hx.scale_operand(sa)), hx._v(hx.scale_operand(sb)), fmtA=4, fmtB=0)
     return fx.Vector(r, (8,), F32)
 
 
 def wmma_fp8(a, sa, b, sb, c):
-    """the scaled WMMA with A FP8 (all 16 dwords), B FP8."""
-    r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(hx.vty(8, F32.ir_type), hx._v(a), hx._v(b), hx._v(c), hx._v(I32(sa)),
-                                              hx._v(I32(sb)), fmtA=0, fmtB=0)
-    return fx.Vector(r, (8,), F32)
+    """the scaled WMMA with A FP8 (all 16 dwords), B FP8: ``hx.wmma_mx``."""
+    return hx.wmma_mx(a, sa, b, sb, c)
 
 
 def lda8(u, l):

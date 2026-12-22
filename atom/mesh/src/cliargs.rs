@@ -290,6 +290,15 @@ pub struct CliArgs {
     /// the engine's least_requests: the DP ranks of one decode engine step together)
     #[arg(long, default_value_t = LeastLoadOrder::Tokens, help_heading = "Routing Policy")]
     pub least_load_order: LeastLoadOrder,
+    /// dp_sticky in a decode or regular pool: move an established session (inherited
+    /// ones too), at its next request, to the least-loaded worker when its worker
+    /// carries at least this many in-flight requests more. The move costs the
+    /// session's prefix cache. Must be >= 1; unset never moves a session. Taken
+    /// by `--policy dp_sticky` (and by a dp_sticky a worker's policy label
+    /// selects under it) and `--decode-policy dp_sticky`; with another main
+    /// policy, a label-selected dp_sticky never moves sessions
+    #[arg(long, help_heading = "Routing Policy")]
+    pub dp_sticky_migrate_gap: Option<usize>,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -683,6 +692,7 @@ impl CliArgs {
                 request_token_equivalent: self.agentic_request_token_equivalent,
                 rebalance_factor: self.dp_sticky_rebalance_factor,
                 rebalance_slack: self.dp_sticky_rebalance_slack,
+                migrate_gap: self.dp_sticky_migrate_gap,
             },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
@@ -1119,6 +1129,60 @@ mod tests {
         }
     }
 
+    /// The weight on the command line is the `TierWeights` each cache-aware policy of the
+    /// `AppContext` built from it routes by: the default policy, one a worker's `policy`
+    /// label asks for by name, and one a PD router creates for a pool. Leaving it out of
+    /// the `RouterConfig`, or of the tiers the context hands its policies, fails it at
+    /// the default.
+    #[tokio::test]
+    async fn cli_kv_weights_fill_the_tier_weights_of_every_cache_aware_policy() {
+        use crate::{
+            app_context::AppContext,
+            core::prepare_pool::PreparePoolRuntime,
+            policies::{CacheAwarePolicy, LoadBalancingPolicy, SessionAffinityScope, TierWeights},
+        };
+
+        let flags = "atomesh --kv-events --kv-storage-weight 0.25";
+        let args = CliArgs::try_parse_from(flags.split_whitespace()).unwrap();
+        let config = args.to_router_config(Vec::new()).unwrap();
+        let runtime = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+        let context = AppContext::from_config(config.clone(), 5, runtime.handle())
+            .await
+            .unwrap();
+        let registry = &context.policy_registry;
+        let prefill = registry.create_pool_policy(&config.policy, SessionAffinityScope::Prefill);
+        registry.set_prefill_policy(prefill);
+        let policies: [std::sync::Arc<dyn LoadBalancingPolicy>; 3] = [
+            registry.get_default_policy(),
+            registry.on_worker_added("m", Some("cache_aware")),
+            registry.get_prefill_policy(),
+        ];
+        for policy in policies {
+            let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+            let want = TierWeights { stored: 0.25 };
+            assert_eq!(cache_aware.tier_weights(), Some(want));
+        }
+    }
+
+    /// The weight no flag sets is `TierWeights::default()`, however the config is made.
+    #[test]
+    fn kv_tier_weights_default_alike_on_the_command_line_and_in_the_config() {
+        use crate::policies::TierWeights;
+
+        let parsed = CliArgs::try_parse_from(["atomesh"]).unwrap();
+        let mut saved = serde_json::to_value(RouterConfig::default()).unwrap();
+        let weight = saved.as_object_mut().unwrap().remove("kv_storage_weight");
+        assert!(weight.is_some());
+        for config in [
+            parsed.to_router_config(Vec::new()).unwrap(),
+            CliArgs::default().to_router_config(Vec::new()).unwrap(),
+            RouterConfig::default(),
+            serde_json::from_value(saved).unwrap(),
+        ] {
+            assert_eq!(config.kv_tier_weights(), TierWeights::default());
+        }
+    }
+
     #[test]
     fn atom_grpc_session_reaches_the_router_config() {
         let session = |args: &[&str]| {
@@ -1368,6 +1432,7 @@ mod tests {
             request_token_equivalent,
             rebalance_factor,
             rebalance_slack,
+            ..
         } = parse("atomesh --pd-disaggregation --prefill-policy dp_sticky")
         else {
             panic!("dp_sticky");
@@ -1380,6 +1445,7 @@ mod tests {
             request_token_equivalent,
             rebalance_factor,
             rebalance_slack,
+            ..
         } = parse(
             "atomesh --pd-disaggregation --prefill-policy dp_sticky \
              --agentic-request-token-equivalent 256 --dp-sticky-rebalance-factor 2.5 \
@@ -1392,6 +1458,23 @@ mod tests {
             (request_token_equivalent, rebalance_factor, rebalance_slack),
             (256, Some(2.5), 65536)
         );
+    }
+
+    #[test]
+    fn dp_sticky_migrates_only_when_asked() {
+        let gap = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            match cli.router_args.parse_policy("dp_sticky") {
+                PolicyConfig::DpSticky { migrate_gap, .. } => migrate_gap,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(gap("atomesh --policy dp_sticky"), None);
+        assert_eq!(
+            gap("atomesh --policy dp_sticky --dp-sticky-migrate-gap 4"),
+            Some(4)
+        );
+        assert!(Cli::try_parse_from(["atomesh", "--dp-sticky-migrate-gap", "four"]).is_err());
     }
 
     #[test]
@@ -1465,6 +1548,7 @@ impl Default for CliArgs {
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
             least_load_order: LeastLoadOrder::Tokens,
+            dp_sticky_migrate_gap: None,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,
