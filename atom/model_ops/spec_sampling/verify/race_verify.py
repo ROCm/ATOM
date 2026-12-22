@@ -19,7 +19,10 @@ request the race drafted (its race row base, staged by the host, not -1):
    from the race store, 0 at the bonus), its partial ``sum r`` and the race
    of ``log r(y) - log E_y`` (and of ``log p_f^i(y) - log E_y``, the
    fallback where r has no mass), each block's best folded by
-   ``atomic_max``. The slot's last program pushes the slot's record into
+   ``atomic_max``. Each block stores its partial in its own word, and the
+   slot's last program sums them in block order: the slot's ``R`` the same
+   bits in any arrival order (the block rule's ``u <= h`` turns on its last
+   bit). The slot's last program pushes the slot's record into
    every rank's peer buffer (`RaceVerifyWork.open_peers`; 64-bit words, each
    carrying the verify's tag in its high half, so a word is its own flag;
    alternate verifies use alternate halves).
@@ -103,14 +106,19 @@ class RaceVerifyWork:
         self.vocab_shard = vocab_shard
         self.records = torch.zeros((max_slots, REC), dtype=torch.float32, device=device)
         self.best = torch.full((max_slots, 2), EMPTY, dtype=torch.int64, device=device)
-        self.mass = torch.zeros((max_slots,), dtype=torch.float32, device=device)
+        # the launch sizes, taken once
+        self.num_blocks = triton.cdiv(vocab_shard, BLOCK)
+        self.num_blocks_pow2 = triton.next_power_of_2(self.num_blocks)
+        # each block's partial residual mass, summed by the slot's last block
+        # in block order: the same bits in any arrival order
+        self.block_mass = torch.zeros(
+            (max_slots, self.num_blocks), dtype=torch.float32, device=device
+        )
         self.counters = torch.zeros((max_slots,), dtype=torch.int32, device=device)
         self.rates = torch.ones(
             (max(num_spec_steps, 1),), dtype=torch.float32, device=device
         )
         self.rates_of = None  # the synthetic rates ``rates`` holds
-        # the launch sizes, taken once
-        self.num_blocks = triton.cdiv(vocab_shard, BLOCK)
         self.num_steps_pow2 = triton.next_power_of_2(max(num_spec_steps, 1))
         self.slots_per_req_pow2 = triton.next_power_of_2(num_spec_steps + 1)
         # every rank's records of a peer exchange, laid as a gather's
@@ -199,7 +207,7 @@ def _race_pass(
     px_ptr,
     qx_ptr,
     best_ptr,
-    mass_ptr,
+    block_mass_ptr,
     counter_ptr,
     rec_ptr,
     peer0,
@@ -222,6 +230,7 @@ def _race_pass(
     BLOCK_RULE: tl.constexpr,
     KEY32: tl.constexpr,
     BLOCK: tl.constexpr,
+    NUM_BLOCKS_POW2: tl.constexpr,
     TP_SIZE: tl.constexpr,
     PEER: tl.constexpr,
 ):
@@ -270,7 +279,11 @@ def _race_pass(
         w = _weight(px_ptr, qx_ptr, b * slots_per_req, i, BLOCK_RULE)
         r = tl.maximum(w * p - q, 0.0)
         r = tl.where(vmask, r, 0.0)
-        tl.atomic_add(mass_ptr + slot, tl.sum(r, axis=0), sem="relaxed")
+        # the block's partial in its own word, summed in block order by the
+        # slot's last block (no float atomic: its sum would hang on the
+        # blocks' arrival order, and the block rule's h on its last bit)
+        block_mass = block_mass_ptr + slot.to(tl.int64) * num_blocks
+        tl.store(block_mass + blk, tl.sum(r, axis=0))
         stream = tl.load(stream_ptr + b)
         gid = vocab_offset + offs
         off = ((stream * _SLOTS + i) * vocab_size + gid.to(tl.int64)) | _RESIDUAL
@@ -290,7 +303,14 @@ def _race_pass(
             b2 = tl.atomic_xchg(
                 best_ptr + slot * 2 + 1, EMPTY_K, sem="acquire", scope="gpu"
             )
-            ms = tl.atomic_xchg(mass_ptr + slot, 0.0, sem="acquire", scope="gpu")
+            offs_blk = tl.arange(0, NUM_BLOCKS_POW2)
+            parts = tl.load(
+                block_mass + offs_blk,
+                mask=offs_blk < num_blocks,
+                other=0.0,
+                cache_modifier=".cg",
+            )
+            ms = tl.sum(parts, axis=0)
             if PEER:
                 # alternate verifies (tags) write alternate halves of the buffer
                 peer_slot = slot + (tag & 1) * max_slots
@@ -622,7 +642,7 @@ def race_verify_pass(
         renorm.px,
         renorm.qx,
         work.best,
-        work.mass,
+        work.block_mass,
         work.counters,
         work.records,
         *addresses,
@@ -638,6 +658,7 @@ def race_verify_pass(
         BLOCK_RULE=block,
         KEY32=logits.dtype == torch.float32,
         BLOCK=BLOCK,
+        NUM_BLOCKS_POW2=work.num_blocks_pow2,
         TP_SIZE=tp_size,
         PEER=peer,
         num_warps=8,
