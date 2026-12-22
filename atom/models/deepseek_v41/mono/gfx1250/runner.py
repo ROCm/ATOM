@@ -656,18 +656,6 @@ class SingleStepRunner(StepInputs):
             error, group=get_tp_group().cpu_group, world_size=TP, context=what
         )
 
-    def _agreed(self, error, what: str) -> None:
-        """Every TP rank's verdict on ``what`` (collective over the CPU group; ``error``: this rank's failure or None): a
-        failure on any rank raises a RuntimeError on every rank, naming each failing rank and why -- not
-        MonoUnsupported, which ``LazyRunner`` takes as "mono off" (the production path, silently).
-        """
-        try:
-            tp_uniform_local_validation(
-                error, group=get_tp_group().cpu_group, world_size=TP, context=what
-            )
-        except MonoUnsupported as why:
-            raise RuntimeError(f"V4.1 single-launch step: {why}") from (error or why)
-
     def prepare_startup(self, input_ids, md, builder) -> None:
         """Before the first request (``SingleStepModel.startup``, after the graph captures): the preparation launch's
         objects (the prep kernel, keyed by its buffers' integer widths, the Engram stage and the device round's advance:

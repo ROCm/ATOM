@@ -395,7 +395,7 @@ DSpark proposer of a served step
   (seen on MI355X, see
   [environment_variables.md](../docs/environment_variables.md)).
 - **Steps it does not serve** take the production path. Top-k, a table or index
-  bound and a request count that is not a capture size log why once per kind
+  bound and a request count between two capture sizes log why once per kind
   (`not served (...)`), a width without objects logs `no prebuilt objects`; the
   others are not logged. These are:
   - prefill;
@@ -403,7 +403,8 @@ DSpark proposer of a served step
   - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`);
   - a width or KV format with no prebuilt object (BF16 KV above 6 rows, more
     than 16 requests at TP4, more than one at TP8);
-  - a request count that is not a capture size: start the server with
+  - a request count between two capture sizes, which runs padded to the larger
+    one (a count above the largest is served): start the server with
     `--cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]'` to
     serve every count from 1 to 16.
 - **Objects.** The step is a set of prebuilt code objects
