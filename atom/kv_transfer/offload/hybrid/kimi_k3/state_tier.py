@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 #: line: it is time added straight to TTFT, and the in-flight *count* cannot
 #: show it.
 _LOAD_WAIT_WARN_MS = 50.0
+#: At most one such line per this many seconds, with how many loads were that
+#: slow since the last one: on a busy producer most loads are.
+_LOAD_WAIT_WARN_INTERVAL_S = 10.0
 
 
 class StateOffloadTier:
@@ -90,6 +93,10 @@ class StateOffloadTier:
         self._index_failed: set = set()
         # op -> monotonic at submission, for `oldest_store_age_s`.
         self._store_submitted_at: dict = {}
+        # Loads past `_LOAD_WAIT_WARN_MS` since the last line, and the longest.
+        self._slow_loads = 0
+        self._slowest_load_ms = 0.0
+        self._next_slow_load_line_at = 0.0
 
     def _register(self, fut) -> None:
         """Add *fut* to the inflight set and attach a callback that removes it
@@ -261,6 +268,39 @@ class StateOffloadTier:
             self._index_failed.clear()
         return indexed, index_failed
 
+    def _note_slow_load(self, took_ms: float) -> None:
+        """Count a load past `_LOAD_WAIT_WARN_MS`; a line at most once per
+        `_LOAD_WAIT_WARN_INTERVAL_S`, with the count and the longest since the
+        last one, and this load's own waits where the codec times them (a
+        Store load: for a lane, and in its get)."""
+        with self._lock:
+            self._slow_loads += 1
+            self._slowest_load_ms = max(self._slowest_load_ms, took_ms)
+            now = monotonic()
+            if now < self._next_slow_load_line_at:
+                return
+            self._next_slow_load_line_at = now + _LOAD_WAIT_WARN_INTERVAL_S
+            count, slowest = self._slow_loads, self._slowest_load_ms
+            self._slow_loads, self._slowest_load_ms = 0, 0.0
+        timing = getattr(self.codec, "last_load_ms", None)
+        timing = timing() if callable(timing) else None
+        waits = (
+            ""
+            if timing is None
+            else f" (a lane {timing[0]:.0f}ms, the get {timing[1]:.0f}ms)"
+        )
+        logger.warning(
+            "state offload: a state load took %.0fms from submission to its "
+            "report%s; %d took %.0fms or more since the last such line, the "
+            "longest %.0fms (oldest store outstanding %.1fs). This is TTFT.",
+            took_ms,
+            waits,
+            count,
+            _LOAD_WAIT_WARN_MS,
+            slowest,
+            self.oldest_store_age_s(),
+        )
+
     def take_source_releases(self) -> set:
         """Operations whose PAGE units the GPU has finished reading.
 
@@ -298,13 +338,7 @@ class StateOffloadTier:
             # own waits -- a Store load's for a lane and its get -- all count.
             took_ms = max(0.0, monotonic() - submitted_at) * 1000.0
             if took_ms >= _LOAD_WAIT_WARN_MS:
-                logger.warning(
-                    "state offload: a state load took %.0fms from submission to "
-                    "its report, its lane wait included (oldest store "
-                    "outstanding %.1fs). This is TTFT.",
-                    took_ms,
-                    self.oldest_store_age_s(),
-                )
+                self._note_slow_load(took_ms)
         with self._lock:
             if ok:
                 self._done.add(req_id)

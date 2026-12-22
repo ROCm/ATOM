@@ -243,6 +243,8 @@ class StoreStateCodec:
         self._next_warning_at: dict[str, float] = {}
         self._warned_verify = False
         self._closed = False
+        # Per load thread: its last get's waits (`last_load_ms`).
+        self._load_timing = threading.local()
 
     def key(self, h: int) -> str:
         return _image_key(self._key_prefix, h)
@@ -413,12 +415,14 @@ class StoreStateCodec:
         """
         if self._refused():
             return False
+        t_lane0 = time.perf_counter()
         lane = self._take_load_lane(h)
         if lane is None:
             return False
         if self._past(deadline, h, "load"):
             self._free_lane(lane)
             return False
+        t_get0 = time.perf_counter()
         clock = store_client.CallClock()
         try:
             [code] = self._client.get(
@@ -431,8 +435,15 @@ class StoreStateCodec:
             # A get's late RDMA writes only this lane, never the owners'.
             self._retire(lane, "a get raised")
             raise
+        self._note_load_waits(h, t_lane0, t_get0)
         if code != self.entry_bytes:
-            self._settle(lane, code, clock.seconds())
+            # A miss (the Store evicted it) or not the whole image: recompute.
+            # A lane RDMA may still reach is retired instead, and logged there.
+            if self._settle(lane, code, clock.seconds()):
+                got = f"{code} of {self.entry_bytes} bytes"
+                self._load_failed(
+                    "get_failed", store_client.describe(code) if code < 0 else got, h
+                )
             return False
         if self._past(deadline, h, "load"):
             # The engine may have handed the slot to another request.
@@ -449,6 +460,11 @@ class StoreStateCodec:
         except BaseException:
             self._free_lane(lane)
             raise
+        if self._past(deadline, h, "load"):
+            # The look at the taint mark is a call to the Store's master: the
+            # deadline may have passed during it.
+            self._free_lane(lane)
+            return False
         stream = self._forward_stream()
         if stream is None:
             return self._unpack_now(lane, views, h, slot)
@@ -461,6 +477,28 @@ class StoreStateCodec:
         self._queue(_QueuedScatter(lane, done, owner, stream))
         self._verify_loaded(h, slot, stream)
         return True
+
+    def _note_load_waits(self, h: int, t_lane0: float, t_get0: float) -> None:
+        """Keep this load's waits for `last_load_ms`: for a lane, and in the
+        Store's get. On a hip Store a get of the worker's own segment is a
+        device copy that waits for every forward queued on the device's null
+        stream, where the stage's forwards run: that wait is the get's."""
+        now = time.perf_counter()
+        lane_ms = (t_get0 - t_lane0) * 1000
+        get_ms = (now - t_get0) * 1000
+        self._load_timing.last = (lane_ms, get_ms)
+        logger.debug(
+            "Mooncake Store state tier: load of hash %x waited %.1fms for a "
+            "lane, %.1fms in its get",
+            h,
+            lane_ms,
+            get_ms,
+        )
+
+    def last_load_ms(self) -> tuple[float, float] | None:
+        """The calling thread's last load: ms waiting for a load lane, and ms
+        in the Store's get; None before its first."""
+        return getattr(self._load_timing, "last", None)
 
     def _unpack_now(self, lane: int, views, h: int, slot) -> bool:
         """The scatter on the codec's own stream, waited for: where no forward

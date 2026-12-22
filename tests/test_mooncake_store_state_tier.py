@@ -1018,6 +1018,99 @@ def test_a_load_past_its_deadline_after_the_get_scatters_nothing(
     assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
 
 
+def test_a_load_past_its_deadline_after_the_taint_look_scatters_nothing(
+    k3_worker, monkeypatch
+):
+    """The look at the taint mark is a call to the Store's master, after the
+    deadline check that follows the get: a deadline passed during that call
+    still writes nothing into the slot."""
+    worker, backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(78, [3, 4])
+    refusal = codec._refusal
+    looks = []
+
+    def slow_refusal():
+        looks.append(1)
+        if len(looks) == 2:  # the look after the get
+            time.sleep(0.2)
+        return refusal()
+
+    monkeypatch.setattr(codec, "_refusal", slow_refusal)
+    assert not codec.get(78, 1, deadline=time.monotonic() + 0.1)
+    assert len(looks) == 2
+    assert not getattr(codec._staged, "scattered", [])
+    assert not backend.slots[1].any()
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_load_times_its_lane_wait_apart_from_its_get(k3_worker, monkeypatch):
+    """`last_load_ms`: on the hip Store a get of the worker's own segment waits
+    for the forwards queued on the device, which a lane wait does not explain."""
+    worker, _backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.last_load_ms() is None
+    assert codec.put(79, [3, 4])
+    get = codec._client.get
+
+    def slow_get(*args, **kwargs):
+        time.sleep(0.05)
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(codec._client, "get", slow_get)
+    assert codec.get(79, 1)
+    lane_ms, get_ms = codec.last_load_ms()
+    assert get_ms >= 45 and lane_ms < get_ms
+    # Per load thread.
+    other = []
+    thread = threading.Thread(target=lambda: other.append(codec.last_load_ms()))
+    thread.start()
+    thread.join()
+    assert other == [None]
+
+
+def test_a_get_that_finds_no_image_fails_and_says_so(k3_worker, monkeypatch, caplog):
+    worker, backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not codec.get(0xDEAD, 1)  # never stored
+    assert "a state image load failed (get_failed" in caplog.text
+    assert not backend.slots[1].any()
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_slow_state_loads_are_one_line_an_interval_with_their_count(
+    monkeypatch, caplog
+):
+    """Most loads of a busy producer pass the threshold: a line per load would
+    flood the log. One line an interval, with how many and the longest, and
+    the last load's own waits where its codec times them."""
+    from atom.kv_transfer.offload.hybrid.kimi_k3 import state_tier as k3_tier
+
+    clock = [100.0]
+    monkeypatch.setattr(k3_tier, "monotonic", lambda: clock[0])
+    tier = object.__new__(StateOffloadTier)
+    tier._lock = threading.Lock()
+    tier._slow_loads, tier._slowest_load_ms = 0, 0.0
+    tier._next_slow_load_line_at = 0.0
+    tier._store_submitted_at = {}
+    tier.codec = SimpleNamespace(last_load_ms=lambda: (3.0, 250.0))
+    with caplog.at_level(logging.WARNING):
+        for took in (60.0, 400.0, 70.0):
+            tier._note_slow_load(took)
+        lines = [r.getMessage() for r in caplog.records]
+        assert len(lines) == 1
+        assert "took 60ms" in lines[0] and "the get 250ms" in lines[0]
+        clock[0] += k3_tier._LOAD_WAIT_WARN_INTERVAL_S
+        tier._note_slow_load(80.0)
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 2
+    assert "3 took 50ms or more" in lines[1] and "the longest 400ms" in lines[1]
+
+
 def test_the_stream_the_forwards_move_to_waits_for_queued_scatters(
     k3_worker, monkeypatch
 ):
