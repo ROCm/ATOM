@@ -24,17 +24,20 @@ def test_unset_follows_the_seat_cap():
 
 def test_set_overrides_the_seat_cap_both_ways():
     assert state_pool_seqs(_cfg(24, 512)) == 512
-    assert state_pool_seqs(_cfg(512, 96)) == 96
 
 
 def test_a_config_without_the_field_keeps_the_seat_cap():
     assert state_pool_seqs(SimpleNamespace(max_num_seqs=64)) == 64
 
 
-@pytest.mark.parametrize("bad", [0, -1])
-def test_rejects_a_non_positive_count(bad):
+@pytest.mark.parametrize("bad", [0, -1, 23])
+def test_rejects_fewer_state_seqs_than_seats(bad):
     with pytest.raises(ValueError):
         state_pool_seqs(_cfg(24, bad))
+
+
+def test_equal_to_the_seat_cap_is_allowed():
+    assert state_pool_seqs(_cfg(24, 24)) == 24
 
 
 def test_plan_sizes_the_ring_from_state_seqs_and_pages_the_rest():

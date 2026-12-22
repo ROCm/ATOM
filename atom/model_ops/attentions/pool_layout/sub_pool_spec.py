@@ -217,8 +217,13 @@ def state_pool_seqs(config) -> int:
     seqs = getattr(config, "max_num_state_seqs", None)
     if seqs is None:
         return config.max_num_seqs
-    if seqs < 1:
-        raise ValueError(f"--max-num-state-seqs must be >= 1, got {seqs}")
+    if seqs < config.max_num_seqs:
+        # Fewer slots than seats would leave seats no request can take, and some
+        # backends size per-seat state ranges at capture time (out of range).
+        raise ValueError(
+            f"--max-num-state-seqs ({seqs}) must be >= --max-num-seqs "
+            f"({config.max_num_seqs})"
+        )
     return seqs
 
 
