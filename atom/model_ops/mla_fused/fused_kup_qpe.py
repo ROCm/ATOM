@@ -439,6 +439,13 @@ def _kup_qpe_persistent_kernel(
         _kv_put(kv_n, kv_p, ks_s, kv_cache_ptr, kv_cache_stride_b, L, R,
                 BLOCK_SIZE, num_warps)  # fmt: skip
 
+    # Any partition can reach the KV-only tail with TDM in flight. With no
+    # M tile the prologue loads have not been waited on. With tiles the last
+    # A/P prefetches and C/Q stores can still be pending. Drain every wave
+    # and synchronize the CTA before the tail reuses LDS.
+    gl.amd.gfx1250.tdm.async_wait(0)
+    gl.barrier()
+
     # Tokens past n_local * NUM_CTAS (only when M > #CTAs * tiles per CTA).
     for k in range(n_local, gl.cdiv(M - pid, NUM_CTAS)):
         t = pid + k * NUM_CTAS
@@ -454,8 +461,6 @@ def _kup_qpe_persistent_kernel(
         )
         _kv_put(kv_n, kv_p, t_slot, kv_cache_ptr, kv_cache_stride_b, L, R,
                 BLOCK_SIZE, num_warps)  # fmt: skip
-
-    gl.amd.gfx1250.tdm.async_wait(0)
 
 
 @functools.cache
