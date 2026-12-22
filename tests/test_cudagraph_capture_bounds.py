@@ -239,6 +239,7 @@ def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int64)
     runner.attn_metadata_builder.build_for_token_graph_capture = lambda n: ("md", n)
     runner._build_capture = lambda build, n: build(n)
+    runner.capture_vote = lambda: None
     runner._run_capture_prefill = lambda md, n, mode: passes.append(
         (n, int(runner.running_tokens_per_dp_rank[0]), mode)
     )
