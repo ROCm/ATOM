@@ -659,7 +659,8 @@ impl SessionAffinityPolicy {
 #[async_trait]
 impl LateDecodeBinder for SessionAffinityPolicy {
     /// The cost placement again with what the ranks' engines were sent; without a trusted
-    /// model the planned rank. Binds the session there and claims the lease.
+    /// model the planned rank, if still offered. Binds the session there and claims the
+    /// lease.
     async fn rebind(
         &self,
         ranks: &[Arc<dyn Worker>],
@@ -670,7 +671,7 @@ impl LateDecodeBinder for SessionAffinityPolicy {
     ) -> Option<usize> {
         let cache = self.cache.as_ref()?;
         let lease = lease?;
-        let planned = ranks.iter().position(|rank| rank.url() == planned.url())?;
+        let planned = ranks.iter().position(|rank| rank.url() == planned.url());
         let key = self.binding_key(headers);
         let info = SelectWorkerInfo {
             tokens: Some(tokens),
@@ -682,7 +683,8 @@ impl LateDecodeBinder for SessionAffinityPolicy {
         let avoid = key.map(|key| self.table.avoided(key)).unwrap_or_default();
         let (units, prompt_len) = (lease.units(), tokens.len());
         let placed = self.pick_by_content(cache, ranks, &info, units, prompt_len, &avoid, true);
-        let pick = placed.as_ref().map_or(planned, |(pick, _, _)| *pick);
+        // A planned rank gone unavailable since plan time is not offered; the cost still picks.
+        let pick = placed.as_ref().map(|(pick, _, _)| *pick).or(planned)?;
         if let Some((pick, _, held)) = &placed {
             MeshMetrics::record_decode_cache_prediction(held[*pick], prompt_len);
         }
@@ -699,7 +701,7 @@ impl LateDecodeBinder for SessionAffinityPolicy {
             }
         }
         lease.claim_on(ranks[pick].as_ref());
-        let outcome = if pick == planned {
+        let outcome = if Some(pick) == planned {
             LATE_BIND_KEPT
         } else {
             LATE_BIND_MOVED

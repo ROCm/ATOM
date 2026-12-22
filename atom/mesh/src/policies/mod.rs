@@ -207,7 +207,8 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 #[async_trait]
 pub trait LateDecodeBinder: Send + Sync {
     /// The index in `ranks` (`planned`'s instance's healthy ranks) the decode goes to, its
-    /// `lease` claimed there and its session bound; None keeps `planned`, unclaimed.
+    /// `lease` claimed there and its session bound; None keeps `planned`, where the caller
+    /// claims the lease.
     async fn rebind(
         &self,
         ranks: &[Arc<dyn Worker>],

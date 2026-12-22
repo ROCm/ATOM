@@ -334,8 +334,9 @@ pub struct CliArgs {
     pub dp_session_cache_pool_scale: f64,
 
     /// dp_session: fix the decode rank when the decode leg is sent, after the prefill answered
-    /// (gRPC ATOM P/D relay, or vLLM Mooncake with ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1;
-    /// needs --dp-session-cache-model)
+    /// (gRPC vLLM Mooncake with ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1; the gRPC ATOM pair and
+    /// vLLM without it keep the planned rank and only claim its cache lease then; needs
+    /// --dp-session-cache-model)
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_session_late_bind: bool,
 

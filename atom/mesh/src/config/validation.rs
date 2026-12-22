@@ -380,8 +380,8 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// Late binding runs only in the gRPC P/D pairs (ATOM, vLLM Mooncake), on a decode rank no
-    /// prefill is tied to.
+    /// Late binding runs only in the gRPC P/D pairs, on a decode rank no prefill is tied to.
+    /// It moves the rank only on vLLM Mooncake with pull-after-prefill; the ATOM pair keeps it.
     fn validate_dp_session_late_bind(config: &RouterConfig) -> ConfigResult<()> {
         let late = |policy: Option<&PolicyConfig>| {
             matches!(
@@ -403,7 +403,9 @@ impl ConfigValidator {
         };
         if others {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "--dp-session-late-bind binds only a P/D decode pool's rank".to_string(),
+                reason: "--dp-session-late-bind binds only a P/D decode pool's rank: set \
+                         --decode-policy dp_session and another --prefill-policy"
+                    .to_string(),
             });
         }
         if decode
