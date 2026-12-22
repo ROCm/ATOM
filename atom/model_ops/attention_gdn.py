@@ -322,9 +322,7 @@ class GatedDeltaNet(nn.Module):
             else:
                 # Without `gating`: a model hook (RTP-LLM's Qwen4Exp MTP
                 # target) replaces this method with one that does not take it.
-                query_spec, key_spec, value_spec = self._spec_conv1d_update(
-                    *spec_args
-                )
+                query_spec, key_spec, value_spec = self._spec_conv1d_update(*spec_args)
             num_tokens_spec = query_spec.shape[0]
             query_spec = query_spec.view(1, num_tokens_spec, -1, self.head_k_dim)
             key_spec = key_spec.view(1, num_tokens_spec, -1, self.head_k_dim)
