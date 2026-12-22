@@ -1121,10 +1121,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
     # instead of the top-n draft. On by default wherever it applies (gfx950,
-    # RACE_ARCHS; a draft that keeps its LM head TP-sharded; no confidence
-    # scheduler); "0" keeps
-    # the top-n draft. Read when the drafter binds its target
-    # (DSparkLossless.bind_target, after load). See race_sample.py.
+    # RACE_ARCHS; a draft that keeps its LM head TP-sharded over vocab shards
+    # of at most 16160 ids, i.e. DSv4.1 at TP8 -- TP4 and TP2 use the top-n
+    # draft; no confidence scheduler); "0" keeps the top-n draft. Read when
+    # the drafter binds its target (DSparkLossless.bind_target, after load). See race_sample.py.
     "ATOM_SPEC_LOSSLESS_RACE": lambda: _flag_env("ATOM_SPEC_LOSSLESS_RACE", "1"),
     # The most rows a block races under ATOM_SPEC_LOSSLESS_RACE; a larger block
     # takes the top-n draft. Unset: race_sample.race_max_rows (16 rows on a
@@ -1133,12 +1133,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_RACE_MAX_BS": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS", min_value=1
     ),
-    # Under ATOM_SPEC_LOSSLESS_RACE at TP > 1, a race-sized verify reads each
-    # rank's LM-head shard where that rank wrote it (an uncached peer buffer)
-    # instead of all-gathering the logits (verify/peer_logits.py). On by
-    # default on the GPUs it has run on (peer_logits.PEER_VERIFY_ARCHS:
-    # gfx950), the all-gather elsewhere; "0" keeps the all-gather. Read when
-    # the drafter binds its target.
+    # Where ATOM_SPEC_LOSSLESS_RACE arms (TP-sharded, so TP > 1), a race-sized
+    # verify reads each rank's LM-head shard where that rank wrote it (an
+    # uncached peer buffer) instead of all-gathering the logits
+    # (verify/peer_logits.py). On by default on the GPUs it has run on
+    # (peer_logits.PEER_VERIFY_ARCHS: gfx950), the all-gather elsewhere; "0"
+    # keeps the all-gather. Read when the drafter binds its target.
     "ATOM_SPEC_LOSSLESS_PEER_VERIFY": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_PEER_VERIFY", "1"
     ),
@@ -1151,11 +1151,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS", min_value=1
     ),
-    # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (5 words
-    # a row) cross the TP ranks by aiter's custom all-gather wherever the TP
-    # group's communicator takes them, whatever ATOM_USE_CUSTOM_ALL_GATHER
-    # says (race_sample.race_custom_gather). On by default; "0" sends them
-    # through RCCL. Read when the drafter binds its target.
+    # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (an
+    # 8-word record a row) cross the TP ranks by aiter's custom all-gather
+    # wherever the TP group's communicator takes them, whatever
+    # ATOM_USE_CUSTOM_ALL_GATHER says (race_sample.race_custom_gather). On by
+    # default; "0" sends them through RCCL. Read when the drafter binds its
+    # target.
     "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "1"
     ),
