@@ -218,7 +218,7 @@ class SessionPolicy(LoadPolicy):
         """The prefill a session moved to `rank` skips (class docstring)."""
         prompt = seq.num_prompt_tokens
         history = self._history(session, seq, prompt)
-        held =self._local_prefix(seq, rank)
+        held = self._local_prefix(seq, rank)
         if self.moved_credit is None:
             return self.resumable_local(max(held, history))
         return self.moved_credit(held, history, prompt)

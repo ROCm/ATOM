@@ -506,10 +506,16 @@ def test_a_session_migrate_margin_is_what_routing_may_move_sessions_on():
 
 
 @pytest.mark.parametrize("margin", [None, 0.2])
-def test_a_moved_session_is_credited_through_the_store_tier(margin):
+@pytest.mark.parametrize("affinity", [True, False])
+def test_a_moved_session_is_credited_through_the_store_tier(
+    monkeypatch, affinity, margin
+):
     """The manager credits a moved session what the Store would load: its
-    load floor and chunk, from the same profile shared-prefix routing reads."""
+    load floor and chunk, from the same profile shared-prefix routing reads.
+    Without session affinity no session moves, so there is no move tier."""
     from atom.config import KVEventsConfig
+
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1" if affinity else "0")
     from atom.model_engine.engine_core_mgr import CoreManager
 
     kvc = {"kv_connector": "mooncake_store", "kv_role": "kv_both", **_extra()}
@@ -535,7 +541,7 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
         from atom.model_engine.dp_routing.policies import SessionPolicy
 
         assert mgr._session_policy is SessionPolicy
-        if margin is None:
+        if margin is None or not affinity:
             assert mgr._move_tier is None
         else:
             credit = mgr._move_credit
@@ -558,13 +564,17 @@ def test_a_moved_session_is_credited_through_the_store_tier(margin):
 
 
 @pytest.mark.parametrize("beside_a_store", [False, True])
-def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(beside_a_store):
+def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
+    monkeypatch, beside_a_store
+):
     """umbp_pool sets a margin but is no offload tier: routing credits a moved
     session's whole history (an estimate: only blocks in the pool's shared
     part copy), so no load floor or chunk bounds its credit, even
     beside a Store (no margin of its own) whose tier routing could find."""
     from atom.config import KVEventsConfig
     from atom.model_engine.engine_core_mgr import CoreManager
+
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
 
     kvc = {
         "kv_connector": "umbp_pool",
