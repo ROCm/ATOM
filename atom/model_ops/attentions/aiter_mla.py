@@ -3319,19 +3319,48 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 row_cu, get_pcp_rank(), get_pcp_world_size(), len(row_ends)
             )
         committed = "cu_seqlens_k" if has_cached else "cu_seqlens_q"
+        key_cu = var[prefix + committed].np[: bs + 1]
         name = f"{prefix}index_logits_offsets"
         passes = concat_passes(
             row_cu,
-            var[prefix + committed].np[: bs + 1],
+            key_cu,
             row_ends,
             var[name].np,
             self.index_prefill_key_workspace.capacity,
             self.index_logits_workspace.capacity,
             self.dcp_rank,
             self.dcp_world_size,
+            dense=self._dense_prefill_scored(pcp_split, key_cu),
         )
         group.set_counts({name: len(row_ends)})
         return passes
+
+    def _dense_prefill_scored(self, pcp_split: bool, key_cu) -> bool:
+        """Whether this FP8 prefill's passes are planned for dense HIP scoring
+        (`ATOM_DSA_PREFILL_DENSE_HIP`): where this builder may plan it at all
+        (`_dense_prefill_min_keys`), with every row on this rank (no PCP split)
+        and a request of `ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS` keys (a step of
+        short requests keeps its few packed bands rather than a launch pair per
+        request). The score side still falls back per step (stable top-k)."""
+        min_keys = self._dense_prefill_min_keys
+        if min_keys is None or pcp_split:
+            return False
+        return np.diff(key_cu).max(initial=0) >= min_keys
+
+    @functools.cached_property
+    def _dense_prefill_min_keys(self) -> int | None:
+        """`ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS` where this builder may plan
+        dense HIP scoring, decided once: the flag set, every row on this rank's
+        DCP group of one, and an indexer shape aiter's HIP kernel serves. None
+        otherwise, so a default prefill step reads one attribute."""
+        if not envs.ATOM_DSA_PREFILL_DENSE_HIP or self.dcp_world_size != 1:
+            return None
+        from atom.model_ops.indexer import score
+
+        head_dim = self.model_runner.config.hf_config.index_head_dim
+        if not score.dense_hip_supported(self.index_n_heads, head_dim):
+            return None
+        return envs.ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS
 
     def _dcp_shard_lengths(self, attn_metadata, bs, prefix):
         """Each request's committed keys (`g_cu`, `g_lens`) and its shard,

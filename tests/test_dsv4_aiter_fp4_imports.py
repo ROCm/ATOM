@@ -55,8 +55,8 @@ def test_fp8_and_flydsl_indexer_import_without_opus_api():
         sys.meta_path.insert(0, NoOpus())
         with stubbed_aiter(
             "aiter.jit", "aiter.jit.utils", "aiter.jit.utils.chip_info",
-            "aiter.ops", "aiter.ops.flydsl", "aiter.ops.topk",
-            "aiter.ops.triton", "aiter.ops.triton.attention",
+            "aiter.ops", "aiter.ops.flydsl", "aiter.ops.fp8_mqa_logits",
+            "aiter.ops.topk", "aiter.ops.triton", "aiter.ops.triton.attention",
             "aiter.ops.triton.attention.pa_mqa_logits",
             "aiter.ops.triton.fp8_mqa_logits",
         ):
