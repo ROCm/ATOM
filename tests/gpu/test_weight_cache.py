@@ -33,12 +33,22 @@ def test_zero_byte_cuda_buffer_is_rebuilt_locally():
 def test_compact_moves_weights_out_of_segments_with_gaps():
     from atom.model_loader.weight_cache import daemon
 
-    torch.cuda.empty_cache()
-    torch.empty(
-        100 << 20, dtype=torch.uint8, device="cuda"
-    )  # freed; its segment stays cached
-    kept = torch.arange(30 << 18, dtype=torch.float32, device="cuda")  # lands in it
+    # Best fit in the shared allocator can place kept in a smaller hole
+    # left by a previous test, leaving too little free space to compact.
+    source_pool = torch.cuda.MemPool()
+    with torch.cuda.use_mem_pool(source_pool):
+        oversized = torch.empty(100 << 20, dtype=torch.uint8, device="cuda")
+        del oversized
+        kept = torch.arange(30 << 18, dtype=torch.float32, device="cuda")
     small = torch.ones(1000, device="cuda")
+    kept_address = kept.data_ptr()
+    (segment,) = (
+        s
+        for s in torch.cuda.memory_snapshot()
+        if s["address"] <= kept_address < s["address"] + s["total_size"]
+    )
+    free_bytes = sum(b["size"] for b in segment["blocks"] if b["state"] == "inactive")
+    assert free_bytes == 70 << 20
     views = {
         i: torch.empty(0, dtype=torch.uint8, device="cuda").set_(
             t.untyped_storage(), 0, (t.untyped_storage().nbytes(),), (1,)
@@ -48,9 +58,12 @@ def test_compact_moves_weights_out_of_segments_with_gaps():
     expected = {k: v.cpu() for k, v in views.items()}
     pool = daemon._compact(views, "test")
     assert all(torch.equal(views[k].cpu(), expected[k]) for k in views)
-    assert kept.untyped_storage().nbytes() == 0  # moved out of the 70 MiB gap
-    assert small.untyped_storage().nbytes() > 0  # no gap worth moving it for
-    del views, pool
+    # Read the sizes before asserting so pytest never formats GPU storage.
+    kept_bytes = kept.untyped_storage().nbytes()
+    small_bytes = small.untyped_storage().nbytes()
+    assert kept_bytes == 0
+    assert small_bytes > 0
+    del views, pool, source_pool
 
 
 def test_daemon_leaves_out_what_attaching_replaces():
