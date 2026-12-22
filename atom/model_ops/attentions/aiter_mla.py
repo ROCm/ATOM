@@ -1350,9 +1350,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         sparse_decode: bool = False,
         is_cp_round_robin: bool = False,
         prefix: str = "",
+        build: bool = True,
     ):
         """Plan the persistent MLA kernel's work over the ``prefix`` buffers
-        (``ub{i}_`` for a micro-batch); return the plan's buffers by name."""
+        (``ub{i}_`` for a micro-batch); return the plan's buffers by name.
+        ``build=False`` returns the same buffers without planning into them."""
         if self.kv_shuffled:
             return {}
         assert num_reject_tokens is None or num_reject_tokens.shape[0] >= bs, (
@@ -1427,7 +1429,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if plan is not None:
             cu_seqlens_q = var["sparse_cu_seqlens_q"].gpu[: bs + 1]
             kv_indptr_for_metadata = cu_seqlens_q
-        if only_update:
+        if not build:
+            pass
+        elif only_update:
             decode_update_mla_metadata_v1(
                 cu_seqlens_q,
                 kv_indptr_for_metadata,
@@ -4015,8 +4019,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         is_sparse_mtp = self.is_sparse and max_seqlen_q > 1
         if is_sparse_mtp:
+            # The verify-width dense plan has a reader only where a dense MLA
+            # layer decodes on the persistent kernel
+            # (`_sparse_verify_reads_dense_plan`); otherwise its buffers are
+            # attached unplanned, saving a planner launch over the full
+            # context every verify step.
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
-                running_bs, max_seqlen_q
+                running_bs, max_seqlen_q, build=self._sparse_verify_reads_dense_plan
             )
             # Plan the sparse per-token work over the REAL tokens only, as the
             # cprr branch below does for its requests. This plan is not the
@@ -4074,15 +4083,33 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         attn_metadata.mtp_index_rows = self._mtp_index_rows(attn_metadata.index_rows)
 
-    def _decode_runs_persistent(self) -> bool:
+    def _decode_runs_persistent(self, *, dense_layers_only: bool = False) -> bool:
         """Whether any MLA layer decodes on the persistent kernel over the
-        step's dense work plan (`MLAAttention.decode_is_persistent`)."""
+        step's dense work plan (`MLAAttention.decode_is_persistent`); with
+        ``dense_layers_only``, any such layer that is not sparse."""
         sfc = self.model_runner.config.compilation_config.static_forward_context
         return any(
             isinstance(impl := getattr(module, "impl", None), MLAAttention)
+            and not (dense_layers_only and impl.is_sparse_mla)
             and impl.decode_is_persistent()
             for module in sfc.values()
         )
+
+    @functools.cached_property
+    def _sparse_verify_reads_dense_plan(self) -> bool:
+        """Whether a sparse MTP verify step (`is_sparse` and max_seqlen_q > 1)
+        has a reader for the dense, verify-width work plan.
+
+        Only an MLA layer that is not sparse and decodes on the persistent
+        kernel reads it (`MLAAttention._forward_decode`). A sparse layer at
+        max_seqlen_q > 1 reads the `sparse_mtp_` plan instead, and so does the
+        MTP drafter's step 0, which keeps the target's query width. The
+        draft's later steps do not inherit the plan either:
+        `prepare_mtp_decode` replans the same buffers from scratch
+        (`sparse_decode=True`) before they run. Every layer that runs a
+        forward is in `static_forward_context`, complete once the models are
+        built, so this is asked once, at the first verify step."""
+        return self._decode_runs_persistent(dense_layers_only=True)
 
     def _ubatch_decode_rows(self):
         return (*super()._ubatch_decode_rows(), "kv_last_page_lens")

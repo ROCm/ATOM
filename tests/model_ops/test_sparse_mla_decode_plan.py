@@ -437,22 +437,27 @@ def test_verify_template_floor_reads_the_captured_width(runtime):
     assert builder._sparse_dcp_decode_plan(243, 96, capacity) is not None
 
 
-def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
+@pytest.mark.parametrize("reads_dense", [False, True])
+def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch, reads_dense):
     cls = stub_aiter_mla.AiterMLAMetadataBuilder
     # The real finish_decode, its parent and the KV-index kernel stubbed.
     monkeypatch.setattr(cls.__mro__[1], "finish_decode", lambda *a: None)
     monkeypatch.setattr(stub_aiter_mla, "kv_indices_generate_triton", lambda *a: None)
     calls = []
+    dense = []
     builder = object.__new__(cls)
     builder.__dict__.update(
         is_sparse=True,
         block_ratio=1,
         _attach_selection=lambda md: None,
-        set_mla_persistent_worker_buffers=lambda *a, **kw: {},
+        set_mla_persistent_worker_buffers=lambda *a, **kw: dense.append((a, kw)) or {},
         _set_mla_persistent_worker_buffers_sparse_mtp=lambda *a: calls.append(a) or {},
         _build_token_block_tables=lambda *a: None,
         _decode_index_rows=lambda *a: None,
         _mtp_index_rows=lambda rows: None,
+        # Only a dense MLA layer on the persistent kernel reads the
+        # verify-width dense plan; without one its buffers come unplanned.
+        _sparse_verify_reads_dense_plan=reads_dense,
     )
     batch = SimpleNamespace(
         total_seqs_num_decode=3, total_tokens_num_decode=12, total_tokens_num=12
@@ -463,6 +468,7 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
     # Three requests verify 4 tokens each in a graph captured for 4 requests.
     builder.finish_decode(batch, md, 4, 16, 4)
     assert calls == [(12, 16)]
+    assert dense == [((4, 4), {"build": reads_dense})]
 
 
 def test_non_dcp_plans_keep_their_whole_work_indptr(runtime):
