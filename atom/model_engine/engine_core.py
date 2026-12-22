@@ -24,6 +24,7 @@ from atom.model_engine.scheduler import (
     PrefillExecutor,
     Scheduler,
     _optimal_cu_fraction,
+    _straggler_decode_cap,
 )
 from atom.model_engine.sequence import (
     Sequence,
@@ -54,15 +55,20 @@ logger = logging.getLogger("atom")
 class DecodeGroupState(NamedTuple):
     """What one cross-DP reduction tells every decode rank each tick.
 
-    A NamedTuple rather than a 4-tuple: two flags and two counts read
-    positionally at the call site is the kind of thing that gets mis-indexed
-    silently, and every field here gates either a collective or the CU mask.
+    A NamedTuple rather than a bare tuple: two flags, two counts and a vector
+    read positionally at the call site is the kind of thing that gets
+    mis-indexed silently, and every field here gates either a collective, the
+    CU mask or the decode throttle.
     """
 
     busy: bool  # ANY rank holds a prefill batch -> nobody dispatches
     will_forward: bool  # ANY rank has a decode batch -> everyone forwards
     max_decode_tokens: int  # largest rank's decode tokens, for the CU split
     max_prefill_pending: int  # largest rank's owed prefill, for the CU split
+    # Per-rank in-flight prefill cost, indexed by decode rank, for the
+    # straggler throttle. Empty when the reduction failed open or there is no
+    # group to compare against.
+    rank_prefill_costs: tuple[float, ...] = ()
 
 
 # How often an armed-but-unopened profiler gate says why it has not fired.
@@ -1642,6 +1648,12 @@ class DecodeEngineCore(DPEngineCoreProc):
         # CU split the next dispatched batch will carry; see
         # `_process_engine_step`.
         self._next_cu_fraction: float | None = None
+        # Last decode cap handed to the scheduler, for change-only logging.
+        # None rather than a number so the first decision always reports.
+        # Not `_decode_cap`: that name belongs to the scheduler's live bound,
+        # and two attributes a call apart meaning different things is how a
+        # later reader reaches for the wrong one.
+        self._last_decode_cap: int | None = None
         k = self._decode_rank
         # PUSH: PrefillBatchMsg to THIS pair's prefill rank only.
         self._disagg_d2p_addr = config.disagg_d2p_addrs[k]
@@ -2049,10 +2061,33 @@ class DecodeEngineCore(DPEngineCoreProc):
         work = self.scheduler.has_decode_work()
         decode_tokens = self.scheduler.decode_tokens_estimate()
         prefill_pending = self.scheduler.prefill_pending_estimate()
+        inflight_cost = int(self.scheduler.inflight_prefill_cost())
         if not self._dp_lockstep:
-            return DecodeGroupState(busy, work, decode_tokens, prefill_pending)
+            return DecodeGroupState(
+                busy, work, decode_tokens, prefill_pending, (float(inflight_cost),)
+            )
+        # Four reduced scalars, then one ONE-HOT slot per decode rank carrying
+        # that rank's in-flight prefill cost. MAX over a one-hot layout of
+        # non-negative values reproduces the whole per-rank vector -- every rank
+        # contributes 0 to every slot but its own -- so the straggler throttle
+        # gets per-rank visibility without a second collective and without
+        # changing the op. `PrefillDelayer` plays the same trick on its own
+        # buffer with SUM (`prefill_delayer.py`, `_cost_slots`).
+        #
+        # Keeping it to ONE collective matters more than the four bytes: this
+        # method's whole contract is that it runs unconditionally, before every
+        # early return, exactly once per tick, because gloo matches collectives
+        # by arrival order rather than by tag.
+        #
+        # Sized and indexed off the GROUP the collective actually runs on, not
+        # off `disagg_num_decode_ranks`: the two agree today, but a buffer whose
+        # length disagreed across ranks is an all_reduce that never returns.
+        n_ranks = torch.distributed.get_world_size(group=self.dp_group)
+        slots = [0] * n_ranks
+        slots[self.dp_rank] = inflight_cost
         buf = torch.tensor(
-            [1 if busy else 0, 1 if work else 0, decode_tokens, prefill_pending],
+            [1 if busy else 0, 1 if work else 0, decode_tokens, prefill_pending]
+            + slots,
             dtype=torch.int64,
             device="cpu",
         )
@@ -2063,13 +2098,21 @@ class DecodeEngineCore(DPEngineCoreProc):
         except RuntimeError as e:
             logger.warning(
                 "%s: decode-group all_reduce failed (%s); not skipping the "
-                "delayer, assuming decode work exists, and masking no CUs",
+                "delayer, assuming decode work exists, masking no CUs and not "
+                "throttling decode",
                 self.label,
                 e,
             )
-            return DecodeGroupState(False, True, 0, 0)
-        any_busy, any_work, max_decode, max_prefill = (int(v) for v in buf.tolist())
-        return DecodeGroupState(any_busy > 0, any_work > 0, max_decode, max_prefill)
+            return DecodeGroupState(False, True, 0, 0, ())
+        reduced = [int(v) for v in buf.tolist()]
+        any_busy, any_work, max_decode, max_prefill = reduced[:4]
+        return DecodeGroupState(
+            any_busy > 0,
+            any_work > 0,
+            max_decode,
+            max_prefill,
+            tuple(float(c) for c in reduced[4:]),
+        )
 
     def _report_profile_stall(self, regime: str, group_will_forward: bool) -> None:
         """Say, on a timer, why an armed gate has not opened a window yet.
@@ -2343,6 +2386,44 @@ class DecodeEngineCore(DPEngineCoreProc):
         # still False -- the batch has not left yet -- so decode runs unmasked
         # for one step and then joins, which is when prefill actually starts.
         self.scheduler.set_cu_fraction(self._next_cu_fraction if group_busy else None)
+
+        # Prefill-straggler decode throttle. Gated on `group_busy` for the same
+        # reason the mask is -- there is nothing to relieve unless a prefill is
+        # actually running somewhere -- but UNLIKE the mask the result is
+        # per-rank and the ranks are meant to disagree: this is a batch size,
+        # and `sync_dp_metadata` already reduces the ranks' batch sizes onto one
+        # CUDAGraph bucket. See `DecodeScheduler.set_decode_cap`.
+        #
+        # Own cost read locally rather than out of the reduced vector: they are
+        # the same number, and reading the local one keeps this correct if the
+        # vector ever comes back short (fail-open returns an empty one).
+        if group_busy:
+            own_cost = self.scheduler.inflight_prefill_cost()
+            decode_cap = _straggler_decode_cap(
+                own_cost, group.rank_prefill_costs, self.scheduler.max_num_seqs
+            )
+            if decode_cap != self._last_decode_cap:
+                # Tracked across BUSY ticks only, so the cap returning to
+                # `max_num_seqs` between prefill batches is not a "change".
+                # Keyed on the tick instead, a steadily-throttled rank logged
+                # twice per dispatched batch forever.
+                #
+                # The cost operands are logged here because this is the only
+                # place both exist; the scheduler separately reports what the
+                # throttle cost in deferred work.
+                logger.info(
+                    "[rs-throttle] cap %s -> %s (own_cost=%.3g peers=%s)",
+                    self._last_decode_cap,
+                    decode_cap,
+                    own_cost,
+                    [f"{c:.3g}" for c in group.rank_prefill_costs],
+                )
+                self._last_decode_cap = decode_cap
+        else:
+            # Nothing to relieve: no rank is prefilling, so this rank's decode
+            # may have the whole device and the whole queue.
+            decode_cap = self.scheduler.max_num_seqs
+        self.scheduler.set_decode_cap(decode_cap)
 
         # `skip_delayer` is the all-reduced answer, never this rank's own: the
         # delayer's own tick is a cross-DP all_reduce, so the group skips it

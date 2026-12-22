@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
+import numpy as np
 import torch
 from aiter.dist.parallel_state import get_tp_group
 
@@ -1672,6 +1674,8 @@ class EPLBManager:
         self._gen = self._entrypoint()
         self._rebalance_count = 0
         self._last_balancedness: float | None = None
+        # Sequence number for ATOM_EPLB_LOAD_DUMP_DIR snapshots (diagnostic).
+        self._load_dump_count = 0
         self.live_metadata: ExpertLocationMetadata | None = None
         self._moe_layers: dict[int, Any] = {}
         self._expert_weights_of_layer: dict[int, list[torch.Tensor]] = {}
@@ -2162,9 +2166,48 @@ class EPLBManager:
         physical_load = self.monitor.dump_global_physical_load()
         if physical_load is None:
             return
+        self._dump_expert_load_snapshot(physical_load)
         if not self._need_rebalance(physical_load):
             return
         yield from self._execute_rebalance()
+
+    def _dump_expert_load_snapshot(self, physical_load: torch.Tensor) -> None:
+        """Write this window's per-expert load histogram to
+        ``$ATOM_EPLB_LOAD_DUMP_DIR`` (unset -> no-op).
+
+        Offline analysis of routing skew: `tools/analyze_expert_load.py` reads
+        these files. Freeze the placement while dumping a series
+        (``rebalance_min_balancedness=0.0``), or physical slot *k* means a
+        different expert in each file and the snapshots stop being comparable.
+
+        ``dump_global_logical_load`` all-reduces over the EP group, so it runs
+        on EVERY rank before the ep_rank-0 write gate -- gating the collective
+        itself would hang the group. Diagnostic only: never raises into the
+        rebalance path.
+        """
+        out_dir = envs.ATOM_EPLB_LOAD_DUMP_DIR
+        if not out_dir:
+            return
+        try:
+            logical_load = self.monitor.dump_global_logical_load()
+            meta = self.live_metadata
+            if logical_load is None or meta is None or meta.ep_rank != 0:
+                return
+            os.makedirs(out_dir, exist_ok=True)
+            self._load_dump_count += 1
+            path = os.path.join(out_dir, f"expert_load_{self._load_dump_count:04d}.npz")
+            np.savez(
+                path,
+                physical=physical_load.cpu().numpy(),
+                logical=logical_load.cpu().numpy(),
+                physical_to_logical=meta.physical_to_logical_map.cpu().numpy(),
+                logical_replica_count=meta.logical_replica_count.cpu().numpy(),
+                ep_size=meta.ep_size,
+                num_local_physical=meta.num_local_physical_experts,
+            )
+            logger.info("EPLB load dump #%d -> %s", self._load_dump_count, path)
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - diagnostic
+            logger.warning("EPLB load dump failed: %s", exc)
 
     def _execute_rebalance(self):
         """Generator: run one rebalance (rearrange + chunked migrate/commit),

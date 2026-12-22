@@ -369,3 +369,89 @@ def test_execute_rebalance_drains_runtime_generator():
     with pytest.raises(StopIteration):
         next(gen)
     assert steps == ["chunk0", "chunk1"]
+
+
+def _dump_manager(monitor, *, ep_rank, logical_calls):
+    """Manager wired for a load-dump test: gate pinned open-skip, stub metadata."""
+    manager = eplb.EPLBManager(
+        enabled=True,
+        monitor=monitor,
+        rebalance_interval=1,
+        # Balancedness is <= 1.0 by construction, so 0.0 always SKIPs: the dump
+        # path must run even when no rebalance follows (observe-only mode).
+        rebalance_min_balancedness=0.0,
+        rebalance_balancedness_agg="min",
+    )
+    manager.live_metadata = types.SimpleNamespace(
+        ep_size=2,
+        ep_rank=ep_rank,
+        num_local_physical_experts=1,
+        physical_to_logical_map=torch.tensor([[0, 1]], dtype=torch.int32),
+        logical_replica_count=torch.tensor([[1, 1]], dtype=torch.int32),
+    )
+
+    def _logical():
+        logical_calls.append(1)
+        return torch.tensor([[10, 2]], dtype=torch.int32)
+
+    monitor.dump_global_logical_load = _logical
+    return manager
+
+
+def test_load_dump_writes_snapshot_on_ep_rank_zero(monkeypatch, tmp_path):
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    fake_load = torch.tensor([[10, 2]], dtype=torch.int32)
+    monkeypatch.setattr(monitor, "dump_global_physical_load", lambda: fake_load)
+    monkeypatch.setenv("ATOM_EPLB_LOAD_DUMP_DIR", str(tmp_path / "dumps"))
+
+    calls = []
+    manager = _dump_manager(monitor, ep_rank=0, logical_calls=calls)
+    _step(manager)  # consumes interval yield
+    _step(manager)  # enters _rebalance -> dump, then the gate skips
+
+    files = sorted((tmp_path / "dumps").glob("expert_load_*.npz"))
+    assert [f.name for f in files] == ["expert_load_0001.npz"]
+    assert calls == [1]
+    assert manager.rebalance_count == 0  # observe-only: placement untouched
+
+    import numpy as np
+
+    snap = np.load(files[0])
+    assert snap["physical"].tolist() == [[10, 2]]
+    assert snap["logical"].tolist() == [[10, 2]]
+    assert int(snap["ep_size"]) == 2
+    assert int(snap["num_local_physical"]) == 1
+
+
+def test_load_dump_runs_the_collective_on_non_zero_ranks(monkeypatch, tmp_path):
+    """Only ep_rank 0 writes, but EVERY rank must reach the (collective)
+    logical-load all-reduce -- gating the collective itself would hang the EP
+    group."""
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    fake_load = torch.tensor([[10, 2]], dtype=torch.int32)
+    monkeypatch.setattr(monitor, "dump_global_physical_load", lambda: fake_load)
+    monkeypatch.setenv("ATOM_EPLB_LOAD_DUMP_DIR", str(tmp_path / "dumps"))
+
+    calls = []
+    manager = _dump_manager(monitor, ep_rank=1, logical_calls=calls)
+    _step(manager)
+    _step(manager)
+
+    assert calls == [1]
+    assert not (tmp_path / "dumps").exists()
+
+
+def test_load_dump_is_off_without_the_env_var(monkeypatch, tmp_path):
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=1)
+    fake_load = torch.tensor([[10, 2]], dtype=torch.int32)
+    monkeypatch.setattr(monitor, "dump_global_physical_load", lambda: fake_load)
+    monkeypatch.delenv("ATOM_EPLB_LOAD_DUMP_DIR", raising=False)
+
+    calls = []
+    manager = _dump_manager(monitor, ep_rank=0, logical_calls=calls)
+    _step(manager)
+    _step(manager)
+
+    # No env var -> no dump, and no extra collective on the hot interval path.
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []

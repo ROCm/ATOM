@@ -161,6 +161,75 @@ def _optimal_cu_fraction(
     return 0.5
 
 
+def _straggler_decode_cap(
+    own_cost: float, rank_costs: Iterable[float], max_num_seqs: int
+) -> int:
+    """Decode sequences this rank may schedule, given every rank's prefill cost.
+
+    Called once per tick from `DecodeEngineCore._process_engine_step`, with
+    `rank_costs` carrying each decode rank's IN-FLIGHT prefill cost as exchanged
+    by `_sync_decode_group_state`. Pure, so the policy can be pinned without a
+    GPU or a process group.
+
+    The problem: under the paired topology both halves run in lockstep -- every
+    prefill rank forwards every step through a shared MoE all-to-all, and so
+    does every decode rank -- so a rank holding a much costlier prefill than its
+    peers sets the pace for the whole group twice over. Its decode forward
+    contends with that oversized prefill on one GPU, and because no rank
+    dispatches until ALL are free (`DecodeGroupState.busy`), its prefill
+    finishing late delays the group's next dispatch too.
+
+    The response: shrink that rank's decode batch so its decode forward stops
+    competing with the prefill it shares a device with. What that actually buys
+    is narrower than it looks, and the narrowness is the point --
+    `ForwardMode.decide` MAXes `scheduled_bs` across the DP group and rounds it
+    onto the shared CUDAGraph ladder, so a throttled rank still runs its PEERS'
+    width. The dense GEMMs, the MoE collective and the LM head do not shrink.
+    Attention does: pad rows are zero-length queries, so KV reads follow the
+    REAL batch, and at agentic context lengths MLA decode is KV-read bound. The
+    win is the GPU time that frees on the contended device, not a smaller
+    forward.
+
+    Comparator deliberately mirrors `Scheduler._balance_prefill_step`, which
+    shrinks a costly rank's prefill CHUNK off the same shape of target, so the
+    two policies cannot drift on what "straggler" means.
+
+    The absolute floor is an anti-flap backstop for a group whose ranks are all
+    nearly idle; the relative term is what makes this a comparison with the
+    other ranks rather than with a constant.
+
+    Never returns 0. Zero would have this rank skip a forward its peers entered
+    and wedge the MoE collective inside it -- 1 is the floor the lockstep
+    imposes, which is why "one decode" is the right shape for the policy rather
+    than a tuning choice. `ATOM_RS_STRAGGLER_DECODE_CAP=0` means "do not
+    throttle", and is handled by the caller, not here.
+    """
+    cap = envs.ATOM_RS_STRAGGLER_DECODE_CAP
+    if cap <= 0:
+        return max_num_seqs
+    # Ranks holding no prefill are not part of the comparison: including their
+    # zeros drags the mean down and makes every prefilling rank a straggler.
+    costs = [c for c in rank_costs if c > 0]
+    if len(costs) < 2 or own_cost <= 0:
+        # One rank prefilling (or none) means there is nobody to be a straggler
+        # relative to. Also the symmetric topology, whose `rank_costs` is this
+        # rank's own single value.
+        return max_num_seqs
+    target = min(
+        max(costs), sum(costs) / len(costs) * (1 + envs.ATOM_RS_STRAGGLER_SLACK)
+    )
+    # STRICTLY above, and only then by the floor. `target` is capped at the
+    # costliest rank, so on a balanced group it IS that rank's own cost -- and a
+    # `>=` here would throttle the costliest rank of a perfectly even group,
+    # every step, which is the opposite of the policy. The floor alone does not
+    # save it: at ATOM_RS_STRAGGLER_MIN_COST=0 a zero margin passes.
+    if own_cost <= target or own_cost - target < envs.ATOM_RS_STRAGGLER_MIN_COST:
+        return max_num_seqs
+    # Clamped, not asserted: `max_num_seqs` is 1 on some configurations and a
+    # cap above it is simply not a throttle.
+    return max(1, min(cap, max_num_seqs))
+
+
 class ScheduledBatch:
     """Immutable snapshot of sequences selected for a single forward pass.
 
@@ -422,6 +491,18 @@ class ScheduledBatch:
         # None means nobody stamped it -- every non-rapidserve path -- and the
         # label omits the field entirely rather than claiming a solo step.
         self.prefill_overlap: bool | None = None
+        # RapidServe: did the prefill-straggler throttle cap this batch?
+        # Set by `DecodeScheduler._schedule`, consumed only by the `decode[]`
+        # trace label (`thr=`).
+        #
+        # The label needs its own field because a throttled step and a
+        # naturally small one are otherwise indistinguishable, and
+        # `/analyze-decode-overlap` groups kernels by batch size -- so without
+        # this the policy's own effect would be invisible in exactly the trace
+        # taken to measure it. False, not None: every batch this scheduler
+        # builds answers the question, and the non-rapidserve path never reaches
+        # the label's `thr=` branch anyway.
+        self.decode_throttled: bool = False
         # Explicit spans support arbitrary chunks. Retain the CPU payload on
         # the request for retry, and omit pixels after workers acknowledge it.
         self.multimodal_data = {}
@@ -4914,6 +4995,55 @@ class DecodeScheduler(Scheduler):
         # for no mask. Set by the engine once per dispatched prefill batch and
         # then left alone -- see `set_cu_fraction`.
         self.cu_fraction: float | None = None
+        # Most decode sequences `_schedule` may pick this step. `max_num_seqs`
+        # unless the prefill-straggler throttle has lowered it; set by the
+        # engine once per tick and then left alone -- see `set_decode_cap`.
+        self._decode_cap: int = self.max_num_seqs
+        # steps throttled, sequences deferred by the cap
+        self._throttle_stats = [0, 0]
+
+    def set_decode_cap(self, cap: int) -> None:
+        """Adopt this tick's decode batch cap. One setter, one caller.
+
+        Deliberately NOT a group-identical value, which is the opposite of the
+        rule `set_cu_fraction` documents right below. A CU fraction has to match
+        across ranks because the prefill halves take complementary stream masks
+        off it and share an all-to-all: a rank on the wrong mask hangs the
+        group. A decode batch SIZE is per-rank by construction -- `sync_dp_metadata`
+        reduces the ranks' sizes to a common CUDAGraph bucket for exactly this
+        reason -- so ranks may and do disagree here.
+
+        What must hold is only that the cap never reaches 0: every decode rank
+        owes the group one forward per step, and a rank that schedules nothing
+        returns None from `_schedule` and runs a dummy, which is fine, but a cap
+        of 0 would make that happen on a rank that HAS work and keep its
+        sequences from ever running.
+        """
+        self._decode_cap = max(1, min(cap, self.max_num_seqs))
+
+    def inflight_prefill_cost(self) -> float:
+        """Estimated cost of the prefill chunk running beside this rank, now.
+
+        The operand of the straggler comparison, and in-flight rather than
+        pending on purpose: the throttle exists to relieve the contention of a
+        prefill forward that is ON the GPU, not to anticipate one that is still
+        queued. `prefill_pending_estimate` already carries the queued view for
+        the CU split, and the two answer different questions.
+
+        Cost, not a token count, through the same `_chunk_cost` the DP prefill
+        balancer uses: a 2k chunk resuming at 180k attends far more context than
+        2k from zero, and on agentic traffic that difference is most of the
+        spread between ranks. A token count misses it entirely.
+
+        Derived from `_inflight_spans` rather than accumulated alongside it, so
+        the spans stay the one record of what is in flight -- they are cleared
+        wholesale when a batch retires, and a parallel counter would be one more
+        thing to clear. At most `max_num_seqs` entries.
+        """
+        return sum(
+            self._chunk_cost(start, end - start)
+            for start, end, _ in self._inflight_spans.values()
+        )
 
     def set_cu_fraction(self, fraction: float | None) -> None:
         """Adopt the group's CU split for the batch about to be dispatched.
@@ -4933,12 +5063,18 @@ class DecodeScheduler(Scheduler):
         self.cu_fraction = fraction
 
     def decode_tokens_estimate(self) -> int:
-        """Decode tokens this rank would run, ahead of actually scheduling.
+        """Decode tokens this rank HAS to run, ahead of actually scheduling.
 
-        Must match what `_schedule` goes on to produce, which is one entry of
-        `mtp_k + 1` per scheduled sequence, capped by `max_num_seqs`. It feeds
-        the cross-rank reduction that picks the CU split, and that reduction
-        happens before the batch exists.
+        One entry of `mtp_k + 1` per decodable sequence, capped by
+        `max_num_seqs`. It feeds the cross-rank reduction that picks the CU
+        split, and that reduction happens before the batch exists.
+
+        Deliberately ignores `_decode_cap`, so it no longer always matches what
+        `_schedule` goes on to produce. The two answer different questions: the
+        CU split asks whether there is decode work worth protecting CUs for, and
+        a rank throttled to one sequence still has the rest of its batch owed
+        and still wants the mask. Sizing the mask off the throttled number would
+        drop the protection on exactly the rank whose decode is being squeezed.
 
         BOTH queues, for the same reason `has_decode_work` reads both:
         `_schedule` drains `prefill_done` into `running` and only then decides,
@@ -5114,7 +5250,26 @@ class DecodeScheduler(Scheduler):
             allow = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=0 if busy else pending_tokens,
-                running_decode_batch=len(self.running),
+                # BOTH queues, the same pair `has_decode_work` reads and for
+                # the same reason: `_schedule()` promotes `prefill_done` into
+                # `running` and it runs AFTER this call
+                # (`_process_engine_step`: drain -> build_prefill_batch ->
+                # schedule). On the tick after a prefill batch retires,
+                # `prefill_done` holds the newly decodable requests while
+                # `running` can still be empty -- so `len(self.running)` alone
+                # reports "no decode work" at exactly the moment decode is
+                # about to become busy, and the delayer's `g_running_dec == 0`
+                # fast path fires `nodecode`: prefill released with no
+                # coalescing, shipping whatever happened to be queued. Measured
+                # on an agentic run: `nodecode` was 257 of 579 releases (44%),
+                # against 549 prefill batches.
+                #
+                # No `- self._partial_prefill_count` here, unlike the base
+                # scheduler's call: a rapidserve partial lives in
+                # `prefill_partial`, never in `running` (see
+                # `_partial_prefill_remaining_tokens`), so there is nothing to
+                # subtract.
+                running_decode_batch=len(self.running) + len(self.prefill_done),
                 kv_usage=self._kv_usage(),
                 has_partial=bool(self.prefill_partial),
                 oldest_waiting_age_ms=self._oldest_waiting_prefill_age_ms(),
@@ -5656,8 +5811,13 @@ class DecodeScheduler(Scheduler):
         num_scheduled_tokens: list[int] = []
         scheduled_spec_decode_tokens: dict[int, np.ndarray] = {}
 
+        # `_decode_cap` is `max_num_seqs` unless the prefill-straggler throttle
+        # lowered it for this tick; `set_decode_cap` has already clamped it into
+        # [1, max_num_seqs].
+        cap = self._decode_cap
+        throttled = cap < self.max_num_seqs and len(self.running) > cap
         with self._prefill_lock:
-            while self.running and len(scheduled_seqs) < self.max_num_seqs:
+            while self.running and len(scheduled_seqs) < cap:
                 seq = self.running.popleft()
                 while not self.block_manager.can_append(seq, self.mtp_k + 1):
                     logger.warning("Cannot allocate")
@@ -5678,7 +5838,40 @@ class DecodeScheduler(Scheduler):
         if not scheduled_seqs:
             return None
 
-        self.running.extendleft(reversed(scheduled_seqs.values()))
+        # BEHIND whatever the cap left unscheduled, not in front of it.
+        #
+        # Uncapped these are the same operation: the loop drains `running`
+        # completely, so both put the whole set back in its original order on an
+        # empty deque. They differ only when a cap stopped the loop early, and
+        # then the old `extendleft(reversed(...))` put the sequences that just
+        # ran back at the HEAD -- so the next tick picked the same ones again,
+        # and with `cap=1` a single sequence would decode forever while every
+        # other request on the rank stalled for the whole prefill.
+        #
+        # Appending rotates instead: each capped step serves the next slice, and
+        # every running sequence gets a turn within `ceil(len(running) / cap)`
+        # steps.
+        #
+        # One consequence worth knowing: `preempt` above pops from the RIGHT, so
+        # under an active cap it now targets the most recently decoded sequence
+        # rather than the most recently queued one. Only reachable under KV
+        # pressure while throttled.
+        self.running.extend(scheduled_seqs.values())
+
+        if throttled:
+            st = self._throttle_stats
+            st[0] += 1
+            st[1] += len(self.running) - len(scheduled_seqs)
+            if st[0] % 50 == 0:
+                # Every 50, like `_log_prefill_balance`. The cost operands that
+                # DECIDED the throttle are logged by the engine, which is where
+                # both of them exist; this says what it cost in deferred work.
+                logger.info(
+                    "rs decode throttle: steps=%d cap=%d mean_deferred=%.1f",
+                    st[0],
+                    cap,
+                    st[1] / st[0],
+                )
 
         total_tokens_num_decode = sum(num_scheduled_tokens)
 
@@ -5695,6 +5888,7 @@ class DecodeScheduler(Scheduler):
             cu_stream_fraction=self.cu_fraction,
             state_maintenance_ops=self.block_manager.take_state_maintenance_ops(),
         )
+        decode_batch.decode_throttled = throttled
         # Both flags, not just one. `ScheduledBatch.__init__` snapshots
         # `state_fork_src` for every seq exactly as it snapshots
         # `is_first_decode`, and each describes ONE forward -- so each has to be

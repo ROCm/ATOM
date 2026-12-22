@@ -157,6 +157,8 @@ combine knob as a quality/throughput tradeoff.
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | **ATOM_MORI_FP4_DISPATCH** | bool | 0 (false) | If set to `1`, quantize activations to packed FP4 (E2M1, `per_1x32`) before the MoE all2all instead of sending bf16 — a quarter of the bytes on the dispatch wire — which selects `EpDispatchIntraNodeKernel_fp4`. MoRI picks its dispatch kernel from the dtype of the tensor handed to `dispatch()` but sizes its staging buffers from the config built at init, so this also switches `scale_dim` to `hidden_dim/32` and the scale type to e8m0. All three are resolved together by `mori_prepare_finalize.resolve_mori_dispatch()`; never set one without the others, as a mismatch strides the staging scale buffer wrong and faults on the first real batch instead of erroring cleanly. |
+| **ATOM_MORI_EP_BLOCK_NUM** | int | unset | Workgroups MoRI launches for the EP dispatch/combine kernels. Unset leaves aiter's choice (80 single-node `IntraNode`, 96 low-latency, 32 inter-node). Launch geometry only — no buffer is sized from it; `0` is refused at startup. aiter exposes `MORI_EP_BLOCK_NUM` but reads it **only** in its `low_latency` branch and hardcodes 80 for single-node `IntraNode`, so this ATOM-side override is what makes the knob sweepable on the default (non-LL) config. Lower is worth trying under rapidserve: both kernels gate on `ShmemUint32WaitUntilEquals(gridBarrier, gridDim.x)` — a grid-wide barrier, so **every** workgroup of the launch must be co-resident before any of them leaves it, and the already-resident ones bare-spin (no backoff) meanwhile. With a second process on the device the barrier therefore costs time-to-full-residency, gated by when the last workgroup gets a CU slot; fewer workgroups is a weaker residency condition, traded against less per-kernel parallelism. |
+| **ATOM_MORI_INTRANODE_LL** | bool | 0 (false) | Single-node low-latency EP (`--all2all-backend low-latency`, intra-node EP group) only: use MoRI's `IntraNodeLL` kernel instead of the `AsyncLL` one aiter selects. Inert otherwise — a non-LL run (`IntraNode`) and a multi-node LL run (`InterNodeV1LL`) are untouched. Two things differ and both favour `IntraNodeLL` on one node. **Heap:** `AsyncLL` reserves a fixed slot per (peer, token), so its symmetric heap is `world × max_num_batched_tokens × hidden × dtype` whatever the routing does — ~1.9 GB per buffer set at EP8 / 16384 / 7168 / bf16, before MoRI's ~6× headroom, and **paired rapidserve allocates it twice per GPU** (one heap per process), which is why `MORI_SHMEM_HEAP_SIZE=6G` still runs out. `IntraNodeLL` packs dynamically (`atomicAdd` on `dispTokOffset`, bounded by `MaxNumTokensToRecv()`), costing what the default `IntraNode` kernel already costs. **Barrier:** `IntraNodeLL` drops `CrossDeviceBarrierIntraNodeKernel` for per-peer mailbox signalling, so a rank waits on the peers it needs rather than the slowest of all of them — the only reason to want an LL kernel intra-node. Launch geometry still comes from aiter's LL defaults and its own `MORI_EP_WARP_PER_BLOCK` / `MORI_EP_BLOCK_NUM`; `IntraNodeLL` spends 2 warps per block on non-copy work, so keep warps-per-block ≥ 3. Implemented as an ATOM-side instance patch on aiter's `MoriAll2AllManager` (`moe._install_intranode_ll_override`), since aiter's selector never offers this kernel. |
 | **ATOM_MEGA_COMBINE_WIRE** | str | `bf16` | MegaMoE (`ATOM_MORI_V2_FUSED=1`) combine wire: `bf16`, `fp8` (mxfp8) or `fp4` (mxfp4). Prefill-only: decode steps always combine in bf16, and the choice is DP-agreed so every rank reduces in the same format. |
 | **ATOM_MEGA_DECODE_MTPR** | int | 128 | Capacity (rows per rank) of the small MegaMoEV2 instance that DP-unified decode / verify / draft passes reuse (`ATOM_MEGA_DECODE_FAST_PATH=1`); one of 128, 256, 512, 1024. A pass with more rows falls back to the instance sized for `max_num_batched_tokens`. Size it to cover the DP-padded decode graphs (`running_bs * (num_speculative_tokens + 1)` rows); above 128 the instance stays on aiter's fixed-slot path only if `AITER_MEGA_FIXED_SLOT_MAX_MTPR` admits it (511 / 1023 / 2047), otherwise it runs compact. |
 | **ATOM_MEGA_MASK_PAD_ROWS** | bool | 1 (true) | By default, the MegaMoE backend (`--moe-backend mega`) and the fused MoRI v2 transport (`ATOM_MORI_V2_FUSED=1`, FlyDSL experts) route this rank's DP pad rows (past `scheduled_tokens` on a step padded to the DP group's `running_tokens`) to expert `-1`: they are not dispatched or computed and come back as zeros, so identical pad rows also stop piling onto the same experts. Covers target and draft passes, eager and CUDA graph. With an aiter whose MegaMoEV2 masks `-1` slots in combine (`supports_combine_mask`) the op returns the zeros; otherwise ATOM zeroes only the padded rows with a small Triton kernel. Set to `0` to disable. Not used by plugin frontends. |
@@ -170,6 +172,7 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | **ATOM_EPLB_MAX_REBALANCES** | int | 0 (no limit) | Stop periodic rebalancing once this many rebalances have run, and serve with that expert placement for the rest of the process: balance on early traffic, then pay no further migrations. Only rebalances that run count; an interval the balancedness gate skips does not. The limit is checked after a rebalance's last migration chunk commits, on every rank in lockstep; after it, the manager also stops reducing the per-step has-prefill flag. Load recording continues (its buffers are fixed for CUDA graphs) but is no longer read. `0` or a negative value keeps rebalancing for the life of the process. Read when the EPLB manager is built, so set it before the server starts. |
+| **ATOM_EPLB_LOAD_DUMP_DIR** | str | `""` (off) | Write a per-expert load histogram snapshot to this directory once per `rebalance_interval`, as `expert_load_NNNN.npz` (`physical [layers, physical_slots]`, `logical [layers, logical_experts]`, the live `physical_to_logical` / `logical_replica_count` maps, `ep_size`, `num_local_physical`). EP rank 0 writes; every rank runs the all-reduce behind it. Covers the recorded window only, and the window commits on non-dummy **pure-prefill** forwards, so decode routing is not in these files. Diagnostic only — it never changes placement. Pair it with `--eplb-config '{"rebalance_min_balancedness":0.0}'` to freeze placement while measuring (otherwise a physical slot means a different expert in each snapshot). Analyze with `tools/analyze_expert_load.py`. |
 
 ## Fusion passes
 
@@ -575,6 +578,54 @@ device with is running.
 | **ATOM_CU_POOL_FRACTIONS** | float list | 0.5 | Comma-separated CU splits to pre-create masked stream pairs for, e.g. `0.3,0.5,0.7`. One pair is built per value at startup, so a longer list costs stream objects rather than per-step work; values are sorted and deduplicated. Each must be strictly between 0 and 1 — `0.0` and `1.0` clamp to "one CU" and "all but one" rather than meaning "no mask", so they are rejected at parse time. The scheduler may only pick a fraction that is in this set; one that is not falls back to the full-CU stream with an error logged, rather than failing the first forward. |
 
 | **ATOM_CU_MASK_MIN_DECODE_TOKENS** | int | 64 | Decode tokens below which no mask is applied, however much prefill is queued. Magnitude matters because the operand is a MAX across the decode group: one decoding request is `mtp_k + 1` tokens (7 at the DSpark default), and without a floor that was enough to pin all eight prefill ranks to half their CUs for an entire agentic warmup. 64 is the value the original lookup table sketched in a comment and never applied. Set 0 to mask whenever there is any decode at all. |
+
+## RapidServe prefill-straggler decode throttle
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_RS_STRAGGLER_DECODE_CAP** | int | 0 (off) | Decode sequences a rank schedules per step while its own in-flight prefill is costlier than its peers'. `1` is the throttle as designed; `0` disables the policy entirely. Note `0` means "do not throttle", not "schedule nothing" — an applied cap is always clamped to at least 1, because every decode rank owes the group one forward per step. |
+| **ATOM_RS_STRAGGLER_SLACK** | float | 0.1 | A rank is a straggler when its in-flight prefill cost exceeds `min(costliest, mean × (1 + slack))` over the ranks holding prefill — the same comparator `_balance_prefill_step` uses to shrink a costly rank's prefill chunk, so the two policies agree on the word. |
+| **ATOM_RS_STRAGGLER_MIN_COST** | int | 100000000 | Absolute cost margin over target before the throttle fires, in `_chunk_cost` units (new tokens × (token weight + prior context + new / 2)). Anti-flap backstop only — the relative slack already scales with the group — so it is deliberately small: ~278 tokens at zero offset against the default `ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT`, i.e. noise. |
+
+Only read by `DecodeEngineCore` / `DecodeScheduler` under `--enable-rapidserve`,
+and only effective with `--enable-dp-attention` (the symmetric topology has one
+decode rank, so there is nobody to be a straggler relative to).
+
+Under the paired topology both halves run in lockstep — every prefill rank
+forwards every step through a shared MoE all-to-all, and so does every decode
+rank. A rank holding a much costlier prefill than its peers therefore sets the
+pace twice over: its decode forward contends with that oversized prefill on one
+GPU, and because no rank dispatches until all are free, its prefill finishing
+late delays the group's next dispatch. Ragged agentic traffic produces exactly
+this shape. The throttle shrinks that rank's decode batch so its decode stops
+competing with the prefill it shares a device with.
+
+**What this does and does not buy.** `ForwardMode.decide` MAXes `scheduled_bs`
+across the DP group and rounds it onto the shared CUDAGraph ladder, so a
+throttled rank still runs its *peers'* width: the dense GEMMs, the MoE
+collective and the LM head do not shrink. Attention does — pad rows are
+zero-length queries, so KV reads follow the real batch, and at agentic context
+lengths MLA decode is KV-read bound. On the FlyDSL/MegaMoE EP path
+`ATOM_MEGA_MASK_PAD_ROWS` additionally skips the pad rows' dispatch and expert
+GEMM. The win is the GPU time freed on the contended device, not a smaller
+forward, and it should be measured rather than assumed.
+
+The per-rank costs are exchanged as one-hot slots on the all-reduce
+`_sync_decode_group_state` already runs, so the policy adds no collective. The
+cap itself is per-rank and the ranks are *meant* to disagree — unlike
+`cu_stream_fraction`, which must match across ranks or the stream masks overlap.
+
+Throttled decode steps carry `thr=1` on their `decode[...]` trace label. Set it
+when A/B-ing: `/analyze-decode-overlap` groups kernels by batch size, and
+without the field a throttled step is indistinguishable from a naturally small
+one. The decision itself logs as `[rs-throttle]` on change, and the deferred
+work as `rs decode throttle:` every 50 throttled steps.
+
+This policy trades tail latency on the throttled rank for decode throughput
+across the group, which is why it is off by default. Watch TPOT/ITL, not only
+throughput. If `eplb_enable` is on, re-check expert balancedness too: pad rows
+reach the EPLB counter through `router_logits`, so a persistently near-empty
+rank feeds pad-row routing into the expert-load statistics.
 
 ## RapidServe regime-gated profiler window
 

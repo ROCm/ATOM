@@ -421,6 +421,52 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the gfx1250-capable path. Only takes effect when the mori all2all path is
     # active (dp_size>1 + expert-parallel + mori installed).
     "ATOM_MORI_V2": lambda: os.getenv("ATOM_MORI_V2", "0") == "1",
+    # Single-node low-latency EP: use MoRI's IntraNodeLL kernel instead of the
+    # AsyncLL one aiter picks. Only read when low latency is actually requested
+    # (`--all2all-backend low-latency`) and the EP group is intra-node;
+    # otherwise inert.
+    #
+    # aiter maps low_latency to AsyncLL on a single node ("AsyncLL has no RDMA
+    # path", device_communicators/all2all.py) and never selects IntraNodeLL at
+    # all. Two things differ, and both favour IntraNodeLL on one node:
+    #
+    # - HEAP. AsyncLL reserves a fixed slot per (peer, token), so its symmetric
+    #   heap is world * max_num_inp_token_per_rank * hidden * dtype whatever the
+    #   routing does. At EP8 / 16384 tokens / 7168 hidden / bf16 that is ~1.9GB
+    #   per buffer set before MoRI's ~6x headroom, and paired rapidserve
+    #   allocates it TWICE per GPU -- one heap per process. IntraNodeLL packs
+    #   dynamically (atomicAdd on dispTokOffset, bounded by MaxNumTokensToRecv)
+    #   and so costs what the default IntraNode kernel already costs.
+    # - BARRIER. IntraNodeLL drops CrossDeviceBarrierIntraNodeKernel for
+    #   per-peer mailbox signalling, so a rank waits on the peers it needs
+    #   rather than on the slowest of all of them. That is the only reason to
+    #   want an LL kernel intra-node.
+    #
+    # Launch geometry still comes from aiter's LL defaults and its own
+    # MORI_EP_WARP_PER_BLOCK / MORI_EP_BLOCK_NUM overrides; IntraNodeLL spends
+    # 2 warps per block on non-copy work (numCopyWarps = warpNum - 2), so keep
+    # warps per block >= 3.
+    "ATOM_MORI_INTRANODE_LL": lambda: _flag_env("ATOM_MORI_INTRANODE_LL"),
+    # Workgroups MoRI launches for the EP dispatch/combine kernels. Unset
+    # leaves aiter's choice (80 single-node IntraNode, 96 low-latency, 32
+    # inter-node). Launch geometry only -- no buffer is sized from it.
+    #
+    # aiter exposes MORI_EP_BLOCK_NUM but reads it ONLY in its low_latency
+    # branch; the single-node IntraNode path hardcodes 80. This applies on
+    # every path, which is what makes the knob sweepable on the default
+    # (non-LL) config.
+    #
+    # Lower is worth trying under rapidserve. Both kernels gate on
+    # `ShmemUint32WaitUntilEquals(gridBarrier, gridDim.x)` -- a grid-wide
+    # barrier, so EVERY workgroup of the launch must be co-resident before any
+    # of them leaves it, and the already-resident ones bare-spin (no backoff)
+    # meanwhile. With a second process on the device the barrier therefore
+    # costs time-to-full-residency, gated by when the last workgroup gets a CU
+    # slot. Fewer workgroups is a weaker residency condition, traded against
+    # less per-kernel parallelism.
+    "ATOM_MORI_EP_BLOCK_NUM": lambda: _optional_int_env(
+        "ATOM_MORI_EP_BLOCK_NUM", min_value=1
+    ),
     # gemm2-fused EP combine: the a8w4 grouped gemm2 epilogue P2P-writes its
     # weighted per-(token,k) results straight into the peers' combine staging, so
     # combine only barriers + sums. Requires the a8w4 (fp8 act + mxfp4 weight)
@@ -1007,6 +1053,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep that expert placement for the rest of the process. Rebalances the
     # balancedness gate skips do not count. 0 (default) = no limit.
     "ATOM_EPLB_MAX_REBALANCES": lambda: _int_env("ATOM_EPLB_MAX_REBALANCES", 0),
+    # Directory for per-expert load histogram snapshots, written by EP rank 0
+    # once per rebalance interval (empty = off). Diagnostic only: it measures
+    # routing skew, it does not change placement. Analyze with
+    # tools/analyze_expert_load.py.
+    "ATOM_EPLB_LOAD_DUMP_DIR": lambda: os.getenv("ATOM_EPLB_LOAD_DUMP_DIR", ""),
     # --- MTP (relaxed mtp for quantized mtp) ---
     "ATOM_ENABLE_RELAXED_MTP": lambda: (
         os.getenv("ATOM_ENABLE_RELAXED_MTP", "0").lower() == "1"
@@ -1221,6 +1272,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # trace file, timestamped, so >1 lets you check a regime's steps are
     # actually alike instead of trusting a single sample.
     "ATOM_RS_PROFILE_WINDOWS": lambda: _positive_int_env("ATOM_RS_PROFILE_WINDOWS", 1),
+    # --- RapidServe prefill-straggler decode throttle (--enable-rapidserve) ---
+    # Decode sequences a rank schedules per step while its OWN in-flight prefill
+    # is costlier than its peers'. 0 (the default) disables the policy; 1 is the
+    # throttle as designed.
+    #
+    # Never 0 as an *applied* cap: under the paired topology every decode rank
+    # must run one forward per step or the MoE collective inside it wedges, so 1
+    # is the floor the lockstep imposes. 0 here means "do not throttle at all",
+    # not "schedule nothing".
+    #
+    # Off by default: the throttle trades TPOT on the throttled rank for decode
+    # throughput across the group, and which side of that trade a deployment
+    # wants is not something the engine can infer.
+    "ATOM_RS_STRAGGLER_DECODE_CAP": lambda: _nonnegative_int_env(
+        "ATOM_RS_STRAGGLER_DECODE_CAP", 0
+    ),
+    # A rank is a straggler when its in-flight prefill cost exceeds
+    # `min(costliest, mean x (1 + slack))` over the ranks that hold prefill --
+    # the same comparator `Scheduler._balance_prefill_step` uses to shrink a
+    # costly rank's prefill chunk, so the two policies agree on the word.
+    # Default matches ATOM_DP_PREFILL_BALANCE_SLACK.
+    "ATOM_RS_STRAGGLER_SLACK": lambda: _finite_float_env(
+        "ATOM_RS_STRAGGLER_SLACK", 0.1, allow_zero=True
+    ),
+    # Absolute cost margin over target before the throttle fires, in the units
+    # of `Scheduler._chunk_cost` (new tokens x (token weight + prior context +
+    # new / 2)). Anti-flap backstop only -- the relative slack above already
+    # scales with the group -- so it wants to be small enough not to mask a real
+    # imbalance. The default is ~278 tokens at zero offset against the default
+    # ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT, i.e. noise.
+    "ATOM_RS_STRAGGLER_MIN_COST": lambda: _nonnegative_int_env(
+        "ATOM_RS_STRAGGLER_MIN_COST", 100_000_000
+    ),
     # --- TBO prefill ubatch splitting ---
     # Split prefill ubatches at the exact token midpoint (vLLM-DBO style),
     # cutting through a request if needed for perfectly balanced 50/50 ubatches.

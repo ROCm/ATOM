@@ -407,6 +407,7 @@ class TestDecodeLockstep:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None
+        obj._last_decode_cap = None
         obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         assert obj._dp_lockstep is False
 
@@ -430,6 +431,7 @@ class TestDecodeLockstep:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None  # dp=1: answer locally, no collective
+        obj._last_decode_cap = None
         obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         obj.scheduler = type(
             "S",
@@ -440,6 +442,11 @@ class TestDecodeLockstep:
                 "set_cu_fraction": lambda self, f: None,
                 "decode_tokens_estimate": lambda self: 0,
                 "prefill_pending_estimate": lambda self: 0,
+                # Straggler throttle: no prefill in flight here, so the policy
+                # never fires and the cap stays at `max_num_seqs`.
+                "inflight_prefill_cost": lambda self: 0.0,
+                "set_decode_cap": lambda self, cap: None,
+                "max_num_seqs": 128,
                 "has_decode_work": lambda self: False,
                 "schedule": lambda self: None,
                 "has_requests": lambda self: True,
@@ -462,6 +469,7 @@ class TestDecodeLockstep:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None
+        obj._last_decode_cap = None
         obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         obj.scheduler = type(
             "S",
@@ -472,6 +480,11 @@ class TestDecodeLockstep:
                 "set_cu_fraction": lambda self, f: None,
                 "decode_tokens_estimate": lambda self: 0,
                 "prefill_pending_estimate": lambda self: 0,
+                # Straggler throttle: no prefill in flight here, so the policy
+                # never fires and the cap stays at `max_num_seqs`.
+                "inflight_prefill_cost": lambda self: 0.0,
+                "set_decode_cap": lambda self, cap: None,
+                "max_num_seqs": 128,
                 "has_decode_work": lambda self: True,
             },
         )()
@@ -590,6 +603,7 @@ class TestDecodeLockstep:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None
+        obj._last_decode_cap = None
         obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         obj.scheduler = type(
             "S",
@@ -600,6 +614,11 @@ class TestDecodeLockstep:
                 "set_cu_fraction": lambda self, f: None,
                 "decode_tokens_estimate": lambda self: 0,
                 "prefill_pending_estimate": lambda self: 0,
+                # Straggler throttle: no prefill in flight here, so the policy
+                # never fires and the cap stays at `max_num_seqs`.
+                "inflight_prefill_cost": lambda self: 0.0,
+                "set_decode_cap": lambda self, cap: None,
+                "max_num_seqs": 128,
                 "has_decode_work": lambda self: True,  # group forwards
                 "schedule": lambda self: None,
                 "has_requests": lambda self: False,
@@ -801,10 +820,10 @@ class TestDecodeLockstep:
 
         src = inspect.getsource(ec.DecodeEngineCore._sync_decode_group_state)
         assert "except RuntimeError" in src
-        assert "DecodeGroupState(False, True, 0, 0)" in src, (
+        assert "DecodeGroupState(False, True, 0, 0, ())" in src, (
             "the error path must not skip the delayer, must assume decode work "
-            "exists, and must mask no CUs -- i.e. leave every rank on the path "
-            "it took before this method existed"
+            "exists, must mask no CUs and must not throttle decode -- i.e. "
+            "leave every rank on the path it took before this method existed"
         )
 
     def test_step_reports_whether_it_ran(self):
@@ -813,6 +832,7 @@ class TestDecodeLockstep:
 
         obj = object.__new__(ec.DecodeEngineCore)
         obj._next_cu_fraction = None
+        obj._last_decode_cap = None
         obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         # All three run before the early return:
         # `drain_prefill_completions` applies batches that retired since the
@@ -831,6 +851,11 @@ class TestDecodeLockstep:
                 "set_cu_fraction": lambda self, f: None,
                 "decode_tokens_estimate": lambda self: 0,
                 "prefill_pending_estimate": lambda self: 0,
+                # Straggler throttle: no prefill in flight here, so the policy
+                # never fires and the cap stays at `max_num_seqs`.
+                "inflight_prefill_cost": lambda self: 0.0,
+                "set_decode_cap": lambda self, cap: None,
+                "max_num_seqs": 128,
                 "has_decode_work": lambda self: True,
                 "schedule": lambda self: None,
                 "has_requests": lambda self: False,
@@ -1032,6 +1057,7 @@ class TestSymmetricDecodeInit:
         obj = object.__new__(ec.DecodeEngineCore)
         obj.dp_group = None
         obj._next_cu_fraction = None
+        obj._last_decode_cap = None
         obj._rs_prof_regime = None  # profiler gate off; see _maybe_profile_window
         obj.busy_loop()
         assert picked == ["plain"]
@@ -2008,11 +2034,19 @@ class TestOneGroupWideCuSplit:
     neither reduced across ranks.
     """
 
-    def test_the_reduction_uses_max_and_carries_four_slots(self):
+    def test_the_reduction_uses_max_and_stays_one_collective(self):
         """MAX, not SUM. The two flags are 0/1 "any" predicates, for which
         `SUM > 0` and `MAX > 0` agree, and the two counts want the largest
-        rank's value -- so one op serves all four and the group still needs
-        only one collective per tick."""
+        rank's value -- so one op serves all four.
+
+        The straggler throttle later needed each rank's OWN in-flight prefill
+        cost rather than a reduction of them, and took one-hot slots on this
+        same buffer instead of a second collective. MAX still serves: a rank
+        contributes 0 to every slot but its own. So the thing to pin is not the
+        field count, which now grows with the policy, but that the group still
+        needs only ONE collective per tick -- `_sync_dp_state` and this method
+        share a gloo group that matches by arrival order, and an extra
+        collective here is how ranks pair up wrongly and wedge."""
         import ast
         import inspect
 
@@ -2032,8 +2066,10 @@ class TestOneGroupWideCuSplit:
         op = next(k for k in reduce_calls[0].keywords if k.arg == "op")
         assert ast.unparse(op.value).endswith("MAX"), ast.unparse(op.value)
 
-        assert len(ec.DecodeGroupState._fields) == 4
-        assert ec.DecodeGroupState._fields == (
+        # The four reduced scalars lead, and keep their order: the buffer is
+        # read back positionally as `reduced[:4]`, with the one-hot cost slots
+        # after them.
+        assert ec.DecodeGroupState._fields[:4] == (
             "busy",
             "will_forward",
             "max_decode_tokens",

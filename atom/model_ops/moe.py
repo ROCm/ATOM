@@ -412,7 +412,85 @@ def _resolve_all2all_manager(ep_group):
                 comm.all2all_backend,
             )
             comm.all2all_backend = want
-    return comm.all2all_manager
+    manager = comm.all2all_manager
+    _install_mori_kwargs_overrides(manager)
+    return manager
+
+
+def _install_mori_kwargs_overrides(manager) -> None:
+    """Apply ATOM's overrides to the MoRI all2all kwargs aiter builds.
+
+    Two, both opt-in and independent:
+
+    - ATOM_MORI_INTRANODE_LL swaps aiter's single-node LL choice (AsyncLL) for
+      IntraNodeLL; see that env's note for why AsyncLL is the wrong intra-node
+      LL kernel (fixed-slot heap, and paired rapidserve pays it twice per GPU).
+    - ATOM_MORI_EP_BLOCK_NUM sets the launch workgroup count on EVERY path.
+      aiter reads its own MORI_EP_BLOCK_NUM only in the low_latency branch and
+      hardcodes 80 for single-node IntraNode, so without this the knob cannot
+      be swept on the default config.
+
+    Patched on the INSTANCE, deliberately. `_filter_all2all_kwargs` reads the
+    accepted parameter names off ``type(manager)._make_all2all_kwargs``, so a
+    class-level patch would have to reproduce that signature exactly or it
+    would start dropping kwargs the real method accepts. An instance attribute
+    shadows the method for `get_handle`'s ``self._make_all2all_kwargs(...)``
+    call and leaves the class -- and therefore the filter -- untouched.
+
+    Rewrites the RESULT rather than the inputs: the kernel choice is made
+    inside aiter's method, so the only place to see and change it is the dict
+    it returns. Narrow on purpose -- it fires only when aiter actually chose
+    AsyncLL, so a non-LL run (IntraNode) and a multi-node LL run
+    (InterNodeV1LL) are left exactly as they were.
+    """
+    want_ll = envs.ATOM_MORI_INTRANODE_LL
+    want_blocks = envs.ATOM_MORI_EP_BLOCK_NUM
+    if not want_ll and want_blocks is None:
+        return
+    if getattr(manager, "_atom_mori_overrides_installed", False):
+        return
+    async_ll = intranode_ll = None
+    try:
+        import mori  # type: ignore[import-not-found]
+
+        kinds = mori.ops.EpDispatchCombineKernelType
+        async_ll, intranode_ll = kinds.AsyncLL, kinds.IntraNodeLL
+    except (ImportError, AttributeError):
+        if want_ll:
+            logger.warning(
+                "ATOM_MORI_INTRANODE_LL ignored: this MoRI build exposes no "
+                "AsyncLL/IntraNodeLL kernel types to swap between."
+            )
+            want_ll = False
+        if want_blocks is None:
+            return
+
+    inner = manager._make_all2all_kwargs
+
+    def _make_all2all_kwargs_with_atom_overrides(**kwargs):
+        out = inner(**kwargs)
+        if want_ll and out.get("kernel_type") is async_ll:
+            out["kernel_type"] = intranode_ll
+            # RDMA-only parameters. IntraNodeLL has no RDMA path, and they feed
+            # the handle-cache key and MoRI's config, so leaving aiter's LL
+            # values in would key a kernel that cannot use them.
+            out["rdma_block_num"] = 0
+            out.pop("num_qp_per_pe", None)
+            logger.info(
+                "[MORI] ATOM_MORI_INTRANODE_LL: AsyncLL -> IntraNodeLL "
+                "(rdma_block_num=0, num_qp_per_pe dropped)"
+            )
+        if want_blocks is not None and out.get("block_num") != want_blocks:
+            logger.info(
+                "[MORI] ATOM_MORI_EP_BLOCK_NUM: block_num %s -> %d",
+                out.get("block_num"),
+                want_blocks,
+            )
+            out["block_num"] = want_blocks
+        return out
+
+    manager._make_all2all_kwargs = _make_all2all_kwargs_with_atom_overrides
+    manager._atom_mori_overrides_installed = True
 
 
 def naive_multicast_fake(

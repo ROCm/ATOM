@@ -26,6 +26,10 @@ Fields (``key=value`` inside brackets):
              the rapidserve dummy steps -- so ``ov=0`` means "known solo" and
              no field at all means "not known", which are different things
              when the question being asked IS which steps overlapped.
+  - ``thr=1`` RapidServe only: the prefill-straggler throttle capped this decode
+             batch, so ``bs`` is a policy decision rather than the rank's real
+             demand. Present only when it fired -- a comparison grouped on batch
+             size has to be able to exclude these.
   - ``tbo=1`` appended when the step ran Two-Batch-Overlap ubatches
 
 NOTE: ``tools/parse_trace.py`` selects real steps via ``startswith("prefill[")``
@@ -116,6 +120,14 @@ def build_run_label(
     label += detailed_suffix
     if prefill_overlap is not None:
         label += f" ov={1 if prefill_overlap else 0}"
+    if batch is not None and getattr(batch, "decode_throttled", False):
+        # Emitted only when it fired, unlike `ov=`. A step that was not
+        # throttled is the normal case and needs no field; a step that WAS
+        # cannot be recognised any other way, because the throttle's whole
+        # effect is a smaller batch and the trace is read by grouping on batch
+        # size. Without this, `/analyze-decode-overlap` would bucket a
+        # throttled step with the naturally small ones and compare neither.
+        label += " thr=1"
     if tbo_on:
         label += " tbo=1"
     label += "]"
