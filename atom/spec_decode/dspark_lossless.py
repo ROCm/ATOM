@@ -628,7 +628,7 @@ class DSparkLossless:
     def after_ratio_verify(
         self,
         metadata,
-        logits: torch.Tensor,
+        logits,  # the head's: gathered, or the peer verify's PeerShardLogits
         ratio: RatioVerifyInputs,
         scratch,
         synthetic_rates,
