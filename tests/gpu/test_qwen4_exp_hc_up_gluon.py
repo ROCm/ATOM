@@ -63,19 +63,18 @@ def test_hc_mix_up_writes_rows_of_a_larger_buffer():
 
 
 def test_hc_mix_up_rejects_unsupported_operands():
-    from atom.model_ops.qwen4_exp.ops.hc_gluon_gfx950 import hc_mix_up, hc_mix_up_fits
+    from atom.model_ops.qwen4_exp.ops.hc_gluon_gfx950 import hc_mix_up_fits
 
     act, w_up, normed = _operands(200)
+    assert hc_mix_up_fits(act, w_up, normed, HC)
+    assert not hc_mix_up_fits(act.half(), w_up.half(), normed.half(), HC)
     assert not hc_mix_up_fits(act.float(), w_up.float(), normed.float(), HC)
     assert not hc_mix_up_fits(act, w_up.t().contiguous().t(), normed, HC)
     assert not hc_mix_up_fits(act, w_up[: 2 * HIDDEN], normed[:, : 2 * HIDDEN], 2)
-    narrow = HIDDEN - 128  # not a multiple of 8 XCDs x 32 columns
-    assert not hc_mix_up_fits(
-        act, w_up[: HC * narrow], normed[:, : HC * narrow].contiguous(), HC
-    )
-    assert not hc_mix_up_fits(act[:, :16], w_up[:, :16].contiguous(), normed, HC)
-    with pytest.raises(ValueError):
-        hc_mix_up(act, w_up.t().contiguous().t(), normed, HC)
+    # Only the tested geometry: no other hidden size or rank.
+    wide = 2 * HIDDEN  # 4 x 1280
+    assert not hc_mix_up_fits(act, w_up[:wide], normed[:, :wide].contiguous(), HC)
+    assert not hc_mix_up_fits(act[:, :288], w_up[:, :288].contiguous(), normed, HC)
 
 
 def _hc(monkeypatch):
@@ -101,7 +100,7 @@ def _switch(monkeypatch, on):
     from atom.model_ops.qwen4_exp import hyperconnection
 
     monkeypatch.setenv("ATOM_QWEN4_EXP_HC_UP_GLUON", "1" if on else "0")
-    hyperconnection._up_gluon_target.cache_clear()
+    hyperconnection._up_gluon.cache_clear()
 
 
 @pytest.fixture
@@ -119,7 +118,7 @@ def calls(monkeypatch):
     yield seen
     from atom.model_ops.qwen4_exp import hyperconnection
 
-    hyperconnection._up_gluon_target.cache_clear()
+    hyperconnection._up_gluon.cache_clear()
 
 
 def test_mix_fused_dispatch(monkeypatch, calls):

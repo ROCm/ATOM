@@ -48,8 +48,6 @@ from triton.experimental.gluon import language as gl
 cdna4 = gl.amd.cdna4
 async_copy = gl.amd.cdna4.async_copy
 
-_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
-
 
 @gluon.constexpr_function
 def _a_layout(block_m, block_k, num_warps):
@@ -231,29 +229,24 @@ _CONFIG = (128, 32, 32, 3, 2, 2)
 _NUM_XCDS = 8
 
 
+# The geometry the kernel is tuned and tested for: Qwen3.8-Flash-Next's
+# hyper-connections (4 BF16 streams of 2560, rank 320).
+HC, HIDDEN, RANK = 4, 2560, 320
+
+
 def hc_mix_up_fits(
     act: torch.Tensor, up_weight: torch.Tensor, normed: torch.Tensor, hc: int
 ) -> bool:
-    """Whether `hc_mix_up` takes these operands: 4 branches, a hidden size that
-    splits over the XCDs' column tiles, a rank of at least ``STAGES`` K steps,
-    one 16-bit float dtype, unit inner strides and a contiguous weight."""
-    _, block_h, block_k, stages, _, _ = _CONFIG
+    """Whether `hc_mix_up` takes these operands: the `HC` x `HIDDEN` BF16
+    streams at rank `RANK`, unit inner strides and a contiguous weight."""
     if normed.ndim != 2 or act.ndim != 2 or up_weight.ndim != 2:
         return False
-    rows, wide = normed.shape
-    hidden = wide // hc
-    rank = act.shape[1]
     return (
-        hc == 4
-        and wide == hc * hidden
-        and hidden % (block_h * _NUM_XCDS) == 0
-        and rank % block_k == 0
-        and rank // block_k >= stages
-        and normed.dtype in _SUPPORTED_DTYPES
-        and act.dtype == normed.dtype
-        and up_weight.dtype == normed.dtype
-        and act.shape[0] == rows
-        and tuple(up_weight.shape) == (wide, rank)
+        hc == HC
+        and normed.shape[1] == HC * HIDDEN
+        and act.shape == (normed.shape[0], RANK)
+        and up_weight.shape == (HC * HIDDEN, RANK)
+        and normed.dtype == act.dtype == up_weight.dtype == torch.bfloat16
         and up_weight.is_contiguous()
         and act.stride(1) == 1
         and normed.stride(1) == 1
@@ -270,12 +263,11 @@ def hc_mix_up(
     """``mean_b(sigmoid(bf16(act @ up_b.T)) * normed_b)`` as ``[rows, hidden]``.
 
     act: ``[rows, rank]``; up_weight: contiguous ``[hc * hidden, rank]``;
-    normed: ``[rows, hc * hidden]`` (see `hc_mix_up_fits`). ``out`` is written
-    when it is ``[rows, hidden]`` of the same dtype with a unit inner stride;
-    otherwise a new tensor is returned.
+    normed: ``[rows, hc * hidden]``. The caller checks `hc_mix_up_fits` (once,
+    with its other dispatch conditions). ``out`` is written when it is
+    ``[rows, hidden]`` of the same dtype with a unit inner stride; otherwise a
+    new tensor is returned.
     """
-    if not hc_mix_up_fits(act, up_weight, normed, hc):
-        raise ValueError("hc_mix_up: unsupported shape or layout")
     rows, wide = normed.shape
     hidden = wide // hc
     rank = act.shape[1]

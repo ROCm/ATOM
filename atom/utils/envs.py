@@ -1403,7 +1403,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the replicated HC norm/GEMM work is split TP ways. The target model
     # additionally never shards forwards of at most HC_QUANT_ROWS_MAX (1024)
     # tokens, so they keep the fused HC FP8 quant (except the graph-captured
-    # mixes ATOM_QWEN4_EXP_HC_MFMA covers); the MTP drafter (no fused quant)
+    # mixes ATOM_QWEN4_EXP_HC_MFMA covers and, on gfx950, the mixes of 160+
+    # tokens ATOM_QWEN4_EXP_HC_UP_GLUON covers); the MTP drafter (no fused quant)
     # follows this value alone. 0 disables.
     "ATOM_QWEN4_EXP_SP_MIN_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_QWEN4_EXP_SP_MIN_TOKENS", 1024

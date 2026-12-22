@@ -51,7 +51,8 @@ HC_ROWS_MAX = 2
 # Up to this many tokens `mix_fused_quant` emits the FP8 activation from the
 # gated-mean kernel itself (see `hc_gated_mean_quant`); above it the consumer
 # GEMM quantizes the BF16 output on its own, and so it does for the MFMA mixes
-# (up to `HC_MFMA_ROWS_MAX` tokens in CUDA-graph forwards), which return no FP8
+# (up to `HC_MFMA_ROWS_MAX` tokens in CUDA-graph forwards) and the Gluon mixes
+# (from `HC_UP_GLUON_ROWS_MIN` tokens on gfx950), which return no FP8
 # activation.
 HC_QUANT_ROWS_MAX = 1024
 # Mixes of HC_ROWS_MAX + 1 .. this many tokens in CUDA-graph forwards take the
@@ -63,9 +64,11 @@ HC_MFMA_ROWS_MAX = 36
 # one pipelined Gluon launch on gfx950 (`hc_gluon_gfx950.hc_mix_up`), so the
 # `[rows, hc * hidden]` up output never reaches memory, and returns no fused
 # FP8 activation (the consumer GEMM quantizes, as for the MFMA mixes). Below
-# it the two launches are as fast (MI355X, 4 x 2560, rank 320, GEMM + mean
-# vs Gluon in a CUDA graph: 128 rows 8.2 vs 8.2 us, 192 rows 9.0 vs 8.5,
-# 1024 rows 27.0 vs 19.3).
+# it the two launches are as fast, with or without the fused quant (MI355X,
+# 4 x 2560, rank 320, CUDA graph, GEMM + mean vs Gluon: 128 rows 8.1 vs 8.1
+# us, 256 rows 11.4 vs 8.6, 1024 rows 26.7 vs 19.1; GEMM + fused-quant mean
+# vs Gluon + per-token quant: 160 rows 10.7 vs 10.7, 256 rows 12.9 vs 11.2,
+# 1024 rows 32.4 vs 22.3).
 HC_UP_GLUON_ROWS_MIN = 160
 from atom.model_ops.triton_gemma_rmsnorm import gemma_rmsnorm_triton
 from atom.model_ops.utils import atom_parameter
@@ -83,10 +86,15 @@ def _mfma_target() -> bool:
 
 
 @functools.cache
-def _up_gluon_target() -> bool:
-    """Whether mixes of `HC_UP_GLUON_ROWS_MIN` tokens and more may take the
-    Gluon up + gated mean: the switch and the arch, read once."""
-    return envs.ATOM_QWEN4_EXP_HC_UP_GLUON and get_gfx_runtime() == "gfx950"
+def _up_gluon():
+    """`hc_gluon_gfx950` where mixes of `HC_UP_GLUON_ROWS_MIN` tokens and more
+    may take its up + gated mean (the switch and the arch), else None; read
+    and imported once."""
+    if not (envs.ATOM_QWEN4_EXP_HC_UP_GLUON and get_gfx_runtime() == "gfx950"):
+        return None
+    from atom.model_ops.qwen4_exp.ops import hc_gluon_gfx950
+
+    return hc_gluon_gfx950
 
 
 @functools.cache
@@ -403,16 +411,13 @@ class Qwen4ExpHyperConnection(nn.Module):
         d = tgemm.mm(normed, self.fused_w_cat, otype=normed.dtype)
         gate = scaled_silu(d[:, :rank], self.hc_count)
         raw = d[:, rank : rank + self.hc_count] if has_inject else None
-        if rows >= HC_UP_GLUON_ROWS_MIN and _up_gluon_target():
-            from atom.model_ops.qwen4_exp.ops.hc_gluon_gfx950 import (
-                hc_mix_up,
-                hc_mix_up_fits,
-            )
-
-            if hc_mix_up_fits(gate, w_up, normed, self.hc_count):
-                # No fused FP8 quant: the consumer GEMM quantizes the BF16 mix.
-                mixed = hc_mix_up(gate, w_up, normed, self.hc_count, out=mixed_out)
-                return mixed, None, (h, raw)
+        gluon = _up_gluon() if rows >= HC_UP_GLUON_ROWS_MIN else None
+        if gluon is not None and gluon.hc_mix_up_fits(
+            gate, w_up, normed, self.hc_count
+        ):
+            # No fused FP8 quant: the consumer GEMM quantizes the BF16 mix.
+            mixed = gluon.hc_mix_up(gate, w_up, normed, self.hc_count, out=mixed_out)
+            return mixed, None, (h, raw)
         up = tgemm.mm(gate, w_up, otype=gate.dtype)
         quantized = None
         if quant_dtype is None:
