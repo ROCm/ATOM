@@ -278,6 +278,16 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         if callable(callback):
             callback(report)
 
+    def load_lanes(self):
+        # None from an impl that does not count them (DSV4's).
+        callback = getattr(self._impl, "load_lanes", None)
+        return callback() if callable(callback) else None
+
+    def bind_parked_load_limit(self, limit: int) -> None:
+        callback = getattr(self._impl, "bind_parked_load_limit", None)
+        if callable(callback):
+            callback(limit)
+
     def prefetch_lookups(self, seqs) -> None:
         callback = getattr(self._impl, "prefetch_lookups", None)
         if callable(callback):

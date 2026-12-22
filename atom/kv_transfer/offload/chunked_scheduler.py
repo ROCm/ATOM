@@ -11,6 +11,7 @@ import time
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
+    LoadLanes,
     LoadOperationId,
     SaveCompletionId,
     SaveOperationId,
@@ -1157,7 +1158,55 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 max(0, int(hit) - int(self._tier_lookup_start(seq)))
                 for seq, hit in results.values()
             )
+        if self._parked_load_limit:
+            # The lanes held now and the bound the scheduler parks loads to.
+            statistics["load_lanes_in_flight"] = self._load_lane_holders()
+            statistics["load_lanes_limit"] = self._parked_load_limit
         return statistics
+
+    # -- load lanes (`Scheduler._parked_load_limit`) ----------------------
+    # The scheduler's bound on parked loads, once it binds one; 0: none.
+    _parked_load_limit = 0
+
+    def load_lanes(self) -> LoadLanes | None:
+        """The workers' load lanes, and the requests holding one.
+
+        Every PP stage's worker runs a load whole on one thread of its load
+        executor, `OFFLOAD_LOAD_WORKERS` wide (`_init_worker_common`): the
+        windows of one load follow each other, pipelined or not
+        (`ATOM_STORE_LOAD_PIPELINE` overlaps a load's gets and unpacks, not
+        two loads), so that many loads run at once per stage and the rest
+        wait in the executor's FIFO. Each load runs on every stage, which take
+        it with a batch in dispatch order.
+
+        A request holds a lane from its admission with a load
+        (`update_state_after_alloc`, so a park counts in its own pass) until
+        the load is terminal on every stage or cancelled: queued for dispatch,
+        waiting for its handoff prefill, or dispatched. None where nothing
+        loads (a save-only role).
+        """
+        if not self._do_load:
+            return None
+        return LoadLanes(
+            width=envs.OFFLOAD_LOAD_WORKERS,
+            depth=int(getattr(self._config, "pipeline_parallel_size", 1) or 1),
+            in_flight=self._load_lane_holders(),
+        )
+
+    def _load_lane_holders(self) -> int:
+        # `_pending_loads` holds the loads a build leaves parked on their lease
+        # renewal (`ATOM_STORE_ASYNC_RENEW` only), between its two halves.
+        return len(
+            set().union(
+                self._reqs_need_recv,
+                self.__dict__.get("_pending_loads", ()),
+                self._handoff_loads,
+                self._active_load_operations,
+            )
+        )
+
+    def bind_parked_load_limit(self, limit: int) -> None:
+        self._parked_load_limit = int(limit)
 
     def should_defer_free(self, seq) -> bool:
         if self._has_active_load(seq):

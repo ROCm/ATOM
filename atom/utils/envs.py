@@ -2257,6 +2257,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_SHORT_LANE": lambda: _finite_float_env(
         "ATOM_PREFILL_SHORT_LANE", 0.0, allow_zero=True
     ),
+    # Diagnostic. Bound on the requests a P/D producer admits with an offload
+    # tier load not yet terminal (`Scheduler._parked_load_limit`): 0 derives it
+    # from the tier's load lanes (2 x load threads x PP stages); N > 0 bounds at
+    # N on any engine whose tier counts its lanes; -1 bounds by seats alone.
+    "ATOM_MAX_PARKED_LOADS": lambda: (
+        _optional_int_env("ATOM_MAX_PARKED_LOADS", min_value=-1) or 0
+    ),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.

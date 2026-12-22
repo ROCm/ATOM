@@ -301,6 +301,10 @@ class Sequence:
     # to, set on the front end's copy after its add frame is pickled. A class
     # default, so an unset rank adds nothing to the pickled state.
     pd_routed_dp_rank: int | None = None
+    # When admission first set the request aside for a load lane, every lane
+    # being held (`Scheduler._parked_load_limit`); None once it parks or
+    # prefills, and before. A class default, like the rank above.
+    lane_wait_since: float | None = None
 
     def __init__(
         self,

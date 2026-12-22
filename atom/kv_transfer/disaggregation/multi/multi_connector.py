@@ -465,6 +465,17 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         tier = self._prefetch_tier()
         return 0 if tier is None else int(tier.held_tier_hit(seq))
 
+    def load_lanes(self):
+        """The offload sub's load lanes; None without one. A P/D producer leg
+        loads nothing, and no P/D consumer sits beside an offload tier."""
+        lanes = getattr(self._prefetch_tier(), "load_lanes", None)
+        return lanes() if callable(lanes) else None
+
+    def bind_parked_load_limit(self, limit: int) -> None:
+        bind = getattr(self._prefetch_tier(), "bind_parked_load_limit", None)
+        if callable(bind):
+            bind(limit)
+
     def make_block_pool(
         self, config: Any, num_blocks: int, **kwargs: Any
     ) -> KVBlockPool | None:

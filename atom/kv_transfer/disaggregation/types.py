@@ -15,7 +15,7 @@ import math
 from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
 
@@ -119,6 +119,22 @@ class LoadOperationId:
 
 
 LoadCompletionId = ReqId | LoadOperationId
+
+
+class LoadLanes(NamedTuple):
+    """An offload tier's load lanes, as its scheduler-side connector sees them
+    (`KVConnectorSchedulerBase.load_lanes`).
+
+    ``width`` loads run at once on each PP stage's worker (its load threads; the
+    rest queue in its executor's FIFO), and every load runs on each of the
+    ``depth`` stages in turn. ``in_flight`` counts the requests holding a lane
+    now: admitted with a load and not yet terminal on every stage, whether the
+    load is queued for dispatch, waits for its handoff prefill, or runs.
+    """
+
+    width: int
+    depth: int
+    in_flight: int
 
 
 def raw_req_id(completion: Any) -> ReqId:
