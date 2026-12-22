@@ -284,6 +284,17 @@ def test_route_hint_is_the_dp_group_max_rows(runtime, context, rows, hint):
     assert _events(runtime, "hint") == [hint]
 
 
+def test_a_plugin_bridge_hints_the_capacity(runtime, monkeypatch):
+    # A plugin bridge's running_tokens may count requests, not rows
+    # (running_tokens_from_bs on a prefill): 4 prompts of 1000 rows each would
+    # hint 4, below this rank's rows, which AITER refuses.
+    monkeypatch.setattr(mega, "is_plugin_mode", lambda: True)
+    runtime.run(_context(4, is_prefill=True), rows=SMALL_ROWS + 1)
+    runtime.run(_context(64), rows=64)
+
+    assert _events(runtime, "hint") == [LARGE_CAPACITY, LARGE_CAPACITY]
+
+
 def test_a_tbo_micro_batch_runs_alone_and_keeps_a_copy(runtime):
     runtime.tbo = True
     runtime.ubatch = 1

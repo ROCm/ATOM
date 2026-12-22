@@ -53,6 +53,8 @@ from typing import NamedTuple
 
 import torch
 
+from atom.plugin import is_plugin_mode
+
 logger = logging.getLogger("atom")
 
 _MEGA_CACHE: dict = {}
@@ -441,8 +443,10 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     capture compiles the kernels and allocates the workspaces the capture
     launches.
 
-    ``mtpr`` where no row count is known (no context) or every rank's is 0:
-    the capacity bounds every rank's rows.
+    ``mtpr`` where no row count is known (no context, or a plugin bridge,
+    whose ``running_tokens`` may count requests rather than rows:
+    ``running_tokens_from_bs`` on a prefill) or every rank's is 0: the
+    capacity bounds every rank's rows.
 
     ``pcp_merge``: every PCP rank runs the experts over the same rows, which a
     split pass gathers from the PCP shards of the step's rows padded to a PCP
@@ -450,12 +454,13 @@ def _max_tokens_hint(fc, *, mtpr: int, pcp_merge: bool) -> int:
     step's rows already, so every rank hints it whatever its own pass.
     """
     context = fc.context
+    if context is None or is_plugin_mode():
+        return mtpr
     rows = 0
-    if context is not None:
-        if context.running_tokens_are_unified:
-            rows = int(context.running_tokens)
-        elif context.running_tokens_across_dp:
-            rows = max(int(r) for r in context.running_tokens_across_dp)
+    if context.running_tokens_are_unified:
+        rows = int(context.running_tokens)
+    elif context.running_tokens_across_dp:
+        rows = max(int(r) for r in context.running_tokens_across_dp)
     if rows <= 0:
         return mtpr
     return _pcp_merged_rows(rows, pcp_merge)
