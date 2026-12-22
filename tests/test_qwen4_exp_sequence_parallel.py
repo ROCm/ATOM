@@ -463,9 +463,10 @@ def test_model_forward_matches_unsharded(
     ],
 )
 def test_sp_gates(ranks, monkeypatch, env, tokens, target_shards, drafter_shards):
-    """The target model shards only above HC_QUANT_ROWS_MAX (its attention HC
-    fuses the FP8 quant up to there); the drafter's unfused HC never
-    quantizes, so it follows the env threshold alone."""
+    """The target model shards only above HC_QUANT_ROWS_MAX (up to there its
+    attention HC may fuse the FP8 quant, see `_sequence_parallel`); the
+    drafter's unfused HC never quantizes, so it follows the env threshold
+    alone."""
     monkeypatch.setenv("ATOM_QWEN4_EXP_SP_MIN_TOKENS", env)
     assert qwen4_exp.HC_QUANT_ROWS_MAX == 1024
     target = SimpleNamespace(sp_start_layer=2, end_layer=48, sp_sdma=None)
