@@ -179,7 +179,8 @@ class HeldTokens:
         self.tokens = array("i")
         self._prefix: tuple[int, ...] = ()
         self._seeds = seeds
-        self._lock = threading.Lock()
+        # Only `prefix` and `drop_seeds` take it, both on the switch's path.
+        self._lock = threading.Lock() if KEY_TUPLE_REUSE else None
 
     def has_prefix(self) -> bool:
         return bool(self._prefix)
@@ -257,9 +258,8 @@ def key_tokens(token_ids: Any) -> tuple[int, ...] | list[int]:
     either way (a tuple and a list of the same ints are one msgpack array).
     Without `OFFLOAD_MP_KEY_TUPLE_REUSE` always the list, so no copy keeps a
     tuple (`HeldTokens` then holds no prefix and seeds nothing)."""
-    as_tuple = getattr(token_ids, "as_tuple", None)
-    if KEY_TUPLE_REUSE and callable(as_tuple):
-        return as_tuple()
+    if KEY_TUPLE_REUSE and isinstance(token_ids, TokenPrefix):
+        return token_ids.as_tuple()
     return token_list(token_ids)
 
 

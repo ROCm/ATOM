@@ -45,6 +45,20 @@ def test_off_by_default_a_key_is_the_list_and_no_tuple_is_kept(monkeypatch):
     assert worker._recent == []
 
 
+def test_off_a_key_skips_the_tuple_probe_and_a_copy_takes_no_lock(monkeypatch):
+    """Unset, the switch costs nothing per transfer or per new copy: no
+    `as_tuple` probe in `key_tokens`, no lock in a new `HeldTokens`."""
+    monkeypatch.setattr(token_shipping, "KEY_TUPLE_REUSE", False)
+
+    class Probed(list):
+        @property
+        def as_tuple(self):
+            raise AssertionError("probed with the switch off")
+
+    assert key_tokens(Probed([1, 2])) == [1, 2]
+    assert HeldTokens()._lock is None
+
+
 def _ship(shipper, workers, seq, ends):
     """Ship `seq` to each worker at every end; yield the resolved requests."""
     for end in ends:
