@@ -27,6 +27,7 @@ def _write(root: Path, files: dict, config: dict) -> None:
     root.mkdir()
     weight_map = {}
     for file, tensors in files.items():
+        (root / file).parent.mkdir(parents=True, exist_ok=True)
         save_file(tensors, str(root / file), metadata={"format": "pt"})
         weight_map.update(dict.fromkeys(tensors, file))
     metadata = {"total_size": 1, "note": "kept"}
@@ -187,6 +188,7 @@ def test_merge_refuses_mismatched_shards(checkpoints):
     (src / tool.INDEX).write_text(json.dumps(index))
     with pytest.raises(ValueError, match="name their n-gram shards differently"):
         tool.merge(str(base), str(src), str(out))
+    assert not out.exists()
 
 
 def test_merge_refuses_non_fp8_rows(checkpoints, tmp_path):
@@ -204,6 +206,7 @@ def test_merge_refuses_non_fp8_rows(checkpoints, tmp_path):
     )
     with pytest.raises(ValueError, match="expected float8_e4m3fn rows"):
         tool.merge(str(base), str(bad), str(out))
+    assert not out.exists()
 
 
 @pytest.mark.parametrize(
@@ -227,6 +230,7 @@ def test_merge_refuses_a_scale_that_is_not_per_tensor(
     _write(bad, {"z.safetensors": tensors}, {})
     with pytest.raises(ValueError, match=match):
         tool.merge(str(base), str(bad), str(out))
+    assert not out.exists()
 
 
 def test_merge_refuses_a_base_without_the_table(checkpoints, tmp_path):
@@ -235,3 +239,138 @@ def test_merge_refuses_a_base_without_the_table(checkpoints, tmp_path):
     _write(plain, {"a.safetensors": other}, {})
     with pytest.raises(ValueError, match="no PLE n-gram shards"):
         tool.merge(str(plain), str(src), str(out))
+
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("out_exists", [False, True])
+def test_a_refused_merge_writes_nothing_and_a_retry_succeeds(
+    checkpoints, tmp_path, out_exists
+):
+    """The FP8 source is checked (from its headers) before `out` is touched,
+    so the retry with a fixed source runs into a new or empty `out`."""
+    base, src, out, _, fp8 = checkpoints
+    if out_exists:
+        out.mkdir()
+    bad = tmp_path / "bad"
+    _write(
+        bad,
+        {
+            "z.safetensors": {
+                **dict(zip(SHARDS[:2], fp8)),
+                SHARDS[2]: torch.zeros(4, 8, dtype=torch.bfloat16),
+                SCALE: torch.ones(1),
+            }
+        },
+        {},
+    )
+    with pytest.raises(ValueError, match="expected float8_e4m3fn rows"):
+        tool.merge(str(base), str(bad), str(out))
+    assert out.exists() == out_exists and not (out_exists and os.listdir(out))
+    tool.merge(str(base), str(src), str(out))
+    assert set(_load(out)) >= set(SHARDS)
+
+
+def test_a_source_missing_an_indexed_tensor_is_refused_before_writing(
+    checkpoints, tmp_path
+):
+    base, _, out, _, fp8 = checkpoints
+    bad = tmp_path / "bad"
+    _write(bad, {"z.safetensors": {**dict(zip(SHARDS, fp8)), SCALE: torch.ones(1)}}, {})
+    index = json.loads((bad / tool.INDEX).read_text())
+    index["weight_map"][SCALE] = "w.safetensors"
+    save_file({"other": torch.ones(1)}, str(bad / "w.safetensors"))
+    (bad / tool.INDEX).write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="lacks"):
+        tool.merge(str(base), str(bad), str(out))
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("out_exists", [False, True])
+def test_a_merge_failing_while_writing_removes_what_it_wrote(
+    checkpoints, monkeypatch, out_exists
+):
+    base, src, out, _, _ = checkpoints
+    if out_exists:
+        out.mkdir()
+    import safetensors.torch
+
+    real = safetensors.torch.save_file
+    calls = []
+
+    def disk_full(tensors, path, metadata=None):
+        calls.append(path)
+        if len(calls) == 2:
+            raise OSError("No space left on device")
+        real(tensors, path, metadata=metadata)
+
+    monkeypatch.setattr(safetensors.torch, "save_file", disk_full)
+    with pytest.raises(OSError, match="No space left"):
+        tool.merge(str(base), str(src), str(out))
+    assert out.exists() == out_exists and not (out_exists and os.listdir(out))
+    monkeypatch.setattr(safetensors.torch, "save_file", real)
+    tool.merge(str(base), str(src), str(out))
+    assert set(_load(out)) >= set(SHARDS)
+
+
+def test_merge_keeps_subdirectory_paths(checkpoints, tmp_path):
+    """Index entries and extra files under subdirectories keep their
+    relative paths in the output."""
+    _, _, out, other, fp8 = checkpoints
+    base = tmp_path / "nested"
+    _write(
+        base,
+        {
+            "w/a.safetensors": {
+                "model.language_model.layers.1.mlp.weight": other[
+                    "model.language_model.layers.1.mlp.weight"
+                ],
+                SHARDS[0]: torch.zeros(4, 8, dtype=torch.bfloat16),
+            },
+            "w/b.safetensors": {
+                n: torch.zeros(4, 8, dtype=torch.bfloat16) for n in SHARDS[1:]
+            },
+            "mtp/c.safetensors": {"mtp.fc.weight": other["mtp.fc.weight"]},
+        },
+        {"model_type": "qwen4_exp"},
+    )
+    (base / "processor").mkdir()
+    (base / "processor" / "config.json").write_text('{"p": 1}')
+    (base / ".cache").mkdir()
+    (base / ".cache" / "lock").write_text("")
+    src = tmp_path / "nested_src"
+    _write(
+        src,
+        {"fp8/y.safetensors": {**dict(zip(SHARDS, fp8)), SCALE: torch.ones(1)}},
+        {},
+    )
+    tool.merge(str(base), str(src), str(out))
+    tensors = _load(out)
+    assert set(tensors) == set(SHARDS) | {SCALE} | set(other)
+    weight_map = json.loads((out / tool.INDEX).read_text())["weight_map"]
+    assert weight_map["mtp.fc.weight"] == "mtp/c.safetensors"
+    assert weight_map["model.language_model.layers.1.mlp.weight"] == (
+        "w/a-nople.safetensors"
+    )
+    assert os.path.samefile(out / "mtp/c.safetensors", base / "mtp/c.safetensors")
+    assert (out / "processor" / "config.json").read_text() == '{"p": 1}'
+    assert not (out / ".cache").exists()
+
+
+def test_merge_into_a_subdirectory_of_the_base_does_not_copy_itself(checkpoints):
+    base, src, _, _, _ = checkpoints
+    out = base / "merged"
+    tool.merge(str(base), str(src), str(out))
+    assert not (out / "merged").exists()
+    assert (out / "tokenizer.json").exists()
+
+
+@pytest.mark.parametrize("entry", ["../outside.safetensors", "/abs.safetensors"])
+def test_merge_refuses_an_index_entry_outside_the_checkpoint(checkpoints, entry):
+    base, src, out, _, _ = checkpoints
+    index = json.loads((base / tool.INDEX).read_text())
+    index["weight_map"]["mtp.fc.weight"] = entry
+    (base / tool.INDEX).write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="outside the checkpoint"):
+        tool.merge(str(base), str(src), str(out))
+    assert not out.exists()

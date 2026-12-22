@@ -26,13 +26,17 @@ except for the n-gram table, which comes from ``--fp8-source``:
         --out Qwen3.8-Flash-Next-Quark-MXFP4-PLEFP8mix
 
 Both checkpoints must have the same n-gram shard names, and ``--out`` must be
-new or empty. Needs ``torch`` and
-``safetensors``; reads each FP8 shard once and writes ~48 GiB.
+new or empty. Files in subdirectories keep their relative paths. Everything is
+checked (index entries, files, tensor names, the FP8 rows' dtype and the
+scale's shape, read from the headers) before ``--out`` is created; if writing
+fails anyway, what was written is removed, so a retry starts clean. Needs
+``torch`` and ``safetensors``; reads each FP8 shard once and writes ~48 GiB.
 """
 
 import argparse
 import collections
 import json
+import math
 import os
 import shutil
 import sys
@@ -42,12 +46,34 @@ SHARDS_PER_FILE = 16
 INDEX = "model.safetensors.index.json"
 
 
+def _relative(root: str, file: str) -> str:
+    """Index entry `file` as a normalized path inside `root`."""
+    norm = os.path.normpath(file)
+    if os.path.isabs(norm) or norm == os.pardir or norm.startswith(os.pardir + os.sep):
+        raise ValueError(f"{root}: index entry {file!r} is outside the checkpoint")
+    return norm
+
+
+def _clear(out: str, created: bool) -> None:
+    """Remove what a failed merge wrote to `out` (new or empty before)."""
+    if created:
+        shutil.rmtree(out, ignore_errors=True)
+        return
+    for entry in os.listdir(out):
+        path = os.path.join(out, entry)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            os.unlink(path)
+
+
 def _read_json(path: str) -> dict:
     with open(path) as f:
         return json.load(f)
 
 
 def _link(src: str, dst: str) -> None:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
     try:
         os.link(src, dst)
     except OSError:
@@ -64,16 +90,17 @@ def _part(i: int) -> str:
 
 def merge(base: str, fp8_source: str, out: str) -> dict:
     """Build `out`; returns its weight map."""
-    import torch
     from safetensors import safe_open
-    from safetensors.torch import save_file
 
     if os.path.exists(out) and os.listdir(out):
         # a stale file of the same name would be kept under the new index
         raise ValueError(f"{out}: the output directory must be new or empty")
     base_index = _read_json(os.path.join(base, INDEX))
-    base_map = base_index["weight_map"]
-    src_map = _read_json(os.path.join(fp8_source, INDEX))["weight_map"]
+    base_map = {n: _relative(base, f) for n, f in base_index["weight_map"].items()}
+    src_map = {
+        n: _relative(fp8_source, f)
+        for n, f in _read_json(os.path.join(fp8_source, INDEX))["weight_map"].items()
+    }
 
     base_shards = {k for k in base_map if NGRAM in k and "weight_scale" not in k}
     src_shards = {k for k in src_map if NGRAM in k and "weight_scale" not in k}
@@ -103,87 +130,118 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
     ]
     parts = -(-(len(src_shards) + 1) // SHARDS_PER_FILE)
     new_files = [_nople(file) for file in mixed] + [_part(i) for i in range(parts)]
-    clash = sorted(
-        {os.path.normpath(file) for file in new_files}
-        & {os.path.normpath(file) for file in by_file}
-    )
+    clash = sorted(set(new_files) & set(by_file))
     if clash:
         # a linked base file would be overwritten through its hard link
         raise ValueError(f"{base}: holds files named like the tool's output {clash}")
 
-    os.makedirs(out, exist_ok=True)
-    out_map = {}
-    for file, names in sorted(by_file.items()):
-        rest = [n for n in names if n not in base_shards]
-        if len(rest) == len(names):
-            _link(os.path.join(base, file), os.path.join(out, file))
-            out_map.update(dict.fromkeys(names, file))
-        elif rest:
-            name = _nople(file)
-            with safe_open(os.path.join(base, file), "pt") as f:
-                metadata = f.metadata() or {"format": "pt"}
-                tensors = {n: f.get_tensor(n) for n in rest}
-            save_file(tensors, os.path.join(out, name), metadata=metadata)
-            out_map.update(dict.fromkeys(rest, name))
-
+    # Everything below the headers is checked before `out` is created, so a
+    # refusal leaves nothing behind.
+    for file, names in by_file.items():
+        with safe_open(os.path.join(base, file), "pt") as f:
+            missing = set(names) - set(f.keys())
+        if missing:
+            raise ValueError(f"{base}/{file}: lacks {sorted(missing)[:4]}")
     handles = {}
-    group: dict = {}
-    part = 0
-
-    def flush():
-        nonlocal group, part
-        if group:
-            name = _part(part)
-            save_file(group, os.path.join(out, name), metadata={"format": "pt"})
-            out_map.update(dict.fromkeys(group, name))
-            group, part = {}, part + 1
-
+    keys = {}
     for name in sorted(src_shards) + src_scales:
         file = src_map[name]
         if file not in handles:
             handles[file] = safe_open(os.path.join(fp8_source, file), "pt")
-        tensor = handles[file].get_tensor(name)
-        if name in src_shards and tensor.dtype != torch.float8_e4m3fn:
-            raise ValueError(f"{name}: expected float8_e4m3fn rows, got {tensor.dtype}")
-        if name not in src_shards and tensor.numel() != 1:
-            raise ValueError(
-                f"{name}: expected a per-tensor scale, got {tuple(tensor.shape)}"
-            )
-        group[name] = tensor
-        if len(group) >= SHARDS_PER_FILE:
-            flush()
-    flush()
+            keys[file] = set(handles[file].keys())
+        if name not in keys[file]:
+            raise ValueError(f"{fp8_source}/{file}: lacks {name}")
+        header = handles[file].get_slice(name)
+        dtype, shape = header.get_dtype(), header.get_shape()
+        if name in src_shards and dtype != "F8_E4M3":
+            raise ValueError(f"{name}: expected float8_e4m3fn rows, got {dtype}")
+        if name not in src_shards and math.prod(shape) != 1:
+            raise ValueError(f"{name}: expected a per-tensor scale, got {tuple(shape)}")
 
-    with open(os.path.join(out, INDEX), "w") as f:
-        json.dump(
-            {
-                # the base's total_size no longer holds
-                "metadata": {
-                    k: v
-                    for k, v in base_index.get("metadata", {}).items()
-                    if k != "total_size"
+    def write() -> dict:
+        from safetensors.torch import save_file
+
+        def save(tensors, file, metadata):
+            os.makedirs(os.path.dirname(os.path.join(out, file)), exist_ok=True)
+            save_file(tensors, os.path.join(out, file), metadata=metadata)
+
+        out_map = {}
+        for file, names in sorted(by_file.items()):
+            rest = [n for n in names if n not in base_shards]
+            if len(rest) == len(names):
+                _link(os.path.join(base, file), os.path.join(out, file))
+                out_map.update(dict.fromkeys(names, file))
+            elif rest:
+                name = _nople(file)
+                with safe_open(os.path.join(base, file), "pt") as f:
+                    metadata = f.metadata() or {"format": "pt"}
+                    tensors = {n: f.get_tensor(n) for n in rest}
+                save(tensors, name, metadata)
+                out_map.update(dict.fromkeys(rest, name))
+
+        group: dict = {}
+        part = 0
+
+        def flush():
+            nonlocal group, part
+            if group:
+                name = _part(part)
+                save(group, name, {"format": "pt"})
+                out_map.update(dict.fromkeys(group, name))
+                group, part = {}, part + 1
+
+        for name in sorted(src_shards) + src_scales:
+            group[name] = handles[src_map[name]].get_tensor(name)
+            if len(group) >= SHARDS_PER_FILE:
+                flush()
+        flush()
+
+        with open(os.path.join(out, INDEX), "w") as f:
+            json.dump(
+                {
+                    # the base's total_size no longer holds
+                    "metadata": {
+                        k: v
+                        for k, v in base_index.get("metadata", {}).items()
+                        if k != "total_size"
+                    },
+                    "weight_map": out_map,
                 },
-                "weight_map": out_map,
-            },
-            f,
-            indent=1,
-        )
-    config = _read_json(os.path.join(base, "config.json"))
-    config["ple_embedding_dtype"] = "float8_e4m3fn"
-    if isinstance(config.get("text_config"), dict):
-        config["text_config"]["ple_embedding_dtype"] = "float8_e4m3fn"
-    with open(os.path.join(out, "config.json"), "w") as f:
-        json.dump(config, f, indent=2)
-    # tokenizer, generation config, chat template, ...
-    for file in os.listdir(base):
-        path = os.path.join(base, file)
-        if (
-            os.path.isfile(path)
-            and not file.endswith(".safetensors")
-            and file not in ("config.json", INDEX)
-        ):
-            _link(path, os.path.join(out, file))
-    return out_map
+                f,
+                indent=1,
+            )
+        config = _read_json(os.path.join(base, "config.json"))
+        config["ple_embedding_dtype"] = "float8_e4m3fn"
+        if isinstance(config.get("text_config"), dict):
+            config["text_config"]["ple_embedding_dtype"] = "float8_e4m3fn"
+        with open(os.path.join(out, "config.json"), "w") as f:
+            json.dump(config, f, indent=2)
+        # tokenizer, generation config, chat template, ..., subdirectories too
+        # (not hidden ones such as a download cache, nor `out` itself)
+        for root, dirs, files in os.walk(base):
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and not os.path.samefile(os.path.join(root, d), out)
+            )
+            for file in files:
+                rel = os.path.relpath(os.path.join(root, file), base)
+                if not file.endswith(".safetensors") and rel not in (
+                    "config.json",
+                    INDEX,
+                ):
+                    _link(os.path.join(root, file), os.path.join(out, rel))
+        return out_map
+
+    created = not os.path.exists(out)
+    os.makedirs(out, exist_ok=True)
+    try:
+        return write()
+    except BaseException:
+        # a retry needs `out` new or empty again
+        _clear(out, created)
+        raise
 
 
 def main(argv=None) -> int:
