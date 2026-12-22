@@ -37,6 +37,7 @@ from atom.model_ops.spec_sampling.sparse_q_store import (
     num_q_candidates_for,
 )
 from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
+from atom.model_ops.spec_sampling.verify.race_verify import SLOTS as RACE_VERIFY_SLOTS
 from atom.model_ops.spec_sampling.verify.race_verify import (
     RaceVerifyWork,
     race_verify_fixup,
@@ -309,16 +310,22 @@ class DSparkLossless:
 
     @staticmethod
     def race_unsupported_reason(
-        shard, confidence_schedule: bool, arch: str | None
+        shard, confidence_schedule: bool, arch: str | None, num_spec_steps: int
     ) -> str | None:
         """Why the race draft cannot arm here (None: it can). Its verify
         reads the gathered ``[N, 1, V]`` logits of a TP head the draft keeps
-        sharded, and every request verifying all its drafts; and it runs on
+        sharded, every request verifying all its drafts, at most
+        ``RACE_VERIFY_SLOTS`` slots (drafts + bonus) a request; and it runs on
         the GPUs it was validated on (`RACE_ARCHS`, ``arch`` this one)."""
         if shard is None:
             return "a draft that does not keep its LM head TP-sharded"
         if confidence_schedule:
             return "the DSpark confidence scheduler"
+        if num_spec_steps + 1 > RACE_VERIFY_SLOTS:
+            return (
+                f"{num_spec_steps} drafts a request: its verify takes at most "
+                f"{RACE_VERIFY_SLOTS - 1}"
+            )
         if arch not in RACE_ARCHS:
             return (
                 f"this GPU ({arch}): it is validated on "
@@ -418,7 +425,10 @@ class DSparkLossless:
             # ``[N, 1, V]``), every request verifying all its drafts (no
             # confidence schedule: q buckets and ragged verifies shorten them).
             unsupported = self.race_unsupported_reason(
-                shard, drafter.uses_confidence_schedule, get_gfx_runtime()
+                shard,
+                drafter.uses_confidence_schedule,
+                get_gfx_runtime(),
+                drafter.draft_tokens_per_seq,
             )
             if unsupported is not None:
                 # Not an operator error: the default draft for this layout.

@@ -57,6 +57,9 @@ def _z(counts, expected):
     """z of the chi-square of integer ``counts`` against ``expected`` counts;
     inf where a count falls where nothing is expected."""
     counts, expected = counts.double(), expected.double()
+    # an id drawn where it has no mass fails outright, before any pooling
+    if float(counts[expected <= 0].sum()) > 0:
+        return float("inf")
     small = expected < 5
     obs = torch.cat((counts[~small], counts[small].sum().view(1)))
     exp = torch.cat((expected[~small], expected[small].sum().view(1)))
