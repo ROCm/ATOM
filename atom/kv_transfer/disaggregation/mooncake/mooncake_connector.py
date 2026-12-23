@@ -2248,7 +2248,11 @@ class MooncakeConnector(KVConnectorBase):
         """Record when this prefill batch's KV writes become visible to staging."""
         if (
             not self.is_producer
-            or (self._index_staging_pool_size == 0 and self._kv_staging is None)
+            or (
+                self._index_staging_pool_size == 0
+                and self._kv_staging is None
+                and not (self._has_slot_regions and envs.ATOM_PD_SLOT_WRITE_READY)
+            )
             or not req_ids
         ):
             return
@@ -3598,6 +3602,11 @@ class MooncakeConnector(KVConnectorBase):
                     [],
                     prefill_data,
                     req_id,
+                    kv_cache_ready_event=(
+                        self._get_kv_cache_ready_event(state.req_id)
+                        if envs.ATOM_PD_SLOT_WRITE_READY
+                        else None
+                    ),
                     engine=engine,
                 ):
                     raise RuntimeError("final state RDMA write failed")
@@ -4800,6 +4809,9 @@ class MooncakeConnector(KVConnectorBase):
                 dst_slot,
             )
             return True
+        if kv_cache_ready_event is not None and envs.ATOM_PD_SLOT_WRITE_READY:
+            # The pages went ahead; the slot is read once its last write landed.
+            kv_cache_ready_event.synchronize()
 
         slot_src: list[int] = []
         slot_dst: list[int] = []

@@ -3306,6 +3306,71 @@ def test_mooncake_records_one_ready_event_for_a_prefill_batch(monkeypatch):
     assert connector._kv_cache_ready_events == {11: ready_event, 12: ready_event}
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_stage_with_slot_regions_records_its_ready_event_without_staging(
+    monkeypatch, enabled
+):
+    """Under ATOM_PD_SLOT_WRITE_READY its slot write waits on that event, so it
+    is recorded with no staging too; off, nothing would wait on one."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.setenv("ATOM_PD_SLOT_WRITE_READY", str(int(enabled)))
+    connector, _ = _ready_event_producer(mc, monkeypatch)
+    connector._index_staging_pool_size = 0
+    connector._kv_staging = None
+    connector._has_slot_regions = False
+    connector.record_kv_cache_ready([11])
+    assert connector._kv_cache_ready_events == {}
+    connector._has_slot_regions = True
+    connector.record_kv_cache_ready([12])
+    assert list(connector._kv_cache_ready_events) == ([12] if enabled else [])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_slot_write_waits_for_its_ready_event_while_its_pages_go_ahead(
+    monkeypatch, enabled
+):
+    """Under ATOM_PD_SLOT_WRITE_READY a step's late write of the slot lands
+    before the slot is read; the pages do not wait for it."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.setenv("ATOM_PD_SLOT_WRITE_READY", str(int(enabled)))
+    nic = _ByteNic()
+    labels, done = [], []
+    connector = _pp_stage_connector(mc, nic)
+    connector._rdma_write = lambda *a, **kw: labels.append(a[5]) or nic.write(*a, **kw)
+    landed = threading.Event()
+
+    def send():
+        done.append(
+            mc.MooncakeConnector._execute_block_slot_transfer(
+                connector,
+                _dcp_tp_request(),
+                "consumer:1234",
+                [0, 1, 2, 3],
+                [1, 2],
+                {"slot_index": 5},
+                "req-1",
+                kv_cache_ready_event=SimpleNamespace(synchronize=landed.wait),
+            )
+        )
+
+    sender = threading.Thread(target=send, daemon=True)
+    sender.start()
+    if enabled:
+        deadline = time.monotonic() + 5
+        while not labels:
+            assert time.monotonic() < deadline, "the pages were never written"
+            time.sleep(0.01)
+        time.sleep(0.1)
+        assert set(labels) == {"block"} and not done  # the slot waits
+        landed.set()
+    sender.join(5)
+    assert labels[-1] == "slot" and done == [True]
+
+
 def _ready_event_producer(mc, monkeypatch):
     connector = object.__new__(mc.MooncakeConnector)
     connector.is_producer = True

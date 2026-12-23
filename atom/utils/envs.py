@@ -300,6 +300,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds up the runner thread's next launch (a DP-wide decode stall).
     # 0 restores the device synchronize.
     "ATOM_PD_WRITE_EVENT_FENCE": lambda: _flag_env("ATOM_PD_WRITE_EVENT_FENCE", "1"),
+    # P/D prefill: a Mooncake stage with slot regions records each final
+    # prefill's ready event, staging or not, and a request's slot RDMA (after
+    # its pages) waits on it, so a step's late write of the slot lands first.
+    "ATOM_PD_SLOT_WRITE_READY": lambda: _flag_env("ATOM_PD_SLOT_WRITE_READY", "0"),
     # P/D decode side: serve /v1/pd/late_kv/chat/completions, the decode leg of
     # atomesh's concurrent dispatch (--atom-pd-concurrent). The router
     # streams the chat request first and P's kv_transfer_params as a second
