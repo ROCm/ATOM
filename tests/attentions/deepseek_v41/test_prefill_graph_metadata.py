@@ -45,6 +45,9 @@ def backend_imports():
         ("fp4", False, True, "delayer_off", True, 20),
         ("fp8", False, True, "enable_tbo", False, 0),
         ("fp8", False, True, "other_arch", False, 0),
+        # gfx1250 fuses the window producer but keeps the preparation eager.
+        ("fp8", False, True, "gfx1250", True, 0),
+        ("fp4", True, True, "gfx1250", True, 0),
         ("fp4", True, True, "other_arch", False, 0),
     ],
 )
@@ -109,6 +112,7 @@ def test_native_prefill_capture_policy(
         None,
         "a8w4_off",
         "other_arch",
+        "gfx1250",
         "mixed_prefill",
         "single_rank_mixed_prefill",
         "delayer_off",
@@ -129,7 +133,7 @@ def test_native_prefill_capture_policy(
     monkeypatch.setattr(
         backend,
         "_gfx_runtime",
-        lambda: "gfx942" if exclusion == "other_arch" else "gfx950",
+        lambda: {"other_arch": "gfx942", "gfx1250": "gfx1250"}.get(exclusion, "gfx950"),
     )
     monkeypatch.setattr(
         backend,

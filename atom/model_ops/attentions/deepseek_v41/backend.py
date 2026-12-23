@@ -256,11 +256,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         # With decoder bounded replay on, the layers before the last KV source
         # record their window preparation in the prefill token graph, on the
-        # fusion's eligibility; their MLA and the decoder tail stay as they are.
+        # fusion's eligibility and on gfx950 only, the one generation it was
+        # measured on; their MLA and the decoder tail stay as they are.
         config = model_runner.config
         self._bounded_producer_buckets = (
             prefill_token_graph_sizes(model_runner.warmup_max_tokens())
             if self._prefill_window_fusion
+            and _gfx_runtime() == "gfx950"
             and self._decoder_replays
             and not model_runner.enforce_eager
             and (
