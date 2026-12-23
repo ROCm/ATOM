@@ -561,9 +561,10 @@ def test_the_switch_on_where_it_cannot_run_warns(monkeypatch):
 
 def _impl(**kw):
     a = attention_mla.MLAAttention.__new__(attention_mla.MLAAttention)
+    if kw.pop("opt_in", True):
+        rp.opt_in(a)
     fields = {
         "layer_num": 4,
-        "dsa_row_parallel_opt_in": True,
         "dcp_world_size": 8,
         "qrep_enabled": True,
         "pbm_enabled": True,
@@ -589,7 +590,7 @@ def _sparse_impl(**kw):
 @pytest.mark.parametrize(
     "change",
     [
-        {"dsa_row_parallel_opt_in": False},
+        {"opt_in": False},
         {"dcp_world_size": 1},
         {"qrep_enabled": False},
         {"pbm_enabled": False},
@@ -611,13 +612,13 @@ def test_a_layer_that_cannot_run_it_says_why(change):
 def test_a_layer_opts_in_without_turning_on():
     a = attention_mla.MLAAttention.__new__(attention_mla.MLAAttention)
     a.layer_num = 4
-    assert rp.layer_blocker(_impl(dsa_row_parallel_opt_in=False)).endswith(
-        "did not opt in"
-    )
+    assert rp.layer_blocker(_impl(opt_in=False)).endswith("did not opt in")
     rp.opt_in(a)
-    assert a.dsa_row_parallel_opt_in is True and rp.is_on(a) is False
+    assert a in rp._opted_in and rp.is_on(a) is False
     rp.turn_on(a)
     assert rp.is_on(a) is True
+    # The state stays in the module: the shared MLAAttention carries none.
+    assert not {"dsa_row_parallel_opt_in", "dsa_row_parallel_on"} & vars(a).keys()
 
 
 def _drafter(layer, block):
@@ -632,17 +633,17 @@ def _drafter(layer, block):
         ({}, None, True),
         ({"qrep_enabled": False}, None, False),
         # A drafter that runs as a prefill forwards under the same metadata.
-        ({}, (False, {"dsa_row_parallel_opt_in": False}), False),
+        ({}, (False, {"opt_in": False}), False),
         ({}, (False, {}), True),
         # A block drafter (DSpark) plans its own block, as a decode.
-        ({}, (True, {"dsa_row_parallel_opt_in": False}), True),
+        ({}, (True, {"opt_in": False}), True),
     ],
 )
 def test_every_sparse_layer_must_be_ready(monkeypatch, target_change, drafter, ready):
     warned = []
     monkeypatch.setattr(aiter_mla.logger, "warning", lambda *a: warned.append(a))
     good, other = _sparse_impl(), _sparse_impl(**target_change)
-    dense = _impl(dsa_row_parallel_opt_in=False)
+    dense = _impl(opt_in=False)
     dense.is_sparse_mla = False
     b, _ = _resolvable(monkeypatch, layers=[good, dense, other])
     sparse = [good, other]
@@ -1147,7 +1148,7 @@ def _kimi_attention(monkeypatch, *, dsa_layer, fused_q_norm):
 
     with atom_without_aiter() as load:
         kimi = load("atom.models.kimi_k3.model")
-    attention = SimpleNamespace(impl=SimpleNamespace())
+    attention = SimpleNamespace(impl=type("Impl", (), {})())
     for name in (
         "FusedIndexerProjection",
         "MergedReplicatedLinear",
@@ -1204,4 +1205,4 @@ def test_kimi_opts_its_sparse_layers_in_when_q_is_unscaled(
     whose q is not quantized by the fused q-norm, without reading the
     switch."""
     impl = _kimi_attention(monkeypatch, dsa_layer=dsa_layer, fused_q_norm=fused_q_norm)
-    assert getattr(impl, "dsa_row_parallel_opt_in", False) is opted_in
+    assert (impl in rp._opted_in) is opted_in

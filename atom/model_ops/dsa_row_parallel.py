@@ -36,6 +36,7 @@ projection are the "q" transport's.
 """
 
 import logging
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -88,24 +89,28 @@ def builder_blocker(
     return dcp_sparse_prefill_kv_blocker(kv_cache_dtype, mla_page_size)
 
 
+# The layers that opted in and the ones the builder turned on. Kept here, not
+# on the layer, so the shared MLAAttention carries no state for this path.
+_opted_in = weakref.WeakSet()
+_turned_on = weakref.WeakSet()
+
+
 def opt_in(layer) -> None:
     """A model declares that ``layer`` (an `MLAAttention`) can run a
     row-parallel step: its q reaches the attention unscaled, so a rank
     projects its own rows. Reads no switch: the metadata builder decides
     whether the path runs (`turn_on`)."""
-    layer.dsa_row_parallel_opt_in = True
+    _opted_in.add(layer)
 
 
 def turn_on(layer) -> None:
     """The metadata builder's answer for ``layer``: row-parallel steps run.
     The memory profile's hold reads it (`is_on`)."""
-    layer.dsa_row_parallel_on = True
+    _turned_on.add(layer)
 
 
-# The layer state lives on the layer, set by the two functions above, so the
-# shared MLAAttention class carries no field for this path.
 def is_on(layer) -> bool:
-    return getattr(layer, "dsa_row_parallel_on", False)
+    return layer in _turned_on
 
 
 def layer_blocker(layer) -> str | None:
@@ -115,7 +120,7 @@ def layer_blocker(layer) -> str | None:
     plan, the BF16 head-major V projection -- over this rank's rows. Read
     after the weights load."""
     checks = (
-        (getattr(layer, "dsa_row_parallel_opt_in", False), "it did not opt in"),
+        (layer in _opted_in, "it did not opt in"),
         (layer.dcp_world_size > 1, "DCP is off"),
         (layer.qrep_enabled, "no query replication"),
         (
