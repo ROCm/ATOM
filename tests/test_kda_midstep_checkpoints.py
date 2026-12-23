@@ -669,9 +669,9 @@ def _off_main_layer(monkeypatch, k3_modules, route, ckpt):
     monkeypatch.setattr(
         k3_modules.initial,
         "gather_kda_initial_state",
-        lambda *a: pytest.fail("a paged step gathers no state"),
+        lambda *a: pytest.fail("an off-main step gathers no state"),
     )
-    layer._run_kda = lambda *a: pytest.fail("a paged step runs no head re-run")
+    layer._run_kda = lambda *a: pytest.fail("an off-main step runs no head re-run")
     return model, layer, pool, cu, fused
 
 
