@@ -30,14 +30,10 @@ def test_zero_byte_cuda_buffer_is_rebuilt_locally():
     assert client.e.shape == (0, 5) and client.e.is_cuda
 
 
-def test_compact_moves_weights_out_of_segments_with_gaps():
+def test_compact_moves_weights_out_of_segments_with_gaps(monkeypatch):
     from atom.model_loader.weight_cache import daemon
 
-    torch.cuda.empty_cache()
-    torch.empty(
-        100 << 20, dtype=torch.uint8, device="cuda"
-    )  # freed; its segment stays cached
-    kept = torch.arange(30 << 18, dtype=torch.float32, device="cuda")  # lands in it
+    kept = torch.arange(30 << 18, dtype=torch.float32, device="cuda")
     small = torch.ones(1000, device="cuda")
     views = {
         i: torch.empty(0, dtype=torch.uint8, device="cuda").set_(
@@ -46,7 +42,24 @@ def test_compact_moves_weights_out_of_segments_with_gaps():
         for i, t in enumerate((kept, small))
     }
     expected = {k: v.cpu() for k, v in views.items()}
-    pool = daemon._compact(views, "test")
+
+    # The allocator can reuse a different cached block, depending on the worker's
+    # preceding tests. Control the segment layout while exercising real GPU copies.
+    device = torch.cuda.current_device()
+    segments = [
+        {
+            "device": device,
+            "blocks": [
+                {"state": "active_allocated", "address": tensor.data_ptr()},
+                {"state": "inactive", "size": free_bytes},
+            ],
+        }
+        for tensor, free_bytes in ((kept, 70 << 20), (small, 1 << 20))
+    ]
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "memory_snapshot", lambda: segments)
+        pool = daemon._compact(views, "test")
+
     assert all(torch.equal(views[k].cpu(), expected[k]) for k in views)
     assert kept.untyped_storage().nbytes() == 0  # moved out of the 70 MiB gap
     assert small.untyped_storage().nbytes() > 0  # no gap worth moving it for
