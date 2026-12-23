@@ -5,8 +5,8 @@ import logging
 
 import torch
 
-from atom.process_env import expandable_segments
 from atom.model_ops.fused_moe.routed_experts_capturer import ROUTES_VIEW_ATTR
+from atom.process_env import expandable_segments
 from atom.utils.forward_context import set_kv_cache_data
 from atom.utils.graph_holders import release_registered_graphs
 
