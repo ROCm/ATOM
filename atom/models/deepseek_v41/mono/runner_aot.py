@@ -16,6 +16,7 @@ runner is created, as without it (``StepKernels``).
 """
 
 import logging
+from dataclasses import replace
 
 from atom.models.deepseek_v41.mono.sources import SOURCE_PATHS
 from atom.mono.runtime import aot_keys
@@ -48,16 +49,20 @@ KERNELS = aot_keys.step_kernels(
 )
 
 
-def graph_rows(config) -> list[int]:
+def graph_rows(config, block_rows: int = 0) -> list[int]:
     """The rows of the decode graphs: each batch size of the capture ladder
     (``Config.capture_sizes``: the declared list, else the default one) times
-    a request's rows (its draft tokens and one), and the declared list taken
-    as rows too (``indexer_dispatch.graph_widths``)."""
+    a request's rows. The DSpark draft's (``block_rows``): its block, a
+    graph's requests one each (``MonoDraftModel.block_backbone``). The
+    target's: its draft tokens and one, and the declared list taken as rows
+    too (``indexer_dispatch.graph_widths``)."""
+    sizes = getattr(config, "capture_sizes", None) or []
+    if block_rows:
+        return sorted({int(s) * block_rows for s in sizes})
     from atom.models.deepseek_v41.mono.indexer_dispatch import graph_widths
 
     spec = config.speculative_config
     per = 1 + ((spec.num_speculative_tokens or 0) if spec is not None else 0)
-    sizes = getattr(config, "capture_sizes", None) or []
     return sorted({int(s) * per for s in sizes} | set(graph_widths(config)))
 
 
@@ -72,8 +77,17 @@ def plan_widths(plan, sizes) -> list[int]:
 
 
 def preload_keys(plan, widths) -> list:
-    """``plan``'s keys at ``widths`` (its scratch placed), widest first."""
-    return aot_keys.step_keys(plan.with_scratch_placed().kernels, widths)
+    """``plan``'s keys at ``widths`` (its scratch placed), widest first.
+    Where the runner may bind the peer embedding (``_bind_embedding``: TP >
+    1, no DP attention; decided at its bind, after this), with it and
+    without: the draft's first K1 reads its rows (``embed_in``), the
+    target's keys do not (taken once)."""
+    placed = plan.with_scratch_placed()
+    peer = (True, False) if plan.tp > 1 and plan.dp == 1 else (placed.embed_peer,)
+    plans = [replace(placed, embed_peer=e) for e in peer]
+    return aot_keys.step_keys(
+        lambda s: [key for p in plans for key in p.kernels(s)], widths
+    )
 
 
 def preloader(plan, widths) -> AotPreloader:
@@ -90,7 +104,7 @@ def start(plan, config, what: str) -> AotPreloader | None:
     if plan is None or not envs.ATOM_MONO_AOT_PRELOAD:
         return None
     try:
-        widths = plan_widths(plan, graph_rows(config))
+        widths = plan_widths(plan, graph_rows(config, plan.block_rows))
         return preloader(plan, widths).start() if widths else None
     except Exception:
         logger.exception("%s: AOT preload not started; built at creation", what)

@@ -205,3 +205,54 @@ def test_the_v41_runner_cache_declares_every_variable_its_sources_read():
         files += [root] if root.is_file() else sorted(root.rglob("*.py"))
     files = [str(f) for f in files]
     assert aot_cache._undeclared_env(files, runner_aot.KERNELS.env) == []
+
+
+def test_the_draft_graphs_are_its_blocks(monkeypatch):
+    """The DSpark draft's graphs: a batch size's requests, a block of rows
+    each -- not the target's rows floored to blocks, which left out 5
+    requests' 25 rows."""
+    config = _config(list(range(1, 9)), 5)
+    blocks = [5, 10, 15, 20, 25, 30, 35, 40]
+    assert runner_aot.graph_rows(config, 5) == blocks
+    assert (
+        runner_aot.plan_widths(_plan(40, 5), runner_aot.graph_rows(config, 5)) == blocks
+    )
+    monkeypatch.setattr(runner_aot.envs, "ATOM_MONO_AOT_PRELOAD", True, raising=False)
+    seen = []
+
+    def fake(plan, widths):
+        seen.append(widths)
+        return types.SimpleNamespace(start=lambda: "started")
+
+    monkeypatch.setattr(runner_aot, "preloader", fake)
+    assert runner_aot.start(_plan(40, 5), _config([1, 5, 8, 16], 5), "t") == "started"
+    assert seen == [[5, 25, 40]]
+
+
+@dataclasses.dataclass(frozen=True)
+class PeerPlan:
+    """A plan whose first key reads the peer embedding (as the draft's K1)."""
+
+    tp: int
+    dp: int = 1
+    embed_peer: bool = False
+
+    def with_scratch_placed(self):
+        return self
+
+    def kernels(self, s):
+        return [("k1", s, self.embed_peer), ("k2", s)]
+
+
+def test_preload_keys_take_the_peer_embedding_either_way():
+    """The runner binds the peer embedding after the preload starts
+    (``_bind_embedding``): where it may (TP > 1, no DP attention), the keys
+    that read it both ways, the others once."""
+    assert runner_aot.preload_keys(PeerPlan(tp=8), [5, 10]) == [
+        ("k1", 10, True), ("k2", 10), ("k1", 10, False),
+        ("k1", 5, True), ("k2", 5), ("k1", 5, False),
+    ]  # fmt: skip
+    assert runner_aot.preload_keys(PeerPlan(tp=1), [5]) == [("k1", 5, False), ("k2", 5)]
+    assert runner_aot.preload_keys(PeerPlan(tp=8, dp=2), [5]) == [
+        ("k1", 5, False), ("k2", 5),
+    ]  # fmt: skip
