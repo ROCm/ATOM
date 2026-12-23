@@ -1025,6 +1025,10 @@ class EngineArgs:
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
                 "gains).\n"
+                '  - "hot_slots_middle": bool (default false), naive / '
+                "biased: order each GPU's experts by load, the hottest in the "
+                "middle, for MegaMoE's large-input kernel (from about 192 rows "
+                "a rank).\n"
                 '  - "include_draft_layers": bool (default false), also '
                 "place the drafter's MoE layers (DSpark / MTP) on their own "
                 "load, by the same schedule: a permutation of the draft's "
