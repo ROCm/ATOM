@@ -1624,14 +1624,8 @@ class ModelRunner:
             self.req_graph = None
             # 3. Release GPU tensors. `kv_cache` is the whole paged pool -- the
             # scales and any indexer cache are regions of it, not attributes.
-            for attr in (
-                "kv_cache",
-                "mamba_k_cache",
-                "mamba_v_cache",
-                "kpool_tail_cache",
-            ):
-                if hasattr(self, attr):
-                    delattr(self, attr)
+            for attr in ("kv_cache", *vars(self).pop("_per_req_state_names", ())):
+                vars(self).pop(attr, None)
             if hasattr(self, "model"):
                 del self.model
             if hasattr(self, "drafter"):
@@ -2983,6 +2977,10 @@ class ModelRunner:
         dereferencing attributes nobody set.
         """
         pool, regions, builders = self._carve_paged_pool(blocks, buf=buf)
+        # A builder may retain its region before a later binding fails.
+        # Make the pool visible to wake rollback from the first binding.
+        if pool.numel():
+            self.kv_cache = pool
         for builder, region in zip(builders, regions):
             for name, value in builder.allocate_kv_cache_tensors(
                 blocks=blocks, buf=region
@@ -3008,8 +3006,13 @@ class ModelRunner:
         builders = [self.attn_metadata_builder]
         if self.state_builder is not self.attn_metadata_builder:
             builders.append(self.state_builder)
+        # Remember names only. Sleep must drop every published view, even
+        # if a later builder or the warmup fails during wake.
+        self._per_req_state_names = []
         for builder in builders:
             per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
+            # An interrupt can land immediately after any setattr.
+            self._per_req_state_names.extend(per_req_state)
             for name, value in per_req_state.items():
                 setattr(self, name, value)
         # The pools are reachable through `self` only now, which is the
@@ -3017,7 +3020,9 @@ class ModelRunner:
         # moment before a request could. Only the owner warms its state copies.
         self.state_builder.warmup_per_req_cache()
 
-    def allocate_kv_cache(self, num_kvcache_blocks):
+    def allocate_kv_cache(self, num_kvcache_blocks, barrier: bool = True):
+        """``barrier`` False: the caller synchronizes the ranks itself, as a
+        rank that raises here never reaches the barrier."""
         pre_alloc = torch.cuda.memory_stats()["allocated_bytes.all.current"]
 
         config = self.config
@@ -3036,8 +3041,8 @@ class ModelRunner:
         # `aligned_index_dim` and the compact layer maps, setattr'd here so
         # their readers find them where they always have.
         pool = self._back_paged_pools(num_kvcache_blocks)
+        # `_back_paged_pools` already bound it as `self.kv_cache`.
         if pool.numel():
-            self.kv_cache = pool
             self._recapture.owns_shared_kv_pool = True
 
         self._allocate_per_req_state()
@@ -3143,7 +3148,8 @@ class ModelRunner:
         # which can OOM/fail on single-card runs. The process group stays
         # initialized so get_tp_group() and friends keep working.
         if (
-            torch.distributed.is_initialized()
+            barrier
+            and torch.distributed.is_initialized()
             and torch.distributed.get_world_size() > 1
         ):
             kv_ready_barrier(get_world_group().cpu_group)
@@ -5173,7 +5179,7 @@ class ModelRunner:
     def _skip_token_bucket(self, running_tokens: int) -> bool:
         """Whether to skip recording a token bucket of ``running_tokens`` rows.
 
-        Two guards, both DP-safe (the decision must be identical on every rank,
+        Two guards (the decision must be identical on every rank,
         else the ranks' capture loops record different buckets and a recorded
         collective couples mismatched running_tokens -> "batch_id_per_q_token
         len < T"):
@@ -5184,8 +5190,8 @@ class ModelRunner:
            fit in free GPU memory (adapts to GPU size / config, no hardcoded
            cap). DP amplifies the retained per-token footprint (MoE all_gather
            ~dp_size x tokens); scale the slope by dp**0.6 to match
-           _estimate_cudagraph_overhead. Free is min-reduced across the DP and
-           PCP groups so all ranks skip the same set.
+           _estimate_cudagraph_overhead. Even after a successful wake, TP
+           peers can have different amounts of memory left for capture.
         """
         dp_size = self.config.parallel_config.data_parallel_size
         if dp_size > 1 and hasattr(self, "drafter"):
@@ -5209,7 +5215,7 @@ class ModelRunner:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
         self._recapture.voter.vote()
-        for group in (get_dp_group(), get_pcp_group()):
+        for group in (get_dp_group(), get_tp_group(), get_pcp_group()):
             if group.world_size > 1:
                 free = self._recapture.min_free_bytes(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
@@ -6021,12 +6027,12 @@ class RapidServeModelRunner(ModelRunner):
             }
         return super().get_num_blocks()
 
-    def allocate_kv_cache(self, num_kvcache_blocks):
+    def allocate_kv_cache(self, num_kvcache_blocks, barrier: bool = True):
         # Decode in disagg mode: kvcache is imported from prefill, not allocated.
         if self.config.disagg_is_decode:
             logger.info("decode skipping kv cache allocation")
             return True
-        return super().allocate_kv_cache(num_kvcache_blocks)
+        return super().allocate_kv_cache(num_kvcache_blocks, barrier=barrier)
 
     @_profile_runner_stage
     @torch.inference_mode()
