@@ -18,9 +18,9 @@ Mooncake Store's own part:
 * one PCI-local RDMA device per worker, and the Mooncake settings that would
   undo it (``_require_rdma_environment``);
 * every rank's object of a chunk is put in the chunk's Mooncake group;
-* a slot returns to the pool only once no NIC access can still reach it:
-  Mooncake gives up on a transfer without cancelling its RDMA work, so a slot
-  whose call outlived its batch wait is quarantined for good (``_settle``);
+* a slot returns to the pool only once its transport access has ended.
+  Mooncake may return an error while work remains outstanding, so a slot
+  with unconfirmed completion is quarantined for good (``_settle``).
 * a put that leaves its slot quarantined may also still write the owner
   memory the Store took back, inside another key's object: from then on the
   worker loads nothing from the Store, and marks it tainted so that no client
@@ -430,11 +430,10 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         codes: list[int],
         call_seconds: float,
     ) -> int:
-        """Release each slot whose Store transfer is over; quarantine the rest.
+        """Release slots with confirmed completion and quarantine the rest.
 
-        ``call_seconds`` is how long the call that returned ``codes`` took: a
-        failure is unsettled only after Mooncake's batch wait ran out. Returns
-        how many slots were quarantined.
+        Result codes establish settlement. ``call_seconds`` supplies elapsed
+        time for diagnostics. Returns how many slots were quarantined.
         """
         settled: list[Slot] = []
         unsettled: list[Slot] = []
@@ -448,8 +447,8 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             pool.quarantine(
                 unsettled,
                 reason=(
-                    f"a Store transfer gave up after {call_seconds:.0f}s with "
-                    "its RDMA work possibly still posted"
+                    f"a Store transfer returned after {call_seconds:.0f}s "
+                    "with transport completion unconfirmed"
                 ),
             )
         return len(unsettled)

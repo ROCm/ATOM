@@ -18,8 +18,9 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 * There is no per-call timeout. A key's transfer batch waits up to a hard-coded
   60 s after it was posted and then gives up *without cancelling* the RDMA
   work, so a buffer whose key failed that way may still be read or written by
-  the NIC. Sooner, a key fails only once every transfer of it has completed or
-  failed, or before one was posted (see :func:`buffer_settled`).
+  the transport. A status-query error or partially failed submission can
+  also return before that deadline while work remains outstanding. Result
+  codes determine buffer settlement (see :func:`buffer_settled`).
 * The data, lookup, remove and ``setup`` calls release the GIL; ``close`` does
   not. A blocked call spins its thread's CPU core until the transfer is done.
 """
@@ -72,6 +73,7 @@ BATCH_WAIT_S = 60.0
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
 
+# These result guarantees apply to this wrapper's memory-replica configuration.
 # Failures after which Mooncake has no transfer outstanding on the key's
 # buffer, however long the call took: it never issued one (no space, missing
 # or unready object, bad arguments, a failed master RPC before the transfer),
@@ -101,17 +103,19 @@ def describe(rc: int) -> str:
 
 
 def buffer_settled(rc: int, call_seconds: float) -> bool:
-    """Whether no NIC access can still reach a buffer whose key returned ``rc``.
+    """Whether the result proves a buffer has no outstanding transport access.
 
-    ``call_seconds`` is how long the call that returned it took (see
-    :class:`CallClock`). Mooncake leaves RDMA work behind a key only when its
-    batch wait gives up, :data:`BATCH_WAIT_S` after posting it, so every result
-    of a shorter call is settled. From a longer one, a success and the failures
-    that leave no transfer behind are; TRANSFER_FAIL and any code this module
-    does not know are not.
+    Success and the known failures in ``_SETTLED_FAILURES`` prove settlement.
+    ``TRANSFER_FAIL``, ``INTERNAL_ERROR`` and unknown negative codes provide
+    no such guarantee. A failed status query or partial submission may leave
+    work outstanding even when the call returns before ``BATCH_WAIT_S``.
+
+    ``call_seconds`` remains accepted for caller compatibility and diagnostics.
+    Elapsed time alone supplies no completion evidence. ``CallRefused`` is
+    handled separately by callers because native submission never started.
     """
     rc = int(rc)
-    return call_seconds < BATCH_WAIT_S or rc >= 0 or rc in _SETTLED_FAILURES
+    return rc >= 0 or rc in _SETTLED_FAILURES
 
 
 class CallClock:

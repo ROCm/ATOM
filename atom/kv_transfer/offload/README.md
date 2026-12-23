@@ -664,14 +664,15 @@ reverse), fenced on the host.
   and its quiescent claim. `ATOM_STORE_PUSH_SAVE_REPORTS=0` keeps save reports
   on the poll. Without early block release (a state tier) a worker reports no
   per-chunk source-safe groups: nothing reads them.
-- A slot returns to the pool only when no GPU or NIC access can still reach
-  it. Mooncake leaves RDMA work posted only when a batch runs out its
-  hard-coded 60 s wait: any result of a call that returned sooner -- a
-  `TRANSFER_FAIL` from a dead owner after a second included -- frees its
-  slots. A `TRANSFER_FAIL` (or unknown code) from a call that took 60 s, a
-  call that raised, or a GPU copy that failed without a device fence
-  quarantines its slots for good: nothing bounds how late that work can
-  land (a NIC whose completion queue stalls holds it indefinitely, as rdma2
+- A slot returns to the pool only when no GPU or transport access can still
+  reach it. A success or a known settled failure, including `LEASE_EXPIRED`
+  after a completed read, releases its slots. `TRANSFER_FAIL`,
+  `INTERNAL_ERROR` and unknown negative codes leave completion unconfirmed
+  at every call duration. A status-query failure or partial submission can
+  leave work outstanding before the hard-coded 60 s wait expires. Those
+  results, a call that raised, or a GPU copy that failed without a device
+  fence quarantine the affected slots for good. Nothing bounds how late
+  work can land (a NIC whose completion queue stalls holds it indefinitely, as rdma2
   of pit2-p03-g23 did for the last 5 minutes of a c56 run). The startup
   probe's put and get are settled the same way. A region with no usable slot
   left fails its transfers at once (logged once as an error), and a pool with

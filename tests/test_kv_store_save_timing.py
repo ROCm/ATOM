@@ -297,7 +297,10 @@ def test_profile_logging_failure_does_not_change_native_result(armed, monkeypatc
     call.publish()
 
 
-def test_native_log_delay_is_outside_buffer_safety_clock(armed, monkeypatch, caplog):
+@pytest.mark.parametrize("code,quarantined", [(0, 0), (-200, 0), (-800, 2)])
+def test_native_log_delay_is_outside_store_call_clock(
+    armed, monkeypatch, caplog, code, quarantined
+):
     worker, _, clock = armed
 
     class CallClock:
@@ -317,15 +320,24 @@ def test_native_log_delay_is_outside_buffer_safety_clock(armed, monkeypatch, cap
 
     monkeypatch.setattr(profiling, "_emit", delayed_log)
     monkeypatch.setattr(
-        worker._client._store, "batch_put_from", lambda keys, *_: [-800] * len(keys)
+        worker._client._store, "batch_put_from", lambda keys, *_: [code] * len(keys)
     )
+    call_seconds = []
+    buffer_settled = store_client.buffer_settled
+
+    def observe_settlement(rc, seconds):
+        call_seconds.append(seconds)
+        return buffer_settled(rc, seconds)
+
+    monkeypatch.setattr(store_client, "buffer_settled", observe_settlement)
     with caplog.at_level(logging.INFO, logger="atom"):
         worker._do_save_req(offload._save_req(110, 16))
     [put] = records(caplog, "[OFFLOAD-NATIVE-PUT-PROF]")
     assert put["mono_start_ns"] == put["mono_end_ns"]
-    # A fast failed native call is settled. The simulated 70-second log
-    # delay must not turn it into a timeout with unreturned buffer ownership.
-    assert worker._pool.quarantined("save") == 0
+    # Logging remains outside the diagnostic clock for the native call.
+    # The result code determines settlement even when native returned fast.
+    assert call_seconds == [0.0, 0.0]
+    assert worker._pool.quarantined("save") == quarantined
 
 
 def test_empty_save_records_no_native_call(armed, caplog):
