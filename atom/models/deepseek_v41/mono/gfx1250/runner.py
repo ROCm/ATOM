@@ -759,7 +759,8 @@ class SingleStepRunner(StepInputs):
         time.time() and perf_counter() (CLOCK_MONOTONIC: one clock for the node's ranks) before and after the
         call -- the ranks' stamps of a width's first launch must be < 1 s apart, and the call itself takes ms, not
         seconds (its ``Launcher`` was loaded by ``prepare``)."""
-        self._launch_stream = args[-1]  # the launches' stream (the drain event's)
+        if not torch.cuda.is_current_stream_capturing():
+            self._launch_stream = args[-1]  # the launches' stream (the drain event's)
         if (
             rows,
             part,
@@ -985,6 +986,24 @@ class SingleStepRunner(StepInputs):
             if dt > 0.005:
                 _t.sleep(0.0002)
 
+    def _check_launch_time(self) -> None:
+        """Raise when the last target launch ran > 18 s on the GPU: a poll timed out, maybe one that leaves no STOP. Its
+        stamps' copy (``_stop_ready``) has completed."""
+        self._has_unread_timestamps = False
+        ts = self._timestamps_host
+        ms = (int(ts[1:].max()) - int(ts[0])) / 1e5  # (steady counter: 100 MHz)
+        _sample_clock_offset(self, int(ts[1:].max()))
+        if (
+            ms > 18000.0
+        ):  # (a timed-out poll costs >= POLL_TICKS = 20 s; the first launch's module-load rank skew stays below it)
+            stop = int(self._stop_host[0])
+            _poll_expiry_report(self, "launch > 18 s")
+            self._stop_run("launch > 18 s")
+            raise RuntimeError(
+                f"V4.1 single-launch step: a step took {ms:.0f} ms on the GPU (a device poll timed out, "
+                f"rank {self.rank}, STOP word {stop & 0xFFFFFFFF:#x}); its outputs are invalid"
+            )
+
     def launch(self, input_ids, forward_context, batch=None) -> None:
         self.launch_draft()  # (a step whose draft no hook launched: before this step's target, in stream order)
         self._out_slot ^= 1
@@ -1129,19 +1148,7 @@ class SingleStepRunner(StepInputs):
                 self._has_unread_timestamps
                 and not torch.cuda.is_current_stream_capturing()
             ):
-                self._has_unread_timestamps = False
-                ts = self._timestamps_host
-                ms = (int(ts[1:].max()) - int(ts[0])) / 1e5  # (steady counter: 100 MHz)
-                _sample_clock_offset(self, int(ts[1:].max()))
-                if (
-                    ms > 18000.0
-                ):  # (a timed-out poll costs >= POLL_TICKS = 20 s; the first launch's module-load rank skew stays below it)
-                    _poll_expiry_report(self, "launch > 18 s")
-                    self._stop_run("launch > 18 s")
-                    raise RuntimeError(
-                        f"V4.1 single-launch step: a step took {ms:.0f} ms on the GPU (a device poll timed out, "
-                        f"rank {self.rank}, STOP word {stop & 0xFFFFFFFF:#x}); its outputs are invalid"  # (the STOP word below never printed once this fired)
-                    )
+                self._check_launch_time()
             if stop != 0:
                 logger.error(
                     "V4.1 single-launch step (rank %d): STOP seen at the launch of %s; the stopped launch is step N-1's target or step N-2's draft, (rows, adv) oldest..this step: %s",
@@ -1455,6 +1462,10 @@ class SingleStepRunner(StepInputs):
             self._stop_run("STOP word at hand-out")
             raise
         self._blocked_call = (0.0, "", 0)
+        # no later served step (its launch checks this one's time): these ids leave before another launch
+        if self._has_unread_timestamps and not self._guard.pending:
+            self._wait_stop_ready()
+            self._check_launch_time()
 
     def committed_in_kernel(self, anchors) -> bool:
         """Whether the last launch's verify committed the Engram cursors at ``anchors`` (sample.commit: its preparation

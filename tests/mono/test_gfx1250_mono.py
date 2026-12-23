@@ -2105,6 +2105,45 @@ def test_a_stop_during_a_launch_is_drained_again_behind_what_it_queued(
     assert runner._draft_pending is None
 
 
+@pytest.mark.parametrize(
+    "ticks, later_step, raises",
+    [(20 * 10**8, False, True), (20 * 10**8, True, False), (4 * 10**5, False, False)],
+)
+def test_ids_of_a_step_over_the_time_bound_are_not_handed_out(
+    runner_mod, monkeypatch, ticks, later_step, raises
+):
+    """A poll that timed out without a STOP is known by the step's GPU time only: checked at the hand-out too, unless a
+    later served step's launch has checked it (its own stamps are then the unread ones).
+    """
+    stream = _LaunchStream()
+    stream.idle.set()
+    runner = _stoppable_runner(runner_mod, monkeypatch, stream)
+    runner._guard = types.SimpleNamespace(
+        handed_out=lambda deferred: None, pending=[0] if later_step else []
+    )
+    monkeypatch.setattr(runner_mod, "_sample_clock_offset", lambda *a: None)
+    runner._timestamps_host = torch.tensor([100, 200, 100 + ticks])
+    runner._has_unread_timestamps = True
+    if raises:
+        with pytest.raises(RuntimeError, match="its outputs are invalid"):
+            runner.settle_outputs(deferred=True)
+        assert runner._is_stopped
+    else:
+        runner.settle_outputs(deferred=True)
+        assert runner._has_unread_timestamps is later_step
+
+
+def test_a_capture_does_not_change_the_stream_a_stop_drains(runner_mod, monkeypatch):
+    """The replay runs on the launches' stream, not on the one its graph was captured on."""
+    runner = _stoppable_runner(runner_mod, monkeypatch, _LaunchStream())
+    del runner._call_launcher  # the method itself
+    launches_stream = runner._launch_stream
+    runner_mod.torch.cuda.is_current_stream_capturing = lambda: True
+    runner._first_launches = set()
+    runner._call_launcher(6, 0, lambda *a: None, ("capture stream",))
+    assert runner._launch_stream is launches_stream
+
+
 def test_no_launch_and_no_draft_after_a_stop(runner_mod, monkeypatch):
     stream = _LaunchStream()
     stream.idle.set()
