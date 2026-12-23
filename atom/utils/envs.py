@@ -1441,6 +1441,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SGLang / RTP-LLM plugins' graphs (no `in_hipgraph`) keep the five. 0
     # keeps the five-launch path everywhere.
     "ATOM_QWEN4_EXP_HC_MFMA": lambda: _flag_env("ATOM_QWEN4_EXP_HC_MFMA", "1"),
+    # Qwen3.8-Flash-Next GDN prefill on gfx950 (the prefill backend its
+    # metadata builder binds to the layers): the GDN chunk prefill runs
+    # the Gluon prepare + state-walk kernels (`gdn_prefill_gluon_gfx950`)
+    # instead of the Triton chunk kernels, where FlyDSL prefill does not run.
+    # 0 (or ATOM_GDN_PREFILL_BACKEND=triton) keeps Triton.
+    "ATOM_GDN_PREFILL_GLUON": lambda: _flag_env("ATOM_GDN_PREFILL_GLUON", "1"),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"

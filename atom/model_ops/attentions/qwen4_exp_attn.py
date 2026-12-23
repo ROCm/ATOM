@@ -36,6 +36,7 @@ from atom.kv_transfer.disaggregation.types import KVTransferTensors
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_ops.fla_ops.gdn_flydsl import select_policy
+from atom.model_ops.qwen4_exp.gdn_prefill_backend import select_gdn_prefill_backend
 from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_cache_row_layout,
     qsa_compressed_slots,
@@ -244,6 +245,11 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         }
 
     @cached_property
+    def _gdn_prefill_backend(self):
+        """The GDN layers' prefill backend (`gdn_prefill_backend`), or None."""
+        return select_gdn_prefill_backend()
+
+    @cached_property
     def _ssm_storage(self) -> str:
         """`vk` when FlyDSL decode keeps the SSM state transposed, else `kv`."""
         transposed = {policy.decode for policy in self._gdn_flydsl_policies.values()}
@@ -257,6 +263,7 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             attention = module.impl
             policy = self._gdn_flydsl_policies[module]
             attention.gdn_flydsl_policy = policy
+            attention.gdn_prefill_backend = self._gdn_prefill_backend
             self._flydsl_prefill_enabled |= policy.prefill
             if policy.decode:
                 # Physical VK storage, exposed as a logical KV view. This is
@@ -855,6 +862,11 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             return
         num_reqs = batch.total_seqs_num_prefill
         query_lens = np.asarray(batch.num_scheduled_tokens[:num_reqs], dtype=np.int64)
+        prefill_backend = self._gdn_prefill_backend
+        if attn_metadata.gdn_metadata is not None and prefill_backend is not None:
+            attn_metadata.gdn_metadata.prefill_backend_plan = prefill_backend.plan(
+                query_lens
+            )
         if attn_metadata.gdn_metadata is not None and self._flydsl_prefill_enabled:
             from atom.model_ops.fla_ops.gdn_flydsl import build_prefill_metadata
 

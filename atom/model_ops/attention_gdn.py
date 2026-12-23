@@ -148,6 +148,12 @@ class GatedDeltaNet(nn.Module):
         # Opt-in is only eligibility. The standalone cache builder resolves the
         # policy once with ReplaySSM, architecture and the actual state tensor.
         self.gdn_flydsl_policy = None
+        # Optional prefill backend a metadata builder binds with the cache,
+        # like the policy above. Called for the non-spec prefill rows FlyDSL
+        # prefill does not take; returns None to leave them to Triton, else
+        # `(out, final_state, h)`, `h` being what the checkpoint copy reads
+        # (rows `h_rows` where the step planned snapshots).
+        self.gdn_prefill_backend = None
 
     def rearrange_mixed_qkv(self, mixed_qkv):
         if mixed_qkv is None:
@@ -496,6 +502,7 @@ class GatedDeltaNet(nn.Module):
                 h_snap = ssm_state.new_empty((ckpt["num_snaps"], *ssm_state.shape[1:]))
             flydsl_metadata = getattr(gdn_metadata, "flydsl_prefill_metadata", None)
             use_flydsl_prefill = False
+            prefill_hooked = None
             if flydsl_policy is not None and flydsl_policy.prefill and h_snap is None:
                 from atom.model_ops.fla_ops.gdn_flydsl import (
                     prefill,
@@ -536,6 +543,22 @@ class GatedDeltaNet(nn.Module):
                     )
 
                     publish_intermediate_states(flydsl_h)
+            elif self.gdn_prefill_backend is not None and (
+                prefill_hooked := self.gdn_prefill_backend(
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    ssm_state,
+                    non_spec_query_start_loc,
+                    gdn_metadata,
+                    h_snap,
+                    out=core_attn_out if spec_sequence_masks is None else None,
+                )
+            ):
+                core_attn_out_non_spec, last_recurrent_state, _ = prefill_hooked
+                wrote_core_attn_out = spec_sequence_masks is None
             else:
                 # Slots and mask come per step from the metadata builder, so
                 # this is one gather and one masked fill per layer.
@@ -608,7 +631,13 @@ class GatedDeltaNet(nn.Module):
                     write_state_checkpoints,
                 )
 
-                h = flydsl_h if use_flydsl_prefill else pop_last_intermediate_states()
+                h_rows = None if h_snap is None else ckpt["h_rows"]
+                if prefill_hooked:
+                    h, h_snap = prefill_hooked[2], None
+                elif use_flydsl_prefill:
+                    h = flydsl_h
+                else:
+                    h = pop_last_intermediate_states()
                 # Raise rather than skip: the scheduler publishes every target
                 # after this forward, written or not.
                 if h is None:
@@ -634,7 +663,7 @@ class GatedDeltaNet(nn.Module):
                     non_spec_query_start_loc,
                     CHUNK_SIZE,
                     gdn_metadata.ssm_conv_state_len,
-                    h_rows=None if h_snap is None else ckpt["h_rows"],
+                    h_rows=h_rows,
                 )
         elif gdn_metadata.num_decodes > 0 and use_replayssm:
             nd = gdn_metadata.num_decodes
