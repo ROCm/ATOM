@@ -152,7 +152,7 @@ class TestPromptTokenIdRequests:
 
         assert len(server.generate) == 1
         sent, options = server.generate[0]
-        assert sent == PROMPT_IDS
+        assert list(sent) == PROMPT_IDS
         assert options["kv_transfer_params"] == metadata
         assert options["kv_transfer_params"] is not original
         assert (
@@ -160,7 +160,10 @@ class TestPromptTokenIdRequests:
             is original["remote_block_ids"]
         )
         assert request.kv_transfer_params is original
-        assert original == {**metadata, "prompt_token_ids": PROMPT_IDS}
+        assert original == {
+            **metadata,
+            "prompt_token_ids": array.array("i", PROMPT_IDS),
+        }
         assert server.templates == 0
 
     @pytest.mark.parametrize("endpoint", ["chat", "completion"])
@@ -177,7 +180,7 @@ class TestPromptTokenIdRequests:
 
         assert excinfo.value.status_code == 400
         assert server.generate == []
-        assert request.kv_transfer_params["prompt_token_ids"] == [999]
+        assert list(request.kv_transfer_params["prompt_token_ids"]) == [999]
 
     @pytest.mark.parametrize("endpoint", ["chat", "completion"])
     def test_streaming_cannot_return_prompt_ids(self, server, endpoint):
@@ -306,7 +309,7 @@ class TestHttpResponseSerialization:
 
         response = asyncio.run(round_trip())
         assert response.status_code == 200
-        assert server.generate[1][0] == PROMPT_IDS
+        assert list(server.generate[1][0]) == PROMPT_IDS
         assert server.generate[1][1]["kv_transfer_params"] == {
             "do_remote_prefill": True
         }
@@ -1127,7 +1130,7 @@ def test_image_decode_takes_pretokenized_branch(monkeypatch, server, stream, n):
     asyncio.run(api_server.chat_completions(request, None))
 
     ((sent, options),) = server.generate
-    assert sent == PROMPT_IDS and options.get("multimodal_data") is None
+    assert list(sent) == PROMPT_IDS and options.get("multimodal_data") is None
     assert options["kv_transfer_params"] == {"do_remote_prefill": True, "cache_seed": 9}
 
 

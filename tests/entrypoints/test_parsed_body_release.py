@@ -13,6 +13,7 @@ with a real ``InputOutputProcessor`` and ``CoreManager`` routing; only the
 engine socket send is a stub.
 """
 
+import array
 import asyncio
 import gc
 import json
@@ -24,6 +25,7 @@ from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 
 from atom.entrypoints.openai import api_server
+from atom.entrypoints.openai.protocol import BetaCompletionRequest, CompletionRequest
 from atom.entrypoints.openai.streaming_dispatch import StreamBatchDispatcher
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.engine_core_mgr import CoreManager
@@ -125,7 +127,7 @@ def server(monkeypatch):
     return engine
 
 
-def _decode_leg_body(path, ids, i):
+def _decode_leg_body(path, ids, i, field="prompt_token_ids"):
     """A decode leg as the PD router sends it: the prefill's kv_transfer_params,
     with its echoed prompt ids."""
     num_blocks = -(-len(ids) // BLOCK)
@@ -150,13 +152,13 @@ def _decode_leg_body(path, ids, i):
         "model": "m",
         "stream": True,
         "max_tokens": 64,
-        "prompt_token_ids": ids,
         "kv_transfer_params": kv,
     }
     if path.endswith("chat/completions"):
         body["messages"] = [{"role": "user", "content": "x"}]
     else:
         body["prompt"] = "x"
+    body[field] = ids
     return json.dumps(body).encode()
 
 
@@ -191,13 +193,33 @@ async def _open_stream(path, body, sent, i):
     await api_server.app(scope, receive, send)
 
 
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions"])
-def test_in_flight_decode_leg_holds_no_token_sized_list(server, path):
+@pytest.mark.parametrize(
+    "path, field",
+    [
+        ("/v1/chat/completions", "prompt_token_ids"),
+        ("/beta/chat/completions", "prompt_token_ids"),
+        ("/v1/completions", "prompt_token_ids"),
+        ("/v1/completions", "prompt"),
+        ("/beta/completions", "prompt_token_ids"),
+        ("/beta/completions", "prompt"),
+    ],
+)
+def test_in_flight_decode_leg_holds_no_token_sized_list(
+    server, monkeypatch, path, field
+):
     mgr = server.core_mgr
+    prompts = []
+    preprocess = server.io_processor.preprocess
+
+    def spy(prompt, *args, **kwargs):
+        prompts.append(type(prompt))
+        return preprocess(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(server.io_processor, "preprocess", spy)
 
     async def run():
         ids = list(range(3, NUM_PROMPT_TOKENS + 3))
-        bodies = [_decode_leg_body(path, ids, i) for i in range(IN_FLIGHT)]
+        bodies = [_decode_leg_body(path, ids, i, field) for i in range(IN_FLIGHT)]
         del ids
         sent = [[] for _ in range(IN_FLIGHT)]
         streams = [
@@ -232,22 +254,23 @@ def test_in_flight_decode_leg_holds_no_token_sized_list(server, path):
         return token_sized
 
     assert asyncio.run(run()) == []
+    assert prompts == [array.array] * IN_FLIGHT
 
 
-@pytest.mark.parametrize(
-    "path, body",
-    [
-        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]}),
-        ("/beta/chat/completions", {"messages": [{"role": "user", "content": "x"}]}),
-        ("/v1/completions", {"prompt": "x"}),
-        ("/beta/completions", {"prompt": "x"}),
-        (
-            "/v1/messages",
-            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 8},
-        ),
-        ("/v1/responses", {"input": "x"}),
-    ],
-)
+ROUTES = [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]}),
+    ("/beta/chat/completions", {"messages": [{"role": "user", "content": "x"}]}),
+    ("/v1/completions", {"prompt": "x"}),
+    ("/beta/completions", {"prompt": "x"}),
+    (
+        "/v1/messages",
+        {"messages": [{"role": "user", "content": "x"}], "max_tokens": 8},
+    ),
+    ("/v1/responses", {"input": "x"}),
+]
+
+
+@pytest.mark.parametrize("path, body", ROUTES)
 def test_every_route_releases_the_parsed_body(server, monkeypatch, path, body):
     released = []
     release = api_server._release_parsed_body
@@ -264,3 +287,57 @@ def test_every_route_releases_the_parsed_body(server, monkeypatch, path, body):
             _open_stream(path, json.dumps({"model": "m", **body}).encode(), [], 0)
         )
     assert released == [True]
+
+
+@pytest.mark.parametrize("path, body", [*ROUTES, (api_server.PD_LATE_KV_PATH, None)])
+def test_every_route_packs_the_ids_echoed_in_kv_transfer_params(
+    server, monkeypatch, path, body
+):
+    monkeypatch.setenv("ATOM_PD_LATE_KV", "1")
+    held = []
+
+    def spy(params, _max_model_len):
+        held.append(params["prompt_token_ids"])
+        raise RuntimeError("packed")
+
+    monkeypatch.setattr(api_server, "check_media_handoff", spy)
+    kv = {"kv_transfer_params": {"prompt_token_ids": [5, 6, 7]}}
+    if body is None:  # the handoff is a second line
+        head = {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+        data = b"".join(json.dumps(part).encode() + b"\n" for part in (head, kv))
+    else:
+        data = json.dumps({"model": "m", **body, **kv}).encode()
+    with pytest.raises(RuntimeError, match="packed"):
+        asyncio.run(_open_stream(path, data, [], 0))
+    assert held == [array.array("i", [5, 6, 7])]
+
+
+def test_the_request_log_records_packed_ids_as_lists(monkeypatch):
+    lines = []
+    monkeypatch.setattr(
+        api_server, "_request_logger", SimpleNamespace(info=lines.append)
+    )
+    monkeypatch.setattr(api_server, "_get_engine_max_model_len", lambda: None)
+    kv = {"do_remote_prefill": True, "prompt_token_ids": [5, 6]}
+    request = CompletionRequest(
+        prompt=[5, 6], prompt_token_ids=[5, 6], kv_transfer_params=kv
+    )
+    api_server._validate_kv_transfer_params(request.kv_transfer_params)
+    held = request.kv_transfer_params["prompt_token_ids"]
+    assert isinstance(held, array.array)
+    api_server._log_request_model("request", "r", request)
+    data = json.loads(lines[0])["data"]
+    assert data["prompt"] == data["prompt_token_ids"] == [5, 6]
+    assert data["kv_transfer_params"] == kv
+
+
+def test_echo_decodes_a_token_prompt_from_a_list(monkeypatch):
+    decoded = []
+    monkeypatch.setattr(
+        api_server,
+        "tokenizer",
+        SimpleNamespace(decode=lambda ids: decoded.append(ids) or "text"),
+    )
+    request = BetaCompletionRequest(prompt=[5, 6], echo=True)
+    assert asyncio.run(api_server._echo_text(request)) == "text"
+    assert decoded == [[5, 6]] and type(decoded[0]) is list

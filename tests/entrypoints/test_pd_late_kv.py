@@ -155,7 +155,7 @@ def test_echoed_ids_in_kv_line_are_reused_without_tokenizing(server):
     response = _post([line, _kv_line({**KV, "prompt_token_ids": PROMPT_IDS})])
     assert response.status_code == 200, response.text
     sent, options = server.generate[0]
-    assert sent == PROMPT_IDS
+    assert list(sent) == PROMPT_IDS
     assert "prompt_token_ids" not in options["kv_transfer_params"]
     assert server.templates == 0
 

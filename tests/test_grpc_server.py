@@ -898,7 +898,7 @@ def test_a_prompt_only_in_kv_transfer_params_is_admitted(serve):
     written = _generate(serve(engine), prompt_token_ids=[], kv_transfer_params_json=kv)
     assert written[-1].HasField("complete")
     prompt, _, kwargs = engine.preprocessed[0]
-    assert prompt == [4, 5]
+    assert list(prompt) == [4, 5]
     assert kwargs["kv_transfer_params"] == {"do_remote_prefill": False}
 
 
@@ -1504,7 +1504,7 @@ def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(
     request = replace(
         _chained([7, 8, 9, 10, 11]), prompt_token_ids=None, kv_transfer_params=kv
     )
-    assert _preprocessed_prompt(serve, request) == [1, 2, 3]
+    assert list(_preprocessed_prompt(serve, request)) == [1, 2, 3]
 
 
 def _shipping(engine, size=2):
@@ -2672,7 +2672,7 @@ def test_a_session_admits_a_prompt_only_in_kv_transfer_params(serve):
     submit = replace(_submit(prompt=()), kv_transfer_params=kv)
     asyncio.run(_submitting(servicer, servicer.sessions.open(), submit, 0.0))
     prompt, _, kwargs = engine.preprocessed[0]
-    assert prompt == [4, 5]
+    assert list(prompt) == [4, 5]
     assert kwargs["kv_transfer_params"] == {"do_remote_prefill": False}
 
 

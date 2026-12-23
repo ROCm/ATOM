@@ -129,6 +129,7 @@ from .protocol import (
     ServerAborted,
     check_media_handoff,
     ended_by_stop,
+    pack_token_ids,
     raise_for_server_abort,
     validate_max_tokens,
 )
@@ -1569,9 +1570,9 @@ async def generate_async(
         seq.num_prompt_tokens
         if seq is not None
         else len(
-            prompt_or_tokens
-            if isinstance(prompt_or_tokens, list)
-            else tokenizer.encode(prompt_or_tokens)
+            tokenizer.encode(prompt_or_tokens)
+            if isinstance(prompt_or_tokens, str)
+            else prompt_or_tokens
         )
     )
 
@@ -1908,10 +1909,14 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
 def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """Refuse handoff metadata no leg can serve, before enqueue or SSE headers.
 
-    Every endpoint that takes `kv_transfer_params` calls this first.
+    Every endpoint that takes `kv_transfer_params` calls this first. A prompt
+    echoed in them is held packed from here on (`pack_token_ids`): the request
+    keeps the dict for as long as it runs.
     """
     if not params:
         return
+    if "prompt_token_ids" in params:
+        params["prompt_token_ids"] = pack_token_ids(params["prompt_token_ids"])
     _validate_chunked_receive(params)
     check_media_handoff(params, _get_engine_max_model_len())
 
@@ -3373,7 +3378,9 @@ def _fill_in_the_middle_prompt(request: BetaCompletionRequest) -> str:
     """Render a ``suffix`` request's prompt in the model's FIM format."""
     if fim_format is None:
         raise ValueError("this model has no fill-in-the-middle format")
-    if request.get_prompt_token_ids() is not None or isinstance(request.prompt, list):
+    if request.get_prompt_token_ids() is not None or not isinstance(
+        request.prompt, (str, type(None))
+    ):
         raise ValueError("fill-in-the-middle needs 'prompt' as text, not token IDs")
     if request.prompt is None:
         raise ValueError("fill-in-the-middle needs a 'prompt' as well as the 'suffix'")
@@ -3386,7 +3393,7 @@ async def _echo_text(request: CompletionRequest) -> str:
     if isinstance(prompt, str):
         return prompt
     # A token prompt can be long: decode it off the event loop.
-    return await asyncio.to_thread(tokenizer.decode, prompt)
+    return await asyncio.to_thread(tokenizer.decode, list(prompt))
 
 
 async def _zero_token_output(

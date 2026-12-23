@@ -8,6 +8,7 @@ import array
 import asyncio
 import base64
 import gc
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -17,8 +18,13 @@ from pydantic import ValidationError
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.protocol import (
     PROMPT_TOKEN_IDS_B64,
+    BetaChatCompletionRequest,
+    BetaCompletionRequest,
     ChatCompletionRequest,
+    CompletionRequest,
     decode_prompt_token_ids_b64,
+    pack_token_ids,
+    resolve_prompt_token_ids,
 )
 from atom.entrypoints.openai.reasoning import prompt_tokens_start_in_reasoning
 from atom.model_engine.sequence import Sequence
@@ -196,7 +202,7 @@ class TestRequestModel:
                 },
             }
         )
-        assert req.get_prompt_token_ids(media_decode_leg=True) == expanded
+        assert list(req.get_prompt_token_ids(media_decode_leg=True)) == expanded
         with pytest.raises(ValueError, match="disagree"):
             req.get_prompt_token_ids()
 
@@ -413,24 +419,48 @@ class TestHandler:
         assert server.generate[0][1]["return_token_ids"] is True
 
 
+PACKED_FIELDS = [
+    (ChatCompletionRequest, "prompt_token_ids"),
+    (BetaChatCompletionRequest, "prompt_token_ids"),
+    (CompletionRequest, "prompt_token_ids"),
+    (CompletionRequest, "prompt"),
+    (BetaCompletionRequest, "prompt_token_ids"),
+    (BetaCompletionRequest, "prompt"),
+]
+
+
+def _with_ids(model, field, ids):
+    base = {"messages": MESSAGES} if issubclass(model, ChatCompletionRequest) else {}
+    return model.model_validate({**base, field: ids})
+
+
 class TestPackedJsonIds:
     """A JSON id list is held as array("i"), O(1) for the GC."""
 
-    def test_json_list_is_packed_and_dumps_as_a_list(self):
-        req = ChatCompletionRequest.model_validate(
-            {"messages": MESSAGES, "prompt_token_ids": PROMPT_IDS}
-        )
-        assert isinstance(req.prompt_token_ids, array.array)
+    @pytest.mark.parametrize("model, field", PACKED_FIELDS)
+    def test_json_list_is_packed_and_dumps_as_a_list(self, model, field):
+        req = _with_ids(model, field, PROMPT_IDS)
+        held = getattr(req, field)
+        assert isinstance(held, array.array)
         # a collector pass visits its type at most, not one int per token
-        assert len(gc.get_referents(req.prompt_token_ids)) <= 1
-        assert req.model_dump()["prompt_token_ids"] == PROMPT_IDS
-        assert not req.prompt_ids_from_b64()
+        assert len(gc.get_referents(held)) <= 1
+        assert req.model_dump()[field] == PROMPT_IDS
+        assert json.loads(req.model_dump_json())[field] == PROMPT_IDS
 
-    def test_beyond_int32_stays_a_list(self):
-        req = ChatCompletionRequest.model_validate(
-            {"messages": MESSAGES, "prompt_token_ids": [1, 2**31]}
-        )
-        assert req.prompt_token_ids == [1, 2**31]
+    @pytest.mark.parametrize("model, field", PACKED_FIELDS)
+    def test_beyond_int32_stays_a_list(self, model, field):
+        assert getattr(_with_ids(model, field, [1, 2**31]), field) == [1, 2**31]
+
+    def test_a_negative_id_is_left_for_the_check_that_refuses_it(self):
+        assert _with_ids(CompletionRequest, "prompt", [1, -2]).prompt == [1, -2]
+        assert pack_token_ids([-1]) == [-1]
+
+    @pytest.mark.parametrize("kv_ids", [PROMPT_IDS, array.array("i", PROMPT_IDS)])
+    @pytest.mark.parametrize("top", [PROMPT_IDS, array.array("i", PROMPT_IDS)])
+    def test_lists_and_arrays_of_the_same_ids_agree(self, top, kv_ids):
+        assert resolve_prompt_token_ids(top, {"prompt_token_ids": kv_ids}) is top
+        with pytest.raises(ValueError, match="disagree"):
+            resolve_prompt_token_ids(top[:-1], {"prompt_token_ids": kv_ids})
 
     def test_packed_ids_agree_with_kv_and_b64(self, b64_on):
         req = ChatCompletionRequest.model_validate(
