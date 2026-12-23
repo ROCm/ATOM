@@ -3392,8 +3392,8 @@ async def _echo_text(request: CompletionRequest) -> str:
     prompt = request.get_prompt_or_tokens()
     if isinstance(prompt, str):
         return prompt
-    # A token prompt can be long: decode it off the event loop.
-    return await asyncio.to_thread(tokenizer.decode, list(prompt))
+    # A token prompt can be long: unpack and decode it off the event loop.
+    return await asyncio.to_thread(lambda: tokenizer.decode(list(prompt)))
 
 
 async def _zero_token_output(
@@ -3413,11 +3413,11 @@ async def _zero_token_output(
         encoded = await asyncio.to_thread(
             engine.io_processor.encode_prompt, prompt_or_tokens
         )
-        prompt_ids = list(
+        prompt_ids = (
             encoded.token_ids if isinstance(encoded, PrefixEncoding) else encoded
         )
     else:
-        prompt_ids = list(prompt_or_tokens)
+        prompt_ids = prompt_or_tokens
     _validate_context_length(len(prompt_ids), 0, _get_engine_max_model_len())
     output: dict[str, Any] = {
         "text": "",
@@ -3426,7 +3426,7 @@ async def _zero_token_output(
         "num_tokens_output": 0,
     }
     if request.return_token_ids:
-        output["prompt_token_ids"] = prompt_ids
+        output["prompt_token_ids"] = await asyncio.to_thread(list, prompt_ids)
     return output
 
 

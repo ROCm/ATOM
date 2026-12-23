@@ -69,16 +69,14 @@ def pack_token_ids(ids: Any) -> Any:
     A request carries its whole prompt's ids for as long as it is in flight,
     and a gen-2 GC pass visits every element of a list, delivering no output
     meanwhile. A pass visits an array's type only. Anything an int32 array
-    cannot hold, or a prompt cannot (negative ids), is returned as it came,
-    for the checks that refuse it.
+    cannot hold is returned as it came, for the checks that refuse it.
     """
     if not isinstance(ids, list) or not ids:
         return ids
     try:
-        packed = array.array("i", ids)
+        return array.array("i", ids)
     except (OverflowError, TypeError):
         return ids
-    return ids if min(packed) < 0 else packed
 
 
 def _dump_token_ids(ids: Any) -> Any:
@@ -140,10 +138,15 @@ def resolve_prompt_token_ids(
         return None
 
     if from_kv is not None:
-        if not isinstance(from_kv, array.array):  # packed ids are checked ids
+        from_kv = pack_token_ids(from_kv)
+        # No field validates these ids; the sign check boxes none of them.
+        if (
+            not isinstance(from_kv, array.array)
+            or np.frombuffer(from_kv, np.int32).min() < 0
+        ):
             try:
                 from_kv = pack_token_ids(
-                    _PROMPT_TOKEN_IDS_ADAPTER.validate_python(from_kv)
+                    _PROMPT_TOKEN_IDS_ADAPTER.validate_python(_dump_token_ids(from_kv))
                 )
             except ValidationError as e:
                 raise ValueError(

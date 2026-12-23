@@ -7,6 +7,7 @@
 import array
 import asyncio
 import base64
+import builtins
 import gc
 import json
 from types import SimpleNamespace
@@ -451,9 +452,17 @@ class TestPackedJsonIds:
     def test_beyond_int32_stays_a_list(self, model, field):
         assert getattr(_with_ids(model, field, [1, 2**31]), field) == [1, 2**31]
 
-    def test_a_negative_id_is_left_for_the_check_that_refuses_it(self):
-        assert _with_ids(CompletionRequest, "prompt", [1, -2]).prompt == [1, -2]
-        assert pack_token_ids([-1]) == [-1]
+    @pytest.mark.parametrize("ids", [[1, -2], array.array("i", [1, -2])])
+    def test_a_negative_id_echoed_in_kv_is_refused_packed_or_not(self, ids):
+        with pytest.raises(ValueError, match="non-negative integers"):
+            resolve_prompt_token_ids(None, {"prompt_token_ids": ids})
+
+    def test_validated_ids_are_packed_without_a_second_scan(self, monkeypatch):
+        def scan(*_args):
+            raise AssertionError("scanned validated ids")
+
+        monkeypatch.setattr(builtins, "min", scan)
+        assert isinstance(pack_token_ids([1, 2]), array.array)
 
     @pytest.mark.parametrize("kv_ids", [PROMPT_IDS, array.array("i", PROMPT_IDS)])
     @pytest.mark.parametrize("top", [PROMPT_IDS, array.array("i", PROMPT_IDS)])

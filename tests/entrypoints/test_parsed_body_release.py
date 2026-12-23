@@ -17,6 +17,7 @@ import array
 import asyncio
 import gc
 import json
+import threading
 from threading import Lock
 from types import SimpleNamespace
 
@@ -331,13 +332,42 @@ def test_the_request_log_records_packed_ids_as_lists(monkeypatch):
     assert data["kv_transfer_params"] == kv
 
 
-def test_echo_decodes_a_token_prompt_from_a_list(monkeypatch):
-    decoded = []
-    monkeypatch.setattr(
-        api_server,
-        "tokenizer",
-        SimpleNamespace(decode=lambda ids: decoded.append(ids) or "text"),
-    )
+@pytest.fixture
+def token_prompt(monkeypatch):
+    """A packed prompt that records the thread each unpacking runs on."""
+    threads = []
+
+    class Prompt(array.array):
+        def __iter__(self):
+            threads.append(threading.current_thread())
+            return super().__iter__()
+
+    def decode(ids):
+        assert type(ids) is list
+        return f"text of {ids}"
+
+    monkeypatch.setattr(api_server, "tokenizer", SimpleNamespace(decode=decode))
+    monkeypatch.setattr(api_server, "_get_engine_max_model_len", lambda: 8)
+    return Prompt("i", [5, 6]), threads
+
+
+def test_echo_unpacks_a_token_prompt_off_the_event_loop(token_prompt):
+    prompt, threads = token_prompt
     request = BetaCompletionRequest(prompt=[5, 6], echo=True)
-    assert asyncio.run(api_server._echo_text(request)) == "text"
-    assert decoded == [[5, 6]] and type(decoded[0]) is list
+    request.prompt = prompt
+    assert asyncio.run(api_server._echo_text(request)) == "text of [5, 6]"
+    assert threads and threading.main_thread() not in threads
+
+
+@pytest.mark.parametrize("return_ids", [False, True])
+def test_a_zero_token_reply_unpacks_only_ids_it_returns_off_the_loop(
+    token_prompt, return_ids
+):
+    prompt, threads = token_prompt
+    request = BetaCompletionRequest(
+        prompt=[5, 6], max_tokens=0, return_token_ids=return_ids
+    )
+    output = asyncio.run(api_server._zero_token_output(request, prompt))
+    assert output["num_tokens_input"] == 2
+    assert output.get("prompt_token_ids") == ([5, 6] if return_ids else None)
+    assert len(threads) == return_ids and threading.main_thread() not in threads
