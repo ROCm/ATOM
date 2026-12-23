@@ -3,12 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """How the SGLang plugin wires aiter's FlyDSL GDN prefill front, without aiter.
 
-A GDN layer decides when it is built whether it may run the front. The layers
-of an extend share one schedule, taken from the scheduler's host lengths and
-built by the first layer aiter accepts. `GatedDeltaNet.forward` reaches the
-front through `prefill_front` and then skips the recurrence's q/k norm. aiter's
-entry points are stand-ins here; tests/gpu/test_gdn_prefill_front.py compares
-the kernel with the Triton conv on gfx942.
+A GDN layer that may run the front binds it to `prefill_front` when it is built;
+`GatedDeltaNet.forward` calls what is bound there and then skips the recurrence's
+q/k norm. The layers of an extend share one schedule, taken from the scheduler's
+host lengths and built by the first layer aiter accepts. aiter's entry points are
+stand-ins here; tests/gpu/test_gdn_prefill_front.py compares the kernel with the
+Triton conv on gfx942.
 """
 
 import sys
@@ -117,17 +117,24 @@ def _forward_of(gdn, monkeypatch, forward_batch, bound=None):
         gdn.plugin._GDN_STEP.reset(token)
 
 
-def _layer(cls, layer_num=0, **attrs):
-    impl = cls.__new__(cls)
-    torch.nn.Module.__init__(impl)
-    impl.layer_num, impl.tp_size = layer_num, 2
-    impl.num_k_heads, impl.num_v_heads = 2 * HK, 2 * HV
-    impl.head_k_dim = impl.head_v_dim = D
-    impl.activation = "silu"
-    impl.conv1d = SimpleNamespace(weight=torch.zeros(CONV_DIM, 1, 4), bias=None)
-    impl.A_log, impl.dt_bias = torch.zeros(HV), torch.zeros(HV)
-    for key, value in attrs.items():
-        setattr(impl, key, value)
+def _layer(monkeypatch, cls, flag="1", layer_num=0, bias=None, activation="silu"):
+    """One TP2 rank's layer, built by its own `__init__` with the flag at `flag`."""
+    monkeypatch.setenv("ATOM_ENABLE_GDN_PREFILL_FRONT", flag)
+    impl = cls(
+        hidden_size=8,
+        num_k_heads=2 * HK,
+        num_v_heads=2 * HV,
+        head_k_dim=D,
+        head_v_dim=D,
+        key_dim=2 * HK * D,
+        value_dim=2 * HV * D,
+        dt_bias=torch.zeros(HV),
+        A_log=torch.zeros(HV),
+        conv1d=SimpleNamespace(weight=torch.zeros(CONV_DIM, 1, 4), bias=bias),
+        activation=activation,
+        layer_num=layer_num,
+    )
+    impl.tp_size = 2  # the stubbed process group has no size
     return impl
 
 
@@ -219,7 +226,7 @@ def _normalizes_qk(reached, flydsl):
 
 
 @pytest.mark.parametrize(
-    "flag, bias, activation, used",
+    "flag, bias, activation, bound",
     [
         ("1", None, "silu", True),
         ("1", None, "swish", True),
@@ -231,25 +238,14 @@ def _normalizes_qk(reached, flydsl):
     ids=["silu", "swish", "true", "flag-off", "conv-bias", "no-activation"],
 )
 def test_a_layer_decides_when_built_whether_it_runs_the_front(
-    gdn, monkeypatch, flag, bias, activation, used
+    gdn, monkeypatch, flag, bias, activation, bound
 ):
-    monkeypatch.setenv("ATOM_ENABLE_GDN_PREFILL_FRONT", flag)
-    layer = gdn.plugin.SGLangGatedDeltaNet(
-        hidden_size=8,
-        num_k_heads=2 * HK,
-        num_v_heads=2 * HV,
-        head_k_dim=D,
-        head_v_dim=D,
-        key_dim=2 * HK * D,
-        value_dim=2 * HV * D,
-        dt_bias=torch.zeros(2 * HV),
-        A_log=torch.zeros(2 * HV),
-        conv1d=SimpleNamespace(weight=torch.zeros(CONV_DIM, 1, 4), bias=bias),
-        activation=activation,
-    )
-    assert layer.use_prefill_front is used
-    monkeypatch.setenv("ATOM_ENABLE_GDN_PREFILL_FRONT", "0" if used else "1")
-    assert layer.use_prefill_front is used
+    cls = gdn.plugin.SGLangGatedDeltaNet
+    layer = _layer(monkeypatch, cls, flag, bias=bias, activation=activation)
+    monkeypatch.setenv("ATOM_ENABLE_GDN_PREFILL_FRONT", "0" if bound else "1")
+    assert layer.prefill_front == (layer._run_prefill_front if bound else None)
+    # What every other layer, and a stand-in made without `__init__`, reads.
+    assert cls.prefill_front is None
 
 
 def test_an_extend_takes_its_schedule_once_from_the_host_lengths(gdn, monkeypatch):
@@ -290,7 +286,7 @@ def test_layers_share_the_schedule_the_first_layer_builds(
 ):
     metadata = _metadata()
     layers = [
-        _layer(gdn.plugin.SGLangGatedDeltaNet, n, use_prefill_front=True)
+        _layer(monkeypatch, gdn.plugin.SGLangGatedDeltaNet, layer_num=n)
         for n in range(3)
     ]
     with _forward_of(gdn, monkeypatch, _batch()):
@@ -321,7 +317,7 @@ def test_a_layer_aiter_rejects_builds_nothing_and_keeps_the_triton_conv(
     gdn, monkeypatch, aiter, flydsl
 ):
     aiter.accepts = False
-    impl = _layer(gdn.plugin.SGLangGatedDeltaNet, use_prefill_front=True)
+    impl = _layer(monkeypatch, gdn.plugin.SGLangGatedDeltaNet)
     with _forward_of(gdn, monkeypatch, _batch()) as step:
         reached = _prefill(gdn, monkeypatch, impl, _metadata(), flydsl)
     assert len(aiter.asked) == 1
@@ -334,10 +330,10 @@ def test_a_layer_aiter_rejects_builds_nothing_and_keeps_the_triton_conv(
 @pytest.mark.parametrize("flydsl", [False, True], ids=["chunk", "flydsl"])
 @pytest.mark.parametrize("layer", ["sglang-off", "native"])
 def test_a_layer_without_the_front_runs_as_main(gdn, monkeypatch, aiter, flydsl, layer):
-    if layer == "native":
-        impl = _layer(gdn.native.GatedDeltaNet)
+    if layer == "native":  # which ignores the flag
+        impl = _layer(monkeypatch, gdn.native.GatedDeltaNet)
     else:
-        impl = _layer(gdn.plugin.SGLangGatedDeltaNet, use_prefill_front=False)
+        impl = _layer(monkeypatch, gdn.plugin.SGLangGatedDeltaNet, flag="0")
     with _forward_of(gdn, monkeypatch, _batch()) as step:
         reached = _prefill(gdn, monkeypatch, impl, _metadata(), flydsl)
     assert aiter.asked == aiter.built == aiter.launched == []
@@ -348,7 +344,7 @@ def test_a_layer_without_the_front_runs_as_main(gdn, monkeypatch, aiter, flydsl,
 
 @pytest.mark.parametrize("case", ["no-host-lengths", "unbound"])
 def test_without_a_schedule_the_triton_conv_runs(gdn, monkeypatch, aiter, case):
-    impl = _layer(gdn.plugin.SGLangGatedDeltaNet, use_prefill_front=True)
+    impl = _layer(monkeypatch, gdn.plugin.SGLangGatedDeltaNet)
     if case == "unbound":
         runtime = ModuleType("atom.plugin.sglang.runtime")
         runtime.get_current_forward_batch = lambda: None
@@ -363,7 +359,7 @@ def test_without_a_schedule_the_triton_conv_runs(gdn, monkeypatch, aiter, case):
 
 
 def test_a_step_bound_for_another_batch_is_not_used(gdn, monkeypatch, aiter):
-    impl = _layer(gdn.plugin.SGLangGatedDeltaNet, use_prefill_front=True)
+    impl = _layer(monkeypatch, gdn.plugin.SGLangGatedDeltaNet)
     other = _batch((1, T - 1))
     with _forward_of(gdn, monkeypatch, _batch(), bound=other) as bound:
         reached = _prefill(gdn, monkeypatch, impl, _metadata())

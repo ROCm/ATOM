@@ -108,6 +108,11 @@ def fused_gdn_gating(
 
 
 class GatedDeltaNet(nn.Module):
+    # A fused conv front for the prefill, bound at build time by a plugin layer that
+    # runs one: front(mixed_qkv, conv_weights, conv_state, gdn_metadata) returns the
+    # prefill tokens' 2-D q/k/v with q and k L2-normalized, or None for the Triton conv.
+    prefill_front = None
+
     def __init__(
         self,
         hidden_size: int,
@@ -205,11 +210,6 @@ class GatedDeltaNet(nn.Module):
             ),
             validate_data=False,
         )
-
-    def prefill_front(self, mixed_qkv, conv_weights, conv_state, gdn_metadata):
-        """2-D q/k/v of the prefill tokens with q and k L2-normalized, from a fused
-        conv front, or None for the Triton conv. A plugin layer that runs such a
-        front overrides it."""
 
     def forward(
         self,
@@ -313,9 +313,12 @@ class GatedDeltaNet(nn.Module):
         # 1.2: Process the remaining part
         prefill_qk_normalized = False
         if gdn_metadata.num_prefills > 0:
-            front_qkv = self.prefill_front(
-                mixed_qkv_non_spec, conv_weights, conv_state, gdn_metadata
-            )
+            front = self.prefill_front
+            front_qkv = None
+            if front is not None:
+                front_qkv = front(
+                    mixed_qkv_non_spec, conv_weights, conv_state, gdn_metadata
+                )
             if front_qkv is not None:
                 query_non_spec, key_non_spec, value_non_spec = front_qkv
                 prefill_qk_normalized = True

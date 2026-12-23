@@ -76,7 +76,8 @@ def _inputs(ssm_dtype, conv_dtype, fork=False, tp_size=2):
 def _forward(data, *, enable_front, use_flydsl):
     conv, ssm = data.conv.clone(), data.ssm.clone()
     data.impl.gdn_flydsl_policy = NS(prefill=use_flydsl, decode=False)
-    data.impl.use_prefill_front = enable_front
+    # As its `__init__` binds the front with the flag on.
+    data.impl.prefill_front = data.impl._run_prefill_front if enable_front else None
     schedule = (
         flydsl.build_prefill_metadata(LENGTHS, data.starts) if use_flydsl else None
     )

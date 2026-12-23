@@ -507,29 +507,27 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
     # ReplaySSM verify computes the gates in the conv launch
     # (ATOM_SGLANG_REPLAYSSM_FUSED_FRONT, read when the layer is built).
     replayssm_fused_front = False
-    # Eager extends run aiter's FlyDSL prefill front
-    # (ATOM_ENABLE_GDN_PREFILL_FRONT, read when the layer is built). The front
-    # has no conv bias and applies SiLU.
-    use_prefill_front = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.replayssm_fused_front = envs.ATOM_SGLANG_REPLAYSSM_FUSED_FRONT
-        self.use_prefill_front = (
+        # Eager extends run aiter's FlyDSL prefill front
+        # (ATOM_ENABLE_GDN_PREFILL_FRONT, read when the layer is built). The front
+        # has no conv bias and applies SiLU.
+        if (
             envs.ATOM_ENABLE_GDN_PREFILL_FRONT
             and self.conv1d.bias is None
             and (self.activation is True or self.activation in ("silu", "swish"))
-        )
+        ):
+            self.prefill_front = self._run_prefill_front
 
-    def prefill_front(
+    def _run_prefill_front(
         self,
         mixed_qkv: torch.Tensor,
         conv_weights: torch.Tensor,
         conv_state: torch.Tensor,
         gdn_metadata: GDNAttentionMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        if not self.use_prefill_front:
-            return None
         from atom.plugin.sglang.runtime import get_current_forward_batch
 
         forward_batch = get_current_forward_batch()
