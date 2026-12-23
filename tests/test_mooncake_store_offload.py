@@ -4841,7 +4841,7 @@ def test_in_place_save_packs_each_window_once(cluster, make_in_place_worker):
 
 
 def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):
-    worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
     worker._do_save_req(_save_req(42, 40))
     codec.calls.clear()
     destination = list(range(100, 110))

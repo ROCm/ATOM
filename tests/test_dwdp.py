@@ -139,17 +139,16 @@ def test_only_a_dwdp_prefill_instance_shares_its_cus():
 
 
 @pytest.mark.parametrize("producer", [True, False])
-def test_config_load_records_the_role_and_binds_the_store_region(
-    monkeypatch, producer
-):
+def test_config_load_records_the_role_and_binds_the_store_region(monkeypatch, producer):
     """Through a real `Config`: the CLI's JSON string, the role read off the
     whole `multi`, the Store's region bound, and both kept across the pickle to
     the engine and worker processes."""
     import json
     import pickle
 
-    import atom.config as config_module
     from transformers import PretrainedConfig
+
+    import atom.config as config_module
 
     hf = PretrainedConfig(architectures=["Qwen3ForCausalLM"], num_hidden_layers=2)
     hf.model_type = "qwen3"
@@ -175,6 +174,7 @@ def test_config_load_records_the_role_and_binds_the_store_region(
     else:  # aggregated: main's region
         assert config.pd_kv_role is None
         assert "mooncake_store.load_pool_mib" not in extra
+
 
 def test_aggregated_serving_needs_its_opt_in(monkeypatch):
     """Aggregated, every decode step pulls every peer's experts."""
