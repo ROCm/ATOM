@@ -235,10 +235,14 @@ def test_a_race_switch_off_keeps_race_builds_out_of_the_tp8_draft_plan(
 def _draft_plan_of(m, tp: int, **deploy):
     """The CI deployment's DSpark draft plan over the fixture with ``deploy``'s fields changed, scratch placed."""
     base = m.bp.Deploy(
-        tp=tp, kv_fp8=True, index_fp4=True, index_layout=m.fp4_mfma,
-        max_model_len=1 << 20, aux_ids=tuple(m.config.dspark_target_layer_ids),
+        tp=tp,
+        kv_fp8=True,
+        index_fp4=True,
+        index_layout=m.fp4_mfma,
+        max_model_len=1 << 20,
+        aux_ids=tuple(m.config.dspark_target_layer_ids),
         num_speculative_tokens=m.config.dspark_block_size,
-    )  # fmt: skip
+    )
     return m.bp.of_draft_config(m.config, replace(base, **deploy)).with_scratch_placed()
 
 
@@ -262,6 +266,36 @@ def test_a_deployment_the_race_cannot_arm_on_plans_no_race_build(
     assert draft.draft_race_key(s) is None
     assert not any(getattr(k, "race", False) for k in draft.kernels(s))
     assert not draft.peer_key(s).race_head
+
+
+@pytest.mark.parametrize("confidence_schedule", [False, True])
+def test_the_engine_deploy_carries_the_confidence_scheduler_to_the_draft_plan(
+    mods, monkeypatch, confidence_schedule
+):
+    """``runner.engine_deploy`` reads the DSpark config's ``confidence_schedule`` into ``Deploy``, so the served draft
+    plan at TP8 holds race builds without the scheduler and none under it (``build_plan._draft_race_keys``).
+    """
+    _race_on(monkeypatch)
+    monkeypatch.setattr(mods.runner, "deploy_ranks", lambda: (8, 1))
+    engine = SimpleNamespace(
+        index_cache_dtype="fp4",
+        index_cache_layout=mods.fp4_mfma,
+        enable_expert_parallel=False,
+        kv_cache_dtype="fp8",
+        max_model_len=1 << 20,
+        kv_cache_block_size=128,
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=mods.config.dspark_block_size
+        ),
+        dspark=SimpleNamespace(confidence_schedule=confidence_schedule),
+    )
+    deploy = mods.runner.engine_deploy(
+        engine, False, tuple(mods.config.dspark_target_layer_ids)
+    )
+    assert deploy.confidence_schedule is confidence_schedule
+    draft = mods.bp.of_draft_config(mods.config, deploy).with_scratch_placed()
+    assert draft.draft_head_keys
+    assert bool(draft.draft_race_keys) is not confidence_schedule
 
 
 def test_a_tp4_draft_plan_holds_no_race_build(mods, monkeypatch):
