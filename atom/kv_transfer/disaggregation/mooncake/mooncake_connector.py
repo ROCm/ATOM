@@ -66,6 +66,7 @@ from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEngine
 from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
+    mooncake_producer_connectors,
     producer_chunked_transfer,
     send_worker_count,
     staging_slot_count,
@@ -463,6 +464,27 @@ def _receive_block_offset(
     ):
         return 0
     return cached
+
+
+def free_unread_prefix_enabled(config) -> bool:
+    """Whether a Mooncake producer of ``config`` reports the source prefix no
+    decode rank reads; the flag on a producer that cannot is refused."""
+    if not envs.ATOM_PD_FREE_UNREAD_PREFIX:
+        return False
+    producers = mooncake_producer_connectors(config)
+    if not producers:
+        return False
+    if (
+        config.pipeline_parallel_size <= 1
+        or config.tensor_parallel_size != 1
+        or any(producer_chunked_transfer(c) for c in producers)
+    ):
+        raise RuntimeError(
+            "ATOM_PD_FREE_UNREAD_PREFIX serves a PP>1, TP1 Mooncake producer "
+            "without chunked transfer (no enable_chunked_transfer, "
+            "ATOM_PD_EARLY_HANDOFF=0) only"
+        )
+    return True
 
 
 class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
@@ -1552,6 +1574,8 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
+    # Stage 0 reports each request's source prefix no decode rank reads.
+    _free_unread_prefix: bool = False
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -1583,6 +1607,9 @@ class MooncakeConnector(KVConnectorBase):
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
         self.is_consumer = not self.is_producer
+        self._free_unread_prefix = self.is_producer and free_unread_prefix_enabled(
+            config
+        )
 
         # Networking config
         self.http_port = kv_transfer_config.get("http_port", 8000)
@@ -1833,6 +1860,11 @@ class MooncakeConnector(KVConnectorBase):
         # table until every stage has written the KV out.
         self._release_targets: dict[ReqId, tuple[str, int, int]] = {}
         self._release_count: dict[TransferId, int] = {}
+        # Stage 0, ATOM_PD_FREE_UNREAD_PREFIX, under _completed_prefills_lock:
+        # blocks each decode rank skips, by consumer_tp_rank, of a held source.
+        self._unread_prefix_ranks: dict[TransferId, dict[int, int]] = {}
+        # Reported prefixes by request, until get_finished (_completion_lock).
+        self._unread_prefix: dict[ReqId, int] = {}
         # Filled in by the listener thread once it has actually bound. Picking a
         # free port here and binding it later leaves a window in which any of
         # the other ranks starting up on this node can take it, and the loser
@@ -2645,6 +2677,7 @@ class MooncakeConnector(KVConnectorBase):
         state.idle_since.pop(transfer_id, None)
         state.abort_requested.discard(transfer_id)
         self._release_count.pop(transfer_id, None)
+        self._unread_prefix_ranks.pop(transfer_id, None)
         state.forget_owner(transfer_id)
         return req_id
 
@@ -3453,6 +3486,8 @@ class MooncakeConnector(KVConnectorBase):
         with self._completion_lock:
             received_handoffs = self._received_handoffs
             self._received_handoffs = {}
+            unread_prefix = self._unread_prefix
+            self._unread_prefix = {}
             ds = self.done_sending.copy()
             dr = self.done_recving.copy()
             failed = self.failed_recving.copy()
@@ -3473,6 +3508,7 @@ class MooncakeConnector(KVConnectorBase):
             failed_recving=failed,
             connector_completions=source_completions,
             received_handoffs=received_handoffs,
+            unread_prefix=unread_prefix,
         )
 
     def get_finished_recv_blocks(self) -> list[int]:
@@ -3555,6 +3591,8 @@ class MooncakeConnector(KVConnectorBase):
                             )
                             if request_data.get("write_ack"):
                                 self._ack_write_request(request_data)
+                            if self._free_unread_prefix and self.pp_rank == 0:
+                                self._note_unread_prefix(request_data)
                         logger.debug(
                             "[PRODUCER] Received write_request for req %s "
                             "(transfer_id=%s, consumer=%s:%s)",
@@ -3648,6 +3686,37 @@ class MooncakeConnector(KVConnectorBase):
                 "[PRODUCER] acknowledging write request %s failed",
                 request_data["request_id"],
             )
+
+    def _note_unread_prefix(self, request_data: dict) -> None:
+        """Record the source blocks this decode rank skips; once every rank
+        asked, report the fewest under the source's request: no stage reads
+        below ``src_block_ids``. Only a source stage 0 still holds reports,
+        checked under the lock its free takes, so a report never follows the
+        request's ``done_sending``; a prefix of 0 is not reported."""
+        transfer_id = request_data.get("transfer_id", request_data["request_id"])
+        rank = request_data.get("consumer_tp_rank", 0)
+        skipped = request_data.get("num_computed_blocks", 0) * max(
+            1, request_data.get("src_block_skip_factor", 1)
+        )
+        state = self._unpulled
+        with self._completed_prefills_lock:
+            if transfer_id not in state.held:
+                return  # not saved yet, or freed: no report
+            ranks = self._unread_prefix_ranks.setdefault(transfer_id, {})
+            first = rank not in ranks
+            ranks[rank] = min(skipped, ranks.get(rank, skipped))
+            size = request_data.get("consumer_tp_size", self.tp_size)
+            if not (first and len(ranks) == size):
+                return
+            fewest = min(ranks.values())
+            if fewest > 0:
+                with self._completion_lock:
+                    self._mark_unread_prefix(state.owner[transfer_id], fewest)
+
+    def _mark_unread_prefix(self, req_id: ReqId, num_blocks: int) -> None:
+        """No decode rank reads ``req_id``'s first ``num_blocks`` source
+        blocks; caller holds ``_completion_lock``."""
+        self._unread_prefix[req_id] = num_blocks
 
     def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
         """Count a consumer-rank release; free the shared page after all ranks.

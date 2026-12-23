@@ -34,6 +34,8 @@ logger = logging.getLogger("atom")
 
 READY, SAVED, AWAITED, ABORTED, STOP = "ready", "saved", "awaited", "aborted", "stop"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
+# ``(req_id, num_blocks)``: the source prefix no decode rank of it reads.
+UNREAD = "unread"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
 BOUND_TIMEOUT_S = 300.0
@@ -51,7 +53,7 @@ STATE_KEYS = (
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
     "_kv_staging_reserve", "_num_send_workers", "_cuda_device", "_transfers_state",
     "_has_slot_regions", "_slot_region_consumer_indices", "_slot_region_tp_segments",
-    "_slot_region_tp_replicated",
+    "_slot_region_tp_replicated", "_free_unread_prefix",
 )  # fmt: skip
 
 
@@ -246,23 +248,27 @@ class StageLink:
         except BaseException as exc:  # noqa: BLE001 - raised by poll_done
             self._error = exc
 
-    def poll_done(self) -> set:
-        """Transfers released since the last call; raises once the child or the
-        relay is gone. The stage's main thread, once per step."""
+    def poll_done(self) -> tuple[set, dict]:
+        """Transfers released and unread source prefixes since the last call; raises
+        once the child or the relay is gone. The stage's main thread, once a step."""
         if self._error is not None:
             raise RuntimeError(f"{self.label} relay failed") from self._error
         done: set = set()
+        unread: dict = {}
         try:
             while self._from_child.poll(0):
                 kind, payload = self._from_child.recv()
-                if kind != DONE:
+                if kind == DONE:
+                    done.update(payload)
+                elif kind == UNREAD:
+                    unread.update(payload)
+                else:
                     raise RuntimeError(f"{self.label} failed: {payload}")
-                done.update(payload)
         except EOFError as exc:
             raise RuntimeError(f"{self.label} exited ({self.proc.exitcode})") from exc
         if not self.proc.is_alive():
             raise RuntimeError(f"{self.label} exited ({self.proc.exitcode})")
-        return done
+        return done, unread
 
     def close(self) -> None:
         """STOP behind the queued hand-offs, then the child is gone."""
@@ -345,10 +351,12 @@ def stage_class():
             self._send_process.aborted(req_ids)
 
         def get_finished(self):
-            released = self._send_process.poll_done()  # raises once it is gone
-            if released:
+            # Raises once it is gone.
+            released, unread = self._send_process.poll_done()
+            if released or unread:
                 with self._completion_lock:
                     self.done_sending.update(released)
+                    self._unread_prefix.update(unread)
             return super().get_finished()
 
         def close(self) -> None:
@@ -396,13 +404,21 @@ def _connector_class():
 
         @classmethod
         def create(
-            cls, state: dict, views: dict, done, slots=(), num_slots: int = 0
+            cls,
+            state: dict,
+            views: dict,
+            done,
+            slots=(),
+            num_slots: int = 0,
+            unread=None,
         ) -> SendProcessConnector:
+            """``unread(req_id, num_blocks)`` reports a source prefix no decode
+            rank reads."""
             self = object.__new__(cls)  # no TP / DP group in this process
             self.is_producer, self.is_consumer = True, False
             self._init_transfer_state()
             self.__dict__.update(state)
-            self._done, self._transfer = done, threading.local()
+            self._done, self._unread, self._transfer = done, unread, threading.local()
             self._ready = ReadyTable(mc.KV_CACHE_READY_EXPIRED_MAX)
             if sorted(views) != list(range(len(self._per_block_bytes_list))):
                 raise RuntimeError("the send process needs one view per block region")
@@ -515,6 +531,9 @@ def _connector_class():
         def _mark_done_sending(self, transfer_id) -> None:
             self._done(transfer_id)
 
+        def _mark_unread_prefix(self, req_id, num_blocks: int) -> None:
+            self._unread(req_id, num_blocks)
+
     return SendProcessConnector
 
 
@@ -596,6 +615,7 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
             lambda tid: report(DONE, [tid]),
             _open_slot_regions(spec, opened),
             spec.num_slots,
+            unread=lambda req_id, n: report(UNREAD, [(req_id, n)]),
         )
         listener = connector.serve()
     except BaseException as exc:
