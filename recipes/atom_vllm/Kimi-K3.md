@@ -10,9 +10,7 @@ The validated configuration requires eight MI355 (gfx950) GPUs with TP8.
 ## Prerequisites
 
 Use the ATOM vLLM OOT image. The KDA recurrence runs on aiter, which the image
-already carries; it must include
-[ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375) (`0832c584e`) or
-later, whose tile conv and `chunk_kimi_delta_attn` keywords the KDA layer uses:
+already carries, so no extra package is needed:
 
 ```bash
 docker pull rocm/atom-dev:vllm-latest
