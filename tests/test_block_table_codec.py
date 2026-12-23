@@ -253,7 +253,7 @@ class TestDecoderRefusesNonsense:
         decoder = BlockTableDeltaDecoder()
         batch = make_batch([7], [])
         batch.block_tables = BlockTableDelta(
-            base_lengths=[2], tail_offsets=[0, 1], tail_values=[9]
+            base_lengths=[2], tail_offsets=[0, 1], tail_values=[9], seq=1
         )
         with pytest.raises(RuntimeError, match="missing block-table prefix"):
             decoder.decode(batch)
@@ -262,10 +262,22 @@ class TestDecoderRefusesNonsense:
         decoder = BlockTableDeltaDecoder()
         batch = make_batch([7, 8], [])
         batch.block_tables = BlockTableDelta(
-            base_lengths=[0], tail_offsets=[0, 1], tail_values=[9]
+            base_lengths=[0], tail_offsets=[0, 1], tail_values=[9], seq=1
         )
         with pytest.raises(RuntimeError, match="2 requests"):
             decoder.decode(batch)
+
+    def test_a_missed_delta_raises_rather_than_keeping_stale_ids(self):
+        """The missed delta rewrote a row in place at the same length, so the
+        next one's prefix length still matches the ids it replaced."""
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        row = new_block_table([1, 2, 3])
+        round_trip(encoder, decoder, [7], [row])
+        row[0] = 9  # a prefix privatised in place: same length, new version
+        encoder.encode(make_batch([7], [row]))  # never reaches this decoder
+        row.append(4)
+        with pytest.raises(RuntimeError, match="missed a batch"):
+            round_trip(encoder, decoder, [7], [row])
 
 
 # ── the RPC seam ───────────────────────────────────────────────────────────
