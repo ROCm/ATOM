@@ -342,6 +342,7 @@ class MooncakeStoreClient:
         sizes: list[int],
         *,
         group_ids: list[str] | None = None,
+        _profile=None,
     ) -> list[int]:
         """Store each buffer under its key; per key 0 or a negative code.
 
@@ -366,11 +367,33 @@ class MooncakeStoreClient:
                 raise CallRefused(
                     f"Mooncake Store could not group a put's keys: {exc!r}"
                 ) from exc
+        if _profile is not None:
+            return self._put_profiled(args, keys, sizes, _profile)
         codes = [int(code) for code in self._store.batch_put_from(*args)]
         self._check_length("batch_put_from", codes, keys)
         stored = sum(int(s) for s, code in zip(sizes, codes) if code == 0)
         self._count("put", keys, stored, codes, failed=lambda code: code != 0)
         return codes
+
+    def _put_profiled(self, args, keys, sizes, profile):
+        # The worker publishes after reading its buffer-safety clock.
+        returned = False
+        try:
+            profile.start()
+            try:
+                raw = self._store.batch_put_from(*args)
+                returned = True
+            finally:
+                profile.stop(returned)
+            codes = [int(code) for code in raw]
+            profile.codes(codes)
+            self._check_length("batch_put_from", codes, keys)
+            stored = sum(int(size) for size, code in zip(sizes, codes) if code == 0)
+            self._count("put", keys, stored, codes, failed=lambda code: code != 0)
+            return codes
+        except BaseException as exc:
+            profile.failed(exc, returned=returned)
+            raise
 
     def get(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[int]:
         """Read each object into its buffer; per key its size or a negative code.

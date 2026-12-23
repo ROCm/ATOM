@@ -334,18 +334,38 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         run: range,
         keys: list[str],
         slots: list[Slot],
+        *,
+        _profile=None,
     ) -> tuple[list[int], float]:
         """Per key Mooncake's code, and how long the call took."""
         group_ids = chunk_group_ids(
             self._namespace, req.chunk_hashes, run.start, run.stop
         )
         clock = store_client.CallClock()
-        codes = client.put(
-            keys,
-            [slot.ptr for slot in slots],
-            [self._chunk_bytes] * len(slots),
-            group_ids=group_ids,
-        )
+        if _profile is None:
+            codes = client.put(
+                keys,
+                [slot.ptr for slot in slots],
+                [self._chunk_bytes] * len(slots),
+                group_ids=group_ids,
+            )
+        else:
+            native_profile = _profile.native_put(
+                run, len(keys), self._chunk_bytes * len(slots)
+            )
+            try:
+                codes = client.put(
+                    keys,
+                    [slot.ptr for slot in slots],
+                    [self._chunk_bytes] * len(slots),
+                    group_ids=group_ids,
+                    _profile=native_profile,
+                )
+                # Logging does not extend the duration used for buffer safety.
+                answer = codes, clock.seconds()
+            finally:
+                native_profile.publish()
+            return answer
         return codes, clock.seconds()
 
     def _settle_put(
