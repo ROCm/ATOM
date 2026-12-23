@@ -4841,7 +4841,7 @@ def test_in_place_save_packs_each_window_once(cluster, make_in_place_worker):
 
 
 def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):
-    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
     worker._do_save_req(_save_req(42, 40))
     codec.calls.clear()
     destination = list(range(100, 110))
@@ -4944,7 +4944,7 @@ def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
 ):
     """In place and staged, every window's unpack waits device-side on the
     load's fence before it writes a block."""
-    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
     worker._do_save_req(_save_req(42, 40))
     codec.calls.clear()
     # The wait lands in the codec's trace, so its order against the block-ID

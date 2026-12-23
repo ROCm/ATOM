@@ -137,6 +137,7 @@ def test_only_a_dwdp_prefill_instance_shares_its_cus():
     Config._resolve_transfer_defaults(not_dwdp)
     assert not forward_shares_cus(not_dwdp)
 
+
 def test_aggregated_serving_needs_its_opt_in(monkeypatch):
     """Aggregated, every decode step pulls every peer's experts."""
     with pytest.raises(ValueError, match="ATOM_DWDP_AGGREGATED"):

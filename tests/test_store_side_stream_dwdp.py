@@ -83,9 +83,7 @@ def _umbp_config(*, dwdp: bool):
         "share_ratio": 0,
         "chunk_tokens": CHUNK,
     }
-    return engine_config(
-        "umbp_pool", extra, enable_dwdp=dwdp, pd_kv_role="kv_producer"
-    )
+    return engine_config("umbp_pool", extra, enable_dwdp=dwdp, pd_kv_role="kv_producer")
 
 
 @pytest.fixture
@@ -96,6 +94,7 @@ def validated(monkeypatch):
         atom_config, "dwdp_side_copies_validated", lambda _hf: state.model
     )
     return state
+
 
 def _build(cls, config, caplog):
     with caplog.at_level(logging.WARNING, logger="atom"):
@@ -333,6 +332,7 @@ def test_an_explicit_load_region_wins_under_dwdp():
 def test_a_config_without_a_defaults_backend_is_left_alone():
     given = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
     assert _defaults(given) is given
+
 
 def test_a_staged_unpack_waits_on_its_fence_before_any_kv_write():
     """The staged load orders its pack stream (block-ID upload, KV writes)
