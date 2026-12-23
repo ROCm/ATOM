@@ -1348,7 +1348,7 @@ async fn a_generic_pairs_decode_lease_is_sent_only_with_its_call() {
 mod late_bind {
     use super::*;
     use crate::config::types::AtomPdRankMappingPolicy;
-    use crate::core::WorkerRegistry;
+    use crate::core::{DPAwareWorkerBuilder, WorkerRegistry};
     use crate::policies::{CacheLease, LateDecodeBinder};
     use crate::routers::grpc::engine::atom::pair::AtomPairs;
 
