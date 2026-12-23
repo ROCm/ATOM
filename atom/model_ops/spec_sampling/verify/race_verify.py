@@ -55,18 +55,19 @@ from atom.sampling_params import SAMPLER_EPS
 
 BLOCK = 1024
 _EPS = tl.constexpr(SAMPLER_EPS)
-#: Philox purposes in the offset's top bits.
-_ACCEPT = tl.constexpr(3 << 60)
-_RESIDUAL = tl.constexpr(4 << 60)
+#: Philox purposes, in the counter's second word above the slot.
+ACCEPT_PURPOSE = 3
+RESIDUAL_PURPOSE = 4
+_ACCEPT = tl.constexpr(ACCEPT_PURPOSE << 16)
+_RESIDUAL = tl.constexpr(RESIDUAL_PURPOSE << 16)
 #: a slot's record: R partial, best (lo, hi), fallback best (lo, hi), pad
 REC = 6
 _REC = tl.constexpr(REC)
 _LOG2E = tl.constexpr(1.4426950408889634)
 MAX_RANKS = 8
-#: A request's slots (drafts + bonus) in its Philox counters: stream * SLOTS +
-#: slot, so two requests' slots never share a counter.
+#: A request's slots (drafts + bonus), each its own value of the Philox
+#: counter's second word (below the purpose bits).
 SLOTS = 64
-_SLOTS = tl.constexpr(SLOTS)
 
 
 class _Address:
@@ -164,6 +165,37 @@ def _weight(px_ptr, qx_ptr, slot0, i, BLOCK_RULE: tl.constexpr):
             qx = tl.load(qx_ptr + slot0 + j)
             w = tl.where(qx > 0.0, tl.minimum(w * px / qx, 1.0), 0.0)
     return w
+
+
+@triton.jit
+def _philox_word(step, c0, c1, stream):
+    """The first Philox4x32 word under the key ``step`` at the counter
+    (``c0``, ``c1``, the noise stream id's low word, its high word), as
+    `chain_speculative_sampling_from_renorm.philox_uniform` keeps the id:
+    whole, so distinct (id, c0, c1, step) never share a word. ``c0`` and
+    ``c1``: non-negative int32 tensors of one shape."""
+    zero = tl.zeros_like(c0).to(tl.uint32)
+    stream = stream.to(tl.int64)
+    id_low = zero + (stream & 0xFFFFFFFF).to(tl.uint32)
+    id_high = zero + ((stream >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    word, _, _, _ = tl.philox(step, c0.to(tl.uint32), c1.to(tl.uint32), id_low, id_high)
+    return word
+
+
+@triton.jit
+def _residual_noise(step, stream, slot, gid):
+    """The residual race's Philox words of a request's ``slot`` at the global
+    ids ``gid``: counter (gid, slot | residual purpose, id low, id high)."""
+    return _philox_word(step, gid, tl.zeros_like(gid) + (slot | _RESIDUAL), stream)
+
+
+@triton.jit
+def _accept_coins(step, stream, offs):
+    """The accept coins of a request's draft positions ``offs``, uniform in
+    [0, 1): counter (0, position | accept purpose, id low, id high)."""
+    return tl.uint_to_uniform_float(
+        _philox_word(step, offs * 0, offs | _ACCEPT, stream)
+    )
 
 
 @triton.jit
@@ -283,8 +315,7 @@ def _race_pass(
         tl.store(block_mass + blk, tl.sum(r, axis=0))
         stream = tl.load(stream_ptr + b)
         gid = vocab_offset + offs
-        off = ((stream * _SLOTS + i) * vocab_size + gid.to(tl.int64)) | _RESIDUAL
-        lg = -tl.log(_exp1(tl.randint(step, off)))
+        lg = -tl.log(_exp1(_residual_noise(step, stream, i, gid)))
         k1 = tl.where(r > 0.0, tl.log(r) + lg, float("-inf"))
         k2 = tl.where(p > 0.0, tl.log(p) + lg, float("-inf"))
         _fold_best(k1, gid, best_ptr + slot * 2)
@@ -483,7 +514,7 @@ def _race_decide(
             )
         stream = tl.load(stream_ptr + b)
         offs = tl.arange(0, NUM_STEPS_POW2)
-        coins = tl.rand(step, ((stream * _SLOTS + offs.to(tl.int64)) | _ACCEPT))
+        coins = _accept_coins(step, stream, offs)
         tau = 0
         w = 1.0
         stopped = 0
