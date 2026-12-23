@@ -505,6 +505,9 @@ class MiniMaxM3MoE(nn.Module):
         self.fuse_shared_experts = (
             getattr(self.experts, "num_fused_shared_experts", 0) > 0
         )
+        # Whether routing already folded routed_scaling_factor; `combine` then
+        # skips it. Read from where the layer decided it for its routing.
+        self.routing_folds_routed_scale = self.experts.routing_folds_routed_scale
         # TP MegaMoE: the shared expert in AITER's layout, and the backend
         # `initialize_sp_mega_moe` attaches.
         self.tp_mega = _tp_mega_layer(config, layer_id)
@@ -742,7 +745,7 @@ class MiniMaxM3MoE(nn.Module):
     ) -> torch.Tensor:
         """The routed experts' output scaled, plus the shared expert's, in place on
         ``routed_output`` (SP prefill's FlyDSL chain output too)."""
-        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
+        if not self.routing_folds_routed_scale and self.routed_scaling_factor != 1.0:
             routed_output.mul_(self.routed_scaling_factor)
         if shared_output is not None:
             routed_output.add_(shared_output)

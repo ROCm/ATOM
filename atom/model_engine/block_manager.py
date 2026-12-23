@@ -22,7 +22,19 @@ from atom.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
 )
-from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
+from atom.kv_transfer.offload.load_math import (
+    anchor_backoff,
+    anchor_end,
+    anchor_floor,
+    anchor_grid,
+    anchor_room,
+    chunk_floor,
+    midstep_snap_bound,
+    rebuild_boundary,
+    replay_backoff,
+    tier_load_tokens,
+)
+from atom.kv_transfer.offload.tier import PrefixResume
 from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
@@ -871,6 +883,63 @@ class BlockManager:
         ) - self.num_pool_blocks(seq_len)
 
     @property
+    def prefix_resume(self) -> PrefixResume:
+        """What resuming at a cached prefix needs, for DP routing credit
+        (`OffloadTierProfile.with_prefix_resume`): the gates `_evaluate` and
+        `_joint_kv_boundary` apply, and where `_record_checkpoint_end` puts
+        an anchor. Sent in READY: the router's process builds no BlockManager.
+        """
+        hbs = self.hash_block_size
+        stateful = self.enable_prefix_caching and self.num_state_slots > 0
+        needs_checkpoint = (
+            stateful
+            and not self.state_replay_tokens
+            and (
+                self.paged_state_checkpoints is not None
+                or not self.state.transfer.replays
+            )
+        )
+        # Where `replay_start` begins a replayed state's prefill below a hit.
+        replays = self.state.transfer.replays
+        replay = 0
+        if stateful:
+            replay = replay_backoff(replays, self.state_replay_tokens, hbs)
+        # `_replay_hit`: a load under a bounded replay is KV-only
+        # (`replay_kv_load`).
+        kv_only_replay = bool(replay) and not replays
+        # The room `_record_checkpoint_end` and `checkpoint_limit` leave behind a
+        # checkpoint. A resume needs every class's, so the widest room bounds
+        # the anchor; `inf`: some class keeps none at all.
+        room = max((c.successor_room for c in self.state_caches), default=inf)
+        interval = self.state_checkpoint_interval_tokens
+        if isinf(room):
+            interval, room = 0, 0
+        room = anchor_room(
+            room, self.min_final_prefill_rows, self.state_checkpoint_end_margin
+        )
+        backoff = anchor_backoff(room, hbs)
+        if self.plans_midstep:
+            # A readable forward files the anchor at its own grid position at
+            # or below it (`midstep_positions`).
+            backoff += midstep_snap_bound(self.midstep_grid, hbs)
+        rebuild_tail = 0
+        if self.state_rebuild is not None and self.state_offload is not None:
+            rebuild_tail = self.state_rebuild.tokens
+        # The floor `_record_checkpoint_end` applies: the joint load's chunk,
+        # or the one an LMCache MP scheduler set when it bound.
+        grid = anchor_grid(self._anchor_grid_tokens(), hbs)
+        return PrefixResume(
+            needs_checkpoint=bool(needs_checkpoint),
+            checkpoint_interval=interval,
+            rebuild_tail_tokens=rebuild_tail if self._joint_chunk_tokens > 0 else 0,
+            anchor_backoff_tokens=backoff,
+            anchor_grid_tokens=grid,
+            hash_block_tokens=hbs,
+            replay_backoff_tokens=replay,
+            kv_only_replay=kv_only_replay,
+        )
+
+    @property
     def max_pool_tokens(self) -> int:
         """Longest prompt, in global tokens, whose KV fits an entirely empty pool.
 
@@ -1278,12 +1347,15 @@ class BlockManager:
         """
         if self.state_rebuild is None:
             return 0
-        hbs, chunk = self.hash_block_size, self._joint_chunk_tokens
-        tokens = min(cap * hbs, len(seq) - self.state_rebuild.tokens)
-        tokens -= tokens % chunk
-        if tokens <= resident * hbs or tokens % hbs:
-            return 0
-        return tokens // hbs
+        hbs = self.hash_block_size
+        tokens = rebuild_boundary(
+            cap * hbs,
+            len(seq),
+            self.state_rebuild.tokens,
+            self._joint_chunk_tokens,
+            resident * hbs,
+        )
+        return 0 if tokens % hbs else tokens // hbs
 
     @staticmethod
     def _no_joint(reason: str) -> JointBoundaryDecision:
@@ -2338,10 +2410,9 @@ class BlockManager:
         if not (seq.has_per_req_cache and start):
             return start
         hbs = self.hash_block_size
-        if hit and self.state.transfer.replays:
-            start -= hbs
-        elif hit and self.state_replay_tokens and seq.replays_hit:
-            start -= self.state_replay_tokens
+        replays = self.state.transfer.replays
+        if hit and (replays or (self.state_replay_tokens and seq.replays_hit)):
+            start -= replay_backoff(replays, self.state_replay_tokens, hbs)
         short = self.min_final_prefill_rows - (seq.num_tokens - start)
         if short > 0:
             start = (start - short) // hbs * hbs
@@ -3150,13 +3221,9 @@ class BlockManager:
         # for as long as the prefix stays in HBM, where one more cut would
         # have let them resume at S. A hit at 0 is no floored anchor (one under
         # a chunk never is), so a short shared header keeps its rung.
-        chunk = self._anchor_grid_tokens()
+        chunk = anchor_grid(self._anchor_grid_tokens(), self.hash_block_size)
         hit_tokens = hit * self.hash_block_size
-        if (
-            demand
-            and chunk > self.hash_block_size
-            and chunk % self.hash_block_size == 0
-        ):
+        if demand and chunk > self.hash_block_size:
             floor = demand - demand % chunk
             if floor > hit_tokens:
                 demand = floor
@@ -3242,7 +3309,7 @@ class BlockManager:
         # A forward resuming there and finishing the prompt with fewer rows
         # than the model's final forward runs would back off below it
         # (`replay_start`), recomputing what the checkpoint saves.
-        room = max(room, self.min_final_prefill_rows)
+        #
         # The next turn re-renders this prompt's last few tokens (the chat
         # template's generation prompt), so an anchor must sit before them too.
         # Measured on Qwen3.5 AgentX: with no margin, prompts of length
@@ -3255,7 +3322,9 @@ class BlockManager:
         # wider than a block costs a verbatim resend several blocks, and a
         # prompt shorter than `margin + block` keeps no anchor (`end` below is
         # 0). Pinned by `TestPromptEndAnchorTemplateMargin`.
-        room = max(int(room), self.state_checkpoint_end_margin)
+        room = anchor_room(
+            room, self.min_final_prefill_rows, self.state_checkpoint_end_margin
+        )
         # The rightmost grid position that still leaves `room` behind it.
         #
         # Not simply `num_prompt_tokens` floored: a checkpoint at P binds the
@@ -3269,9 +3338,7 @@ class BlockManager:
         # of the next turn's reuse and is what makes the anchor exist at all.
         # Measured on the cc-traces, the step-back anchor is worth +0.3 to +0.7
         # points over insisting on the exact end, and is never worse.
-        end = (
-            (seq.num_prompt_tokens - int(room)) // self.hash_block_size
-        ) * self.hash_block_size
+        #
         # And never past the last block anybody can match on. `can_allocate`
         # stops one block short of the prompt (prefill must forward a block to
         # produce logits), so a checkpoint filed under the final block's hash is
@@ -3283,7 +3350,7 @@ class BlockManager:
         # rung that would have served the resume, and the hit goes to 0 rather
         # than merely getting no better. Capping costs the continuation at most
         # one block of reuse — the same trade `room` above already takes.
-        end = min(end, (self._n_hash_blocks(seq) - 1) * self.hash_block_size)
+        end = anchor_end(seq.num_prompt_tokens, room, self.hash_block_size, len(seq))
         # Onto the LMCache chunk grid when the joint load serves this tier and
         # its chunk is a multiple of the hash block, coarser than it. HBM
         # keeps a checkpoint only as long as its KV (`_record_evicted`), so past
@@ -3307,13 +3374,7 @@ class BlockManager:
         # checkpoint sits on the chunk grid, so an off-grid anchor is never
         # stored and the next turn recomputes everything once its HBM copy is
         # gone. `_anchor_chunk_tokens` applies the same floor for that tier.
-        chunk = self._anchor_grid_tokens()
-        if (
-            chunk > self.hash_block_size
-            and chunk % self.hash_block_size == 0
-            and end >= chunk
-        ):
-            end -= end % chunk
+        end = anchor_floor(end, self._anchor_grid_tokens(), self.hash_block_size)
         if end > 0:
             seq.checkpoint_end_pos = end
 
@@ -3327,8 +3388,8 @@ class BlockManager:
         as the joint load already does with its own chunk. Only a chunk that is
         a coarser multiple of the hash block changes anything; returns whether
         the floor is in force."""
-        chunk = int(chunk_tokens or 0)
-        if chunk <= self.hash_block_size or chunk % self.hash_block_size:
+        chunk = anchor_grid(chunk_tokens, self.hash_block_size)
+        if chunk == self.hash_block_size:
             return False
         self._anchor_chunk_tokens = chunk
         return True
