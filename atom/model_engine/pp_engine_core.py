@@ -16,7 +16,6 @@ from atom.distributed.pp_transport import (
     PPStageTransport,
     stages_push_load_terminals,
 )
-from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
 from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
@@ -29,7 +28,6 @@ from atom.model_engine.engine_core import (
     yield_gil,
 )
 from atom.model_engine.scheduler import ScheduledBatch
-from atom.model_engine.small_launch_coalescing import SmallLaunchCoalescing
 from atom.observability import tracing
 from atom.utils import envs
 
@@ -50,9 +48,6 @@ class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
     _pending_wake: tuple[str, tuple[str, ...]] | None = None
-    # What may hold the head's next launch, None where nothing does: a P/D
-    # prefill server's head coalesces small launches (`SmallLaunchCoalescing`).
-    launch_hold: SmallLaunchCoalescing | None = None
 
     def __init__(self, config, input_address, output_address):
         pc = config.parallel_config
@@ -74,9 +69,6 @@ class PPEngineCoreProc(EngineCore):
             kv_status_addr=getattr(pc, "pp_kv_status_addr", ""),
         )
         self._in_flight: deque = deque()
-        # Decode and mixed serving never hold.
-        if self.is_head and pd_roles(config).producer:
-            self.launch_hold = SmallLaunchCoalescing()
         # Stage load terminals land any time: the head also polls between launches.
         self._stages_push_load_terminals = stages_push_load_terminals(config)
         self._pending_prefix_hash: deque = deque()
@@ -228,11 +220,6 @@ class PPEngineCoreProc(EngineCore):
     def _pp_head_step(self):
         launched = 0
         while len(self._in_flight) < self.pp_max_inflight:
-            hold = self.launch_hold
-            if hold is not None and hold.holds(
-                len(self._in_flight), self.pp_size, self.scheduler
-            ):
-                break
             result = self.scheduler.schedule()
 
             rejected = self.scheduler.take_rejected()

@@ -607,7 +607,7 @@ def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
     def engine_core_init(self, config, input_address, output_address):
         self.label = "pp-head"
         self.scheduler = SimpleNamespace(
-            block_manager=SimpleNamespace(enable_prefix_caching=False),
+            block_manager=SimpleNamespace(enable_prefix_caching=False)
         )
 
     # The class's own module and base: modules imported under the stub are dropped.
@@ -641,7 +641,6 @@ def test_the_head_takes_kv_reports_between_the_launches_of_a_step(pushes):
     )
     head = SimpleNamespace(
         _in_flight=deque(),
-        launch_hold=None,
         _stages_push_load_terminals=pushes,
         pp_max_inflight=3,
         kv_transfer_enabled=True,

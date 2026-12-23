@@ -3789,7 +3789,6 @@ def test_under_pp_each_stage_fences_a_save_after_the_forwards_it_reads(
         scheduler=engine,
         kv_transfer_enabled=True,
         _in_flight=deque(),
-        launch_hold=None,
         _defer_prefix_hash=False,
         _next_idle_kv_drain=0.0,
         runner_mgr=runner(head_rpcs, store_saves=True, acks=acks),
