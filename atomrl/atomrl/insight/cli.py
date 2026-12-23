@@ -48,6 +48,11 @@ def fail(message: str) -> int:
     return 2
 
 
+def names(value: str) -> list[str]:
+    """Split a comma-separated option, allowing spaces and a trailing comma."""
+    return [name.strip() for name in value.split(",") if name.strip()]
+
+
 def step_range(value: str) -> tuple[int, int]:
     """Parse inclusive native step indices."""
     try:
@@ -69,11 +74,16 @@ def parser() -> argparse.ArgumentParser:
             "run_dir", type=Path, nargs="+" if name == "compare" else None
         )
         command.add_argument("--attempt", type=int)
-        command.add_argument("--steps", type=step_range)
+        command.add_argument(
+            "--verbose",
+            action="store_true",
+            help="print the traceback of an unexpected error",
+        )
         if name == "status":
             command.add_argument("--stale-seconds", type=float, default=30)
             command.add_argument("--stall-seconds", type=float)
             continue
+        command.add_argument("--steps", type=step_range)
         command.add_argument("--out-dir", type=Path)
         command.add_argument("--strict", action="store_true")
         if name == "timeline":
@@ -106,6 +116,8 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Return nonzero on invalid input, or incomplete results in strict mode."""
     args = parser().parse_args(argv)
+    if args.verbose:
+        logging.basicConfig(level=logging.DEBUG)
     try:
         return run(args)
     except (ValueError, RuntimeError, OSError) as exc:
@@ -126,7 +138,8 @@ def run(args: argparse.Namespace) -> int:
             path,
             registry,
             attempt=args.attempt,
-            steps=args.steps,
+            # status describes the attempt as it is now, not a step window.
+            steps=None if args.command == "status" else args.steps,
             traces=args.command != "status",
         )
         for path in paths
@@ -172,7 +185,7 @@ def run(args: argparse.Namespace) -> int:
         results = {"comparison": comparison}
     else:
         selected = (
-            args.analyzers.split(",")
+            names(args.analyzers)
             if args.command == "report" and args.analyzers
             else None
         )
@@ -199,7 +212,7 @@ def run(args: argparse.Namespace) -> int:
             {"filename": output.name, "kernels": args.kernels},
         ).render(context, output.parent)
     else:
-        for name in args.format.split(","):
+        for name in names(args.format):
             registry.create("reporter", name, {}).render(context, out)
     return (
         1

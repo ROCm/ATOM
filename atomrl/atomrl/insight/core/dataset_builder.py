@@ -18,6 +18,7 @@ from atomrl.insight.api.dataset import Annotation, KernelInterval
 from atomrl.insight.api.events import InsightEvent
 from atomrl.insight.core.alignment import ClockAlignment
 from atomrl.insight.core.correlation import correlate
+from atomrl.insight.core.numeric import number
 from atomrl.insight.core.registry import PluginRegistry
 
 
@@ -138,6 +139,10 @@ class IndexedDataset:
             self._events[event.kind].append(event)
         self.correlation = correlate(self.records)
         self.diagnostics: list[dict[str, Any]] = list(self.correlation.diagnostics)
+        for host in self.alignment.nonmonotonic_hosts:
+            self.diagnostics.append(
+                {"reason": "nonmonotonic_clock_calibration", "host": host}
+            )
         if self.unaligned_events:
             self.diagnostics.append(
                 {
@@ -223,7 +228,7 @@ class IndexedDataset:
                 if event.kind == "step"
                 else None
             )
-            if isinstance(value, (int, float)) and value >= 0:
+            if number(value) and value >= 0:
                 starts.append(event.wall_time_ns - round(value * 1e9))
         return Window(
             min(starts + [e.wall_time_ns for e in selected]),

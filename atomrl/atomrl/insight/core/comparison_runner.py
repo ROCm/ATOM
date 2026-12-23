@@ -12,10 +12,27 @@ from typing import Any
 
 from atomrl.insight.api.analysis import AnalysisResult, CompareOptions
 from atomrl.insight.api.dataset import RunDataset
+from atomrl.insight.api.events import KIND_STEP, InsightEvent
 from atomrl.insight.core.analysis_runner import run_analysis
 from atomrl.insight.core.analysis_utils import gpu_count, indexed, number
-from atomrl.insight.core.dataset_builder import Window
+from atomrl.insight.core.dataset_builder import IndexedDataset, Window
 from atomrl.insight.core.registry import PluginRegistry
+
+
+def _trained_ns(data: IndexedDataset, batch: InsightEvent, limit_ns: int) -> int:
+    """When the step that consumed ``batch`` had finished, at most ``limit_ns``.
+
+    A batch is recorded at admission, before its log-probabilities, update and
+    weight sync. A batch whose step never finished is charged up to the limit.
+    """
+    finished = [
+        event.wall_time_ns + 1
+        for event in data.events(KIND_STEP)
+        if event.step is not None
+        and event.step == batch.step
+        and event.wall_time_ns >= batch.wall_time_ns
+    ]
+    return min([limit_ns, *finished])
 
 
 def compare_runs(
@@ -77,8 +94,8 @@ def compare_runs(
                     data.selected("step" if options.mode == "steps" else "batch"),
                     key=lambda e: e.wall_time_ns,
                 )
-                actual, end = 0, start
-                for event in population:
+                actual, limit, end = 0, end, start
+                for i, event in enumerate(population):
                     increment = (
                         1
                         if options.mode == "steps"
@@ -89,7 +106,15 @@ def compare_runs(
                     if actual + increment > target:
                         break
                     actual += increment
-                    end = event.wall_time_ns + 1
+                    if options.mode == "steps":
+                        end = event.wall_time_ns + 1
+                    else:
+                        following = population[i + 1 : i + 2]
+                        end = _trained_ns(
+                            data,
+                            event,
+                            following[0].wall_time_ns if following else limit,
+                        )
                 censored = actual < target
             data.window = Window(start, end)
         budget_info.append(

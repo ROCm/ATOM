@@ -42,8 +42,9 @@ from disk; it makes no network requests. It includes four headline metrics, stag
 composition, findings, coverage, L1–L4 sections, conditional estimates, and NOT RUN.
 Step selection displays precomputed rows; table headers sort those rows. No browser
 interaction recalculates domain metrics. Every bound value points to the exact
-versioned summary value. Tables display at most 100 rows; complete kernel aggregation
-is in the spreadsheet-safe `kernels.csv` when trace results exist.
+versioned summary value. TOP KERNELS shows the ten longest kernels; complete kernel
+aggregation is in the spreadsheet-safe `kernels.csv` when trace results exist. Every
+other table shows all its rows.
 
 The version-one summary contains `metrics`, `series`, `tables`, analysis details,
 the window, provenance, and coverage. Each available metric has a unit, aggregation
@@ -62,12 +63,37 @@ temporary directory and validated before recovery. Source artifacts are never
 checkpointed. A nonfinalized trace may be readable while having incomplete end coverage.
 A finalized database does not establish complete GPU capture.
 
+## Reading the step time
+
+The stage that holds rollout time depends on the run's mode:
+
+| Mode | Stage | Meaning |
+|---|---|---|
+| synchronous | `gen` | generation, which happens inside the step |
+| one-step off-policy, fully async | `wait_rollout` | the learner's wait for rollout; generation overlaps training, so its own duration isn't part of the step |
+
+Don't compare `gen` of one run with `wait_rollout` of another as if both measured
+generation. The mode comes from the recorded configuration, or from the kinds of
+recorded events when the configuration isn't there.
+
+A span counts toward a step only where it lies inside that step's timer. Stage
+time outside every step, such as a final sync after the last one, is
+`rl.stage.unowned` and is part of no share.
+
+The primary and secondary findings are the two largest measured stages. Weight
+sync, validation and the staleness budget are evidence beside them. Untracked
+time above 3% of the step, or stages that add up to more than the step, is a
+`data quality` finding: it says how far to trust the attribution, and it is never
+the bottleneck itself. A large `update_actor` says where the time goes, not that
+the learner is compute-bound.
+
 ## Metric conventions
 
 | Family | Source and population | Aggregation / denominator | Samples |
 |---|---|---|---|
 | `rl.step.duration*` | full `timing_s/step` | mean / nearest-rank P95 | observed steps |
 | `rl.stage.*.duration` | controller wall stage spans, clipped to window | interval union divided by observed steps | steps |
+| `rl.stage.unowned` | controller stage spans outside every step's timer | union, window sum | spans |
 | `rl.step.untracked` | step timers minus stage attribution | mean; negative residual remains visible | steps |
 | `rl.token.generated/retained` | async group completions OR synchronous generation rounds | window sums; never add both | input observations |
 | `rl.token.consumed/admitted/masked` | batch response-mask positions | count each consumed batch once, independent of optimizer epochs | batches |
@@ -77,6 +103,7 @@ A finalized database does not establish complete GPU capture.
 | `rl.staleness.*` | group start/finish versions joined to consuming batch | group distribution or consumed-response-token-weighted bounds | groups |
 | `rl.rollout.*` | scheduler transitions / engine snapshots | observed interval integration; long gaps and resets excluded | snapshots |
 | `rl.sync.*` | completed sync metrics | means of actual reported backend phases | completed syncs |
+| `rl.sync.unfinished/failed` | sync attempts that never completed | counts; a sync that raised is `unfinished`, since no `failed` event is recorded yet | attempts |
 | `rl.learning.*` | recorded step metrics | descriptive step means, not run-level uncertainty | valid observations |
 | `rl.quality.*_to_target` | requested metric, trailing k valid evaluation points | first target crossing, visible-time attribution | evaluation points |
 | `rl.allocated.*` | source manifest physical device identities | deduplicated allocation × elapsed time | manifest allocation |
@@ -108,13 +135,17 @@ Comparison preserves input windows by default and warns about differences.
 `--common-steps` selects a common contiguous native step range. Equal wall,
 GPU-hour, or token modes accept an explicit `--budget`; no minimum budget is
 silently chosen. Token budgets include only whole batch admissions and report
-remaining budget. Quality mode requires `--metric` and `--target`; report accepts
+remaining budget; the window ends when the step that trained the last batch does
+(or at the next admission, if that comes first or the step never finished). Quality mode requires `--metric` and `--target`; report accepts
 the same quality options. These are descriptive comparisons, not evidence of
 causal performance improvements. Steps are not independent random seeds.
 
 Stale remote health gives `unknown`, not `failed`. Fresh health with an ongoing
 stage longer than `max(3 × matching-stage P95, 300 s)` gives `suspected_stalled`.
 Fewer than twenty matching observations uses the explicit 300-second fallback.
+`status --stale-seconds S` sets how old the health record may be (30 by default),
+and `--stall-seconds S` replaces the stall rule with a fixed limit. `status`
+describes the whole attempt and takes no `--steps`.
 The tool does not stop workers or infer remote process death from local PIDs.
 
 ## Timeline
@@ -122,15 +153,22 @@ The tool does not stop workers or infer remote process death from local PIDs.
 Open the generated Chrome trace JSON in Perfetto. Tracks are grouped into
 processes, top to bottom: RL controller (steps, stages, batches), learner
 (updates and stage annotations), rollout groups (groups, scheduler queue gauges
-and engine running/waiting/KV counters per replica), weight sync, active policy
+and engine running/waiting/KV counters per replica), weight sync (with the rollout's
+drain or pause), active policy
 (learner and rollout versions), and GPU (observed busy intervals, or raw kernels
-with `--kernels`; only when RTL traces were captured). Non-finite metric values (NaN/Inf) appear as strings in event
+with `--kernels`; only when RTL traces were captured). Work that overlaps, such as
+a replica's concurrent groups, gets a numbered track each (`rollout/0/groups/3`), so
+every arrow starts and ends on the slice it links. Engine counters are named by
+replica (`engine/replica-0`) and drawn when the server read them; metadata
+`engine_snapshots_at_recording_time` counts those drawn when the controller recorded
+them instead, because the read time is missing or unaligned. Non-finite metric values (NaN/Inf) appear as strings in event
 arguments. Timestamps are microseconds
 relative to the recorded controller origin; original integer nanoseconds are in
 metadata/arguments. Semantic records and deterministic lifecycle links are exported.
 Raw kernels require `--kernels A:B`; otherwise only analyzed busy intervals are used.
 Unalignable annotations and requested kernels use separate `UNALIGNED` processes
-with independent local origins. These tracks cannot be compared with controller
+with independent local origins. A host whose clock calibration steps backwards is
+unaligned as a whole; the diagnostic `nonmonotonic_clock_calibration` names it. These tracks cannot be compared with controller
 time or filtered by controller step. They never create cross-host arrows.
 Kernel stage attribution prefers aligned source-local annotations and falls back
 to controller stages outside annotated regions. Unattributed busy time remains
@@ -152,6 +190,13 @@ CPU tests under `tests/unit/insight/test_offline_*.py` contain hand-calculated
 fixtures for 45/40/30 admitted/committed/published tokens/s, cross-window cohorts,
 staleness weighting, overlapped kernels, WAL recovery and source immutability,
 censored quality, comparison budgets, DAG execution, and CLI output.
+
+`atomrl/tests/integration/check_insight_p2_exit.py <run_dir>` checks a real run: it
+recomputes stage totals, staleness, the trainer's wait and generated tokens from
+the recorded events and compares them with the analyzers. Each check is `PASS`,
+`FAIL` (missing observations included) or `NOT_APPLICABLE` to the run's mode. With
+`--timeline` it also imports the exported timeline into Perfetto (`pip install
+perfetto`) and compares every arrow and counter with the events.
 
 The RFC GPU exit matrix is a separate acceptance gate: Qwen3-30B-A3B fully async
 4+4 partial/nonpartial, one-step off-policy, and two-node fully async. Synthetic

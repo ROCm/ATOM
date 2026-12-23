@@ -6,13 +6,13 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
 from atomrl.insight.api.analysis import AnalysisResult, DataRequirements
 from atomrl.insight.api.dataset import RunDataset
-from atomrl.insight.core.alignment import ClockAlignment
 from atomrl.insight.core.analysis_utils import indexed, metric, options_checked, result
 from atomrl.insight.core.intervals import (
     IntervalMeasure,
@@ -22,7 +22,8 @@ from atomrl.insight.core.intervals import (
     union,
 )
 
-CLASSIFIER_VERSION = 2
+CLASSIFIER_VERSION = 3
+# Regular expressions searched in the lowercase kernel name, first match wins.
 CATEGORY_PATTERNS = (
     (
         "communication",
@@ -37,7 +38,8 @@ CATEGORY_PATTERNS = (
         ),
     ),
     # Tensile / hipBLASLt GEMM kernels are named Cijk_<layout>_...
-    ("gemm", ("gemm", "matmul", "mma", "cijk_")),
+    # "gemma" is a model name, not a GEMM.
+    ("gemm", ("gemm(?!a)", "matmul", "(?<!ge)mma", "cijk_")),
     ("attention", ("attention", "flash", "fmha")),
     ("copy", ("memcpy", "copy")),
     ("pointwise", ("elementwise", "pointwise", "rmsnorm", "layernorm", "activation")),
@@ -51,7 +53,7 @@ def classify(name: str) -> str:
         (
             category
             for category, patterns in CATEGORY_PATTERNS
-            if any(p in lower for p in patterns)
+            if any(re.search(p, lower) for p in patterns)
         ),
         "other",
     )
@@ -63,7 +65,7 @@ def device_identity(data: RunDataset, source: str, device: int) -> str:
     mapping = info.get("profiler_gpu_map", {})
     uuid = mapping.get(str(device))
     if uuid and info.get("host"):
-        return f"{info.get('boot_id', info['host'])}/{uuid}"
+        return f"{info.get('boot_id') or info['host']}/{uuid}"
     # gpuId is not necessarily CUDA_VISIBLE_DEVICES order.
     return f"{source}/profiler-device-{device}"
 
@@ -83,9 +85,7 @@ class Kernels:
     ) -> AnalysisResult:
         """Clip intervals before measuring compute/communication overlap."""
         data = indexed(dataset)
-        alignment = getattr(
-            data, "alignment", ClockAlignment(data.manifest, data.records)
-        )
+        alignment = data.alignment
         grouped, top = defaultdict(lambda: defaultdict(list)), defaultdict(
             lambda: [0, 0]
         )

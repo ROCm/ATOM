@@ -12,13 +12,15 @@ from typing import Any
 from atomrl.insight.api.analysis import AnalysisResult, DataRequirements
 from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.analysis_utils import (
-    config,
+    MODE_FULLY_ASYNC,
+    MODE_SYNC,
     gpu_count,
     indexed,
     metric,
     number,
     options_checked,
     result,
+    run_mode,
 )
 
 
@@ -55,7 +57,8 @@ class Bottleneck:
 
         data = indexed(dataset)
         hints = dict(_HINTS)
-        if (config(data, "controller.ray.fully_async", {}) or {}).get("enabled"):
+        mode = run_mode(data)
+        if mode == MODE_FULLY_ASYNC:
             hints["sync_drain"] = _FULLY_ASYNC_DRAIN_HINT
 
         # Where the learner's step time goes; overheads and waits are evidence
@@ -91,13 +94,30 @@ class Bottleneck:
                     "hint": _HINTS["staleness_budget"],
                 }
             )
+        # Time no stage explains, or stages adding up to more than the step,
+        # says how far to trust the attribution. It isn't something to speed
+        # up, so it is a data-quality finding and never primary or secondary.
+        data_quality = None
+        unexplained = timing.get("details", {}).get("untracked_s")
+        if (
+            number(unexplained)
+            and number(total)
+            and total > 0
+            and abs(unexplained) / total > self.untracked_threshold
+        ):
+            kind = "unknown" if unexplained > 0 else "overlapping_stage_times"
+            data_quality = {
+                "kind": kind,
+                "stage": None,
+                "seconds": unexplained,
+                "seconds_per_step": per_step(unexplained),
+                "share": unexplained / total,
+                "hint": _HINTS[kind],
+            }
+            if unexplained > 0:
+                evidence.append(data_quality)
         evidence.sort(key=lambda row: (-row["seconds"], row["kind"]))
         estimates = []
-        async_mode = bool(
-            data.events("group")
-            or data.events("rollout_state")
-            or any("generation_version" in e.attrs for e in data.events("batch"))
-        )
         rollout = upstream["rollout"].values
         replicas = rollout.get("tables", {}).get("rollout_replicas", [])
         capacity = (
@@ -144,7 +164,7 @@ class Bottleneck:
                 continue
             for reduction in (0.25, 0.5, 1.0):
                 reason = None
-                if not async_mode:
+                if mode == MODE_SYNC:
                     lower = upper = (total - reduction * seconds) / step_count
                     model = "serial_stage_reduction"
                 elif separated and name not in _WAITS:
@@ -192,27 +212,14 @@ class Bottleneck:
                         "assumptions": "unchanged token needs, staleness and quality; ideal overlap outside exposed sync",
                     }
                 )
-        unexplained = timing.get("details", {}).get("untracked_s")
-        if (
-            number(unexplained)
-            and number(total)
-            and total > 0
-            and abs(unexplained) / total > self.untracked_threshold
-        ):
-            evidence.insert(
-                0,
-                {
-                    "kind": "unknown",
-                    "stage": None,
-                    "seconds": unexplained,
-                    "seconds_per_step": per_step(unexplained),
-                    "share": unexplained / total,
-                    "hint": _HINTS["unknown"],
-                },
-            )
-        # Primary and secondary rank the work and waits in a step; overheads
-        # (sync, validation) stay in the evidence table.
-        ranked = [row for row in evidence if row["stage"] not in _OVERHEADS]
+        # Primary and secondary rank the measured work and waits in a step.
+        # Overheads (sync, validation), rollout-side states and untracked time
+        # stay in the evidence table.
+        ranked = [
+            row
+            for row in evidence
+            if row["stage"] is not None and row["stage"] not in _OVERHEADS
+        ]
         primary = ranked[0] if ranked else None
         reason = None
         if timing_result.status != "ok":
@@ -232,6 +239,7 @@ class Bottleneck:
             details={
                 "primary": primary,
                 "secondary": ranked[1] if len(ranked) > 1 else None,
+                "data_quality": data_quality,
                 "capacity_claim": "no saturation or allocation conclusion from activity",
             },
         )
@@ -255,9 +263,12 @@ _HINTS = {
     "sync_pause": "learner waits for the engine to pause before syncing",
     "staleness_budget": "rollout blocked by the staleness budget: the learner "
     "is the limit",
-    "update_actor": "learner compute bound: see L3 kernels for the update",
+    "update_actor": "the learner's update dominates; its time alone doesn't say "
+    "whether compute, communication, memory or scheduling limits it: see L3 kernels",
     "old_log_prob": "learner forward recompute: see L3 kernels",
     "gen": "generation on the step's critical path (synchronous rollout)",
     "update_weights": "weight sync on the critical path",
     "unknown": "time outside any recorded stage; add spans before tuning",
+    "overlapping_stage_times": "recorded stages add up to more than the step; "
+    "check the spans and timers before trusting the shares",
 }

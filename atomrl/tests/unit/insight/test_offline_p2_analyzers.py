@@ -10,7 +10,9 @@ import dataclasses
 
 import pytest
 from atomrl.insight.core.analysis_runner import run_analysis
+from atomrl.insight.core.analysis_utils import run_mode
 from atomrl.insight.core.registry import builtin_registry
+from atomrl.insight.plugins.analyzers.communication.weight_sync import WeightSync
 from atomrl.insight.plugins.analyzers.execution.kernels import classify
 from atomrl.insight.plugins.analyzers.pipeline.rollout import Rollout
 from atomrl.insight.plugins.analyzers.pipeline.token_flow import TokenFlow
@@ -254,8 +256,216 @@ def test_queue_delta_rebuilds_the_ready_queue_from_events():
         ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x256x64_MI16x16x1", "gemm"),
         ("ncclDevKernel_Generic_1", "communication"),
         ("at::native::elementwise_kernel_manual_unroll<128, 8>", "pointwise"),
+        ("gemma_rotary_kernel", "other"),
+        ("dgemm_kernel", "gemm"),
         ("unknown_kernel", "other"),
     ],
 )
 def test_kernel_name_categories(name, category):
     assert classify(name) == category
+
+
+def test_started_sync_without_completion_is_unfinished() -> None:
+    records = [
+        event(1, "weight_sync", "started", sync_id=0, sync_retry=0),
+        event(2, "weight_sync", "completed", sync_id=0, sync_retry=0, duration_s=1.0),
+        event(3, "weight_sync", "started", sync_id=1, sync_retry=0),
+    ]
+    output = WeightSync({}).analyze(dataset(records), {})
+    assert output.values["details"]["outcomes"] == {
+        "completed": 1,
+        "failed": 0,
+        "unfinished": 1,
+    }
+    assert output.values["metrics"]["rl.sync.unfinished"]["value"] == 1
+    assert output.values["metrics"]["rl.sync.attempts"]["value"] == 2
+
+
+def ten_second_step(*spans, step_s=10, ended=12):
+    return [
+        *spans,
+        at(event(99, "step", step=0, metrics={"timing_s/step": step_s}), ended),
+    ]
+
+
+@pytest.mark.parametrize("tagged", [0, None])
+@pytest.mark.parametrize("start", [0, 12.5])
+def test_span_outside_every_step_is_unowned(tagged, start):
+    # The step runs from 2 s to 12 s; the validation is before or after it.
+    records = ten_second_step(
+        span(1, "rl.stage.update_actor", 2, 12, step=0),
+        span(2, "rl.stage.validation", start, start + 2, step=tagged),
+    )
+    results = run_analysis(
+        dataset(records, window=(0, 15)), builtin_registry(), ["stage_timing"]
+    )
+    timing = results["stage_timing"]
+    assert timing.status == "ok"
+    details = timing.values["details"]
+    assert details["stage_totals_s"] == {"update_actor": 10}
+    assert details["untracked_s"] == 0
+    assert details["unowned_s"] == details["spans_outside_steps"] * 2 == 2
+    assert value(results, "stage_timing", "rl.stage.unowned") == 2
+    row = timing.values["tables"]["step_timing"][0]
+    assert row["untracked_s"] == details["untracked_s"]
+
+
+def test_stage_running_past_its_step_counts_only_inside_it():
+    records = ten_second_step(
+        span(1, "rl.stage.update_actor", 2, 11, step=0),
+        span(2, "rl.stage.validation", 11, 14, step=0),
+    )
+    results = run_analysis(
+        dataset(records, window=(0, 15)), builtin_registry(), ["stage_timing"]
+    )
+    details = results["stage_timing"].values["details"]
+    assert details["stage_totals_s"] == {"update_actor": 9, "validation": 1}
+    assert (details["untracked_s"], details["unowned_s"]) == (0, 2)
+
+
+def test_step_recorded_late_keeps_its_first_stage_whole():
+    # The callback recorded the step 0.2 s after its timer stopped.
+    records = ten_second_step(
+        span(1, "rl.stage.gen", 2, 6, step=0),
+        span(2, "rl.stage.update_actor", 6, 12, step=0),
+        ended=12.2,
+    )
+    results = run_analysis(
+        dataset(records, window=(0, 15)), builtin_registry(), ["stage_timing"]
+    )
+    details = results["stage_timing"].values["details"]
+    assert details["stage_totals_s"] == {"gen": 4, "update_actor": 6}
+    assert details["unowned_s"] == 0
+
+
+def test_untracked_time_is_a_data_quality_finding_not_the_bottleneck():
+    records = ten_second_step(
+        span(1, "rl.stage.wait_rollout", 2, 11.4, step=0),
+        span(2, "rl.stage.update_actor", 11.4, 11.6, step=0),
+    )
+    results = run_analysis(
+        dataset(records, window=(0, 15)), builtin_registry(), ["bottleneck"]
+    )
+    details = results["bottleneck"].values["details"]
+    evidence = results["bottleneck"].values["tables"]["pipeline_evidence"]
+    # 94% waiting, 2% updating, 4% untracked.
+    assert details["primary"]["stage"] == "wait_rollout"
+    assert details["secondary"]["stage"] == "update_actor"
+    assert details["data_quality"]["kind"] == "unknown"
+    assert details["data_quality"]["share"] == pytest.approx(0.04)
+    assert [row["kind"] for row in evidence] == [
+        "rollout_starved",
+        "unknown",
+        "update_actor",
+    ]
+
+
+def test_stages_longer_than_the_step_are_a_data_quality_finding():
+    # The recorded trainer wait claims more time than the step has left.
+    records = [
+        span(1, "rl.stage.wait_rollout", 2, 3, step=0),
+        span(2, "rl.stage.update_actor", 3, 12, step=0),
+        at(
+            event(
+                9,
+                "step",
+                step=0,
+                metrics={"timing_s/step": 10, "async/trainer_wait_s": 3},
+            ),
+            12,
+        ),
+    ]
+    results = run_analysis(
+        dataset(records, window=(0, 15)), builtin_registry(), ["bottleneck"]
+    )
+    details = results["bottleneck"].values["details"]
+    assert details["primary"]["stage"] == "update_actor"
+    assert details["data_quality"]["kind"] == "overlapping_stage_times"
+    assert details["data_quality"]["seconds"] == pytest.approx(-2)
+    metrics = results["bottleneck"].values["metrics"]
+    assert metrics["rl.bottleneck.primary_seconds"]["value"] == pytest.approx(9)
+
+
+def test_staleness_budget_is_evidence_not_a_stage():
+    records = ten_second_step(
+        span(1, "rl.stage.update_actor", 2, 12, step=0),
+        at(event(2, "rollout_state", "budget_blocked"), 0),
+    )
+    results = run_analysis(
+        dataset(records, window=(0, 15)), builtin_registry(), ["bottleneck"]
+    )
+    details = results["bottleneck"].values["details"]
+    evidence = results["bottleneck"].values["tables"]["pipeline_evidence"]
+    assert evidence[0]["kind"] == "staleness_budget"
+    assert details["primary"]["stage"] == "update_actor"
+    assert "compute bound" not in details["primary"]["hint"]
+
+
+def test_tokens_generated_before_the_window_are_not_its_boundary_tokens():
+    records = [
+        poll(0, 0, 40),
+        poll(1, 1, 100, 60),
+        poll(2, 2, 150, 50),
+        poll(3, 3, 210, 60),
+    ]
+    output = Rollout({}).analyze(dataset(records, window=(1, 3.5)), {})
+    row = output.values["tables"]["rollout_replicas"][0]
+    assert row["counter_tokens"] == 110
+    assert row["boundary_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    "closed, expired, residual",
+    [
+        # Nothing expires before the rollout closes.
+        ([], 0, 0),
+        # A close without the count: unknown, not zero.
+        ([{}], None, None),
+        ([{"tokens_expired": 50, "tokens_queued": 50}], 50, 0),
+    ],
+)
+def test_expired_tokens_without_a_close_are_zero(closed, expired, residual):
+    records = [
+        group(1, 2, 100),
+        group(2, 6, 50),
+        at(
+            event(
+                5,
+                "batch",
+                step=0,
+                batch_id=0,
+                group_ids=[1],
+                response_tokens=100,
+                admitted_tokens=100,
+            ),
+            5,
+        ),
+        *(at(event(8, "rollout_state", "closed", **attrs), 8) for attrs in closed),
+    ]
+    metrics = TokenFlow({}).analyze(dataset(records), {}).values["metrics"]
+    assert metrics["rl.token.expired"]["value"] == expired
+    assert metrics["rl.token.retained_residual"]["value"] == residual
+
+
+@pytest.mark.parametrize(
+    "snapshot, records, mode",
+    [
+        ({"controller.ray.fully_async": {"enabled": True}}, [], "fully_async"),
+        ({"controller.ray.one_step_off_policy": True}, [], "one_step"),
+        (
+            {
+                "controller.ray.one_step_off_policy": False,
+                "controller.ray.fully_async": {"enabled": False},
+            },
+            [],
+            "sync",
+        ),
+        # Without a recorded configuration, by what the pipelines record.
+        ({}, [event(1, "group", group_id=0)], "fully_async"),
+        ({}, [span(1, "rl.stage.wait_rollout", 0, 1)], "one_step"),
+        ({}, [span(1, "rl.stage.gen", 0, 1)], "sync"),
+    ],
+)
+def test_run_mode(snapshot, records, mode):
+    data = dataset(records, manifest={"config": {"snapshot": snapshot}})
+    assert run_mode(data) == mode

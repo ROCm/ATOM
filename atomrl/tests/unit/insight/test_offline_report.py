@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 
@@ -13,14 +14,21 @@ import pytest
 from atomrl.insight import cli
 from atomrl.insight.api.analysis import AnalysisResult
 from atomrl.insight.api.reporting import ReportContext
+from atomrl.insight.core.analysis_runner import run_analysis
+from atomrl.insight.core.registry import builtin_registry
 from atomrl.insight.core.report_model import build_report_model
-from atomrl.insight.core.report_view import format_metric, format_value
-from atomrl.insight.plugins.reporters.html import Html
+from atomrl.insight.core.report_view import (
+    build_view,
+    format_metric,
+    format_value,
+    text_of,
+)
+from atomrl.insight.plugins.reporters.html import Html, render_html
 from atomrl.insight.plugins.reporters.markdown import Markdown, render_markdown
 from atomrl.insight.plugins.reporters.summary_json import SummaryJson
 
-from .test_offline_analysis import ten_second_run
-from .test_offline_data import write_events
+from .test_offline_analysis import dataset, ten_second_run
+from .test_offline_data import event, write_events
 from .test_offline_html import InspectHtml, resolve
 
 
@@ -313,3 +321,98 @@ def test_missing_analyzers_render_as_not_run(tmp_path, missing):
     text = render_markdown(model)
     assert "not run (analyzer not selected)" in text
     assert not re.search(r"\bNone\b", text)
+
+
+def test_pools_count_fused_learner_and_real_replicas() -> None:
+    data = ten_second_run()
+    sources = {
+        "controller": {"host": "node-a", "boot_id": "a"},
+        "actor+ref": {
+            "host": "node-a",
+            "boot_id": "a",
+            "role": "actor+ref",
+            "gpus": [{"index": i, "uuid": f"GPU-{i}"} for i in range(2)],
+        },
+    }
+    # A separate critic trains too.
+    sources["critic"] = {
+        "host": "node-a",
+        "boot_id": "a",
+        "role": "critic",
+        "gpus": [{"index": 2, "uuid": "GPU-2"}],
+    }
+    # One TP8 replica: eight workers, one rollout source.
+    sources["rollout-r0"] = {
+        "host": "node-b",
+        "boot_id": "b",
+        "role": "rollout",
+        "replica": 0,
+        "gpus": [{"index": i, "uuid": f"GPU-r{i}"} for i in range(8)],
+    }
+    data.manifest = {
+        **data.manifest,
+        "sources": sources,
+        "config": {"snapshot": {"controller.ray.rollout.num_workers": 8}},
+    }
+    model = build_report_model(ReportContext([data], {}))
+    pools = model["header"]["pools"]
+    assert pools["learner_gpus"] == 3
+    assert pools["rollout_gpus"] == 8
+    assert pools["rollout_replicas"] == 1
+    assert pools["nodes"] == 2
+    assert pools["node_names"] == ["node-a", "node-b"]
+
+
+def test_report_shows_unowned_time_and_data_quality() -> None:
+    def span(seq, name, start, end):
+        return dataclasses.replace(
+            event(seq, "span", name, step=0),
+            start_ns=int(start * 1e9),
+            end_ns=int(end * 1e9),
+            clock="wall",
+        )
+
+    records = [
+        span(1, "rl.stage.gen", 0, 7),
+        span(2, "rl.stage.validation", 8.5, 9.5),
+        event(8, "step", step=0, metrics={"timing_s/step": 8}),
+    ]
+    data = dataset(records)
+    results = run_analysis(data, builtin_registry(), ["bottleneck"])
+    text = "\n".join(
+        text_of(line)
+        for section in build_view(build_report_model(ReportContext([data], results)))
+        for block in section.blocks
+        for line in block.lines + [cell for row in block.rows for cell in row]
+    )
+    assert "stage time outside every step, in no share below: 1 s" in text
+    assert "data quality: unknown 1 s per step, 12.5% of the step" in text
+    assert "an async run shows wait_rollout" in text
+
+
+def test_summary_rejects_a_table_two_analyzers_write() -> None:
+    outputs = {
+        name: AnalysisResult(name, "ok", {"tables": {"same": []}}) for name in "ab"
+    }
+    with pytest.raises(ValueError, match="duplicate report table"):
+        build_report_model(ReportContext([ten_second_run()], outputs))
+
+
+def test_html_overview_is_readable_line_by_line() -> None:
+    data = ten_second_run()
+    page = render_html(build_report_model(ReportContext([data], synthetic_results())))
+    overview = page.split('<section id="overview">', 1)[1].split("</section>", 1)[0]
+    # Model and nodes; top-1 named inside the bar; one row per stage with
+    # seconds per step and share; only the primary finding; coverage rows.
+    assert "<dt>model</dt>" in overview and "<dt>nodes</dt>" in overview
+    assert '<span class="in-bar">top-1 wait_rollout 60.0%</span>' in overview
+    stages = overview.split('<table class="stages">', 1)[1].split("</table>", 1)[0]
+    first = stages.split("<tbody>", 1)[1].split("</tr>", 1)[0]
+    assert "wait_rollout" in first and ">30 s<" in first and ">60.0%<" in first
+    assert "finding secondary" not in overview and "SECONDARY" not in overview
+    primary = overview.split('<div class="finding primary">', 1)[1]
+    assert primary.split("</div></div>", 1)[0].count("<div") >= 2
+    assert "<td>RL events captured</td>" in overview
+    assert "<td>MORI RAS</td>" in overview
+    assert "timeline.json" in overview
+    assert "font:18px" in page

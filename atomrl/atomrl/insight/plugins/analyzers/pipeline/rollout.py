@@ -21,6 +21,7 @@ from atomrl.insight.core.analysis_utils import (
     options_checked,
     percentile,
     result,
+    snapshot_time_ns,
 )
 from atomrl.insight.core.intervals import intersection
 
@@ -63,14 +64,9 @@ class Rollout:
         for replica, events in sorted(grouped.items(), key=lambda item: str(item[0])):
 
             def read_at(event) -> int:
-                # When the server read the snapshot; the poll that carried it
-                # can be seconds later, and boundaries arrive in a burst.
-                value = event.attrs.get("read_wall_ns")
-                return value if type(value) is int else event.wall_time_ns
+                return snapshot_time_ns(event)[0]
 
-            unaligned_reads += sum(
-                type(e.attrs.get("read_wall_ns")) is not int for e in events
-            )
+            unaligned_reads += sum(not snapshot_time_ns(e)[1] for e in events)
             events.sort(key=lambda e: (read_at(e), e.sequence_id))
             observed = active = running = waiting = kv = 0.0
             tokens = delta_time = boundary_tokens = 0.0
@@ -103,14 +99,20 @@ class Rollout:
                         replica_preemptions.append(after - before)
                     pause_event = None
             # What each engine instance generated before its first snapshot:
-            # its lowest cumulative counter.
-            first_counts: dict[Any, float] = {}
+            # its lowest cumulative counter. A snapshot read before the window
+            # says those tokens came before it too.
+            first_counts: dict[Any, tuple[float, int]] = {}
             for event in events:
                 value = event.attrs.get("counters", {}).get("generation_tokens")
                 if number(value) and value >= 0:
                     key = event.attrs.get("instance")
-                    first_counts[key] = min(first_counts.get(key, value), value)
-            boundary_tokens += sum(first_counts.values())
+                    if key not in first_counts or value < first_counts[key][0]:
+                        first_counts[key] = (value, read_at(event))
+            boundary_tokens += sum(
+                value
+                for value, read_ns in first_counts.values()
+                if bounds[0][0] <= read_ns < bounds[0][1]
+            )
             for previous, current in itertools.pairwise(events):
                 if previous.name == "pause":
                     paused = True

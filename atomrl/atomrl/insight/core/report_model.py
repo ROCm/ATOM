@@ -25,10 +25,24 @@ from pathlib import Path
 from typing import Any
 
 from atomrl.insight.api.reporting import ReportContext
-from atomrl.insight.core.analysis_utils import indexed
+from atomrl.insight.core.analysis_utils import (
+    MODE_FULLY_ASYNC,
+    MODE_ONE_STEP,
+    MODE_SYNC,
+    config,
+    indexed,
+    run_mode,
+)
+from atomrl.insight.core.numeric import number
 
 SUMMARY_SCHEMA_VERSION = 1
 INCIDENTS_SCHEMA_VERSION = 1
+
+_MODE_NAMES = {
+    MODE_SYNC: "synchronous",
+    MODE_ONE_STEP: "one-step off-policy",
+    MODE_FULLY_ASYNC: "fully async",
+}
 
 # Diagnostics that mean events or trace records may be missing or misplaced.
 _DIAGNOSTIC_INCIDENTS = {
@@ -39,49 +53,32 @@ _DIAGNOSTIC_INCIDENTS = {
     "health_unavailable": ("missing_input", "warning"),
     "invalid_artifact": ("missing_input", "warning"),
     "unaligned_events": ("unaligned_events", "warning"),
+    "nonmonotonic_clock_calibration": ("clock_calibration", "warning"),
     "invalid_or_duplicate_identity": ("correlation", "warning"),
     "incomplete_update_link": ("correlation", "warning"),
     "sync_precedes_update": ("correlation", "warning"),
 }
 
 
-def _number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
 def _ratio(part: Any, whole: Any) -> float | None:
-    if _number(part) and _number(whole) and whole > 0:
+    if number(part) and number(whole) and whole > 0:
         return part / whole
     return None
-
-
-def _config(manifest: Mapping[str, Any], key: str, default: Any = None) -> Any:
-    snapshot = manifest.get("config", {}).get("snapshot", {})
-    return snapshot.get(key, default) if isinstance(snapshot, Mapping) else default
 
 
 def _header(dataset: Any, results: Mapping[str, Any]) -> dict[str, Any]:
     """Job, pools, provenance and coverage facts for the report header."""
     manifest, health = dataset.manifest, dataset.health
-    fully_async = _config(manifest, "controller.ray.fully_async", {}) or {}
-    if isinstance(fully_async, Mapping) and fully_async.get("enabled"):
-        mode = "fully async"
-    elif _config(manifest, "controller.ray.one_step_off_policy"):
-        mode = "one-step off-policy"
-    elif manifest.get("config"):
-        mode = "synchronous"
-    else:
-        mode = None
+    fully_async = config(dataset, "controller.ray.fully_async", {}) or {}
+    mode = _MODE_NAMES[run_mode(dataset)] if manifest.get("config") else None
     gpus: dict[str, set] = {"learner": set(), "rollout": set()}
     hosts, host_names, replicas = set(), set(), set()
     for source in manifest.get("sources", {}).values():
         host = source.get("boot_id") or source.get("host")
         role = str(source.get("role", ""))
-        # A fused learner group registers as "actor+ref"; match the way
-        # gpu_count does, by substring.
-        pool = (
-            "rollout" if "rollout" in role else "learner" if "actor" in role else None
-        )
+        # Every worker group that isn't the rollout trains: the actor (which
+        # registers as "actor+ref" when fused), a separate ref, a critic.
+        pool = "rollout" if "rollout" in role else "learner" if role else None
         for gpu in source.get("gpus", ()):
             identity = gpu.get("uuid") or gpu.get("pci_bus_id") or gpu.get("index")
             if pool:
@@ -94,24 +91,24 @@ def _header(dataset: Any, results: Mapping[str, Any]) -> dict[str, Any]:
     engine_replicas = (
         (health.get("collectors", {}) or {}).get("engine", {}) or {}
     ).get("replicas")
-    model_name = _config(manifest, "policy.model_name")
+    model_name = config(dataset, "policy.model_name")
     provenance = manifest.get("provenance", {}) or {}
     versions = provenance.get("versions", {}) or manifest.get("versions", {}) or {}
     seeds = provenance.get("seeds", {}) or {}
     sinks = health.get("sinks", {}) or {}
     written = dropped = 0
     for sink in sinks.values():
-        written += sink.get("written", 0) if _number(sink.get("written")) else 0
+        written += sink.get("written", 0) if number(sink.get("written")) else 0
         lost = sink.get("dropped", {})
         if isinstance(lost, Mapping):
-            dropped += sum(v for v in lost.values() if _number(v))
-        elif _number(lost):
+            dropped += sum(v for v in lost.values() if number(v))
+        elif number(lost):
             dropped += lost
     engine = (health.get("collectors", {}) or {}).get("engine", {}) or {}
     kernels = results.get("kernels")
     return {
         "job": {
-            "algorithm": _config(manifest, "algorithm.name"),
+            "algorithm": config(dataset, "algorithm.name"),
             "model": str(model_name).rstrip("/").split("/")[-1] if model_name else None,
             "mode": mode,
             "staleness_threshold": (
@@ -124,9 +121,9 @@ def _header(dataset: Any, results: Mapping[str, Any]) -> dict[str, Any]:
                 if isinstance(fully_async, Mapping) and fully_async.get("enabled")
                 else None
             ),
-            "training_backend": _config(manifest, "policy.training_backend"),
-            "generation_backend": _config(manifest, "policy.generation_backend"),
-            "weight_sync_backend": _config(manifest, "weight_sync.backend"),
+            "training_backend": config(dataset, "policy.training_backend"),
+            "generation_backend": config(dataset, "policy.generation_backend"),
+            "weight_sync_backend": config(dataset, "weight_sync.backend"),
         },
         "pools": {
             "learner_gpus": len(gpus["learner"]) or None,
@@ -134,7 +131,7 @@ def _header(dataset: Any, results: Mapping[str, Any]) -> dict[str, Any]:
             # Replicas the run actually had: num_workers counts TP ranks
             # (ATOM TP8 has 8 workers and 1 replica).
             "rollout_replicas": len(replicas) or engine_replicas or None,
-            "nodes": len(hosts) or _config(manifest, "cluster.num_nodes"),
+            "nodes": len(hosts) or config(dataset, "cluster.num_nodes"),
             "node_names": sorted(host_names) or None,
         },
         "provenance": {
@@ -145,7 +142,7 @@ def _header(dataset: Any, results: Mapping[str, Any]) -> dict[str, Any]:
             "hip": provenance.get("hip"),
             "gpu": provenance.get("gpu") or None,
             "config_hash": (manifest.get("config", {}) or {}).get("hash"),
-            "seed": seeds.get("seed", _config(manifest, "seed")),
+            "seed": seeds.get("seed", config(dataset, "seed")),
         },
         "coverage": {
             "events_written": written if sinks else None,
@@ -183,7 +180,7 @@ def _derived(analyses: Mapping[str, Any], metrics: Mapping[str, Any]) -> dict:
     states = {
         key.removeprefix("rl.rollout.state."): item.get("value")
         for key, item in metrics.items()
-        if key.startswith("rl.rollout.state.") and _number(item.get("value"))
+        if key.startswith("rl.rollout.state.") and number(item.get("value"))
     }
     state_total = sum(states.values())
     outcomes = analyses.get("weight_sync", {}).get("details", {}).get("outcomes") or {}
@@ -245,7 +242,7 @@ def derive_incidents(model: Mapping[str, Any]) -> list[dict[str, Any]]:
             {"count": failed, "syncs": model["derived"]["weight_sync"]["syncs"]},
         )
     for row in model["tables"].get("rollout_replicas", []):
-        if _number(row.get("resets")) and row["resets"] > 0:
+        if number(row.get("resets")) and row["resets"] > 0:
             add(
                 "engine_reset",
                 "warning",
@@ -253,7 +250,7 @@ def derive_incidents(model: Mapping[str, Any]) -> list[dict[str, Any]]:
                 {"replica": row.get("replica"), "resets": row["resets"]},
             )
     unaligned = analyses.get("kernels", {}).get("details", {}).get("unaligned_records")
-    if _number(unaligned) and unaligned > 0:
+    if number(unaligned) and unaligned > 0:
         add("unaligned_kernels", "warning", "kernels", {"records": unaligned})
     for name, analysis in sorted(analyses.items()):
         if analysis.get("reason") == "analyzer_error":
@@ -275,7 +272,10 @@ def build_report_model(context: ReportContext) -> dict[str, Any]:
             "busy_tracks", None
         )  # Timeline-only intervals are not report tables.
         series.extend(details.pop("series", []))
-        tables.update(analysis.values.get("tables", {}))
+        for key, rows in analysis.values.get("tables", {}).items():
+            if key in tables:
+                raise ValueError(f"duplicate report table: {key}")
+            tables[key] = rows
         analyses[name] = {
             "status": analysis.status,
             "reason": analysis.reason,

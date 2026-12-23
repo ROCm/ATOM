@@ -12,11 +12,13 @@ from typing import Any
 from atomrl.insight.api.analysis import AnalysisResult, DataRequirements
 from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.analysis_utils import (
+    MODE_FULLY_ASYNC,
     indexed,
     metric,
     options_checked,
     record_loss,
     result,
+    run_mode,
 )
 
 
@@ -100,7 +102,7 @@ class TokenFlow:
         groups = data.selected("group")
         rounds = [e for e in data.selected("rollout_round") if e.name == "round"]
         trims = [e for e in data.selected("rollout_round") if e.name == "trim"]
-        async_mode = bool(data.events("group") or data.events("rollout_state"))
+        async_mode = run_mode(data) == MODE_FULLY_ASYNC
         consumed, known, count = _sum_known(batches, "response_tokens")
         admitted, _, _ = _sum_known(batches, "admitted_tokens")
         if async_mode:
@@ -124,7 +126,9 @@ class TokenFlow:
             else None
         )
         closed = [e for e in data.selected("rollout_state") if e.name == "closed"]
-        expired, _, _ = _sum_known(closed, "tokens_expired")
+        # Groups expire only when the rollout closes: without a close in the
+        # window none did. A close that lacks the count leaves it unknown.
+        expired = _sum_known(closed, "tokens_expired")[0] if closed else 0
         cancelled_groups, _, _ = _sum_known(closed, "groups_cancelled")
         unresolved_groups, _, _ = _sum_known(closed, "groups_unresolved")
         truncated, _, _ = _sum_known(trims, "tokens_truncated")

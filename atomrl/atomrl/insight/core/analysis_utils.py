@@ -12,8 +12,23 @@ from typing import Any
 
 from atomrl.insight.api.analysis import AnalysisResult
 from atomrl.insight.api.dataset import RunDataset
-from atomrl.insight.api.events import KNOWN_KINDS, InsightEvent
+from atomrl.insight.api.events import (
+    KIND_BATCH,
+    KIND_GROUP,
+    KIND_ROLLOUT_STATE,
+    KIND_SPAN,
+    KNOWN_KINDS,
+    InsightEvent,
+)
+from atomrl.insight.api.stages import STAGE_WAIT_ROLLOUT
 from atomrl.insight.core.dataset_builder import IndexedDataset
+from atomrl.insight.core.manager import RUN_STATES
+from atomrl.insight.core.numeric import number
+
+# The three rollout pipelines of ``RLTrainer._resolve_rollout_pipeline``.
+MODE_SYNC = "sync"
+MODE_ONE_STEP = "one_step"
+MODE_FULLY_ASYNC = "fully_async"
 
 
 def indexed(dataset: RunDataset) -> IndexedDataset:
@@ -28,15 +43,6 @@ def indexed(dataset: RunDataset) -> IndexedDataset:
     result._annotations = list(dataset.annotations())
     result.diagnostics.append({"reason": "reader_coverage_unknown"})
     return result
-
-
-def number(value: Any) -> bool:
-    """Finite numeric observations, excluding booleans."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
 
 
 def metric(
@@ -175,7 +181,54 @@ def percentile(values: Sequence[float], fraction: float) -> float | None:
 
 def config(dataset: RunDataset, name: str, default: Any = None) -> Any:
     """Read the allowlisted dotted configuration snapshot."""
-    return dataset.manifest.get("config", {}).get("snapshot", {}).get(name, default)
+    snapshot = (dataset.manifest.get("config") or {}).get("snapshot")
+    value = snapshot.get(name) if isinstance(snapshot, Mapping) else None
+    return default if value is None else value
+
+
+def configured_mode(dataset: RunDataset) -> str | None:
+    """The rollout pipeline the configuration snapshot selects, if recorded."""
+    fully_async = config(dataset, "controller.ray.fully_async", {})
+    enabled = fully_async.get("enabled") if isinstance(fully_async, Mapping) else None
+    one_step = config(dataset, "controller.ray.one_step_off_policy")
+    if enabled:
+        return MODE_FULLY_ASYNC
+    if one_step:
+        return MODE_ONE_STEP
+    return MODE_SYNC if one_step is False and enabled is False else None
+
+
+def run_mode(dataset: RunDataset) -> str:
+    """The rollout pipeline: from the configuration, else from what was recorded.
+
+    Only fully async runs record groups and submission states; both async
+    pipelines record the learner's ``wait_rollout`` instead of ``gen``.
+    """
+    configured = configured_mode(dataset)
+    if configured:
+        return configured
+    if dataset.events(KIND_GROUP) or dataset.events(KIND_ROLLOUT_STATE):
+        return MODE_FULLY_ASYNC
+    if any(e.name == STAGE_WAIT_ROLLOUT for e in dataset.events(KIND_SPAN)) or any(
+        "generation_version" in e.attrs for e in dataset.events(KIND_BATCH)
+    ):
+        return MODE_ONE_STEP
+    return MODE_SYNC
+
+
+def is_terminal(health: Mapping[str, Any]) -> bool:
+    """Whether the attempt was closed, however it ended."""
+    return health.get("state") in RUN_STATES
+
+
+def snapshot_time_ns(event: InsightEvent) -> tuple[int, bool]:
+    """When the server read an engine snapshot, and whether that is known.
+
+    The poll that carries a snapshot can be recorded seconds after the server
+    read it. Without an aligned read time, the time it was recorded stands in.
+    """
+    value = event.attrs.get("read_wall_ns")
+    return (value, True) if type(value) is int else (event.wall_time_ns, False)
 
 
 def gpu_count(dataset: RunDataset, role: str | None = None) -> int | None:
@@ -191,14 +244,6 @@ def gpu_count(dataset: RunDataset, role: str | None = None) -> int | None:
             if host and identity:
                 devices.add((host, identity))
     return len(devices) or None
-
-
-def selected_steps(dataset: RunDataset) -> list[InsightEvent]:
-    """Selected step observations ordered by their native step number."""
-    return sorted(
-        indexed(dataset).selected("step"),
-        key=lambda e: e.step if e.step is not None else -1,
-    )
 
 
 def options_checked(options: Mapping[str, Any], allowed: set[str]) -> dict[str, Any]:

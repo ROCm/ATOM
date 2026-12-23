@@ -153,6 +153,169 @@ def flow_run():
     ]
 
 
+def enclosing(trace, flow):
+    """The slice Perfetto binds a flow endpoint to: the innermost on its track."""
+    around = [
+        s
+        for s in trace
+        if s["ph"] == "X"
+        and (s["pid"], s["tid"]) == (flow["pid"], flow["tid"])
+        and s["ts"] <= flow["ts"] < s["ts"] + s["dur"]
+    ]
+    return min(around, key=lambda s: s["dur"])
+
+
+def bound_flows(trace, kind):
+    """(source args, target args) of every arrow of a kind, as Perfetto binds it."""
+    pairs = {}
+    for flow in trace:
+        if flow["ph"] in ("s", "f") and flow["name"] == kind:
+            pairs.setdefault(flow["id"], {})[flow["ph"]] = enclosing(trace, flow)
+    return [(pair["s"]["args"], pair["f"]["args"]) for pair in pairs.values()]
+
+
+def assert_tracks_are_stacks(trace) -> None:
+    """Slices of one track nest or are apart; Perfetto can't draw anything else."""
+    tracks = {}
+    for item in trace:
+        if item["ph"] == "X":
+            tracks.setdefault((item["pid"], item["tid"]), []).append(item)
+    for items in tracks.values():
+        items.sort(key=lambda s: (s["ts"], -s["dur"]))
+        for i, outer in enumerate(items):
+            end = outer["ts"] + outer["dur"]
+            for inner in items[i + 1 :]:
+                if inner["ts"] >= end:
+                    break
+                assert inner["ts"] + inner["dur"] <= end, (outer, inner)
+
+
+def concurrent_run():
+    """Six groups in flight at once on two replicas; each batch takes three."""
+    records = [
+        dataclasses.replace(
+            group(i, i, 0.1 * i + 0.1, 2.0 + (0.3 * i) % 1, 0),
+            attrs={
+                **group(i, i, 0.1 * i + 0.1, 2.0 + (0.3 * i) % 1, 0).attrs,
+                "replica": i % 2,
+                "kept": i != 5,
+            },
+        )
+        for i in range(6)
+    ]
+    records += [
+        at(event(10, "batch", batch_id=0, group_ids=[0, 3, 4]), 3.5),
+        at(event(11, "batch", batch_id=1, group_ids=[1, 2]), 3.6),
+        at(
+            event(12, "update", "started", update_id=0, batch_id=0, policy_version=0),
+            4.0,
+        ),
+        at(
+            event(13, "update", "completed", update_id=0, batch_id=0, policy_version=1),
+            5.0,
+        ),
+        at(
+            event(
+                14,
+                "weight_sync",
+                "completed",
+                sync_id=0,
+                activated_version=1,
+                duration_s=0.5,
+            ),
+            6.0,
+        ),
+        # Still running on the old version when the new one is activated.
+        group(15, 6, 3.0, 8.0, 0),
+        group(16, 7, 5.8, 7.0, 1),
+        group(17, 8, 5.9, 7.5, 1),
+    ]
+    return records
+
+
+def test_flows_bind_to_the_identities_they_link(tmp_path: Path) -> None:
+    trace = timeline(tmp_path, concurrent_run())
+    assert_tracks_are_stacks(trace)
+    consumed = sorted(
+        (source["group_id"], target["batch_id"])
+        for source, target in bound_flows(trace, "group-batch")
+    )
+    assert consumed == [(0, 0), (1, 1), (2, 1), (3, 0), (4, 0)]
+    ((source, target),) = bound_flows(trace, "sync-activated-version")
+    assert (source["activated_version"], target["start_version"]) == (1, 1)
+    assert target["group_id"] == 7
+    ((source, target),) = bound_flows(trace, "batch-update")
+    assert (source["batch_id"], target["update_id"]) == (0, 0)
+    ((source, target),) = bound_flows(trace, "update-sync")
+    assert (source["update_id"], target["sync_id"]) == (0, 0)
+
+
+def test_engine_pause_does_not_share_the_stages_track(tmp_path: Path) -> None:
+    def span(seq, name, start, end):
+        return dataclasses.replace(
+            at(event(seq, "span", name, step=0), end),
+            start_ns=int(start * 1e9),
+            end_ns=int(end * 1e9),
+            clock="wall",
+        )
+
+    # The pause starts before the weight load and ends after it began.
+    trace = timeline(
+        tmp_path,
+        [
+            span(1, "rl.sync.pause", 1.0, 3.0),
+            span(2, "rl.stage.update_weights", 2.0, 4.0),
+        ],
+    )
+    assert_tracks_are_stacks(trace)
+
+
+def snapshot(seq, seconds, replica, running, **attrs):
+    return at(
+        event(
+            seq,
+            "engine",
+            "poll",
+            replica=replica,
+            gauges={"requests_running": running, "kv_cache_usage": float("nan")},
+            counters={"preemptions": 0},
+            **attrs,
+        ),
+        seconds,
+    )
+
+
+def test_engine_counters_are_per_replica_at_the_servers_read_time(
+    tmp_path: Path,
+) -> None:
+    host = {"host": "h", "boot_id": "boot"}
+    sources = {
+        "controller": host,
+        "rollout-r0": {**host, "role": "rollout", "replica": 0},
+    }
+    records = [
+        # Recorded two seconds after the server read it.
+        snapshot(1, 4.0, 0, 5, read_wall_ns=2_000_000_000),
+        # No aligned read time: drawn when it was recorded.
+        snapshot(2, 4.0, 1, 7, read_wall_ns=None),
+    ]
+    builtin_registry().create("reporter", "perfetto", {}).render(
+        ReportContext([dataset(records, manifest={"sources": sources})], {}), tmp_path
+    )
+    document = json.loads((tmp_path / "timeline.json").read_text())
+    counters = {
+        e["name"]: (e["ts"], e["args"])
+        for e in document["traceEvents"]
+        if e["ph"] == "C"
+    }
+    # A non-finite sample is dropped: a counter value must be a number.
+    assert counters == {
+        "engine/replica-0": (2e6, {"requests_running": 5, "preemptions": 0}),
+        "engine/replica-1": (4e6, {"requests_running": 7, "preemptions": 0}),
+    }
+    assert document["metadata"]["engine_snapshots_at_recording_time"] == 1
+
+
 def test_flows_bind_to_slices_with_unique_ids(tmp_path: Path) -> None:
     trace = timeline(tmp_path, flow_run())
     flows = [e for e in trace if e["ph"] in ("s", "f", "t")]
@@ -190,3 +353,69 @@ def test_sync_activation_arrow_is_never_zero_length(tmp_path: Path) -> None:
     # Without a group on the activated version the arrow is dropped.
     trace = timeline(tmp_path / "none", flow_run()[:-1])
     assert not any(e["name"] == "sync-activated-version" for e in trace)
+
+
+def test_timeline_keeps_nonfinite_metrics_as_strings(tmp_path: Path) -> None:
+    # P1 keeps NaN/Inf step metrics; strict JSON can't encode them.
+    records = flow_run() + [
+        at(
+            event(
+                8,
+                "step",
+                step=0,
+                metrics={"actor/grad_norm": float("nan"), "x": float("inf")},
+            ),
+            5.0,
+        )
+    ]
+    trace = timeline(tmp_path, records)
+    step = next(e for e in trace if e["name"] == "step")
+    assert step["args"]["metrics"] == {"actor/grad_norm": "nan", "x": "inf"}
+
+
+def test_groups_in_flight_counter_is_drawn(tmp_path: Path) -> None:
+    records = flow_run() + [
+        at(
+            event(
+                8,
+                "rollout_state",
+                "submitting",
+                groups_in_flight=3,
+                groups_queued=1,
+                tokens_queued=40,
+            ),
+            1.0,
+        )
+    ]
+    trace = timeline(tmp_path, records)
+    counter = next(e for e in trace if e["ph"] == "C" and e["name"] == "rollout_state")
+    assert counter["args"] == {
+        "groups_in_flight": 3,
+        "groups_queued": 1,
+        "tokens_queued": 40,
+    }
+
+
+def test_timeline_tracks_are_grouped_into_layered_processes(tmp_path: Path) -> None:
+    trace = timeline(tmp_path, flow_run())
+    processes = {
+        e["pid"]: e["args"]["name"] for e in trace if e["name"] == "process_name"
+    }
+    threads = {e["args"]["name"]: e["pid"] for e in trace if e["name"] == "thread_name"}
+    assert processes[threads["controller/batch"]] == "1 RL controller"
+    assert processes[threads["controller/update"]] == "2 learner"
+    assert processes[threads["rollout/0/groups/0"]] == "3 rollout groups"
+    assert processes[threads["controller/weight_sync"]] == "4 weight sync"
+    assert processes[threads["controller/versions"]] == "5 active policy"
+    order = {
+        e["pid"]: e["args"]["sort_index"]
+        for e in trace
+        if e["name"] == "process_sort_index"
+    }
+    assert sorted(processes.values()) == [
+        processes[p] for p in sorted(processes, key=order.get)
+    ]
+    # Every slice and flow sits in a named process.
+    assert all(
+        e["pid"] in processes for e in trace if e["ph"] in ("X", "C", "s", "f", "i")
+    )

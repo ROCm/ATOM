@@ -14,6 +14,7 @@ from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.analysis_utils import (
     gpu_count,
     indexed,
+    is_terminal,
     metric,
     options_checked,
     record_loss,
@@ -130,12 +131,7 @@ class Goodput:
         published_batches = {
             links.updates[key].attrs.get("batch_id") for key in links.published
         }
-        terminal = data.health.get("state") in (
-            "complete",
-            "completed",
-            "failed",
-            "interrupted",
-        )
+        terminal = is_terminal(data.health)
         for name, population in (
             (
                 "uncommitted",

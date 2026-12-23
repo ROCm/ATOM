@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from atomrl.insight.api.dataset import RunDataset
-from atomrl.insight.core.analysis_utils import number, percentile
+from atomrl.insight.core.analysis_utils import is_terminal, number, percentile
 
 
 def inspect_status(
@@ -25,7 +25,7 @@ def inspect_status(
     health = dataset.health
     updated = health.get("updated_wall_ns")
     age = max(0, (now - updated) / 1e9) if type(updated) is int else None
-    terminal = health.get("state") in ("complete", "completed", "failed", "interrupted")
+    terminal = is_terminal(health)
     steps = sorted(dataset.events("step"), key=lambda e: e.wall_time_ns)
     values = [e.attrs.get("metrics", {}).get("timing_s/step") for e in steps]
     values = [v for v in values if number(v) and v >= 0]

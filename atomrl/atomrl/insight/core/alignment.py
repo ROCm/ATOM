@@ -16,6 +16,16 @@ from atomrl.insight.api.events import InsightEvent
 from atomrl.insight.core.clock import OffsetEstimate, OffsetTimeline
 
 
+def _remote_keys(ordered: Sequence[OffsetEstimate]) -> list[int]:
+    return [e.local_wall_ns + e.offset_ns for e in ordered]
+
+
+def is_monotonic(estimates: Sequence[OffsetEstimate]) -> bool:
+    """Whether every remote timestamp maps back to one controller timestamp."""
+    keys = _remote_keys(sorted(estimates, key=lambda e: e.local_wall_ns))
+    return all(b > a for a, b in itertools.pairwise(keys))
+
+
 def remote_to_controller(
     remote_ns: int, estimates: Sequence[OffsetEstimate]
 ) -> tuple[int, int, bool]:
@@ -27,9 +37,9 @@ def remote_to_controller(
     ordered = sorted(estimates, key=lambda e: e.local_wall_ns)
     if not ordered:
         raise ValueError("no clock calibration")
-    remote_keys = [e.local_wall_ns + e.offset_ns for e in ordered]
-    if any(b <= a for a, b in itertools.pairwise(remote_keys)):
+    if not is_monotonic(ordered):
         raise ValueError("nonmonotonic clock calibration")
+    remote_keys = _remote_keys(ordered)
     i = bisect.bisect_left(remote_keys, remote_ns)
     if i == 0 or i == len(ordered):
         e = ordered[0 if i == 0 else -1]
@@ -86,6 +96,16 @@ class ClockAlignment:
                         attrs["local_wall_ns"],
                     )
                 )
+        # A clock stepped backwards leaves its host's timestamps ambiguous: that
+        # host is unaligned, the rest of the attempt stays readable.
+        self.nonmonotonic_hosts = sorted(
+            str(host)
+            for host, estimates in self.estimates.items()
+            if not is_monotonic(estimates)
+        )
+        for host in list(self.estimates):
+            if str(host) in self.nonmonotonic_hosts:
+                del self.estimates[host]
         self.controller = self.sources.get("controller", {})
         self.anchor_sources = {}
         self.anchor_keys = {}

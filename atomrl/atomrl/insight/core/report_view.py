@@ -16,10 +16,11 @@ L4 HARDWARE, ESTIMATES, NOT RUN, then COMPARISON (compare only) and PROVENANCE.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from atomrl.insight.core.numeric import number
 
 
 @dataclass(frozen=True)
@@ -81,14 +82,6 @@ def pointer(path: Sequence[Any]) -> str:
 # ---------------------------------------------------------------- formatting
 
 
-def _number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
-
-
 def sig(value: float, digits: int = 3) -> str:
     """A short human number: thousands separators, no exponent for normal sizes."""
     if isinstance(value, bool):
@@ -125,7 +118,7 @@ def format_value(value: Any, unit: str | None = None) -> str:
         return value
     if isinstance(value, bool):
         return "yes" if value else "no"
-    if not _number(value):
+    if not number(value):
         if isinstance(value, (list, tuple)):
             return ", ".join(format_value(item) for item in value)
         if isinstance(value, Mapping):
@@ -527,6 +520,14 @@ def _step_time(refs: Refs) -> list[Block]:
     status = _status_line(refs, "stage_timing")
     if status:
         lines.append(status)
+    if details.get("unowned_s"):
+        lines.append(
+            [
+                "stage time outside every step, in no share below: ",
+                refs.metric("rl.stage.unowned"),
+                " in the window",
+            ]
+        )
     rows = []
     for name in sorted(totals, key=lambda key: -(totals[key] or 0)):
         detail: Line = []
@@ -545,6 +546,14 @@ def _step_time(refs: Refs) -> list[Block]:
                 refs.metric("rl.trainer.starvation"),
                 "; sync drain ",
                 refs.metric("rl.trainer.sync_drain"),
+                "; the learner waiting for rollout (a synchronous run shows gen)",
+            ]
+        elif name == "gen":
+            detail = [
+                (
+                    "generation inside the step (an async run shows wait_rollout, "
+                    "the learner's wait, since generation overlaps training)"
+                )
             ]
         rows.append(
             [
@@ -654,6 +663,20 @@ def _bottleneck(refs: Refs) -> Block:
     if refs.get("analyses", "bottleneck") is None:
         return Block("BOTTLENECK", [["not run (analyzer not selected)"]])
     lines = [finding_line(refs, "primary"), finding_line(refs, "secondary")]
+    quality = ("analyses", "bottleneck", "details", "data_quality")
+    if refs.get(*quality):
+        lines.append(
+            [
+                "data quality: ",
+                refs.value(*quality, "kind"),
+                " ",
+                refs.value(*quality, "seconds_per_step", unit="s"),
+                " per step, ",
+                refs.value(*quality, "share", unit="ratio"),
+                " of the step: ",
+                refs.value(*quality, "hint"),
+            ]
+        )
     evidence = refs.get("tables", "pipeline_evidence") or []
     parts = []
     for i, row in enumerate(evidence):

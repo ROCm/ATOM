@@ -13,6 +13,7 @@ from atomrl.insight.api.analysis import AnalysisResult, DataRequirements
 from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.analysis_utils import (
     indexed,
+    is_terminal,
     metric,
     number,
     options_checked,
@@ -54,6 +55,8 @@ class WeightSync:
             )
         # Every attempt, by (sync_id, sync_retry) and its last event: a sync
         # that started and never completed (a killed run) counts as unfinished.
+        # P1 records no ``failed`` event, so a sync that raised is unfinished
+        # too; ``failed`` stays 0 until a recorder emits one.
         attempts: dict[tuple, list] = {}
         for event in sorted(data.selected("weight_sync"), key=lambda e: e.wall_time_ns):
             key = (event.attrs.get("sync_id"), event.attrs.get("sync_retry"))
@@ -75,12 +78,7 @@ class WeightSync:
             attempt_rows.append(
                 {"sync_id": sync_id, "retry": retry, "outcome": outcome, "last": last}
             )
-        terminal_run = dataset.health.get("state") in (
-            "complete",
-            "completed",
-            "failed",
-            "interrupted",
-        )
+        terminal_run = is_terminal(dataset.health)
         values = [r["duration_s"] for r in rows if number(r["duration_s"])]
         metrics = {
             "rl.sync.attempts": metric(len(attempts), "syncs", "count", len(attempts)),

@@ -491,7 +491,8 @@ def test_compare_preserves_windows_until_budget_is_requested():
         [a, b], builtin_registry(), CompareOptions(mode="tokens", budget=350)
     )
     assert output.values["tables"]["runs"][0]["budget"]["actual"] == 300
-    assert selected[0].window.end_ns == 3_000_000_001
+    # The step outlives the next admission, whose tokens aren't in the budget.
+    assert selected[0].window.end_ns == 4_000_000_000
 
 
 def test_cli_report_timeline_status_and_strict(tmp_path, capsys):
@@ -602,8 +603,9 @@ def test_exclusive_stages_leave_ambiguous_overlap_untracked():
                 end_ns=10_000_000_000,
                 clock="wall",
             ),
-            event(9, "step", step=0, metrics={"timing_s/step": 10}),
-        ]
+            event(10, "step", step=0, metrics={"timing_s/step": 10}),
+        ],
+        window=(0, 11),
     )
     output = run_analysis(data, builtin_registry(), ["stage_timing"])["stage_timing"]
     assert output.values["details"]["untracked_s"] == 3
@@ -759,3 +761,111 @@ def test_comparison_runs_each_token_analysis_once(monkeypatch):
         [ten_second_run(), ten_second_run()], builtin_registry(), CompareOptions()
     )
     assert len(calls) == 2
+
+
+def test_cli_report_writes_timeline_and_rejects_comparison(tmp_path: Path) -> None:
+    source = tmp_path / "attempt"
+    write_events(source, list(ten_second_run().records))
+    assert main(["report", str(source)]) == 0
+    trace = json.loads((source / "report" / "timeline.json").read_text())
+    assert trace["traceEvents"]
+    assert main(["report", str(source), "--analyzers", "comparison"]) == 2
+
+
+def test_token_budget_covers_the_training_of_its_last_batch():
+    """Five 10 s steps; each batch is admitted 2 s into its step."""
+
+    def run(steps_finished):
+        records = []
+        for i in range(5):
+            batch = event(
+                2 * i,
+                "batch",
+                step=i,
+                batch_id=i,
+                response_tokens=600,
+                admitted_tokens=600,
+            )
+            step = event(2 * i + 1, "step", step=i, metrics={"timing_s/step": 10})
+            records.append(
+                dataclasses.replace(batch, wall_time_ns=(10 * i + 2) * 10**9)
+            )
+            if i < steps_finished:
+                records.append(
+                    dataclasses.replace(step, wall_time_ns=(10 * i + 10) * 10**9)
+                )
+        return dataset(records, window=(0, 60))
+
+    options = CompareOptions(mode="tokens", budget=1800)
+    selected, output = compare_runs([run(5), run(2)], builtin_registry(), options)
+    assert output.values["tables"]["runs"][0]["budget"]["actual"] == 1800
+    assert selected[0].window.end_ns == 30_000_000_001
+    # The third step never finished: charged up to the next admission.
+    assert selected[1].window.end_ns == 32_000_000_000
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), True])
+def test_nonfinite_step_time_does_not_break_step_selection(tmp_path, bad):
+    write_events(
+        tmp_path,
+        [
+            event(1, "step", step=0, metrics={"timing_s/step": 1}),
+            event(3, "step", step=1, metrics={"timing_s/step": bad}),
+        ],
+    )
+    out = str(tmp_path / "report")
+    assert main(["report", str(tmp_path), "--steps", "1:1", "--out-dir", out]) == 0
+    window = json.loads((tmp_path / "report" / "summary.json").read_text())["window"]
+    assert window["start_ns"] == 3_000_000_000
+
+
+def test_clock_stepped_backwards_leaves_only_its_host_unaligned():
+    def clock(seq, host, offset_ns, local_s):
+        return event(
+            seq,
+            "clock",
+            host=host,
+            offset_ns=offset_ns,
+            uncertainty_ns=1,
+            local_wall_ns=local_s * 10**9,
+        )
+
+    def remote(seq, source):
+        return dataclasses.replace(
+            event(seq, "engine", "poll", replica=0), source_id=source
+        )
+
+    sources = {
+        "controller": {"host": "c", "boot_id": "c"},
+        "stepped": {"host": "s", "boot_id": "s"},
+        "steady": {"host": "t", "boot_id": "t"},
+    }
+    data = dataset(
+        [
+            clock(0, "s", 0, 0),
+            clock(1, "s", -20 * 10**9, 10),
+            clock(2, "t", 0, 0),
+            clock(3, "t", 0, 10),
+            event(4, "step", step=0),
+            remote(5, "stepped"),
+            remote(6, "steady"),
+        ],
+        manifest={"sources": sources},
+    )
+    assert [e.source_id for e in data.events("engine")] == ["steady"]
+    assert data.events("step")
+    reasons = {item["reason"]: item for item in data.diagnostics}
+    assert reasons["nonmonotonic_clock_calibration"]["host"] == "s"
+    assert reasons["unaligned_events"]["sources"] == ["stepped"]
+
+
+def test_cli_reports_unusable_runs_and_windows(tmp_path, capsys):
+    (tmp_path / "empty" / "attempts").mkdir(parents=True)
+    assert main(["report", str(tmp_path / "empty")]) == 2
+    assert "run has no attempts" in capsys.readouterr().err
+    source = tmp_path / "attempt"
+    write_events(source, [event(0, "run", "started")])
+    # No step at all still reports; a window without events can't.
+    assert main(["report", str(source), "--analyzers", "stage_timing, goodput"]) == 0
+    assert main(["report", str(source), "--steps", "3:4"]) == 2
+    assert "no events in selected steps" in capsys.readouterr().err
